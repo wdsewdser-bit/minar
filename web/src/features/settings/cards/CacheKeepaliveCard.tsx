@@ -1,73 +1,10 @@
 import { onMount, Show } from "solid-js";
 import { DraftPending } from "../../../components/LoadError.tsx";
-import { NumberField } from "../../../components/NumberField.tsx";
-import { SettingsRow } from "../../../components/SettingsCard.tsx";
-import { Toggle } from "../../../components/ui.tsx";
-import type { CacheKeepaliveConfig } from "../../../rpc/wire.ts";
-import { formatDurationInput, mergeKeepalive, parseDurationInput } from "../../usage/cacheKeepalive.ts";
-import { createSettingsDraft } from "../settingsDraft.ts";
+import { NumberRow, SettingsRow } from "../../../components/SettingsCard.tsx";
+import { Toggle } from "../../../components/Toggle.tsx";
+import type { createKeepaliveDraft } from "../drafts/createKeepaliveDraft.ts";
 
-export function createKeepaliveDraft(
-  load: () => (() => Promise<CacheKeepaliveConfig>) | undefined,
-  save: () => ((config: CacheKeepaliveConfig) => Promise<CacheKeepaliveConfig>) | undefined,
-) {
-  const fromConfig = (c: CacheKeepaliveConfig) => ({
-    config: c,
-    interval: formatDurationInput(c.keepalive_interval_secs),
-    overrides: JSON.stringify(
-      {
-        providers: c.providers,
-        models: c.models,
-        provider_keepalive_intervals: c.provider_keepalive_intervals ?? {},
-        model_keepalive_intervals: c.model_keepalive_intervals ?? {},
-        provider_max_idle_keepalives: c.provider_max_idle_keepalives,
-        model_max_idle_keepalives: c.model_max_idle_keepalives,
-      },
-      null,
-      2,
-    ),
-  });
-  const state = createSettingsDraft({
-    key: "keepalive",
-    label: "提示缓存保活",
-    canSave: () => !!save(),
-    fields: [
-      ["开启空闲保活", (d) => d.config.enabled],
-      ["主会话次数上限", (d) => d.config.max_idle_keepalives],
-      ["每个子代理次数上限", (d) => d.config.subagent_max_idle_keepalives],
-      ["全局保活间隔", (d) => d.interval],
-      ["供应商 / 模型 TTL、间隔与次数覆盖（JSON）", (d) => d.overrides],
-    ],
-    load: () => load()?.().then(fromConfig),
-    persist: async (draft, saved) => {
-      const parsed = parseDurationInput(draft.interval, { min: 30, max: 604799 });
-      if (!parsed.ok) throw new Error(parsed.error);
-      const latest = await load()!();
-      const config = mergeKeepalive(
-        latest,
-        saved.config,
-        draft.config,
-        draft.overrides === saved.overrides ? undefined : draft.overrides,
-      );
-      if (draft.interval !== saved.interval) config.keepalive_interval_secs = parsed.value;
-      return fromConfig(await save()!(config));
-    },
-  });
-  // The model pool and the JSON editor edit the same override maps.
-  const preview = () => {
-    const [draft, saved] = [state.draft(), state.baseline()];
-    if (!draft || !saved) return;
-    try {
-      return mergeKeepalive(draft.config, saved.config, draft.config, draft.overrides);
-    } catch {
-      return undefined;
-    } // Invalid JSON is reported by the form on save.
-  };
-  const editOverrides = (config: CacheKeepaliveConfig) => state.edit({ overrides: fromConfig(config).overrides });
-  return { ...state, preview, editOverrides };
-}
-
-export function CacheKeepaliveSettings(props: { state: ReturnType<typeof createKeepaliveDraft>; saving: boolean }) {
+export function CacheKeepaliveCard(props: { state: ReturnType<typeof createKeepaliveDraft>; saving: boolean }) {
   const s = props.state;
   const { draft, error, busy } = s;
   const disabled = () => props.saving || busy() || !s.canSave();
@@ -89,26 +26,24 @@ export function CacheKeepaliveSettings(props: { state: ReturnType<typeof createK
                 onChange={(v) => s.edit({ config: { ...c().config, enabled: v } })}
               />
             </SettingsRow>
-            <SettingsRow title="主会话次数上限" desc="默认 1，0 = 关闭">
-              <NumberField
-                label="主会话次数上限"
-                min={0}
-                max={10000}
-                value={c().config.max_idle_keepalives}
-                disabled={disabled()}
-                onChange={(n) => s.edit({ config: { ...c().config, max_idle_keepalives: n } })}
-              />
-            </SettingsRow>
-            <SettingsRow title="每个子代理次数上限" desc="默认 1">
-              <NumberField
-                label="每个子代理次数上限"
-                min={0}
-                max={10000}
-                value={c().config.subagent_max_idle_keepalives}
-                disabled={disabled()}
-                onChange={(n) => s.edit({ config: { ...c().config, subagent_max_idle_keepalives: n } })}
-              />
-            </SettingsRow>
+            <NumberRow
+              title="主会话次数上限"
+              desc="默认 1，0 = 关闭"
+              min={0}
+              max={10000}
+              value={c().config.max_idle_keepalives}
+              disabled={disabled()}
+              onChange={(n) => s.edit({ config: { ...c().config, max_idle_keepalives: n } })}
+            />
+            <NumberRow
+              title="每个子代理次数上限"
+              desc="默认 1"
+              min={0}
+              max={10000}
+              value={c().config.subagent_max_idle_keepalives}
+              disabled={disabled()}
+              onChange={(n) => s.edit({ config: { ...c().config, subagent_max_idle_keepalives: n } })}
+            />
             <SettingsRow
               title="全局保活间隔"
               desc="留空按 TTL 自动计算；下限 30 秒，支持 5m / 1h / 秒数（若 ≥ 对应 TTL 则回退自动）"

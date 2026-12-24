@@ -1,6 +1,6 @@
 import { createSignal, type JSX, onCleanup, Show } from "solid-js";
 import { errorText } from "../lib/errors.ts";
-import { Dialog } from "./ui.tsx";
+import { Dialog } from "./Dialog.tsx";
 
 /** A dialog that says "loading" for a moment only flashes. */
 const HINT_AFTER_MS = 300;

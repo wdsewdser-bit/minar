@@ -1,5 +1,5 @@
 import { createSignal, onCleanup, Show } from "solid-js";
-import { Dialog } from "../../components/ui.tsx";
+import { Dialog } from "../../components/Dialog.tsx";
 import { explainError } from "../../lib/errors.ts";
 import { formatTime } from "../../lib/format/time.ts";
 import {

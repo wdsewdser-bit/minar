@@ -8,7 +8,8 @@ import type { DurableEvent, SubagentItem } from "../../src/types.ts";
 import { ssrServer } from "../helpers/viteServer.ts";
 
 const { load } = await ssrServer();
-const { ReportLine, ToolActivity } = await load("/src/features/timeline/ToolActivity.tsx");
+const { ReportLine } = await load("/src/features/timeline/ReportLine.tsx");
+const { ToolActivity } = await load("/src/features/timeline/ToolActivity.tsx");
 
 const IMG = {
   url: "/api/sessions/child/attachments/att_tool_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",

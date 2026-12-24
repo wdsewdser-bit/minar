@@ -1,9 +1,9 @@
 import { For, Show } from "solid-js";
-import { Select } from "../components/ui.tsx";
+import { Select } from "../components/Select.tsx";
 import { providerAvailability } from "../features/providers/providerStatus.ts";
 import { idleBackgroundNote } from "../features/runs/runStatus.ts";
 import { MessageList } from "../features/timeline/MessageList.tsx";
-import { ChildSessionOpener, SubagentLive, ToolContentReader } from "../features/timeline/ToolActivity.tsx";
+import { ChildSessionOpener, SubagentLive, ToolContentReader } from "../features/timeline/toolContext.ts";
 import { stateLabel } from "../lib/labels.ts";
 import { workspaceOptionLabel } from "../state/selectors.ts";
 import { useApp } from "./context.ts";
@@ -30,15 +30,13 @@ export function TimelineView() {
     openSubagent,
     queueWithdrawalEnabled,
     ready,
-    resetRevertReview,
+    revert,
     running,
     runningBackgroundJobs,
     safeRpc,
-    sessionCrud,
+    newSession,
+    sessionActions,
     setActionFeedback,
-    setRevertMode,
-    setRevertProblem,
-    setRevertTarget,
     setTimelineContainer,
     setTimelineContent,
     state,
@@ -74,8 +72,8 @@ export function TimelineView() {
                       <Select
                         ariaLabel="工作目录"
                         width={360}
-                        value={sessionCrud.homeWorkspace()}
-                        onChange={sessionCrud.setHomeWorkspacePick}
+                        value={newSession.homeWorkspace()}
+                        onChange={newSession.setHomeWorkspacePick}
                         options={state().workspaces.map((ws) => ({
                           value: ws.workspace_id,
                           label: workspaceOptionLabel(ws),
@@ -84,8 +82,8 @@ export function TimelineView() {
                       <button
                         type="button"
                         class="btn-ghost btn-sm"
-                        disabled={!ready() || sessionCrud.creating() || isUnsupported("session.create")}
-                        onClick={sessionCrud.openCreateModal}
+                        disabled={!ready() || newSession.creating() || isUnsupported("session.create")}
+                        onClick={newSession.openDialog}
                       >
                         填标题或其他目录…
                       </button>
@@ -108,19 +106,14 @@ export function TimelineView() {
                 idleNote={idleBackgroundNote(running(), subagents.runningSubagents())}
                 unsupported={isUnsupported}
                 onConfigure={() => openSettings("providers")}
-                onPin={(id, pinned) => void sessionCrud.handleTogglePin("message", id, pinned)}
-                onFork={(msg) => void sessionCrud.handleForkSession(msg.seq, msg.seq ? `#${msg.seq}` : undefined)}
-                onRevert={(msg, turn) => {
-                  resetRevertReview();
-                  setRevertMode("context_only");
-                  setRevertProblem("");
-                  setRevertTarget({
-                    sessionId: msg.session_id,
-                    messageId: msg.message_id,
-                    turn,
-                    text: msg.text,
-                  });
-                }}
+                onPin={(id, pinned) => void sessionActions.togglePin("message", id, pinned)}
+                onFork={(msg) => void sessionActions.fork(msg.seq, msg.seq ? `#${msg.seq}` : undefined)}
+                onRevert={(msg, turn) =>
+                  revert.open(
+                    { sessionId: msg.session_id, messageId: msg.message_id, turn, text: msg.text },
+                    "context_only",
+                  )
+                }
                 onLoadFull={(msg) => loadMessageContent(msg.session_id, msg.message_id)}
                 onLoadReasoning={(msg) => loadMessageContent(msg.session_id, msg.message_id, "reasoning")}
                 onShowReceipt={canReadReceipt() ? openReceipt : undefined}

@@ -666,14 +666,10 @@ impl BridgeProcessClient {
 
         let stdout = spawned.stdout;
         std::thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
             let mut eof_detail: Option<String> = None;
-            loop {
-                line.clear();
-                match reader.read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(_) => {
+            for line in crate::child_output::lines(stdout) {
+                match line {
+                    Ok(line) => {
                         let trimmed = line.trim();
                         if trimmed.is_empty() {
                             continue;
@@ -999,7 +995,7 @@ pub(super) fn build_mcp_bundle(
     ));
     let payload = serde_json::to_string_pretty(&json!({ "mcpServers": mcp_servers }))
         .map_err(|e| ProviderError::Protocol { message: format!("serialize claude mcp config failed: {e}") })?;
-    std::fs::write(&cfg_path, payload).map_err(|e| ProviderError::Transport {
+    crate::private_file::write(&cfg_path, payload.as_bytes()).map_err(|e| ProviderError::Transport {
         message: format!("write claude mcp config {} failed: {e}", cfg_path.display()),
         retryable: false,
     })?;

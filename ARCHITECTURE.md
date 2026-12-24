@@ -104,7 +104,7 @@ flowchart TB
 以下为 `turn.send` 触发一次完整回合的典型路径（核心实现位于 `crates/server/src/runtime_bridge/turns.rs` 与 `crates/runtime/src/actor/`：`handle.rs`、`turn_lifecycle.rs`、`stream_runner.rs`、`turn_finish.rs`、`keepalive.rs`）：
 
 1. **接入与幂等去重**：客户端通过 WebSocket `/rpc` 发送 `turn.send`。`RuntimeService::turn_send` 检查设备权限、会话回退锁（`reject_while_rewinding`）及 `command_dedupe` 幂等表，解析附件（`crates/server/src/attachments.rs`）并校验目标模型是否可用及是否支持视觉输入。
-2. **可选前置预取（`enable_prefetch`）**：若未跳过预取且开关开启，`crates/runtime/src/prefetch.rs` 在严格预算（快速通道 300ms，常规总预算 10s；Gemini agent 模式为子代理超时（默认 30s）加 5s 余量，最低 10s，默认共 35s；最多 16 个切片）内执行只读源码切片预取（`prefetch_locate.rs` / `prefetch_precise.rs`），生成 `prefetch.completed` 事件，不修改主路由器状态。
+2. **可选前置预取（`enable_prefetch`）**：若未跳过预取且开关开启，`crates/runtime/src/prefetch.rs` 在严格预算（总共 10s；Gemini agent 模式为子代理超时（默认 30s）加 5s 余量，最低 10s，默认共 35s；最多 16 个切片）内执行只读源码切片预取（`prefetch_locate.rs` / `prefetch_precise.rs`），生成 `prefetch.completed` 事件，不修改主路由器状态。
 3. **入队与 Actor 调度**：`input.enqueued` 持久化并广播，输入进入会话级 `SessionActorHandle`（`crates/runtime/src/actor/handle.rs`）。若当前已有回合在运行，支持 `queue` 排队或打断/转向（视后端能力而定）。
 4. **模型路由与上下文拼装**：
    - `TierRouter`（`crates/runtime/src/tier_router.rs`）根据会话基准档位及本次 `tier_override` / `model_override` / `thinking_override` 解析目标模型与思考强度；若启用 `auto_tier`，可参考决策 API（`crates/providers/src/decision.rs`）建议。
@@ -209,7 +209,7 @@ flowchart TB
 ## 9. 子代理、Ultra 团队与定时自动化
 
 - **子代理**：`crates/server/src/runtime_bridge/subagent.rs` 创建受控子会话，收集输出、工具摘要与用量；超时可回收部分结果。`enable_subagents` 默认启用；关闭后不暴露子代理和团队工具，并在宿主限制调用，但不关闭普通后台作业。
-- **Ultra**：主会话、组长、一次性成员、常驻成员与审核角色可各用不同默认档位。团队卡片、定向通知和成员回执把协作状态送到主线与 Web 看板；常驻成员可在原会话继续。见 `crates/server/src/agy_mcp/team.rs`、`crates/server/src/runtime_bridge/team_receipts.rs`、`web/src/features/subagents/SubagentPanel.tsx`。
+- **Ultra**：主会话、组长、一次性成员、常驻成员与审核角色可各用不同默认档位。团队卡片、定向通知和成员回执把协作状态送到主线与 Web 看板；常驻成员可在原会话继续。见 `crates/server/src/agy_mcp/team.rs`、`crates/server/src/runtime_bridge/team_receipts.rs`、`web/src/features/subagents/TeamCards.tsx`。
 - **通用定时自动化引擎**：`crates/server/src/runtime_bridge/automation.rs` 提供 `WorkflowAutomation` 调度器、`ChildRouteOverride`（子代理路由/槽位覆盖）与 `TurnLifecycleHook`（回合完成标记归档与投递钩子），支持 `hourly`、`interval`、`cron` 与 `manual` 触发方式，可按任务设置并发上限、工作区路径、提示词模板及主/子代理模型与思考强度覆盖，经 `automation.list` / `automation.save` / `automation.delete` / `automation.run` 管理。
 
 ---

@@ -4,7 +4,7 @@ use harness_types::backend::{RequestCapabilities, SquashStrategy, TokenUsage};
 use harness_types::features::{ContextLimits, HarnessFeatures, HANDOFF_RESERVE_TOKENS};
 use serde::{Deserialize, Serialize};
 
-/// 换窗触发原因 / Reason for triggering skeletal handoff.
+/// Reason for triggering skeletal handoff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HandoffReason {
@@ -15,26 +15,25 @@ pub enum HandoffReason {
     AgyMicroWindow,
 }
 
-/// 换窗评估动作（纯函数输出）/ Evaluated handoff action.
+/// Evaluated handoff action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum HandoffAction {
-    /// 特性开关 enable_skeletal_handoff == false，跳过抽骨换窗 / Skeletal handoff disabled.
+    /// Skeletal handoff disabled.
     Disabled,
-    /// 未触发换窗或达到软水位 / No rollover trigger or soft watermark.
+    /// No rollover trigger or soft watermark.
     None,
-    /// 达到 hint 软水位（默认 0.50），仅用于状态 / Hint watermark (default 0.50); status only.
+    /// Hint watermark (default 0.50); status only.
     Hint,
-    /// 达到 urge 软水位（默认 0.75），不注入提示；委派任务含 <note> 的无工具回复仍可按 UrgeThreshold 自动换窗。
     /// Urge watermark (default 0.75); no model prompt. A tool-free delegation reply with a <note> can still roll over at UrgeThreshold.
     Urge,
-    /// 达到 force 比例（默认 0.90）或缓存过期规则：强制换窗 / Force handoff.
+    /// Force handoff.
     ForceHandoff { reason: HandoffReason },
-    /// AGY 显式配置了 agy_micro_window_ratio 且达标 / Explicit agy micro-window rebuild.
+    /// Explicit agy micro-window rebuild.
     MicroWindowRebuild,
 }
 
-/// 换窗比例评估报告 / Ratio-based handoff evaluation report.
+/// Ratio-based handoff evaluation report.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HandoffDecision {
     pub effective_limit: u64,
@@ -43,7 +42,6 @@ pub struct HandoffDecision {
     pub action: HandoffAction,
 }
 
-/// 换窗阈值评估输入用量口径（未缓存输入 + 缓存读 + 已知缓存写，不含输出，保留未知缓存写标记）。
 /// Input token accounting for handoff evaluation: uncached input + cache_read + known cache_write (excluding output).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoffInputUsage {
@@ -53,7 +51,6 @@ pub struct HandoffInputUsage {
     pub known_cache_write_tokens: Option<u64>,
 }
 
-/// 按规格口径计算换窗评估输入用量：未缓存输入 + 缓存读 + 已知缓存写，绝不混入输出；未知缓存写保持未知标记。
 /// Compute handoff input usage from normalized TokenUsage without output tokens or fabricating unknown cache writes.
 pub fn compute_handoff_input_usage(usage: &TokenUsage) -> HandoffInputUsage {
     let known_cache_write_tokens = if usage.cache_write_known { Some(usage.cache_write_tokens) } else { None };
@@ -77,7 +74,6 @@ pub fn effective_context_limit(limits: &ContextLimits, model_window: u64, max_ou
     after_handoff_reserve.max(lower_bound).min(limits.limit_tokens)
 }
 
-/// 将 f32 十进制配置比例转为精确百万分比（ppm），并用 u128 交叉相乘判定 `usage / limit >= ratio`，消除 IEEE-754 精度误差。
 /// Exact integer cross-multiplication against rounded ppm to avoid f32->f64 threshold boundary drift.
 fn meets_ratio_threshold(usage: u64, effective_limit: u64, ratio: f32) -> bool {
     if effective_limit == 0 {

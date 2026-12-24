@@ -346,7 +346,7 @@ fn push_tier1_summary(tracker: &mut LineTokenTracker, summary: &str, limit: u64)
         if tracker.tokens_if_push(&full_line) <= limit {
             tracker.push(full_line);
         } else {
-            let remaining = limit.saturating_sub(tracker.current_tokens()).saturating_sub(1); // 换行分隔余量
+            let remaining = limit.saturating_sub(tracker.current_tokens()).saturating_sub(1); // for the line break
             let prefix_cost = estimate_tokens("摘要: ");
             if remaining > prefix_cost {
                 let truncated = truncate_to_token_budget(&summary, remaining - prefix_cost);

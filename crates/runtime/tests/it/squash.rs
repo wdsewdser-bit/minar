@@ -7,9 +7,8 @@ use harness_context::{
     assemble_rewind_squash, HandoffAction, PreflightGateStatus, RewindSquashInput, SquashOutcome, SquashedFileDiff,
 };
 use harness_runtime::{
-    evaluate_idle_squash_policy, reconstruct_session_context_from_events, ActorCompactRequest, FakeBackend,
-    FakeStepScript, FakeToolRunner, IdleSquashContext, SessionActorConfig, SessionActorHandle, SquashDecision,
-    SquashSkipReason, ToolExecResult, TurnRequest,
+    evaluate_idle_squash_policy, reconstruct_session_context_from_events, ActorCompactRequest, IdleSquashContext,
+    SessionActorConfig, SessionActorHandle, SquashDecision, SquashSkipReason, ToolExecResult, TurnRequest,
 };
 use harness_store::Store;
 use harness_types::events::{PreflightCompileStatus, RunStatus};
@@ -23,14 +22,14 @@ use harness_types::{
 use serde_json::json;
 use tempfile::TempDir;
 
+use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
 use crate::support::config::{one_provider_router, test_context_config};
 use crate::support::messages::mk_msg;
 use crate::support::scripted::{spawn_actor, RecordingBackend, ScriptedStep, ScriptedToolRunner};
 use crate::support::{open_store_with_session, stored_config};
 
-// 连续省略目标的 Claude 挤压复用第一个已封口的原生基点。
 #[tokio::test]
-async fn w17_r1_consecutive_implicit_claude_squash_reuses_sealed_basis() {
+async fn claude_squashes_without_a_target_keep_the_first_sealed_native_basis() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("workspace");
     fs::create_dir_all(&root).unwrap();
@@ -147,8 +146,8 @@ async fn run_post_handoff_squash(fresh_anchor: bool) {
 }
 
 async fn run_post_handoff_squash_at_boundary(fresh_anchor: bool, explicit: bool) {
+    use crate::fake::{FakeBackend, FakeStepScript};
     use harness_runtime::rewind::{sealed_checkpoint_native_ref, NativeHandoffCommit};
-    use harness_runtime::{FakeBackend, FakeStepScript};
     use tokio::sync::Notify;
 
     let tmp = TempDir::new().unwrap();
@@ -440,17 +439,11 @@ async fn readonly_exploration_turn_does_not_auto_squash_and_preflight_failure_bl
     let tools = Arc::new(ScriptedToolRunner::new(vec![
         ToolExecResult::ok_readonly("match at actor.rs:1"),
         ToolExecResult {
-            images: Vec::new(),
-            output: "patched src/lib.rs with syntax error".to_string(),
-            is_error: false,
             applied_file_changes: 1,
             squash_requested: true,
             tracked_op_succeeded: true,
             preflight_status: Some(PreflightCompileStatus::Failed),
-            slump_signal: None,
-            slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(),
-            hot_files: Vec::new(),
+            ..ToolExecResult::ok_readonly("patched src/lib.rs with syntax error")
         },
     ]));
 
@@ -462,7 +455,7 @@ async fn readonly_exploration_turn_does_not_auto_squash_and_preflight_failure_bl
     )
     .unwrap();
 
-    // 1. 只读探查回合（无写入且无 squash_transaction=true）：严禁自动 Squash，保留热缓存与前缀！
+    // A turn that only read is not squashed; the prefix stays cached.
     let ro_out = handle.submit_turn(TurnRequest::new("Explore SessionActor safely")).await.unwrap();
     assert_eq!(ro_out.status, RunStatus::Succeeded);
     assert!(!ro_out.squash_triggered);
@@ -471,10 +464,10 @@ async fn readonly_exploration_turn_does_not_auto_squash_and_preflight_failure_bl
         ro_out.rejections.iter().any(|r| r.code == RejectionCode::ReadonlyTxNoAutoSquash),
         "readonly exploration turn should surface READONLY_TX_NO_AUTO_SQUASH"
     );
-    // 用量达到 52.5% -> 应产出 Hint 提示，不强制换窗
+    // At 52.5 % the decision is a hint, not a handoff.
     assert_eq!(ro_out.handoff_decision.as_ref().map(|d| d.action), Some(HandoffAction::Hint));
 
-    // 2. 有写入但批次预检失败：同样拒绝 Squash 并保留热缓存（PREFLIGHT_FAILED_NO_SQUASH）
+    // Neither is a turn whose check failed.
     let pf_out = handle.submit_turn(TurnRequest::new("Edit code with compile error")).await.unwrap();
     assert!(!pf_out.squash_triggered);
     assert!(pf_out.hot_cache_preserved);
@@ -489,7 +482,7 @@ async fn readonly_exploration_turn_does_not_auto_squash_and_preflight_failure_bl
 
 #[tokio::test]
 async fn anchorless_cancellation_does_not_replace_tx_start_for_default_rewind_squash() {
-    use harness_runtime::{FakeBackend, FakeStepScript};
+    use crate::fake::{FakeBackend, FakeStepScript};
     let tmp = TempDir::new().unwrap();
     let ws_root = tmp.path().join("workspace");
     fs::create_dir_all(&ws_root).unwrap();
@@ -554,7 +547,7 @@ async fn anchorless_cancellation_does_not_replace_tx_start_for_default_rewind_sq
 
 #[tokio::test]
 async fn api_squash_boundary_stays_at_cancelled_checkpoint_so_its_input_survives() {
-    use harness_runtime::{FakeBackend, FakeStepScript};
+    use crate::fake::{FakeBackend, FakeStepScript};
     let tmp = TempDir::new().unwrap();
     let ws_root = tmp.path().join("workspace");
     fs::create_dir_all(&ws_root).unwrap();
@@ -675,7 +668,7 @@ async fn readonly_turn_skips_squash_and_preserves_hot_cache() {
     ));
     assert!(outcome.rejections.iter().any(|r| r.code == RejectionCode::ReadonlyTxNoAutoSquash));
 
-    // 对比：存在 applied 写入且 preflight 通过时允许 Squash；preflight 失败时禁止 Squash 且保留热缓存。
+    // With a write, the check decides.
     let pass_decision = evaluate_idle_squash_policy(&IdleSquashContext {
         features: HarnessFeatures::ultra_saver(),
         capabilities: RequestCapabilities::native_api(300),
@@ -699,7 +692,7 @@ async fn readonly_turn_skips_squash_and_preserves_hot_cache() {
     assert!(fail_decision.keep_hot_cache());
     assert!(matches!(fail_decision, SquashDecision::Skip { reason: SquashSkipReason::PreflightFailedNoSquash, .. }));
 
-    // agy-bridge 不支持 Rewind-Squash，应跳过并保持热缓存。
+    // A bridge that cannot go back to a checkpoint skips the squash.
     let agy_decision = evaluate_idle_squash_policy(&IdleSquashContext {
         features: HarnessFeatures::ultra_saver(),
         capabilities: RequestCapabilities::agy_cli(),

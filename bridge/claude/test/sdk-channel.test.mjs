@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -9,6 +8,7 @@ import { query } from "@anthropic-ai/claude-agent-sdk";
 import { claudeProcessEnv, SDK, SDK_HARNESS } from "../channel.mjs";
 import { checkCliAvailability } from "../selfcheck.mjs";
 import { buildSdkOptions, ClaudeBridgeSession } from "../session.mjs";
+import { listen } from "./listen.mjs";
 
 test("custom SDK channel replaces inherited and per-call values without changing default mode", async () => {
   const input = { Claude_Code_Entrypoint: "other", CLAUDE_CODE_ENTRYPOINT: "inherited", PATH: "p" };
@@ -110,8 +110,7 @@ test("SDK sends requested entrypoint to the loopback API and preserves system in
     emit("message_stop", {});
     res.end();
   });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
+  const hostUrl = await listen(server);
   t.after(async () => {
     server.closeAllConnections();
     server.close();
@@ -142,7 +141,7 @@ test("SDK sends requested entrypoint to the loopback API and preserves system in
         env: {
           ...cleared,
           CLAUDE_CONFIG_DIR: join(root, channel),
-          ANTHROPIC_BASE_URL: "http://127.0.0.1:" + server.address().port,
+          ANTHROPIC_BASE_URL: hostUrl,
           ANTHROPIC_API_KEY: "offline-fixture-not-a-credential",
           NO_PROXY: "127.0.0.1",
           DISABLE_TELEMETRY: "1",

@@ -1,6 +1,6 @@
 import { createEffect, createSignal, type JSX, onCleanup, Show } from "solid-js";
 import { Backdrop } from "../../components/Backdrop.tsx";
-import { Icon } from "../../components/ui.tsx";
+import { Icon } from "../../components/Icon.tsx";
 import { registerModal } from "../../lib/modalStack.ts";
 import { PANEL_DOCK_QUERY } from "../../lib/prefs.ts";
 import { InspectorTabs, type InspectorTabsProps } from "./InspectorTabs.tsx";

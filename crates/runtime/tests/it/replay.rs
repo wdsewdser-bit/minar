@@ -194,7 +194,6 @@ async fn event_sourced_reconstruction_recovers_window_pins_notes_and_chapters_ac
     );
     let first_user_msg_id = snap1.window_messages[0].id.0.clone();
 
-    // 永久 Pin 第一条消息
     let pin_out = h1.toggle_pin(PinTargetKind::Message, &first_user_msg_id, true).await.unwrap();
     assert!(pin_out.pinned && pin_out.changed);
 
@@ -208,7 +207,7 @@ async fn event_sourced_reconstruction_recovers_window_pins_notes_and_chapters_ac
         .await
         .unwrap();
 
-    // 显式抽骨换窗生成 ChapterCard 并推进纪元
+    // A handoff writes a chapter card and starts a new epoch.
     let compact_out = h1
         .compact(ActorCompactRequest {
             mode: CompactMode::SkeletalHandoff,
@@ -222,7 +221,7 @@ async fn event_sourced_reconstruction_recovers_window_pins_notes_and_chapters_ac
     assert_eq!(snap_before_drop.tower_state.chapter_cards.len(), 1);
     h1.shutdown().await.unwrap();
 
-    // 模拟进程重启：仅从 Store 事件流重放，注入新 SessionActorHandle
+    // A restart: everything comes from the stored events.
     let reconstructed = reconstruct_session_context_from_events(&store, &session_id).unwrap();
     assert_eq!(reconstructed.tower_state.epoch_no, 2);
     assert_eq!(reconstructed.tower_state.chapter_cards.len(), 1);
@@ -286,7 +285,7 @@ async fn store_close_and_reopen_repeats_ops_without_uid_collision_and_handoff_is
         store.shutdown().unwrap();
     }
 
-    // 真实关闭 Store 后重开同一数据库文件，再执行回合、Pin、Handoff、Squash 不冲突！
+    // Reopen the same database file: a turn, a pin, a handoff and a squash must find free ids.
     let store2 = Arc::new(Store::open(StoreConfig::new(tmp.path().join("store"))).unwrap());
     let reconstructed = reconstruct_session_context_from_events(&store2, &session_id).unwrap();
     let backend2 = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![]));
@@ -322,7 +321,7 @@ async fn store_close_and_reopen_repeats_ops_without_uid_collision_and_handoff_is
         .unwrap();
     handle2.shutdown().await.unwrap();
 
-    // 写时复制校验：事务失败时不得污染在线 TowerEngine 与 window_messages！
+    // A failed transaction must leave the running tower and the window untouched.
     let mut engine = TowerEngine::new(test_context_config(200_000, ContextLimits::default()));
     let snap_before = engine.state().clone();
     let mut msgs = snap2.window_messages.clone();

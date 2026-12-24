@@ -68,8 +68,10 @@ import type { DurableEvent } from "../src/types.ts";
 const WARM_CACHE = { status: "warm", remainingMs: 1000, detailLabel: "00:01", shortLabel: "00:01", tone: "ok" };
 
 const { load, openTools } = await ssrServer();
-const { ToolActivity, toolActivity } = await load("/src/features/timeline/ToolActivity.tsx");
-const { QuotaIndicator, QuotaDetails } = await load("/src/features/usage/TopBar.tsx");
+const { ToolActivity } = await load("/src/features/timeline/ToolActivity.tsx");
+const { toolActivity } = await load("/src/features/timeline/toolCalls.ts");
+const { QuotaIndicator } = await load("/src/features/usage/QuotaIndicator.tsx");
+const { QuotaDetails } = await load("/src/features/usage/QuotaDetails.tsx");
 const { Thinking } = await load("/src/features/timeline/Thinking.tsx");
 const ev = (seq: number, type: string, data: Record<string, unknown>, run_id?: string) =>
   ({ seq: String(seq), gseq: String(seq), type, data, run_id }) as unknown as DurableEvent;

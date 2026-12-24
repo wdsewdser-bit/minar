@@ -22,8 +22,8 @@ import type {
   TierBindingTarget,
   TimelineMessage,
 } from "../../types.ts";
-import { createAttachmentDrafts } from "../attachments/AttachmentPicker.tsx";
 import { visionNotice } from "../attachments/attachments.ts";
+import { createAttachmentDrafts } from "../attachments/createAttachmentDrafts.ts";
 import { modelVisionSupport, providerAvailability } from "../providers/providerStatus.ts";
 import type { SentMark } from "../runs/runStatus.ts";
 import { CONTINUE_TEXT } from "../runs/truncation.ts";

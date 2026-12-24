@@ -302,7 +302,7 @@ where
             Some(cp) => (Some(cp.checkpoint_id.clone()), cp.through_seq, basis_anchor),
             None => (None, 0, None),
         };
-        // 忽略回退点及其之前的被撤销分支检查点，避免撤销分支残留状态污染写入/预检判定。
+        // Checkpoints before the last revert belong to the abandoned branch: its writes and checks no longer count.
         let active_branch_cps =
             match self.checkpoints.iter().rposition(|c| c.checkpoint_id.0.starts_with("ckpt-revert")) {
                 Some(idx) => &self.checkpoints[idx + 1..],

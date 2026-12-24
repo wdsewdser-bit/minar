@@ -17,7 +17,8 @@ export function commandItems(app: AppModel): CommandPaletteItem[] {
     openHistorySearch,
     openSettings,
     selectSession,
-    sessionCrud,
+    newSession,
+    sessionActions,
     showInspectorTab,
     view,
   } = app;
@@ -28,7 +29,7 @@ export function commandItems(app: AppModel): CommandPaletteItem[] {
       label: "新建会话",
       hint: shortcut("Ctrl+Shift+O"),
       keywords: "new create session",
-      onSelect: () => leaveSettings(sessionCrud.openCreateModal),
+      onSelect: () => leaveSettings(newSession.openDialog),
     },
     {
       id: "fork-session",
@@ -36,7 +37,7 @@ export function commandItems(app: AppModel): CommandPaletteItem[] {
       label: "从当前节点 Fork 新分支",
       hint: "保留 KV-Cache",
       keywords: "fork branch session",
-      onSelect: () => leaveSettings(() => void sessionCrud.handleForkSession(undefined, "当前节点")),
+      onSelect: () => leaveSettings(() => void sessionActions.fork(undefined, "当前节点")),
     },
     {
       id: "toggle-sidebar",

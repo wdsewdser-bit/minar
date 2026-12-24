@@ -1,10 +1,8 @@
 import type { DecisionSettings } from "../../../rpc/wire.ts";
 
-/** 决策后端预连接的前端节流窗口 / Client-side warm-up throttle window. */
 export const DECISION_WARM_INTERVAL_MS = 30_000;
 
-/** 输入框聚焦时预热决策后端：节流到每窗口一次，失败静默，绝不阻塞发送。
- *  Warm the decision backend on composer focus: once per window, silent on failure, never blocks sending. */
+/** Warms the decision service up when the composer gets the focus: once per interval, and a failure is not reported. */
 export function createDecisionWarmer(
   warm: () => Promise<unknown>,
   intervalMs = DECISION_WARM_INTERVAL_MS,
@@ -20,14 +18,12 @@ export function createDecisionWarmer(
   };
 }
 
+/** Whether a setting that is on asks the decision service. */
+export const usesDecisionApi = (settings: DecisionSettings): boolean =>
+  settings.prefetch_backend === "gemini" || !!settings.early_stop || !!settings.auto_tier;
+
 export function decisionNotice(settings: DecisionSettings): string | null {
-  if (
-    settings.prefetch_backend !== "gemini" &&
-    !settings.early_stop &&
-    !settings.auto_tier &&
-    !settings.auto_tier_shadow
-  )
-    return null;
+  if (!usesDecisionApi(settings) && !settings.auto_tier_shadow) return null;
   return settings.reason ?? (settings.configured ? null : "未配置 key / 决策 API 未配置");
 }
 

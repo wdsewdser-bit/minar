@@ -9,8 +9,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use harness_runtime::{
-    ActorCompactRequest, FakeBackend, FakeStepScript, FakeToolRunner, InputBoundary, SessionActorConfig,
-    SessionActorHandle, ToolExecResult, TurnOutcome, TurnRequest,
+    ActorCompactRequest, InputBoundary, SessionActorConfig, SessionActorHandle, ToolExecResult, TurnOutcome,
+    TurnRequest,
 };
 use harness_types::features::ContextLimits;
 use harness_types::rpc::CompactMode;
@@ -19,6 +19,7 @@ use harness_types::{
 };
 use serde_json::{json, Value};
 
+use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
 use crate::support::config::{one_provider_router, test_context_config};
 use crate::support::open_store_with_session;
 

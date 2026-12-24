@@ -13,7 +13,7 @@ import {
 
 const { load, nodes } = await mountServer();
 const { createSignal } = await load("solid-js");
-const { ModelPoolDropdown } = await load("/src/features/settings/ModelPool.tsx");
+const { ModelPool } = await load("/src/features/settings/ModelPool.tsx");
 const { createFieldDrafts } = await load("/src/lib/fieldDrafts.ts");
 
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -25,7 +25,7 @@ async function openPool(t: TestContext) {
   const server = { window: null as number | null, saved: [] as unknown[] };
   const [saving, setSaving] = createSignal(false);
   const fields = createFieldDrafts();
-  const { root, dispose } = mountWith(nodes, ModelPoolDropdown, {
+  const { root, dispose } = mountWith(nodes, ModelPool, {
     load: async () => ({
       items: ["alpha", "beta"].map((model_id) => ({
         provider_id: "x",
@@ -70,6 +70,6 @@ test("a limit is saved for its model after a search has taken the row away", asy
   const field = labelled(root, "alpha 上下文上限");
   field.props.onBlur({ currentTarget: { value: "32k" } });
   type(labelled(root, "搜索模型"), "beta");
-  for (const change of fields.items()) await change.run();
+  for (const change of fields.saveItems()) await change.run();
   assert.deepEqual(server.saved, [["x", "alpha", 32_000]]);
 });

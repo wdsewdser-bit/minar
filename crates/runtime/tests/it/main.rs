@@ -1,5 +1,11 @@
 //! The integration tests of this crate in one program: a program per file links the whole crate again each time.
 
+use harness_runtime::{actor, InputBoundary, StepDispatch, TurnInputControl};
+
+// What `fake.rs` finds in its own crate as `crate::…` comes from the import above.
+#[path = "../../src/fake.rs"]
+mod fake;
+
 mod actor_hot;
 mod agy_capacity;
 mod auto_tier;

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::{AntiSlumpMode, HarnessFeatures, ToolSurfaceMode};
 
 impl HarnessFeatures {
-    /// 应用部分开关补丁 / Apply a partial feature patch.
+    /// Apply a partial feature patch.
     pub fn apply_patch(&mut self, patch: &HarnessFeaturesPatch) {
         if let Some(v) = patch.enable_browser {
             self.enable_browser = v;
@@ -103,7 +103,7 @@ impl HarnessFeatures {
     }
 }
 
-/// 特性开关部分补丁（对应 features.set / session.update）/ Partial feature flags patch.
+/// Partial feature flags patch.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessFeaturesPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -266,7 +266,7 @@ mod tests {
         let mut f = HarnessFeatures::default();
         f.apply_patch(&patch);
         assert!(!f.agy_resident);
-        // 显式关闭必须能序列化并读回为关闭 / An explicit off must round-trip.
+        // An explicit off must round-trip.
         let back: HarnessFeatures = serde_json::from_value(serde_json::to_value(&f).unwrap()).unwrap();
         assert!(!back.agy_resident);
         let alias: HarnessFeaturesPatch =

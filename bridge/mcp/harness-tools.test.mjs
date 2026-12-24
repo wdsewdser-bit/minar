@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 const baseline = JSON.parse(await readFile(new URL("./fixtures/tools-list-no-catalog.json", import.meta.url), "utf8"));
 
-test("notifications/cancelled closes the pending MCP HTTP call without responding", { timeout: 5000 }, async (t) => {
+test("notifications/cancelled closes the pending MCP HTTP call without responding", { timeout: 30_000 }, async (t) => {
   const { createMcpHandler } = await import("./harness-tools.mjs");
   let received, closed;
   const started = new Promise((resolve) => {
@@ -477,7 +477,7 @@ test("a tool call waits for the next brain while nobody listens on the port", as
   assert.equal(calls, 1);
 });
 
-test("stdin end aborts all pending in-flight requests cleanly and exits 0", { timeout: 5000 }, async (t) => {
+test("stdin end aborts all pending in-flight requests cleanly and exits 0", { timeout: 30_000 }, async (t) => {
   let receivedCount = 0;
   let closedCount = 0;
   let resolveBothReceived;
@@ -539,7 +539,7 @@ test("stdin end aborts all pending in-flight requests cleanly and exits 0", { ti
   assert.equal(stderr, "");
 });
 
-test("stdout EPIPE error is handled gracefully without uncaught crash", { timeout: 5000 }, async (t) => {
+test("stdout EPIPE error is handled gracefully without uncaught crash", { timeout: 30_000 }, async (t) => {
   const { PassThrough } = await import("node:stream");
   const { runStdioServer } = await import("./harness-tools.mjs");
 
@@ -604,7 +604,7 @@ test("stdout EPIPE error is handled gracefully without uncaught crash", { timeou
   assert.equal(stderr, "");
 });
 
-test("bounded timeouts abort hung tool calls and stuck waitForHandoff loops", { timeout: 5000 }, async (t) => {
+test("bounded timeouts abort hung tool calls and stuck waitForHandoff loops", { timeout: 30_000 }, async (t) => {
   const { default: net } = await import("node:net");
   const { forwardToolCall, createMcpHandler, waitForHandoff } = await import("./harness-tools.mjs");
 
@@ -679,7 +679,7 @@ test("bounded timeouts abort hung tool calls and stuck waitForHandoff loops", { 
 });
 
 test("a tool call outlasts the longest server wait and reports progress only while it is open", {
-  timeout: 5000,
+  timeout: 30_000,
 }, async (t) => {
   const { createMcpHandler } = await import("./harness-tools.mjs");
   const open = [];

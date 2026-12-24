@@ -28,6 +28,7 @@ pub mod cache_guard;
 pub mod cache_keepalive;
 pub mod clock_util;
 pub mod early_stop;
+#[cfg(any(test, feature = "test-support"))]
 pub mod fake;
 pub mod policy;
 pub mod prefetch;
@@ -61,6 +62,7 @@ pub use cache_guard::{
     CAPABILITY_DOWNGRADE_PERSIST_FAILED_WARNING_CODE, CAPABILITY_DOWNGRADE_TTL_MS,
     CAPABILITY_NAME_LOSSLESS_THINKING_SWITCH, CAPABILITY_TABLE_VERSION,
 };
+#[cfg(any(test, feature = "test-support"))]
 pub use fake::{FakeBackend, FakeStepScript, FakeToolRunner};
 pub use harness_context::{compute_handoff_input_usage, HandoffInputUsage};
 pub use harness_types::{Clock, ManualClock, SystemClock};

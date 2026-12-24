@@ -7,8 +7,8 @@ use std::sync::Arc;
 use harness_context::HandoffReason;
 use harness_runtime::actor::{BoxFuture, ModelStream};
 use harness_runtime::{
-    reconstruct_session_context_from_events, ActorCompactRequest, ContextAssemblyConfig, FakeBackend, FakeStepScript,
-    FakeToolRunner, RuntimeBackend, SessionActorConfig, SessionActorHandle, ToolExecResult, TowerEngine, TurnRequest,
+    reconstruct_session_context_from_events, ActorCompactRequest, ContextAssemblyConfig, RuntimeBackend,
+    SessionActorConfig, SessionActorHandle, ToolExecResult, TowerEngine, TurnRequest,
 };
 use harness_store::Store;
 use harness_types::events::{PinTargetKind, RunStatus};
@@ -23,6 +23,7 @@ use serde_json::json;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
+use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
 use crate::support::config::{one_provider_router, shared_opus_router, test_context_config};
 use crate::support::messages::{mk_job_notification, mk_msg, mk_real_user};
 use crate::support::scripted::{RecordingBackend, ScriptedStep, ScriptedToolRunner};
@@ -159,7 +160,6 @@ async fn handoff_keeps_real_user_input_alongside_later_job_notification() {
     store.shutdown().unwrap();
 }
 
-/// 工具结果抽骨后是空的，进不了塔也不会被淘汰；留在历史里只会让每回合的快照都多存一份原文。
 /// Raw tool output has no skeleton, so nothing evicts it: every later snapshot stored it again.
 #[tokio::test]
 async fn handoff_drops_raw_tool_output_from_the_skeletal_history() {
@@ -186,7 +186,7 @@ async fn handoff_drops_raw_tool_output_from_the_skeletal_history() {
     let history = serde_json::to_string(&state.recent_skeletal_history).unwrap();
     assert!(history.contains("KEEP_THE_REQUEST") && history.contains("LOOKING_AT_IT"));
     assert!(!history.contains("TOOL_EVIDENCE"), "{history}");
-    // 旧版本存下的快照加载时也要瘦身。
+    // Loading a snapshot of an older version drops the raw output too.
     let mut old = state.clone();
     old.recent_skeletal_history = window;
     let loaded = TowerEngine::from_snapshot(ContextAssemblyConfig::default(), old);
@@ -363,7 +363,7 @@ async fn api_delegation_rollover_marks_kept_request_as_already_handled() {
 
 #[tokio::test]
 async fn native_handoff_preview_does_not_hide_task_brief_from_the_tower() {
-    use harness_runtime::{FakeBackend, FakeStepScript};
+    use crate::fake::{FakeBackend, FakeStepScript};
     use tokio::sync::Notify;
 
     let backend = Arc::new(FakeBackend::new(RequestCapabilities::claude_subscription()));
@@ -405,7 +405,7 @@ async fn pin_toggle_updates_skeletal_history_across_two_handoffs_and_post_handof
         .with_context_config(test_context_config(200_000, ContextLimits::default()));
     let handle = SessionActorHandle::spawn(cfg, backend, tools).unwrap();
 
-    // Turn 1: Pin m1 -> 第一次换窗
+    // Turn 1: pin m1, then the first handoff.
     handle.submit_turn(TurnRequest::new("Pinned earlier requirement")).await.unwrap();
     let m1_id = handle.context_snapshot().await.unwrap().window_messages[0].id.0.clone();
     let p1 = handle.toggle_pin(PinTargetKind::Message, &m1_id, true).await.unwrap();
@@ -423,7 +423,7 @@ async fn pin_toggle_updates_skeletal_history_across_two_handoffs_and_post_handof
     assert!(snap_after_h1.tower_state.pinned_items.iter().any(|p| p.id == m1_id));
     assert!(snap_after_h1.tower_state.recent_skeletal_history.iter().any(|m| m.id.0 == m1_id && m.is_pinned));
 
-    // 取消 Pin m1（此时 m1 已在 recent_skeletal_history，不在 window_messages）
+    // Unpin m1, which by now is only in the history of the tower.
     let unpin_out = handle.toggle_pin(PinTargetKind::Message, &m1_id, false).await.unwrap();
     assert!(unpin_out.changed);
     let snap_unpinned = handle.context_snapshot().await.unwrap();
@@ -436,7 +436,7 @@ async fn pin_toggle_updates_skeletal_history_across_two_handoffs_and_post_handof
         "recent_skeletal_history must sync m1.is_pinned = false"
     );
 
-    // Turn 2（不 Pin） -> 第二次换窗：m1 绝不能被重新钉回，m2 进入历史
+    // Turn 2 without a pin, then the second handoff: m1 must not come back as a pin.
     handle.submit_turn(TurnRequest::new("Unpinned turn 2 later promoted")).await.unwrap();
     let m2_id = handle.context_snapshot().await.unwrap().window_messages[0].id.0.clone();
     handle
@@ -453,14 +453,14 @@ async fn pin_toggle_updates_skeletal_history_across_two_handoffs_and_post_handof
         "second handoff must NOT re-pin m1 after unpin!"
     );
 
-    // 给已经进入抽骨历史（recent_skeletal_history）的 m2 新加 Pin，必须立即生效且跨换窗/重启持久保留
+    // Pin m2, which is in that history too: the pin holds at once, over a handoff and a restart.
     let pin_hist = handle.toggle_pin(PinTargetKind::Message, &m2_id, true).await.unwrap();
     assert!(pin_hist.changed, "pinning message already in skeletal history must take effect");
     let snap_m2_pinned = handle.context_snapshot().await.unwrap();
     assert!(snap_m2_pinned.tower_state.pinned_items.iter().any(|p| p.id == m2_id));
     assert!(snap_m2_pinned.tower_state.recent_skeletal_history.iter().any(|m| m.id.0 == m2_id && m.is_pinned));
 
-    // Turn 3 -> 第三次换窗 + 重启重放：m1 仍未 Pin，m2 依然永驻
+    // Turn 3, the third handoff and a restart: m1 is still not pinned, m2 still is.
     handle.submit_turn(TurnRequest::new("Turn 3")).await.unwrap();
     handle
         .compact(ActorCompactRequest {

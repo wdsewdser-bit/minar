@@ -1,6 +1,7 @@
-use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStderr, Command, Stdio};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use harness_types::ProviderError;
@@ -86,20 +87,79 @@ pub(super) async fn kill_off_worker(kill: &KillTree, pid: u32) {
     let _ = tokio::task::spawn_blocking(move || kill(pid)).await;
 }
 
-/// 没登录的 AGY 会自己打开浏览器，靠的是 PATH 里的 rundll32。回合里没人要它登录，让它先找到一个空的。
-/// Signed out, AGY opens a browser by itself through the rundll32 on PATH. No one asked for a sign-in during a turn: it finds an empty one first.
+/// Reads the errors of a turn to their end and returns the last ones. Signed out, AGY would wait 60 seconds for a
+/// sign-in that no one can give here, so it is stopped.
+pub(super) fn watch_stderr(
+    stderr: Option<ChildStderr>,
+    stop: impl Fn() + Send + 'static,
+) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        const MAX_STDERR_BUF: usize = 16 * 1024;
+        const KEEP_STDERR_TAIL: usize = 8 * 1024;
+        let mut buf = Vec::new();
+        if let Some(mut err) = stderr {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n @ 1..) = err.read(&mut chunk) {
+                buf.extend_from_slice(&chunk[..n]);
+                if is_signed_out(&String::from_utf8_lossy(&buf)) {
+                    stop();
+                }
+                if buf.len() > MAX_STDERR_BUF {
+                    buf.drain(..buf.len() - KEEP_STDERR_TAIL);
+                }
+            }
+        }
+        tail_utf8_bytes(&String::from_utf8_lossy(&buf), KEEP_STDERR_TAIL).to_owned()
+    })
+}
+
+/// The programs through which AGY opens a page: it takes the first one on PATH.
+const BROWSER_OPENERS: &[&str] = if cfg!(windows) {
+    &["rundll32.cmd"]
+} else if cfg!(target_os = "macos") {
+    &["open"]
+} else {
+    &["xdg-open", "x-www-browser", "www-browser", "wslview"]
+};
+
+/// 没登录的 AGY 会自己打开浏览器。回合里没人要它登录：让它在 PATH 里先找到什么都不做的程序。
+/// Signed out, AGY opens a browser by itself. No one asked for a sign-in during a turn: on PATH it first finds
+/// programs that do nothing.
 pub(super) fn without_browser() -> Option<(String, String)> {
-    if !cfg!(windows) {
-        return None;
+    static SHIMS: Mutex<Option<PathBuf>> = Mutex::new(None);
+    let mut shims = SHIMS.lock().ok()?;
+    // Systems clean their temporary directory while the server runs.
+    let complete = |dir: &PathBuf| BROWSER_OPENERS.iter().all(|name| dir.join(name).is_file());
+    if !shims.as_ref().is_some_and(complete) {
+        *shims = Some(browser_shims().ok()?);
     }
+    let dirs = std::iter::once(shims.clone()?);
+    let path = std::env::join_paths(dirs.chain(std::env::split_paths(&std::env::var_os("PATH")?))).ok()?;
+    Some(("PATH".to_owned(), path.into_string().ok()?))
+}
+
+#[cfg(windows)]
+fn browser_shims() -> std::io::Result<PathBuf> {
     let dir = std::env::temp_dir().join("minar-no-browser");
-    let shim = dir.join("rundll32.cmd");
-    if !shim.is_file() {
-        std::fs::create_dir_all(&dir).ok()?;
-        std::fs::write(&shim, "").ok()?;
+    std::fs::create_dir_all(&dir)?;
+    for name in BROWSER_OPENERS {
+        std::fs::write(dir.join(name), "")?;
     }
-    let path = std::env::var("PATH").ok()?;
-    Some(("PATH".to_owned(), format!("{};{path}", dir.display())))
+    Ok(dir)
+}
+
+#[cfg(unix)]
+fn browser_shims() -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    // Everyone can write to /tmp. A new directory of our own: nobody else can put programs on our PATH.
+    let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let dir = std::env::temp_dir().join(format!("minar-no-browser-{}-{created}", std::process::id()));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    for name in BROWSER_OPENERS {
+        let mut shim = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o700).open(dir.join(name))?;
+        shim.write_all(b"#!/bin/sh\n")?;
+    }
+    Ok(dir)
 }
 
 /// 拥有 Child 直到 wait 回收；取消后先杀树再回收输出 / Own Child until reaped; kill tree before joining pipe readers.
@@ -254,7 +314,7 @@ impl AgyCommandRunner for SystemAgyCommandRunner {
                 if let Some(dir) = account_dir {
                     cmd.arg(format!("--gemini_dir={}", dir.display())).env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
                 }
-                cmd.args(["usage", "--json"]);
+                cmd.args(["usage", "--json"]).envs(without_browser());
                 cmd
             },
             cancel,
@@ -313,47 +373,15 @@ impl AgyCommandRunner for SystemAgyCommandRunner {
         // Spawn stdout & stderr drainers before feeding stdin to prevent Windows 4KiB pipe deadlocks.
         std::thread::spawn(move || {
             if let Some(out) = stdout {
-                let mut reader = BufReader::new(out);
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    match reader.read_line(&mut line) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            if tx.send(line.clone()).is_err() {
-                                break;
-                            }
-                        }
+                for line in crate::child_output::lines(out).map_while(Result::ok) {
+                    if tx.send(line).is_err() {
+                        break;
                     }
                 }
             }
         });
 
-        let stderr_handle = std::thread::spawn(move || {
-            const MAX_STDERR_BUF: usize = 16 * 1024;
-            const KEEP_STDERR_TAIL: usize = 8 * 1024;
-            let mut buf = Vec::new();
-            if let Some(mut err) = stderr {
-                let mut chunk = [0u8; 4096];
-                loop {
-                    match err.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            buf.extend_from_slice(&chunk[..n]);
-                            // 没登录：AGY 会等 60 秒，这里没人能登录 / Signed out: AGY would wait 60 seconds for a sign-in no one can give here.
-                            if is_signed_out(&String::from_utf8_lossy(&buf)) {
-                                kill_process_tree(pid);
-                            }
-                            if buf.len() > MAX_STDERR_BUF {
-                                let drop_len = buf.len() - KEEP_STDERR_TAIL;
-                                buf.drain(..drop_len);
-                            }
-                        }
-                    }
-                }
-            }
-            tail_utf8_bytes(&String::from_utf8_lossy(&buf), KEEP_STDERR_TAIL).to_owned()
-        });
+        let stderr_handle = watch_stderr(stderr, move || kill_process_tree(pid));
 
         if let Some(mut stdin) = stdin {
             let payload = stdin_payload.as_bytes().to_vec();

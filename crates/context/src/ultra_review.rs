@@ -1,6 +1,6 @@
 //! The prompts of Ultra mode: how the main session distributes reviews, and what each reviewer looks for.
 
-/// 固定的 Ultra 系统提示后缀；放在稳定前缀之后，不进入锁定的窗口前缀。
+/// Added behind the standing layers: switching Ultra on or off keeps their cache.
 pub const ULTRA_ORCHESTRATION_RULES: &str = "Ultra 模式 · 编排规则
 1. 目标是不计成本把质量做到极致；先把任务拆成互不修改同一文件的子任务，并发派发给子代理。
 2. 每轮并行安排 5～8 个审查视角（见下方「Ultra 模式 · 审查视角库」：正确性、边界与并发、安全、回归、用户真实流程、简化、文档一致性、对抗式找茬）。派审查子代理时用 subagent 的 perspective 参数指定视角（填视角 id），并使用干净上下文（context: \"fresh\"、allow_write: false）；task 只写共享的任务背景与改动范围且各视角完全一致，视角说明由系统接在任务末尾，以复用共享前缀缓存。
@@ -10,7 +10,7 @@ pub const ULTRA_ORCHESTRATION_RULES: &str = "Ultra 模式 · 编排规则
 6. 默认最多 20 轮，可调整上限。达到上限或额度见底时，写台账，停在可恢复点并汇报。
 7. 子代理预算沿用现有的「换窗次数」计量，不用 token 数。";
 
-/// Ultra 模式结构化审查视角定义（确定性静态常量，不含动态时间字段，避免破坏前缀缓存）。
+/// One point of view of a review.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UltraReviewPerspective {
     pub id: &'static str,
@@ -18,7 +18,7 @@ pub struct UltraReviewPerspective {
     pub task: &'static str,
 }
 
-/// 固定的 8 个 Ultra 审查视角库（按确定性顺序排列）。
+/// A fixed order and no changing values: the text is part of a cached prompt.
 pub const ULTRA_REVIEW_PERSPECTIVES: [UltraReviewPerspective; 8] = [
     UltraReviewPerspective {
         id: "correctness",
@@ -62,13 +62,12 @@ pub const ULTRA_REVIEW_PERSPECTIVES: [UltraReviewPerspective; 8] = [
     },
 ];
 
-/// 按 id 或中文名称查找结构化审查视角。
+/// By id, or by the Chinese name.
 pub fn find_ultra_review_perspective(key: &str) -> Option<&'static UltraReviewPerspective> {
     let trimmed = key.trim();
     ULTRA_REVIEW_PERSPECTIVES.iter().find(|p| p.id.eq_ignore_ascii_case(trimmed) || p.name == trimmed)
 }
 
-/// 渲染确定性审查视角库文本（固定顺序，不含时间等动态值）。
 pub fn render_ultra_review_perspectives() -> String {
     let mut out = String::from("Ultra 模式 · 审查视角库");
     for (idx, p) in ULTRA_REVIEW_PERSPECTIVES.iter().enumerate() {
@@ -84,12 +83,12 @@ pub fn render_ultra_review_perspectives() -> String {
     out
 }
 
-/// 组装开启 Ultra 时注入主会话的系统后缀（编排规则 + 审查视角库，内容完全确定）。
+/// What Ultra mode adds to the system prompt of the main session.
 pub fn ultra_system_suffix() -> String {
     format!("{ULTRA_ORCHESTRATION_RULES}\n\n{}", render_ultra_review_perspectives())
 }
 
-/// 组装审查子代理提示词：共享前缀原样置前，视角差异只追加在末尾。
+/// The shared part comes first and unchanged, so that all reviewers share one prompt cache.
 pub fn build_review_subagent_brief(shared_prefix: &str, perspective: &UltraReviewPerspective) -> String {
     let prefix = shared_prefix.trim_end();
     if prefix.is_empty() {

@@ -73,18 +73,18 @@ test("field drafts only submit the latest edit; partial failure keeps just the r
   });
   assert.equal(fields.read("win", 1), null);
   assert.deepEqual(calls, []);
-  const results = await runSaveItems(fields.items());
+  const results = await runSaveItems(fields.saveItems());
   assert.deepEqual(
     results.map((r) => r.ok),
     [true, false],
   );
   assert.deepEqual(calls, ["reset"]);
   assert.deepEqual(
-    fields.items().map((i) => i.key),
+    fields.saveItems().map((i) => i.key),
     ["toggle"],
   );
   fields.edit("toggle", "enabled", false, false, async () => {});
-  assert.equal(fields.items().length, 0);
+  assert.equal(fields.saveItems().length, 0);
 });
 
 for (const syncedFirst of [true, false])

@@ -10,7 +10,7 @@ import { type ReplayFixture, replaySession } from "../replay/replay.ts";
 
 const { load, openTools } = await ssrServer();
 const { ReplayTimeline } = await load("/test/replay/ReplayTimeline.tsx");
-const { ToolCard } = await load("/src/features/timeline/ToolActivity.tsx");
+const { ToolCard } = await load("/src/features/timeline/ToolCard.tsx");
 
 test("MCP card renders the text of tool.state display and legacy output", () => {
   const name = "mcp__anode_seat_status";

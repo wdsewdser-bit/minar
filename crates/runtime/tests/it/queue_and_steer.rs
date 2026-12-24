@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use harness_runtime::{
-    ContextAssemblyConfig, FakeBackend, FakeStepScript, FakeToolRunner, InputDisposition, InputPolicy, RuntimeError,
-    SessionActorHandle, SessionActorState, ToolExecResult, TurnRequest,
+    ContextAssemblyConfig, InputDisposition, InputPolicy, RuntimeError, SessionActorHandle, SessionActorState,
+    ToolExecResult, TurnRequest,
 };
 use harness_types::events::{PersistentEvent, RunStatus};
 use harness_types::message::Block;
@@ -16,6 +16,7 @@ use harness_types::{
 use serde_json::json;
 use tokio::sync::Notify;
 
+use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
 use crate::support::config::{agy_claude_router, shared_opus_router};
 use crate::support::scripted::{spawn_actor, BarrierToolRunner};
 use crate::support::stored_config;
@@ -73,13 +74,13 @@ async fn concurrent_turns_are_strictly_serialized() {
     let a1 = actor.clone();
     let h1 = tokio::spawn(async move { a1.submit_turn(TurnRequest::new("message-1")).await });
 
-    // 等第 1 条消息进入模型推理后，再并发提交第 2 条消息。
+    // The second message comes while the model works on the first.
     turn1_started.notified().await;
 
     let a2 = actor.clone();
     let h2 = tokio::spawn(async move { a2.submit_turn(TurnRequest::new("message-2")).await });
 
-    // 给事件循环让出调度片，确认第 2 条消息被排队串行化而不会并发打到后端。
+    // Time enough to reach the backend, if the queue let it through.
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(backend.recorded_requests().len(), 1);
     let snap = actor.snapshot().await.expect("snapshot");
@@ -666,7 +667,7 @@ async fn queue_capacity_limit_and_shutdown_or_drop_reject_pending_and_abort_infl
             tokio::task::yield_now().await;
         }
 
-        // 释放唯一的句柄，使 Actor 通道关闭，验证其立即中止在飞任务并拒绝全部排队回合。
+        // Dropping the only handle ends the actor: it aborts the running step and refuses the queue.
         drop(handle);
         assert_eq!(rx1.await.expect("r1"), Err(RuntimeError::ActorClosed));
         assert_eq!(rx2.await.expect("r2"), Err(RuntimeError::ActorClosed));
@@ -753,7 +754,7 @@ async fn shutdown_awaits_aborted_tasks_closes_queue_and_rejects_remaining_comman
         tokio::task::yield_now().await;
     }
 
-    // 关闭立即返回前必须已完成：abort 并等待在飞任务停止 + 关闭排空接收队列。
+    // When shutdown returns, the running step has ended and the queue is empty.
     handle.shutdown().await.expect("shutdown ok");
     assert_eq!(
         dropped.load(std::sync::atomic::Ordering::SeqCst),

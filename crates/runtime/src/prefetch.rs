@@ -10,12 +10,10 @@ use harness_types::{
 use harness_types::{Clock, SystemClock};
 use serde::{Deserialize, Serialize};
 use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
-use tokio::time::Instant;
 
 #[path = "prefetch_windows.rs"]
 mod windows;
 
-pub const FAST_PASS_BUDGET: Duration = Duration::from_millis(300);
 pub const HARD_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_AGENT_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_SLICES: usize = 16;
@@ -101,10 +99,6 @@ pub enum PrefetchDecision {
 /// Futures must yield cooperatively and be safe to cancel.
 pub trait PrefetchModel: Send + Sync + 'static {
     fn decide(&self, prompt: PrefetchPrompt) -> PrefetchFuture<Result<PrefetchDecision, String>>;
-    /// CLI startup shares the bounded total budget; in-process classifiers retain the fast path.
-    fn decision_budget(&self, _target: &ResolvedModelTarget) -> Duration {
-        FAST_PASS_BUDGET
-    }
     /// Limit of the whole prefetch: 10 s for local and low mode, the configured subagent timeout plus slack in agent mode.
     fn total_budget(&self) -> Duration {
         HARD_TIMEOUT
@@ -183,10 +177,8 @@ impl SmartSlicePrefetcher {
             Err(reason) => return self.complete(id, Found::nothing(reason), None, 0),
         };
         let model_id = Some(target.model_id.clone());
-        let total_budget = self.model.total_budget().min(MAX_AGENT_TIMEOUT);
-        let decision_deadline = start + self.model.decision_budget(&target).min(total_budget);
-        let work = self.find(target, input, decision_deadline);
-        let found = match clock_util::timeout_at(self.clock.as_ref(), start + total_budget, work).await {
+        let deadline = start + self.model.total_budget().min(MAX_AGENT_TIMEOUT);
+        let found = match clock_util::timeout_at(self.clock.as_ref(), deadline, self.find(target, input)).await {
             Ok(Ok(found)) => found,
             Ok(Err(reason)) => Found::nothing(reason),
             Err(_) => Found::nothing("prefetch deadline exceeded; continuing turn"),
@@ -196,16 +188,11 @@ impl SmartSlicePrefetcher {
     }
 
     /// Asks the model what to read and reads it. An error is the reason why the turn goes on without slices.
-    async fn find(
-        &self,
-        target: ResolvedModelTarget,
-        input: PrefetchInput,
-        decision_deadline: Instant,
-    ) -> Result<Found, String> {
-        let decision = self.model.decide(prompt_for(target, &input));
-        let decision = clock_util::timeout_at(self.clock.as_ref(), decision_deadline, decision)
+    async fn find(&self, target: ResolvedModelTarget, input: PrefetchInput) -> Result<Found, String> {
+        let decision = self
+            .model
+            .decide(prompt_for(target, &input))
             .await
-            .map_err(|_| "prefetch decision deadline exceeded; continuing turn")?
             .map_err(|_| "prefetch classifier request or response failed; continuing turn")?;
         match decision {
             PrefetchDecision::Skipped { reason } => Err(reason),

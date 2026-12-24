@@ -109,7 +109,8 @@ fn serve_provider(mut stream: TcpStream, disconnect_gate: &std::sync::mpsc::Rece
     let prompt =
         messages.iter().rev().find(|m| m["role"] == "user").map(|m| m["content"].to_string()).unwrap_or_default();
     if prompt.contains("FAIL_TEST") {
-        let _ = write!(stream, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        // Not a 5xx: the server would repeat the request for half a minute.
+        let _ = write!(stream, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
     }
     let has_tool = messages.iter().rev().take_while(|m| m["role"] != "user").any(|m| m["role"] == "tool");

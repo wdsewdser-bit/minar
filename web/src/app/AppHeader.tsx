@@ -1,9 +1,10 @@
 import { Show } from "solid-js";
-import { Icon } from "../components/ui.tsx";
+import { Icon } from "../components/Icon.tsx";
 import { isLanEntry } from "../features/auth/pairing.ts";
 import { PersistentCompanion } from "../features/companion/PersistentCompanion.tsx";
-import { SubagentButtons } from "../features/subagents/SubagentButton.tsx";
-import { connectionLabel, TitleButton } from "../features/usage/TopBar.tsx";
+import { TitleButton } from "../features/sessions/TitleButton.tsx";
+import { SubagentButtons } from "../features/subagents/SubagentButtons.tsx";
+import { connectionLabel } from "../lib/labels.ts";
 import {
   inspectorOpenPref,
   inspectorTabPref,
@@ -32,7 +33,7 @@ export function AppHeader() {
     pendingPermissions,
     ready,
     running,
-    sessionCrud,
+    sessionActions,
     setApprovalInboxOpen,
     setCmdOpen,
     setSheet,
@@ -150,12 +151,12 @@ export function AppHeader() {
           <button
             type="button"
             class="top-pill desktop-only"
-            disabled={!ready() || sessionCrud.forking()}
+            disabled={!ready() || sessionActions.forking()}
             title="从当前节点创建分支，共享 KV-Cache 前缀"
-            onClick={() => void sessionCrud.handleForkSession(undefined, "当前节点")}
+            onClick={() => void sessionActions.fork(undefined, "当前节点")}
           >
             <Icon name="fork" size={13} />
-            <span>{sessionCrud.forking() ? "分支中…" : "Fork"}</span>
+            <span>{sessionActions.forking() ? "分支中…" : "Fork"}</span>
           </button>
         </Show>
         <Show when={historySearchAvailable()}>

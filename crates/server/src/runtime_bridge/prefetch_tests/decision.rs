@@ -133,10 +133,10 @@ async fn optional_decision_backend_falls_back_to_low_and_batches_scoring_once() 
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cli_classifier_exceeding_ten_seconds_is_skipped_and_turn_can_continue() {
+async fn a_cli_classifier_that_does_not_answer_is_given_up_and_the_turn_can_continue() {
     let f = Fixture::new();
     let sid = f.create();
-    let script = f._dir.path().join("slow-classifier.mjs");
+    let script = f._dir.path().join("silent-classifier.mjs");
     let marker = f._dir.path().join("classifier-started");
     std::fs::write(&script, format!(r#"
 import readline from 'node:readline';import fs from 'node:fs';
@@ -145,12 +145,7 @@ readline.createInterface({{input:process.stdin}}).on('line',line=>{{
  const r=JSON.parse(line);
  if(r.op==='initialize'){{emit({{type:'response',id:r.id,ok:true,result:{{state:'Idle',selfcheck:{{sdk:{{available:true,resume_session_at_supported:true}},cli:{{available:false}},preferred_transport:'sdk',warnings:[]}}}}}});return;}}
  emit({{type:'response',id:r.id,ok:true,result:{{accepted:true}}}});
- if(r.op!=='send_turn')return;
- fs.writeFileSync({},'called');
- setTimeout(()=>{{
-  emit({{type:'event',event:'stream_message',data:{{type:'assistant',session_id:'slow',uuid:'a',message:{{content:[{{type:'text',text:'{{"action":"pass"}}'}}]}}}}}});
-  emit({{type:'event',event:'turn_completed',data:{{session_id:'slow',is_error:false}}}});
- }},11500);
+ if(r.op==='send_turn')fs.writeFileSync({},'called');
 }});
 "#, serde_json::to_string(&marker).unwrap())).unwrap();
     let bridge = Arc::new(ClaudeBridge::new(harness_providers::ClaudeBridgeConfig {
@@ -175,27 +170,30 @@ readline.createInterface({{input:process.stdin}}).on('line',line=>{{
         timings: Default::default(),
         tool_runner: None,
     });
-    assert_eq!(model.decision_budget(router.active()), harness_runtime::prefetch::HARD_TIMEOUT);
-    let start = tokio::time::Instant::now();
-    let out = SmartSlicePrefetcher::new(model, Arc::new(NoopPrefetchEvents))
-        .run(
-            &HarnessFeatures { enable_prefetch: true, ..HarnessFeatures::ultra_saver() },
-            &router,
-            PrefetchInput {
-                input_id: InputId::new("slow"),
-                skip_prefetch: false,
-                workspace_root: f._dir.path().to_owned(),
-                ledger_and_notes: String::new(),
-                hot_files: vec![HotFile { path: "source.rs".into(), current_blob_hash: "a".repeat(64) }],
-                recent_text_turns: vec![],
-                recent_tool_outputs: vec![],
-                user_text: "inspect source.rs".into(),
-            },
-        )
-        .await;
-    assert!(marker.exists(), "real CLI transport must have received the classifier request");
-    assert!(start.elapsed() >= Duration::from_secs(10));
-    assert!(start.elapsed() < Duration::from_millis(11500), "must not await the late CLI reply");
+    let clock = Arc::new(harness_types::ManualClock::new(0));
+    let prefetcher = SmartSlicePrefetcher::new(model, Arc::new(NoopPrefetchEvents)).with_clock(clock.clone());
+    let input = PrefetchInput {
+        input_id: InputId::new("silent"),
+        skip_prefetch: false,
+        workspace_root: f._dir.path().to_owned(),
+        ledger_and_notes: String::new(),
+        hot_files: vec![HotFile { path: "source.rs".into(), current_blob_hash: "a".repeat(64) }],
+        recent_text_turns: vec![],
+        recent_tool_outputs: vec![],
+        user_text: "inspect source.rs".into(),
+    };
+    let run = tokio::spawn(async move {
+        let features = HarnessFeatures { enable_prefetch: true, ..HarnessFeatures::ultra_saver() };
+        prefetcher.run(&features, &router, input).await
+    });
+    let asked = async {
+        while !marker.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), asked).await.expect("the real CLI transport gets the request");
+    clock.advance_ms(harness_runtime::prefetch::HARD_TIMEOUT.as_millis() as i64);
+    let out = run.await.unwrap();
     assert!(
         matches!(out.event, PersistentEvent::PrefetchCompleted { action:harness_types::events::PrefetchAction::Skipped, reason:Some(ref reason), .. } if reason.contains("deadline exceeded"))
     );

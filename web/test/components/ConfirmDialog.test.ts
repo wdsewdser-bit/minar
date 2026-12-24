@@ -4,7 +4,7 @@ import { button, click, mountServer, mountWith, textOf } from "../helpers/mountN
 
 const { load, nodes } = await mountServer();
 const { ConfirmHost, confirmDialog } = await load("/src/components/ConfirmDialog.tsx");
-const { LogoutButton } = await load("/src/features/sessions/Sidebar.tsx");
+const { LogoutButton } = await load("/src/features/auth/LogoutButton.tsx");
 const { Devices } = await load("/src/features/auth/Devices.tsx");
 
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));

@@ -1,27 +1,27 @@
 use super::*;
 
-/// `run.finished.reason` 常量：正常完成 / Standard `run.finished.reason` for normal completion.
+/// Standard `run.finished.reason` for normal completion.
 /// Upper bound for automatic continuations of a truncated reply within one turn.
 pub(super) const MAX_AUTO_CONTINUES: u32 = 3;
 /// Consecutive automatic retries after a provider safety-classifier block, per user message (turn).
 pub const MAX_SAFETY_RETRIES: u32 = 3;
-/// 会话 Actor 状态机状态 / Session Actor finite state machine states.
+/// Session Actor finite state machine states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionActorState {
-    /// 空闲待命（回合边界，已完成借调归还与策略检查）/ Idle at turn boundary.
+    /// Idle at turn boundary.
     Idle,
-    /// 回合执行中（模型请求/流式接收中）/ Turn executing model inference.
+    /// Turn executing model inference.
     Running,
-    /// 工具网关执行/审批等待中（不阻塞控制命令与取消）/ Waiting on tool execution gate.
+    /// Waiting on tool execution gate.
     WaitingGate,
-    /// 已收到取消信号、正在排空收敛回 `Idle` / Cancelling active turn before returning to Idle.
+    /// Cancelling active turn before returning to Idle.
     Cancelling,
-    /// Actor 已关闭 / Actor shut down.
+    /// Actor shut down.
     Closed,
 }
 
-/// 提交给会话 Actor 的回合请求 / Turn submission payload.
+/// Turn submission payload.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TurnRequest {
     pub user_input: String,
@@ -30,7 +30,7 @@ pub struct TurnRequest {
     pub input_id: Option<String>,
     #[serde(default)]
     pub user_content: Vec<Block>,
-    /// 服务端已接受的用户消息 ID，定稿必须沿用 / Reuse the server-accepted user message ID at finalization.
+    /// Reuse the server-accepted user message ID at finalization.
     #[serde(default)]
     pub accepted_message_id: Option<MessageId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,7 +56,7 @@ pub struct TurnRequest {
 }
 
 impl TurnRequest {
-    /// 构造标准回合请求 / Construct a standard turn request.
+    /// Construct a standard turn request.
     pub fn new(user_input: impl Into<String>) -> Self {
         Self {
             user_input: user_input.into(),
@@ -83,26 +83,26 @@ impl TurnRequest {
         self
     }
 
-    /// 附带一个显式越级选择器 / Attach an explicit `ModelSelector` override to this turn.
+    /// Attach an explicit `ModelSelector` override to this turn.
     pub fn with_override(mut self, selector: ModelSelector) -> Self {
         self.override_selector = Some(selector);
         self
     }
 
-    /// 显式声明在回合结束时折叠 / Request explicit `squash_transaction: true`.
+    /// Request explicit `squash_transaction: true`.
     pub fn with_explicit_squash(mut self, squash: bool) -> Self {
         self.explicit_squash_requested = squash;
         self
     }
 
-    /// 附带本轮末尾注入的 Harness 调查通告 / Attach tail HarnessNote entries (e.g. prefetch agent findings).
+    /// Attach tail HarnessNote entries (e.g. prefetch agent findings).
     pub fn with_harness_notes(mut self, notes: Vec<(String, String)>) -> Self {
         self.harness_notes = notes;
         self
     }
 }
 
-/// 单个回合完成后的完整结构化回执 / Structured result returned once a turn completes.
+/// Structured result returned once a turn completes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TurnOutcome {
     pub run_id: RunId,
@@ -140,7 +140,7 @@ pub struct TurnOutcome {
     pub handoff_decision: Option<HandoffDecision>,
 }
 
-/// 会话 Actor 当前只读快照 / Point-in-time read-only snapshot of actor state.
+/// Point-in-time read-only snapshot of actor state.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionActorSnapshot {
     pub session_id: SessionId,
@@ -160,7 +160,7 @@ pub struct SessionActorSnapshot {
     pub prefix_blake3: Option<String>,
 }
 
-/// 面向实时 Actor 的三向回退请求 / Live actor three-way revert request.
+/// Live actor three-way revert request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActorRevertRequest {
     pub target: RevertTarget,
@@ -173,7 +173,7 @@ pub struct ActorRevertRequest {
     pub operation_id: Option<OperationId>,
 }
 
-/// 面向实时 Actor 的显式压缩请求（对应 session.compact）/ Explicit compact request for SessionActor.
+/// Explicit compact request for SessionActor.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActorCompactRequest {
     pub mode: CompactMode,
@@ -183,7 +183,7 @@ pub struct ActorCompactRequest {
     pub explicit_squash_requested: bool,
 }
 
-/// 显式压缩执行结果 / Result of an explicit session.compact operation.
+/// Result of an explicit session.compact operation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CompactOutcome {
     pub mode: CompactMode,
@@ -196,7 +196,7 @@ pub struct CompactOutcome {
     pub persisted_events: Vec<(u64, PersistentEvent)>,
 }
 
-/// 窗口输入用量来源标记（区分真实后端规范回报与本地回退估算）/ Source provenance for window input token accounting.
+/// Source provenance for window input token accounting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum WindowUsageSource {
@@ -205,7 +205,7 @@ pub enum WindowUsageSource {
     LocalEstimated,
 }
 
-/// 会话上下文与记忆塔只读快照 / Read-only snapshot of live context window, tower, and checkpoints.
+/// Read-only snapshot of live context window, tower, and checkpoints.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ContextStateSnapshot {
     pub epoch_no: u64,

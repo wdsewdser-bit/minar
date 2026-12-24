@@ -1,7 +1,7 @@
 import { Show } from "solid-js";
 import { Fold } from "../../components/Fold.tsx";
+import { Icon } from "../../components/Icon.tsx";
 import { Markdown } from "../../components/Markdown.tsx";
-import { Icon } from "../../components/ui.tsx";
 import { roleLabel } from "../../lib/labels.ts";
 import type { TimelineMessage } from "../../types.ts";
 import { modelMismatch } from "../providers/providerStatus.ts";

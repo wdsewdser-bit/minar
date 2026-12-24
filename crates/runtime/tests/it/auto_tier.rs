@@ -2,15 +2,13 @@
 
 use std::sync::Arc;
 
-use harness_runtime::{
-    FakeBackend, FakeStepScript, FakeToolRunner, SlumpSignal, TierRouter, ToolExecResult, TurnRequest,
-    CACHE_INVALIDATION_WARNING_CODE,
-};
+use harness_runtime::{SlumpSignal, TierRouter, ToolExecResult, TurnRequest, CACHE_INVALIDATION_WARNING_CODE};
 use harness_types::events::{PersistentEvent, RunStatus};
 use harness_types::live::EphemeralNotification;
 use harness_types::{CallId, HarnessFeatures, ModelSelector, OverrideDuration, ProviderId, ThinkingLevel, Tier};
 use serde_json::json;
 
+use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
 use crate::support::config::agy_claude_router;
 use crate::support::scripted::spawn_actor;
 

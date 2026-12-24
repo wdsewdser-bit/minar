@@ -1,9 +1,13 @@
 import { Show } from "solid-js";
+import { ApprovalCards } from "../features/approvals/ApprovalCards.tsx";
+import { PermissionTag } from "../features/approvals/PermissionTag.tsx";
 import { AttachmentPicker } from "../features/attachments/AttachmentPicker.tsx";
-import { ApprovalCards, Composer, ContextMeter, PermissionTag, QuotaExpiry } from "../features/composer/Composer.tsx";
+import { Composer } from "../features/composer/Composer.tsx";
 import { SessionConstraintCard } from "../features/composer/SessionConstraintCard.tsx";
 import { constraintPatch } from "../features/composer/sessionConstraint.ts";
-import { ModelThinkingPill } from "../features/models/ModelChoice.tsx";
+import { ModelThinkingPill } from "../features/models/ModelThinkingPill.tsx";
+import { ContextMeter } from "../features/usage/ContextMeter.tsx";
+import { QuotaExpiry } from "../features/usage/QuotaExpiry.tsx";
 import { shortcut } from "../lib/shortcut.ts";
 import { useApp } from "./context.ts";
 
@@ -17,23 +21,25 @@ export function ComposerDock() {
     blockedSendMessage,
     bootstrap,
     canManage,
-    canUndoRevert,
     client,
     composer,
     controls,
     currentWindow,
     expiringQuota,
-    handleUndoRevert,
     isUnsupported,
     lastRunUsage,
     openInspectorTab,
     pendingPermissions,
     pill,
     ready,
-    reverting,
+    revert,
     running,
     scopes,
-    sessionCrud,
+    changeSession,
+    currentTarget,
+    replyPermission,
+    submittingPermissions,
+    updatingSession,
     sessionRevisions,
     setActionFeedback,
     setComposerFocused,
@@ -49,16 +55,16 @@ export function ComposerDock() {
   } = useApp();
   return (
     <div class="composer-dock col">
-      <Show when={canUndoRevert()}>
+      <Show when={revert.canUndo()}>
         <div class="revert-undo" role="status">
           <span>已回退对话上下文，发送下一条消息前可以撤销。</span>
           <button
             type="button"
             class="btn-secondary"
-            disabled={!ready() || reverting()}
-            onClick={() => void handleUndoRevert()}
+            disabled={!ready() || revert.reverting()}
+            onClick={() => void revert.undo()}
           >
-            {reverting() ? "撤销中…" : "撤销回退"}
+            {revert.reverting() ? "撤销中…" : "撤销回退"}
           </button>
         </div>
       </Show>
@@ -66,11 +72,11 @@ export function ComposerDock() {
         approval={
           <ApprovalCards
             items={pendingPermissions()}
-            submitting={sessionCrud.submittingPermissions()}
+            submitting={submittingPermissions()}
             unsupported={isUnsupported("permission.reply")}
             nowMs={usage.nowMs()}
             canManage={canManage()}
-            onReply={(id, d, rule) => void sessionCrud.handlePermissionReply(id, d, rule)}
+            onReply={(id, d, rule) => void replyPermission(id, d, rule)}
           />
         }
         attachments={
@@ -120,8 +126,8 @@ export function ComposerDock() {
           activeSession()
             ? {
                 enabled: activeSession()?.ultra === true,
-                disabled: !ready() || sessionCrud.updatingSession() || isUnsupported("session.update"),
-                onToggle: () => void sessionCrud.changeSession({ ultra: activeSession()?.ultra !== true }),
+                disabled: !ready() || updatingSession() || isUnsupported("session.update"),
+                onToggle: () => void changeSession({ ultra: activeSession()?.ultra !== true }),
               }
             : undefined
         }
@@ -129,7 +135,7 @@ export function ComposerDock() {
           <Show when={activeSession()}>
             <PermissionTag
               policyId={activeSession()?.policyId}
-              disabled={!ready() || sessionCrud.updatingSession()}
+              disabled={!ready() || updatingSession()}
               onPolicy={controls.onPolicy}
             />
           </Show>
@@ -151,8 +157,8 @@ export function ComposerDock() {
                 context_window: null,
                 used_percent: null,
                 source: "none",
-                provider_id: sessionCrud.currentTarget().provider_id,
-                model_id: sessionCrud.currentTarget().model_id,
+                provider_id: currentTarget().provider_id,
+                model_id: currentTarget().model_id,
                 observed_at_ms: 0,
               }
             }
@@ -170,7 +176,7 @@ export function ComposerDock() {
             <SessionConstraintCard
               routeKind={
                 bootstrap.catalogState() === "loaded" && !targetInvalid()
-                  ? bootstrap.providerStatus(sessionCrud.currentTarget().provider_id)?.kind
+                  ? bootstrap.providerStatus(currentTarget().provider_id)?.kind
                   : undefined
               }
               canManage={canManage() && scopes().includes("send")}

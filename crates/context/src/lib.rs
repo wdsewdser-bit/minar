@@ -1,15 +1,8 @@
-//! harness-context：纯函数上下文折叠引擎与确定性拼装管线（W03）。
-//! harness-context: pure-function context compaction engine & deterministic assembly pipeline (W03).
+//! Builds the context of a request from what a session knows: pure functions without I/O, a clock or random values.
 //!
-//! 本 crate 严格遵守零生命周期 `'a` 与字节确定性约束：
-//! - 禁止业务公开结构体携带 `'a`；
-//! - 禁止使用 `HashMap` 迭代顺序（统一使用 `BTreeMap` / `BTreeSet` / `Vec`）；
-//! - 所有上下文拼装与提取均为纯函数，跨平台归一化 \r\n -> \n，同输入保证 100% 相同输出字节。
-//!
-//! This crate enforces lifetime-free public structs and byte-level determinism:
-//! - No `'a` lifetimes on public domain types;
-//! - Never depend on `HashMap` iteration order (use `BTreeMap` / `BTreeSet` / `Vec`);
-//! - Pure functions normalizing CRLF -> LF for 100% identical output bytes across platforms.
+//! The same input gives the same bytes on every system, because the prompt cache of the providers depends on it:
+//! - the order of a `HashMap` never reaches the output;
+//! - all line ends are LF.
 
 mod handoff_policy;
 pub mod note_parser;
@@ -41,7 +34,6 @@ pub use skeletal_tower::{
     DEFAULT_IMAGE_TTL_TURNS, STANDING_LABEL,
 };
 
-/// 将文本中的 Windows/Mac 换行符统一归一化为 `\n`，确保跨平台字节与 Token 统计一致。
 /// Normalize CRLF (`\r\n`) and lone CR (`\r`) to LF (`\n`) for cross-platform determinism.
 pub fn normalize_newlines(text: &str) -> String {
     if !text.contains('\r') {
@@ -81,7 +73,6 @@ pub(crate) fn normalize_message(msg: &mut Message) {
     }
 }
 
-/// 统计文本的 (ASCII 字符数忽略 `\r`, 非 ASCII 字符数)，用于与换行符拼接完全精确一致的 Token 估算。
 /// Count (ascii_chars excluding `\r`, non_ascii_chars) for exact newline-aware token accounting.
 pub(crate) fn count_token_chars(text: &str) -> (u64, u64) {
     let mut ascii_chars: u64 = 0;
@@ -99,8 +90,7 @@ pub(crate) fn count_token_chars(text: &str) -> (u64, u64) {
     (ascii_chars, non_ascii_chars)
 }
 
-/// 确定性纯函数 Token 估算器（忽略 `\r`，ASCII 按 4 字符/token 向上取整，非 ASCII 字符按 1 token/字符）。
-/// Deterministic pure token estimator (ignores `\r`, 4 ASCII chars/token ceil + 1 token per non-ASCII char).
+/// A rough estimate that needs no tokenizer: four ASCII characters or one other character are a token.
 pub fn estimate_tokens(text: &str) -> u64 {
     if text.is_empty() {
         return 0;
@@ -109,7 +99,6 @@ pub fn estimate_tokens(text: &str) -> u64 {
     ascii_chars.div_ceil(4) + non_ascii_chars
 }
 
-/// 按 UTF-8 `char` 边界将文本安全截断到不超过 `max_tokens`，超限时附加截断提示（若预算允许）。
 /// Safely truncate text on a valid UTF-8 `char` boundary so `estimate_tokens(result) <= max_tokens`.
 pub fn truncate_to_token_budget(text: &str, max_tokens: u64) -> String {
     if max_tokens == 0 || text.is_empty() {
@@ -151,16 +140,14 @@ pub fn truncate_to_token_budget(text: &str, max_tokens: u64) -> String {
     }
 }
 
-/// 估算单条结构化消息的 Token 体积 / Estimate token volume for a single structured Message.
 pub fn estimate_message_tokens(msg: &Message) -> u64 {
-    let mut total = 4; // 角色与消息框架固定开销 / Per-message framing overhead
+    let mut total = 4; // Per-message framing overhead
     for block in &msg.blocks {
         total += estimate_block_tokens(block);
     }
     total
 }
 
-/// 估算单个消息内容块的 Token 体积 / Estimate token volume for a single Block.
 pub fn estimate_block_tokens(block: &Block) -> u64 {
     match block {
         Block::Text { text } => estimate_tokens(text),
@@ -177,7 +164,6 @@ pub fn estimate_block_tokens(block: &Block) -> u64 {
             estimate_tokens(content) + 6 + images.iter().map(|i| 1000 + (i.blob.bytes / 1024).min(600)).sum::<u64>()
         }
         Block::Image { blob, alt_text } => {
-            // 图像未折叠前按保守高权重计入（约 1000 tok + alt_text）
             // Unfolded image carries conservative multimodal weight (~1000 tok + alt_text).
             1000 + (blob.bytes / 1024).min(600) + alt_text.as_deref().map(estimate_tokens).unwrap_or(0)
         }

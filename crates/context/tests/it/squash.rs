@@ -169,7 +169,7 @@ fn a_squash_runs_only_when_the_fixture_allows_it() {
             window_messages: window_messages.clone(),
         };
         let mut input2 = input1.clone();
-        input2.file_diffs = vec![diff_b, diff_a]; // 颠倒 diff 顺序验证字节确定性
+        input2.file_diffs = vec![diff_b, diff_a]; // the order of the diffs must not change the bytes
 
         let out1 = assemble_rewind_squash(&input1);
         let out2 = assemble_rewind_squash(&input2);

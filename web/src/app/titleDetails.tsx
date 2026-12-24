@@ -1,14 +1,14 @@
 import type { JSX } from "solid-js";
-import { policyLabel } from "../features/composer/Composer.tsx";
-import { thinkingLabel } from "../features/models/ModelChoice.tsx";
+import { policyLabel } from "../features/approvals/approvals.ts";
+import { thinkingLabel } from "../features/models/modelLabels.ts";
 import type { AppModel } from "./context.ts";
 
 /** What the title of the open session unfolds to. */
 export function titleDetails(app: AppModel): Array<[string, JSX.Element]> {
-  const { activeSession, running, sessionCrud } = app;
+  const { activeSession, currentTarget, running } = app;
   const s = activeSession();
   if (!s) return [];
-  const t = sessionCrud.currentTarget();
+  const t = currentTarget();
   return [
     ["工作区", <span class="mono">{s.workspacePath ?? s.workspaceId ?? "default"}</span>],
     ["会话 ID", <span class="mono">{s.session_id}</span>],

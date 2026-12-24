@@ -8,10 +8,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use harness_runtime::actor::{ActorHandoff, ModelStream};
-use harness_runtime::{
-    FakeBackend, FakeStepScript, FakeToolRunner, RuntimeError, SessionActorConfig, SessionActorHandle, ToolExecResult,
-    TurnRequest,
-};
+use harness_runtime::{RuntimeError, SessionActorConfig, SessionActorHandle, ToolExecResult, TurnRequest};
 use harness_types::events::RunStatus;
 use harness_types::{
     CallId, HarnessFeatures, ModelEvent, ModelSelector, NativeItem, OverrideDuration, ProviderError, ProviderId,
@@ -21,6 +18,7 @@ use serde_json::json;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
 use crate::support::config::{agy_claude_router, one_provider_router};
 use crate::support::scripted::spawn_actor;
 use crate::support::{open_store_with_session, stored_config};
@@ -430,7 +428,7 @@ async fn hot_native_anthropic_failed_migration_continues_on_old_version() {
 
 #[tokio::test]
 async fn hot_actor_refuses_fence_after_failed_meter_write_without_interrupting_turn() {
-    use harness_runtime::{FakeBackend, FakeStepScript, FakeToolRunner};
+    use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("workspace");
     fs::create_dir_all(&root).unwrap();

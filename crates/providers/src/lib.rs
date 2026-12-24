@@ -11,17 +11,21 @@ pub mod capabilities;
 pub mod catalog;
 pub mod chat_completions;
 pub mod chatgpt;
+mod child_output;
 pub mod claude_bridge;
 pub mod decision;
 pub mod extra_body;
+#[cfg(test)]
+#[path = "../../cli/tests/support/free_port.rs"]
+mod free_port;
 pub mod gemini_native;
 pub mod keeper_http;
 pub mod prefetch_cost;
+mod private_file;
 pub(crate) mod process_job;
 mod response_observation;
 pub mod responses;
 pub mod stream;
-/// Shared with the integration tests.
 #[cfg(test)]
 #[path = "../tests/it/support/temp_dir.rs"]
 mod temp_dir;
@@ -77,7 +81,7 @@ mod quota_reset;
 pub use quota_reset::{parse_duration_ms, parse_quota_reset_time, quota_backoff_ms, quota_reset_from_message};
 pub use responses::{ResponsesConfig, ResponsesProvider, ResponsesStreamDecoder};
 pub use stream::{
-    classify_http_failure, parse_retry_after_ms, post_sse_with_retry, sse_bytes_to_model_stream,
+    classify_http_failure, parse_retry_after_ms, sse_bytes_to_model_stream,
     sse_bytes_to_model_stream_with_idle_timeout, ByteChunkStream, HttpRequestSpec, HttpSseResponse, HttpStatusFailure,
     HttpTimeoutConfig, HttpTransport, HttpTransportError, ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
     SseParser,

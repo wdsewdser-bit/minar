@@ -7,7 +7,6 @@ where
     B: RuntimeBackend,
     T: ToolRunner,
 {
-    /// 将工具执行产生的热文件变更合并到在线工作集并单事务落盘（不触发 Layer 3 重建，保持回合内前缀稳定）。
     /// Merge tool-produced hot-file entries into online state and persist in one tx without rebuilding Layer 3.
     pub(super) async fn record_tool_hot_files(&mut self, files: Vec<HotFileEntry>) {
         if files.is_empty() {

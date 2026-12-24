@@ -4,7 +4,7 @@ import { click, mountServer, mountWith } from "../helpers/mountNodes.ts";
 
 const { load, nodes } = await mountServer();
 const { createSignal } = await load("solid-js");
-const { Toggle } = await load("/src/components/ui.tsx");
+const { Toggle } = await load("/src/components/Toggle.tsx");
 
 test("a switch shows what was asked for while it is saved, and then what is true", async (t) => {
   const [checked, setChecked] = createSignal(false);

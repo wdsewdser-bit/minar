@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { test } from "node:test";
 import { ClaudeBridgeSession } from "../session.mjs";
+import { listen } from "./listen.mjs";
 
 const native = "synthetic-child";
 const marker = "[Team updates]\nproducer: cursor contracts are opaque";
@@ -49,8 +50,7 @@ async function exercise(mode) {
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify(reply));
   });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const url = "http://127.0.0.1:" + server.address().port;
+  const url = await listen(server);
   const mcp_servers = { harness: { env: { HARNESS_MCP_TOKEN: "test-only" } } };
   let queryCount = 0;
   const bridge = new ClaudeBridgeSession({
@@ -154,7 +154,7 @@ test("a resident stays idle; the first explicit resume request carries accumulat
       JSON.stringify(arg.op === "offer_window" && pending.length ? { through: 12, text: pending.join("\n") } : {}),
     );
   });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const hostUrl = await listen(server);
   const bridge = new ClaudeBridgeSession({
     selfCheckFn,
     sdkQuery: ({ options, prompt }) =>
@@ -184,7 +184,7 @@ test("a resident stays idle; the first explicit resume request carries accumulat
     await bridge.initialize({ model: "synthetic-test-model" });
     const params = {
       poll_quota: false,
-      team_updates_endpoint: "http://127.0.0.1:" + server.address().port,
+      team_updates_endpoint: hostUrl,
       mcp_servers: { harness: { env: { HARNESS_MCP_TOKEN: "test-only" } } },
     };
     await (await bridge.sendTurn({ ...params, prompt: "Initial resident assignment" })).completion;
@@ -222,7 +222,7 @@ test("an idle SDK root gets its quota notice on the next first prompt and acknow
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify(reply));
   });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const hostUrl = await listen(server);
   const bridge = new ClaudeBridgeSession({
     selfCheckFn,
     channel: "sdk_harness",
@@ -250,7 +250,7 @@ test("an idle SDK root gets its quota notice on the next first prompt and acknow
     const params = {
       poll_quota: false,
       team_root: true,
-      team_updates_endpoint: "http://127.0.0.1:" + server.address().port,
+      team_updates_endpoint: hostUrl,
       mcp_servers: { harness: { env: { HARNESS_MCP_TOKEN: "test-only" } } },
     };
     await (await bridge.sendTurn({ ...params, prompt: "Before the warning" })).completion;

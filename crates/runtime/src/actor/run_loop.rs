@@ -5,7 +5,7 @@ use super::*;
 /// How long a cancelled turn may take to wind down before the actor force-finishes it.
 const CANCEL_GRACE: Duration = Duration::from_secs(30);
 
-/// 关闭时等待已 abort 的步骤/工具任务退出的上限 / Bounded wait for aborted step/tool tasks.
+/// Bounded wait for aborted step/tool tasks.
 const SHUTDOWN_ABORT_TIMEOUT: Duration = Duration::from_secs(2);
 
 impl<B, T> SessionActor<B, T>

@@ -67,8 +67,6 @@ pub fn tool_surface_for_features(features: &HarnessFeatures) -> Value {
     surface
 }
 
-/// 开关打开时追加到 run_code 说明末尾的字段与 helper 说明；全关时返回空串，说明逐字节不变。
-/// 这些字段只挂在脚本拿到的返回对象上，不写进说明模型就不会去读（p13 实测 0 次使用）。
 /// Notes appended to the run_code description for enabled extras; empty (byte-identical) when all are off.
 pub fn run_code_feature_notes(features: &HarnessFeatures) -> String {
     let mut lines: Vec<&str> = Vec::new();
@@ -429,8 +427,7 @@ fn report_blocker_tool_schema() -> Value {
     })
 }
 
-/// 根据工具面模式生成顶层工具清单 Schema（SPEC 5.1）。
-/// Build the top-level tool surface schema for the selected ToolSurfaceMode (SPEC 5.1).
+/// The tool surface of a mode, as one JSON document.
 pub fn tool_surface(mode: ToolSurfaceMode) -> Value {
     match mode {
         ToolSurfaceMode::Compact2 => json!({
@@ -623,7 +620,7 @@ mod tests {
             assert!(desc.contains("images") && !desc.contains("at most") && !desc.contains("最多"), "{desc}");
             assert!(desc.contains("user's language") && desc.contains("Simplified Chinese"), "{desc}");
         }
-        // 只读桥接面（预取、自动诊断）保持精简，不含 report / Readonly bridge surfaces (prefetch, diagnostics) stay lean.
+        // Readonly bridge surfaces (prefetch, diagnostics) stay lean.
         assert!(bridge_tool_definitions(false, false, true, true).iter().any(|t| t["name"] == "report"));
         assert!(!bridge_tool_definitions(true, false, true, true).iter().any(|t| t["name"] == "report"));
     }

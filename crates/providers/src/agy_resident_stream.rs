@@ -3,7 +3,7 @@ use harness_types::{BackendEvent, ProviderError};
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    io::{BufRead, BufReader, Write},
+    io::Write,
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Stdio},
     sync::{Arc, Mutex},
@@ -11,6 +11,7 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use super::process::watch_stderr;
 use super::resident::{submitted_steps, IncrementalTranscriptReader, ResidentTurnOutcome};
 use super::{
     build_turn_argv, encode_stdin_user_message, resolve_agy_bin, AgyBridgeConfig, AgyCommandRunner, AgyMcpSessionEnv,
@@ -56,7 +57,7 @@ pub(super) fn spawn_system_resident(
         .envs(env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     let (mut child, kill, root_exited): (Child, Box<dyn Fn() + Send + Sync>, _) = {
         let job = harness_tools::JobObject::new().map_err(unavailable)?;
@@ -86,12 +87,15 @@ pub(super) fn spawn_system_resident(
     let stdin = Arc::new(Pipe(Mutex::new(child.stdin.take().expect("piped stdin"))));
     let stdout = child.stdout.take().expect("piped stdout");
     let (tx, rx) = mpsc::unbounded_channel();
+    let stop = Arc::new(root_exited);
+    let stop_signed_out = Arc::clone(&stop);
+    watch_stderr(child.stderr.take(), move || stop_signed_out());
     std::thread::spawn(move || {
         let _ = child.wait();
-        root_exited();
+        stop();
     });
     std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        for line in crate::child_output::lines(stdout).map_while(Result::ok) {
             if tx.send(line).is_err() {
                 break;
             }

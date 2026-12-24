@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { createMcpHandler } from "../../mcp/harness-tools.mjs";
 import { openCacheCatalog } from "../cache-baseline.mjs";
 import { ClaudeBridgeSession } from "../session.mjs";
+import { listen } from "./listen.mjs";
 
 const check = async () => ({
   sdk: { available: true, version: "0.3.325", resume_session_at_supported: true },
@@ -310,7 +311,7 @@ for (const windowControl of [true, false])
       req.resume();
       res.writeHead(200, { "content-type": "application/json" }).end('{"ok":true}');
     });
-    await new Promise((resolve) => windowHost.listen(0, "127.0.0.1", resolve));
+    const hostUrl = await listen(windowHost);
     const old = await openCacheCatalog([tool], [{ name: "harness", always_load: true }], mcp_script);
     const calls = [];
     const sdkQuery = ({ options }) => {
@@ -331,7 +332,7 @@ for (const windowControl of [true, false])
           env: { CLAUDE_CODE_PROMPT_CACHE_TTL: "1h" },
           ...(windowControl && {
             context_handoff: {
-              endpoint: "http://127.0.0.1:" + windowHost.address().port,
+              endpoint: hostUrl,
               nonce: "private",
               catalog_id: "sdk",
             },

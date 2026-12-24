@@ -35,7 +35,14 @@ export function createFieldDrafts() {
     else next[key] = item;
     setChanges(next);
   };
-  return { read, edit, items: () => Object.values(changes()), discard: () => setChanges({}) };
+  const saveItems = (): SaveItem[] => Object.values(changes());
+  return {
+    read,
+    edit,
+    dirtyLabels: () => saveItems().map((item) => item.label),
+    saveItems,
+    discard: () => setChanges({}),
+  };
 }
 
 export type FieldDrafts = ReturnType<typeof createFieldDrafts>;

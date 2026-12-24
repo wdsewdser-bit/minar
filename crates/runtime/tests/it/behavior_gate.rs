@@ -8,8 +8,8 @@ use harness_runtime::behavior_gate::{
     RuleState, BEHAVIOR_SOFT_REJECT_CODE, DEFAULT_GRACE_DURATION_MS, MICRO_HINT_MAX_PER_SESSION,
 };
 use harness_runtime::{
-    BehaviorSoftReject, FakeBackend, FakeStepScript, FakeToolRunner, RuntimeBackend, SessionActorConfig,
-    SessionActorHandle, SlumpSignal, SoftGateHint, TierRouterConfig, ToolExecResult, TurnRequest,
+    BehaviorSoftReject, RuntimeBackend, SessionActorConfig, SessionActorHandle, SlumpSignal, SoftGateHint,
+    TierRouterConfig, ToolExecResult, TurnRequest,
 };
 use harness_types::features::AntiSlumpMode;
 use harness_types::tool_schema::tool_surface_for_features;
@@ -20,6 +20,7 @@ use harness_types::{
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
 use crate::support::stored_config;
 
 const SESSION: &str = "session";

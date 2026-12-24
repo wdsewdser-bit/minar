@@ -1,15 +1,16 @@
 import { createEffect, createMemo, createSignal, For, Match, onCleanup, Show, Switch } from "solid-js";
 import { ErrorNote } from "../../components/ErrorNote.tsx";
+import { Icon } from "../../components/Icon.tsx";
 import { Markdown } from "../../components/Markdown.tsx";
-import { Icon } from "../../components/ui.tsx";
 import { turnClock } from "../../lib/visibility.ts";
 import { createLogMemo, createQuiet } from "../../state/store.ts";
 import type { DurableEvent, TurnUsageSummary } from "../../types.ts";
 import { CONTINUE_TEXT, type TruncationInfo, truncationLabel } from "../runs/truncation.ts";
 import { createTurnSegments } from "./createTurnSegments.ts";
 import { isPreparation, turnParts } from "./projection.ts";
+import { ReportLine } from "./ReportLine.tsx";
 import { Thinking } from "./Thinking.tsx";
-import { ReportLine, ToolActivity } from "./ToolActivity.tsx";
+import { ToolActivity } from "./ToolActivity.tsx";
 import { settledTool, ToolGroup, ToolStep } from "./ToolGroup.tsx";
 import { TurnNotes } from "./TurnNotes.tsx";
 import { TurnUsageLine } from "./TurnUsageLine.tsx";

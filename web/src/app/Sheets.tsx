@@ -1,7 +1,9 @@
 import { For, Show } from "solid-js";
-import { Icon, Sheet } from "../components/ui.tsx";
-import { SessionControls } from "../features/composer/Composer.tsx";
-import { connectionLabel, QuotaDetails } from "../features/usage/TopBar.tsx";
+import { Icon } from "../components/Icon.tsx";
+import { Sheet } from "../components/Sheet.tsx";
+import { SessionControls } from "../features/composer/SessionControls.tsx";
+import { QuotaDetails } from "../features/usage/QuotaDetails.tsx";
+import { connectionLabel } from "../lib/labels.ts";
 import { useApp } from "./context.ts";
 import { SessionNav } from "./SessionNav.tsx";
 import { StopButton } from "./StopButton.tsx";

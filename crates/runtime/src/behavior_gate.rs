@@ -267,7 +267,7 @@ struct WindowProgress {
     stall_advised: bool,
 }
 
-/// D4 Dynamic Soft Gate state machine.
+/// What the gate remembers of each session: what each rule said, and the progress of the turn, answer and window.
 #[derive(Clone, Debug, Default)]
 pub struct BehaviorGate {
     states: HashMap<(String, RuleId), RuleState>,

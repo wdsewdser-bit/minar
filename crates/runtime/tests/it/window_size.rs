@@ -112,7 +112,7 @@ async fn canonical_input_usage_persists_across_restart_and_triggers_cache_ttl_ha
     let store = open_store_with_session(tmp.path(), &ws_root, &session_id, &workspace_id);
     let clock = Arc::new(ManualClock::new(1_000_000));
 
-    // 1. Turn 1 报告规范输入用量 30_000（~30.6% > 25% cache_expiry_handoff_ratio）
+    // Turn 1 reports 30_000 input tokens, above the 25 % at which an expired cache means a handoff.
     let backend1 = Arc::new(RecordingBackend::new(
         RequestCapabilities::native_api(300),
         vec![ScriptedStep {
@@ -121,7 +121,7 @@ async fn canonical_input_usage_persists_across_restart_and_triggers_cache_ttl_ha
                 ModelEvent::Usage {
                     usage: TokenUsage {
                         input_tokens: 10_000,
-                        output_tokens: 9_000, // 输出绝不计入换窗输入用量
+                        output_tokens: 9_000, // output does not count
                         cache_read_tokens: 15_000,
                         cache_write_tokens: 5_000,
                         reasoning_tokens: None,
@@ -154,7 +154,7 @@ async fn canonical_input_usage_persists_across_restart_and_triggers_cache_ttl_ha
     assert_eq!(snap1.effective_window_tokens, 30_000);
     h1.shutdown().await.unwrap();
 
-    // 2. 重启重建（不传 estimated_window_tokens，验证从事件恢复规范用量 30_000）
+    // A restart without an estimate: the reported usage comes from the events.
     let reconstructed = reconstruct_session_context_from_events(&store, &session_id).unwrap();
     assert_eq!(reconstructed.last_canonical_input_usage.map(|u| u.total_input_tokens), Some(30_000));
 
@@ -181,7 +181,7 @@ async fn canonical_input_usage_persists_across_restart_and_triggers_cache_ttl_ha
     assert_eq!(snap_restarted.window_usage_source, WindowUsageSource::ReportedCanonical);
     assert_eq!(snap_restarted.effective_window_tokens, 30_000);
 
-    // 3. 超过 300s TTL，Turn 2 首次请求组装前必须触发 CacheExpired 抽骨换窗
+    // The cache has expired, so the next turn starts with a handoff.
     clock.advance_ms(301_000);
     let t2 = h2.submit_turn(TurnRequest::new("Turn 2 after restart and TTL")).await.unwrap();
     assert_eq!(t2.epoch_no, 2);
@@ -193,7 +193,7 @@ async fn canonical_input_usage_persists_across_restart_and_triggers_cache_ttl_ha
     let layer3 = snap2.tower_state.sealed_layer3_text.as_deref().expect("Turn 2 epoch must have sealed Layer 3");
     let reqs = backend2.requests();
     assert!(reqs[0].system_layers.iter().any(|l| l.contains(layer3)));
-    // Turn 2 本身无 Usage 回报，因此明确回退标为 LocalEstimated
+    // Turn 2 reported no usage: the number is an estimate again.
     assert_eq!(snap2.window_usage_source, WindowUsageSource::LocalEstimated);
 
     h2.shutdown().await.unwrap();
