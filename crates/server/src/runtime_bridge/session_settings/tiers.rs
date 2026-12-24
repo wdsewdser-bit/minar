@@ -266,7 +266,7 @@ impl RuntimeService {
                     // 刷新绑定后按会话持久选择（explicit_model/thinking）重新解析，避免被档位默认值覆盖。
                     // Re-apply the session's persisted selector after refreshing bindings so explicit
                     // model/thinking survive an unrelated tier rebinding.
-                    let applied = match self.session_selector(&sid, snap.baseline.tier, None) {
+                    let applied = match self.session_selector(&sid, snap.baseline.tier) {
                         Ok(selector) => {
                             self.keep_selected_model(&selector, &mut cfg.enabled_pool);
                             match handle.refresh_tier_bindings(cfg.tier_bindings, cfg.enabled_pool).await {

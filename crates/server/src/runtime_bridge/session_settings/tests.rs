@@ -27,6 +27,39 @@ async fn switches_for_a_project_are_refused_because_nothing_reads_them() {
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_patch_with_a_wrong_value_changes_nothing_and_tells_nobody() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let before = f.seq(&sid);
+    let wrong = [
+        json!({"archived": "yes"}),
+        json!({"title": 7}),
+        json!({"title": null}),
+        json!({"policy_id": "yolo"}),
+        json!({"policy_id": true}),
+        json!({"baseline_tier": 3}),
+        json!({"thinking": ["high"]}),
+        json!({"explicit_model": ""}),
+        json!({"ultra": "on"}),
+        json!({"title": "New name", "archived": 1}),
+    ];
+    for (n, patch) in wrong.into_iter().enumerate() {
+        let request = json!({"session_id": sid, "expected_seq": before, "patch": patch});
+        let answer = f.service.session_update(&f.admin, command(&format!("wrong-{n}"), request)).await;
+        assert_eq!(answer.expect_err(&patch.to_string()).code, Error::invalid().code, "{patch}");
+    }
+    let unknown = json!({"session_id": sid, "expected_seq": before, "patch": {"title": "New name", "titel": "x"}});
+    let answer = f.service.session_update(&f.admin, command("unknown-field", unknown)).await.unwrap_err();
+    assert_eq!((answer.code, answer.message), (-32019, "PATCH_FIELD_UNSUPPORTED"));
+    let policy = command("wrong-policy", json!({"workspace_id": "isolated", "policy_id": "yolo"}));
+    assert_eq!(f.service.session_create(&f.admin, policy).unwrap_err().code, Error::invalid().code);
+
+    assert_eq!(f.seq(&sid), before, "a refused patch is not an event");
+    let summary = f.service.session_get(json!({"session_id": sid})).unwrap()["summary"].clone();
+    assert_eq!((&summary["state"], &summary["policy_id"]), (&json!("idle"), &json!("default")));
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn turning_on_auto_approve_needs_a_managing_device() {
     let f = Fixture::new();
     let sid = f.create();

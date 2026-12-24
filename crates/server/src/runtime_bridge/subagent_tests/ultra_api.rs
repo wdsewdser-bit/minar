@@ -593,7 +593,7 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
 
 #[harness_fixture_test::test]
 async fn ultra_nested_write_approval_still_reaches_the_main_session() {
-    let (f, _, sid) = setup_tiered_fixture("prompt").await;
+    let (f, _, sid) = setup_tiered_fixture("default").await;
     let root_permissions = &f.service.permissions;
     let lead = root_permissions.for_background_child(&sid, "fixture-lead");
     let member = lead.for_background_child("fixture-lead", "fixture-member");

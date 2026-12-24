@@ -19,16 +19,22 @@ pub(in crate::runtime_bridge) enum Gate {
 
 impl From<&str> for ApprovalPolicy {
     fn from(stored: &str) -> Self {
-        match stored {
-            "auto_approve" => Self::AutoApprove,
-            "auto_edits" => Self::AutoEdits,
-            "deny_unapproved" => Self::DenyUnapproved,
-            _ => Self::Ask,
-        }
+        Self::named(stored).unwrap_or(Self::Ask)
     }
 }
 
 impl ApprovalPolicy {
+    /// The policy that a client can choose by this name.
+    pub fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "auto_approve" => Self::AutoApprove,
+            "auto_edits" => Self::AutoEdits,
+            "deny_unapproved" => Self::DenyUnapproved,
+            "default" => Self::Ask,
+            _ => return None,
+        })
+    }
+
     /// The policy alone lets the call run, whatever the user has allowed before.
     pub fn allows(self, file_write: bool) -> bool {
         self == Self::AutoApprove || self == Self::AutoEdits && file_write

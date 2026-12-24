@@ -4,7 +4,7 @@ use super::*;
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicit_subagent_timeout_cancel_tier_and_parent_permissions() {
-    let (f, provider, sid) = setup_tiered_fixture("ask").await;
+    let (f, provider, sid) = setup_tiered_fixture("default").await;
 
     // 1. Timeout case
     let hung_cancelled = Arc::new(AtomicBool::new(false));
@@ -113,7 +113,7 @@ async fn explicit_subagent_timeout_cancel_tier_and_parent_permissions() {
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn foreground_api_child_run_code_approval_lands_on_parent() {
-    let (f, provider, sid) = setup_tiered_fixture("ask").await;
+    let (f, provider, sid) = setup_tiered_fixture("default").await;
     let ws = f._dir.path().join("data/workspaces/isolated");
     let child_permission_requests = || -> i64 {
         f.service
@@ -464,7 +464,7 @@ async fn automatic_api_diagnosis_releases_caller_after_one_minute() {
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_end_of_a_child_writes_only_what_a_resume_needs() {
-    let (f, _, sid) = setup_tiered_fixture("standard").await;
+    let (f, _, sid) = setup_tiered_fixture("default").await;
     let runner = f.service.sessions.lock().unwrap().get(&sid).unwrap().session_tool_runner.clone();
     let stored =
         |key: &str| f.service.store.read_with(|c| harness_store::meta::get_raw(c, &format!("{key}:kid"))).unwrap();
