@@ -1,4 +1,5 @@
 use super::*;
+use crate::chatgpt::oauth::CodeExchange;
 
 #[cfg(feature = "chatgpt-experimental")]
 mod rotation {

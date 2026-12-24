@@ -1,19 +1,16 @@
 //! Local accounts, cancellable browser/device attempts, vault-only persistence.
-#[path = "persistent_handoff.rs"]
+
 mod handoff;
-pub use handoff::{HotPersistentState, PersistentHandoff};
-#[path = "images.rs"]
 mod images;
-pub use images::{GeneratedImage, ImageRequest, MAX_REFERENCES};
-#[cfg(test)]
-#[path = "session_tests.rs"]
-mod tests;
-pub use super::keyring::FastMode;
+
 use super::{
-    keyring::{AccountIndex, AccountRecord, AccountVault, Cooldown, OsAccountVault, CURRENT_SLOT},
+    adapter::{self, ChatGptConfig, ChatGptProvider},
+    auth::{self, AuthError, AuthManager, OAuthTransport, TokenSet},
+    keyring::{AccountIndex, AccountRecord, AccountVault, Cooldown, OsAccountVault, TokenKeyring, CURRENT_SLOT},
     native::{self, NativeOAuth},
+    oauth::AuthorizationAttempt,
+    persistent,
     quota::QuotaSnapshot,
-    *,
 };
 use crate::{BoxFuture, CapabilityTable, ImageResolver, ModelStream, RequestProvider};
 use harness_types::{PreparedRequest, ProviderError, RequestCapabilities, WireRequest};
@@ -28,6 +25,10 @@ use tokio::{
     time::{timeout, Duration},
 };
 use tokio_util::sync::CancellationToken;
+
+pub use super::keyring::FastMode;
+pub use handoff::{HotPersistentState, PersistentHandoff};
+pub use images::{GeneratedImage, ImageRequest, MAX_REFERENCES};
 
 fn quota_now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64
@@ -1785,3 +1786,6 @@ async fn receive_callback(
         return result;
     }
 }
+
+#[cfg(test)]
+mod tests;
