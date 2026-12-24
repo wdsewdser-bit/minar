@@ -15,6 +15,7 @@ pub mod queries;
 pub mod response_observations;
 pub mod session_cleanup;
 pub mod team;
+mod tx_blobs;
 pub mod writer;
 
 use harness_types::RpcErrorCode;
@@ -38,6 +39,7 @@ pub use queries::{EventRecord, FileChangeRecord};
 /// for callers that split their work into functions.
 pub use rusqlite::{OptionalExtension, Transaction};
 pub use session_cleanup::{delete_session_in_tx, DeleteSessionResult, DeletedSessionFiles};
+pub use tx_blobs::TxBlobs;
 #[cfg(feature = "test-support")]
 pub use writer::test_support::{RecordMessageRequest, RecordMessageResult};
 pub use writer::{

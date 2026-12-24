@@ -9,10 +9,6 @@ pub(crate) fn next_uid(prefix: &str) -> String {
     format!("{prefix}-{ts_nanos:x}-{pid:x}-{n}")
 }
 
-pub(super) fn now_unix_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
-}
-
 /// 三向回退目标定位方式 / Target locator for three-way revert.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
@@ -427,6 +423,20 @@ pub struct TurnCommitOutcome {
     pub final_seq: u64,
     pub checkpoint: CheckpointEntry,
     pub persisted_events: Vec<(u64, PersistentEvent)>,
+}
+
+/// The status one preflight.checked event stands for. "Tier 1 not passed" also covers a skipped tier 1 (plain text
+/// files), so only an explicit failure counts, or the older shape "syntax not passed but compile passed".
+pub(super) fn checked_preflight_status(
+    tier1_syntax_passed: bool,
+    tier1_syntax_failed: bool,
+    tier2_compile_status: PreflightCompileStatus,
+) -> PreflightCompileStatus {
+    if tier1_syntax_failed || (!tier1_syntax_passed && tier2_compile_status == PreflightCompileStatus::Passed) {
+        PreflightCompileStatus::Failed
+    } else {
+        tier2_compile_status
+    }
 }
 
 /// 目标微事务的真实文件变更与预检审计状态 / Real applied-writes & batch preflight audit for a micro-tx.

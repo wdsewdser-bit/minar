@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use harness_types::backend::{BackendCommand, RequestCapabilities, SquashStrategy};
 use harness_types::errors::{RejectionCode, RejectionError};
-use harness_types::events::{Block, Message, NoteTag, Provenance, Role};
+use harness_types::events::{Block, Message, NoteTag, PreflightCompileStatus, Provenance, Role};
 use harness_types::features::HarnessFeatures;
 use harness_types::ids::{CheckpointId, MessageId};
 use serde::{Deserialize, Serialize};
@@ -47,6 +47,17 @@ pub enum PreflightGateStatus {
     Failed { diagnostics: Vec<String> },
     /// 编译器超时：标记为 skipped 并放行折叠 / Compiler timeout: mark skipped and allow squash.
     SkippedTimeout,
+}
+
+impl From<Option<PreflightCompileStatus>> for PreflightGateStatus {
+    fn from(status: Option<PreflightCompileStatus>) -> Self {
+        match status {
+            None => Self::NotRun,
+            Some(PreflightCompileStatus::Passed) => Self::Passed,
+            Some(PreflightCompileStatus::Failed) => Self::Failed { diagnostics: Vec::new() },
+            Some(PreflightCompileStatus::Skipped) => Self::SkippedTimeout,
+        }
+    }
 }
 
 /// 单个文件的 BLAKE3 快照变更摘要 / Per-file BLAKE3 snapshot diff summary.

@@ -1,24 +1,14 @@
 //! Cost ledger helpers. Call inside the owning write transaction; errors must propagate.
 use crate::{CachedSql, Store, StoreError};
+use harness_types::clock::now_ms;
 use harness_types::{PreparedRequest, TokenUsage, UsageBillingProfile};
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 fn opaque_account_ref(value: Option<&str>) -> Option<String> {
     value.filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())).map(str::to_owned)
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|e| {
-            eprintln!("metering clock is before Unix epoch: {e}");
-            std::time::Duration::ZERO
-        })
-        .as_millis() as i64
 }
 
 /// Request identity is stable across updates/replay; no tool.state/prefetch mirrors are billed.

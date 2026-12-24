@@ -126,7 +126,7 @@ where
                                 &request.job_notification_ids,
                                 None,
                                 false,
-                                now_unix_ms_actor(),
+                                clock::now_ms(),
                             )
                         })
                         .unwrap_or(true)

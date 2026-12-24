@@ -16,7 +16,7 @@ pub fn execute_store_pin_toggle(
     let mut working_engine = tower_engine.clone();
     let mut working_msgs = window_messages.to_vec();
     let changed = working_engine.toggle_pin(features, &mut working_msgs, target_kind, target_id, pinned);
-    let now_ms = now_unix_ms();
+    let now_ms = clock::now_ms();
 
     let state = working_engine.state().clone();
     let spec = build_context_spec_payload(
@@ -155,7 +155,7 @@ pub fn execute_store_record_note(
     session_id: &SessionId,
     note: &LedgerNoteEntry,
 ) -> Result<Vec<(u64, PersistentEvent)>, RuntimeError> {
-    let now_ms = now_unix_ms();
+    let now_ms = clock::now_ms();
     let sid = session_id.clone();
     let note = note.clone();
 
@@ -233,7 +233,7 @@ pub fn execute_store_upsert_hot_files(
     if files.is_empty() {
         return Ok(Vec::new());
     }
-    let now_ms = now_unix_ms();
+    let now_ms = clock::now_ms();
     let sid = session_id.clone();
     let files = files.to_vec();
 
@@ -356,7 +356,7 @@ pub fn query_tx_writes_and_preflight(
                 "SELECT payload_json
                  FROM event
                  WHERE stream_id = ?1 AND gseq > ?2 AND type = 'preflight.checked'
-                 ORDER BY gseq DESC
+                 ORDER BY seq DESC
                  LIMIT 1",
             )?;
             let mut pf_rows = pf_stmt.query((sid.as_str(), cut_gseq))?;
@@ -364,31 +364,20 @@ pub fn query_tx_writes_and_preflight(
             let mut saw_preflight_event = false;
             if let Some(row) = pf_rows.next()? {
                 saw_preflight_event = true;
-                let payload_str: String = row.get(0)?;
-                if let Ok(payload_val) = serde_json::from_str::<Value>(&payload_str) {
-                    if let Ok(ev) = PersistentEvent::decode("preflight.checked", payload_val) {
-                        if let PersistentEvent::PreflightChecked {
-                            tier1_syntax_passed,
-                            tier1_syntax_failed,
-                            tier2_compile_status,
-                            ..
-                        } = ev
-                        {
-                            // tier1_syntax_passed=false also covers a skipped tier 1 (e.g. plain text files);
-                            // only an explicit tier-1 failure, a failed compile, or the legacy
-                            // "syntax not passed but compile passed" shape blocks the rewind.
-                            preflight_status = if tier1_syntax_failed
-                                || (!tier1_syntax_passed && tier2_compile_status == PreflightCompileStatus::Passed)
-                                || tier2_compile_status == PreflightCompileStatus::Failed
-                            {
-                                PreflightGateStatus::Failed { diagnostics: Vec::new() }
-                            } else if tier2_compile_status == PreflightCompileStatus::Skipped {
-                                PreflightGateStatus::SkippedTimeout
-                            } else {
-                                PreflightGateStatus::Passed
-                            };
-                        }
-                    }
+                let payload: String = row.get(0)?;
+                let event = serde_json::from_str::<Value>(&payload)
+                    .ok()
+                    .and_then(|payload| PersistentEvent::decode("preflight.checked", payload).ok());
+                if let Some(PersistentEvent::PreflightChecked {
+                    tier1_syntax_passed,
+                    tier1_syntax_failed,
+                    tier2_compile_status,
+                    ..
+                }) = event
+                {
+                    preflight_status =
+                        Some(checked_preflight_status(tier1_syntax_passed, tier1_syntax_failed, tier2_compile_status))
+                            .into();
                 }
             }
             drop(pf_rows);

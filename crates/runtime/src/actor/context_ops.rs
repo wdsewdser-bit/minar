@@ -345,16 +345,10 @@ where
             };
         let mem_pf =
             active_branch_cps.iter().rev().filter(|c| c.through_seq > tx_through).find_map(|c| c.preflight_status);
-        let mem_pf_gate = match mem_pf {
-            Some(PreflightCompileStatus::Failed) => PreflightGateStatus::Failed { diagnostics: Vec::new() },
-            Some(PreflightCompileStatus::Skipped) => PreflightGateStatus::SkippedTimeout,
-            Some(PreflightCompileStatus::Passed) => PreflightGateStatus::Passed,
-            None => PreflightGateStatus::NotRun,
-        };
         // Whether the branch has writes is decided only by the file changes the database still has as applied. A
         // checkpoint keeps its has_applied_writes flag after a revert undid those writes.
         let audit = query_tx_writes_and_preflight(&self.store, &self.session_id, basis_cp.as_ref())?;
-        let preflight_status = match (audit.preflight_status, mem_pf_gate) {
+        let preflight_status = match (audit.preflight_status, PreflightGateStatus::from(mem_pf)) {
             (PreflightGateStatus::Failed { .. }, _) | (_, PreflightGateStatus::Failed { .. }) => {
                 PreflightGateStatus::Failed { diagnostics: Vec::new() }
             }

@@ -104,7 +104,7 @@ pub(crate) fn persist_input_dispatch(
     mut extracted_notes: Vec<harness_types::NoteTag>,
 ) -> Result<(Vec<Message>, Vec<PersistentEvent>, u64, Vec<harness_types::NoteTag>), StoreError> {
     store.write_with(move |tx, tx_root_dir| {
-        let now_ms = crate::actor::now_unix_ms_actor();
+        let now_ms = clock::now_ms();
         let mut next_seq: u64 =
             tx.query_row("SELECT last_seq FROM stream WHERE id=?1", [sid.as_str()], |r| r.get(0))?;
         let mut max_gseq = 0;

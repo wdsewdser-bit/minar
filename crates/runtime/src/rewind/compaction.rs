@@ -78,7 +78,7 @@ fn execute_store_rewind_squash_inner(
         });
     };
 
-    let now_ms = now_unix_ms();
+    let now_ms = clock::now_ms();
     let squashed_through_seq = match system_squash_block {
         Block::SystemSquash { squashed_through_seq, .. } => *squashed_through_seq,
         _ => req.squash_input.through_seq,
@@ -491,7 +491,7 @@ fn execute_store_handoff_inner(
     } else {
         working_engine.execute_handoff(features, window_messages, reason)
     };
-    let now_ms = now_unix_ms();
+    let now_ms = clock::now_ms();
 
     let state = working_engine.state().clone();
     let spec = build_context_spec_payload(
