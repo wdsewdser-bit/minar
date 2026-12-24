@@ -210,6 +210,9 @@ async function startBrowser(exe: string) {
     socket.addEventListener("message", ({ data }) => {
       const message = JSON.parse(data);
       waiting.get(message.id)?.(message);
+      // A page with unsent text asks before it is left. Nobody else would answer, and the next page would never load.
+      if (message.method === "Page.javascriptDialogOpening" && message.params.type === "beforeunload")
+        command("Page.handleJavaScriptDialog", { accept: true }, message.sessionId).catch(() => undefined);
     });
     socket.addEventListener("close", () => {
       for (const settle of waiting.values()) settle({ error: { message: "the browser closed" } });
@@ -261,6 +264,7 @@ export async function inBrowser(
     const { targetId } = await command("Target.createTarget", { url: "about:blank", browserContextId });
     const { sessionId } = await command("Target.attachToTarget", { targetId, flatten: true });
     const page = (method: string, params = {}) => command(method, params, sessionId);
+    await page("Page.enable");
     await page("Page.bringToFront");
     const evaluate = async (expression: string) => {
       const result = await page("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
