@@ -1265,34 +1265,12 @@ impl Stream for KeeperModelStream {
                             };
                             this.handle_stream_failure(err, true, None, Some(started));
                         }
-                        Poll::Ready(Some(KeeperHttpFrame::Head { status, headers })) => {
-                            if (200..300).contains(&status) {
-                                if let Some(rotator) = &this.agy_rotator {
-                                    rotator.accounts.record_success(&rotator.current_key);
-                                }
-                                this.phase = KeeperStreamPhase::Streaming { consumed_offset: 0 };
-                            } else {
-                                let retry_after_hdr = headers
-                                    .iter()
-                                    .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
-                                    .map(|(_, v)| v.as_str());
-                                let retry_after_ms_hdr = headers
-                                    .iter()
-                                    .find(|(k, _)| k.eq_ignore_ascii_case("retry-after-ms"))
-                                    .map(|(_, v)| v.as_str());
-                                let retry_after = crate::stream::parse_retry_after_ms(
-                                    retry_after_hdr,
-                                    retry_after_ms_hdr,
-                                    SystemTime::now(),
-                                );
-                                let (mapped, _, _) = classify_http_failure(HttpStatusFailure {
-                                    status,
-                                    retry_after_ms: retry_after,
-                                    body: String::new(),
-                                });
-                                this.phase = KeeperStreamPhase::Done;
-                                return Poll::Ready(Some(Err(mapped)));
+                        // A refusal arrives as an error frame: the keeper only reports a head for a 2xx answer.
+                        Poll::Ready(Some(KeeperHttpFrame::Head { .. })) => {
+                            if let Some(rotator) = &this.agy_rotator {
+                                rotator.accounts.record_success(&rotator.current_key);
                             }
+                            this.phase = KeeperStreamPhase::Streaming { consumed_offset: 0 };
                         }
                         Poll::Ready(Some(KeeperHttpFrame::Fence { deploy_id, offset, head_received })) => {
                             let ev = this.build_fence_event(deploy_id, offset, head_received);
