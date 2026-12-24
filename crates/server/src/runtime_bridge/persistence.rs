@@ -2,44 +2,56 @@
 
 use super::*;
 use harness_store::event_log::{append_projected_in_tx, NewEvent};
+use harness_store::StoreError;
+use rusqlite::{OptionalExtension, Transaction};
 
-macro_rules! query_dedupe_in_tx {
-    ($tx:expr, $cmd:expr) => {{
-        let cmd: &IdempotentCommand = $cmd;
-        let mut q =
-            $tx.prepare("SELECT accepted_result_json FROM command_dedupe WHERE device_id=?1 AND command_id=?2")?;
-        let mut rows = q.query((cmd.device_id.as_str(), cmd.command_id.as_str()))?;
-        let out: std::result::Result<Option<Value>, harness_store::StoreError> = if let Some(r) = rows.next()? {
-            let s: String = r.get(0)?;
-            let val: Value = serde_json::from_str(&s)?;
-            Ok(Some(val))
-        } else {
-            Ok(None)
-        };
-        out
-    }};
+/// The reply an earlier run of `cmd` got, read inside the write that would run it again.
+pub(super) fn query_dedupe_in_tx(
+    tx: &Transaction<'_>,
+    cmd: &IdempotentCommand,
+) -> std::result::Result<Option<Value>, StoreError> {
+    let reply: Option<String> = tx
+        .query_row(
+            "SELECT accepted_result_json FROM command_dedupe WHERE device_id=?1 AND command_id=?2",
+            (cmd.device_id.as_str(), cmd.command_id.as_str()),
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(reply.as_deref().map(serde_json::from_str).transpose()?)
 }
 
-macro_rules! insert_dedupe_in_tx {
-    ($tx:expr, $cmd:expr, $gseq:expr, $accepted_result_json:expr) => {{
-        let cmd: &IdempotentCommand = $cmd;
-        let gseq_u64: u64 = $gseq;
-        let acc_str: &str = $accepted_result_json;
-        $tx.execute(
-            "INSERT OR IGNORE INTO command_dedupe (
-                device_id, command_id, method, params_hash, accepted_result_json, accepted_gseq, created_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            (
-                cmd.device_id.as_str(),
-                cmd.command_id.as_str(),
-                &cmd.method,
-                &cmd.params_hash,
-                acc_str,
-                gseq_u64 as i64,
-                cmd.created_at_ms,
-            ),
-        )
-    }};
+/// Keep the reply of `cmd` for a repeat of it. `gseq` is the event that the command wrote.
+pub(super) fn insert_dedupe_in_tx(
+    tx: &Transaction<'_>,
+    cmd: &IdempotentCommand,
+    gseq: u64,
+    accepted: &str,
+) -> std::result::Result<usize, StoreError> {
+    Ok(tx.execute(
+        "INSERT OR IGNORE INTO command_dedupe (
+            device_id, command_id, method, params_hash, accepted_result_json, accepted_gseq, created_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        (
+            cmd.device_id.as_str(),
+            cmd.command_id.as_str(),
+            &cmd.method,
+            &cmd.params_hash,
+            accepted,
+            gseq as i64,
+            cmd.created_at_ms,
+        ),
+    )?)
+}
+
+/// Like `insert_dedupe_in_tx`, for a command that wrote no event: it refers to the newest event of all streams.
+pub(super) fn insert_dedupe_only_in_tx(
+    tx: &Transaction<'_>,
+    cmd: &IdempotentCommand,
+    accepted: &str,
+) -> std::result::Result<usize, StoreError> {
+    let newest: u64 =
+        tx.query_row("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)", [], |row| row.get(0))?;
+    insert_dedupe_in_tx(tx, cmd, newest, accepted)
 }
 
 pub(super) fn record_runtime_error(
@@ -172,7 +184,7 @@ impl PreparedEvent {
     }
 
     /// Insert the event together with the session state that follows from it.
-    fn apply(&self, tx: &rusqlite::Transaction<'_>) -> std::result::Result<u64, harness_store::StoreError> {
+    fn apply(&self, tx: &Transaction<'_>) -> std::result::Result<u64, StoreError> {
         let Self { evt_id, sid, etype, rid, payload, at_ms } = self;
         let event = NewEvent {
             event_id: evt_id,
@@ -196,7 +208,7 @@ impl PreparedEvent {
 /// A read that may wait for a connection or the disk, off the worker thread.
 pub(super) async fn read_off_worker<T: Send + 'static>(
     store: &Store,
-    read: impl FnOnce(&rusqlite::Connection) -> std::result::Result<T, harness_store::StoreError> + Send + 'static,
+    read: impl FnOnce(&rusqlite::Connection) -> std::result::Result<T, StoreError> + Send + 'static,
 ) -> Result<T> {
     let store = store.clone();
     crate::blocking(move || Ok(store.read_with(read)?)).await
@@ -210,7 +222,7 @@ pub(super) fn queue_event(
     kind: &str,
     run: &str,
     payload: Value,
-    done: impl FnOnce(std::result::Result<(), harness_store::StoreError>) + Send + 'static,
+    done: impl FnOnce(std::result::Result<(), StoreError>) + Send + 'static,
 ) -> Result<()> {
     let event = PreparedEvent::new(sid, kind, Some(run), payload, None, auth::now_ms())?;
     dispatcher.enqueue_stream_part(move |tx| event.apply(tx).map(|_| ()), done)
@@ -235,7 +247,7 @@ pub(super) async fn commit_stream_event(
         let _ = done.send(result);
     })?;
     let _ = flush_queued_events(dispatcher).await;
-    Ok(committed.await.unwrap_or(Err(harness_store::StoreError::ChannelClosed))?)
+    Ok(committed.await.unwrap_or(Err(StoreError::ChannelClosed))?)
 }
 
 /// `append_observed_event` for a running turn: in order with its other writes, and the worker stays free.
@@ -271,15 +283,15 @@ pub(super) async fn record_stream_error(
 /// It keeps its place even when the caller is dropped: a cancelled turn never writes after its own end.
 pub(super) async fn write_in_order(
     store: &Store,
-    op: impl Fn(&rusqlite::Transaction<'_>) -> std::result::Result<(), harness_store::StoreError> + Send + 'static,
-) -> std::result::Result<(), harness_store::StoreError> {
+    op: impl Fn(&Transaction<'_>) -> std::result::Result<(), StoreError> + Send + 'static,
+) -> std::result::Result<(), StoreError> {
     let (done, committed) = oneshot::channel();
     store.enqueue_stream_write(op, move |result| {
         let _ = done.send(result);
     })?;
     let store = store.clone();
     let _ = tokio::task::spawn_blocking(move || store.flush_stream_parts()).await;
-    committed.await.unwrap_or(Err(harness_store::StoreError::ChannelClosed))
+    committed.await.unwrap_or(Err(StoreError::ChannelClosed))
 }
 
 /// One write per page, so other sessions' writes go in between instead of waiting for a whole long turn.
@@ -366,5 +378,3 @@ pub(super) fn parse_idempotent_command(device: &Device, method: &str, params: &V
         created_at_ms: at,
     })
 }
-
-pub(super) use {insert_dedupe_in_tx, query_dedupe_in_tx};

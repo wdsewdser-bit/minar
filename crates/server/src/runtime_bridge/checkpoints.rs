@@ -549,7 +549,7 @@ impl RuntimeService {
             let accepted = result.to_string();
             let save = move |tx: &rusqlite::Transaction<'_>, _: &Path| {
                 let gseq: u64 = tx.query_row("SELECT COALESCE(MAX(gseq),0) FROM event", [], |r| r.get(0))?;
-                insert_dedupe_in_tx!(tx, &cmd, gseq, &accepted)?;
+                insert_dedupe_in_tx(tx, &cmd, gseq, &accepted)?;
                 Ok(())
             };
             service.dispatcher.commit(move |store| store.write_with(save).map_err(Error::from))?;

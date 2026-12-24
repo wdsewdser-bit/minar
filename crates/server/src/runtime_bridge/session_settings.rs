@@ -332,7 +332,7 @@ impl RuntimeService {
         let tier_col = tier_s.clone();
 
         let out = self.store.write_with(move |tx, _| {
-            if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+            if let Some(prev) = query_dedupe_in_tx(tx, &cmd_clone)? {
                 return Ok(prev);
             }
             tx.execute(
@@ -355,7 +355,7 @@ impl RuntimeService {
                 tx.query_row("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)", [], |r| {
                     r.get(0)
                 })?;
-            insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+            insert_dedupe_in_tx(tx, &cmd_clone, gseq, &acceptance_str)?;
             Ok(acceptance)
         })?;
 
@@ -563,7 +563,7 @@ impl RuntimeService {
             self.dispatcher.commit(move |store| {
                 store
                     .write_with(move |tx, _| {
-                        if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+                        if let Some(prev) = query_dedupe_in_tx(tx, &cmd_clone)? {
                             return Ok(prev);
                         }
                         let current_seq: i64 =
@@ -581,7 +581,7 @@ impl RuntimeService {
                             (&evt_id, &sid, next_seq, now, &payload_str),
                         )?;
                         let gseq = tx.last_insert_rowid() as u64;
-                        insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+                        insert_dedupe_in_tx(tx, &cmd_clone, gseq, &acceptance_str)?;
                         Ok(acceptance)
                     })
                     .map_err(Error::from)
@@ -593,7 +593,7 @@ impl RuntimeService {
             let sync_agy_gateway_off = scope == "machine" && initial.agy_gateway && !features.agy_gateway;
             let (follow, old, new) = (scope == "machine" && initial != features, initial.clone(), features.clone());
             self.store.write_with(move |tx, _| {
-                if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+                if let Some(prev) = query_dedupe_in_tx(tx, &cmd_clone)? {
                     return Ok(prev);
                 }
                 if let Some(gw_opt) = next_global_window {
@@ -699,7 +699,7 @@ impl RuntimeService {
                     [],
                     |r| r.get(0),
                 )?;
-                insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+                insert_dedupe_in_tx(tx, &cmd_clone, gseq, &acceptance_str)?;
                 Ok(acceptance)
             })?
         };
@@ -930,7 +930,7 @@ impl RuntimeService {
         let out = self.dispatcher.commit(move |store| {
             store
                 .write_with(move |tx, _| {
-                    if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+                    if let Some(prev) = query_dedupe_in_tx(tx, &cmd_clone)? {
                         return Ok(prev);
                     }
                     let actual_seq: Option<i64> = tx
@@ -1056,7 +1056,7 @@ impl RuntimeService {
                         "next_epoch_required": false,
                     });
                     let acceptance_str = serde_json::to_string(&acceptance)?;
-                    insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+                    insert_dedupe_in_tx(tx, &cmd_clone, gseq, &acceptance_str)?;
                     Ok(acceptance)
                 })
                 .map_err(Error::from)

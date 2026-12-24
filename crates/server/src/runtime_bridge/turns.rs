@@ -1,6 +1,6 @@
 //! Turn submission, prefetch orchestration, execution, and interruption.
 
-use super::persistence::lookup_dedupe_async;
+use super::persistence::{insert_dedupe_only_in_tx, lookup_dedupe_async};
 use super::*;
 use crate::prefetch_outcome::{ObservedRead, TurnObservations};
 use harness_store::event_log::{append_in_tx, NewEvent};
@@ -277,7 +277,7 @@ impl RuntimeService {
             let (acceptance, was_replayed) = service.dispatcher.commit(move |store| {
                 store
                     .write_with(move |tx, _| {
-                        if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+                        if let Some(prev) = query_dedupe_in_tx(tx, &cmd_clone)? {
                             return Ok((prev, true));
                         }
                         harness_store::attachments::claim_in_tx(tx, &sid_tx, &attachment_ids)?;
@@ -343,7 +343,7 @@ impl RuntimeService {
                             "effective_at": "next_turn",
                         });
                         let acc_str = serde_json::to_string(&acc)?;
-                        insert_dedupe_in_tx!(tx, &cmd_clone, enqueued.gseq, &acc_str)?;
+                        insert_dedupe_in_tx(tx, &cmd_clone, enqueued.gseq, &acc_str)?;
                         Ok((acc, false))
                     })
                     .map_err(Error::from)
@@ -1550,14 +1550,10 @@ impl RuntimeService {
         crate::blocking(move || {
             let _update_guard = update_guard;
             Ok(store.write_with(move |tx, _| {
-                if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+                if let Some(prev) = query_dedupe_in_tx(tx, &cmd_clone)? {
                     return Ok(prev);
                 }
-                let gseq: u64 =
-                    tx.query_row("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)", [], |r| {
-                        r.get(0)
-                    })?;
-                insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+                insert_dedupe_only_in_tx(tx, &cmd_clone, &acceptance_str)?;
                 Ok(acceptance)
             })?)
         })

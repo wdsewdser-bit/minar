@@ -124,7 +124,7 @@ fn commit_withdrawal(
             operation_id: None, run_id: None, payload: &payload,
         };
         let gseq = append_in_tx(tx, &cancelled)?.gseq;
-        if insert_dedupe_in_tx!(tx, &cmd, gseq, &reply)? != 1 {
+        if insert_dedupe_in_tx(tx, &cmd, gseq, &reply)? != 1 {
             return Err(harness_store::StoreError::CommandConflict {
                 device_id: cmd.device_id.to_string(), command_id: cmd.command_id.to_string(),
             });
