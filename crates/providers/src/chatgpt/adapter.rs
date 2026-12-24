@@ -211,10 +211,9 @@ impl RequestProvider for ChatGptProvider {
                     }
                 })
             });
-            crate::stream::open_model_stream_with_opener(opener, retry_policy, cancel, idle_timeout, move |signal| {
+            crate::stream::open_model_stream_with_opener(opener, retry_policy, cancel, idle_timeout, move || {
                 let mut decoder = ResponsesStreamDecoder::new(bucket.clone());
                 decoder.set_requested_service_tier(requested.clone());
-                decoder.retry_signal = signal;
                 decoder
             })
             .await

@@ -23,8 +23,8 @@ use crate::capabilities::{
     DEFAULT_NATIVE_CACHE_TTL_SECS,
 };
 use crate::stream::{
-    open_model_stream, HttpRequestSpec, HttpTimeoutConfig, HttpTransport, ReqwestTransport, RetryPolicy, RetrySignal,
-    SseEvent, SseEventDecoder,
+    classify_inband_error, labelled_error_message, open_model_stream, HttpRequestSpec, HttpTimeoutConfig,
+    HttpTransport, ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
 };
 use crate::{
     build_request_key, compute_wire_hash, extract_tool_definitions, resolve_image_base64, resolve_quota_bucket,
@@ -264,9 +264,8 @@ impl RequestProvider for ResponsesProvider {
                 )
                 .await;
             }
-            open_model_stream(transport, spec, retry_policy, cancel, idle_timeout, move |signal| {
+            open_model_stream(transport, spec, retry_policy, cancel, idle_timeout, move || {
                 let mut decoder = ResponsesStreamDecoder::new(bucket.clone());
-                decoder.retry_signal = signal;
                 decoder.read_openai_cache_writes = read_openai_cache_writes;
                 decoder
             })
@@ -591,8 +590,6 @@ pub struct ResponsesStreamDecoder {
     quota_bucket_id: QuotaBucketId,
     active_calls: BTreeMap<String, ActiveFunctionCall>,
     refusals: BTreeMap<(u64, u64), String>,
-    pub(crate) retry_signal: RetrySignal,
-    saw_any_event: bool,
     saw_terminal_event: bool,
     requested_service_tier: Option<String>,
     // The subscription adapter and compatible relays are not the direct pricing protocol.
@@ -606,8 +603,6 @@ impl ResponsesStreamDecoder {
             observed_id: None,
             active_calls: BTreeMap::new(),
             refusals: BTreeMap::new(),
-            retry_signal: RetrySignal::default(),
-            saw_any_event: false,
             saw_terminal_event: false,
             requested_service_tier: None,
             read_openai_cache_writes: false,
@@ -821,7 +816,6 @@ impl SseEventDecoder for ResponsesStreamDecoder {
 
         let val: Value = serde_json::from_str(trimmed)
             .map_err(|err| ProviderError::Protocol { message: format!("invalid OpenAI Responses SSE JSON: {err}") })?;
-        self.saw_any_event = true;
 
         let event_type = val.get("type").and_then(Value::as_str).or(event.event.as_deref()).unwrap_or("");
 
@@ -1011,28 +1005,13 @@ impl SseEventDecoder for ResponsesStreamDecoder {
                         .flatten()
                         .find_map(|node| node.get(name).and_then(Value::as_str).filter(|s| !s.is_empty()))
                 };
-                if matches!(
-                    field("code"),
-                    Some(
-                        "server_error"
-                            | "internal_server_error"
-                            | "rate_limit_exceeded"
-                            | "overloaded"
-                            | "server_is_overloaded"
-                            | "slow_down"
-                            | "service_unavailable"
-                            | "timeout"
-                    )
-                ) {
-                    self.retry_signal.reject();
-                }
-                let message = match (field("message"), field("code")) {
-                    (Some(msg), Some(code)) if !msg.contains(code) => format!("{msg} ({code})"),
-                    (Some(msg), _) => msg.to_owned(),
-                    (None, Some(code)) => format!("Responses stream error ({code})"),
-                    (None, None) => "Responses stream error".to_owned(),
-                };
-                return Err(ProviderError::Protocol { message });
+                let nested = val.pointer("/response/error").or_else(|| val.get("error")).unwrap_or(&Value::Null);
+                let kind = nested["type"].as_str();
+                let message = labelled_error_message(
+                    field("message").unwrap_or("Responses stream error"),
+                    field("code").or(kind),
+                );
+                return Err(classify_inband_error(&json!({ "code": field("code"), "type": kind }), message));
             }
             _ => {}
         }
@@ -1041,9 +1020,6 @@ impl SseEventDecoder for ResponsesStreamDecoder {
     }
 
     fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ProviderError> {
-        if !self.saw_any_event {
-            return Ok(Vec::new());
-        }
         if !self.saw_terminal_event {
             // S2: 提前 EOF 不得刷新未闭合的 function_call，必须显式报协议错误。
             self.active_calls.clear();

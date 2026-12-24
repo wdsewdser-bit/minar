@@ -23,7 +23,7 @@ use crate::capabilities::{
     ProviderThinkingMode, DEFAULT_NATIVE_CACHE_TTL_SECS,
 };
 use crate::stream::{
-    post_sse_with_retry, sse_bytes_to_model_stream_with_idle_timeout, HttpRequestSpec, HttpTimeoutConfig,
+    classify_inband_error, labelled_error_message, open_model_stream, HttpRequestSpec, HttpTimeoutConfig,
     HttpTransport, ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
 };
 use crate::{
@@ -257,9 +257,10 @@ impl RequestProvider for ChatCompletionsProvider {
                 )
                 .await;
             }
-            let decoder = spec.protected(ChatCompletionsStreamDecoder::new(bucket));
-            let resp = post_sse_with_retry(&transport, spec, &retry_policy, cancel.clone()).await?;
-            Ok(sse_bytes_to_model_stream_with_idle_timeout(resp.stream, decoder, cancel, idle_timeout))
+            open_model_stream(transport, spec, retry_policy, cancel, idle_timeout, move || {
+                ChatCompletionsStreamDecoder::new(bucket.clone())
+            })
+            .await
         })
     }
 }
@@ -622,7 +623,6 @@ struct ActiveChatToolCall {
 pub struct ChatCompletionsStreamDecoder {
     quota_bucket_id: QuotaBucketId,
     tool_calls: BTreeMap<usize, ActiveChatToolCall>,
-    saw_any_event: bool,
     saw_done: bool,
     finish_reason: Option<String>,
     refusal: BTreeMap<usize, String>,
@@ -636,7 +636,6 @@ impl ChatCompletionsStreamDecoder {
         Self {
             quota_bucket_id,
             tool_calls: BTreeMap::new(),
-            saw_any_event: false,
             saw_done: false,
             finish_reason: None,
             refusal: BTreeMap::new(),
@@ -702,7 +701,7 @@ impl SseEventDecoder for ChatCompletionsStreamDecoder {
         if trimmed == "[DONE]" {
             self.saw_done = true;
             let mut out = Vec::new();
-            if self.saw_any_event && self.finish_reason.is_some() {
+            if self.finish_reason.is_some() {
                 self.flush_tool_calls(&mut out)?;
                 if !self.emitted_usage {
                     if let Some(usage) = self.latest_usage.take() {
@@ -729,13 +728,12 @@ impl SseEventDecoder for ChatCompletionsStreamDecoder {
 
         let val: Value = serde_json::from_str(trimmed)
             .map_err(|err| ProviderError::Protocol { message: format!("invalid Chat Completions SSE JSON: {err}") })?;
-        self.saw_any_event = true;
 
-        if let Some(err_obj) = val.get("error") {
-            if !err_obj.is_null() {
-                let msg = err_obj.get("message").and_then(Value::as_str).unwrap_or("Chat Completions stream error");
-                return Err(ProviderError::Protocol { message: msg.to_owned() });
-            }
+        if let Some(error) = val.get("error").filter(|error| !error.is_null()) {
+            // OpenAI sends an object; some compatible servers send the bare text.
+            let text = error["message"].as_str().or(error.as_str()).unwrap_or("Chat Completions stream error");
+            let label = error["code"].as_str().or(error["type"].as_str());
+            return Err(classify_inband_error(error, labelled_error_message(text, label)));
         }
 
         if let Some(usage) = val.get("usage") {
@@ -796,9 +794,6 @@ impl SseEventDecoder for ChatCompletionsStreamDecoder {
     }
 
     fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ProviderError> {
-        if !self.saw_any_event && !self.saw_done {
-            return Ok(Vec::new());
-        }
         if !self.saw_done || self.finish_reason.is_none() {
             // S2: 提前 EOF 不得刷新未确认的 tool_calls，必须显式报协议错误。
             self.tool_calls.clear();

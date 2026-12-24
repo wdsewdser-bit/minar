@@ -24,8 +24,8 @@ use crate::capabilities::{
     ChannelTtlConfig, ProviderThinkingMode, DEFAULT_NATIVE_CACHE_TTL_SECS,
 };
 use crate::stream::{
-    open_model_stream, HttpRequestSpec, HttpTimeoutConfig, HttpTransport, ReqwestTransport, RetryPolicy, RetrySignal,
-    SseEvent, SseEventDecoder,
+    classify_inband_error, labelled_error_message, open_model_stream, HttpRequestSpec, HttpTimeoutConfig,
+    HttpTransport, ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
 };
 use crate::{
     active_turn_start_index, build_request_key, compute_wire_hash, extract_tool_definitions, resolve_image_base64,
@@ -298,10 +298,8 @@ impl RequestProvider for AnthropicProvider {
                 )
                 .await;
             }
-            open_model_stream(transport, spec, retry_policy, cancel, idle_timeout, move |signal| {
-                let mut decoder = AnthropicStreamDecoder::new(bucket.clone());
-                decoder.retry_signal = signal;
-                decoder
+            open_model_stream(transport, spec, retry_policy, cancel, idle_timeout, move || {
+                AnthropicStreamDecoder::new(bucket.clone())
             })
             .await
         })
@@ -814,8 +812,6 @@ pub struct AnthropicStreamDecoder {
     cache_write_5m_tokens: Option<u64>,
     cache_write_1h_tokens: Option<u64>,
     saw_usage: bool,
-    pub(crate) retry_signal: RetrySignal,
-    saw_any_event: bool,
     saw_message_stop: bool,
     emitted_finished: bool,
     stop_reason: Option<String>,
@@ -835,8 +831,6 @@ impl AnthropicStreamDecoder {
             cache_write_5m_tokens: None,
             cache_write_1h_tokens: None,
             saw_usage: false,
-            retry_signal: RetrySignal::default(),
-            saw_any_event: false,
             saw_message_stop: false,
             emitted_finished: false,
             stop_reason: None,
@@ -917,7 +911,6 @@ impl SseEventDecoder for AnthropicStreamDecoder {
 
         let val: Value = serde_json::from_str(trimmed)
             .map_err(|err| ProviderError::Protocol { message: format!("invalid Anthropic SSE JSON: {err}") })?;
-        self.saw_any_event = true;
 
         let event_type = val.get("type").and_then(Value::as_str).or(event.event.as_deref()).unwrap_or("");
 
@@ -1095,11 +1088,9 @@ impl SseEventDecoder for AnthropicStreamDecoder {
                 }
             }
             "error" => {
-                if val["error"]["type"] == "overloaded_error" {
-                    self.retry_signal.reject();
-                }
-                let msg = val.pointer("/error/message").and_then(Value::as_str).unwrap_or("Anthropic stream error");
-                return Err(ProviderError::Protocol { message: msg.to_owned() });
+                let error = &val["error"];
+                let text = error["message"].as_str().unwrap_or("Anthropic stream error");
+                return Err(classify_inband_error(error, labelled_error_message(text, error["type"].as_str())));
             }
             _ => {}
         }
@@ -1108,9 +1099,6 @@ impl SseEventDecoder for AnthropicStreamDecoder {
     }
 
     fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ProviderError> {
-        if !self.saw_any_event {
-            return Ok(Vec::new());
-        }
         if !self.saw_message_stop {
             // S2: 提前 EOF 不得刷新未闭合的 ToolUse，必须显式报协议错误。
             self.blocks.clear();
