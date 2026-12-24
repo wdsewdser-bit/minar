@@ -2,7 +2,7 @@
 //!
 //! 支持特性 / Supported features:
 //! - 按模型能力校验 `ThinkingLevel`：`Off` 明确发送 `"none"`，拒绝不支持的 `Off`/`XHigh`（B3）
-//! - 请求 summary 与 encrypted_content，捕获原生 `reasoning` item；默认不回传（含工具循环），显式关闭摘除才原样重放（B2）
+//! - 请求 summary 与 encrypted_content，捕获原生 `reasoning` item；默认只回传当前回合的（见 `reasoning_replay`），显式关闭摘除则全部原样重放（B2）
 //! - Quota buckets survive normalization; optional OpenAI write counts are not inferred.
 //! - 提前 EOF 报错并丢弃未确认工具调用（S2）、真实 `input_image` 解析（O1）、配置密钥脱敏与超时（SEC1/SEC2）
 
@@ -25,13 +25,15 @@ use crate::capabilities::{
 use crate::keeper_http::{
     current_native_stream_context, open_keeper_model_stream, KeeperModelRequest, NativeDecoderSpec,
 };
+use crate::reasoning_replay::ReasoningReplay;
 use crate::stream::{
     classify_inband_error, labelled_error_message, open_model_stream, ClientOptions, HttpRequestSpec,
     HttpTimeoutConfig, HttpTransport, ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
 };
 use crate::{
-    build_request_key, compute_wire_hash, extract_tool_definitions, resolve_image_base64, resolve_quota_bucket,
-    resolve_v1_endpoint, BoxFuture, ImageResolver, ModelStream, PreparedBucketStore, RequestProvider,
+    active_turn_start_index, build_request_key, compute_wire_hash, extract_tool_definitions, resolve_image_base64,
+    resolve_quota_bucket, resolve_v1_endpoint, BoxFuture, ImageResolver, ModelStream, PreparedBucketStore,
+    RequestProvider,
 };
 
 /// OpenAI Responses API 适配器配置（自定义 `Debug` 脱敏 `api_key`，SEC1）。
@@ -94,7 +96,8 @@ impl ResponsesConfig {
     pub(crate) fn capabilities(&self) -> RequestCapabilities {
         let mut caps = RequestCapabilities::native_api(self.cache_ttl_secs);
         caps.can_strip_thinking_in_window = self.strip_historical_thinking;
-        caps.can_strip_thinking_mid_tool_loop = self.strip_historical_thinking;
+        // The encrypted reasoning of the running turn is what lets the model go on after a tool call.
+        caps.can_strip_thinking_mid_tool_loop = false;
         caps.supports_explicit_cache_breakpoints = false;
         caps.reports_cache_write = false;
         caps.lossless_thinking_switch = false;
@@ -118,6 +121,7 @@ pub struct ResponsesProvider {
     image_resolver: Option<Arc<dyn ImageResolver>>,
     capabilities_table: CapabilityTable,
     buckets: PreparedBucketStore,
+    reasoning_replay: ReasoningReplay,
 }
 
 impl ResponsesProvider {
@@ -138,6 +142,7 @@ impl ResponsesProvider {
             image_resolver: None,
             capabilities_table: CapabilityTable::new(ttl),
             buckets: PreparedBucketStore::default(),
+            reasoning_replay: ReasoningReplay::default(),
         }
     }
 
@@ -170,13 +175,14 @@ impl ResponsesProvider {
         table: &CapabilityTable,
         stable_prefix: Option<&StableDeveloperPrefix>,
     ) -> Result<WireRequest, ProviderError> {
-        let payload = build_responses_payload_inner(
+        let mut payload = build_responses_payload_inner(
             &request,
             &self.config,
             table,
             self.image_resolver.as_deref(),
             stable_prefix,
         )?;
+        self.reasoning_replay.apply(&mut payload);
         let request_key = build_request_key(&request);
         let wire_hash = compute_wire_hash(&payload)?;
         let bucket = resolve_quota_bucket(
@@ -224,6 +230,7 @@ impl RequestProvider for ResponsesProvider {
 
     fn start(&self, request: WireRequest, cancel: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
         let transport = Arc::clone(&self.transport);
+        let reasoning_replay = self.reasoning_replay.clone();
         let retry_policy = self.config.retry_policy.clone();
         let http_timeouts = self.config.http_timeouts;
         let idle_timeout = http_timeouts.stream_idle_timeout;
@@ -246,31 +253,43 @@ impl RequestProvider for ResponsesProvider {
             let key = api_key.ok_or_else(|| ProviderError::AuthRequired {
                 message: "OpenAI Responses api_key is not configured".to_owned(),
             })?;
-            let spec = HttpRequestSpec {
-                url,
-                headers: vec![
-                    ("content-type".to_owned(), "application/json".to_owned()),
-                    ("authorization".to_owned(), format!("Bearer {key}")),
-                ],
-                body,
-            };
-            if let Some(ctx) = current_native_stream_context() {
-                let decoder = NativeDecoderSpec::Responses { quota_bucket_id: bucket.0, read_openai_cache_writes };
-                let request = KeeperModelRequest {
-                    timeouts: http_timeouts,
-                    retry_policy,
-                    follow_redirects,
-                    retry_observer: crate::stream::current_retry_observer(),
-                    ..KeeperModelRequest::new(spec, decoder)
+            let keeper = current_native_stream_context();
+            let retry_observer = crate::stream::current_retry_observer();
+            let send = move |body: Value| -> BoxFuture<Result<ModelStream, ProviderError>> {
+                let spec = HttpRequestSpec {
+                    url: url.clone(),
+                    headers: vec![
+                        ("content-type".to_owned(), "application/json".to_owned()),
+                        ("authorization".to_owned(), format!("Bearer {key}")),
+                    ],
+                    body,
                 };
-                return open_keeper_model_stream(ctx, request, cancel).await;
-            }
-            open_model_stream(transport, spec, retry_policy, cancel, idle_timeout, move || {
-                let mut decoder = ResponsesStreamDecoder::new(bucket.clone());
-                decoder.read_openai_cache_writes = read_openai_cache_writes;
-                decoder
-            })
-            .await
+                let (retry_policy, cancel, bucket) = (retry_policy.clone(), cancel.clone(), bucket.clone());
+                if let Some(ctx) = keeper.clone() {
+                    let decoder = NativeDecoderSpec::Responses { quota_bucket_id: bucket.0, read_openai_cache_writes };
+                    let request = KeeperModelRequest {
+                        timeouts: http_timeouts,
+                        retry_policy,
+                        follow_redirects,
+                        retry_observer: retry_observer.clone(),
+                        ..KeeperModelRequest::new(spec, decoder)
+                    };
+                    return Box::pin(open_keeper_model_stream(ctx, request, cancel));
+                }
+                Box::pin(open_model_stream(
+                    Arc::clone(&transport),
+                    spec,
+                    retry_policy,
+                    cancel,
+                    idle_timeout,
+                    move || {
+                        let mut decoder = ResponsesStreamDecoder::new(bucket.clone());
+                        decoder.read_openai_cache_writes = read_openai_cache_writes;
+                        decoder
+                    },
+                ))
+            };
+            reasoning_replay.open(body, send).await
         })
     }
 }
@@ -393,7 +412,7 @@ fn build_responses_payload_inner(
         payload.insert("tools".to_owned(), Value::Array(tools_arr));
     }
 
-    let mut input = convert_responses_messages(&req.messages, config.strip_historical_thinking, image_resolver)?;
+    let mut input = convert_responses_messages(req, config.strip_historical_thinking, image_resolver)?;
     if !standing.is_empty() {
         let text = nonempty_layers(standing).collect::<Vec<_>>().join("\n\n");
         // On these models OpenAI renders top-level developer guidance after
@@ -435,14 +454,35 @@ fn nonempty_layers(layers: &[String]) -> impl Iterator<Item = &str> {
     layers.iter().map(String::as_str).filter(|layer| !layer.is_empty())
 }
 
+/// The reasoning items of an answer as they came, to be sent back in front of it. A summary never becomes an item.
+fn replayed_reasoning(msg: &Message) -> impl Iterator<Item = Value> + '_ {
+    let native = |item: &&NativeItem| matches!(item.backend.as_str(), "responses" | "openai_responses");
+    msg.native_items.iter().filter(native).filter(|item| item.kind == "reasoning").map(|item| {
+        let mut reasoning = item.payload.clone();
+        if let Some(fields) = reasoning.as_object_mut() {
+            fields.insert("type".to_owned(), json!("reasoning"));
+        }
+        reasoning
+    })
+}
+
+/// Whether the endpoint can go on from the reasoning of `msg`: it needs something behind it, and only the provider that
+/// encrypted it can read it.
+fn reasoning_continues(msg: &Message, provider_id: &str) -> bool {
+    let answered_by = msg.native_items.iter().find(|item| item.kind == "request_backend");
+    answered_by.is_none_or(|item| item.payload["provider_id"] == provider_id)
+        && msg.blocks.iter().any(|block| matches!(block, Block::Text { .. } | Block::ToolUse { .. }))
+}
+
 fn convert_responses_messages(
-    messages: &[Message],
+    req: &PreparedRequest,
     strip_historical_thinking: bool,
     image_resolver: Option<&dyn ImageResolver>,
 ) -> Result<Vec<Value>, ProviderError> {
     let mut items = Vec::new();
+    let running_turn = active_turn_start_index(&req.messages);
 
-    for msg in messages {
+    for (index, msg) in req.messages.iter().enumerate() {
         match msg.role {
             Role::System => continue,
             Role::User => {
@@ -514,19 +554,12 @@ fn convert_responses_messages(
                 }
             }
             Role::Assistant => {
-                // B2: 仅原样重放已捕获的原生 reasoning item（绝不从纯 summary 文本伪造 reasoning item）。
                 if !strip_historical_thinking {
-                    for item in &msg.native_items {
-                        if (item.backend == "responses" || item.backend == "openai_responses")
-                            && item.kind == "reasoning"
-                        {
-                            let mut obj = item.payload.clone();
-                            if let Some(m) = obj.as_object_mut() {
-                                m.insert("type".to_owned(), json!("reasoning"));
-                            }
-                            items.push(obj);
-                        }
-                    }
+                    items.extend(replayed_reasoning(msg));
+                } else if index >= running_turn && reasoning_continues(msg, req.provider_id.as_str()) {
+                    let encrypted =
+                        |item: &Value| item["encrypted_content"].as_str().is_some_and(|text| !text.is_empty());
+                    items.extend(replayed_reasoning(msg).filter(encrypted));
                 }
 
                 let mut assistant_content = Vec::new();

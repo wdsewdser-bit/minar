@@ -23,6 +23,7 @@ pub mod keeper_http;
 pub mod prefetch_cost;
 mod private_file;
 pub(crate) mod process_job;
+mod reasoning_replay;
 mod response_observation;
 pub mod responses;
 pub mod stream;

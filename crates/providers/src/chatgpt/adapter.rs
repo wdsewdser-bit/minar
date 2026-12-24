@@ -87,7 +87,7 @@ impl RequestProvider for ChatGptProvider {
         table: &crate::CapabilityTable,
     ) -> Result<WireRequest, ProviderError> {
         if !self.config.enabled || !cfg!(feature = "chatgpt-experimental") {
-            return Err(provider_auth(AuthError::Disabled));
+            return Err(AuthError::Disabled.into());
         }
         if request.provider_id.0 != "chatgpt"
             || !matches!(
@@ -125,10 +125,10 @@ impl RequestProvider for ChatGptProvider {
         let config = self.responses.clone();
         Box::pin(async move {
             if !enabled {
-                return Err(provider_auth(AuthError::Disabled));
+                return Err(AuthError::Disabled.into());
             }
             if request.provider_id.0 != "chatgpt" {
-                return Err(provider_auth(AuthError::IdentityMismatch));
+                return Err(AuthError::IdentityMismatch.into());
             }
             let persistent = super::persistent::is_wire(&request.payload);
             if persistent && url != super::native::RESPONSES_URL {
@@ -161,7 +161,7 @@ impl RequestProvider for ChatGptProvider {
                         let mut credential = tokio::select! {
                             biased;
                             _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-                            result = auth.access_credential(unix_now()) => result.map_err(provider_auth)?,
+                            result = auth.access_credential(unix_now()) => result?,
                         };
                         let mut refreshed = false;
                         loop {
@@ -199,7 +199,7 @@ impl RequestProvider for ChatGptProvider {
                                     let result = tokio::select! {
                                         biased;
                                         _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-                                        result = auth.refresh_rejected(credential.generation, credential.authorization_epoch, unix_now()) => result.map_err(provider_auth)?,
+                                        result = auth.refresh_rejected(credential.generation, credential.authorization_epoch, unix_now()) => result?,
                                     };
                                     match result {
                                         Some(next) => {
@@ -358,14 +358,6 @@ async fn post_preserving_auth_status(
         }),
     }
 }
-fn provider_auth(e: AuthError) -> ProviderError {
-    if e == AuthError::Temporary {
-        ProviderError::Transport { message: e.to_string(), retryable: true }
-    } else {
-        ProviderError::AuthRequired { message: e.to_string() }
-    }
-}
-
 /// Live probe (12-17): on the ChatGPT subscription route, a system prompt sent as top-level
 /// `instructions` gets ~0% prefix cache for gpt-6.3-astra (max/high alike), while the same text
 /// as the leading developer message in `input` hits ~99%. Persistent already does this.

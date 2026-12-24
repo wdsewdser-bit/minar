@@ -109,7 +109,7 @@ async fn no_op_files_rewind_preserves_cancelled_job_notification() {
     let f = Fixture::new();
     let sid = f.create();
     let handle = f.service.ensure_session(&sid).unwrap();
-    let (jobs, mut rounds) = worker_state(&f.service, &sid);
+    let (jobs, _) = worker_state(&f.service, &sid);
     script_reply(&f);
     assert_eq!(
         handle.submit_turn_channel(TurnRequest::new("before job")).await.unwrap().await.unwrap().unwrap().status,
@@ -147,9 +147,7 @@ async fn no_op_files_rewind_preserves_cancelled_job_notification() {
     .await
     .unwrap();
     assert_eq!(outcome.unwrap_err().message, "NOTHING_TO_REVERT");
-    wait_round(&mut rounds, 1).await;
-    let receipt = f.service.store.get_job_notification(&format!("notif-job-{job}")).unwrap().unwrap();
-    assert!(receipt.delivered_at.is_some());
+    let receipt = delivered(&f, &format!("notif-job-{job}")).await;
     let payload: Value = serde_json::from_str(&receipt.payload).unwrap();
     assert_eq!(payload["status"], "cancelled");
     assert_eq!(payload["origin_run_id"], later.run_id.as_str());

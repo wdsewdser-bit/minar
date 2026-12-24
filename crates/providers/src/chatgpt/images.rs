@@ -61,7 +61,7 @@ impl ChatGptSession {
     ) -> Result<GeneratedImage, ProviderError> {
         {
             let _op = self.operation.lock().await;
-            self.load().await.map_err(provider_error)?;
+            self.load().await?;
         }
         let url =
             format!("{}/{}", native::IMAGES_URL, if request.references.is_empty() { "generations" } else { "edits" });
@@ -120,7 +120,7 @@ impl ChatGptSession {
     fn images_unavailable(&self, failed: &HashMap<String, String>) -> ProviderError {
         let accounts = self.accounts.lock().unwrap();
         if accounts.entries.is_empty() {
-            return provider_error(AuthError::LoginRequired);
+            return AuthError::LoginRequired.into();
         }
         let cooldowns = self.image_cooldowns.lock().unwrap();
         let now = quota_now_ms();

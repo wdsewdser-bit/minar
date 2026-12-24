@@ -4,7 +4,7 @@ import { visibleClock } from "../../lib/visibility.ts";
 import type { DurableEvent } from "../../types.ts";
 import { ReportLine } from "./ReportLine.tsx";
 import { ToolCard } from "./ToolCard.tsx";
-import { type ToolData, toolCalls } from "./toolCalls.ts";
+import { isToolRunning, type ToolData, toolCalls } from "./toolCalls.ts";
 import { reportToolImages, reportToolText } from "./toolText.ts";
 
 /** A group of tool cards (legacy turns and the prefetch area). */
@@ -19,7 +19,7 @@ export function ToolActivity(props: {
   );
   const [now, setNow] = createSignal(Date.now());
   // Only unfinished tools need the clock.
-  const ticking = createMemo(() => rows().some(({ tool }) => (tool.state ?? "running") === "running" && !tool.final));
+  const ticking = createMemo(() => rows().some(({ tool }) => isToolRunning(tool)));
   createEffect(() => {
     if (!ticking()) return;
     setNow(Date.now());

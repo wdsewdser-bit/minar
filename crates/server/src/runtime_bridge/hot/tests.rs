@@ -4,6 +4,7 @@ use super::*;
 use crate::runtime_bridge::w11_review_tests::{command, Fixture};
 use harness_providers::keeper_http::{KeeperHttpFrame, KeeperHttpOpen};
 use harness_providers::BoxFuture;
+use std::future::Future;
 
 const DEPLOY: u64 = 71;
 
@@ -78,6 +79,53 @@ fn old_brain() -> Fixture {
         })
     });
     f
+}
+
+/// Fence an idle brain, and hold the gateway of its session during the polls that `busy` picks.
+/// A tool holds the lock like this for a moment, whenever it looks something up.
+async fn fence_while_busy(f: &Fixture, sid: &str, deploy: u64, busy: impl Fn(usize) -> bool) -> (Hot<Vec<u8>>, usize) {
+    let gateway = Arc::clone(&f.service.sessions.lock().unwrap()[sid].session_tool_runner.gateway);
+    let ingress = crate::HotWriteGate::default();
+    let mut fence = std::pin::pin!(f.service.hot_fence_manifest(deploy, &ingress));
+    let (mut polls, mut held) = (0, None);
+    let ended = std::future::poll_fn(|cx| {
+        polls += 1;
+        held = if busy(polls) { held.take().or_else(|| Some(gateway.lock().unwrap())) } else { None };
+        fence.as_mut().poll(cx)
+    })
+    .await;
+    drop(held);
+    f.service.hot_abort(deploy, None, "").await.unwrap();
+    (ended, polls)
+}
+
+#[harness_fixture_test::test(start_paused = true)]
+async fn a_switch_waits_for_a_gateway_that_is_busy_for_a_moment() {
+    let f = old_brain();
+    let sid = f.create();
+    for moment in 1.. {
+        let (ended, polls) = fence_while_busy(&f, &sid, moment as u64, |poll| poll == moment).await;
+        assert!(ended.is_ok(), "busy at moment {moment} of {polls}: {}", ended.unwrap_err());
+        if polls < moment {
+            assert!(moment > 5, "the fence was watched at {moment} moments only");
+            break;
+        }
+    }
+}
+
+#[harness_fixture_test::test(start_paused = true)]
+async fn a_switch_given_up_for_a_busy_gateway_names_it() {
+    let f = old_brain();
+    let sid = f.create();
+    let mut reasons = Vec::new();
+    for from in 1.. {
+        let (ended, _) = fence_while_busy(&f, &sid, from as u64, |poll| poll >= from).await;
+        let Err(reason) = ended else { break };
+        assert!(reason.contains(&format!("session_id={sid} gateway busy")), "busy from moment {from}: {reason}");
+        reasons.push(reason);
+    }
+    assert!(reasons[0].starts_with("pre-drain deadline"), "{reasons:?}");
+    assert!(reasons.last().unwrap().contains("batch rendezvous deadline"), "{reasons:?}");
 }
 
 /// Open a session, send it one message and wait until its turn is parked.

@@ -5,6 +5,7 @@ use super::{
     oauth::{AuthorizationAttempt, CodeExchange},
 };
 use crate::BoxFuture;
+use harness_types::ProviderError;
 use serde::{Deserialize, Serialize};
 use std::{
     fmt,
@@ -54,6 +55,17 @@ pub enum AuthError {
     RefreshUncertain,
     #[error("OAuth returned invalid or expired credentials")]
     InvalidTokens,
+}
+/// A passing problem must not become `AuthRequired`: that marks the account as signed out.
+impl From<AuthError> for ProviderError {
+    fn from(error: AuthError) -> Self {
+        match error {
+            AuthError::Temporary | AuthError::KeyringUnavailable => {
+                Self::Transport { message: error.to_string(), retryable: error == AuthError::Temporary }
+            }
+            _ => Self::AuthRequired { message: format!("{error}; sign in again or explicitly select CPA / API key") },
+        }
+    }
 }
 /// Identity is routing metadata bound to issuer-delivered/imported credentials.
 /// Decoding JWT claims is not signature verification; the upstream validates bearer tokens.
