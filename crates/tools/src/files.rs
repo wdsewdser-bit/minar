@@ -536,6 +536,7 @@ pub fn read_file_with_cancel(
             outline.clear();
             continue;
         };
+        let line = without_bom(total_lines, line);
         let selected =
             if opts.outline_only { is_outline_symbol(line.trim()) } else { (start..=end).contains(&total_lines) };
         if selected {
@@ -623,6 +624,15 @@ pub fn read_file_with_cancel(
         numbered_content,
         outline,
     })
+}
+
+/// A byte order mark says how the file is stored and is no part of its first line; edit and write keep it.
+fn without_bom(line: usize, text: &str) -> &str {
+    if line == 1 {
+        text.strip_prefix('\u{feff}').unwrap_or(text)
+    } else {
+        text
+    }
 }
 
 fn is_outline_symbol(trimmed: &str) -> bool {
@@ -887,7 +897,7 @@ pub fn grep_workspace_with_cancel(
                 if raw.contains(&0) {
                     return Ok(Err("binary file"));
                 }
-                let text = strip_line_ending(text);
+                let text = strip_line_ending(without_bom(line, text));
                 while pending.front().is_some_and(|&i| line - found[i].line > opts.context_lines) {
                     pending.pop_front();
                 }

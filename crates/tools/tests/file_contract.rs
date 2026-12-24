@@ -964,6 +964,28 @@ fn repeated_tool_sessions_and_preflights_reuse_one_internal_device() {
 }
 
 #[test]
+fn a_byte_order_mark_is_kept_in_the_file_but_is_no_part_of_the_first_line() {
+    let fx = TestFixture::new();
+    fx.seed_file("Program.cs", b"\xEF\xBB\xBFusing System;\r\nclass A {}\r\n");
+    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+
+    let read = gw.read("Program.cs", ReadOptions::default()).unwrap();
+    assert_eq!(read.content, "using System;\r\nclass A {}\r\n");
+    assert_eq!(read.numbered_content, "1: using System;\n2: class A {}");
+    assert_eq!(read.blake3, compute_blake3(&fx.read_disk("Program.cs")).0);
+    let hits = gw.grep("^using", GrepOptions::default()).unwrap().matches;
+    assert_eq!((hits.len(), hits[0].text.as_str()), (1, "using System;"));
+
+    // The anchor is what the read has shown.
+    let hunk = EditHunk { start: 1, end: 1, old_anchor: "using System;".into(), new_text: "using System.IO;".into() };
+    let edited = gw.edit("Program.cs", vec![hunk], &read.rev_short).unwrap();
+    assert_eq!(fx.read_disk("Program.cs"), b"\xEF\xBB\xBFusing System.IO;\r\nclass A {}\r\n");
+    let opts = WriteOptions { expected_rev: Some(edited.after_rev_short), force: false };
+    gw.write("Program.cs", &read.content, opts).unwrap();
+    assert_eq!(fx.read_disk("Program.cs"), b"\xEF\xBB\xBFusing System;\r\nclass A {}\r\n");
+}
+
+#[test]
 fn two_phase_journal_persists_prepared_uncertain_preflight_event_and_rolls_back_on_store_failure() {
     // Part A + C: prepared phase persisted before disk write; post-write store failure triggers rollback.
     let fx = TestFixture::new();
