@@ -13,6 +13,7 @@ import { AgentAvatar } from "./AgentAvatar.tsx";
 import { ChatImageThumbs } from "./ChatImagePreview.tsx";
 import { Tabs } from "./components/Choices.tsx";
 import { LoadError } from "./components/LoadError.tsx";
+import type { ChildTab } from "./features/subagents/childScroll.ts";
 import { LedgerTasks } from "./Ledger.tsx";
 import { buildLedgerModel } from "./ledgerView.ts";
 import { errorText } from "./lib/errors.ts";
@@ -34,35 +35,7 @@ import type { DurableEvent, SubagentItem, TeamBoard, TeamUsageBucket, TeamUsageT
 import { Icon } from "./ui.tsx";
 import { ledgerTaskActive } from "./uiCore.ts";
 
-export type ChildTab = "log" | "ledger";
-
-/** 详情视图自己的滚动容器 / The detail view's own scroll container. */
-export function childScroller() {
-  return typeof document === "undefined" ? null : document.querySelector<HTMLElement>("[data-agent-scroll]");
-}
-
-export function childNearBottom(el: HTMLElement | null) {
-  return !!el && el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-}
-
-// Measure before rendering incoming rows, not after the scroll range has changed.
-export function followChildSessionEvents(
-  update: () => void,
-  isCurrentLog: () => boolean,
-  scrollBottom: () => void,
-  showLatest: () => void,
-) {
-  const nearBottom = childNearBottom(childScroller());
-  update();
-  if (!isCurrentLog()) return;
-  if (nearBottom)
-    requestAnimationFrame(() => {
-      if (isCurrentLog()) scrollBottom();
-    });
-  else showLatest();
-}
-
-export const subagentKey = (item: SubagentItem) => item.child_id || item.call_id || "";
+const subagentKey = (item: SubagentItem) => item.child_id || item.call_id || "";
 
 const modelText = (item: SubagentItem) => [item.tier, item.actual_model ?? item.model].filter(Boolean).join(" · ");
 const triggerTag = (item: SubagentItem) => (item.automatic ? (item.trigger === "prefetch" ? "预取" : "防滑坡") : "");

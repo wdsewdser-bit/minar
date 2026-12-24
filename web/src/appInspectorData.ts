@@ -1,6 +1,8 @@
 import { createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
 import type { SafeRpc } from "./appRpc.ts";
 import { extractDiffFilesFromEvents } from "./diffFiles.ts";
+import { jobsFromEvents } from "./features/inspector/jobs.ts";
+import type { NoteDraft } from "./features/inspector/LedgerTab.tsx";
 import { createBusy } from "./lib/busy.ts";
 import { createPoll } from "./poll.ts";
 import type { Can } from "./rpc/can.ts";
@@ -8,8 +10,7 @@ import { readError } from "./rpc/can.ts";
 import type { RpcArgs } from "./rpc/methods.ts";
 import type { HarnessRpcClient } from "./rpcCore.ts";
 import type { DurableEvent, SessionView } from "./types.ts";
-import { fallbackJobsFromEvents } from "./workbenchRpc.ts";
-import type { DaemonRecord, JobRecord, WorkbenchTab } from "./workbenchTypes.ts";
+import type { DaemonRecord, DiffFileSummary, JobRecord, WorkbenchTab } from "./workbenchTypes.ts";
 
 const DAEMON_FEEDBACK = { start: "已启动", stop: "已停止", restart: "已重启" };
 
@@ -46,10 +47,25 @@ export function createInspectorData(opts: {
     return { count: diffFiles().length, add, del };
   });
 
+  // What the tabs keep while another one is open or the inspector is closed.
+  const [chosenFile, selectDiffFile] = createSignal("");
+  /** The file on show: the chosen one, else the one that was there before, else the first. */
+  const activeDiffFile = createMemo<DiffFileSummary | undefined>((shown) => {
+    const find = (path?: string) => diffFiles().find((file) => file.path === path);
+    return find(chosenFile()) ?? find(shown?.path) ?? diffFiles()[0];
+  });
+  const [noteDraft, setNoteDraft] = createSignal<NoteDraft>({
+    open: false,
+    kind: "constraint",
+    text: "",
+    pinned: true,
+  });
+  const changeNoteDraft = (change: Partial<NoteDraft>) => setNoteDraft((draft) => ({ ...draft, ...change }));
+
   const jobs = createMemo<JobRecord[]>(() => {
     const rpcJobs = serverJobs();
     if (rpcJobs !== null) return rpcJobs;
-    return fallbackJobsFromEvents(opts.activeEvents());
+    return jobsFromEvents(opts.activeEvents());
   });
 
   // The session object changes with every event; only another session is a reason to ask again.
@@ -142,12 +158,18 @@ export function createInspectorData(opts: {
     opts.setActionFeedback(done);
     return true;
   };
-  const addLedgerNote = (kind: string, content: string, is_pinned = false) =>
-    updateLedger(
+  const saveNoteDraft = async () => {
+    const { kind, text, pinned } = noteDraft();
+    const content = text.trim();
+    if (!content) return;
+    const saved = await updateLedger(
       "ledger:add",
-      { action: "upsert", kind, status: "active", content: content.trim(), is_pinned },
+      { action: "upsert", kind, status: "active", content, is_pinned: pinned },
       "已添加跨换窗账本记录",
     );
+    // What was typed meanwhile is a new note.
+    if (saved && noteDraft().text === text) changeNoteDraft({ text: "", open: false });
+  };
 
   const ledgerNoteActions = () =>
     opts.can("ledger.update")
@@ -163,6 +185,10 @@ export function createInspectorData(opts: {
   return {
     diffFiles,
     totalDiffStats,
+    activeDiffFile,
+    selectDiffFile,
+    noteDraft,
+    changeNoteDraft,
     jobs,
     daemons,
     daemonLogs,
@@ -173,7 +199,7 @@ export function createInspectorData(opts: {
     refreshJobsAndDaemons,
     cancelJob,
     controlDaemon,
-    addLedgerNote,
+    saveNoteDraft,
     ledgerNoteActions,
   };
 }

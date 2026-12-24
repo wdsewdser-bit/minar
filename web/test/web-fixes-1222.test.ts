@@ -22,7 +22,8 @@ const { useComposerSubmit, UNCONFIRMED_SEND_HINT } = await load("/src/hooks/useC
 const { createInspectorData } = await load("/src/appInspectorData.ts");
 const { Markdown } = await load("/src/Markdown.tsx");
 const { ApprovalCards } = await load("/src/Composer.tsx");
-const { WorkbenchInspector } = await load("/src/WorkbenchInspector.tsx");
+const { ContextTab } = await load("/src/features/inspector/ContextTab.tsx");
+const { DiffTab } = await load("/src/features/inspector/DiffTab.tsx");
 const { FeaturesSection } = await load("/src/settings/FeaturesSection.tsx");
 const { CommandPalette } = await load("/src/CommandPalette.tsx");
 const { SessionPanel } = await load("/src/Sidebar.tsx");
@@ -711,31 +712,16 @@ test("a suggested rule travels from the request to the reply unchanged", async (
   });
 });
 
-const inspector = (props: object) => {
-  const noop = () => {};
-  const mounted = mountWith(nodes, WorkbenchInspector, {
-    open: true,
-    tab: "context",
-    onTab: noop,
-    onClose: noop,
-    ready: true,
+const contextTab = (props: object) => {
+  const mounted = mountWith(nodes, ContextTab, {
     session: null,
-    diffFiles: [],
+    changedFiles: 0,
     contextUsage: null,
     currentWindow: { number: 3, fromStart: true },
     cacheState: { status: "unknown", remainingMs: null, detailLabel: "—", shortLabel: "—", tone: "muted" },
     turnRunning: false,
     handoffUrgePercent: 65,
     handoffForcePercent: 75,
-    revertPreviewAvailable: true,
-    jobs: [],
-    daemons: [],
-    daemonLogs: null,
-    autoCount: 0,
-    ledgerCount: 0,
-    subagentCount: 0,
-    runningSubagents: 0,
-    busyAction: "",
     ...props,
   });
   return { ...mounted, text: textOf(mounted.root) };
@@ -743,7 +729,7 @@ const inspector = (props: object) => {
 
 test("B9. the context tab shows the real total and counts, never an invented split", () => {
   const session = { session_id: "s1", ledgerNotes: [{}, {}], messages: [{}, {}, {}], checkpoints: [] };
-  const known = inspector({
+  const known = contextTab({
     session,
     contextUsage: {
       context_tokens: 100_000,
@@ -759,7 +745,7 @@ test("B9. the context tab shows the real total and counts, never an invented spl
   assert.doesNotMatch(known.text, /系统指令与工具/);
   assert.equal(findAll(known.root, (node) => node.props.class === "ctx-stack-bar").length, 0);
   known.dispose();
-  const unknown = inspector({ session });
+  const unknown = contextTab({ session });
   assert.doesNotMatch(unknown.text, /256k/, "an unknown window is not shown as 256k");
   unknown.dispose();
 });
@@ -797,7 +783,12 @@ test("B11. one threshold on its own is saved; only an inverted pair is refused",
 test("B12. the revert badge follows real checkpoints and server support", () => {
   const session = (checkpoints: string[]) => ({ session_id: "s1", ledgerNotes: [], messages: [], checkpoints });
   const badge = (props: object) => {
-    const { root, dispose } = inspector({ tab: "diff", ...props });
+    const { root, dispose } = mountWith(nodes, DiffTab, {
+      files: [],
+      onSelect: () => {},
+      revertPreviewAvailable: true,
+      ...props,
+    });
     const card = findAll(root, (node) => node.props.class === "panel-card" && textOf(node).startsWith("三向回退"))[0];
     const found = findAll(card, (node) => String(node.props.class).startsWith("micro-badge"))[0];
     dispose();
@@ -1071,7 +1062,7 @@ test("C19. an event reaches only the tool card it belongs to, and that card stil
   }
 });
 
-test("C20. the first download leaves the settings page out", async () => {
+test("C20. the first download leaves out what is opened later", async () => {
   const eager = new Set<string>();
   const visit = async (url: string) => {
     if (eager.has(url)) return;
@@ -1081,8 +1072,9 @@ test("C20. the first download leaves the settings page out", async () => {
   };
   await visit("/src/App.tsx");
   assert.ok(eager.has("/src/Sidebar.tsx") && eager.has("/src/turnCore.ts"), "the walk follows static imports");
+  const later = ["Settings", "InspectorContent", "SubagentPanel", "Ledger", "AutomationList", "RunReceipt"];
   assert.deepEqual(
-    [...eager].filter((url) => /Settings\.tsx$/.test(url)),
+    [...eager].filter((url) => later.some((name) => url.endsWith(`/${name}.tsx`))),
     [],
   );
 });

@@ -4,11 +4,13 @@ import { ApprovalInbox } from "../ApprovalInbox.tsx";
 import { CommandPalette } from "../CommandPalette.tsx";
 import { ConfirmHost } from "../components/ConfirmDialog.tsx";
 import { HistorySearchDialog } from "../HistorySearch.tsx";
-import { RunReceiptDialog } from "../RunReceipt.tsx";
+import { createLazyPage, LazyDialog } from "../LazyPage.tsx";
 import { Icon } from "../ui.tsx";
 import { commandItems } from "./commands.ts";
 import { useApp } from "./context.ts";
 import { StopButton } from "./StopButton.tsx";
+
+const receiptDialog = createLazyPage(() => import("../RunReceipt.tsx"));
 
 /** Dialogs and layers over the page. */
 export function Overlays() {
@@ -47,12 +49,16 @@ export function Overlays() {
       </Show>
       <Show when={shownReceipt()} keyed>
         {(shown) => (
-          <RunReceiptDialog
-            sessionId={shown.sessionId}
-            runId={shown.runId}
-            client={client}
-            onClose={() => setShownReceipt(undefined)}
-          />
+          <LazyDialog name="本轮用量明细" page={receiptDialog} onClose={() => setShownReceipt(undefined)}>
+            {({ RunReceiptDialog }) => (
+              <RunReceiptDialog
+                sessionId={shown.sessionId}
+                runId={shown.runId}
+                client={client}
+                onClose={() => setShownReceipt(undefined)}
+              />
+            )}
+          </LazyDialog>
         )}
       </Show>
       <Show when={approvalInboxOpen()}>

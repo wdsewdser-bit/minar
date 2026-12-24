@@ -4,6 +4,7 @@ import type { SafeRpc } from "../appRpc.ts";
 import { errorText } from "../lib/errors.ts";
 import { omitKey } from "../record.ts";
 import { type HarnessRpcClient, RpcError } from "../rpc.tsx";
+import type { ListMemory } from "../SubagentPanel.tsx";
 import {
   buildChildSessionView,
   mergeSubagentItems,
@@ -37,6 +38,8 @@ export function useSubagentSync(opts: {
   const [subagentListLoading, setSubagentListLoading] = createSignal(false);
   const [subagentListErrors, setSubagentListErrors] = createSignal<Record<string, string>>({});
   const [subagentDoneOpen, setSubagentDoneOpen] = createSignal<boolean | null>(null);
+  /** Where the list was left; it changes on every scroll event, so it is no signal. */
+  const listMemory: ListMemory = { sessionId: "", scrollTop: 0 };
   const [subagentListNow, setSubagentListNow] = createSignal(Date.now());
 
   const subagentRefreshGate = new SubagentRefreshGate();
@@ -170,6 +173,7 @@ export function useSubagentSync(opts: {
     setSubagentCountsBySession,
     subagentListLoading,
     subagentListErrors,
+    listMemory,
     subagentDoneOpen,
     setSubagentDoneOpen,
     subagentListNow,

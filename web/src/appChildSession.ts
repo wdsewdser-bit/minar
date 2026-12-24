@@ -1,9 +1,14 @@
 import { createEffect, createSignal, onCleanup } from "solid-js";
 import type { SafeRpc } from "./appRpc.ts";
+import {
+  type ChildTab,
+  childNearBottom,
+  childScroller,
+  followChildSessionEvents,
+} from "./features/subagents/childScroll.ts";
 import { errorText } from "./lib/errors.ts";
 import { openHistoryLayer } from "./modalStack.ts";
 import { type HarnessRpcClient, readSessionEventsNewestFirst, readSessionEventsSince } from "./rpc.tsx";
-import { type ChildTab, childNearBottom, childScroller, followChildSessionEvents } from "./SubagentPanel.tsx";
 import {
   buildChildSessionView,
   type ChildViewState,

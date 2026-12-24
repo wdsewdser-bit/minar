@@ -5,7 +5,7 @@ import { button, findAll, type MountedNode, mountServer, mountWith, stubPage, te
 const { load, nodes } = await mountServer();
 const { createRoot, createSignal } = await load("solid-js");
 const { createInspectorData } = await load("/src/appInspectorData.ts");
-const { WorkbenchInspector } = await load("/src/WorkbenchInspector.tsx");
+const { JobsTab } = await load("/src/features/inspector/JobsTab.tsx");
 const { createSafeRpc } = await load("/src/appRpc.ts");
 
 const settle = async () => {
@@ -113,34 +113,20 @@ test("the badge follows the events of the session after the jobs tab is left", a
   assert.equal(server.asked, 1, "an action that ends after the tab was left does not start the polling again");
 });
 
-function inspector(t: TestContext, props: object) {
+function jobsPanel(t: TestContext, props: object) {
   const onEnd = disposeFirst(t);
   stubPage(t);
   const noop = () => {};
   const defaults = {
-    open: true,
-    tab: "jobs",
-    onTab: noop,
-    onClose: noop,
     ready: true,
-    session: null,
-    diffFiles: [],
-    contextUsage: null,
-    currentWindow: { number: 1, fromStart: true },
-    handoffUrgePercent: 65,
-    handoffForcePercent: 75,
     daemonLogs: null,
-    autoCount: 0,
-    ledgerCount: 0,
-    subagentCount: 0,
-    runningSubagents: 0,
     busyAction: "",
-    canCancelJob: true,
-    canControlDaemon: true,
+    onCancelJob: noop,
+    onControlDaemon: noop,
   };
   // A spread would read the getters of the props once and end their updates.
   const live = Object.defineProperties(defaults, Object.getOwnPropertyDescriptors(props));
-  const mounted = mountWith(nodes, WorkbenchInspector, live);
+  const mounted = mountWith(nodes, JobsTab, live);
   onEnd(mounted.dispose);
   return mounted.root;
 }
@@ -154,7 +140,7 @@ test("a fresh list keeps the rows on the page, so a focused button stays focused
     { job_id: "j2", kind: "bash", state: "running" },
   ]);
   const [daemons, setDaemons] = createSignal([{ daemon_id: "web", cmd: "npm run dev", state: "running", port: 5173 }]);
-  const root = inspector(t, {
+  const root = jobsPanel(t, {
     get jobs() {
       return jobs();
     },
@@ -181,9 +167,90 @@ test("a fresh list keeps the rows on the page, so a focused button stays focused
 
 test("the badge of a daemon has the colour of its state", (t) => {
   const daemon = (state: string) => ({ daemon_id: state, cmd: "node server.mjs", state });
-  const root = inspector(t, { jobs: [], daemons: ["running", "failed", "stopped"].map(daemon) });
+  const root = jobsPanel(t, { jobs: [], daemons: ["running", "failed", "stopped"].map(daemon) });
   assert.deepEqual(
     [/运行中/, /失败/, /已停止/].map((state) => badge(root, state).props.class.trim()),
     ["micro-badge ok", "micro-badge warn", "micro-badge"],
   );
+});
+
+/** Inspector data whose events a test changes and whose saves it ends. */
+function keptState(t: TestContext) {
+  const [events, setEvents] = createSignal([] as object[]);
+  const saves: Array<{ params: any; end: (error?: Error) => void }> = [];
+  const { data, dispose } = createRoot((dispose: () => void) => ({
+    dispose,
+    data: createInspectorData({
+      client: {
+        mutate: (_method: string, params: object) =>
+          new Promise((resolve, reject) => {
+            saves.push({ params, end: (error) => (error ? reject(error) : resolve({})) });
+          }),
+      },
+      safeRpc: createSafeRpc(() => {}),
+      ready: () => true,
+      inspectorOpen: () => false,
+      inspectorTab: () => "ledger",
+      activeSession: () => ({ session_id: "s1" }),
+      activeEvents: events,
+      can: () => true,
+      setActionFeedback: () => {},
+    }),
+  }));
+  t.after(dispose);
+  let seq = 0;
+  const changed = (path: string) => ({
+    seq: String(++seq),
+    type: "file.change",
+    data: { change_id: `c${seq}`, path, path_key: path, phase: "applied", lines_added: 1, lines_removed: 0 },
+  });
+  return { data, setEvents, saves, changed };
+}
+
+test("the file on show in the changes stays while the list grows, and a chosen one comes back with its session", (t) => {
+  const { data, setEvents, changed } = keptState(t);
+  const shown = () => data.activeDiffFile()?.path;
+  assert.equal(shown(), undefined);
+  const [b, a, c] = ["b.ts", "a.ts", "c.ts"].map(changed);
+  setEvents([b]);
+  assert.equal(shown(), "b.ts");
+  setEvents([b, a, c]);
+  assert.equal(shown(), "b.ts");
+  data.selectDiffFile("c.ts");
+  assert.equal(shown(), "c.ts");
+  setEvents([a]);
+  assert.equal(shown(), "a.ts");
+  setEvents([a, b, c]);
+  assert.equal(shown(), "c.ts");
+});
+
+test("a new note leaves the form only when it is saved, and never takes later typing with it", async (t) => {
+  const { data, saves } = keptState(t);
+  data.changeNoteDraft({ open: true, text: "  \n" });
+  await data.saveNoteDraft();
+  assert.equal(saves.length, 0, "an empty note is not sent");
+  data.changeNoteDraft({ kind: "decision", text: " keep the API " });
+  const save = async (error?: Error) => {
+    const done = data.saveNoteDraft();
+    saves.at(-1)!.end(error);
+    await done;
+  };
+  await save(new Error("offline"));
+  assert.deepEqual(data.noteDraft(), { open: true, kind: "decision", text: " keep the API ", pinned: true });
+  await save();
+  assert.deepEqual(saves.at(-1)!.params, {
+    session_id: "s1",
+    action: "upsert",
+    kind: "decision",
+    status: "active",
+    content: "keep the API",
+    is_pinned: true,
+  });
+  assert.deepEqual(data.noteDraft(), { open: false, kind: "decision", text: "", pinned: true });
+  data.changeNoteDraft({ open: true, text: "first" });
+  const saving = data.saveNoteDraft();
+  data.changeNoteDraft({ text: "second" });
+  saves.at(-1)!.end();
+  await saving;
+  assert.deepEqual(data.noteDraft(), { open: true, kind: "decision", text: "second", pinned: true });
 });

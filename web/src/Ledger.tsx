@@ -537,7 +537,9 @@ export function LedgerPanel(props: {
   const current = () =>
     props.tower && props.session && props.tower.sessionId === props.session.session_id ? props.tower : null;
   const digest = createMemo(() => towerDigest(current()?.raw));
-  const model = createMemo(() => buildLedgerModel(ledgerItems(props.session?.ledgerNotes ?? [])));
+  // The session object is new with every event; its notes are not.
+  const notes = createMemo(() => props.session?.ledgerNotes);
+  const model = createMemo(() => buildLedgerModel(ledgerItems(notes() ?? [])));
   const prefix = () => "ledger:" + (props.session?.session_id ?? "");
   const pin: PinControl = {
     get disabled() {
@@ -546,33 +548,25 @@ export function LedgerPanel(props: {
     toggle: (id, pinned) => props.onTogglePin("note", id, pinned),
   };
   const blocked = () => model().open.filter((card) => card.status === "blocked").length;
-  const messageLabelById = createMemo(() => {
-    const map = new Map<string, string>();
-    for (const m of props.session?.messages ?? []) {
-      if (m.text) map.set(m.message_id, (m.role === "user" ? "你：" : "助手：") + m.text.replace(/\s+/g, " ").trim());
-    }
-    return map;
-  });
-  const noteLabelById = createMemo(() => {
-    const map = new Map<string, string>();
-    const cur = model();
-    for (const card of [...cur.open, ...cur.closed]) {
-      for (const r of [card.latest, ...card.history]) {
-        if (r.noteId) map.set(r.noteId, card.title + "：" + recordLine(r));
-      }
-    }
-    for (const r of cur.loose) {
-      if (r.noteId) map.set(r.noteId, recordLine(r));
-    }
-    return map;
-  });
-  /** 钉住项尽量显示内容而不是内部编号（O(1) 索引查询） / Show what was pinned rather than its internal id. */
-  const pinnedText = (item: PinnedItem) => {
-    if (item.label) return item.label;
-    if (item.target_kind === "message") return messageLabelById().get(item.target_id) ?? item.target_id;
-    if (item.target_kind === "note") return noteLabelById().get(item.target_id) ?? item.target_id;
-    return item.target_id;
+  const messageLabel = (id: string) => {
+    const message = props.session?.messages.find((m) => m.message_id === id);
+    return message?.text && (message.role === "user" ? "你：" : "助手：") + message.text.replace(/\s+/g, " ").trim();
   };
+  const noteLabel = (id: string) => {
+    const { open, closed, loose } = model();
+    for (const card of [...open, ...closed]) {
+      const record = [card.latest, ...card.history].find((r) => r.noteId === id);
+      if (record) return card.title + "：" + recordLine(record);
+    }
+    const record = loose.find((r) => r.noteId === id);
+    return record && recordLine(record);
+  };
+  /** What was pinned rather than its internal id. */
+  const pinnedText = (item: PinnedItem) =>
+    item.label ||
+    (item.target_kind === "message" && messageLabel(item.target_id)) ||
+    (item.target_kind === "note" && noteLabel(item.target_id)) ||
+    item.target_id;
   return (
     <div class="ledger">
       <Show
