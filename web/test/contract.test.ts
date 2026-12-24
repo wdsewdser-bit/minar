@@ -11,7 +11,7 @@ import {
 } from "../src/rpcCore.ts";
 import { applyPreset, buildTierSetParams, detectPreset, updateTierBinding } from "../src/settingsCore.ts";
 import { backendNotices, backgroundJobsFromEvents, createInitialState, reduceState } from "../src/stateCore.ts";
-import { eventsByTurn, turnFlow, turnUsageByRun } from "../src/turnCore.ts";
+import { getSessionTimelineProjection, turnFlow } from "../src/turnCore.ts";
 import type { DurableEvent, InitializeResult } from "../src/types.ts";
 import { randomUuid } from "../src/uuid.ts";
 
@@ -116,14 +116,14 @@ test("1. reducer deduplicates events, sorts by BigInt gseq, and transitions live
   assert.equal(sess.events[1].gseq, "9007199254740995");
   assert.ok(sess.liveBlocks["msg-1"]);
 
-  // Stream delta updates live block
+  // Live output updates the live block
   state = reduceState(state, {
-    type: "stream.delta",
-    delta: { session_id: "sess-1", message_id: "msg-1", rev: "1", delta: "Hello " },
+    type: "stream.snapshot",
+    block: { session_id: "sess-1", message_id: "msg-1", rev: "1", text: "Hello " },
   });
   state = reduceState(state, {
-    type: "stream.delta",
-    delta: { session_id: "sess-1", message_id: "msg-1", rev: "2", delta: "World" },
+    type: "stream.snapshot",
+    block: { session_id: "sess-1", message_id: "msg-1", rev: "2", text: "Hello World" },
   });
   assert.equal(state.sessions["sess-1"].liveBlocks["msg-1"].text, "Hello World");
 
@@ -388,13 +388,11 @@ test("4. repeated click on same mutation sends only one command with one idempot
   // Click twice rapidly on the same mutation
   const p1 = client.mutate("turn.send", {
     session_id: "sess-1",
-    expected_seq: "1",
     content: [{ type: "text", text: "hi" }],
     delivery: "queue",
   });
   const p2 = client.mutate("turn.send", {
     session_id: "sess-1",
-    expected_seq: "1",
     content: [{ type: "text", text: "hi" }],
     delivery: "queue",
   });
@@ -689,8 +687,8 @@ test("compact replay restores final bodies and preserves timeline, jobs, ledger,
       context: session.contextUsage,
       undo: undoableRevert(session.events),
       panel,
-      flow: turnFlow(eventsByTurn(session.events).get("u") ?? []),
-      usage: turnUsageByRun(session.events),
+      flow: turnFlow(getSessionTimelineProjection(session.events).byOwner.get("u") ?? []),
+      usage: getSessionTimelineProjection(session.events).turnUsages,
     };
   };
   const reference = run(full);
@@ -930,47 +928,6 @@ test("9. log_epoch change skips resume and goes directly to baseline", async () 
   });
   await subP;
   client.disconnect();
-});
-
-test("10. late stream.delta, stream.snapshot, message.started after finalized do not resurrect live block, and old rev is ignored", () => {
-  let state = createInitialState();
-  state = reduceState(state, {
-    type: "event.received",
-    event: makeEvent("1", "1", "message.started", { message_id: "m1", role: "assistant" }),
-  });
-  state = reduceState(state, {
-    type: "stream.delta",
-    delta: { session_id: "sess-1", message_id: "m1", rev: "5", delta: "Final text" },
-  });
-  // Old rev delta ignored
-  state = reduceState(state, {
-    type: "stream.delta",
-    delta: { session_id: "sess-1", message_id: "m1", rev: "3", text: "Stale text" },
-  });
-  assert.equal(state.sessions["sess-1"].liveBlocks.m1.text, "Final text");
-
-  // Finalize
-  state = reduceState(state, {
-    type: "event.received",
-    event: makeEvent("2", "2", "message.finalized", { message_id: "m1", role: "assistant" }),
-  });
-  assert.equal(state.sessions["sess-1"].liveBlocks.m1, undefined);
-
-  // Late delta, snapshot, and message.started must NOT resurrect
-  state = reduceState(state, {
-    type: "stream.delta",
-    delta: { session_id: "sess-1", message_id: "m1", rev: "6", delta: "Zombie" },
-  });
-  state = reduceState(state, {
-    type: "stream.snapshot",
-    block: { session_id: "sess-1", message_id: "m1", rev: "6", text: "Zombie" },
-  });
-  state = reduceState(state, {
-    type: "event.received",
-    event: makeEvent("3", "3", "message.started", { message_id: "m1", role: "assistant" }),
-  });
-  assert.equal(state.sessions["sess-1"].liveBlocks.m1, undefined);
-  assert.equal(state.sessions["sess-1"].messages[0].text, "Final text");
 });
 
 test("11. disconnect mid-resume does not advance appliedCursor", async () => {
@@ -1301,7 +1258,7 @@ test("opening an archive pages read-only history without sending a subscription"
       history.map((event) => event.seq),
       ["1", "2"],
     );
-    assert.deepEqual(client.getSubscribedSessions(), []);
+    assert.ok(!ws.sent.some((sent) => JSON.parse(sent).method === "event.subscribe"));
   } finally {
     client.disconnect();
   }
@@ -1354,13 +1311,9 @@ test("14. composer input is preserved when turn.send fails and cleared on succes
   let draft = "hello world";
 
   // Failure preserves draft
-  const failP = sendComposerDraft(
-    client,
-    { session_id: "sess-1", expected_seq: "0", text: draft, delivery: "queue" },
-    () => {
-      draft = "";
-    },
-  );
+  const failP = sendComposerDraft(client, { session_id: "sess-1", text: draft, delivery: "queue" }, () => {
+    draft = "";
+  });
   const req1 = JSON.parse(ws.sent[1]);
   ws.receiveJson({
     jsonrpc: "2.0",
@@ -1375,20 +1328,14 @@ test("14. composer input is preserved when turn.send fails and cleared on succes
     client,
     {
       session_id: "sess-1",
-      expected_seq: "0",
       text: draft,
       delivery: "queue",
-      tier_override: "high",
-      model_override: "claude-bridge/claude-haiku-5-5",
     },
     () => {
       draft = "";
     },
   );
   const req2 = JSON.parse(ws.sent[2]);
-  assert.equal(req2.params.tier_override, "high");
-  assert.equal(req2.params.model_override, "claude-bridge/claude-haiku-5-5");
-  assert.equal("tier_override" in req1.params, false);
   ws.receiveJson({
     jsonrpc: "2.0",
     id: req2.id,
@@ -1682,7 +1629,7 @@ test("rewind squash keeps a human input that interrupted an automatic wake", () 
     assert.equal(session.messages[0].text, "New request");
     assert.equal(session.messages[0].attachmentDelivery, "files");
     assert.deepEqual(
-      turnFlow(eventsByTurn(session.events).get("human") ?? []).map((part) => part.kind),
+      turnFlow(getSessionTimelineProjection(session.events).byOwner.get("human") ?? []).map((part) => part.kind),
       ["text"],
     );
   }
@@ -1775,7 +1722,7 @@ test("rewind squash keeps a notification whose run produced tool calls and text"
     );
     assert.equal(session.messages[0].role, "system_notification", name);
     assert.deepEqual(
-      turnFlow(eventsByTurn(session.events).get("wake") ?? []).map((part) => part.kind),
+      turnFlow(getSessionTimelineProjection(session.events).byOwner.get("wake") ?? []).map((part) => part.kind),
       ["text", "tool"],
       name,
     );
@@ -2033,7 +1980,6 @@ test("22. plain-http LAN without crypto.randomUUID still constructs, sends and a
 
     const sendPromise = client.mutate("turn.send", {
       session_id: "s-1",
-      expected_seq: "0",
       content: [{ type: "text", text: "hi" }],
       delivery: "queue",
     });

@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use harness_types::backend::{BackendCommand, RequestCapabilities, SquashStrategy};
 use harness_types::errors::{RejectionCode, RejectionError};
-use harness_types::events::{Block, Message, NoteTag, Provenance, Role};
+use harness_types::events::{Block, Message, NoteTag, PreflightCompileStatus, Provenance, Role};
 use harness_types::features::HarnessFeatures;
 use harness_types::ids::{CheckpointId, MessageId};
 use serde::{Deserialize, Serialize};
@@ -47,6 +47,17 @@ pub enum PreflightGateStatus {
     Failed { diagnostics: Vec<String> },
     /// 编译器超时：标记为 skipped 并放行折叠 / Compiler timeout: mark skipped and allow squash.
     SkippedTimeout,
+}
+
+impl From<Option<PreflightCompileStatus>> for PreflightGateStatus {
+    fn from(status: Option<PreflightCompileStatus>) -> Self {
+        match status {
+            None => Self::NotRun,
+            Some(PreflightCompileStatus::Passed) => Self::Passed,
+            Some(PreflightCompileStatus::Failed) => Self::Failed { diagnostics: Vec::new() },
+            Some(PreflightCompileStatus::Skipped) => Self::SkippedTimeout,
+        }
+    }
 }
 
 /// 单个文件的 BLAKE3 快照变更摘要 / Per-file BLAKE3 snapshot diff summary.
@@ -180,7 +191,8 @@ pub fn assemble_rewind_squash(input: &RewindSquashInput) -> SquashOutcome {
         SquashStrategy::NativeArrayRewind | SquashStrategy::MicroWindowRebuild => None,
     };
 
-    let normalized_msgs: Vec<Message> = input.window_messages.iter().map(normalize_message).collect();
+    let mut normalized_msgs = input.window_messages.clone();
+    normalized_msgs.iter_mut().for_each(normalize_message);
 
     // 4. 先计算不割裂尾部 ToolUse/ToolResult 配对的后置边界，再计算前置边界，确保 SystemSquash 绝不插在配对中间
     // 4. Compute pairing-safe suffix cut first, then prefix cut, so SystemSquash never splits ToolUse/ToolResult.

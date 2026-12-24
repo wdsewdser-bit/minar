@@ -1,16 +1,37 @@
 # The managed brain exposes an instance id, not an arbitrary filesystem path.
 function Get-WebOnlyHealth($Owner) {
     $brain = Get-Process -Id $Owner.brain_id -ErrorAction Stop
-    $health = Wait-HarnessHealth ([pscustomobject]@{process=$brain; stderr='the managed keeper log'}) $Port 10 $Owner.descriptor.commit
+    $health = Wait-HarnessHealth ([pscustomobject]@{process=$brain; stderr='the managed keeper log'}) $Port 10 (Get-HarnessBuildId $Owner.descriptor)
     if (!$health.PSObject.Properties['frontend_overlay_id'] -or $health.frontend_overlay_id -cnotmatch '^[0-9a-f]{32}$') {
         throw 'Running brain does not support -WebOnly; fully deploy a release with WebOnly support first'
     }
     return $health
 }
+# Commits with the same tree for web/ have the same frontend. $null for an unknown commit.
+function Get-WebTreeHash([string]$Commit) {
+    if ($Commit -cnotmatch '^[0-9a-f]{40}$') { return $null }
+    $oldEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $tree = & git -C $Repo rev-parse --verify --quiet "${Commit}:web" 2>$null
+        if ($LASTEXITCODE -ne 0) { return $null }
+    } finally {
+        $ErrorActionPreference = $oldEap
+    }
+    $tree = "$($tree | Select-Object -Last 1)".Trim()
+    if ($tree -cmatch '^[0-9a-f]{40}$') { return $tree }
+    return $null
+}
+# Returns the commit compiled into the page, which is another one when web/ did not change since that
+# build. Never rewrite the marker: /healthz reports it and the page warns if its own commit differs.
 function Assert-WebOnlyBuild([string]$Dist, [string]$Hash) {
     if (!(Test-Path -LiteralPath (Join-Path $Dist 'index.html') -PathType Leaf)) { throw 'Web build is missing index.html' }
-    $marker = Get-Content -Raw -LiteralPath (Join-Path $Dist 'build-info.json') | ConvertFrom-Json
-    if ($marker.web_commit -cne $Hash) { throw "Web build mismatch: expected $Hash, got $($marker.web_commit)" }
+    $built = [string](Get-Content -Raw -LiteralPath (Join-Path $Dist 'build-info.json') | ConvertFrom-Json).web_commit
+    if ($built -cne $Hash) {
+        $tree = Get-WebTreeHash $Hash
+        if (!$tree -or $tree -cne (Get-WebTreeHash $built)) { throw "Web build mismatch: expected $Hash, got $built" }
+    }
+    return $built
 }
 function Add-WebOnlyAssets([string]$Dist, [string]$Root) {
     $source = Join-Path $Dist 'assets'
@@ -128,20 +149,7 @@ function Publish-WebOnly([string]$Hash, $Owner) {
             $dist = Join-Path $scratch 'web/dist'
             $reusedDist = $false
             $webTreeHash = $null
-            if (Test-Path -LiteralPath (Join-Path $webDir 'package-lock.json') -PathType Leaf) {
-                $oldEap = $ErrorActionPreference
-                $ErrorActionPreference = 'Continue'
-                try {
-                    $treeOut = & git -C $Repo rev-parse --verify --quiet "${Hash}:web" 2>$null
-                    $treeExit = $LASTEXITCODE
-                } finally {
-                    $ErrorActionPreference = $oldEap
-                }
-                if ($treeExit -eq 0 -and $treeOut) {
-                    $candidateTree = ($treeOut | Select-Object -Last 1).Trim()
-                    if ($candidateTree -match '^[0-9a-f]{40}$') { $webTreeHash = $candidateTree }
-                }
-            }
+            if (Test-Path -LiteralPath (Join-Path $webDir 'package-lock.json') -PathType Leaf) { $webTreeHash = Get-WebTreeHash $Hash }
             if ($webTreeHash) {
                 $cacheRoot = Get-WebOnlyDepsCacheRoot
                 $entryDir = Join-Path $cacheRoot ("web-dist-" + $webTreeHash.Substring(0,16))
@@ -150,13 +158,8 @@ function Publish-WebOnly([string]$Hash, $Owner) {
                 $markerFile = Join-Path $cachedDist 'build-info.json'
                 if ((Test-Path -LiteralPath $readyMarker -PathType Leaf) -and (Test-Path -LiteralPath $markerFile -PathType Leaf)) {
                     $cachedInfo = Get-Content -Raw -LiteralPath $markerFile | ConvertFrom-Json
-                    if ($cachedInfo.web_commit -and $cachedInfo.web_commit -match '^[0-9a-f]{40}$') {
+                    if ($webTreeHash -ceq (Get-WebTreeHash $cachedInfo.web_commit)) {
                         Copy-Item -LiteralPath $cachedDist -Destination $dist -Recurse -Force
-                        if ($cachedInfo.web_commit -cne $Hash) {
-                            $cachedInfo.web_commit = $Hash
-                            $restamped = $cachedInfo | ConvertTo-Json -Compress -Depth 8
-                            [IO.File]::WriteAllText((Join-Path $dist 'build-info.json'), $restamped, $Utf8)
-                        }
                         Log "Reuse cached web/dist for $Hash (web tree $($webTreeHash.Substring(0,16)))"
                         $reusedDist = $true
                     }
@@ -166,7 +169,7 @@ function Publish-WebOnly([string]$Hash, $Owner) {
                 $linkedModules = Install-WebOnlyCachedModules $webDir
                 Native 'npm.cmd' @('--prefix',$webDir,'run','build')
             }
-            Assert-WebOnlyBuild $dist $Hash
+            $null = Assert-WebOnlyBuild $dist $Hash
             if ($webTreeHash -and !$reusedDist) {
                 $cacheRoot = Get-WebOnlyDepsCacheRoot
                 $null = [IO.Directory]::CreateDirectory($cacheRoot)
@@ -199,15 +202,16 @@ function Publish-WebOnly([string]$Hash, $Owner) {
             if ($LASTEXITCODE -ne 0) { Log "Could not remove temporary worktree: $scratch" }
         }
     }
-    Assert-WebOnlyBuild $published $Hash
+    $built = Assert-WebOnlyBuild $published $Hash
     $current = Get-WebOnlyHealth $Owner
     if ($current.frontend_overlay_id -cne $before.frontend_overlay_id) { throw 'Serving brain changed during build; frontend was not switched' }
     Set-WebOnlyPointer $root $Hash
     $after = Get-WebOnlyHealth $Owner
     if ($after.frontend_overlay_id -cne $before.frontend_overlay_id -or
-        !$after.PSObject.Properties['frontend_commit'] -or $after.frontend_commit -cne $Hash) {
+        !$after.PSObject.Properties['frontend_commit'] -or $after.frontend_commit -cne $built) {
         throw 'Could not verify the new frontend on the original brain'
     }
+    if ($built -cne $Hash) { Log "web/ is the same in $Hash and in $built, which the page reports as its version" }
     Log "Frontend now $Hash at http://127.0.0.1:$Port (brain PID $($Owner.brain_id) unchanged)"
-    [pscustomobject]@{frontend_commit=$Hash; backend_commit=$after.backend_commit; brain_pid=$Owner.brain_id}
+    [pscustomobject]@{frontend_commit=$built; backend_commit=$after.backend_commit; brain_pid=$Owner.brain_id}
 }

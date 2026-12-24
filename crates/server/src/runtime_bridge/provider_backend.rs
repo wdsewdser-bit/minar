@@ -1,6 +1,10 @@
 //! Provider and per-session implementations of the runtime backend.
 
 use super::*;
+use harness_types::backend::StableDeveloperPrefix;
+use harness_types::text::clip_chars;
+use harness_types::{is_agy_kind, is_claude_kind};
+use stored_settings::{machine_features, session_features};
 
 pub(super) fn make_retry_observer(
     dispatcher: Dispatcher,
@@ -27,11 +31,12 @@ pub(super) fn make_retry_observer(
             "{}，正在重试（第 {}/{} 次） / Retrying ({}/{})",
             notice.reason, notice.attempt, notice.max_retries, notice.attempt, notice.max_retries
         );
-        append_observed_event(
+        // Called between two attempts: the notice must not hold up the retry.
+        let queued = persistence::queue_event(
             &dispatcher,
             &session_id,
             "provider.warning",
-            Some(&run_id),
+            &run_id,
             json!({
                 "code": "PROVIDER_RETRYING",
                 "provider_id": provider_id,
@@ -43,12 +48,17 @@ pub(super) fn make_retry_observer(
                 "reason": notice.reason,
                 "message": message,
             }),
-            None,
-            auth::now_ms(),
+            |saved| {
+                if let Err(error) = saved {
+                    eprintln!("could not save a retry notice: {error}");
+                }
+            },
         );
+        if let Err(error) = queued {
+            eprintln!("could not queue a retry notice: {error}");
+        }
     })
 }
-use harness_types::backend::StableDeveloperPrefix;
 
 /// Take only the system/developer text actually present on the prepared API wire.
 pub(super) fn wire_system_prompt(payload: &Value) -> Option<String> {
@@ -57,50 +67,44 @@ pub(super) fn wire_system_prompt(payload: &Value) -> Option<String> {
 
 /// Global single-switch lookup for universal automatic mistake notes (`scope = 'machine'`).
 fn machine_mistake_notes_enabled(store: &Store) -> bool {
-    store
-        .read_with(|db| {
-            use rusqlite::OptionalExtension;
-            let raw: Option<String> = db
-                .query_row(
-                    "SELECT json_extract(body_json, '$.features') FROM config_entry WHERE scope='machine' AND owner_id='default'",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            Ok(raw
-                .and_then(|j| serde_json::from_str::<HarnessFeatures>(&j).ok())
-                .is_some_and(|f| f.enable_mistake_notes))
-        })
-        .unwrap_or(false)
+    machine_features(store).ok().flatten().is_some_and(|f| f.enable_mistake_notes)
 }
 
-pub(super) fn record_wire_system_prompt(
+/// Save the system prompt that a request carried, unless the last saved one is the same.
+async fn record_wire_system_prompt(
     store: &Store,
     dispatcher: &Dispatcher,
     session: &str,
     run: &str,
     step: &str,
-    prompt: &str,
-) -> Result<()> {
-    let hash = harness_types::BlobRef::from_bytes(prompt.as_bytes(), "text/plain").blake3;
-    let previous: Option<String> = store.read_with(|db| {
-        use rusqlite::OptionalExtension;
-        Ok(db.query_row("SELECT json_extract(payload_json,'$.prompt_hash') FROM event WHERE stream_id=?1 AND type='system.prompt' ORDER BY seq DESC LIMIT 1", [session], |r| r.get(0)).optional()?)
-    })?;
-    if previous.as_deref() == Some(hash.as_str()) {
-        return Ok(());
-    }
-    let blob = store.put_blob(prompt.as_bytes(), "text/plain")?;
-    append_internal_event(
-        dispatcher,
-        session,
-        "system.prompt",
-        Some(run),
-        json!({"prompt_hash":blob.blake3,"output_ref":blob,"step_id":step}),
-        None,
-        auth::now_ms(),
-    )?;
-    Ok(())
+    prompt: String,
+) -> std::result::Result<(), ProviderError> {
+    let (reader, sid) = (store.clone(), session.to_owned());
+    let changed = crate::blocking(move || {
+        let hash = harness_types::BlobRef::from_bytes(prompt.as_bytes(), "text/plain").blake3;
+        let previous: Option<String> = reader.read_with(|db| {
+            use rusqlite::OptionalExtension;
+            Ok(db.query_row("SELECT json_extract(payload_json,'$.prompt_hash') FROM event WHERE stream_id=?1 AND type='system.prompt' ORDER BY seq DESC LIMIT 1", [sid], |r| r.get(0)).optional()?)
+        })?;
+        if previous.as_deref() == Some(hash.as_str()) {
+            return Ok(None);
+        }
+        Ok(Some(reader.put_blob(prompt.as_bytes(), "text/plain")?))
+    });
+    let saved = match changed.await {
+        Ok(Some(blob)) => {
+            let payload = json!({"prompt_hash":blob.blake3,"output_ref":blob,"step_id":step});
+            persistence::commit_stream_event(dispatcher, session, "system.prompt", run, payload).await
+        }
+        Ok(None) => Ok(()),
+        Err(error) => Err(error),
+    };
+    saved.map_err(|e| ProviderError::Protocol { message: format!("system prompt was sent but not saved: {e}") })
+}
+
+/// Tell the user about something unusual at the start of a step.
+async fn warn(dispatcher: &Dispatcher, session_id: &str, run_id: &str, payload: Value) {
+    persistence::observe_stream_event(dispatcher, session_id, "provider.warning", run_id, payload).await;
 }
 
 /// Name the tools bound after the prompt was assembled (window, jobs, team), as the bridges do.
@@ -327,7 +331,7 @@ impl RuntimeBackend for SessionBackend {
     }
     fn map_auto_effort(&self, provider: &ProviderId, model: &str, effort: ThinkingLevel) -> Option<ThinkingLevel> {
         let kind = self.tier_cache_provider_kind(provider);
-        if matches!(kind.as_str(), "claude" | "claude-bridge") {
+        if is_claude_kind(&kind) {
             if let Some(capability) = self.registry.thinking_capability(provider.as_str(), model) {
                 if capability["supports_effort"] != true {
                     return None;
@@ -440,6 +444,7 @@ impl RuntimeBackend for SessionBackend {
         events: &[PersistentEvent],
         user_turn: bool,
     ) -> std::result::Result<(), RuntimeError> {
+        self.observations.begin(run.as_str());
         if user_turn && self.api_child.is_none() {
             turn_quota::on_turn_start(&self.registry, session.as_str(), run.as_str(), events);
         }
@@ -500,7 +505,7 @@ impl RuntimeBackend for SessionBackend {
     fn max_output_for(&self, provider: &ProviderId, model: &str) -> Option<u64> {
         let entry = self.registry.get_provider(provider.as_str())?;
         // Claude 通道由 SDK 自己管理输出上限 / The Claude bridge manages its own output limit.
-        if entry.kind.starts_with("claude") {
+        if is_claude_kind(&entry.kind) {
             return None;
         }
         self.registry.capability_table().resolve(provider.as_str(), &entry.kind, model).map(|cap| cap.max_output_tokens)
@@ -513,12 +518,12 @@ impl RuntimeBackend for SessionBackend {
     }
     fn capabilities_for(&self, provider_id: &ProviderId) -> RequestCapabilities {
         match self.registry.get_provider(provider_id.as_str()) {
-            Some(e) if e.kind.starts_with("claude") => self
+            Some(e) if is_claude_kind(&e.kind) => self
                 .registry
                 .claude_bridge()
                 .map(|b| b.session_capabilities(&self.session_id))
                 .unwrap_or_else(RequestCapabilities::claude_subscription),
-            Some(e) if e.kind == "agy" => {
+            Some(e) if is_agy_kind(&e.kind) => {
                 if self.registry.session_agy_gateway_enabled(&self.session_id) {
                     self.registry.agy_gateway().capabilities()
                 } else {
@@ -539,28 +544,14 @@ impl RuntimeBackend for SessionBackend {
     }
 
     fn capabilities(&self) -> RequestCapabilities {
-        let id = self.provider.lock().expect("provider");
-        match self.registry.get_provider(&id) {
-            Some(e) if e.kind.starts_with("claude") => self
-                .registry
-                .claude_bridge()
-                .map(|b| b.session_capabilities(&self.session_id))
-                .unwrap_or_else(RequestCapabilities::claude_subscription),
-            Some(e) if e.kind == "agy" => {
-                if self.registry.session_agy_gateway_enabled(&self.session_id) {
-                    self.registry.agy_gateway().capabilities()
-                } else {
-                    RequestCapabilities::agy_cli()
-                }
-            }
-            Some(e) => e.provider.map(|p| p.capabilities()).unwrap_or_default(),
-            None => RequestCapabilities::default(),
-        }
+        // The lock ends with this line: the capabilities can read the database.
+        let id = ProviderId::new(self.provider.lock().expect("provider").clone());
+        self.capabilities_for(&id)
     }
     fn input_boundary(&self, sid: &SessionId, provider: &ProviderId, run: &RunId) -> harness_runtime::InputBoundary {
         use harness_runtime::InputBoundary;
         match self.registry.get_provider(provider.as_str()) {
-            Some(entry) if matches!(entry.kind.as_str(), "claude" | "claude-bridge") => {
+            Some(entry) if is_claude_kind(&entry.kind) => {
                 if self
                     .registry
                     .claude_bridge()
@@ -571,7 +562,7 @@ impl RuntimeBackend for SessionBackend {
                     InputBoundary::NextTurn
                 }
             }
-            Some(entry) if entry.kind == "agy" => {
+            Some(entry) if is_agy_kind(&entry.kind) => {
                 let pinned = self
                     .registry
                     .run_live_states
@@ -677,13 +668,13 @@ impl RuntimeBackend for ProviderRegistry {
         }
         for registered in map.values() {
             let e = &registered.entry;
-            if e.kind == "claude-bridge" || e.kind == "claude" {
+            if is_claude_kind(&e.kind) {
                 return self
                     .claude_bridge()
                     .map(|cb| cb.capabilities())
                     .unwrap_or_else(RequestCapabilities::claude_subscription);
             }
-            if e.kind == "agy" {
+            if is_agy_kind(&e.kind) {
                 return RequestCapabilities::agy_cli();
             }
         }
@@ -746,7 +737,7 @@ impl ProviderRegistry {
         }
         let provider = self.get_provider(request.provider_id.as_str()).and_then(|entry| {
             // These routes can resume a native transcript or execute tools.
-            if matches!(entry.kind.as_str(), "agy" | "claude" | "claude-bridge") {
+            if is_agy_kind(&entry.kind) || is_claude_kind(&entry.kind) {
                 return None;
             }
             let table = self.capability_table();
@@ -913,25 +904,26 @@ impl ProviderRegistry {
         let safety_switch =
             self.safety_window_switch.lock().expect("safety_window_switch").remove(request.session_id.as_str());
         let agy_bridge = self.agy_bridge();
-        let registry_for_gw = self.agy_gateway.lock().expect("agy_gateway").clone();
-        let gw_sidecar = self.agy_gateway_sidecar.clone();
+        let agy_gateway = provider.as_ref().filter(|(entry, _)| is_agy_kind(&entry.kind)).map(|_| self.agy_gateway());
         let keeper_http = self.keeper_http();
         let native_stream_tracker = Arc::clone(&self.native_stream_tracker);
-        let gw_cfg_snapshot = self.agy_gateway_config.lock().expect("agy_gateway_config").clone();
         let claude_bridge = self.claude_bridge();
         let agy_mcp = Arc::clone(&self.agy_mcp);
         let resume_store = self.store();
         let catalog = Arc::clone(&self.catalog);
         let keeper = Arc::clone(&self.cache_keepalive);
-        let keeper_policy = self.keeper_policy(&request);
-        let cap_table = self.capability_table();
+        let capabilities = self.capabilities();
+        let resolved_window =
+            provider.as_ref().map(|(entry, _)| capabilities.resolve_context_window(&entry.id, &request.model_id));
+        let cap_table = capabilities.table;
+        let keeper_policy = self.keeper_policy_with(&cap_table, &request);
         let expanded_model = provider
             .as_ref()
             .map(|(entry, _)| cap_table.expand_model(&entry.id, &entry.kind, &request.model_id, request.thinking))
             .unwrap_or_else(|| request.model_id.clone());
 
         let claude_supports_effort = provider.as_ref().is_some_and(|(entry, _)| {
-            matches!(entry.kind.as_str(), "claude" | "claude-bridge")
+            is_claude_kind(&entry.kind)
                 && self.thinking_capability(&entry.id, &expanded_model).map_or_else(
                     || {
                         harness_providers::auto_effort::map_effort(&entry.kind, &expanded_model, ThinkingLevel::High)
@@ -940,12 +932,7 @@ impl ProviderRegistry {
                     |capability| capability["supports_effort"] == true,
                 )
         });
-        let resolved_window =
-            provider.as_ref().map(|(entry, _)| self.resolve_context_window(&entry.id, &request.model_id));
         let context_window = resolved_window.map(|r| r.tokens);
-        let context_window_source = resolved_window.map(|r| r.source.as_str().to_owned());
-        let physical_window = resolved_window.and_then(|r| r.physical_window);
-        let clamped = resolved_window.is_some_and(|r| r.clamped);
 
         Box::pin(async move {
             let (entry, cache_registration) = provider.ok_or_else(|| ProviderError::CapabilityUnsupported {
@@ -958,28 +945,18 @@ impl ProviderRegistry {
             let step_id = request.step_id.as_str().to_owned();
             let message_id = format!("msg_{run_id}");
             let run_id_ev = run_id.clone();
+            let ids = StepIds { session: session_id.clone(), run: run_id.clone(), step: step_id.clone() };
             let live_state = {
                 let mut map = run_live_states.lock().expect("run_live");
-                Arc::clone(map.entry(run_id.clone()).or_insert_with(|| {
-                    Arc::new(Mutex::new(TurnLiveState {
-                        session_id: session_id.clone(),
-                        agy_gateway_route: None,
-                        message_id,
-                        last_step_id: String::new(),
-                        step_has_emitted: false,
-                        run_started_emitted: false,
-                        hot_persist_failed: false,
-                        rev: 0,
-                        text: String::new(),
-                        reasoning: String::new(),
-                        thinking_tokens: None,
-                    }))
-                }))
+                Arc::clone(
+                    map.entry(run_id.clone())
+                        .or_insert_with(|| Arc::new(Mutex::new(TurnLiveState::new(&session_id, message_id)))),
+                )
             };
             // 回合开始时读一次 agy_gateway 开关并锁死在 TurnLiveState 中，整轮工具循环保持路由不变。
             let (agy_gateway_enabled, emit_started) = {
                 let mut st = live_state.lock().expect("live_state");
-                let pinned_gw = if entry.kind == "agy" {
+                let pinned_gw = if is_agy_kind(&entry.kind) {
                     *st.agy_gateway_route.get_or_insert_with(|| {
                         resume_store
                             .as_ref()
@@ -1023,18 +1000,22 @@ impl ProviderRegistry {
             } else {
                 request.quota_bucket_id.clone()
             };
-            let mut cache_identity = json!({"provider_id":entry.id,"kind":entry.kind,"ttl_secs":cache_ttl_secs,"model_id":request.model_id,"effective_model_id":expanded_model,"quota_bucket_id":metering_bucket,"context_window":context_window,"context_window_source":context_window_source,"physical_window":physical_window,"clamped":clamped,"thinking":request.thinking,"route":route,"billing_profile":billing_profile});
+            let mut identity = StepIdentity {
+                provider_id: entry.id.clone(),
+                kind: entry.kind.clone(),
+                ttl_secs: cache_ttl_secs,
+                model_id: request.model_id.clone(),
+                effective_model_id: expanded_model.clone(),
+                quota_bucket_id: metering_bucket,
+                window: resolved_window.map(StepWindow::from).unwrap_or_default(),
+                thinking: request.thinking,
+                route: route.to_owned(),
+                billing_profile,
+                session_constraint_revision: None,
+            };
 
             if let Some(reason) = fallback_reason {
-                append_observed_event(
-                    &dispatcher,
-                    &session_id,
-                    "provider.warning",
-                    Some(&run_id),
-                    json!({"code":"PROVIDER_FALLBACK","message":reason}),
-                    None,
-                    auth::now_ms(),
-                );
+                warn(&dispatcher, &session_id, &run_id, json!({"code":"PROVIDER_FALLBACK","message":reason})).await;
             }
             if emit_started {
                 // The live event precedes the actor outcome: recover the accepted input ID
@@ -1051,11 +1032,11 @@ impl ProviderRegistry {
                         }).ok().flatten())
                     }).into_iter().collect();
                 // A failed log write must not let a request escape and then be replayed on restart.
-                append_internal_event(
+                persistence::commit_stream_event(
                     &dispatcher,
                     &session_id,
                     "run.started",
-                    Some(&run_id_ev),
+                    &run_id_ev,
                     json!({
                         "run_id": run_id_ev,
                         "input_ids": input_ids,
@@ -1064,16 +1045,13 @@ impl ProviderRegistry {
                         "model": request.model_id,
                         "thinking": request.thinking,
                     }),
-                    None,
-                    auth::now_ms(),
                 )
+                .await
                 .map_err(|error| ProviderError::Protocol {
                     message: format!("could not persist run start: {error}"),
                 })?;
             }
-            if dispatch.is_some()
-                && (matches!(entry.kind.as_str(), "claude-bridge" | "claude")
-                    || (entry.kind == "agy" && !agy_gateway_enabled))
+            if dispatch.is_some() && (is_claude_kind(&entry.kind) || (is_agy_kind(&entry.kind) && !agy_gateway_enabled))
             {
                 if let Some(dispatch) = &dispatch {
                     dispatch.remove_planned_messages(&mut request.messages);
@@ -1100,27 +1078,27 @@ impl ProviderRegistry {
                     }
                 }
             }
-            if (auto_handoff.is_some() || safety_switch) && !matches!(entry.kind.as_str(), "claude-bridge" | "claude") {
+            if (auto_handoff.is_some() || safety_switch) && !is_claude_kind(&entry.kind) {
                 return Err(ProviderError::Protocol { message: "Automatic handoff requires Claude SDK".into() });
             }
-            if !matches!(entry.kind.as_str(), "claude-bridge" | "claude") {
+            if !is_claude_kind(&entry.kind) {
                 agy_mcp.set_team_access(&session_id, false, false, false);
             }
-            if entry.kind == "claude-bridge" || entry.kind == "claude" {
+            if is_claude_kind(&entry.kind) {
                 // A host tool can stop the native provider without cancelling the actor step that drains it.
                 let cancel = cancel.child_token();
                 let claude = claude_bridge
                     .ok_or_else(|| ProviderError::CapabilityUnsupported { capability: "claude_bridge".to_owned() })?;
                 let channel = claude.channel();
                 let interactive = channel == harness_providers::ClaudeChannel::InteractiveCli;
-                cache_identity["route"] = json!(format!("claude_{}", channel.as_str()));
+                identity.route = format!("claude_{}", channel.as_str());
                 // Explicit SDK API-key mode is not subscription usage. Do not
                 // inherit the subscription assumptions or guess its invoice.
-                cache_identity["billing_profile"] = json!(if harness_providers::claude_bridge::claude_api_key_mode() {
+                identity.billing_profile = if harness_providers::claude_bridge::claude_api_key_mode() {
                     Profile::Unknown
                 } else {
                     Profile::ClaudeSubscription
-                });
+                };
                 let origin = request.messages.iter().rev().find(|message| {
                     matches!(message.source, Provenance::User { .. })
                         || message.native_items.iter().any(|item| item.kind == "job_notification")
@@ -1129,7 +1107,7 @@ impl ProviderRegistry {
                 // 通知唤醒的回合同样会跑很久，一样要有回合内换窗 / Notification wakes run long too and need the window controller.
                 let agent_turn = origin.is_some();
                 if let Some(store) = resume_store.as_ref().filter(|_| user_turn) {
-                    turn_quota::on_claude_route(&dispatcher, store, &session_id, &run_id_ev, &claude);
+                    turn_quota::on_claude_route(&dispatcher, store, &session_id, &run_id_ev, &claude).await;
                 }
                 let (endpoint, token, ws_root) =
                     agy_mcp.session_env(&session_id).map_err(|message| ProviderError::Protocol { message })?;
@@ -1162,20 +1140,10 @@ impl ProviderRegistry {
                     agy_mcp.pin_turn_tools(&session_id, &request.tools_schema, claude_supports_effort)
                 }
                 .map_err(|message| ProviderError::Protocol { message })?;
-                let features = resume_store
-                    .as_ref()
-                    .map(|store| -> std::result::Result<HarnessFeatures, ProviderError> {
-                        let serialized = store
-                            .read_with(|c| {
-                                Ok(c.query_row("SELECT features_json FROM session WHERE id=?1", [&session_id], |r| {
-                                    r.get::<_, String>(0)
-                                })?)
-                            })
-                            .map_err(|e| ProviderError::Protocol { message: e.to_string() })?;
-                        serde_json::from_str(&serialized)
-                            .map_err(|e| ProviderError::Protocol { message: e.to_string() })
-                    })
-                    .transpose()?;
+                let features = match &resume_store {
+                    Some(store) => session_features(store, &session_id).map_err(checkpoints::store_error)?,
+                    None => None,
+                };
                 let global_mistake_notes = resume_store.as_ref().map(machine_mistake_notes_enabled).unwrap_or(false);
                 let mut window_catalog = None;
                 let window_features = features.as_ref().filter(|f| {
@@ -1284,8 +1252,12 @@ impl ProviderRegistry {
                 };
                 let mut user_prompt = native_user_text(&request.messages);
                 // 重启续接：从 store 读回该会话的 claude_session_id 并传入本回合初始化。
-                let resume_ref =
-                    resume_store.as_ref().and_then(|store| load_backend_resume(store, &entry.kind, &session_id));
+                let resume_ref = resume_store
+                    .as_ref()
+                    .map(|store| load_backend_resume(store, &entry.kind, &session_id))
+                    .transpose()
+                    .map_err(checkpoints::store_error)?
+                    .flatten();
                 let transition = resume_store
                     .as_ref()
                     .map(|s| pending_backend_context(s, &session_id, &entry.kind))
@@ -1331,15 +1303,7 @@ impl ProviderRegistry {
                                 "[Rewind-Squash Summary]\n{}\n\n{user_prompt}",
                                 conversation_text(spec.active_messages.iter(), context_window)
                             );
-                            append_observed_event(
-                                &dispatcher,
-                                &session_id,
-                                "provider.warning",
-                                Some(&run_id_ev),
-                                json!({"code":"REWIND_RECOVERED","message":format!("已用 Squash 上下文新开 Claude 会话 / Rebuilt Claude conversation with Squash context: {reason}"),"reason":reason}),
-                                None,
-                                auth::now_ms(),
-                            );
+                            warn(&dispatcher, &session_id, &run_id_ev, json!({"code":"REWIND_RECOVERED","message":format!("已用 Squash 上下文新开 Claude 会话 / Rebuilt Claude conversation with Squash context: {reason}"),"reason":reason})).await;
                         } else {
                             pending_rewind = prepared.ok();
                         }
@@ -1347,43 +1311,25 @@ impl ProviderRegistry {
                         claude.close_session(&session_id);
                         reset = true;
                         request.system_layers.push(conversation_text(spec.active_messages.iter(), context_window));
-                        append_observed_event(
-                            &dispatcher,
-                            &session_id,
-                            "provider.warning",
-                            Some(&run_id_ev),
-                            json!({"code":"BACKEND_CONTEXT_RESET","message":"闪回不可用或抽骨换窗：新建 Claude 会话并带上下文前缀 / New Claude conversation with context prefix"}),
-                            None,
-                            auth::now_ms(),
-                        );
+                        warn(&dispatcher, &session_id, &run_id_ev, json!({"code":"BACKEND_CONTEXT_RESET","message":"闪回不可用或抽骨换窗：新建 Claude 会话并带上下文前缀 / New Claude conversation with context prefix"})).await;
                     }
                 }
                 // A native resume carries the previous model's thinking/signatures. Never reuse it across models.
-                let model_key = format!("claude_native_model:{session_id}");
-                let previous_model = resume_store
+                let recorded_model = resume_store
                     .as_ref()
-                    .and_then(|store| {
-                        store
-                            .read_with(|c| {
-                                let mut q = c.prepare("SELECT value_json FROM meta WHERE key=?1")?;
-                                let mut rows = q.query([&model_key])?;
-                                Ok(if let Some(row) = rows.next()? {
-                                    serde_json::from_str::<String>(&row.get::<_, String>(0)?).ok()
-                                } else {
-                                    None
-                                })
-                            })
-                            .ok()
-                            .flatten()
+                    .map(|store| checkpoints::native_model(store, &session_id))
+                    .transpose()
+                    .map_err(checkpoints::store_error)?
+                    .flatten();
+                let claimed = recorded_model.as_ref() == Some(&request.model_id);
+                let previous_model = recorded_model.or_else(|| {
+                    request.messages.iter().rev().find_map(|m| match &m.source {
+                        Provenance::Model { provider_id, model_id, .. } if provider_id == &request.provider_id => {
+                            Some(model_id.clone())
+                        }
+                        _ => None,
                     })
-                    .or_else(|| {
-                        request.messages.iter().rev().find_map(|m| match &m.source {
-                            Provenance::Model { provider_id, model_id, .. } if provider_id == &request.provider_id => {
-                                Some(model_id.clone())
-                            }
-                            _ => None,
-                        })
-                    });
+                });
                 let switched_model = previous_model.as_deref().is_some_and(|old| old != request.model_id);
                 if switched_model {
                     claude.close_session(&session_id);
@@ -1406,11 +1352,12 @@ impl ProviderRegistry {
                 user_prompt = with_unseen_history(user_prompt, &unseen);
                 // An activation reports itself above; this notice is about other models.
                 if switched_model || (transition.is_none() && !unseen.is_empty()) {
-                    note_context_rebuilt(&dispatcher, &session_id, &run_id_ev, continues);
+                    note_context_rebuilt(&dispatcher, &session_id, &run_id_ev, continues).await;
                 }
-                if let Some(store) = &resume_store {
-                    let model = json!(request.model_id).to_string();
-                    store.write_with(move |tx,_|{tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(model_key,model))?;Ok(())}).map_err(|e|ProviderError::Protocol{message:e.to_string()})?;
+                if let Some(store) = resume_store.as_ref().filter(|_| !claimed) {
+                    checkpoints::claim_native_model(store, &entry.kind, &session_id, &request.model_id, switched_model)
+                        .await
+                        .map_err(checkpoints::store_error)?;
                 }
                 if !reset {
                     if let (Some(store), Some(native_ref)) = (resume_store.as_ref(), resume_ref.as_deref()) {
@@ -1421,7 +1368,9 @@ impl ProviderRegistry {
                                 &entry.kind,
                                 &session_id,
                                 native_ref,
-                            ) {
+                            )
+                            .map_err(checkpoints::store_error)?
+                            {
                                 request.system_layers = vec![prefix];
                                 if !api_child {
                                     append_ultra_rules(&mut request, Some(store));
@@ -1493,14 +1442,14 @@ impl ProviderRegistry {
                     .await?;
                 let claude_cb = Arc::clone(&claude);
                 let claude_sid_cb = session_id.clone();
-                let resume_ref_of: Arc<dyn Fn(&str) -> Option<String> + Send + Sync> =
+                let resume_ref_of: backend_streams::ResumeRefOf =
                     Arc::new(move |_raw: &str| claude_cb.claude_session_id(&claude_sid_cb));
                 let checkpoint_sink = resume_store.as_ref().map(|store| BackendCheckpointSink {
                     store: store.clone(),
                     session_id: session_id.clone(),
                     backend_kind: entry.kind.clone(),
                 });
-                let inner: ModelStream = Box::pin(AgyModelStreamAdapter {
+                let inner: ModelStream = BackendStreamAdapter {
                     inner: ready_deltas::backend(stream),
                     dispatcher: dispatcher.clone(),
                     session_id: session_id.clone(),
@@ -1512,27 +1461,11 @@ impl ProviderRegistry {
                     warned_divergence: false,
                     checkpoints_committed: true,
                     pending_context_ack: transition.as_ref().map(|(seq, _)| *seq),
-                });
-                let wrapped: ModelStream = Box::pin(LiveBridgeStream {
-                    inner,
-                    dispatcher,
-                    session_id,
-                    step_id,
-                    live_state,
-                    provider_id: cache_identity["provider_id"].as_str().unwrap_or("").into(),
-                    model_id: cache_identity["model_id"].as_str().unwrap_or("").into(),
-                    context_window: cache_identity["context_window"].as_u64(),
-                    context_window_source: cache_identity["context_window_source"].as_str().map(str::to_owned),
-                    physical_window: cache_identity["physical_window"].as_u64(),
-                    clamped: cache_identity["clamped"].as_bool().unwrap_or(false),
-                    run_id: run_id_ev.clone(),
-                    has_context_snapshot: false,
-                    hot_durable: true,
-                    part_failure: None,
-                    pending_event: None,
-                    stream_open: Arc::new(AtomicBool::new(true)),
-                });
-                let stream = with_request_backend(wrapped, cache_identity);
+                }
+                .into_stream();
+                let wrapped: ModelStream =
+                    LiveBridgeStream::new(inner, dispatcher, ids, live_state, &identity).into_stream();
+                let stream = with_request_backend(wrapped, identity);
                 let stream = stream.map(move |event| {
                     // Let the bridge capture the last prefix before reporting the delegation as incomplete.
                     if matches!(event, Ok(ModelEvent::Finished { .. })) {
@@ -1559,60 +1492,37 @@ impl ProviderRegistry {
                         context_window,
                     )
                     .with_mistake_trial(machine_mistake_notes_enabled(store));
-                    let features: Option<HarnessFeatures> = store
-                        .read_with(|c| {
-                            Ok(c.query_row("SELECT features_json FROM session WHERE id=?1", [&session_id], |r| {
-                                r.get::<_, String>(0)
-                            })?)
-                        })
-                        .ok()
-                        .and_then(|s| serde_json::from_str(&s).ok());
+                    let features = session_features(store, &session_id).ok().flatten();
                     agy_mcp.bind_api_window(&session_id, &mut request.tools_schema, turn, features.as_ref());
                 }
                 if !api_child {
                     sync_native_tool_surface(&mut request, &mut stable_prefix);
                 }
             }
-            if entry.kind == "agy" && agy_gateway_enabled {
-                let prev_route = load_agy_last_route(resume_store.as_ref(), &session_id, &request.messages);
+            if let Some(gateway) = agy_gateway.filter(|_| agy_gateway_enabled) {
+                let last_route = load_agy_last_route(resume_store.as_ref(), &session_id, &request.messages)
+                    .map_err(checkpoints::store_error)?;
                 let has_prior_assistant = request.messages.iter().any(|m| m.role == Role::Assistant);
-                if prev_route == Some("agy_native") || (prev_route.is_none() && has_prior_assistant) {
+                if last_route.route == Some("agy_native") || (last_route.route.is_none() && has_prior_assistant) {
                     eprintln!(
                         "warning: [agy] route_switch session={} run={} direction=off_to_on: converting pre-switch non-Gemini history to plain text parts",
                         session_id, run_id_ev
                     );
-                    append_observed_event(
-                        &dispatcher,
-                        &session_id,
-                        "provider.warning",
-                        Some(&run_id_ev),
-                        json!({
+                    warn(&dispatcher, &session_id, &run_id_ev, json!({
                             "code": "AGY_ROUTE_SWITCH",
                             "direction": "off_to_on",
                             "message": "AGY 路由切换（原生→网关）：切换前的工具与思考历史已转为普通文本上下文 / Switched to AGY gateway; earlier non-Gemini history converted to plain text"
-                        }),
-                        None,
-                        auth::now_ms(),
-                    );
+                        })).await;
                 }
-                persist_agy_last_route(resume_store.as_ref(), &session_id, "agy_gateway");
-                let agy_gateway_provider = match registry_for_gw {
-                    Some(p) => p,
-                    None => {
-                        let mut p = harness_providers::GeminiNativeProvider::new(gw_cfg_snapshot);
-                        if let Some(sidecar) = gw_sidecar {
-                            p = p.with_agy_gateway_sidecar(sidecar);
-                        }
-                        if let Some(ref st) = resume_store {
-                            p = p.with_image_resolver(Arc::new(crate::image_resolver::StoreImageResolver(st.clone())));
-                        }
-                        Arc::new(p)
-                    }
-                };
-                let gw_url = agy_gateway_provider.config().base_url.clone();
+                last_route.persist(resume_store.as_ref(), &session_id, "agy_gateway").await;
                 eprintln!(
                     "[agy] session={} run={} step={} model={} thinking={:?} route=agy_gateway url={}",
-                    session_id, run_id_ev, step_id, request.model_id, request.thinking, gw_url
+                    session_id,
+                    run_id_ev,
+                    step_id,
+                    request.model_id,
+                    request.thinking,
+                    gateway.config().base_url
                 );
                 keeper.parents.lock().expect("cache parents").insert(
                     session_id.clone(),
@@ -1630,7 +1540,7 @@ impl ProviderRegistry {
                         catalog: None,
                     },
                 );
-                let provider: Arc<dyn RequestProvider> = agy_gateway_provider;
+                let provider: Arc<dyn RequestProvider> = gateway;
                 let wire = provider.prepare_with_capability_table(request, &cap_table)?;
                 let sent_prompt = wire_system_prompt(&wire.payload);
                 // AGY explicitly disallows cache keepalive, including on this gateway.
@@ -1644,7 +1554,7 @@ impl ProviderRegistry {
                     run_id_ev.clone(),
                     step_id.clone(),
                     "agy".to_owned(),
-                    cache_identity["model_id"].as_str().unwrap_or("").to_owned(),
+                    identity.model_id.clone(),
                 );
                 let gw_start =
                     harness_providers::stream::with_retry_observer(retry_observer, provider.start(wire, cancel));
@@ -1661,48 +1571,20 @@ impl ProviderRegistry {
                     }
                     None => gw_start.await?,
                 });
-                if let (Some(store), Some(prompt)) = (resume_store.as_ref(), sent_prompt.as_deref()) {
-                    record_wire_system_prompt(store, &dispatcher, &session_id, &run_id_ev, &step_id, prompt).map_err(
-                        |e| ProviderError::Protocol { message: format!("system prompt was sent but not saved: {e}") },
-                    )?;
+                if let (Some(store), Some(prompt)) = (resume_store.as_ref(), sent_prompt) {
+                    record_wire_system_prompt(store, &dispatcher, &session_id, &run_id_ev, &step_id, prompt).await?;
                 }
-                let mut gw_identity = cache_identity;
-                gw_identity["route"] = json!("agy_gateway");
-                let wrapped: ModelStream = Box::pin(LiveBridgeStream {
-                    inner,
-                    dispatcher,
-                    session_id,
-                    step_id,
-                    live_state,
-                    provider_id: gw_identity["provider_id"].as_str().unwrap_or("").into(),
-                    model_id: gw_identity["model_id"].as_str().unwrap_or("").into(),
-                    context_window: gw_identity["context_window"].as_u64(),
-                    context_window_source: gw_identity["context_window_source"].as_str().map(str::to_owned),
-                    physical_window: gw_identity["physical_window"].as_u64(),
-                    clamped: gw_identity["clamped"].as_bool().unwrap_or(false),
-                    run_id: run_id_ev.clone(),
-                    has_context_snapshot: false,
-                    hot_durable: true,
-                    part_failure: None,
-                    pending_event: None,
-                    stream_open: Arc::new(AtomicBool::new(true)),
-                });
-                return Ok(with_request_backend(wrapped, gw_identity));
+                identity.route = "agy_gateway".to_owned();
+                let wrapped: ModelStream =
+                    LiveBridgeStream::new(inner, dispatcher, ids, live_state, &identity).into_stream();
+                return Ok(with_request_backend(wrapped, identity));
             }
-            if entry.kind == "agy" {
-                cache_identity["route"] = json!("agy_native");
+            if is_agy_kind(&entry.kind) {
+                identity.route = "agy_native".to_owned();
                 let cancel = cancel.child_token();
                 request.model_id = expanded_model;
                 if request.messages.iter().flat_map(|m| &m.blocks).any(|b| matches!(b, Block::Image { .. })) {
-                    append_observed_event(
-                        &dispatcher,
-                        &session_id,
-                        "provider.warning",
-                        Some(&run_id_ev),
-                        json!({"code":"AGY_IMAGES_SKIPPED", "message":"图片未送达：AGY 已跳过图片以保护本地会话上限 / Images skipped to protect AGY local data limit"}),
-                        None,
-                        auth::now_ms(),
-                    );
+                    warn(&dispatcher, &session_id, &run_id_ev, json!({"code":"AGY_IMAGES_SKIPPED", "message":"图片未送达：AGY 已跳过图片以保护本地会话上限 / Images skipped to protect AGY local data limit"})).await;
                 }
                 let agy = agy_bridge
                     .ok_or_else(|| ProviderError::CapabilityUnsupported { capability: "agy_bridge".to_owned() })?;
@@ -1750,16 +1632,21 @@ impl ProviderRegistry {
                     })),
                 };
                 let mut user_prompt = native_user_text(&request.messages);
-                let prev_route = load_agy_last_route(resume_store.as_ref(), &session_id, &request.messages);
-                let switched_from_gateway = prev_route == Some("agy_gateway");
+                let last_route = load_agy_last_route(resume_store.as_ref(), &session_id, &request.messages)
+                    .map_err(checkpoints::store_error)?;
+                let switched_from_gateway = last_route.route == Some("agy_gateway");
                 // 重启续接：从 store 读回该会话的 AGY conversation_id 并注入会话状态；
                 // 若刚从 agy_gateway 切回原生 AGY（开→关），必须丢弃旧 CLI conversation 并附带网关阶段摘要新开会话。
-                let mut resume_ref =
-                    resume_store.as_ref().and_then(|store| load_backend_resume(store, &entry.kind, &session_id));
+                let mut resume_ref = resume_store
+                    .as_ref()
+                    .map(|store| load_backend_resume(store, &entry.kind, &session_id))
+                    .transpose()
+                    .map_err(checkpoints::store_error)?
+                    .flatten();
                 if switched_from_gateway {
                     agy.close_session(&session_id);
                     if let Some(store) = resume_store.as_ref() {
-                        checkpoints::clear_backend_resume(store, &entry.kind, &session_id);
+                        checkpoints::clear_backend_resume(store, &entry.kind, &session_id).await;
                     }
                     resume_ref = None;
                     let summary = summarize_gateway_history_for_native_switch(&request.messages);
@@ -1772,21 +1659,13 @@ impl ProviderRegistry {
                         run_id_ev,
                         summary.len()
                     );
-                    append_observed_event(
-                        &dispatcher,
-                        &session_id,
-                        "provider.warning",
-                        Some(&run_id_ev),
-                        json!({
+                    warn(&dispatcher, &session_id, &run_id_ev, json!({
                             "code": "AGY_ROUTE_SWITCH",
                             "direction": "on_to_off",
                             "message": "AGY 路由切换（网关→原生）：已新建 CLI 会话并附带网关阶段对话摘要 / Switched back to native AGY CLI; started new conversation with gateway summary"
-                        }),
-                        None,
-                        auth::now_ms(),
-                    );
+                        })).await;
                 }
-                persist_agy_last_route(resume_store.as_ref(), &session_id, "agy_native");
+                last_route.persist(resume_store.as_ref(), &session_id, "agy_native").await;
                 keeper.parents.lock().expect("cache parents").insert(
                     session_id.clone(),
                     crate::cache_keepalive::ParentTurnSnapshot {
@@ -1813,15 +1692,7 @@ impl ProviderRegistry {
                     agy.close_session(&session_id);
                     request.system_layers.push(conversation_text(spec.active_messages.iter(), context_window));
                     handed_over = Some(&spec.active_messages);
-                    append_observed_event(
-                        &dispatcher,
-                        &session_id,
-                        "provider.warning",
-                        Some(&run_id_ev),
-                        json!({"code":"AGY_HANDOFF_REBUILD","message":"AGY 不支持闪回：新建 conversation 并带上下文前缀 / AGY rebuilds a new conversation with context prefix"}),
-                        None,
-                        auth::now_ms(),
-                    );
+                    warn(&dispatcher, &session_id, &run_id_ev, json!({"code":"AGY_HANDOFF_REBUILD","message":"AGY 不支持闪回：新建 conversation 并带上下文前缀 / AGY rebuilds a new conversation with context prefix"})).await;
                 }
                 // The gateway summary above already covers every earlier turn.
                 if !switched_from_gateway {
@@ -1832,55 +1703,31 @@ impl ProviderRegistry {
                     if !unseen.is_empty() {
                         user_prompt = with_unseen_history(user_prompt, &unseen);
                         if transition.is_none() {
-                            note_context_rebuilt(&dispatcher, &session_id, &run_id_ev, continues);
+                            note_context_rebuilt(&dispatcher, &session_id, &run_id_ev, continues).await;
                         }
                     }
                 }
                 if let Some(ref persisted) = resume_ref.as_ref().filter(|_| transition.is_none()) {
                     if !agy.restore_conversation(&session_id, persisted) {
-                        append_observed_event(
-                            &dispatcher,
-                            &session_id,
-                            "provider.warning",
-                            Some(&run_id_ev),
-                            json!({
+                        warn(&dispatcher, &session_id, &run_id_ev, json!({
                                 "message": format!(
                                     "AGY_RESUME_IGNORED: 内存中已有另一个 AGY conversation，本回合沿用内存值而非持久化值 {persisted}"
                                 ),
                                 "persisted_session_ref": persisted,
-                            }),
-                            None,
-                            auth::now_ms(),
-                        );
+                            })).await;
                     }
                 }
 
-                let mut agy_resident = false;
-                if let Some(store) = resume_store.as_ref() {
-                    if let Ok(serialized) = store.read_with(|c| {
-                        Ok(c.query_row("SELECT features_json FROM session WHERE id=?1", [&session_id], |r| {
-                            r.get::<_, String>(0)
-                        })?)
-                    }) {
-                        if let Ok(features) = serde_json::from_str::<HarnessFeatures>(&serialized) {
-                            agy_resident = features.agy_resident;
-                        }
-                    }
-                }
+                let agy_resident = resume_store
+                    .as_ref()
+                    .and_then(|store| session_features(store, &session_id).ok().flatten())
+                    .is_some_and(|features| features.agy_resident);
                 eprintln!(
                     "[agy] session={} run={} step={} model={} route=agy_native resident={}",
                     session_id, run_id_ev, step_id, request.model_id, agy_resident
                 );
                 if !agy_resident || !agy.has_resident_process(&session_id) {
-                    append_observed_event(
-                        &dispatcher,
-                        &session_id,
-                        "provider.warning",
-                        Some(&run_id_ev),
-                        json!({"code":"AGY_STARTING","message":"AGY 回合已提交；启动或输出超时将失败，可重试 / AGY request submitted; bounded startup and output waits"}),
-                        None,
-                        auth::now_ms(),
-                    );
+                    warn(&dispatcher, &session_id, &run_id_ev, json!({"code":"AGY_STARTING","message":"AGY 回合已提交；启动或输出超时将失败，可重试 / AGY request submitted; bounded startup and output waits"})).await;
                 }
                 let stream = agy
                     .run_turn_with_options(
@@ -1894,14 +1741,14 @@ impl ProviderRegistry {
                         cancel,
                     )
                     .await?;
-                let resume_ref_of: Arc<dyn Fn(&str) -> Option<String> + Send + Sync> =
+                let resume_ref_of: backend_streams::ResumeRefOf =
                     Arc::new(|raw: &str| Some(raw.trim().to_owned()).filter(|s| !s.is_empty()));
                 let checkpoint_sink = resume_store.as_ref().map(|store| BackendCheckpointSink {
                     store: store.clone(),
                     session_id: session_id.clone(),
                     backend_kind: entry.kind.clone(),
                 });
-                let inner: ModelStream = Box::pin(AgyModelStreamAdapter {
+                let inner: ModelStream = BackendStreamAdapter {
                     inner: ready_deltas::backend(stream),
                     dispatcher: dispatcher.clone(),
                     session_id: session_id.clone(),
@@ -1913,27 +1760,11 @@ impl ProviderRegistry {
                     warned_divergence: false,
                     checkpoints_committed: true,
                     pending_context_ack: transition.as_ref().map(|(seq, _)| *seq),
-                });
-                let wrapped: ModelStream = Box::pin(LiveBridgeStream {
-                    inner,
-                    dispatcher,
-                    session_id,
-                    step_id,
-                    live_state,
-                    provider_id: cache_identity["provider_id"].as_str().unwrap_or("").into(),
-                    model_id: cache_identity["model_id"].as_str().unwrap_or("").into(),
-                    context_window: cache_identity["context_window"].as_u64(),
-                    context_window_source: cache_identity["context_window_source"].as_str().map(str::to_owned),
-                    physical_window: cache_identity["physical_window"].as_u64(),
-                    clamped: cache_identity["clamped"].as_bool().unwrap_or(false),
-                    run_id: run_id_ev.clone(),
-                    has_context_snapshot: false,
-                    hot_durable: true,
-                    part_failure: None,
-                    pending_event: None,
-                    stream_open: Arc::new(AtomicBool::new(true)),
-                });
-                return Ok(with_request_backend(wrapped, cache_identity));
+                }
+                .into_stream();
+                let wrapped: ModelStream =
+                    LiveBridgeStream::new(inner, dispatcher, ids, live_state, &identity).into_stream();
+                return Ok(with_request_backend(wrapped, identity));
             }
 
             let provider = entry.provider.ok_or_else(|| ProviderError::AuthRequired {
@@ -1987,10 +1818,9 @@ impl ProviderRegistry {
                     })?,
                     None => None,
                 };
-            let mut cache_identity = cache_identity;
             let has_constraint = constraint.is_some();
             if let Some(constraint) = constraint {
-                cache_identity["session_constraint_revision"] = json!(constraint.revision());
+                identity.session_constraint_revision = Some(constraint.revision().to_owned());
                 constraint.attach(&mut request);
             }
             request.model_id = expanded_model;
@@ -2031,7 +1861,7 @@ impl ProviderRegistry {
                 run_id_ev.clone(),
                 step_id.clone(),
                 entry.id.clone(),
-                cache_identity["model_id"].as_str().unwrap_or("").to_owned(),
+                identity.model_id.clone(),
             );
             let std_start =
                 harness_providers::stream::with_retry_observer(retry_observer, provider.start(wire, cancel));
@@ -2062,10 +1892,8 @@ impl ProviderRegistry {
                     return Err(error);
                 }
             };
-            if let (Some(store), Some(prompt)) = (resume_store.as_ref(), sent_prompt.as_deref()) {
-                record_wire_system_prompt(store, &dispatcher, &session_id, &run_id_ev, &step_id, prompt).map_err(
-                    |e| ProviderError::Protocol { message: format!("system prompt was sent but not saved: {e}") },
-                )?;
+            if let (Some(store), Some(prompt)) = (resume_store.as_ref(), sent_prompt) {
+                record_wire_system_prompt(store, &dispatcher, &session_id, &run_id_ev, &step_id, prompt).await?;
             }
             if let Some(exact_wire) = exact_wire {
                 keeper.remember_native(session_id.clone(), cache_registration, exact_wire);
@@ -2075,11 +1903,10 @@ impl ProviderRegistry {
             if let Some((through, note)) = pending_team {
                 input_control.record_sent_team_note(note);
                 let sid = session_id.clone();
-                if let Err(error) = resume_store
-                    .as_ref()
-                    .expect("team delivery store")
-                    .write_with(move |tx, _| harness_store::team::advance(tx, &sid, through))
-                {
+                let store = resume_store.as_ref().expect("team delivery store");
+                let advanced =
+                    persistence::write_in_order(store, move |tx| harness_store::team::advance(tx, &sid, through));
+                if let Err(error) = advanced.await {
                     // The sent response is still valid. Keep it, as on the SDK path.
                     eprintln!("Ultra team delivery cursor was not saved: {error}");
                 }
@@ -2093,26 +1920,9 @@ impl ProviderRegistry {
                 dispatcher: dispatcher.clone(),
                 session_id: session_id.clone(),
             });
-            let wrapped: ModelStream = Box::pin(LiveBridgeStream {
-                inner,
-                dispatcher,
-                session_id,
-                step_id,
-                live_state,
-                provider_id: cache_identity["provider_id"].as_str().unwrap_or("").into(),
-                model_id: cache_identity["model_id"].as_str().unwrap_or("").into(),
-                context_window: cache_identity["context_window"].as_u64(),
-                context_window_source: cache_identity["context_window_source"].as_str().map(str::to_owned),
-                physical_window: cache_identity["physical_window"].as_u64(),
-                clamped: cache_identity["clamped"].as_bool().unwrap_or(false),
-                run_id: run_id_ev.clone(),
-                has_context_snapshot: false,
-                hot_durable: true,
-                part_failure: None,
-                pending_event: None,
-                stream_open: Arc::new(AtomicBool::new(true)),
-            });
-            Ok(with_request_backend(wrapped, cache_identity))
+            let wrapped: ModelStream =
+                LiveBridgeStream::new(inner, dispatcher, ids, live_state, &identity).into_stream();
+            Ok(with_request_backend(wrapped, identity))
         })
     }
 }
@@ -2143,12 +1953,12 @@ pub(super) fn append_team_offer(
     Some((offer.through, note))
 }
 
-/// 真实预取决策模型适配器：调用 low 档位 RequestProvider 并解析 JSON 切片决策。
-fn with_request_backend(stream: ModelStream, identity: Value) -> ModelStream {
+/// Puts the identity of the step in front of its events, so the actor stores it with the message.
+fn with_request_backend(stream: ModelStream, identity: StepIdentity) -> ModelStream {
     let item = harness_types::NativeItem {
-        backend: identity["kind"].as_str().unwrap_or("").into(),
+        backend: identity.kind.clone(),
         kind: "request_backend".into(),
-        payload: identity,
+        payload: json!(identity),
     };
     Box::pin(futures_util::stream::once(async move { Ok(ModelEvent::NativeItemCaptured { item }) }).chain(stream))
 }
@@ -2251,21 +2061,13 @@ fn with_unseen_history(user_prompt: String, unseen: &str) -> String {
     format!("[Accepted public conversation so far, for context only]\n{unseen}\n\n[Current request]\n{user_prompt}")
 }
 
-fn note_context_rebuilt(dispatcher: &Dispatcher, session_id: &str, run_id: &str, continues: bool) {
+async fn note_context_rebuilt(dispatcher: &Dispatcher, session_id: &str, run_id: &str, continues: bool) {
     let message = if continues {
         "切换模型：已把其他模型回答的内容补给原来的会话 / Model switched; added the turns other models answered"
     } else {
         "切换模型：已使用公开正文重建独立原生会话，不转交前一模型的 thinking / Model switched with public text only"
     };
-    append_observed_event(
-        dispatcher,
-        session_id,
-        "provider.warning",
-        Some(run_id),
-        json!({"code":"MODEL_SWITCH_CONTEXT_REBUILT","message":message}),
-        None,
-        auth::now_ms(),
-    );
+    warn(dispatcher, session_id, run_id, json!({"code":"MODEL_SWITCH_CONTEXT_REBUILT","message":message})).await;
 }
 
 /// 历史消息写成提示正文：保留角色，工具往来各压成一行；超过窗口一半时省略最旧的并写明。
@@ -2305,36 +2107,54 @@ fn tool_line(block: &Block) -> Option<String> {
     match block {
         Block::ToolUse { name, input, .. } => {
             let args = serde_json::to_string(input).unwrap_or_default();
-            Some(format!("[tool call {name}({})]", clip_summary_snippet(&args, 120)))
+            Some(format!("[tool call {name}({})]", clip_chars(&args, 120, "...")))
         }
         Block::ToolResult { content, is_error, .. } => {
             let status = if *is_error { "error" } else { "ok" };
-            Some(format!("[tool result ({status}): {}]", clip_summary_snippet(content, 160)))
+            Some(format!("[tool result ({status}): {}]", clip_chars(content.trim(), 160, "...")))
         }
         _ => None,
     }
 }
 
-fn load_agy_last_route(store: Option<&Store>, session_id: &str, messages: &[Message]) -> Option<&'static str> {
-    if let Some(s) = store {
-        let key = format!("agy_route:{session_id}");
-        if let Ok(Some(val)) = s.read_with(move |c| {
-            let mut q = c.prepare("SELECT value_json FROM meta WHERE key=?1")?;
-            let mut rows = q.query([&key])?;
-            Ok(if let Some(row) = rows.next()? {
-                serde_json::from_str::<String>(&row.get::<_, String>(0)?).ok()
-            } else {
-                None
-            })
-        }) {
-            match val.as_str() {
-                "agy_gateway" => return Some("agy_gateway"),
-                "agy_native" => return Some("agy_native"),
-                _ => {}
-            }
+fn agy_route_key(session_id: &str) -> String {
+    format!("agy_route:{session_id}")
+}
+
+struct LastAgyRoute {
+    route: Option<&'static str>,
+    recorded: bool,
+}
+
+impl LastAgyRoute {
+    /// Remember the route of the step that starts now. The steps of a turn share one, so this writes once.
+    async fn persist(self, store: Option<&Store>, session_id: &str, route: &'static str) {
+        let Some(store) = store.filter(|_| !self.recorded || self.route != Some(route)) else {
+            return;
+        };
+        let key = agy_route_key(session_id);
+        let saved = persistence::write_in_order(store, move |tx| harness_store::meta::set(tx, &key, route));
+        if let Err(error) = saved.await {
+            eprintln!("could not record the AGY route of session {session_id}: {error}");
         }
     }
-    messages.iter().rev().find(|m| m.role == Role::Assistant).and_then(|m| {
+}
+
+/// The route that served the last AGY step: the recorded one, or what the last answer looks like.
+fn load_agy_last_route(
+    store: Option<&Store>,
+    session_id: &str,
+    messages: &[Message],
+) -> std::result::Result<LastAgyRoute, harness_store::StoreError> {
+    if let Some(store) = store {
+        let recorded: Option<String> = store.read_with(|c| harness_store::meta::get(c, &agy_route_key(session_id)))?;
+        match recorded.as_deref() {
+            Some("agy_gateway") => return Ok(LastAgyRoute { route: Some("agy_gateway"), recorded: true }),
+            Some("agy_native") => return Ok(LastAgyRoute { route: Some("agy_native"), recorded: true }),
+            _ => {}
+        }
+    }
+    let route = messages.iter().rev().find(|m| m.role == Role::Assistant).and_then(|m| {
         if m.native_items.iter().any(|i| {
             i.backend == harness_providers::gemini_native::GEMINI_NATIVE_BACKEND
                 || (i.kind == "request_backend"
@@ -2346,33 +2166,8 @@ fn load_agy_last_route(store: Option<&Store>, session_id: &str, messages: &[Mess
         } else {
             None
         }
-    })
-}
-
-fn persist_agy_last_route(store: Option<&Store>, session_id: &str, route: &str) {
-    let Some(s) = store else {
-        return;
-    };
-    let key = format!("agy_route:{session_id}");
-    let val = json!(route).to_string();
-    let _ = s.write_with(move |tx, _| {
-        tx.execute(
-            "INSERT INTO meta(key,value_json) VALUES (?1,?2)
-             ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
-            (&key, &val),
-        )?;
-        Ok(())
     });
-}
-
-fn clip_summary_snippet(s: &str, max_chars: usize) -> String {
-    let trimmed = s.trim();
-    if trimmed.chars().count() <= max_chars {
-        trimmed.to_owned()
-    } else {
-        let head: String = trimmed.chars().take(max_chars).collect();
-        format!("{head}...")
-    }
+    Ok(LastAgyRoute { route, recorded: false })
 }
 
 fn summarize_gateway_history_for_native_switch(messages: &[Message]) -> String {
@@ -2406,10 +2201,10 @@ fn summarize_gateway_history_for_native_switch(messages: &[Message]) -> String {
         for b in &m.blocks {
             match b {
                 Block::Text { text } if !text.trim().is_empty() => {
-                    parts.push(clip_summary_snippet(text, 300));
+                    parts.push(clip_chars(text.trim(), 300, "..."));
                 }
                 Block::SystemSquash { summary, .. } if !summary.trim().is_empty() => {
-                    parts.push(clip_summary_snippet(summary, 300));
+                    parts.push(clip_chars(summary.trim(), 300, "..."));
                 }
                 other => parts.extend(tool_line(other)),
             }
@@ -2423,6 +2218,9 @@ fn summarize_gateway_history_for_native_switch(messages: &[Message]) -> String {
     }
     harness_context::truncate_to_token_budget(&lines.join("\n"), 1200)
 }
+
+#[cfg(test)]
+mod step_start_tests;
 
 #[cfg(test)]
 mod wire_prompt_tests {

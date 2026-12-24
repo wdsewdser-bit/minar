@@ -777,7 +777,7 @@ impl RuntimeService {
         let acceptance_str = serde_json::to_string(&acceptance)?;
 
         let out = self.store.write_with(move |tx, _| {
-            if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+            if let Some(prev) = query_dedupe_in_tx(tx, &cmd_clone)? {
                 return Ok(prev);
             }
             save_automations_in_tx(tx, &list)?;
@@ -827,7 +827,7 @@ impl RuntimeService {
                 [],
                 |r| r.get(0),
             )?;
-            insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+            insert_dedupe_in_tx(tx, &cmd_clone, gseq, &acceptance_str)?;
             Ok(acceptance)
         })?;
 
@@ -863,7 +863,7 @@ impl RuntimeService {
         let id_tx = id.clone();
 
         let out = self.store.write_with(move |tx, _| {
-            if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+            if let Some(prev) = query_dedupe_in_tx(tx, &cmd_clone)? {
                 return Ok(prev);
             }
             save_automations_in_tx(tx, &list)?;
@@ -891,7 +891,7 @@ impl RuntimeService {
                 [],
                 |r| r.get(0),
             )?;
-            insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+            insert_dedupe_in_tx(tx, &cmd_clone, gseq, &acceptance_str)?;
             Ok(acceptance)
         })?;
         self.registry.makefun.wake.notify_one();
@@ -934,14 +934,14 @@ impl RuntimeService {
         let acceptance_str = serde_json::to_string(&acceptance)?;
         let cmd_clone = cmd.clone();
         Ok(self.store.write_with(move |tx, _| {
-            if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+            if let Some(prev) = query_dedupe_in_tx(tx, &cmd_clone)? {
                 return Ok(prev);
             }
             let gseq: u64 =
                 tx.query_row("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)", [], |r| {
                     r.get(0)
                 })?;
-            insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+            insert_dedupe_in_tx(tx, &cmd_clone, gseq, &acceptance_str)?;
             Ok(acceptance)
         })?)
     }

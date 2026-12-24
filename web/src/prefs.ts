@@ -1,11 +1,9 @@
 import { createSignal } from "solid-js";
 
-/** 界面偏好：主题与语言，存在本机浏览器 / UI preferences persisted in localStorage. */
+/** 界面偏好，存在本机浏览器 / UI preferences persisted in localStorage. */
 export type ThemePref = "dark" | "light" | "charcoal" | "system";
-export type LangPref = "zh" | "en";
 
 const THEME_KEY = "harness.theme";
-const LANG_KEY = "harness.lang";
 const NOTIFY_KEY = "harness.notify";
 const TIME_KEY = "harness.messageTime";
 const ACCENT_KEY = "harness.accent";
@@ -53,7 +51,6 @@ const canDock = () => typeof matchMedia !== "function" || matchMedia(PANEL_DOCK_
 const [themePref, setThemeSignal] = createSignal<ThemePref>(
   readPref(THEME_KEY, ["dark", "light", "charcoal", "system"] as const, "dark"),
 );
-const [langPref, setLangSignal] = createSignal<LangPref>(readPref(LANG_KEY, ["zh", "en"] as const, "zh"));
 const [notifyPref, setNotifySignal] = createSignal<boolean>(readBoolPref(NOTIFY_KEY, false));
 const [showTimePref, setShowTimeSignal] = createSignal<boolean>(readBoolPref(TIME_KEY, true));
 const [accentPref, setAccentSignal] = createSignal<AccentPref>(
@@ -73,7 +70,6 @@ export {
   accentPref,
   inspectorOpenPref,
   inspectorTabPref,
-  langPref,
   notifyPref,
   sessionGroupPref,
   showTimePref,
@@ -143,6 +139,11 @@ export function resolveTheme(pref: ThemePref, prefersLight: boolean): "dark" | "
   return pref;
 }
 
+const prefersLight = () => typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: light)").matches;
+
+/** The theme on the page: with the "system" preference it is the one the system asks for. */
+export const [shownTheme, setShownTheme] = createSignal(resolveTheme(themePref(), prefersLight()));
+
 let preview: { theme: ThemePref; accent: AccentPref } | undefined;
 
 /** Preview changes only the document, never the saved preferences. */
@@ -153,8 +154,7 @@ export function previewAppearance(draft?: { theme: ThemePref; accent: AccentPref
 
 export function applyTheme(pref: ThemePref = preview?.theme ?? themePref()): void {
   if (typeof document === "undefined") return;
-  const light = typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: light)").matches;
-  document.documentElement.dataset.theme = resolveTheme(pref, light);
+  document.documentElement.dataset.theme = setShownTheme(resolveTheme(pref, prefersLight()));
   document.documentElement.dataset.accent = preview?.accent ?? accentPref();
 }
 
@@ -168,16 +168,6 @@ export function setThemePref(pref: ThemePref): void {
   applyTheme();
 }
 
-/** 语言开关目前只是占位：界面只提供中文 / Language switch is a placeholder; only Chinese is shipped. */
-export function setLangPref(pref: LangPref): void {
-  setLangSignal(pref);
-  try {
-    globalThis.localStorage?.setItem(LANG_KEY, pref);
-  } catch {
-    /* ignore */
-  }
-}
-
 /** 离开模式桌面通知开关：默认关闭，存在本机浏览器 / Desktop notification toggle persisted in localStorage. */
 export function setNotifyPref(enabled: boolean): void {
   setNotifySignal(enabled);
@@ -186,28 +176,4 @@ export function setNotifyPref(enabled: boolean): void {
   } catch {
     /* ignore */
   }
-}
-
-/**
- * 去掉旧双语文案末尾的英文段，只显示中文 / Strip the trailing " / English" half of legacy bilingual strings.
- * 只删除不含中文的结尾段，避免误伤“供应商 / 账户”这类中文并列 / Only removes a trailing segment with no CJK.
- */
-/**
- * 供应商状态原因：去掉英文半句；纯英文的原因（后端未本地化）按关键词给中文，不直接显示英文 /
- * Provider reason in Chinese; English-only reasons map to a Chinese summary by keyword.
- */
-export function zhReason(text: string | null | undefined, available?: boolean): string {
-  const t = zhOnly(text ?? "");
-  if (!t || /[\u4e00-\u9fff]/.test(t)) return t;
-  if (/login required|not logged in|sign in/i.test(t)) return "需要先登录，登录后重新检测";
-  if (/key|credential|unauthori[sz]ed|401|403/i.test(t)) return "缺少或无效的密钥，请检查环境变量后重新检测";
-  if (/timeout|timed out/i.test(t)) return "检测超时，请稍后重新检测";
-  if (/unreachable|connect|refused|network/i.test(t)) return "无法连通，请检查地址和网络后重新检测";
-  return available ? "可用" : "不可用，请重新检测";
-}
-
-export function zhOnly(text: string): string {
-  if (!text) return text;
-  // 分隔符前可能没有空格（如“…）/ Reachable…”）/ The separator may follow CJK punctuation without a space.
-  return text.replace(/\s*\/\s(?=[A-Z])[^㐀-鿿＀-￯]*$/u, "").trimEnd();
 }

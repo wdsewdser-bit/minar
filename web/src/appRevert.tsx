@@ -1,12 +1,13 @@
 import { createMemo, createSignal, For, Show } from "solid-js";
 import type { SafeRpc } from "./appRpc.ts";
-import { confirmedRevert, type RevertReply, revertOutcome, undoableRevert } from "./interactionCore.ts";
-import { explainError } from "./providerCore.ts";
+import { type RevertReply, revertOutcome, undoableRevert } from "./interactionCore.ts";
+import { explainError } from "./lib/errors.ts";
+import { compareSeq } from "./lib/seq.ts";
 import { RevertPreviewPanel } from "./RevertPreviewPanel.tsx";
 import { type ReviewedRevert, readRevertPreview, revertReviewedParams } from "./revertPreviewCore.ts";
 import { type HarnessRpcClient, RpcError } from "./rpc.tsx";
 import type { StateAction } from "./stateCore.ts";
-import type { AppState, AuthSessionInfo, DurableEvent, RevertMode, SessionView } from "./types.ts";
+import type { AppState, DurableEvent, RevertMode, SessionView } from "./types.ts";
 import { Dialog } from "./ui.tsx";
 
 export function createRevert({
@@ -14,7 +15,7 @@ export function createRevert({
   safeRpc,
   state,
   dispatch,
-  authSession,
+  scopes,
   activeSession,
   activeSessionId,
   activeArchived,
@@ -32,7 +33,7 @@ export function createRevert({
   safeRpc: SafeRpc;
   state: () => AppState;
   dispatch: (action: StateAction) => void;
-  authSession: () => AuthSessionInfo | null;
+  scopes: () => readonly string[];
   activeSession: () => SessionView | null;
   activeSessionId: () => string | null;
   activeArchived: () => boolean;
@@ -59,7 +60,7 @@ export function createRevert({
   const [readingRevertPreview, setReadingRevertPreview] = createSignal(false);
   let revertPreviewGeneration = 0;
   let refilled: { sessionId: string; text: string } | undefined;
-  const canRestoreFiles = () => (state().connection.device?.scopes ?? authSession()?.scopes ?? []).includes("exec");
+  const canRestoreFiles = () => scopes().includes("exec");
   const hasRevertPreview = () => !isUnsupported("session.revert.preview");
   const resetRevertReview = () => {
     revertPreviewGeneration++;
@@ -99,8 +100,7 @@ export function createRevert({
       if (plan) setRevertReview({ sessionId: target.sessionId, messageId: target.messageId, plan });
       else setRevertProblem("回退预览不完整，请重新预览。");
     } catch (err) {
-      if (generation === revertPreviewGeneration)
-        setRevertProblem(explainError(err instanceof Error ? err.message : String(err)));
+      if (generation === revertPreviewGeneration) setRevertProblem(explainError(err));
     } finally {
       if (generation === revertPreviewGeneration) setReadingRevertPreview(false);
     }
@@ -137,58 +137,46 @@ export function createRevert({
     if (!params || params.mode !== mode || params.before_message_id !== messageId) return;
     setReverting(true);
     try {
-      await confirmedRevert(
-        mode,
-        "所选轮之前",
-        () => true,
-        async () => {
-          // 回退后原消息会折叠，先取全文用于回填 / Read the full text before the message is folded away.
-          const original = mode === "files_only" ? undefined : await fullMessageText(s.session_id, messageId);
-          const res = await safeRpc(async () => {
-            try {
-              return await client.mutate<RevertReply>("session.revert", params);
-            } catch (err) {
-              if (
-                err instanceof RpcError &&
-                hasRevertPreview() &&
-                /REVISION_CONFLICT|REVERT_PREVIEW_(STALE|BLOCKED)/.test(err.message + " " + err.codeName)
-              ) {
-                resetRevertReview();
-                setRevertProblem("回退范围已变化，请重新预览。");
-              }
-              throw err;
-            }
-          });
-          if (res.ok) {
-            const outcome = revertOutcome(mode, res.value);
-            if (outcome.complete) {
-              setActionFeedback(outcome.message);
-              setRevertProblem("");
-              closeRevert();
-            } else if (outcome.contextReverted) {
-              // 上下文已回退，目标消息不在了，弹窗留着没用；原因用不会自动消失的提示说明。
-              // The context is reverted and the target is gone, so the dialog closes; a notice that stays explains.
-              setActionFeedback("");
-              setRevertProblem("");
-              closeRevert();
-              dispatch({ type: "notice.push", message: outcome.message });
-            } else {
-              setActionFeedback("");
-              setRevertProblem(outcome.message);
-            }
-            // 不覆盖已有草稿 / Never overwrite a draft.
-            if (
-              outcome.contextReverted &&
-              original &&
-              state().activeSessionId === s.session_id &&
-              !composerText().trim()
-            ) {
-              setComposerText(original);
-              refilled = { sessionId: s.session_id, text: original };
-            }
+      // 回退后原消息会折叠，先取全文用于回填 / Read the full text before the message is folded away.
+      const original = mode === "files_only" ? undefined : await fullMessageText(s.session_id, messageId);
+      const res = await safeRpc(async () => {
+        try {
+          return await client.mutate<RevertReply>("session.revert", params);
+        } catch (err) {
+          if (
+            err instanceof RpcError &&
+            hasRevertPreview() &&
+            /REVISION_CONFLICT|REVERT_PREVIEW_(STALE|BLOCKED)/.test(err.message + " " + err.codeName)
+          ) {
+            resetRevertReview();
+            setRevertProblem("回退范围已变化，请重新预览。");
           }
-        },
-      );
+          throw err;
+        }
+      });
+      if (res.ok) {
+        const outcome = revertOutcome(mode, res.value);
+        if (outcome.complete) {
+          setActionFeedback(outcome.message);
+          setRevertProblem("");
+          closeRevert();
+        } else if (outcome.contextReverted) {
+          // 上下文已回退，目标消息不在了，弹窗留着没用；原因用不会自动消失的提示说明。
+          // The context is reverted and the target is gone, so the dialog closes; a notice that stays explains.
+          setActionFeedback("");
+          setRevertProblem("");
+          closeRevert();
+          dispatch({ type: "notice.push", message: outcome.message });
+        } else {
+          setActionFeedback("");
+          setRevertProblem(outcome.message);
+        }
+        // 不覆盖已有草稿 / Never overwrite a draft.
+        if (outcome.contextReverted && original && state().activeSessionId === s.session_id && !composerText().trim()) {
+          setComposerText(original);
+          refilled = { sessionId: s.session_id, text: original };
+        }
+      }
     } finally {
       setReverting(false);
     }
@@ -280,7 +268,7 @@ export function createRevert({
                 plan={review.plan}
                 stale={
                   target().sessionId !== activeSessionId() ||
-                  BigInt(activeSession()?.lastSeq ?? "0") > BigInt(review.plan.expected_seq)
+                  compareSeq(activeSession()?.lastSeq, review.plan.expected_seq) > 0
                 }
               />
             )}

@@ -1,11 +1,16 @@
 import { createMemo, createSignal, For, type JSX, Show } from "solid-js";
-import { type SessionGroupPref, sessionGroupPref, setSessionGroupPref } from "./prefs.ts";
+import { Choices } from "./components/Choices.tsx";
+import { confirmDialog } from "./components/ConfirmDialog.tsx";
+import { errorText } from "./lib/errors.ts";
+import { formatExactTime, relativeTime } from "./lib/format/time.ts";
+import { sessionGroupPref, setSessionGroupPref } from "./prefs.ts";
+import { shortcut } from "./shortcut.ts";
 import { shortWorkspaceLabel } from "./state.tsx";
 import { sessionSortAtMs } from "./stateCore.ts";
 import { ThemeSwitcher } from "./ThemeSwitcher.tsx";
 import type { SessionView } from "./types.ts";
-import { Dialog, Icon, type MenuItem, MoreMenu } from "./ui.tsx";
-import { activityGroup, filterSessions, relativeTime, type SessionFilter } from "./uiCore.ts";
+import { Icon, type MenuItem, MoreMenu } from "./ui.tsx";
+import { activityGroup, filterSessions, type SessionFilter } from "./uiCore.ts";
 
 export interface SessionPanelProps {
   parts: { active: SessionView[]; archived: SessionView[] };
@@ -33,10 +38,6 @@ export interface SessionPanelProps {
  * 行按 session_id 渲染，流式事件更新时不重建节点，菜单不会被关掉 / Rows are keyed by id.
  */
 const OFFLINE_HINT = "连接已断开：已加载的会话仍可浏览，恢复连接后再操作";
-const GROUPS: readonly (readonly [SessionGroupPref, string])[] = [
-  ["time", "按时间"],
-  ["project", "按项目"],
-];
 const projectOf = (s: SessionView | undefined) =>
   s?.workspaceId && s.workspaceId !== "default" ? shortWorkspaceLabel(s.workspacePath ?? s.workspaceId) : "默认目录";
 
@@ -46,16 +47,24 @@ const PILL_EMPTY = {
   attn: "没有等你批准的会话",
   auto: "没有自动化创建的会话",
 };
+type Pill = keyof typeof PILL_EMPTY;
+const PILLS = Object.keys(PILL_EMPTY) as Pill[];
 const META_ATTN = "等你批准";
 const META_RUN = "运行中";
 const metaClass = (part: string) => (part === META_ATTN ? "attn" : part === META_RUN ? "run" : undefined);
 
 export function SessionPanel(props: SessionPanelProps) {
   const [query, setQuery] = createSignal("");
-  const [pillFilter, setPillFilter] = createSignal<"all" | "running" | "attn" | "auto">("all");
+  const [pillFilter, setPillFilter] = createSignal<Pill>("all");
   const archivedView = () => props.filter === "archived";
   const runningCount = createMemo(() => props.parts.active.filter((s) => !!s.activeRunId).length);
   const attnCount = createMemo(() => props.parts.active.filter((s) => s.pendingPermissions.length > 0).length);
+  const pillText: Record<Pill, () => string> = {
+    all: () => "全部",
+    running: () => `运行${runningCount() ? ` ${runningCount()}` : ""}`,
+    attn: () => `待批${attnCount() ? ` ${attnCount()}` : ""}`,
+    auto: () => "自动",
+  };
   const list = createMemo(() => {
     const base = filterSessions(props.parts, props.filter, query()).filter((s) => {
       if (archivedView()) return true;
@@ -144,7 +153,7 @@ export function SessionPanel(props: SessionPanelProps) {
             ? OFFLINE_HINT
             : props.createUnsupported
               ? "当前服务不支持新建会话（session.create 不可用）"
-              : "新建会话（Ctrl+Shift+O）"
+              : `新建会话（${shortcut("Ctrl+Shift+O")}）`
         }
         onClick={props.onCreate}
       >
@@ -152,7 +161,7 @@ export function SessionPanel(props: SessionPanelProps) {
           <Icon name="plus" size={14} />
           <span>{props.creating ? "新建中…" : "新建会话"}</span>
         </span>
-        <span class="kbd mono">⇧⌘O</span>
+        <span class="kbd mono">{shortcut("Ctrl+Shift+O")}</span>
       </button>
       <Show when={props.createUnsupported}>
         <p class="hint warn-text">当前服务不支持新建会话</p>
@@ -170,44 +179,17 @@ export function SessionPanel(props: SessionPanelProps) {
         />
       </label>
       <Show when={!archivedView()}>
-        <div class="filter-strip" role="tablist" aria-label="会话筛选">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={pillFilter() === "all"}
-            class={`filter-pill${pillFilter() === "all" ? " active" : ""}`}
-            onClick={() => setPillFilter("all")}
-          >
-            全部
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={pillFilter() === "running"}
-            class={`filter-pill${pillFilter() === "running" ? " active" : ""}`}
-            onClick={() => setPillFilter("running")}
-          >
-            运行{runningCount() ? ` ${runningCount()}` : ""}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={pillFilter() === "attn"}
-            class={`filter-pill${pillFilter() === "attn" ? " active" : ""}`}
-            onClick={() => setPillFilter("attn")}
-          >
-            待批{attnCount() ? ` ${attnCount()}` : ""}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={pillFilter() === "auto"}
-            class={`filter-pill${pillFilter() === "auto" ? " active" : ""}`}
-            onClick={() => setPillFilter("auto")}
-          >
-            自动
-          </button>
-        </div>
+        <Choices
+          label="会话筛选"
+          class="filter-strip"
+          optionClass="filter-pill"
+          onClass="active"
+          options={PILLS}
+          value={pillFilter()}
+          onChange={setPillFilter}
+        >
+          {(id) => pillText[id]()}
+        </Choices>
       </Show>
       <div class="side-head">
         <Show when={archivedView()} fallback={<span>会话</span>}>
@@ -216,21 +198,15 @@ export function SessionPanel(props: SessionPanelProps) {
             <span>已归档</span>
           </button>
         </Show>
-        <div class="segmented mini" role="radiogroup" aria-label="会话分组方式">
-          <For each={GROUPS}>
-            {([key, label]) => (
-              <button
-                type="button"
-                role="radio"
-                aria-checked={sessionGroupPref() === key}
-                class={sessionGroupPref() === key ? "on" : ""}
-                onClick={() => setSessionGroupPref(key)}
-              >
-                {label}
-              </button>
-            )}
-          </For>
-        </div>
+        <Choices
+          label="会话分组方式"
+          class="segmented mini"
+          options={["time", "project"]}
+          value={sessionGroupPref()}
+          onChange={setSessionGroupPref}
+        >
+          {(id) => (id === "time" ? "按时间" : "按项目")}
+        </Choices>
       </div>
       <div class="session-list" role="navigation" aria-label="会话列表">
         <For each={ids()} fallback={<p class="empty-hint">{emptyText()}</p>}>
@@ -249,9 +225,7 @@ export function SessionPanel(props: SessionPanelProps) {
                         class="session-main"
                         aria-current={id === props.activeSessionId ? "true" : undefined}
                         title={
-                          sess().lastActivityAtMs
-                            ? `最近活跃：${new Date(sess().lastActivityAtMs!).toLocaleString("zh-CN")}`
-                            : undefined
+                          sess().lastActivityAtMs ? `最近活跃：${formatExactTime(sess().lastActivityAtMs!)}` : undefined
                         }
                         onClick={() => props.onSelect(sess())}
                       >
@@ -342,30 +316,26 @@ export function GlobalActions(props: {
 }
 
 /** 注销当前设备：在「设置 › 设备与配对」里 / Sign this device out; lives under Settings › Devices. */
-export function LogoutButton(props: { ready: boolean; onLogout: () => Promise<void> | void }) {
-  const [confirmLogout, setConfirmLogout] = createSignal(false);
-  const [loggingOut, setLoggingOut] = createSignal(false);
-  const [logoutError, setLogoutError] = createSignal("");
-  const openLogout = () => {
-    setLogoutError("");
-    setConfirmLogout(true);
-  };
-  const closeLogout = () => {
-    if (loggingOut()) return;
-    setLogoutError("");
-    setConfirmLogout(false);
-  };
-  const doLogout = async () => {
-    if (loggingOut()) return;
-    setLoggingOut(true);
-    setLogoutError("");
+export function LogoutButton(props: { ready: boolean; unsaved: boolean; onLogout: () => Promise<void> | void }) {
+  const [busy, setBusy] = createSignal(false);
+  const [error, setError] = createSignal("");
+  const logout = async () => {
+    setError("");
+    const yes = await confirmDialog({
+      title: "确认注销？",
+      text: `注销会撤销当前设备的登录凭据并断开连接。再次使用需要重新登录或配对。${
+        props.unsaved ? "设置里未保存的改动也会丢弃。" : ""
+      }`,
+      confirm: "确认注销",
+    });
+    if (!yes) return;
+    setBusy(true);
     try {
       await props.onLogout();
-      setConfirmLogout(false);
     } catch (err) {
-      setLogoutError(err instanceof Error ? err.message : "注销失败，请重试");
+      setError(errorText(err));
     } finally {
-      setLoggingOut(false);
+      setBusy(false);
     }
   };
   return (
@@ -373,41 +343,17 @@ export function LogoutButton(props: { ready: boolean; onLogout: () => Promise<vo
       <button
         type="button"
         class="btn-danger-ghost btn-sm"
-        disabled={!props.ready}
+        disabled={!props.ready || busy()}
         title={!props.ready ? "先配对或等待重新连接" : "注销并断开连接"}
-        onClick={openLogout}
+        onClick={() => void logout()}
       >
         <Icon name="logout" size={15} />
-        <span>注销这台设备</span>
+        <span>{busy() ? "注销中…" : "注销这台设备"}</span>
       </button>
-      <Show when={confirmLogout()}>
-        <Dialog
-          title="确认注销？"
-          busy={loggingOut()}
-          onClose={closeLogout}
-          footer={
-            <>
-              <button type="button" class="btn-ghost" disabled={loggingOut()} onClick={closeLogout}>
-                取消
-              </button>
-              <button
-                type="button"
-                class="btn-danger"
-                disabled={!props.ready || loggingOut()}
-                onClick={() => void doLogout()}
-              >
-                {loggingOut() ? "注销中…" : "确认注销"}
-              </button>
-            </>
-          }
-        >
-          <p>注销会撤销当前设备的登录凭据并断开连接。再次使用需要重新登录或配对。</p>
-          <Show when={logoutError()}>
-            <p class="inline-alert" role="alert">
-              {logoutError()}
-            </p>
-          </Show>
-        </Dialog>
+      <Show when={error()}>
+        <p class="inline-alert" role="alert">
+          {error()}
+        </p>
       </Show>
     </>
   );

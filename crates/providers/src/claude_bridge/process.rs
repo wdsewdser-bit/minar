@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use harness_types::ProviderError;
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::config::*;
@@ -562,11 +562,75 @@ pub(super) type RpcResult = Result<Value, ProviderError>;
 
 pub(super) type TurnChannel = (u64, mpsc::UnboundedSender<BridgeOutputFrame>);
 
+type PendingRpcs = Mutex<HashMap<String, oneshot::Sender<RpcResult>>>;
+
+/// One request line on its way to the bridge.
+pub(super) struct StdinFrame {
+    rpc_id: String,
+    op: String,
+    line: String,
+}
+
+/// Writes requests on a thread of its own: once Node stops reading, a frame larger than the pipe
+/// buffer blocks until the process is gone, and an async worker must not wait for that.
+fn spawn_stdin_writer(
+    mut stdin: Box<dyn Write + Send>,
+    pending: Arc<PendingRpcs>,
+) -> std::sync::mpsc::Sender<StdinFrame> {
+    let (tx, rx) = std::sync::mpsc::channel::<StdinFrame>();
+    std::thread::spawn(move || {
+        for frame in rx {
+            // The caller gave up while the frame was still queued: do not act on it later.
+            if !pending.lock().expect("pending_rpcs").contains_key(&frame.rpc_id) {
+                continue;
+            }
+            let Err(e) = stdin.write_all(frame.line.as_bytes()).and_then(|_| stdin.flush()) else { continue };
+            if let Some(reply) = pending.lock().expect("pending_rpcs").remove(&frame.rpc_id) {
+                let _ = reply.send(Err(ProviderError::Transport {
+                    message: format!("failed to write RPC {} to claude-bridge: {e}", frame.op),
+                    retryable: true,
+                }));
+            }
+        }
+    });
+    tx
+}
+
+/// Withdraws a request when its caller leaves, by timeout or by dropping the future. A stale
+/// entry would make every later hot handoff of this process look unsafe.
+struct PendingRpc<'a> {
+    rpcs: &'a PendingRpcs,
+    id: String,
+}
+
+impl Drop for PendingRpc<'_> {
+    fn drop(&mut self) {
+        self.rpcs.lock().expect("pending_rpcs").remove(&self.id);
+    }
+}
+
+/// Counts the kills in progress, no matter which thread runs them or who waits. `ClaudeBridge::shutdown`
+/// waits for all of them: the service exits right after it, and an unfinished kill leaves the process behind.
+#[derive(Clone, Default)]
+pub(super) struct RunningKills(Arc<watch::Sender<()>>);
+
+impl RunningKills {
+    /// The kill counts as running until the returned value is dropped.
+    pub(super) fn begin(&self) -> watch::Receiver<()> {
+        self.0.subscribe()
+    }
+
+    pub(super) async fn finished(&self) {
+        self.0.closed().await;
+    }
+}
+
 pub(super) struct BridgeProcessClient {
-    pub(super) stdin: Mutex<Box<dyn Write + Send>>,
-    pub(super) pending_rpcs: Arc<Mutex<HashMap<String, oneshot::Sender<RpcResult>>>>,
+    pub(super) stdin: std::sync::mpsc::Sender<StdinFrame>,
+    pub(super) pending_rpcs: Arc<PendingRpcs>,
     pub(super) active_turn_tx: Arc<Mutex<Option<TurnChannel>>>,
     pub(super) kill_fn: Arc<dyn Fn() + Send + Sync>,
+    pub(super) kills: RunningKills,
     pub(super) closed: Arc<AtomicBool>,
     pub(super) req_seq: AtomicU64,
     // A planned detach closes the IPC attachment, never the keeper-owned process.
@@ -575,26 +639,27 @@ pub(super) struct BridgeProcessClient {
 }
 
 impl BridgeProcessClient {
-    pub(super) fn start(spawned: SpawnedClaudeBridge, quota: Arc<Mutex<QuotaCache>>) -> Arc<Self> {
-        Self::start_with_channel(spawned, quota, None, 1)
+    pub(super) fn start(spawned: SpawnedClaudeBridge, quota: Arc<Mutex<QuotaCache>>, kills: RunningKills) -> Arc<Self> {
+        Self::start_with_channel(spawned, quota, kills, None, 1)
     }
 
     pub(super) fn start_with_channel(
         spawned: SpawnedClaudeBridge,
         quota: Arc<Mutex<QuotaCache>>,
+        kills: RunningKills,
         channel: Option<TurnChannel>,
         next_rpc: u64,
     ) -> Arc<Self> {
-        let pending_rpcs: Arc<Mutex<HashMap<String, oneshot::Sender<RpcResult>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending_rpcs: Arc<PendingRpcs> = Arc::default();
         let active_turn_tx: Arc<Mutex<Option<TurnChannel>>> = Arc::new(Mutex::new(channel));
         let closed = Arc::new(AtomicBool::new(false));
 
         let client = Arc::new(Self {
-            stdin: Mutex::new(spawned.stdin),
+            stdin: spawn_stdin_writer(spawned.stdin, Arc::clone(&pending_rpcs)),
             pending_rpcs: Arc::clone(&pending_rpcs),
             active_turn_tx: Arc::clone(&active_turn_tx),
             kill_fn: spawned.kill,
+            kills,
             closed: Arc::clone(&closed),
             detached: AtomicBool::new(false),
             req_seq: AtomicU64::new(next_rpc),
@@ -753,27 +818,19 @@ impl BridgeProcessClient {
         let id = format!("req-{}", self.req_seq.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = oneshot::channel();
         self.pending_rpcs.lock().expect("pending_rpcs").insert(id.clone(), tx);
+        let request = PendingRpc { rpcs: &self.pending_rpcs, id };
 
-        let frame = format!(
+        let line = format!(
             "{}\n",
             json!({
-                "id": id,
+                "id": request.id,
                 "op": op,
                 "protocol_version": Self::protocol_version(),
                 "params": params,
             })
         );
-        let write_res = {
-            let mut w = self.stdin.lock().expect("stdin");
-            w.write_all(frame.as_bytes()).and_then(|_| w.flush())
-        };
-        if let Err(e) = write_res {
-            self.pending_rpcs.lock().expect("pending_rpcs").remove(&id);
-            return Err(ProviderError::Transport {
-                message: format!("failed to write RPC {op} to claude-bridge: {e}"),
-                retryable: true,
-            });
-        }
+        // A write error arrives as the reply. The writer only ends with this client.
+        let _ = self.stdin.send(StdinFrame { rpc_id: request.id.clone(), op: op.to_owned(), line });
 
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(res)) if op == "initialize" => res.and_then(Self::check_protocol),
@@ -782,17 +839,44 @@ impl BridgeProcessClient {
                 message: format!("claude-bridge closed while awaiting {op}"),
                 retryable: true,
             }),
-            Err(_) => {
-                self.pending_rpcs.lock().expect("pending_rpcs").remove(&id);
-                Err(ProviderError::Transport {
-                    message: format!("claude-bridge RPC {op} timed out after {:?}", timeout),
-                    retryable: true,
-                })
-            }
+            Err(_) => Err(ProviderError::Transport {
+                message: format!("claude-bridge RPC {op} timed out after {:?}", timeout),
+                retryable: true,
+            }),
         }
     }
 
-    pub(super) fn kill(&self) {
+    /// Asks the bridge to stop the current turn. Nobody waits for the reply: the caller's loop
+    /// must stay able to take a second cancel, which kills a bridge that no longer answers.
+    pub(super) fn interrupt(self: &Arc<Self>, reason: &'static str, timeout: Duration) {
+        let client = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = client.call_rpc("interrupt", json!({ "reason": reason }), timeout).await;
+        });
+    }
+
+    /// Kills the process tree and returns once it is gone, without blocking an async worker.
+    pub(super) async fn kill(self: &Arc<Self>) {
+        let _ = tokio::task::spawn_blocking(self.kill_work()).await;
+    }
+
+    /// Starts the kill for a caller that cannot wait; a later `kill` still waits until the tree is gone.
+    pub(super) fn kill_detached(self: &Arc<Self>) {
+        std::thread::spawn(self.kill_work());
+    }
+
+    fn kill_work(self: &Arc<Self>) -> impl FnOnce() + Send + 'static {
+        self.closed.store(true, Ordering::Release);
+        let client = Arc::clone(self);
+        let running = self.kills.begin();
+        move || {
+            client.kill_blocking();
+            drop(running);
+        }
+    }
+
+    /// Can take two seconds. Only for threads that may block.
+    pub(super) fn kill_blocking(&self) {
         self.closed.store(true, Ordering::Release);
         // A second caller must wait for the first kill-and-reap, not just its start.
         let mut terminated = self.terminated.lock().expect("process termination");
@@ -823,7 +907,16 @@ fn bridge_contract_and_truncation() {
 
 impl Drop for BridgeProcessClient {
     fn drop(&mut self) {
-        self.kill();
+        if *self.terminated.get_mut().expect("process termination") || self.detached.load(Ordering::Acquire) {
+            return;
+        }
+        // The last owner is usually an async task, and its worker must not wait for the tree.
+        let kill = Arc::clone(&self.kill_fn);
+        let running = self.kills.begin();
+        std::thread::spawn(move || {
+            kill();
+            drop(running);
+        });
     }
 }
 
@@ -841,7 +934,7 @@ impl Drop for StartingClaudeTurn {
     fn drop(&mut self) {
         if self.armed {
             self.tool_cancel.cancel();
-            self.client.kill();
+            self.client.kill_detached();
             self.client.clear_turn_channel(self.channel_owner);
         }
     }

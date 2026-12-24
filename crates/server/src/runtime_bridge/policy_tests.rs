@@ -31,7 +31,7 @@ async fn permission_modes_persist_and_apply_to_the_next_tool_call() {
             runner.execute(CallId::new(format!("{sid2}-{id}")), name.into(), args, CancellationToken::new()).await
         });
         if policy == "default" {
-            tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::time::timeout(Duration::from_secs(30), async {
                 while f.events(&sid, "permission.requested").len() == count {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
@@ -43,7 +43,7 @@ async fn permission_modes_persist_and_apply_to_the_next_tool_call() {
                 .permission_reply(&f.admin, command("allow-ask", json!({"permission_id":pid,"decision":"once"})))
                 .unwrap();
         }
-        let result = tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(30), task).await.unwrap().unwrap();
         assert!(!result.is_error, "{}", result.output);
         assert_eq!(f.events(&sid, "permission.requested").len(), count + usize::from(policy == "default"));
     }

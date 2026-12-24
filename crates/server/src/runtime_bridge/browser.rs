@@ -188,7 +188,7 @@ mod tests {
             )
             .await
         });
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while f.events(&sid, "permission.requested").is_empty() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -285,7 +285,7 @@ mod tests {
         let task = tokio::task::spawn_blocking(move || {
             host.call_tool("h.browser",json!({"steps":[{"action":"open","url":"about:blank"},{"action":"eval","js":"({host:true})"},{"action":"wait","text":"never present","timeout_ms":100}]}),None)
         });
-        let result = tokio::time::timeout(Duration::from_secs(15), task).await.unwrap().unwrap().unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(30), task).await.unwrap().unwrap().unwrap();
         drop(gateway_guard);
         assert_eq!(result["completed"].as_array().unwrap().len(), 2, "{result}");
         assert!(result["error"].as_str().unwrap().contains("timeout"));

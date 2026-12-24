@@ -1,3 +1,4 @@
+import { errorText } from "./lib/errors.ts";
 import { applyPreset, normalizeFeatures } from "./settingsCore.ts";
 import type { FeaturePreset, HarnessFeatures, TierBindingInfo } from "./types.ts";
 
@@ -17,10 +18,6 @@ export interface SaveResult {
   label: string;
   ok: boolean;
   message: string;
-}
-
-export function errorText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
 }
 
 /** 顺序执行，单项失败不影响其他项 / Run sequentially; one failure does not stop the rest. */

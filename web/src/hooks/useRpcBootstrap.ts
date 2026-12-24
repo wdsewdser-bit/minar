@@ -6,15 +6,7 @@ import { revealNearSlots } from "../Messages.tsx";
 import { type ProviderStatus, providerAvailability } from "../providerCore.ts";
 import { type HarnessRpcClient, readArchivedSession, readOlderTimeline, refreshProviderCatalog } from "../rpc.tsx";
 import type { StateAction } from "../state.tsx";
-import type {
-  AppState,
-  AutoMakefunSettings,
-  FeaturePreset,
-  HarnessFeatures,
-  SessionView,
-  Tier,
-  UltraDefaultTiers,
-} from "../types.ts";
+import type { AppState, FeaturePreset, HarnessFeatures, SessionView, Tier, UltraDefaultTiers } from "../types.ts";
 import { visibleTimer } from "../visibility.ts";
 
 export function useRpcBootstrap(opts: {
@@ -28,7 +20,6 @@ export function useRpcBootstrap(opts: {
 }) {
   const [providers, setProviders] = createSignal<ProviderStatus[]>([]);
   const [catalogState, setCatalogState] = createSignal<"pending" | "loaded" | "unknown">("pending");
-  const [autoMakefun, setAutoMakefun] = createSignal<AutoMakefunSettings>();
   const [ultraDefaultTiers, setUltraDefaultTiers] = createSignal<UltraDefaultTiers>();
   const [globalContextWindow, setGlobalContextWindow] = createSignal<number>(256_000);
   const [globalMaxOutputTokens, setGlobalMaxOutputTokens] = createSignal<number | null>(null);
@@ -94,13 +85,11 @@ export function useRpcBootstrap(opts: {
     const featRes = await opts.client.call<{
       features: HarnessFeatures;
       active_preset?: FeaturePreset;
-      auto_makefun?: AutoMakefunSettings;
       ultra_default_tiers?: UltraDefaultTiers;
       global_context_window?: number;
       default_max_output_tokens?: number | null;
     }>("features.get", { scope: "machine" });
     if (connection !== opts.client.initResult) return;
-    setAutoMakefun(featRes.auto_makefun);
     setUltraDefaultTiers(featRes.ultra_default_tiers);
     if (typeof featRes?.global_context_window === "number") {
       setGlobalContextWindow(featRes.global_context_window);
@@ -233,8 +222,6 @@ export function useRpcBootstrap(opts: {
     tierReady,
     catalogTargets,
     refreshProviders,
-    autoMakefun,
-    setAutoMakefun,
     ultraDefaultTiers,
     setUltraDefaultTiers,
     globalContextWindow,

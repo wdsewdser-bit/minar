@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { renderToString } from "solid-js/web";
 import { citations, type EvidenceView, evidenceViewer } from "../src/ledgerEvidence.ts";
 import { buildLedgerModel, ledgerItems } from "../src/ledgerView.ts";
+import { ssrServer } from "./viteServer.ts";
 
 test("only attested primary and bridge references become clickable, never list indices or child notes", () => {
   const content = JSON.stringify({ task_id: "t", title: "决定", evidence: [7, 8, 8, 0, "09", 9223372036854770000] });
@@ -131,52 +133,39 @@ test("rapid changes, close and session disposal discard stale responses", async 
 });
 
 test("the rendered main ledger advertises evidence on demand only; older servers keep plain references", async () => {
-  const { createServer } = await import("./viteServer.ts");
-  const { default: solid } = await import("vite-plugin-solid");
-  const { renderToString } = await import("solid-js/web");
-  const vite = await createServer({
-    configFile: false,
-    plugins: [solid({ ssr: true })],
-    server: { middlewareMode: true, ws: false, watch: null },
-    optimizeDeps: { noDiscovery: true },
-    appType: "custom",
-  });
-  try {
-    const { LedgerPanel } = await vite.ssrLoadModule("/src/Ledger.tsx");
-    const note = {
-      session_id: "s",
-      task_key: "t",
-      kind: "decision",
-      is_pinned: false,
-      status: "active",
-      source: "inline_note",
-    };
-    const session = {
-      session_id: "s",
-      pinnedItems: [],
-      ledgerNotes: [
-        { ...note, note_id: "old", content: "旧决定", evidence_seq: "2" },
-        {
-          ...note,
-          note_id: "bridge-ledger-a",
-          content: JSON.stringify({ task_id: "t", title: "任务", text: "最新", evidence: [7, 8] }),
-          evidence_seq: "7",
-          source: "user_rpc",
-        },
-        { ...note, note_id: "loose", task_key: undefined, content: "其他笔记", evidence_seq: "12" },
-      ],
-    };
-    let calls = 0;
-    const readEvidence = async () => {
-      calls++;
-    };
-    const html = renderToString(() => LedgerPanel({ session, readEvidence }));
-    for (const seq of ["2", "7", "8", "12"]) assert.ok(html.includes('aria-label="查看证据 #' + seq + '"'), html);
-    assert.equal(calls, 0);
-    const old = renderToString(() => LedgerPanel({ session })).replace(/<!--.*?-->/g, "");
-    assert.match(old, /#8/);
-    assert.doesNotMatch(old, /查看证据/);
-  } finally {
-    await vite.close();
-  }
+  const { load } = await ssrServer();
+  const { LedgerPanel } = await load("/src/Ledger.tsx");
+  const note = {
+    session_id: "s",
+    task_key: "t",
+    kind: "decision",
+    is_pinned: false,
+    status: "active",
+    source: "inline_note",
+  };
+  const session = {
+    session_id: "s",
+    pinnedItems: [],
+    ledgerNotes: [
+      { ...note, note_id: "old", content: "旧决定", evidence_seq: "2" },
+      {
+        ...note,
+        note_id: "bridge-ledger-a",
+        content: JSON.stringify({ task_id: "t", title: "任务", text: "最新", evidence: [7, 8] }),
+        evidence_seq: "7",
+        source: "user_rpc",
+      },
+      { ...note, note_id: "loose", task_key: undefined, content: "其他笔记", evidence_seq: "12" },
+    ],
+  };
+  let calls = 0;
+  const readEvidence = async () => {
+    calls++;
+  };
+  const html = renderToString(() => LedgerPanel({ session, readEvidence }));
+  for (const seq of ["2", "7", "8", "12"]) assert.ok(html.includes('aria-label="查看证据 #' + seq + '"'), html);
+  assert.equal(calls, 0);
+  const old = renderToString(() => LedgerPanel({ session })).replace(/<!--.*?-->/g, "");
+  assert.match(old, /#8/);
+  assert.doesNotMatch(old, /查看证据/);
 });

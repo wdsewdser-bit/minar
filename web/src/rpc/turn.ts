@@ -1,17 +1,13 @@
 import { HotDrainingError, isDrainingStatus, retryWhileDraining } from "../hotRetry.ts";
 import type { HarnessRpcClient } from "../rpcCore.ts";
-import type { Tier } from "../types.ts";
 import { randomUuid } from "../uuid.ts";
 import { RpcError, RpcUnconfirmedError } from "./codec.ts";
 
 export interface ComposerSendParams {
   session_id: string;
-  expected_seq: string;
   text: string;
   attachments?: string[];
   delivery: "queue" | "steer";
-  tier_override?: Tier;
-  model_override?: string;
 }
 
 export function isTransientDisconnectError(err: unknown): boolean {
@@ -68,12 +64,9 @@ async function sendTurnOnce(
     "turn.send",
     {
       session_id: params.session_id,
-      expected_seq: params.expected_seq,
       content: trimmed ? [{ type: "text", text: trimmed }] : [],
       ...(params.attachments?.length ? { attachments: params.attachments } : {}),
       delivery: params.delivery,
-      ...(params.tier_override ? { tier_override: params.tier_override } : {}),
-      ...(params.model_override ? { model_override: params.model_override } : {}),
     },
     { dedupeKey: `turn.send:${commandId}`, commandId, retryDraining: false },
   );

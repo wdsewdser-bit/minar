@@ -291,7 +291,7 @@ impl RequestProvider for GeminiNativeProvider {
                     }
                 })
             });
-            crate::stream::open_model_stream_with_opener(opener, retry_policy, cancel, idle_timeout, move |_signal| {
+            crate::stream::open_model_stream_with_opener(opener, retry_policy, cancel, idle_timeout, move || {
                 GeminiNativeStreamDecoder::new(bucket.clone())
             })
             .await
@@ -1237,7 +1237,6 @@ fn next_stream_call_nonce() -> String {
 pub struct GeminiNativeStreamDecoder {
     quota_bucket_id: QuotaBucketId,
     call_nonce: String,
-    saw_any_event: bool,
     emitted_actual_model: bool,
     captured_parts: Vec<Value>,
     pending_tool_calls: Vec<PendingGeminiToolCall>,
@@ -1255,7 +1254,6 @@ impl GeminiNativeStreamDecoder {
         Self {
             quota_bucket_id,
             call_nonce: call_nonce.into(),
-            saw_any_event: false,
             emitted_actual_model: false,
             captured_parts: Vec::new(),
             pending_tool_calls: Vec::new(),
@@ -1287,7 +1285,6 @@ impl SseEventDecoder for GeminiNativeStreamDecoder {
 
         let val: Value = serde_json::from_str(trimmed)
             .map_err(|err| ProviderError::Protocol { message: format!("invalid Gemini SSE JSON: {err}") })?;
-        self.saw_any_event = true;
 
         if let Some(err_obj) = val.get("error") {
             if !err_obj.is_null() {
@@ -1384,12 +1381,6 @@ impl SseEventDecoder for GeminiNativeStreamDecoder {
     }
 
     fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ProviderError> {
-        if !self.saw_any_event {
-            return Err(ProviderError::Transport {
-                message: "Gemini SSE stream ended with no events".to_owned(),
-                retryable: true,
-            });
-        }
         let Some(native_finish) = self.finish_reason.clone() else {
             // S2: 未收到 finishReason 即断流视为提前截断，严禁刷新未确认工具调用。
             // 若存在未确认工具调用则按协议错误拒绝；纯文本/思考半途断流归类为可重试传输中断。

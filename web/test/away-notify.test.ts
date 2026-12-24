@@ -22,7 +22,7 @@ function evt(gseq: number, streamId: string, type: string, data: Record<string, 
   };
 }
 
-test("away notification evaluates completed, failed and permission events when hidden", () => {
+test("away notification evaluates completed, failed, permission and quota events when hidden", () => {
   const completed = evaluateAwayNotification({
     event: evt(1, "s1", "run.finished", { status: "succeeded" }),
     hidden: true,
@@ -60,12 +60,23 @@ test("away notification evaluates completed, failed and permission events when h
   assert.equal(permission?.kind, "permission");
   assert.equal(permission?.title, "Minar 会话");
   assert.equal(permission?.body, "需要确认权限：bash");
+
+  const message = "订阅额度提醒：5 小时额度已用 90.1%，已安排收尾，重置后将自动唤醒。";
+  const quota = evaluateAwayNotification({
+    event: evt(4, "s1", "provider.warning", { code: "QUOTA_HIGH", message }),
+    hidden: true,
+    notifyEnabled: true,
+    permission: "granted",
+  });
+  assert.equal(quota?.shouldNotify, true);
+  assert.equal(quota?.body, message);
 });
 
 test("cancelled, global and non-terminal events do not notify or increment unread", () => {
   assert.equal(classifyAwayEvent(evt(1, "s1", "run.finished", { status: "cancelled" })), null);
   assert.equal(classifyAwayEvent(evt(2, "global", "run.finished", { status: "succeeded" })), null);
   assert.equal(classifyAwayEvent(evt(3, "s1", "message.started", { role: "assistant" })), null);
+  assert.equal(classifyAwayEvent(evt(4, "s1", "provider.warning", { code: "PROVIDER_RETRYING" })), null);
 });
 
 test("visible page suppresses unread and notification; disabled or denied suppresses notification only", () => {

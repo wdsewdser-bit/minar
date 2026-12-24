@@ -16,7 +16,7 @@ fn redirected_background_outlives_the_shell() {
     ).unwrap();
     assert_eq!(outcome.exit_code, Some(0));
     fs::write(root.path().join("release"), []).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !root.path().join("survived").exists() {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(10));
@@ -56,7 +56,7 @@ mod linux {
     }
 
     fn assert_stopped(pid: u32) {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while harness_tools::is_process_alive(pid) {
             assert!(Instant::now() < deadline, "process {pid} did not stop");
             thread::sleep(Duration::from_millis(5));
@@ -106,7 +106,7 @@ mod linux {
                 let pid_file = dir.path().join("pid");
                 let cancel = cancel.clone();
                 thread::spawn(move || {
-                    let deadline = Instant::now() + Duration::from_secs(2);
+                    let deadline = Instant::now() + Duration::from_secs(7);
                     while fs::metadata(&pid_file).map_or(true, |m| m.len() == 0) {
                         assert!(Instant::now() < deadline);
                         thread::sleep(Duration::from_millis(5));

@@ -220,7 +220,7 @@ fn execute_store_revert_inner(
                         path.path_key,
                         path.abs_path.to_string_lossy(),
                         path.change_ids,
-                        path.before_exists,
+                        path.before_bytes.is_some(),
                         path.before_blake3,
                         path.sampled_disk_blake3,
                     ])
@@ -256,7 +256,7 @@ fn execute_store_revert_inner(
                     .take(MAX_DISPLAY)
                     .map(|path| RevertPreviewPath {
                         path: path.path_display.clone(),
-                        action: if path.before_exists { "restore" } else { "remove" },
+                        action: if path.before_bytes.is_some() { "restore" } else { "remove" },
                     })
                     .collect(),
                 conflicts: blocked
@@ -280,7 +280,7 @@ fn execute_store_revert_inner(
         return Ok(None);
     }
     let operation_id = req.operation_id.clone().unwrap_or_else(|| OperationId(next_uid("op-revert")));
-    let now_ms = now_unix_ms();
+    let now_ms = clock::now_ms();
     let intent_id = match &prepared_files {
         Some((prepared, _)) => persist_rewind_intent(
             store,
@@ -305,7 +305,6 @@ fn execute_store_revert_inner(
 
     let rejection = file_report.as_ref().and_then(FileRestoreReport::into_rejection);
     let rejection_detail_bytes = rejection.as_ref().map(|r| serde_json::to_vec(r).unwrap_or_default());
-    let sid = req.session_id.clone();
     let expected_seq = req.expected_seq;
     let op_id = operation_id.clone();
     let resolved_cp = resolved.checkpoint_id.clone();
@@ -313,7 +312,6 @@ fn execute_store_revert_inner(
     let file_change_cut = resolved.file_change_cut;
     let epoch_no = rebuilt_tower_state.epoch_no;
     let epoch_id = rebuilt_tower_state.epoch_id.clone();
-    let epoch_id_tx = epoch_id.clone();
     let tower_state_tx = rebuilt_tower_state.clone();
     let restored_msgs_tx = base_active_messages.clone();
     let conflict_paths: Vec<String> =
@@ -330,301 +328,74 @@ fn execute_store_revert_inner(
     let hook_for_tx = hook.clone();
     let planned_for_comp = planned_restores.clone();
     let intent_id_for_tx = intent_id.clone();
-    let tx_res = store.write_with(move |tx, tx_root_dir| {
-        let mut s_stmt = tx.prepare("SELECT last_seq FROM stream WHERE id = ?1")?;
-        let mut s_rows = s_stmt.query((sid.as_str(),))?;
-        let Some(s_row) = s_rows.next()? else {
-            return Err(StoreError::NotFound { entity: "stream", id: sid.0 });
-        };
-        let current_seq = s_row.get::<_, i64>(0)? as u64;
-        drop(s_rows);
-        drop(s_stmt);
-
-        if let Some(exp) = expected_seq {
-            if current_seq != exp {
-                return Err(StoreError::RevisionConflict {
-                    stream_id: sid.0,
-                    expected_seq: exp,
-                    actual_seq: current_seq,
-                });
-            }
+    let tx_res = change_session(store, &req.session_id, now_ms, move |session| {
+        session.operation_id = Some(op_id);
+        if let Some(expected_seq) = expected_seq.filter(|expected| *expected != session.last_seq()) {
+            return Err(StoreError::RevisionConflict {
+                stream_id: session.session_id.0.clone(),
+                expected_seq,
+                actual_seq: session.last_seq(),
+            });
         }
+        // A context-only revert leaves files alone, so every write so far counts as kept: a later file revert
+        // must not undo it.
+        let file_change_cut = if do_files { file_change_cut } else { session.latest_gseq()? };
 
-        // “仅上下文”回退没动文件：到此为止的写入都算保留，之后再回退文件不能撤掉它们。
-        // A context-only revert leaves files alone, so every write so far counts as kept.
-        let file_change_cut = if do_files {
-            file_change_cut
-        } else {
-            tx.query_row("SELECT COALESCE(MAX(gseq), 0) FROM event", [], |r| r.get::<_, i64>(0))? as u64
-        };
-        let mut next_seq = current_seq;
-        let mut events_out: Vec<(u64, PersistentEvent)> = Vec::new();
-
-        for plan in planned_restores {
-            let change_ids =
-                if plan.change_ids.is_empty() { vec![plan.last_change_id.clone()] } else { plan.change_ids.clone() };
-            for cid in &change_ids {
-                next_seq += 1;
-                let ev_id = next_uid("ev-fc-restore");
-                let ev = PersistentEvent::FileChange {
-                    change_id: cid.clone(),
-                    workspace_id: resolved.workspace_id.clone(),
-                    path_key: plan.path_key.clone(),
-                    phase: FileChangePhase::Restored,
-                    before_blake3: plan.last_after_blake3.clone(),
-                    after_blake3: plan.before_blake3.clone(),
-                    unified_diff_ref: None,
-                    call_id: None,
-                };
-                let gseq = append_persistent_event_in_tx!(
-                    tx,
-                    sid.as_str(),
-                    next_seq,
-                    ev_id.as_str(),
-                    now_ms,
-                    Some(op_id.as_str()),
-                    None::<&str>,
-                    ev
-                )?;
-                events_out.push((next_seq, ev));
-                tx.execute(
-                    "UPDATE file_change SET phase = 'restored', completed_gseq = ?1 WHERE id = ?2",
-                    (gseq as i64, cid.as_str()),
-                )?;
-            }
-            let _ = (&plan.abs_path, plan.before_exists, &plan.before_bytes, &plan.path_display);
-        }
-
-        if let Some(ref detail_bytes) = rejection_detail_bytes {
-            next_seq += 1;
-            let detail_ref = insert_blob_in_tx!(tx, tx_root_dir, detail_bytes, "application/json", now_ms)?;
-            let ev_id = next_uid("ev-restore-conflict");
-            let ev = PersistentEvent::ErrorRecorded {
+        record_restored_files(session, planned_restores, &resolved.workspace_id)?;
+        if let Some(detail) = rejection_detail_bytes {
+            let detail_ref = session.put_json(&detail)?;
+            session.append(PersistentEvent::ErrorRecorded {
                 code: rej_code_str,
                 scope: "session.revert".to_string(),
-                session_id: Some(sid.clone()),
+                session_id: Some(session.session_id.clone()),
                 run_id: None,
                 message_key: conflict_paths.join(", "),
                 detail_ref: Some(detail_ref),
                 retryable: false,
-            };
-            let _ = append_persistent_event_in_tx!(
-                tx,
-                sid.as_str(),
-                next_seq,
-                ev_id.as_str(),
-                now_ms,
-                Some(op_id.as_str()),
-                None::<&str>,
-                ev
-            )?;
-            events_out.push((next_seq, ev));
+            })?;
         }
 
-        let mut active_msgs_tx = restored_msgs_tx;
-        let mut updated_squash_msg = squash_template;
-        let mut sealed_cp_out: Option<CheckpointEntry> = None;
-
-        if commit_context {
-            // is_squashed also archives context discarded by explicit revert, including text-only turns.
-            // It is not an assertion that automatic write-triggered Rewind-Squash ran.
-            tx.execute(
-                "UPDATE message SET is_squashed = 1 WHERE session_id = ?1 AND finalized_seq > ?2",
-                (sid.as_str(), through_seq as i64),
-            )?;
-            for m in &active_msgs_tx {
-                tx.execute(
-                    "UPDATE message SET is_squashed = 0 WHERE session_id = ?1 AND id = ?2",
-                    (sid.as_str(), m.id.as_str()),
-                )?;
-            }
-
-            harness_store::job_notifications::rewind_deferred_job_notifications(tx, sid.as_str(), through_seq, now_ms)?;
-            harness_store::job_notifications::restore_deferred_job_deliveries(tx, sid.as_str(), now_ms)?;
-
-            if let Some(mut smsg) = updated_squash_msg.take() {
-                next_seq += 1;
-                smsg.seq = next_seq;
-                if let Some(last) = active_msgs_tx.last_mut() {
-                    if last.id == smsg.id {
-                        *last = smsg.clone();
-                    }
-                }
-                let msg_bytes = serde_json::to_vec(&smsg)?;
-                let body_ref = insert_blob_in_tx!(tx, tx_root_dir, &msg_bytes, "application/json", now_ms)?;
-                let ev_id = next_uid("ev-msg-revert-squash");
-                let ev = PersistentEvent::MessageFinalized {
-                    message_id: smsg.id.clone(),
-                    role: smsg.role,
-                    content_ref: body_ref.clone(),
-                    extracted_notes: Vec::new(),
-                    finish: "revert_squash".to_string(),
-                    complete: true,
-                };
-                let _ = append_persistent_event_in_tx!(
-                    tx,
-                    sid.as_str(),
-                    next_seq,
-                    ev_id.as_str(),
-                    now_ms,
-                    Some(op_id.as_str()),
-                    None::<&str>,
-                    ev
-                )?;
-                tx.execute(
-                    "INSERT INTO message (
-                            id, session_id, run_id, role, finalized_seq, body_hash,
-                            skeletal_summary, is_pinned, complete, source_event_id
-                         ) VALUES (?1, ?2, NULL, 'system_squash', ?3, ?4, ?5, 0, 1, ?6)",
-                    (
-                        smsg.id.as_str(),
-                        sid.as_str(),
-                        next_seq as i64,
-                        body_ref.blake3.as_str(),
-                        smsg.skeletal_summary.as_str(),
-                        ev_id.as_str(),
-                    ),
-                )?;
-                events_out.push((next_seq, ev));
-                updated_squash_msg = Some(smsg);
-            }
-
-            let spec = build_context_spec_payload(
-                &tower_state_tx,
-                ContextActivationReason::Revert,
-                active_msgs_tx.clone(),
-                resolved_cp.clone(),
-                Some(through_seq),
-                Some(file_change_cut),
-                None,
-                None,
-                restored_canonical_usage,
-            );
-            let spec_bytes = serde_json::to_vec(&spec)?;
-            let spec_ref = insert_blob_in_tx!(tx, tx_root_dir, &spec_bytes, "application/json", now_ms)?;
-
-            next_seq += 1;
-            let ctx_ev_id = next_uid("ev-ctx-revert");
-            let ctx_ev = PersistentEvent::ContextActivated {
-                epoch_id: epoch_id_tx,
-                reason: ContextActivationReason::Revert,
-                context_spec_ref: spec_ref.clone(),
-                previous_epoch_id: Some(prev_epoch_id),
-                tokens_freed: None,
-                trigger: None,
-            };
-            let _ = append_persistent_event_in_tx!(
-                tx,
-                sid.as_str(),
-                next_seq,
-                ctx_ev_id.as_str(),
-                now_ms,
-                Some(op_id.as_str()),
-                None::<&str>,
-                ctx_ev
-            )?;
-            events_out.push((next_seq, ctx_ev));
-
-            let cp_id = CheckpointId(next_uid("ckpt-revert"));
-            let ctx_hash = spec_ref.blake3.clone();
-            next_seq += 1;
-            let cp_ev_id = next_uid("ev-ckpt-revert");
-            let backend_ref = restored_backend_ref;
-            let cp_ev = PersistentEvent::CheckpointSealed {
-                checkpoint_id: cp_id.clone(),
-                through_seq: next_seq,
-                context_hash: ctx_hash.clone(),
-                backend_checkpoint_ref: backend_ref.clone(),
-                file_change_cut: file_change_cut.to_string(),
-                is_tx_start: false,
-            };
-            let cp_gseq = append_persistent_event_in_tx!(
-                tx,
-                sid.as_str(),
-                next_seq,
-                cp_ev_id.as_str(),
-                now_ms,
-                Some(op_id.as_str()),
-                None::<&str>,
-                cp_ev
-            )?;
-            events_out.push((next_seq, cp_ev));
-
-            tx.execute(
-                "INSERT INTO checkpoint (
-                        id, session_id, through_seq, through_gseq, epoch_no,
-                        basis_checkpoint_id, context_spec_hash, context_hash,
-                        file_change_cut, is_tx_start, has_applied_writes, created_at_ms
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 0, ?10)",
-                (
-                    cp_id.as_str(),
-                    sid.as_str(),
-                    next_seq as i64,
-                    cp_gseq as i64,
-                    epoch_no as i64,
-                    resolved_cp.as_ref().map(|c| c.0.as_str()),
-                    ctx_hash.as_str(),
-                    ctx_hash.as_str(),
-                    file_change_cut as i64,
-                    now_ms,
-                ),
-            )?;
-
-            tx.execute(
-                "UPDATE session
-                     SET epoch_no = ?1,
-                         active_checkpoint_id = ?2,
-                         tx_start_checkpoint_id = NULL,
-                         updated_at_ms = ?3
-                     WHERE id = ?4",
-                (epoch_no as i64, cp_id.as_str(), now_ms, sid.as_str()),
-            )?;
-
-            sealed_cp_out = Some(CheckpointEntry {
-                checkpoint_id: cp_id,
-                through_seq: next_seq,
-                through_gseq: cp_gseq,
-                epoch_no,
+        let mut window = RevertedWindow { messages: restored_msgs_tx, squash: squash_template };
+        let sealed = if commit_context {
+            let change = ContextRevert {
+                target: resolved_cp,
+                through_seq,
                 file_change_cut,
-                is_tx_start: false,
-                context_hash: ctx_hash,
-                backend_checkpoint_ref: backend_ref,
-                has_applied_writes: false,
-                preflight_status: None,
-            });
+                tower_state: tower_state_tx,
+                previous_epoch_id: prev_epoch_id,
+                backend_ref: restored_backend_ref,
+                input_usage: restored_canonical_usage,
+            };
+            Some(store_context_revert(session, change, &mut window)?)
         } else {
-            tx.execute("UPDATE session SET updated_at_ms = ?1 WHERE id = ?2", (now_ms, sid.as_str()))?;
-        }
-
-        if next_seq > current_seq {
-            tx.execute("UPDATE stream SET last_seq = ?1 WHERE id = ?2", (next_seq as i64, sid.as_str()))?;
-        }
+            session.touch()?;
+            None
+        };
 
         if let Some(id) = intent_id_for_tx {
-            let completed = tx.execute(
+            let completed = session.tx.execute(
                 "UPDATE event SET type=?1 WHERE event_id=?2 AND type=?3",
                 (REWIND_COMPLETE, &id, REWIND_PENDING),
             )?;
             if completed != 1 {
                 return Err(StoreError::InvalidArgument(format!("missing pending rewind intent {id}")));
             }
-            tx.execute("DELETE FROM meta WHERE key=?1", [rewind_intent_key(&id)])?;
+            meta::delete(session.tx, &rewind_intent_key(&id))?;
         }
-        if let Some(ref h) = hook_for_tx {
-            h.before_store_commit()?;
+        if let Some(hook) = hook_for_tx {
+            hook.before_store_commit()?;
         }
-
-        Ok((events_out, updated_squash_msg, active_msgs_tx, sealed_cp_out))
+        Ok((window, sealed))
     });
 
-    let (persisted_events, final_squash_msg, final_active_msgs, new_checkpoint) = match tx_res {
+    let ((window, new_checkpoint), persisted_events) = match tx_res {
         Ok(res) => {
             if let Some(h) = &hook {
                 h.after_store_commit();
             }
             if let Some(id) = intent_id {
                 if let Err(err) = clear_rewind_intent(store, &id, REWIND_COMPLETE) {
-                    tracing::warn!(intent_id = %id, %err, "could not clear completed rewind intent");
+                    eprintln!("could not clear completed revert record {id}: {err}");
                 }
             }
             res
@@ -654,7 +425,7 @@ fn execute_store_revert_inner(
             }
             if let Some(id) = intent_id {
                 if let Err(err) = clear_rewind_intent(store, &id, REWIND_PENDING) {
-                    tracing::warn!(intent_id = %id, %err, "could not clear compensated rewind intent");
+                    eprintln!("could not clear undone revert record {id}: {err}");
                 }
             }
             return Err(tx_err.into());
@@ -670,8 +441,8 @@ fn execute_store_revert_inner(
         epoch_no,
         epoch_id,
         truncated_message_ids,
-        squash_message: final_squash_msg,
-        active_messages: final_active_msgs,
+        squash_message: window.squash,
+        active_messages: window.messages,
         file_report,
         rejection,
         new_checkpoint,
@@ -679,4 +450,109 @@ fn execute_store_revert_inner(
         persisted_events,
         operation_id,
     }))
+}
+
+/// Records that files are back at an earlier content.
+fn record_restored_files(
+    session: &mut SessionTx<'_, '_>,
+    plans: Vec<PlannedFileRestore>,
+    workspace_id: &WorkspaceId,
+) -> Result<(), StoreError> {
+    for plan in plans {
+        for change_id in plan.change_ids {
+            let restored = session.append(PersistentEvent::FileChange {
+                change_id: change_id.clone(),
+                workspace_id: workspace_id.clone(),
+                path_key: plan.path_key.clone(),
+                phase: FileChangePhase::Restored,
+                before_blake3: plan.last_after_blake3.clone(),
+                after_blake3: plan.before_blake3.clone(),
+                unified_diff_ref: None,
+                call_id: None,
+            })?;
+            session.tx.execute(
+                "UPDATE file_change SET phase = 'restored', completed_gseq = ?1 WHERE id = ?2",
+                (restored.gseq, change_id.as_str()),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The conversation after a revert. The squash message, if any, is also the last of the messages.
+struct RevertedWindow {
+    messages: Vec<Message>,
+    squash: Option<Message>,
+}
+
+struct ContextRevert {
+    target: Option<CheckpointId>,
+    through_seq: u64,
+    file_change_cut: u64,
+    tower_state: TowerStateSnapshot,
+    previous_epoch_id: EpochId,
+    backend_ref: Option<String>,
+    input_usage: Option<HandoffInputUsage>,
+}
+
+/// Retires the messages after the target, brings back the kept ones and activates the restored window.
+fn store_context_revert(
+    session: &mut SessionTx<'_, '_>,
+    revert: ContextRevert,
+    window: &mut RevertedWindow,
+) -> Result<CheckpointEntry, StoreError> {
+    let (tx, sid, at_ms) = (session.tx, session.session_id.clone(), session.at_ms);
+    // is_squashed also archives context discarded by explicit revert, including text-only turns.
+    // It is not an assertion that automatic write-triggered Rewind-Squash ran.
+    tx.execute(
+        "UPDATE message SET is_squashed = 1 WHERE session_id = ?1 AND finalized_seq > ?2",
+        (sid.as_str(), revert.through_seq),
+    )?;
+    let mut bring_back = tx.prepare("UPDATE message SET is_squashed = 0 WHERE session_id = ?1 AND id = ?2")?;
+    for msg in &window.messages {
+        bring_back.execute((sid.as_str(), msg.id.as_str()))?;
+    }
+    harness_store::job_notifications::rewind_deferred_job_notifications(tx, sid.as_str(), revert.through_seq, at_ms)?;
+    harness_store::job_notifications::restore_deferred_job_deliveries(tx, sid.as_str(), at_ms)?;
+
+    if let Some(squash) = &mut window.squash {
+        session.store_squash(squash, "revert_squash")?;
+        // Only now it has its number.
+        if let Some(last) = window.messages.last_mut().filter(|last| last.id == squash.id) {
+            *last = squash.clone();
+        }
+    }
+
+    let spec = build_context_spec_payload(
+        &revert.tower_state,
+        ContextActivationReason::Revert,
+        window.messages.clone(),
+        revert.target.clone(),
+        Some(revert.through_seq),
+        Some(revert.file_change_cut),
+        None,
+        None,
+        revert.input_usage,
+    );
+    let context_spec_ref = session.put_json(&serde_json::to_vec(&spec)?)?;
+    let context_hash = context_spec_ref.blake3.clone();
+    session.append(PersistentEvent::ContextActivated {
+        epoch_id: revert.tower_state.epoch_id,
+        reason: ContextActivationReason::Revert,
+        context_spec_ref,
+        previous_epoch_id: Some(revert.previous_epoch_id),
+        tokens_freed: None,
+        trigger: None,
+    })?;
+
+    let id = CheckpointId(next_uid("ckpt-revert"));
+    let epoch_no = revert.tower_state.epoch_no;
+    let entry = CheckpointEntry {
+        backend_checkpoint_ref: revert.backend_ref,
+        ..CheckpointEntry::unsealed(id, epoch_no, context_hash, revert.file_change_cut)
+    };
+    let sealed = session.seal_checkpoint(entry, revert.target.as_ref())?;
+    session.set_epoch(epoch_no)?;
+    session.activate_checkpoint(&sealed.checkpoint_id)?;
+    Ok(sealed)
 }

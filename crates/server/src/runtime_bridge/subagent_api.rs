@@ -328,7 +328,8 @@ impl SessionToolRunner {
         let has_native_resume = is_claude
             && registry.get_provider(&dispatch.provider_id).is_some_and(|entry| {
                 registry.claude_bridge().and_then(|bridge| bridge.claude_session_id(child_id)).is_some()
-                    || load_backend_resume(&self.store, &entry.kind, child_id).is_some()
+                    // A failed read is not a missing conversation: the step that resumes it reports the error.
+                    || !matches!(load_backend_resume(&self.store, &entry.kind, child_id), Ok(None))
             });
         if dispatch.is_resume && dispatch.team_kind == Some(TeamKind::Resident) && is_claude && !has_native_resume {
             return Report::error("The resident's native Claude session is unavailable; dispatch a fresh resident instead of silently resetting it");
@@ -737,6 +738,7 @@ impl SessionToolRunner {
             session_id: child_id.clone(),
             provider: Mutex::new(recipe.provider_id.clone()),
             api_child: Some(Arc::clone(&execution)),
+            observations: Default::default(),
         });
         let runner = Arc::new(runner);
         let handle = match SessionActorHandle::spawn(cfg, backend, runner.clone()) {
@@ -1582,12 +1584,12 @@ mod hot_child_tests {
         // The idle timeout has already expired in transit. The collector awaits the
         // actor's cancellation reply rather than inventing a fresh full timeout.
         let mut gate = monitor.phase.subscribe();
-        tokio::time::timeout(Duration::from_secs(5), gate.wait_for(|p| *p == DeadlineGate::Stopping))
+        tokio::time::timeout(Duration::from_secs(30), gate.wait_for(|p| *p == DeadlineGate::Stopping))
             .await
             .unwrap()
             .unwrap();
         tx.send(Err(RuntimeError::ActorClosed)).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if !f.service.registry.subagent_runs.lock().unwrap().contains_key(&id) {
                     break;

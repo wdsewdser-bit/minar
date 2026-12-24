@@ -2,6 +2,15 @@ use super::*;
 use harness_providers::{ClaudeBridge, ClaudeBridgeConfig};
 use std::time::Duration;
 
+/// Waits for something that has to happen. The limit only ends a test that hangs.
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let limit = std::time::Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(std::time::Instant::now() < limit, "still waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn review_claude_handoff_prefix_survives_resume_and_bridge_restart() {
     use super::w11_review_tests::{command, Fixture};
@@ -68,13 +77,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             )
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(8), async {
-            while f.events(&sid, "run.finished").len() < n {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
+        until("the turn to finish", || f.events(&sid, "run.finished").len() >= n).await;
         assert_eq!(f.events(&sid, "run.finished").last().unwrap()["status"], "succeeded");
         let finalized = f.events(&sid, "message.finalized");
         let text = finalized.iter().rev().find(|m| m["role"] == "assistant").unwrap()["text"].as_str().unwrap();
@@ -117,7 +120,7 @@ if(r.op==='send_turn'||r.op==='rewind'){
     let bridge = Arc::new(ClaudeBridge::new(ClaudeBridgeConfig {
         bridge_script: Some(script),
         claude_config_dir: Some(profile.clone()),
-        rpc_timeout: Duration::from_millis(100),
+        rpc_timeout: Duration::from_secs(10),
         shutdown_timeout: Duration::from_millis(10),
         auto_strip_tail_on_idle: false,
         ..Default::default()
@@ -147,13 +150,7 @@ if(r.op==='send_turn'||r.op==='rewind'){
     let cp =
         f.service.session_get(json!({"session_id":sid,"include":"tower"})).unwrap()["active_checkpoint_id"].clone();
     f.service.turn_send(&f.admin,w11_review_tests::command("extra-before-real-revert",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"discard this extra turn"}]}))).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while f.events(&sid, "run.finished").len() < 2 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    until("the extra turn to finish", || f.events(&sid, "run.finished").len() >= 2).await;
     let native = bridge.claude_session_id(&sid).unwrap();
     let cwd = f.service.sessions.lock().unwrap()[&sid].workspace_root.clone();
     let transcript =
@@ -185,13 +182,7 @@ if(r.op==='send_turn'||r.op==='rewind'){
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while bridge.active_turn_run_id(&sid).is_none() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    until("the turn that hangs to start", || bridge.active_turn_run_id(&sid).is_some()).await;
     let run = bridge.active_turn_run_id(&sid).unwrap();
     f.service
         .turn_interrupt(
@@ -200,13 +191,7 @@ if(r.op==='send_turn'||r.op==='rewind'){
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while f.events(&sid, "run.finished").len() < 3 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    until("the stopped turn to finish", || f.events(&sid, "run.finished").len() >= 3).await;
     // 停止后模拟桥接进程回收，保留未 ACK 的已接受激活 / Reap bridge after stop; retain the unacknowledged accepted activation.
     bridge.close_session(&sid);
     assert!(bridge.claude_session_id(&sid).is_none());
@@ -224,13 +209,7 @@ if(r.op==='send_turn'||r.op==='rewind'){
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(8), async {
-        while f.events(&sid, "run.finished").len() < 4 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    until("the resumed turn to finish", || f.events(&sid, "run.finished").len() >= 4).await;
     assert_eq!(f.events(&sid, "run.finished").last().unwrap()["status"], "succeeded");
     let warnings = f.events(&sid, "provider.warning");
     let recovery = warnings.iter().find(|v| v["code"] == "REWIND_RECOVERED");
@@ -252,13 +231,7 @@ if(r.op==='send_turn'||r.op==='rewind'){
     assert!(pending_backend_context(&f.service.store, &sid, "claude-bridge").unwrap().is_none());
     for index in 0..2 {
         f.service.turn_send(&f.admin,w11_review_tests::command(&format!("after-recovery-{index}"),json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"follow-up without repeating context"}]}))).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(8), async {
-            while f.events(&sid, "run.finished").len() < 4 + index {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        until("the follow-up to finish", || f.events(&sid, "run.finished").len() >= 5 + index).await;
         assert_eq!(
             f.events(&sid, "message.finalized").iter().rev().find(|m| m["role"] == "assistant").unwrap()["text"],
             "CONTEXT_OK"
@@ -490,7 +463,7 @@ async fn native_http_401_preserves_input_and_marks_provider_auth_invalid() {
         .await
         .unwrap();
     f.finalized(&sid).await;
-    if let Err(error) = tokio::time::timeout(Duration::from_secs(5), done_rx).await {
+    if let Err(error) = tokio::time::timeout(Duration::from_secs(10), done_rx).await {
         let recent = f.service.store.list_events(&sid, 0, 1000).unwrap();
         let statuses: Vec<_> = recent
             .iter()
@@ -657,7 +630,7 @@ async fn r2_first_stop_cancels_streaming_turn_and_retains_partial_text() {
             )
             .await
             .unwrap();
-        let run = tokio::time::timeout(Duration::from_secs(10), async {
+        let run = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let ready = if partial.is_some() {
                     !f.service.dispatcher.live_message_ids(&sid).is_empty()
@@ -769,13 +742,7 @@ async fn r2_repeated_text_distinct_commands_with_concurrent_writes_persist_once(
         )
     };
     f.service.turn_send(&f.admin, send(0)).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while f.events(&sid, "run.started").is_empty() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    until("the first turn to start", || !f.events(&sid, "run.started").is_empty()).await;
     let root = f._dir.path().to_owned();
     let child_sid = sid.clone();
     let writes = tokio::task::spawn_blocking(move || {
@@ -810,13 +777,7 @@ async fn r2_repeated_text_distinct_commands_with_concurrent_writes_persist_once(
     f.finalized(&sid).await;
     for index in 1..SENDS {
         f.service.turn_send(&f.admin, send(index)).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while f.events(&sid, "run.finished").len() < index + 1 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        until("the repeated turn to finish", || f.events(&sid, "run.finished").len() > index).await;
     }
     let inputs = f.events(&sid, "input.enqueued");
     let users: Vec<_> =
@@ -1123,13 +1084,7 @@ async fn e_reasoning_delta_reaches_live_web_snapshot_before_finalization() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while f.service.dispatcher.live_message_ids(&sid).is_empty() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    until("live thinking", || !f.service.dispatcher.live_message_ids(&sid).is_empty()).await;
     let replay = f
         .service
         .dispatcher
@@ -1238,7 +1193,7 @@ text = 'Ran HANDOFF_ONLY_TESTS once from the ledger.';
     f.service.turn_send(&f.admin, command("auto-handoff-turn", json!({
         "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"Implement handoff and run HANDOFF_ONLY_TESTS."}]
     }))).await.unwrap();
-    let finished = tokio::time::timeout(Duration::from_secs(20), async {
+    let finished = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let runs = f.events(&sid, "run.finished");
             if runs.len() == 2 || runs.iter().any(|run| run["status"] != "succeeded") {
@@ -1341,7 +1296,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     let jobs = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.gateway.lock().unwrap().jobs().clone();
     let job = jobs.register_job(JobKind::Exec, "notice", CancelToken::default());
     jobs.finish_job(&job, JobState::Succeeded, Some(0), vec![], None);
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

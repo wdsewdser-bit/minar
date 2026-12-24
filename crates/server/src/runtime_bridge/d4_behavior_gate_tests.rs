@@ -304,6 +304,7 @@ async fn d4_high_context_stall_executes_without_retry_and_isolates_slump() {
         enabled_pool: vec![],
     };
     let cfg = SessionActorConfig::new(SessionId::new(&sid), features.clone(), router_cfg)
+        .with_store(Arc::new(f.service.store.clone()))
         .with_clock(clock.clone())
         .with_estimated_window_tokens(95_000);
 

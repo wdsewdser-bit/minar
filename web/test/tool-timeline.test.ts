@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { toolEventsForMessage } from "../src/toolTimeline.ts";
+import { getSessionTimelineProjection } from "../src/turnCore.ts";
 import type { DurableEvent } from "../src/types.ts";
+
+const callEvents = (events: DurableEvent[], owner: string) =>
+  (getSessionTimelineProjection(events).byOwner.get(owner) ?? []).filter((e) => e.data.call_id);
 
 test("prefetch before run.started belongs below second user message on live and replay", () => {
   const e = (seq: number, type: string, data: Record<string, unknown>) =>
@@ -15,14 +18,14 @@ test("prefetch before run.started belongs below second user message on live and 
     e(6, "run.started", {}),
   ];
   assert.deepEqual(
-    toolEventsForMessage(events, "u1").map((e) => e.data.call_id),
+    callEvents(events, "u1").map((e) => e.data.call_id),
     ["bash"],
   );
   assert.deepEqual(
-    toolEventsForMessage(events, "u2").map((e) => e.data.call_id),
+    callEvents(events, "u2").map((e) => e.data.call_id),
     ["pf", "pf"],
   );
-  assert.deepEqual(toolEventsForMessage([...events].reverse(), "u2"), events.slice(3, 5));
+  assert.deepEqual(callEvents([...events].reverse(), "u2"), events.slice(3, 5));
 });
 test("local prefetch progress stays under its owning message on reverse replay", () => {
   const e = (seq: number, type: string, data: Record<string, unknown>) =>
@@ -34,7 +37,7 @@ test("local prefetch progress stays under its owning message on reverse replay",
     e(4, "prefetch.progress", { call_id: "p", state: "completed" }),
   ];
   assert.deepEqual(
-    toolEventsForMessage(es.reverse(), "a").map((e) => e.seq),
+    callEvents(es.reverse(), "a").map((e) => e.seq),
     ["2", "4"],
   );
 });

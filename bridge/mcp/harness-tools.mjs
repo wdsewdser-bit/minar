@@ -6,9 +6,8 @@ import { randomUUID } from "node:crypto";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
-import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
+import { isMain } from "../is-main.mjs";
 
 export const DEFAULT_CATALOG_TIMEOUT_MS = 3_000;
 // 只是兜底：工具时限由服务端管，等子代理最长 3600 秒，同步子代理没有上限；断线、取消、关闭都会立刻中止请求。
@@ -516,10 +515,6 @@ export function runStdioServer({
   return { handle };
 }
 
-const isMain =
-  typeof process.argv[1] === "string" &&
-  path.resolve(process.argv[1]).toLowerCase() === path.resolve(fileURLToPath(import.meta.url)).toLowerCase();
-
-if (isMain) {
+if (isMain(import.meta.url)) {
   runStdioServer();
 }

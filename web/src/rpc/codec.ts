@@ -1,3 +1,5 @@
+import { errorText } from "../lib/errors.ts";
+
 export const RPC_SUBPROTOCOL = "harness.rpc.v1";
 
 export class RpcError extends Error {
@@ -29,6 +31,10 @@ export class RpcUnconfirmedError extends Error {
     this.method = method;
   }
 }
+
+/** The text of a failed call with the method in front, for messages that do not say otherwise what failed. */
+export const rpcErrorText = (err: unknown): string =>
+  err instanceof RpcError ? `${err.method}: ${err.message}` : errorText(err);
 
 export function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== "object") {

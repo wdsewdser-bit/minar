@@ -369,7 +369,7 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
             safety_window_switched: self.safety_window_switched,
             cache_request: self.cache_request.as_ref().map(|(req, started)| {
                 let elapsed_ms = crate::clock_util::elapsed(self.clock.as_ref(), *started).as_millis() as i64;
-                (req.clone(), self.clock.now_ms().saturating_sub(elapsed_ms))
+                (PreparedRequest::clone(req), self.clock.now_ms().saturating_sub(elapsed_ms))
             }),
             explicit_model: self.tier_router.has_explicit_model(),
             explicit_thinking: self.tier_router.has_explicit_thinking(),
@@ -420,7 +420,7 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
             let age_ms = self.clock.now_ms().saturating_sub(started_ms).max(0) as u64;
             let started = now.checked_sub(Duration::from_millis(age_ms)).unwrap_or(now);
             self.cache_policy = self.backend.cache_keepalive_policy(&req);
-            self.cache_request = Some((req, started));
+            self.cache_request = Some((Arc::new(req), started));
         }
         self.next_step_routing_mode = state.next_mode;
         self.pending_once_override = state.pending_once;
@@ -448,7 +448,7 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
                 (InFlightPhase::BeforeNextStep(cancel.clone()), Some(id))
             }
             (HandoffStep::Claude(step), AttachPoint::Claude(stream)) => {
-                let store = self.store.clone().filter(|_| self.in_turn_rollover_limit.is_none());
+                let store = self.metered_store();
                 let meter = harness_store::metering::RequestMeter::attach_existing(
                     store.clone(),
                     step.identity.clone(),

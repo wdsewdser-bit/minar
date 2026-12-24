@@ -63,12 +63,13 @@ use crate::{
 };
 
 mod backend_streams;
+use backend_streams::{BackendStreamAdapter, LiveBridgeStream, StepIdentity, StepIds, StepWindow, TurnLiveState};
 mod checkpoints;
 mod ready_deltas;
-use checkpoints::acknowledge_backend_context;
 use checkpoints::checkpoint_native_ref;
 use checkpoints::load_backend_resume;
 use checkpoints::pending_backend_context;
+use checkpoints::BackendCheckpointSink;
 mod provider_backend;
 use provider_backend::message_text;
 mod keeper_run_code;
@@ -123,6 +124,7 @@ use sessions::derive_session_title;
 use sessions::is_placeholder_session_title;
 mod session_constraint;
 mod session_settings;
+mod stored_settings;
 use session_settings::parse_session_selector;
 use session_settings::parse_thinking;
 use session_settings::parse_tier;
@@ -158,77 +160,12 @@ pub struct ProviderEntry {
     pub provider: Option<Arc<dyn RequestProvider>>,
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-struct TurnLiveState {
-    session_id: String,
-    agy_gateway_route: Option<bool>,
-    message_id: String,
-    last_step_id: String,
-    step_has_emitted: bool,
-    run_started_emitted: bool,
-    #[serde(default)]
-    hot_persist_failed: bool,
-    rev: u64,
-    text: String,
-    reasoning: String,
-    #[serde(default)]
-    thinking_tokens: Option<u64>,
-}
-
-/// 包装 ModelStream，整回合共用同一 message_id 与单调 revision 推送 LiveBlock，确保回合结束时一次性退役。
-/// Wraps ModelStream using one message_id and monotonic rev per turn so turn finalization retires all live state.
-struct LiveBridgeStream {
-    inner: ModelStream,
-    dispatcher: Dispatcher,
-    session_id: String,
-    step_id: String,
-    live_state: Arc<Mutex<TurnLiveState>>,
-    provider_id: String,
-    model_id: String,
-    context_window: Option<u64>,
-    context_window_source: Option<String>,
-    physical_window: Option<u64>,
-    clamped: bool,
-    run_id: String,
-    has_context_snapshot: bool,
-    hot_durable: bool,
-    part_failure: Option<Arc<Mutex<Option<String>>>>,
-    pending_event: Option<tokio::task::JoinHandle<(ModelEvent, bool)>>,
-    stream_open: Arc<AtomicBool>,
-}
-
-/// 把后端原生会话引用写回 store，供重启后按会话续接。
-/// Sink persisting backend-native resume refs so a restarted process resumes the same conversation.
-#[derive(Clone)]
-struct BackendCheckpointSink {
-    store: Store,
-    session_id: String,
-    backend_kind: String,
-}
-
-/// 多供应商运行时后端 / Multi-provider RuntimeBackend backed by RequestProviders.
-struct AgyModelStreamAdapter {
-    inner: BackendStream,
-    dispatcher: Dispatcher,
-    session_id: String,
-    run_id: String,
-    /// 重启后期望续接的原生引用；用于检测后端静默另起新会话。
-    expected_resume_ref: Option<String>,
-    /// 事件中的 checkpoint 引用 -> 可用于续接的原生会话引用
-    /// （agy: conversation_id；claude: claude_session_id）。
-    resume_ref_of: Arc<dyn Fn(&str) -> Option<String> + Send + Sync>,
-    checkpoint_sink: Option<BackendCheckpointSink>,
-    persisted_ref: Option<String>,
-    warned_divergence: bool,
-    checkpoints_committed: bool,
-    pending_context_ack: Option<u64>,
-}
-
 struct RegisteredProvider {
     entry: ProviderEntry,
     keeper: Arc<crate::cache_keepalive::ProviderRegistration>,
 }
 
+/// The runtime backend: every provider channel behind one `RuntimeBackend`.
 pub struct ProviderRegistry {
     pub(crate) chatgpt: Arc<harness_providers::chatgpt::session::ChatGptSession>,
     pub(crate) agy_accounts: Arc<harness_providers::agy_accounts::AgyAccountSession>,
@@ -273,8 +210,10 @@ struct SessionBackend {
     session_id: String,
     provider: Mutex<String>,
     api_child: Option<Arc<subagent::api::Execution>>,
+    observations: crate::prefetch_outcome::TurnObservations,
 }
-/// Real prefetch decision adapter calling the low-tier RequestProvider and parsing JSON slice decisions.
+
+/// How long each stage of a turn's prefetch took, and what the prefetch decided.
 #[derive(Default, Clone, Debug, serde::Serialize)]
 struct PrefetchStageTimings {
     collect_fs_ms: u64,
@@ -453,7 +392,7 @@ pub struct RuntimeService {
 }
 
 mod hot;
-pub use hot::HOT_HANDOFF_VERSION;
+pub use hot::{HotDetachError, HOT_HANDOFF_VERSION};
 mod config_tiers;
 mod context_usage;
 mod data_controls;
@@ -557,9 +496,6 @@ impl RuntimeService {
         svc
     }
 
-    /// 服务退出时关闭 AGY / Claude 两个桥接的全部会话与子进程，并等待清理完成（带超时）。
-    /// 返回 (agy 会话数, claude 会话数)。
-    /// Shut down both backend bridges and their child processes on service exit, bounded by timeout.
     pub fn startup_warnings(&self) -> &[String] {
         &self.startup_warnings
     }
@@ -622,6 +558,8 @@ impl RuntimeService {
         self.registry.mcp_host.shutdown();
     }
 
+    /// Shut down both backend bridges and their child processes when the service ends, bounded by the timeout.
+    /// Returns how many sessions of AGY and of Claude it closed.
     pub async fn shutdown_backends(&self, timeout: Duration) -> (usize, usize) {
         if let Some(sidecar) = &self.registry.agy_gateway_sidecar {
             sidecar.shutdown(timeout).await;
@@ -657,23 +595,17 @@ mod review_feature_signal_tests {
     }
 }
 #[cfg(test)]
-#[path = "runtime_bridge/attachment_tests.rs"]
 mod attachment_tests;
-#[path = "runtime_bridge/browser.rs"]
 mod browser;
 #[cfg(test)]
-#[path = "runtime_bridge/cache_keepalive_off_tests.rs"]
 mod cache_keepalive_off_tests;
 #[cfg(test)]
-#[path = "runtime_bridge/cache_keepalive_tests.rs"]
 mod cache_keepalive_tests;
 #[cfg(test)]
 mod chatgpt_tests;
-#[path = "runtime_bridge/tool_display.rs"]
 pub(crate) mod tool_display;
 
 #[cfg(test)]
-#[path = "runtime_bridge/claude_channel_tests.rs"]
 mod claude_channel_tests;
 #[cfg(test)]
 mod d4_behavior_gate_tests;
@@ -716,7 +648,6 @@ mod subagent_tests;
 #[cfg(test)]
 mod thinking_tests;
 #[cfg(test)]
-#[path = "runtime_bridge/tool_image_tests.rs"]
 mod tool_image_tests;
 #[cfg(test)]
 pub(crate) mod w11_review_tests;

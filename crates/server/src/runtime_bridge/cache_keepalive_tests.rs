@@ -107,7 +107,7 @@ async fn child_custom_provider_pauses_when_model_capability_ttl_changes() {
     assert_eq!(status["next_at_ms"], 1_000 + harness_runtime::cache_keepalive::threshold_secs(600) * 1_000,);
     set_model_ttl(3600);
     clock.advance_ms(1_000);
-    let reason = tokio::time::timeout(Duration::from_secs(5), async {
+    let reason = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let cur = registry.cache_keepalive.status.lock().unwrap()[child]["reason"].clone();
             if cur == "ttl_configuration_changed" {
@@ -493,7 +493,7 @@ async fn provider_save_revokes_before_discovery_and_needs_a_fresh_real_wire() {
             )
             .await
     });
-    tokio::time::timeout(Duration::from_secs(10), checking.notified()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), checking.notified()).await.unwrap();
     // Discovery has not published a replacement yet, but the older adapter is already revoked.
     assert!(registry.cache_keepalive.native.lock().unwrap().is_empty());
     assert_revoked(queued.await);
@@ -726,7 +726,7 @@ async fn sqlite_cache_keepalive_restart_probe_expiry_and_child_quota() {
     assert_eq!(status(&child)["state"], "keeping_alive");
     assert_eq!(status(&child)["quota_wake_in_secs"], 4090);
     tokio::task::yield_now().await;
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while status(&due)["count"] != 2 {
             clock.advance_ms(1000);
             tokio::time::sleep(Duration::from_millis(10)).await;

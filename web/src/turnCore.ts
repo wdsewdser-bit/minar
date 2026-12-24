@@ -1,8 +1,9 @@
 import { INPUT_WITHDRAWN_LABEL } from "./inputCancelCore.ts";
+import { formatTokens } from "./lib/format/tokens.ts";
+import { compareSeq } from "./lib/seq.ts";
 import {
   blockerSummary,
   canApplyContextUsage,
-  compareDecimal,
   createWeakAppendCache,
   eventNoticeMessage,
   NOTICE_LIMIT,
@@ -64,11 +65,10 @@ const TURN_TYPES = (t: string) =>
   t.startsWith("prefetch.") ||
   t.startsWith("subagent.");
 
-/** Group events by the input that owns the run, independent of display position. */
 function ensureSortedBySeq(events: readonly DurableEvent[]): readonly DurableEvent[] {
   for (let i = 1; i < events.length; i++) {
-    if (compareDecimal(events[i - 1].seq ?? "0", events[i].seq ?? "0") > 0) {
-      return [...events].sort((a, b) => compareDecimal(a.seq ?? "0", b.seq ?? "0"));
+    if (compareSeq(events[i - 1].seq, events[i].seq) > 0) {
+      return [...events].sort((a, b) => compareSeq(a.seq, b.seq));
     }
   }
   return events;
@@ -90,7 +90,9 @@ export function windowLabel(window: SessionWindow): string {
 
 export interface SessionTimelineProjection {
   window: SessionWindow;
+  /** Events of a turn by the input that owns its run, wherever they are shown. */
   byOwner: Map<string, DurableEvent[]>;
+  /** Events by the message they are shown under: an input arriving mid-run splits the display, not the ownership. */
   byAnchor: Map<string, DurableEvent[]>;
   runOwners: Map<string, string>;
   firstPartAnchor: Map<string, string>;
@@ -101,6 +103,7 @@ export interface SessionTimelineProjection {
   backgroundCalls: Map<string, string>;
   runIdsByUserTurn: Map<string, string>;
   runStarts: Map<string, string>;
+  /** Delivery state by input message; it says nothing about who owns the reply, the tools or the usage. */
   inputDelivery: Map<string, InputDelivery>;
   dismissedQuotaMessages: Set<string>;
   turnUsages: Map<string, TurnUsageSummary>;
@@ -111,7 +114,6 @@ export interface SessionTimelineProjection {
   partMessageIds: Set<string>;
   partOffsets: Map<string, { text: number; reasoning: number; textStep?: unknown; step?: unknown; anchor: string }>;
   /** 按回合锚点归属的后端告警，随各自回合展示而非堆在历史最顶部 / Backend notices grouped by turn anchor. */
-  noticesByAnchor: Map<string, string[]>;
   /** 非终态回合告警（展示在 turn-flow 上方，不随工具输出一直挂在底部）/ Non-terminal turn notices shown above turn-flow. */
   leadingNoticesByAnchor: Map<string, string[]>;
   /** 终态回合失败告警（run.finished 失败等，展示在 turn-flow 末尾）/ Terminal turn failure notices shown after turn-flow. */
@@ -161,7 +163,6 @@ function createProjectionAcc(): ProjectionAcc {
     partTurns: new Set(),
     partMessageIds: new Set(),
     partOffsets: new Map(),
-    noticesByAnchor: new Map(),
     leadingNoticesByAnchor: new Map(),
     tailNoticesByAnchor: new Map(),
     orphanNotices: [],
@@ -209,7 +210,7 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
     d.epoch_id === st.window.epoch &&
     (d.reason === "force" || d.reason === "requested")
   ) {
-    st.window = { ...st.window, detail: windowDetailFromHandoff(e) };
+    st.window = { ...st.window, detail: handoffDetail(e) };
   }
   const dismissed = dismissedQuotaMessage(e);
   if (dismissed && !st.dismissedQuotaMessages.has(dismissed)) {
@@ -350,9 +351,6 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
   if (notice !== null) {
     const noticeAnchor = (explicitRun ? st.runOwners.get(explicitRun) : undefined) ?? st.continuation ?? st.owner;
     if (noticeAnchor) {
-      const list = st.noticesByAnchor.get(noticeAnchor);
-      if (!list) st.noticesByAnchor.set(noticeAnchor, [notice]);
-      else if (!list.includes(notice)) list.push(notice);
       const afterReply =
         e.type === "run.finished" ||
         e.type === "context.bridge_auto_handoff_skipped" ||
@@ -362,8 +360,8 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
       if (!bucketList) bucket.set(noticeAnchor, [notice]);
       else if (!bucketList.includes(notice)) bucketList.push(notice);
     } else if (!st.orphanNotices.includes(notice)) {
-      st.orphanNotices.push(notice);
-      if (st.orphanNotices.length > NOTICE_LIMIT) st.orphanNotices.splice(0, st.orphanNotices.length - NOTICE_LIMIT);
+      // A new array: the page reads this one through a memo, which compares by identity.
+      st.orphanNotices = [...st.orphanNotices, notice].slice(-NOTICE_LIMIT);
     }
   }
   if (e.type === "run.finished" && explicitRun === st.openRun) {
@@ -503,7 +501,6 @@ function projectionView(st: ProjectionAcc): SessionTimelineProjection {
     partTurns: st.partTurns,
     partMessageIds: st.partMessageIds,
     partOffsets: st.partOffsets,
-    noticesByAnchor: st.noticesByAnchor,
     leadingNoticesByAnchor: st.leadingNoticesByAnchor,
     tailNoticesByAnchor: st.tailNoticesByAnchor,
     orphanNotices: st.orphanNotices,
@@ -516,7 +513,7 @@ export function getSessionTimelineProjection(events: readonly DurableEvent[]): S
   let st = runWeakAppendCache(sessionProjectionCache, events, 4, createProjectionAcc, (acc, e) => {
     if (acc.outOfOrder) return;
     const seq = e.seq ?? "0";
-    if (compareDecimal(seq, acc.lastSeq) < 0) {
+    if (compareSeq(seq, acc.lastSeq) < 0) {
       acc.outOfOrder = true;
       return;
     }
@@ -544,11 +541,6 @@ export function getSessionTimelineProjection(events: readonly DurableEvent[]): S
     st = rebuilt;
   }
   return projectionView(st);
-}
-
-/** Group events by the input that owns the run, independent of display position. */
-export function eventsByTurn(events: DurableEvent[]): Map<string, DurableEvent[]> {
-  return layoutTurnEvents(events).byOwner;
 }
 
 /**
@@ -581,17 +573,6 @@ export function callInBackground(backgroundCalls: ReadonlyMap<string, string>, c
   return state === "running" || state === "queued";
 }
 
-/** An input arriving mid-run breaks the display flow, not the run's ownership. */
-export function layoutTurnEvents(events: DurableEvent[], activeRunId?: string | null) {
-  const proj = getSessionTimelineProjection(events);
-  return {
-    byOwner: proj.byOwner,
-    byAnchor: proj.byAnchor,
-    runOwners: proj.runOwners,
-    firstPartAnchor: proj.firstPartAnchor,
-    runningAnchor: activeRunId ? proj.runningAnchorByRun.get(activeRunId) : undefined,
-  };
-}
 export type GroupChildSegment =
   { kind: "reasoning"; key: string; text: string; messageId: string } | { kind: "tool"; key: string; callId: string };
 
@@ -600,7 +581,7 @@ export type FlowSegment =
   | { kind: "text"; key: string; text: string; messageId: string }
   | { kind: "report"; key: string; callId: string; text: string; images?: unknown[] }
   | { kind: "group"; key: string; callId: string; items: GroupChildSegment[] }
-  | { kind: "window"; key: string; detail: string };
+  | { kind: "window"; key: string; epochId?: string; detail: string };
 
 /** A controlled quota wrap ends the model turn, not its background work. */
 export const isQuotaWrapFinish = (e: DurableEvent) =>
@@ -609,15 +590,18 @@ export const isQuotaWrapFinish = (e: DurableEvent) =>
 export const isWindowSwitch = (e: DurableEvent) =>
   e.type === "context.activated" && e.data?.reason === "skeletal_handoff";
 
-/** 换窗卡片的说明；桥接换窗带有原因和换窗前用量 / Card detail; bridge switches carry reason and prior usage. */
-export function windowSwitchDetail(activation: DurableEvent, events: DurableEvent[]): string {
-  const bridge = events.find(
-    (e) => e.type === "context.bridge_handoff" && e.data?.epoch_id === activation.data?.epoch_id,
-  );
+/** The text of a window card: a bridge handoff carries the reason and the usage before the switch. */
+function handoffDetail(bridge: DurableEvent | undefined): string {
   if (!bridge) return "";
   const why = bridge.data.reason === "force" ? "超过上限，自动换窗" : "模型记账后主动换窗";
   const tokens = Number(bridge.data.input_tokens);
-  return Number.isFinite(tokens) && tokens > 0 ? `${why} · 换窗前约 ${Math.round(tokens / 1000)}k tokens` : why;
+  return Number.isFinite(tokens) && tokens > 0 ? `${why} · 换窗前约 ${formatTokens(tokens)} tokens` : why;
+}
+
+export function windowSwitchDetail(activation: DurableEvent, events: DurableEvent[]): string {
+  return handoffDetail(
+    events.find((e) => e.type === "context.bridge_handoff" && e.data?.epoch_id === activation.data?.epoch_id),
+  );
 }
 
 /** 正文里的 <note> 是账本记录，不展示；代码里的原样保留 / Inline notes are ledger records; keep ones quoted in code. */
@@ -722,39 +706,29 @@ function createTurnFlowAcc(): TurnFlowAcc {
   };
 }
 
-function windowDetailFromHandoff(bridge: DurableEvent | undefined): string {
-  if (!bridge) return "";
-  const why = bridge.data.reason === "force" ? "超过上限，自动换窗" : "模型记账后主动换窗";
-  const tokens = Number(bridge.data.input_tokens);
-  return Number.isFinite(tokens) && tokens > 0 ? `${why} · 换窗前约 ${Math.round(tokens / 1000)}k tokens` : why;
-}
-
 function stepTurnFlowAcc(st: TurnFlowAcc, e: DurableEvent): void {
   const d = (e.data ?? {}) as Record<string, unknown>;
   if (e.type === "context.bridge_handoff" && typeof d.epoch_id === "string") {
     st.handoffsByEpoch.set(d.epoch_id, e);
-    // Update any earlier window switch card referencing this epoch
-    for (let i = 0; i < st.rawOut.length; i++) {
-      const seg = st.rawOut[i];
-      if (seg.kind === "window") {
-        // Recompute detail if it was empty
-        if (!seg.detail) {
-          const detail = windowDetailFromHandoff(e);
-          if (detail) {
-            const updated: FlowSegment = { ...seg, detail };
-            st.rawOut[i] = updated;
-            st.cleanedByRaw[i] = updated;
-            st.dirtyCleaned = true;
-          }
-        }
-      }
+    // The reason can arrive after its card. Only the card of the same epoch takes it.
+    const i = st.rawOut.findIndex((seg) => seg.kind === "window" && seg.epochId === d.epoch_id && !seg.detail);
+    if (i >= 0) {
+      const card: FlowSegment = {
+        kind: "window",
+        key: st.rawOut[i].key,
+        epochId: d.epoch_id,
+        detail: handoffDetail(e),
+      };
+      st.rawOut[i] = card;
+      st.cleanedByRaw[i] = card;
+      st.dirtyCleaned = true;
     }
     return;
   }
   if (isWindowSwitch(e)) {
     const epochId = typeof d.epoch_id === "string" ? d.epoch_id : undefined;
-    const detail = epochId ? windowDetailFromHandoff(st.handoffsByEpoch.get(epochId)) : "";
-    const seg: FlowSegment = { kind: "window", key: e.seq, detail };
+    const detail = epochId ? handoffDetail(st.handoffsByEpoch.get(epochId)) : "";
+    const seg: FlowSegment = { kind: "window", key: e.seq, epochId, detail };
     st.rawOut.push(seg);
     st.cleanedByRaw.push(seg);
     st.dirtyCleaned = true;
@@ -934,7 +908,7 @@ export function turnFlow(events: DurableEvent[], options?: TurnFlowOptions): Flo
   let st = runWeakAppendCache(turnFlowCache, events, 16, createTurnFlowAcc, (acc, e) => {
     if (acc.outOfOrder) return;
     const seq = e.seq ?? "0";
-    if (compareDecimal(seq, acc.lastSeq) < 0) {
+    if (compareSeq(seq, acc.lastSeq) < 0) {
       acc.outOfOrder = true;
       return;
     }
@@ -1057,7 +1031,7 @@ export function orderMessagesByRun<M extends { message_id: string; role?: string
     const mappedRun = isInputRole ? inputRuns.get(m.message_id) : undefined;
     if (mappedRun !== undefined) {
       if (m.seq) {
-        if (inputs.length > 0 && compareDecimal(m.seq, inputs[inputs.length - 1].seq) < 0) monotonic = false;
+        if (inputs.length > 0 && compareSeq(m.seq, inputs[inputs.length - 1].seq) < 0) monotonic = false;
         inputs.push({ idx: i, seq: m.seq, runId: mappedRun });
       }
       continue;
@@ -1073,14 +1047,14 @@ export function orderMessagesByRun<M extends { message_id: string; role?: string
       let hi = inputs.length;
       while (lo < hi) {
         const mid = (lo + hi) >>> 1;
-        if (compareDecimal(inputs[mid].seq, start) <= 0) lo = mid + 1;
+        if (compareSeq(inputs[mid].seq, start) <= 0) lo = mid + 1;
         else hi = mid;
       }
       while (lo < inputs.length && inputs[lo].runId === m.run_id) lo++;
       if (lo < inputs.length) targetIdx = inputs[lo].idx;
     } else {
       for (let k = 0; k < inputs.length; k++) {
-        if (compareDecimal(inputs[k].seq, start) > 0 && inputs[k].runId !== m.run_id) {
+        if (compareSeq(inputs[k].seq, start) > 0 && inputs[k].runId !== m.run_id) {
           targetIdx = inputs[k].idx;
           break;
         }
@@ -1109,8 +1083,6 @@ export function orderMessagesByRun<M extends { message_id: string; role?: string
   return out;
 }
 
-export const hasDurableParts = (events: DurableEvent[]) => events.some((e) => e.type === "message.part");
-
 export const CACHE_INVALIDATION_WRITE_THRESHOLD = 1024;
 
 export function parseTurnUsage(data: Record<string, unknown> | undefined): TurnUsageSummary | null {
@@ -1132,10 +1104,6 @@ export function parseTurnUsage(data: Record<string, unknown> | undefined): TurnU
     cache_write_tokens: typeof u.cache_write_tokens === "number" ? u.cache_write_tokens : null,
     cache_hit_rate: u.cache_hit_rate,
   };
-}
-
-export function turnUsageByRun(events: DurableEvent[]): Map<string, TurnUsageSummary> {
-  return getSessionTimelineProjection(events).turnUsages;
 }
 
 export const TURN_QUOTA_HINT = "这是账号级读数，包含同时段其他会话的消耗，不等于本回合单独扣除的额度。";
@@ -1193,23 +1161,6 @@ export function turnQuotaByRun(events: DurableEvent[], latest: TurnQuotaReadings
   return result;
 }
 
-export function runIdsByUserTurn(events: DurableEvent[]): Map<string, string> {
-  return getSessionTimelineProjection(events).runIdsByUserTurn;
-}
-
-/** Delivery belongs to the input card, not ownership of the assistant, tools or usage. */
-export function inputDeliveryByMessage(events: DurableEvent[]): Map<string, InputDelivery> {
-  return getSessionTimelineProjection(events).inputDelivery;
-}
-
-/** 12300 → 12.3k；800 → 800；1.2M 同理 / Compact token counts with one decimal under 100k. */
-export function fmtUsageTokens(n: number): string {
-  if (!Number.isFinite(n)) return "—";
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1).replace(/\.0$/, "")}M`;
-  if (n >= 1000) return `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1).replace(/\.0$/, "")}k`;
-  return String(Math.round(n));
-}
-
 export interface TurnUsageView {
   text: string;
   cacheInvalidated: boolean;
@@ -1219,12 +1170,11 @@ export interface TurnUsageView {
 }
 
 export function formatTurnUsage(usage: TurnUsageSummary): TurnUsageView {
-  const inputText = `输入 ${fmtUsageTokens(usage.input_tokens)}`;
+  const inputText = `输入 ${formatTokens(usage.input_tokens)}`;
   const hitPct = Math.round(Math.max(0, Math.min(1, usage.cache_hit_rate)) * 100);
   const writeTokens = typeof usage.cache_write_tokens === "number" ? usage.cache_write_tokens : null;
-  const cacheText =
-    writeTokens !== null ? `缓存读 ${hitPct}% · 写 ${fmtUsageTokens(writeTokens)}` : `缓存读 ${hitPct}%`;
-  const outputText = `输出 ${fmtUsageTokens(usage.output_tokens)}`;
+  const cacheText = writeTokens !== null ? `缓存读 ${hitPct}% · 写 ${formatTokens(writeTokens)}` : `缓存读 ${hitPct}%`;
+  const outputText = `输出 ${formatTokens(usage.output_tokens)}`;
   const cacheInvalidated = usage.cache_read_tokens === 0 && (writeTokens ?? 0) >= CACHE_INVALIDATION_WRITE_THRESHOLD;
   return {
     text: `${inputText} · ${cacheText} · ${outputText}`,
@@ -1235,46 +1185,13 @@ export function formatTurnUsage(usage: TurnUsageSummary): TurnUsageView {
   };
 }
 
-/** 126000 → 126k；1.2M 同理 / Compact token counts. */
-export function fmtTokens(n: number): string {
-  if (!Number.isFinite(n)) return "—";
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1).replace(/\.0$/, "")}M`;
-  if (n >= 1000) return `${Math.round(n / 1000)}k`;
-  return String(Math.round(n));
-}
-
-/**
- * 上下文圆环的展示数据：窗口未知时不画伪百分比 / Context ring data; no fake percentage when the window is unknown.
- */
-export const MIN_CONTEXT_WINDOW_TOKENS = 1_000;
-export const MAX_CONTEXT_WINDOW_TOKENS = 10_000_000;
-
-/** 解析上下文上限输入：支持纯数字或 k/K 后缀，留空返回 null 表示继承上一级。 */
-export function parseContextWindowInput(
-  raw: string,
-): { ok: true; value: number | null } | { ok: false; error: string } {
-  const s = raw.trim();
-  if (!s) return { ok: true, value: null };
-  const m = /^([0-9]+(?:\.[0-9]+)?)\s*([kK])?$/.exec(s);
-  if (!m) return { ok: false, error: "请输入正整数或带 k 后缀的数值（如 256k）" };
-  const num = Number(m[1]);
-  const scaled = m[2] ? num * 1000 : num;
-  if (!Number.isFinite(scaled) || Math.round(scaled) !== scaled) {
-    return { ok: false, error: "换算后的 token 数必须是整数" };
-  }
-  if (scaled < MIN_CONTEXT_WINDOW_TOKENS || scaled > MAX_CONTEXT_WINDOW_TOKENS) {
-    return { ok: false, error: "范围需在 1k ~ 10M token（1000 ~ 10000000）之间" };
-  }
-  return { ok: true, value: scaled };
-}
-
 export function selectContextUsage(
   live: ContextUsage | undefined,
   liveSeq: string | undefined,
   snapshot: { usage: ContextUsage; revision?: string } | null,
 ): ContextUsage | null | undefined {
   if (!snapshot) return live;
-  if (snapshot.revision && (!liveSeq || compareDecimal(snapshot.revision, liveSeq) >= 0)) return snapshot.usage;
+  if (snapshot.revision && (!liveSeq || compareSeq(snapshot.revision, liveSeq) >= 0)) return snapshot.usage;
   if (!live) return liveSeq && snapshot.revision ? undefined : snapshot.usage; // A later activation cleared the reading.
   if (!canApplyContextUsage(snapshot.usage, live)) return snapshot.usage;
   if (snapshot.revision) return live;
@@ -1293,21 +1210,22 @@ export function contextRingInfo(
 ): { percent: number | null; label: string; tone: "ok" | "warn" | "danger" | "unknown" } | null {
   if (!u) return null;
   const winSrc = windowSourceLabel(u.context_window_source);
-  const clampNote = u.clamped && u.physical_window != null ? `（受模型上限 ${fmtTokens(u.physical_window)} 限制）` : "";
+  const clampNote =
+    u.clamped && u.physical_window != null ? `（受模型上限 ${formatTokens(u.physical_window)} 限制）` : "";
   if (u.source === "none" || typeof u.context_tokens !== "number") {
-    const win = u.context_window != null ? `，共 ${fmtTokens(u.context_window)}${winSrc}${clampNote}` : "";
+    const win = u.context_window != null ? `，共 ${formatTokens(u.context_window)}${winSrc}${clampNote}` : "";
     return { percent: null, label: `上下文窗口：暂无数据${win}`, tone: "unknown" };
   }
   const est = u.source === "local_estimated" ? "（本地估算）" : "";
   if (u.context_window == null || u.used_percent == null) {
     return {
       percent: null,
-      label: `上下文：已用约 ${fmtTokens(u.context_tokens)} token，窗口大小未知${est}`,
+      label: `上下文：已用约 ${formatTokens(u.context_tokens)} token，窗口大小未知${est}`,
       tone: "unknown",
     };
   }
   const used = Math.max(0, u.used_percent);
   const left = Math.max(0, 100 - Math.round(used));
-  const label = `上下文窗口：已用 ${Math.round(used)}%（剩余 ${Math.round(left)}%），已用 ${fmtTokens(u.context_tokens)} token，共 ${fmtTokens(u.context_window)}${winSrc}${clampNote}${est}${used > 100 ? "；已超出窗口" : ""}`;
+  const label = `上下文窗口：已用 ${Math.round(used)}%（剩余 ${Math.round(left)}%），已用 ${formatTokens(u.context_tokens)} token，共 ${formatTokens(u.context_window)}${winSrc}${clampNote}${est}${used > 100 ? "；已超出窗口" : ""}`;
   return { percent: Math.min(100, used), label, tone: used >= 90 ? "danger" : used >= 70 ? "warn" : "ok" };
 }

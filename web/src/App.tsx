@@ -8,7 +8,7 @@ import { createInspectorData } from "./appInspectorData.ts";
 import { createLedgerReader } from "./appLedger.ts";
 import { createRevert } from "./appRevert.tsx";
 import { createSafeRpc } from "./appRpc.ts";
-import { approvalInboxAvailable, type InboxSession } from "./approvalInboxCore.ts";
+import type { InboxSession } from "./approvalInboxCore.ts";
 import { evaluateAwayNotification, formatDocumentTitle, nextUnreadCount } from "./awayNotifyCore.ts";
 import { claimBuildReload, createBuildVersionCheck, watchBuildVisibility, webCommit } from "./buildVersion.ts";
 import { setChatImagePreviewOn } from "./ChatImagePreview.tsx";
@@ -22,8 +22,11 @@ import {
   QuotaExpiry,
   SessionControls,
 } from "./Composer.tsx";
+import { ConfirmHost, confirmDialog } from "./components/ConfirmDialog.tsx";
 import { ComposerDrafts } from "./composerDraftCore.ts";
 import { type DecisionSettings, makeDecisionWarmer } from "./decisionCore.ts";
+import { AutomationsTab } from "./features/automations/AutomationList.tsx";
+import { createAutomations } from "./features/automations/createAutomations.ts";
 import { FirstSession } from "./firstSessionCore.ts";
 import { followTimeline, resetTimelineFollow } from "./followScroll.ts";
 import { HistorySearchDialog } from "./HistorySearch.tsx";
@@ -34,17 +37,20 @@ import { useRpcBootstrap } from "./hooks/useRpcBootstrap.ts";
 import { useSessionCrud } from "./hooks/useSessionCrud.ts";
 import { useSubagentSync } from "./hooks/useSubagentSync.ts";
 import { useUsagePolling } from "./hooks/useUsagePolling.ts";
-import { canWithdrawInput, type InputWithdrawal, withdrawInput } from "./inputCancelCore.ts";
+import { createDocked } from "./InspectorShell.tsx";
+import { type InputWithdrawal, withdrawInput } from "./inputCancelCore.ts";
 import { SessionRevisions } from "./interactionCore.ts";
 import { createLazyPage, LazyPage } from "./LazyPage.tsx";
 import { LedgerPanel } from "./Ledger.tsx";
+import { errorText, explainError } from "./lib/errors.ts";
+import { formatElapsed } from "./lib/format/time.ts";
+import { compareSeq, laterSeq } from "./lib/seq.ts";
+import { zhOnly, zhReason } from "./lib/text.ts";
 import { MessageList, revealMessage } from "./Messages.tsx";
 import { ModelThinkingPill, thinkingLabel } from "./ModelChoice.tsx";
-import { withoutModalMarker } from "./modalHistory.ts";
 import { hasActiveModal } from "./modalStack.ts";
 import { PersistentCompanion } from "./PersistentCompanion.tsx";
 import { isLanEntry, watchLoginFragments } from "./pairingCore.ts";
-import { createPanelNav, type PanelStack, panelTab, panelTop } from "./panelNav.ts";
 import {
   applyTheme,
   inspectorOpenPref,
@@ -55,11 +61,12 @@ import {
   setSidebarCollapsed,
   setThemePref,
   sidebarCollapsed,
-  zhOnly,
-  zhReason,
 } from "./prefs.ts";
-import { displayTarget, explainError, modelLabel, providerAvailability, restoreThinking } from "./providerCore.ts";
+import { displayTarget, modelLabel, providerAvailability, restoreThinking } from "./providerCore.ts";
+import { QuotaBanners } from "./QuotaBanner.tsx";
+import { quotaWarnings } from "./quotaWarning.ts";
 import { RunReceiptDialog } from "./RunReceipt.tsx";
+import { createCan } from "./rpc/can.ts";
 import {
   bootstrapSessionSubscription,
   directoryReplyIsCurrent,
@@ -67,16 +74,15 @@ import {
   SESSION_DIRECTORY_LIMIT,
   type SessionDirectory,
 } from "./rpc.tsx";
-import { receiptAvailable } from "./runReceiptCore.ts";
-import { formatElapsed, idleBackgroundNote, liveThinkingProgress, runActivity } from "./runStatusCore.ts";
+import { idleBackgroundNote, liveThinkingProgress, runActivity, waitingSinceMs } from "./runStatusCore.ts";
 import { SessionConstraintCard } from "./SessionConstraintCard.tsx";
 import { GlobalActions, LogoutButton, SessionPanel } from "./Sidebar.tsx";
-import { createDocked } from "./SidePanel.tsx";
 import { SubagentButtons } from "./SubagentButton.tsx";
 import { type ListMemory, SubagentDetail, SubagentList, TeamCards } from "./SubagentPanel.tsx";
 import { constraintPatch } from "./sessionConstraintCore.ts";
 import { SettingsNav, type SettingsSection } from "./settings/SettingsNav.tsx";
 import { buildTierSetParams, effectiveHandoffPercent } from "./settingsCore.ts";
+import { shortcut } from "./shortcut.ts";
 import {
   createAppStore,
   createLogMemo,
@@ -88,7 +94,7 @@ import {
   workspaceOptionLabel,
 } from "./state.tsx";
 import { backgroundJobsFromEvents } from "./stateCore.ts";
-import { boardChanged, hasRunningSubagent, restartChildPollOnDispatch } from "./subagentCore.ts";
+import { boardChanged, restartChildPollOnDispatch } from "./subagentCore.ts";
 import { ChildSessionOpener, SubagentLive, ToolContentReader } from "./ToolActivity.tsx";
 import { connectionLabel, QuotaDetails, QuotaIndicator, TitleButton } from "./TopBar.tsx";
 import { getSessionTimelineProjection } from "./turnCore.ts";
@@ -105,8 +111,7 @@ import type {
 import { Icon, Select, Sheet } from "./ui.tsx";
 import type { SessionFilter } from "./uiCore.ts";
 import { latestChatGptFast, selectExpiringQuotaWindow } from "./usageCore.ts";
-import { randomUuid } from "./uuid.ts";
-import { visibleClock, visibleTimer } from "./visibility.ts";
+import { visibleTimer } from "./visibility.ts";
 import { WorkbenchInspector } from "./WorkbenchInspector.tsx";
 import type { CommandPaletteItem, WorkbenchTab } from "./workbenchTypes.ts";
 
@@ -159,11 +164,19 @@ export function App() {
     setView("settings");
     setSheet(null);
   };
-  const leaveSettings = () => {
-    if (settingsDirty() && !window.confirm("设置里有未保存的改动，离开会丢弃这些草稿。确定离开？")) return false;
-    setSettingsDirty(false);
-    setView("chat");
-    return true;
+  /** Back to the chat. When that would lose drafts the user is asked first; `then` runs only after a yes. */
+  const leaveSettings = (then?: () => void) => {
+    const leave = () => {
+      setSettingsDirty(false);
+      setView("chat");
+      then?.();
+    };
+    if (!settingsDirty()) return leave();
+    void confirmDialog({
+      title: "放弃未保存的设置？",
+      text: "设置里有未保存的改动，离开会丢弃这些草稿。",
+      confirm: "放弃并离开",
+    }).then((yes) => yes && leave());
   };
 
   const [buildMismatch, setBuildMismatch] = createSignal("");
@@ -188,7 +201,7 @@ export function App() {
   let draftOwner: string | undefined;
   let bootstrapped = false;
   let directoryGseq: string | undefined;
-  let directoryWanted = 0n;
+  let directoryWanted = "0";
   let directoryTimer: (() => void) | undefined;
   let directoryInFlight = false;
   onCleanup(() => directoryTimer?.());
@@ -201,55 +214,29 @@ export function App() {
     if (typeof document !== "undefined") document.title = formatDocumentTitle(baseTitle, unreadCount);
   };
 
-  const [panelStack, setPanelStack] = createSignal<PanelStack>([]);
-  const panelView = createMemo(() => panelTop(panelStack()));
   const openInspectorTab = (tab: WorkbenchTab) => {
     setInspectorTabPref(tab);
     setInspectorOpenPref(true);
-    if (tab !== "agents" && panelView()?.kind === "agent") panelNav.close();
+    if (tab !== "agents") subagents.closeChildSession();
+  };
+  const closeInspector = () => {
+    setInspectorOpenPref(false);
+    subagents.closeChildSession();
   };
   const showInspectorTab = (tab: WorkbenchTab) => {
-    if (leaveSettings()) openInspectorTab(tab);
+    leaveSettings(() => openInspectorTab(tab));
   };
-  const ledgerOpen = () => panelView()?.kind === "ledger" || (inspectorOpenPref() && inspectorTabPref() === "ledger");
-  const subagentListOpen = () =>
-    panelView()?.kind === "agents" ||
-    (inspectorOpenPref() && inspectorTabPref() === "agents" && panelView()?.kind !== "agent");
-  const teamBoardOpen = () =>
-    view() === "chat" && (panelTab(panelView()) === "team" || (inspectorOpenPref() && inspectorTabPref() === "agents"));
-  const boardPanelOpen = () => subagentListOpen() || teamBoardOpen();
+  const inspectorShows = (tab: WorkbenchTab) => view() === "chat" && inspectorOpenPref() && inspectorTabPref() === tab;
+  const ledgerOpen = () => inspectorShows("ledger");
+  const agentsTabOpen = () => inspectorShows("agents");
   const docked = createDocked();
   const listMemory: ListMemory = { sessionId: "", scrollTop: 0 };
-  let panelOpener: HTMLElement | null = null;
-  let approvalsWanted = false;
-  const restoreFocusAfterPanel = () =>
-    queueMicrotask(() => {
-      if (approvalsWanted) {
-        approvalsWanted = false;
-        document.querySelector<HTMLElement>(".approvals button:not([disabled])")?.focus();
-        return;
-      }
-      const active = document.activeElement;
-      if ((!active || active === document.body) && panelOpener?.isConnected) panelOpener.focus({ preventScroll: true });
-    });
-  const panelNav = createPanelNav({
-    history: {
-      get state() {
-        return window.history.state;
-      },
-      pushState: (data, unused) => window.history.pushState(withoutModalMarker(data), unused),
-      replaceState: (data, unused) => window.history.replaceState(data, unused),
-      go: (delta) => window.history.go(delta),
-    },
-    token: randomUuid(),
-    onChange: (stack, previous, how) => {
-      if (!previous.length && stack.length && how === "push")
-        panelOpener = document.activeElement as HTMLElement | null;
-      if (!stack.length) Object.assign(listMemory, { sessionId: "", scrollTop: 0, childId: undefined, reveal: false });
-      setPanelStack(stack);
-      if (previous.length && !stack.length) restoreFocusAfterPanel();
-    },
-  });
+  /** From the drawer, which covers the chat, to the request that waits there. */
+  const showApprovals = () => {
+    closeInspector();
+    // The drawer gives the focus back to its opener first.
+    queueMicrotask(() => document.querySelector<HTMLElement>(".approvals")?.focus());
+  };
 
   const wsUrl = () => {
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -298,7 +285,7 @@ export function App() {
       }
       composerDrafts.bind(storage, init.log_epoch, init.device.id, setActionFeedback);
       directoryGseq = undefined;
-      directoryWanted = 0n;
+      directoryWanted = "0";
       dispatch({
         type: "connection.initialized",
         serverInstanceId: init.server_instance_id,
@@ -344,8 +331,7 @@ export function App() {
                 } catch {
                   /* ignore */
                 }
-                dispatch({ type: "session.select", sessionId: awayDecision.sessionId });
-                setSheet(null);
+                openSession(awayDecision.sessionId);
                 notification.close();
               };
             } catch {
@@ -369,7 +355,7 @@ export function App() {
             );
           }
           dispatch({ type: "event.received", event: note.event, keepHome: composer.keepHome() });
-          if (boardChanged(note.event.type) && note.event.stream_id === state().activeSessionId && boardPanelOpen()) {
+          if (boardChanged(note.event.type) && note.event.stream_id === state().activeSessionId && agentsTabOpen()) {
             void subagents.refreshSubagents(note.event.stream_id, true);
           }
           if (
@@ -400,10 +386,6 @@ export function App() {
           usage.noteStreamActivity(note.block.session_id);
           dispatch({ type: "stream.snapshot", block: note.block });
           break;
-        case "stream.delta":
-          usage.noteStreamActivity(note.delta.session_id);
-          dispatch({ type: "stream.delta", delta: note.delta });
-          break;
         case "watermark":
         case "resume.synced":
           scheduleDirectoryRefresh(note.gseq);
@@ -432,7 +414,6 @@ export function App() {
       bootstrapped = false;
     },
     openSettings,
-    settingsDirty,
     setSettingsDirty,
     setActionFeedback,
   });
@@ -444,6 +425,8 @@ export function App() {
     setPairError,
     pairBusy,
     restoreCookie,
+    restoreLogin,
+    retryRestore,
     refreshAuth,
     pairWith,
     handlePair,
@@ -480,15 +463,16 @@ export function App() {
         interrupted: "重启中断",
       }) as Record<string, string>
     )[status] ?? status;
-  const canManage = createMemo(() =>
-    (state().connection.device?.scopes ?? authSession()?.scopes ?? []).includes("manage"),
-  );
+  const connection = createMemo(() => state().connection);
+  const scopes = createMemo(() => connection().device?.scopes ?? authSession()?.scopes ?? []);
+  const canManage = createMemo(() => scopes().includes("manage"));
+  const can = createCan(connection, scopes);
   const liveBlockList = createMemo(() => {
     const s = activeSession();
     return s ? Object.values(s.liveBlocks) : [];
   });
   const isUnsupported = (method: string) =>
-    isMethodUnsupported(state().connection.advertisedMethods, state().connection.unsupportedMethods, method);
+    isMethodUnsupported(connection().advertisedMethods, connection().unsupportedMethods, method);
 
   const bootstrap = useRpcBootstrap({
     client,
@@ -514,11 +498,11 @@ export function App() {
   }
 
   function scheduleDirectoryRefresh(gseq: string) {
-    if (BigInt(gseq) > directoryWanted) directoryWanted = BigInt(gseq);
+    directoryWanted = laterSeq(gseq, directoryWanted);
     if (
       !client.isConnected ||
       directoryGseq === undefined ||
-      directoryWanted <= BigInt(directoryGseq) ||
+      compareSeq(directoryWanted, directoryGseq) <= 0 ||
       directoryTimer !== undefined ||
       directoryInFlight
     )
@@ -561,7 +545,7 @@ export function App() {
         ...bootstrap.catalogTargets,
         applyDirectory,
         activeSession: () => state().activeSessionId,
-        onError: (err) => dispatch({ type: "notice.push", message: err instanceof Error ? err.message : String(err) }),
+        onError: (err) => dispatch({ type: "notice.push", message: errorText(err) }),
       });
       const features = firstBootstrap ? safeRpc(() => bootstrap.loadMachineFeatures(connection)) : undefined;
       await boot;
@@ -575,7 +559,7 @@ export function App() {
       await safeRpc(() => usage.fetchUsageOnce(connection));
     } catch (err) {
       if (client.isConnected) bootstrap.setTimelineFailed(true);
-      dispatch({ type: "notice.push", message: `连接失败：${err instanceof Error ? err.message : String(err)}` });
+      dispatch({ type: "notice.push", message: `连接失败：${errorText(err)}` });
     }
   }
 
@@ -585,6 +569,7 @@ export function App() {
     state,
     dispatch,
     ready,
+    can,
     canManage,
     activeSession,
     activeSessions,
@@ -610,6 +595,7 @@ export function App() {
     state,
     dispatch,
     ready,
+    can,
     running,
     activeSession,
     activeEvents,
@@ -668,63 +654,19 @@ export function App() {
     activeSessionId,
     activeEvents,
     activeRunId,
-    subagentListOpen,
-    teamBoardOpen,
-    boardPanelOpen,
+    agentsTabOpen,
   });
 
-  // Kept explicit in App.tsx so subagent polling lifecycle invariants remain immediately auditable.
-  const hasRunningSubagentInList = createMemo(
-    () => subagentListOpen() && hasRunningSubagent(subagents.activeSubagents()),
-  );
-  const subagentTimerNeeded = createMemo(
-    () => hasRunningSubagentInList() || subagents.childViewUnfinished() || subagents.runningSubagents() > 0,
-  );
-  createEffect(() => {
-    const sid = state().activeSessionId;
-    if (!sid || !hasRunningSubagentInList()) return;
-    const id = visibleTimer(() => void subagents.refreshSubagents(sid), 5000);
-    onCleanup(() => id());
-  });
-  createEffect(() => {
-    if (!subagentTimerNeeded()) return;
-    subagents.setSubagentListNow(Date.now());
-    const id = visibleClock(() => subagents.setSubagentListNow(Date.now()), 1000);
-    onCleanup(() => id());
-  });
-
-  createEffect(() => {
-    const pv = panelView();
-    untrack(() => {
-      if (pv?.kind === "agent") {
-        if (subagents.childView()?.id !== pv.childId) void subagents.openChildSession(pv.childId, pv.parentId);
-      } else if (subagents.childView()) subagents.closeChildSession();
-    });
-  });
-  createEffect(() => {
-    const sid = state().activeSessionId ?? undefined;
-    panelStack();
-    if (sid) untrack(() => panelNav.followSession(sid));
-  });
-
+  const subagentListOpen = () => agentsTabOpen() && !subagents.childView();
   const openSubagentList = () => {
-    setInspectorTabPref("agents");
-    setInspectorOpenPref(true);
-    if (panelView()?.kind === "agent") panelNav.close();
+    openInspectorTab("agents");
+    subagents.closeChildSession();
   };
-  const toggleSubagentList = () => {
-    if (inspectorOpenPref() && inspectorTabPref() === "agents" && panelView()?.kind !== "agent")
-      setInspectorOpenPref(false);
-    else openSubagentList();
-  };
-  const toggleLedger = () => {
-    if (inspectorOpenPref() && inspectorTabPref() === "ledger") setInspectorOpenPref(false);
-    else openInspectorTab("ledger");
-  };
+  const toggleSubagentList = () => (subagentListOpen() ? setInspectorOpenPref(false) : openSubagentList());
+  const toggleLedger = () => (ledgerOpen() ? setInspectorOpenPref(false) : openInspectorTab("ledger"));
   const openSubagent = (childId: string) => {
-    setInspectorTabPref("agents");
-    setInspectorOpenPref(true);
-    panelNav.open({ kind: "agent", childId, parentId: state().activeSessionId ?? undefined });
+    openInspectorTab("agents");
+    void subagents.openChildSession(childId);
   };
 
   const { loadToolContent, loadChildToolContent, loadMessageContent, loadChildMessageContent, fullMessageText } =
@@ -744,7 +686,7 @@ export function App() {
     safeRpc,
     state,
     dispatch,
-    authSession,
+    scopes,
     activeSession,
     activeSessionId,
     activeArchived,
@@ -760,9 +702,7 @@ export function App() {
   });
 
   const [shownReceipt, setShownReceipt] = createSignal<{ sessionId: string; runId: string }>();
-  const canReadReceipt = createMemo(
-    () => ready() && receiptAvailable(state().connection.advertisedMethods, state().connection.unsupportedMethods),
-  );
+  const canReadReceipt = createMemo(() => ready() && can("usage.receipt"));
   createEffect(() => {
     const shown = shownReceipt();
     if (shown && (!canReadReceipt() || shown.sessionId !== activeSessionId() || view() !== "chat"))
@@ -772,14 +712,7 @@ export function App() {
     if (canReadReceipt() && sessionId === activeSessionId()) setShownReceipt({ sessionId, runId });
   };
 
-  const queueWithdrawalEnabled = createMemo(() => {
-    const { advertisedMethods, unsupportedMethods, device } = state().connection;
-    return (
-      ready() &&
-      !activeArchived() &&
-      canWithdrawInput(advertisedMethods, unsupportedMethods, device?.scopes ?? authSession()?.scopes ?? [])
-    );
-  });
+  const queueWithdrawalEnabled = createMemo(() => ready() && !activeArchived() && can("input.cancel", "send"));
   const cancelQueuedInput = async (sessionId: string, inputId: string): Promise<InputWithdrawal> =>
     queueWithdrawalEnabled() && sessionId === activeSessionId()
       ? withdrawInput(client, sessionId, inputId)
@@ -949,20 +882,23 @@ export function App() {
     window.addEventListener("dragover", over);
     window.addEventListener("drop", drop);
 
-    const onPopState = (event: PopStateEvent) => panelNav.popstate(event.state);
-    window.addEventListener("popstate", onPopState);
-
     const fragments = watchLoginFragments(window, pairWith, async () => {
       setPairError("链接已失效：配对链接已过期或已被使用");
       return restoreCookie();
     });
     const authTimer = visibleTimer(() => void refreshAuth(), 12 * 60 * 60 * 1000);
+    const wake = () => {
+      client.wake();
+      retryRestore();
+    };
     const visible = () => {
       if (document.visibilityState === "visible" || !document.hidden) {
         setUnreadCount(nextUnreadCount(unreadCount, { hidden: false, decision: null }));
+        wake();
       }
     };
     document.addEventListener("visibilitychange", visible);
+    window.addEventListener("online", wake);
 
     onCleanup(() => {
       client.disconnect();
@@ -973,31 +909,20 @@ export function App() {
       window.removeEventListener("dragleave", leave);
       window.removeEventListener("dragover", over);
       window.removeEventListener("drop", drop);
-      window.removeEventListener("popstate", onPopState);
-      panelNav.dispose();
       fragments.dispose();
       authTimer();
       document.removeEventListener("visibilitychange", visible);
+      window.removeEventListener("online", wake);
       setUnreadCount(0);
     });
 
-    if (await fragments.initial) return;
-    try {
-      await restoreCookie();
-    } catch {
-      /* Not authenticated yet or offline. */
-    }
+    if (!(await fragments.initial)) void restoreLogin();
   });
 
   let lastPending = 0;
   createEffect(() => {
     const n = pendingPermissions().length;
-    if (n > lastPending) {
-      setSheet((s) => (s === "controls" || s === "sessions" || s === "quota" ? null : s));
-      untrack(() => {
-        if (!docked() && ledgerOpen()) panelNav.close();
-      });
-    }
+    if (n > lastPending) setSheet((s) => (s === "controls" || s === "sessions" || s === "quota" ? null : s));
     lastPending = n;
   });
 
@@ -1009,10 +934,7 @@ export function App() {
   };
 
   const [approvalInboxOpen, setApprovalInboxOpen] = createSignal(false);
-  const approvalInboxSupported = createMemo(() => {
-    const { advertisedMethods, unsupportedMethods, device } = state().connection;
-    return approvalInboxAvailable(advertisedMethods, unsupportedMethods, device?.scopes ?? authSession()?.scopes ?? []);
-  });
+  const approvalInboxSupported = () => can("permission.inbox", "read", "approve");
   const currentApprovalCount = createMemo(() => pendingPermissions().length);
   const { pendingBadge } = createApprovalBadge({
     client,
@@ -1021,16 +943,21 @@ export function App() {
     approvalInboxOpen,
     currentApprovalCount,
   });
-  const openInboxSession = (item: InboxSession) => {
-    if (!ready() || !approvalInboxSupported() || (view() === "settings" && !leaveSettings())) return;
-    if (!state().sessions[item.session_id]) {
-      dispatch({ type: "session.directory_synced", items: [{ session_id: item.session_id, title: item.title }] });
+  /** Shows a session from wherever the user is, for example from a notification while the settings page is open. */
+  function openSession(sessionId: string, title?: string) {
+    if (!state().sessions[sessionId] && title !== undefined) {
+      dispatch({ type: "session.directory_synced", items: [{ session_id: sessionId, title }] });
     }
-    const session = state().sessions[item.session_id];
-    if (!session || session.archived) return;
-    selectSession(session);
-    if (panelView()) panelNav.close();
-    setApprovalInboxOpen(false);
+    const session = state().sessions[sessionId];
+    if (!session) return;
+    leaveSettings(() => {
+      selectSession(session);
+      subagents.closeChildSession();
+      setApprovalInboxOpen(false);
+    });
+  }
+  const openInboxSession = (item: InboxSession) => {
+    if (ready() && approvalInboxSupported()) openSession(item.session_id, item.title);
   };
   createEffect(() => {
     if (!authSession() || (ready() && !approvalInboxSupported())) setApprovalInboxOpen(false);
@@ -1047,19 +974,7 @@ export function App() {
 
   const waitingSince = createMemo(() => {
     const sid = activeSessionId();
-    if (!sid) return null;
-    const evs = activeEvents();
-    const rid = activeRunId();
-    let startedAt: number | undefined;
-    let endedAt = 0;
-    for (let i = evs.length - 1; i >= 0; i--) {
-      const e = evs[i];
-      if (startedAt === undefined && rid && e.type === "run.started" && e.run_id === rid) startedAt = e.at_ms;
-      if (endedAt === 0 && e.type === "run.finished") endedAt = e.at_ms ?? 0;
-      if ((startedAt !== undefined || !rid) && endedAt !== 0) break;
-    }
-    const optimistic = composer.sendingSince()[sid];
-    return startedAt ?? (optimistic && optimistic > endedAt ? optimistic : null);
+    return sid ? waitingSinceMs(activeEvents(), activeRunId(), composer.sendingSince()[sid]) : null;
   });
 
   const waitingMeta = createMemo(() => {
@@ -1312,7 +1227,6 @@ export function App() {
 
   const quotaOrder = ["agy:gemini", "claude:weekly", "gpt:subscription"];
   const quotaProps = createMemo(() => {
-    const cacheState = usage.promptCacheState();
     return {
       current:
         running() || usage.currentProvider()?.provider_id === sessionCrud.currentTarget().provider_id
@@ -1321,8 +1235,7 @@ export function App() {
       order: quotaOrder,
       chatGptFast: latestChatGptFast(activeEvents()),
       buckets: state().quotaBuckets,
-      cacheMs: cacheState.remainingMs,
-      cacheState,
+      cacheState: usage.promptCacheState(),
       cacheKeepalive: usage.cacheKeepalive(),
       cacheEvents: activeEvents(),
       turnRunning: running(),
@@ -1349,12 +1262,22 @@ export function App() {
     inspectorTab: inspectorTabPref,
     activeSession,
     activeEvents,
-    advertisedMethods: () => state().connection.advertisedMethods,
-    unsupportedMethods: () => state().connection.unsupportedMethods,
-    autoMakefun: bootstrap.autoMakefun,
+    can,
     setActionFeedback,
-    refreshSessionDirectory: () => refreshSessionDirectory(false),
   });
+  const automations = createAutomations({
+    client,
+    safeRpc,
+    ready,
+    can,
+    feedback: setActionFeedback,
+    onRun: () => void refreshSessionDirectory(false),
+  });
+
+  const recheckProvider = async (id: string) => {
+    await client.call("provider.check", { provider_id: id });
+    await bootstrap.refreshProviders();
+  };
 
   const commandItems = createMemo<CommandPaletteItem[]>(() => {
     const items: CommandPaletteItem[] = [
@@ -1362,12 +1285,9 @@ export function App() {
         id: "new-session",
         category: "操作",
         label: "新建会话",
-        hint: "Ctrl+Shift+O",
+        hint: shortcut("Ctrl+Shift+O"),
         keywords: "new create session",
-        onSelect: () => {
-          if (view() === "settings" && !leaveSettings()) return;
-          sessionCrud.openCreateModal();
-        },
+        onSelect: () => leaveSettings(sessionCrud.openCreateModal),
       },
       {
         id: "fork-session",
@@ -1375,15 +1295,13 @@ export function App() {
         label: "从当前节点 Fork 新分支",
         hint: "保留 KV-Cache",
         keywords: "fork branch session",
-        onSelect: () => {
-          if (leaveSettings()) void sessionCrud.handleForkSession(undefined, "当前节点");
-        },
+        onSelect: () => leaveSettings(() => void sessionCrud.handleForkSession(undefined, "当前节点")),
       },
       {
         id: "toggle-sidebar",
         category: "操作",
         label: sidebarCollapsed() ? "展开左侧会话栏" : "收起左侧会话栏",
-        hint: "Ctrl+B",
+        hint: shortcut("Ctrl+B"),
         keywords: "sidebar left",
         onSelect: () => setSidebarCollapsed(!sidebarCollapsed()),
       },
@@ -1391,7 +1309,7 @@ export function App() {
         id: "toggle-inspector",
         category: "操作",
         label: inspectorOpenPref() ? "收起右侧检查器" : "展开右侧工作台检查器",
-        hint: "Ctrl+J",
+        hint: shortcut("Ctrl+J"),
         keywords: "inspector panel right",
         onSelect: () => setInspectorOpenPref(!inspectorOpenPref()),
       },
@@ -1401,7 +1319,7 @@ export function App() {
         label: view() === "settings" ? "返回对话工作台" : "打开设置中心",
         hint: "模型/供应商/自动化/MCP",
         keywords: "settings config",
-        onSelect: () => (view() === "settings" ? void leaveSettings() : openSettings()),
+        onSelect: () => (view() === "settings" ? leaveSettings() : openSettings()),
       },
       {
         id: "tab-diff",
@@ -1481,7 +1399,7 @@ export function App() {
         id: "history-search",
         category: "操作",
         label: "全局历史消息搜索",
-        hint: "Ctrl+Shift+F",
+        hint: shortcut("Ctrl+Shift+F"),
         keywords: "history search",
         onSelect: openHistorySearch,
       });
@@ -1493,10 +1411,7 @@ export function App() {
         label: s.title || "未命名会话",
         hint: s.workspacePath ?? s.workspaceId ?? "default",
         keywords: `${s.session_id} ${s.workspacePath ?? ""}`,
-        onSelect: () => {
-          if (view() === "settings" && !leaveSettings()) return;
-          selectSession(s);
-        },
+        onSelect: () => leaveSettings(() => selectSession(s)),
       });
     }
     return items;
@@ -1515,12 +1430,8 @@ export function App() {
       deleting={sessionCrud.deletingSession()}
       filter={sessionFilter()}
       onFilter={setSessionFilter}
-      onCreate={() => {
-        if (leaveSettings()) sessionCrud.openCreateModal();
-      }}
-      onSelect={(s) => {
-        if (leaveSettings()) selectSession(s);
-      }}
+      onCreate={() => leaveSettings(sessionCrud.openCreateModal)}
+      onSelect={(s) => leaveSettings(() => selectSession(s))}
       onArchive={(s, archive) => void sessionCrud.handleArchiveToggle(s, archive)}
       onRename={sessionCrud.requestRename}
       onDelete={sessionCrud.requestDeleteSession}
@@ -1533,7 +1444,7 @@ export function App() {
       onOpenHealth={() => showInspectorTab("context")}
       quota={<QuotaIndicator {...quotaProps()} />}
       settingsActive={view() === "settings"}
-      onSettings={() => (view() === "settings" ? void leaveSettings() : openSettings())}
+      onSettings={() => (view() === "settings" ? leaveSettings() : openSettings())}
     />
   );
 
@@ -1606,6 +1517,12 @@ export function App() {
           </span>
         </div>
       </Show>
+      <QuotaBanners
+        warnings={quotaWarnings(activeEvents())}
+        buckets={state().quotaBuckets}
+        current={usage.currentProvider()}
+        nowMs={usage.nowMs()}
+      />
       <Show when={!authSession() && !showLogin()}>
         <div class="banner info" role="status">
           <Icon name="info" size={15} />
@@ -1635,7 +1552,7 @@ export function App() {
           <div class="banner" role="alert">
             <Icon name="info" size={15} />
             <div class="banner-text">
-              {zhOnly(explainError(msg))}
+              {explainError(msg)}
               <details class="raw">
                 <summary>原始信息</summary>
                 <pre>{msg}</pre>
@@ -1688,12 +1605,7 @@ export function App() {
         towerBusy={towerBusy()}
         pinUnsupported={pinUnsupported()}
         readEvidence={
-          ready() &&
-          state().connection.advertisedMethods.includes("ledger.evidence") &&
-          !isUnsupported("ledger.evidence") &&
-          (state().connection.device?.scopes ?? authSession()?.scopes ?? []).includes("read")
-            ? (address) => client.call("ledger.evidence", address)
-            : undefined
+          ready() && can("ledger.evidence", "read") ? (address) => client.call("ledger.evidence", address) : undefined
         }
         noteActions={inspectorData.ledgerNoteActions()}
         onRefreshTower={() => void refreshTower()}
@@ -1702,11 +1614,9 @@ export function App() {
     );
   };
 
-  const panelAgent = () => {
-    const pv = panelView();
-    return pv?.kind === "agent"
-      ? subagents.activeSubagents().find((child) => child.child_id === pv.childId)
-      : undefined;
+  const shownAgent = () => {
+    const shown = subagents.childView()?.id;
+    return shown ? subagents.activeSubagents().find((child) => child.child_id === shown) : undefined;
   };
   const panelBoard = () => subagents.teamBoards()[state().activeSessionId ?? ""];
   const teamCount = () => panelBoard()?.cards.length ?? 0;
@@ -1779,7 +1689,7 @@ export function App() {
                   type="button"
                   class="icon-btn"
                   aria-label="全局命令面板"
-                  title="全局命令面板（Ctrl+K）"
+                  title={`全局命令面板（${shortcut("Ctrl+K")}）`}
                   onClick={() => setCmdOpen(true)}
                 >
                   <Icon name="search" size={15} />
@@ -1788,7 +1698,7 @@ export function App() {
                   type="button"
                   class="icon-btn"
                   aria-label="收起侧栏"
-                  title="收起侧栏（Ctrl+B）"
+                  title={`收起侧栏（${shortcut("Ctrl+B")}）`}
                   onClick={() => setSidebarCollapsed(true)}
                 >
                   <Icon name="sidebar" size={15} />
@@ -1799,7 +1709,7 @@ export function App() {
               when={view() === "chat"}
               fallback={
                 <>
-                  <button type="button" class="nav-item back-link" onClick={leaveSettings}>
+                  <button type="button" class="nav-item back-link" onClick={() => leaveSettings()}>
                     <Icon name="back" />
                     <span>返回对话</span>
                   </button>
@@ -1828,7 +1738,7 @@ export function App() {
                 type="button"
                 class="icon-btn desktop-only side-expand"
                 aria-label="展开侧栏"
-                title="展开侧栏（Ctrl+B）"
+                title={`展开侧栏（${shortcut("Ctrl+B")}）`}
                 onClick={() => setSidebarCollapsed(false)}
               >
                 <Icon name="sidebar" />
@@ -1891,7 +1801,7 @@ export function App() {
               <button
                 type="button"
                 class={`top-alert${pendingPermissions().length > 0 ? " attn" : ""}`}
-                onClick={() => void leaveSettings()}
+                onClick={() => leaveSettings()}
               >
                 <span class="s-dot" aria-hidden="true" />
                 <span class="truncate">
@@ -1907,13 +1817,15 @@ export function App() {
               <button
                 type="button"
                 class="top-pill desktop-only"
-                title="全局命令面板（Ctrl+K）"
+                title={`全局命令面板（${shortcut("Ctrl+K")}）`}
                 onClick={() => setCmdOpen(true)}
               >
-                <span class="mono" style={{ "font-size": "11px" }}>
-                  ⌘K
+                <span>
+                  <span class="mono" style={{ "font-size": "11px" }}>
+                    {shortcut("Ctrl+K")}
+                  </span>{" "}
+                  命令
                 </span>
-                <span>命令</span>
               </button>
               <Show when={activeSession()}>
                 <button
@@ -1932,7 +1844,7 @@ export function App() {
                   type="button"
                   class="icon-btn touch"
                   aria-label="搜索会话历史"
-                  title="搜索会话历史（Ctrl+Shift+F）"
+                  title={`搜索会话历史（${shortcut("Ctrl+Shift+F")}）`}
                   aria-keyshortcuts="Control+Shift+F Meta+Shift+F"
                   disabled={!ready()}
                   onClick={openHistorySearch}
@@ -1953,7 +1865,7 @@ export function App() {
                 class={`top-pill desktop-only insp-toggle${inspectorOpenPref() ? " active" : ""}`}
                 aria-pressed={inspectorOpenPref()}
                 aria-label="切换右侧工作台检查器"
-                title="工作台检查器：变更 / 上下文 / 作业 / 账本 / 自动化（Ctrl+J）"
+                title={`工作台检查器：变更 / 上下文 / 作业 / 账本 / 自动化（${shortcut("Ctrl+J")}）`}
                 onClick={() => setInspectorOpenPref(!inspectorOpenPref())}
               >
                 <Show when={inspectorData.totalDiffStats().count > 0}>
@@ -1993,20 +1905,9 @@ export function App() {
                       onSection={setSettingsSection}
                       systemHealth={usage.systemHealth()}
                       providers={bootstrap.providers()}
-                      chatgptAction={async (method, params = {}, refreshOnComplete = false) => {
-                        const value = await client.call<Record<string, unknown>>(method, params);
-                        if (
-                          ["chatgpt.import", "chatgpt.switch", "chatgpt.delete"].includes(method) ||
-                          (refreshOnComplete && value.login_state === "complete")
-                        )
-                          await bootstrap.refreshProviders();
-                        return value;
-                      }}
-                      agyAction={(method, params = {}) => client.call<Record<string, unknown>>(method, params)}
-                      onRecheck={async (id) => {
-                        await client.call("provider.check", { provider_id: id });
-                        await bootstrap.refreshProviders();
-                      }}
+                      accountAction={(method, params = {}) => client.call<Record<string, unknown>>(method, params)}
+                      onAccountsChanged={() => safeRpc(bootstrap.refreshProviders)}
+                      onRecheck={recheckProvider}
                       onSaveProvider={async (provider) => {
                         await client.call("provider.save", { provider });
                         await bootstrap.refreshProviders();
@@ -2016,19 +1917,8 @@ export function App() {
                           : "已保存；尚未取得检测结果";
                       }}
                       tiers={state().tiers}
-                      autoMakefun={bootstrap.autoMakefun()}
-                      automations={inspectorData.automations()}
-                      automationsLoading={inspectorData.autoLoading()}
-                      automationsError={inspectorData.autoError()}
-                      canSaveAutomation={inspectorData.capabilities.automationSave()}
-                      canDeleteAutomation={inspectorData.capabilities.automationDelete()}
-                      canRunAutomation={inspectorData.capabilities.automationRun()}
-                      automationBusyAction={inspectorData.busyAction()}
+                      automations={automations}
                       defaultWorkspaceRoot={activeSession()?.workspacePath}
-                      onRefreshAutomations={() => void inspectorData.refreshAutomations()}
-                      onSaveAutomation={(input) => inspectorData.saveAutomation(input)}
-                      onDeleteAutomation={(id) => void inspectorData.deleteAutomation(id)}
-                      onRunAutomation={(id) => void inspectorData.runAutomation(id)}
                       ultraDefaultTiers={bootstrap.ultraDefaultTiers()}
                       onSaveUltraDefaultTiers={async (tiers) => {
                         await client.mutate("features.set", { scope: "machine", ultra_default_tiers: tiers });
@@ -2186,7 +2076,7 @@ export function App() {
                                 !activeArchived() &&
                                 !running() &&
                                 !composer.sending() &&
-                                (state().connection.device?.scopes ?? authSession()?.scopes ?? []).includes("send"),
+                                scopes().includes("send"),
                             }
                           : undefined
                       }
@@ -2228,7 +2118,7 @@ export function App() {
                         onNotice: (message) => dispatch({ type: "notice.push", message }),
                         canManage: canManage(),
                         deviceId: state().connection.device?.id,
-                        scopes: state().connection.device?.scopes ?? authSession()?.scopes ?? [],
+                        scopes: scopes(),
                       }}
                       localDrafts={
                         ready()
@@ -2239,7 +2129,9 @@ export function App() {
                           : undefined
                       }
                       logout={
-                        authSession() ? <LogoutButton ready={ready()} onLogout={logoutFromSettings} /> : undefined
+                        authSession() ? (
+                          <LogoutButton ready={ready()} unsaved={settingsDirty()} onLogout={logoutFromSettings} />
+                        ) : undefined
                       }
                     />
                   </fieldset>
@@ -2486,10 +2378,7 @@ export function App() {
                               ? bootstrap.providerStatus(sessionCrud.currentTarget().provider_id)?.kind
                               : undefined
                           }
-                          canManage={
-                            canManage() &&
-                            (state().connection.device?.scopes ?? authSession()?.scopes ?? []).includes("send")
-                          }
+                          canManage={canManage() && scopes().includes("send")}
                           canEdit={
                             canManage() &&
                             !activeArchived() &&
@@ -2514,7 +2403,7 @@ export function App() {
                         type="button"
                         class="status-link"
                         aria-pressed={subagentListOpen()}
-                        title="打开子代理面板（Ctrl+J）"
+                        title={`打开子代理面板（${shortcut("Ctrl+J")}）`}
                         onClick={toggleSubagentList}
                       >
                         {subagents.runningSubagents() > 0
@@ -2535,10 +2424,9 @@ export function App() {
                 docked={docked()}
                 tab={inspectorTabPref()}
                 onTab={(tab) => openInspectorTab(tab)}
-                onClose={() => {
-                  setInspectorOpenPref(false);
-                  if (panelView()) panelNav.close();
-                }}
+                onClose={closeInspector}
+                approvals={pendingPermissions().length}
+                onApprovals={showApprovals}
                 ready={ready()}
                 session={activeSession()}
                 diffFiles={inspectorData.diffFiles()}
@@ -2551,7 +2439,6 @@ export function App() {
                 lastRunUsage={lastRunUsage()}
                 isLiveRunUsage={!!liveActiveTurnUsage()}
                 sessionUsage={usage.sessionUsage()}
-                cacheMs={usage.promptCacheState().remainingMs}
                 cacheState={usage.promptCacheState()}
                 cacheKeepalive={usage.cacheKeepalive()}
                 turnRunning={running()}
@@ -2573,18 +2460,19 @@ export function App() {
                   void inspectorData.refreshJobsAndDaemons();
                   void subagents.loadSubagentList();
                 }}
-                canCancelJob={inspectorData.capabilities.jobCancel()}
+                canCancelJob={can("job.cancel")}
                 onCancelJob={(id) => void inspectorData.cancelJob(id)}
-                canControlDaemon={inspectorData.capabilities.daemonControl()}
+                canControlDaemon={can("daemon.control")}
                 onControlDaemon={(dm, act) => void inspectorData.controlDaemon(dm, act)}
                 subagentCount={subagents.subagentCount()}
                 runningSubagents={subagents.runningSubagents()}
-                showingAgentDetail={panelView()?.kind === "agent" && !!subagents.childView()?.id}
-                agentDetailTitle={panelAgent()?.name || "子代理"}
-                onBackFromAgentDetail={() => panelNav.back()}
+                showingAgentDetail={!!subagents.childView()}
+                agentDetailTitle={shownAgent()?.name || "子代理"}
+                onBackFromAgentDetail={subagents.closeChildSession}
                 subagentView={
                   <Show
-                    when={panelView()?.kind === "agent" && subagents.childView()?.id}
+                    when={subagents.childView()?.id}
+                    keyed
                     fallback={
                       <Show when={state().activeSessionId} keyed>
                         {(sid) => (
@@ -2612,72 +2500,71 @@ export function App() {
                       </Show>
                     }
                   >
-                    <Show when={subagents.childView()?.id} keyed>
-                      {(id) => (
-                        <SubagentDetail
-                          view={subagents.childView()!}
-                          item={subagents.activeSubagents().find((child) => child.child_id === id)}
-                          tab={subagents.childTab()}
-                          now={subagents.subagentListNow()}
-                          onTab={subagents.switchChildTab}
-                          onScroll={subagents.childScrolled}
-                          showLatest={subagents.childHasNew()}
-                          onLatest={subagents.scrollChildBottom}
-                          onShowAll={() => panelNav.back()}
-                          readTool={loadChildToolContent}
-                          readMessage={loadChildMessageContent}
-                          footer={(isRunningChild) => (
-                            <>
-                              <Show
-                                when={
-                                  isRunningChild &&
-                                  subagents.childView()?.parentId &&
-                                  !isUnsupported("session.subagent_stop")
-                                }
-                              >
-                                <button
-                                  type="button"
-                                  class="btn-danger-ghost btn-sm"
-                                  disabled={!ready() || subagents.stoppingChild() === id}
-                                  onClick={() =>
-                                    void subagents.stopChildSession(subagents.childView()!.parentId!, id as string)
-                                  }
-                                >
-                                  停止子代理
-                                </button>
-                              </Show>
+                    {(id) => (
+                      <SubagentDetail
+                        view={subagents.childView()!}
+                        item={shownAgent()}
+                        tab={subagents.childTab()}
+                        now={subagents.subagentListNow()}
+                        onTab={subagents.switchChildTab}
+                        onScroll={subagents.childScrolled}
+                        showLatest={subagents.childHasNew()}
+                        onLatest={subagents.scrollChildBottom}
+                        onShowAll={subagents.closeChildSession}
+                        readTool={loadChildToolContent}
+                        readMessage={loadChildMessageContent}
+                        footer={(isRunningChild) => (
+                          <>
+                            <Show
+                              when={
+                                isRunningChild &&
+                                subagents.childView()?.parentId &&
+                                !isUnsupported("session.subagent_stop")
+                              }
+                            >
                               <button
                                 type="button"
-                                class="btn-secondary btn-sm"
-                                disabled={subagents.childView()?.loading}
+                                class="btn-danger-ghost btn-sm"
+                                disabled={!ready() || subagents.stoppingChild() === id}
                                 onClick={() =>
-                                  void subagents.openChildSession(id as string, subagents.childView()?.parentId)
+                                  void subagents.stopChildSession(subagents.childView()!.parentId!, id as string)
                                 }
                               >
-                                刷新
+                                停止子代理
                               </button>
-                            </>
-                          )}
-                        />
-                      )}
-                    </Show>
+                            </Show>
+                            <button
+                              type="button"
+                              class="btn-secondary btn-sm"
+                              disabled={subagents.childView()?.loading}
+                              onClick={() =>
+                                void subagents.openChildSession(id as string, subagents.childView()?.parentId)
+                              }
+                            >
+                              刷新
+                            </button>
+                          </>
+                        )}
+                      />
+                    )}
                   </Show>
                 }
                 ledgerCount={ledgerCount()}
-                canUpdateLedger={inspectorData.capabilities.ledgerUpdate()}
+                canUpdateLedger={can("ledger.update")}
                 onAddLedgerNote={(kind, content, pin) => inspectorData.addLedgerNote(kind, content, pin)}
                 ledgerView={ledgerPanel()}
-                automations={inspectorData.automations()}
-                autoLoading={inspectorData.autoLoading()}
-                autoError={inspectorData.autoError()}
-                canSaveAutomation={inspectorData.capabilities.automationSave()}
-                canDeleteAutomation={inspectorData.capabilities.automationDelete()}
-                canRunAutomation={inspectorData.capabilities.automationRun()}
-                onRefreshAutomations={() => void inspectorData.refreshAutomations()}
-                onSaveAutomation={(input) => inspectorData.saveAutomation(input)}
-                onDeleteAutomation={(id) => void inspectorData.deleteAutomation(id)}
-                onRunAutomation={(id) => void inspectorData.runAutomation(id)}
-                onOpenAutomationSettings={() => openSettings("decision")}
+                autoCount={automations.enabledCount()}
+                automationsView={
+                  <AutomationsTab
+                    tasks={automations}
+                    workspaceRoot={activeSession()?.workspacePath}
+                    providers={bootstrap.providers()}
+                    pool={state().availableModels}
+                    onConfigureProviders={() => openSettings("providers")}
+                    onRecheckProvider={recheckProvider}
+                    onOpenSettings={() => openSettings("decision")}
+                  />
+                }
                 busyAction={inspectorData.busyAction()}
               />
             </div>
@@ -2688,14 +2575,12 @@ export function App() {
               type="button"
               class="bottom-nav-item"
               aria-current={view() === "chat" && !sheet() && !inspectorOpenPref() ? "page" : undefined}
-              onClick={() => {
-                if (view() === "settings") {
-                  if (!leaveSettings()) return;
-                }
-                setSheet(null);
-                setInspectorOpenPref(false);
-                if (panelView()) panelNav.close();
-              }}
+              onClick={() =>
+                leaveSettings(() => {
+                  setSheet(null);
+                  closeInspector();
+                })
+              }
             >
               <Icon name="chat" size={19} />
               <span>对话</span>
@@ -2751,7 +2636,7 @@ export function App() {
               type="button"
               class="bottom-nav-item"
               aria-current={view() === "settings" ? "page" : undefined}
-              onClick={() => (view() === "settings" ? void leaveSettings() : openSettings())}
+              onClick={() => (view() === "settings" ? leaveSettings() : openSettings())}
             >
               <Icon name="gear" size={19} />
               <span>设置</span>
@@ -2916,6 +2801,7 @@ export function App() {
         />
 
         <RevertDialog />
+        <ConfirmHost />
       </div>
     </Show>
   );

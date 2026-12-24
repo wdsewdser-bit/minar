@@ -494,6 +494,7 @@ impl PermissionManager {
         }
     }
 
+    #[cfg(test)]
     pub fn request_permission(
         &self,
         session_id: &str,
@@ -697,7 +698,7 @@ impl PermissionManager {
             store
                 .write_with(move |tx, _| {
                     if let Some(ref c) = cmd {
-                        if let Some(prev) = query_dedupe_in_tx!(tx, c)? {
+                        if let Some(prev) = query_dedupe_in_tx(tx, c)? {
                             return Ok((0u64, Some(prev)));
                         }
                     }
@@ -728,7 +729,7 @@ impl PermissionManager {
                     let acceptance = if let Some(ref c) = cmd {
                         let acc = json!({"status": status_label, "decision": decision_str, "seq": next_seq.to_string()});
                         let acc_str = serde_json::to_string(&acc)?;
-                        insert_dedupe_in_tx!(tx, c, gseq, &acc_str)?;
+                        insert_dedupe_in_tx(tx, c, gseq, &acc_str)?;
                         Some(acc)
                     } else {
                         None
@@ -788,10 +789,12 @@ impl PermissionManager {
         self.reject_unresolved(id, "cancelled");
     }
 
+    #[cfg(test)]
     pub fn reply(&self, device: &Device, permission_id: &str, decision: PermissionDecisionKind) -> Result<Value> {
         self.reply_scoped(device, permission_id, decision, None)
     }
 
+    #[cfg(test)]
     pub fn reply_scoped(
         &self,
         device: &Device,
@@ -823,7 +826,7 @@ impl PermissionManager {
             if let (Some(store), Some(cmd)) = (&self.store, cmd) {
                 let acceptance_str = serde_json::to_string(&acceptance)?;
                 return Ok(store.write_with(move |tx, _| {
-                    if let Some(prev) = query_dedupe_in_tx!(tx, &cmd)? {
+                    if let Some(prev) = query_dedupe_in_tx(tx, &cmd)? {
                         return Ok(prev);
                     }
                     let gseq: u64 = tx.query_row(
@@ -831,7 +834,7 @@ impl PermissionManager {
                         [],
                         |r| r.get(0),
                     )?;
-                    insert_dedupe_in_tx!(tx, &cmd, gseq, &acceptance_str)?;
+                    insert_dedupe_in_tx(tx, &cmd, gseq, &acceptance_str)?;
                     Ok(acceptance)
                 })?);
             }
@@ -980,7 +983,7 @@ pub(super) mod hot_tests {
         let manager = &f.service.permissions;
         let (id, _rx, _) = manager.request_permission(&sid, "atomic-call", "write", json!(["fixture"])).unwrap();
         f.service.store.write_with(|tx, _| {
-            tx.execute_batch("CREATE TRIGGER fail_perm_atomic BEFORE INSERT ON event WHEN NEW.type='permission.resolved' BEGIN SELECT RAISE(ABORT,'boom'); END")?;
+            tx.execute_batch("CREATE TEMP TRIGGER fail_perm_atomic BEFORE INSERT ON event WHEN NEW.type='permission.resolved' BEGIN SELECT RAISE(ABORT,'boom'); END")?;
             Ok(())
         }).unwrap();
         let cmd = json!({
@@ -1069,7 +1072,7 @@ pub(super) mod hot_tests {
         let manager = &f.service.permissions;
         let (id, mut rx, _) = manager.request_permission(&sid, "synthetic-call", "write", json!(["fixture"])).unwrap();
         f.service.store.write_with(|tx,_| {
-            tx.execute_batch("CREATE TRIGGER fail_approval BEFORE INSERT ON event WHEN NEW.type='permission.resolved' BEGIN SELECT RAISE(ABORT,'synthetic failure'); END")?;
+            tx.execute_batch("CREATE TEMP TRIGGER fail_approval BEFORE INSERT ON event WHEN NEW.type='permission.resolved' BEGIN SELECT RAISE(ABORT,'synthetic failure'); END")?;
             Ok(())
         }).unwrap();
         assert!(manager.reply(&f.admin, &id, PermissionDecisionKind::Always).is_err());

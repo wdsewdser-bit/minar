@@ -1,5 +1,6 @@
 //! System browser discovery and Job Object lifetime (never shares a user's normal profile).
 use super::Result;
+use harness_process::browser;
 use std::{
     path::{Path, PathBuf},
     process::{Child, Stdio},
@@ -78,17 +79,10 @@ pub struct LocalProcess {
 }
 impl LocalProcess {
     pub fn spawn(profile: &Path, headed: bool) -> Result<Self> {
-        std::fs::create_dir_all(profile).map_err(|e| e.to_string())?;
-        // A previous clean/crashed process may have left an obsolete endpoint.
-        let port = profile.join("DevToolsActivePort");
-        if port.exists() {
-            std::fs::remove_file(port).map_err(|e| e.to_string())?;
-        }
+        browser::wait_until_free(profile, Duration::from_secs(2));
+        let log = browser::prepare(profile).map_err(|e| e.to_string())?;
         let mut cmd = harness_process::command(executable()?);
-        cmd.args(args(profile, headed))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(profile.join("browser-stderr.log")).map_err(|e| e.to_string())?);
+        cmd.args(args(profile, headed)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(log);
         #[cfg(windows)]
         {
             let job = crate::JobObject::new().map_err(|e| e.to_string())?;
@@ -134,19 +128,14 @@ impl LocalProcess {
     pub async fn endpoint(&mut self, profile: &Path) -> Result<String> {
         for _ in 0..120 {
             if !self.alive() {
-                let log = std::fs::read_to_string(profile.join("browser-stderr.log")).unwrap_or_default();
+                let log = std::fs::read_to_string(profile.join(browser::LOG)).unwrap_or_default();
                 return Err(format!(
                     "Browser exited before DevToolsActivePort was written (profile may be in use): {}",
                     log.chars().take(2000).collect::<String>()
                 ));
             }
-            if let Ok(text) = std::fs::read_to_string(profile.join("DevToolsActivePort")) {
-                let mut lines = text.lines();
-                if let (Some(port), Some(path)) = (lines.next().and_then(|s| s.parse::<u16>().ok()), lines.next()) {
-                    if path.starts_with("/devtools/browser/") {
-                        return Ok(format!("ws://127.0.0.1:{port}{path}"));
-                    }
-                }
+            if let Some(endpoint) = browser::endpoint(profile) {
+                return Ok(endpoint);
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }

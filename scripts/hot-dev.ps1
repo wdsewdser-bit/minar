@@ -311,6 +311,7 @@ try {
     $null = [IO.Directory]::CreateDirectory($TargetDir)
     $Locks += LockFile (Join-Path $HarnessHome 'deploy.lock')
     $Locks += LockFile (Join-Path $ReleaseRoot '.deploy.lock')
+    Register-HarnessHome $ReleaseRoot $HarnessHome
     $Locks += LockFile (Join-Path $TargetDir '.minar-deploy-build.lock')
 
     # Ensure runtime deps exist in working tree before staging junctions.

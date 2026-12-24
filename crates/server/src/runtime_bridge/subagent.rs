@@ -2318,7 +2318,9 @@ impl SessionToolRunner {
                 let has_live = agy.session_conversation_id(&child_id).is_some();
                 let restored = if has_live {
                     true
-                } else if let Some(persisted) = load_backend_resume(&self.store, &entry.kind, &child_id) {
+                } else if let Some(persisted) =
+                    load_backend_resume(&self.store, &entry.kind, &child_id).map_err(|e| e.to_string())?
+                {
                     agy.restore_conversation(&child_id, &persisted)
                 } else {
                     false
@@ -2343,12 +2345,20 @@ impl SessionToolRunner {
             }
             let part_failure = Arc::new(Mutex::new(None));
             let store_part = |kind: &str, text: &str| {
-                let payload = json!({"message_id": child_msg_id, "step_id": "step-1", "kind": kind, "text": text});
+                let note = |failure: &Mutex<Option<String>>, error: String| {
+                    failure.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(error);
+                };
                 let failure = part_failure.clone();
-                if let Err(error) =
-                    persistence::queue_message_part(&self.dispatcher, &child_id, &child_run_id, payload, failure)
-                {
-                    *part_failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.to_string());
+                let payload = json!({"message_id": child_msg_id, "step_id": "step-1", "kind": kind, "text": text});
+                let done = move |result: std::result::Result<(), harness_store::StoreError>| {
+                    if let Err(error) = result {
+                        note(&failure, error.to_string());
+                    }
+                };
+                let queued =
+                    persistence::queue_event(&self.dispatcher, &child_id, "message.part", &child_run_id, payload, done);
+                if let Err(error) = queued {
+                    note(&part_failure, error.to_string());
                 }
             };
             let mut text = String::new();
@@ -2450,11 +2460,11 @@ impl SessionToolRunner {
                     text.push_str("\n\n");
                 }
             };
-            let dispatcher = self.dispatcher.clone();
-            let flushed = crate::blocking(move || dispatcher.flush_stream_parts()).await;
+            let flushed = persistence::flush_queued_events(&self.dispatcher).await;
             let lost = part_failure.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(error) = lost.or_else(|| flushed.err().map(|e| e.to_string())) {
-                record_runtime_error(&self.dispatcher, &child_id, Some(&child_run_id), "message.part", &error);
+                persistence::record_stream_error(&self.dispatcher, &child_id, &child_run_id, "message.part", error)
+                    .await;
             }
             if let Some(conv_id) = agy.session_conversation_id(&child_id) {
                 checkpoints::persist_backend_resume(&self.store, &entry.kind, &child_id, &conv_id, &child_run_id);

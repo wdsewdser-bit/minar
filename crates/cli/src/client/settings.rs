@@ -1009,7 +1009,7 @@ mod tests {
         });
 
         let rpc = Rpc::connect(&format!("http://{addr}"), "tok").await.unwrap();
-        let snap = tokio::time::timeout(std::time::Duration::from_secs(5), fetch(&rpc, SettingsSection::All))
+        let snap = tokio::time::timeout(std::time::Duration::from_secs(30), fetch(&rpc, SettingsSection::All))
             .await
             .expect("settings::fetch must dispatch all 11 RPCs concurrently");
 

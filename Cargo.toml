@@ -56,7 +56,6 @@ tokio = "1"
 tokio-tungstenite = "0.29"
 tokio-util = { version = "0.7", default-features = false }
 tower = { version = "0.5", features = ["util"] }
-tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 url = "2"
 windows-sys = "0.61"
 

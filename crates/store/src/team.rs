@@ -1,5 +1,5 @@
 //! Ultra cards. A card is admitted with its job, not when a model proposes it.
-use crate::{job_notifications::BackgroundSubagentJob, StoreError};
+use crate::{job_notifications::BackgroundSubagentJob, CachedSql, StoreError};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -139,16 +139,16 @@ pub(crate) fn notice_applied_change(
 }
 
 pub fn resident_phase(conn: &Connection, child: &str) -> Result<Option<String>, StoreError> {
-    Ok(conn.query_row("SELECT phase FROM team_residents WHERE child=?1", [child], |r| r.get(0)).optional()?)
+    Ok(conn.query_row_cached("SELECT phase FROM team_residents WHERE child=?1", [child], |r| r.get(0)).optional()?)
 }
 
 pub fn kind_for_card(conn: &Connection, child: &str) -> Result<Option<TeamKind>, StoreError> {
-    Ok(conn.query_row("SELECT kind FROM team_card WHERE child=?1", [child], |r| r.get(0)).optional()?)
+    Ok(conn.query_row_cached("SELECT kind FROM team_card WHERE child=?1", [child], |r| r.get(0)).optional()?)
 }
 
 pub fn team_for_child(conn: &Connection, child: &str) -> Result<Option<String>, StoreError> {
     Ok(conn
-        .query_row("SELECT team FROM team_cards WHERE child=?1 AND state='running'", [child], |r| r.get(0))
+        .query_row_cached("SELECT team FROM team_cards WHERE child=?1 AND state='running'", [child], |r| r.get(0))
         .optional()?)
 }
 
@@ -163,7 +163,7 @@ fn evidence(child: &str, seq: Option<i64>) -> String {
 
 // Only an unfinished consumer can receive a new SDK delivery.
 fn declared_keys(conn: &Connection, producer: &str) -> Result<Vec<String>, StoreError> {
-    let mut q = conn.prepare("SELECT DISTINCT needs_key FROM team_cards WHERE needs_producer=?1 AND
+    let mut q = conn.prepare_cached("SELECT DISTINCT needs_key FROM team_cards WHERE needs_producer=?1 AND
         ((kind<>'resident' AND state='running') OR EXISTS(SELECT 1 FROM team_residents r WHERE r.child=team_cards.child AND r.phase<>'released'))
         ORDER BY needs_key")?;
     let keys = q.query_map([producer], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?;
@@ -220,7 +220,7 @@ pub(crate) fn add_owner_notice(tx: &Transaction<'_>, job: &str, payload: &mut Va
 
 pub fn read_root(conn: &Connection, root: &str, active_run: &str) -> Result<Value, StoreError> {
     let team: Option<String> = conn
-        .query_row(
+        .query_row_cached(
             "SELECT team FROM team_cards WHERE owner=?1
         ORDER BY (team=?2) DESC, admitted DESC LIMIT 1",
             (root, active_run),
@@ -238,7 +238,7 @@ pub fn read_root(conn: &Connection, root: &str, active_run: &str) -> Result<Valu
 }
 
 pub fn read_board(conn: &Connection, team: &str, recipient: &str) -> Result<Value, StoreError> {
-    let mut cards = conn.prepare("SELECT child,label,task,state,needs_producer,needs_key,kind,needs_paths FROM team_cards
+    let mut cards = conn.prepare_cached("SELECT child,label,task,state,needs_producer,needs_key,kind,needs_paths FROM team_cards
         WHERE team=?1 AND (owner=?2 OR child=?2 OR child=(SELECT needs_producer FROM team_card WHERE child=?2)
           OR (kind='resident' AND owner IN (SELECT child FROM team_cards WHERE owner=?2 AND kind='lead' AND team=?1))
           OR EXISTS (SELECT 1 FROM team_fact q WHERE q.kind='question' AND q.producer=team_cards.child AND q.recipient=?2))
@@ -263,7 +263,7 @@ pub fn read_board(conn: &Connection, team: &str, recipient: &str) -> Result<Valu
     for card in &mut cards {
         extend_card(conn, card)?;
     }
-    let mut facts = conn.prepare("SELECT f.seq,c.child,c.label,f.contract_key,f.body,f.evidence_seq,f.owner_fallback,
+    let mut facts = conn.prepare_cached("SELECT f.seq,c.child,c.label,f.contract_key,f.body,f.evidence_seq,f.owner_fallback,
         (SELECT COUNT(*) FROM team_card d WHERE NOT f.owner_fallback AND d.needs_producer=c.child AND d.needs_key=f.contract_key),
         (SELECT COUNT(*) FROM team_card d WHERE NOT f.owner_fallback AND d.needs_producer=c.child AND d.needs_key=f.contract_key AND d.through_seq>=f.seq)
         FROM team_fact f JOIN team_cards c ON c.child=f.producer WHERE c.team=?1 AND f.kind='fact'

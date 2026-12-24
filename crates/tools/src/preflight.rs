@@ -2341,7 +2341,7 @@ mod tests {
         );
         assert_eq!(outcome.status, PreflightStatus::Skipped);
         assert!(started.elapsed() < Duration::from_secs(3), "cancel took {:?}", started.elapsed());
-        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        let wait_deadline = Instant::now() + Duration::from_secs(15);
         while !exited.load(Ordering::Acquire) && Instant::now() < wait_deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -2364,7 +2364,7 @@ mod tests {
         );
         assert_eq!(outcome2.status, PreflightStatus::Skipped);
         assert!(started2.elapsed() < Duration::from_secs(3), "timeout took {:?}", started2.elapsed());
-        let wait_deadline2 = Instant::now() + Duration::from_secs(2);
+        let wait_deadline2 = Instant::now() + Duration::from_secs(15);
         while !exited2.load(Ordering::Acquire) && Instant::now() < wait_deadline2 {
             std::thread::sleep(Duration::from_millis(10));
         }

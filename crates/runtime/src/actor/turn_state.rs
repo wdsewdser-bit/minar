@@ -394,7 +394,7 @@ pub(super) struct SessionActor<B, T> {
     pub(super) max_pending_turns: usize,
     pub(super) backend: Arc<B>,
     pub(super) tools: Arc<T>,
-    pub(super) store: Option<Arc<Store>>,
+    pub(super) store: Arc<Store>,
     pub(super) workspace_id: Option<WorkspaceId>,
     pub(super) workspace_root: Option<PathBuf>,
     pub(super) tower_engine: Option<TowerEngine>,
@@ -431,9 +431,10 @@ pub(super) struct SessionActor<B, T> {
     pub(super) auto_slump_protection: u8,
     pub(super) pending_slump: bool,
     pub(super) cache_keeper: crate::cache_keepalive::Keeper,
-    pub(super) cache_request: Option<(PreparedRequest, tokio::time::Instant)>,
+    /// Shared with the running step, because a prompt can be megabytes.
+    pub(super) cache_request: Option<(Arc<PreparedRequest>, tokio::time::Instant)>,
     pub(super) pending_cache_request:
-        Option<(PreparedRequest, tokio::time::Instant, Option<crate::cache_keepalive::Policy>)>,
+        Option<(Arc<PreparedRequest>, tokio::time::Instant, Option<crate::cache_keepalive::Policy>)>,
     pub(super) cache_policy: Option<crate::cache_keepalive::Policy>,
     pub(super) cache_probe: Option<CacheProbe>,
     pub(super) job_wake: Arc<Notify>,
@@ -480,10 +481,7 @@ pub(super) fn reply_error_to_command(cmd: ActorCommand, error: RuntimeError) {
         ActorCommand::SetEffort { reply, .. } | ActorCommand::UpdateBaseline { reply, .. } => {
             let _ = reply.send(Err(error));
         }
-        ActorCommand::ClearCapabilityDowngrade { reply, .. }
-        | ActorCommand::ClearAllCapabilityDowngrades { reply }
-        | ActorCommand::NotifyContextCompacted { reply }
-        | ActorCommand::UpdateFeatures { reply, .. } => {
+        ActorCommand::UpdateFeatures { reply, .. } => {
             let _ = reply.send(Err(error));
         }
         ActorCommand::CancelActiveTurn { reply }
@@ -509,13 +507,10 @@ pub(super) fn reply_error_to_command(cmd: ActorCommand, error: RuntimeError) {
         ActorCommand::BridgeHandoff { reply, .. } => {
             let _ = reply.send(Err(error));
         }
-        ActorCommand::RecordNote { reply, .. } | ActorCommand::UpsertHotFile { reply, .. } => {
+        ActorCommand::RecordNote { reply, .. } => {
             let _ = reply.send(Err(error));
         }
-        ActorCommand::ContextSnapshot { reply } | ActorCommand::RestoreFromStoreEvents { reply } => {
-            let _ = reply.send(Err(error));
-        }
-        ActorCommand::AssembleCurrentContext { reply, .. } => {
+        ActorCommand::ContextSnapshot { reply } => {
             let _ = reply.send(Err(error));
         }
         ActorCommand::Snapshot { reply } => {

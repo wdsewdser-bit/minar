@@ -1,3 +1,4 @@
+import { compareSeq } from "../lib/seq.ts";
 import { PRESET_FEATURES } from "../settingsCore.ts";
 import type {
   AppState,
@@ -9,7 +10,7 @@ import type {
   Tier,
   UsageResult,
 } from "../types.ts";
-import { compareDecimal, createWeakAppendCache, runWeakAppendCache } from "./cache.ts";
+import { createWeakAppendCache, runWeakAppendCache } from "./cache.ts";
 
 // Only transient banners are bounded; never evict durable notification turns or approvals.
 export const NOTICE_LIMIT = 5;
@@ -186,7 +187,7 @@ export function backendNotices(events: DurableEvent[]): string[] {
 export function latestLiveBlockSeq(blocks: readonly SessionLiveBlock[]): string | undefined {
   let best: string | undefined;
   for (const b of blocks) {
-    if (b.lastEventSeq && (!best || compareDecimal(b.lastEventSeq, best) > 0)) {
+    if (b.lastEventSeq && (!best || compareSeq(b.lastEventSeq, best) > 0)) {
       best = b.lastEventSeq;
     }
   }
@@ -233,7 +234,7 @@ export function runPhaseLabel(
         return hasLiveBlocks ? null : "已切换 AGY 路由并重建上下文 / Switched AGY route";
       }
       if (event.data?.code === "PROVIDER_RETRYING") {
-        if (latestLiveEventSeq && compareDecimal(latestLiveEventSeq, event.seq) >= 0) {
+        if (latestLiveEventSeq && compareSeq(latestLiveEventSeq, event.seq) >= 0) {
           return null;
         }
         const msg = typeof event.data?.message === "string" ? event.data.message.trim() : "";
@@ -277,7 +278,7 @@ export function sortSessions(sessions: SessionView[]): SessionView[] {
   return [...sessions].sort((a, b) => {
     const timeDiff = (sessionSortAtMs(b) ?? 0) - (sessionSortAtMs(a) ?? 0);
     if (timeDiff !== 0) return timeDiff;
-    const gseqDiff = compareDecimal(b.lastEventGseq ?? "0", a.lastEventGseq ?? "0");
+    const gseqDiff = compareSeq(b.lastEventGseq, a.lastEventGseq);
     if (gseqDiff !== 0) return gseqDiff;
     return b.session_id.localeCompare(a.session_id);
   });
@@ -355,7 +356,7 @@ export function createDefaultQuotaBuckets(): Record<string, QuotaBucketStatus> {
     },
     "claude:weekly": {
       quota_bucket_id: "claude:weekly",
-      provider_id: "claude",
+      provider_id: "claude-bridge",
       label: "Claude",
       windows: [],
     },

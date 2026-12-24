@@ -12,7 +12,7 @@ $ErrorActionPreference = 'Stop'
 # 托管（keeper）启动/停止直接复用 deploy.ps1 里的同名函数（deploy.ps1 是脚本，不能 dot-source，故按名字取函数定义）。
 # Managed start/stop reuse deploy.ps1's own functions verbatim, loaded by name from its AST. Neither backs up anything.
 $Utf8 = New-Object Text.UTF8Encoding($false)
-$RunId = "service-$([DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfff'))-$Port-$([Guid]::NewGuid().ToString('N').Substring(0,8))"
+$RunId = "service-$(Get-Date -Format 'yyyyMMddTHHmmssfff')-$Port-$([Guid]::NewGuid().ToString('N').Substring(0,8))"
 $StatePath = Join-Path $HarnessHome "deploy-state-$Port.json"
 $DryRun = $false
 $SmokeTimeoutSeconds = 90
@@ -82,7 +82,7 @@ switch ($Action) {
                 $logBase = Join-Path $HarnessHome "logs/$Port-$($desc.commit.Substring(0,[Math]::Min(12,$desc.commit.Length)))-manual-$stamp"
                 Say "启动（无 keeper 协议，普通模式）$($desc.exe)"
                 $running = Start-HarnessInstance $desc $logBase
-                $health = Wait-HarnessHealth $running $Port 60 $desc.commit
+                $health = Wait-HarnessHealth $running $Port 60 (Get-HarnessBuildId $desc)
                 Say "已启动：PID $($running.id)，版本 $($health.backend_commit)"
                 Say "本机 http://127.0.0.1:$Port    日志 $logBase.err"
             }

@@ -23,8 +23,8 @@ use crate::capabilities::{
     DEFAULT_NATIVE_CACHE_TTL_SECS,
 };
 use crate::stream::{
-    open_model_stream, HttpRequestSpec, HttpTimeoutConfig, HttpTransport, ReqwestTransport, RetryPolicy, RetrySignal,
-    SseEvent, SseEventDecoder,
+    classify_inband_error, labelled_error_message, open_model_stream, HttpRequestSpec, HttpTimeoutConfig,
+    HttpTransport, ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
 };
 use crate::{
     build_request_key, compute_wire_hash, extract_tool_definitions, resolve_image_base64, resolve_quota_bucket,
@@ -264,9 +264,8 @@ impl RequestProvider for ResponsesProvider {
                 )
                 .await;
             }
-            open_model_stream(transport, spec, retry_policy, cancel, idle_timeout, move |signal| {
+            open_model_stream(transport, spec, retry_policy, cancel, idle_timeout, move || {
                 let mut decoder = ResponsesStreamDecoder::new(bucket.clone());
-                decoder.retry_signal = signal;
                 decoder.read_openai_cache_writes = read_openai_cache_writes;
                 decoder
             })
@@ -580,6 +579,7 @@ fn convert_responses_messages(
 
 #[derive(Clone, Debug)]
 struct ActiveFunctionCall {
+    output_index: Option<u64>,
     call_id: CallId,
     name: String,
     arguments: String,
@@ -590,9 +590,9 @@ pub struct ResponsesStreamDecoder {
     observed_id: Option<String>,
     quota_bucket_id: QuotaBucketId,
     active_calls: BTreeMap<String, ActiveFunctionCall>,
+    /// Position and id of every call already emitted.
+    emitted_calls: Vec<(Option<u64>, CallId)>,
     refusals: BTreeMap<(u64, u64), String>,
-    pub(crate) retry_signal: RetrySignal,
-    saw_any_event: bool,
     saw_terminal_event: bool,
     requested_service_tier: Option<String>,
     // The subscription adapter and compatible relays are not the direct pricing protocol.
@@ -605,9 +605,8 @@ impl ResponsesStreamDecoder {
             quota_bucket_id,
             observed_id: None,
             active_calls: BTreeMap::new(),
+            emitted_calls: Vec::new(),
             refusals: BTreeMap::new(),
-            retry_signal: RetrySignal::default(),
-            saw_any_event: false,
             saw_terminal_event: false,
             requested_service_tier: None,
             read_openai_cache_writes: false,
@@ -616,6 +615,59 @@ impl ResponsesStreamDecoder {
 
     pub(crate) fn set_requested_service_tier(&mut self, tier: Option<String>) {
         self.requested_service_tier = tier;
+    }
+
+    /// Emits a call from its closing item, filled up with what was streamed before it.
+    fn finish_call(
+        &mut self,
+        output_index: Option<u64>,
+        item: &Value,
+        tracked: Option<ActiveFunctionCall>,
+        out: &mut Vec<ModelEvent>,
+    ) {
+        let text = |key: &str| item[key].as_str();
+        let call_id = match (text("call_id"), &tracked) {
+            (Some(id), _) => CallId::new(id),
+            (None, Some(call)) => call.call_id.clone(),
+            (None, None) => CallId::new(""),
+        };
+        let name = text("name").or(tracked.as_ref().map(|call| call.name.as_str())).unwrap_or("").to_owned();
+        let arguments = text("arguments")
+            .filter(|arguments| !arguments.is_empty())
+            .or(tracked.as_ref().map(|call| call.arguments.as_str()))
+            .unwrap_or("");
+        let input = harness_types::decode_tool_arguments(arguments);
+        self.emitted_calls.push((output_index, call_id.clone()));
+        out.push(ModelEvent::ToolCall { call_id, name, input });
+    }
+
+    /// Emits the calls whose closing event never came: some compatible servers leave it out, and the turn would end
+    /// without the call and without an error. The final output may give an item another id, so the position counts too.
+    fn finish_open_calls(&mut self, output: &Value, out: &mut Vec<ModelEvent>) {
+        for (index, item) in output.as_array().into_iter().flatten().enumerate() {
+            let index = Some(index as u64);
+            let call_id = item["call_id"].as_str().unwrap_or("");
+            let same_call = |position: Option<u64>, id: &CallId| {
+                position == index || (!call_id.is_empty() && id.as_str() == call_id)
+            };
+            if item["type"] != "function_call" || self.emitted_calls.iter().any(|(at, id)| same_call(*at, id)) {
+                continue;
+            }
+            let key = self.active_calls.iter().find(|(_, call)| same_call(call.output_index, &call.call_id));
+            let key = key.map(|(key, _)| key.clone());
+            let tracked = key.and_then(|key| self.active_calls.remove(&key));
+            // The id that was streamed is the one the rest of the turn knows.
+            let mut item = item.clone();
+            if let Some(call) = &tracked {
+                item["call_id"] = json!(call.call_id.as_str());
+            }
+            self.finish_call(index, &item, tracked, out);
+        }
+        let mut open: Vec<_> = std::mem::take(&mut self.active_calls).into_values().collect();
+        open.sort_by_key(|call| call.output_index);
+        for call in open {
+            self.finish_call(call.output_index, &Value::Null, Some(call), out);
+        }
     }
 
     fn finish_refusal(&mut self, key: (u64, u64), full: &str, out: &mut Vec<ModelEvent>) {
@@ -821,7 +873,6 @@ impl SseEventDecoder for ResponsesStreamDecoder {
 
         let val: Value = serde_json::from_str(trimmed)
             .map_err(|err| ProviderError::Protocol { message: format!("invalid OpenAI Responses SSE JSON: {err}") })?;
-        self.saw_any_event = true;
 
         let event_type = val.get("type").and_then(Value::as_str).or(event.event.as_deref()).unwrap_or("");
 
@@ -894,7 +945,12 @@ impl SseEventDecoder for ResponsesStreamDecoder {
                         let args = item.get("arguments").and_then(Value::as_str).unwrap_or("").to_owned();
                         self.active_calls.insert(
                             item_key,
-                            ActiveFunctionCall { call_id: CallId::new(call_id), name, arguments: args },
+                            ActiveFunctionCall {
+                                output_index: val["output_index"].as_u64(),
+                                call_id: CallId::new(call_id),
+                                name,
+                                arguments: args,
+                            },
                         );
                     }
                 }
@@ -932,27 +988,7 @@ impl SseEventDecoder for ResponsesStreamDecoder {
                                     val.get("output_index").and_then(Value::as_u64).unwrap_or(0).to_string()
                                 });
                             let tracked = self.active_calls.remove(&item_key);
-                            let call_id = item
-                                .get("call_id")
-                                .and_then(Value::as_str)
-                                .or_else(|| tracked.as_ref().map(|t| t.call_id.as_str()))
-                                .unwrap_or("")
-                                .to_owned();
-                            let name = item
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .or_else(|| tracked.as_ref().map(|t| t.name.as_str()))
-                                .unwrap_or("")
-                                .to_owned();
-                            let raw_args = item
-                                .get("arguments")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned)
-                                .or_else(|| tracked.map(|t| t.arguments))
-                                .unwrap_or_default();
-                            let input = harness_types::decode_tool_arguments(&raw_args);
-                            out.push(ModelEvent::ToolCall { call_id: CallId::new(call_id), name, input });
+                            self.finish_call(val["output_index"].as_u64(), item, tracked, &mut out);
                         }
                         Some("message") => self.finish_refusal_item(output_index, item, &mut out),
                         Some("reasoning") => {
@@ -974,6 +1010,7 @@ impl SseEventDecoder for ResponsesStreamDecoder {
                 for (index, item) in val["response"]["output"].as_array().into_iter().flatten().enumerate() {
                     self.finish_refusal_item(index as u64, item, &mut out);
                 }
+                self.finish_open_calls(&val["response"]["output"], &mut out);
                 if let Some(usage) = val.pointer("/response/usage") {
                     out.push(ModelEvent::Usage { usage: self.parse_usage(usage) });
                 }
@@ -1011,28 +1048,13 @@ impl SseEventDecoder for ResponsesStreamDecoder {
                         .flatten()
                         .find_map(|node| node.get(name).and_then(Value::as_str).filter(|s| !s.is_empty()))
                 };
-                if matches!(
-                    field("code"),
-                    Some(
-                        "server_error"
-                            | "internal_server_error"
-                            | "rate_limit_exceeded"
-                            | "overloaded"
-                            | "server_is_overloaded"
-                            | "slow_down"
-                            | "service_unavailable"
-                            | "timeout"
-                    )
-                ) {
-                    self.retry_signal.reject();
-                }
-                let message = match (field("message"), field("code")) {
-                    (Some(msg), Some(code)) if !msg.contains(code) => format!("{msg} ({code})"),
-                    (Some(msg), _) => msg.to_owned(),
-                    (None, Some(code)) => format!("Responses stream error ({code})"),
-                    (None, None) => "Responses stream error".to_owned(),
-                };
-                return Err(ProviderError::Protocol { message });
+                let nested = val.pointer("/response/error").or_else(|| val.get("error")).unwrap_or(&Value::Null);
+                let kind = nested["type"].as_str();
+                let message = labelled_error_message(
+                    field("message").unwrap_or("Responses stream error"),
+                    field("code").or(kind),
+                );
+                return Err(classify_inband_error(&json!({ "code": field("code"), "type": kind }), message));
             }
             _ => {}
         }
@@ -1041,9 +1063,6 @@ impl SseEventDecoder for ResponsesStreamDecoder {
     }
 
     fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ProviderError> {
-        if !self.saw_any_event {
-            return Ok(Vec::new());
-        }
         if !self.saw_terminal_event {
             // S2: 提前 EOF 不得刷新未闭合的 function_call，必须显式报协议错误。
             self.active_calls.clear();

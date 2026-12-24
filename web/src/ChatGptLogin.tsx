@@ -1,237 +1,158 @@
-import { createEffect, createSignal, For, on, onCleanup, Show } from "solid-js";
-import { type ChatGptAccount, chatGptAuthorizationUrl, chatGptWindowLabel } from "./chatgptCore.ts";
-import type { FieldDrafts } from "./settingsDraft.ts";
-import { visibleTimer } from "./visibility.ts";
-export type ChatGptAction = (
-  method: string,
-  params?: Record<string, unknown>,
-  refreshOnComplete?: boolean,
-) => Promise<Record<string, unknown>>;
-export function ChatGptLogin(props: {
-  action: ChatGptAction;
-  canManage: boolean;
-  fields: FieldDrafts;
-  saving: boolean;
-}) {
-  const [busy, setBusy] = createSignal(false);
-  const [autoRotate, setAutoRotate] = createSignal(true);
-  const [fastMode, setFastMode] = createSignal("team_only");
-  const [accounts, setAccounts] = createSignal<ChatGptAccount[]>([]);
-  const [message, setMessage] = createSignal("");
-  const [url, setUrl] = createSignal("");
-  const [code, setCode] = createSignal("");
-  let timer: (() => void) | undefined;
-  let disposed = false;
-  const stop = () => {
-    timer?.();
-    timer = undefined;
+import { createEffect, createSignal, on, Show } from "solid-js";
+import {
+  type AccountCardProps,
+  AccountPool,
+  authorizationUrl,
+  createAccountPool,
+  type PoolAccount,
+  type PoolStatus,
+} from "./AccountPool.tsx";
+import { SettingsRow } from "./components/SettingsCard.tsx";
+import { formatTime } from "./lib/format/time.ts";
+
+interface ChatGptAccount extends PoolAccount {
+  display_name: string | null;
+  space_type: "personal" | "team" | "unknown";
+  plan_type: string | null;
+  workspace_name: string | null;
+  using_credits?: boolean;
+  quota: { windows: { limit_id: string; window_minutes: number; used_percent: number; reset_at_ms: number | null }[] };
+}
+
+interface ChatGptStatus extends PoolStatus<ChatGptAccount> {
+  logged_in: boolean;
+  fast_mode?: string;
+}
+
+function windowLabel(account: ChatGptAccount, minutes: 300 | 10080): string {
+  const label = minutes === 300 ? "5 小时" : "周额度";
+  const window = account.quota.windows.find((w) => w.limit_id === "codex" && w.window_minutes === minutes);
+  if (!window) return `${label}：暂无数据`;
+  const reset = window.reset_at_ms ? `（${formatTime(window.reset_at_ms)} 重置）` : "";
+  return `${label}：剩余 ${Math.round(100 - window.used_percent)}%${reset}`;
+}
+
+const FAST_KEY = "chatgpt.fast_mode";
+const LOGIN_STATE: Record<string, string> = {
+  complete: "ChatGPT 已登录；模型从订阅端点获取。",
+  pending_browser: "等待浏览器授权…",
+  pending_device: "等待浏览器授权…",
+};
+const SPACE = { team: "Team", personal: "个人", unknown: "空间类型未知" };
+
+export function ChatGptLogin(props: AccountCardProps) {
+  const pool = createAccountPool<ChatGptStatus>("chatgpt", props);
+  /** Only the answer to the login names the page and the code. */
+  const [login, setLogin] = createSignal<{ url: string; code: string }>();
+  createEffect(on(pool.status, () => !pool.pending() && setLogin(undefined)));
+
+  const state = () => {
+    const status = pool.status();
+    if (!status || status.login_state === "idle") return status?.logged_in ? "ChatGPT 已登录" : "尚未登录";
+    return LOGIN_STATE[status.login_state] ?? status.login_state;
   };
-  onCleanup(() => {
-    disposed = true;
-    stop();
-  });
-  const status = async () => {
-    const value = await props.action("chatgpt.status", undefined, !!url());
-    if (disposed) return;
-    setAccounts(Array.isArray(value.accounts) ? value.accounts : []);
-    setAutoRotate(value.auto_rotate !== false);
-    setFastMode(typeof value.fast_mode === "string" ? value.fast_mode : "team_only");
-    const state = String(value.login_state ?? "idle");
-    setMessage(
-      state === "complete"
-        ? "ChatGPT 已登录；模型从订阅端点获取。"
-        : state.startsWith("pending_")
-          ? "等待浏览器授权…"
-          : state === "idle"
-            ? value.logged_in
-              ? "ChatGPT 已登录"
-              : "尚未登录"
-            : state,
-    );
-    if (state.startsWith("pending_")) timer = visibleTimer(() => void status().catch(fail), 2000, true);
-    else {
-      setUrl("");
-      setCode("");
-      if (value.logged_in) timer = visibleTimer(() => void status().catch(fail), 15000, true);
-    }
-  };
-  const fail = (error: unknown) => {
-    if (!disposed) {
-      stop();
-      setMessage(error instanceof Error ? error.message : "ChatGPT 操作失败");
-    }
-  };
-  createEffect(
-    on(
-      () => props.saving,
-      (saving) => {
-        stop();
-        if (!saving && props.canManage) void status().catch(fail);
+  const add = (method: "browser" | "device") =>
+    pool.run(
+      async (call) => {
+        const answer = await call("add", { method });
+        const url = authorizationUrl(answer.authorization_url ?? answer.verification_url, "https://auth.openai.com");
+        setLogin({ url, code: String(answer.user_code ?? "") });
+        window.open(url, "_blank", "noopener,noreferrer");
       },
-    ),
-  );
-  const run = async (method: "browser" | "device" | "import" | "switch" | "delete", key?: string) => {
-    if (busy() || !props.canManage) return;
-    setBusy(true);
-    stop();
-    setUrl("");
-    setCode("");
-    setMessage("");
-    try {
-      const authorizing = method === "browser" || method === "device";
-      const value = authorizing
-        ? await props.action("chatgpt.add", { method })
-        : await props.action("chatgpt." + method, key ? { key } : undefined);
-      if (disposed) return;
-      if (authorizing) {
-        const target = chatGptAuthorizationUrl(value.authorization_url ?? value.verification_url);
-        setUrl(target);
-        setCode(String(value.user_code ?? ""));
-        window.open(target, "_blank", "noopener,noreferrer");
-      }
-      await status();
-    } catch (error) {
-      fail(error);
-    } finally {
-      if (!disposed) setBusy(false);
-    }
-  };
-  // The save can run after the section has unmounted. Capture the RPC callback
-  // instead of reading a disposed <Show> accessor at submission time.
-  const editRotation = (enabled: boolean) => {
-    const action = props.action;
-    props.fields.edit("rotate", "ChatGPT 自动轮换", autoRotate(), enabled, () =>
-      action("chatgpt.set_auto_rotate", { enabled }),
+      { login: true },
     );
-  };
+  const fastMode = () => pool.status()?.fast_mode ?? "team_only";
   const editFast = (mode: string) => {
-    const action = props.action;
-    props.fields.edit("fast", "ChatGPT Fast", fastMode(), mode, () => action("chatgpt.set_fast_mode", { mode }));
+    const { action } = props;
+    props.fields.edit(FAST_KEY, "ChatGPT Fast", fastMode(), mode, () => action("chatgpt.set_fast_mode", { mode }));
   };
   return (
-    <section class="settings-group" aria-label="ChatGPT 订阅登录">
-      <h3 class="group-h">ChatGPT Plus / Pro</h3>
-      <p class="muted">直接使用本人的订阅，不经过 CLI 或 CPA。非公开接口可能失效；届时请手动改用 CPA 或 API key。</p>
-      <p role="status">{message()}</p>
-      <Show when={props.canManage} fallback={<p>需要 manage 权限才能登录或管理账户。</p>}>
-        <label class="row">
-          <span>自动轮换</span>
-          <input
-            type="checkbox"
-            checked={props.fields.read("rotate", autoRotate())}
-            disabled={busy() || props.saving}
-            onChange={(event) => editRotation(event.currentTarget.checked)}
-          />
-        </label>
-        <label class="row">
-          <div class="row-l">
-            <div>Fast</div>
-            <div class="row-d">
-              Fast 约 1.5 倍速，约 2 倍消耗；Team 空间本月使用 Fast 不额外消耗额度，Plus 个人空间会额外消耗。
-            </div>
+    <AccountPool
+      title="ChatGPT Plus / Pro"
+      sub="直接使用本人的订阅，不经过 CLI 或 CPA。非公开接口可能失效；届时请手动改用 CPA 或 API key。"
+      aria-label="ChatGPT 订阅登录"
+      name="ChatGPT"
+      pool={pool}
+      card={props}
+      state={state()}
+      rotation="遇到 429 限额或登录失效时，自动切换到下一个可用账号。"
+      nameOf={(account) => account.display_name || account.email}
+      details={(account) => (
+        <>
+          <div class="row-d">
+            {SPACE[account().space_type]}
+            {account().workspace_name ? ` · ${account().workspace_name}` : ""}
           </div>
-          <select
-            value={props.fields.read("fast", fastMode())}
-            disabled={busy() || props.saving}
-            onChange={(event) => editFast(event.currentTarget.value)}
-          >
-            <option value="off">关</option>
-            <option value="team_only">仅 Team 号</option>
-            <option value="all">所有号</option>
-          </select>
-        </label>
-        <For each={accounts()}>
-          {(account, i) => (
-            <div class="row">
-              <div class="row-l">
-                <div>
-                  {account.display_name || account.email || `账号 ${i() + 1}`}
-                  {account.space_type === "personal" ? "（个人）" : account.space_type === "team" ? "（Team）" : ""}
-                  {account.active ? " · 当前账号" : ""}
-                </div>
-                <div class="row-d">
-                  {account.space_type === "team" ? "Team" : account.space_type === "personal" ? "个人" : "空间类型未知"}
-                  {account.workspace_name ? ` · ${account.workspace_name}` : ""}
-                </div>
-                <Show when={account.display_name && account.email}>
-                  <div class="row-d">{account.email}</div>
-                </Show>
-                <Show when={account.needs_login}>
-                  <div class="row-d">此账号需要重新登录，暂不作为自动轮换目标。</div>
-                </Show>
-                <Show when={account.cooldown_until}>
-                  {(until) => (
-                    <div class="row-d">
-                      冷却至 {new Date(until()).toLocaleString()}
-                      {account.cooldown_estimated ? "（本地估计）" : ""}
-                    </div>
-                  )}
-                </Show>
-                <Show when={account.using_credits}>
-                  <div class="row-d">订阅额度已用尽，当前正在使用积分</div>
-                </Show>
-                <div class="row-d chatgpt-quota-windows">
-                  <span>{chatGptWindowLabel(account, 300)}</span>
-                  <span>{chatGptWindowLabel(account, 10080)}</span>
-                </div>
-              </div>
-              <div class="settings-actions">
-                <button
-                  type="button"
-                  class="btn-secondary btn-sm"
-                  disabled={busy() || (account.active && !account.cooldown_until)}
-                  onClick={() => void run("switch", account.key)}
-                >
-                  切换
-                </button>
-                <button
-                  type="button"
-                  class="btn-ghost btn-sm"
-                  disabled={busy()}
-                  onClick={() => {
-                    if (window.confirm(`删除 ${account.email || account.display_name || `账号 ${i() + 1}`}？`))
-                      void run("delete", account.key);
-                  }}
-                >
-                  删除
-                </button>
-              </div>
-            </div>
+          <Show when={account().display_name && account().email}>
+            <div class="row-d">{account().email}</div>
+          </Show>
+          <Show when={account().using_credits}>
+            <div class="row-d">订阅额度已用尽，当前正在使用积分</div>
+          </Show>
+          <div class="row-d chatgpt-quota-windows">
+            <span>{windowLabel(account(), 300)}</span>
+            <span>{windowLabel(account(), 10080)}</span>
+          </div>
+        </>
+      )}
+      settings={
+        <SettingsRow
+          title="Fast"
+          desc="Fast 约 1.5 倍速，约 2 倍消耗；Team 空间本月使用 Fast 不额外消耗额度，Plus 个人空间会额外消耗。"
+          field={(id) => (
+            <select
+              id={id}
+              value={props.fields.read(FAST_KEY, fastMode())}
+              disabled={pool.busy()}
+              onChange={(event) => editFast(event.currentTarget.value)}
+            >
+              <option value="off">关</option>
+              <option value="team_only">仅 Team 号</option>
+              <option value="all">所有号</option>
+            </select>
           )}
-        </For>
-        <div class="row">
-          <div class="row-l">
-            <div>订阅登录</div>
-            <div class="row-d">
-              本机使用浏览器登录；远程终端使用设备码。导入只读 ~/.codex/auth.json，与 Codex
-              共用刷新令牌可能冲突，建议独立登录。
-            </div>
-          </div>
-          <div class="settings-actions">
-            <button type="button" class="btn-primary btn-sm" disabled={busy()} onClick={() => void run("browser")}>
-              用浏览器添加账号
-            </button>
-            <button type="button" class="btn-secondary btn-sm" disabled={busy()} onClick={() => void run("device")}>
-              用设备码添加账号
-            </button>
-            <button type="button" class="btn-secondary btn-sm" disabled={busy()} onClick={() => void run("import")}>
-              从 Codex 导入
-            </button>
-          </div>
+        />
+      }
+    >
+      <SettingsRow
+        title="订阅登录"
+        desc="本机使用浏览器登录；远程终端使用设备码。导入只读 ~/.codex/auth.json，与 Codex 共用刷新令牌可能冲突，建议独立登录。"
+        note={
+          <Show when={login()}>
+            {(open) => (
+              <>
+                <p>
+                  <a href={open().url} target="_blank" rel="noopener noreferrer">
+                    打开授权页（弹窗被拦截时点此）
+                  </a>
+                </p>
+                <Show when={open().code}>
+                  <p>
+                    设备码：<strong class="mono">{open().code}</strong>
+                  </p>
+                </Show>
+              </>
+            )}
+          </Show>
+        }
+      >
+        <div class="settings-actions">
+          <button type="button" class="btn-primary btn-sm" disabled={pool.busy()} onClick={() => void add("browser")}>
+            用浏览器添加账号
+          </button>
+          <button type="button" class="btn-secondary btn-sm" disabled={pool.busy()} onClick={() => void add("device")}>
+            用设备码添加账号
+          </button>
+          <button
+            type="button"
+            class="btn-secondary btn-sm"
+            disabled={pool.busy()}
+            onClick={() => void pool.run(async (call) => void (await call("import")))}
+          >
+            从 Codex 导入
+          </button>
         </div>
-        <Show when={url()}>
-          <p>
-            <a href={url()} target="_blank" rel="noopener noreferrer">
-              打开授权页（弹窗被拦截时点此）
-            </a>
-          </p>
-        </Show>
-        <Show when={code()}>
-          <p>
-            设备码：<strong class="mono">{code()}</strong>
-          </p>
-        </Show>
-      </Show>
-    </section>
+      </SettingsRow>
+    </AccountPool>
   );
 }

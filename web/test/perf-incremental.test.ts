@@ -2,28 +2,11 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
-import solidPlugin from "vite-plugin-solid";
+import * as runStatusCore from "../src/runStatusCore.ts";
+import * as stateCore from "../src/stateCore.ts";
+import * as subagentCore from "../src/subagentCore.ts";
+import * as turnCore from "../src/turnCore.ts";
 import type { DurableEvent } from "../src/types.ts";
-import { createServer } from "./viteServer.ts";
-
-const vite = await createServer({
-  configFile: false,
-  root: new URL("..", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"),
-  appType: "custom",
-  plugins: [solidPlugin({ ssr: true })],
-  ssr: { noExternal: true },
-  optimizeDeps: { noDiscovery: true },
-  server: { middlewareMode: true, ws: false, watch: null },
-});
-
-test.after(async () => {
-  await vite.close();
-});
-
-const turnCore = (await vite.ssrLoadModule("/src/turnCore.ts")) as typeof import("../src/turnCore.ts");
-const stateCore = (await vite.ssrLoadModule("/src/stateCore.ts")) as typeof import("../src/stateCore.ts");
-const subagentCore = (await vite.ssrLoadModule("/src/subagentCore.ts")) as typeof import("../src/subagentCore.ts");
-const runStatusCore = (await vite.ssrLoadModule("/src/runStatusCore.ts")) as typeof import("../src/runStatusCore.ts");
 
 test("middle tool-content replacement refreshes the turn index and a replacement plus append invalidates the shared cache", () => {
   const event = (seq: string, type: string, data: DurableEvent["data"]): DurableEvent =>
@@ -70,18 +53,13 @@ test("incremental turn projection & flow keep historical references stable and r
     state = stateCore.reduceState(state, { type: "event.received", event: e });
   }
 
-  const prevLayout = turnCore.layoutTurnEvents(state.sessions[sid].events, state.sessions[sid].activeRunId);
-  const prevDelivery = turnCore.inputDeliveryByMessage(state.sessions[sid].events);
-  const prevUsages = turnCore.turnUsageByRun(state.sessions[sid].events);
+  const before = turnCore.getSessionTimelineProjection(state.sessions[sid].events);
   const prevNotices = stateCore.backendNotices(state.sessions[sid].events);
 
   const timings = {
     reduceState: 0,
-    runIdsByUserTurn: 0,
+    projection: 0,
     orderMessagesByRun: 0,
-    layoutTurnEvents: 0,
-    inputDeliveryByMessage: 0,
-    turnUsageByRun: 0,
     turnQuotaByRun: 0,
     backendNotices: 0,
     turnFlowAllTurns: 0,
@@ -100,24 +78,12 @@ test("incremental turn projection & flow keep historical references stable and r
     const events = sess.events;
 
     t0 = performance.now();
-    const runIds = turnCore.runIdsByUserTurn(events);
-    timings.runIdsByUserTurn += performance.now() - t0;
+    const projection = turnCore.getSessionTimelineProjection(events);
+    timings.projection += performance.now() - t0;
 
     t0 = performance.now();
-    turnCore.orderMessagesByRun(sess.messages, events, runIds);
+    turnCore.orderMessagesByRun(sess.messages, events, projection.runIdsByUserTurn);
     timings.orderMessagesByRun += performance.now() - t0;
-
-    t0 = performance.now();
-    const layout = turnCore.layoutTurnEvents(events, sess.activeRunId);
-    timings.layoutTurnEvents += performance.now() - t0;
-
-    t0 = performance.now();
-    turnCore.inputDeliveryByMessage(events);
-    timings.inputDeliveryByMessage += performance.now() - t0;
-
-    t0 = performance.now();
-    turnCore.turnUsageByRun(events);
-    timings.turnUsageByRun += performance.now() - t0;
 
     t0 = performance.now();
     turnCore.turnQuotaByRun(events);
@@ -128,8 +94,8 @@ test("incremental turn projection & flow keep historical references stable and r
     timings.backendNotices += performance.now() - t0;
 
     t0 = performance.now();
-    for (const [, anchorEvents] of layout.byAnchor) {
-      if (turnCore.hasDurableParts(anchorEvents)) {
+    for (const [, anchorEvents] of projection.byAnchor) {
+      if (anchorEvents.some((e) => e.type === "message.part")) {
         turnCore.turnFlow(anchorEvents, { liveTail: true });
       }
     }
@@ -147,33 +113,31 @@ test("incremental turn projection & flow keep historical references stable and r
   const perPartMs = (performance.now() - tTotal0) / streamParts.length;
 
   const finalEvents = curState.sessions[sid].events;
-  const finalLayout = turnCore.layoutTurnEvents(finalEvents, curState.sessions[sid].activeRunId);
-  const finalDelivery = turnCore.inputDeliveryByMessage(finalEvents);
-  const finalUsages = turnCore.turnUsageByRun(finalEvents);
+  const after = turnCore.getSessionTimelineProjection(finalEvents);
   const finalNotices = stateCore.backendNotices(finalEvents);
 
   // Verify historical anchor arrays kept === identity (at least N-1 anchors unchanged)
   let unchangedAnchors = 0;
-  for (const [anchor, prevArr] of prevLayout.byAnchor) {
-    if (finalLayout.byAnchor.get(anchor) === prevArr) unchangedAnchors++;
+  for (const [anchor, prevArr] of before.byAnchor) {
+    if (after.byAnchor.get(anchor) === prevArr) unchangedAnchors++;
   }
   assert.ok(
-    unchangedAnchors >= prevLayout.byAnchor.size - 1,
-    `expected historical anchors unchanged, got ${unchangedAnchors}/${prevLayout.byAnchor.size}`,
+    unchangedAnchors >= before.byAnchor.size - 1,
+    `expected historical anchors unchanged, got ${unchangedAnchors}/${before.byAnchor.size}`,
   );
-  assert.equal(finalDelivery, prevDelivery);
-  assert.equal(finalUsages, prevUsages);
+  assert.equal(after.inputDelivery, before.inputDelivery);
+  assert.equal(after.turnUsages, before.turnUsages);
   assert.equal(finalNotices, prevNotices);
 
   // Verify incremental build matches clean out-of-order rebuild
   const reversedCopy = [...finalEvents].reverse();
-  const rebuiltLayout = turnCore.layoutTurnEvents(reversedCopy, curState.sessions[sid].activeRunId);
-  assert.deepEqual([...finalLayout.byAnchor.keys()], [...rebuiltLayout.byAnchor.keys()]);
-  for (const [k, v] of finalLayout.byAnchor) {
-    assert.equal(v.length, rebuiltLayout.byAnchor.get(k)?.length);
+  const rebuilt = turnCore.getSessionTimelineProjection(reversedCopy);
+  assert.deepEqual([...after.byAnchor.keys()], [...rebuilt.byAnchor.keys()]);
+  for (const [k, v] of after.byAnchor) {
+    assert.equal(v.length, rebuilt.byAnchor.get(k)?.length);
     assert.deepEqual(
       turnCore.turnFlow(v, { liveTail: true }),
-      turnCore.turnFlow(rebuiltLayout.byAnchor.get(k)!, { liveTail: true }),
+      turnCore.turnFlow(rebuilt.byAnchor.get(k)!, { liveTail: true }),
     );
   }
 

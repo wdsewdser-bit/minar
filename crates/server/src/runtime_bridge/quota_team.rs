@@ -109,7 +109,7 @@ fn notice(
     let source = source.map(str::to_owned);
     let ancestors: Vec<_> = ancestors.iter().flatten().map(|s| s.to_string()).collect();
     let Window { period, used, reset } = window;
-    let reset_at = turns::format_utc_iso_ms(reset);
+    let reset_at = harness_types::clock::utc_iso(reset);
     let own_reading = format!("{}已用 {used:.1}%", period.label());
     let branch_reading = format!("一个直属分支的{own_reading}");
     let own_text = if switch && running {

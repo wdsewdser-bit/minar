@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { explainError } from "../src/providerCore.ts";
+import { explainError } from "../src/lib/errors.ts";
 
 test("interactive CLI errors keep their actionable reason instead of the network hint", () => {
   const untrusted = explainError(

@@ -9,17 +9,21 @@ import {
   onMount,
   Show,
 } from "solid-js";
-import type { AgyAction } from "./AgyLogin.tsx";
+import type { AccountAction, AccountCardProps } from "./AccountPool.tsx";
 import { createKeepaliveDraft } from "./CacheKeepaliveSettings.tsx";
-import type { ChatGptAction } from "./ChatGptLogin.tsx";
 import { type ClaudeChannel, createChannelDraft } from "./ClaudeChannelSettings.tsx";
 import type { CacheKeepaliveConfig } from "./cacheKeepaliveCore.ts";
+import { confirmDialog } from "./components/ConfirmDialog.tsx";
+import { SettingsCard, SettingsRow } from "./components/SettingsCard.tsx";
 import { DecisionSection } from "./DecisionSettings.tsx";
 import type { DevicesProps } from "./Devices.tsx";
 import { type DecisionSettings as DecisionConfig, decisionPatch } from "./decisionCore.ts";
+import { AutomationsCard } from "./features/automations/AutomationList.tsx";
+import type { Automations } from "./features/automations/createAutomations.ts";
+import { errorText } from "./lib/errors.ts";
+import { parseContextWindowInput, parseOutputLimitInput, tokenInput } from "./lib/format/tokens.ts";
 import { createMcpDraft } from "./McpSettings.tsx";
 import type { McpConfig, McpStateResponse } from "./mcpCore.ts";
-import { parseOutputLimitInput } from "./outputLimitCore.ts";
 import {
   accentPref,
   notifyPref,
@@ -34,7 +38,6 @@ import {
 import type { ProviderStatus } from "./providerCore.ts";
 import { createQuotaDraft, type QuotaAutomationConfig, QuotaAutomationSettings } from "./QuotaAutomationSettings.tsx";
 import { AppearanceSection, type AppearanceState } from "./settings/AppearanceSection.tsx";
-import { AutomationsSection } from "./settings/AutomationsSection.tsx";
 import { DevicesSection } from "./settings/DevicesSection.tsx";
 import { FeaturesSection, type SessionExperimentFlags } from "./settings/FeaturesSection.tsx";
 import { McpSettingsSection } from "./settings/McpSettingsSection.tsx";
@@ -68,9 +71,7 @@ import {
 } from "./settingsSave.ts";
 import { isMethodUnsupported } from "./state.tsx";
 import type { SystemHealthInfo } from "./systemHealth.ts";
-import { parseContextWindowInput } from "./turnCore.ts";
 import type {
-  AutoMakefunSettings,
   FeaturePreset,
   HarnessFeatures,
   ModelListResponse,
@@ -82,8 +83,6 @@ import type {
   UltraDefaultTiers,
 } from "./types.ts";
 import { Icon } from "./ui.tsx";
-import { fallbackAutomationsFromMakefun } from "./workbenchRpc.ts";
-import type { AutomationInput, AutomationRecord } from "./workbenchTypes.ts";
 
 const SECTION_DESC: Record<SettingsSection, string> = {
   features: "一键选择工作模式预设，并实时查看磁盘、数据库与热更新健康状态。",
@@ -168,27 +167,14 @@ export interface SettingsProps {
   reconnectMcp?: (server?: string) => Promise<McpStateResponse>;
   section: SettingsSection;
   onSection: (s: SettingsSection) => void;
-  chatgptAction?: ChatGptAction;
-  agyAction?: AgyAction;
+  accountAction?: AccountAction;
+  onAccountsChanged?: AccountCardProps["onChanged"];
   loadDecision?: () => Promise<DecisionConfig>;
   saveDecision?: (config: Partial<DecisionConfig>, key?: string) => Promise<DecisionConfig>;
   tiers: TierBindingInfo[];
-  /** Legacy fallback only when connected to older servers without `automation.list`. */
-  autoMakefun?: AutoMakefunSettings;
-  onSaveAutoMakefun?: (config: AutoMakefunSettings) => Promise<void>;
-  /** Unified workflow automation engine bindings (`automation.*` RPC). */
-  automations?: AutomationRecord[];
-  automationsLoading?: boolean;
-  automationsError?: string;
-  canSaveAutomation?: boolean;
-  canDeleteAutomation?: boolean;
-  canRunAutomation?: boolean;
-  automationBusyAction?: string;
+  automations?: Automations;
+  /** The folder that a new automation starts with. */
   defaultWorkspaceRoot?: string;
-  onRefreshAutomations?: () => void;
-  onSaveAutomation?: (input: AutomationInput) => Promise<boolean>;
-  onDeleteAutomation?: (id: string) => Promise<void> | void;
-  onRunAutomation?: (id: string) => Promise<void> | void;
   systemHealth?: SystemHealthInfo | null;
   ultraDefaultTiers?: UltraDefaultTiers;
   onSaveUltraDefaultTiers?: (tiers: UltraDefaultTiers) => Promise<void>;
@@ -319,10 +305,6 @@ export function Settings(props: SettingsProps) {
       });
   });
 
-  createEffect(() => {
-    if (props.section === "decision") props.onRefreshAutomations?.();
-  });
-
   const tierRpcUnavailable = () =>
     isMethodUnsupported(props.advertisedMethods ?? [], props.unsupportedMethods, "tier.set");
   const tierUnavailable = () => tierRpcUnavailable() || (scope() === "project" && projectTierStatus() !== "ready");
@@ -337,8 +319,12 @@ export function Settings(props: SettingsProps) {
       setDecisionSaved(s);
       setDecisionDraft({ ...s });
       setDecisionError("");
-    } catch {
-      setDecisionError("当前服务暂不支持智能选档决策设置");
+    } catch (error) {
+      setDecisionError(
+        isMethodUnsupported(props.advertisedMethods ?? [], props.unsupportedMethods, "decision.get")
+          ? "当前服务暂不支持智能选档决策设置"
+          : "智能决策设置读取失败：" + errorText(error),
+      );
     } finally {
       setDecisionBusy(false);
     }
@@ -387,10 +373,7 @@ export function Settings(props: SettingsProps) {
     return JSON.stringify(decisionPatch(d)) !== JSON.stringify(decisionPatch(s)) || decisionKey().trim().length > 0;
   });
 
-  const savedGlobalWindowText = () => {
-    const w = props.globalContextWindow ?? 256_000;
-    return w >= 1000 && w % 1000 === 0 ? `${w / 1000}k` : String(w);
-  };
+  const savedGlobalWindowText = () => tokenInput(props.globalContextWindow ?? 256_000);
   const globalWindowParsed = createMemo(() => {
     const raw = globalWindowInput();
     if (raw === null) return null;
@@ -404,8 +387,7 @@ export function Settings(props: SettingsProps) {
 
   const savedGlobalMaxOutputText = () => {
     const v = props.globalMaxOutputTokens;
-    if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) return "";
-    return v >= 1000 && v % 1000 === 0 ? `${v / 1000}k` : String(v);
+    return typeof v === "number" && v > 0 ? tokenInput(v) : "";
   };
   const globalMaxOutputParsed = createMemo(() => {
     const raw = globalMaxOutputInput();
@@ -520,7 +502,7 @@ export function Settings(props: SettingsProps) {
     ...featureLabels(),
     ...(globalWindowDirty() ? ["全局默认上下文上限"] : []),
     ...(globalMaxOutputDirty() ? ["全局默认最大输出上限"] : []),
-    ...(channel.dirty() ? ["Claude 通道"] : []),
+    ...channel.dirtyLabels(),
     ...(mcp.dirty() ? ["MCP 服务器"] : []),
     ...(providersDirty() ? ["供应商编辑表单"] : []),
     ...(Object.keys(experiment()).length ? ["当前会话覆盖"] : []),
@@ -743,12 +725,10 @@ export function Settings(props: SettingsProps) {
     }
 
     items.push(...fields.items());
-    const channelItem = channel.saveItem();
-    if (channelItem) items.push(channelItem);
     if (mcp.dirty()) items.push(mcp.saveItem());
-    for (const state of [keepalive, quota]) {
+    for (const state of [channel, keepalive, quota]) {
       const item = state.saveItem();
-      if (item) items.push({ ...item, label: state.dirtyLabels().join("、") || item.label });
+      if (item) items.push(item);
     }
 
     if (items.length === 0) return;
@@ -761,8 +741,14 @@ export function Settings(props: SettingsProps) {
     }
   };
 
-  const refreshDecision = () => {
-    if (decisionDirty() && !window.confirm("智能决策设置有未保存的改动，刷新会用服务端配置覆盖草稿。继续？")) return;
+  const refreshDecision = async () => {
+    const lose = () =>
+      confirmDialog({
+        title: "放弃未保存的改动？",
+        text: "智能决策设置有未保存的改动，刷新会用服务端配置覆盖草稿。",
+        confirm: "放弃并刷新",
+      });
+    if (decisionDirty() && !(await lose())) return;
     setDecisionKey("");
     void loadDecision();
   };
@@ -773,7 +759,7 @@ export function Settings(props: SettingsProps) {
     try {
       await props.onRecheck(id);
     } catch (err) {
-      setCheckError(err instanceof Error ? err.message : String(err));
+      setCheckError(errorText(err));
     } finally {
       setCheckBusy("");
     }
@@ -783,10 +769,6 @@ export function Settings(props: SettingsProps) {
     presetDraft() ??
     (featureDraft() ? detectPreset(featureDraft()!) : (props.activePreset ?? detectPreset(props.features)));
   const sectionTitle = () => SETTINGS_SECTIONS.find(([id]) => id === props.section)?.[1] ?? "";
-
-  const effectiveAutomations = createMemo<AutomationRecord[]>(
-    () => props.automations ?? fallbackAutomationsFromMakefun(props.autoMakefun),
-  );
 
   const quickSearchHits = createMemo(() => {
     const q = searchQuery().trim().toLowerCase();
@@ -930,7 +912,6 @@ export function Settings(props: SettingsProps) {
                 onRetrySessionFlags={() => void refreshSessionFlags()}
                 keepalive={keepalive}
                 hasCacheKeepalive={Boolean(props.loadCacheKeepalive)}
-                onSave={() => void save()}
               />
             </Show>
 
@@ -939,7 +920,6 @@ export function Settings(props: SettingsProps) {
                 tiers={props.tiers}
                 providers={props.providers}
                 pool={props.pool}
-                availableModels={props.availableModels}
                 scope={scope()}
                 workspaceId={props.workspaceId}
                 onScope={setScope}
@@ -969,38 +949,30 @@ export function Settings(props: SettingsProps) {
 
             <Show when={props.section === "decision"}>
               <div class="settings-v2-stack">
-                <AutomationsSection
-                  automations={effectiveAutomations()}
-                  loading={Boolean(props.automationsLoading)}
-                  loadError={props.automationsError}
-                  canSave={Boolean(props.canSaveAutomation && props.onSaveAutomation)}
-                  canDelete={Boolean(props.canDeleteAutomation && props.onDeleteAutomation)}
-                  canRun={Boolean(props.canRunAutomation && props.onRunAutomation)}
-                  busyAction={props.automationBusyAction ?? ""}
-                  providers={props.providers}
-                  pool={props.pool ?? props.availableModels}
-                  defaultWorkspaceRoot={props.defaultWorkspaceRoot}
-                  onRefresh={() => props.onRefreshAutomations?.()}
-                  onSave={async (input) => (props.onSaveAutomation ? await props.onSaveAutomation(input) : false)}
-                  onDelete={(id) => props.onDeleteAutomation?.(id)}
-                  onRun={(id) => props.onRunAutomation?.(id)}
-                  onConfigureProviders={() => props.onSection("providers")}
-                  onRecheckProvider={props.onRecheck}
-                />
+                <Show when={props.automations}>
+                  {(tasks) => (
+                    <AutomationsCard
+                      tasks={tasks()}
+                      workspaceRoot={props.defaultWorkspaceRoot}
+                      providers={props.providers}
+                      pool={props.pool ?? props.availableModels}
+                      onConfigureProviders={() => props.onSection("providers")}
+                      onRecheckProvider={props.onRecheck}
+                    />
+                  )}
+                </Show>
 
                 <Show when={props.loadQuotaAutomation}>
                   <section class="sv2-card sv2-card-embed">
-                    <QuotaAutomationSettings onSave={() => void save()} state={quota} saving={saving()} />
+                    <QuotaAutomationSettings state={quota} saving={saving()} />
                   </section>
                 </Show>
 
-                <section class="sv2-card sv2-card-embed">
-                  <div class="sv2-card-head">
-                    <div>
-                      <h3 class="sv2-card-title">智能选档、自动续跑与预取决策</h3>
-                      <p class="sv2-card-sub">按请求自动调整思考强度或模型档位，并在提前停止时按阈值自动续跑。</p>
-                    </div>
-                  </div>
+                <SettingsCard
+                  title="智能选档、自动续跑与预取决策"
+                  sub="按请求自动调整思考强度或模型档位，并在提前停止时按阈值自动续跑。"
+                  embed
+                >
                   <Show when={props.loadDecision} fallback={<p class="muted">当前连接不提供智能决策设置。</p>}>
                     <DecisionSection
                       settings={decisionDraft()}
@@ -1032,15 +1004,15 @@ export function Settings(props: SettingsProps) {
                       }
                     />
                   </Show>
-                </section>
+                </SettingsCard>
               </div>
             </Show>
 
             <Show when={props.section === "providers"}>
               <ProvidersSettingsSection
                 providers={props.providers}
-                chatgptAction={props.chatgptAction}
-                agyAction={props.agyAction}
+                accountAction={props.accountAction}
+                onAccountsChanged={props.onAccountsChanged}
                 fields={fields}
                 channel={channel}
                 hasClaudeChannel={Boolean(props.loadClaudeChannel && props.saveClaudeChannel)}
@@ -1056,12 +1028,7 @@ export function Settings(props: SettingsProps) {
             </Show>
 
             <Show when={props.section === "mcp"}>
-              <McpSettingsSection
-                canManage={props.devices?.canManage ?? false}
-                model={mcp}
-                load={props.loadMcp}
-                onSave={() => void save()}
-              />
+              <McpSettingsSection canManage={props.devices?.canManage ?? false} model={mcp} load={props.loadMcp} />
             </Show>
 
             <Show when={props.section === "devices" && props.devices}>
@@ -1069,13 +1036,9 @@ export function Settings(props: SettingsProps) {
                 devices={props.devices!}
                 logoutSlot={
                   <Show when={props.logout}>
-                    <div class="row">
-                      <div class="row-l">
-                        <div>注销</div>
-                        <div class="row-d">撤销这台设备的登录凭据并断开连接，再次使用需要重新登录或配对。</div>
-                      </div>
+                    <SettingsRow title="注销" desc="撤销这台设备的登录凭据并断开连接，再次使用需要重新登录或配对。">
                       {props.logout}
-                    </div>
+                    </SettingsRow>
                   </Show>
                 }
               />

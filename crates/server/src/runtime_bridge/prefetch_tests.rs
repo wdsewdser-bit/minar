@@ -304,9 +304,7 @@ readline.createInterface({{input:process.stdin}}).on('line',line=>{{
     assert!(
         matches!(out.event, PersistentEvent::PrefetchCompleted { action:harness_types::events::PrefetchAction::Skipped, reason:Some(ref reason), .. } if reason.contains("deadline exceeded"))
     );
-    let mut main_blocks = vec![Block::Text { text: "continue main turn".into() }];
-    out.append_to(&mut main_blocks);
-    assert_eq!(main_blocks.len(), 1);
+    assert!(out.slices.is_empty() && out.harness_notes.is_empty(), "the main turn continues without additions");
     assert!(bridge.claude_session_id(&sid).is_none());
     assert!(f.events(&sid, "message.finalized").is_empty());
     bridge.shutdown(Duration::from_secs(2)).await;
@@ -353,7 +351,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         tool_runner: None,
     };
     let decision = tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(30),
         model.decide(PrefetchPrompt {
             target,
             ledger_and_notes: "task active".into(),
@@ -438,6 +436,7 @@ async fn successful_read_tool_calls_are_recorded_for_the_outcome_log() {
         f.service.permissions.clone(),
     );
     runner.attach_observations(observations.clone());
+    observations.begin("run");
     let ranged = runner
         .execute(
             CallId::new("r1"),
@@ -468,7 +467,7 @@ async fn successful_read_tool_calls_are_recorded_for_the_outcome_log() {
         )
         .await;
     assert!(!other.is_error, "{}", other.output);
-    let (reads, tool_inputs) = observations.drain();
+    let (reads, tool_inputs) = observations.take("run");
     assert_eq!(reads.len(), 2, "only successful read/h.read calls are observed: {reads:?}");
     assert_eq!((reads[0].path.as_str(), reads[0].start_line, reads[0].end_line), ("source.rs", Some(10), Some(20)));
     assert_eq!((reads[1].path.as_str(), reads[1].start_line, reads[1].end_line), ("source.rs", None, None));

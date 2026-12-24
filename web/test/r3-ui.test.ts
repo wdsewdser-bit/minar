@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToString } from "solid-js/web";
-import solidPlugin from "vite-plugin-solid";
 import { createModalHistory, MODAL_STATE_KEY, modalSerial } from "../src/modalHistory.ts";
 import {
   SLOT_ESTIMATE_PX,
@@ -17,7 +16,7 @@ import { groupTimeline, timelineMark } from "../src/toolTimeline.ts";
 import { runTruncationReason, turnTruncation } from "../src/truncationCore.ts";
 import type { DurableEvent, SessionView } from "../src/types.ts";
 import { flatSource } from "./source.ts";
-import { createServer } from "./viteServer.ts";
+import { ssrServer } from "./viteServer.ts";
 
 const ev = (seq: number, type: string, data: Record<string, unknown>, run_id = "r1"): DurableEvent =>
   ({
@@ -32,21 +31,10 @@ const ev = (seq: number, type: string, data: Record<string, unknown>, run_id = "
     data,
   }) as unknown as DurableEvent;
 
-const vite = await createServer({
-  configFile: false,
-  root: new URL("..", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"),
-  appType: "custom",
-  plugins: [solidPlugin({ ssr: true })],
-  ssr: { noExternal: true },
-  optimizeDeps: { noDiscovery: true },
-  server: { middlewareMode: true, ws: false, watch: null },
-});
-test.after(async () => {
-  await vite.close();
-});
-const { ReplayTimeline } = await vite.ssrLoadModule("/test/replay/ReplayTimeline.tsx");
-const { SessionPanel } = await vite.ssrLoadModule("/src/Sidebar.tsx");
-const { SETTINGS_SECTIONS, isAdvancedSection } = await vite.ssrLoadModule("/src/settings/SettingsNav.tsx");
+const { load } = await ssrServer();
+const { ReplayTimeline } = await load("/test/replay/ReplayTimeline.tsx");
+const { SessionPanel } = await load("/src/Sidebar.tsx");
+const { SETTINGS_SECTIONS, isAdvancedSection } = await load("/src/settings/SettingsNav.tsx");
 
 const session = (
   events: DurableEvent[],
@@ -130,12 +118,10 @@ test("render window: tail stays mounted, placeholders reuse measured heights, sc
   // When actual DOM placeholder height differs from the drifted running average, mount() uses beforeHeight.
   assert.equal(win.mount("e", 600, -500, 0, 140), 460);
   assert.equal(slotScrollAdjust(-10, 0, 120, 80), -40);
-  win.forget("c");
-  assert.equal(win.measured("c"), false);
 });
 
 test("session find includes distant messages, joining parts at their actual slot instead of the final footer", async () => {
-  const { loadedMessageRows } = await vite.ssrLoadModule("/src/Messages.tsx");
+  const { loadedMessageRows } = await load("/src/Messages.tsx");
   const ids = Array.from({ length: 80 }, (_, i) => "u" + i);
   const messages = new Map(ids.map((slot) => [slot, { text: "问题 " + slot }]));
   messages.set("reply", { text: "远处回答" });
@@ -267,7 +253,7 @@ test("non-terminal turn warnings render above turn-flow while terminal failures 
 
 // ---- 3. 返回键关弹层 / Back closes modals
 function fakeHistory() {
-  const entries: unknown[] = [{ minarPanel: { token: "p", stack: [{ kind: "ledger" }] } }];
+  const entries: unknown[] = [{ other: "kept" }];
   let index = 0;
   const listeners: ((state: unknown) => void)[] = [];
   const queue: (() => void)[] = [];
@@ -323,11 +309,7 @@ test("modal history: Back closes the top layer only, and a UI close pops its own
     releaseDialog();
   });
   assert.equal(h.index, 2);
-  assert.deepEqual(
-    (h.port.state as Record<string, unknown>).minarPanel,
-    { token: "p", stack: [{ kind: "ledger" }] },
-    "panel snapshot survives the push",
-  );
+  assert.equal((h.port.state as Record<string, unknown>).other, "kept", "state of someone else survives the push");
   h.userBack();
   assert.deepEqual(closed, ["dialog"]);
   assert.equal(mh.depth(), 1);
@@ -338,6 +320,27 @@ test("modal history: Back closes the top layer only, and a UI close pops its own
   h.flush();
   assert.equal(h.index, 0);
   assert.equal(modalSerial(h.port.state, "t"), 0);
+});
+
+test("modal history: a layer opened while the previous one still steps back stays open", () => {
+  const h = fakeHistory();
+  const deferred: (() => void)[] = [];
+  const mh = createModalHistory({ history: h.port, token: "t", defer: (fn) => deferred.push(fn) });
+  h.listeners.push((state) => mh.popstate(state));
+  mh.open(() => {})();
+  for (const fn of deferred.splice(0)) fn();
+  let closed = 0;
+  const release = mh.open(() => {
+    closed++;
+    release();
+  });
+  // Only now does the browser finish the step back that the first layer asked for.
+  h.flush();
+  assert.equal(closed, 0);
+  assert.equal(mh.depth(), 1);
+  h.userBack();
+  assert.equal(closed, 1);
+  assert.equal(h.index, 0);
 });
 
 test("modal history: close-then-open in one tick leaves an orphan that Back skips; busy layers re-push", () => {
@@ -374,7 +377,7 @@ test("modal history: close-then-open in one tick leaves an orphan that Back skip
   assert.equal((h.port.state as Record<string, unknown>)[MODAL_STATE_KEY] !== undefined, true);
 });
 
-test("reloading with nested modals skips stale layers, retaining the underlying panel", () => {
+test("reloading with nested modals skips stale layers and lands on the page below", () => {
   const h = fakeHistory();
   const previous = createModalHistory({ history: h.port, token: "before" });
   previous.open(() => {});
@@ -384,7 +387,7 @@ test("reloading with nested modals skips stale layers, retaining the underlying 
   h.listeners.push((state) => current.popstate(state));
   h.flush();
   assert.equal(h.index, 0);
-  assert.deepEqual(h.port.state, { minarPanel: { token: "p", stack: [{ kind: "ledger" }] } });
+  assert.deepEqual(h.port.state, { other: "kept" });
   let closed = 0;
   current.open(() => {
     closed++;
@@ -395,7 +398,7 @@ test("reloading with nested modals skips stale layers, retaining the underlying 
 });
 
 test("appearance preview does not persist; discard restores both saved choices", async (t) => {
-  const prefs = await vite.ssrLoadModule("/src/prefs.ts");
+  const prefs = await load("/src/prefs.ts");
   const dataset: Record<string, string> = {};
   const writes = new Map<string, string>();
   const saved = { theme: prefs.themePref(), accent: prefs.accentPref() };
@@ -431,7 +434,7 @@ test("appearance preview does not persist; discard restores both saved choices",
 
 // ---- 5. 离线可读 / Offline browsing
 test("offline sidebar stays usable: list and search render enabled, mutations are disabled", async () => {
-  const { SidebarFrame } = await vite.ssrLoadModule("/src/App.tsx");
+  const { SidebarFrame } = await load("/src/App.tsx");
   const frame = (signedIn: boolean) =>
     renderToString(() =>
       SidebarFrame({ authSession: () => (signedIn ? {} : null), ready: () => false, children: "会话" }),
@@ -478,7 +481,7 @@ test("offline sidebar stays usable: list and search render enabled, mutations ar
 });
 
 test("offline timeline: a session whose history never loaded explains instead of spinning", async () => {
-  const { MessageList } = await vite.ssrLoadModule("/src/Messages.tsx");
+  const { MessageList } = await load("/src/Messages.tsx");
   const render = (offline: boolean) =>
     renderToString(() =>
       MessageList({
@@ -497,23 +500,21 @@ test("offline timeline: a session whose history never loaded explains instead of
 });
 
 // ---- 截断 / Truncation
-test("truncation is decided in one place and accepts the candidate field names", () => {
-  assert.equal(runTruncationReason({ stop_reason: "max_tokens" }), "max_tokens");
-  assert.equal(runTruncationReason({ finish_reason: "length" }), "length");
-  assert.equal(runTruncationReason({ truncated: true }), "truncated");
-  assert.equal(runTruncationReason({ stop_reason: "end_turn" }), null);
-  assert.equal(runTruncationReason({ status: "completed" }), null);
+test("the last finished run of a turn says whether it was cut off", () => {
+  assert.equal(runTruncationReason({ reason: "truncated", truncation: "max_tokens" }), "max_tokens");
+  assert.equal(runTruncationReason({ reason: "truncated" }), "truncated", "a log from before the field");
+  assert.equal(runTruncationReason({ reason: "succeeded", truncation: null }), null);
   assert.deepEqual(
     turnTruncation([
-      ev(1, "run.finished", { stop_reason: "end_turn" }, "r0"),
-      ev(2, "run.finished", { finish_reason: "max_tokens" }, "r1"),
+      ev(1, "run.finished", { reason: "succeeded" }, "r0"),
+      ev(2, "run.finished", { reason: "truncated", truncation: "max_tokens" }, "r1"),
     ]),
     { runId: "r1", reason: "max_tokens" },
   );
   assert.equal(
     turnTruncation([
-      ev(1, "run.finished", { finish_reason: "max_tokens" }, "r0"),
-      ev(2, "run.finished", { status: "completed" }, "r1"),
+      ev(1, "run.finished", { reason: "truncated", truncation: "max_tokens" }, "r0"),
+      ev(2, "run.finished", { reason: "succeeded" }, "r1"),
     ]),
     null,
     "only the last finish counts",
@@ -525,7 +526,7 @@ test("truncated last turn shows the Continue notice", () => {
     ev(1, "input.enqueued", { message_id: "u1", input_id: "i1" }),
     ev(2, "run.started", { input_ids: ["i1"] }),
     ev(3, "message.part", { message_id: "m1", kind: "text", text: "写到一半" }),
-    ev(4, "run.finished", { status: "completed", stop_reason: "max_tokens" }),
+    ev(4, "run.finished", { status: "succeeded", reason: "truncated", truncation: "max_tokens" }),
   ];
   const html = renderToString(() => ReplayTimeline({ session: session(events) }));
   assert.match(html, /class="turn-truncated"/);
@@ -580,7 +581,7 @@ test("secondary text reaches 4.5:1 on every surface in both themes; composer tex
 
 // ---- 没有会话也能先选附件 / Attachments before the first session exists
 test("attachments picked before a session exist are staged locally and uploaded once the first send creates one", async () => {
-  const { createAttachmentDrafts } = await vite.ssrLoadModule("/src/AttachmentPicker.tsx");
+  const { createAttachmentDrafts } = await load("/src/AttachmentPicker.tsx");
   const opened: string[] = [];
   class FakeXhr {
     status = 200;

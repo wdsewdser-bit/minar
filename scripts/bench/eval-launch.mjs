@@ -4,8 +4,8 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { isMain } from "../../bridge/is-main.mjs";
 import { plan } from "./eval-manifest.mjs";
 
 const groups = ["minar", "cc", "pi", "fh", "fh-fixed"];
@@ -140,7 +140,7 @@ export function finishLaunch({ out, jobs, status }, now = Date.now()) {
   return settled;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isMain(import.meta.url)) {
   try {
     const [mode, ...args] = process.argv.slice(2);
     const fields =

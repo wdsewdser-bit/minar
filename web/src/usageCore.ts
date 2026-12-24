@@ -1,4 +1,5 @@
 import type { CacheHealthStatus, CacheKeepaliveStatus } from "./cacheKeepaliveCore.ts";
+import { formatCountdown } from "./lib/format/time.ts";
 import type { CurrentProvider, QuotaBucketStatus, QuotaWindow } from "./types.ts";
 export function latestChatGptFast(events: readonly { type: string; data: unknown }[]): boolean {
   for (let i = events.length - 1; i >= 0; i--) {
@@ -10,13 +11,10 @@ export function latestChatGptFast(events: readonly { type: string; data: unknown
   return false;
 }
 
-export function formatCountdown(ms: number | null): string {
+/** The time until the prompt cache expires. */
+export function cacheCountdown(ms: number | null): string {
   if (ms === null) return "暂不可用：尚无缓存活动";
-  if (ms <= 0) return "缓存已过期";
-  const totalSec = Math.ceil(ms / 1000);
-  const min = Math.floor(totalSec / 60);
-  const sec = totalSec % 60;
-  return `${String(min).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
+  return ms <= 0 ? "缓存已过期" : formatCountdown(ms);
 }
 
 /** 本回合最近一次真实请求（context.usage / usage.recorded）的时间 / Last real request in the run. */
@@ -209,8 +207,8 @@ export function resolvePromptCacheState(input: ResolvePromptCacheInput): PromptC
       return {
         status: "active_turn",
         remainingMs: bestMs,
-        detailLabel: `${formatCountdown(bestMs)} · 回合维持中`,
-        shortLabel: formatCountdown(bestMs),
+        detailLabel: `${cacheCountdown(bestMs)} · 回合维持中`,
+        shortLabel: cacheCountdown(bestMs),
         tone: "ok",
       };
     }
@@ -237,7 +235,7 @@ export function resolvePromptCacheState(input: ResolvePromptCacheInput): PromptC
     return {
       status: "unknown",
       remainingMs: null,
-      detailLabel: formatCountdown(null),
+      detailLabel: cacheCountdown(null),
       shortLabel: "—",
       tone: "muted",
     };
@@ -249,7 +247,7 @@ export function resolvePromptCacheState(input: ResolvePromptCacheInput): PromptC
       return {
         status: "expired",
         remainingMs: 0,
-        detailLabel: formatCountdown(0),
+        detailLabel: cacheCountdown(0),
         shortLabel: "已过期",
         tone: "warn",
       };
@@ -257,8 +255,8 @@ export function resolvePromptCacheState(input: ResolvePromptCacheInput): PromptC
     return {
       status: "warm",
       remainingMs: bestMs,
-      detailLabel: formatCountdown(bestMs),
-      shortLabel: formatCountdown(bestMs),
+      detailLabel: cacheCountdown(bestMs),
+      shortLabel: cacheCountdown(bestMs),
       tone: "ok",
     };
   }
@@ -267,7 +265,7 @@ export function resolvePromptCacheState(input: ResolvePromptCacheInput): PromptC
     return {
       status: "expired",
       remainingMs: 0,
-      detailLabel: formatCountdown(0),
+      detailLabel: cacheCountdown(0),
       shortLabel: "已过期",
       tone: "warn",
     };
@@ -276,72 +274,9 @@ export function resolvePromptCacheState(input: ResolvePromptCacheInput): PromptC
   return {
     status: "unknown",
     remainingMs: null,
-    detailLabel: formatCountdown(null),
+    detailLabel: cacheCountdown(null),
     shortLabel: "—",
     tone: "muted",
-  };
-}
-
-/** Component-level safe fallback when rendered with primitive props (`cacheMs` + `turnRunning`). */
-export function formatCacheDisplay(opts: {
-  cacheMs: number | null;
-  turnRunning?: boolean;
-  cacheState?: PromptCacheState | null;
-  cacheKeepalive?: CacheKeepaliveStatus | null;
-}): PromptCacheState {
-  if (opts.cacheState) return opts.cacheState;
-  const active = Boolean(
-    opts.turnRunning ||
-      opts.cacheKeepalive?.turn_running === true ||
-      opts.cacheKeepalive?.reason === "turn_running" ||
-      opts.cacheKeepalive?.cache_status === "active_turn",
-  );
-  if (active) {
-    if (opts.cacheMs !== null && opts.cacheMs > 0) {
-      return {
-        status: "active_turn",
-        remainingMs: opts.cacheMs,
-        detailLabel: `${formatCountdown(opts.cacheMs)} · 回合维持中`,
-        shortLabel: formatCountdown(opts.cacheMs),
-        tone: "ok",
-      };
-    }
-    return {
-      status: "active_turn",
-      remainingMs: null,
-      detailLabel: "回合维持中",
-      shortLabel: "维持中",
-      tone: "ok",
-    };
-  }
-  const zeroTtl =
-    (typeof opts.cacheKeepalive?.ttl_secs === "number" && opts.cacheKeepalive.ttl_secs <= 0) ||
-    (typeof opts.cacheKeepalive?.ttl_ms === "number" && opts.cacheKeepalive.ttl_ms <= 0);
-  const explicitUnknown = opts.cacheKeepalive?.cache_status === "unknown";
-  if (opts.cacheMs === null || ((zeroTtl || explicitUnknown) && opts.cacheMs <= 0)) {
-    return {
-      status: "unknown",
-      remainingMs: null,
-      detailLabel: zeroTtl ? "暂不可用：缓存 TTL 未启用" : formatCountdown(null),
-      shortLabel: "—",
-      tone: "muted",
-    };
-  }
-  if (opts.cacheMs <= 0) {
-    return {
-      status: "expired",
-      remainingMs: 0,
-      detailLabel: formatCountdown(0),
-      shortLabel: "已过期",
-      tone: "warn",
-    };
-  }
-  return {
-    status: "warm",
-    remainingMs: opts.cacheMs,
-    detailLabel: formatCountdown(opts.cacheMs),
-    shortLabel: formatCountdown(opts.cacheMs),
-    tone: "ok",
   };
 }
 
@@ -353,10 +288,12 @@ const WINDOW_NAMES: Record<string, string> = {
   seven_day_sonnet: "7 天 · Sonnet",
   seven_day_oauth_apps: "7 天 · 第三方应用",
 };
+export function quotaWindowName(id: string): string {
+  return WINDOW_NAMES[id] ?? id;
+}
 export function quotaWindowLabel(window: QuotaWindow): string {
   const minutes = window.window_minutes;
-  if (typeof minutes !== "number" || !Number.isFinite(minutes) || minutes <= 0)
-    return WINDOW_NAMES[window.id] ?? window.id;
+  if (typeof minutes !== "number" || !Number.isFinite(minutes) || minutes <= 0) return quotaWindowName(window.id);
   if (minutes % 1440 === 0) return `${minutes / 1440} 天`;
   if (minutes % 60 === 0) return `${minutes / 60} 小时`;
   return `${minutes} 分钟`;
@@ -429,22 +366,4 @@ export function selectExpiringQuotaWindow(params: {
   );
   const { secondaryRank: _rank, ...best } = candidates[0];
   return best;
-}
-
-export function formatQuotaResetClock(resetAtMs: number, nowMs = Date.now()): string {
-  const target = new Date(resetAtMs);
-  const now = new Date(nowMs);
-  const sameDay =
-    target.getFullYear() === now.getFullYear() &&
-    target.getMonth() === now.getMonth() &&
-    target.getDate() === now.getDate();
-  return sameDay
-    ? target.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false })
-    : target.toLocaleString("zh-CN", {
-        month: "numeric",
-        day: "numeric",
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: false,
-      });
 }

@@ -43,7 +43,7 @@ pub(crate) fn rebind(tx: &Transaction<'_>, job: &BackgroundSubagentJob) -> Resul
 }
 
 pub fn owner_for_card(conn: &Connection, child: &str) -> Result<Option<String>, StoreError> {
-    Ok(conn.query_row("SELECT owner FROM team_cards WHERE child=?1", [child], |r| r.get(0)).optional()?)
+    Ok(conn.query_row_cached("SELECT owner FROM team_cards WHERE child=?1", [child], |r| r.get(0)).optional()?)
 }
 
 pub fn resolve_card(conn: &Connection, team: &str, selector: &str, actor: &str) -> Result<Option<String>, StoreError> {
@@ -358,14 +358,17 @@ pub fn decide(tx: &Transaction<'_>, actor: &str, question: i64, text: &str) -> R
 
 pub(super) fn extend_card(conn: &Connection, card: &mut Value) -> Result<(), StoreError> {
     let child = card["child"].as_str().expect("host card");
-    let (owner, state, acc, job): (String, String, Option<String>, String) =
-        conn.query_row("SELECT owner,card_state,acceptance,job_id FROM team_cards WHERE child=?1", [child], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?;
-    let mut s=conn.prepare("SELECT a.read_seq FROM team_artifact a JOIN team_card c ON c.job_id=a.job_id WHERE a.job_id=?1
+    let (owner, state, acc, job, resident): (String, String, Option<String>, String, Option<String>) = conn
+        .query_row_cached(
+        "SELECT owner,card_state,acceptance,job_id,(SELECT phase FROM team_residents r WHERE r.child=team_cards.child)
+             FROM team_cards WHERE child=?1",
+        [child],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    let mut s=conn.prepare_cached("SELECT a.read_seq FROM team_artifact a JOIN team_card c ON c.job_id=a.job_id WHERE a.job_id=?1
         AND (a.read_seq=c.accepted_read OR EXISTS (SELECT 1 FROM team_fact f WHERE f.producer=c.child AND f.evidence_seq=a.read_seq)) ORDER BY a.read_seq")?;
     let artifacts = s.query_map([&job], |r| Ok(evidence_handle(child, r.get(0)?)))?.collect::<Result<Vec<_>, _>>()?;
-    let mut q = conn.prepare(
+    let mut q = conn.prepare_cached(
         "SELECT q.seq,q.actor,q.recipient,q.body,d.body FROM team_fact q LEFT JOIN team_fact d ON d.question=q.seq
         WHERE q.producer=?1 AND q.kind='question' ORDER BY q.seq",
     )?;
@@ -375,7 +378,6 @@ pub(super) fn extend_card(conn: &Connection, card: &mut Value) -> Result<(), Sto
         "owner":r.get::<_,String>(2)?,"text":r.get::<_,String>(3)?,"decision":r.get::<_,Option<String>>(4)?}))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    let resident = resident_phase(conn, child)?;
     card["questions"] = json!(questions);
     card["open_questions"] = json!(questions.iter().filter(|q| q["decision"].is_null()).collect::<Vec<_>>());
     card["artifacts"] = json!(artifacts);

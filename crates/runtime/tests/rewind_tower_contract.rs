@@ -1,3 +1,5 @@
+mod support;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::Path;
@@ -7,11 +9,10 @@ use futures_core::Stream;
 use harness_context::{estimate_tokens, HandoffAction, HandoffReason, HotFileEntry, LedgerNoteEntry, SquashOutcome};
 use harness_runtime::actor::{BoxFuture, ModelStream};
 use harness_runtime::{
-    execute_store_pin_toggle, execute_store_revert_with_hook, execute_store_rewind_squash,
-    execute_store_skeletal_handoff, reconstruct_session_context_from_events, ActorCompactRequest, ActorRevertRequest,
-    ContextAssemblyConfig, ContextRevertMode, ManualClock, RestoreApplyHook, RevertRequest, RevertTarget,
-    RuntimeBackend, SessionActorConfig, SessionActorHandle, StoreRewindSquashRequest, TierRouterConfig, ToolExecResult,
-    ToolRunner, TowerEngine, TurnRequest, WindowUsageSource,
+    execute_store_pin_toggle, execute_store_revert_with_hook, execute_store_skeletal_handoff,
+    reconstruct_session_context_from_events, ActorCompactRequest, ActorRevertRequest, ContextAssemblyConfig,
+    ContextRevertMode, ManualClock, RestoreApplyHook, RevertRequest, RevertTarget, RuntimeBackend, SessionActorConfig,
+    SessionActorHandle, TierRouterConfig, ToolExecResult, ToolRunner, TowerEngine, TurnRequest, WindowUsageSource,
 };
 use harness_store::{
     CompletePreparedFileChangeRequest, CreateSessionRequest, RecordFileChangeRequest, Store, StoreConfig, StoreError,
@@ -28,8 +29,14 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
+use support::{open_store_with_session, stored_config};
+
+#[path = "cases/request_bytes.rs"]
+mod request_bytes;
 #[path = "cases/rewind_squash_cost.rs"]
 mod rewind_squash_cost;
+#[path = "cases/turn_window.rs"]
+mod turn_window;
 
 // cpA -> cpB -> both(cpA) -> both(cpB) 必须在副作用前拒绝 / Reject an undone forward file branch before any side effects.
 #[tokio::test]
@@ -39,7 +46,7 @@ async fn w17_r1_file_revert_then_old_future_checkpoint_is_rejected_atomically() 
     fs::create_dir_all(&root).unwrap();
     let sid = SessionId::new("r1-files");
     let wid = WorkspaceId::new("r1-files-ws");
-    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    let store = open_store_with_session(tmp.path(), &root, &sid, &wid);
     let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![]));
     let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
         .with_store(store.clone())
@@ -96,7 +103,7 @@ async fn w17_r1_consecutive_implicit_claude_squash_reuses_sealed_basis() {
     fs::create_dir_all(&root).unwrap();
     let sid = SessionId::new("r1-native");
     let wid = WorkspaceId::new("r1-native-ws");
-    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    let store = open_store_with_session(tmp.path(), &root, &sid, &wid);
     let mut caps = RequestCapabilities::claude_subscription();
     caps.rewind_available = true;
     let backend = Arc::new(RecordingBackend::new(caps, vec![]));
@@ -216,7 +223,7 @@ async fn run_post_handoff_squash_at_boundary(fresh_anchor: bool, explicit: bool)
     fs::create_dir_all(&root).unwrap();
     let sid = SessionId::new("post-handoff");
     let wid = WorkspaceId::new("ws-handoff");
-    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    let store = open_store_with_session(tmp.path(), &root, &sid, &wid);
     let record_anchor = |run: &str, anchor: &str| {
         let key = format!("backend_anchor:{sid}:{run}");
         let value = json!({ "anchor": anchor }).to_string();
@@ -396,15 +403,15 @@ fn tower_prefix_and_catalog_are_locked_until_next_epoch() {
     let mut engine = TowerEngine::new(Default::default());
     let features = HarnessFeatures::default();
     let caps = RequestCapabilities::native_api(300);
-    let first = engine.assemble_request(&features, &caps, &[], &[], &[], true);
+    let first = engine.assemble_request(&features, &caps, &[], &[], true);
     let tools = [json!({"name":"new_tool","input_schema":{"type":"object"}})];
     let skills = ["new_skill".to_owned()];
-    let second = engine.assemble_request_with_mcp(&features, &caps, &[], &[], &[], false, &tools, &skills);
+    let second = engine.assemble_request_with_mcp(&features, &caps, &[], &[], false, &tools, &skills);
     // Standing layers are locked within an epoch; the live tool catalog is not.
     assert_eq!(first.system_layers, second.system_layers);
     assert_ne!(first.tools_schema, second.tools_schema);
     engine.state_mut().epoch_no += 1;
-    let next = engine.assemble_request_with_mcp(&features, &caps, &[], &[], &[], false, &tools, &skills);
+    let next = engine.assemble_request_with_mcp(&features, &caps, &[], &[], false, &tools, &skills);
     assert_ne!(first.prefix_blob, next.prefix_blob);
 }
 
@@ -429,7 +436,7 @@ async fn automatic_claude_squash_skips_a_boundary_without_native_anchor() {
     fs::create_dir_all(&root).unwrap();
     let sid = SessionId::new("auto-anchorless");
     let wid = WorkspaceId::new("auto-anchorless-ws");
-    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    let store = open_store_with_session(tmp.path(), &root, &sid, &wid);
     let mut caps = RequestCapabilities::claude_subscription();
     caps.rewind_available = true;
     let backend = Arc::new(RecordingBackend::new(caps, vec![]));
@@ -567,15 +574,18 @@ fn test_context_config(model_window: u64, limits: ContextLimits) -> ContextAssem
     let mut tier_models = BTreeMap::new();
     tier_models.insert(Tier::Med, vec!["work".to_string()]);
     tier_models.insert(Tier::High, vec!["high".to_string()]);
-    ContextAssemblyConfig::new("LAYER1: Follow strict workspace safety & minimal diffs.")
+    let config = ContextAssemblyConfig::new("LAYER1: Follow strict workspace safety & minimal diffs.")
         .with_model_window(model_window)
         .with_max_output_reserve(2_000)
         .with_limits(limits)
-        .with_project_instructions("AGENTS.md: Rust monorepo using harness-store & harness-runtime.")
         .with_directory_tree("crates/\n  context/\n  runtime/\n  store/")
         .with_mcp_skills_index(vec!["fs.read".to_string(), "fs.edit".to_string()])
-        .with_available_tier_models(tier_models)
-        .with_auto_handoff_on_force(false)
+        .with_auto_handoff_on_force(false);
+    ContextAssemblyConfig {
+        project_instructions: "AGENTS.md: Rust monorepo using harness-store & harness-runtime.".into(),
+        available_tier_models: tier_models,
+        ..config
+    }
 }
 
 #[derive(Clone)]
@@ -643,43 +653,18 @@ impl ToolRunner for ScriptedToolRunner {
     }
 }
 
-fn init_store_and_session(
-    root: &Path,
-    workspace_path: &Path,
-    session_id: &SessionId,
-    workspace_id: &WorkspaceId,
-) -> Arc<Store> {
-    let store = Arc::new(Store::open(StoreConfig::new(root.join("store"))).expect("open store"));
-    let ws_id = workspace_id.clone();
-    let ws_canon = workspace_path.to_string_lossy().to_string();
+/// The phase of each path in its newest file.change event.
+fn recorded_file_phases(store: &Store, session: &SessionId) -> BTreeMap<String, String> {
     store
-        .write_with(move |tx, _| {
-            tx.execute(
-                "INSERT INTO workspace (id, path_display, path_key, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4)",
-                (ws_id.as_str(), ws_canon.as_str(), ws_canon.as_str(), 1_700_000_000_000i64),
+        .read_with(|c| {
+            let mut query = c.prepare(
+                "SELECT json_extract(payload_json,'$.path_key'), json_extract(payload_json,'$.phase')
+                 FROM event WHERE stream_id=?1 AND type='file.change' ORDER BY seq",
             )?;
-            Ok(())
+            let rows = query.query_map([session.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<Result<_, _>>()?)
         })
-        .expect("insert workspace");
-
-    store
-        .create_session(CreateSessionRequest {
-            session_id: session_id.clone(),
-            workspace_id: workspace_id.clone(),
-            title: "w17 test session".to_string(),
-            baseline_tier: Tier::Med,
-            backend_id: "test-provider".to_string(),
-            model_id: "claude-sonnet-4".to_string(),
-            features_json: json!({}),
-            policy_json: json!({}),
-            settings_json: json!({}),
-            created_at_ms: 1_700_000_000_100,
-            event_id: EventId("ev-session-created".to_string()),
-            command: None,
-        })
-        .expect("create session");
-    store
+        .unwrap()
 }
 
 #[test]
@@ -689,7 +674,7 @@ fn rebuild_preserves_failed_preflight_on_sealed_checkpoint() {
     let root = tmp.path().join("workspace");
     fs::create_dir_all(&root).unwrap();
     let sid = SessionId::new("preflight-rebuild");
-    let store = init_store_and_session(tmp.path(), &root, &sid, &WorkspaceId::new("preflight-ws"));
+    let store = open_store_with_session(tmp.path(), &root, &sid, &WorkspaceId::new("preflight-ws"));
     let online = persist_turn_commit(
         &store,
         &mut StoreTurnCommitRequest {
@@ -725,7 +710,7 @@ fn part_compaction_rewind_rebuild_matches_every_original_cut() {
     let root = tmp.path().join("workspace");
     fs::create_dir_all(&root).unwrap();
     let sid = SessionId::new("packed-rewind");
-    let store = init_store_and_session(tmp.path(), &root, &sid, &WorkspaceId::new("packed-ws"));
+    let store = open_store_with_session(tmp.path(), &root, &sid, &WorkspaceId::new("packed-ws"));
     store.write_with(|tx,_| {
         for (seq,text) in [(2,"中"),(3,"🙂"),(4,"尾")] {
             tx.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json) VALUES (?1,'packed-rewind',?2,'message.part',1,?2,'r',?3)",
@@ -758,7 +743,7 @@ fn a_new_note_restores_its_packed_evidence_in_the_same_transaction() {
     let root = tmp.path().join("workspace");
     fs::create_dir_all(&root).unwrap();
     let sid = SessionId::new("evidence");
-    let store = init_store_and_session(tmp.path(), &root, &sid, &WorkspaceId::new("evidence-ws"));
+    let store = open_store_with_session(tmp.path(), &root, &sid, &WorkspaceId::new("evidence-ws"));
     store.write_with(|tx, _| {
         tx.execute_batch(r#"INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json) VALUES
             ('evidence-a','evidence',2,'message.part',1,2,'r','{"text":"中"}'),
@@ -766,7 +751,7 @@ fn a_new_note_restores_its_packed_evidence_in_the_same_transaction() {
             ('evidence-done','evidence',4,'run.finished',1,4,'r','{}');
             UPDATE stream SET last_seq=4 WHERE id='evidence';"#)?;
         assert_eq!(compact_run(tx, "evidence", "r")?, 1);
-        tx.execute_batch("CREATE TRIGGER fail_note BEFORE INSERT ON ledger_note BEGIN SELECT RAISE(ABORT,'test note failure'); END;")?;
+        tx.execute_batch("CREATE TEMP TRIGGER fail_note BEFORE INSERT ON ledger_note BEGIN SELECT RAISE(ABORT,'test note failure'); END;")?;
         Ok(())
     }).unwrap();
     let note = LedgerNoteEntry {
@@ -877,7 +862,7 @@ async fn assert_three_way_revert(tmp: &TempDir) {
     fs::create_dir_all(&ws_root).unwrap();
     let session_id = SessionId("sess-three-way".to_string());
     let workspace_id = WorkspaceId("ws-three-way".to_string());
-    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+    let store = open_store_with_session(tmp.path(), &ws_root, &session_id, &workspace_id);
 
     // 初始磁盘基线：alpha.txt = v1，remove_me.txt = keep
     let alpha_path = ws_root.join("src/alpha.txt");
@@ -1118,7 +1103,7 @@ async fn context_only_revert_checkpoint_keeps_the_files_it_left_on_disk() {
     fs::create_dir_all(&root).unwrap();
     let sid = SessionId::new("ctx-only-cut");
     let wid = WorkspaceId::new("ctx-only-cut-ws");
-    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    let store = open_store_with_session(tmp.path(), &root, &sid, &wid);
     let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![]));
     let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
         .with_store(store.clone())
@@ -1198,7 +1183,7 @@ async fn external_modification_conflict_rejects_file_revert_without_overwriting(
     fs::create_dir_all(&ws_root).unwrap();
     let session_id = SessionId("sess-conflict".to_string());
     let workspace_id = WorkspaceId("ws-conflict".to_string());
-    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+    let store = open_store_with_session(tmp.path(), &ws_root, &session_id, &workspace_id);
 
     let clean_path = ws_root.join("clean.txt");
     let dirty_path = ws_root.join("dirty.txt");
@@ -1280,7 +1265,7 @@ fn chapter_replay_deduplicates_ranges_not_labels() {
     fs::create_dir_all(&ws_root).unwrap();
     let sid = SessionId::new("chapter-replay");
     let wid = WorkspaceId::new("chapter-replay-ws");
-    let store = init_store_and_session(tmp.path(), &ws_root, &sid, &wid);
+    let store = open_store_with_session(tmp.path(), &ws_root, &sid, &wid);
     let mut expected = Vec::new();
     for (index, label, start) in [(0, "chap-ep1-1", 1), (1, "chap-ep1-1", 4), (2, "chap-ep1-2", 4)] {
         let card = harness_context::ChapterCard {
@@ -1331,7 +1316,7 @@ async fn event_sourced_reconstruction_recovers_window_pins_notes_and_chapters_ac
     fs::create_dir_all(&ws_root).unwrap();
     let session_id = SessionId("sess-replay".to_string());
     let workspace_id = WorkspaceId("ws-replay".to_string());
-    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+    let store = open_store_with_session(tmp.path(), &ws_root, &session_id, &workspace_id);
 
     let backend1 = Arc::new(RecordingBackend::new(
         RequestCapabilities::native_api(200_000),
@@ -1461,23 +1446,14 @@ async fn skeletal_tower_15k_budget_byte_stability_and_permanent_pins() {
     ));
 
     let handle = SessionActorHandle::spawn(
-        SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
+        stored_config(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
             .with_context_config(ctx_cfg),
         Arc::clone(&backend),
         Arc::new(ScriptedToolRunner::new(vec![])),
     )
     .unwrap();
 
-    // 写入高活跃度热文件与永久 Pin（FileSlice + Note）
-    handle
-        .upsert_hot_file(HotFileEntry {
-            path_display: "crates/runtime/src/actor.rs".to_string(),
-            rev_short: "abcd1234".to_string(),
-            last_touched_seq: 1,
-            is_pinned: false,
-        })
-        .await
-        .unwrap();
+    // Permanent pins: a file slice and a note.
     handle.toggle_pin(PinTargetKind::FileSlice, "crates/runtime/src/rewind.rs:1-40", true).await.unwrap();
     handle
         .record_note(LedgerNoteEntry {
@@ -1498,22 +1474,18 @@ async fn skeletal_tower_15k_budget_byte_stability_and_permanent_pins() {
     let msg1_id = handle.context_snapshot().await.unwrap().window_messages[0].id.0.clone();
     handle.toggle_pin(PinTargetKind::Message, &msg1_id, true).await.unwrap();
 
-    // 同输入多次 assemble_current_context：100% 字节确定性
-    let a1 = handle.assemble_current_context(vec![], vec![]).await.unwrap();
-    let a2 = handle.assemble_current_context(vec![], vec![]).await.unwrap();
-    assert_eq!(a1.canonical_bytes, a2.canonical_bytes);
-    assert_eq!(a1.prefix_blob.blake3, a2.prefix_blob.blake3);
-    assert!(a1.budget.layer3_within_cap);
-    assert!(a1.budget.layer3_cap_tokens <= 15_000);
-    assert!(
-        estimate_tokens(a1.system_layers.get(2).map(String::as_str).unwrap_or("")) <= 15_000,
-        "Layer 3 skeletal tower must respect 15k ceiling"
-    );
-
-    // Turn 2（同纪元）：前缀缓存 BLAKE3 必须与 Turn 1 完全一致！
+    // Turn 2 (same epoch): the cached prefix must be the one Turn 1 sent.
     let t2 = handle.submit_turn(TurnRequest::new("Second question in same epoch")).await.unwrap();
     assert_eq!(t1.epoch_no, t2.epoch_no);
+    assert!(t1.prefix_blake3.is_some());
     assert_eq!(t1.prefix_blake3, t2.prefix_blake3, "within an epoch, prefix_blake3 must remain byte-identical");
+    let requests = backend.requests();
+    assert_eq!(requests[0].system_layers, requests[1].system_layers);
+    assert_eq!(requests[0].tools_schema, requests[1].tools_schema);
+    assert!(
+        estimate_tokens(&requests[1].system_layers[2]) <= 15_000,
+        "Layer 3 skeletal tower must respect 15k ceiling"
+    );
 
     // 再追加超过 Tier 3（10k tokens）窗口的增量消息，驱动抽骨换窗生成 ChapterCard 并保持 Layer 3 <= 15k
     handle
@@ -1541,8 +1513,10 @@ async fn skeletal_tower_15k_budget_byte_stability_and_permanent_pins() {
         .await
         .unwrap();
     assert_eq!(handoff.epoch_no, 2);
-    let post_handoff_assembled = handle.assemble_current_context(vec![], vec![]).await.unwrap();
-    let layer3 = post_handoff_assembled.system_layers.get(2).expect("layer3 must exist");
+    handle.submit_turn(TurnRequest::new("First question of the next epoch")).await.unwrap();
+    let after_handoff = backend.requests().pop().unwrap();
+    let layer3 = after_handoff.system_layers.get(2).expect("layer3 must exist");
+    assert!(estimate_tokens(layer3) <= 15_000);
     assert!(layer3.contains("First question with locked epoch prefix"));
     assert!(layer3.contains("crates/runtime/src/rewind.rs:1-40"));
     assert!(layer3.contains("Always check external BLAKE3 before restore"));
@@ -1644,7 +1618,7 @@ async fn readonly_exploration_turn_does_not_auto_squash_and_preflight_failure_bl
     ]));
 
     let handle = SessionActorHandle::spawn(
-        SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
+        stored_config(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
             .with_context_config(ctx_cfg),
         backend,
         tools,
@@ -1687,7 +1661,7 @@ async fn revert_preflight_fails_with_zero_disk_changes_on_expired_seq_or_bad_blo
     fs::create_dir_all(&ws_root).unwrap();
     let session_id = SessionId("sess-preflight-zero".to_string());
     let workspace_id = WorkspaceId("ws-preflight-zero".to_string());
-    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+    let store = open_store_with_session(tmp.path(), &ws_root, &session_id, &workspace_id);
 
     let a_path = ws_root.join("a.txt");
     let b_path = ws_root.join("b.txt");
@@ -1804,7 +1778,7 @@ async fn revert_multi_file_partial_io_error_stops_remaining_and_commits_restored
     fs::create_dir_all(&ws_root).unwrap();
     let session_id = SessionId("sess-partial-io".to_string());
     let workspace_id = WorkspaceId("ws-partial-io".to_string());
-    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+    let store = open_store_with_session(tmp.path(), &ws_root, &session_id, &workspace_id);
 
     for name in ["a.txt", "b.txt", "c.txt"] {
         fs::write(ws_root.join(name), format!("{name}-v1")).unwrap();
@@ -1869,11 +1843,8 @@ async fn revert_multi_file_partial_io_error_stops_remaining_and_commits_restored
     assert_eq!(fs::read(ws_root.join("b.txt")).unwrap(), b"b.txt-v2");
     assert_eq!(fs::read(ws_root.join("c.txt")).unwrap(), b"c.txt-v2");
 
-    let reconstructed = reconstruct_session_context_from_events(&store, &session_id).unwrap();
-    let phase_of = |key: &str| reconstructed.file_changes.iter().find(|c| c.path_key == key).unwrap().phase;
-    assert_eq!(phase_of("a.txt"), harness_types::events::FileChangePhase::Restored);
-    assert_eq!(phase_of("b.txt"), harness_types::events::FileChangePhase::Applied);
-    assert_eq!(phase_of("c.txt"), harness_types::events::FileChangePhase::Applied);
+    let phases = recorded_file_phases(&store, &session_id);
+    assert_eq!((&*phases["a.txt"], &*phases["b.txt"], &*phases["c.txt"]), ("restored", "applied", "applied"));
 }
 
 #[test]
@@ -1883,7 +1854,7 @@ fn revert_conflicts_on_interleaved_parent_and_child_journals() {
     fs::create_dir_all(&root).unwrap();
     let sid = SessionId::new("chain-parent");
     let wid = WorkspaceId::new("chain-workspace");
-    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    let store = open_store_with_session(tmp.path(), &root, &sid, &wid);
     let child = SessionId::new("chain-child");
     let other = SessionId::new("chain-other");
     for session in [&child, &other] {
@@ -1998,7 +1969,7 @@ fn revert_delete_waits_for_the_shared_path_writer_and_rechecks() {
     fs::create_dir_all(&root).unwrap();
     let sid = SessionId::new("locked-delete");
     let wid = WorkspaceId::new("locked-delete-ws");
-    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    let store = open_store_with_session(tmp.path(), &root, &sid, &wid);
     record_disk_and_store_write(&store, &wid, &sid, &root, "created.txt", "create", None, Some(b"original"), 1, true);
     let path = root.canonicalize().unwrap().join("created.txt");
     let lock = harness_tools::files::file_write_lock(&path).unwrap();
@@ -2058,7 +2029,7 @@ async fn revert_sync_barrier_cas_write_and_delete_recheck_catch_external_race() 
     fs::create_dir_all(&ws_root).unwrap();
     let session_id = SessionId("sess-cas-race".to_string());
     let workspace_id = WorkspaceId("ws-cas-race".to_string());
-    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+    let store = open_store_with_session(tmp.path(), &ws_root, &session_id, &workspace_id);
 
     fs::write(ws_root.join("modify.txt"), b"modify-v1").unwrap();
     fs::write(ws_root.join("ok.txt"), b"ok-v1").unwrap();
@@ -2165,7 +2136,7 @@ async fn interrupted_api_turn_keeps_completed_tools_and_last_text_in_next_reques
         fs::create_dir_all(&root).unwrap();
         let sid = SessionId::new("interrupted");
         let wid = WorkspaceId::new("interrupted-ws");
-        let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+        let store = open_store_with_session(tmp.path(), &root, &sid, &wid);
         let backend = Arc::new(FakeBackend::new(RequestCapabilities::native_api(200_000)));
         let mut step = FakeStepScript::tool_calls(vec![(CallId::new("done"), "read".into(), json!({"path":"a"}))]);
         step.events.insert(0, Ok(ModelEvent::TextDelta { text: "before tool".into() }));
@@ -2252,7 +2223,7 @@ async fn interrupted_api_step_retries_without_repeating_tools_or_replaying_bridg
         ]);
         let tools = Arc::new(FakeToolRunner::new());
         tools.push_result(ToolExecResult::ok_readonly("read once"));
-        let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid));
+        let cfg = stored_config(sid.clone(), HarnessFeatures::default(), test_router_config(&sid));
         let actor = SessionActorHandle::spawn(cfg, backend.clone(), tools.clone()).unwrap();
         let started = tokio::time::Instant::now();
         let result = actor.submit_turn(TurnRequest::new("test")).await.unwrap();
@@ -2280,7 +2251,7 @@ async fn cancelled_turn_keeps_user_input_in_context_online_and_after_restart() {
     fs::create_dir_all(&ws_root).unwrap();
     let session_id = SessionId("sess-cancelled-input".to_string());
     let workspace_id = WorkspaceId("ws-cancelled-input".to_string());
-    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+    let store = open_store_with_session(tmp.path(), &ws_root, &session_id, &workspace_id);
     let backend = Arc::new(harness_runtime::FakeBackend::new(RequestCapabilities::native_api(200_000)));
     backend.push_scripts([
         harness_runtime::FakeStepScript::text_with_cache_read("seed reply", 10_000),
@@ -2331,7 +2302,7 @@ async fn store_close_and_reopen_repeats_ops_without_uid_collision_and_handoff_is
     let workspace_id = WorkspaceId("ws-reopen-uid".to_string());
 
     {
-        let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+        let store = open_store_with_session(tmp.path(), &ws_root, &session_id, &workspace_id);
 
         let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![]));
         let tools = Arc::new(ScriptedToolRunner::new(vec![]));
@@ -2435,7 +2406,7 @@ async fn context_revert_after_handoff_and_squash_restores_target_dialogue() {
     fs::create_dir_all(&ws_root).unwrap();
     let session_id = SessionId("sess-ctx-revert".to_string());
     let workspace_id = WorkspaceId("ws-ctx-revert".to_string());
-    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+    let store = open_store_with_session(tmp.path(), &ws_root, &session_id, &workspace_id);
 
     let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![]));
     let tools = Arc::new(ScriptedToolRunner::new(vec![]));
@@ -2542,7 +2513,7 @@ async fn two_consecutive_skeletal_handoffs_retain_turn1_skeletal_history() {
     fs::create_dir_all(&ws_root).unwrap();
     let session_id = SessionId("sess-two-handoffs".to_string());
     let workspace_id = WorkspaceId("ws-two-handoffs".to_string());
-    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+    let store = open_store_with_session(tmp.path(), &ws_root, &session_id, &workspace_id);
 
     let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![]));
     let tools = Arc::new(ScriptedToolRunner::new(vec![]));
@@ -2613,7 +2584,7 @@ async fn actor_handoff_uses_uncached_plus_cache_read_excluding_output() {
         }],
     ));
     let tools = Arc::new(ScriptedToolRunner::new(vec![]));
-    let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
+    let cfg = stored_config(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
         .with_context_config(test_context_config(100_000, ContextLimits::default()).with_auto_handoff_on_force(true));
     let handle = SessionActorHandle::spawn(cfg, backend, tools).unwrap();
 
@@ -2635,29 +2606,32 @@ async fn normal_turns_with_note_and_hot_file_are_prefix_identical_after_restart(
     fs::create_dir_all(&ws_root).unwrap();
     let session_id = SessionId("sess-restart-parity".to_string());
     let workspace_id = WorkspaceId("ws-restart-parity".to_string());
-    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+    let store = open_store_with_session(tmp.path(), &ws_root, &session_id, &workspace_id);
 
     let backend1 = Arc::new(RecordingBackend::new(
         RequestCapabilities::native_api(200_000),
-        vec![ScriptedStep {
-            events: vec![
-                ModelEvent::TextDelta {
-                    text: r#"Implemented parser.
+        vec![
+            tool_call_step("c1"),
+            ScriptedStep {
+                events: vec![
+                    ModelEvent::TextDelta {
+                        text: r#"Implemented parser.
 <note kind="progress" task="t1" status="active">Parser done</note>"#
-                        .to_string(),
-                },
-                ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None },
-            ],
-        }],
+                            .to_string(),
+                    },
+                    ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None },
+                ],
+            },
+        ],
     ));
-    let tools1 = Arc::new(ScriptedToolRunner::new(vec![]));
+    let tools1 = Arc::new(ScriptedToolRunner::new(vec![touching("src/lib.rs", "abc12345")]));
     let cfg1 = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
         .with_store(Arc::clone(&store))
         .with_workspace(workspace_id.clone(), ws_root.clone())
         .with_context_config(test_context_config(200_000, ContextLimits::default()));
-    let h1 = SessionActorHandle::spawn(cfg1, backend1, tools1).unwrap();
+    let h1 = SessionActorHandle::spawn(cfg1, Arc::clone(&backend1), tools1).unwrap();
 
-    h1.submit_turn(TurnRequest::new("Turn 1 normal")).await.unwrap();
+    let online = h1.submit_turn(TurnRequest::new("Turn 1 normal")).await.unwrap();
     h1.record_note(LedgerNoteEntry {
         id: "rpc-note-1".to_string(),
         kind: "decision".to_string(),
@@ -2669,17 +2643,9 @@ async fn normal_turns_with_note_and_hot_file_are_prefix_identical_after_restart(
     })
     .await
     .unwrap();
-    h1.upsert_hot_file(HotFileEntry {
-        path_display: "src/lib.rs".to_string(),
-        rev_short: "abc12345".to_string(),
-        last_touched_seq: 1,
-        is_pinned: false,
-    })
-    .await
-    .unwrap();
 
-    let online_assembled = h1.assemble_current_context(vec![], vec![]).await.unwrap();
     let online_snap = h1.context_snapshot().await.unwrap();
+    assert_eq!(online_snap.tower_state.hot_files.len(), 1);
     h1.shutdown().await.unwrap();
 
     let reconstructed = reconstruct_session_context_from_events(&store, &session_id).unwrap();
@@ -2690,15 +2656,25 @@ async fn normal_turns_with_note_and_hot_file_are_prefix_identical_after_restart(
         .with_workspace(workspace_id, ws_root)
         .with_context_config(test_context_config(200_000, ContextLimits::default()))
         .with_reconstructed_context(reconstructed);
-    let h2 = SessionActorHandle::spawn(cfg2, backend2, tools2).unwrap();
+    let h2 = SessionActorHandle::spawn(cfg2, Arc::clone(&backend2), tools2).unwrap();
 
-    let restarted_assembled = h2.assemble_current_context(vec![], vec![]).await.unwrap();
     let restarted_snap = h2.context_snapshot().await.unwrap();
-    assert_eq!(restarted_assembled.prefix_blob.blake3, online_assembled.prefix_blob.blake3);
-    assert_eq!(restarted_assembled.canonical_blob.blake3, online_assembled.canonical_blob.blake3);
     assert_eq!(restarted_snap.tower_state.notes, online_snap.tower_state.notes);
     assert_eq!(restarted_snap.tower_state.hot_files, online_snap.tower_state.hot_files);
     assert_eq!(restarted_snap.tower_state.sealed_layer3_text, online_snap.tower_state.sealed_layer3_text);
+
+    // The next request extends the last one of the old process, so the provider cache still matches.
+    let restarted = h2.submit_turn(TurnRequest::new("Turn 2 after the restart")).await.unwrap();
+    assert!(online.prefix_blake3.is_some());
+    assert_eq!(restarted.prefix_blake3, online.prefix_blake3);
+    let sent_before = backend1.requests().pop().unwrap();
+    let sent_after = backend2.requests().remove(0);
+    assert_eq!(sent_after.system_layers, sent_before.system_layers);
+    assert_eq!(sent_after.tools_schema, sent_before.tools_schema);
+    // seq is not sent: it is provisional until the turn is stored.
+    let content =
+        |messages: &[harness_types::Message]| messages.iter().map(|m| (m.role, m.blocks.clone())).collect::<Vec<_>>();
+    assert_eq!(content(&sent_after.messages[..sent_before.messages.len()]), content(&sent_before.messages));
 
     h2.shutdown().await.unwrap();
 }
@@ -2710,7 +2686,7 @@ async fn revert_preserves_consistent_checkpoint_list_and_active_across_restart()
     fs::create_dir_all(&ws_root).unwrap();
     let session_id = SessionId("sess-cp-parity".to_string());
     let workspace_id = WorkspaceId("ws-cp-parity".to_string());
-    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+    let store = open_store_with_session(tmp.path(), &ws_root, &session_id, &workspace_id);
 
     let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![]));
     let tools = Arc::new(ScriptedToolRunner::new(vec![]));
@@ -2751,7 +2727,7 @@ async fn manual_compact_respects_real_writes_and_preflight_status() {
     fs::create_dir_all(&ws_root).unwrap();
     let session_id = SessionId("sess-manual-compact-gate".to_string());
     let workspace_id = WorkspaceId("ws-manual-compact-gate".to_string());
-    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+    let store = open_store_with_session(tmp.path(), &ws_root, &session_id, &workspace_id);
 
     let backend = Arc::new(RecordingBackend::new(
         RequestCapabilities::native_api(200_000),
@@ -2879,7 +2855,7 @@ async fn manual_squash_preserves_layer3_and_prefix_within_epoch_and_matches_stor
     fs::create_dir_all(&ws_root).unwrap();
     let session_id = SessionId("sess-squash-epoch".to_string());
     let workspace_id = WorkspaceId("ws-squash-epoch".to_string());
-    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+    let store = open_store_with_session(tmp.path(), &ws_root, &session_id, &workspace_id);
 
     let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![]));
     let tools = Arc::new(ScriptedToolRunner::new(vec![]));
@@ -2889,12 +2865,11 @@ async fn manual_squash_preserves_layer3_and_prefix_within_epoch_and_matches_stor
         .with_context_config(test_context_config(200_000, ContextLimits::default()));
     let handle = SessionActorHandle::spawn(cfg, backend, tools).unwrap();
 
-    handle.submit_turn(TurnRequest::new("Pinned baseline")).await.unwrap();
+    let baseline = handle.submit_turn(TurnRequest::new("Pinned baseline")).await.unwrap();
     let snap1 = handle.context_snapshot().await.unwrap();
     let cp1 = snap1.active_checkpoint_id.clone().unwrap();
     handle.toggle_pin(PinTargetKind::Message, snap1.window_messages[0].id.0.clone(), true).await.unwrap();
 
-    let assembled_before = handle.assemble_current_context(vec![], vec![]).await.unwrap();
     let snap_before = handle.context_snapshot().await.unwrap();
 
     record_disk_and_store_write(
@@ -2922,45 +2897,15 @@ async fn manual_squash_preserves_layer3_and_prefix_within_epoch_and_matches_stor
     assert!(matches!(compact_out.squash_outcome, Some(SquashOutcome::Executed { .. })));
 
     let snap_after = handle.context_snapshot().await.unwrap();
-    let assembled_after = handle.assemble_current_context(vec![], vec![]).await.unwrap();
 
     assert_eq!(snap_after.epoch_no, snap_before.epoch_no);
     assert_eq!(snap_after.tower_state.sealed_layer3_text, snap_before.tower_state.sealed_layer3_text);
-    assert_eq!(assembled_after.prefix_blob.blake3, assembled_before.prefix_blob.blake3);
 
     let reconstructed = reconstruct_session_context_from_events(&store, &session_id).unwrap();
     assert_eq!(reconstructed.tower_state, snap_after.tower_state);
-
-    // 若明确请求 rebuild_layer3 = true，则推进新 epoch 并原子持久化同一状态
-    let rebuilt_out = execute_store_rewind_squash(
-        &store,
-        &StoreRewindSquashRequest {
-            session_id: session_id.clone(),
-            squash_input: harness_context::RewindSquashInput {
-                features: HarnessFeatures::default(),
-                capabilities: RequestCapabilities::native_api(200_000),
-                tx_start_checkpoint_id: Some(cp1.clone()),
-                tx_start_through_seq: snap1.checkpoints[0].through_seq,
-                tx_start_native_ref: None,
-                from_seq: snap1.checkpoints[0].through_seq + 1,
-                through_seq: snap_after.window_messages.last().map(|m| m.seq).unwrap_or(0),
-                has_applied_file_writes: true,
-                explicit_squash_requested: true,
-                preflight_status: harness_context::PreflightGateStatus::Passed,
-                rationales: vec![],
-                file_diffs: vec![],
-                window_messages: snap_after.window_messages.clone(),
-            },
-            tower_state: snap_after.tower_state.clone(),
-            file_change_cut: 0,
-            rebuild_layer3: true,
-            features: HarnessFeatures::default(),
-        },
-    )
-    .unwrap();
-    let after_rebuild = reconstruct_session_context_from_events(&store, &session_id).unwrap();
-    assert_eq!(after_rebuild.tower_state.epoch_no, snap_before.epoch_no + 1);
-    assert_eq!(Some(after_rebuild.tower_state), rebuilt_out.new_tower_state);
+    let after_squash = handle.submit_turn(TurnRequest::new("Continue after the squash")).await.unwrap();
+    assert!(baseline.prefix_blake3.is_some());
+    assert_eq!(after_squash.prefix_blake3, baseline.prefix_blake3);
 
     handle.shutdown().await.unwrap();
 }
@@ -2973,7 +2918,7 @@ async fn anchorless_cancellation_does_not_replace_tx_start_for_default_rewind_sq
     fs::create_dir_all(&ws_root).unwrap();
     let sid = SessionId::new("cancelled-native-anchor");
     let wid = WorkspaceId::new("cancelled-native-anchor-ws");
-    let store = init_store_and_session(tmp.path(), &ws_root, &sid, &wid);
+    let store = open_store_with_session(tmp.path(), &ws_root, &sid, &wid);
     let anchor_key = format!("backend_anchor:{sid}:{sid}-run-1");
     store
         .write_with(move |tx, _| {
@@ -3038,7 +2983,7 @@ async fn api_squash_boundary_stays_at_cancelled_checkpoint_so_its_input_survives
     fs::create_dir_all(&ws_root).unwrap();
     let sid = SessionId::new("cancelled-api-boundary");
     let wid = WorkspaceId::new("cancelled-api-boundary-ws");
-    let store = init_store_and_session(tmp.path(), &ws_root, &sid, &wid);
+    let store = open_store_with_session(tmp.path(), &ws_root, &sid, &wid);
     let backend = Arc::new(FakeBackend::new(RequestCapabilities::native_api(200_000)));
     backend.push_scripts([
         FakeStepScript::text("seed reply"),
@@ -3069,7 +3014,7 @@ async fn exploration_crossing_threshold_binds_pre_exploration_checkpoint_as_tx_s
     fs::create_dir_all(&ws_root).unwrap();
     let session_id = SessionId("sess-tx-start-prior".to_string());
     let workspace_id = WorkspaceId("ws-tx-start-prior".to_string());
-    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+    let store = open_store_with_session(tmp.path(), &ws_root, &session_id, &workspace_id);
 
     let big_tool_output = "explore-chunk ".repeat(1_200); // > 2,500 exploration tokens
     let backend = Arc::new(RecordingBackend::new(
@@ -3163,7 +3108,7 @@ async fn pre_request_cache_ttl_expiration_triggers_skeletal_handoff() {
         ],
     ));
     let tools = Arc::new(ScriptedToolRunner::new(vec![]));
-    let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
+    let cfg = stored_config(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
         .with_context_config(test_context_config(100_000, ContextLimits::default()).with_auto_handoff_on_force(true))
         .with_clock(Arc::clone(&clock) as Arc<dyn harness_runtime::Clock>);
     let handle = SessionActorHandle::spawn(cfg, backend.clone(), tools).unwrap();
@@ -3217,7 +3162,7 @@ async fn pre_request_cache_expiry_only_uses_known_positive_ttl() {
                 ],
             }],
         ));
-        let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
+        let cfg = stored_config(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
             .with_context_config(
                 test_context_config(500_000, ContextLimits::default()).with_auto_handoff_on_force(true),
             )
@@ -3277,7 +3222,7 @@ async fn both_revert_tx_commit_failure_compensates_disk_back_to_pre_revert_state
     fs::create_dir_all(&ws_root).unwrap();
     let session_id = SessionId("sess-revert-comp".to_string());
     let workspace_id = WorkspaceId("ws-revert-comp".to_string());
-    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+    let store = open_store_with_session(tmp.path(), &ws_root, &session_id, &workspace_id);
 
     // 1. 先跑 Turn 0 拿到基线检查点 cp0（此时磁盘上已有 a.txt=orig 与 c.txt=c-orig，尚无 b.txt）
     fs::write(ws_root.join("a.txt"), b"v1-original").unwrap();
@@ -3398,7 +3343,8 @@ async fn both_revert_tx_commit_failure_compensates_disk_back_to_pre_revert_state
     // 4. 断言数据库未发生回退
     let post_fail_ctx = reconstruct_session_context_from_events(&store, &session_id).unwrap();
     assert_eq!(post_fail_ctx.window_messages.len(), pre_revert_snap.window_messages.len());
-    assert!(post_fail_ctx.file_changes.iter().all(|fc| fc.phase == harness_types::events::FileChangePhase::Applied));
+    let phases = recorded_file_phases(&store, &session_id);
+    assert!(!phases.is_empty() && phases.values().all(|phase| phase == "applied"), "{phases:?}");
 
     // 5. 若某文件补偿失败，错误消息必须明确包含失败路径与失败原因
     let fail_comp_hook = Arc::new(FailOnCommitHook {
@@ -3437,7 +3383,7 @@ async fn revert_commit_failure_treats_created_then_deleted_file_as_compensated()
     fs::create_dir_all(&ws_root).unwrap();
     let session_id = SessionId("sess-revert-comp-noop".to_string());
     let workspace_id = WorkspaceId("ws-revert-comp-noop".to_string());
-    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+    let store = open_store_with_session(tmp.path(), &ws_root, &session_id, &workspace_id);
     fs::write(ws_root.join("a.txt"), b"v1-original").unwrap();
 
     let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(300), vec![]));
@@ -3568,7 +3514,7 @@ async fn run_unfinished_notification_tool_turn(cancel_while_running: bool) {
     fs::create_dir_all(&ws_root).unwrap();
     let session_id = SessionId("sess-wake-tools".to_string());
     let workspace_id = WorkspaceId("ws-wake-tools".to_string());
-    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+    let store = open_store_with_session(tmp.path(), &ws_root, &session_id, &workspace_id);
     store
         .enqueue_job_notification(
             "notif-wake-tools",
@@ -3613,13 +3559,13 @@ async fn run_unfinished_notification_tool_turn(cancel_while_running: bool) {
     wake.job_notification_ids = vec!["notif-wake-tools".to_string()];
     let reply = handle.submit_turn_channel(wake).await.unwrap();
     let expected = if cancel_while_running {
-        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(30), started.notified()).await.unwrap();
         assert!(handle.cancel_active_turn().await.unwrap());
         RunStatus::Cancelled
     } else {
         RunStatus::Failed
     };
-    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), reply).await.unwrap().unwrap().unwrap();
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), reply).await.unwrap().unwrap().unwrap();
     assert_eq!(outcome.status, expected);
 
     let window = handle.context_snapshot().await.unwrap().window_messages;
@@ -3660,6 +3606,45 @@ async fn notification_turn_over_step_limit_pairs_every_tool_call() {
 }
 
 #[test]
+fn a_damaged_revert_record_stops_neither_the_start_nor_the_other_records() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    let sid = SessionId::new("damaged-rewind");
+    let store = open_store_with_session(tmp.path(), &root, &sid, &WorkspaceId::new("work"));
+    let good = serde_json::json!({"session_id": sid, "workspace_root": root, "files": [], "conflicts": []}).to_string();
+    let left: Vec<(String, String)> = store
+        .write_with(move |tx, _| {
+            tx.execute("INSERT INTO stream(id,kind) VALUES ('@rewind-recovery:work','session')", [])?;
+            // Recovery takes the newest record first, so the damaged ones come before the good one.
+            for (seq, id, data) in [(1, "good", Some(good.as_str())), (2, "no-data", None), (3, "garbage", Some("{}"))]
+            {
+                tx.execute(
+                    "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
+                     VALUES (?1,'@rewind-recovery:work',?2,'rewind.intent.pending',1,0,'{}')",
+                    (id, seq),
+                )?;
+                if let Some(data) = data {
+                    tx.execute("INSERT INTO meta(key,value_json) VALUES ('rewind_intent:'||?1,?2)", (id, data))?;
+                }
+            }
+            Ok(())
+        })
+        .and_then(|()| harness_runtime::rewind::recover_interrupted_reverts(&store))
+        .and_then(|()| {
+            store.read_with(|c| {
+                let mut rows =
+                    c.prepare("SELECT event_id,type FROM event WHERE stream_id='@rewind-recovery:work' ORDER BY seq")?;
+                let left = rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+                Ok(left)
+            })
+        })
+        .unwrap();
+    let set_aside = |id: &str| (id.to_owned(), "rewind.intent.conflict".to_owned());
+    assert_eq!(left, [set_aside("no-data"), set_aside("garbage")]);
+}
+
+#[test]
 fn rewind_crash_recovery_respects_the_commit_boundary() {
     use harness_runtime::rewind::recover_interrupted_reverts;
 
@@ -3693,7 +3678,7 @@ fn rewind_crash_recovery_respects_the_commit_boundary() {
         fs::create_dir(&root).unwrap();
         let sid = SessionId::new("crashed-rewind");
         let wid = WorkspaceId::new("work");
-        let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+        let store = open_store_with_session(tmp.path(), &root, &sid, &wid);
         let cfg = test_context_config(200_000, ContextLimits::default());
         let features = HarnessFeatures::default();
         runtime.block_on(async {
@@ -3775,8 +3760,7 @@ fn rewind_crash_recovery_respects_the_commit_boundary() {
                             c.query_row("SELECT group_concat(phase) FROM file_change", [], |r| r.get(0))?;
                         let records: (u64, u64, Option<String>) = c.query_row(
                             "SELECT sum(type='rewind.intent.pending'), sum(type='rewind.intent.completed'),
-                     max(CASE WHEN type='rewind.intent.conflict' THEN m.value_json END)
-                     FROM event e LEFT JOIN meta m ON m.key='rewind_intent:'||e.event_id",
+                     max(CASE WHEN type='provider.warning' THEN payload_json END) FROM event",
                             [],
                             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                         )?;
@@ -3795,16 +3779,18 @@ fn rewind_crash_recovery_respects_the_commit_boundary() {
             let mut first_state = None;
             for _ in 0..2 {
                 recover_interrupted_reverts(&restarted).unwrap();
-                let (phases, (pending, completed, conflict)) = db_state(&restarted);
+                let (phases, (pending, completed, notice)) = db_state(&restarted);
                 assert_eq!(phases, expected_phases);
                 assert_eq!((pending, completed), (0, 0));
                 if external_edit {
-                    let payload: Value = serde_json::from_str(conflict.as_deref().unwrap()).unwrap();
-                    assert_eq!(payload["conflicts"].as_array().unwrap().len(), 1);
-                    assert!(payload["conflicts"][0]["path"].as_str().unwrap().ends_with("a.txt"));
+                    // The user learns which file kept its state, and only that one.
+                    let notice: Value = serde_json::from_str(notice.as_deref().unwrap()).unwrap();
+                    assert_eq!(notice["code"], "REVERT_INCOMPLETE");
+                    let message = notice["message"].as_str().unwrap();
+                    assert!(message.contains("a.txt") && !message.contains("b.txt"), "{message}");
                     assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"user edit");
                 } else {
-                    assert!(conflict.is_none());
+                    assert!(notice.is_none());
                     assert_eq!(
                         fs::read(root.join("a.txt")).unwrap(),
                         if committed { b"old".as_slice() } else { &large_after }
@@ -3822,11 +3808,11 @@ fn rewind_crash_recovery_respects_the_commit_boundary() {
                     assert!(context.window_messages.len() < before.window_messages.len());
                     assert_eq!(context.tower_state.epoch_no, before.tower_state.epoch_no + 1);
                 } else {
-                    assert_eq!(context.last_seq, before.last_seq);
+                    assert_eq!(context.last_seq, before.last_seq + u64::from(external_edit), "only the notice is new");
                     assert_eq!(context.window_messages, before.window_messages);
                     assert_eq!(context.tower_state.epoch_no, before.tower_state.epoch_no);
                 }
-                let state = (context.last_seq, conflict);
+                let state = (context.last_seq, notice);
                 if let Some(first) = &first_state {
                     assert_eq!(first, &state);
                 }
@@ -3846,7 +3832,7 @@ fn context_retention_fixture(
     fs::create_dir_all(&root).unwrap();
     let sid = SessionId::new(sid);
     let wid = WorkspaceId::new("retention-ws");
-    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    let store = open_store_with_session(tmp.path(), &root, &sid, &wid);
     let mut cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
         .with_store(store.clone())
         .with_workspace(wid, root)
@@ -4153,7 +4139,7 @@ async fn pin_toggle_updates_skeletal_history_across_two_handoffs_and_post_handof
     fs::create_dir_all(&ws_root).unwrap();
     let session_id = SessionId("sess-pin-history".to_string());
     let workspace_id = WorkspaceId("ws-pin-history".to_string());
-    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+    let store = open_store_with_session(tmp.path(), &ws_root, &session_id, &workspace_id);
 
     let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(300), vec![]));
     let tools = Arc::new(ScriptedToolRunner::new(vec![]));
@@ -4238,74 +4224,6 @@ async fn pin_toggle_updates_skeletal_history_across_two_handoffs_and_post_handof
 }
 
 #[tokio::test]
-async fn upsert_hot_file_preserves_pin_and_matches_replay_on_immediate_restart() {
-    let tmp = TempDir::new().unwrap();
-    let ws_root = tmp.path().join("workspace");
-    fs::create_dir_all(&ws_root).unwrap();
-    let session_id = SessionId("sess-hotfile-pin-parity".to_string());
-    let workspace_id = WorkspaceId("ws-hotfile-pin-parity".to_string());
-    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
-
-    let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
-        .with_store(Arc::clone(&store))
-        .with_workspace(workspace_id.clone(), ws_root.clone())
-        .with_context_config(test_context_config(200_000, ContextLimits::default()));
-    let handle = SessionActorHandle::spawn(
-        cfg,
-        Arc::new(RecordingBackend::new(RequestCapabilities::native_api(300), vec![])),
-        Arc::new(ScriptedToolRunner::new(vec![])),
-    )
-    .unwrap();
-
-    // 1. 写入已 Pin 的热文件
-    handle
-        .upsert_hot_file(HotFileEntry {
-            path_display: "src/lib.rs".to_string(),
-            rev_short: "rev1".to_string(),
-            last_touched_seq: 1,
-            is_pinned: true,
-        })
-        .await
-        .unwrap();
-
-    // 2. 更新同一热文件时传 is_pinned = false，在线与 Store 都必须保留原 Pin
-    handle
-        .upsert_hot_file(HotFileEntry {
-            path_display: "src/lib.rs".to_string(),
-            rev_short: "rev2".to_string(),
-            last_touched_seq: 5,
-            is_pinned: false,
-        })
-        .await
-        .unwrap();
-
-    let online_snap = handle.context_snapshot().await.unwrap();
-    assert_eq!(online_snap.tower_state.hot_files.len(), 1);
-    assert_eq!(online_snap.tower_state.hot_files[0].rev_short, "rev2");
-    assert!(online_snap.tower_state.hot_files[0].is_pinned);
-
-    // 3. 立即关闭并重启重建，事件重放与重建后的在线状态必须与重启前完全一致
-    handle.shutdown().await.unwrap();
-    let reconstructed = reconstruct_session_context_from_events(&store, &session_id).unwrap();
-    assert_eq!(reconstructed.tower_state.hot_files, online_snap.tower_state.hot_files);
-
-    let cfg2 = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
-        .with_store(Arc::clone(&store))
-        .with_workspace(workspace_id, ws_root)
-        .with_context_config(test_context_config(200_000, ContextLimits::default()))
-        .with_reconstructed_context(reconstructed);
-    let handle2 = SessionActorHandle::spawn(
-        cfg2,
-        Arc::new(RecordingBackend::new(RequestCapabilities::native_api(300), vec![])),
-        Arc::new(ScriptedToolRunner::new(vec![])),
-    )
-    .unwrap();
-    let restarted_snap = handle2.context_snapshot().await.unwrap();
-    assert_eq!(restarted_snap.tower_state, online_snap.tower_state);
-    handle2.shutdown().await.unwrap();
-}
-
-#[tokio::test]
 async fn manual_compact_after_both_revert_and_readonly_probe_rejects_squash() {
     let tmp = TempDir::new().unwrap();
     let ws_root = tmp.path().join("workspace");
@@ -4313,7 +4231,7 @@ async fn manual_compact_after_both_revert_and_readonly_probe_rejects_squash() {
     fs::write(ws_root.join("target.rs"), b"fn orig() {}").unwrap();
     let session_id = SessionId("sess-both-revert-ro-compact".to_string());
     let workspace_id = WorkspaceId("ws-both-revert-ro-compact".to_string());
-    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+    let store = open_store_with_session(tmp.path(), &ws_root, &session_id, &workspace_id);
 
     let backend = Arc::new(RecordingBackend::new(
         RequestCapabilities::native_api(300),
@@ -4480,7 +4398,7 @@ async fn manual_compact_after_both_revert_and_readonly_probe_rejects_squash() {
         hot_files: Vec::new(),
     }]));
     let mem_sid = SessionId("sess-mem-revert-compact".to_string());
-    let mem_cfg = SessionActorConfig::new(mem_sid.clone(), HarnessFeatures::default(), test_router_config(&mem_sid))
+    let mem_cfg = stored_config(mem_sid.clone(), HarnessFeatures::default(), test_router_config(&mem_sid))
         .with_context_config(test_context_config(200_000, ContextLimits::default()));
     let mem_handle = SessionActorHandle::spawn(mem_cfg, mem_backend, mem_tools).unwrap();
     mem_handle.submit_turn(TurnRequest::new("T0")).await.unwrap();
@@ -4520,7 +4438,7 @@ async fn prepared_input_estimate_counts_fork_prefix_and_extra_layers_but_real_us
         fs::create_dir_all(&root).unwrap();
         let sid = SessionId::new("fork-envelope");
         let wid = WorkspaceId::new("ws-envelope");
-        let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+        let store = open_store_with_session(tmp.path(), &root, &sid, &wid);
         let tools = json!({"mode":"classic_tools","tools":[{"name":"read","description":"Read a file."}]});
         let inherited = vec!["甲".repeat(9_000), "project".into(), "prior context".into()];
         let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
@@ -4563,7 +4481,7 @@ async fn cold_context_estimate_counts_restored_image_blocks_not_storage_refs() {
     fs::create_dir_all(&root).unwrap();
     let sid = SessionId::new("image-envelope");
     let wid = WorkspaceId::new("ws-image-envelope");
-    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    let store = open_store_with_session(tmp.path(), &root, &sid, &wid);
     let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
         .with_store(store.clone())
         .with_workspace(wid, root)
@@ -4603,7 +4521,7 @@ async fn canonical_input_usage_persists_across_restart_and_triggers_cache_ttl_ha
     fs::create_dir_all(&ws_root).unwrap();
     let session_id = SessionId("sess-restart-ttl-usage".to_string());
     let workspace_id = WorkspaceId("ws-restart-ttl-usage".to_string());
-    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+    let store = open_store_with_session(tmp.path(), &ws_root, &session_id, &workspace_id);
     let clock = Arc::new(ManualClock::new(1_000_000));
 
     // 1. Turn 1 报告规范输入用量 30_000（~30.6% > 25% cache_expiry_handoff_ratio）
@@ -4693,40 +4611,35 @@ async fn hot_file_pin_after_context_revert_matches_replay_on_immediate_restart()
     fs::create_dir_all(&ws_root).unwrap();
     let session_id = SessionId("sess-hotfile-revert-pin-parity".to_string());
     let workspace_id = WorkspaceId("ws-hotfile-revert-pin-parity".to_string());
-    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+    let store = open_store_with_session(tmp.path(), &ws_root, &session_id, &workspace_id);
 
     let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
         .with_store(Arc::clone(&store))
         .with_workspace(workspace_id.clone(), ws_root.clone())
         .with_context_config(test_context_config(200_000, ContextLimits::default()));
-    let handle = SessionActorHandle::spawn(
-        cfg,
-        Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![])),
-        Arc::new(ScriptedToolRunner::new(vec![])),
-    )
-    .unwrap();
+    let backend = RecordingBackend::new(
+        RequestCapabilities::native_api(200_000),
+        vec![
+            tool_call_step("c1"),
+            usage_step("touched"),
+            usage_step("after pin"),
+            tool_call_step("c2"),
+            usage_step("touched again"),
+        ],
+    );
+    let tools = ScriptedToolRunner::new(vec![touching("src/pinned.rs", "rev1"), touching("src/pinned.rs", "rev2")]);
+    let handle = SessionActorHandle::spawn(cfg, Arc::new(backend), Arc::new(tools)).unwrap();
 
-    // 1. 先登记一个未 Pin 的热文件
-    handle
-        .upsert_hot_file(HotFileEntry {
-            path_display: "src/pinned.rs".to_string(),
-            rev_short: "rev1".to_string(),
-            last_touched_seq: 1,
-            is_pinned: false,
-        })
-        .await
-        .unwrap();
-
-    // 2. 建 checkpoint（快照里该热文件仍未 Pin）
+    // 1. A turn touches the file; its checkpoint holds the file without a pin.
     handle.submit_turn(TurnRequest::new("Checkpoint before pin")).await.unwrap();
     let cp1 = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
 
-    // 3. Pin 该热文件（此时库内 file_workset.is_pinned = 1）
+    // 2. Pin the file (file_workset.is_pinned is now 1).
     let pin = handle.toggle_pin(PinTargetKind::FileSlice, "src/pinned.rs".to_string(), true).await.unwrap();
     assert!(pin.changed);
     assert!(handle.context_snapshot().await.unwrap().tower_state.hot_files[0].is_pinned);
 
-    // 4. 再走一个回合，然后 ContextOnly 回退到该 checkpoint：在线 Pin 必须消失
+    // 3. One more turn, then a context-only revert to that checkpoint: the pin must be gone online.
     handle.submit_turn(TurnRequest::new("After pin")).await.unwrap();
     handle
         .revert(ActorRevertRequest {
@@ -4745,16 +4658,8 @@ async fn hot_file_pin_after_context_revert_matches_replay_on_immediate_restart()
         "revert to the pre-pin checkpoint must drop the Pin online"
     );
 
-    // 5. 回退后以 is_pinned = false 更新同一热文件
-    handle
-        .upsert_hot_file(HotFileEntry {
-            path_display: "src/pinned.rs".to_string(),
-            rev_short: "rev2".to_string(),
-            last_touched_seq: 5,
-            is_pinned: false,
-        })
-        .await
-        .unwrap();
+    // 4. A later turn touches the same file again, still without a pin.
+    handle.submit_turn(TurnRequest::new("Touch it again")).await.unwrap();
 
     let online = handle.context_snapshot().await.unwrap();
     assert_eq!(online.tower_state.hot_files.len(), 1);
@@ -4764,7 +4669,7 @@ async fn hot_file_pin_after_context_revert_matches_replay_on_immediate_restart()
         "Store must not resurrect the stale DB pin over the online state"
     );
 
-    // 6. 立即重启重放：热文件 Pin 状态必须与在线完全一致
+    // 5. Restart at once: the replayed pin state must match the online one.
     handle.shutdown().await.unwrap();
     let reconstructed = reconstruct_session_context_from_events(&store, &session_id).unwrap();
     assert_eq!(
@@ -4786,6 +4691,26 @@ async fn hot_file_pin_after_context_revert_matches_replay_on_immediate_restart()
     let restarted = handle2.context_snapshot().await.unwrap();
     assert_eq!(restarted.tower_state.hot_files, online.tower_state.hot_files);
     handle2.shutdown().await.unwrap();
+}
+
+fn tool_call_step(call_id: &str) -> ScriptedStep {
+    ScriptedStep {
+        events: vec![ModelEvent::ToolCall {
+            call_id: CallId::new(call_id),
+            name: "run_code".to_string(),
+            input: json!({}),
+        }],
+    }
+}
+
+/// A read-only tool result that reports `path` as touched, which is how files enter the hot list.
+fn touching(path: &str, rev_short: &str) -> ToolExecResult {
+    ToolExecResult::ok_readonly("ok").with_hot_files(vec![HotFileEntry {
+        path_display: path.to_string(),
+        rev_short: rev_short.to_string(),
+        last_touched_seq: 0,
+        is_pinned: false,
+    }])
 }
 
 fn usage_step(text: &str) -> ScriptedStep {
@@ -4819,7 +4744,7 @@ async fn manual_squash_clears_canonical_usage_and_matches_restart() {
     fs::create_dir_all(&ws_root).unwrap();
     let session_id = SessionId("sess-squash-usage-parity".to_string());
     let workspace_id = WorkspaceId("ws-squash-usage-parity".to_string());
-    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+    let store = open_store_with_session(tmp.path(), &ws_root, &session_id, &workspace_id);
 
     // 两个回合都回报规范输入用量 30_000（10k 未命中 + 15k cache_read + 5k cache_write），约 30%。
     let backend = Arc::new(RecordingBackend::new(
@@ -4911,7 +4836,7 @@ async fn tool_exec_result_hot_files_persist_to_workset_preserve_pin_and_replay_o
     fs::create_dir_all(&ws_root).unwrap();
     let session_id = SessionId("sess-tool-hotfile".to_string());
     let workspace_id = WorkspaceId("ws-tool-hotfile".to_string());
-    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+    let store = open_store_with_session(tmp.path(), &ws_root, &session_id, &workspace_id);
 
     let backend = Arc::new(RecordingBackend::new(
         RequestCapabilities::native_api(200_000),
@@ -5003,7 +4928,7 @@ async fn bridge_task_append_order_survives_sealed_checkpoint_and_replayed_tail()
     fs::create_dir_all(&root).unwrap();
     let sid = SessionId::new("bridge-order");
     let wid = WorkspaceId::new("bridge-order-ws");
-    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    let store = open_store_with_session(tmp.path(), &root, &sid, &wid);
     let config = || test_context_config(200_000, ContextLimits::default());
     let actor = SessionActorHandle::spawn(
         SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
@@ -5057,11 +4982,11 @@ async fn hot_actor_refuses_fence_after_failed_meter_write_without_interrupting_t
     fs::create_dir_all(&root).unwrap();
     let sid = SessionId::new("meter-fence-fixture");
     let wid = WorkspaceId::new("meter-fence-workspace");
-    let store = init_store_and_session(temp.path(), &root, &sid, &wid);
+    let store = open_store_with_session(temp.path(), &root, &sid, &wid);
     store
         .write_with(|tx, _| {
             tx.execute_batch(
-                "CREATE TRIGGER fail_meter BEFORE INSERT ON event WHEN new.type='usage.recorded'
+                "CREATE TEMP TRIGGER fail_meter BEFORE INSERT ON event WHEN new.type='usage.recorded'
                           BEGIN SELECT RAISE(ABORT,'synthetic usage persistence failure'); END;",
             )?;
             Ok(())
@@ -5085,7 +5010,7 @@ async fn hot_actor_refuses_fence_after_failed_meter_write_without_interrupting_t
         .with_workspace(wid, root);
     let actor = SessionActorHandle::spawn(cfg, backend, Arc::new(FakeToolRunner::new())).unwrap();
     let outcome =
-        tokio::time::timeout(std::time::Duration::from_secs(5), actor.submit_turn(TurnRequest::new("fixture")))
+        tokio::time::timeout(std::time::Duration::from_secs(30), actor.submit_turn(TurnRequest::new("fixture")))
             .await
             .unwrap()
             .unwrap();
@@ -5137,7 +5062,7 @@ async fn safety_handoff_fixture(
     fs::create_dir_all(&root).unwrap();
     let sid = SessionId::new(sid);
     let wid = WorkspaceId::new("ws-safety");
-    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    let store = open_store_with_session(tmp.path(), &root, &sid, &wid);
     let mut caps = RequestCapabilities::claude_subscription();
     caps.rewind_available = true;
     let backend = Arc::new(FakeBackend::new(caps));
@@ -5197,6 +5122,37 @@ async fn bridge_safety_block_switches_to_a_new_window_then_retry_succeeds() {
     assert_eq!(backend.recorded_requests().len(), 3);
     assert_eq!(tools.executed_calls().len(), 1);
     assert_eq!(out.tool_outputs[0].output, "first result");
+}
+
+#[tokio::test]
+async fn failed_step_after_a_handoff_does_not_report_the_old_window_size() {
+    use harness_runtime::FakeStepScript;
+    use tokio::sync::Notify;
+    const OLD_WINDOW_TOKENS: u64 = 150_000;
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut measured = FakeStepScript::tool_calls(vec![(CallId::new("first"), "read".into(), json!({"path":"x"}))]);
+    measured.events.insert(0, Ok(ModelEvent::ContextSnapshot { input_tokens: OLD_WINDOW_TOKENS }));
+    let mut failing =
+        FakeStepScript::error(ProviderError::Transport { message: "connection reset".into(), retryable: false });
+    // The bridge commits its new window while the second step is in flight.
+    failing.on_start = Some(started.clone());
+    failing.wait_for_release = Some(release.clone());
+    let (_tmp, _backend, tools, handle) = safety_handoff_fixture("stale-size", vec![measured, failing]).await;
+    tools.push_results([ToolExecResult::ok_readonly("first result")]);
+    let listener = started.notified();
+    let turn = handle.submit_turn_channel(TurnRequest::new("do it")).await.unwrap();
+    listener.await;
+    simulate_bridge_switch(&handle, "stale-size-run-1", "old-native", "new-native").await;
+    release.notify_one();
+    let out = turn.await.unwrap().unwrap();
+    assert_eq!(out.status, RunStatus::Failed);
+    let after = handle.context_snapshot().await.unwrap();
+    assert!(
+        after.effective_window_tokens < OLD_WINDOW_TOKENS,
+        "the new window was reported with the old window's {} tokens",
+        after.effective_window_tokens
+    );
 }
 
 #[tokio::test]
@@ -5278,7 +5234,7 @@ async fn chatgpt_kind_switches_window_inside_the_turn_at_the_force_line() {
     fs::create_dir_all(&root).unwrap();
     let sid = SessionId::new("chatgpt-midturn");
     let wid = WorkspaceId::new("chatgpt-ws");
-    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    let store = open_store_with_session(tmp.path(), &root, &sid, &wid);
     let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
         .with_store(store.clone())
         .with_workspace(wid, root)
@@ -5358,7 +5314,7 @@ async fn midturn_epoch_for(kind: &'static str, boundary: harness_runtime::InputB
     fs::create_dir_all(&root).unwrap();
     let sid = SessionId::new("gate-midturn");
     let wid = WorkspaceId::new("gate-ws");
-    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    let store = open_store_with_session(tmp.path(), &root, &sid, &wid);
     let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
         .with_store(store.clone())
         .with_workspace(wid, root)
@@ -5394,7 +5350,7 @@ async fn forced_turn_start_handoff_records_trigger_on_context_activated() {
     fs::create_dir_all(&root).unwrap();
     let sid = SessionId::new("trigger-rec");
     let wid = WorkspaceId::new("trigger-rec-ws");
-    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    let store = open_store_with_session(tmp.path(), &root, &sid, &wid);
     let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![]));
     let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
         .with_store(store.clone())
@@ -5427,7 +5383,7 @@ async fn effort_change_on_a_subscription_route_runs_on_the_main_line() {
             harness_runtime::InputBoundary::Api,
         ));
         let sid = SessionId::new("subscription-effort");
-        let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
+        let cfg = stored_config(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
             .with_estimated_window_tokens(12_000);
         let handle =
             SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();

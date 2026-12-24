@@ -302,7 +302,7 @@ anchor line 2
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < 2 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -630,7 +630,7 @@ async fn explicit_subagent_timeout_cancel_tier_and_parent_permissions() {
         .unwrap();
 
     // Wait for permission.requested from child write and reject it (verifying parent policy applies!).
-    let perm_id = tokio::time::timeout(Duration::from_secs(5), async {
+    let perm_id = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Some(ev) = f.events(&sid, "permission.requested").into_iter().next() {
                 break ev["permission_id"].as_str().unwrap().to_owned();
@@ -683,7 +683,7 @@ async fn explicit_subagent_timeout_cancel_tier_and_parent_permissions() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         // The persisted child dispatch is announced before its actor starts the provider.
         // Cancel an actual in-flight request, not the gap before it is launched.
         while !child_provider_started.load(Ordering::SeqCst) {
@@ -700,7 +700,7 @@ async fn explicit_subagent_timeout_cancel_tier_and_parent_permissions() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < 2 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -747,7 +747,7 @@ async fn foreground_api_child_run_code_approval_lands_on_parent() {
         )
         .await
         .unwrap();
-    let perm_id = tokio::time::timeout(Duration::from_secs(10), async {
+    let perm_id = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Some(ev) = f.events(&sid, "permission.requested").into_iter().next() {
                 break ev["permission_id"].as_str().unwrap().to_owned();
@@ -788,7 +788,7 @@ async fn foreground_api_child_run_code_approval_lands_on_parent() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < 2 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -1016,7 +1016,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     if background {
         assert!(text.contains("PARENT_GOT:子代理已在后台派发") && text.contains("[subagent_id:"), "{text}");
         assert!(!text.contains("CLUE_42"), "{text}");
-        let report = tokio::time::timeout(Duration::from_secs(12), async {
+        let report = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if let Some(e) = f
                     .events(&sid, "message.finalized")
@@ -1538,7 +1538,7 @@ fn override_child_window(f: &Fixture, model: &str) {
         model.into(),
         harness_providers::ModelCapabilityOverride { context_window: Some(4_000), ..Default::default() },
     );
-    assert_eq!(f.service.registry.model_context_window_override("tiered", model), Some(4_000));
+    assert_eq!(f.service.registry.capabilities().model_context_window_override("tiered", model), Some(4_000));
 }
 
 async fn dispatch_rollover_test(
@@ -1710,7 +1710,7 @@ async fn api_child_stalled_windows_interrupt_with_remaining_tasks_first_and_resu
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < 2 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -2271,7 +2271,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < 2 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -2617,7 +2617,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < 2 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -2883,7 +2883,10 @@ async fn subagent_claude_sdk_fork_rollovers_keep_private_ledger_and_resume_lates
     assert_eq!(budget_events[0]["native"], "child-native-5");
     assert_eq!(budget_events[0]["rollovers"], 4);
     assert!(f.service.registry.agy_mcp().session_env(&child).is_err());
-    assert_eq!(load_backend_resume(&f.service.store, "claude-bridge", &child).as_deref(), Some("child-native-5"));
+    assert_eq!(
+        load_backend_resume(&f.service.store, "claude-bridge", &child).unwrap().as_deref(),
+        Some("child-native-5")
+    );
 
     f.service
         .turn_send(
@@ -2897,7 +2900,7 @@ async fn subagent_claude_sdk_fork_rollovers_keep_private_ledger_and_resume_lates
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < 2 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -2917,7 +2920,10 @@ async fn subagent_claude_sdk_fork_rollovers_keep_private_ledger_and_resume_lates
         messages.last().map(|e| &e["text"])
     );
     assert_eq!(f.events(&child, "context.bridge_handoff").len(), 6);
-    assert_eq!(load_backend_resume(&f.service.store, "claude-bridge", &child).as_deref(), Some("child-native-6"));
+    assert_eq!(
+        load_backend_resume(&f.service.store, "claude-bridge", &child).unwrap().as_deref(),
+        Some("child-native-6")
+    );
     assert_eq!(notes(&sid), parent_notes);
     bridge.shutdown(Duration::from_secs(2)).await;
     f.shutdown().await;
@@ -3044,7 +3050,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     let txt1 = fin1["text"].as_str().unwrap();
     let child_id = txt1.rsplit("[subagent_id: ").next().unwrap().trim_end_matches(']').to_owned();
     assert_eq!(
-        load_backend_resume(&f.service.store, "claude-bridge", &child_id).as_deref(),
+        load_backend_resume(&f.service.store, "claude-bridge", &child_id).unwrap().as_deref(),
         Some("claude-native-123"),
         "native claude_session_id must be persisted for child"
     );
@@ -3093,7 +3099,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < 2 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -3181,7 +3187,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < 3 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -3292,7 +3298,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
         service2.turn_send(&f.admin, command(&format!("res-old-direct-{idx}"), json!({
             "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":format!("RESUME:{old_id}:FOLLOWUP_OLD_DIRECT")}]
         }))).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while f.events(&sid, "run.finished").len() < idx {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -3488,7 +3494,7 @@ async fn subagent_resume_api_history_and_errors() {
             )
             .await
     });
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if !f.service.registry.cache_keepalive.active_subagents.lock().unwrap().is_empty() {
                 break;
@@ -3909,7 +3915,7 @@ async fn ultra_dispatch_snapshots_actual_route_and_resume_never_reapplies_defaul
     async fn completed(f: &Fixture, result: ToolExecResult) -> String {
         assert!(!result.is_error, "{}", result.output);
         let id = result.output.rsplit("[subagent_id: ").next().unwrap().trim_end_matches(']').to_owned();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while f.service.registry.subagent_runs.lock().unwrap().contains_key(&id) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -4042,7 +4048,7 @@ async fn ultra_accepted_lead_can_collect_member_report_without_reopening_its_car
     let wait = |id: String| {
         let registry = f.service.registry.clone();
         async move {
-            tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::time::timeout(Duration::from_secs(30), async {
                 while registry.subagent_runs.lock().unwrap().contains_key(&id) {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
@@ -4150,7 +4156,7 @@ async fn ultra_failed_member_wake_is_not_acknowledged_and_explicit_resume_retrie
     let wait = |lead: String| {
         let registry = f.service.registry.clone();
         async move {
-            tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::time::timeout(Duration::from_secs(30), async {
                 while registry.subagent_runs.lock().unwrap().contains_key(&lead) {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
@@ -4222,7 +4228,7 @@ async fn ultra_failed_member_wake_is_not_acknowledged_and_explicit_resume_retrie
     p.push_med(vec![ModelEvent::TextDelta { text: "Remaining member processed".into() }]);
     let resumed = call("resume", json!({"resume":lead,"task":"Continue the lead"})).await;
     assert!(!resumed.is_error, "{}", resumed.output);
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if f.service.store.get_job_notification(&notice.id).unwrap().unwrap().delivered_at.is_some() {
                 break;

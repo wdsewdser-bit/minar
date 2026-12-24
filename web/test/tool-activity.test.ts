@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import test, { after } from "node:test";
+import test from "node:test";
 import { renderToString } from "solid-js/web";
-import solid from "vite-plugin-solid";
-import { toolEventsForMessage } from "../src/toolTimeline.ts";
+import { getSessionTimelineProjection } from "../src/turnCore.ts";
 import type { DurableEvent } from "../src/types.ts";
-import { createServer } from "./viteServer.ts";
+import { ssrServer } from "./viteServer.ts";
 
 /** 去掉标签后的可见文本，断言不依赖具体 DOM 结构 / Visible text without tags. */
 const text = (html: string) =>
@@ -12,15 +11,13 @@ const text = (html: string) =>
     .replace(/<!--.*?-->/g, "")
     .replace(/<[^>]+>/g, " ")
     .replace(/\s+/g, " ");
-const vite = await createServer({
-  configFile: false,
-  plugins: [solid({ ssr: true })],
-  server: { middlewareMode: true, ws: false, watch: null },
-  optimizeDeps: { noDiscovery: true },
-  appType: "custom",
-});
-after(() => vite.close());
-const { ToolActivity, toolActivity } = await vite.ssrLoadModule("/src/ToolActivity.tsx");
+const { load, openTools } = await ssrServer();
+const { ToolActivity, toolActivity } = await load("/src/ToolActivity.tsx");
+/** The cards of these events after a click on each. */
+const openHtml = (events: { type: string; data: Record<string, unknown> }[]) => {
+  openTools(events);
+  return renderToString(() => ToolActivity({ events }));
+};
 test("native bridge tool lifecycle produces one safe card with output, also on replay", () => {
   const events = [
     { type: "tool.state", data: { call_id: "native-1", name: "bash", state: "running", rationale: "中文命令" } },
@@ -30,7 +27,7 @@ test("native bridge tool lifecycle produces one safe card with output, also on r
     },
   ];
   assert.equal(toolActivity(events).length, 1);
-  const html = renderToString(() => ToolActivity({ events }));
+  const html = openHtml(events);
   assert.match(html, /bash/);
   assert.match(html, /中文输出/);
   assert.match(html, /完成/);
@@ -85,13 +82,15 @@ test("subagent card renders tier, model, automatic tag and separated trigger vs 
   const items = toolActivity(events);
   assert.equal(items.length, 1);
   assert.equal(items[0].model, "claude-sonnet-5-5");
-  const html = renderToString(() => ToolActivity({ events }));
+  const closed = renderToString(() => ToolActivity({ events }));
+  assert(!/<details[^>]*\sopen/.test(closed), "subagent card is collapsed to one line by default");
+  assert.doesNotMatch(closed, /触发原因/);
+  const html = openHtml(events);
   assert.match(html, /subagent-card/);
   assert.match(html, /claude-sonnet-5-5/);
   assert.match(html, /防滑坡/);
   assert.match(html, /触发原因/);
   assert.match(html, /失败原因/);
-  assert(!/<details[^>]*\sopen/.test(html), "subagent card is collapsed to one line by default");
   assert.match(text(html), /派发 med · claude-sonnet-5-5 · 防滑坡 失败/);
   assert.match(html, /class="st st-failed has-rest">失败<\/span>/);
   assert.match(html, /reasoning_extraction/);
@@ -132,7 +131,7 @@ test("subagent.completed event updates card state and separates trigger from con
   const items = toolActivity(events);
   assert.equal(items.length, 1);
   assert.equal(items[0].state, "completed");
-  const html = renderToString(() => ToolActivity({ events }));
+  const html = openHtml(events);
   assert.match(text(html), /派发 med · claude-sonnet-5-5 · 防滑坡 完成/);
   assert.match(html, /class="st st-completed has-rest">完成<\/span>/);
   assert.match(html, /触发原因/);
@@ -205,11 +204,7 @@ test("grep preview is the actual output prefix, not a relevance-selected source 
       },
     ],
   });
-  const html = renderToString(() =>
-    ToolActivity({
-      events: [{ type: "tool.state", data: { call_id: "g", name: "grep", state: "completed", output } }],
-    }),
-  );
+  const html = openHtml([{ type: "tool.state", data: { call_id: "g", name: "grep", state: "completed", output } }]);
   assert.match(html, /settle_timeout_window/);
   assert.match(html, /helper_481/);
   assert(html.indexOf("settle_timeout_window") < html.indexOf("helper_481"));
@@ -223,72 +218,58 @@ test("tool card prefers server display for read/bash/grep and falls back when ab
     start_line: 1,
     end_line: 2,
   });
-  const readWithDisplay = renderToString(() =>
-    ToolActivity({
-      events: [
-        {
-          type: "tool.state",
-          data: {
-            call_id: "r1",
-            name: "read",
-            state: "completed",
-            output: '{"blake3":"raw"}',
-            display: { summary: "src/a.rs · 第 1–2 行", body: "1: from_server\n2: ok", kind: "rust" },
-          },
-        },
-      ],
-    }),
-  );
+  const readWithDisplay = openHtml([
+    {
+      type: "tool.state",
+      data: {
+        call_id: "r1",
+        name: "read",
+        state: "completed",
+        output: '{"blake3":"raw"}',
+        display: { summary: "src/a.rs · 第 1–2 行", body: "1: from_server\n2: ok", kind: "rust" },
+      },
+    },
+  ]);
   assert.match(readWithDisplay, /data-tool-kind="rust"/);
   assert.match(readWithDisplay, /1: from_server/);
   assert(!readWithDisplay.includes("blake3"));
 
-  const readFallback = renderToString(() =>
-    ToolActivity({
-      events: [{ type: "tool.state", data: { call_id: "r2", name: "read", state: "completed", output: readRaw } }],
-    }),
-  );
+  const readFallback = openHtml([
+    { type: "tool.state", data: { call_id: "r2", name: "read", state: "completed", output: readRaw } },
+  ]);
   assert.match(readFallback, /src\/a\.rs · 第 1–2 行/);
   assert.match(readFallback, /1: a/);
   assert(!readFallback.includes("deadbeef"));
 
-  const bashWithDisplay = renderToString(() =>
-    ToolActivity({
-      events: [
-        {
-          type: "tool.state",
-          data: {
-            call_id: "b1",
-            name: "bash",
-            state: "completed",
-            output: '{"job_id":"j1"}',
-            display: { summary: "退出码 0", body: "ok_line", kind: "bash" },
-          },
-        },
-      ],
-    }),
-  );
+  const bashWithDisplay = openHtml([
+    {
+      type: "tool.state",
+      data: {
+        call_id: "b1",
+        name: "bash",
+        state: "completed",
+        output: '{"job_id":"j1"}',
+        display: { summary: "退出码 0", body: "ok_line", kind: "bash" },
+      },
+    },
+  ]);
   assert.match(bashWithDisplay, /data-tool-kind="bash"/);
   assert.match(bashWithDisplay, /退出码 0/);
   assert.match(bashWithDisplay, /ok_line/);
   assert(!bashWithDisplay.includes("job_id"));
 
-  const grepWithDisplay = renderToString(() =>
-    ToolActivity({
-      events: [
-        {
-          type: "tool.state",
-          data: {
-            call_id: "g1",
-            name: "grep",
-            state: "completed",
-            output: '{"rev_short":"9a68979c"}',
-            display: { summary: "命中 1 处", body: "src/a.rs:10\n> 10: fn main()", kind: "grep" },
-          },
-        },
-      ],
-    }),
-  );
+  const grepWithDisplay = openHtml([
+    {
+      type: "tool.state",
+      data: {
+        call_id: "g1",
+        name: "grep",
+        state: "completed",
+        output: '{"rev_short":"9a68979c"}',
+        display: { summary: "命中 1 处", body: "src/a.rs:10\n> 10: fn main()", kind: "grep" },
+      },
+    },
+  ]);
   assert.match(grepWithDisplay, /data-tool-kind="grep"/);
   assert.match(grepWithDisplay, /命中 1 处/);
   assert.match(grepWithDisplay, /10: fn main\(\)/);
@@ -305,10 +286,9 @@ test("no-tool pass turn survives message filtering and renders on live and rever
     e(5, "message.created", { role: "assistant", text: "一句回答" }),
   ];
   for (const source of [events, [...events].reverse()]) {
-    const filtered = toolEventsForMessage(source, "u1");
-    assert.equal(filtered.length, 1);
-    assert.match(text(renderToString(() => ToolActivity({ events: filtered }))), /预取 不需要 · 决策 630ms/);
-    assert.equal(toolEventsForMessage(source, "u2").length, 0);
+    const turns = getSessionTimelineProjection(source).byOwner;
+    assert.match(text(renderToString(() => ToolActivity({ events: turns.get("u1") }))), /预取 不需要 · 决策 630ms/);
+    assert.equal(turns.get("u2"), undefined);
   }
 });
 
@@ -325,12 +305,12 @@ test("automatic tier renders without tools and explicit choice stays quiet", () 
       advice: { reason: "实现、调试或分析" },
     },
   } as DurableEvent;
-  const events = toolEventsForMessage([event], "u");
+  const turns = getSessionTimelineProjection([event]).byOwner;
+  assert.deepEqual([...turns.keys()], ["u"]);
   assert.match(
-    renderToString(() => ToolActivity({ events })),
+    renderToString(() => ToolActivity({ events: turns.get("u") })),
     /自动 · med（实现、调试或分析）/,
   );
-  assert.equal(toolEventsForMessage([event], "other").length, 0);
   assert(
     !renderToString(() =>
       ToolActivity({ events: [{ ...event, data: { ...event.data, reason: "explicit_selection" } }] }),
@@ -355,66 +335,54 @@ test("effort mode renders actual thinking with reason and not a model tier", () 
   );
 });
 test("prefetch card displays Chinese labels for rule(a), rule(b) and net-negative auto-off", () => {
-  const ruleB = renderToString(() =>
-    ToolActivity({
-      events: [
-        {
-          type: "prefetch.completed",
-          data: {
-            input_id: "i-b",
-            action: "skipped",
-            reason_code: "no_source_workset",
-            reason_label: "没有可定位的源码文件",
-          },
-        },
-      ],
-    }),
-  );
+  const ruleB = openHtml([
+    {
+      type: "prefetch.completed",
+      data: {
+        input_id: "i-b",
+        action: "skipped",
+        reason_code: "no_source_workset",
+        reason_label: "没有可定位的源码文件",
+      },
+    },
+  ]);
   assert.match(text(ruleB), /预取 没有可定位的源码文件/);
 
-  const ruleA = renderToString(() =>
-    ToolActivity({
-      events: [
-        {
-          type: "prefetch.completed",
-          data: {
-            input_id: "i-a",
-            action: "prefetch",
-            reason_code: "precise_local",
-            reason_label: "本地精确定位完成",
-            slices: [{ path: "src/worker.rs", start_line: 40, end_line: 44 }],
-          },
-        },
-      ],
-    }),
-  );
+  const ruleA = openHtml([
+    {
+      type: "prefetch.completed",
+      data: {
+        input_id: "i-a",
+        action: "prefetch",
+        reason_code: "precise_local",
+        reason_label: "本地精确定位完成",
+        slices: [{ path: "src/worker.rs", start_line: 40, end_line: 44 }],
+      },
+    },
+  ]);
   assert.match(text(ruleA), /已注入 1 段代码/);
   assert.match(text(ruleA), /本地精确定位完成/);
 
-  const autoOff = renderToString(() =>
-    ToolActivity({
-      events: [
-        {
-          type: "prefetch.auto_off",
-          data: {
-            input_id: "i-ao",
-            reason_code: "net_negative_auto_off",
-            reason_label: "净收益为负，已自动关闭决策 API",
-            reason: "近 3 轮预取净收益为负（覆盖 1 / 重复 2 / 未命中 2，净收益 -3），已自动关闭决策 API 分流",
-          },
-        },
-        {
-          type: "prefetch.completed",
-          data: {
-            input_id: "i-ao",
-            action: "skipped",
-            reason_code: "net_negative_auto_off",
-            reason_label: "净收益为负，已自动关闭决策 API",
-          },
-        },
-      ],
-    }),
-  );
+  const autoOff = openHtml([
+    {
+      type: "prefetch.auto_off",
+      data: {
+        input_id: "i-ao",
+        reason_code: "net_negative_auto_off",
+        reason_label: "净收益为负，已自动关闭决策 API",
+        reason: "近 3 轮预取净收益为负（覆盖 1 / 重复 2 / 未命中 2，净收益 -3），已自动关闭决策 API 分流",
+      },
+    },
+    {
+      type: "prefetch.completed",
+      data: {
+        input_id: "i-ao",
+        action: "skipped",
+        reason_code: "net_negative_auto_off",
+        reason_label: "净收益为负，已自动关闭决策 API",
+      },
+    },
+  ]);
   assert.match(text(autoOff), /净收益为负，已自动关闭决策 API/);
   assert.match(text(autoOff), /净收益 -3/);
 });

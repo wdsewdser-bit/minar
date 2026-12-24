@@ -1,5 +1,6 @@
 import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
-import { formatMessageTime } from "./messageTime.ts";
+import { errorText } from "./lib/errors.ts";
+import { formatTime } from "./lib/format/time.ts";
 import { RunDiagnostics } from "./RunDiagnostics.tsx";
 import type { HarnessRpcClient } from "./rpcCore.ts";
 import {
@@ -36,7 +37,7 @@ function Attempt(props: { row: ReceiptAttempt }) {
         <span>{row().effective_route ? row().effective_route!.model_id : "实际模型未知"}</span>
         <span class="muted"> · {STATUS[row().status]}</span>
         <Show when={row().observed_at_ms != null}>
-          <span class="muted"> · {formatMessageTime(row().observed_at_ms!)}</span>
+          <span class="muted"> · {formatTime(row().observed_at_ms!)}</span>
         </Show>
       </summary>
       <dl>
@@ -96,7 +97,7 @@ export function RunReceiptDialog(props: {
       const reply = await readRunReceipt(props.client, props.sessionId, props.runId);
       if (generation === request) setReceipt(reply);
     } catch (err) {
-      if (generation === request) setError(err instanceof Error ? err.message : String(err));
+      if (generation === request) setError(errorText(err));
     } finally {
       if (generation === request) setBusy(false);
     }

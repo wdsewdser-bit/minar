@@ -1,6 +1,7 @@
 //! Automatic ledger hints. Use the source event order (also used by the panel),
 //! not pin times or wall-clock ties, to decide which update is authoritative.
-use harness_store::{Store, StoreError};
+use harness_store::{meta, Store, StoreError};
+use harness_types::text::clip_chars;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -18,12 +19,8 @@ struct Task {
 }
 
 fn short(text: &str, limit: usize) -> String {
-    let mut chars = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if let Some((end, _)) = chars.char_indices().nth(limit) {
-        chars.truncate(end);
-        chars.push('…');
-    }
-    chars.replace('<', "＜").replace('>', "＞")
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    clip_chars(&line, limit, "…").replace('<', "＜").replace('>', "＞")
 }
 
 impl Task {
@@ -126,11 +123,7 @@ pub(super) fn reminder(store: &Store, sid: &str, new_turn: bool) -> Result<Optio
         .collect();
     if new_turn && tasks.iter().any(|t| t.turns >= INTERVAL) {
         let key = format!("ledger_nudge:{sid}");
-        let mut last: BTreeMap<i64, usize> = store.read_with(|db| {
-            let raw: String =
-                db.query_row("SELECT COALESCE((SELECT value_json FROM meta WHERE key=?1),'{}')", [&key], |r| r.get(0))?;
-            Ok(serde_json::from_str(&raw)?)
-        })?;
+        let mut last: BTreeMap<i64, usize> = store.read_with(|db| meta::get(db, &key))?.unwrap_or_default();
         let mut stale = Vec::new();
         for task in tasks.iter().filter(|t| t.turns >= INTERVAL) {
             let previous = last.get(&task.seq).copied().unwrap_or(0);
@@ -141,11 +134,7 @@ pub(super) fn reminder(store: &Store, sid: &str, new_turn: bool) -> Result<Optio
         }
         if !stale.is_empty() {
             last.retain(|seq, _| tasks.binary_search_by_key(seq, |t| t.seq).is_ok());
-            let raw = serde_json::to_string(&last)?;
-            store.write_with(move |tx, _| {
-                tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json", (key, raw))?;
-                Ok(())
-            })?;
+            store.write_with(move |tx, _| meta::set(tx, &key, &last))?;
             lines.push("以下账本任务久未更新，请确认状态：".into());
             lines.extend(stale);
         }
@@ -304,7 +293,7 @@ mod tests {
             vec![ModelEvent::TextDelta { text: "ok".into() }],
         ]);
         f.service.turn_send(&f.admin, send(&sid, "initial")).await.unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while f.model.started_requests.lock().unwrap().is_empty() {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }

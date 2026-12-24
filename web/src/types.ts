@@ -127,18 +127,6 @@ export interface UsageResult {
   session_usage?: TurnUsageSummary | null;
 }
 export type UltraRole = "main" | "lead" | "one_shot" | "resident" | "review";
-export interface AutoMakefunSettings {
-  enabled: boolean;
-  limit: number;
-  root?: string | null;
-  main_model?: string | null;
-  main_effort?: ThinkingLevel | null;
-  subagent_model?: string | null;
-  subagent_effort?: ThinkingLevel | null;
-  readonly last_skip?: string;
-  readonly effective_root?: string;
-}
-
 export type UltraDefaultTiers = Record<UltraRole, Tier>;
 
 export interface TierBindingTarget {
@@ -250,18 +238,6 @@ export interface LiveBlockDelta {
   rev: string;
   text?: LiveFieldChange;
   reasoning?: LiveFieldChange;
-  thinking_tokens?: number;
-  updated_at_ms?: number;
-}
-
-export interface StreamDelta {
-  reasoning?: string;
-  session_id: string;
-  message_id: string;
-  rev: string;
-  delta?: string;
-  text?: string;
-  role?: string;
   thinking_tokens?: number;
   updated_at_ms?: number;
 }

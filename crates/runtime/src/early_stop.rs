@@ -19,6 +19,16 @@ pub struct EarlyStopDecision {
     pub reason: String,
     pub duration_ms: u64,
 }
+
+impl EarlyStopDecision {
+    pub fn unavailable(reason: impl Into<String>) -> Self {
+        Self { probability: None, reason: reason.into(), duration_ms: 0 }
+    }
+    pub fn should_resume(&self, threshold: f64) -> bool {
+        harness_types::early_stop::passes_probability(self.probability, threshold)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -33,14 +43,5 @@ mod tests {
                 EarlyStopDecision { probability: Some(p), reason: String::new(), duration_ms: 0 }.should_resume(0.9)
             );
         }
-    }
-}
-
-impl EarlyStopDecision {
-    pub fn unavailable(reason: impl Into<String>) -> Self {
-        Self { probability: None, reason: reason.into(), duration_ms: 0 }
-    }
-    pub fn should_resume(&self, threshold: f64) -> bool {
-        harness_types::early_stop::passes_probability(self.probability, threshold)
     }
 }

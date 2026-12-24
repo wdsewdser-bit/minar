@@ -1,27 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToString } from "solid-js/web";
-import solidPlugin from "vite-plugin-solid";
-import { createServer } from "./viteServer.ts";
+import { ssrServer } from "./viteServer.ts";
 
-const vite = await createServer({
-  configFile: false,
-  root: new URL("..", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"),
-  appType: "custom",
-  plugins: [solidPlugin({ ssr: true })],
-  ssr: { noExternal: true },
-  optimizeDeps: { noDiscovery: true },
-  server: { middlewareMode: true, ws: false, watch: null },
-});
+const { load } = await ssrServer();
 
-test.after(async () => {
-  await vite.close();
-});
-
-const { Composer } = (await vite.ssrLoadModule("/src/Composer.tsx")) as typeof import("../src/Composer.tsx");
-const { HarnessRpcClient, sendComposerDraft } = (await vite.ssrLoadModule(
-  "/src/rpcCore.ts",
-)) as typeof import("../src/rpcCore.ts");
+const { Composer } = (await load("/src/Composer.tsx")) as typeof import("../src/Composer.tsx");
+const { HarnessRpcClient, sendComposerDraft } = (await load("/src/rpcCore.ts")) as typeof import("../src/rpcCore.ts");
 
 test("slow receipts only confirm the submitted draft version and attachment keys", async () => {
   const { ComposerDrafts } = await import("../src/composerDraftCore.ts");
@@ -142,10 +127,10 @@ test("sendComposerDraft does not swallow genuine repeat sends after confirmation
   } as unknown as import("../src/rpcCore.ts").HarnessRpcClient;
 
   let cleared = 0;
-  await sendComposerDraft(client, { session_id: "s1", expected_seq: "1", text: "repeat me", delivery: "queue" }, () => {
+  await sendComposerDraft(client, { session_id: "s1", text: "repeat me", delivery: "queue" }, () => {
     cleared++;
   });
-  await sendComposerDraft(client, { session_id: "s1", expected_seq: "2", text: "repeat me", delivery: "queue" }, () => {
+  await sendComposerDraft(client, { session_id: "s1", text: "repeat me", delivery: "queue" }, () => {
     cleared++;
   });
   assert.equal(calls.length, 2);
@@ -199,20 +184,12 @@ test("sendComposerDraft sends distinct command.id per call even if in-flight wit
     await client.connect();
 
     let cleared = 0;
-    const p1 = sendComposerDraft(
-      client,
-      { session_id: "s1", expected_seq: "1", text: "hello", delivery: "queue" },
-      () => {
-        cleared++;
-      },
-    );
-    const p2 = sendComposerDraft(
-      client,
-      { session_id: "s1", expected_seq: "1", text: "hello", delivery: "queue" },
-      () => {
-        cleared++;
-      },
-    );
+    const p1 = sendComposerDraft(client, { session_id: "s1", text: "hello", delivery: "queue" }, () => {
+      cleared++;
+    });
+    const p2 = sendComposerDraft(client, { session_id: "s1", text: "hello", delivery: "queue" }, () => {
+      cleared++;
+    });
 
     const turnReqs = sentFrames.map((s) => JSON.parse(s)).filter((m) => m.method === "turn.send");
     assert.equal(turnReqs.length, 2);
@@ -230,7 +207,7 @@ test("sendComposerDraft sends distinct command.id per call even if in-flight wit
       Promise.race([
         sendComposerDraft(
           client,
-          { session_id: "s1", expected_seq: "2", text: "lost receipt", delivery: "queue" },
+          { session_id: "s1", text: "lost receipt", delivery: "queue" },
           () => {
             cleared++;
           },
@@ -246,7 +223,7 @@ test("sendComposerDraft sends distinct command.id per call even if in-flight wit
     assert.equal(cleared, 2, "late reply must not clear the draft");
     const retry = sendComposerDraft(
       client,
-      { session_id: "s1", expected_seq: "2", text: "lost receipt", delivery: "queue" },
+      { session_id: "s1", text: "lost receipt", delivery: "queue" },
       () => {
         cleared++;
       },
@@ -256,7 +233,7 @@ test("sendComposerDraft sends distinct command.id per call even if in-flight wit
     const retried = JSON.parse(sentFrames.at(-1)!);
     assert.notEqual(retried.id, lost.id);
     assert.equal(retried.params.command.id, lost.params.command.id);
-    assert.equal(retried.params.expected_seq, lost.params.expected_seq);
+    assert.deepEqual(retried.params.content, lost.params.content);
     onMsg?.({ data: JSON.stringify({ id: retried.id, result: { seq: "3" } }) });
     await retry;
     assert.equal(cleared, 3);
@@ -264,13 +241,9 @@ test("sendComposerDraft sends distinct command.id per call even if in-flight wit
     client.disconnect();
   }
   await assert.rejects(
-    sendComposerDraft(
-      client,
-      { session_id: "s1", expected_seq: "2", text: "after disconnect", delivery: "queue" },
-      () => {},
-      undefined,
-      { maxMs: 80 },
-    ),
+    sendComposerDraft(client, { session_id: "s1", text: "after disconnect", delivery: "queue" }, () => {}, undefined, {
+      maxMs: 80,
+    }),
     /WebSocket is not open/,
   );
 });

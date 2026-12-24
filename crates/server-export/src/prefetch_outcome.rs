@@ -31,8 +31,8 @@
 use harness_types::PrefetchedSlice;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// 事件载荷版本；v1 没有该字段，v2 起始终写入。
 /// Payload version; v1 events carry no field, v2 onwards always do.
@@ -196,67 +196,76 @@ pub fn read_tool_call(name: &str, args: &Value) -> Option<ObservedRead> {
     Some(ObservedRead { path: path.to_owned(), start_line: bound("start"), end_line: bound("end") })
 }
 
-/// 本回合的观察缓冲：读取记录与工具入参，运行时与工具执行器共享同一份。
-/// Per-turn observation buffers shared between the runtime and the tool runner.
+/// How many turns keep their observations. A finished turn needs its own until its outcome event
+/// is written, and by then the next turn can already be running.
+const MAX_OBSERVED_RUNS: usize = 4;
+
+/// What one turn read, and what it passed to its tools.
+struct RunObservations {
+    run_id: String,
+    reads: Vec<ObservedRead>,
+    tool_inputs: Vec<String>,
+}
+
+/// Observations of a session's latest turns. The runtime opens a turn, the tool runner records into
+/// the newest one, and whoever settles a turn takes the observations of that turn.
 #[derive(Clone, Default)]
 pub struct TurnObservations {
-    reads: Arc<Mutex<Vec<ObservedRead>>>,
-    tool_inputs: Arc<Mutex<Vec<String>>>,
+    runs: Arc<Mutex<VecDeque<RunObservations>>>,
 }
 
 impl TurnObservations {
-    /// 新回合开始前清空，避免上一回合的观察混入统计。
-    /// Clear before a new turn so stale observations never leak into the stats.
-    pub fn clear(&self) {
-        self.reads.lock().expect("prefetch read log").clear();
-        self.tool_inputs.lock().expect("prefetch tool log").clear();
+    fn runs(&self) -> MutexGuard<'_, VecDeque<RunObservations>> {
+        self.runs.lock().expect("turn observations")
     }
 
-    /// 记录一次成功的读文件调用；非 read / h.read 或 outline 读取在此被忽略。
-    /// Record one successful read call; other tools and outline reads are ignored here.
-    pub fn record_read_tool_call(&self, name: &str, args: &Value) {
-        if let Some(read) = read_tool_call(name, args) {
-            self.reads.lock().expect("prefetch read log").push(read);
+    /// Later records belong to this run. Opening the newest run again keeps what it has.
+    pub fn begin(&self, run_id: &str) {
+        let newest = self.runs().back().is_some_and(|run| run.run_id == run_id);
+        if !newest {
+            self.adopt(run_id, vec![], vec![]);
         }
     }
 
-    /// 记录一次工具调用入参；超长截断、超量丢弃，仅用于标识符命中判定。
-    /// Record one tool call's arguments for identifier matching; truncated and bounded.
+    /// Opens a run that already has observations: the process that started it handed them over.
+    pub fn adopt(&self, run_id: &str, reads: Vec<ObservedRead>, tool_inputs: Vec<String>) {
+        let mut runs = self.runs();
+        runs.retain(|run| run.run_id != run_id);
+        runs.push_back(RunObservations { run_id: run_id.to_owned(), reads, tool_inputs });
+        if runs.len() > MAX_OBSERVED_RUNS {
+            runs.pop_front();
+        }
+    }
+
+    /// Records one successful read call; other tools and outline reads are ignored here.
+    pub fn record_read_tool_call(&self, name: &str, args: &Value) {
+        if let (Some(read), Some(run)) = (read_tool_call(name, args), self.runs().back_mut()) {
+            run.reads.push(read);
+        }
+    }
+
+    /// Records one tool call's arguments for identifier matching; truncated and bounded.
     pub fn record_tool_input(&self, args: &Value) {
         let Ok(text) = serde_json::to_string(args) else {
             return;
         };
-        let mut log = self.tool_inputs.lock().expect("prefetch tool log");
-        if log.len() >= MAX_TOOL_INPUTS {
-            return;
+        if let Some(run) = self.runs().back_mut().filter(|run| run.tool_inputs.len() < MAX_TOOL_INPUTS) {
+            run.tool_inputs.push(text.chars().take(MAX_TOOL_INPUT_CHARS).collect());
         }
-        log.push(text.chars().take(MAX_TOOL_INPUT_CHARS).collect());
     }
 
-    /// 取走本回合的全部观察；取走后缓冲为空。
-    /// Drain this turn's observations; the buffers are empty afterwards.
-    pub fn drain(&self) -> (Vec<ObservedRead>, String) {
-        let reads = std::mem::take(&mut *self.reads.lock().expect("prefetch read log"));
-        let inputs = std::mem::take(&mut *self.tool_inputs.lock().expect("prefetch tool log"));
-        (reads, inputs.join("\n"))
+    /// Removes and returns what a finished run observed.
+    pub fn take(&self, run_id: &str) -> (Vec<ObservedRead>, String) {
+        let mut runs = self.runs();
+        let found = runs.iter().position(|run| run.run_id == run_id).and_then(|at| runs.remove(at));
+        found.map(|run| (run.reads, run.tool_inputs.join("\n"))).unwrap_or_default()
     }
 
-    /// Non-destructive: an aborted swap continues collecting in the original process.
-    pub fn at_fence(&self) -> (Vec<ObservedRead>, Vec<String>) {
-        (
-            self.reads.lock().expect("prefetch read log").clone(),
-            self.tool_inputs.lock().expect("prefetch tool log").clone(),
-        )
-    }
-
-    pub fn adopt(&self, reads: Vec<ObservedRead>, inputs: Vec<String>) {
-        *self.reads.lock().expect("prefetch read log") = reads;
-        *self.tool_inputs.lock().expect("prefetch tool log") = inputs;
-    }
-
-    #[cfg(test)]
-    pub fn recorded_reads(&self) -> Vec<ObservedRead> {
-        self.reads.lock().expect("prefetch read log").clone()
+    /// Copies what a running turn observed so far. An aborted hot switch keeps collecting here.
+    pub fn at_fence(&self, run_id: &str) -> (Vec<ObservedRead>, Vec<String>) {
+        let runs = self.runs();
+        let found = runs.iter().find(|run| run.run_id == run_id);
+        found.map(|run| (run.reads.clone(), run.tool_inputs.clone())).unwrap_or_default()
     }
 }
 
@@ -806,19 +815,20 @@ mod tests {
     #[test]
     fn hot_prefetch_fence_keeps_pre_and_post_swap_observations_once() {
         let old = TurnObservations::default();
+        old.begin("run");
         old.record_read_tool_call("read", &json!({"path":"before.rs"}));
         old.record_tool_input(&json!({"key":"before"}));
-        let (reads, inputs) = old.at_fence();
+        let (reads, inputs) = old.at_fence("run");
         // Candidate can abort before GO: obtaining an opaque snapshot must not drain the old logs.
-        assert_eq!(old.at_fence(), (reads.clone(), inputs.clone()));
+        assert_eq!(old.at_fence("run"), (reads.clone(), inputs.clone()));
         let new = TurnObservations::default();
-        new.adopt(reads, inputs);
+        new.adopt("run", reads, inputs);
         new.record_read_tool_call("read", &json!({"path":"after.rs"}));
         new.record_tool_input(&json!({"key":"after"}));
-        let (all_reads, all_inputs) = new.drain();
+        let (all_reads, all_inputs) = new.take("run");
         assert_eq!(all_reads, vec![read("before.rs", None, None), read("after.rs", None, None)]);
         assert_eq!(all_inputs.lines().collect::<Vec<_>>(), vec![r#"{"key":"before"}"#, r#"{"key":"after"}"#]);
-        assert_eq!(new.drain(), (vec![], String::new()));
+        assert_eq!(new.take("run"), (vec![], String::new()));
     }
 
     #[test]
@@ -1067,15 +1077,34 @@ mod tests {
     #[test]
     fn observations_buffer_records_reads_and_tool_inputs_and_drains_once() {
         let observations = TurnObservations::default();
+        observations.begin("run");
         observations.record_read_tool_call("read", &json!({"path":"a.rs","start":5,"end":6}));
         observations.record_read_tool_call("grep", &json!({"pattern":"x"}));
         observations.record_tool_input(&json!({"path":"a.rs","reason":"inspect"}));
-        let (reads, inputs) = observations.drain();
+        let (reads, inputs) = observations.take("run");
         assert_eq!(reads, vec![read("a.rs", Some(5), Some(6))]);
         assert!(inputs.contains("inspect"));
-        let (reads, inputs) = observations.drain();
+        let (reads, inputs) = observations.take("run");
         assert!(reads.is_empty());
         assert!(inputs.is_empty());
+    }
+
+    #[test]
+    fn a_run_keeps_its_observations_while_the_next_one_records() {
+        let observations = TurnObservations::default();
+        observations.record_read_tool_call("read", &json!({"path":"no-run.rs"}));
+        for run in ["run-1", "run-2"] {
+            observations.begin(run);
+            observations.begin(run);
+            observations.record_read_tool_call("read", &json!({"path":run}));
+            observations.record_tool_input(&json!({"key":run}));
+        }
+        assert_eq!(observations.take("run-1"), (vec![read("run-1", None, None)], r#"{"key":"run-1"}"#.into()));
+        assert_eq!(observations.take("run-2"), (vec![read("run-2", None, None)], r#"{"key":"run-2"}"#.into()));
+        for run in 0..100 {
+            observations.begin(&format!("untracked-{run}"));
+        }
+        assert_eq!(observations.runs().len(), MAX_OBSERVED_RUNS, "runs that nobody settles must not pile up");
     }
 
     #[test]

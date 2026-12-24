@@ -1,69 +1,72 @@
 # Configuration
 
-Settings live in three places:
+You change almost everything on the settings page. Three places hold settings:
 
-- **Settings page**: feature switches, tiers and providers. This is where to change things day to day.
-- **`config.json`** in the Minar home directory (`~/.harness` by default): read when the server starts.
-- **Environment variables**: read when the process that uses them starts. Nothing here is needed for normal use.
+- **Settings page**: feature switches, tiers, providers, automations and more. Stored in the database.
+- **`config.json`** in the Minar home directory (`~/.harness`): read when the server starts.
+- **Environment variables**: read by the process that uses them. You need none of them for normal use, except for API keys on Linux and macOS.
 
 ## Feature switches
 
-Switches are stored in the database, not in `config.json`. A new session copies the machine's
-switches. Saving a machine switch also moves existing sessions along, but only where the session
-still has the previous machine value: a session that was customised keeps its own choice, and a
-subagent keeps what it was dispatched with. Three switches work differently:
+The settings page shows them under `预设` (presets) and in the feature section under `高级` (advanced). The tables below list the name used by the command line
+and the label on the page.
+
+A new session copies the switches of this computer. When you change a switch in the settings, existing sessions follow, unless you gave that session its
+own value. A subagent keeps the switches it was started with. Three switches work differently:
 
 - `enable_browser` is fixed when a session is created.
-- `enable_mistake_notes` and `enable_turn_quota` have one value for the whole machine.
+- `enable_mistake_notes` and `enable_turn_quota` have one value for the whole computer.
 
-The columns are the three presets. `ultra_saver` is the default.
+The columns show the three presets: `ultra_saver` (`节省上下文`, the default), `balanced` (`均衡模式`) and `vanilla_classic` (`原生经典模式`).
 
 | Switch | ultra_saver | balanced | vanilla_classic | What it does |
 |---|---|---|---|---|
-| `tool_surface_mode` | compact_2 | classic_tools | classic_tools | `compact_2` gives the model `run_code` and a few control tools; `classic_tools` lists every tool |
-| `enable_skeletal_handoff` | on | on | off | Compress old history and continue in a new window when the context fills up |
-| `enable_claude_in_turn_handoff` | on | on | on | Let a long Claude turn change windows between two tool calls. Needs `enable_skeletal_handoff` |
-| `handoff_soft_remind_percent` | empty | empty | empty | When to start asking for a handoff, 10 to 95. Empty means 75 on Claude and 65 elsewhere |
-| `handoff_force_percent` | empty | empty | empty | The upper handoff line, 15 to 99 and above the soft one. Empty means 90 on Claude and 75 elsewhere |
-| `image_ttl_turns` | 3 | 3 | 3 | Turns an unpinned image survives when the window changes |
-| `enable_rewind_squash` | on | on | off | Fold the attempts between two checkpoints of a finished task into a summary |
-| `enable_rationale` | on | off | off | Leave the thinking of finished turns out of later requests |
-| `enable_thinking_tail_strip` | on | on | off | Strip old thinking from the end of the transcript while the session is idle |
-| `enable_inline_notes` | on | on | off | Store `<note>` marks in a reply in the ledger |
-| `enable_silent_preflight` | on | on | off | Check the syntax of files after a batch of writes |
-| `enable_tier2_preflight` | off | off | off | Also compile or type-check after a batch. Needs `enable_silent_preflight` |
-| `enable_bash_compress` | on | on | off | Fold long output of commands that exit with 0. The full text stays available |
-| `enable_browser` | on | on | on | Offer the built-in browser |
-| `enable_chat_image_preview` | on | on | on | Show screenshots and images in the chat. Display only |
-| `enable_subagents` | on | on | on | Allow subagents and teams. Can also be set for one session |
-| `enable_anti_slump` | on | on | off | Help the low tier when it keeps hitting the same error |
-| `anti_slump_mode` | subagent | subagent | subagent | How to help: `subagent` asks a stronger model, `borrow` raises the tier for a while |
-| `soft_gate` | on | off | off | Remind the model when it repeats itself without progress |
-| `enable_prefetch` | off | off | off | Look up likely source files before the model answers |
-| `enable_turn_quota` | on | on | on | Record how much subscription quota each turn used |
-| `agy_resident` | on | on | off | Keep one AGY process running between turns. Falls back to single runs |
-| `agy_gateway` | off | off | off | Send AGY through the local Gemini gateway. Errors are reported, with no fallback to the CLI |
+| `tool_surface_mode`<br>`工具面模式` | compact_2 | classic_tools | classic_tools | `compact_2` gives the model `run_code` and a few control tools; `classic_tools` lists every tool |
+| `enable_skeletal_handoff`<br>`长对话自动换窗与历史压缩` | on | on | off | Compress old history and continue in a new window when the context fills up |
+| `enable_claude_in_turn_handoff`<br>`Claude 回合内自动换窗` | on | on | on | Let a long Claude turn change windows between two tool calls. Needs `enable_skeletal_handoff` |
+| `handoff_soft_remind_percent`<br>`换窗软提醒阈值（%）` | empty | empty | empty | When to start asking for a handoff, 10 to 95. Empty means 75 on Claude and 65 elsewhere |
+| `handoff_force_percent`<br>`自动换窗阈值（%）` | empty | empty | empty | The upper handoff line, 15 to 99 and above the soft one. Empty means 90 on Claude and 75 elsewhere |
+| `image_ttl_turns`<br>`历史图片跨窗留存轮数` | 3 | 3 | 3 | Turns an unpinned image survives when the window changes |
+| `enable_rewind_squash`<br>`检查点回退与中间步骤折叠` | on | on | off | Fold the attempts between two checkpoints of a finished task into a summary |
+| `enable_rationale`<br>`回合结束后清掉旧的思考内容` | on | off | off | Leave the thinking of finished turns out of later requests |
+| `enable_thinking_tail_strip`<br>`空闲边界剥离尾部历史思考` | on | on | off | Strip old thinking from the end of the transcript while the session is idle |
+| `enable_inline_notes`<br>`正文要点自动记入账本` | on | on | off | Store `<note>` marks in a reply in the ledger |
+| `enable_silent_preflight`<br>`文件写入静默语法预检` | on | on | off | Check the syntax of files after a batch of writes |
+| `enable_tier2_preflight`<br>`二层编译与类型静默预检` | off | off | off | Also compile or type-check after a batch. Needs `enable_silent_preflight` |
+| `enable_bash_compress`<br>`成功命令长输出自动折叠` | on | on | off | Fold long output of commands that exit with 0. The full text stays available |
+| `enable_browser`<br>`内置浏览器工具` | on | on | on | Offer the built-in browser |
+| `enable_chat_image_preview`<br>`聊天内图片与截图预览` | on | on | on | Show screenshots and images in the chat. Display only |
+| `enable_subagents`<br>`允许派发子代理与团队协作` | on | on | on | Allow subagents and teams. Can also be set for one session |
+| `enable_anti_slump`<br>`轻量档防滑坡保护` | on | on | off | Help the low tier when it keeps hitting the same error |
+| `anti_slump_mode`<br>`防滑坡接手方式` | subagent | subagent | subagent | How to help: `subagent` asks a stronger model, `borrow` raises the tier for a while |
+| `soft_gate`<br>`无进展循环软提醒` | on | off | off | Remind the model when it repeats itself without progress |
+| `enable_prefetch`<br>`回答前源码切片预取` | off | off | off | Look up likely source files before the model answers |
+| `enable_turn_quota`<br>`按回合记录订阅额度变化` | on | on | on | Record how much subscription quota each turn used |
+| `agy_resident`<br>`AGY 后台常驻交互进程` | on | on | off | Keep one AGY process running between turns. Falls back to single runs |
+| `agy_gateway`<br>`AGY 本地 Gemini 原生网关` | off | off | off | Send AGY through the local Gemini gateway. Errors are reported, with no fallback to the CLI |
 
-Experiments, off in every preset:
+Experiments. They are off in every preset:
 
 | Switch | What it does |
 |---|---|
-| `enable_mistake_notes` | Write a short note when the model fixes its own tool error, and carry it into new windows. Needs `enable_skeletal_handoff` |
-| `targeted_verify` | Offer a tool that runs chosen pytest cases and compares them with a baseline |
-| `trace_bundling` | Attach the source around the failing lines when output contains a stack trace |
-| `proof_carrying_patch` | Reject a passing test result as evidence once the files it covered have changed |
-| `receipt_facts` | Add the changed files and what was verified to supported command results |
-| `compact_edit_ack` | Shorter receipts for file writes. Took more turns in our benchmark, with no better score |
-| `object_object_hint` | Point out repeated `[object Object]` in script output. No gain in our benchmark |
-| `edit_by_string` | Let `h.edit` find its target by unique text, without line numbers or a revision |
+| `enable_mistake_notes`<br>`自动记错笔记` | Write a short note when the model fixes its own tool error, and carry it into new windows. Needs `enable_skeletal_handoff` |
+| `targeted_verify`<br>`写后定向测试验证工具` | Offer a tool that runs chosen pytest cases and compares them with a baseline |
+| `trace_bundling`<br>`失败堆栈源码上下文抽取` | Attach the source around the failing lines when output contains a stack trace |
+| `proof_carrying_patch`<br>`补丁与验证证据版本绑定` | Reject a passing test result as evidence once the files it covered have changed |
+| `receipt_facts`<br>`工具执行事实摘要投影` | Add the changed files and what was verified to supported command results |
+| `compact_edit_ack`<br>`精简文件写入回执` | Shorter receipts for file writes. Took more turns in our benchmark, with no better score |
+| `object_object_hint`<br>`脚本对象序列化提示` | Point out repeated `[object Object]` in script output. No gain in our benchmark |
+| `edit_by_string`<br>`按唯一原文匹配编辑` | Let `h.edit` find its target by unique text, without line numbers or a revision |
 
 ## `config.json`
+
+The settings page writes the providers into this file. Edit the other fields by hand and restart the server. Without the file Minar uses its defaults.
 
 | Field | What it does |
 |---|---|
 | `providers` | Providers, and the name of the environment variable that holds each key. Edit them in Settings |
 | `tiers` | The model behind each tier on first start. Settings stores later changes in the database, so this copy can be out of date |
-| `decision_api` | Optional small model for prefetch ranking, automatic tiers and the early-stop check. See ARCHITECTURE.md |
+| `decision_api` | The optional small model behind [automatic tiers and prefetch](features.md#automatic-tier). Edit it in Settings |
 | `model_overrides` | Context window, output limit and price per provider and model, when the catalog is wrong |
 | `agy_context_windows` | Context window per AGY model |
 | `agy_gateway_url` | Address of the AGY gateway. Wins over the variables below |
@@ -71,7 +74,27 @@ Experiments, off in every preset:
 | `web_dist` | Folder of the web build to serve |
 | `background_on_session_end` | What happens to background processes when their session is closed: `keep` (default), `stop` or `stop_after_ttl` |
 
+### Defaults on first start
+
+| Provider | Protocol | Key |
+|---|---|---|
+| `claude-bridge` | Claude, through the SDK | sign-in of Claude Code |
+| `agy` | AGY, through its CLI | sign-in of the AGY CLI |
+| `deepseek` | DeepSeek API | `HARNESS_KEY_DEEPSEEK` |
+
+| Tier | Model | Thinking effort |
+|---|---|---|
+| `low` | `claude-haiku-5-5` | off |
+| `med` | `claude-sonnet-5-5`, fallback `gemini-4-hydrogen` on AGY | medium, fallback high |
+| `high` | `claude-opus-5-5` | high |
+| `xhigh` | `claude-opus-5-5` | xhigh |
+
+If you use other providers, choose their models under `模型与档位` (models and tiers) before you start.
+
 ## Environment variables
+
+Set them before the program starts. For a service, set them in its unit or start script: a variable in your own terminal does not reach a server that is
+already running. Every API provider also reads the variable that you name in its settings.
 
 ### Paths and addresses
 
@@ -85,6 +108,7 @@ Experiments, off in every preset:
 | `HARNESS_NODE_BIN` | `node` on `PATH` | Node for `run_code` and the Claude bridge |
 | `HARNESS_RUN_CODE_RUNNER` | the bundled runner | Another `run_code` runner script. It must exist |
 | `HARNESS_AGY_BIN` | found automatically | AGY executable |
+| `CLAUDE_EXE` | found automatically | Claude executable |
 
 ### Claude
 
@@ -98,7 +122,7 @@ Experiments, off in every preset:
 | `HARNESS_CLAUDE_HANDOFF_COOLDOWN_REQUESTS` | 30 | Another handoff is possible after this many requests. 0 turns the wait off |
 | `HARNESS_CLAUDE_HANDOFF_COOLDOWN_TOKENS` | 60000 | Or after the context has grown by this many tokens, whichever comes first |
 | `HARNESS_CLAUDE_HANDOFF_COST_HINT_TOKENS` | 0 (off) | Experiment: mention the cost of a large context from this size on |
-| `HARNESS_CLAUDE_ECONOMIC_HANDOFF` | off | See [Claude window policy](claude-window-policy.md) |
+| `HARNESS_CLAUDE_ECONOMIC_HANDOFF` | off | Experiment: decide by cost when to change the window. See [Window design](development/window-design.md) |
 
 ### Time limits
 
@@ -125,12 +149,27 @@ Minar starts the gateway itself and sets most of these. They matter when it is r
 | `AGY_GW_TLS_KEY`, `AGY_GW_TLS_CERT` | `tls` in the state folder | Certificate files |
 | `AGY_GW_IDLE_TIMEOUT_MS` | 315000 | Give up on a stream that sends nothing for this long |
 
+### Deployment on Windows
+
+The scripts described in [Deploying on Windows](operations/deploy-windows.md) read these. An option of the script wins over the variable.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `HARNESS_RELEASE_ROOT` | `releases` in the home directory | Where releases are built and kept |
+| `HARNESS_DEPLOY_BACKUP_ROOT` | `backups` in the home directory | Database copies made before an update |
+| `HARNESS_DEPLOY_KEEP_BACKUPS` | the `-Keep` option | How many of these copies to keep, 1 to 10000 |
+| `HARNESS_LAN_ADDRESS` | | Private addresses the deployed server also listens on, separated by commas |
+| `CARGO_TARGET_DIR` | `.cargo-target` in the release root | Build output |
+| `HARNESS_TMP_ROOT` | `tmp` in the home directory | Folder for disposable files that `disk-check.ps1` measures. `-Clean` empties it |
+| `HARNESS_RUNS_ROOT` | `runs` in the home directory | Folder that `disk-check.ps1` measures |
+
 ### Troubleshooting and builds
 
 | Variable | What it does |
 |---|---|
-| `HARNESS_OPENAI_STABLE_DEVELOPER_PREFIX` | Set to 0 to turn off the [stable developer prefix](responses-stable-prefix.md), which is on by default |
+| `HARNESS_OPENAI_STABLE_DEVELOPER_PREFIX` | Set to 0 to put the [standing instructions](channels.md#openai-standing-instructions) back into the `instructions` field |
 | `HARNESS_CLAUDE_EVENT_TRACE` | File to append the type and size of every Claude event to, without any content |
+| `HARNESS_DEV_TARGET` | Server that the web development server talks to. Default: `http://127.0.0.1:8787` |
 | `HARNESS_BUILD_COMMIT_OVERRIDE` | Commit recorded in the binary at build time |
 
 Other `HARNESS_*` variables (`HARNESS_MCP_ENDPOINT`, `HARNESS_MCP_TOKEN`, `HARNESS_CLAUDE_CHANNEL`,

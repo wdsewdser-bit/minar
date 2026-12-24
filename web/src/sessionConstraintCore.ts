@@ -1,3 +1,4 @@
+import { compareSeq } from "./lib/seq.ts";
 export const CONSTRAINT_MAX_BYTES = 1200;
 
 export interface SessionConstraint {
@@ -52,7 +53,7 @@ export function readConstraintView(value: unknown): ConstraintView | undefined {
     typeof at_ms !== "number" ||
     !Number.isFinite(at_ms) ||
     at_ms <= 0 ||
-    BigInt(sourceSeq) > BigInt(value.view_revision)
+    compareSeq(sourceSeq, value.view_revision) > 0
   )
     return;
   return {
