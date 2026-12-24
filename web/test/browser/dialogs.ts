@@ -66,5 +66,52 @@ test("nested layers of a page", { timeout: SCENARIO_MS }, async (t) => {
       );
       assert.equal(await layers(), 0);
     });
+
+    const dialogText = () => evaluate("document.querySelector('[role=dialog]')?.innerText ?? ''");
+    const layersGone = () => until(() => evaluate("!history.state?.minarModal"), "the entries of the layers are gone");
+
+    await t.test("a dialog that is still being downloaded says so, and gives way to the real one", async () => {
+      await tab.reload();
+      await evaluate("usage.focus()");
+      assert.equal(await evaluate("usage.click(), document.querySelector('[role=dialog]')"), null, "no flash");
+      await until(async () => /正在加载用量明细/.test(await dialogText()), "the dialog that waits");
+      await evaluate("download.finish()");
+      await until(async () => (await focused()) === "copy", "the focus moves into the real dialog");
+      assert.equal(await layers(), 1);
+      await keyboard.press("Escape");
+      assert.equal(await layers(), 0);
+      assert.equal(await focused(), "usage", "the focus returns to the button that opened the first dialog");
+      await layersGone();
+
+      assert.ok(await evaluate("usage.click(), document.querySelector('[role=dialog] #copy') !== null"), "kept");
+      await keyboard.press("Escape");
+      await layersGone();
+    });
+
+    await t.test("a dialog can be closed while it is being downloaded, and does not come back", async () => {
+      await tab.reload();
+      await open("usage", 1);
+      await keyboard.press("Escape");
+      assert.equal(await layers(), 0);
+      assert.equal(await focused(), "usage");
+      await evaluate("download.finish()");
+      assert.equal(await layers(), 0);
+      await layersGone();
+    });
+
+    await t.test("a dialog whose download failed can be tried again", async () => {
+      await tab.reload();
+      await open("usage", 1);
+      await evaluate("download.fail()");
+      await until(async () => /用量明细没有加载出来.*offline/s.test(await dialogText()), "the reason");
+      await evaluate(
+        "[...document.querySelectorAll('[role=dialog] button')].find((b) => b.innerText === '重试').click()",
+      );
+      await evaluate("download.finish()");
+      await until(async () => (await focused()) === "copy", "the real dialog");
+      await keyboard.press("Escape");
+      assert.equal(await focused(), "usage");
+      await layersGone();
+    });
   });
 });

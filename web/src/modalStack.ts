@@ -99,9 +99,19 @@ function onFocus(event: FocusEvent) {
   }
 }
 
+/** The layer closed last in this step: the focus was in it, or is nowhere because its elements are gone. */
+let replaced: Entry | undefined;
+
+/** Where the focus returns to: a layer that opens in place of another one takes over what that one had noted. */
+function focusOrigin() {
+  const active = document.activeElement as HTMLElement | null;
+  const lost = !active || active === document.body || replaced?.root()?.contains(active);
+  return replaced && lost ? replaced.previous : active;
+}
+
 export function registerModal(options: ModalOptions) {
   if (typeof document === "undefined") return { isTop: () => false, dispose: () => {} };
-  const entry: Entry = { ...options, previous: document.activeElement as HTMLElement | null };
+  const entry: Entry = { ...options, previous: focusOrigin() };
   if (!stack.length) {
     document.addEventListener("keydown", onKey);
     document.addEventListener("focusin", onFocus, true);
@@ -132,7 +142,9 @@ export function registerModal(options: ModalOptions) {
       }
       if (!wasTop) return;
       const next = top();
+      replaced = entry;
       queueMicrotask(() => {
+        if (replaced === entry) replaced = undefined;
         if (top() !== next) return;
         const previous = entry.previous;
         const nextRoot = next?.root();

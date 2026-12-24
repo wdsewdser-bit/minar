@@ -1,11 +1,26 @@
 import { createSignal, Show } from "solid-js";
 import { render } from "solid-js/web";
+import { createLazyPage, LazyDialog } from "../../src/LazyPage.tsx";
 import { Dialog, Sheet } from "../../src/ui.tsx";
 import "../../src/styles.css";
 
 // A sheet over a page, and a dialog over the sheet.
 const [sheet, setSheet] = createSignal(false);
 const [dialog, setDialog] = createSignal(false);
+
+// A dialog whose code arrives when the test says so.
+declare global {
+  interface Window {
+    download: { finish: () => void; fail: () => void };
+  }
+}
+const [receipt, setReceipt] = createSignal(false);
+const receiptPage = createLazyPage(
+  () =>
+    new Promise<{ Receipt: typeof Dialog }>((resolve, reject) => {
+      window.download = { finish: () => resolve({ Receipt: Dialog }), fail: () => reject(new Error("offline")) };
+    }),
+);
 
 render(
   () => (
@@ -34,6 +49,20 @@ render(
             确认
           </button>
         </Dialog>
+      </Show>
+      <button type="button" id="usage" onClick={() => setReceipt(true)}>
+        用量
+      </button>
+      <Show when={receipt()}>
+        <LazyDialog name="用量明细" page={receiptPage} onClose={() => setReceipt(false)}>
+          {({ Receipt }) => (
+            <Receipt title="用量明细" onClose={() => setReceipt(false)}>
+              <button type="button" id="copy">
+                复制
+              </button>
+            </Receipt>
+          )}
+        </LazyDialog>
       </Show>
     </>
   ),
