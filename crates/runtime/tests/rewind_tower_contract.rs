@@ -32,6 +32,8 @@ use tokio_util::sync::CancellationToken;
 mod request_bytes;
 #[path = "cases/rewind_squash_cost.rs"]
 mod rewind_squash_cost;
+#[path = "cases/turn_window.rs"]
+mod turn_window;
 
 // cpA -> cpB -> both(cpA) -> both(cpB) 必须在副作用前拒绝 / Reject an undone forward file branch before any side effects.
 #[tokio::test]

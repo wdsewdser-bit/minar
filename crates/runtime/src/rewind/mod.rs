@@ -42,11 +42,13 @@ mod recovery_journal;
 mod replay;
 mod revert;
 mod turn_commit;
+mod turn_window;
 
 use file_restore::{apply_prepared_file_restores, compensate_restored_files, prepare_file_restores};
 use recovery_journal::{
     clear_rewind_intent, persist_rewind_intent, rewind_intent_key, REWIND_COMPLETE, REWIND_PENDING,
 };
+use turn_window::{load_spec, WindowRefs};
 use tx_helpers::{
     build_context_spec_payload, is_reparse_or_symlink, query_file_changes_after_cut, resolve_target_from_store,
     write_external_blob_file, REWIND_FILE_SOURCES,

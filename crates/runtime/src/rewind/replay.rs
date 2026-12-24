@@ -142,19 +142,17 @@ pub fn reconstruct_session_context_up_to(
                     "data": rec.payload_json,
                 }))
             {
-                if let Some(bytes) = store.get_blob(&context_hash)? {
-                    if let Ok(spec) = serde_json::from_slice::<ContextSpecPayload>(&bytes) {
-                        if !spec.active_messages.is_empty()
-                            || !events[..idx].iter().any(|e| {
-                                matches!(
-                                    e.event_type.as_str(),
-                                    "message.finalized" | "checkpoint.sealed" | "context.activated"
-                                )
-                            })
-                        {
-                            baseline = Some((idx, spec, false));
-                            break;
-                        }
+                if let Some(spec) = load_spec(store, &context_hash)? {
+                    if !spec.active_messages.is_empty()
+                        || !events[..idx].iter().any(|e| {
+                            matches!(
+                                e.event_type.as_str(),
+                                "message.finalized" | "checkpoint.sealed" | "context.activated"
+                            )
+                        })
+                    {
+                        baseline = Some((idx, spec, false));
+                        break;
                     }
                 }
             }
@@ -171,11 +169,9 @@ pub fn reconstruct_session_context_up_to(
                         | ContextActivationReason::Revert
                         | ContextActivationReason::RewindSquash
                 ) {
-                    if let Some(bytes) = store.get_blob(&context_spec_ref.blake3)? {
-                        if let Ok(spec) = serde_json::from_slice::<ContextSpecPayload>(&bytes) {
-                            baseline = Some((idx, spec, true));
-                            break;
-                        }
+                    if let Some(spec) = load_spec(store, &context_spec_ref.blake3)? {
+                        baseline = Some((idx, spec, true));
+                        break;
                     }
                 }
             }
@@ -393,10 +389,8 @@ pub fn reconstruct_session_context_up_to(
                 } else {
                     let spec_opt = if at_baseline {
                         baseline_spec.take().map(|(s, _)| s)
-                    } else if let Some(bytes) = store.get_blob(&context_spec_ref.blake3)? {
-                        serde_json::from_slice::<ContextSpecPayload>(&bytes).ok()
                     } else {
-                        None
+                        load_spec(store, &context_spec_ref.blake3)?
                     };
                     if let Some(spec) = spec_opt {
                         if matches!(
@@ -443,10 +437,8 @@ pub fn reconstruct_session_context_up_to(
                 if !before_baseline {
                     let spec_opt = if at_baseline {
                         baseline_spec.take().map(|(s, _)| s)
-                    } else if let Some(bytes) = store.get_blob(&context_hash)? {
-                        serde_json::from_slice::<ContextSpecPayload>(&bytes).ok()
                     } else {
-                        None
+                        load_spec(store, &context_hash)?
                     };
                     if let Some(spec) = spec_opt {
                         if let Some(ts) = spec.last_cache_activity_ms {

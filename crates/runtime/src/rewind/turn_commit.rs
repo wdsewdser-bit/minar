@@ -267,7 +267,8 @@ pub(crate) fn persist_turn_commit_with_notifications(
     let last_canonical_input_usage = req.last_canonical_input_usage;
     let epoch_no = req.tower_state.epoch_no;
     let mut messages = req.messages.clone();
-    let prior_messages = req.prior_window_messages.clone();
+    let mut existing_seqs: BTreeSet<u64> = req.prior_window_messages.iter().map(|m| m.seq).collect();
+    let mut window = WindowRefs::of(store, &sid, &req.prior_window_messages)?;
     let mut notes = req.extracted_notes.clone();
     let mut tower_state = req.tower_state.clone();
     // 订阅桥接仅保存已观察的工具闭合锚点 / Only observed tool-closed subscription anchors are persisted.
@@ -323,7 +324,6 @@ pub(crate) fn persist_turn_commit_with_notifications(
             // Pre-compute tentative seq -> SQLite-assigned stream.last_seq mapping (never remapping prior
             // window seqs or already-persisted session event seqs) so `evidence_seq` pointing to a tentative
             // in-turn message seq resolves to its real SQLite seq without hijacking existing event seqs.
-            let mut existing_seqs: BTreeSet<u64> = prior_messages.iter().map(|m| m.seq).collect();
             if !notes.is_empty() || messages.iter().any(|m| !m.extracted_notes.is_empty()) {
                 existing_seqs.extend(harness_store::part_compaction::session_seqs(
                     tx,
@@ -477,22 +477,15 @@ pub(crate) fn persist_turn_commit_with_notifications(
                 events_out.push((next_seq, ev));
             }
 
-            // 写入 CheckpointSealed + ContextSpecPayload（含完整窗口历史，保证重启/回退精确恢复）。
-            let mut full_window = prior_messages;
-            for msg in &messages {
-                if let Some(existing) = full_window.iter_mut().find(|m| m.id == msg.id) {
-                    *existing = msg.clone();
-                } else {
-                    full_window.push(msg.clone());
-                }
-            }
+            // The checkpoint keeps the exact window, so that a restart or a revert restores it.
+            window.add_stored(&events_out);
             let effective_tx_start = mark_tx_start_cp_id
                 .clone()
                 .or_else(|| if is_tx_start { Some(cp_id.clone()) } else { None });
             let spec = build_context_spec_payload(
                 &tower_state,
                 ContextActivationReason::Initial,
-                full_window,
+                Vec::new(),
                 None,
                 Some(next_seq),
                 Some(max_gseq),
@@ -500,7 +493,7 @@ pub(crate) fn persist_turn_commit_with_notifications(
                 last_cache_activity_ms,
                 last_canonical_input_usage,
             );
-            let spec_bytes = serde_json::to_vec(&spec)?;
+            let spec_bytes = window.spec_bytes(&spec)?;
             let spec_ref = insert_blob_in_tx!(
                 tx,
                 tx_root_dir,
@@ -552,6 +545,7 @@ pub(crate) fn persist_turn_commit_with_notifications(
                     now_ms,
                 ),
             )?;
+            window.store_missing(tx, tx_root_dir, &cp_id, now_ms)?;
 
             tx.execute(
                 "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
