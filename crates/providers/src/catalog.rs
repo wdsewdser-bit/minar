@@ -182,7 +182,7 @@ impl ProviderConfig {
             stable_developer_prefix: enabled
                 && self.kind == "responses"
                 && self.id != "chatgpt"
-                && crate::responses::is_official_responses_endpoint(&self.base_url),
+                && crate::endpoint::is_openai_api(&self.base_url),
             extra_body: self.extra_body_set(),
             ..ResponsesConfig::default()
         }
@@ -234,16 +234,13 @@ pub fn assemble_with_images(
     }
 }
 
+/// Where a provider lists its models.
 pub fn models_url(p: &ProviderConfig) -> String {
-    if p.kind == "anthropic" {
-        return crate::anthropic::endpoint(&p.base_url, "models");
+    if p.kind == "deepseek" {
+        let base = p.base_url.trim_end_matches('/');
+        return format!("{}/models", base.strip_suffix("/chat/completions").unwrap_or(base));
     }
-    let base = p.base_url.trim_end_matches('/');
-    if p.kind == "deepseek" || base.ends_with("/v1") {
-        format!("{base}/models")
-    } else {
-        format!("{base}/v1/models")
-    }
+    crate::resolve_v1_endpoint(&p.base_url, "models")
 }
 
 const CLI_PROBE_TIMEOUT: &str = "CLI 检测超时，请检查安装和登录 / CLI check timed out; check installation and login";
@@ -1221,19 +1218,22 @@ mod tests {
         }
     }
     #[test]
-    fn discovery_paths_and_agy_single_source() {
-        let mut p = ProviderConfig {
-            id: "x".into(),
-            kind: "responses".into(),
-            base_url: "https://example.test/provider/v1/".into(),
-            api_key_env: "X".into(),
-            models: vec![],
-            ..Default::default()
-        };
-        assert_eq!(models_url(&p), "https://example.test/provider/v1/models");
-        p.kind = "deepseek".into();
-        p.base_url = "https://api.deepseek.com".into();
-        assert_eq!(models_url(&p), "https://api.deepseek.com/models");
+    fn models_are_listed_beside_the_endpoint_of_a_provider() {
+        for (kind, base_url, expected) in [
+            ("responses", "https://example.test/provider/v1/", "https://example.test/provider/v1/models"),
+            ("responses", "https://example.test/provider/v1/responses", "https://example.test/provider/v1/models"),
+            ("chat", "https://example.test/v1/chat/completions", "https://example.test/v1/models"),
+            ("anthropic", "https://example.test/v1/messages", "https://example.test/v1/models"),
+            ("deepseek", "https://api.deepseek.com", "https://api.deepseek.com/models"),
+            ("deepseek", "https://api.deepseek.com/v1/", "https://api.deepseek.com/v1/models"),
+            ("deepseek", "https://api.deepseek.com/chat/completions", "https://api.deepseek.com/models"),
+        ] {
+            let provider = ProviderConfig { kind: kind.into(), base_url: base_url.into(), ..Default::default() };
+            assert_eq!(models_url(&provider), expected, "{kind} at {base_url}");
+        }
+    }
+    #[test]
+    fn a_level_suffix_of_an_agy_model_follows_the_thinking_level() {
         assert_eq!(agy_model("gemini-4-hydrogen-medium", harness_types::ThinkingLevel::High), "gemini-4-hydrogen-high");
     }
     #[test]

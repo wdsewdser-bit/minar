@@ -13,7 +13,7 @@ use std::future::ready;
 use harness_types::backend::StableDeveloperPrefix;
 use harness_types::{
     Block, CallId, Message, ModelEvent, NativeItem, PreparedRequest, ProviderError, QuotaBucketId, RequestCapabilities,
-    Role, StopClass, TokenUsage, UsageBillingProfile, WireRequest,
+    Role, StopClass, TokenUsage, WireRequest,
 };
 use serde_json::{json, Map, Value};
 use tokio_util::sync::CancellationToken;
@@ -22,6 +22,7 @@ use crate::capabilities::{
     resolve_openai_reasoning_effort, CapabilityTable, OpenAiReasoningMode, ProviderThinkingMode,
     DEFAULT_NATIVE_CACHE_TTL_SECS,
 };
+use crate::endpoint::is_openai_api;
 use crate::keeper_http::NativeDecoderSpec;
 use crate::native::{bearer_headers, required_key, NativeProtocol, NativeProvider, NativeRequest, PayloadContext};
 use crate::optional_part::OptionalPart;
@@ -29,10 +30,7 @@ use crate::stream::{
     classify_inband_error, labelled_error_message, ClientOptions, HttpRequestSpec, HttpTimeoutConfig, RetryPolicy,
     SseEvent, SseEventDecoder,
 };
-use crate::{
-    active_turn_start_index, direct_usage_billing_profile, extract_tool_definitions, resolve_v1_endpoint, BoxFuture,
-    ImageResolver,
-};
+use crate::{extract_tool_definitions, prefetched_text, resolve_v1_endpoint, BoxFuture, ImageResolver};
 
 /// OpenAI Responses API 适配器配置（自定义 `Debug` 脱敏 `api_key`，SEC1）。
 /// Configuration for `ResponsesProvider` (custom `Debug` redacts `api_key`, SEC1).
@@ -85,11 +83,6 @@ impl Default for ResponsesConfig {
     }
 }
 
-pub(crate) fn is_official_responses_endpoint(base_url: &str) -> bool {
-    reqwest::Url::parse(&resolve_v1_endpoint(base_url, "responses"))
-        .is_ok_and(|url| url.as_str() == "https://api.openai.com/v1/responses")
-}
-
 impl ResponsesConfig {
     pub(crate) fn capabilities(&self) -> RequestCapabilities {
         let mut caps = RequestCapabilities::native_api(self.cache_ttl_secs);
@@ -103,7 +96,7 @@ impl ResponsesConfig {
     }
 
     fn stable_prefix_enabled(&self) -> bool {
-        self.stable_developer_prefix && is_official_responses_endpoint(&self.base_url)
+        self.stable_developer_prefix && is_openai_api(&self.base_url)
     }
 
     /// An opted-in first-party payload must not leave this endpoint via a redirect.
@@ -167,8 +160,7 @@ impl NativeProtocol for OpenAiResponses {
             let spec = HttpRequestSpec { url, headers: bearer_headers(key), body };
             let decoder = NativeDecoderSpec::Responses {
                 quota_bucket_id: bucket.0,
-                read_openai_cache_writes: direct_usage_billing_profile("responses", &config.base_url)
-                    == UsageBillingProfile::OpenAiApi,
+                read_openai_cache_writes: is_openai_api(&config.base_url),
             };
             NativeRequest {
                 timeouts: config.http_timeouts,
@@ -387,7 +379,7 @@ fn convert_responses_messages(
     image_resolver: Option<&dyn ImageResolver>,
 ) -> Result<Vec<Value>, ProviderError> {
     let mut items = Vec::new();
-    let running_turn = active_turn_start_index(&req.messages);
+    let running_turn = Message::active_user_turn_start(&req.messages);
 
     for (index, msg) in req.messages.iter().enumerate() {
         match msg.role {
@@ -403,12 +395,8 @@ fn convert_responses_messages(
                             content.push(crate::tool_images::responses_image(image_resolver, blob)?);
                         }
                         Block::PrefetchedContext { slices } => {
-                            for slice in slices {
-                                content.push(json!({
-                                    "type": "input_text",
-                                    "text": format!("[prefetch {}:{}..{} @ {}]\n{}", slice.path, slice.start_line, slice.end_line, slice.rev_short, slice.verbatim_lines),
-                                }));
-                            }
+                            let texts = slices.iter().map(prefetched_text);
+                            content.extend(texts.map(|text| json!({ "type": "input_text", "text": text })));
                         }
                         Block::SystemSquash { summary, .. } => {
                             content.push(json!({ "type": "input_text", "text": summary }));

@@ -8,7 +8,7 @@ use harness_types::{BlobRef, Block, CallId, Message, NativeItem, Provenance, Pro
 use serde_json::{json, Map, Value};
 
 use super::{GEMINI_CONTENT_PART_KIND, GEMINI_NATIVE_BACKEND};
-use crate::{resolve_image_base64, ImageResolver};
+use crate::{prefetched_text, resolve_image_base64, ImageResolver};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct HistoryConversionStats {
@@ -234,14 +234,9 @@ impl HistoryBuilder<'_> {
             match block {
                 Block::Text { text } => parts.push(json!({ "text": text })),
                 Block::Image { blob, .. } => parts.push(self.inline_image(blob)?),
-                Block::PrefetchedContext { slices } => parts.extend(slices.iter().map(|slice| {
-                    json!({
-                        "text": format!(
-                            "[prefetch {}:{}..{} @ {}]\n{}",
-                            slice.path, slice.start_line, slice.end_line, slice.rev_short, slice.verbatim_lines
-                        ),
-                    })
-                })),
+                Block::PrefetchedContext { slices } => {
+                    parts.extend(slices.iter().map(|slice| json!({ "text": prefetched_text(slice) })));
+                }
                 Block::SystemSquash { summary, .. } => parts.push(json!({ "text": summary })),
                 Block::HarnessNote { source, text } => {
                     parts.push(json!({ "text": harness_types::format_harness_note(source, text) }));

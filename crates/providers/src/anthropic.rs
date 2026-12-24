@@ -30,24 +30,9 @@ use crate::stream::{
     SseEvent, SseEventDecoder,
 };
 use crate::{
-    active_turn_start_index, extract_tool_definitions, resolve_image_base64, BoxFuture, ImageResolver, RequestBody,
+    extract_tool_definitions, prefetched_text, resolve_image_base64, resolve_v1_endpoint, BoxFuture, ImageResolver,
+    RequestBody,
 };
-
-/// Normalize a service root, a version root, or a full Anthropic endpoint.
-pub(crate) fn endpoint(base_url: &str, resource: &str) -> String {
-    let base_url = base_url.trim();
-    let (base, suffix) = base_url.split_at(base_url.find(['?', '#']).unwrap_or(base_url.len()));
-    let base = base.trim_end_matches('/');
-    let path = base.split_once("://").map_or(base, |(_, rest)| rest.find('/').map_or("", |start| &rest[start..]));
-    if path.ends_with("/v1/messages") || path.ends_with("/v1/models") {
-        let (version_root, _) = base.rsplit_once('/').expect("endpoint has resource");
-        format!("{version_root}/{resource}{suffix}")
-    } else if path.ends_with("/v1") {
-        format!("{base}/{resource}{suffix}")
-    } else {
-        format!("{base}/v1/{resource}{suffix}")
-    }
-}
 
 /// Anthropic 允许的最大 `cache_control` 断点数 / Maximum Anthropic `cache_control` breakpoints.
 pub const MAX_ANTHROPIC_CACHE_BREAKPOINTS: usize = 4;
@@ -160,7 +145,7 @@ impl NativeProtocol for AnthropicMessages {
         let config = &self.config;
         let request = config.headers(&wire.payload).map(|headers| {
             let spec = HttpRequestSpec {
-                url: endpoint(&config.base_url, "messages"),
+                url: resolve_v1_endpoint(&config.base_url, "messages"),
                 headers,
                 body: RequestBody::new(&wire.payload),
             };
@@ -275,7 +260,7 @@ pub fn build_anthropic_payload_with_options(
         })
         .collect();
 
-    let active_turn_start = active_turn_start_index(&req.messages);
+    let active_turn_start = Message::active_user_turn_start(&req.messages);
     let vision = table.supports_vision(req.provider_id.as_str(), "anthropic", &req.model_id);
     let mut wire_messages = convert_anthropic_messages(
         &req.messages,
@@ -471,12 +456,8 @@ fn convert_anthropic_messages(
                     }));
                 }
                 Block::PrefetchedContext { slices } => {
-                    for slice in slices {
-                        blocks_out.push(json!({
-                            "type": "text",
-                            "text": format!("[prefetch {}:{}..{} @ {}]\n{}", slice.path, slice.start_line, slice.end_line, slice.rev_short, slice.verbatim_lines),
-                        }));
-                    }
+                    let texts = slices.iter().map(prefetched_text);
+                    blocks_out.extend(texts.map(|text| json!({ "type": "text", "text": text })));
                 }
                 Block::SystemSquash { summary, .. } => {
                     blocks_out.push(json!({ "type": "text", "text": summary }));

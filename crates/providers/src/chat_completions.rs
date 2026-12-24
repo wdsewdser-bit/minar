@@ -29,7 +29,7 @@ use crate::stream::{
     classify_inband_error, labelled_error_message, ClientOptions, HttpRequestSpec, HttpTimeoutConfig, RetryPolicy,
     SseEvent, SseEventDecoder,
 };
-use crate::{extract_tool_definitions, resolve_v1_endpoint, tool_images, BoxFuture, ImageResolver};
+use crate::{extract_tool_definitions, prefetched_text, resolve_v1_endpoint, tool_images, BoxFuture, ImageResolver};
 
 /// Chat Completions 适配器方言 / Dialect for OpenAI-compatible Chat Completions adapters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -462,12 +462,8 @@ fn chat_user_content(
                 parts.push(tool_images::chat_image(image_resolver, blob)?);
             }
             Block::PrefetchedContext { slices } => {
-                for slice in slices {
-                    parts.push(json!({
-                        "type": "text",
-                        "text": format!("[prefetch {}:{}..{} @ {}]\n{}", slice.path, slice.start_line, slice.end_line, slice.rev_short, slice.verbatim_lines),
-                    }));
-                }
+                let texts = slices.iter().map(prefetched_text);
+                parts.extend(texts.map(|text| json!({ "type": "text", "text": text })));
             }
             Block::SystemSquash { summary, .. } => parts.push(json!({ "type": "text", "text": summary })),
             Block::HarnessNote { source, text } => {
