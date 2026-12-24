@@ -14,6 +14,9 @@ pub mod chatgpt;
 pub mod claude_bridge;
 pub mod decision;
 pub mod extra_body;
+#[cfg(test)]
+#[path = "../../cli/tests/support/free_port.rs"]
+mod free_port;
 pub mod gemini_native;
 pub mod keeper_http;
 pub mod prefetch_cost;
@@ -21,7 +24,6 @@ pub(crate) mod process_job;
 mod response_observation;
 pub mod responses;
 pub mod stream;
-/// Shared with the integration tests.
 #[cfg(test)]
 #[path = "../tests/it/support/temp_dir.rs"]
 mod temp_dir;
