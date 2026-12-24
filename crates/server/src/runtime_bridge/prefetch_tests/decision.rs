@@ -190,8 +190,6 @@ readline.createInterface({{input:process.stdin}}).on('line',line=>{{
                 recent_text_turns: vec![],
                 recent_tool_outputs: vec![],
                 user_text: "inspect source.rs".into(),
-                screenshots: vec![],
-                main_supports_vision: true,
             },
         )
         .await;
@@ -447,8 +445,6 @@ async fn rule_a_explicit_file_path_skips_decision_api_and_locates_locally() {
                     recent_text_turns: vec![],
                     recent_tool_outputs: vec![],
                     user_text: "请看 src/worker.rs:40-44 为什么报错".into(),
-                    screenshots: vec![],
-                    main_supports_vision: false,
                 },
             )
             .await;
@@ -500,8 +496,6 @@ async fn rule_b_empty_candidates_skips_decision_api_and_records_reason_code() {
                 recent_text_turns: vec![],
                 recent_tool_outputs: vec![],
                 user_text: "解释一下为什么这样设计".into(),
-                screenshots: vec![],
-                main_supports_vision: false,
             },
         )
         .await;
@@ -594,8 +588,6 @@ async fn net_negative_outcomes_auto_disable_decision_api_and_can_reenable() {
                         recent_text_turns: vec![],
                         recent_tool_outputs: vec![],
                         user_text: "trace helper behavior".into(),
-                        screenshots: vec![],
-                        main_supports_vision: false,
                     },
                 )
                 .await;
