@@ -13,6 +13,7 @@ import { applyPreset, buildTierSetParams, detectPreset, updateTierBinding } from
 import { reduceState } from "../src/state/reducer.ts";
 import { backendNotices, backgroundJobsFromEvents, createInitialState } from "../src/state/selectors.ts";
 import type { DurableEvent, InitializeResult } from "../src/types.ts";
+import { orderedEvent } from "./helpers/events.ts";
 import { type FakeSocket, fakeSockets } from "./helpers/fakeSocket.ts";
 
 test("stop retries a lost HTTP reply with the same run-bound command, without a socket", async () => {
@@ -33,28 +34,15 @@ test("stop retries a lost HTTP reply with the same run-bound command, without a 
   assert.ok(sent.command.id);
 });
 
-function makeEvent(gseq: string, seq: string, type: string, data: Record<string, unknown>): DurableEvent {
-  return {
-    event_id: `evt-${gseq}`,
-    stream_id: "sess-1",
-    seq,
-    gseq,
-    type,
-    event_version: 1,
-    at_ms: 1794614400000,
-    data,
-  };
-}
-
 test("1. reducer deduplicates events, sorts by BigInt gseq, and transitions live block to finalized", () => {
   let state = createInitialState();
 
   // Out-of-order events, including > 2^53 gseq
-  const e2 = makeEvent("9007199254740995", "2", "message.started", {
+  const e2 = orderedEvent("9007199254740995", "2", "message.started", {
     message_id: "msg-1",
     role: "assistant",
   });
-  const e1 = makeEvent("9007199254740993", "1", "session.created", {
+  const e1 = orderedEvent("9007199254740993", "1", "session.created", {
     title: "Test Session",
     baseline_tier: "med",
     active_tier: "med",
@@ -83,7 +71,7 @@ test("1. reducer deduplicates events, sorts by BigInt gseq, and transitions live
   assert.equal(state.sessions["sess-1"].liveBlocks["msg-1"].text, "Hello World");
 
   // message.finalized removes live block and appends finalized message
-  const e3 = makeEvent("9007199254740996", "3", "message.finalized", {
+  const e3 = orderedEvent("9007199254740996", "3", "message.finalized", {
     message_id: "msg-1",
     role: "assistant",
     content_ref: "blake3-abc",
@@ -106,7 +94,7 @@ test("2. chunked baseline merges in chunk_index order only after complete=true A
     cut_gseq: "10",
     chunk_index: "1",
     complete: true,
-    timeline: [makeEvent("10", "2", "session.changed", { patch: { title: "Updated" } })],
+    timeline: [orderedEvent("10", "2", "session.changed", { patch: { title: "Updated" } })],
     live_blocks: [{ session_id: "sess-1", message_id: "m-live", rev: "4", text: "streaming..." }],
   });
   assert.equal(assembler.isReady(), false);
@@ -121,7 +109,7 @@ test("2. chunked baseline merges in chunk_index order only after complete=true A
     cut_gseq: "10",
     chunk_index: "0",
     complete: false,
-    timeline: [makeEvent("5", "1", "session.created", { title: "Init", baseline_tier: "low", active_tier: "low" })],
+    timeline: [orderedEvent("5", "1", "session.created", { title: "Init", baseline_tier: "low", active_tier: "low" })],
     live_blocks: [],
   });
   assert.equal(assembler.isReady(), true);
@@ -281,7 +269,7 @@ test("3. reconnect uses resume with cursor and recovers live blocks via stream.s
   ws2.receive({
     jsonrpc: "2.0",
     method: "event",
-    params: makeEvent("13", "1", "run.finished", { run_id: "previous" }),
+    params: orderedEvent("13", "1", "run.finished", { run_id: "previous" }),
   });
   const beforeDelta = notifications.length;
   const delta = {
@@ -527,7 +515,8 @@ async function connectedClient(
 }
 
 test("compact replay restores final bodies and preserves timeline, jobs, ledger, quota and revert UI", () => {
-  const row = (n: number, type: string, data: Record<string, unknown>) => makeEvent(String(n), String(n), type, data);
+  const row = (n: number, type: string, data: Record<string, unknown>) =>
+    orderedEvent(String(n), String(n), type, data);
   const reasoning = "中文🦀".repeat(40);
   const text = "same durable text ".repeat(20);
   const context = {
@@ -658,7 +647,7 @@ test("first baseline reconnect keeps its durable chunk and commits exactly once"
       ...cut,
       chunk_index: "0",
       complete: false,
-      timeline: [makeEvent("10", "1", "input.enqueued", { input_id: "a" })],
+      timeline: [orderedEvent("10", "1", "input.enqueued", { input_id: "a" })],
       live_blocks: [],
       baseline_checkpoint: "opaque",
     },
@@ -693,7 +682,7 @@ test("first baseline reconnect keeps its durable chunk and commits exactly once"
       ...cut,
       chunk_index: "1",
       complete: true,
-      timeline: [makeEvent("20", "2", "message.finalized", { message_id: "b" })],
+      timeline: [orderedEvent("20", "2", "message.finalized", { message_id: "b" })],
       live_blocks: [],
     },
   });
@@ -704,10 +693,10 @@ test("first baseline reconnect keeps its durable chunk and commits exactly once"
 });
 
 test("older pages use a fixed exclusive bound and merge around live events without duplicates", async () => {
-  const old = makeEvent("1", "1", "input.enqueued", { input_id: "old", text: "old" });
-  const meta = makeEvent("2", "2", "session.changed", { patch: { title: "kept" } });
-  const recent = makeEvent("9", "9", "input.enqueued", { input_id: "recent", text: "recent" });
-  const live = makeEvent("10", "10", "input.enqueued", { input_id: "live", text: "live" });
+  const old = orderedEvent("1", "1", "input.enqueued", { input_id: "old", text: "old" });
+  const meta = orderedEvent("2", "2", "session.changed", { patch: { title: "kept" } });
+  const recent = orderedEvent("9", "9", "input.enqueued", { input_id: "recent", text: "recent" });
+  const live = orderedEvent("10", "10", "input.enqueued", { input_id: "live", text: "live" });
   const requests: Record<string, unknown>[] = [];
   const client = new HarnessRpcClient({ url: "ws://localhost" });
   client.handleRawMessage(
@@ -780,7 +769,7 @@ test("7. duplicate chunk is idempotent and missing middle chunk keeps isReady fa
     cut_gseq: "20",
     chunk_index: "0",
     complete: false,
-    timeline: [makeEvent("10", "1", "session.created", { title: "A" })],
+    timeline: [orderedEvent("10", "1", "session.created", { title: "A" })],
     live_blocks: [],
   };
   const c2 = {
@@ -788,7 +777,7 @@ test("7. duplicate chunk is idempotent and missing middle chunk keeps isReady fa
     cut_gseq: "20",
     chunk_index: "2",
     complete: true,
-    timeline: [makeEvent("20", "3", "session.changed", { patch: { title: "C" } })],
+    timeline: [orderedEvent("20", "3", "session.changed", { patch: { title: "C" } })],
     live_blocks: [],
   };
 
@@ -807,7 +796,7 @@ test("7. duplicate chunk is idempotent and missing middle chunk keeps isReady fa
     cut_gseq: "20",
     chunk_index: "1",
     complete: false,
-    timeline: [makeEvent("15", "2", "session.changed", { patch: { title: "B" } })],
+    timeline: [orderedEvent("15", "2", "session.changed", { patch: { title: "B" } })],
     live_blocks: [],
   });
   assert.equal(assembler.isReady(), true);
@@ -888,7 +877,7 @@ test("11. disconnect mid-resume does not advance appliedCursor", async () => {
   ws.receive({
     jsonrpc: "2.0",
     method: "event",
-    params: makeEvent("12", "2", "session.changed", { patch: { title: "Mid" } }),
+    params: orderedEvent("12", "2", "session.changed", { patch: { title: "Mid" } }),
   });
   // Disconnect before subscription.synced
   ws.close(1006, "dropped");
@@ -897,10 +886,10 @@ test("11. disconnect mid-resume does not advance appliedCursor", async () => {
   client.disconnect();
 });
 
-const turn = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
-const reply = (ws: FakeSocket, index: number, result: unknown) =>
+const nextTurn = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+const answer = (ws: FakeSocket, index: number, result: unknown) =>
   ws.receive({ jsonrpc: "2.0", id: JSON.parse(ws.sent[index]).id, result });
-const method = (ws: FakeSocket, index: number) => JSON.parse(ws.sent[index]).method;
+const requestMethod = (ws: FakeSocket, index: number) => JSON.parse(ws.sent[index]).method;
 function syncBaseline(ws: FakeSocket, key: string) {
   ws.receive({
     jsonrpc: "2.0",
@@ -958,8 +947,8 @@ test("bootstrap and automatic reconnect replay the chosen timeline before a slow
   });
   const initialize = (ws: FakeSocket) => {
     ws.open();
-    assert.equal(method(ws, 0), "initialize");
-    reply(ws, 0, { log_epoch: "epoch-1", capabilities: {} });
+    assert.equal(requestMethod(ws, 0), "initialize");
+    answer(ws, 0, { log_epoch: "epoch-1", capabilities: {} });
   };
   const replay = async (ws: FakeSocket, id: string | null) => {
     assert.deepEqual(
@@ -967,7 +956,7 @@ test("bootstrap and automatic reconnect replay the chosen timeline before a slow
       ["initialize", "session.list", "provider.list", "tier.list"],
     );
     assert.deepEqual(JSON.parse(ws.sent[1]).params, { limit: 500 });
-    reply(ws, 1, {
+    answer(ws, 1, {
       items: [
         { session_id: "archived", archived: true },
         { session_id: "other" },
@@ -975,19 +964,19 @@ test("bootstrap and automatic reconnect replay the chosen timeline before a slow
         { session_id: "legacy-archived", state: "archived" },
       ],
     });
-    await turn();
+    await nextTurn();
     assert.equal(applied, 4, "directory is applied without waiting for either catalog reply");
     const sub = JSON.parse(ws.sent[4]);
     assert.equal(sub.method, "event.subscribe");
     assert.deepEqual(sub.params, { session_ids: id ? [id] : [], include_global: true, mode: "baseline" });
-    reply(ws, 4, { subscription_key: id ?? "global", mode: "baseline", cut_gseq: "12" });
+    answer(ws, 4, { subscription_key: id ?? "global", mode: "baseline", cut_gseq: "12" });
     syncBaseline(ws, id ?? "global");
   };
   const catalog = async (ws: FakeSocket) => {
     assert.equal(catalogSettled, false);
-    reply(ws, 3, { tiers: [], available_models: [] });
-    reply(ws, 2, { items: [] });
-    await turn();
+    answer(ws, 3, { tiers: [], available_models: [] });
+    answer(ws, 2, { items: [] });
+    await nextTurn();
     assert.equal(applied, 7);
     assert.equal(catalogSettled, true);
   };
@@ -1006,10 +995,10 @@ test("bootstrap and automatic reconnect replay the chosen timeline before a slow
     applied = 0;
     catalogSettled = false;
     ws.close(1006, "link lost");
-    await turn();
+    await nextTurn();
     const next = sockets[1];
     initialize(next);
-    await turn();
+    await nextTurn();
     await replay(next, null);
     await reconnect;
     await catalog(next);
@@ -1032,11 +1021,11 @@ test("superseded parallel catalog replies cannot overwrite newer provider and ti
   try {
     const older = refreshProviderCatalog(client, targets);
     const newer = refreshProviderCatalog(client, targets);
-    reply(ws, 3, { items: [{ provider_id: "new provider" }] });
-    reply(ws, 4, { tiers: [], available_models: [{ model_id: "new model" }] });
+    answer(ws, 3, { items: [{ provider_id: "new provider" }] });
+    answer(ws, 4, { tiers: [], available_models: [{ model_id: "new model" }] });
     await newer;
-    reply(ws, 1, { items: [{ provider_id: "old provider" }] });
-    reply(ws, 2, { tiers: [], available_models: [{ model_id: "old model" }] });
+    answer(ws, 1, { items: [{ provider_id: "old provider" }] });
+    answer(ws, 2, { tiers: [], available_models: [{ model_id: "old model" }] });
     await older;
     assert.deepEqual(received, ["new provider", "new model"]);
   } finally {
@@ -1048,16 +1037,16 @@ test("switching timelines waits for synced and replaces the subscription, coales
   const { client, ws } = await connectedClient();
   try {
     const pending = client.setTimelineSession("first");
-    await turn();
-    reply(ws, 1, { subscription_key: "first", mode: "baseline", cut_gseq: "12" });
+    await nextTurn();
+    answer(ws, 1, { subscription_key: "first", mode: "baseline", cut_gseq: "12" });
     client.setTimelineSession("skipped");
     client.setTimelineSession("last");
-    await turn();
+    await nextTurn();
     assert.equal(ws.sent.length, 2, "acceptance is not the replay barrier");
     syncBaseline(ws, "first");
-    await turn();
+    await nextTurn();
     assert.deepEqual(JSON.parse(ws.sent[2]).params.session_ids, ["last"]);
-    reply(ws, 2, { subscription_key: "last", mode: "baseline", cut_gseq: "12" });
+    answer(ws, 2, { subscription_key: "last", mode: "baseline", cut_gseq: "12" });
     syncBaseline(ws, "last");
     await pending;
   } finally {
@@ -1069,16 +1058,16 @@ test("an overlap repair waits for the current barrier, then requests the same ti
   const { client, ws } = await connectedClient();
   try {
     const pending = client.setTimelineSession("s");
-    await turn();
-    reply(ws, 1, { subscription_key: "s", mode: "baseline", cut_gseq: "12" });
+    await nextTurn();
+    answer(ws, 1, { subscription_key: "s", mode: "baseline", cut_gseq: "12" });
     assert.equal(client.rebaselineTimeline(), pending);
     assert.equal(client.rebaselineTimeline(), pending);
-    await turn();
+    await nextTurn();
     assert.equal(ws.sent.length, 2);
     syncBaseline(ws, "s");
-    await turn();
+    await nextTurn();
     assert.deepEqual(JSON.parse(ws.sent[2]).params, { session_ids: ["s"], include_global: true, mode: "baseline" });
-    reply(ws, 2, { subscription_key: "s", mode: "baseline", cut_gseq: "12" });
+    answer(ws, 2, { subscription_key: "s", mode: "baseline", cut_gseq: "12" });
     syncBaseline(ws, "s");
     await pending;
   } finally {
@@ -1096,31 +1085,31 @@ test("child session history loads newest window first, then prepends older windo
     });
     const probe = JSON.parse(ws.sent[1]);
     assert.deepEqual(probe.params, { session_id: "child", after_seq: "0", limit: 1, bounded: true });
-    reply(ws, 1, { events: [makeEvent("1", "1", "session.created", {})], through_seq: "5", next_cursor: "1" });
-    await turn();
+    answer(ws, 1, { events: [orderedEvent("1", "1", "session.created", {})], through_seq: "5", next_cursor: "1" });
+    await nextTurn();
     const newest = JSON.parse(ws.sent[2]).params;
     assert.equal(newest.after_seq, "3");
     assert.equal(newest.before_seq, "6");
-    reply(ws, 2, {
-      events: [makeEvent("4", "4", "session.changed", {}), makeEvent("5", "5", "session.changed", {})],
+    answer(ws, 2, {
+      events: [orderedEvent("4", "4", "session.changed", {}), orderedEvent("5", "5", "session.changed", {})],
       through_seq: "5",
       next_cursor: null,
     });
-    await turn();
+    await nextTurn();
     assert.deepEqual(pages, [["4", "5"]]);
     const older = JSON.parse(ws.sent[3]).params;
     assert.equal(older.after_seq, "1");
     assert.equal(older.before_seq, "4");
-    reply(ws, 3, {
-      events: [makeEvent("2", "2", "session.changed", {}), makeEvent("3", "3", "session.changed", {})],
+    answer(ws, 3, {
+      events: [orderedEvent("2", "2", "session.changed", {}), orderedEvent("3", "3", "session.changed", {})],
       through_seq: "5",
       next_cursor: null,
     });
-    await turn();
+    await nextTurn();
     const oldest = JSON.parse(ws.sent[4]).params;
     assert.equal(oldest.after_seq, "0");
     assert.equal(oldest.before_seq, "2");
-    reply(ws, 4, { events: [makeEvent("1", "1", "session.created", {})], through_seq: "5", next_cursor: null });
+    answer(ws, 4, { events: [orderedEvent("1", "1", "session.created", {})], through_seq: "5", next_cursor: null });
     const all = await reading;
     assert.deepEqual(
       all.map((e) => e.seq),
@@ -1141,26 +1130,30 @@ test("child view history sends view:child, keeps a small first window and widens
     const reading = readSessionEventsNewestFirst(client, "child", () => true, { view: "child" });
     const probe = JSON.parse(ws.sent[1]);
     assert.equal(probe.params.view, undefined);
-    reply(ws, 1, { events: [], through_seq: "12000", next_cursor: "1" });
-    await turn();
+    answer(ws, 1, { events: [], through_seq: "12000", next_cursor: "1" });
+    await nextTurn();
     const newest = JSON.parse(ws.sent[2]).params;
     assert.equal(newest.view, "child");
     assert.equal(newest.after_seq, "11500");
     assert.equal(newest.before_seq, "12001");
-    reply(ws, 2, { events: [makeEvent("11990", "11990", "tool.state", {})], through_seq: "12000", next_cursor: null });
-    await turn();
+    answer(ws, 2, {
+      events: [orderedEvent("11990", "11990", "tool.state", {})],
+      through_seq: "12000",
+      next_cursor: null,
+    });
+    await nextTurn();
     const older = JSON.parse(ws.sent[3]).params;
     assert.equal(older.view, "child");
     assert.equal(older.after_seq, "6500");
     assert.equal(older.before_seq, "11501");
-    reply(ws, 3, { events: [], through_seq: "12000", next_cursor: null });
-    await turn();
+    answer(ws, 3, { events: [], through_seq: "12000", next_cursor: null });
+    await nextTurn();
     const third = JSON.parse(ws.sent[4]).params;
     assert.equal(third.after_seq, "1500");
     assert.equal(third.before_seq, "6501");
-    reply(ws, 4, { events: [], through_seq: "12000", next_cursor: null });
-    await turn();
-    reply(ws, 5, { events: [makeEvent("1", "1", "session.created", {})], through_seq: "12000", next_cursor: null });
+    answer(ws, 4, { events: [], through_seq: "12000", next_cursor: null });
+    await nextTurn();
+    answer(ws, 5, { events: [orderedEvent("1", "1", "session.created", {})], through_seq: "12000", next_cursor: null });
     const all = await reading;
     assert.deepEqual(
       all.map((e) => e.seq),
@@ -1186,14 +1179,14 @@ test("opening an archive pages read-only history without sending a subscription"
     const first = JSON.parse(ws.sent[1]);
     assert.equal(first.method, "session.events");
     assert.deepEqual(first.params, { session_id: "archived", after_seq: "0", limit: 100, bounded: true });
-    reply(ws, 1, { events: [makeEvent("1", "1", "session.created", {})], through_seq: "2", next_cursor: "1" });
-    await turn();
+    answer(ws, 1, { events: [orderedEvent("1", "1", "session.created", {})], through_seq: "2", next_cursor: "1" });
+    await nextTurn();
     assert.equal(history.length, 0);
     const next = JSON.parse(ws.sent[2]);
     assert.equal(next.method, "session.events");
     assert.equal(next.params.after_seq, "1");
     assert.equal(next.params.before_seq, "3");
-    reply(ws, 2, { events: [makeEvent("2", "2", "session.changed", {})], through_seq: "2", next_cursor: null });
+    answer(ws, 2, { events: [orderedEvent("2", "2", "session.changed", {})], through_seq: "2", next_cursor: null });
     await reading;
     assert.deepEqual(
       history.map((event) => event.seq),
@@ -1215,8 +1208,8 @@ test("bootstrap keeps a global-only subscription if session.list is unsupported 
         applyDirectory: () => {},
         activeSession: () => "archive",
       });
-      reply(ws, 2, { items: [] });
-      reply(ws, 3, { tiers: [], available_models: [] });
+      answer(ws, 2, { items: [] });
+      answer(ws, 3, { tiers: [], available_models: [] });
       if (unsupported) {
         ws.receive({
           jsonrpc: "2.0",
@@ -1227,10 +1220,10 @@ test("bootstrap keeps a global-only subscription if session.list is unsupported 
             data: { code_name: "CAPABILITY_UNSUPPORTED" },
           },
         });
-      } else reply(ws, 1, { items: [{ session_id: "archive", archived: true }] });
-      await turn();
+      } else answer(ws, 1, { items: [{ session_id: "archive", archived: true }] });
+      await nextTurn();
       assert.deepEqual(JSON.parse(ws.sent[4]).params.session_ids, []);
-      reply(ws, 4, { subscription_key: "global", mode: "baseline", cut_gseq: "12" });
+      answer(ws, 4, { subscription_key: "global", mode: "baseline", cut_gseq: "12" });
       syncBaseline(ws, "global");
       assert.deepEqual(await boot, { count: unsupported ? 0 : 1, listSupported: !unsupported });
     } finally {
@@ -1312,11 +1305,11 @@ test("15. concurrent clicks on once/always/reject for same permission send only 
 
 test("W17 backend warnings and whitelist loss stay user-visible after reconnect", () => {
   const events = [
-    makeEvent("1", "1", "provider.warning", {
+    orderedEvent("1", "1", "provider.warning", {
       code: "AGY_QUOTA_LOW",
       message: "AGY_QUOTA_LOW: quota nearly exhausted",
     }),
-    makeEvent("2", "2", "run.finished", {
+    orderedEvent("2", "2", "run.finished", {
       status: "failed",
       reason: "[REWIND_WHITELIST_LOST] explicit caller decision required",
     }),
@@ -1337,11 +1330,11 @@ test("W17 backend warnings and whitelist loss stay user-visible after reconnect"
 
 test("W17 r1 squash then revert restores retained messages online and on reconnect", () => {
   const events = [
-    makeEvent("1", "1", "message.finalized", { message_id: "u1", role: "user", text: "original question" }),
-    makeEvent("2", "2", "message.finalized", { message_id: "a1", role: "assistant", text: "original answer" }),
-    makeEvent("3", "3", "message.finalized", { message_id: "summary", role: "system", text: "squashed" }),
-    makeEvent("4", "4", "context.activated", { active_message_ids: ["summary"] }),
-    makeEvent("5", "5", "context.activated", { active_message_ids: ["u1", "a1"] }),
+    orderedEvent("1", "1", "message.finalized", { message_id: "u1", role: "user", text: "original question" }),
+    orderedEvent("2", "2", "message.finalized", { message_id: "a1", role: "assistant", text: "original answer" }),
+    orderedEvent("3", "3", "message.finalized", { message_id: "summary", role: "system", text: "squashed" }),
+    orderedEvent("4", "4", "context.activated", { active_message_ids: ["summary"] }),
+    orderedEvent("5", "5", "context.activated", { active_message_ids: ["u1", "a1"] }),
   ];
   let online = createInitialState();
   for (const event of events.slice(0, 4)) online = reduceState(online, { type: "event.received", event });
@@ -1365,7 +1358,7 @@ test("W17 r1 squash then revert restores retained messages online and on reconne
 test("W17 r1 deferred content hydration survives squash and reactivation", () => {
   let state = reduceState(createInitialState(), {
     type: "event.received",
-    event: makeEvent("1", "1", "message.finalized", {
+    event: orderedEvent("1", "1", "message.finalized", {
       message_id: "large",
       role: "user",
       text: "preview",
@@ -1380,8 +1373,8 @@ test("W17 r1 deferred content hydration survives squash and reactivation", () =>
     text: "complete body",
   });
   for (const event of [
-    makeEvent("2", "2", "context.activated", { active_message_ids: [] }),
-    makeEvent("3", "3", "context.activated", { active_message_ids: ["large"] }),
+    orderedEvent("2", "2", "context.activated", { active_message_ids: [] }),
+    orderedEvent("3", "3", "context.activated", { active_message_ids: ["large"] }),
   ])
     state = reduceState(state, { type: "event.received", event });
   assert.equal(state.sessions["sess-1"].messages[0].text, "complete body");
@@ -1390,16 +1383,16 @@ test("W17 r1 deferred content hydration survives squash and reactivation", () =>
 
 test("window handoff keeps visible history, shows one switch card, and survives a later revert", () => {
   const events = [
-    makeEvent("1", "1", "message.finalized", { message_id: "u1", role: "user", text: "original question" }),
-    makeEvent("2", "2", "message.finalized", { message_id: "a1", role: "assistant", text: "original answer" }),
-    makeEvent("3", "3", "context.activated", {
+    orderedEvent("1", "1", "message.finalized", { message_id: "u1", role: "user", text: "original question" }),
+    orderedEvent("2", "2", "message.finalized", { message_id: "a1", role: "assistant", text: "original answer" }),
+    orderedEvent("3", "3", "context.activated", {
       reason: "skeletal_handoff",
       epoch_id: "epoch-2",
       active_message_ids: [],
     }),
-    makeEvent("4", "4", "context.bridge_handoff", { epoch_id: "epoch-2", reason: "force", input_tokens: 503752 }),
-    makeEvent("5", "5", "message.finalized", { message_id: "u2", role: "user", text: "next" }),
-    makeEvent("6", "6", "context.activated", { reason: "revert", through_seq: "2", active_message_ids: [] }),
+    orderedEvent("4", "4", "context.bridge_handoff", { epoch_id: "epoch-2", reason: "force", input_tokens: 503752 }),
+    orderedEvent("5", "5", "message.finalized", { message_id: "u2", role: "user", text: "next" }),
+    orderedEvent("6", "6", "context.activated", { reason: "revert", through_seq: "2", active_message_ids: [] }),
   ];
   let online = createInitialState();
   for (const event of events.slice(0, 5)) online = reduceState(online, { type: "event.received", event });
@@ -1419,7 +1412,7 @@ test("window handoff keeps visible history, shows one switch card, and survives 
   );
   const early = reduceState(online, {
     type: "event.received",
-    event: makeEvent("7", "7", "context.activated", { reason: "revert", through_seq: "1", active_message_ids: [] }),
+    event: orderedEvent("7", "7", "context.activated", { reason: "revert", through_seq: "1", active_message_ids: [] }),
   });
   assert.deepEqual(
     early.sessions["sess-1"].messages.map((m) => m.message_id),
@@ -1435,11 +1428,11 @@ test("window handoff keeps visible history, shows one switch card, and survives 
 
 test("activation keeps never-finalized inputs from cancelled turns before the cut", () => {
   const events = [
-    makeEvent("1", "1", "input.enqueued", { message_id: "cancelled", input_id: "i1", text: "original task" }),
-    makeEvent("2", "2", "message.finalized", { message_id: "partial", role: "assistant", text: "" }),
-    makeEvent("3", "3", "input.enqueued", { message_id: "u2", input_id: "i2", text: "continue" }),
-    makeEvent("4", "4", "message.finalized", { message_id: "u2", role: "user", text: "continue" }),
-    makeEvent("5", "5", "context.activated", {
+    orderedEvent("1", "1", "input.enqueued", { message_id: "cancelled", input_id: "i1", text: "original task" }),
+    orderedEvent("2", "2", "message.finalized", { message_id: "partial", role: "assistant", text: "" }),
+    orderedEvent("3", "3", "input.enqueued", { message_id: "u2", input_id: "i2", text: "continue" }),
+    orderedEvent("4", "4", "message.finalized", { message_id: "u2", role: "user", text: "continue" }),
+    orderedEvent("5", "5", "context.activated", {
       reason: "rewind_squash",
       through_seq: "4",
       active_message_ids: ["partial", "u2"],
@@ -1481,14 +1474,14 @@ test("activation keeps never-finalized inputs from cancelled turns before the cu
   );
   const reverted = reduceState(online, {
     type: "event.received",
-    event: makeEvent("6", "6", "context.activated", { reason: "revert", through_seq: "0", active_message_ids: [] }),
+    event: orderedEvent("6", "6", "context.activated", { reason: "revert", through_seq: "0", active_message_ids: [] }),
   });
   assert.deepEqual(reverted.sessions["sess-1"].messages, []);
 });
 
 test("rewind squash keeps a human input that interrupted an automatic wake", () => {
   const event = (seq: number, type: string, data: Record<string, unknown>, run_id?: string) => ({
-    ...makeEvent(String(seq), String(seq), type, data),
+    ...orderedEvent(String(seq), String(seq), type, data),
     run_id,
     at_ms: seq * 1000,
   });
@@ -1585,7 +1578,7 @@ test("rewind squash keeps a human input that interrupted an automatic wake", () 
 
 test("rewind squash keeps a notification whose run produced tool calls and text", () => {
   const event = (seq: number, type: string, data: Record<string, unknown>, run_id?: string) => ({
-    ...makeEvent(String(seq), String(seq), type, data),
+    ...orderedEvent(String(seq), String(seq), type, data),
     run_id,
     at_ms: seq * 1000,
   });
@@ -1677,12 +1670,12 @@ test("rewind squash keeps a notification whose run produced tool calls and text"
 
 test("session.history_prepended preserves already hydrated deferred message content", () => {
   const older = [
-    makeEvent("1", "1", "input.enqueued", { input_id: "i1", message_id: "u1", text: "Older question" }),
-    makeEvent("2", "2", "message.finalized", { message_id: "a1", role: "assistant", text: "Older answer" }),
+    orderedEvent("1", "1", "input.enqueued", { input_id: "i1", message_id: "u1", text: "Older question" }),
+    orderedEvent("2", "2", "message.finalized", { message_id: "a1", role: "assistant", text: "Older answer" }),
   ];
   const newer = [
-    makeEvent("3", "3", "input.enqueued", { input_id: "i2", message_id: "u2", text: "Newer question" }),
-    makeEvent("4", "4", "message.finalized", {
+    orderedEvent("3", "3", "input.enqueued", { input_id: "i2", message_id: "u2", text: "Newer question" }),
+    orderedEvent("4", "4", "message.finalized", {
       message_id: "a2",
       role: "assistant",
       text: "Preview...",
@@ -1721,18 +1714,18 @@ test("session.history_prepended preserves already hydrated deferred message cont
 
 test("user finalization and context activation keep the original send timestamp", () => {
   const input = {
-    ...makeEvent("1", "1", "input.enqueued", { input_id: "i", message_id: "u", text: "Request" }),
+    ...orderedEvent("1", "1", "input.enqueued", { input_id: "i", message_id: "u", text: "Request" }),
     at_ms: 1000,
   };
   const reply = {
-    ...makeEvent("2", "2", "message.part", { message_id: "reply", kind: "text", text: "Response" }),
+    ...orderedEvent("2", "2", "message.part", { message_id: "reply", kind: "text", text: "Response" }),
     at_ms: 2000,
   };
   const finalized = {
-    ...makeEvent("3", "3", "message.finalized", { message_id: "u", role: "user", text: "Request" }),
+    ...orderedEvent("3", "3", "message.finalized", { message_id: "u", role: "user", text: "Request" }),
     at_ms: 3000,
   };
-  const activation = makeEvent("4", "4", "context.activated", {
+  const activation = orderedEvent("4", "4", "context.activated", {
     reason: "rewind_squash",
     through_seq: "3",
     active_message_ids: ["u"],
@@ -1759,11 +1752,11 @@ test("user finalization and context activation keep the original send timestamp"
 
 test("W17 context activation yields identical online and reconnect message projections", () => {
   const events = [
-    makeEvent("1", "1", "message.finalized", { message_id: "keep", role: "user", text: "preserved" }),
-    makeEvent("2", "2", "message.finalized", { message_id: "discard", role: "assistant", text: "discarded branch" }),
-    makeEvent("3", "3", "message.finalized", { message_id: "squash", role: "system", text: "snapshot diff" }),
-    makeEvent("4", "4", "context.activated", { reason: "rewind_squash", active_message_ids: ["keep", "squash"] }),
-    makeEvent("5", "5", "checkpoint.sealed", { checkpoint_id: "cp-w17" }),
+    orderedEvent("1", "1", "message.finalized", { message_id: "keep", role: "user", text: "preserved" }),
+    orderedEvent("2", "2", "message.finalized", { message_id: "discard", role: "assistant", text: "discarded branch" }),
+    orderedEvent("3", "3", "message.finalized", { message_id: "squash", role: "system", text: "snapshot diff" }),
+    orderedEvent("4", "4", "context.activated", { reason: "rewind_squash", active_message_ids: ["keep", "squash"] }),
+    orderedEvent("5", "5", "checkpoint.sealed", { checkpoint_id: "cp-w17" }),
   ];
   let online = createInitialState();
   for (const event of events) online = reduceState(online, { type: "event.received", event });
@@ -1789,7 +1782,7 @@ test("16. baseline.commit restores cacheTtlRemainingMs from usage.recorded", () 
       subscriptionKey: "sub-1",
       cutGseq: "5",
       timeline: [
-        makeEvent("4", "4", "usage.recorded", {
+        orderedEvent("4", "4", "usage.recorded", {
           usage_id: "u1",
           cache_ttl_remaining_ms: 245000,
         }),
@@ -1825,7 +1818,7 @@ test("a failed event or watermark application never acknowledges its cursor", ()
   const cursor = { subscription_key: "k", log_epoch: "e", gseq: "1" };
   client.feed.appliedCursor = cursor;
   (client as any).feed.subscribePhase = "live";
-  const event = JSON.stringify({ method: "event", params: makeEvent("2", "1", "run.started", {}) });
+  const event = JSON.stringify({ method: "event", params: orderedEvent("2", "1", "run.started", {}) });
   const watermark = JSON.stringify({ method: "subscription.watermark", params: { ...cursor, gseq: "3" } });
   for (const raw of [event, watermark]) {
     assert.throws(() => client.handleRawMessage(raw), /reducer failed/);
