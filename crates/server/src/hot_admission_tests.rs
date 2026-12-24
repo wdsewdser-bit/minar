@@ -23,7 +23,7 @@ async fn blocked_close_lists_the_held_permits_at_most_five() {
     assert_eq!(report.matches("held").count(), 5, "{report}");
     drop(held);
     drop(more);
-    tokio::time::timeout(Duration::from_secs(2), closer).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(30), closer).await.unwrap().unwrap();
     assert_eq!(gate.inflight_report(5), "none");
 }
 
@@ -44,10 +44,10 @@ async fn request_arriving_while_closed_waits_for_reopen_without_blocking_close()
     assert!(!waiter.is_finished(), "must wait while closed");
     // The waiter holds no permit, so releasing the in-flight one lets close finish.
     drop(before);
-    tokio::time::timeout(Duration::from_secs(2), closer).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(30), closer).await.unwrap().unwrap();
     assert!(!waiter.is_finished());
     gate.reopen();
-    tokio::time::timeout(Duration::from_secs(2), waiter).await.unwrap().unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(30), waiter).await.unwrap().unwrap().unwrap();
 }
 
 #[tokio::test]

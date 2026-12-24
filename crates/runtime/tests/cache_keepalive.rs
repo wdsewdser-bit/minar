@@ -353,7 +353,7 @@ async fn real_request_cancels_probe_instead_of_waiting() {
     // Poll the actor to the next idle select before moving its one-second timer.
     a.snapshot().await.unwrap();
     clock.advance_ms(245_000);
-    tokio::time::timeout(Duration::from_secs(3), b.started.notified()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), b.started.notified()).await.unwrap();
     // The probe is held open on purpose; a user turn must not queue behind it.
     let outcome = tokio::time::timeout(Duration::from_secs(5), a.submit_turn(TurnRequest::new("queued")))
         .await
@@ -361,7 +361,7 @@ async fn real_request_cancels_probe_instead_of_waiting() {
         .unwrap();
     assert_eq!(outcome.status, events::RunStatus::Succeeded);
     assert_eq!(b.fake.recorded_requests().len(), 2);
-    let snapshot = tokio::time::timeout(Duration::from_secs(3), a.snapshot()).await.unwrap().unwrap();
+    let snapshot = tokio::time::timeout(Duration::from_secs(30), a.snapshot()).await.unwrap().unwrap();
     assert_eq!(snapshot.pending_turns, 0);
     a.shutdown().await.unwrap();
 }

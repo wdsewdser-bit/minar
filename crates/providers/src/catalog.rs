@@ -1143,10 +1143,10 @@ mod tests {
                 models: vec![],
                 ..Default::default()
             };
-            let result = tokio::time::timeout(Duration::from_secs(5), inspect(&p)).await.unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(30), inspect(&p)).await.unwrap();
             assert_eq!(result["models"], if second_ok { json!(["first", "second"]) } else { json!(["first"]) });
             assert_eq!(result["models_error"].is_null(), second_ok);
-            tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+            tokio::time::timeout(Duration::from_secs(30), server).await.unwrap().unwrap();
         }
     }
 

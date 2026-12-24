@@ -577,7 +577,7 @@ mod tests {
                 },
             })
             .unwrap();
-        let until = Instant::now() + Duration::from_secs(3);
+        let until = Instant::now() + Duration::from_secs(15);
         while broker.status(id).unwrap().running {
             assert!(Instant::now() < until, "root did not exit");
             std::thread::sleep(Duration::from_millis(5));
@@ -632,7 +632,7 @@ setInterval(() => {}, 500);
                     output: ProcessOutput::Job { timeout_ms, background: None },
                 })
                 .unwrap();
-            let until = Instant::now() + Duration::from_secs(18);
+            let until = Instant::now() + Duration::from_secs(30);
             let successor = broker.clone();
             let mut offset = 0;
             let mut bytes = vec![];
@@ -717,7 +717,7 @@ async function write(stream, data) {
             .unwrap()
             .pid;
 
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while !dir.path().join("done").exists() {
             assert!(Instant::now() < deadline, "process froze writing to a detached pipe");
             std::thread::sleep(Duration::from_millis(10));

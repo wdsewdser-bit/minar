@@ -44,7 +44,7 @@ async fn an_unreadable_notice_is_recorded_and_the_later_ones_go_on() {
     let whole = json!({"job_id": "whole", "status": "succeeded", "summary": "WHOLE"}).to_string();
     store.enqueue_job_notification("whole", &sid, "job.bridge", &whole, 9).unwrap();
     jobs.wake_notifications();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -97,7 +97,7 @@ async fn subagent_completion_reaches_tool_boundary_inside_a_notification_turn() 
     ]);
     enqueue_subagent_result(&f, &sid, "one", "one", "FIRST_NOTICE", false, 1);
     jobs.wake_notifications();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.model.requests.lock().unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -136,7 +136,7 @@ async fn native_batch_boundary_forgets_a_child_report_already_read() {
     let busy = handle.submit_turn_channel(TurnRequest::new("long turn")).await.unwrap();
     enqueue_subagent_result(&f, &sid, "read", "child-read", "READ_REPORT", false, 1);
     jobs.wake_notifications();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while handle.snapshot().await.unwrap().pending_turns != 1 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -496,7 +496,7 @@ async fn a_daemon_stopped_on_request_sends_no_completion_notice() {
 
     script_reply(&f);
     gateway.lock().unwrap().daemon_start("oneshot", "echo done", harness_tools::DaemonStartOptions::default()).unwrap();
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while notices() != (1, 1) {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }

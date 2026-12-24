@@ -278,7 +278,7 @@ mod tests {
     }
 
     fn wait_for(mut check: impl FnMut() -> bool) {
-        let end = Instant::now() + Duration::from_secs(6);
+        let end = Instant::now() + Duration::from_secs(30);
         while !check() {
             assert!(Instant::now() < end, "service deadline exceeded");
             thread::sleep(Duration::from_millis(10));

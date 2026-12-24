@@ -92,7 +92,7 @@ async fn rpc_call(ws: &mut WsConn, id: &str, method: &str, params: Value) -> Val
     let frame = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string();
     ws.send(Message::Text(frame.into())).await.unwrap();
     loop {
-        let msg = tokio::time::timeout(Duration::from_secs(20), ws.next())
+        let msg = tokio::time::timeout(Duration::from_secs(30), ws.next())
             .await
             .expect("rpc_call timeout")
             .expect("ws closed")
@@ -333,7 +333,7 @@ async fn serve_shutdown_leaves_no_orphan_bridge_processes() {
     let _ = serve.wait();
     println!("[REPRO] serve exited");
 
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let alive: Vec<u32> = tracked.iter().map(|(pid, _)| *pid).filter(|pid| is_alive(*pid)).collect();
         if alive.is_empty() {

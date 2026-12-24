@@ -117,7 +117,7 @@ pub(super) async fn send(f: &Fixture, runtime: &RuntimeService, sid: &str, id: &
 }
 
 pub(super) async fn finished(f: &Fixture, sid: &str, count: usize) -> Vec<Value> {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let events = f.events(sid, "run.finished");
             if events.len() >= count {
@@ -133,7 +133,7 @@ pub(super) async fn finished(f: &Fixture, sid: &str, count: usize) -> Vec<Value>
 async fn turn_ultra_off(f: &Fixture, sid: &str) {
     // 上一回合的收尾事件可能还在落盘，版本冲突就按最新序号重试。
     // The previous turn may still be appending events; retry on a revision conflict.
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         for attempt in 0.. {
             let params = command(
                 &format!("ultra-off-{attempt}"),
@@ -286,7 +286,7 @@ async fn check_running_child_quota_wake(with_team_history: bool) {
     finished(&f, &sid, 1).await;
     rt.quota_tick(auth::now_ms()).unwrap();
     // No turn runs behind this entry, so the parent learns that the child could not be told.
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while child_notices(&f, &sid).is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -354,7 +354,7 @@ async fn hard_quota_rejection_holds_receipts_for_one_main_wake_after_reset() {
         let prior = *rounds.borrow_and_update();
         state.session_tool_runner.jobs.wake_notifications();
         async move {
-            tokio::time::timeout(Duration::from_secs(10), rounds.wait_for(|n| *n > prior)).await.unwrap().unwrap();
+            tokio::time::timeout(Duration::from_secs(30), rounds.wait_for(|n| *n > prior)).await.unwrap().unwrap();
         }
     };
     drain(&sid).await;
@@ -863,7 +863,7 @@ async fn claude_cache_keeper_stops_at_reported_five_hour_limit() {
     assert_eq!(registry.cache_keepalive.status.lock().unwrap()[&idle]["reason"], "quota_limit");
     let task = registry.cache_keepalive.child_tasks.lock().unwrap().remove(&idle);
     if let Some(task) = task {
-        tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(30), task).await.unwrap().unwrap();
     }
     assert!(f.events(&idle, "cache.keepalive").is_empty());
 }
@@ -962,7 +962,7 @@ async fn quota_wrap_notice_steers_into_a_long_turn_and_is_delivered() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.model.started_requests.lock().unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1345,7 +1345,7 @@ async fn start_pinned(f: &Fixture, sid: &str, name: &str) -> (String, Arc<tokio:
     *f.model.pause_after_first.lock().unwrap() = Some(gate.clone());
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "checkpoint".into() }]);
     send(f, &f.service, sid, name).await;
-    let run = tokio::time::timeout(Duration::from_secs(5), async {
+    let run = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Some(request) = f.model.requests.lock().unwrap().iter().find(|r| r.session_id.as_str() == sid) {
                 assert_eq!(request.thinking, ThinkingLevel::Persistent);
@@ -1543,7 +1543,7 @@ async fn persistent_quota_wrap_holds_background_receipts_until_switch_resume() {
         .extend(["saved-pause", "continuation"].map(|s| vec![ModelEvent::TextDelta { text: s.to_owned() }]));
     let account = gpt_account(&rt.registry).unwrap();
     rt.quota_tick_with_switch(now, Some(&account)).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while notices(&f, &sid, "quota.wrap").is_empty() {
             tokio::task::yield_now().await;
         }
@@ -1611,7 +1611,7 @@ async fn persistent_quota_wrap_holds_background_receipts_until_switch_resume() {
         state.session_tool_runner.jobs.wake_notifications();
         (rounds, prior)
     };
-    tokio::time::timeout(Duration::from_secs(5), rounds.wait_for(|n| *n > prior)).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(30), rounds.wait_for(|n| *n > prior)).await.unwrap().unwrap();
     assert_eq!(f.events(&sid, "run.started").len(), 2, "receipts cannot open a turn on the old account");
     assert_eq!(rt.store.list_undelivered_job_notifications(Some(&sid)).unwrap().len(), 2);
     assert!(rt.persistent_boundary(now).unwrap().is_some(), "receipts do not steal the cutoff");

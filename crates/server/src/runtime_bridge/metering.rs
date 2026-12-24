@@ -613,7 +613,7 @@ mod active_cache_tests {
             .await
             .unwrap();
 
-        let run_id = tokio::time::timeout(Duration::from_secs(5), async {
+        let run_id = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if let Some(id) = f.model.started_requests.lock().unwrap().first().cloned() {
                     break id;

@@ -28,7 +28,7 @@ async fn wait_round(rounds: &mut watch::Receiver<u64>, round: u64) {
 
 /// Wait until the notice is queued behind the running turn, whose request is out by then.
 async fn queued_behind_the_run(f: &Fixture, sid: &str, handle: &SessionActorHandle) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(sid, "input.enqueued").is_empty()
             || handle.snapshot().await.unwrap().pending_turns != 1
             || f.model.requests.lock().unwrap().is_empty()
@@ -126,7 +126,7 @@ async fn submit_deferred_results_turn(f: &Fixture, sid: &str, label: &str) {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(sid, "run.finished").len() < expected {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

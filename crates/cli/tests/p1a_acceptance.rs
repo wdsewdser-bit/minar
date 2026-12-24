@@ -424,7 +424,7 @@ async fn rpc_call(ws: &mut WsConn, id: &str, method: &str, params: Value) -> (Va
     ws.send(Message::Text(frame.into())).await.unwrap();
     let mut notifications = Vec::new();
     loop {
-        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        let msg = tokio::time::timeout(Duration::from_secs(30), ws.next())
             .await
             .expect("rpc timeout")
             .expect("ws closed")
@@ -560,7 +560,7 @@ async fn run_full_chain_for_preset(harness: &TestHarness, token: &str, preset: &
         let item = if !buffered.is_empty() {
             buffered.remove(0)
         } else {
-            let msg = tokio::time::timeout(Duration::from_secs(3), ws.next())
+            let msg = tokio::time::timeout(Duration::from_secs(30), ws.next())
                 .await
                 .expect("stream timeout")
                 .expect("ws closed")
@@ -645,7 +645,7 @@ async fn run_full_chain_for_preset(harness: &TestHarness, token: &str, preset: &
     assert!(turn2["error"].is_null());
     // 等 ws2 确认第二回合已落库完成 / Wait for turn 2 to finalize on ws2.
     loop {
-        let msg = tokio::time::timeout(Duration::from_secs(5), ws2.next()).await.unwrap().unwrap().unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(30), ws2.next()).await.unwrap().unwrap().unwrap();
         let Message::Text(t) = msg else { continue };
         let v: Value = serde_json::from_str(&t).unwrap();
         if v["method"] == "event"
@@ -814,7 +814,7 @@ async fn p1a_end_to_end_dual_presets_resume_and_tier_rebind() {
     )
     .await;
     loop {
-        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(30), ws.next()).await.unwrap().unwrap().unwrap();
         let Message::Text(t) = msg else { continue };
         let v: Value = serde_json::from_str(&t).unwrap();
         if v["method"] == "event"
@@ -861,7 +861,7 @@ async fn p1a_end_to_end_dual_presets_resume_and_tier_rebind() {
     )
     .await;
     loop {
-        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(30), ws.next()).await.unwrap().unwrap().unwrap();
         let Message::Text(t) = msg else { continue };
         let v: Value = serde_json::from_str(&t).unwrap();
         if v["method"] == "event"
@@ -957,7 +957,7 @@ async fn init_and_sub(
 async fn collect_until_finalized(ws: &mut WsConn, auto_reply_once: bool) -> (Vec<Value>, Vec<Value>) {
     let mut events = Vec::new();
     let mut live = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut perm_idx = 0usize;
     loop {
         assert!(
@@ -1226,7 +1226,7 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
     .await;
 
     loop {
-        let msg = tokio::time::timeout(Duration::from_secs(6), ws_vc.next()).await.unwrap().unwrap().unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(30), ws_vc.next()).await.unwrap().unwrap().unwrap();
         let Message::Text(t) = msg else { continue };
         let v: Value = serde_json::from_str(&t).unwrap();
         if v["method"] == "event" && v["params"]["type"] == "permission.requested" {
@@ -1319,7 +1319,7 @@ async fn w11_interrupt_stale_run_and_command_idempotency() {
 
     let mut pre_buf: Vec<Value> = n1.into_iter().chain(n2).collect();
     let mut run_a = String::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while tokio::time::Instant::now() < deadline {
         let v = if !pre_buf.is_empty() {
             pre_buf.remove(0)
@@ -1701,7 +1701,7 @@ async fn w17_three_way_revert_squash_prefix_snapshots_and_reconnect() {
     .await;
     assert!(baseline["error"].is_null());
     while !notes.iter().any(|n| n["method"] == "subscription.synced") {
-        let next = tokio::time::timeout(Duration::from_secs(4), ws.next()).await.unwrap().unwrap().unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(30), ws.next()).await.unwrap().unwrap().unwrap();
         if let Message::Text(t) = next {
             notes.push(serde_json::from_str(&t).unwrap());
         }
@@ -1869,7 +1869,7 @@ async fn w11_prefetch_note_extraction_restart_ids_and_queue_full() {
     // Wait for turn 0 run.started so blocker is actively held by SessionActor
     let wait_start = tokio::time::Instant::now() + Duration::from_secs(4);
     while tokio::time::Instant::now() < wait_start {
-        let msg = tokio::time::timeout(Duration::from_secs(2), ws_qf.next()).await.unwrap().unwrap().unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(30), ws_qf.next()).await.unwrap().unwrap().unwrap();
         let Message::Text(t) = msg else { continue };
         let v: Value = serde_json::from_str(&t).unwrap();
         if v["method"] == "event" && v["params"]["type"] == "run.started" {

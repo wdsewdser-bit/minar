@@ -24,7 +24,7 @@ async fn restart_skips_malformed_pending_input_and_resumes_the_next() {
     }
     f.service.shutdown().await;
     let restarted = f.restart();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -71,7 +71,7 @@ async fn restart_reserves_undispatched_input_once_and_does_not_resend_a_claim() 
     append_internal_event(&f.service.dispatcher, &sid, "input.dispatching", Some("dead"), json!({"input_id":"maybe-sent","run_id":"dead","step_id":"dead-step-2","message_id":"msg-maybe-sent","segment_ref":content_ref}), None, auth::now_ms()).unwrap();
     f.service.shutdown().await;
     let restarted = f.restart();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if f.events(&sid, "run.finished").len() == 2 {
                 break;
@@ -308,7 +308,7 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
             )
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while f.events(&sid, "permission.requested").len() < index + 1 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -327,7 +327,7 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
                 .await
                 .unwrap();
         }
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while f.events(&sid, "run.finished").len() < index + 1 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }

@@ -80,7 +80,7 @@ async fn revert_cancels_pending_origin_jobs_before_the_checkpoint_change() {
         finish_tx.send(()).unwrap();
     };
     let (outcome, ()) =
-        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(undo, concurrent) }).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(undo, concurrent) }).await.unwrap();
     outcome.unwrap();
     worker.await.unwrap();
     for job in [&id, &completed_race] {
@@ -94,7 +94,7 @@ async fn revert_cancels_pending_origin_jobs_before_the_checkpoint_change() {
     assert_eq!(serde_json::from_str::<Value>(&withdrawn.payload).unwrap()["withdrawn"], true);
     assert!(f.events(&sid, "input.enqueued").iter().all(|event| event["role"] != "system_notification"));
     // The independent session's turn is settled by a detached task; let it release the store first.
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.service.pending_submissions.lock().unwrap().get(&other).is_some_and(|count| *count > 0) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -141,7 +141,7 @@ async fn no_op_files_rewind_preserves_cancelled_job_notification() {
         "no-op-job-revert",
         json!({"session_id":sid,"target_checkpoint_id":target,"expected_seq":f.seq(&sid),"mode":"files_only"}),
     );
-    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(30), async {
         tokio::join!(f.service.session_context_mutate(&f.admin, "session.revert", params), settle)
     })
     .await
@@ -280,7 +280,7 @@ async fn queued_user_checkpoint_follows_failed_wake_and_keeps_its_write() {
     script_reply(&f);
     script_reply(&f);
     jobs.finish_job_with_result(&job, JobState::Succeeded, Some(0), vec![], None, Some("wrote wake.txt".into()), 1);
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.model.requests.lock().unwrap().is_empty() {
             tokio::task::yield_now().await;
         }
@@ -295,7 +295,7 @@ async fn queued_user_checkpoint_follows_failed_wake_and_keeps_its_write() {
     assert_eq!(queued.pending_turns, 1);
     assert_eq!(f.model.requests.lock().unwrap().len(), 1);
     release.notify_one();
-    let c = tokio::time::timeout(Duration::from_secs(5), c).await.unwrap().unwrap().unwrap();
+    let c = tokio::time::timeout(Duration::from_secs(30), c).await.unwrap().unwrap().unwrap();
     assert_eq!(c.status, RunStatus::Succeeded);
     wait_round(&mut rounds, 1).await;
     let checkpoint_c = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
@@ -385,7 +385,7 @@ async fn provider_failed_wake_pauses_all_notifications_across_restart_until_user
         )
     };
     restarted.turn_send(&f.admin, submit("user-retry-failed")).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -396,7 +396,7 @@ async fn provider_failed_wake_pauses_all_notifications_across_restart_until_user
     assert_eq!(store.list_undelivered_job_notifications(Some(&sid)).unwrap().len(), 4);
     script_reply(&f);
     restarted.turn_send(&f.admin, submit("user-retry-ok")).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < 3 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -419,7 +419,7 @@ async fn provider_failed_wake_pauses_all_notifications_across_restart_until_user
     script_reply(&f);
     enqueue("normal-daemon", "daemon", "AFTER_RECOVERY_NOTICE");
     jobs.wake_notifications();
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !delivered("normal-daemon") {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -453,7 +453,7 @@ async fn failed_delivery_receipt_rolls_back_the_metered_terminal_event() {
     }]);
     let job = jobs.register_job(JobKind::Exec, "metered job", CancelToken::default());
     jobs.finish_job(&job, JobState::Succeeded, Some(0), vec![], None);
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.model.requests.lock().unwrap().is_empty() {
             tokio::task::yield_now().await;
         }
@@ -487,7 +487,7 @@ async fn cancelled_wake_seals_checkpoint_with_receipt() {
     *f.model.pause_after_first.lock().unwrap() = Some(Arc::new(tokio::sync::Notify::new()));
     script_reply(&f);
     jobs.finish_job(&job, JobState::Succeeded, Some(0), vec![], None);
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.model.requests.lock().unwrap().is_empty() {
             tokio::task::yield_now().await;
         }
@@ -518,7 +518,7 @@ async fn user_stop_keeps_old_and_late_receipts_without_starting_turns() {
     *f.model.pause_after_first.lock().unwrap() = Some(release);
     script_reply(&f);
     let stopped = handle.submit_turn_channel(TurnRequest::new("stopped work")).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.started").is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

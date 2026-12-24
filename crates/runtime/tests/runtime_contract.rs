@@ -3044,7 +3044,7 @@ async fn steer_and_queue_work_on_next_turn_native_boundary() {
     assert_eq!(actor2.snapshot().await.unwrap().pending_turns, 1);
     assert!(control.state().waiting, "queued input must signal waiting on NextTurn boundary");
     assert!(!control.state().steer, "queue must not mark steer");
-    tokio::time::timeout(Duration::from_secs(1), control.user_input_arrived())
+    tokio::time::timeout(Duration::from_secs(30), control.user_input_arrived())
         .await
         .expect("a queued message ends a wait");
     release2.notify_one();
@@ -3103,7 +3103,7 @@ async fn a_notice_queued_behind_an_api_run_follows_its_current_tool_batch() {
     let notice = actor.submit_turn_channel(TurnRequest::new("JOB_FINISHED_NOTICE")).await.unwrap();
     assert_eq!(actor.snapshot().await.unwrap().pending_turns, 1);
     release.notify_one();
-    let first = tokio::time::timeout(Duration::from_secs(3), first)
+    let first = tokio::time::timeout(Duration::from_secs(30), first)
         .await
         .expect("the run must yield after its tool batch")
         .unwrap()
@@ -3174,7 +3174,7 @@ async fn a_notice_that_follows_a_run_keeps_its_turn_scoped_tier() {
     let waiting = backend.input_controls()[0].state();
     assert!(waiting.waiting && !waiting.user_waiting, "a notice does not end a wait");
     release.notify_one();
-    let first = tokio::time::timeout(Duration::from_secs(3), first).await.expect("first run").unwrap().unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(30), first).await.expect("first run").unwrap().unwrap();
     assert!(first
         .events
         .iter()

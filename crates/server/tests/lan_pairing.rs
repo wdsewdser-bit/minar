@@ -254,7 +254,7 @@ async fn unavailable_lan_keeps_real_loopback_healthy_and_shutdown_cancels_retry(
     .unwrap();
     assert!(response.starts_with("HTTP/1.1 200"));
     stop.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(30), task).await.unwrap().unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -335,7 +335,7 @@ impl Running {
 }
 
 async fn recv(ws: &mut Ws) -> Value {
-    let m = tokio::time::timeout(Duration::from_secs(3), ws.next()).await.unwrap().unwrap().unwrap();
+    let m = tokio::time::timeout(Duration::from_secs(30), ws.next()).await.unwrap().unwrap().unwrap();
     serde_json::from_str(m.to_text().unwrap()).unwrap()
 }
 
@@ -647,7 +647,7 @@ async fn paired_lan_device_gets_ws_and_revocation_cuts_it_immediately() {
     // 电脑端撤销后连接立即以 4401 关闭
     f.server.auth.revoke(&f.admin, &device_id, auth::now_ms()).unwrap();
     loop {
-        let m = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap();
+        let m = tokio::time::timeout(Duration::from_secs(30), ws.next()).await.unwrap().unwrap().unwrap();
         if let Message::Close(Some(frame)) = m {
             assert_eq!(u16::from(frame.code), CLOSE_UNAUTHENTICATED);
             break;

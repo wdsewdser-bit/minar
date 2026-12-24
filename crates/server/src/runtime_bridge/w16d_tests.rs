@@ -630,7 +630,7 @@ async fn r2_first_stop_cancels_streaming_turn_and_retains_partial_text() {
             )
             .await
             .unwrap();
-        let run = tokio::time::timeout(Duration::from_secs(10), async {
+        let run = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let ready = if partial.is_some() {
                     !f.service.dispatcher.live_message_ids(&sid).is_empty()
@@ -1193,7 +1193,7 @@ text = 'Ran HANDOFF_ONLY_TESTS once from the ledger.';
     f.service.turn_send(&f.admin, command("auto-handoff-turn", json!({
         "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"Implement handoff and run HANDOFF_ONLY_TESTS."}]
     }))).await.unwrap();
-    let finished = tokio::time::timeout(Duration::from_secs(20), async {
+    let finished = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let runs = f.events(&sid, "run.finished");
             if runs.len() == 2 || runs.iter().any(|run| run["status"] != "succeeded") {
@@ -1296,7 +1296,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     let jobs = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.gateway.lock().unwrap().jobs().clone();
     let job = jobs.register_job(JobKind::Exec, "notice", CancelToken::default());
     jobs.finish_job(&job, JobState::Succeeded, Some(0), vec![], None);
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

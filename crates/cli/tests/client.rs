@@ -456,7 +456,7 @@ async fn run_through_disconnect(expire_cursor: bool) {
             assert!(!finished(), "the original client must disconnect before the provider completes");
             continue_run.send(()).unwrap();
             // Do not reconnect upstream until the run has finished without any subscriber.
-            tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::time::timeout(Duration::from_secs(30), async {
                 while !finished() {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }

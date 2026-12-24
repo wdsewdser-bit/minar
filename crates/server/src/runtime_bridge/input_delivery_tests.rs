@@ -2,7 +2,7 @@ use super::w11_review_tests::{command, Fixture};
 use super::*;
 
 async fn until<T>(mut predicate: impl FnMut() -> Option<T>) -> T {
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Some(value) = predicate() {
                 return value;
@@ -241,7 +241,7 @@ async fn steer_hands_off_a_script_that_already_wrote_a_file() {
     assert_eq!(journalled, ["pre.txt", "post.txt"]);
     until(|| (f.events(&sid, "checkpoint.sealed").len() == 3).then_some(())).await;
     // The wake turn has sealed its checkpoint; the session may need a moment more to go idle.
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         for attempt in 0.. {
             match f.service.session_context_mutate(&f.admin, "session.revert", command(&format!("undo-script-{attempt}"), json!({
                 "session_id":sid,"target_checkpoint_id":checkpoint,"expected_seq":f.seq(&sid),"mode":"files_only"

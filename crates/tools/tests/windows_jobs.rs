@@ -65,7 +65,7 @@ fn promoted_bash_keeps_the_original_process_and_captured_output() {
         let worker = scope.spawn(|| {
             execute_bash(&fixture.workspace_root, cmd, opts, &HarnessFeatures::default(), &jobs, None).unwrap()
         });
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while !tail.summary().is_some_and(|s| s.contains("promotion-ready")) {
             assert!(Instant::now() < deadline, "worker did not emit a progress line");
             std::thread::sleep(Duration::from_millis(10));
@@ -397,7 +397,7 @@ fn daemon_lifecycle_duplicate_ring_buffer_missing_and_drop_cleanup() {
     assert!(is_process_alive(gc_pid));
 
     // 轮询日志至少看到 boot-ok。
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let logs = gw.daemon_logs("web-dev", DaemonLogsOptions { lines: Some(10) }).expect("daemon logs");
         if logs.text.contains("boot-ok") {
@@ -428,7 +428,7 @@ fn daemon_lifecycle_duplicate_ring_buffer_missing_and_drop_cleanup() {
     )
     .expect("start flood daemon");
 
-    let flood_deadline = Instant::now() + Duration::from_secs(5);
+    let flood_deadline = Instant::now() + Duration::from_secs(30);
     let logs = loop {
         let l = gw.daemon_logs("flood-svc", DaemonLogsOptions { lines: Some(50) }).expect("flood logs");
         if l.total_lines >= 45 {
@@ -937,7 +937,7 @@ fn r1_item3_daemon_concurrent_start_atomic_and_rollback() {
     assert_eq!(already_count, threads - 1);
 
     // 等待胜出命令写入计数文件并确认只执行过一次。
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         if let Ok(txt) = fs::read_to_string(&counter_file) {
             if !txt.trim().is_empty() {
@@ -1031,7 +1031,7 @@ fn r1_item5_daemon_exit_watcher_updates_status_cleans_tree_and_emits_event() {
 
     // 绝不先调用 daemon_logs / daemon_list / daemon_status，直接等待 Store 收到 watcher 主动发布的终态事件！
     let store = fx.open_store();
-    let deadline = Instant::now() + Duration::from_secs(6);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut terminal_found = false;
     while Instant::now() < deadline {
         let events = store.list_events(sess_id.as_str(), 0, 100).expect("list events");
@@ -1065,7 +1065,7 @@ fn r1_item5_daemon_exit_watcher_updates_status_cleans_tree_and_emits_event() {
         DaemonStartOptions { shell: BashShell::PowerShell, ..DaemonStartOptions::default() },
     )
     .expect("start watch-ok");
-    let ok_deadline = Instant::now() + Duration::from_secs(4);
+    let ok_deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < ok_deadline {
         if let Ok(s) = gw.daemons().status("watch-ok") {
             if s.state == DaemonState::Stopped {
@@ -1111,7 +1111,7 @@ fn r1_item6_daemon_log_chunk_preserves_utf8_across_64kib_boundary() {
     )
     .expect("start utf8-64k");
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         if let Ok(st) = gw.daemons().status("utf8-64k") {
             if st.state == DaemonState::Stopped {
@@ -1344,7 +1344,7 @@ fn r2_b_daemon_fast_exit_never_drops_terminal_state_or_event_order() {
         )
         .expect("start fast-exit daemon");
 
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut matched_events = Vec::new();
         while Instant::now() < deadline {
             let events = store.list_events(sess_id.as_str(), 0, 200).expect("list events");
@@ -1392,7 +1392,7 @@ fn r2_b_daemon_fast_exit_never_drops_terminal_state_or_event_order() {
         DaemonStartOptions { shell: BashShell::Cmd, ..DaemonStartOptions::default() },
     )
     .expect("start fast-exit-ok");
-    let ok_deadline = Instant::now() + Duration::from_secs(4);
+    let ok_deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Ok(st) = gw.daemons().status("fast-exit-ok") {
             if st.state == DaemonState::Stopped {

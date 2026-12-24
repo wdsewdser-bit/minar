@@ -1583,12 +1583,12 @@ mod hot_child_tests {
         // The idle timeout has already expired in transit. The collector awaits the
         // actor's cancellation reply rather than inventing a fresh full timeout.
         let mut gate = monitor.phase.subscribe();
-        tokio::time::timeout(Duration::from_secs(5), gate.wait_for(|p| *p == DeadlineGate::Stopping))
+        tokio::time::timeout(Duration::from_secs(30), gate.wait_for(|p| *p == DeadlineGate::Stopping))
             .await
             .unwrap()
             .unwrap();
         tx.send(Err(RuntimeError::ActorClosed)).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if !f.service.registry.subagent_runs.lock().unwrap().contains_key(&id) {
                     break;

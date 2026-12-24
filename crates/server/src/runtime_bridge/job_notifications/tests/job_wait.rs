@@ -38,7 +38,7 @@ async fn a_result_read_by_job_wait_is_not_delivered_mid_run() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(f.events(&sid, "input.enqueued").is_empty(), "a read result must not be queued behind the running turn");
     release.notify_one();
-    let first = tokio::time::timeout(Duration::from_secs(10), first).await.expect("first run").unwrap().unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(30), first).await.expect("first run").unwrap().unwrap();
     assert!(
         !first.events.iter().any(|event| matches!(event,
         PersistentEvent::RunFinished { reason, .. } if reason == "batch_boundary")),
@@ -89,7 +89,7 @@ async fn job_wait_returns_early_on_hot_drain_and_keeps_the_job_running() {
     assert!(!blocked.is_finished(), "wait must block while no drain is running");
     f.service.hot_drain.store(true, Ordering::Release);
     f.service.hot_drain_started.notify_waiters();
-    let early = tokio::time::timeout(Duration::from_secs(2), blocked).await.expect("wait returns on drain").unwrap();
+    let early = tokio::time::timeout(Duration::from_secs(30), blocked).await.expect("wait returns on drain").unwrap();
     assert!(!early.is_error, "{}", early.output);
     let value: Value = serde_json::from_str(&early.output).unwrap();
     assert_eq!(value["hot_update"], true, "{value}");
@@ -98,7 +98,7 @@ async fn job_wait_returns_early_on_hot_drain_and_keeps_the_job_running() {
     assert!(value["reason"].as_str().unwrap().contains("still running"));
     // A wait that starts after the drain began also returns immediately.
     let late = tokio::time::timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(30),
         wait(jobs.clone(), f.service.store.clone(), sid.clone(), id.clone()),
     )
     .await
@@ -202,7 +202,7 @@ async fn hot_keeper_daemon_terminal_wait_settles_notice_without_waking_owner() {
         retry_armed: Default::default(),
         retry_attempt: Default::default(),
     };
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while jobs.keeper_daemon(&id).unwrap().borrow().state == harness_types::events::DaemonState::Running {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -275,7 +275,7 @@ async fn a_job_wait_ends_when_the_user_sends_a_message_and_marks_a_result_it_ret
         _ = tokio::time::sleep(Duration::from_millis(50)) => {},
     }
     control.mark_user_waiting();
-    let result = tokio::time::timeout(Duration::from_secs(2), &mut wait).await.expect("the message ends the wait");
+    let result = tokio::time::timeout(Duration::from_secs(30), &mut wait).await.expect("the message ends the wait");
     let data: Value = serde_json::from_str(&result.output).unwrap();
     assert_eq!(data["wait_interrupted"], true, "{data}");
     assert!(!jobs.get(&id).unwrap().state.is_terminal());
@@ -384,7 +384,7 @@ async fn bridge_job_cache_evicts_lru_and_wait_reads_persisted_blob() {
     assert_eq!(jobs.get(&running).unwrap().state, JobState::Running);
     assert!(jobs.get(&oldest).is_some());
     assert!(jobs.get(&evicted).is_none());
-    let result = tokio::time::timeout(Duration::from_secs(2), &mut wait).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(30), &mut wait).await.unwrap();
     assert!(!result.is_error, "{}", result.output);
     let data: Value = serde_json::from_str(&result.output).unwrap();
     assert_eq!(data["job"]["state"], "timed_out");

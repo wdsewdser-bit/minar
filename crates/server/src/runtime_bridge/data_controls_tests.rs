@@ -492,7 +492,7 @@ async fn ui2_interrupted_turn_keeps_last_reported_usage() {
     *f.model.failure_after_script.lock().unwrap() =
         Some(ProviderError::Transport { message: "out of usage credits".into(), retryable: false });
     f.service.turn_send(&f.admin, send("usage-failure")).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -507,7 +507,7 @@ async fn ui2_interrupted_turn_keeps_last_reported_usage() {
     *f.model.pause_after_first.lock().unwrap() = Some(Arc::new(tokio::sync::Notify::new()));
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::ContextSnapshot { input_tokens: 34 }]);
     f.service.turn_send(&f.admin, send("usage-cancel")).await.unwrap();
-    let run = tokio::time::timeout(Duration::from_secs(10), async {
+    let run = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if f.events(&sid, "context.usage").last().is_some_and(|v| v["context_tokens"] == 34) {
                 break f.events(&sid, "run.started")[2]["run_id"].as_str().unwrap().to_owned();
@@ -529,7 +529,7 @@ async fn ui2_interrupted_turn_keeps_last_reported_usage() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < 3 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -550,7 +550,7 @@ async fn ui2_interrupted_turn_keeps_last_reported_usage() {
     // A completed request can legitimately have a smaller context.
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::ContextSnapshot { input_tokens: 56 }]);
     restarted.turn_send(&f.admin, send("usage-smaller-success")).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < 4 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

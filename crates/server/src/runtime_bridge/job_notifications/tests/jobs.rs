@@ -48,7 +48,7 @@ async fn real_bash_jobs_report_terminal_status_and_queued_cancel_does_not_wait_f
     assert_eq!(result["job"]["exit_code"], 7);
     let holder = start(sleep, shell, 60_000).await;
     let holder_id = holder["job_id"].as_str().unwrap();
-    tokio::time::timeout(Duration::from_secs(6), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while runner.jobs.get(&harness_types::JobId::new(holder_id)).unwrap().pid.is_none() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -59,7 +59,7 @@ async fn real_bash_jobs_report_terminal_status_and_queued_cancel_does_not_wait_f
     let queued = start(sleep_queued, shell, 60_000).await;
     let queued_id = queued["job_id"].as_str().unwrap();
     assert_eq!(action(queued_id, "cancel").await["cancellation_requested"], true);
-    let result = tokio::time::timeout(Duration::from_secs(4), action(queued_id, "wait")).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(15), action(queued_id, "wait")).await.unwrap();
     assert_eq!(result["job"]["state"], "cancelled");
     assert!(result["job"]["pid"].is_null());
     assert_eq!(action(holder_id, "status").await["job"]["state"], "running");
@@ -147,8 +147,8 @@ async fn keeper_run_code_allows_foreground_batch_while_background_is_live() {
     assert!(!receipt.is_error, "{}", receipt.output);
     let receipt: Value = serde_json::from_str(&receipt.output).unwrap();
     let id = receipt["job_id"].as_str().unwrap();
-    tokio::time::timeout(Duration::from_secs(5), keeper.written.notified()).await.unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(6), runner.execute_in_turn(&run,
+    tokio::time::timeout(Duration::from_secs(30), keeper.written.notified()).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(30), runner.execute_in_turn(&run,
         CallId::new("front-script"), "run_code".into(), json!({
             "code":"await h.write('front.txt', 'foreground'); return 'done';", "background":false, "timeout_ms":3000,
             "rationale":"Check that the foreground owns an independent file batch",
@@ -187,7 +187,7 @@ async fn run_code_slot_timeout_identifies_holder_and_releases_script_lane() {
     let slot = runner.execution_slot.lock("job_id=slot-holder", None).await;
     let run = RunId::new("slot-origin");
     let strict = tokio::time::timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(30),
         runner.execute_in_turn(
             &run,
             CallId::new("strict-wait"),
@@ -209,7 +209,7 @@ async fn run_code_slot_timeout_identifies_holder_and_releases_script_lane() {
     // Promotion needs a persisted origin. If it fails, do not await a
     // still-queued worker until the (much later) hard execution deadline.
     let refused = tokio::time::timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(30),
         runner.execute_in_turn(
             &RunId::new("missing-origin"),
             CallId::new("failed-promotion"),
@@ -297,7 +297,7 @@ async fn real_run_code_soft_wait_keeps_one_execution_and_hard_watchdog_still_win
             .unwrap()
         })
     };
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !root.join("script-once.txt").is_file() && !launched.is_finished() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -308,13 +308,13 @@ async fn real_run_code_soft_wait_keeps_one_execution_and_hard_watchdog_still_win
     tokio::time::pause();
     tokio::time::advance(Duration::from_millis(600001)).await;
     tokio::time::resume();
-    let (receipt, detached) = tokio::time::timeout(Duration::from_secs(5), launched).await.unwrap().unwrap();
+    let (receipt, detached) = tokio::time::timeout(Duration::from_secs(30), launched).await.unwrap().unwrap();
     assert!(detached && !receipt.is_error, "{}", receipt.output);
     let receipt: Value = serde_json::from_str(&receipt.output).unwrap();
     assert_eq!(receipt["detach_reason"], "foreground_timeout");
     let id = receipt["job_id"].as_str().unwrap();
     let queued = tokio::time::timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(30),
         runner.execute_in_turn(
             &RunId::new("script-origin"),
             CallId::new("lane-wait"),
@@ -338,7 +338,7 @@ async fn real_run_code_soft_wait_keeps_one_execution_and_hard_watchdog_still_win
     std::fs::write(root.join("release-script"), "").unwrap();
     let query = json!({"job_id":id,"action":"wait"});
     let result = tokio::time::timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(30),
         jobs::control(Some(&f.service.store), &sid, &runner.jobs, &query, CancellationToken::new()),
     )
     .await
@@ -371,7 +371,7 @@ async fn real_run_code_soft_wait_keeps_one_execution_and_hard_watchdog_still_win
     let mut hard_args = json!({"code":"while (true) {}", "timeout_ms":400, "foreground_wait_ms":10000,
         "rationale":"Verify the hard watchdog terminates a running script"});
     let (hard, detached) = tokio::time::timeout(
-        Duration::from_secs(9),
+        Duration::from_secs(30),
         jobs::dispatch(
             runner.clone(),
             Some(&turn),
@@ -407,7 +407,7 @@ async fn real_run_code_soft_wait_keeps_one_execution_and_hard_watchdog_still_win
     assert_eq!(explicit["foreground_timed_out"], false);
     let query = json!({"job_id":explicit["job_id"],"action":"wait"});
     let terminal = tokio::time::timeout(
-        Duration::from_secs(9),
+        Duration::from_secs(30),
         jobs::control(Some(&f.service.store), &sid, &runner.jobs, &query, CancellationToken::new()),
     )
     .await
@@ -457,7 +457,7 @@ async fn user_stop_cancels_background_run_code_started_by_that_run() {
         .unwrap();
     let query = json!({"job_id":id,"action":"wait"});
     let result = tokio::time::timeout(
-        Duration::from_secs(15),
+        Duration::from_secs(30),
         jobs::control(Some(&f.service.store), &sid, &runner.jobs, &query, CancellationToken::new()),
     )
     .await

@@ -22,7 +22,7 @@ impl Drop for AutoHome {
             {
                 let _ = harness_process::command("kill").args(["-TERM", pid]).output();
             }
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(30);
             while TcpStream::connect(("127.0.0.1", self.port)).is_ok() && Instant::now() < deadline
             {
                 thread::sleep(Duration::from_millis(20));

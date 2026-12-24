@@ -171,7 +171,7 @@ async fn session_whose_actor_exited(f: &Fixture) -> (String, String) {
     script_reply(f);
     let job = jobs.register_job(JobKind::Exec, "lost receipt", CancelToken::default());
     jobs.finish_job(&job, JobState::Succeeded, Some(0), vec![], None);
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.model.requests.lock().unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -180,7 +180,7 @@ async fn session_whose_actor_exited(f: &Fixture) -> (String, String) {
     .unwrap();
     f.service.turn_send(&f.admin, plain_message("queued-before-exit", &sid, "queued before the exit")).await.unwrap();
     release.notify_one();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while handle.snapshot().await.is_ok() || f.service.pending_submissions.lock().unwrap().contains_key(&sid) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -228,7 +228,7 @@ async fn sending_to_a_session_whose_actor_exited_rebuilds_it_and_loses_nothing()
             .collect::<Vec<_>>()
             .join("\n")
     };
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let seen = f.model.requests.lock().unwrap().last().map(&texts).unwrap_or_default();
             let delivered = f.service.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty();

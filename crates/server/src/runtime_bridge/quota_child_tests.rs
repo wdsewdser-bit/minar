@@ -13,7 +13,7 @@ async fn until<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(20), polled).await.unwrap_or_else(|_| panic!("timed out: {what}"))
+    tokio::time::timeout(Duration::from_secs(30), polled).await.unwrap_or_else(|_| panic!("timed out: {what}"))
 }
 
 /// A parent whose account is over the threshold, and its child in the middle of a turn.

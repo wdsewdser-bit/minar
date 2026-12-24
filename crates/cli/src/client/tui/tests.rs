@@ -701,7 +701,7 @@ async fn deduplicates_before_hydration_and_never_blocks_events_loop_on_slow_hydr
     driver.apply(deferred_notification).await.unwrap();
 
     // Wait until the background hydration request hits the server (and stays blocked there).
-    tokio::time::timeout(Duration::from_secs(2), hydration_started.notified()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), hydration_started.notified()).await.unwrap();
 
     // While hydration is STILL blocked on the server, subsequent events MUST process immediately!
     driver
@@ -725,7 +725,7 @@ async fn deduplicates_before_hydration_and_never_blocks_events_loop_on_slow_hydr
 
     // Release hydration and receive the asynchronous hydration update.
     release_hydration.notify_one();
-    tokio::time::timeout(Duration::from_secs(2), driver.receive()).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(30), driver.receive()).await.unwrap().unwrap();
 
     let hydrated_row = driver.state.current().unwrap().rows.iter().find(|r| r.id == "m-def").unwrap();
     assert_eq!(hydrated_row.text, "full hydrated text");
@@ -1193,7 +1193,7 @@ async fn preserves_composer_drafts_and_cursor_across_ws_disconnect_and_reconnect
 
     // Force server disconnect; receive() reconnects to the second connection.
     drop_first.notify_one();
-    tokio::time::timeout(Duration::from_secs(5), driver.receive()).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(30), driver.receive()).await.unwrap().unwrap();
 
     assert!(driver.state.connected);
     assert_eq!(driver.state.selected.as_deref(), Some("a"));

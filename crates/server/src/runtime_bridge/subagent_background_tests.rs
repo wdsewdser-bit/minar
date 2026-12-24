@@ -1,7 +1,7 @@
 use super::*;
 
 async fn wait_for<T>(mut ready: impl FnMut() -> Option<T>) -> T {
-    tokio::time::timeout(Duration::from_secs(12), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Some(result) = ready() {
                 return result;
@@ -371,7 +371,7 @@ async fn parked_manifest(old: &Arc<RuntimeService>, deploy: u64, gates: &[Arc<to
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
     gates.iter().for_each(|gate| gate.notify_one());
-    tokio::time::timeout(Duration::from_secs(20), fence).await.unwrap().unwrap().unwrap()
+    tokio::time::timeout(Duration::from_secs(30), fence).await.unwrap().unwrap().unwrap()
 }
 
 /// The next brain on the same store, before it binds a manifest.

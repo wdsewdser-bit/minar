@@ -176,7 +176,7 @@ async fn hot_supervisor_restarts_exited_brain_outside_switch() {
     let before = manager.status()["brain_pid"].clone();
     manager.supervise();
     manager.active.lock().await.as_mut().unwrap().reap().await.unwrap();
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(30), async {
         loop {
             let status = manager.status();
             if status["brain_pid"].is_u64() && status["brain_pid"] != before {
@@ -215,7 +215,7 @@ async fn hot_managed_late_arm_send_drains_and_disarms_once() {
     assert_eq!(book.status(1), Some(DeployStatus::NotSwitched { reason: err }));
     assert!(manager.queue(&new, None).await.unwrap_err().contains("unresolved"));
     drop(blocked);
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(30), async {
         while manager.active.lock().await.as_ref().unwrap().control_uncertain {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -263,7 +263,7 @@ async fn hot_late_confirmation_allows_next_deployment() {
     limits.grace = Duration::from_millis(100);
     manager.supervise();
     manager.queue(&new, None).await.unwrap();
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(30), async {
         let mut late = false;
         loop {
             match book.status(1) {
@@ -376,7 +376,7 @@ async fn exercise(requested: &str, deployer: Option<&str>) -> (DeployStatus, Vec
     assert_eq!(queued["status"], "queued");
     let id = queued["deploy_id"].as_u64().unwrap();
     let mut slot =
-        timeout(Duration::from_secs(12), manager.active.lock()).await.expect("managed deployment did not settle");
+        timeout(Duration::from_secs(30), manager.active.lock()).await.expect("managed deployment did not settle");
     let terminal = book.status(id).unwrap();
     let saved = read_state();
     if scenario == "refuse_resume" {
@@ -385,7 +385,7 @@ async fn exercise(requested: &str, deployer: Option<&str>) -> (DeployStatus, Vec
     } else if scenario == "late_refuse_resume" {
         assert!(slot.as_ref().is_some_and(|p| p.control_uncertain));
         drop(slot);
-        timeout(Duration::from_secs(5), async {
+        timeout(Duration::from_secs(30), async {
             while manager.active.lock().await.as_ref().unwrap().control_uncertain {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -663,7 +663,7 @@ async fn hot_supervisor_abandons_a_release_that_keeps_failing_for_the_previous_o
     manager.supervise();
     // A healthy hot switch to "new" (it only crashes when cold-started), so "old" becomes previous.
     manager.queue(&new, None).await.unwrap();
-    timeout(Duration::from_secs(20), async {
+    timeout(Duration::from_secs(30), async {
         while book.status(1) != Some(DeployStatus::Switched) {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }

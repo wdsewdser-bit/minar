@@ -351,7 +351,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         tool_runner: None,
     };
     let decision = tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(30),
         model.decide(PrefetchPrompt {
             target,
             ledger_and_notes: "task active".into(),

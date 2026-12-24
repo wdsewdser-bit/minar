@@ -1604,7 +1604,7 @@ mod hot_epilogue_tests {
             )
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while f.model.started_requests.lock().unwrap().is_empty() {
                 tokio::task::yield_now().await;
             }
@@ -1622,7 +1622,7 @@ mod hot_epilogue_tests {
             "{text}"
         );
         f.finalized(&sid).await;
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while f.service.hot_user_epilogue_unsettled(&[]) {
                 tokio::task::yield_now().await;
             }

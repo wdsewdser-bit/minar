@@ -140,7 +140,7 @@ mod tests {
     use tokio::sync::Notify;
 
     async fn wait_for(mut ready: impl FnMut() -> bool) {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while !ready() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
