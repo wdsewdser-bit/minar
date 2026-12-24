@@ -296,6 +296,14 @@ macro_rules! active_turn {
                 ActiveProgress { $( $field: self.$field.clone(), )* }
             }
 
+            /// The turn goes on in another window. A later failed step would report the sizes measured in the old one.
+            pub(super) fn forget_window_samples(&mut self) {
+                self.context_sample.store(0, std::sync::atomic::Ordering::Relaxed);
+                self.last_reported_sample = 0;
+                self.last_assembled = None;
+                self.prepared_input_estimate = None;
+            }
+
             pub(super) fn estimated_prepared_input_tokens(&self) -> Option<u64> {
                 self.prepared_input_estimate.or_else(|| {
                     self.last_assembled.as_ref().map(|ctx| ctx.budget.total_tokens)

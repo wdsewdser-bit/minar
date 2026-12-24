@@ -2,11 +2,137 @@
 
 use super::*;
 
+/// The answer to the question whether the session needs a new window.
+pub(super) struct WindowCheck {
+    pub(super) decision: HandoffDecision,
+    /// Why the window has to change now. `None` for hints, and while a change is not allowed.
+    pub(super) forced: Option<HandoffReason>,
+    usage_tokens: u64,
+    usage_source: WindowUsageSource,
+    idle_secs: Option<u64>,
+}
+
+impl WindowCheck {
+    /// What `context.activated` records about a change that this check asked for.
+    pub(super) fn trigger(&self, reason: HandoffReason) -> HandoffTrigger {
+        let usage_source = match self.usage_source {
+            WindowUsageSource::ReportedCanonical => "reported_canonical",
+            WindowUsageSource::LocalEstimated => "local_estimated",
+        };
+        HandoffTrigger {
+            handoff_reason: handoff_reason_label(reason).to_string(),
+            usage_tokens: Some(self.usage_tokens),
+            usage_source: Some(usage_source.to_string()),
+            effective_limit: Some(self.decision.effective_limit),
+            idle_secs: self.idle_secs,
+        }
+    }
+}
+
 impl<B, T> SessionActor<B, T>
 where
     B: RuntimeBackend,
     T: ToolRunner,
 {
+    /// Judges by the size of the window, and by how long the provider's cache has been idle.
+    pub(super) fn check_window(&self, provider: &ProviderId, caps: &RequestCapabilities) -> Option<WindowCheck> {
+        let engine = self.tower_engine.as_ref()?;
+        let idle_secs = self.last_cache_activity_ms.map(|last| ((self.clock.now_ms() - last).max(0) / 1000) as u64);
+        let (usage_tokens, usage_source) = self.effective_window_input_tokens();
+        let mut decision = engine.evaluate_handoff(usage_tokens, &self.features, caps, idle_secs);
+        if self.model_managed_window(provider) {
+            decision = engine.soften_for_model_managed(decision, &self.features, caps, idle_secs);
+        }
+        let forced = match decision.action {
+            HandoffAction::ForceHandoff { reason } => Some(reason),
+            HandoffAction::MicroWindowRebuild => Some(HandoffReason::AgyMicroWindow),
+            _ => None,
+        }
+        .filter(|_| engine.config().auto_handoff_on_force && !self.handoff_blocked_by_background(provider));
+        Some(WindowCheck { decision, forced, usage_tokens, usage_source, idle_secs })
+    }
+
+    /// Moves the session to a new window and stores it, on a blocking thread. If that fails, the window stays as it
+    /// is and the turn gets a warning.
+    pub(super) async fn change_window(
+        &mut self,
+        turn: &mut ActiveTurn,
+        reason: HandoffReason,
+        trigger: Option<HandoffTrigger>,
+    ) -> bool {
+        let Some(mut engine) = self.tower_engine.clone() else {
+            return false;
+        };
+        let store = Arc::clone(&self.store);
+        let session_id = self.session_id.clone();
+        let features = self.features.clone();
+        let messages = self.window_messages.clone();
+        let file_change_cut = self.last_file_change_cut;
+        let result = tokio::task::spawn_blocking(move || {
+            let outcome = crate::rewind::execute_store_skeletal_handoff_with_trigger(
+                &store,
+                &session_id,
+                &mut engine,
+                &features,
+                &messages,
+                reason,
+                file_change_cut,
+                trigger,
+            );
+            (engine, outcome)
+        })
+        .await;
+        let error = match result {
+            Ok((engine, Ok(outcome))) => {
+                self.tower_engine = Some(engine);
+                turn.events.extend(outcome.persisted_events.into_iter().map(|(_, event)| event));
+                apply_checkpoint_sealed(
+                    &mut self.checkpoints,
+                    &mut self.active_checkpoint,
+                    &mut self.tx_start_checkpoint,
+                    outcome.sealed_checkpoint,
+                );
+                self.invalidate_cache("context_changed");
+                self.adopt_window(outcome.handoff.retained_messages, 0);
+                return true;
+            }
+            Ok((_, Err(err))) => err.to_string(),
+            Err(err) => err.to_string(),
+        };
+        turn.warnings
+            .push(EphemeralNotification::ServerWarning { code: "HANDOFF_PERSIST_ERROR".to_string(), message: error });
+        false
+    }
+
+    /// Continues with another window: what the actor knew about the old one no longer applies. `estimated_tokens` is
+    /// the size of the new one, 0 while nobody has counted it. The provider's cache is left to the caller, because a
+    /// native run that goes on keeps the request it started with.
+    pub(super) fn adopt_window(&mut self, messages: Vec<Message>, estimated_tokens: u64) {
+        self.window_messages = messages;
+        self.tx_start_checkpoint = None;
+        self.exploration_basis_checkpoint = None;
+        self.cumulative_tx_exploration_tokens = 0;
+        self.cumulative_tx_thinking_tokens = 0;
+        self.last_cache_activity_ms = None;
+        self.last_canonical_input_usage = None;
+        self.estimated_window_tokens = estimated_tokens;
+        self.window_usage_source = WindowUsageSource::LocalEstimated;
+        self.last_assembled = None;
+        self.hot_cache_preserved = false;
+        self.tier_router.notify_all_context_compacted();
+    }
+
+    /// The window after a squash. The provider has not counted it yet, and after a restart nothing would be known
+    /// about its size either, so both use the local estimate.
+    pub(super) fn adopt_squashed_window(&mut self, messages: Vec<Message>) {
+        if let Some(engine) = self.tower_engine.as_mut() {
+            engine.invalidate_epoch_prefix();
+        }
+        let estimated_tokens = estimate_local_window_tokens(self.tower_engine.as_ref(), &messages);
+        self.invalidate_cache("context_changed");
+        self.adopt_window(messages, estimated_tokens);
+    }
+
     // Seal completed exchanges before changing epochs so both history and the ledger
     // are available to the shared skeletal handoff and to recovery.
     pub(super) async fn persist_delegation_segment(&mut self, turn: &mut ActiveTurn) -> Result<(), RuntimeError> {
@@ -222,24 +348,10 @@ where
         self.tower_engine.as_mut().expect("checked above").set_omit_standing_notes(false);
         turn.rollovers += 1;
         turn.note_only_without_rollover = false;
-        self.window_messages = handoff.retained_messages;
-        self.tx_start_checkpoint = None;
-        self.exploration_basis_checkpoint = None;
-        self.cumulative_tx_exploration_tokens = 0;
-        self.cumulative_tx_thinking_tokens = 0;
         self.invalidate_cache("context_changed");
-        turn.context_sample.store(0, std::sync::atomic::Ordering::Relaxed);
-        turn.last_reported_sample = 0;
-        turn.prepared_input_estimate = None;
-        turn.last_assembled = None;
-        self.last_assembled = None;
-        self.last_cache_activity_ms = None;
-        self.last_canonical_input_usage = None;
-        self.estimated_window_tokens = 0;
-        self.window_usage_source = WindowUsageSource::LocalEstimated;
+        self.adopt_window(handoff.retained_messages, 0);
+        turn.forget_window_samples();
         turn.last_usage = None;
-        self.tier_router.notify_all_context_compacted();
-        self.hot_cache_preserved = false;
         if managed {
             let retained = self
                 .window_messages

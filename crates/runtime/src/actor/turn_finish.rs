@@ -570,24 +570,8 @@ where
 
                     match &executed_outcome {
                         SquashOutcome::Executed { rewound_messages, .. } => {
-                            self.window_messages = rewound_messages.clone();
-                            if let Some(engine) = self.tower_engine.as_mut() {
-                                engine.invalidate_epoch_prefix();
-                            }
-                            self.tier_router.notify_all_context_compacted();
+                            self.adopt_squashed_window(rewound_messages.clone());
                             hot_cache_preserved = false;
-                            self.tx_start_checkpoint = None;
-                            self.exploration_basis_checkpoint = None;
-                            self.cumulative_tx_exploration_tokens = 0;
-                            self.cumulative_tx_thinking_tokens = 0;
-                            self.last_cache_activity_ms = None;
-                            self.invalidate_cache("context_changed");
-                            self.last_assembled = None;
-                            // 与手动 Squash 一致：上下文已变，旧规范用量失效，回落到本地估算。
-                            self.last_canonical_input_usage = None;
-                            self.estimated_window_tokens =
-                                estimate_local_window_tokens(self.tower_engine.as_ref(), &self.window_messages);
-                            self.window_usage_source = WindowUsageSource::LocalEstimated;
                         }
                         SquashOutcome::DegradeToHandoffOnly { warning } => {
                             turn.warnings.push(EphemeralNotification::ServerWarning {
@@ -617,102 +601,21 @@ where
                 engine.update_routed_context(window, native_bytes.max(serialized_bytes));
             }
 
-            if let Some(engine) = self
-                .tower_engine
-                .as_ref()
-                .filter(|_| self.in_turn_rollover_limit.is_none() && turn.end_reason.is_none())
-            {
-                let (usage_tokens, _usage_source) = self.effective_window_input_tokens();
-                let idle_secs =
-                    self.last_cache_activity_ms.map(|last| ((self.clock.now_ms() - last).max(0) / 1000) as u64);
+            let check = if self.in_turn_rollover_limit.is_none() && turn.end_reason.is_none() {
                 let caps = self.backend.capabilities_for(&effective_target.provider_id);
-                let decision = engine.evaluate_handoff(usage_tokens, &self.features, &caps, idle_secs);
-                let decision = if self.model_managed_window(&effective_target.provider_id) {
-                    engine.soften_for_model_managed(decision, &self.features, &caps, idle_secs)
+                self.check_window(&effective_target.provider_id, &caps)
+            } else {
+                None
+            };
+            if let Some(check) = check {
+                handoff_decision = if check.decision.action == HandoffAction::None {
+                    turn.pre_request_handoff_decision.take().or(Some(check.decision))
                 } else {
-                    decision
+                    Some(check.decision)
                 };
-                let force_reason = match decision.action {
-                    HandoffAction::ForceHandoff { reason } => Some(reason),
-                    HandoffAction::MicroWindowRebuild => Some(HandoffReason::AgyMicroWindow),
-                    _ => None,
-                };
-                handoff_decision = if decision.action == HandoffAction::None {
-                    turn.pre_request_handoff_decision.take().or(Some(decision))
-                } else {
-                    Some(decision)
-                };
-
-                if let Some(reason) = force_reason {
-                    if engine.config().auto_handoff_on_force
-                        && !self.handoff_blocked_by_background(&effective_target.provider_id)
-                    {
-                        let store = Arc::clone(&self.store);
-                        let engine_mut = self.tower_engine.as_mut().expect("tower_engine");
-                        let res = {
-                            let mut working_engine = engine_mut.clone();
-                            let sid = self.session_id.clone();
-                            let features = self.features.clone();
-                            let window_messages = self.window_messages.clone();
-                            let file_change_cut = self.last_file_change_cut;
-                            let handoff_res = tokio::task::spawn_blocking(move || {
-                                let res = execute_store_skeletal_handoff(
-                                    &store,
-                                    &sid,
-                                    &mut working_engine,
-                                    &features,
-                                    &window_messages,
-                                    reason,
-                                    file_change_cut,
-                                );
-                                (working_engine, res)
-                            })
-                            .await;
-                            match handoff_res {
-                                Ok((updated_engine, Ok(out))) => {
-                                    *engine_mut = updated_engine;
-                                    for (_, ev) in out.persisted_events {
-                                        turn.events.push(ev);
-                                    }
-                                    apply_checkpoint_sealed(
-                                        &mut self.checkpoints,
-                                        &mut self.active_checkpoint,
-                                        &mut self.tx_start_checkpoint,
-                                        out.sealed_checkpoint,
-                                    );
-                                    Some(out.handoff)
-                                }
-                                Ok((_, Err(err))) => {
-                                    turn.warnings.push(EphemeralNotification::ServerWarning {
-                                        code: "HANDOFF_PERSIST_ERROR".to_string(),
-                                        message: err.to_string(),
-                                    });
-                                    None
-                                }
-                                Err(err) => {
-                                    turn.warnings.push(EphemeralNotification::ServerWarning {
-                                        code: "HANDOFF_PERSIST_ERROR".to_string(),
-                                        message: err.to_string(),
-                                    });
-                                    None
-                                }
-                            }
-                        };
-
-                        if let Some(handoff) = res {
-                            self.window_messages = handoff.retained_messages;
-                            self.tx_start_checkpoint = None;
-                            self.exploration_basis_checkpoint = None;
-                            self.cumulative_tx_exploration_tokens = 0;
-                            self.cumulative_tx_thinking_tokens = 0;
-                            self.last_cache_activity_ms = None;
-                            self.invalidate_cache("context_changed");
-                            self.last_canonical_input_usage = None;
-                            self.estimated_window_tokens = 0;
-                            self.window_usage_source = WindowUsageSource::LocalEstimated;
-                            self.tier_router.notify_all_context_compacted();
-                            hot_cache_preserved = false;
-                        }
+                if let Some(reason) = check.forced {
+                    if self.change_window(&mut turn, reason, None).await {
+                        hot_cache_preserved = false;
                     }
                 }
             }

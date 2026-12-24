@@ -523,7 +523,7 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
                         turn.native_arm = None;
                         turn.pending_verdict = verdict;
                         if matches!(turn.phase, InFlightPhase::BeforeNextStep(_)) && !turn.cancel.is_cancelled() {
-                            self.before_next_step(&mut turn);
+                            self.before_next_step(&mut turn).await;
                         }
                     }
                     turn.fence.finish(id, Disposition::Resume);

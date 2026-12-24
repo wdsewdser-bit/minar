@@ -80,7 +80,7 @@ where
                 turn.assistant_text.truncate(assistant_len_before);
                 turn.reasoning_text.truncate(reasoning_len_before);
                 self.backend.discard_step_output(&turn.run_id, &output.text, &output.reasoning_text);
-                self.before_next_step(&mut turn);
+                self.before_next_step(&mut turn).await;
                 self.active_turn = Some(turn);
                 return;
             }
@@ -115,7 +115,7 @@ where
                         }],
                         Provenance::CoreSynthetic,
                     ));
-                    self.before_next_step(&mut turn);
+                    self.before_next_step(&mut turn).await;
                     self.active_turn = Some(turn);
                     return;
                 }
@@ -187,7 +187,7 @@ where
                     turn.messages.push(self.make_message(Role::User, vec![Block::Text {
                         text: "请继续原任务；任务未完成时继续用工具执行，不要写交接稿。完成后给出不含笔记的公开报告。".into(),
                     }], Provenance::CoreSynthetic));
-                    self.before_next_step(&mut turn);
+                    self.before_next_step(&mut turn).await;
                     self.active_turn = Some(turn);
                     return;
                 }

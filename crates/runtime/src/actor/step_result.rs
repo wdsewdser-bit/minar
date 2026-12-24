@@ -45,7 +45,7 @@ where
                         Provenance::CoreSynthetic,
                     ));
                     self.state = SessionActorState::Running;
-                    self.before_next_step(&mut turn);
+                    self.before_next_step(&mut turn).await;
                     self.active_turn = Some(turn);
                 } else {
                     let status = if turn.cancel.is_cancelled() { RunStatus::Cancelled } else { RunStatus::Succeeded };
@@ -87,7 +87,7 @@ where
                         consulted
                     }
                 };
-                self.launch_main_step(&mut turn, target);
+                self.launch_main_step(&mut turn, target).await;
                 self.active_turn = Some(turn);
             }
             InFlightDone::Step(step_res) => {
@@ -131,7 +131,7 @@ where
                         }
                         if is_safety_block_error(&msg) {
                             if self.safety_retry_or_stop(&mut turn, true) {
-                                self.before_next_step(&mut turn);
+                                self.before_next_step(&mut turn).await;
                                 self.active_turn = Some(turn);
                                 return;
                             }
@@ -156,7 +156,7 @@ where
                                 turn.reverted_in_turn = true;
                                 turn.reverted_tier_name = Some(format!("{:?}", revert.to.tier).to_lowercase());
                                 self.next_step_routing_mode = RoutingMode::InPlace;
-                                self.before_next_step(&mut turn);
+                                self.before_next_step(&mut turn).await;
                                 self.active_turn = Some(turn);
                                 return;
                             }
@@ -407,7 +407,7 @@ where
                 }
                 self.state = SessionActorState::Running;
                 turn.tool_boundary = true;
-                self.before_next_step(&mut turn);
+                self.before_next_step(&mut turn).await;
                 self.active_turn = Some(turn);
             }
         }

@@ -446,7 +446,7 @@ where
                 return true;
             }
         }
-        self.launch_next_step(&mut turn);
+        self.launch_next_step(&mut turn).await;
         self.state = SessionActorState::Running;
         self.active_turn = Some(turn);
         true

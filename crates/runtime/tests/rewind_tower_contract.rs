@@ -2597,6 +2597,8 @@ async fn actor_handoff_uses_uncached_plus_cache_read_excluding_output() {
     );
     assert_eq!(out.epoch_no, 2);
     assert_eq!(handle.context_snapshot().await.unwrap().epoch_no, 2);
+    let snapshot = handle.snapshot().await.unwrap();
+    assert_eq!(snapshot.prefix_blake3, None, "no request of the new window exists yet");
 
     handle.shutdown().await.unwrap();
 }
