@@ -70,6 +70,8 @@ import { zhOnly, zhReason } from "../src/prefs.ts";
 import type { DurableEvent } from "../src/types.ts";
 import { quotaWindowLabel } from "../src/usageCore.ts";
 
+const WARM_CACHE = { status: "warm", remainingMs: 1000, detailLabel: "00:01", shortLabel: "00:01", tone: "ok" };
+
 const vite = await createServer({
   configFile: false,
   plugins: [solid({ ssr: true })],
@@ -349,7 +351,7 @@ test("top bar follows the current provider: Claude bucket for Claude, cache only
       ],
     },
   };
-  const base = { order: ["agy:gemini", "claude:weekly"], buckets, cacheMs: 1000, connection: "connected" };
+  const base = { order: ["agy:gemini", "claude:weekly"], buckets, cacheState: WARM_CACHE, connection: "connected" };
   const claude = visible(
     renderToString(() =>
       QuotaIndicator({
@@ -432,7 +434,7 @@ test("cache panel shows the observed probe, not its legacy flag", () => {
       usage: { cache_read_tokens: 100, cache_write_tokens: 99_900, cache_write_known: true },
     }),
   ];
-  const props = { order: [], buckets: {}, cacheMs: 1000, connection: "connected", cacheEvents };
+  const props = { order: [], buckets: {}, cacheState: WARM_CACHE, connection: "connected", cacheEvents };
   const idle = visible(renderToString(() => QuotaDetails(props)));
   assert.match(idle, /读取 100，另写入 99,900 缓存 token/);
   const running = visible(renderToString(() => QuotaDetails({ ...props, turnRunning: true })));

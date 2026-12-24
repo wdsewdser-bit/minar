@@ -751,7 +751,7 @@ const inspector = (props: object) => {
     diffFiles: [],
     contextUsage: null,
     currentWindow: { number: 3, fromStart: true },
-    cacheMs: 0,
+    cacheState: { status: "unknown", remainingMs: null, detailLabel: "—", shortLabel: "—", tone: "muted" },
     turnRunning: false,
     handoffUrgePercent: 65,
     handoffForcePercent: 75,

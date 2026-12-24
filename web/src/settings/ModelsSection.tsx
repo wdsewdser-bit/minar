@@ -20,7 +20,6 @@ export interface ModelsSectionProps {
   tiers: TierBindingInfo[];
   providers: ProviderStatus[];
   pool?: ModelPoolItem[];
-  availableModels: ModelPoolItem[];
   scope: "machine" | "project";
   workspaceId?: string;
   onScope: (scope: "machine" | "project") => void;

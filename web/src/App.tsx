@@ -1228,7 +1228,6 @@ export function App() {
 
   const quotaOrder = ["agy:gemini", "claude:weekly", "gpt:subscription"];
   const quotaProps = createMemo(() => {
-    const cacheState = usage.promptCacheState();
     return {
       current:
         running() || usage.currentProvider()?.provider_id === sessionCrud.currentTarget().provider_id
@@ -1237,8 +1236,7 @@ export function App() {
       order: quotaOrder,
       chatGptFast: latestChatGptFast(activeEvents()),
       buckets: state().quotaBuckets,
-      cacheMs: cacheState.remainingMs,
-      cacheState,
+      cacheState: usage.promptCacheState(),
       cacheKeepalive: usage.cacheKeepalive(),
       cacheEvents: activeEvents(),
       turnRunning: running(),
@@ -2472,7 +2470,6 @@ export function App() {
                 lastRunUsage={lastRunUsage()}
                 isLiveRunUsage={!!liveActiveTurnUsage()}
                 sessionUsage={usage.sessionUsage()}
-                cacheMs={usage.promptCacheState().remainingMs}
                 cacheState={usage.promptCacheState()}
                 cacheKeepalive={usage.cacheKeepalive()}
                 turnRunning={running()}

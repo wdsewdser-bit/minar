@@ -111,7 +111,6 @@ export interface SessionTimelineProjection {
   partMessageIds: Set<string>;
   partOffsets: Map<string, { text: number; reasoning: number; textStep?: unknown; step?: unknown; anchor: string }>;
   /** 按回合锚点归属的后端告警，随各自回合展示而非堆在历史最顶部 / Backend notices grouped by turn anchor. */
-  noticesByAnchor: Map<string, string[]>;
   /** 非终态回合告警（展示在 turn-flow 上方，不随工具输出一直挂在底部）/ Non-terminal turn notices shown above turn-flow. */
   leadingNoticesByAnchor: Map<string, string[]>;
   /** 终态回合失败告警（run.finished 失败等，展示在 turn-flow 末尾）/ Terminal turn failure notices shown after turn-flow. */
@@ -161,7 +160,6 @@ function createProjectionAcc(): ProjectionAcc {
     partTurns: new Set(),
     partMessageIds: new Set(),
     partOffsets: new Map(),
-    noticesByAnchor: new Map(),
     leadingNoticesByAnchor: new Map(),
     tailNoticesByAnchor: new Map(),
     orphanNotices: [],
@@ -350,9 +348,6 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
   if (notice !== null) {
     const noticeAnchor = (explicitRun ? st.runOwners.get(explicitRun) : undefined) ?? st.continuation ?? st.owner;
     if (noticeAnchor) {
-      const list = st.noticesByAnchor.get(noticeAnchor);
-      if (!list) st.noticesByAnchor.set(noticeAnchor, [notice]);
-      else if (!list.includes(notice)) list.push(notice);
       const afterReply =
         e.type === "run.finished" ||
         e.type === "context.bridge_auto_handoff_skipped" ||
@@ -503,7 +498,6 @@ function projectionView(st: ProjectionAcc): SessionTimelineProjection {
     partTurns: st.partTurns,
     partMessageIds: st.partMessageIds,
     partOffsets: st.partOffsets,
-    noticesByAnchor: st.noticesByAnchor,
     leadingNoticesByAnchor: st.leadingNoticesByAnchor,
     tailNoticesByAnchor: st.tailNoticesByAnchor,
     orphanNotices: st.orphanNotices,

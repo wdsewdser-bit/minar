@@ -5,7 +5,7 @@ import { LoadError } from "./components/LoadError.tsx";
 import { InspectorShell } from "./InspectorShell.tsx";
 import { contextRingInfo, formatTurnUsage, type SessionWindow } from "./turnCore.ts";
 import type { ContextUsage, SessionView, TurnUsageSummary } from "./types.ts";
-import { formatCacheDisplay, type PromptCacheState } from "./usageCore.ts";
+import type { PromptCacheState } from "./usageCore.ts";
 import { displayAutomationName } from "./workbenchRpc.ts";
 import type {
   AutomationInput,
@@ -37,13 +37,11 @@ export interface WorkbenchInspectorProps {
   isLiveRunUsage?: boolean;
   /** Whole-session totals behind the cache hit rate. */
   sessionUsage?: TurnUsageSummary | null;
-  cacheMs: number | null;
-  cacheState?: PromptCacheState | null;
+  cacheState: PromptCacheState;
   cacheKeepalive?: CacheKeepaliveStatus | null;
   turnRunning: boolean;
   activeModelLabel?: string;
-  /** Optional configurable handoff thresholds from machine settings. */
-  handoffHintPercent?: number;
+  /** Handoff thresholds from the machine settings. */
   handoffUrgePercent: number;
   handoffForcePercent: number;
   /** Optional real host telemetry from `system.health` RPC. */
@@ -142,14 +140,6 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
     return limit ? `上限 ${kNum(limit)} tokens` : "还没有用量数据";
   });
   const lastUsageFmt = createMemo(() => (props.lastRunUsage ? formatTurnUsage(props.lastRunUsage) : null));
-  const cacheDisplay = createMemo(() =>
-    formatCacheDisplay({
-      cacheMs: props.cacheMs,
-      turnRunning: props.turnRunning,
-      cacheState: props.cacheState,
-      cacheKeepalive: props.cacheKeepalive,
-    }),
-  );
   const revertState = () =>
     !props.revertPreviewAvailable ? "当前服务不支持" : props.session?.checkpoints.length ? "就绪" : "还没有检查点";
 
@@ -382,13 +372,13 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
             <div class="sec-head">
               <span>保活与缓存守卫</span>
               <span
-                class={`micro-badge${cacheDisplay().tone === "ok" ? " ok" : cacheDisplay().tone === "warn" ? " warn" : ""}`}
+                class={`micro-badge${props.cacheState.tone === "ok" ? " ok" : props.cacheState.tone === "warn" ? " warn" : ""}`}
               >
-                {cacheDisplay().status === "active_turn"
+                {props.cacheState.status === "active_turn"
                   ? "运行维持"
-                  : cacheDisplay().status === "warm"
+                  : props.cacheState.status === "warm"
                     ? "热缓存"
-                    : cacheDisplay().status === "expired"
+                    : props.cacheState.status === "expired"
                       ? "已过期"
                       : "待基线"}
               </span>
@@ -396,10 +386,10 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
             <div class="kv-row">
               <span class="k">提示缓存剩余</span>
               <span
-                class={`v mono${cacheDisplay().tone === "ok" ? " ok-text" : cacheDisplay().tone === "warn" ? " warn-text" : " muted"}`}
+                class={`v mono${props.cacheState.tone === "ok" ? " ok-text" : props.cacheState.tone === "warn" ? " warn-text" : " muted"}`}
                 data-cache-remaining
               >
-                {cacheDisplay().detailLabel}
+                {props.cacheState.detailLabel}
               </span>
             </div>
             <div class="kv-row">
