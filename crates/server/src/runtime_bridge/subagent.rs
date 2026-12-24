@@ -1,10 +1,14 @@
 //! Subagent dispatch. API and Claude delegations own durable sessions.
 #[path = "subagent_api.rs"]
 pub(super) mod api;
+mod partial;
+mod prompt;
 use super::*;
 use harness_store::team::TeamKind;
 use harness_types::features::{tool_surface_for_features, AntiSlumpMode};
 use harness_types::TokenUsage;
+use partial::SubagentPartialState;
+use prompt::{build_fork_user_prompt, post_seal_ledger_notes};
 
 #[derive(Clone)]
 pub(super) struct SlumpContext {
@@ -27,170 +31,6 @@ pub(super) struct SubagentRunMeta {
     pub usage: Option<TokenUsage>,
     pub timed_out: bool,
     pub partial: bool,
-}
-
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
-struct SubagentPartialState {
-    current_text: String,
-    completed_texts: Vec<String>,
-    tool_findings: Vec<String>,
-    usage: Option<TokenUsage>,
-    actual_model: Option<String>,
-    usage_is_partial: bool,
-    step_usage: Option<(TokenUsage, bool)>,
-}
-
-impl SubagentPartialState {
-    fn push_delta(&mut self, delta: &str) {
-        if self.current_text.len() < 24_000 {
-            self.current_text.push_str(delta);
-        }
-    }
-
-    fn finish_step_text(&mut self) {
-        if !self.current_text.trim().is_empty() {
-            self.completed_texts.push(std::mem::take(&mut self.current_text));
-        } else {
-            self.current_text.clear();
-        }
-    }
-
-    fn push_tool_finding(&mut self, name: &str, input: &Value, output: &str) {
-        if self.tool_findings.len() >= 16 {
-            return;
-        }
-        let args = bounded(&input.to_string(), 240);
-        let excerpt = bounded(output, 1600);
-        self.tool_findings.push(format!(
-            "[{name}({args})]
-{excerpt}"
-        ));
-    }
-
-    fn add_usage(&mut self, u: TokenUsage) {
-        Self::accumulate(&mut self.usage, u);
-    }
-
-    fn accumulate(total: &mut Option<TokenUsage>, u: TokenUsage) {
-        match total {
-            None => *total = Some(u),
-            Some(acc) => {
-                acc.input_tokens = acc.input_tokens.saturating_add(u.input_tokens);
-                acc.output_tokens = acc.output_tokens.saturating_add(u.output_tokens);
-                acc.cache_read_tokens = acc.cache_read_tokens.saturating_add(u.cache_read_tokens);
-                acc.cache_write_tokens = acc.cache_write_tokens.saturating_add(u.cache_write_tokens);
-                acc.cache_write_known = acc.cache_write_known && u.cache_write_known;
-                acc.cache_write_5m_tokens = match (acc.cache_write_5m_tokens, u.cache_write_5m_tokens) {
-                    (Some(a), Some(b)) => Some(a.saturating_add(b)),
-                    _ => None,
-                };
-                acc.cache_write_1h_tokens = match (acc.cache_write_1h_tokens, u.cache_write_1h_tokens) {
-                    (Some(a), Some(b)) => Some(a.saturating_add(b)),
-                    _ => None,
-                };
-                acc.cache_write_30m_tokens =
-                    acc.cache_write_30m_tokens.zip(u.cache_write_30m_tokens).map(|(a, b)| a.saturating_add(b));
-                acc.cache_write_12h_tokens =
-                    acc.cache_write_12h_tokens.zip(u.cache_write_12h_tokens).map(|(a, b)| a.saturating_add(b));
-                acc.reasoning_tokens = match (acc.reasoning_tokens, u.reasoning_tokens) {
-                    (Some(a), Some(b)) => Some(a.saturating_add(b)),
-                    (Some(a), None) => Some(a),
-                    (None, Some(b)) => Some(b),
-                    (None, None) => None,
-                };
-            }
-        }
-    }
-
-    fn record_agy_usage(&mut self, usage: &TokenUsage, turn_total: bool) -> bool {
-        if turn_total {
-            let all_zero = usage.input_tokens == 0
-                && usage.output_tokens == 0
-                && usage.cache_read_tokens == 0
-                && usage.reasoning_tokens.unwrap_or(0) == 0;
-            // Failed AGY results can carry placeholder zero counters.
-            if all_zero && self.usage.is_some() {
-                return false;
-            }
-            self.usage = Some(usage.clone());
-            self.usage_is_partial = false;
-        } else {
-            if self.usage.is_some() && !self.usage_is_partial {
-                return false;
-            }
-            self.add_usage(usage.clone());
-            self.usage_is_partial = true;
-        }
-        true
-    }
-
-    fn finish_step_usage(&mut self) {
-        if let Some((usage, partial)) = self.step_usage.take() {
-            self.add_usage(usage);
-            self.usage_is_partial |= partial;
-        }
-    }
-
-    fn total_usage(&self) -> Option<TokenUsage> {
-        let mut total = self.usage.clone();
-        if let Some((usage, _)) = &self.step_usage {
-            Self::accumulate(&mut total, usage.clone());
-        }
-        total
-    }
-
-    fn usage_is_partial(&self) -> bool {
-        self.usage_is_partial || self.step_usage.as_ref().is_some_and(|(_, partial)| *partial)
-    }
-
-    fn render_partial(&self) -> Option<String> {
-        let mut sections = Vec::new();
-        let mut text_parts = self.completed_texts.clone();
-        if !self.current_text.trim().is_empty() {
-            text_parts.push(self.current_text.clone());
-        }
-        if !text_parts.is_empty() {
-            sections.push(format!(
-                "已输出部分判断：
-{}",
-                bounded(
-                    &text_parts.join(
-                        "
-"
-                    ),
-                    8000
-                )
-            ));
-        }
-        if !self.tool_findings.is_empty() {
-            sections.push(format!(
-                "已收集只读工具证据：
-{}",
-                bounded(
-                    &self.tool_findings.join(
-                        "
-
-"
-                    ),
-                    12000
-                )
-            ));
-        }
-        if sections.is_empty() {
-            None
-        } else {
-            Some(format!(
-                "[未完成：子代理达到时间上限，以下为已获取的部分调查结果]
-
-{}",
-                sections.join(
-                    "
-
-"
-                )
-            ))
-        }
-    }
 }
 
 fn build_readonly_subagent_schema() -> Value {
@@ -519,78 +359,6 @@ fn parse_optional_resume(input: &Value) -> std::result::Result<Option<String>, S
             .filter(|s| !s.is_empty())
             .map(|s| Some(s.to_owned()))
             .ok_or_else(|| "INVALID_ARGUMENT: subagent 'resume' must be a non-empty subagent name or ID".to_owned()),
-    }
-}
-
-fn post_seal_ledger_notes(store: &Store, session_id: &str, sealed_at_ms: i64) -> String {
-    let rows = store.read_with(|c| {
-        let mut q = c.prepare(
-            "SELECT kind, COALESCE(status, ''), content FROM ledger_note WHERE session_id = ?1 AND updated_at_ms > ?2 ORDER BY created_at_ms ASC LIMIT 20",
-        )?;
-        let iter = q.query_map((session_id, sealed_at_ms), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
-        })?;
-        let mut out = Vec::new();
-        for row in iter {
-            out.push(row?);
-        }
-        Ok(out)
-    }).unwrap_or_default();
-    if rows.is_empty() {
-        return String::new();
-    }
-    let mut lines = Vec::new();
-    for (kind, status, content) in rows {
-        let kind = harness_context::skeletal_tower::note_display_kind(&kind);
-        let tag = if status.is_empty() { kind.to_owned() } else { format!("{kind}/{status}") };
-        lines.push(format!("- [{tag}] {}", content.trim()));
-    }
-    bounded(
-        &lines.join(
-            "
-",
-        ),
-        4000,
-    )
-}
-
-fn build_fork_user_prompt(notes: &str, brief: &str) -> String {
-    const IDENTITY: &str = "你是子代理，不是主代理。系统提示中的项目背景和账本属于主代理的工作环境，仅供参考。只完成下面这一个任务，不要续做账本里的其他待办，不要修改主代理的账本、笔记或记忆；用当前工具支持的方式记录自己的任务进展。每隔几步用 report 汇报一次进度（与其他工具在同一批里并发调用，不单独占一个回合）；有可视成果时在 images 里附上工作区内的图片路径。完成后返回简明的发现、证据和下一步建议。";
-    if notes.is_empty() {
-        format!(
-            "[子代理身份声明]
-{IDENTITY}
-
-[任务]
-{brief}"
-        )
-    } else {
-        format!(
-            "[最新账本笔记（封口后新增）]
-{notes}
-
-[子代理身份声明]
-{IDENTITY}
-
-[任务]
-{brief}"
-        )
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn fork_prompt_separates_parent_notes_from_child_progress() {
-    let brief = "Synthetic task: locate the parser error.\n完成条件：给出证据。";
-    for notes in ["", "Synthetic parent ledger excerpt"] {
-        let prompt = build_fork_user_prompt(notes, brief);
-        assert!(prompt.contains("不要修改主代理的账本、笔记或记忆"));
-        assert!(prompt.contains("用当前工具支持的方式记录自己的任务进展"));
-        assert!(!prompt.contains("不要写账本、笔记或记忆"));
-        assert!(prompt.ends_with(brief));
-        if !notes.is_empty() {
-            assert!(prompt.starts_with(&format!("[最新账本笔记（封口后新增）]\n{notes}\n\n")));
-        }
     }
 }
 

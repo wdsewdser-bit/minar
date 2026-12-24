@@ -753,7 +753,6 @@ mod revert_preview_tests;
 mod revert_target_tests;
 #[cfg(test)]
 mod session_list_tests;
-#[path = "runtime_bridge/subagent.rs"]
 mod subagent;
 #[cfg(test)]
 mod subagent_tests;
