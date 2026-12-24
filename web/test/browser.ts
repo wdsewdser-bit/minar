@@ -53,11 +53,30 @@ export async function until<T>(probe: () => Promise<T>, label: string): Promise<
   throw new Error("Timed out: " + label);
 }
 
+const VIRTUAL_KEYS = {
+  Backspace: 8,
+  Tab: 9,
+  Enter: 13,
+  Escape: 27,
+  End: 35,
+  Home: 36,
+  ArrowLeft: 37,
+  ArrowUp: 38,
+  ArrowRight: 39,
+  ArrowDown: 40,
+};
+
+/** Key events that go through the browser's own text editing, unlike a scripted `input.value = …`. */
+export interface Keyboard {
+  type(text: string): Promise<void>;
+  press(key: keyof typeof VIRTUAL_KEYS, options?: { shift?: boolean }): Promise<void>;
+}
+
 /** Runs `run` in an isolated headless browser. `source` is a page of the web root, or a .tsx module that gets a bare page with #root. */
 export async function inBrowser(
   t: TestContext,
   source: string,
-  run: (evaluate: (expression: string) => Promise<any>) => Promise<void>,
+  run: (evaluate: (expression: string) => Promise<any>, keyboard: Keyboard) => Promise<void>,
 ) {
   const exe = await browserPath();
   if (!exe) {
@@ -175,7 +194,23 @@ export async function inBrowser(
       if (result.exceptionDetails) throw new Error(result.result.description ?? result.exceptionDetails.text);
       return result.result.value;
     };
-    await run(evaluate);
+    const key = async (event: object) => {
+      await command("Input.dispatchKeyEvent", { type: "keyDown", ...event });
+      await command("Input.dispatchKeyEvent", { type: "keyUp", ...event, text: undefined });
+    };
+    await run(evaluate, {
+      type: async (text) => {
+        for (const char of text) await key({ key: char, text: char });
+      },
+      press: (name, { shift = false } = {}) =>
+        key({
+          key: name,
+          code: name,
+          windowsVirtualKeyCode: VIRTUAL_KEYS[name],
+          modifiers: shift ? 8 : 0,
+          ...(name === "Enter" ? { text: "\r" } : {}),
+        }),
+    });
   } finally {
     if (ws?.readyState === WebSocket.OPEN) await command("Browser.close").catch(() => undefined);
     try {

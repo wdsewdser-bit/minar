@@ -1,5 +1,6 @@
 import { createMemo, For, Show } from "solid-js";
 import { CacheKeepaliveSettings, type createKeepaliveDraft } from "../CacheKeepaliveSettings.tsx";
+import { NumberField } from "../components/NumberField.tsx";
 import { parseOutputLimitInput } from "../outputLimitCore.ts";
 import {
   detectPreset,
@@ -302,21 +303,13 @@ export function FeaturesSection(props: FeaturesSectionProps) {
                     表示换窗时全部折叠）；不会修改活跃窗口前缀以保护 KV-Cache。
                   </div>
                 </div>
-                <input
-                  class="num"
-                  type="number"
-                  min="0"
-                  max="50"
-                  step="1"
-                  aria-label="历史图片跨窗留存轮数"
+                <NumberField
+                  label="历史图片跨窗留存轮数"
+                  min={0}
+                  max={50}
                   disabled={props.featuresUnavailable}
                   value={props.features.image_ttl_turns}
-                  onInput={(e) => {
-                    const n = Number(e.currentTarget.value);
-                    if (Number.isFinite(n) && n >= 0) {
-                      props.onPatchFeatures({ image_ttl_turns: Math.min(50, Math.floor(n)) });
-                    }
-                  }}
+                  onChange={(n) => props.onPatchFeatures({ image_ttl_turns: n })}
                 />
               </div>
             </Show>
