@@ -79,7 +79,8 @@ test("E2 live output keeps thinking separate from text", () => {
   assert.equal(s.sessions.s.liveBlocks.m.text, "answer");
 });
 
-import { cacheCountdown, formatQuotaPool } from "../src/features/usage/usage.ts";
+import { cacheCountdown } from "../src/features/usage/promptCache.ts";
+import { formatQuotaPool } from "../src/features/usage/quota.ts";
 
 test("E3 unavailable quotas explain their cause and cache never presents unknown as 00:00", () => {
   assert.match(cacheCountdown(null), /暂不可用/);
