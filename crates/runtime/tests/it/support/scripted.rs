@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use futures_core::Stream;
 use harness_runtime::actor::{BoxFuture, ModelStream};
-use harness_runtime::{FakeBackend, RuntimeBackend, SessionActorHandle, ToolExecResult, ToolRunner};
+use harness_runtime::{RuntimeBackend, SessionActorHandle, ToolExecResult, ToolRunner};
 use harness_types::{
     CallId, HarnessFeatures, ModelEvent, PreparedRequest, ProviderError, RequestCapabilities, SessionId, Tier,
     TokenUsage,
@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::config::agy_claude_router;
 use super::stored_config;
+use crate::fake::FakeBackend;
 
 fn single_chunk_stream(events: Vec<ModelEvent>) -> ModelStream {
     struct VecStream {

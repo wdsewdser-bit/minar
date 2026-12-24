@@ -3,9 +3,7 @@
 use std::fs;
 use std::sync::Arc;
 
-use harness_runtime::{
-    FakeBackend, FakeStepScript, FakeToolRunner, SessionActorConfig, SessionActorHandle, ToolExecResult, TurnRequest,
-};
+use harness_runtime::{SessionActorConfig, SessionActorHandle, ToolExecResult, TurnRequest};
 use harness_types::events::{PersistentEvent, RunStatus};
 use harness_types::features::ContextLimits;
 use harness_types::{
@@ -14,6 +12,7 @@ use harness_types::{
 use serde_json::json;
 use tempfile::TempDir;
 
+use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
 use crate::support::config::{agy_claude_router, one_provider_router, test_context_config};
 use crate::support::scripted::spawn_actor;
 use crate::support::{open_store_with_session, stored_config};
@@ -54,7 +53,7 @@ async fn safety_handoff_fixture(
     sid: &str,
     scripts: Vec<FakeStepScript>,
 ) -> (TempDir, Arc<FakeBackend>, Arc<FakeToolRunner>, SessionActorHandle) {
-    use harness_runtime::FakeBackend;
+    use crate::fake::FakeBackend;
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("workspace");
     fs::create_dir_all(&root).unwrap();
@@ -87,7 +86,7 @@ fn warning_codes_of(events: &[PersistentEvent]) -> Vec<String> {
 
 #[tokio::test]
 async fn bridge_safety_block_switches_to_a_new_window_then_retry_succeeds() {
-    use harness_runtime::FakeStepScript;
+    use crate::fake::FakeStepScript;
     use tokio::sync::Notify;
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
@@ -121,7 +120,7 @@ async fn bridge_safety_block_switches_to_a_new_window_then_retry_succeeds() {
 
 #[tokio::test]
 async fn failed_step_after_a_handoff_does_not_report_the_old_window_size() {
-    use harness_runtime::FakeStepScript;
+    use crate::fake::FakeStepScript;
     use tokio::sync::Notify;
     const OLD_WINDOW_TOKENS: u64 = 150_000;
     let started = Arc::new(Notify::new());
@@ -159,7 +158,7 @@ async fn bridge_safety_block_in_the_new_window_stops_without_switching_again() {
 }
 
 async fn assert_safety_retry_stops_in_new_window(mut blocked: FakeStepScript) {
-    use harness_runtime::FakeStepScript;
+    use crate::fake::FakeStepScript;
     use tokio::sync::Notify;
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
@@ -196,7 +195,7 @@ fn refusal_script(text: &str, native: &str, call: Option<&str>) -> FakeStepScrip
         finish_reason: native.to_string(),
         native_finish_reason: Some(native.to_string()),
     }));
-    FakeStepScript { events, delay: None, on_start: None, wait_for_release: None }
+    FakeStepScript::from_events(events)
 }
 
 fn warning_codes(events: &[PersistentEvent]) -> Vec<String> {

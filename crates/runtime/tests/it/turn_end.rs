@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use harness_runtime::{
-    FakeBackend, FakeStepScript, FakeToolRunner, RuntimeError, SessionActorHandle, SessionActorState, TurnRequest,
-    RUN_FINISHED_REASON_EMPTY_RESPONSE, RUN_FINISHED_REASON_SUCCEEDED,
+    RuntimeError, SessionActorHandle, SessionActorState, TurnRequest, RUN_FINISHED_REASON_EMPTY_RESPONSE,
+    RUN_FINISHED_REASON_SUCCEEDED,
 };
 use harness_types::events::{PersistentEvent, RunStatus};
 use harness_types::{
@@ -12,6 +12,7 @@ use harness_types::{
 };
 use serde_json::json;
 
+use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
 use crate::support::config::agy_claude_router;
 use crate::support::scripted::spawn_actor;
 use crate::support::stored_config;
@@ -96,18 +97,13 @@ async fn empty_model_response_has_distinct_run_finished_reason_from_readonly_tur
 }
 
 fn truncated_script(text: &str, finish_reason: &str) -> FakeStepScript {
-    FakeStepScript {
-        events: vec![
-            Ok(harness_types::ModelEvent::TextDelta { text: text.to_string() }),
-            Ok(harness_types::ModelEvent::Finished {
-                finish_reason: finish_reason.to_string(),
-                native_finish_reason: None,
-            }),
-        ],
-        delay: None,
-        on_start: None,
-        wait_for_release: None,
-    }
+    FakeStepScript::from_events(vec![
+        Ok(harness_types::ModelEvent::TextDelta { text: text.to_string() }),
+        Ok(harness_types::ModelEvent::Finished {
+            finish_reason: finish_reason.to_string(),
+            native_finish_reason: None,
+        }),
+    ])
 }
 
 #[tokio::test]

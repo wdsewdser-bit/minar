@@ -10,6 +10,7 @@ use harness_runtime::*;
 use harness_types::*;
 use tokio_util::sync::CancellationToken;
 
+use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
 use crate::support::stored_config;
 
 struct B {

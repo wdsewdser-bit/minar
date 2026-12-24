@@ -5,16 +5,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use harness_runtime::actor::BoxFuture;
-use harness_runtime::{
-    FakeBackend, FakeStepScript, FakeToolRunner, SessionActorHandle, SessionActorState, ToolExecResult, ToolRunner,
-    TurnRequest,
-};
+use harness_runtime::{SessionActorHandle, SessionActorState, ToolExecResult, ToolRunner, TurnRequest};
 use harness_types::events::RunStatus;
 use harness_types::{CallId, HarnessFeatures, ModelSelector, OverrideDuration, RequestCapabilities, SessionId, Tier};
 use serde_json::{json, Value};
 use tokio::sync::{Barrier, Notify};
 use tokio_util::sync::CancellationToken;
 
+use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
 use crate::support::config::{agy_claude_router, shared_opus_router};
 use crate::support::scripted::spawn_actor;
 use crate::support::stored_config;

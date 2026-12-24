@@ -7,9 +7,8 @@ use harness_context::{
     assemble_rewind_squash, HandoffAction, PreflightGateStatus, RewindSquashInput, SquashOutcome, SquashedFileDiff,
 };
 use harness_runtime::{
-    evaluate_idle_squash_policy, reconstruct_session_context_from_events, ActorCompactRequest, FakeBackend,
-    FakeStepScript, FakeToolRunner, IdleSquashContext, SessionActorConfig, SessionActorHandle, SquashDecision,
-    SquashSkipReason, ToolExecResult, TurnRequest,
+    evaluate_idle_squash_policy, reconstruct_session_context_from_events, ActorCompactRequest, IdleSquashContext,
+    SessionActorConfig, SessionActorHandle, SquashDecision, SquashSkipReason, ToolExecResult, TurnRequest,
 };
 use harness_store::Store;
 use harness_types::events::{PreflightCompileStatus, RunStatus};
@@ -23,6 +22,7 @@ use harness_types::{
 use serde_json::json;
 use tempfile::TempDir;
 
+use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
 use crate::support::config::{one_provider_router, test_context_config};
 use crate::support::messages::mk_msg;
 use crate::support::scripted::{spawn_actor, RecordingBackend, ScriptedStep, ScriptedToolRunner};
@@ -146,8 +146,8 @@ async fn run_post_handoff_squash(fresh_anchor: bool) {
 }
 
 async fn run_post_handoff_squash_at_boundary(fresh_anchor: bool, explicit: bool) {
+    use crate::fake::{FakeBackend, FakeStepScript};
     use harness_runtime::rewind::{sealed_checkpoint_native_ref, NativeHandoffCommit};
-    use harness_runtime::{FakeBackend, FakeStepScript};
     use tokio::sync::Notify;
 
     let tmp = TempDir::new().unwrap();
@@ -482,7 +482,7 @@ async fn readonly_exploration_turn_does_not_auto_squash_and_preflight_failure_bl
 
 #[tokio::test]
 async fn anchorless_cancellation_does_not_replace_tx_start_for_default_rewind_squash() {
-    use harness_runtime::{FakeBackend, FakeStepScript};
+    use crate::fake::{FakeBackend, FakeStepScript};
     let tmp = TempDir::new().unwrap();
     let ws_root = tmp.path().join("workspace");
     fs::create_dir_all(&ws_root).unwrap();
@@ -547,7 +547,7 @@ async fn anchorless_cancellation_does_not_replace_tx_start_for_default_rewind_sq
 
 #[tokio::test]
 async fn api_squash_boundary_stays_at_cancelled_checkpoint_so_its_input_survives() {
-    use harness_runtime::{FakeBackend, FakeStepScript};
+    use crate::fake::{FakeBackend, FakeStepScript};
     let tmp = TempDir::new().unwrap();
     let ws_root = tmp.path().join("workspace");
     fs::create_dir_all(&ws_root).unwrap();

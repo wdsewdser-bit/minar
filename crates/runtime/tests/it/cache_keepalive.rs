@@ -8,8 +8,8 @@ use std::time::Duration;
 use harness_runtime::actor::{BoxFuture, ModelStream};
 use harness_runtime::cache_keepalive::{Policy, Probe, SavedKeeper, Settings};
 use harness_runtime::{
-    ActorRevertRequest, Clock, ContextAssemblyConfig, ContextRevertMode, FakeBackend, FakeStepScript, FakeToolRunner,
-    ManualClock, RevertTarget, RuntimeBackend, SessionActorHandle, SystemClock, ToolExecResult, TurnRequest,
+    ActorRevertRequest, Clock, ContextAssemblyConfig, ContextRevertMode, ManualClock, RevertTarget, RuntimeBackend,
+    SessionActorHandle, SystemClock, ToolExecResult, TurnRequest,
 };
 use harness_types::events::RunStatus;
 use harness_types::rpc::RevertMode;
@@ -21,6 +21,7 @@ use serde_json::Value;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
 use crate::support::config::{agy_claude_router, shared_opus_router};
 use crate::support::scripted::BarrierToolRunner;
 use crate::support::stored_config;

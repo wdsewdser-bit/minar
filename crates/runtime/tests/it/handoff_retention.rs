@@ -7,8 +7,8 @@ use std::sync::Arc;
 use harness_context::HandoffReason;
 use harness_runtime::actor::{BoxFuture, ModelStream};
 use harness_runtime::{
-    reconstruct_session_context_from_events, ActorCompactRequest, ContextAssemblyConfig, FakeBackend, FakeStepScript,
-    FakeToolRunner, RuntimeBackend, SessionActorConfig, SessionActorHandle, ToolExecResult, TowerEngine, TurnRequest,
+    reconstruct_session_context_from_events, ActorCompactRequest, ContextAssemblyConfig, RuntimeBackend,
+    SessionActorConfig, SessionActorHandle, ToolExecResult, TowerEngine, TurnRequest,
 };
 use harness_store::Store;
 use harness_types::events::{PinTargetKind, RunStatus};
@@ -23,6 +23,7 @@ use serde_json::json;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
+use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
 use crate::support::config::{one_provider_router, shared_opus_router, test_context_config};
 use crate::support::messages::{mk_job_notification, mk_msg, mk_real_user};
 use crate::support::scripted::{RecordingBackend, ScriptedStep, ScriptedToolRunner};
@@ -363,7 +364,7 @@ async fn api_delegation_rollover_marks_kept_request_as_already_handled() {
 
 #[tokio::test]
 async fn native_handoff_preview_does_not_hide_task_brief_from_the_tower() {
-    use harness_runtime::{FakeBackend, FakeStepScript};
+    use crate::fake::{FakeBackend, FakeStepScript};
     use tokio::sync::Notify;
 
     let backend = Arc::new(FakeBackend::new(RequestCapabilities::claude_subscription()));

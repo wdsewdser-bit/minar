@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use harness_runtime::{
-    ContextAssemblyConfig, FakeBackend, FakeStepScript, FakeToolRunner, InputDisposition, InputPolicy, RuntimeError,
-    SessionActorHandle, SessionActorState, ToolExecResult, TurnRequest,
+    ContextAssemblyConfig, InputDisposition, InputPolicy, RuntimeError, SessionActorHandle, SessionActorState,
+    ToolExecResult, TurnRequest,
 };
 use harness_types::events::{PersistentEvent, RunStatus};
 use harness_types::message::Block;
@@ -16,6 +16,7 @@ use harness_types::{
 use serde_json::json;
 use tokio::sync::Notify;
 
+use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
 use crate::support::config::{agy_claude_router, shared_opus_router};
 use crate::support::scripted::{spawn_actor, BarrierToolRunner};
 use crate::support::stored_config;

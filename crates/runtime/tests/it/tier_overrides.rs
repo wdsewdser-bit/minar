@@ -3,8 +3,7 @@
 use std::sync::Arc;
 
 use harness_runtime::{
-    FakeBackend, FakeStepScript, FakeToolRunner, RoutingMode, RuntimeError, SessionActorState, SlumpSignal, TierRouter,
-    ToolExecResult, TurnRequest,
+    RoutingMode, RuntimeError, SessionActorState, SlumpSignal, TierRouter, ToolExecResult, TurnRequest,
 };
 use harness_types::events::{PersistentEvent, RunStatus};
 use harness_types::{
@@ -14,6 +13,7 @@ use harness_types::{
 use serde_json::json;
 use tokio::sync::Notify;
 
+use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
 use crate::support::config::agy_claude_router;
 use crate::support::scripted::{spawn_actor, BarrierToolRunner};
 
