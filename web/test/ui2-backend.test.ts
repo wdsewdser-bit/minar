@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createInitialState, currentQuotaBuckets, reduceState } from "../src/state/reducer.ts";
+import { reduceState } from "../src/state/reducer.ts";
+import { createInitialState, currentQuotaBuckets } from "../src/state/selectors.ts";
 import type { DurableEvent, UsageResult } from "../src/types.ts";
 
 const event = (seq: number, type: string, data: Record<string, unknown>): DurableEvent => ({

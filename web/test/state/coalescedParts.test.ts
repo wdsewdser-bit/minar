@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { getSessionTimelineProjection } from "../../src/features/timeline/projection.ts";
 import { pendingTurnTails, turnFlow } from "../../src/features/timeline/turnFlow.ts";
-import { HarnessRpcClient, readArchivedSession } from "../../src/rpc/client.ts";
-import { createInitialState, needsPartBaseline, reduceState } from "../../src/state/reducer.ts";
+import { HarnessRpcClient } from "../../src/rpc/client.ts";
+import { readArchivedSession } from "../../src/rpc/history.ts";
+import { needsPartBaseline } from "../../src/state/applyEvent.ts";
+import { reduceState } from "../../src/state/reducer.ts";
+import { createInitialState } from "../../src/state/selectors.ts";
 import type { DurableEvent } from "../../src/types.ts";
 
 const part = (gseq: number, text: string, from?: number) =>

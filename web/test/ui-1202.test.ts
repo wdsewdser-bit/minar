@@ -10,7 +10,8 @@ import { callInBackground, callRunEnded, turnFlow } from "../src/features/timeli
 import { cacheKeepaliveText } from "../src/features/usage/cacheKeepalive.ts";
 import { lastRealRequestAtMs, runCacheRemainingMs } from "../src/features/usage/usage.ts";
 import { formatElapsed } from "../src/lib/format/time.ts";
-import { createInitialState, reduceState } from "../src/state/reducer.ts";
+import { reduceState } from "../src/state/reducer.ts";
+import { createInitialState } from "../src/state/selectors.ts";
 import type { DurableEvent, SubagentItem } from "../src/types.ts";
 import { htmlOf } from "./helpers/html.ts";
 import { ssrServer } from "./helpers/viteServer.ts";

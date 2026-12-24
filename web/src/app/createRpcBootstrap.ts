@@ -3,15 +3,11 @@ import { providerAvailability } from "../features/providers/providerStatus.ts";
 import { adjustTimelineScroll } from "../features/timeline/followScroll.ts";
 import { revealNearSlots } from "../features/timeline/Messages.tsx";
 import { visibleTimer } from "../lib/visibility.ts";
-import {
-  type HarnessRpcClient,
-  readArchivedSession,
-  readOlderTimeline,
-  refreshProviderCatalog,
-} from "../rpc/client.ts";
+import type { HarnessRpcClient } from "../rpc/client.ts";
+import { readArchivedSession, readOlderTimeline, refreshProviderCatalog } from "../rpc/history.ts";
 import type { SafeRpc } from "../rpc/safeRpc.ts";
 import type { DecisionSettings, ProviderStatus } from "../rpc/wire.ts";
-import type { StateAction } from "../state/store.ts";
+import type { StateAction } from "../state/actions.ts";
 import type { AppState, SessionView, Tier, UltraDefaultTiers } from "../types.ts";
 
 export function createRpcBootstrap(opts: {

@@ -7,7 +7,8 @@ import {
   normalizeTarget,
 } from "../src/features/providers/providerStatus.ts";
 import type { ProviderStatus } from "../src/rpc/wire.ts";
-import { createInitialState, reduceState } from "../src/state/reducer.ts";
+import { reduceState } from "../src/state/reducer.ts";
+import { createInitialState } from "../src/state/selectors.ts";
 
 const p: ProviderStatus = {
   provider_id: "claude-bridge",

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createInitialState, latestLiveBlockSeq, reduceState, runPhaseLabel } from "../../src/state/reducer.ts";
+import { reduceState } from "../../src/state/reducer.ts";
+import { createInitialState, latestLiveBlockSeq, runPhaseLabel } from "../../src/state/selectors.ts";
 import type { AppState, DurableEvent, LiveBlock } from "../../src/types.ts";
 import { mountServer } from "../helpers/mountNodes.ts";
 

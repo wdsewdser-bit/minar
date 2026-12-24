@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { explainError } from "../../src/lib/errors.ts";
-import { backendNotices, runPhaseLabel } from "../../src/state/reducer.ts";
+import { backendNotices, runPhaseLabel } from "../../src/state/selectors.ts";
 
 const ev = (seq: string, type: string, data: Record<string, unknown>, run_id = "run-2") =>
   ({ session_id: "s", seq, gseq: seq, type, run_id, at_ms: Number(seq), data }) as any;

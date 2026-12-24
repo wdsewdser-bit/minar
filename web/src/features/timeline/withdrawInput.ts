@@ -1,4 +1,5 @@
-import { type HarnessRpcClient, RpcError } from "../../rpc/client.ts";
+import type { HarnessRpcClient } from "../../rpc/client.ts";
+import { RpcError } from "../../rpc/codec.ts";
 
 export const INPUT_WITHDRAWN_LABEL = "已撤回 · 未投递";
 export type InputWithdrawal = "cancelled" | "not_pending" | "unconfirmed";

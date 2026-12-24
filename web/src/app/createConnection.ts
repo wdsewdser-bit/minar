@@ -3,16 +3,15 @@ import type { createUsagePolling } from "../features/usage/createUsagePolling.ts
 import { errorText } from "../lib/errors.ts";
 import { compareSeq, laterSeq } from "../lib/seq.ts";
 import { visibleTimer } from "../lib/visibility.ts";
+import { HarnessRpcClient, type RpcNotification } from "../rpc/client.ts";
 import {
   bootstrapSessionSubscription,
   directoryReplyIsCurrent,
-  HarnessRpcClient,
-  type RpcNotification,
   SESSION_DIRECTORY_LIMIT,
   type SessionDirectory,
-} from "../rpc/client.ts";
+} from "../rpc/history.ts";
 import type { SafeRpc } from "../rpc/safeRpc.ts";
-import type { StateAction } from "../state/reducer.ts";
+import type { StateAction } from "../state/actions.ts";
 import type { AppState } from "../types.ts";
 import type { createBuildReload } from "./createBuildReload.ts";
 import type { createRpcBootstrap } from "./createRpcBootstrap.ts";

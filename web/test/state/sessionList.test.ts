@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { explainError } from "../../src/lib/errors.ts";
-import { createInitialState, partitionSessions, reduceState, sortSessions } from "../../src/state/reducer.ts";
+import { reduceState } from "../../src/state/reducer.ts";
+import { createInitialState, partitionSessions, sortSessions } from "../../src/state/selectors.ts";
 import type { DurableEvent } from "../../src/types.ts";
 
 function makeEvt(
@@ -270,7 +271,7 @@ test("archive, unarchive, and delete partition and clean up sessions cleanly", (
   assert.match(explainError("turn.send: SESSION_ARCHIVED"), /取消归档/);
 });
 
-import { buildCreateSessionParams, shortWorkspaceLabel, workspaceOptionLabel } from "../../src/state/reducer.ts";
+import { buildCreateSessionParams, shortWorkspaceLabel, workspaceOptionLabel } from "../../src/state/selectors.ts";
 
 test("buildCreateSessionParams supports existing workspace selection and manual path validation", () => {
   const existing = buildCreateSessionParams({

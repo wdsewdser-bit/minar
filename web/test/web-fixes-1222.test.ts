@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ComposerDrafts } from "../src/features/composer/composerDrafts.ts";
-import { HarnessRpcClient, RpcError } from "../src/rpc/client.ts";
+import { HarnessRpcClient } from "../src/rpc/client.ts";
+import { RpcError } from "../src/rpc/codec.ts";
 import { applyPreset, effectiveHandoffPercent, validateHandoffThresholds } from "../src/state/features.ts";
-import { createInitialState, isMethodUnsupported, reduceState } from "../src/state/reducer.ts";
+import { reduceState } from "../src/state/reducer.ts";
 import { SessionRevisions } from "../src/state/revisions.ts";
+import { createInitialState, isMethodUnsupported } from "../src/state/selectors.ts";
 import type { DurableEvent } from "../src/types.ts";
 import { findAll, mountServer, mountWith, stubPage, textOf } from "./helpers/mountNodes.ts";
 
@@ -27,7 +29,7 @@ const { CommandPalette } = await load("/src/app/CommandPalette.tsx");
 const { SessionPanel } = await load("/src/features/sessions/Sidebar.tsx");
 const { ChatImageThumbs, sessionImages } = await load("/src/features/attachments/ChatImagePreview.tsx");
 const { MessageList } = await load("/src/features/timeline/Messages.tsx");
-const { RpcError: PageRpcError, RpcUnconfirmedError: PageUnconfirmedError } = await load("/src/rpc/client.ts");
+const { RpcError: PageRpcError, RpcUnconfirmedError: PageUnconfirmedError } = await load("/src/rpc/codec.ts");
 
 /** Runs in a reactive root and always disposes it, so a failed assertion cannot leave timers behind. */
 const inRoot = (run: () => Promise<void>) =>

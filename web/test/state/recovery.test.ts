@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { classifyAwayEvent } from "../../src/app/awayNotify.ts";
-import { backendNotices, createInitialState, reduceState } from "../../src/state/reducer.ts";
+import { reduceState } from "../../src/state/reducer.ts";
+import { backendNotices, createInitialState } from "../../src/state/selectors.ts";
 
 const event = (n: number, type: string, data: Record<string, unknown>) => ({
   event_id: "recovery-" + n,

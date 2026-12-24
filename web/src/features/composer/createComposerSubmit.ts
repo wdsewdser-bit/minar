@@ -2,19 +2,18 @@ import { batch, createEffect, createMemo, createSignal } from "solid-js";
 import { ARCHIVED_SEND_HINT, explainError } from "../../lib/errors.ts";
 import { omitKey } from "../../lib/record.ts";
 import { randomUuid } from "../../lib/uuid.ts";
+import type { HarnessRpcClient } from "../../rpc/client.ts";
+import { RpcError, RpcUnconfirmedError } from "../../rpc/codec.ts";
+import type { SafeRpc } from "../../rpc/safeRpc.ts";
 import {
   type ComposerSendParams,
-  type HarnessRpcClient,
   interruptTurn,
   isTransientDisconnectError,
-  RpcError,
-  RpcUnconfirmedError,
   sendComposerDraft,
-} from "../../rpc/client.ts";
-import type { SafeRpc } from "../../rpc/safeRpc.ts";
+} from "../../rpc/turn.ts";
 import type { ProviderStatus } from "../../rpc/wire.ts";
+import type { StateAction } from "../../state/actions.ts";
 import type { SessionRevisions } from "../../state/revisions.ts";
-import type { StateAction } from "../../state/store.ts";
 import type {
   AppState,
   AuthSessionInfo,

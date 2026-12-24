@@ -35,14 +35,8 @@ import type {
   ProviderSave,
   ProviderStatus,
 } from "../../rpc/wire.ts";
-import {
-  buildTierSetParams,
-  detectPreset,
-  normalizeFeatures,
-  updateTierBinding,
-  validateHandoffThresholds,
-} from "../../state/features.ts";
-import { isMethodUnsupported } from "../../state/store.ts";
+import { detectPreset, normalizeFeatures, updateTierBinding, validateHandoffThresholds } from "../../state/features.ts";
+import { isMethodUnsupported } from "../../state/selectors.ts";
 import type {
   ClaudeChannel,
   FeaturePreset,
@@ -1018,5 +1012,3 @@ export function Settings(props: SettingsProps) {
     </div>
   );
 }
-
-export { buildTierSetParams };

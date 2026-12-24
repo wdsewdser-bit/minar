@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { gzipSync } from "node:zlib";
-import { HarnessRpcClient, type RpcNotification, supportsGzipDecompression } from "../../src/rpc/client.ts";
+import { HarnessRpcClient, type RpcNotification } from "../../src/rpc/client.ts";
+import { supportsGzipDecompression } from "../../src/rpc/codec.ts";
 
 class MockWs {
   static instances: MockWs[] = [];

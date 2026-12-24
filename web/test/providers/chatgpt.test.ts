@@ -3,7 +3,7 @@ import test from "node:test";
 import { normalizeTarget, thinkingChoices } from "../../src/features/providers/providerStatus.ts";
 import { quotaWindowLabel, worstQuotaPercent } from "../../src/features/usage/usage.ts";
 import type { ProviderStatus } from "../../src/rpc/wire.ts";
-import { currentQuotaBuckets } from "../../src/state/reducer.ts";
+import { currentQuotaBuckets } from "../../src/state/selectors.ts";
 import type { QuotaWindow, UsageResult } from "../../src/types.ts";
 
 test("quota labels use actual duration, including free 30-day and nonstandard windows", () => {

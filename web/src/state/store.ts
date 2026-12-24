@@ -1,10 +1,10 @@
 import { batch, createComputed, createMemo, createSignal } from "solid-js";
 import { $RAW, createStore, produce, unwrap } from "solid-js/store";
 import type { AppState, SessionView } from "../types.ts";
+import type { StateAction } from "./actions.ts";
 import { nextLiveBlock } from "./liveBlocks.ts";
-import { createInitialState, reduceState, type StateAction } from "./reducer.ts";
-
-export * from "./reducer.ts";
+import { reduceState } from "./reducer.ts";
+import { createInitialState } from "./selectors.ts";
 
 /** A reducer-owned log changes by replacement or by append. Capture the length
  * separately: reading it from the old array after an append is too late. */

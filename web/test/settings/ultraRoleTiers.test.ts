@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { TIER_ORDER, ULTRA_ROLES } from "../../src/features/settings/featureMeta.ts";
 import { PRESET_FEATURES, setUltraRoleTier } from "../../src/state/features.ts";
-import { buildCreateSessionParams } from "../../src/state/reducer.ts";
+import { buildCreateSessionParams } from "../../src/state/selectors.ts";
 import type { Tier, TierBindingInfo, UltraDefaultTiers } from "../../src/types.ts";
 import { htmlOf } from "../helpers/html.ts";
 import { ssrServer } from "../helpers/viteServer.ts";

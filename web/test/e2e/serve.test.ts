@@ -6,7 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { HarnessRpcClient, RPC_SUBPROTOCOL, type RpcNotification, type WsConstructor } from "../../src/rpc/client.ts";
+import { HarnessRpcClient, type RpcNotification, type WsConstructor } from "../../src/rpc/client.ts";
+import { RPC_SUBPROTOCOL } from "../../src/rpc/codec.ts";
 import type { DurableEvent, LiveBlock } from "../../src/types.ts";
 import { freePort } from "../helpers/freePort.ts";
 

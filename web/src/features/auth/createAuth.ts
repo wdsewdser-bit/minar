@@ -1,7 +1,8 @@
 import { createSignal } from "solid-js";
 import { errorText } from "../../lib/errors.ts";
 import { createPoll } from "../../lib/poll.ts";
-import { fetchAuthSession, type HarnessRpcClient, logoutSession, pairConsume } from "../../rpc/client.ts";
+import { fetchAuthSession, logoutSession, pairConsume } from "../../rpc/auth.ts";
+import type { HarnessRpcClient } from "../../rpc/client.ts";
 import type { DeviceRow, PairInfo } from "../../rpc/wire.ts";
 import type { AuthSessionInfo } from "../../types.ts";
 import { AuthGeneration, requireCookie } from "./authGeneration.ts";

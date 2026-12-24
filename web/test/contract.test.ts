@@ -4,16 +4,14 @@ import { undoableRevert } from "../src/features/revert/revertFlow.ts";
 import { getSessionTimelineProjection } from "../src/features/timeline/projection.ts";
 import { turnFlow } from "../src/features/timeline/turnFlow.ts";
 import { randomUuid } from "../src/lib/uuid.ts";
-import {
-  BaselineAssembler,
-  HarnessRpcClient,
-  interruptTurn,
-  probeAuthSession,
-  RPC_SUBPROTOCOL,
-  RpcError,
-} from "../src/rpc/client.ts";
+import { probeAuthSession } from "../src/rpc/auth.ts";
+import { BaselineAssembler } from "../src/rpc/baseline.ts";
+import { HarnessRpcClient } from "../src/rpc/client.ts";
+import { RPC_SUBPROTOCOL, RpcError } from "../src/rpc/codec.ts";
+import { interruptTurn } from "../src/rpc/turn.ts";
 import { applyPreset, buildTierSetParams, detectPreset, updateTierBinding } from "../src/state/features.ts";
-import { backendNotices, backgroundJobsFromEvents, createInitialState, reduceState } from "../src/state/reducer.ts";
+import { reduceState } from "../src/state/reducer.ts";
+import { backendNotices, backgroundJobsFromEvents, createInitialState } from "../src/state/selectors.ts";
 import type { DurableEvent, InitializeResult } from "../src/types.ts";
 
 test("stop retries a lost HTTP reply with the same run-bound command, without a socket", async () => {
@@ -547,9 +545,9 @@ import {
   readSessionEventsNewestFirst,
   readToolContent,
   refreshProviderCatalog,
-  sendComposerDraft,
-} from "../src/rpc/client.ts";
-import { isMethodUnsupported } from "../src/state/reducer.ts";
+} from "../src/rpc/history.ts";
+import { sendComposerDraft } from "../src/rpc/turn.ts";
+import { isMethodUnsupported } from "../src/state/selectors.ts";
 
 async function connectMockClient(
   initOverrides: Partial<InitializeResult> = {},

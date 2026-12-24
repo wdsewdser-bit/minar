@@ -5,7 +5,8 @@ import { towerAutoLoad } from "../src/features/ledger/towerAutoLoad.ts";
 import { revertOutcome } from "../src/features/revert/revertFlow.ts";
 import { childViewLoadFailed, childViewOpening } from "../src/features/subagents/childView.ts";
 import { copyMessageText } from "../src/features/timeline/copyMessage.ts";
-import { createInitialState, reduceState } from "../src/state/reducer.ts";
+import { reduceState } from "../src/state/reducer.ts";
+import { createInitialState } from "../src/state/selectors.ts";
 import type { DurableEvent } from "../src/types.ts";
 
 test("W1 账本读失败后不再自动重读，换会话、重连后照常 / a failed ledger read is not retried automatically", () => {

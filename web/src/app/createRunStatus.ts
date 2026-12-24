@@ -9,7 +9,7 @@ import { liveThinkingProgress, runActivity, waitingSinceMs } from "../features/r
 import type { createSessionCrud } from "../features/sessions/createSessionCrud.ts";
 import { formatElapsed } from "../lib/format/time.ts";
 import { zhOnly } from "../lib/text.ts";
-import { latestLiveBlockSeq, runPhaseLabel } from "../state/store.ts";
+import { latestLiveBlockSeq, runPhaseLabel } from "../state/selectors.ts";
 import type { AppState, DurableEvent, LiveBlock, SessionView } from "../types.ts";
 import type { createRpcBootstrap } from "./createRpcBootstrap.ts";
 

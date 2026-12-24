@@ -6,7 +6,8 @@ import { mergeKeepalive } from "../src/features/usage/cacheKeepalive.ts";
 import { createFieldDrafts } from "../src/lib/fieldDrafts.ts";
 import { HarnessRpcClient } from "../src/rpc/client.ts";
 import type { CacheKeepaliveConfig } from "../src/rpc/wire.ts";
-import { backendNotices, createInitialState, reduceState } from "../src/state/reducer.ts";
+import { reduceState } from "../src/state/reducer.ts";
+import { backendNotices, createInitialState } from "../src/state/selectors.ts";
 import type { DurableEvent } from "../src/types.ts";
 
 test("decision key is retained on failure, cleared on success, and a newer edit survives", async () => {

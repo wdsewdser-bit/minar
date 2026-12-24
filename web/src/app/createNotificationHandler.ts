@@ -7,8 +7,8 @@ import type { createUsagePolling } from "../features/usage/createUsagePolling.ts
 import { notifyPref } from "../lib/prefs.ts";
 import type { HarnessRpcClient, RpcNotification } from "../rpc/client.ts";
 import type { SafeRpc } from "../rpc/safeRpc.ts";
-import type { StateAction } from "../state/reducer.ts";
-import { needsPartBaseline } from "../state/store.ts";
+import type { StateAction } from "../state/actions.ts";
+import { needsPartBaseline } from "../state/applyEvent.ts";
 import type { AppState, DurableEvent } from "../types.ts";
 import { evaluateAwayNotification, nextUnreadCount } from "./awayNotify.ts";
 import type { createUnreadTitle } from "./createUnreadTitle.ts";

@@ -9,7 +9,8 @@ import {
 import { buildChildSessionView } from "../src/features/subagents/childView.ts";
 import { trapFocusTarget } from "../src/lib/focusTrap.ts";
 import type { McpConfig } from "../src/rpc/wire.ts";
-import { createInitialState, reduceState } from "../src/state/reducer.ts";
+import { reduceState } from "../src/state/reducer.ts";
+import { createInitialState } from "../src/state/selectors.ts";
 import type { DurableEvent } from "../src/types.ts";
 
 test("1. MCP validation rejects invalid raw env/args instead of sending stale draft, and dirty check detects edits", () => {
@@ -152,7 +153,7 @@ test("6b. subagentCore propagates reasoningDeferred on child assistant message.f
 });
 
 import { copyMessageText } from "../src/features/timeline/copyMessage.ts";
-import { logoutSession } from "../src/rpc/client.ts";
+import { logoutSession } from "../src/rpc/auth.ts";
 
 test("4. logoutSession rejects on 503 without swallowing error so dialog stays open for retry", async () => {
   const originalFetch = globalThis.fetch;

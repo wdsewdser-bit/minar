@@ -13,7 +13,8 @@ const { App } = await loadHtml("/src/app/App.tsx");
 
 const { load } = await reactiveServer();
 const solidReactive = await load("solid-js");
-const { createAppStore, createLogMemo, isMethodUnsupported, partitionSessions } = await load("/src/state/store.ts");
+const { createAppStore, createLogMemo } = await load("/src/state/store.ts");
+const { isMethodUnsupported, partitionSessions } = await load("/src/state/selectors.ts");
 const { createSafeRpc } = await load("/src/rpc/safeRpc.ts");
 const { createAuth } = await load("/src/features/auth/createAuth.ts");
 const { createRpcBootstrap } = await load("/src/app/createRpcBootstrap.ts");

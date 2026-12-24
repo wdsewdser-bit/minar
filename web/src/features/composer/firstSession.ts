@@ -1,5 +1,6 @@
 import { randomUuid } from "../../lib/uuid.ts";
-import { type HarnessRpcClient, RpcError, RpcUnconfirmedError } from "../../rpc/client.ts";
+import type { HarnessRpcClient } from "../../rpc/client.ts";
+import { RpcError, RpcUnconfirmedError } from "../../rpc/codec.ts";
 import type { NewSession } from "../../rpc/methods.ts";
 
 /**

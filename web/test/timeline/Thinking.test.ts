@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToString } from "solid-js/web";
-import { createInitialState, reduceState } from "../../src/state/reducer.ts";
+import { reduceState } from "../../src/state/reducer.ts";
+import { createInitialState } from "../../src/state/selectors.ts";
 import { htmlOf } from "../helpers/html.ts";
 import { ssrServer } from "../helpers/viteServer.ts";
 

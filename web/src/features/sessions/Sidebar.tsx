@@ -8,8 +8,7 @@ import { errorText } from "../../lib/errors.ts";
 import { formatExactTime, relativeTime } from "../../lib/format/time.ts";
 import { sessionGroupPref, setSessionGroupPref } from "../../lib/prefs.ts";
 import { shortcut } from "../../lib/shortcut.ts";
-import { sessionSortAtMs } from "../../state/reducer.ts";
-import { shortWorkspaceLabel } from "../../state/store.ts";
+import { sessionSortAtMs, shortWorkspaceLabel } from "../../state/selectors.ts";
 import type { SessionView } from "../../types.ts";
 import { activityGroup, filterSessions, type SessionFilter } from "./sessionFilter.ts";
 

@@ -1,6 +1,6 @@
 import { formatTokens } from "../../lib/format/tokens.ts";
 import { compareSeq } from "../../lib/seq.ts";
-import { canApplyContextUsage } from "../../state/reducer.ts";
+import { canApplyContextUsage } from "../../state/selectors.ts";
 import type { ContextUsage } from "../../types.ts";
 
 export interface SessionWindow {
