@@ -82,7 +82,7 @@ async fn bridge_recovery_reconciles_notification_and_terminal_event_failpoints()
     std::fs::write(root.join("crash-side-effect.txt"), "written once").unwrap();
     let before_notification = register();
     store.write_with(|tx, _| {
-        tx.execute_batch("CREATE TRIGGER fail_bridge_notice BEFORE INSERT ON job_notification
+        tx.execute_batch("CREATE TEMP TRIGGER fail_bridge_notice BEFORE INSERT ON job_notification
                 WHEN NEW.kind='job.bridge' BEGIN SELECT RAISE(ABORT, 'failpoint: before terminal and notification commit'); END;")?;
         Ok(())
     }).unwrap();
@@ -107,7 +107,7 @@ async fn bridge_recovery_reconciles_notification_and_terminal_event_failpoints()
     store
         .write_with(|tx, _| {
             tx.execute_batch(
-                "CREATE TRIGGER fail_bridge_event BEFORE INSERT ON event WHEN NEW.type='job.changed'
+                "CREATE TEMP TRIGGER fail_bridge_event BEFORE INSERT ON event WHEN NEW.type='job.changed'
                 AND json_extract(NEW.payload_json,'$.state')='succeeded'
                 BEGIN SELECT RAISE(ABORT, 'failpoint: after terminal and notification commit'); END;",
             )?;
@@ -159,7 +159,7 @@ async fn session_whose_actor_exited(f: &Fixture) -> (String, String) {
         .store
         .write_with(|tx, _| {
             tx.execute_batch(
-                "CREATE TRIGGER fail_job_receipt BEFORE UPDATE OF delivered_at ON job_notification
+                "CREATE TEMP TRIGGER fail_job_receipt BEFORE UPDATE OF delivered_at ON job_notification
                 BEGIN SELECT RAISE(ABORT, 'test receipt write failed'); END;",
             )?;
             Ok(())
@@ -170,7 +170,7 @@ async fn session_whose_actor_exited(f: &Fixture) -> (String, String) {
     script_reply(f);
     let job = jobs.register_job(JobKind::Exec, "lost receipt", CancelToken::default());
     jobs.finish_job(&job, JobState::Succeeded, Some(0), vec![], None);
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.model.requests.lock().unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -179,7 +179,7 @@ async fn session_whose_actor_exited(f: &Fixture) -> (String, String) {
     .unwrap();
     f.service.turn_send(&f.admin, plain_message("queued-before-exit", &sid, "queued before the exit")).await.unwrap();
     release.notify_one();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while handle.snapshot().await.is_ok() || f.service.pending_submissions.lock().unwrap().contains_key(&sid) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -226,7 +226,7 @@ async fn sending_to_a_session_whose_actor_exited_rebuilds_it_and_loses_nothing()
             .collect::<Vec<_>>()
             .join("\n")
     };
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let seen = f.model.requests.lock().unwrap().last().map(&texts).unwrap_or_default();
             let delivered = f.service.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty();

@@ -210,7 +210,7 @@ where
         };
         tokio::pin!(converge);
         if tokio::time::timeout(SHUTDOWN_ABORT_TIMEOUT, &mut converge).await.is_err() {
-            tracing::warn!(session_id = %self.session_id.0, "timed out waiting for aborted session step/tool tasks; cancellation remains signalled");
+            eprintln!("session {}: aborted tasks are still running; they stay cancelled", self.session_id);
         }
     }
 
@@ -310,8 +310,6 @@ where
             }
             ActorCommand::SetEffort { selector, reply } => {
                 self.include_discovered_model(&selector);
-                self.invalidate_cache("configuration_changed");
-                self.publish_cache_status(self.active_turn.is_some());
                 let caps = self.switch_capabilities(&selector);
                 if self.active_turn.is_some() {
                     match selector.duration {
@@ -351,10 +349,12 @@ where
                     }
                 }
 
+                let target = self.tier_router.active().clone();
                 let res = self
                     .tier_router
                     .apply_override(selector, &caps, self.estimated_window_tokens)
                     .map_err(RuntimeError::Rejected);
+                self.invalidate_cache_after_retarget(&target);
                 if let Ok(ref outcome) = res {
                     self.next_step_routing_mode = outcome.routing_mode;
                     if let Some(turn) = self.active_turn.as_mut() {
@@ -370,9 +370,9 @@ where
             }
             ActorCommand::UpdateBaseline { selector, reply } => {
                 self.include_discovered_model(&selector);
-                self.invalidate_cache("configuration_changed");
-                self.publish_cache_status(self.active_turn.is_some());
+                let target = self.tier_router.active().clone();
                 let res = self.tier_router.update_baseline(selector).map_err(RuntimeError::Rejected);
+                self.invalidate_cache_after_retarget(&target);
                 if let Ok(ref outcome) = res {
                     if self.tier_router.active_override_duration().is_none() && outcome.previous != outcome.active {
                         self.next_step_routing_mode = RoutingMode::InPlace;
@@ -382,13 +382,6 @@ where
                     }
                 }
                 let _ = reply.send(res);
-                None
-            }
-            ActorCommand::NotifyContextCompacted { reply } => {
-                self.invalidate_cache("configuration_changed");
-                self.publish_cache_status(self.active_turn.is_some());
-                self.tier_router.notify_all_context_compacted();
-                let _ = reply.send(Ok(()));
                 None
             }
             ActorCommand::UpdateFeatures { features, reply } => {
@@ -445,35 +438,33 @@ where
                     if turn.run_id == expected_run_id {
                         // Write the fence before releasing the stopped run or admitting queued work.
                         if self.in_turn_rollover_limit.is_none() {
-                            if let Some(store) = self.store.clone() {
-                                let (sid, run_id, now) =
-                                    (self.session_id.clone(), turn.run_id.clone(), now_unix_ms_actor());
-                                let fence_res = tokio::task::spawn_blocking(move || {
-                                    store.write_with(move |tx, _| {
-                                        harness_store::job_notifications::fence_stopped_job_wakes_in_tx(
-                                            tx,
-                                            sid.as_str(),
-                                            run_id.as_str(),
-                                            now,
-                                        )
-                                    })
+                            let store = Arc::clone(&self.store);
+                            let (sid, run_id, now) = (self.session_id.clone(), turn.run_id.clone(), clock::now_ms());
+                            let fence_res = tokio::task::spawn_blocking(move || {
+                                store.write_with(move |tx, _| {
+                                    harness_store::job_notifications::fence_stopped_job_wakes_in_tx(
+                                        tx,
+                                        sid.as_str(),
+                                        run_id.as_str(),
+                                        now,
+                                    )
                                 })
-                                .await;
-                                match fence_res {
-                                    Ok(Ok(())) => {}
-                                    Ok(Err(error)) => {
-                                        // Stopping the running work still takes priority over an inbox write failure.
-                                        eprintln!(
-                                            "could not fence receipts for stopped session {}: {error}",
-                                            self.session_id
-                                        );
-                                    }
-                                    Err(error) => {
-                                        eprintln!(
-                                            "could not fence receipts task for stopped session {}: {error}",
-                                            self.session_id
-                                        );
-                                    }
+                            })
+                            .await;
+                            match fence_res {
+                                Ok(Ok(())) => {}
+                                Ok(Err(error)) => {
+                                    // Stopping the running work still takes priority over an inbox write failure.
+                                    eprintln!(
+                                        "could not fence receipts for stopped session {}: {error}",
+                                        self.session_id
+                                    );
+                                }
+                                Err(error) => {
+                                    eprintln!(
+                                        "could not fence receipts task for stopped session {}: {error}",
+                                        self.session_id
+                                    );
                                 }
                             }
                         }
@@ -491,27 +482,11 @@ where
                 None
             }
             ActorCommand::RefreshTierBindings { tier_bindings, enabled_pool, reply } => {
-                self.invalidate_cache("configuration_changed");
-                self.publish_cache_status(self.active_turn.is_some());
+                let target = self.tier_router.active().clone();
                 let res =
                     self.tier_router.refresh_bindings(tier_bindings, enabled_pool).map_err(RuntimeError::RouterInit);
+                self.invalidate_cache_after_retarget(&target);
                 let _ = reply.send(res);
-                None
-            }
-            ActorCommand::ClearCapabilityDowngrade { provider_id, model_id, reply } => {
-                let result = self
-                    .tier_router
-                    .clear_capability_downgrade(&provider_id, &model_id)
-                    .map_err(|e| RuntimeError::DowngradeStoreIo(e.to_string()));
-                let _ = reply.send(result);
-                None
-            }
-            ActorCommand::ClearAllCapabilityDowngrades { reply } => {
-                let result = self
-                    .tier_router
-                    .clear_all_capability_downgrades()
-                    .map_err(|e| RuntimeError::DowngradeStoreIo(e.to_string()));
-                let _ = reply.send(result);
                 None
             }
             ActorCommand::Revert { request, reply } => {
@@ -541,28 +516,20 @@ where
             }
             ActorCommand::RecordNote { note, reply } => {
                 let res = if self.tower_engine.is_some() {
-                    if let Some(store) = self.store.clone() {
-                        let sid = self.session_id.clone();
-                        let note_for_store = note.clone();
-                        match tokio::task::spawn_blocking(move || {
-                            execute_store_record_note(&store, &sid, &note_for_store)
-                        })
+                    let store = Arc::clone(&self.store);
+                    let sid = self.session_id.clone();
+                    let note_for_store = note.clone();
+                    match tokio::task::spawn_blocking(move || execute_store_record_note(&store, &sid, &note_for_store))
                         .await
-                        {
-                            Ok(Ok(_)) => {
-                                if let Some(engine) = self.tower_engine.as_mut() {
-                                    engine.upsert_note(note);
-                                }
-                                Ok(())
+                    {
+                        Ok(Ok(_)) => {
+                            if let Some(engine) = self.tower_engine.as_mut() {
+                                engine.upsert_note(note);
                             }
-                            Ok(Err(err)) => Err(err),
-                            Err(err) => Err(RuntimeError::Store(format!("record_note task failed: {err}"))),
+                            Ok(())
                         }
-                    } else {
-                        if let Some(engine) = self.tower_engine.as_mut() {
-                            engine.upsert_note(note);
-                        }
-                        Ok(())
+                        Ok(Err(err)) => Err(err),
+                        Err(err) => Err(RuntimeError::Store(format!("record_note task failed: {err}"))),
                     }
                 } else {
                     Err(RuntimeError::InvalidArgument("context_config is required for record_note".to_string()))
@@ -570,67 +537,8 @@ where
                 let _ = reply.send(res);
                 None
             }
-            ActorCommand::UpsertHotFile { file, reply } => {
-                let res = if let Some(mut working_engine) = self.tower_engine.clone() {
-                    // 写时复制：先在副本上按在线逻辑合并（含保留已有 Pin），持久化成功后才替换在线状态。
-                    let merged_file =
-                        TowerEngine::merge_hot_file_entry(&mut working_engine.state_mut().hot_files, file);
-                    if let Some(store) = self.store.clone() {
-                        let sid = self.session_id.clone();
-                        match tokio::task::spawn_blocking(move || {
-                            execute_store_upsert_hot_file(&store, &sid, &merged_file)
-                        })
-                        .await
-                        {
-                            Ok(Ok(_)) => {
-                                self.tower_engine = Some(working_engine);
-                                Ok(())
-                            }
-                            Ok(Err(err)) => Err(err),
-                            Err(err) => Err(RuntimeError::Store(format!("upsert_hot_file task failed: {err}"))),
-                        }
-                    } else {
-                        self.tower_engine = Some(working_engine);
-                        Ok(())
-                    }
-                } else {
-                    Err(RuntimeError::InvalidArgument("context_config is required for upsert_hot_file".to_string()))
-                };
-                let _ = reply.send(res);
-                None
-            }
             ActorCommand::ContextSnapshot { reply } => {
                 let _ = reply.send(Ok(self.build_context_snapshot()));
-                None
-            }
-            ActorCommand::AssembleCurrentContext { prefetched_slices, user_steer_notes, reply } => {
-                let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
-                let is_first = self.completed_turns == 0;
-                let mcp_tools = self.tools.mcp_tools_schema();
-                let mcp_skills = self.tools.mcp_skills_entries();
-                if let Some(engine) = self.tower_engine.as_mut() {
-                    let assembled = engine.assemble_request_with_mcp(
-                        &self.features,
-                        &caps,
-                        &self.window_messages,
-                        &prefetched_slices,
-                        &user_steer_notes,
-                        is_first,
-                        &mcp_tools,
-                        &mcp_skills,
-                    );
-                    self.last_assembled = Some(assembled.clone());
-                    let _ = reply.send(Ok(assembled));
-                } else {
-                    let _ = reply.send(Err(RuntimeError::InvalidArgument(
-                        "context_config is required for assemble_current_context".to_string(),
-                    )));
-                }
-                None
-            }
-            ActorCommand::RestoreFromStoreEvents { reply } => {
-                let res = self.handle_restore_from_events_command().await;
-                let _ = reply.send(res);
                 None
             }
             ActorCommand::DropReadReports { reply } => {
@@ -673,11 +581,41 @@ where
         }
     }
 
+    /// Adds the job results that waited for the next user message to it, as many as fit, and returns their receipts.
+    fn attach_deferred_job_results(&self, message: &mut Message) -> (MessageId, Vec<String>) {
+        let mut receipts = Vec::new();
+        let mut remaining = DEFERRED_JOB_BATCH_BYTES;
+        match self.store.deferred_job_notifications(self.session_id.as_str(), DEFERRED_JOB_BATCH_ROWS, clock::now_ms())
+        {
+            Ok(results) => {
+                for row in results {
+                    let text = match serde_json::from_str::<Value>(&row.payload) {
+                        Ok(payload) => render_deferred_job(&row.kind, &row.id, &payload),
+                        Err(error) => {
+                            eprintln!("invalid job notification {}: {error}", row.id);
+                            continue;
+                        }
+                    };
+                    let cost = text.len() + DEFERRED_JOB_NOTE_OVERHEAD;
+                    if cost > remaining {
+                        break;
+                    }
+                    remaining -= cost;
+                    message.blocks.push(Block::HarnessNote { source: "background_job".into(), text });
+                    receipts.push(row.id);
+                }
+            }
+            Err(error) => eprintln!("could not offer deferred job results for {}: {error}", self.session_id),
+        }
+        (message.id.clone(), receipts)
+    }
+
     pub(super) async fn try_start_turn(&mut self, mut queued: QueuedTurn) -> bool {
-        if let Some(store) = self.store.clone().filter(|_| !queued.request.job_notification_ids.is_empty()) {
+        if !queued.request.job_notification_ids.is_empty() {
+            let store = Arc::clone(&self.store);
             let sid = self.session_id.to_string();
             let mut request = queued.request;
-            let now = now_unix_ms_actor();
+            let now = clock::now_ms();
             let checked = tokio::task::spawn_blocking(move || {
                 if let Err(error) = prune_read_reports(&store, &sid, &mut request) {
                     return (request, Some(error));
@@ -990,36 +928,7 @@ where
             && queued.request.accepted_message_id.is_some()
             && self.in_turn_rollover_limit.is_none()
         {
-            self.store.as_ref().map(|store| {
-                let mut receipts = Vec::new();
-                let mut remaining = DEFERRED_JOB_BATCH_BYTES;
-                match store.deferred_job_notifications(
-                    self.session_id.as_str(),
-                    DEFERRED_JOB_BATCH_ROWS,
-                    now_unix_ms_actor(),
-                ) {
-                    Ok(results) => {
-                        for row in results {
-                            let text = match serde_json::from_str::<Value>(&row.payload) {
-                                Ok(payload) => render_deferred_job(&row.kind, &row.id, &payload),
-                                Err(error) => {
-                                    eprintln!("invalid job notification {}: {error}", row.id);
-                                    continue;
-                                }
-                            };
-                            let cost = text.len() + DEFERRED_JOB_NOTE_OVERHEAD;
-                            if cost > remaining {
-                                break;
-                            }
-                            remaining -= cost;
-                            user_msg.blocks.push(Block::HarnessNote { source: "background_job".into(), text });
-                            receipts.push(row.id);
-                        }
-                    }
-                    Err(error) => eprintln!("could not offer deferred job results for {}: {error}", self.session_id),
-                }
-                (user_msg.id.clone(), receipts)
-            })
+            Some(self.attach_deferred_job_results(&mut user_msg))
         } else {
             None
         };
@@ -1135,7 +1044,7 @@ where
         // The accepted member notice already has an inbox record. Don't put it into
         // the delegation checkpoint before the lead processes it successfully.
         if self.in_turn_rollover_limit.is_some() && !self.is_lead_member_wake(&turn.request) {
-            if let Err(error) = self.persist_delegation_segment(&mut turn) {
+            if let Err(error) = self.persist_delegation_segment(&mut turn).await {
                 self.finish_turn(turn, RunStatus::Failed, Some(error.to_string())).await;
                 return true;
             }
@@ -1226,7 +1135,7 @@ where
         turn.step_routing_mode = std::mem::replace(&mut self.next_step_routing_mode, RoutingMode::InPlace);
         if turn.step_routing_mode == RoutingMode::ShadowConsultAndInject {
             let request = self.shadow_consult_request(turn, &routed);
-            let store = self.store.clone().filter(|_| self.in_turn_rollover_limit.is_none());
+            let store = self.metered_store();
             turn.step_provider_id = self.tier_router.baseline().provider_id.clone();
             turn.phase = InFlightPhase::ShadowConsult(
                 routed,
@@ -1254,7 +1163,7 @@ where
             && turn.request.job_notification_meta.is_none()
             && turn.deferred_job_receipts.as_ref().is_none_or(|(_, ids)| ids.is_empty())
             && self.backend.input_boundary(&self.session_id, &active.provider_id, &turn.run_id) == InputBoundary::Api
-            && (self.store.is_none() || self.tower_engine.is_some());
+            && self.tower_engine.is_some();
         turn.last_executed_target = Some(active.clone());
         turn.step_provider_id = active.provider_id.clone();
         turn.step_model_id = active.model_id.clone();
@@ -1303,9 +1212,8 @@ where
                     && !self.handoff_blocked_by_background(&target.provider_id);
                 if let Some(reason) = force_reason {
                     if auto_force {
-                        let store_opt = self.store.clone();
                         let engine_mut = self.tower_engine.as_mut().expect("checked");
-                        let handoff_opt = if let Some(store) = store_opt {
+                        let handoff_opt = {
                             let trigger = harness_types::HandoffTrigger {
                                 handoff_reason: handoff_reason_label(reason).to_string(),
                                 usage_tokens: Some(usage_tokens),
@@ -1320,7 +1228,7 @@ where
                                 idle_secs: self.last_cache_activity_ms.map(|_| idle_secs),
                             };
                             match crate::rewind::execute_store_skeletal_handoff_with_trigger(
-                                &store,
+                                &self.store,
                                 &self.session_id,
                                 engine_mut,
                                 &self.features,
@@ -1349,8 +1257,6 @@ where
                                     None
                                 }
                             }
-                        } else {
-                            Some(engine_mut.execute_handoff(&self.features, &self.window_messages, reason))
                         };
                         if let Some(handoff) = handoff_opt {
                             self.window_messages = handoff.retained_messages;
@@ -1384,24 +1290,18 @@ where
         let measure_native_finalization = deploy_schema.is_some();
         let (system_layers, mut req_messages, tools_schema, stable_prefix) =
             if let Some(engine) = self.tower_engine.as_mut() {
-                if engine.should_hydrate_legacy_prompt() {
-                    if let (Some(store), Some(hash)) = (&self.store, &engine.state().last_canonical_blake3) {
-                        if let Ok(Some(bytes)) = store.get_blob(hash) {
-                            engine.retain_legacy_prompt_from_canonical(&bytes);
-                        }
-                    }
-                }
-                let mut combined_window = self.window_messages.clone();
-                combined_window.extend(turn.messages.clone());
+                // The only copy of the prompt in this step; the request owns it from here on.
+                let mut combined_window = Vec::with_capacity(self.window_messages.len() + turn.messages.len());
+                combined_window.extend_from_slice(&self.window_messages);
+                combined_window.extend_from_slice(&turn.messages);
                 let mcp_skills = self.tools.mcp_skills_entries();
-                // An epoch retained from an unmanaged (or managed) restart has the old
-                // catalog. Patch this one host tool before the single CanonicalEnvelope pass.
-                let assembled = engine.assemble_request_with_mcp_and_tools_patch(
+                // An inherited prompt keeps the tool catalog of its own run, so this one host
+                // tool is patched in afterwards.
+                let mut assembled = engine.assemble_request_with_mcp_and_tools_patch(
                     &self.features,
                     &caps,
-                    &combined_window,
+                    combined_window,
                     &turn.request.prefetched_slices,
-                    &turn.request.user_steer_notes,
                     self.completed_turns == 0,
                     &mcp_tools,
                     &mcp_skills,
@@ -1411,19 +1311,18 @@ where
                         }
                     },
                 );
-                // Only freshly assembled standing layers are classified. A retained
-                // handoff can carry a flattened legacy prompt of unknown provenance.
-                let stable_prefix = (engine.state().legacy_prompt_prefix.is_none()
+                // Only freshly assembled standing layers are classified. An inherited
+                // prompt can be one flattened layer of unknown provenance.
+                let stable_prefix = (engine.state().inherited_prompt_prefix.is_none()
                     && route_kind == "responses"
                     && self.in_turn_rollover_limit.is_none())
                 .then(|| StableDeveloperPrefix::capture(&assembled.system_layers))
                 .flatten();
-                let mut layers = assembled.system_layers.clone();
-                if !turn.request.system_layers.is_empty() {
-                    layers.extend(turn.request.system_layers.clone());
-                }
-                let msgs = assembled.messages.clone();
-                let schema = assembled.tools_schema.clone();
+                // The prompt moves into the request. Later readers need only the hashes and the budget.
+                let mut layers = std::mem::take(&mut assembled.system_layers);
+                layers.extend(turn.request.system_layers.iter().cloned());
+                let msgs = std::mem::take(&mut assembled.messages);
+                let schema = std::mem::take(&mut assembled.tools_schema);
                 turn.last_assembled = Some(assembled.clone());
                 self.last_assembled = Some(assembled);
                 (layers, msgs, schema, stable_prefix)
@@ -1526,7 +1425,8 @@ where
                 }));
         // Defer invalidating/replacing the live cache baseline until this step actually produces
         // usage or succeeds, so a 429 or transient network error never destroys a live 1h cache.
-        self.pending_cache_request = Some((req.clone(), crate::clock_util::now(self.clock.as_ref()), policy));
+        let req = Arc::new(req);
+        self.pending_cache_request = Some((Arc::clone(&req), crate::clock_util::now(self.clock.as_ref()), policy));
         self.publish_cache_status(true);
         let backend = Arc::clone(&self.backend);
         let cancel = turn.cancel.child_token();
@@ -1538,7 +1438,7 @@ where
         }
         let context_sample = Arc::clone(&turn.context_sample);
         // The parent subagent event owns the aggregate usage of a private delegation.
-        let meter_store = self.store.clone().filter(|_| self.in_turn_rollover_limit.is_none());
+        let meter_store = self.metered_store();
         let (observations, receiver) = mpsc::channel(8);
         turn.cache_observations = Some(receiver);
         let handle = tokio::spawn(execute_backend_step(
@@ -1734,14 +1634,13 @@ where
                             && turn.tool_outputs.is_empty()
                             && turn.applied_file_changes == 0
                             && turn.steps_executed == 1;
+                        let mut step_hot_files = Vec::new();
                         for (call, name, mut result) in completed {
                             self.archive_tool_images(&mut turn, call, &name, &result);
-                            turn.applied_file_changes += result.applied_file_changes;
-                            if let Some(status) = result.preflight_status {
-                                turn.preflight_status = Some(status);
-                            }
+                            book_tool_effects(&mut turn, &mut result, &mut step_hot_files);
                             self.observe_tool_slump(&mut turn, &name, &mut result);
                         }
+                        self.record_tool_hot_files(step_hot_files).await;
                         if let Some(stop) = blocker {
                             self.finish_native_blocker(turn, stop).await;
                             return;
@@ -1853,18 +1752,18 @@ where
             InFlightDone::Tools(ToolBatch { executed, skipped, streak, stop_reason, diagnose }) => {
                 turn.tool_failure_streak = streak;
                 if turn.cancel.is_cancelled() {
-                    // 已执行的结果照实回填；未执行的调用补上取消结果，持久化的历史里不留孤立 tool_use。
-                    let results = executed
-                        .into_iter()
-                        .filter(|(_, res)| res.output != "__DEFER_EFFORT_TO_ACTOR__")
-                        .map(|(tc, res)| Block::ToolResult {
-                            content: model_tool_text(&tc.name, res.output),
-                            call_id: tc.call_id,
-                            is_error: res.is_error,
-                            images: res.images,
-                            artifact_ref: None,
-                        })
-                        .collect();
+                    // Calls that ran keep their results; close_open_tool_calls answers the others, so that the stored
+                    // history has no tool_use without a result.
+                    let mut results = Vec::with_capacity(executed.len());
+                    let mut step_hot_files = Vec::new();
+                    for (tc, mut res) in executed {
+                        if res.output == "__DEFER_EFFORT_TO_ACTOR__" {
+                            continue;
+                        }
+                        book_tool_effects(&mut turn, &mut res, &mut step_hot_files);
+                        results.push(record_tool_result(&mut turn, tc, res, None));
+                    }
+                    self.record_tool_hot_files(step_hot_files).await;
                     self.close_open_tool_calls(&mut turn, results, "tool batch stopped");
                     self.finish_turn(turn, RunStatus::Cancelled, None).await;
                     return;
@@ -1909,7 +1808,7 @@ where
                         continue;
                     }
 
-                    turn.applied_file_changes += res.applied_file_changes;
+                    book_tool_effects(&mut turn, &mut res, &mut step_hot_files);
                     if !res.is_error
                         && !res.is_behavior_soft_reject()
                         && (res.squash_requested
@@ -1917,34 +1816,14 @@ where
                     {
                         turn.explicit_squash_requested = true;
                     }
-                    if let Some(pf) = res.preflight_status {
-                        turn.preflight_status = Some(pf);
-                    }
-
                     let escalation_record = self.observe_tool_slump(&mut turn, &tc.name, &mut res);
-                    for hf in std::mem::take(&mut res.hot_files) {
-                        TowerEngine::merge_hot_file_entry(&mut step_hot_files, hf);
-                    }
                     for (source, text) in std::mem::take(&mut res.harness_notes) {
                         if !text.trim().is_empty() {
                             harness_note_blocks.push(Block::HarnessNote { source, text });
                         }
                     }
 
-                    turn.tool_outputs.push(ToolOutputRecord {
-                        call_id: tc.call_id.clone(),
-                        name: tc.name.clone(),
-                        output: res.output.clone(),
-                        is_error: res.is_error,
-                        slump_escalation: escalation_record,
-                    });
-                    tool_result_blocks.push(Block::ToolResult {
-                        content: model_tool_text(&tc.name, res.output),
-                        call_id: tc.call_id,
-                        is_error: res.is_error,
-                        images: res.images,
-                        artifact_ref: None,
-                    });
+                    tool_result_blocks.push(record_tool_result(&mut turn, tc, res, escalation_record));
                 }
 
                 // Pair unexecuted calls with results in history, without recording tool executions.
@@ -1955,7 +1834,7 @@ where
                     images: Vec::new(),
                     artifact_ref: None,
                 }));
-                self.record_tool_hot_files(step_hot_files);
+                self.record_tool_hot_files(step_hot_files).await;
                 let tool_msg = self.make_message(Role::Tool, tool_result_blocks, Provenance::CoreSynthetic);
                 turn.messages.push(tool_msg);
                 if !harness_note_blocks.is_empty() {
@@ -1992,7 +1871,7 @@ where
                 if let Some(streak) = turn.tool_failure_streak.as_ref().filter(|_| diagnose) {
                     let target = self.tier_router.active().clone();
                     let request = self.tool_loop_diagnosis_request(&turn, &target, streak.diagnosis_prompt());
-                    let store = self.store.clone().filter(|_| self.in_turn_rollover_limit.is_none());
+                    let store = self.metered_store();
                     self.state = SessionActorState::Running;
                     turn.phase = InFlightPhase::DiagnosingToolLoop(tokio::spawn(execute_shadow_consult(
                         Arc::clone(&self.backend),
@@ -2060,14 +1939,37 @@ where
         turn_messages: &mut [Message],
         rejections: &mut Vec<RejectionError>,
     ) -> Vec<LedgerNoteEntry> {
-        let stored = if let Some(store) = &self.store {
-            store
-                .read_with(|c| harness_store::part_compaction::session_seqs(c, self.session_id.as_str(), u64::MAX))
-                .unwrap_or_default()
+        let stored = if self.may_hold_notes(turn_messages) {
+            stored_message_seqs(&self.store, self.session_id.as_str())
         } else {
             BTreeSet::new()
         };
         self.extract_turn_notes_with_stored(turn_messages, rejections, stored)
+    }
+
+    /// Every stored message sequence, against which the evidence of the notes in `messages` is checked.
+    /// Loaded on a blocking thread, and only when a reply holds a note.
+    pub(super) async fn stored_note_evidence(&mut self, messages: &[Message]) -> BTreeSet<u64> {
+        if !self.may_hold_notes(messages) {
+            return BTreeSet::new();
+        }
+        let store = Arc::clone(&self.store);
+        let session = self.session_id.to_string();
+        tokio::task::spawn_blocking(move || stored_message_seqs(&store, &session)).await.unwrap_or_default()
+    }
+
+    /// Whether a reply can yield a note. The stored sequences only check the evidence of notes, so a
+    /// turn without one does not have to load every message sequence of the session.
+    pub(super) fn may_hold_notes(&self, messages: &[Message]) -> bool {
+        self.features.enable_inline_notes
+            && messages.iter().any(|message| {
+                message.role == Role::Assistant
+                    && message.extracted_notes.is_empty()
+                    && message
+                        .blocks
+                        .iter()
+                        .any(|block| matches!(block, Block::Text { text } if text.contains("<note")))
+            })
     }
 
     pub(super) fn extract_turn_notes_with_stored(
@@ -2127,24 +2029,23 @@ where
 
     // Seal completed exchanges before changing epochs so both history and the ledger
     // are available to the shared skeletal handoff and to recovery.
-    pub(super) fn persist_delegation_segment(&mut self, turn: &mut ActiveTurn) -> Result<(), RuntimeError> {
-        self.persist_turn_segment(turn, "ckpt-delegation", None)
+    pub(super) async fn persist_delegation_segment(&mut self, turn: &mut ActiveTurn) -> Result<(), RuntimeError> {
+        self.persist_turn_segment(turn, "ckpt-delegation", None).await
     }
 
-    pub(super) fn persist_turn_segment(
+    pub(super) async fn persist_turn_segment(
         &mut self,
         turn: &mut ActiveTurn,
         checkpoint_prefix: &str,
         last_canonical_input_usage: Option<HandoffInputUsage>,
     ) -> Result<(), RuntimeError> {
-        let Some(store) = self.store.clone() else {
-            return Ok(());
-        };
         if turn.messages.is_empty() {
             return Ok(());
         }
+        let store = Arc::clone(&self.store);
         let mut messages = turn.messages.clone();
-        let extracted_notes = self.extract_turn_notes(&mut messages, &mut turn.rejections);
+        let stored_seqs = self.stored_note_evidence(&messages).await;
+        let extracted_notes = self.extract_turn_notes_with_stored(&mut messages, &mut turn.rejections, stored_seqs);
         let engine = self.tower_engine.as_ref().expect("turn segment requires a context tower");
         let mut request = StoreTurnCommitRequest {
             session_id: self.session_id.clone(),
@@ -2161,9 +2062,13 @@ where
             last_canonical_input_usage,
             tower_state: engine.state().clone(),
             context_hash: engine.snapshot_blob().blake3,
-            at_ms: now_unix_ms_actor(),
+            at_ms: clock::now_ms(),
         };
-        let outcome = crate::rewind::persist_turn_commit(&store, &mut request)?;
+        let (outcome, request) = tokio::task::spawn_blocking(move || {
+            crate::rewind::persist_turn_commit(&store, &mut request).map(|outcome| (outcome, request))
+        })
+        .await
+        .map_err(|err| RuntimeError::Store(format!("persist_turn_segment task failed: {err}")))??;
         self.next_msg_seq = self.next_msg_seq.max(outcome.final_seq + 1);
         self.last_file_change_cut = outcome.checkpoint.file_change_cut;
         apply_checkpoint_sealed(
@@ -2262,7 +2167,7 @@ where
                     input_tokens: input,
                     forced,
                     hard,
-                    has_steer: !turn.request.user_steer_notes.is_empty(),
+                    has_steer: false,
                     blocked: spent
                         .then(|| "the rollover budget is used up or recent windows recorded no progress".into()),
                 };
@@ -2288,7 +2193,7 @@ where
             None => return Ok(false),
         };
         if let Some(limit) = limit {
-            self.persist_delegation_segment(turn)?;
+            self.persist_delegation_segment(turn).await?;
             let notes = self.distinct_note_count();
             let progressed = turn.applied_file_changes > turn.window_start_changes || notes > turn.window_start_notes;
             let stalled = if progressed { 0 } else { turn.stalled_windows + 1 };
@@ -2305,17 +2210,15 @@ where
             turn.stalled_windows = stalled;
             turn.window_start_changes = turn.applied_file_changes;
             turn.window_start_notes = notes;
-        } else if self.store.is_some() {
-            self.persist_turn_segment(turn, "ckpt-api-step", None)?;
         } else {
-            self.window_messages.append(&mut turn.messages);
+            self.persist_turn_segment(turn, "ckpt-api-step", None).await?;
         }
         let engine = self.tower_engine.as_mut().expect("checked above");
         // The new window's first message carries the standing rules.
         engine.set_omit_standing_notes(managed);
-        let handoff = if let Some(store) = &self.store {
+        let handoff = {
             let outcome = crate::rewind::execute_store_api_delegation_handoff(
-                store,
+                &self.store,
                 &self.session_id,
                 engine,
                 &self.features,
@@ -2335,8 +2238,6 @@ where
                 outcome.sealed_checkpoint,
             );
             outcome.handoff
-        } else {
-            engine.execute_api_delegation_handoff(&self.features, &self.window_messages, reason)
         };
         self.tower_engine.as_mut().expect("checked above").set_omit_standing_notes(false);
         turn.rollovers += 1;
@@ -2381,37 +2282,36 @@ where
     }
 
     pub(super) fn set_auto_slump_protection(&mut self, n: u8) {
-        self.auto_slump_protection = n;
-        if let Some(store) = &self.store {
-            let key = format!("auto_slump_protection:{}", self.session_id.as_str());
-            let value = n.to_string();
-            let _=store.write_with(move|tx,_|{tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(key,value))?;Ok(())});
+        // Every turn start counts this down, and it is almost always zero already.
+        if self.auto_slump_protection == n {
+            return;
         }
+        self.auto_slump_protection = n;
+        let key = format!("auto_slump_protection:{}", self.session_id.as_str());
+        let _ = self.store.write_with(move |tx, _| harness_store::meta::set(tx, &key, &n));
     }
     pub(super) fn set_pending_slump(&mut self, pending: bool) {
         if pending {
             self.set_auto_slump_protection(self.backend.auto_thresholds().2);
         }
         self.pending_slump = pending;
-        if let Some(store) = &self.store {
-            let key = format!("pending_slump:{}", self.session_id.as_str());
-            let result = store.write_with(move |tx, _| {
-                if pending {
-                    tx.execute("INSERT OR REPLACE INTO meta(key,value_json) VALUES (?1,'true')", [key])?;
-                } else {
-                    tx.execute("DELETE FROM meta WHERE key=?1", [key])?;
-                }
-                Ok(())
-            });
-            if let Err(error) = result {
-                eprintln!("persist pending slump failed: {error}");
+        let key = format!("pending_slump:{}", self.session_id.as_str());
+        let result = self.store.write_with(move |tx, _| {
+            if pending {
+                tx.execute("INSERT OR REPLACE INTO meta(key,value_json) VALUES (?1,'true')", [key])?;
+            } else {
+                tx.execute("DELETE FROM meta WHERE key=?1", [key])?;
             }
+            Ok(())
+        });
+        if let Err(error) = result {
+            eprintln!("persist pending slump failed: {error}");
         }
     }
 
     /// 将工具执行产生的热文件变更合并到在线工作集并单事务落盘（不触发 Layer 3 重建，保持回合内前缀稳定）。
     /// Merge tool-produced hot-file entries into online state and persist in one tx without rebuilding Layer 3.
-    pub(super) fn record_tool_hot_files(&mut self, files: Vec<HotFileEntry>) {
+    pub(super) async fn record_tool_hot_files(&mut self, files: Vec<HotFileEntry>) {
         if files.is_empty() {
             return;
         }
@@ -2419,23 +2319,26 @@ where
             return;
         };
         let touch_seq = self.next_msg_seq.max(1);
-        let mut working_engine = engine.clone();
+        let mut hot_files = engine.state().hot_files.clone();
         let mut merged_batch: Vec<HotFileEntry> = Vec::new();
         for mut file in files {
             if file.last_touched_seq == 0 {
                 file.last_touched_seq = touch_seq;
             }
-            let merged = TowerEngine::merge_hot_file_entry(&mut working_engine.state_mut().hot_files, file);
+            let merged = TowerEngine::merge_hot_file_entry(&mut hot_files, file);
             TowerEngine::apply_hot_file_event(&mut merged_batch, merged);
         }
-        if let Some(store) = self.store.as_ref() {
-            match execute_store_upsert_hot_files(store, &self.session_id, &merged_batch) {
-                Ok(_) => *engine = working_engine,
-                Err(err) => eprintln!("persist tool hot files failed: {err}"),
-            }
-        } else {
-            *engine = working_engine;
+        let store = Arc::clone(&self.store);
+        let session = self.session_id.clone();
+        let stored =
+            tokio::task::spawn_blocking(move || execute_store_upsert_hot_files(&store, &session, &merged_batch))
+                .await
+                .unwrap_or_else(|err| Err(RuntimeError::Store(err.to_string())));
+        if let Err(err) = stored {
+            eprintln!("persist tool hot files failed: {err}");
+            return;
         }
+        engine.state_mut().hot_files = hot_files;
     }
 
     pub(super) fn observe_tool_slump(
@@ -2523,8 +2426,7 @@ where
             if bridge_error {
                 let can_switch = self.features.enable_claude_in_turn_handoff
                     && self.features.enable_skeletal_handoff
-                    && self.tower_engine.is_some()
-                    && self.store.is_some();
+                    && self.tower_engine.is_some();
                 if !can_switch || !self.backend.arm_safety_window_switch(&self.session_id) {
                     stop(turn, SAFETY_RETRY_EXHAUSTED_CODE, "回复被安全分类器拦截，且当前无法切换新窗口，已停止自动重试 / Reply blocked by the safety classifier and a new window is unavailable; automatic retry stopped".into());
                     return false;
@@ -2579,19 +2481,13 @@ where
                 blocker = res.reported_stop();
             }
             self.archive_tool_images(&mut turn, call, &name, &res);
-            turn.applied_file_changes += res.applied_file_changes;
+            book_tool_effects(&mut turn, &mut res, &mut step_hot_files);
             if !res.is_error && !res.is_behavior_soft_reject() && res.squash_requested {
                 turn.explicit_squash_requested = true;
             }
-            if let Some(status) = res.preflight_status {
-                turn.preflight_status = Some(status);
-            }
-            for hf in std::mem::take(&mut res.hot_files) {
-                TowerEngine::merge_hot_file_entry(&mut step_hot_files, hf);
-            }
             self.observe_tool_slump(&mut turn, &name, &mut res);
         }
-        self.record_tool_hot_files(step_hot_files);
+        self.record_tool_hot_files(step_hot_files).await;
         let (assistant_len_before, reasoning_len_before) = (turn.assistant_text.len(), turn.reasoning_text.len());
         if !output.reasoning_text.is_empty() {
             if !turn.reasoning_text.is_empty() {
@@ -3056,6 +2952,40 @@ async fn run_tool_call<T: ToolRunner>(
         return ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly(error) };
     }
     runner.execute_in_turn_controlled(run_id, call_id, name, input, token, control).await
+}
+
+/// What a call did counts, however its batch or turn ended.
+fn book_tool_effects(turn: &mut ActiveTurn, res: &mut ToolExecResult, hot_files: &mut Vec<HotFileEntry>) {
+    turn.applied_file_changes += res.applied_file_changes;
+    if let Some(status) = res.preflight_status {
+        turn.preflight_status = Some(status);
+    }
+    for file in std::mem::take(&mut res.hot_files) {
+        TowerEngine::merge_hot_file_entry(hot_files, file);
+    }
+}
+
+/// Keep the output for the turn's outcome and return the block that answers the call.
+fn record_tool_result(
+    turn: &mut ActiveTurn,
+    call: CollectedToolCall,
+    res: ToolExecResult,
+    slump_escalation: Option<SlumpEscalation>,
+) -> Block {
+    turn.tool_outputs.push(ToolOutputRecord {
+        call_id: call.call_id.clone(),
+        name: call.name.clone(),
+        output: res.output.clone(),
+        is_error: res.is_error,
+        slump_escalation,
+    });
+    Block::ToolResult {
+        content: model_tool_text(&call.name, res.output),
+        call_id: call.call_id,
+        is_error: res.is_error,
+        images: res.images,
+        artifact_ref: None,
+    }
 }
 
 pub(super) fn consult_prefix(text: &str, bytes: usize) -> &str {

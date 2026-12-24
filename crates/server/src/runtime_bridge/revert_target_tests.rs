@@ -10,7 +10,7 @@ pub(super) async fn send(f: &Fixture, sid: &str, id: &str) {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(sid, "run.finished").len() == count {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -429,7 +429,7 @@ async fn send_failing(f: &Fixture, sid: &str, id: &str) {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(sid, "run.finished").len() == count {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

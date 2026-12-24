@@ -1,3 +1,5 @@
+mod support;
+
 use harness_runtime::{
     actor::{BoxFuture, ModelStream},
     cache_keepalive::*,
@@ -12,6 +14,8 @@ use std::{
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
+
+use support::stored_config;
 struct B {
     fake: FakeBackend,
     n: Arc<AtomicUsize>,
@@ -57,7 +61,7 @@ async fn model_change_waits_for_real_cache_hit() {
         FakeStepScript::text_with_cache_read("hit", 8000),
     ]);
     let a = SessionActorHandle::spawn(
-        SessionActorConfig::new(SessionId::new("model-test"), HarnessFeatures::ultra_saver(), config),
+        stored_config(SessionId::new("model-test"), HarnessFeatures::ultra_saver(), config),
         b.clone(),
         Arc::new(FakeToolRunner::new()),
     )

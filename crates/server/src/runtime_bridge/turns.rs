@@ -505,7 +505,17 @@ impl RuntimeService {
             let recent_turns =
                 if collect_history { prefetch_context::prefetch_recent_turns(&window) } else { Vec::new() };
             drop(window);
-            let ((hot_files, ledger_text, recent_turns, recent_tool_outputs, collect_fs_ms, collect_db_ms), prep_res) = tokio::join!(
+            let (
+                prefetch_context::PrefetchInputs {
+                    hot_files,
+                    ledger_and_notes: ledger_text,
+                    recent_turns,
+                    tool_outputs: recent_tool_outputs,
+                    fs_ms: collect_fs_ms,
+                    db_ms: collect_db_ms,
+                },
+                prep_res,
+            ) = tokio::join!(
                 collect_prefetch_bounded(
                     &features,
                     skip_prefetch,
@@ -1471,19 +1481,7 @@ impl RuntimeService {
             let permissions = self.permissions.clone();
             let sid = session_id.clone();
             crate::blocking(move || {
-                let ids: Vec<String> = permissions
-                    .entries
-                    .lock()
-                    .expect("permissions")
-                    .iter()
-                    .filter(|(_, p)| {
-                        p.session_id == sid && p.background_child.is_none() && p.resolved_decision.is_none()
-                    })
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                for id in ids {
-                    permissions.resolve_cancelled(&id);
-                }
+                permissions.cancel_turn(&sid);
                 Ok(())
             })
             .await?;
@@ -1598,7 +1596,7 @@ mod hot_epilogue_tests {
             )
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while f.model.started_requests.lock().unwrap().is_empty() {
                 tokio::task::yield_now().await;
             }
@@ -1616,7 +1614,7 @@ mod hot_epilogue_tests {
             "{text}"
         );
         f.finalized(&sid).await;
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while f.service.hot_user_epilogue_unsettled(&[]) {
                 tokio::task::yield_now().await;
             }

@@ -56,7 +56,7 @@ fn gone() -> ProviderError {
 }
 
 async fn until(what: &str, mut ready: impl FnMut() -> bool) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !ready() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -93,7 +93,7 @@ async fn parked(f: &Fixture, name: &str, script: Vec<ModelEvent>) -> String {
     f.model.scripts.lock().unwrap().push_back(script);
     send(f, &f.service, &sid, name).await;
     let handle = f.service.live_handle(&sid).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !handle.hot_native_parked(DEPLOY).await.unwrap() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

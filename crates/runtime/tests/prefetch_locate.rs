@@ -1,7 +1,7 @@
 //! 本地确定性行段定位契约；临时工作区、无网络、无模型调用。
 //! Local deterministic locate contracts; temp workspace, no network, no model call.
 use harness_runtime::prefetch_locate::{
-    locate_file, locate_in_workspace, terms, FALLBACK_HEAD_LINES, MAX_FILE_LINES, MAX_WINDOW_LINES,
+    locate_in_workspace, terms, FALLBACK_HEAD_LINES, MAX_FILE_LINES, MAX_WINDOW_LINES,
 };
 use std::path::Path;
 use tempfile::TempDir;
@@ -177,19 +177,19 @@ fn quoted_error_string_and_path_terms_are_used() {
 }
 
 #[test]
-fn unknown_candidate_is_skipped_with_diagnostics() {
+fn unknown_and_empty_candidates_are_skipped_with_diagnostics() {
     let dir = TempDir::new().unwrap();
     write(&dir, "known.rs", &numbered(20, &[(10, "known_marker();")]));
+    write(&dir, "empty.rs", "");
     let (slices, diagnostics) = locate_in_workspace(
         Path::new(dir.path()),
-        &["missing.rs".to_owned(), "known.rs".to_owned()],
+        &["missing.rs".to_owned(), "empty.rs".to_owned(), "known.rs".to_owned()],
         "known_marker",
         "",
     );
     assert_eq!(slices.len(), 1);
     assert_eq!(slices[0].path, "known.rs");
-    assert_eq!(diagnostics.len(), 1);
-    assert!(locate_file("x.rs", "", &terms("x", "")).is_empty());
+    assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
 }
 
 /// 回归（8787 测试 B）：文件名词干在每行注释里都出现时，只出现一次的目标函数名必须先拿到窗口。

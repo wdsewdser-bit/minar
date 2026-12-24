@@ -6,7 +6,7 @@ async fn thinking_summary_streams_persists_tokens_and_survives_restart() {
     let sid = f.create();
     let script = f._dir.path().join("thinking-bridge.mjs");
     std::fs::write(&script,r#"
-import readline from 'node:readline';const emit=x=>console.log(JSON.stringify(x));
+import readline from 'node:readline';import {existsSync} from 'node:fs';const emit=x=>console.log(JSON.stringify(x));
 readline.createInterface({input:process.stdin}).on('line',line=>{
  const r=JSON.parse(line),p=r.params??{};
  if(r.op==='initialize'){emit({type:'response',id:r.id,ok:true,result:{state:'Idle',selfcheck:{sdk:{available:true,resume_session_at_supported:true},cli:{available:false},preferred_transport:'sdk',warnings:[]}}});return;}
@@ -14,11 +14,14 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
  if(p.effort!=='high'||p.max_thinking_tokens!==8192)throw Error('per-turn thinking was not high');
  const stream=data=>emit({type:'event',event:'stream_message',data});
  stream({type:'stream_event',event:{type:'content_block_delta',index:0,delta:{type:'thinking_delta',thinking:'public summary'}}});
- setTimeout(()=>{
+ // The live block is gone once the answer is final: hold the answer until the test has seen the block.
+ const finish=()=>{
+ if(!existsSync(new URL('./seen',import.meta.url)))return setTimeout(finish,10);
  stream({type:'assistant',session_id:'thinking-test',uuid:'anchor',message:{model:'haiku',content:[{type:'thinking',thinking:'public summary',signature:'signature'},{type:'text',text:'answer'}]}});
  stream({type:'result',is_error:false,result:'answer',usage:{input_tokens:4,output_tokens:42,output_tokens_details:{thinking_tokens:37}}});
  emit({type:'event',event:'turn_completed',data:{session_id:'thinking-test',safe_rewind_anchor:'anchor',is_error:false}});emit({type:'event',event:'state_changed',data:{to:'Idle'}});
- },300);
+ };
+ finish();
 });
 "#).unwrap();
     let bridge = Arc::new(ClaudeBridge::new(harness_providers::ClaudeBridgeConfig {
@@ -37,7 +40,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         provider: None,
     });
     f.service.turn_send(&f.admin,command("high",json!({"session_id":sid,"skip_prefetch":true,"thinking_override":"high","content":[{"type":"text","text":"reason"}]}))).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let replay = f
                 .service
@@ -65,6 +68,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
     })
     .await
     .unwrap();
+    std::fs::write(f._dir.path().join("seen"), "").unwrap();
     f.finalized(&sid).await;
     let tokens: i64 = f
         .service

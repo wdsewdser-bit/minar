@@ -13,13 +13,20 @@ where
         self.is_claude_window(provider) && self.tools.blocks_window_handoff()
     }
 
-    /// 最近一次 Claude 回合是否启用了回合内换窗 / Whether the latest Claude run had in-turn handoff.
+    /// Whether the latest Claude run had in-turn handoff.
     pub(super) fn model_managed_window(&self, provider: &ProviderId) -> bool {
-        self.is_claude_window(provider) && self.features.enable_claude_in_turn_handoff && self.store.as_ref().is_some_and(|store| {
-            store.read_with(|c| Ok(c.query_row(
-                "SELECT COALESCE((SELECT json_extract(payload_json,'$.enabled')=1 FROM event WHERE stream_id=?1 AND type='context.bridge_handoff_mode' ORDER BY seq DESC LIMIT 1),0)",
-                [self.session_id.as_str()], |r| r.get::<_,bool>(0))?)).unwrap_or(false)
-        })
+        if !self.is_claude_window(provider) || !self.features.enable_claude_in_turn_handoff {
+            return false;
+        }
+        let latest_mode = self.store.read_with(|c| {
+            Ok(c.query_row(
+                "SELECT COALESCE((SELECT json_extract(payload_json,'$.enabled')=1 FROM event
+                 WHERE stream_id=?1 AND type='context.bridge_handoff_mode' ORDER BY seq DESC LIMIT 1),0)",
+                [self.session_id.as_str()],
+                |row| row.get::<_, bool>(0),
+            )?)
+        });
+        latest_mode.unwrap_or(false)
     }
 
     pub(super) fn bridge_handoff(
@@ -42,10 +49,9 @@ where
             if preview_epoch != Some(engine.state().epoch_id.as_str()) {
                 return Err(unavailable("Context changed while opening the candidate window"));
             }
-            let store = self.store.as_ref().ok_or_else(|| unavailable("Context store is unavailable"))?;
             // The host may have applied writes during this still-active run. Its handoff
             // checkpoint must include those writes, not use the previous run's file cut.
-            let file_change_cut = store.read_with(|c| {
+            let file_change_cut = self.store.read_with(|c| {
                 Ok(c.query_row(
                     "SELECT MAX(?2, COALESCE(MAX(COALESCE(fc.completed_gseq,fc.prepared_gseq)),0))
                  FROM file_change fc JOIN event e ON e.gseq=fc.prepared_gseq
@@ -55,7 +61,7 @@ where
                 )?)
             })?;
             let out = crate::rewind::execute_store_bridge_handoff(
-                store,
+                &self.store,
                 &self.session_id,
                 engine,
                 &self.features,
@@ -88,6 +94,8 @@ where
             self.cache_keeper.pause("context_changed");
             self.tier_router.notify_all_context_compacted();
             turn.context_sample.store(0, std::sync::atomic::Ordering::Relaxed);
+            // The size of the window that was just left behind; a later failed step would report it again.
+            turn.last_reported_sample = 0;
             turn.last_assembled = None;
             turn.prepared_input_estimate = None;
             self.last_assembled = None;
@@ -96,7 +104,7 @@ where
         let mut preview = engine.clone();
         let handoff = preview.execute_handoff(&self.features, &self.window_messages, HandoffReason::UrgeThreshold);
         Ok(serde_json::json!({"epoch_id": engine.state().epoch_id, "tower": handoff.tower.rendered_text,
-            "user_request": turn.request.user_input, "has_steer": !turn.request.user_steer_notes.is_empty()}))
+            "user_request": turn.request.user_input}))
     }
 
     pub(super) fn is_lead_member_wake(&self, request: &TurnRequest) -> bool {
@@ -112,25 +120,32 @@ where
         }
     }
 
-    /// 内容不同的账本条数；重复记同一句不算进展 / Distinct ledger entries; repeating a note is not progress.
+    /// Distinct ledger entries; repeating a note is not progress.
     pub(super) fn distinct_note_count(&self) -> u64 {
         if self.in_turn_rollover_limit.is_none() {
             return 0;
         }
-        self.store.as_ref().and_then(|store| store.read_with(|c| Ok(c.query_row(
-            "SELECT COUNT(*) FROM (SELECT DISTINCT task_key,status,evidence_seq,content FROM ledger_note WHERE session_id=?1)",
-            [self.session_id.as_str()], |row| row.get::<_, u64>(0))?)).ok()).unwrap_or(0)
+        let count = self.store.read_with(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM
+                 (SELECT DISTINCT task_key,status,evidence_seq,content FROM ledger_note WHERE session_id=?1)",
+                [self.session_id.as_str()],
+                |row| row.get::<_, u64>(0),
+            )?)
+        });
+        count.unwrap_or(0)
     }
 
-    /// 回合检查点的原生锚点由宿主写进封口事件，内存条目可能没有 / The host records anchors in the sealed event; live entries may lack them.
+    /// The store that meters model requests. The parent's subagent event owns the total usage of a private
+    /// delegation, so its requests are not metered here.
+    pub(super) fn metered_store(&self) -> Option<Arc<Store>> {
+        self.in_turn_rollover_limit.is_none().then(|| Arc::clone(&self.store))
+    }
+
+    /// The host records the native anchor of a turn checkpoint in the sealed event; the live entry may lack it.
     pub(super) fn checkpoint_anchor(&self, cp: &CheckpointEntry) -> Option<String> {
-        match self.store.as_ref() {
-            Some(store) => {
-                crate::rewind::sealed_checkpoint_native_ref(store, self.session_id.as_str(), cp.checkpoint_id.as_str())
-                    .map(|(anchor, _)| anchor)
-            }
-            None => cp.backend_checkpoint_ref.clone(),
-        }
+        crate::rewind::sealed_checkpoint_native_ref(&self.store, self.session_id.as_str(), cp.checkpoint_id.as_str())
+            .map(|(anchor, _)| anchor)
     }
 
     /// A handoff starts a native transcript; it is not itself an assistant message we can rewind to.
@@ -163,22 +178,7 @@ where
     }
 
     pub(super) fn build_context_snapshot(&self) -> ContextStateSnapshot {
-        let tower_state = self.tower_engine.as_ref().map(|e| e.state().clone()).unwrap_or_else(|| TowerStateSnapshot {
-            legacy_prompt_prefix: None,
-            handoff_advice_level: 0,
-            handoff_advice_prompt: None,
-            epoch_no: 1,
-            epoch_id: EpochId("epoch-1".to_string()),
-            sealed_layer3_text: None,
-            core_ledger_summary: String::new(),
-            pinned_items: Vec::new(),
-            notes: Vec::new(),
-            hot_files: Vec::new(),
-            chapter_cards: Vec::new(),
-            recent_skeletal_history: Vec::new(),
-            last_prefix_blake3: None,
-            last_canonical_blake3: None,
-        });
+        let tower_state = self.tower_engine.as_ref().map(|e| e.state().clone()).unwrap_or_default();
         let (effective_window_tokens, window_usage_source) = self.effective_window_input_tokens();
         ContextStateSnapshot {
             epoch_no: tower_state.epoch_no,
@@ -230,182 +230,68 @@ where
             return Err(RuntimeError::SessionBusy);
         }
 
-        if let Some(store) = self.store.clone() {
-            let ctx_cfg = self
-                .tower_engine
-                .as_ref()
-                .map(|e| e.config().clone())
-                .unwrap_or_else(|| ContextAssemblyConfig::new(""));
-            let revert_req = RevertRequest {
-                session_id: self.session_id.clone(),
-                target: request.target,
-                mode: request.mode,
-                workspace_root: self.workspace_root.clone(),
-                context_revert_mode: request.context_revert_mode,
-                expected_seq: request.expected_seq,
-                operation_id: request.operation_id,
-            };
-            let features = self.features.clone();
-            let outcome =
-                tokio::task::spawn_blocking(move || execute_store_revert(&store, &revert_req, &ctx_cfg, &features))
-                    .await
-                    .map_err(|e| RuntimeError::Store(format!("revert task failed: {e}")))??;
-
-            if !outcome.persisted_events.is_empty() {
-                if outcome.rejection.is_none() {
-                    self.last_file_change_cut =
-                        outcome.new_checkpoint.as_ref().map_or(outcome.target_file_change_cut, |cp| cp.file_change_cut);
-                }
-                if outcome.mode != RevertMode::FilesOnly && outcome.tower_state.is_some() {
-                    self.window_messages = outcome.active_messages.clone();
-                    if let Some(max_msg_seq) = self.window_messages.iter().map(|m| m.seq).max() {
-                        self.next_msg_seq = self.next_msg_seq.max(max_msg_seq + 1);
-                    }
-                    if let Some(new_cp) = outcome.new_checkpoint.clone() {
-                        apply_checkpoint_sealed(
-                            &mut self.checkpoints,
-                            &mut self.active_checkpoint,
-                            &mut self.tx_start_checkpoint,
-                            new_cp,
-                        );
-                    }
-                    self.tx_start_checkpoint = None;
-                    self.exploration_basis_checkpoint = None;
-                    self.cumulative_tx_exploration_tokens = 0;
-                    self.cumulative_tx_thinking_tokens = 0;
-                    self.last_cache_activity_ms = None;
-                    self.invalidate_cache("context_changed");
-                    self.last_canonical_input_usage = None;
-                    if let (Some(engine), Some(ts)) = (self.tower_engine.as_mut(), outcome.tower_state.clone()) {
-                        engine.replace_state(ts);
-                    }
-                    self.estimated_window_tokens =
-                        estimate_local_window_tokens(self.tower_engine.as_ref(), &self.window_messages);
-                    self.window_usage_source = WindowUsageSource::LocalEstimated;
-                    self.last_assembled = None;
-                    self.tier_router.notify_all_context_compacted();
-                    self.hot_cache_preserved = false;
-                }
-            }
+        let ctx_cfg =
+            self.tower_engine.as_ref().map(|e| e.config().clone()).unwrap_or_else(|| ContextAssemblyConfig::new(""));
+        let revert_req = RevertRequest {
+            session_id: self.session_id.clone(),
+            target: request.target,
+            mode: request.mode,
+            workspace_root: self.workspace_root.clone(),
+            context_revert_mode: request.context_revert_mode,
+            expected_seq: request.expected_seq,
+            operation_id: request.operation_id,
+        };
+        let features = self.features.clone();
+        let store = Arc::clone(&self.store);
+        let outcome =
+            tokio::task::spawn_blocking(move || execute_store_revert(&store, &revert_req, &ctx_cfg, &features))
+                .await
+                .map_err(|e| RuntimeError::Store(format!("revert task failed: {e}")))??;
+        if outcome.persisted_events.is_empty() {
             return Ok(outcome);
         }
 
-        // In-memory ContextOnly fallback when Store is not attached
-        if request.mode != RevertMode::ContextOnly {
-            return Err(RuntimeError::InvalidArgument(
-                "store and workspace_root are required for FilesOnly/Both revert".to_string(),
-            ));
+        if outcome.rejection.is_none() {
+            self.last_file_change_cut =
+                outcome.new_checkpoint.as_ref().map_or(outcome.target_file_change_cut, |cp| cp.file_change_cut);
         }
-
-        let target_seq = match &request.target {
-            RevertTarget::Seq(seq) => *seq,
-            RevertTarget::Checkpoint(cp_id) => self
-                .checkpoints
-                .iter()
-                .find(|c| &c.checkpoint_id == cp_id)
-                .map(|c| c.through_seq)
-                .ok_or_else(|| RuntimeError::NotFound(format!("checkpoint: {}", cp_id.0)))?,
-            RevertTarget::Turn(turn_idx) => {
-                let mut seen_turns = 0u64;
-                let mut resolved = 0u64;
-                for m in &self.window_messages {
-                    if m.role == Role::User {
-                        seen_turns += 1;
-                    }
-                    if seen_turns <= *turn_idx {
-                        resolved = m.seq;
-                    } else {
-                        break;
-                    }
-                }
-                if seen_turns == 0 || *turn_idx > seen_turns {
-                    return Err(RuntimeError::NotFound(format!("turn: {turn_idx}")));
-                }
-                resolved
+        if outcome.mode != RevertMode::FilesOnly && outcome.tower_state.is_some() {
+            self.window_messages = outcome.active_messages.clone();
+            if let Some(max_msg_seq) = self.window_messages.iter().map(|m| m.seq).max() {
+                self.next_msg_seq = self.next_msg_seq.max(max_msg_seq + 1);
             }
-        };
-
-        let mut kept = Vec::new();
-        let mut truncated_ids = Vec::new();
-        for msg in &self.window_messages {
-            if msg.seq <= target_seq || msg.is_pinned {
-                kept.push(msg.clone());
-            } else {
-                truncated_ids.push(msg.id.clone());
+            if let Some(new_cp) = outcome.new_checkpoint.clone() {
+                apply_checkpoint_sealed(
+                    &mut self.checkpoints,
+                    &mut self.active_checkpoint,
+                    &mut self.tx_start_checkpoint,
+                    new_cp,
+                );
             }
+            self.tx_start_checkpoint = None;
+            self.exploration_basis_checkpoint = None;
+            self.cumulative_tx_exploration_tokens = 0;
+            self.cumulative_tx_thinking_tokens = 0;
+            self.last_cache_activity_ms = None;
+            self.invalidate_cache("context_changed");
+            self.last_canonical_input_usage = None;
+            if let (Some(engine), Some(ts)) = (self.tower_engine.as_mut(), outcome.tower_state.clone()) {
+                engine.replace_state(ts);
+            }
+            self.estimated_window_tokens =
+                estimate_local_window_tokens(self.tower_engine.as_ref(), &self.window_messages);
+            self.window_usage_source = WindowUsageSource::LocalEstimated;
+            self.last_assembled = None;
+            self.tier_router.notify_all_context_compacted();
+            self.hot_cache_preserved = false;
+            self.publish_cache_status(false);
         }
-        let squash_message = match request.context_revert_mode {
-            ContextRevertMode::Truncate => None,
-            ContextRevertMode::FoldToSquash { summary } => {
-                if truncated_ids.is_empty() {
-                    None
-                } else {
-                    let sum_text = summary
-                        .unwrap_or_else(|| format!("Reverted {} messages after seq {target_seq}", truncated_ids.len()));
-                    let mut m = self.make_message(
-                        Role::System,
-                        vec![Block::SystemSquash { summary: sum_text, squashed_through_seq: target_seq }],
-                        Provenance::CoreSynthetic,
-                    );
-                    m.seq = target_seq;
-                    kept.push(m.clone());
-                    Some(m)
-                }
-            }
-        };
-        self.window_messages = kept.clone();
-        self.checkpoints.retain(|c| c.through_seq <= target_seq);
-        self.active_checkpoint = self.checkpoints.last().cloned();
-        if let Some(ref tx_cp) = self.tx_start_checkpoint {
-            if tx_cp.through_seq > target_seq {
-                self.tx_start_checkpoint = None;
-            }
-        }
-        let mut next_epoch_no = 1;
-        let mut next_epoch_id = EpochId("epoch-1".to_string());
-        if let Some(engine) = self.tower_engine.as_mut() {
-            engine.state_mut().epoch_no += 1;
-            next_epoch_no = engine.state().epoch_no;
-            next_epoch_id = EpochId(format!("epoch-{next_epoch_no}"));
-            engine.state_mut().epoch_id = next_epoch_id.clone();
-            engine.rebuild_sealed_layer3(&self.features, &self.window_messages);
-        }
-        self.exploration_basis_checkpoint = None;
-        self.cumulative_tx_exploration_tokens = 0;
-        self.cumulative_tx_thinking_tokens = 0;
-        self.last_cache_activity_ms = None;
-        self.invalidate_cache("context_changed");
-        self.last_canonical_input_usage = None;
-        self.estimated_window_tokens = estimate_local_window_tokens(self.tower_engine.as_ref(), &self.window_messages);
-        self.window_usage_source = WindowUsageSource::LocalEstimated;
-        self.last_assembled = None;
-        self.tier_router.notify_all_context_compacted();
-        self.hot_cache_preserved = false;
-        self.publish_cache_status(false);
-
-        Ok(RevertOutcome {
-            session_id: self.session_id.clone(),
-            mode: request.mode,
-            resolved_checkpoint_id: self.active_checkpoint.as_ref().map(|c| c.checkpoint_id.clone()),
-            target_through_seq: target_seq,
-            target_file_change_cut: self.last_file_change_cut,
-            epoch_no: next_epoch_no,
-            epoch_id: next_epoch_id,
-            truncated_message_ids: truncated_ids,
-            squash_message,
-            active_messages: kept,
-            file_report: None,
-            rejection: None,
-            new_checkpoint: None,
-            tower_state: None,
-            persisted_events: Vec::new(),
-            operation_id: request.operation_id.unwrap_or_else(|| OperationId(format!("op-revert-{target_seq}"))),
-        })
+        Ok(outcome)
     }
 
     pub(super) fn check_expected_seq(&self, expected: Option<u64>) -> Result<(), RuntimeError> {
-        if let (Some(expected_seq), Some(store)) = (expected, self.store.as_ref()) {
-            let actual_seq = store.read_with(|c| {
+        if let Some(expected_seq) = expected {
+            let actual_seq = self.store.read_with(|c| {
                 Ok(c.query_row("SELECT last_seq FROM stream WHERE id=?1", [self.session_id.as_str()], |r| {
                     r.get::<_, u64>(0)
                 })?)
@@ -457,38 +343,17 @@ where
                 Some(idx) => &self.checkpoints[idx + 1..],
                 None => &self.checkpoints[..],
             };
-        let mem_has_writes = active_branch_cps.iter().any(|c| c.through_seq > tx_through && c.has_applied_writes);
         let mem_pf =
             active_branch_cps.iter().rev().filter(|c| c.through_seq > tx_through).find_map(|c| c.preflight_status);
-        let mem_pf_gate = match mem_pf {
-            Some(PreflightCompileStatus::Failed) => PreflightGateStatus::Failed { diagnostics: Vec::new() },
-            Some(PreflightCompileStatus::Skipped) => PreflightGateStatus::SkippedTimeout,
-            Some(PreflightCompileStatus::Passed) => PreflightGateStatus::Passed,
-            None => PreflightGateStatus::NotRun,
-        };
-        let (has_writes, preflight_status) = if let Some(store) = self.store.as_ref() {
-            // 有 Store 时“是否有写入”只信任数据库当前仍处于 applied 的真实 file_change，
-            // 不与历史 checkpoint.has_applied_writes 做 OR（防止 Both 撤销后再探查被误判为有写）。
-            let audit = query_tx_writes_and_preflight(store, &self.session_id, basis_cp.as_ref())?;
-            let pf = if matches!(audit.preflight_status, PreflightGateStatus::Failed { .. })
-                || matches!(mem_pf_gate, PreflightGateStatus::Failed { .. })
-            {
+        // Whether the branch has writes is decided only by the file changes the database still has as applied. A
+        // checkpoint keeps its has_applied_writes flag after a revert undid those writes.
+        let audit = query_tx_writes_and_preflight(&self.store, &self.session_id, basis_cp.as_ref())?;
+        let preflight_status = match (audit.preflight_status, PreflightGateStatus::from(mem_pf)) {
+            (PreflightGateStatus::Failed { .. }, _) | (_, PreflightGateStatus::Failed { .. }) => {
                 PreflightGateStatus::Failed { diagnostics: Vec::new() }
-            } else if matches!(audit.preflight_status, PreflightGateStatus::SkippedTimeout)
-                || (matches!(audit.preflight_status, PreflightGateStatus::NotRun)
-                    && matches!(mem_pf_gate, PreflightGateStatus::SkippedTimeout))
-            {
-                PreflightGateStatus::SkippedTimeout
-            } else if matches!(audit.preflight_status, PreflightGateStatus::Passed)
-                || matches!(mem_pf_gate, PreflightGateStatus::Passed)
-            {
-                PreflightGateStatus::Passed
-            } else {
-                PreflightGateStatus::NotRun
-            };
-            (audit.has_applied_file_writes, pf)
-        } else {
-            (mem_has_writes, mem_pf_gate)
+            }
+            (PreflightGateStatus::NotRun, in_memory) => in_memory,
+            (stored, _) => stored,
         };
 
         let squash_input = RewindSquashInput {
@@ -499,7 +364,7 @@ where
             tx_start_native_ref: tx_ref,
             from_seq: tx_through.saturating_add(1),
             through_seq,
-            has_applied_file_writes: has_writes,
+            has_applied_file_writes: audit.has_applied_file_writes,
             explicit_squash_requested: request.explicit_squash_requested,
             preflight_status,
             rationales: Vec::new(),
@@ -528,36 +393,27 @@ where
             CompactMode::RewindSquash => {
                 let squash_input = self.compact_squash_input(&request)?;
                 let tx_through = squash_input.tx_start_through_seq;
-                let out = if let Some(store) = self.store.clone() {
-                    let snapshot = self.tower_engine.as_ref().expect("checked").state().clone();
-                    let s_out = crate::rewind::execute_store_rewind_squash_with_job_withdrawal(
-                        &store,
-                        &StoreRewindSquashRequest {
-                            session_id: self.session_id.clone(),
-                            squash_input,
-                            tower_state: snapshot,
-                            file_change_cut: self.last_file_change_cut,
-                            rebuild_layer3: false,
-                            features: self.features.clone(),
-                        },
-                        tx_through,
-                    )?;
-                    persisted_events.extend(s_out.persisted_events);
-                    if let Some(entry) = s_out.sealed_checkpoint {
-                        apply_checkpoint_sealed(
-                            &mut self.checkpoints,
-                            &mut self.active_checkpoint,
-                            &mut self.tx_start_checkpoint,
-                            entry,
-                        );
-                    }
-                    if let (Some(engine), Some(new_state)) = (self.tower_engine.as_mut(), s_out.new_tower_state) {
-                        engine.replace_state(new_state);
-                    }
-                    s_out.outcome
-                } else {
-                    assemble_rewind_squash(&squash_input)
-                };
+                let snapshot = self.tower_engine.as_ref().expect("checked").state().clone();
+                let s_out = crate::rewind::execute_store_rewind_squash_with_job_withdrawal(
+                    &self.store,
+                    &StoreRewindSquashRequest {
+                        session_id: self.session_id.clone(),
+                        squash_input,
+                        tower_state: snapshot,
+                        file_change_cut: self.last_file_change_cut,
+                    },
+                    tx_through,
+                )?;
+                persisted_events.extend(s_out.persisted_events);
+                if let Some(entry) = s_out.sealed_checkpoint {
+                    apply_checkpoint_sealed(
+                        &mut self.checkpoints,
+                        &mut self.active_checkpoint,
+                        &mut self.tx_start_checkpoint,
+                        entry,
+                    );
+                }
+                let out = s_out.outcome;
 
                 if let SquashOutcome::Executed { ref rewound_messages, .. } = out {
                     self.window_messages = rewound_messages.clone();
@@ -586,39 +442,29 @@ where
             CompactMode::SkeletalHandoff => {
                 let api_delegation = self.in_turn_rollover_limit.is_some()
                     && !self.is_claude_window(&self.tier_router.active().provider_id);
-                let handoff = if let Some(store) = self.store.clone() {
-                    let engine = self.tower_engine.as_mut().expect("checked");
-                    let execute = if api_delegation {
-                        crate::rewind::execute_store_api_delegation_handoff
-                    } else {
-                        execute_store_skeletal_handoff
-                    };
-                    let out = execute(
-                        &store,
-                        &self.session_id,
-                        engine,
-                        &self.features,
-                        &self.window_messages,
-                        HandoffReason::UrgeThreshold,
-                        self.last_file_change_cut,
-                    )?;
-                    persisted_events.extend(out.persisted_events);
-                    apply_checkpoint_sealed(
-                        &mut self.checkpoints,
-                        &mut self.active_checkpoint,
-                        &mut self.tx_start_checkpoint,
-                        out.sealed_checkpoint,
-                    );
-                    out.handoff
+                let engine = self.tower_engine.as_mut().expect("checked");
+                let execute = if api_delegation {
+                    crate::rewind::execute_store_api_delegation_handoff
                 } else {
-                    let engine = self.tower_engine.as_mut().expect("checked");
-                    let execute = if api_delegation {
-                        TowerEngine::execute_api_delegation_handoff
-                    } else {
-                        TowerEngine::execute_handoff
-                    };
-                    execute(engine, &self.features, &self.window_messages, HandoffReason::UrgeThreshold)
+                    execute_store_skeletal_handoff
                 };
+                let out = execute(
+                    &self.store,
+                    &self.session_id,
+                    engine,
+                    &self.features,
+                    &self.window_messages,
+                    HandoffReason::UrgeThreshold,
+                    self.last_file_change_cut,
+                )?;
+                persisted_events.extend(out.persisted_events);
+                apply_checkpoint_sealed(
+                    &mut self.checkpoints,
+                    &mut self.active_checkpoint,
+                    &mut self.tx_start_checkpoint,
+                    out.sealed_checkpoint,
+                );
+                let handoff = out.handoff;
                 self.window_messages = handoff.retained_messages.clone();
                 self.tx_start_checkpoint = None;
                 self.exploration_basis_checkpoint = None;
@@ -632,6 +478,7 @@ where
                 self.last_assembled = None;
                 self.tier_router.notify_all_context_compacted();
                 self.hot_cache_preserved = false;
+                self.publish_cache_status(false);
                 handoff_result = Some(handoff);
             }
         }
@@ -655,81 +502,16 @@ where
         let Some(engine) = self.tower_engine.as_mut() else {
             return Err(RuntimeError::InvalidArgument("context_config is required for toggle_pin".to_string()));
         };
-        if let Some(store) = self.store.clone() {
-            execute_store_pin_toggle(
-                &store,
-                &self.session_id,
-                engine,
-                &self.features,
-                &mut self.window_messages,
-                target_kind,
-                target_id,
-                pinned,
-            )
-        } else {
-            let changed = engine.toggle_pin(&self.features, &mut self.window_messages, target_kind, target_id, pinned);
-            Ok(PinToggleOutcome {
-                session_id: self.session_id.clone(),
-                target_kind,
-                target_id: target_id.to_string(),
-                pinned,
-                changed,
-                seq: 0,
-                persisted_events: Vec::new(),
-            })
-        }
-    }
-
-    pub(super) async fn handle_restore_from_events_command(&mut self) -> Result<ContextStateSnapshot, RuntimeError> {
-        if self.active_turn.is_some() {
-            return Err(RuntimeError::SessionBusy);
-        }
-        let Some(store) = self.store.clone() else {
-            return Err(RuntimeError::InvalidArgument("store is required for restore_from_store_events".to_string()));
-        };
-        let sid = self.session_id.clone();
-        let reconstructed = tokio::task::spawn_blocking(move || reconstruct_session_context_from_events(&store, &sid))
-            .await
-            .map_err(|e| RuntimeError::Store(format!("restore task failed: {e}")))??;
-        if self.cache_probe.is_some() {
-            self.invalidate_cache("context_changed");
-        }
-        let max_msg_seq = reconstructed.window_messages.iter().map(|m| m.seq).max().unwrap_or(0) + 1;
-        self.next_msg_seq = self.next_msg_seq.max(max_msg_seq);
-        self.completed_turns = reconstructed.completed_turns;
-        self.last_cache_activity_ms = reconstructed.last_cache_activity_ms;
-        self.exploration_basis_checkpoint = None;
-        self.window_messages = reconstructed.window_messages;
-        self.checkpoints = reconstructed.checkpoints;
-        self.active_checkpoint = reconstructed
-            .active_checkpoint_id
-            .as_ref()
-            .and_then(|id| self.checkpoints.iter().find(|c| &c.checkpoint_id == id).cloned());
-        self.tx_start_checkpoint = reconstructed
-            .tx_start_checkpoint_id
-            .as_ref()
-            .and_then(|id| self.checkpoints.iter().find(|c| &c.checkpoint_id == id).cloned());
-        self.last_file_change_cut = self
-            .active_checkpoint
-            .as_ref()
-            .map(|c| c.file_change_cut)
-            .or_else(|| self.checkpoints.last().map(|c| c.file_change_cut))
-            .unwrap_or(0);
-        if let Some(engine) = self.tower_engine.as_mut() {
-            engine.replace_state(reconstructed.tower_state);
-        }
-        if let Some(u) = reconstructed.last_canonical_input_usage.filter(|u| u.total_input_tokens > 0) {
-            self.last_canonical_input_usage = Some(u);
-            self.estimated_window_tokens = u.total_input_tokens;
-            self.window_usage_source = WindowUsageSource::ReportedCanonical;
-        } else {
-            self.last_canonical_input_usage = None;
-            self.estimated_window_tokens =
-                estimate_local_window_tokens(self.tower_engine.as_ref(), &self.window_messages);
-            self.window_usage_source = WindowUsageSource::LocalEstimated;
-        }
-        self.last_assembled = None;
-        Ok(self.build_context_snapshot())
+        execute_store_pin_toggle(
+            &self.store,
+            &self.session_id,
+            engine,
+            &self.features,
+            &mut self.window_messages,
+            target_kind,
+            target_id,
+            pinned,
+        )
     }
 
     pub(super) fn make_message(&mut self, role: Role, blocks: Vec<Block>, source: Provenance) -> Message {

@@ -132,13 +132,13 @@ impl Drain {
     ) -> Result<T> {
         let drain = Arc::clone(self);
         let running = Arc::clone(&self.running).read_owned().await;
-        let done = tokio::task::spawn_blocking(move || {
+        crate::blocking(move || {
             let result = work(&drain);
             drop(drain);
             drop(running);
             result
-        });
-        done.await.map_err(|_| Error::internal())?
+        })
+        .await
     }
 
     pub(super) async fn round(self: &Arc<Self>, scope: Scope) -> Result<()> {

@@ -1,19 +1,23 @@
 <#
 .SYNOPSIS
-    Report target drive free space and Harness directory sizes; optionally clean recoverable caches.
+    Report the free space of the build drive; optionally report directory sizes or clean recoverable caches.
 .DESCRIPTION
-    By default, only reports disk usage and warns if target drive free space is below WarnThresholdGB.
+    By default, only prints the free space of the drive of TargetDir and warns if it is below WarnThresholdGB.
+    With -Report, also prints the size of every directory in TargetDir, ReleasesDir, TmpDir and RunsDir (slow).
     With -Clean, removes only recoverable caches:
       - TargetDir\debug\incremental and release\incremental
       - All entries inside TmpDir (dedicated disposable directory only)
-      - Old 12-hex release directories in ReleasesDir, keeping the version currently
-        running on -Port, deployment and keeper references, and the latest -KeepLatest releases.
+      - Old 12-hex release directories in ReleasesDir, keeping running releases, those that the deployment
+        state or the keeper of any home refers to, and the latest -KeepLatest releases
+      - Dependency and web build caches in ReleasesDir\.deps-cache, keeping those that a release or a
+        checkout links to and the latest -KeepLatest of each kind
     Supports -WhatIf / -Confirm via SupportsShouldProcess.
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [switch]$Clean,
     [switch]$ReleasesOnly,
+    [switch]$Report,
     [ValidateRange(0,10000)][int]$KeepLatest = 2,
     [string]$HarnessHome = $env:HARNESS_HOME,
     [double]$WarnThresholdGB = 15,
@@ -137,12 +141,23 @@ function Get-ReleasePlan($Releases, $References, [int]$Keep) {
     }
 }
 
+# Register-HarnessHome records which homes deploy from this release root.
+function Get-Homes {
+    $recorded = Join-Path $ReleasesDir '.homes'
+    $homes = @($HarnessHome)
+    if (Test-Path -LiteralPath $recorded -PathType Leaf) { $homes += Get-Content -Encoding UTF8 -LiteralPath $recorded }
+    return @($homes | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) } | Sort-Object -Unique)
+}
+
 function Get-ReleaseReferences {
     $refs = @{}
     foreach ($path in (Get-ProtectedReleaseDirs $Port)) { Add-ReleaseReference $refs $path "listener $Port" }
-    # Homes may host more than one port, all sharing the same release root.
-    if (Test-Path -LiteralPath $HarnessHome) {
-        foreach ($file in (Get-ChildItem -LiteralPath $HarnessHome -File -Filter 'deploy-state-*.json')) {
+    foreach ($process in (Get-Process -Name 'harness' -ErrorAction SilentlyContinue)) {
+        if ($process.Path) { Add-ReleaseReference $refs (Split-Path -Parent $process.Path) "process $($process.Id)" }
+    }
+    # A home may host more than one port.
+    foreach ($stateHome in (Get-Homes)) {
+        foreach ($file in (Get-ChildItem -LiteralPath $stateHome -File -Filter 'deploy-state-*.json')) {
             $state = Get-Content -Raw -Encoding UTF8 -LiteralPath $file.FullName | ConvertFrom-Json
             Add-RecordedReleases $refs $state $file.BaseName
             if (!$state.PSObject.Properties['keeper'] -or !$state.keeper) { continue }
@@ -163,6 +178,52 @@ function Get-ReleaseReferences {
     return $refs
 }
 
+# Names of the cache entries that a directory gets its node_modules from.
+function Get-LinkedCacheEntries([string[]]$Directories) {
+    foreach ($directory in $Directories) {
+        foreach ($modules in @('bridge/claude/node_modules', 'web/node_modules')) {
+            $item = Get-Item -LiteralPath (Join-Path $directory $modules) -Force -ErrorAction SilentlyContinue
+            if (!$item -or !($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+            $target = [string]@($item.Target)[0]
+            if (!$target) { throw "Cannot read the link $($item.FullName)" }
+            if ($target -match '[\\/]\.deps-cache[\\/]([^\\/]+)') { $Matches[1] }
+        }
+    }
+}
+
+# Every directory that may link to the cache: the releases that stay, the dev builds and the checkouts.
+function Get-CacheUsers([string[]]$LeavingReleases) {
+    $dirs = @(Get-ChildItem -LiteralPath $ReleasesDir -Directory -Force | Where-Object { $LeavingReleases -notcontains $_.FullName })
+    $devBuilds = Join-Path $ReleasesDir 'dev'
+    if (Test-Path -LiteralPath $devBuilds) { $dirs += @(Get-ChildItem -LiteralPath $devBuilds -Directory -Force) }
+    $dirs | ForEach-Object { $_.FullName }
+    $encoding = [Console]::OutputEncoding
+    try {
+        [Console]::OutputEncoding = [Text.Encoding]::UTF8   # git writes paths in UTF-8
+        $worktrees = @(& git -C $PSScriptRoot worktree list --porcelain)
+    } finally { [Console]::OutputEncoding = $encoding }
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot list the git worktrees that may use the cache' }
+    foreach ($line in $worktrees) {
+        if ($line -match '^worktree (.+)$' -and $LeavingReleases -notcontains [IO.Path]::GetFullPath($Matches[1])) { $Matches[1] }
+    }
+}
+
+function Get-CachePlan($Entries, [string[]]$Linked, [int]$Keep) {
+    $seen = @{}
+    foreach ($entry in @($Entries | Sort-Object CreationTimeUtc,Name -Descending)) {
+        $reasons = @()
+        # The caller holds the deployment lock, so an unfinished entry was left by a failed run.
+        if ($entry.Name -notlike '.tmp-*') {
+            if ($entry.Name -notmatch '^(.+)-[0-9a-f]{16}$') { continue }
+            $kind = $Matches[1]
+            $seen[$kind] = 1 + $seen[$kind]
+            if ($Linked -contains $entry.Name) { $reasons += 'linked' }
+            if ($seen[$kind] -le $Keep) { $reasons += "latest $Keep" }
+        }
+        [pscustomobject]@{Path=$entry.FullName; Name=$entry.Name; Eligible=($reasons.Count -eq 0); Reasons=($reasons -join ', ')}
+    }
+}
+
 if (!$ReleasesOnly) {
 $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot([IO.Path]::GetFullPath($TargetDir)))
 $freeGB = $drive.AvailableFreeSpace / 1GB
@@ -176,8 +237,8 @@ if ($freeGB -lt $WarnThresholdGB) {
     Write-Host ("=" * 72) -ForegroundColor Red
 }
 
-foreach ($root in @($TargetDir, $ReleasesDir, $TmpDir, $RunsDir)) {
-    Report-Root $root
+if ($Report) {
+    foreach ($root in @($TargetDir, $ReleasesDir, $TmpDir, $RunsDir)) { Report-Root $root }
 }
 
 if (!$Clean) {
@@ -192,7 +253,7 @@ foreach ($profile in @('debug', 'release')) {
     if (Test-Path -LiteralPath $incPath) {
         $sz = Format-Bytes (Get-DirectorySizeBytes $incPath)
         if ($PSCmdlet.ShouldProcess($incPath, "Remove $profile incremental cache ($sz)")) {
-            try { Remove-Item -LiteralPath $incPath -Recurse -Force -ErrorAction Stop } catch { Write-Warning "Skip (cannot remove): $($incPath) — $($_.Exception.Message)" }
+            try { Remove-Item -LiteralPath $incPath -Recurse -Force -ErrorAction Stop } catch { Write-Warning "Skip (cannot remove): $($incPath) - $($_.Exception.Message)" }
         }
     }
 }
@@ -202,7 +263,7 @@ if (Test-Path -LiteralPath $TmpDir) {
     foreach ($item in @(Get-ChildItem -LiteralPath $TmpDir -Force)) {
         $sz = if ($item.PSIsContainer) { Format-Bytes (Get-DirectorySizeBytes $item.FullName) } else { Format-Bytes $item.Length }
         if ($PSCmdlet.ShouldProcess($item.FullName, "Remove temporary item ($sz)")) {
-            try { Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction Stop } catch { Write-Warning "Skip (cannot remove): $($item.FullName) — $($_.Exception.Message)" }
+            try { Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction Stop } catch { Write-Warning "Skip (cannot remove): $($item.FullName) - $($_.Exception.Message)" }
         }
     }
 }
@@ -218,12 +279,30 @@ if (Test-Path -LiteralPath $ReleasesDir) {
         }
         $refs = Get-ReleaseReferences
         $releases = @(Get-ChildItem -LiteralPath $ReleasesDir -Directory -Force | Where-Object Name -match '^[a-f0-9]{12}$')
-        foreach ($item in (Get-ReleasePlan $releases $refs $KeepLatest)) {
+        $plan = @(Get-ReleasePlan $releases $refs $KeepLatest)
+        foreach ($item in $plan) {
             if (!$item.Eligible) { Write-Host "Keep release: $($item.Path) ($($item.Reasons))"; continue }
             Write-Host "Eligible: $($item.Path)"
             if ($Clean -and $PSCmdlet.ShouldProcess($item.Path, 'Remove old release')) {
                 try {
                     Remove-Item -LiteralPath $item.Path -Recurse -Force -ErrorAction Stop
+                } catch {
+                    Write-Warning "Skip (cannot remove): $($item.Path) - $($_.Exception.Message)"
+                }
+            }
+        }
+
+        # 4. Caches that nothing links to. A preview treats the releases that would go as gone.
+        $cacheRoot = Join-Path $ReleasesDir '.deps-cache'
+        if ($Clean -and !$ReleasesOnly -and (Test-Path -LiteralPath $cacheRoot -PathType Container)) {
+            $leaving = @(if ($WhatIfPreference) { $plan | Where-Object Eligible | ForEach-Object { $_.Path } })
+            $linked = @(Get-LinkedCacheEntries (Get-CacheUsers $leaving))
+            foreach ($item in (Get-CachePlan (Get-ChildItem -LiteralPath $cacheRoot -Directory -Force) $linked $KeepLatest)) {
+                if (!$item.Eligible) { Write-Host "Keep cache: $($item.Name) ($($item.Reasons))"; continue }
+                if (!$PSCmdlet.ShouldProcess($item.Path, 'Remove unused cache')) { continue }
+                try {
+                    Remove-Item -LiteralPath $item.Path -Recurse -Force -ErrorAction Stop
+                    Remove-Item -LiteralPath (Join-Path $cacheRoot ".lock-$($item.Name)") -Force -ErrorAction SilentlyContinue
                 } catch {
                     Write-Warning "Skip (cannot remove): $($item.Path) - $($_.Exception.Message)"
                 }

@@ -11,7 +11,8 @@ function connectHistory() {
   return history;
 }
 const modalHistory = connectHistory();
-function historyLayer(close: () => void, busy?: () => boolean): () => void {
+/** One step in the browser history, so that Back closes the layer. Returns how to leave it. */
+export function openHistoryLayer(close: () => void, busy?: () => boolean): () => void {
   return modalHistory?.open(close, busy) ?? (() => {});
 }
 
@@ -19,6 +20,8 @@ interface ModalOptions {
   root: () => HTMLElement | undefined;
   close: () => void;
   busy?: () => boolean;
+  /** Undoes one step inside the layer; Escape closes the layer only when this returns false. */
+  back?: () => boolean;
   initial?: string;
 }
 interface Entry extends ModalOptions {
@@ -73,7 +76,7 @@ function onKey(event: KeyboardEvent) {
     event.preventDefault();
     event.stopImmediatePropagation();
     // Holding Esc must not dismiss successive layers.
-    if (!event.repeat && !entry.busy?.()) entry.close();
+    if (!event.repeat && !entry.busy?.() && !entry.back?.()) entry.close();
   } else if (event.key === "Tab") {
     const root = entry.root();
     if (!root || isOwnedPopoverTarget(document.activeElement, root)) return;
@@ -105,7 +108,7 @@ export function registerModal(options: ModalOptions) {
   }
   stack.push(entry);
   setHasActiveModal(true);
-  const releaseHistory = historyLayer(() => options.close(), options.busy);
+  const releaseHistory = openHistoryLayer(() => options.close(), options.busy);
   const isTop = () => top() === entry;
   queueMicrotask(() => {
     if (isTop()) focusInitial(entry);

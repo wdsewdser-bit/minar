@@ -88,27 +88,26 @@ use prefetch_model::NoopPrefetchEvents;
 mod prefetch_context;
 use prefetch_context::collect_prefetch_bounded;
 #[cfg(test)]
-pub(crate) use prefetch_context::collect_prefetch_candidates;
+use prefetch_context::collect_prefetch_candidates;
 #[cfg(test)]
 use prefetch_context::collect_prefetch_context;
 use prefetch_context::normalize_candidate_path;
 #[cfg(test)]
 use prefetch_context::prefetch_output_excerpt;
 use prefetch_context::query_session_logs;
-#[cfg(test)]
-use prefetch_context::write_prefetch_outcome;
 use prefetch_context::write_prefetch_outcome_with_meta;
 mod permission_inbox;
 mod permissions;
+use permissions::tool_permission_preview;
 mod tool_dispatch;
 
-pub(crate) const HIGH_CONTEXT_STALL_MESSAGE: &str = "上下文占用较高，连续多轮没有新增读取得到的证据或文件修改。若在重复探索，请收敛范围或验证已有结论；不要为了提示而改文件。";
 use tool_dispatch::canonical_permission_action;
 use tool_dispatch::gateway_slump_signal;
 use tool_dispatch::is_file_write_tool;
 use tool_dispatch::is_mutating_tool;
 use tool_dispatch::is_supported_gateway_tool;
-use tool_dispatch::tool_permission_preview;
+use tool_dispatch::off_worker;
+pub(crate) use tool_dispatch::HIGH_CONTEXT_STALL_MESSAGE;
 mod image_gen;
 mod run_code_host;
 use harness_server_export::{makefun_atif, makefun_deliver};
@@ -277,21 +276,11 @@ pub enum PermissionDecisionKind {
     Reject,
 }
 
-struct PendingPermission {
-    call_id: String,
-    session_id: String,
-    background_child: Option<String>,
-    action: String,
-    waiter: Option<oneshot::Sender<PermissionDecisionKind>>,
-    resolved_decision: Option<PermissionDecisionKind>,
-    expires_at_ms: i64,
-    seq: u64,
-}
-
 /// 权限门禁管理器 / In-flight permission request manager backed by Dispatcher.
+#[derive(Clone)]
 pub struct PermissionManager {
     dispatcher: Dispatcher,
-    entries: Arc<Mutex<HashMap<String, PendingPermission>>>,
+    entries: Arc<Mutex<HashMap<String, Arc<permissions::PendingPermission>>>>,
     // Populated only for detached executions. Regular tools must not scan historical approvals.
     hot_resends: Arc<Mutex<HashMap<String, String>>>,
     always_rules: Arc<Mutex<BTreeSet<(String, String)>>>,
@@ -327,8 +316,6 @@ pub struct SessionToolRunner {
     team_job: Option<String>,
     api_child: Option<Arc<subagent::api::Execution>>,
     child_event_session_id: Option<String>,
-    /// 仅子代理：待随工具结果送达的额度收尾通知 / Subagents only: quota notices to hand over with a tool result.
-    quota_notes: Option<Arc<Mutex<HashMap<String, String>>>>,
     window_server: std::sync::Weak<crate::agy_mcp::AgyMcpServer>,
     subagent_registry: Option<std::sync::Weak<ProviderRegistry>>,
     child_slots: Option<Arc<tokio::sync::Semaphore>>,
@@ -377,11 +364,6 @@ struct SessionRunCodeHost {
     slump_outcomes: Vec<Option<harness_runtime::SlumpSignal>>,
     observations: crate::prefetch_outcome::TurnObservations,
     pub(super) h_summary: run_code_host::HSummaryTracker,
-}
-
-struct RpcCancelHookGuard {
-    cancel: Option<CancelToken>,
-    hook_id: Option<u64>,
 }
 
 struct ActiveSessionState {

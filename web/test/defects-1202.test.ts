@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { compareSeq, isChoiceOverrideActive } from "../src/interactionCore.ts";
+import { isChoiceOverrideActive } from "../src/interactionCore.ts";
+import { compareSeq, laterSeq } from "../src/lib/seq.ts";
 import { directoryReplyIsCurrent, HarnessRpcClient } from "../src/rpcCore.ts";
 import { createInitialState, reduceState } from "../src/stateCore.ts";
-import { hasRunningSubagent, SubagentRefreshGate, shouldPollSubagents } from "../src/subagentCore.ts";
-import type { SubagentItem, TierBindingTarget } from "../src/types.ts";
+import { SubagentRefreshGate } from "../src/subagentCore.ts";
+import type { TierBindingTarget } from "../src/types.ts";
 
 // W1: 断线期间主区不禁用，Composer 仍可输入，按发送/Enter 走已断开提示且不发 RPC
 test("W1: disconnected main region keeps composer editable and blocks send/stop RPCs", () => {
@@ -27,34 +28,15 @@ test("W1: disconnected main region keeps composer editable and blocks send/stop 
   );
 });
 
-// W2: 子代理轮询依赖布尔 memo，且按 session 在途去重
-test("W2: subagent polling helpers and per-session in-flight gate", () => {
-  const runningItem = { subagent_id: "s1", state: "running" } as SubagentItem;
-  const doneItem = { subagent_id: "s2", state: "completed" } as SubagentItem;
-
-  assert.equal(hasRunningSubagent([]), false);
-  assert.equal(hasRunningSubagent([doneItem]), false);
-  assert.equal(hasRunningSubagent([doneItem, runningItem]), true);
-
-  assert.equal(shouldPollSubagents(false, [runningItem]), false);
-  assert.equal(shouldPollSubagents(true, [doneItem]), false);
-  assert.equal(shouldPollSubagents(true, [runningItem]), true);
-
+// W2: 同一会话的子代理列表同时只读一次 / One read of the subagent list per session at a time.
+test("W2: per-session in-flight gate of the subagent list", () => {
   const gate = new SubagentRefreshGate();
   assert.equal(gate.tryEnter(""), false);
   assert.equal(gate.tryEnter("sess-1"), true);
-  assert.equal(gate.isInFlight("sess-1"), true);
   assert.equal(gate.tryEnter("sess-1"), false);
   assert.equal(gate.tryEnter("sess-2"), true);
   gate.leave("sess-1");
-  assert.equal(gate.isInFlight("sess-1"), false);
   assert.equal(gate.tryEnter("sess-1"), true);
-
-  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-  assert.ok(app.includes("const hasRunningSubagentInList = createMemo("));
-  assert.ok(app.includes("const subagentTimerNeeded = createMemo("));
-  assert.ok(app.includes("if (!sid || !hasRunningSubagentInList()) return;"));
-  assert.ok(app.includes("if (!subagentTimerNeeded()) return;"));
 });
 
 // W3: 模型选择覆盖仅在视图 lastSeq 追上本次修改前有效
@@ -69,6 +51,11 @@ test("W3: session choice override expires once view lastSeq catches up", () => {
   assert.equal(compareSeq("9007199254740994", "9007199254740995"), -1);
   assert.equal(compareSeq("9007199254740995", "9007199254740995"), 0);
   assert.equal(compareSeq("9007199254740996", "9007199254740995"), 1);
+  assert.equal(compareSeq("10", "9"), 1);
+  assert.equal(compareSeq("007", "7"), 0);
+  assert.equal(compareSeq(undefined, "0"), 0);
+  assert.equal(compareSeq("no number", "1"), -1);
+  assert.equal(laterSeq("9", "10"), "10");
 
   assert.equal(isChoiceOverrideActive(undefined, "10"), false);
   assert.equal(isChoiceOverrideActive(override, undefined), true);

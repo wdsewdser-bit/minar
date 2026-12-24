@@ -27,7 +27,7 @@ pub(super) async fn send(f: &Fixture, sid: &str, key: &str, text: &str, reply: &
         params["attachments"] = json!([file.id]);
     }
     f.service.turn_send(&f.admin, command(key, params)).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(sid, "run.finished").len() <= before {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

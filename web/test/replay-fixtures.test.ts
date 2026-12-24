@@ -1,40 +1,19 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
-import test, { after } from "node:test";
+import test from "node:test";
 import { renderToString } from "solid-js/web";
-import type { Plugin } from "vite";
-import solid from "vite-plugin-solid";
-import { eventsByTurn, turnFlow } from "../src/turnCore.ts";
+import { getSessionTimelineProjection, turnFlow } from "../src/turnCore.ts";
 import { type ReplayFixture, replaySession } from "./replay/replay.ts";
-import { createServer } from "./viteServer.ts";
+import { ssrServer } from "./viteServer.ts";
 
-// Opt-in negative control, scoped to this Vite module graph. Deliberately bypass
-// formatting at the actual card call site without editing a production file.
-const rawReadMutation: Plugin = {
-  name: "replay-raw-read-negative-control",
-  enforce: "pre",
-  transform(source, id) {
-    if (!id.replaceAll("\\", "/").endsWith("/src/ToolActivity.tsx")) return;
-    const call =
-      'formatToolDisplay(tool().display,label())??(tool().output!=null?formatToolOutput(tool().output,label()):String(tool().error??"等待工具结果"))';
-    assert.ok(source.includes(call), "Update the negative control for the current tool card call site");
-    return source.replace(call, '(tool().name === "read" ? String(tool().output) : (' + call + "))");
-  },
-};
-const vite = await createServer({
-  configFile: false,
-  plugins: [...(process.env.HARNESS_REPLAY_RAW_READ === "1" ? [rawReadMutation] : []), solid({ ssr: true })],
-  server: { middlewareMode: true, ws: false, watch: null },
-  optimizeDeps: { noDiscovery: true },
-  appType: "custom",
-});
-after(() => vite.close());
-const { ReplayTimeline } = await vite.ssrLoadModule("/test/replay/ReplayTimeline.tsx");
-const { ToolCard } = await vite.ssrLoadModule("/src/ToolActivity.tsx");
+const { load, openTools } = await ssrServer();
+const { ReplayTimeline } = await load("/test/replay/ReplayTimeline.tsx");
+const { ToolCard } = await load("/src/ToolActivity.tsx");
 
 test("MCP card renders the text of tool.state display and legacy output", () => {
   const name = "mcp__anode_seat_status";
   const raw = JSON.stringify({ content: [{ type: "text", text: '{"ready":true}' }] });
+  openTools([{ data: { call_id: "mcp-fixture" } }]);
   for (const display of [{ kind: "json", summary: "{", body: raw }, undefined]) {
     const html = renderToString(() =>
       ToolCard({
@@ -73,8 +52,11 @@ const get = (name: string) => {
   assert.ok(entry, "Missing " + name);
   return entry;
 };
-const render = (name: string) =>
-  renderToString(() => ReplayTimeline({ session: get(name).session })).replace(/<!--[\s\S]*?-->/g, "");
+const render = (name: string) => {
+  const { session } = get(name);
+  openTools(session.events);
+  return renderToString(() => ReplayTimeline({ session })).replace(/<!--[\s\S]*?-->/g, "");
+};
 const cards = (html: string, cls: string) =>
   [...html.matchAll(/<details\b[^>]*class="([^"]*)"[^>]*>[\s\S]*?<\/details>/g)]
     .filter((match) => match[1].split(/\s+/).includes(cls))
@@ -100,7 +82,7 @@ test("job-notification: the unique system card owns its model reply and per-turn
   assert.equal(messages.length, 1);
   assert.equal(messages[0].role, "system_notification");
   assert.equal(messages[0].notification?.exit_code, 0);
-  assert.equal(turnFlow(eventsByTurn(session.events).get(id) ?? [])[0]?.kind, "text");
+  assert.equal(turnFlow(getSessionTimelineProjection(session.events).byOwner.get(id) ?? [])[0]?.kind, "text");
   const html = render("job-notification");
   assert.match(
     html,
@@ -148,7 +130,7 @@ test("read-rpc: first durable tool occupies its seq slot in the reply", () => {
   const { session } = get("read-rpc");
   const firstUser = session.messages.find((m) => m.role === "user");
   assert.ok(firstUser);
-  const events = eventsByTurn(session.events).get(firstUser.message_id);
+  const events = getSessionTimelineProjection(session.events).byOwner.get(firstUser.message_id);
   assert.ok(events);
   const flow = turnFlow(events);
   assert.deepEqual(
@@ -229,6 +211,7 @@ test("read-rpc: legacy tool.state without display falls back cleanly to toolOutp
     if (e.type === "tool.state") delete e.data.display;
   }
   const legacySession = replaySession(cloned);
+  openTools(legacySession.events);
   const html = renderToString(() => ReplayTimeline({ session: legacySession })).replace(/<!--[\s\S]*?-->/g, "");
   const read = cards(html, "tool-card").find((card) => /<span class="k" title="read">读取<\/span>/.test(card));
   assert.ok(read);
@@ -289,7 +272,7 @@ test("job.bridge: render a typed, collapsed result, without changing delivery or
 });
 
 test("failed plain input may be restored, not resent; uncertain, attached, partial or busy have no retry action", async () => {
-  const { MessageList } = await vite.ssrLoadModule("/src/Messages.tsx");
+  const { MessageList } = await load("/src/Messages.tsx");
   const base = get("job-notification").session;
   for (const variant of ["failed", "uncertain", "partial", "attachment", "busy", "deferred"]) {
     const message = {

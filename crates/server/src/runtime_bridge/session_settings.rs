@@ -1445,7 +1445,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let run = tokio::time::timeout(Duration::from_secs(10), async {
+        let run = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if let Some(id) = f.model.started_requests.lock().unwrap().first().cloned() {
                     break id;

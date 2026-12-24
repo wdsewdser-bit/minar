@@ -2,11 +2,21 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { functionsOf, runPowerShell } from "./test/powershell.mjs";
 
 const repo = fileURLToPath(new URL("../", import.meta.url));
 const deploy = path.join(repo, "scripts", "deploy.ps1");
@@ -336,12 +346,64 @@ test("hot verification reads the keeper state and rejects a stale PID without re
     ["AssertHotDeploymentState"],
   );
   assert.match(result, /STATE_OK/);
-  const hot = readFileSync(deploy, "utf8")
-    .split("    $owner = InspectCurrent $state")[1]
-    .split("    $CliStartLease =")[0];
-  assert.match(hot, /AssertHotDeploymentState/);
-  assert.doesNotMatch(hot, /SaveDeployment/);
   assert.equal(readFileSync(file, "utf8"), make(2));
+});
+
+// Every step of a hot deployment that touches the system is replaced by a line of output.
+const hotDeploy = (verdict) =>
+  runPowerShell(`
+    ${functionsOf("deploy.ps1", ["RunningKeeper", "InvokeHotDeploy"])}
+    $script:serving = 'old'
+    function Log($text) { Write-Host "log: $text" }
+    function HasKeeperProtocol { $true }
+    function SameRelease($descriptor) { $descriptor.commit -eq 'new' }
+    function InvokeKeeper { [pscustomobject]@{status = 'queued'; deploy_id = 7} }
+    function WaitHotResult { [pscustomobject]@{deploy_id = 7; status = [pscustomobject]@{status = '${verdict}'; reason = 'fixture'}} }
+    function WaitManagedOwner { [pscustomobject]@{brain_id = 2; brain_ticks = 20; descriptor = [pscustomobject]@{commit = 'new'}} }
+    function AssertHotDeploymentState { Write-Host 'state checked' }
+    function SaveDeployment { throw 'the keeper writes the deploy state' }
+    function Smoke { Write-Host 'smoke' }
+    function InstallCli { Write-Host 'cli installed' }
+    function PruneDeploymentCopies { Write-Host 'pruned'; throw 'copy still in use' }
+    function WriteHistory($result) { Write-Host "history: $result" }
+    $keeper = [pscustomobject]@{id = $PID; exe = 'keeper.exe'; endpoint = 'pipe'}
+    $owner = [pscustomobject]@{brain_id = 1; keeper = $keeper; keeper_writes_deploy_state = $true; descriptor = [pscustomobject]@{commit = 'old'}}
+    InvokeHotDeploy ([pscustomobject]@{commit = 'new'; release = 'release-new'}) $owner $null
+  `);
+
+test("a hot switch installs the CLI and prunes old copies; a copy still in use does not fail it", async () => {
+  const run = await hotDeploy("switched");
+  assert.equal(run.status, 0, run.out);
+  const steps = ["state checked", "smoke", "cli installed", "history: hot-switched", "pruned"];
+  assert.deepEqual(
+    run.stdout.split(/\r?\n/).filter((line) => steps.includes(line)),
+    steps,
+  );
+  assert.match(run.stdout, /copy still in use/);
+});
+
+test("a hot deployment the keeper did not switch ends with an error and leaves the CLI alone", async () => {
+  const run = await hotDeploy("rolled_back");
+  assert.equal(run.status, 1, run.out);
+  assert.match(run.stdout, /history: hot-rolled_back/);
+  assert.doesNotMatch(run.stdout, /cli installed|pruned/);
+});
+
+test("pruning keeps the newest copy, no matter which script wrote it", async () => {
+  const dir = path.join(root, "prune");
+  mkdirSync(dir);
+  const copy = (run) => `state.json.${run}-18899-0123abcd.${"0".repeat(32)}.previous`;
+  const newest = copy("20260103T000000000");
+  const unrelated = "state.json.my-own-copy.previous";
+  for (const name of [copy("20260101T000000000"), copy("service-20260102T000000000"), newest, unrelated])
+    writeFileSync(path.join(dir, name), "{}");
+  const run = await runPowerShell(`
+    ${functionsOf("deploy.ps1", ["PrunePreviousCopies"])}
+    function Log($text) { Write-Host $text }
+    PrunePreviousCopies ${q(path.join(dir, "state.json"))}
+  `);
+  assert.equal(run.status, 0, run.out);
+  assert.deepEqual(readdirSync(dir).sort(), [newest, unrelated].sort());
 });
 
 test("SkipCliInstall leaves a spare rehearsal without CLI files or user PATH writes", () => {

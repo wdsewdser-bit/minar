@@ -9,6 +9,7 @@ import path from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { functionsOf, load, runPowerShell } from "./test/powershell.mjs";
 
 const deploy = fileURLToPath(new URL("./deploy.ps1", import.meta.url));
 const smoke = fileURLToPath(new URL("./instance-smoke.mjs", import.meta.url));
@@ -188,4 +189,32 @@ test("hot deployment smoke does not accept a healthy listener with the wrong bui
   assert.equal(result.code, 1);
   assert.match(result.log, /Smoke failed at healthz: Backend build does not match requested release/);
   assert.deepEqual(paths, ["/healthz"]);
+});
+
+test("a dev build counts as healthy under its own build id, any other release only under its commit", async (t) => {
+  const stamp = `${one.slice(0, 7)}-dev-20260101T000000`;
+  const server = createServer((_req, res) =>
+    res.end(JSON.stringify({ ok: true, protocol_major: 1, backend_commit: stamp })),
+  );
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const waitForHealth = async (meta) => {
+    const release = mkdtempSync(path.join(tmpdir(), "minar-build-id-"));
+    t.after(() => rmSync(release, { recursive: true, force: true }));
+    writeFileSync(manifest(release), JSON.stringify(meta));
+    return runPowerShell(`
+      ${load("instance-tools.ps1")}
+      ${functionsOf("deploy.ps1", ["RunningKeeper", "WaitReleaseHealth"])}
+      $Port = ${server.address().port}; $SmokeTimeoutSeconds = 5
+      $started = [pscustomobject]@{process = (Get-Process -Id $PID); stderr = 'unused.err'}
+      $null = WaitReleaseHealth $started ([pscustomobject]@{commit = '${one}'; release = ${quote(release)}})
+      'HEALTHY'
+    `);
+  };
+  const dev = await waitForHealth({ commit: one, dev_stamp: stamp, dev_build: true });
+  assert.match(dev.out, /HEALTHY/);
+  const other = await waitForHealth({ commit: one });
+  assert.notEqual(other.status, 0);
+  assert.match(other.out, /Health build mismatch/);
 });

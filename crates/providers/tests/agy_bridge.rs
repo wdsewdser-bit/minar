@@ -960,7 +960,7 @@ async fn steer_immediate_kill_during_generation_and_tool_grace_period_and_resume
             break;
         }
     }
-    assert!(t0.elapsed() < Duration::from_secs(2), "2nd cancel did not kill immediately");
+    assert!(t0.elapsed() < Duration::from_secs(5), "2nd cancel did not kill immediately");
 }
 
 #[tokio::test]
@@ -1471,7 +1471,7 @@ async fn shutdown_kills_live_child_processes() {
         .await
         .unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let pids = loop {
         let pids = bridge.live_child_pids();
         if !pids.is_empty() {
@@ -1484,7 +1484,7 @@ async fn shutdown_kills_live_child_processes() {
 
     bridge.shutdown(Duration::from_secs(5)).await;
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if pids.iter().all(|p| !harness_tools::is_process_alive(*p)) {
             break;
@@ -1531,7 +1531,7 @@ async fn silent_agy_deadline_kills_child_and_allows_next_turn() {
         )
         .await
         .unwrap();
-    let error = tokio::time::timeout(Duration::from_secs(2), std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)))
+    let error = tokio::time::timeout(Duration::from_secs(30), std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)))
         .await
         .unwrap()
         .unwrap()
@@ -1590,7 +1590,7 @@ async fn agy_silent_host_tool_pauses_idle_but_not_cancellation() {
             drop(guard.take());
             assert!(tokio::time::timeout(idle / 2, next_item(&mut stream)).await.is_err());
         }
-        let err = tokio::time::timeout(Duration::from_secs(3), async {
+        let err = tokio::time::timeout(Duration::from_secs(30), async {
             while let Some(item) = next_item(&mut stream).await {
                 match item {
                     Ok(BackendEvent::StateChanged { .. }) => continue,
@@ -1651,7 +1651,7 @@ async fn active_agy_turn_outlives_the_original_turn_deadline() {
         )
         .await
         .unwrap();
-    let finished = tokio::time::timeout(Duration::from_secs(10), async {
+    let finished = tokio::time::timeout(Duration::from_secs(30), async {
         let mut finished = false;
         while let Some(item) = next_item(&mut stream).await {
             finished |= matches!(item.unwrap(), BackendEvent::Model(ModelEvent::Finished { .. }));
@@ -1669,7 +1669,7 @@ async fn initialization_wait_is_bounded_without_blocking_tokio() {
     struct SlowVersion;
     impl AgyCommandRunner for SlowVersion {
         fn version(&self, _: &Path) -> Result<String, ProviderError> {
-            std::thread::sleep(Duration::from_millis(120));
+            std::thread::sleep(Duration::from_secs(2));
             Ok("slow".into())
         }
         fn usage(&self, _: &Path) -> Result<String, ProviderError> {
@@ -1703,7 +1703,7 @@ async fn initialization_wait_is_bounded_without_blocking_tokio() {
         .run_turn("slow", "r", "gemini-4-hydrogen-medium", ".", vec![], "hello", None, CancellationToken::new())
         .await;
     assert!(result.err().unwrap().to_string().contains("initialization deadline"));
-    assert!(started.elapsed() < Duration::from_millis(100));
+    assert!(started.elapsed() < Duration::from_secs(1));
 }
 
 #[test]

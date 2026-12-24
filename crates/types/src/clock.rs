@@ -11,27 +11,27 @@ fn system_monotonic_ms() -> u64 {
     epoch.elapsed().as_millis() as u64
 }
 
-/// 可注入时钟抽象 / Injectable clock trait for wall-clock timestamps, monotonic deadlines, and tests.
+/// Injectable clock trait for wall-clock timestamps, monotonic deadlines, and tests.
 pub trait Clock: Send + Sync + 'static {
-    /// 当前毫秒级墙钟时间戳（Unix epoch ms）。
+    /// Wall clock in Unix milliseconds.
     fn now_ms(&self) -> i64;
 
-    /// 单调递增毫秒计数（用于超时与耗时统计，不受系统时钟回拨影响）。
+    /// Milliseconds that never go back, for timeouts and durations.
     fn monotonic_ms(&self) -> u64 {
         self.now_ms().max(0) as u64
     }
 
-    /// 是否为手动推进的测试时钟；生产环境 SystemClock 返回 false 以走零开销原生路径。
+    /// True for the test clock that is moved by hand. Production code then sleeps natively.
     fn is_manual(&self) -> bool {
         false
     }
 
-    /// 注册时钟推进唤醒回调（仅 ManualClock 返回 Some(id)）。
+    /// Calls the waker whenever a manual clock moves. Other clocks return None.
     fn register_waker(&self, _waker: Arc<dyn Fn() + Send + Sync>) -> Option<u64> {
         None
     }
 
-    /// 注销时钟推进唤醒回调。
+    /// Removes a waker of a manual clock.
     fn unregister_waker(&self, _id: u64) {}
 }
 
@@ -80,7 +80,7 @@ struct ManualInner {
     wakers: Vec<(u64, Arc<dyn Fn() + Send + Sync>)>,
 }
 
-/// 可控模拟时钟（测试用，支持唤醒异步/同步等待者）/ Controllable manual clock for deterministic tests.
+/// Controllable manual clock for deterministic tests.
 pub struct ManualClock {
     now_ms: AtomicI64,
     mono_ms: AtomicU64,

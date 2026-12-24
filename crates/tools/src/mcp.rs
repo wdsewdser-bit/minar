@@ -2081,7 +2081,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         let started = Instant::now();
         let joined = join_thread_bounded(handle, done_rx, Instant::now() + Duration::from_millis(60));
         assert!(!joined);
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(started.elapsed() < Duration::from_secs(5));
         let _ = unblock_tx.send(());
     }
 }

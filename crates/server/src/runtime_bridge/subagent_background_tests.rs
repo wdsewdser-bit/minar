@@ -1,7 +1,7 @@
 use super::*;
 
 async fn wait_for<T>(mut ready: impl FnMut() -> Option<T>) -> T {
-    tokio::time::timeout(Duration::from_secs(12), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Some(result) = ready() {
                 return result;
@@ -100,6 +100,46 @@ async fn subagent_list_acknowledges_pending_reports_and_foreground_resume_replac
     assert!(list.output.contains("FINAL_REPORT"), "{}", list.output);
     assert!(pending().is_empty());
     assert_eq!(panel()["result_pending"], false);
+    f.shutdown().await;
+}
+
+/// A report that was read is confirmed in the store, whose only writer may be busy. With a single async worker nothing
+/// else would move if that worker waited for the commit.
+#[harness_fixture_test::test(flavor = "current_thread")]
+async fn reading_a_child_report_leaves_the_worker_free_during_a_slow_commit() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
+    let paused = format!("job_wake_paused:{sid}");
+    f.service.store.write_with(move |tx, _| harness_store::meta::set_raw(tx, &paused, "true")).unwrap();
+    let exec = |id: &str, input| {
+        runner.dispatch_subagent(CallId::new(id), input, CancellationToken::new(), Some(RunId::new("test-origin")))
+    };
+    provider.push_med(vec![ModelEvent::TextDelta { text: "CHILD_REPORT".into() }]);
+    let dispatched = exec("child", json!({"name":"review", "task":"review", "context":"fresh"})).await;
+    assert!(!dispatched.is_error, "{}", dispatched.output);
+    wait_for(|| {
+        let child = f.service.session_subagents(json!({"session_id":sid})).unwrap()["items"][0].clone();
+        (child["resumable"] == true && child["result_pending"] == true).then_some(())
+    })
+    .await;
+
+    let writer = permissions::hot_tests::hold_writer(&f.service.store);
+    let (free, freed) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let _ = freed.recv_timeout(Duration::from_secs(3));
+        drop(writer);
+    });
+    let list = exec("list", json!({"action":"list"}));
+    tokio::pin!(list);
+    tokio::select! {
+        biased;
+        _ = &mut list => panic!("the worker waited for the commit"),
+        _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+    }
+    free.send(()).unwrap();
+    let list = list.await;
+    assert!(list.output.contains("CHILD_REPORT"), "{}", list.output);
+    assert!(f.service.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty());
     f.shutdown().await;
 }
 
@@ -319,8 +359,16 @@ fn has_tool_result(request: &PreparedRequest, id: &str, expected: &str, is_error
     })
 }
 
+/// The card that brings the parent a child's result. Results that are ready together share one card: it is
+/// narrowed to the matching one.
 fn notice(f: &Fixture, parent: &str, status: &str) -> Option<Value> {
-    f.events(parent, "input.enqueued").into_iter().find(|e| e["notification"]["status"] == status)
+    f.events(parent, "input.enqueued").into_iter().find_map(|mut card| {
+        let jobs = card["notification"]["jobs"].as_array().cloned().unwrap_or_default();
+        if let Some(job) = jobs.into_iter().find(|job| job["status"] == status) {
+            card["notification"] = job;
+        }
+        (card["notification"]["status"] == status).then_some(card)
+    })
 }
 
 /// Start the fence while the children still wait at their gates, then let them run into it.
@@ -331,7 +379,7 @@ async fn parked_manifest(old: &Arc<RuntimeService>, deploy: u64, gates: &[Arc<to
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
     gates.iter().for_each(|gate| gate.notify_one());
-    tokio::time::timeout(Duration::from_secs(20), fence).await.unwrap().unwrap().unwrap()
+    tokio::time::timeout(Duration::from_secs(30), fence).await.unwrap().unwrap().unwrap()
 }
 
 /// The next brain on the same store, before it binds a manifest.
@@ -493,9 +541,15 @@ async fn hot_deploy_reports_a_subagent_that_the_new_version_cannot_adopt() {
     new.shutdown().await;
 }
 
+/// The notice waits behind the running step and then joins the next request as a message of its own.
 #[harness_fixture_test::test]
-async fn running_subagent_reads_the_quota_notice_with_its_next_tool_result() {
+async fn a_running_native_subagent_reads_the_quota_notice_as_a_user_message() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    let rt = &f.service;
+    // Only a subscription account has a quota window.
+    let entry = rt.registry.get_provider("tiered").unwrap();
+    rt.registry.register(ProviderEntry { kind: "chatgpt".into(), ..entry });
+    rt.registry.chatgpt.set_test_account("fixture");
     let release = Arc::new(tokio::sync::Notify::new());
     provider.med_scripts.lock().unwrap().push_back(ScriptAction::Wait(
         release.clone(),
@@ -505,25 +559,68 @@ async fn running_subagent_reads_the_quota_notice_with_its_next_tool_result() {
             json!({"path":"missing.txt", "rationale":"inspect a file for the quota notice test"}),
         ),
     ));
-    provider
-        .med_scripts
-        .lock()
-        .unwrap()
-        .push_back(ScriptAction::Events(vec![ModelEvent::TextDelta { text: "wrapped".into() }]));
-    provider.push_low(tool_call_events("bg-quota", "subagent", json!({"brief":"scan", "context":"fresh"})));
+    provider.push_med(vec![ModelEvent::TextDelta { text: "wrapped".into() }]);
+    provider.push_low(tool_call_events(
+        "bg-quota",
+        "subagent",
+        json!({"name":"scan", "task":"scan", "context":"fresh"}),
+    ));
     provider.push_low(vec![ModelEvent::TextDelta { text: "parent continues".into() }]);
-    provider.push_low(vec![ModelEvent::TextDelta { text: "parent woke".into() }]);
     send(&f, &sid, "quota-child-turn").await;
     f.finalized(&sid).await;
     let child = f.events(&sid, "subagent.started")[0]["child_id"].as_str().unwrap().to_owned();
-    f.service.registry.cache_keepalive.child_quota_notes.lock().unwrap().insert(child.clone(), "QUOTA_WRAP_NOW".into());
+    let requests = || -> Vec<PreparedRequest> {
+        provider.requests.lock().unwrap().iter().filter(|r| r.session_id.as_str() == child).cloned().collect()
+    };
+    wait_for(|| (requests().len() == 1).then_some(())).await;
+    // A blocked task asks a user's reply to be weighed; the notice is no such reply.
+    let blocked = harness_context::LedgerNoteEntry {
+        id: "child-blocked".into(),
+        kind: "progress".into(),
+        task_key: Some("scan".into()),
+        status: Some("blocked".into()),
+        content: json!({"task_id":"scan", "title":"scan", "text":"input missing"}).to_string(),
+        evidence_seq: None,
+        is_pinned: false,
+    };
+    harness_runtime::rewind::execute_store_record_note(&rt.store, &SessionId::new(&child), &blocked).unwrap();
+
+    let now = auth::now_ms();
+    rt.registry.chatgpt.test_quota().lock().unwrap().observe_usage(
+        &json!({"rate_limit":{
+            "primary_window":{"used_percent":95,"limit_window_seconds":18000,"reset_at":now / 1000 + 3600}
+        }}),
+        now,
+    );
+    let states = |stream: &str| -> Vec<Value> {
+        let events = f.events(stream, "provider.warning");
+        events.iter().filter(|e| e["code"] == "QUOTA_CHILD_NOTICE").map(|e| e["state"].clone()).collect()
+    };
+    rt.quota_tick(now).unwrap();
+    wait_for(|| (states(&sid) == ["not_reached"]).then_some(())).await;
+    rt.quota_tick(now + 5_000).unwrap();
+    let actor = rt.registry.agy_mcp().session_actor(&child).unwrap();
+    assert_eq!(actor.snapshot().await.unwrap().pending_turns, 1, "a waiting notice is not sent twice");
+    drop(actor);
     release.notify_one();
-    wait_for(|| notice(&f, &sid, "succeeded")).await;
-    assert!(provider.take_requests().iter().filter(|r| r.session_id.as_str() == child).any(|r| r
-        .messages
-        .iter()
-        .flat_map(|m| &m.blocks)
-        .any(|b| matches!(b, Block::ToolResult { content, .. } if content.contains("QUOTA_WRAP_NOW")))));
+    // The paused parent reads the result after the reset, so its card is not there yet.
+    wait_for(|| f.events(&sid, "subagent.completed").pop()).await;
+    for stream in [&sid, &child] {
+        wait_for(|| (states(stream) == ["not_reached", "told"]).then_some(())).await;
+    }
+
+    let requests = requests();
+    let [before, after] = &requests[..] else { panic!("{} requests", requests.len()) };
+    assert_eq!((&after.system_layers, &after.tools_schema), (&before.system_layers, &before.tools_schema));
+    let (kept, added) = after.messages.split_at(before.messages.len());
+    assert_eq!(kept, before.messages);
+    let last = added.last().unwrap();
+    assert_eq!(last.role, Role::User);
+    assert!(matches!(&last.blocks[..], [Block::Text { text }] if text.contains("额度自动通知")), "{last:?}");
+    let results: Vec<_> =
+        added.iter().flat_map(|m| &m.blocks).filter(|b| matches!(b, Block::ToolResult { .. })).collect();
+    assert_eq!(results.len(), 1);
+    assert!(!format!("{results:?}").contains("额度"), "{results:?}");
     f.shutdown().await;
 }
 

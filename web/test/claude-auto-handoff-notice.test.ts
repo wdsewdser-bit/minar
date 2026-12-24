@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { explainError } from "../src/providerCore.ts";
+import { explainError } from "../src/lib/errors.ts";
 import { backendNotices } from "../src/stateCore.ts";
 import { getSessionTimelineProjection } from "../src/turnCore.ts";
 
@@ -50,5 +50,28 @@ test("a requested continuation that did not start, and a turn that was not store
   assert.equal(leadingNoticesByAnchor.size, 0);
   assert.equal(shown.length, 2, shown.join("\n"));
   assert.match(shown[0], /没存进数据库.*重启后/);
-  assert.equal(shown[1], skipped);
+  // The English half of a server text is not shown.
+  assert.equal(shown[1], skipped.split(" / ")[0]);
+});
+
+test("a session notice that arrives while the session is open reaches the page", () => {
+  const warning = (seq: number, message: string) =>
+    ({
+      event_id: `e${seq}`,
+      stream_id: "s",
+      gseq: String(seq),
+      seq: String(seq),
+      event_version: 1,
+      at_ms: seq,
+      type: "provider.warning",
+      data: { code: "MODEL_FALLBACK", message },
+    }) as Parameters<typeof backendNotices>[0][number];
+  const log = [warning(1, "first")];
+  const shown = getSessionTimelineProjection(log).orphanNotices;
+  assert.equal(shown.length, 1);
+  log.push(warning(2, "second"));
+  // The page reads the list through a memo: the same array would count as "nothing changed".
+  const next = getSessionTimelineProjection(log).orphanNotices;
+  assert.notEqual(next, shown);
+  assert.deepEqual([shown.length, next.length], [1, 2]);
 });

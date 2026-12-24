@@ -1,4 +1,5 @@
 import { createContext, createEffect, createMemo, createSignal, For, on, onCleanup, Show, useContext } from "solid-js";
+import { confirmDialog } from "./components/ConfirmDialog.tsx";
 import { citations, type EvidenceView, evidenceViewer, type ReadEvidence } from "./ledgerEvidence.ts";
 import {
   buildLedgerModel,
@@ -209,7 +210,10 @@ function NoteActionButtons(props: { record: LedgerRecord; actions?: NoteActions 
         class="btn-ghost btn-sm lg-pin lg-del"
         disabled={props.actions!.disabled}
         onClick={() => {
-          if (window.confirm("删除这条账本记录？删除后无法恢复。")) props.actions!.onDelete(props.record.noteId!);
+          const id = props.record.noteId!;
+          void confirmDialog({ title: "删除这条账本记录？", text: "删除后无法恢复。", confirm: "删除" }).then(
+            (yes) => yes && props.actions!.onDelete(id),
+          );
         }}
       >
         删除

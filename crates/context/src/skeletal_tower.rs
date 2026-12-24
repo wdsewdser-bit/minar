@@ -342,7 +342,8 @@ pub fn fold_expired_images(messages: &[Message], image_ttl_turns: u64) -> Vec<Me
         .iter()
         .enumerate()
         .map(|(idx, msg)| {
-            let mut cloned = normalize_message(msg);
+            let mut cloned = msg.clone();
+            normalize_message(&mut cloned);
             if cloned.is_pinned {
                 return cloned;
             }

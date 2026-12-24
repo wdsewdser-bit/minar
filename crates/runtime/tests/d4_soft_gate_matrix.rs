@@ -1,6 +1,8 @@
 //! D4 动态软闸门离线验收矩阵（路线图 §23.11、§24.3、§25.3）。
 //! Offline acceptance matrix for D4 Dynamic Soft Gate (no real model calls).
 
+mod support;
+
 use std::sync::Arc;
 
 use harness_runtime::actor::{BoxFuture, ModelStream, RuntimeBackend};
@@ -9,8 +11,8 @@ use harness_runtime::behavior_gate::{
     BEHAVIOR_SOFT_REJECT_CODE, DEFAULT_GRACE_DURATION_MS, MICRO_HINT_MAX_PER_SESSION,
 };
 use harness_runtime::{
-    FakeBackend, FakeStepScript, FakeToolRunner, SessionActorConfig, SessionActorHandle, SlumpSignal, TierRouterConfig,
-    ToolExecResult, TurnRequest,
+    FakeBackend, FakeStepScript, FakeToolRunner, SessionActorHandle, SlumpSignal, TierRouterConfig, ToolExecResult,
+    TurnRequest,
 };
 use harness_types::{
     features::tool_surface_for_features, CallId, FeaturePreset, HarnessFeatures, HarnessFeaturesPatch, PreparedRequest,
@@ -19,6 +21,8 @@ use harness_types::{
 use serde_json::Value;
 use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
+
+use support::stored_config;
 
 fn soft_gate_on() -> HarnessFeatures {
     let mut f = HarnessFeatures::ultra_saver();
@@ -604,7 +608,7 @@ async fn matrix_11_normal_tool_failure_vs_behavior_soft_reject_isolation() {
         grant_id: 1,
     };
 
-    let cfg = SessionActorConfig::new(
+    let cfg = stored_config(
         SessionId::new("s11"),
         features,
         TierRouterConfig {

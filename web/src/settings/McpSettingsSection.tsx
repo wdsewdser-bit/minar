@@ -6,13 +6,12 @@ export function McpSettingsSection(props: {
   canManage: boolean;
   model: ReturnType<typeof createMcpDraft>;
   load?: () => Promise<McpStateResponse>;
-  onSave: () => void;
 }) {
   return (
     <div class="settings-v2-stack">
       <Show when={props.canManage} fallback={<p class="muted">查看和编辑 MCP 配置需要管理权限。</p>}>
         <section class="sv2-card sv2-card-embed">
-          <McpSettings model={props.model} onSave={props.onSave} load={props.load} canManage={props.canManage} />
+          <McpSettings model={props.model} load={props.load} canManage={props.canManage} />
         </section>
       </Show>
     </div>

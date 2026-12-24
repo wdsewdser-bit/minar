@@ -33,6 +33,36 @@ test("saving a settings snapshot advances the baseline without losing newer edit
   assert.equal(draft.dirty(), false);
 });
 
+test("a settings draft names the single changed settings and hands the saved state to persist", async () => {
+  const seen: unknown[] = [];
+  const draft = createSettingsDraft({
+    key: "quota",
+    label: "quota",
+    canSave: () => true,
+    load: async () => ({ enabled: true, threshold: 90 }),
+    persist: async (submitted, baseline) => {
+      seen.push(submitted, baseline);
+      return submitted;
+    },
+    fields: [
+      ["switch", (d) => d.enabled],
+      ["limit", (d) => d.threshold],
+    ],
+  });
+  await draft.load();
+  assert.deepEqual(draft.dirtyLabels(), []);
+  draft.edit({ threshold: 55 });
+  assert.deepEqual(draft.dirtyLabels(), ["limit"]);
+  const item = draft.saveItem()!;
+  assert.equal(item.label, "limit");
+  await item.run();
+  assert.deepEqual(seen, [
+    { enabled: true, threshold: 55 },
+    { enabled: true, threshold: 90 },
+  ]);
+  assert.deepEqual(draft.dirtyLabels(), []);
+});
+
 test("Vite proxies interrupt and attachment uploads without changing the method, path or body", async () => {
   const config = await loadConfigFromFile(
     { command: "serve", mode: "development" },

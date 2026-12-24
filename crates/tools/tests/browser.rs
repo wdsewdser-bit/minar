@@ -56,6 +56,8 @@ impl Fixture {
                     Ok((mut s, _)) => {
                         let root = root.clone();
                         workers.push(std::thread::spawn(move||{
+                        // Windows passes the listener's non-blocking mode on to accepted sockets.
+                        let _ = s.set_nonblocking(false);
                         let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
                         let mut b = [0; 8192];
                         let mut n = 0;

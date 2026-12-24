@@ -1,4 +1,6 @@
 import { retryWhileDraining } from "./hotRetry.ts";
+import { errorText } from "./lib/errors.ts";
+import { compareSeq } from "./lib/seq.ts";
 import { type AuthProbeResult, probeAuthSession } from "./rpc/auth.ts";
 import { type AssembledBaseline, BaselineAssembler, IncompleteBaselineError } from "./rpc/baseline.ts";
 import {
@@ -10,15 +12,7 @@ import {
   RpcUnconfirmedError,
   supportsGzipDecompression,
 } from "./rpc/codec.ts";
-import type {
-  Cursor,
-  DurableEvent,
-  InitializeResult,
-  LiveBlock,
-  LiveBlockDelta,
-  SnapshotChunk,
-  StreamDelta,
-} from "./types.ts";
+import type { Cursor, DurableEvent, InitializeResult, LiveBlock, LiveBlockDelta, SnapshotChunk } from "./types.ts";
 import { randomUuid } from "./uuid.ts";
 
 export {
@@ -38,13 +32,16 @@ export {
   RPC_SUBPROTOCOL,
   RpcError,
   RpcUnconfirmedError,
+  rpcErrorText,
   supportsGzipDecompression,
 } from "./rpc/codec.ts";
 export {
   bootstrapSessionSubscription,
   type CatalogTargets,
   directoryReplyIsCurrent,
+  type MessageField,
   readArchivedSession,
+  readMessageContent,
   readOlderTimeline,
   readSessionEventsNewestFirst,
   readSessionEventsSince,
@@ -81,7 +78,6 @@ export type RpcNotification =
   | { type: "watermark"; subscriptionKey: string; gseq: string; logEpoch: string }
   | { type: "event"; event: DurableEvent }
   | { type: "stream.snapshot"; block: LiveBlock }
-  | { type: "stream.delta"; delta: StreamDelta }
   | { type: "server.warning"; warning: Record<string, unknown> };
 
 export interface RpcClientOptions {
@@ -102,6 +98,8 @@ export interface RpcClientOptions {
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+/** How long an open connection may stay silent after a small request before it counts as dead. */
+const SILENCE_LIMIT_MS = 10_000;
 
 interface PendingRequest {
   method: string;
@@ -139,6 +137,10 @@ export class HarnessRpcClient {
   private replayFailures = 0;
   private compactBaseline = true;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private framesReceived = 0;
+  private silenceTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The close handling of the current socket. A dead connection never reports its own end. */
+  private endConnection: (ev: { code?: number; reason?: string }) => void = () => {};
   private activeSubscribeMode: "baseline" | "resume" = "baseline";
   private subscribePhase: "idle" | "baseline_pending" | "resume_pending" | "live" = "idle";
   private subscribedSessions: string[] = [];
@@ -247,7 +249,7 @@ export class HarnessRpcClient {
               }
               return;
             }
-            this.opts.onStatusChange?.("error", err instanceof Error ? err.message : String(err));
+            this.opts.onStatusChange?.("error", errorText(err));
             if (!settled) {
               settled = true;
               reject(err);
@@ -262,6 +264,7 @@ export class HarnessRpcClient {
 
       const onMessage = (ev: { data: unknown }) => {
         if (this.ws !== ws || decodeFailed) return;
+        this.framesReceived++;
         const data = ev.data;
         if (typeof data === "string" && this.pendingFrames === 0) {
           try {
@@ -320,6 +323,7 @@ export class HarnessRpcClient {
           p.reject(new RpcUnconfirmedError(p.method, `WebSocket closed (${ev?.code ?? 1006})`));
         }
         this.pending.clear();
+        this.stopSilenceTimer();
         this.ws = null;
         this.opts.onStatusChange?.("disconnected", ev?.reason);
         if (!settled) {
@@ -349,6 +353,7 @@ export class HarnessRpcClient {
       ws.addEventListener("message", onMessage);
       ws.addEventListener("error", onError);
       ws.addEventListener("close", onClose);
+      this.endConnection = onClose;
     });
   }
 
@@ -361,6 +366,7 @@ export class HarnessRpcClient {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    this.stopSilenceTimer();
     this.discardPartialBaseline();
     this.subscribePhase = "idle";
     this.timelineSync?.reject(new Error("Connection disconnected"));
@@ -415,18 +421,55 @@ export class HarnessRpcClient {
     this.reconnectAttempts += 1;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      this.connect()
-        .then(async () => {
-          if (this.opts.onReconnect) return this.opts.onReconnect();
-          if (this.subscribedSessions.length > 0 || this.includeGlobal) {
-            await this.subscribe(this.subscribedSessions, this.includeGlobal);
-          }
-          return undefined;
-        })
-        .catch(() => {
-          // scheduleReconnect will trigger on close if needed
-        });
+      this.reconnect();
     }, delay);
+  }
+
+  private reconnect(): void {
+    this.connect()
+      .then(async () => {
+        if (this.opts.onReconnect) return this.opts.onReconnect();
+        if (this.subscribedSessions.length > 0 || this.includeGlobal) {
+          await this.subscribe(this.subscribedSessions, this.includeGlobal);
+        }
+        return undefined;
+      })
+      .catch(() => {
+        // scheduleReconnect will trigger on close if needed
+      });
+  }
+
+  /** The network or the page is back: reconnect without waiting, or ask an open connection for a sign of life. */
+  wake(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+      this.reconnectAttempts = 0;
+      this.reconnect();
+      return;
+    }
+    const ws = this.ws;
+    if (!ws || !this.isConnected || this.silenceTimer) return;
+    const frames = this.framesReceived;
+    const earlier = [...this.pending.keys()];
+    this.call("session.list", { limit: 1 }).catch(() => {});
+    this.silenceTimer = setTimeout(() => {
+      this.silenceTimer = undefined;
+      if (this.framesReceived !== frames) return;
+      // The server handles writes one after the other, so an earlier request that still runs explains the silence.
+      if (earlier.some((id) => this.pending.has(id))) return;
+      try {
+        ws.close(4000, "no answer");
+      } catch {
+        // already closing
+      }
+      this.endConnection({ code: 1006, reason: "no answer" });
+    }, SILENCE_LIMIT_MS);
+  }
+
+  private stopSilenceTimer(): void {
+    clearTimeout(this.silenceTimer);
+    this.silenceTimer = undefined;
   }
 
   /** Keep only one timeline subscribed. Serialize changes through the replay barrier,
@@ -472,10 +515,6 @@ export class HarnessRpcClient {
         this.timelineInFlight = null;
       });
     return this.timelineInFlight;
-  }
-
-  getSubscribedSessions(): string[] {
-    return [...this.subscribedSessions];
   }
 
   private discardPartialBaseline(): void {
@@ -557,13 +596,6 @@ export class HarnessRpcClient {
       this.subscribePhase = "idle";
       throw err;
     }
-  }
-
-  /** 移除已删除会话的本地订阅记录 / Drop deleted sessions from tracked subscription state. */
-  removeSessions(ids: string[]): void {
-    const dropSet = new Set(ids);
-
-    this.subscribedSessions = this.subscribedSessions.filter((id) => !dropSet.has(id));
   }
 
   listModels(providerId?: string, includeDisabled = false) {
@@ -684,7 +716,7 @@ export class HarnessRpcClient {
       this.compactBaseline = false;
     }
     this.replayFailures++;
-    const detail = err instanceof Error ? err.message : String(err);
+    const detail = errorText(err);
     this.opts.onStatusChange?.("error", detail);
     try {
       ws.close(4002, "frame decode error");
@@ -853,7 +885,7 @@ export class HarnessRpcClient {
           this.subscribePhase === "live" &&
           this.appliedCursor &&
           evt.gseq &&
-          BigInt(evt.gseq) > BigInt(this.appliedCursor.gseq);
+          compareSeq(evt.gseq, this.appliedCursor.gseq) > 0;
         const cursor = advance && this.appliedCursor ? { ...this.appliedCursor, gseq: evt.gseq } : this.appliedCursor;
         this.deliverTimeline({ type: "event", event: evt }, cursor);
         if (evt.type === "message.finalized" && typeof evt.data.message_id === "string") {
@@ -868,11 +900,7 @@ export class HarnessRpcClient {
         break;
       }
       case "stream.delta": {
-        if (typeof params.base_rev === "string") {
-          this.applyLiveDelta(params as LiveBlockDelta);
-        } else {
-          this.opts.onNotification?.({ type: "stream.delta", delta: params as StreamDelta });
-        }
+        this.applyLiveDelta(params as LiveBlockDelta);
         break;
       }
       case "server.warning": {

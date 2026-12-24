@@ -1,4 +1,7 @@
 //! Fixture and mock unit tests for AGY background resident interactive mode.
+//!
+//! The clock is paused: it only moves on when nothing is running, so the short timeouts below cannot expire
+//! because the machine is busy.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -374,7 +377,7 @@ async fn turn_at(
     .unwrap()
 }
 async fn until(mut f: impl FnMut() -> bool) {
-    tokio::time::timeout(Duration::from_secs(4), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !f() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -382,8 +385,11 @@ async fn until(mut f: impl FnMut() -> bool) {
     .await
     .unwrap();
 }
-fn finished(e: &[Result<BackendEvent, ProviderError>]) -> bool {
-    e.iter().any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::Finished { .. }))))
+/// Prints the events on failure, so that an expired turn is told apart from a wrong answer.
+#[track_caller]
+fn assert_finished(e: &[Result<BackendEvent, ProviderError>]) {
+    let finished = e.iter().any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::Finished { .. }))));
+    assert!(finished, "the turn did not finish: {e:?}");
 }
 fn deltas(e: &[Result<BackendEvent, ProviderError>]) -> String {
     e.iter()
@@ -402,14 +408,14 @@ fn thoughts(e: &[Result<BackendEvent, ProviderError>]) -> Vec<&str> {
         .collect()
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resident_multi_turn_reuses_and_only_emits_current_thinking() {
     let tmp = TempDir::new("multi");
     let (b, f) = test_bridge(&tmp, Mode::Normal);
     for i in 0..5 {
         let text = format!("turn-{i}");
         let e = collect_stream(turn(&b, &tmp, "s", &text, MODEL, &text).await).await;
-        assert!(finished(&e));
+        assert_finished(&e);
         assert_eq!(deltas(&e), format!("reply:{text}"));
         assert_eq!(thoughts(&e), vec![format!("thought:{text}")]);
     }
@@ -418,16 +424,16 @@ async fn resident_multi_turn_reuses_and_only_emits_current_thinking() {
     assert_eq!(*f.killed.lock().unwrap(), [100]);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resident_model_switch_prewarms_once_without_slash_command() {
     let tmp = TempDir::new("model");
     let (b, f) = test_bridge(&tmp, Mode::Normal);
-    assert!(finished(&collect_stream(turn(&b, &tmp, "s", "a", MODEL, "first").await).await));
+    assert_finished(&collect_stream(turn(&b, &tmp, "s", "a", MODEL, "first").await).await);
     f.warm_delay_ms.store(120, Ordering::SeqCst);
     b.prewarm_resident_model("s", CARBON);
     until(|| f.launches.lock().unwrap().len() == 2).await;
     let e = collect_stream(turn(&b, &tmp, "s", "b", CARBON, "second").await).await;
-    assert!(finished(&e));
+    assert_finished(&e);
     let launched = f.launches.lock().unwrap();
     assert_eq!(launched.len(), 2);
     assert!(launched[1].1.windows(2).any(|a| a == ["--conversation", "conv-100"]));
@@ -435,7 +441,7 @@ async fn resident_model_switch_prewarms_once_without_slash_command() {
     assert!(f.inputs.lock().unwrap().iter().all(|(_, t)| !t.starts_with("/model")));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resident_cancel_kills_old_stream_and_prewarms_next_without_old_deltas() {
     let tmp = TempDir::new("cancel");
     let (b, f) = test_bridge(&tmp, Mode::Unfinished);
@@ -451,18 +457,18 @@ async fn resident_cancel_kills_old_stream_and_prewarms_next_without_old_deltas()
     until(|| f.launches.lock().unwrap().len() == 2).await;
     result(&f.senders.lock().unwrap()[0], "conv-100", "stale-output");
     let e = collect_stream(turn(&b, &tmp, "s", "b", MODEL, "next").await).await;
-    assert!(finished(&e));
+    assert_finished(&e);
     assert!(deltas(&e).ends_with("next"));
     assert!(!deltas(&e).contains("stale-output"));
     assert_eq!(f.launches.lock().unwrap().len(), 2);
     assert_eq!(b.session_conversation_id("s").as_deref(), Some("conv-100"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resident_cancel_during_model_prewarm_drops_late_owner() {
     let tmp = TempDir::new("late");
     let (b, f) = test_bridge(&tmp, Mode::Normal);
-    assert!(finished(&collect_stream(turn(&b, &tmp, "s", "a", MODEL, "first").await).await));
+    assert_finished(&collect_stream(turn(&b, &tmp, "s", "a", MODEL, "first").await).await);
     f.warm_delay_ms.store(250, Ordering::SeqCst);
     b.prewarm_resident_model("s", CARBON);
     let s = turn(&b, &tmp, "s", "b", CARBON, "unsent").await;
@@ -473,7 +479,7 @@ async fn resident_cancel_during_model_prewarm_drops_late_owner() {
     assert_eq!(f.inputs.lock().unwrap().len(), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resident_falls_back_only_before_dispatch() {
     for mode in [Mode::SpawnError, Mode::Crash, Mode::Silent, Mode::WrongConversation] {
         let tmp = TempDir::new("fallback");
@@ -493,7 +499,7 @@ async fn resident_falls_back_only_before_dispatch() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resident_identical_prompts_do_not_race_or_have_a_process_limit() {
     let tmp = TempDir::new("isolate");
     let (b, f) = test_bridge(&tmp, Mode::Normal);
@@ -503,7 +509,7 @@ async fn resident_identical_prompts_do_not_race_or_have_a_process_limit() {
     }
     let mut ids = HashSet::new();
     for (sid, stream) in streams {
-        assert!(finished(&collect_stream(stream).await));
+        assert_finished(&collect_stream(stream).await);
         assert!(ids.insert(b.session_conversation_id(&sid).unwrap()));
     }
     assert_eq!(f.launches.lock().unwrap().len(), 5);
@@ -511,7 +517,7 @@ async fn resident_identical_prompts_do_not_race_or_have_a_process_limit() {
     assert_eq!(f.killed.lock().unwrap().len(), 5);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resident_ack_without_result_expires_without_replay() {
     let tmp = TempDir::new("ack-no-result");
     let brain = tmp.path().join("brain");
@@ -528,13 +534,13 @@ async fn resident_ack_without_result_expires_without_replay() {
         fake.clone(),
     );
     let stream = turn(&bridge, &tmp, "s", "r", MODEL, "test").await;
-    let events = tokio::time::timeout(Duration::from_secs(5), collect_stream(stream)).await.unwrap();
+    let events = tokio::time::timeout(Duration::from_secs(30), collect_stream(stream)).await.unwrap();
     assert!(events.iter().any(|e| matches!(e, Err(ProviderError::Transport { message, retryable: false }) if message.contains("idle after acknowledgment"))));
     assert_eq!(fake.inputs.lock().unwrap().len(), 1);
     assert_eq!(fake.print.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resident_result_is_readiness_and_admitted_long_turn_is_not_timed_out() {
     let tmp = TempDir::new("quiet");
     let (b, f) = test_bridge(&tmp, Mode::QuietGeneration);
@@ -543,11 +549,11 @@ async fn resident_result_is_readiness_and_admitted_long_turn_is_not_timed_out() 
     let mut awaited = Box::pin(collect_stream(s));
     assert!(tokio::time::timeout(Duration::from_millis(350), &mut awaited).await.is_err());
     result(&f.senders.lock().unwrap()[0], "conv-100", "done");
-    assert!(finished(&awaited.await));
+    assert_finished(&awaited.await);
     assert!(b.has_resident_process("s"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resident_disabling_drains_active_turn_and_kills_idle_process() {
     let tmp = TempDir::new("disable");
     let (b, f) = test_bridge(&tmp, Mode::Unfinished);
@@ -556,21 +562,21 @@ async fn resident_disabling_drains_active_turn_and_kills_idle_process() {
     b.set_resident_enabled("s", false);
     assert!(f.killed.lock().unwrap().is_empty());
     result(&f.senders.lock().unwrap()[0], "conv-100", "done");
-    assert!(finished(&collect_stream(s).await));
+    assert_finished(&collect_stream(s).await);
     assert!(!b.has_resident_process("s"));
     b.set_resident_enabled("s", true);
     *f.mode.lock().unwrap() = Mode::Normal;
-    assert!(finished(&collect_stream(turn(&b, &tmp, "s", "b", MODEL, "live").await).await));
+    assert_finished(&collect_stream(turn(&b, &tmp, "s", "b", MODEL, "live").await).await);
     b.set_resident_enabled("s", false);
     assert!(!b.has_resident_process("s"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resident_transcript_missing_or_replaced_never_replays_stale_thinking() {
     for replace in [false, true] {
         let tmp = TempDir::new("rewrite");
         let (b, f) = test_bridge(&tmp, Mode::Normal);
-        assert!(finished(&collect_stream(turn(&b, &tmp, "s", "a", MODEL, "old").await).await));
+        assert_finished(&collect_stream(turn(&b, &tmp, "s", "a", MODEL, "old").await).await);
         let path = transcript_file_path(&f.brain, "conv-100");
         if replace {
             let replacement = path.with_extension("replacement");
@@ -580,13 +586,13 @@ async fn resident_transcript_missing_or_replaced_never_replays_stale_thinking() 
             std::fs::remove_file(&path).unwrap();
         }
         let e = collect_stream(turn(&b, &tmp, "s", "b", MODEL, "fresh").await).await;
-        assert!(finished(&e));
+        assert_finished(&e);
         assert!(!thoughts(&e).contains(&"stale"));
         assert_eq!(f.print.load(Ordering::SeqCst), 0);
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resident_does_not_complete_on_body_before_result() {
     let tmp = TempDir::new("missing-result");
     let (b, f) = test_bridge(&tmp, Mode::Unfinished);
@@ -601,12 +607,12 @@ async fn resident_does_not_complete_on_body_before_result() {
     b.set_resident_enabled("s", false);
     result(&f.senders.lock().unwrap()[0], "conv-100", "body");
     let events = awaited.await;
-    assert!(finished(&events));
+    assert_finished(&events);
     assert_eq!(deltas(&events), "body");
     assert!(!b.has_resident_process("s"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resident_unconfirmed_init_does_not_capture_checkpoint_or_dispatch() {
     let tmp = TempDir::new("unconfirmed");
     let (b, f) = test_bridge(&tmp, Mode::MissingInit);
@@ -617,11 +623,11 @@ async fn resident_unconfirmed_init_does_not_capture_checkpoint_or_dispatch() {
     assert_eq!(b.session_conversation_id("s"), None);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resident_rejects_init_id_already_owned_by_another_session() {
     let tmp = TempDir::new("collision");
     let (b, f) = test_bridge(&tmp, Mode::DuplicateInit);
-    assert!(finished(&collect_stream(turn(&b, &tmp, "owner", "a", MODEL, "same").await).await));
+    assert_finished(&collect_stream(turn(&b, &tmp, "owner", "a", MODEL, "same").await).await);
     let e = collect_stream(turn(&b, &tmp, "other", "b", MODEL, "same").await).await;
     assert!(e.iter().any(|x| matches!(x, Err(ProviderError::Transport { retryable: false, .. }))));
     assert_eq!(f.print.load(Ordering::SeqCst), 0);
@@ -630,7 +636,7 @@ async fn resident_rejects_init_id_already_owned_by_another_session() {
     assert!(b.has_resident_process("owner"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resident_replacement_during_turn_invalidates_reasoning_only() {
     let tmp = TempDir::new("active-rewrite");
     let (b, f) = test_bridge(&tmp, Mode::Unfinished);
@@ -648,7 +654,7 @@ async fn resident_replacement_during_turn_invalidates_reasoning_only() {
     std::fs::rename(replacement, path).unwrap();
     result(&f.senders.lock().unwrap()[0], "conv-100", "fresh body");
     let e = collect_stream(s).await;
-    assert!(finished(&e));
+    assert_finished(&e);
     assert_eq!(deltas(&e), "fresh body");
     assert!(thoughts(&e).is_empty());
 }
@@ -780,7 +786,7 @@ async fn live_resident_stream_acceptance() {
     b.prewarm_resident_model(&sid, CARBON);
     until(|| live.0.lock().unwrap().len() == 3).await;
     let e = collect_stream(turn_at(&b, &cwd, &sid, "carbon", CARBON, "只回复 C7").await).await;
-    assert!(finished(&e));
+    assert_finished(&e);
     assert_eq!(deltas(&e).trim(), "C7");
     assert_eq!(live.0.lock().unwrap().len(), 3);
     let brain = harness_providers::agy_bridge::default_brain_dir().unwrap();

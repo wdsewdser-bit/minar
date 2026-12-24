@@ -5,6 +5,9 @@ import {
   mergeKeepalive,
   parseDurationInput,
 } from "./cacheKeepaliveCore.ts";
+import { DraftPending } from "./components/LoadError.tsx";
+import { NumberField } from "./components/NumberField.tsx";
+import { SettingsRow } from "./components/SettingsCard.tsx";
 import { createSettingsDraft } from "./settingsDraft.ts";
 import { Toggle } from "./ui.tsx";
 
@@ -28,17 +31,21 @@ export function createKeepaliveDraft(
       2,
     ),
   });
-  let baseline: ReturnType<typeof fromConfig> | undefined;
-  const remember = (config: CacheKeepaliveConfig) => (baseline = fromConfig(config));
   const state = createSettingsDraft({
     key: "keepalive",
     label: "提示缓存保活",
     canSave: () => !!save(),
-    load: () => load()?.().then(remember),
-    persist: async (draft) => {
+    fields: [
+      ["开启空闲保活", (d) => d.config.enabled],
+      ["主会话次数上限", (d) => d.config.max_idle_keepalives],
+      ["每个子代理次数上限", (d) => d.config.subagent_max_idle_keepalives],
+      ["全局保活间隔", (d) => d.interval],
+      ["供应商 / 模型 TTL、间隔与次数覆盖（JSON）", (d) => d.overrides],
+    ],
+    load: () => load()?.().then(fromConfig),
+    persist: async (draft, saved) => {
       const parsed = parseDurationInput(draft.interval, { min: 30, max: 604799 });
       if (!parsed.ok) throw new Error(parsed.error);
-      const saved = baseline!;
       const latest = await load()!();
       const config = mergeKeepalive(
         latest,
@@ -47,108 +54,69 @@ export function createKeepaliveDraft(
         draft.overrides === saved.overrides ? undefined : draft.overrides,
       );
       if (draft.interval !== saved.interval) config.keepalive_interval_secs = parsed.value;
-      return remember(await save()!(config));
+      return fromConfig(await save()!(config));
     },
   });
-  const dirtyLabels = () => {
-    const draft = state.draft();
-    if (!state.dirty() || !draft || !baseline) return [];
-    return [
-      ...(draft.config.enabled !== baseline.config.enabled ? ["开启空闲保活"] : []),
-      ...(draft.config.max_idle_keepalives !== baseline.config.max_idle_keepalives ? ["主会话次数上限"] : []),
-      ...(draft.config.subagent_max_idle_keepalives !== baseline.config.subagent_max_idle_keepalives
-        ? ["每个子代理次数上限"]
-        : []),
-      ...(draft.interval !== baseline.interval ? ["全局保活间隔"] : []),
-      ...(draft.overrides !== baseline.overrides ? ["供应商 / 模型 TTL、间隔与次数覆盖（JSON）"] : []),
-    ];
-  };
   // The model pool and the JSON editor edit the same override maps.
   const preview = () => {
-    const draft = state.draft();
-    if (!draft || !baseline) return;
+    const [draft, saved] = [state.draft(), state.baseline()];
+    if (!draft || !saved) return;
     try {
-      return mergeKeepalive(draft.config, baseline.config, draft.config, draft.overrides);
+      return mergeKeepalive(draft.config, saved.config, draft.config, draft.overrides);
     } catch {
       return undefined;
     } // Invalid JSON is reported by the form on save.
   };
   const editOverrides = (config: CacheKeepaliveConfig) => state.edit({ overrides: fromConfig(config).overrides });
-  return { ...state, dirtyLabels, preview, editOverrides };
+  return { ...state, preview, editOverrides };
 }
 
-export function CacheKeepaliveSettings(props: {
-  state: ReturnType<typeof createKeepaliveDraft>;
-  onSave: () => void;
-  saving: boolean;
-}) {
+export function CacheKeepaliveSettings(props: { state: ReturnType<typeof createKeepaliveDraft>; saving: boolean }) {
   const s = props.state;
-  const { draft, error, saved, busy } = s;
+  const { draft, error, busy } = s;
   const disabled = () => props.saving || busy() || !s.canSave();
   onMount(() => void s.load());
   return (
     <section class="keepalive">
       <h3 class="group-h">提示缓存保活</h3>
-      <Show when={draft()} fallback={<p class="muted">{error() || "正在读取服务端设置…"}</p>}>
+      <Show when={draft()} fallback={<DraftPending state={s} />}>
         {(c) => (
           <div class="settings-group">
-            <div class="row">
-              <div class="row-l">
-                <div>开启空闲保活</div>
-                <div class="row-d">
-                  空闲时按 TTL 发极小请求续住提示缓存；后台任务运行时主会话次数不限（0 仍关闭），任务结束后重新计数。
-                </div>
-              </div>
+            <SettingsRow
+              title="开启空闲保活"
+              desc="空闲时按 TTL 发极小请求续住提示缓存；后台任务运行时主会话次数不限（0 仍关闭），任务结束后重新计数。"
+            >
               <Toggle
                 label="开启空闲保活"
                 checked={c().config.enabled}
                 disabled={disabled()}
                 onChange={(v) => s.edit({ config: { ...c().config, enabled: v } })}
               />
-            </div>
-            <div class="row">
-              <div class="row-l">
-                <div>主会话次数上限</div>
-                <div class="row-d">默认 1，0 = 关闭</div>
-              </div>
-              <input
-                class="num"
-                aria-label="主会话次数上限"
-                type="number"
-                min="0"
-                max="10000"
+            </SettingsRow>
+            <SettingsRow title="主会话次数上限" desc="默认 1，0 = 关闭">
+              <NumberField
+                label="主会话次数上限"
+                min={0}
+                max={10000}
                 value={c().config.max_idle_keepalives}
                 disabled={disabled()}
-                onInput={(e) =>
-                  s.edit({ config: { ...c().config, max_idle_keepalives: Number(e.currentTarget.value) } })
-                }
+                onChange={(n) => s.edit({ config: { ...c().config, max_idle_keepalives: n } })}
               />
-            </div>
-            <div class="row">
-              <div class="row-l">
-                <div>每个子代理次数上限</div>
-                <div class="row-d">默认 1</div>
-              </div>
-              <input
-                class="num"
-                aria-label="每个子代理次数上限"
-                type="number"
-                min="0"
-                max="10000"
+            </SettingsRow>
+            <SettingsRow title="每个子代理次数上限" desc="默认 1">
+              <NumberField
+                label="每个子代理次数上限"
+                min={0}
+                max={10000}
                 value={c().config.subagent_max_idle_keepalives}
                 disabled={disabled()}
-                onInput={(e) =>
-                  s.edit({ config: { ...c().config, subagent_max_idle_keepalives: Number(e.currentTarget.value) } })
-                }
+                onChange={(n) => s.edit({ config: { ...c().config, subagent_max_idle_keepalives: n } })}
               />
-            </div>
-            <div class="row">
-              <div class="row-l">
-                <div>全局保活间隔</div>
-                <div class="row-d">
-                  留空按 TTL 自动计算；下限 30 秒，支持 5m / 1h / 秒数（若 ≥ 对应 TTL 则回退自动）
-                </div>
-              </div>
+            </SettingsRow>
+            <SettingsRow
+              title="全局保活间隔"
+              desc="留空按 TTL 自动计算；下限 30 秒，支持 5m / 1h / 秒数（若 ≥ 对应 TTL 则回退自动）"
+            >
               <input
                 class="ctx-win-input"
                 aria-label="全局保活间隔"
@@ -158,7 +126,7 @@ export function CacheKeepaliveSettings(props: {
                 disabled={disabled()}
                 onInput={(e) => s.edit({ interval: e.currentTarget.value })}
               />
-            </div>
+            </SettingsRow>
             <details class="advanced inner">
               <summary>供应商 / 模型 TTL、间隔与次数覆盖（JSON）</summary>
               <div class="row stack">
@@ -177,18 +145,6 @@ export function CacheKeepaliveSettings(props: {
                 />
               </div>
             </details>
-            <div class="row">
-              <span class="muted">{saved() ? "已保存" : s.dirty() ? "有未保存的保活改动" : "修改后点保存才生效"}</span>
-              <span class="spacer" />
-              <button
-                type="button"
-                class="btn-primary btn-sm"
-                disabled={disabled() || !s.dirty()}
-                onClick={() => props.onSave()}
-              >
-                {busy() ? "保存中…" : "保存保活设置"}
-              </button>
-            </div>
             <Show when={error()}>
               <p class="inline-alert" role="alert">
                 {error()}

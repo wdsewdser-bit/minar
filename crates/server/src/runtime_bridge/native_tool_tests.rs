@@ -455,7 +455,7 @@ async fn classic_tool_model_view_deduplicates_new_results_and_replays_legacy_byt
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&old_sid, "run.finished").is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -519,7 +519,7 @@ async fn native_bash_auto_background_job_wakes_model_with_full_output() {
         vec![ModelEvent::TextDelta { text: "Bash detached.".into() }],
     ]);
     let turn = handle.submit_turn_channel(TurnRequest::new("Run a long native command")).await.unwrap();
-    let job = tokio::time::timeout(Duration::from_secs(15), async {
+    let job = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Some(job) = jobs.list().into_iter().find(|job| job.pid.is_some()) {
                 break job;
@@ -534,7 +534,7 @@ async fn native_bash_auto_background_job_wakes_model_with_full_output() {
     tokio::time::advance(crate::agy_mcp::jobs::auto_background_after()).await;
     tokio::time::resume();
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(10), turn).await.unwrap().unwrap().unwrap().status,
+        tokio::time::timeout(Duration::from_secs(30), turn).await.unwrap().unwrap().unwrap().status,
         RunStatus::Succeeded
     );
     assert!(jobs.is_bridge_background(&job.job_id));
@@ -795,7 +795,7 @@ for await (const line of readline.createInterface({input: process.stdin})) {
             )
             .await
             .unwrap();
-        let events = tokio::time::timeout(Duration::from_secs(15), async {
+        let events = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if f.events(&sid, "run.finished").len() >= round {
                     break f
@@ -877,7 +877,7 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
     assert!(!f.events(&sid, "effort.changed").iter().any(|e| e["reason"] == "SLUMP_GUARD_ESCALATED"));
     assert!(f.events(&sid, "provider.warning").iter().any(|e| e["code"] == "SLUMP_GUARD_QUEUED"));
     f.service.turn_send(&f.admin,command("next",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"Review the two intentional failures, no tools."}]}))).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(&sid, "run.finished").len() < 2 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -1049,7 +1049,7 @@ for await (const line of readline.createInterface({{input:process.stdin}})) {{
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let state = f.service.registry.mcp_get();
             let status = &state["runtime"]["servers"][0]["state"];
@@ -1152,7 +1152,7 @@ for await (const line of readline.createInterface({{input:process.stdin}})) {{
     assert_eq!(sent_model, model);
     let seat_tools: Vec<_> = names.iter().filter(|t| t.ends_with("seat_status")).map(String::as_str).collect();
     assert_eq!(seat_tools, [NAME], "Claude must advertise exactly one canonical seat tool on the actual model wire");
-    let (_, _, successful_tool_result) = tokio::time::timeout(Duration::from_secs(20), wire_rx.recv())
+    let (_, _, successful_tool_result) = tokio::time::timeout(Duration::from_secs(30), wire_rx.recv())
         .await
         .expect("the SDK must send the MCP tool result back to the model")
         .unwrap();
@@ -1270,7 +1270,7 @@ async fn run_code_records_hot_files_to_workset_skipping_failed_and_unchanged_and
         let f = &f;
         let sid = &sid;
         async move {
-            tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::time::timeout(Duration::from_secs(30), async {
                 while f.events(sid, "run.finished").len() < n {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }

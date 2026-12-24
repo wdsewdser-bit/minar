@@ -1,0 +1,834 @@
+{
+  "api": {
+    "epoch_and_prefix_hash_per_turn": [
+      [
+        1,
+        "050a79505da11ec01de5c93a17eb3c1a08f014706a0c0038cf96d38331591b4c"
+      ],
+      [
+        1,
+        "050a79505da11ec01de5c93a17eb3c1a08f014706a0c0038cf96d38331591b4c"
+      ],
+      [
+        2,
+        "7f04c0652967317b884e713a922bda926b0ac6eaf8a1936ae63a3a9c8a22e883"
+      ]
+    ],
+    "requests": [
+      {
+        "max_output_tokens": 4096,
+        "messages": [
+          {
+            "blocks": [
+              {
+                "text": "Check the parser.",
+                "type": "text"
+              }
+            ],
+            "complete": true,
+            "extracted_notes": [],
+            "id": "message-1",
+            "is_pinned": false,
+            "native_items": [],
+            "role": "user",
+            "seq": 1,
+            "skeletal_summary": "",
+            "source": {
+              "device_id": "local-device",
+              "kind": "user"
+            }
+          },
+          {
+            "blocks": [
+              {
+                "source": "env",
+                "text": "Windows",
+                "type": "harness_note"
+              }
+            ],
+            "complete": true,
+            "extracted_notes": [],
+            "id": "message-2",
+            "is_pinned": false,
+            "native_items": [],
+            "role": "user",
+            "seq": 2,
+            "skeletal_summary": "",
+            "source": {
+              "kind": "core_synthetic"
+            }
+          }
+        ],
+        "step": "pinned-run-1-step-1",
+        "system_layers": [
+          "1559 bytes, blake3 c0d5650c6522e51a840ee925c531a304453c7d6a06e6401ad8d763debc39eb80",
+          "269 bytes, blake3 ff107100ef77a104ad61bb9a588016ce98906b3d5511fa4abdef6fa048797ab3",
+          "35 bytes, blake3 f4d00483674109faa5c9b0c2b8f841a28393079531979621d8413a557f182006",
+          "30 bytes, blake3 2cae680690f94be7ceba9e30e5d8838699d9ad14b83986ba347c4cf07c0d073c"
+        ],
+        "target": [
+          "test-provider",
+          "claude-sonnet-4",
+          "med",
+          "medium"
+        ],
+        "tools_schema": "16334 bytes, blake3 61f02d507dfb3f113f7fc282c27835080d3ee67ffc95b891d9731015ad31d201"
+      },
+      {
+        "max_output_tokens": 4096,
+        "messages": [
+          {
+            "blocks": [
+              {
+                "text": "Check the parser.",
+                "type": "text"
+              }
+            ],
+            "complete": true,
+            "extracted_notes": [],
+            "id": "message-1",
+            "is_pinned": false,
+            "native_items": [],
+            "role": "user",
+            "seq": 1,
+            "skeletal_summary": "",
+            "source": {
+              "device_id": "local-device",
+              "kind": "user"
+            }
+          },
+          {
+            "blocks": [
+              {
+                "source": "env",
+                "text": "Windows",
+                "type": "harness_note"
+              }
+            ],
+            "complete": true,
+            "extracted_notes": [],
+            "id": "message-2",
+            "is_pinned": false,
+            "native_items": [],
+            "role": "user",
+            "seq": 2,
+            "skeletal_summary": "",
+            "source": {
+              "kind": "core_synthetic"
+            }
+          },
+          {
+            "blocks": [
+              {
+                "text": "Two files matter.",
+                "type": "reasoning"
+              },
+              {
+                "text": "Reading both.",
+                "type": "text"
+              },
+              {
+                "call_id": "call-1",
+                "input": {
+                  "path": "src/main.rs"
+                },
+                "name": "read",
+                "type": "tool_use"
+              },
+              {
+                "call_id": "call-2",
+                "input": {
+                  "cmd": "cargo test"
+                },
+                "name": "bash",
+                "type": "tool_use"
+              }
+            ],
+            "complete": true,
+            "extracted_notes": [],
+            "id": "message-3",
+            "is_pinned": false,
+            "native_items": [],
+            "role": "assistant",
+            "seq": 3,
+            "skeletal_summary": "",
+            "source": {
+              "kind": "model",
+              "model_id": "claude-sonnet-4",
+              "provider_id": "test-provider",
+              "tier": "med"
+            }
+          },
+          {
+            "blocks": [
+              {
+                "call_id": "call-1",
+                "content": "fn main() {}",
+                "is_error": false,
+                "type": "tool_result"
+              },
+              {
+                "call_id": "call-2",
+                "content": "test result: ok",
+                "is_error": false,
+                "type": "tool_result"
+              }
+            ],
+            "complete": true,
+            "extracted_notes": [],
+            "id": "message-4",
+            "is_pinned": false,
+            "native_items": [],
+            "role": "tool",
+            "seq": 4,
+            "skeletal_summary": "",
+            "source": {
+              "kind": "core_synthetic"
+            }
+          }
+        ],
+        "step": "pinned-run-1-step-2",
+        "system_layers": [
+          "1559 bytes, blake3 c0d5650c6522e51a840ee925c531a304453c7d6a06e6401ad8d763debc39eb80",
+          "269 bytes, blake3 ff107100ef77a104ad61bb9a588016ce98906b3d5511fa4abdef6fa048797ab3",
+          "35 bytes, blake3 f4d00483674109faa5c9b0c2b8f841a28393079531979621d8413a557f182006",
+          "30 bytes, blake3 2cae680690f94be7ceba9e30e5d8838699d9ad14b83986ba347c4cf07c0d073c"
+        ],
+        "target": [
+          "test-provider",
+          "claude-sonnet-4",
+          "med",
+          "medium"
+        ],
+        "tools_schema": "16334 bytes, blake3 61f02d507dfb3f113f7fc282c27835080d3ee67ffc95b891d9731015ad31d201"
+      },
+      {
+        "max_output_tokens": 4096,
+        "messages": [
+          {
+            "blocks": [
+              {
+                "text": "Check the parser.",
+                "type": "text"
+              }
+            ],
+            "complete": true,
+            "extracted_notes": [],
+            "id": "message-1",
+            "is_pinned": false,
+            "native_items": [],
+            "role": "user",
+            "seq": 2,
+            "skeletal_summary": "",
+            "source": {
+              "device_id": "local-device",
+              "kind": "user"
+            }
+          },
+          {
+            "blocks": [
+              {
+                "source": "env",
+                "text": "Windows",
+                "type": "harness_note"
+              }
+            ],
+            "complete": true,
+            "extracted_notes": [],
+            "id": "message-2",
+            "is_pinned": false,
+            "native_items": [],
+            "role": "user",
+            "seq": 3,
+            "skeletal_summary": "",
+            "source": {
+              "kind": "core_synthetic"
+            }
+          },
+          {
+            "blocks": [
+              {
+                "text": "Reading both.",
+                "type": "text"
+              },
+              {
+                "call_id": "call-1",
+                "input": {
+                  "path": "src/main.rs"
+                },
+                "name": "read",
+                "type": "tool_use"
+              },
+              {
+                "call_id": "call-2",
+                "input": {
+                  "cmd": "cargo test"
+                },
+                "name": "bash",
+                "type": "tool_use"
+              }
+            ],
+            "complete": true,
+            "extracted_notes": [],
+            "id": "message-3",
+            "is_pinned": false,
+            "native_items": [],
+            "role": "assistant",
+            "seq": 4,
+            "skeletal_summary": "",
+            "source": {
+              "kind": "model",
+              "model_id": "claude-sonnet-4",
+              "provider_id": "test-provider",
+              "tier": "med"
+            }
+          },
+          {
+            "blocks": [
+              {
+                "call_id": "call-1",
+                "content": "fn main() {}",
+                "is_error": false,
+                "type": "tool_result"
+              },
+              {
+                "call_id": "call-2",
+                "content": "test result: ok",
+                "is_error": false,
+                "type": "tool_result"
+              }
+            ],
+            "complete": true,
+            "extracted_notes": [],
+            "id": "message-4",
+            "is_pinned": false,
+            "native_items": [],
+            "role": "tool",
+            "seq": 5,
+            "skeletal_summary": "",
+            "source": {
+              "kind": "core_synthetic"
+            }
+          },
+          {
+            "blocks": [
+              {
+                "text": "Both read.\n<note kind=\"decision\" task=\"T1\">Keep the parser.</note>",
+                "type": "text"
+              }
+            ],
+            "complete": true,
+            "extracted_notes": [
+              {
+                "content": "Keep the parser.",
+                "kind": "decision",
+                "task_key": "T1"
+              }
+            ],
+            "id": "message-5",
+            "is_pinned": false,
+            "native_items": [],
+            "role": "assistant",
+            "seq": 6,
+            "skeletal_summary": "",
+            "source": {
+              "kind": "model",
+              "model_id": "claude-sonnet-4",
+              "provider_id": "test-provider",
+              "tier": "med"
+            }
+          },
+          {
+            "blocks": [
+              {
+                "text": "Go on.",
+                "type": "text"
+              }
+            ],
+            "complete": true,
+            "extracted_notes": [],
+            "id": "message-6",
+            "is_pinned": false,
+            "native_items": [],
+            "role": "user",
+            "seq": 9,
+            "skeletal_summary": "",
+            "source": {
+              "device_id": "local-device",
+              "kind": "user"
+            }
+          }
+        ],
+        "step": "pinned-run-2-step-1",
+        "system_layers": [
+          "1559 bytes, blake3 c0d5650c6522e51a840ee925c531a304453c7d6a06e6401ad8d763debc39eb80",
+          "269 bytes, blake3 ff107100ef77a104ad61bb9a588016ce98906b3d5511fa4abdef6fa048797ab3",
+          "35 bytes, blake3 f4d00483674109faa5c9b0c2b8f841a28393079531979621d8413a557f182006"
+        ],
+        "target": [
+          "test-provider",
+          "claude-sonnet-4",
+          "med",
+          "medium"
+        ],
+        "tools_schema": "16334 bytes, blake3 61f02d507dfb3f113f7fc282c27835080d3ee67ffc95b891d9731015ad31d201"
+      },
+      {
+        "max_output_tokens": 4096,
+        "messages": [
+          {
+            "blocks": [
+              {
+                "text": "And after the handoff?",
+                "type": "text"
+              }
+            ],
+            "complete": true,
+            "extracted_notes": [],
+            "id": "message-7",
+            "is_pinned": false,
+            "native_items": [],
+            "role": "user",
+            "seq": 12,
+            "skeletal_summary": "",
+            "source": {
+              "device_id": "local-device",
+              "kind": "user"
+            }
+          }
+        ],
+        "step": "pinned-run-3-step-1",
+        "system_layers": [
+          "1559 bytes, blake3 c0d5650c6522e51a840ee925c531a304453c7d6a06e6401ad8d763debc39eb80",
+          "269 bytes, blake3 ff107100ef77a104ad61bb9a588016ce98906b3d5511fa4abdef6fa048797ab3",
+          "422 bytes, blake3 27e4ae587ba1340ef428043ad25c33dabb0a184d48443e949ffa516cc62b21eb"
+        ],
+        "target": [
+          "test-provider",
+          "claude-sonnet-4",
+          "med",
+          "medium"
+        ],
+        "tools_schema": "16334 bytes, blake3 61f02d507dfb3f113f7fc282c27835080d3ee67ffc95b891d9731015ad31d201"
+      }
+    ]
+  },
+  "claude_bridge": {
+    "epoch_and_prefix_hash_per_turn": [
+      [
+        1,
+        "050a79505da11ec01de5c93a17eb3c1a08f014706a0c0038cf96d38331591b4c"
+      ],
+      [
+        1,
+        "050a79505da11ec01de5c93a17eb3c1a08f014706a0c0038cf96d38331591b4c"
+      ],
+      [
+        2,
+        "7f04c0652967317b884e713a922bda926b0ac6eaf8a1936ae63a3a9c8a22e883"
+      ]
+    ],
+    "requests": [
+      {
+        "max_output_tokens": 4096,
+        "messages": [
+          {
+            "blocks": [
+              {
+                "text": "Check the parser.",
+                "type": "text"
+              }
+            ],
+            "complete": true,
+            "extracted_notes": [],
+            "id": "message-1",
+            "is_pinned": false,
+            "native_items": [],
+            "role": "user",
+            "seq": 1,
+            "skeletal_summary": "",
+            "source": {
+              "device_id": "local-device",
+              "kind": "user"
+            }
+          },
+          {
+            "blocks": [
+              {
+                "source": "env",
+                "text": "Windows",
+                "type": "harness_note"
+              }
+            ],
+            "complete": true,
+            "extracted_notes": [],
+            "id": "message-2",
+            "is_pinned": false,
+            "native_items": [],
+            "role": "user",
+            "seq": 2,
+            "skeletal_summary": "",
+            "source": {
+              "kind": "core_synthetic"
+            }
+          }
+        ],
+        "step": "pinned-run-1-step-1",
+        "system_layers": [
+          "1559 bytes, blake3 c0d5650c6522e51a840ee925c531a304453c7d6a06e6401ad8d763debc39eb80",
+          "269 bytes, blake3 ff107100ef77a104ad61bb9a588016ce98906b3d5511fa4abdef6fa048797ab3",
+          "35 bytes, blake3 f4d00483674109faa5c9b0c2b8f841a28393079531979621d8413a557f182006",
+          "30 bytes, blake3 2cae680690f94be7ceba9e30e5d8838699d9ad14b83986ba347c4cf07c0d073c"
+        ],
+        "target": [
+          "test-provider",
+          "claude-sonnet-4",
+          "med",
+          "medium"
+        ],
+        "tools_schema": "16334 bytes, blake3 61f02d507dfb3f113f7fc282c27835080d3ee67ffc95b891d9731015ad31d201"
+      },
+      {
+        "max_output_tokens": 4096,
+        "messages": [
+          {
+            "blocks": [
+              {
+                "text": "Check the parser.",
+                "type": "text"
+              }
+            ],
+            "complete": true,
+            "extracted_notes": [],
+            "id": "message-1",
+            "is_pinned": false,
+            "native_items": [],
+            "role": "user",
+            "seq": 1,
+            "skeletal_summary": "",
+            "source": {
+              "device_id": "local-device",
+              "kind": "user"
+            }
+          },
+          {
+            "blocks": [
+              {
+                "source": "env",
+                "text": "Windows",
+                "type": "harness_note"
+              }
+            ],
+            "complete": true,
+            "extracted_notes": [],
+            "id": "message-2",
+            "is_pinned": false,
+            "native_items": [],
+            "role": "user",
+            "seq": 2,
+            "skeletal_summary": "",
+            "source": {
+              "kind": "core_synthetic"
+            }
+          },
+          {
+            "blocks": [
+              {
+                "text": "Two files matter.",
+                "type": "reasoning"
+              },
+              {
+                "text": "Reading both.",
+                "type": "text"
+              },
+              {
+                "call_id": "call-1",
+                "input": {
+                  "path": "src/main.rs"
+                },
+                "name": "read",
+                "type": "tool_use"
+              },
+              {
+                "call_id": "call-2",
+                "input": {
+                  "cmd": "cargo test"
+                },
+                "name": "bash",
+                "type": "tool_use"
+              }
+            ],
+            "complete": true,
+            "extracted_notes": [],
+            "id": "message-3",
+            "is_pinned": false,
+            "native_items": [],
+            "role": "assistant",
+            "seq": 3,
+            "skeletal_summary": "",
+            "source": {
+              "kind": "model",
+              "model_id": "claude-sonnet-4",
+              "provider_id": "test-provider",
+              "tier": "med"
+            }
+          },
+          {
+            "blocks": [
+              {
+                "call_id": "call-1",
+                "content": "fn main() {}",
+                "is_error": false,
+                "type": "tool_result"
+              },
+              {
+                "call_id": "call-2",
+                "content": "test result: ok",
+                "is_error": false,
+                "type": "tool_result"
+              }
+            ],
+            "complete": true,
+            "extracted_notes": [],
+            "id": "message-4",
+            "is_pinned": false,
+            "native_items": [],
+            "role": "tool",
+            "seq": 4,
+            "skeletal_summary": "",
+            "source": {
+              "kind": "core_synthetic"
+            }
+          }
+        ],
+        "step": "pinned-run-1-step-2",
+        "system_layers": [
+          "1559 bytes, blake3 c0d5650c6522e51a840ee925c531a304453c7d6a06e6401ad8d763debc39eb80",
+          "269 bytes, blake3 ff107100ef77a104ad61bb9a588016ce98906b3d5511fa4abdef6fa048797ab3",
+          "35 bytes, blake3 f4d00483674109faa5c9b0c2b8f841a28393079531979621d8413a557f182006",
+          "30 bytes, blake3 2cae680690f94be7ceba9e30e5d8838699d9ad14b83986ba347c4cf07c0d073c"
+        ],
+        "target": [
+          "test-provider",
+          "claude-sonnet-4",
+          "med",
+          "medium"
+        ],
+        "tools_schema": "16334 bytes, blake3 61f02d507dfb3f113f7fc282c27835080d3ee67ffc95b891d9731015ad31d201"
+      },
+      {
+        "max_output_tokens": 4096,
+        "messages": [
+          {
+            "blocks": [
+              {
+                "text": "Check the parser.",
+                "type": "text"
+              }
+            ],
+            "complete": true,
+            "extracted_notes": [],
+            "id": "message-1",
+            "is_pinned": false,
+            "native_items": [],
+            "role": "user",
+            "seq": 2,
+            "skeletal_summary": "",
+            "source": {
+              "device_id": "local-device",
+              "kind": "user"
+            }
+          },
+          {
+            "blocks": [
+              {
+                "source": "env",
+                "text": "Windows",
+                "type": "harness_note"
+              }
+            ],
+            "complete": true,
+            "extracted_notes": [],
+            "id": "message-2",
+            "is_pinned": false,
+            "native_items": [],
+            "role": "user",
+            "seq": 3,
+            "skeletal_summary": "",
+            "source": {
+              "kind": "core_synthetic"
+            }
+          },
+          {
+            "blocks": [
+              {
+                "text": "Two files matter.",
+                "type": "reasoning"
+              },
+              {
+                "text": "Reading both.",
+                "type": "text"
+              },
+              {
+                "call_id": "call-1",
+                "input": {
+                  "path": "src/main.rs"
+                },
+                "name": "read",
+                "type": "tool_use"
+              },
+              {
+                "call_id": "call-2",
+                "input": {
+                  "cmd": "cargo test"
+                },
+                "name": "bash",
+                "type": "tool_use"
+              }
+            ],
+            "complete": true,
+            "extracted_notes": [],
+            "id": "message-3",
+            "is_pinned": false,
+            "native_items": [],
+            "role": "assistant",
+            "seq": 4,
+            "skeletal_summary": "",
+            "source": {
+              "kind": "model",
+              "model_id": "claude-sonnet-4",
+              "provider_id": "test-provider",
+              "tier": "med"
+            }
+          },
+          {
+            "blocks": [
+              {
+                "call_id": "call-1",
+                "content": "fn main() {}",
+                "is_error": false,
+                "type": "tool_result"
+              },
+              {
+                "call_id": "call-2",
+                "content": "test result: ok",
+                "is_error": false,
+                "type": "tool_result"
+              }
+            ],
+            "complete": true,
+            "extracted_notes": [],
+            "id": "message-4",
+            "is_pinned": false,
+            "native_items": [],
+            "role": "tool",
+            "seq": 5,
+            "skeletal_summary": "",
+            "source": {
+              "kind": "core_synthetic"
+            }
+          },
+          {
+            "blocks": [
+              {
+                "text": "Both read.\n<note kind=\"decision\" task=\"T1\">Keep the parser.</note>",
+                "type": "text"
+              }
+            ],
+            "complete": true,
+            "extracted_notes": [
+              {
+                "content": "Keep the parser.",
+                "kind": "decision",
+                "task_key": "T1"
+              }
+            ],
+            "id": "message-5",
+            "is_pinned": false,
+            "native_items": [],
+            "role": "assistant",
+            "seq": 6,
+            "skeletal_summary": "",
+            "source": {
+              "kind": "model",
+              "model_id": "claude-sonnet-4",
+              "provider_id": "test-provider",
+              "tier": "med"
+            }
+          },
+          {
+            "blocks": [
+              {
+                "text": "Go on.",
+                "type": "text"
+              }
+            ],
+            "complete": true,
+            "extracted_notes": [],
+            "id": "message-6",
+            "is_pinned": false,
+            "native_items": [],
+            "role": "user",
+            "seq": 9,
+            "skeletal_summary": "",
+            "source": {
+              "device_id": "local-device",
+              "kind": "user"
+            }
+          }
+        ],
+        "step": "pinned-run-2-step-1",
+        "system_layers": [
+          "1559 bytes, blake3 c0d5650c6522e51a840ee925c531a304453c7d6a06e6401ad8d763debc39eb80",
+          "269 bytes, blake3 ff107100ef77a104ad61bb9a588016ce98906b3d5511fa4abdef6fa048797ab3",
+          "35 bytes, blake3 f4d00483674109faa5c9b0c2b8f841a28393079531979621d8413a557f182006"
+        ],
+        "target": [
+          "test-provider",
+          "claude-sonnet-4",
+          "med",
+          "medium"
+        ],
+        "tools_schema": "16334 bytes, blake3 61f02d507dfb3f113f7fc282c27835080d3ee67ffc95b891d9731015ad31d201"
+      },
+      {
+        "max_output_tokens": 4096,
+        "messages": [
+          {
+            "blocks": [
+              {
+                "text": "And after the handoff?",
+                "type": "text"
+              }
+            ],
+            "complete": true,
+            "extracted_notes": [],
+            "id": "message-7",
+            "is_pinned": false,
+            "native_items": [],
+            "role": "user",
+            "seq": 12,
+            "skeletal_summary": "",
+            "source": {
+              "device_id": "local-device",
+              "kind": "user"
+            }
+          }
+        ],
+        "step": "pinned-run-3-step-1",
+        "system_layers": [
+          "1559 bytes, blake3 c0d5650c6522e51a840ee925c531a304453c7d6a06e6401ad8d763debc39eb80",
+          "269 bytes, blake3 ff107100ef77a104ad61bb9a588016ce98906b3d5511fa4abdef6fa048797ab3",
+          "422 bytes, blake3 27e4ae587ba1340ef428043ad25c33dabb0a184d48443e949ffa516cc62b21eb"
+        ],
+        "target": [
+          "test-provider",
+          "claude-sonnet-4",
+          "med",
+          "medium"
+        ],
+        "tools_schema": "16334 bytes, blake3 61f02d507dfb3f113f7fc282c27835080d3ee67ffc95b891d9731015ad31d201"
+      }
+    ]
+  }
+}

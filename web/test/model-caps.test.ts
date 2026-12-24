@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
-import test, { after } from "node:test";
+import test from "node:test";
 import { renderToString } from "solid-js/web";
-import solid from "vite-plugin-solid";
 import { visionNotice } from "../src/attachmentsCore.ts";
 import {
   displayTarget,
@@ -14,17 +13,10 @@ import {
   thinkingChoices,
 } from "../src/providerCore.ts";
 import type { ModelPoolItem } from "../src/types.ts";
-import { createServer } from "./viteServer.ts";
+import { ssrServer } from "./viteServer.ts";
 
-const vite = await createServer({
-  configFile: false,
-  plugins: [solid({ ssr: true })],
-  server: { middlewareMode: true, ws: false, watch: null },
-  optimizeDeps: { noDiscovery: true },
-  appType: "custom",
-});
-after(() => vite.close());
-const { ModelChoice } = await vite.ssrLoadModule("/src/ModelChoice.tsx");
+const { load } = await ssrServer();
+const { ModelChoice } = await load("/src/ModelChoice.tsx");
 
 test("web folds -high/-low/-medium variants across providers and keeps non-variant names", () => {
   const custom: ProviderStatus = {

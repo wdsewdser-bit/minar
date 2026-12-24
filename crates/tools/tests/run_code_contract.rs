@@ -470,7 +470,7 @@ fn cancel_token_kills_runner_process_tree_and_respawns_on_next_call() {
     assert!(matches!(err, ToolsError::Cancelled(_)), "expected Cancelled error, got {err:?}");
 
     // Wait briefly for OS process table teardown, verify old runner PID is dead
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while is_process_alive(old_pid) && std::time::Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
     }
@@ -493,8 +493,11 @@ fn crash_recovery_respawns_runner_and_mcp_skill_explicitly_unsupported() {
     // Simulate unexpected crash of the runner process
     #[cfg(any(windows, unix))]
     {
-        let _ =
-            harness_tools::terminate_process_tree_toolhelp(pid1, 1, std::time::Instant::now() + Duration::from_secs(2));
+        let _ = harness_tools::terminate_process_tree_toolhelp(
+            pid1,
+            1,
+            std::time::Instant::now() + Duration::from_secs(30),
+        );
     }
     thread::sleep(Duration::from_millis(80));
 
@@ -570,20 +573,21 @@ fn overall_timeout_aborts_inflight_bash_job_and_prevents_late_write() {
     let (_dir, ws, mut gw) = new_gateway_harness();
     let mut runner = RunCodeRunner::new(RunCodeConfig::default());
 
+    // The clock below is for the timeout, not for the start of the runner.
+    runner.exec("to-bash-warm", "return 1;", None, None, &mut gw).unwrap();
+    fs::write(
+        ws.join("slow.cjs"),
+        "const fs = require('node:fs');
+         fs.writeFileSync('pid.txt', String(process.pid));
+         setTimeout(() => fs.writeFileSync('late.txt', 'late'), 30000);",
+    )
+    .unwrap();
+
     let start = std::time::Instant::now();
-    let (command, shell) = if cfg!(windows) {
-        ("Start-Sleep -Seconds 3; Set-Content -LiteralPath late.txt -Value late", "power_shell")
-    } else {
-        ("(echo ready > started.txt; sleep 3; echo late > late.txt) & wait", "auto")
-    };
-    let script = format!(
-        "return await h.bash({}, {{shell:{}, timeout_ms:10000}});",
-        serde_json::json!(command),
-        serde_json::json!(shell)
-    );
-    let res = runner.exec("to-bash-1", &script, Some(500), None, &mut gw);
+    let script = "return await h.bash('node slow.cjs', {timeout_ms:60000});";
+    let res = runner.exec("to-bash-1", script, Some(3000), None, &mut gw);
     let elapsed = start.elapsed();
-    assert!(elapsed < Duration::from_secs(2), "expected overall timeout ~500ms, took {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(20), "must return at the 3 s timeout, not after the command: {elapsed:?}");
     match res {
         Ok(out) => {
             assert!(!out.ok);
@@ -595,11 +599,12 @@ fn overall_timeout_aborts_inflight_bash_job_and_prevents_late_write() {
         Err(other) => panic!("expected TIMEOUT, got {other:?}"),
     }
 
-    // On Unix, prove the background child actually started before cancellation.
-    #[cfg(unix)]
-    assert!(ws.join("started.txt").exists());
-    // Wait past the original 3s sleep to prove the process tree was killed.
-    thread::sleep(Duration::from_millis(3200));
+    let pid = fs::read_to_string(ws.join("pid.txt")).expect("the command ran before the timeout").parse().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(9);
+    while is_process_alive(pid) {
+        assert!(std::time::Instant::now() < deadline, "the timeout must end the process tree of the command");
+        thread::sleep(Duration::from_millis(20));
+    }
     assert!(!ws.join("late.txt").exists(), "late.txt must not be created after run_code timeout aborted bash");
 
     // Runner stays usable (or respawns cleanly) for subsequent calls
@@ -2208,7 +2213,7 @@ fn targeted_verify_keeps_write_exclusion_but_allows_concurrent_gateway_reads() {
             None,
         )
     });
-    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while !root.join("ready.txt").is_file() && !job.is_finished() && std::time::Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
     }

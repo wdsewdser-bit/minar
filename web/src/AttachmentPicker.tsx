@@ -7,6 +7,7 @@ import {
   uploadFile,
 } from "./attachmentsCore.ts";
 import { DRAINING_NOTICE } from "./hotRetry.ts";
+import { formatBytes } from "./lib/format/bytes.ts";
 import { Icon } from "./ui.tsx";
 import { randomUuid } from "./uuid.ts";
 import "./attachments.css";
@@ -108,8 +109,6 @@ export function createAttachmentDrafts(
     ids: () => items().flatMap((a) => (a.uploaded ? [a.uploaded.id] : [])),
   };
 }
-const fmtSize = (n: number) =>
-  n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} B`;
 /** 附件入口：按钮（放在输入栏左下）与草稿卡（放在输入框上方）分开渲染 / Button and draft cards render separately. */
 export function AttachmentPicker(props: {
   items: AttachmentDraft[];
@@ -176,11 +175,11 @@ export function AttachmentPicker(props: {
                     </Show>
                     <Show when={a.status === "staged"}>
                       <Icon name="clock" size={12} />
-                      <span>发送时上传 · {fmtSize(a.file.size)}</span>
+                      <span>发送时上传 · {formatBytes(a.file.size)}</span>
                     </Show>
                     <Show when={a.status === "ready"}>
                       <Icon name="check" size={12} />
-                      <span>已上传 · {fmtSize(a.file.size)}</span>
+                      <span>已上传 · {formatBytes(a.file.size)}</span>
                     </Show>
                     <Show when={a.status === "failed"}>
                       <span role="alert" class="warn-text">
@@ -246,7 +245,9 @@ export function MessageAttachments(props: { items?: UploadedAttachment[]; delive
               </Show>
               <span class="attachment-meta">
                 <span class="attachment-name">{a.name}</span>
-                <span class="attachment-state">{typeof a.blob.bytes === "number" ? fmtSize(a.blob.bytes) : ""}</span>
+                <span class="attachment-state">
+                  {typeof a.blob.bytes === "number" ? formatBytes(a.blob.bytes) : ""}
+                </span>
               </span>
               <Show when={a.blob.media_type.startsWith("image/") && props.delivery === "skipped"}>
                 <span class="attachment-notice">图片未送达</span>

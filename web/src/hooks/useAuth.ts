@@ -1,16 +1,19 @@
 import { createSignal } from "solid-js";
 import { AuthGeneration, requireCookie } from "../interactionCore.ts";
+import { errorText } from "../lib/errors.ts";
 import { type DeviceRow, isLanEntry, normalizePairCode, type PairInfo, PHONE_PAIR_SCOPES } from "../pairingCore.ts";
+import { createPoll } from "../poll.ts";
 import { fetchAuthSession, type HarnessRpcClient, logoutSession, pairConsume } from "../rpc.tsx";
 import type { SettingsSection } from "../settings/SettingsNav.tsx";
 import type { AuthSessionInfo } from "../types.ts";
+
+const RESTORE_RETRY_MS = 5000;
 
 export function useAuth(opts: {
   client: HarnessRpcClient;
   connectAndBootstrap: () => Promise<void>;
   resetBootstrap: () => void;
   openSettings: (section?: SettingsSection) => void;
-  settingsDirty: () => boolean;
   setSettingsDirty: (dirty: boolean) => void;
   setActionFeedback: (msg: string) => void;
 }) {
@@ -33,6 +36,10 @@ export function useAuth(opts: {
     if (session && !opts.client.isConnected) await opts.connectAndBootstrap();
     return !!session;
   };
+
+  const restore = createPoll({ load: restoreCookie, apply: () => null });
+  /** Restores the login from the cookie. While the server cannot be reached, asks again until it answers. */
+  const restoreLogin = () => restore.refresh(RESTORE_RETRY_MS);
 
   const refreshAuth = async () => {
     try {
@@ -85,7 +92,7 @@ export function useAuth(opts: {
       opts.setActionFeedback("配对成功，已连接");
       return true;
     } catch (err) {
-      setPairError(err instanceof Error ? err.message : String(err));
+      setPairError(errorText(err));
       opts.setActionFeedback("配对失败，请查看原因后重试");
       return false;
     } finally {
@@ -124,7 +131,6 @@ export function useAuth(opts: {
   };
 
   const logoutFromSettings = async () => {
-    if (opts.settingsDirty() && !window.confirm("设置里有未保存的改动，注销会丢弃这些草稿。确定注销？")) return;
     await handleLogout();
     opts.setSettingsDirty(false);
   };
@@ -138,6 +144,8 @@ export function useAuth(opts: {
     setPairError,
     pairBusy,
     restoreCookie,
+    restoreLogin,
+    retryRestore: restore.wake,
     refreshAuth,
     pairWith,
     handlePair,

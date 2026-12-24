@@ -10,13 +10,13 @@ import {
   type ScopedHit,
   searchHistoryBatch,
 } from "./historySearchCore.ts";
-import { formatMessageTime } from "./messageTime.ts";
+import { errorText } from "./lib/errors.ts";
+import { formatTime } from "./lib/format/time.ts";
 import type { HarnessRpcClient } from "./rpcCore.ts";
 import { Dialog, Icon } from "./ui.tsx";
 import "./history-search.css";
 
 const roleLabel = (hit: HistorySearchHit) => (hit.role === "user" ? "你" : "助手");
-const errorLabel = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 function HitSnippet(props: { hit: HistorySearchHit }) {
   const parts = () => historyHitText(props.hit);
@@ -92,7 +92,7 @@ export function HistorySearchDialog(props: {
       setFailed((old) => [...old, ...page.failed]);
       setSkipped((old) => old + page.skipped);
     } catch (error) {
-      if (generation === queryGeneration) setErr(errorLabel(error));
+      if (generation === queryGeneration) setErr(errorText(error));
     } finally {
       if (generation === queryGeneration) setBusy(false);
     }
@@ -114,7 +114,7 @@ export function HistorySearchDialog(props: {
       if (generation !== bodyGeneration) return;
       setBody((old) => (nextOffset === undefined ? page : { ...page, text: (old?.text ?? "") + page.text }));
     } catch (error) {
-      if (generation === bodyGeneration) setBodyError(errorLabel(error));
+      if (generation === bodyGeneration) setBodyError(errorText(error));
     } finally {
       if (generation === bodyGeneration) setBodyBusy(false);
     }
@@ -226,7 +226,7 @@ export function HistorySearchDialog(props: {
                   <button class="btn-secondary history-hit" type="button" onClick={() => viewHit(hit)}>
                     <span class="history-hit-meta">
                       {cross() && (hit.target.title || "未命名会话") + " · "}
-                      {roleLabel(hit)} · {formatMessageTime(hit.at_ms)}
+                      {roleLabel(hit)} · {formatTime(hit.at_ms)}
                       <Show when={hit.archived}> · 曾折叠或回退</Show>
                     </span>
                     <HitSnippet hit={hit} />
@@ -259,7 +259,7 @@ export function HistorySearchDialog(props: {
             </button>
             <p class="muted">
               {cross() && (hit().target.title || "未命名会话") + " · "}
-              {roleLabel(hit())} · {formatMessageTime(hit().at_ms)} · #{hit().seq}
+              {roleLabel(hit())} · {formatTime(hit().at_ms)} · #{hit().seq}
               <Show when={hit().archived}> · 曾折叠或回退，不会恢复到模型上下文</Show>
             </p>
             <HitSnippet hit={hit()} />

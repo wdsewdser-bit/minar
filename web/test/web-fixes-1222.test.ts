@@ -1,48 +1,34 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
-import { after, test } from "node:test";
+import { test } from "node:test";
 import { ComposerDrafts } from "../src/composerDraftCore.ts";
 import { SessionRevisions } from "../src/interactionCore.ts";
 import { HarnessRpcClient, RpcError } from "../src/rpcCore.ts";
 import * as settingsCore from "../src/settingsCore.ts";
 import { createInitialState, isMethodUnsupported, reduceState } from "../src/stateCore.ts";
 import type { DurableEvent } from "../src/types.ts";
-import { extractDiffFilesFromEvents } from "../src/workbenchRpc.ts";
-import { findAll, mountable, mountWith, textOf } from "./mountNodes.ts";
+import { findAll, mountServer, mountWith, stubPage, textOf } from "./mountNodes.ts";
 import { cssRule, flatSource } from "./source.ts";
-import { createServer } from "./viteServer.ts";
 
 // Browser reactive runtime: the store keeps the same merge semantics as in the page.
-const vite = await createServer({
-  configFile: false,
-  plugins: mountable(),
-  resolve: { conditions: ["browser"] },
-  ssr: { resolve: { conditions: ["browser"], externalConditions: ["browser"] }, noExternal: ["solid-js"] },
-  server: { middlewareMode: true, ws: false, watch: null },
-  optimizeDeps: { noDiscovery: true },
-  appType: "custom",
-});
-after(() => vite.close());
-const solidReactive = await vite.ssrLoadModule("solid-js");
-const { unwrap } = await vite.ssrLoadModule("solid-js/store");
-const { createAppStore, createLogMemo } = await vite.ssrLoadModule("/src/state.tsx");
-const { createSafeRpc } = await vite.ssrLoadModule("/src/appRpc.ts");
-const { useSubagentSync } = await vite.ssrLoadModule("/src/hooks/useSubagentSync.ts");
-const { useSessionCrud } = await vite.ssrLoadModule("/src/hooks/useSessionCrud.ts");
-const { useComposerSubmit, UNCONFIRMED_SEND_HINT } = await vite.ssrLoadModule("/src/hooks/useComposerSubmit.ts");
-const { createInspectorData } = await vite.ssrLoadModule("/src/appInspectorData.ts");
-const { Markdown } = await vite.ssrLoadModule("/src/Markdown.tsx");
-const { ApprovalCards } = await vite.ssrLoadModule("/src/Composer.tsx");
-const { WorkbenchInspector } = await vite.ssrLoadModule("/src/WorkbenchInspector.tsx");
-const { FeaturesSection } = await vite.ssrLoadModule("/src/settings/FeaturesSection.tsx");
-const { AutomationsSection } = await vite.ssrLoadModule("/src/settings/AutomationsSection.tsx");
-const { CommandPalette } = await vite.ssrLoadModule("/src/CommandPalette.tsx");
-const { SessionPanel } = await vite.ssrLoadModule("/src/Sidebar.tsx");
-const { ChatImageThumbs, sessionImages } = await vite.ssrLoadModule("/src/ChatImagePreview.tsx");
-const { MessageList } = await vite.ssrLoadModule("/src/Messages.tsx");
-const nodes = await vite.ssrLoadModule("virtual:nodes");
-const { RpcError: PageRpcError, RpcUnconfirmedError: PageUnconfirmedError } =
-  await vite.ssrLoadModule("/src/rpcCore.ts");
+const { vite, load, nodes } = await mountServer();
+const solidReactive = await load("solid-js");
+const { unwrap } = await load("solid-js/store");
+const { createAppStore, createLogMemo } = await load("/src/state.tsx");
+const { createSafeRpc } = await load("/src/appRpc.ts");
+const { useSubagentSync } = await load("/src/hooks/useSubagentSync.ts");
+const { useSessionCrud } = await load("/src/hooks/useSessionCrud.ts");
+const { useComposerSubmit, UNCONFIRMED_SEND_HINT } = await load("/src/hooks/useComposerSubmit.ts");
+const { createInspectorData } = await load("/src/appInspectorData.ts");
+const { Markdown } = await load("/src/Markdown.tsx");
+const { ApprovalCards } = await load("/src/Composer.tsx");
+const { WorkbenchInspector } = await load("/src/WorkbenchInspector.tsx");
+const { FeaturesSection } = await load("/src/settings/FeaturesSection.tsx");
+const { CommandPalette } = await load("/src/CommandPalette.tsx");
+const { SessionPanel } = await load("/src/Sidebar.tsx");
+const { ChatImageThumbs, sessionImages } = await load("/src/ChatImagePreview.tsx");
+const { MessageList } = await load("/src/Messages.tsx");
+const { RpcError: PageRpcError, RpcUnconfirmedError: PageUnconfirmedError } = await load("/src/rpcCore.ts");
 
 /** Runs in a reactive root and always disposes it, so a failed assertion cannot leave timers behind. */
 const inRoot = (run: () => Promise<void>) =>
@@ -163,9 +149,7 @@ test("A1. safeRpc and the subagent list report a business error that shares the 
       ready: () => false,
       activeSession: () => null,
       activeSessionId: () => null,
-      boardPanelOpen: () => false,
-      teamBoardOpen: () => false,
-      subagentListOpen: () => false,
+      agentsTabOpen: () => false,
     });
     await sync.refreshSubagents("s1");
     assert.equal(sync.subagentListErrors().s1, "SESSION_NOT_READY");
@@ -293,11 +277,8 @@ const inspectorData = (client: unknown, overrides: Record<string, unknown> = {})
     inspectorTab: () => "ledger",
     activeSession: () => ({ session_id: "s1" }),
     activeEvents: () => [],
-    advertisedMethods: () => ["ledger.update", "job.list", "daemon.list", "automation.list"],
-    unsupportedMethods: () => ({}),
-    autoMakefun: () => undefined,
+    can: () => true,
     setActionFeedback: () => {},
-    refreshSessionDirectory: async () => true,
     ...overrides,
   });
 
@@ -320,19 +301,19 @@ test("A3. ledger note buttons work while idle and pause only during an action", 
     await settled();
     assert.equal(data.ledgerNoteActions().disabled, false);
     assert.deepEqual(sent, [{ session_id: "s1", action: "upsert", note_id: "n1", status: "done" }]);
-    assert.equal(inspectorData({}, { advertisedMethods: () => [] }).ledgerNoteActions(), undefined);
+    assert.equal(inspectorData({}, { can: () => false }).ledgerNoteActions(), undefined);
   });
 });
 
 /** Session actions against a stub server; a test overrides only what it observes. */
 const sessionCrud = (overrides: Record<string, unknown>, state = createInitialState()) => {
-  state.connection.advertisedMethods = ["session.fork"];
   return useSessionCrud({
     client: {},
     safeRpc: createSafeRpc(() => {}),
     state: () => state,
     dispatch: () => {},
     ready: () => true,
+    can: () => true,
     canManage: () => true,
     activeSession: () => ({ session_id: "s1", title: "原会话" }),
     activeSessions: () => [],
@@ -444,7 +425,8 @@ test("B14. text that a reload would lose is reported, text kept in local drafts 
   );
 });
 
-test("B15/B17. the jobs tab never shows another session's jobs, and a failed read says so", async () => {
+test("B15/B17. the jobs tab never shows another session's jobs, and a failed read says so", async (t) => {
+  stubPage(t);
   await inRoot(async () => {
     const [session, setSession] = solidReactive.createSignal({ session_id: "a" });
     const pending: Record<string, { resolve: (value: unknown) => void; reject: (err: unknown) => void }> = {};
@@ -485,23 +467,6 @@ test("B15/B17. the jobs tab never shows another session's jobs, and a failed rea
     await settled();
     assert.match(data.jobsError(), /STORE_BUSY/);
     assert.deepEqual(seen(), ["job-b", "d-b"], "a failed read keeps the last known rows");
-  });
-});
-
-test("B17. a failed automation read is reported instead of looking empty", async () => {
-  await inRoot(async () => {
-    let fail = true;
-    const data = inspectorData({
-      call: async () => {
-        if (fail) throw new PageRpcError(-32000, "STORE_BUSY", "automation.list", "STORE_BUSY");
-        return { automations: [] };
-      },
-    });
-    await data.refreshAutomations();
-    assert.match(data.autoError(), /STORE_BUSY/);
-    fail = false;
-    await data.refreshAutomations();
-    assert.equal(data.autoError(), "");
   });
 });
 
@@ -571,6 +536,7 @@ test("B16. an unconfirmed “继续” keeps its command for a retry instead of 
     assert.deepEqual(sent[1], sent[0], "the retry confirms the same command");
     assert.equal(composer.currentUnconfirmedSend(), undefined);
     assert.equal(composer.composerText(), "正在写的下一条", "the user's own draft is untouched");
+    assert.equal(composer.sendingSince().s1.afterSeq, "4", "a run after event 4 answers this send");
 
     answer = () => {
       throw new PageRpcError(-32000, "SESSION_BUSY", "turn.send", "SESSION_BUSY");
@@ -633,7 +599,7 @@ test("B6. a code block keeps its coloured part while it streams and recolours ev
 
 test("B8. holding Enter or Esc answers one approval, not the queue behind it", () => {
   const [items, setItems] = solidReactive.createSignal(
-    ["p1", "p2", "p3"].map((permission_id) => ({ permission_id, action: "shell.exec", resources: ["git push"] })),
+    ["p1", "p2", "p3"].map((permission_id) => ({ permission_id, action: "bash", resources: ["git push"] })),
   );
   const replies: string[] = [];
   const { root, dispose } = mountWith(nodes, ApprovalCards, {
@@ -764,7 +730,7 @@ const inspector = (props: object) => {
     diffFiles: [],
     contextUsage: null,
     currentWindow: { number: 3, fromStart: true },
-    cacheMs: 0,
+    cacheState: { status: "unknown", remainingMs: null, detailLabel: "—", shortLabel: "—", tone: "muted" },
     turnRunning: false,
     handoffUrgePercent: 65,
     handoffForcePercent: 75,
@@ -772,7 +738,7 @@ const inspector = (props: object) => {
     jobs: [],
     daemons: [],
     daemonLogs: null,
-    automations: [],
+    autoCount: 0,
     ledgerCount: 0,
     subagentCount: 0,
     runningSubagents: 0,
@@ -850,46 +816,6 @@ test("B12. the revert badge follows real checkpoints and server support", () => 
   assert.deepEqual(badge({ session: session(["cp-1"]), revertPreviewAvailable: false }), ["当前服务不支持", false]);
 });
 
-test("B17. a switch whose save failed goes back, and one that saved stays", async () => {
-  const auto = {
-    id: "a1",
-    name: "夜间整理",
-    template: "generic",
-    enabled: true,
-    schedule: { kind: "manual" },
-    concurrency_limit: 1,
-    prompt_template: "",
-    completion_markers: [],
-  };
-  const flip = async (saved: boolean) => {
-    const noop = () => {};
-    const { root, dispose } = mountWith(nodes, AutomationsSection, {
-      automations: [auto],
-      loading: false,
-      canSave: true,
-      canDelete: true,
-      canRun: true,
-      busyAction: "",
-      providers: [],
-      pool: [],
-      onRefresh: noop,
-      onSave: async () => saved,
-      onDelete: noop,
-      onRun: noop,
-      onConfigureProviders: noop,
-      onRecheckProvider: async () => {},
-    });
-    const input = findAll(root, (node) => node.props.role === "switch")[0];
-    const el = { checked: false };
-    input.props.onChange({ currentTarget: el });
-    await new Promise((done) => setTimeout(done));
-    dispose();
-    return el.checked;
-  };
-  assert.equal(await flip(false), true, "still enabled on the server, so shown as enabled");
-  assert.equal(await flip(true), false);
-});
-
 test("B17. the arrow keys keep the chosen command in view", () => {
   const items = Array.from({ length: 30 }, (_, i) => ({
     id: `c${i}`,
@@ -945,7 +871,7 @@ test("B17. an empty filter says what is missing instead of “还没有会话”
       onRename: noop,
       onDelete: noop,
     });
-    findAll(root, (node) => node.props.role === "tab" && textOf(node) === pill)[0].props.onClick();
+    findAll(root, (node) => node.props.role === "radio" && textOf(node) === pill)[0].props.onClick();
     const hint = findAll(root, (node) => node.props.class === "empty-hint")
       .map(textOf)
       .join();
@@ -1018,17 +944,6 @@ test("C18. text growing in the chat lays out only the chat", () => {
   );
 });
 
-test("C18. image layers opened from a tool card are placed against the page, not the message that holds the card", () => {
-  // A message slot has layout containment, which makes it the origin of any fixed layer left inside it.
-  for (const [file, layer] of [
-    ["ChatImagePreview.tsx", "chat-img-hover"],
-    ["ToolImages.tsx", "tool-image-backdrop"],
-  ]) {
-    const before = readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8").split(`class="${layer}"`)[0];
-    assert.ok(before.lastIndexOf("<Portal>") > before.lastIndexOf("</Portal>"), `${layer} is mounted on the page`);
-  }
-});
-
 test("C19. a log memo hands out the plain list and wakes its readers only when the log changes", () => {
   const { state, dispatch } = createAppStore();
   const start = event(1, "session.created", { session_id: "s1", title: "t" });
@@ -1051,33 +966,6 @@ test("C19. a log memo hands out the plain list and wakes its readers only when t
   dispatch(baseline([start, event(2, "session.changed", {}), event(3, "session.changed", {})]));
   assert.deepEqual(sizes, [1, 2, 3], "an append and a replacement each wake the readers once");
   dispose();
-});
-
-test("C19. the changed-files list is kept across unrelated events and extended by new changes", () => {
-  const change = (seq: number, path: string, diff: string) =>
-    event(seq, "file.change", { phase: "applied", path, change_id: `c${seq}`, diff });
-  const read = (seq: number) => event(seq, "tool.state", { call_id: `t${seq}`, name: "read", state: "completed" });
-  const counts = (list: readonly DurableEvent[]) =>
-    extractDiffFilesFromEvents(list).map((file) => [file.path, file.add, file.del]);
-  const log = [change(1, "a.ts", "+一"), read(2)];
-  const first = extractDiffFilesFromEvents(log);
-  log.push(read(3));
-  assert.ok(extractDiffFilesFromEvents(log) === first, "an event without file changes must not rebuild the list");
-  log.push(change(4, "b.ts", "+二\n+三"), change(5, "a.ts", "-一"));
-  assert.deepEqual(counts(log), [
-    ["a.ts", 1, 1],
-    ["b.ts", 2, 0],
-  ]);
-  assert.deepEqual(
-    first.map((file) => [file.path, file.add, file.del]),
-    [["a.ts", 1, 0]],
-    "a list already on screen does not change underneath",
-  );
-  // Deferred content replaces an event in the middle: nothing may be counted twice.
-  assert.deepEqual(counts([...log.slice(0, 3), change(4, "b.ts", "+二\n+三\n+补全"), log[4]]), [
-    ["a.ts", 1, 1],
-    ["b.ts", 3, 0],
-  ]);
 });
 
 test("C19. a tool card without images leaves the gallery alone, and images keep the card order", () => {
@@ -1207,7 +1095,7 @@ test("C20. the first download leaves the settings page out", async () => {
 });
 
 test("C20. a page fetched on first use says it is loading, explains a failure, retries, and opens at once afterwards", async () => {
-  const { LazyPage, createLazyPage } = await vite.ssrLoadModule("/src/LazyPage.tsx");
+  const { LazyPage, createLazyPage } = await load("/src/LazyPage.tsx");
   const fetches: Array<{ arrive: (module: { body: string }) => void; fail: (reason: Error) => void }> = [];
   const page = createLazyPage(
     () =>

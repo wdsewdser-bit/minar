@@ -1,6 +1,6 @@
 import type { Setter } from "solid-js";
 import type { SafeRpc } from "./appRpc.ts";
-import { type HarnessRpcClient, readToolContent } from "./rpc.tsx";
+import { type HarnessRpcClient, type MessageField, readMessageContent, readToolContent } from "./rpc.tsx";
 import type { StateAction } from "./stateCore.ts";
 import { applyChildMessageContent, applyChildToolContent, type ChildViewState } from "./subagentCore.ts";
 import type { AppState } from "./types.ts";
@@ -51,7 +51,7 @@ export function createContentReaders({
 
   let messageReads = new Map<string, Promise<string>>();
   let messageReadConnection = client.initResult;
-  const readMessageContent = (sessionId: string, messageId: string, field: "text" | "reasoning" = "text") => {
+  const readMessage = (sessionId: string, messageId: string, field: MessageField = "text") => {
     if (messageReadConnection !== client.initResult) {
       messageReadConnection = client.initResult;
       messageReads = new Map();
@@ -60,35 +60,24 @@ export function createContentReaders({
     const key = JSON.stringify([sessionId, messageId, field]);
     const existing = reads.get(key);
     if (existing) return existing;
-    const request = readMessageChunks(sessionId, messageId, field).finally(() => reads.delete(key));
+    const request = readMessageContent(client, sessionId, messageId, field).finally(() => reads.delete(key));
     reads.set(key, request);
     return request;
   };
-  const readMessageChunks = async (sessionId: string, messageId: string, field: "text" | "reasoning") => {
-    let offset: number | null = 0;
-    let text = "";
-    while (offset !== null) {
-      const params =
-        field === "reasoning"
-          ? { session_id: sessionId, message_id: messageId, offset, field: "reasoning" }
-          : { session_id: sessionId, message_id: messageId, offset };
-      const chunk: { text: string; next_offset: number | null } = await client.call("message.content", params);
-      text += chunk.text;
-      offset = chunk.next_offset;
-    }
+  /** A text read over a replaced connection may be older than what the page shows by now. */
+  const readCurrentMessage = async (sessionId: string, messageId: string, field?: MessageField) => {
+    const connection = client.initResult;
+    const text = await readMessage(sessionId, messageId, field);
+    if (connection !== client.initResult) throw new Error("连接已变更，请重试。");
     return text;
   };
-  const loadMessageContent = (sessionId: string, messageId: string, field: "text" | "reasoning" = "text") =>
+  const loadMessageContent = (sessionId: string, messageId: string, field: MessageField = "text") =>
     safeRpc(async () => {
-      const connection = client.initResult;
-      const text = await readMessageContent(sessionId, messageId, field);
-      if (connection === client.initResult)
-        dispatch({ type: "message.content.loaded", sessionId, messageId, text, field });
+      const text = await readCurrentMessage(sessionId, messageId, field);
+      dispatch({ type: "message.content.loaded", sessionId, messageId, text, field });
     });
   const loadChildMessageContent = async (sessionId: string, messageId: string) => {
-    const connection = client.initResult;
-    const text = await readMessageContent(sessionId, messageId);
-    if (connection !== client.initResult) throw new Error("连接已变更，请重试。");
+    const text = await readCurrentMessage(sessionId, messageId);
     setChildView((prev) =>
       prev?.id === sessionId ? { ...prev, events: applyChildMessageContent(prev.events, messageId, text) } : prev,
     );

@@ -382,8 +382,6 @@ const sameBlock = (a: Block, b: Block) =>
 export function reuseBlocks(previous: readonly Block[], next: Block[]): Block[] {
   return next.map((block, i) => (previous[i] && sameBlock(previous[i], block) ? previous[i] : block));
 }
-export const parseBlocks = (text: string) => blocks(text);
-
 export function createBlockParser() {
   let previous: Block[] = [],
     lastText = "";

@@ -1,7 +1,11 @@
 //! 模型自己管理窗口时仅超限强制 / Model-managed windows force only past the limit.
+mod support;
+
 use harness_context::HandoffAction;
 use harness_runtime::{ContextAssemblyConfig, TowerEngine};
 use harness_types::{HarnessFeatures, RequestCapabilities};
+
+use support::stored_config;
 
 #[test]
 fn model_managed_window_forces_only_at_the_limit() {
@@ -42,7 +46,7 @@ async fn review_running_background_work_defers_handoff_at_end_and_next_start() {
     use harness_runtime::actor::{BoxFuture, ModelStream, ToolExecResult};
     use harness_runtime::{
         fake::{FakeBackend, FakeStepScript},
-        RuntimeBackend, SessionActorConfig, SessionActorHandle, TierRouterConfig, ToolRunner, TurnRequest,
+        RuntimeBackend, SessionActorHandle, TierRouterConfig, ToolRunner, TurnRequest,
     };
     use harness_types::{
         CallId, ModelEvent, PreparedRequest, ProviderError, ProviderId, SessionId, ThinkingLevel, Tier,
@@ -103,8 +107,7 @@ async fn review_running_background_work_defers_handoff_at_end_and_next_start() {
     }
     let tools = Arc::new(Tools(AtomicBool::new(true)));
     let actor = SessionActorHandle::spawn(
-        SessionActorConfig::new(sid, HarnessFeatures::default(), router)
-            .with_context_config(ContextAssemblyConfig::default()),
+        stored_config(sid, HarnessFeatures::default(), router).with_context_config(ContextAssemblyConfig::default()),
         backend,
         tools.clone(),
     )

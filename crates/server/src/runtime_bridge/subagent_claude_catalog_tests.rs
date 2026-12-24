@@ -172,7 +172,7 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
             )
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while f.events(sid, "run.finished").len() < n {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }

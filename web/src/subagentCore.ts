@@ -1,5 +1,6 @@
-import { formatElapsed } from "./runStatusCore.ts";
-import { type AppendCacheEntry, compareDecimal, runAppendCache } from "./stateCore.ts";
+import { formatDuration, formatElapsed } from "./lib/format/time.ts";
+import { compareSeq } from "./lib/seq.ts";
+import { type AppendCacheEntry, runAppendCache } from "./stateCore.ts";
 import type { DurableEvent, LatestReport, SubagentItem } from "./types.ts";
 
 export function restartChildPollOnDispatch(
@@ -133,12 +134,6 @@ export function subagentStateLabel(state: string | undefined): string {
   return STATE_LABELS[state ?? "running"] ?? (state || "运行中");
 }
 
-/** 给人看的耗时：一分钟以上按分、时 / Human duration; minutes and hours past one minute. */
-export function formatDurationMs(ms: number): string {
-  if (ms >= 60_000) return formatElapsed(ms / 1000);
-  return ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${ms} ms`;
-}
-
 export function formatSubagentDuration(
   item: Pick<SubagentItem, "state" | "duration_ms" | "started_at_ms">,
   now: number,
@@ -147,7 +142,7 @@ export function formatSubagentDuration(
     const ms = Math.max(Number(item.duration_ms ?? 0), now - item.started_at_ms);
     return "已 " + formatElapsed(ms / 1000);
   }
-  return typeof item.duration_ms === "number" ? formatDurationMs(item.duration_ms) : "";
+  return typeof item.duration_ms === "number" ? formatDuration(item.duration_ms) : "";
 }
 
 /** 列表与徽标共用的口径 / One source for the list header and the badge. */
@@ -256,10 +251,10 @@ export function mergeChildEvents(existing: readonly DurableEvent[], incoming: re
   // Fast path: existing and incoming are disjoint and sorted in ascending seq order.
   if (existing.length > 0) {
     const lastExistingSeq = existing[existing.length - 1].seq ?? "0";
-    if (compareDecimal(incoming[0].seq ?? "0", lastExistingSeq) > 0) {
+    if (compareSeq(incoming[0].seq, lastExistingSeq) > 0) {
       let sorted = true;
       for (let i = 1; i < incoming.length; i++) {
-        if (compareDecimal(incoming[i - 1].seq ?? "0", incoming[i].seq ?? "0") >= 0) {
+        if (compareSeq(incoming[i - 1].seq, incoming[i].seq) >= 0) {
           sorted = false;
           break;
         }
@@ -278,8 +273,8 @@ export function mergeChildEvents(existing: readonly DurableEvent[], incoming: re
   }
   const values = [...byKey.values()];
   for (let i = 1; i < values.length; i++) {
-    if (compareDecimal(values[i - 1].seq ?? "0", values[i].seq ?? "0") > 0) {
-      return values.sort((a, b) => compareDecimal(a.seq ?? "0", b.seq ?? "0"));
+    if (compareSeq(values[i - 1].seq, values[i].seq) > 0) {
+      return values.sort((a, b) => compareSeq(a.seq, b.seq));
     }
   }
   return values;
@@ -389,7 +384,7 @@ export function latestChildReport(events: readonly DurableEvent[]): LatestReport
     const args = d.arguments && typeof d.arguments === "object" ? (d.arguments as Record<string, unknown>) : {};
     const text = typeof args.text === "string" ? args.text.trim() : "";
     if (!text) continue;
-    if (best && compareDecimal(e.seq ?? "0", best.seq) <= 0) continue;
+    if (best && compareSeq(e.seq, best.seq) <= 0) continue;
     best = {
       seq: e.seq ?? "0",
       report: {
@@ -404,8 +399,8 @@ export function latestChildReport(events: readonly DurableEvent[]): LatestReport
 
 function ensureChildSorted(events: readonly DurableEvent[]): readonly DurableEvent[] {
   for (let i = 1; i < events.length; i++) {
-    if (compareDecimal(events[i - 1].seq ?? "0", events[i].seq ?? "0") > 0) {
-      return [...events].sort((a, b) => compareDecimal(a.seq ?? "0", b.seq ?? "0"));
+    if (compareSeq(events[i - 1].seq, events[i].seq) > 0) {
+      return [...events].sort((a, b) => compareSeq(a.seq, b.seq));
     }
   }
   return events;
@@ -446,7 +441,7 @@ function createChildRoundAcc(): ChildRoundAcc {
 }
 
 function applyChildRoundEvent(acc: ChildRoundAcc, e: DurableEvent): void {
-  if (e.seq && compareDecimal(e.seq, acc.lastSeq) > 0) acc.lastSeq = e.seq;
+  if (e.seq && compareSeq(e.seq, acc.lastSeq) > 0) acc.lastSeq = e.seq;
   const d = (e.data ?? {}) as Record<string, unknown>;
   if (e.type === "session.created" || e.type === "run.started") {
     const tier = asStr(d.active_tier) ?? asStr(d.tier);
@@ -548,7 +543,7 @@ export function buildChildSessionView(events: readonly DurableEvent[]): ChildSes
     (acc, e) => {
       if (acc.outOfOrder) return;
       const seq = e.seq ?? "0";
-      if (compareDecimal(seq, acc.lastSeq) < 0) {
+      if (compareSeq(seq, acc.lastSeq) < 0) {
         acc.outOfOrder = true;
         return;
       }
@@ -570,7 +565,7 @@ export function buildChildSessionView(events: readonly DurableEvent[]): ChildSes
       if (e.type === "tool.state" && d.name === "report" && d.state === "completed") {
         const args = d.arguments && typeof d.arguments === "object" ? (d.arguments as Record<string, unknown>) : {};
         const text = typeof args.text === "string" ? args.text.trim() : "";
-        if (text && (!acc.bestReport || compareDecimal(seq, acc.bestReport.seq) > 0)) {
+        if (text && (!acc.bestReport || compareSeq(seq, acc.bestReport.seq) > 0)) {
           acc.bestReport = {
             seq,
             report: {
@@ -616,22 +611,9 @@ function buildRound(sorted: readonly DurableEvent[]): ChildSessionViewData {
   return finalizeChildRound(acc);
 }
 
-export function hasRunningSubagent(items: readonly SubagentItem[]): boolean {
-  return items.some((item) => item.state === "running");
-}
-
-export function shouldPollSubagents(open: boolean, items: readonly SubagentItem[]): boolean {
-  return open && hasRunningSubagent(items);
-}
-
-/** A visible team view includes billing that can change even with no live children. */
-export function subagentPanelPoll(
-  allowProgressPoll: boolean,
-  teamOpen: boolean,
-  running: boolean,
-): "board" | "items" | undefined {
-  if (teamOpen) return "board";
-  if (allowProgressPoll && running) return "items";
+/** What to read regularly. An open board shows costs, which can change even when no subagent runs. */
+export function subagentPanelPoll(boardOpen: boolean, running: boolean): "board" | "items" | undefined {
+  return boardOpen ? "board" : running ? "items" : undefined;
 }
 
 /** Board reads follow committed parent-stream changes, including when no job is running. */
@@ -660,9 +642,6 @@ export class SubagentRefreshGate {
   leave(sessionId: string): boolean {
     this.inFlight.delete(sessionId);
     return this.pendingBoard.delete(sessionId);
-  }
-  isInFlight(sessionId: string): boolean {
-    return this.inFlight.has(sessionId);
   }
 }
 

@@ -3,7 +3,20 @@
 use super::*;
 
 const MAX_PREFETCH_CANDIDATES: usize = 64;
+/// Only for a directory without git, where the list costs one disk access per file.
+const MAX_WALKED_PATHS: usize = 512;
 const MAX_PREFETCH_CANDIDATE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// What a session offers to prefetch at the start of a turn.
+#[derive(Default)]
+pub(super) struct PrefetchInputs {
+    pub hot_files: Vec<HotFile>,
+    pub ledger_and_notes: String,
+    pub recent_turns: Vec<String>,
+    pub tool_outputs: Vec<String>,
+    pub fs_ms: u64,
+    pub db_ms: u64,
+}
 
 pub(super) fn normalize_candidate_path(path: &str) -> String {
     let mut key = path.trim().replace('\\', "/");
@@ -13,27 +26,13 @@ pub(super) fn normalize_candidate_path(path: &str) -> String {
     key
 }
 
-fn collect_git_tracked_files(workspace_root: &Path, limit: usize) -> Option<Vec<String>> {
-    let out = std::process::Command::new("git").arg("-C").arg(workspace_root).args(["ls-files", "-z"]).output().ok()?;
+fn collect_git_tracked_files(workspace_root: &Path) -> Option<Vec<String>> {
+    let out = harness_process::command("git").arg("-C").arg(workspace_root).args(["ls-files", "-z"]).output().ok()?;
     if !out.status.success() {
         return None;
     }
-    let mut files = Vec::new();
-    for raw in out.stdout.split(|b| *b == 0) {
-        if raw.is_empty() {
-            continue;
-        }
-        if let Ok(s) = std::str::from_utf8(raw) {
-            let norm = normalize_candidate_path(s);
-            if !norm.is_empty() {
-                files.push(norm);
-                if files.len() >= limit {
-                    break;
-                }
-            }
-        }
-    }
-    Some(files)
+    let paths = out.stdout.split(|b| *b == 0).filter_map(|raw| std::str::from_utf8(raw).ok());
+    Some(paths.map(normalize_candidate_path).filter(|path| !path.is_empty()).collect())
 }
 
 fn walk_workspace_recursive(root: &Path, dir: &Path, out: &mut Vec<String>, limit: usize) {
@@ -72,23 +71,52 @@ fn walk_workspace_recursive(root: &Path, dir: &Path, out: &mut Vec<String>, limi
     }
 }
 
-fn collect_tracked_paths(workspace_root: &Path, scan_cap: usize) -> Vec<String> {
-    collect_git_tracked_files(workspace_root, scan_cap).filter(|list| !list.is_empty()).unwrap_or_else(|| {
+fn collect_tracked_paths(workspace_root: &Path) -> Vec<String> {
+    collect_git_tracked_files(workspace_root).filter(|list| !list.is_empty()).unwrap_or_else(|| {
         let mut walked = Vec::new();
-        walk_workspace_recursive(workspace_root, workspace_root, &mut walked, scan_cap);
+        walk_workspace_recursive(workspace_root, workspace_root, &mut walked, MAX_WALKED_PATHS);
         walked
     })
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn collect_prefetch_candidates(
+#[cfg(test)]
+pub(super) fn collect_prefetch_candidates(
     workspace_root: &Path,
     session_files: &[String],
     limit: usize,
 ) -> Vec<HotFile> {
-    let scan_cap = limit.saturating_mul(8).max(256);
-    let tracked = collect_tracked_paths(workspace_root, scan_cap);
+    let tracked = collect_tracked_paths(workspace_root);
     collect_prefetch_candidates_from_tracked(workspace_root, session_files, tracked, limit)
+}
+
+/// The hash of a file, read again only after a change: a session offers the same files on every turn.
+fn file_hash(path: &Path, meta: &std::fs::Metadata) -> Option<String> {
+    use std::io::Read;
+    use std::time::SystemTime;
+    const MAX_KNOWN: usize = 4096;
+    static KNOWN: std::sync::LazyLock<Mutex<HashMap<PathBuf, (u64, SystemTime, String)>>> =
+        std::sync::LazyLock::new(Default::default);
+    let modified = meta.modified().ok()?;
+    if let Some((len, time, hash)) = KNOWN.lock().expect("file hashes").get(path) {
+        if (*len, *time) == (meta.len(), modified) {
+            return Some(hash.clone());
+        }
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).ok()?.take(MAX_PREFETCH_CANDIDATE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_PREFETCH_CANDIDATE_BYTES {
+        return None;
+    }
+    let hash = blake3::hash(&bytes).to_hex().to_string();
+    // Two writes within one tick of the file clock look the same, so a file that has just changed is not remembered.
+    if modified.elapsed().is_ok_and(|age| age > Duration::from_secs(2)) {
+        let mut known = KNOWN.lock().expect("file hashes");
+        if known.len() >= MAX_KNOWN {
+            known.clear();
+        }
+        known.insert(path.to_owned(), (meta.len(), modified, hash.clone()));
+    }
+    Some(hash)
 }
 
 fn collect_prefetch_candidates_from_tracked(
@@ -97,25 +125,14 @@ fn collect_prefetch_candidates_from_tracked(
     tracked: Vec<String>,
     limit: usize,
 ) -> Vec<HotFile> {
-    use std::io::Read;
-    let mut ordered_paths: Vec<String> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
-    for path in session_files {
-        let norm = normalize_candidate_path(path);
-        if !norm.is_empty() && seen.insert(norm.clone()) {
-            ordered_paths.push(norm);
-        }
-    }
-    for path in tracked {
-        if seen.insert(path.clone()) {
-            ordered_paths.push(path);
-        }
-    }
-
     let mut hot_files = Vec::new();
-    for rel in ordered_paths {
+    for rel in session_files.iter().map(|path| normalize_candidate_path(path)).chain(tracked) {
         if hot_files.len() >= limit {
             break;
+        }
+        if rel.is_empty() || !seen.insert(rel.clone()) {
+            continue;
         }
         let Ok(wp) = harness_tools::files::resolve_workspace_path(workspace_root, &rel) else {
             continue;
@@ -126,20 +143,39 @@ fn collect_prefetch_candidates_from_tracked(
         if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_PREFETCH_CANDIDATE_BYTES {
             continue;
         }
-        let read_bounded = || -> std::io::Result<Vec<u8>> {
-            let file = std::fs::File::open(&wp.abs)?;
-            let mut bytes = Vec::new();
-            file.take(MAX_PREFETCH_CANDIDATE_BYTES + 1).read_to_end(&mut bytes)?;
-            Ok(bytes)
-        };
-        if let Ok(bytes) = read_bounded() {
-            if bytes.len() as u64 <= MAX_PREFETCH_CANDIDATE_BYTES {
-                let hash = blake3::hash(&bytes).to_hex().to_string();
-                hot_files.push(HotFile { path: wp.key, current_blob_hash: hash });
-            }
+        if let Some(hash) = file_hash(&wp.abs, &meta) {
+            hot_files.push(HotFile { path: wp.key, current_blob_hash: hash });
         }
     }
     hot_files
+}
+
+struct ToolEvent {
+    seq: i64,
+    kind: String,
+    raw: String,
+    payload: Value,
+}
+
+/// Finished tool calls and errors, newest first. The cards of running calls count for `scan` but are left out.
+fn recent_tool_events(
+    db: &rusqlite::Connection,
+    session: &str,
+    scan: i64,
+) -> std::result::Result<Vec<ToolEvent>, harness_store::StoreError> {
+    let mut query = db.prepare(
+        "SELECT seq, type, payload_json FROM event WHERE stream_id = ?1 AND type IN ('tool.state', 'error.recorded', 'run.failed') ORDER BY seq DESC LIMIT ?2",
+    )?;
+    let rows = query.query_map((session, scan), |r| Ok((r.get(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
+    let mut events = Vec::new();
+    for row in rows {
+        let (seq, kind, raw) = row?;
+        let Ok(payload) = serde_json::from_str::<Value>(&raw) else { continue };
+        if kind != "tool.state" || payload["state"] != "running" {
+            events.push(ToolEvent { seq, kind, raw, payload });
+        }
+    }
+    Ok(events)
 }
 
 pub(super) fn query_session_logs(
@@ -149,45 +185,19 @@ pub(super) fn query_session_logs(
     only_errors: bool,
     keyword: Option<&str>,
 ) -> std::result::Result<Vec<Value>, harness_store::StoreError> {
-    let sid = session_id.to_owned();
-    let scan_limit = (limit * 4).clamp(20, 200) as i64;
-    let rows: Vec<(i64, String, String)> = store
-        .read_with(move |c| {
-            let mut q = c.prepare(
-                "SELECT seq, type, payload_json FROM event WHERE stream_id = ?1 AND type IN ('tool.state', 'error.recorded', 'run.failed') ORDER BY seq DESC LIMIT ?2",
-            )?;
-            let mapped = q.query_map((&sid, scan_limit), |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
-            })?;
-            mapped
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(harness_store::StoreError::from)
-        })?;
-
+    let scan = (limit * 4).clamp(20, 200) as i64;
     let mut out = Vec::new();
-    for (seq, ev_type, raw) in rows {
-        let Ok(payload) = serde_json::from_str::<Value>(&raw) else {
+    for ToolEvent { seq, kind, raw, payload } in store.read_with(|db| recent_tool_events(db, session_id, scan))? {
+        let is_err =
+            kind != "tool.state" || payload["state"] == "failed" || payload.get("error").is_some_and(|e| !e.is_null());
+        if (only_errors && !is_err) || keyword.is_some_and(|kw| !raw.to_ascii_lowercase().contains(kw)) {
             continue;
-        };
-        if ev_type == "tool.state" && payload["state"] == "running" {
-            continue;
-        }
-        let is_err = ev_type != "tool.state"
-            || payload["state"] == "failed"
-            || payload.get("error").is_some_and(|e| !e.is_null());
-        if only_errors && !is_err {
-            continue;
-        }
-        if let Some(kw) = keyword {
-            if !raw.to_ascii_lowercase().contains(kw) {
-                continue;
-            }
         }
         let summary_output =
             payload.get("output").and_then(Value::as_str).map(|s| s.chars().take(1500).collect::<String>());
         out.push(json!({
             "seq": seq,
-            "type": ev_type,
+            "type": kind,
             "tool": payload.get("name"),
             "state": payload.get("state"),
             "error": payload.get("error").or_else(|| payload.get("message_key")),
@@ -211,7 +221,7 @@ pub(super) async fn collect_prefetch_bounded(
     explicit_request: bool,
     recent_turns: Vec<String>,
     slots: Arc<tokio::sync::Semaphore>,
-) -> (Vec<HotFile>, String, Vec<String>, Vec<String>, u64, u64) {
+) -> PrefetchInputs {
     if !features.enable_prefetch || skip {
         return Default::default();
     }
@@ -231,39 +241,31 @@ pub(super) async fn collect_prefetch_bounded(
     .unwrap_or_default()
 }
 
-// Keep both the command header and trailing exception when run_code wraps long output.
-pub(super) fn prefetch_output_excerpt(output: &str) -> String {
-    // Flatten structured run_code results before bounding; truncating serialized JSON
-    // first would leave escaped traceback lines that cannot be parsed as frames.
-    fn flatten(value: &Value, parts: &mut Vec<String>, depth: usize) {
-        if depth > 6 || parts.len() >= 64 {
+/// The first `limit` texts inside a tool result. Results nest JSON in strings (a run_code return, for example), and an
+/// escaped traceback is not readable, so those strings are taken apart as well.
+pub(super) fn json_texts(value: &Value, limit: usize) -> Vec<String> {
+    fn collect(value: &Value, limit: usize, texts: &mut Vec<String>) {
+        if texts.len() >= limit {
             return;
         }
         match value {
-            Value::String(s) => {
-                if let Ok(nested) = serde_json::from_str::<Value>(s) {
-                    flatten(&nested, parts, depth + 1);
-                } else {
-                    parts.push(s.clone());
-                }
-            }
-            Value::Array(a) => {
-                for v in a {
-                    flatten(v, parts, depth + 1);
-                }
-            }
-            Value::Object(o) => {
-                for v in o.values() {
-                    flatten(v, parts, depth + 1);
-                }
-            }
+            Value::String(s) => match serde_json::from_str::<Value>(s) {
+                Ok(nested) => collect(&nested, limit, texts),
+                Err(_) => texts.push(s.clone()),
+            },
+            Value::Array(a) => a.iter().for_each(|v| collect(v, limit, texts)),
+            Value::Object(o) => o.values().for_each(|v| collect(v, limit, texts)),
             _ => {}
         }
     }
-    let mut parts = Vec::new();
-    if let Ok(value) = serde_json::from_str::<Value>(output) {
-        flatten(&value, &mut parts, 0);
-    }
+    let mut texts = Vec::new();
+    collect(value, limit, &mut texts);
+    texts
+}
+
+/// Keeps the head and the end of a long output: the command header and the exception of a traceback.
+pub(super) fn prefetch_output_excerpt(output: &str) -> String {
+    let parts = serde_json::from_str::<Value>(output).map(|value| json_texts(&value, 64)).unwrap_or_default();
     let decoded = if parts.is_empty() { output.to_owned() } else { parts.join("\n") };
     let chars: Vec<char> = decoded.chars().collect();
     if chars.len() <= 8000 {
@@ -287,13 +289,12 @@ pub(super) fn collect_prefetch_context(
     touched_files: &[String],
     explicit_request: bool,
     recent_turns: Vec<String>,
-) -> (Vec<HotFile>, String, Vec<String>, Vec<String>, u64, u64) {
+) -> PrefetchInputs {
     // 并发执行工作区文件扫描（git ls-files / walk）与 SQLite 历史查询，缩短准备耗时。
-    let scan_cap = MAX_PREFETCH_CANDIDATES.saturating_mul(8).max(256);
-    let (tracked, ((ledger_text, db_files, tool_logs), db_ms), scan_ms) = std::thread::scope(|s| {
+    let (tracked, (SessionHistory { notes, files, tool_outputs }, db_ms), scan_ms) = std::thread::scope(|s| {
         let fs_handle = s.spawn(|| {
             let t0 = std::time::Instant::now();
-            let paths = collect_tracked_paths(workspace_root, scan_cap);
+            let paths = collect_tracked_paths(workspace_root);
             (paths, t0.elapsed().as_millis() as u64)
         });
         let db_res = collect_prefetch_db(store, session_id);
@@ -302,23 +303,32 @@ pub(super) fn collect_prefetch_context(
     });
     let hash_start = std::time::Instant::now();
     let mut session_files = touched_files.to_vec();
-    session_files.extend(db_files);
+    session_files.extend(files);
     // Repository paths expand a working set, but cannot create one on their own.
     // Keep the index for explicit lookups and traceback frames on a fresh session.
-    let hot_files =
-        if session_files.is_empty() && !explicit_request && prefetch_stack_seeds(&tool_logs, &tracked).is_empty() {
-            Vec::new()
-        } else {
-            collect_prefetch_candidates_from_tracked(workspace_root, &session_files, tracked, MAX_PREFETCH_CANDIDATES)
-        };
+    let framed = prefetch_stack_seeds(&tool_outputs, &tracked);
+    let hot_files = if session_files.is_empty() && !explicit_request && framed.is_empty() {
+        Vec::new()
+    } else {
+        // The files of a traceback come before the rest of the repository, which is cut off.
+        session_files.extend(framed.into_iter().map(|seed| seed.path));
+        collect_prefetch_candidates_from_tracked(workspace_root, &session_files, tracked, MAX_PREFETCH_CANDIDATES)
+    };
     let fs_ms = scan_ms.saturating_add(hash_start.elapsed().as_millis() as u64);
-    (hot_files, ledger_text, recent_turns, tool_logs, fs_ms, db_ms)
+    PrefetchInputs { hot_files, ledger_and_notes: notes, recent_turns, tool_outputs, fs_ms, db_ms }
 }
 
-fn collect_prefetch_db(store: &Store, session_id: &str) -> ((String, Vec<String>, Vec<String>), u64) {
+#[derive(Default)]
+struct SessionHistory {
+    notes: String,
+    files: Vec<String>,
+    tool_outputs: Vec<String>,
+}
+
+fn collect_prefetch_db(store: &Store, session_id: &str) -> (SessionHistory, u64) {
     let db_start = std::time::Instant::now();
     let sid = session_id.to_owned();
-    let (ledger_text, db_files, tool_logs): (String, Vec<String>, Vec<String>) = store
+    let history = store
         .read_with(move |c| {
             let mut lq = c.prepare(
                 "SELECT kind, content FROM ledger_note WHERE session_id=?1 ORDER BY updated_at_ms DESC LIMIT 8",
@@ -338,59 +348,29 @@ fn collect_prefetch_db(store: &Store, session_id: &str) -> ((String, Vec<String>
             }
             // file_change is workspace-scoped, not session-scoped. The session workset
             // and touched-file snapshot above are the authoritative session candidates.
-            let mut eq = c.prepare(
-                "SELECT seq, type, payload_json FROM event WHERE stream_id=?1 AND type IN ('tool.state', 'error.recorded', 'run.failed') ORDER BY seq DESC LIMIT 16",
-            )?;
-            let mut er = eq.query([&sid])?;
-            let mut tlogs = Vec::new();
-            while let Some(r) = er.next()? {
-                let seq: i64 = r.get(0)?;
-                let etype: String = r.get(1)?;
-                let raw: String = r.get(2)?;
-                if let Ok(payload) = serde_json::from_str::<Value>(&raw) {
-                    if etype == "tool.state" && payload["state"] == "running" {
-                        continue;
-                    }
-                    let tool = payload["name"].as_str().unwrap_or(&etype);
-                    let state = payload["state"].as_str().unwrap_or("");
-                    let err = payload["error"].as_str().or_else(|| payload["message_key"].as_str()).unwrap_or("");
-                    let out = payload["output"].as_str().unwrap_or("");
-                    let excerpt = prefetch_output_excerpt(out);
-                    let line = if err.is_empty() {
-                        format!("[seq {seq} {tool} {state}]\n{excerpt}")
-                    } else {
-                        format!("[seq {seq} {tool} {state} ERROR={err}]\n{excerpt}")
-                    };
-                    tlogs.push(line);
-                }
+            let mut tool_outputs = Vec::new();
+            for ToolEvent { seq, kind, payload, .. } in recent_tool_events(c, &sid, 16)? {
+                let tool = payload["name"].as_str().unwrap_or(&kind);
+                let state = payload["state"].as_str().unwrap_or("");
+                let err = payload["error"].as_str().or_else(|| payload["message_key"].as_str()).unwrap_or("");
+                let excerpt = prefetch_output_excerpt(payload["output"].as_str().unwrap_or(""));
+                tool_outputs.push(if err.is_empty() {
+                    format!("[seq {seq} {tool} {state}]\n{excerpt}")
+                } else {
+                    format!("[seq {seq} {tool} {state} ERROR={err}]\n{excerpt}")
+                });
             }
-            tlogs.reverse();
-            Ok((notes.join("\n"), files, tlogs))
+            tool_outputs.reverse();
+            Ok(SessionHistory { notes: notes.join("\n"), files, tool_outputs })
         })
         .unwrap_or_else(|error| {
             eprintln!("prefetch goes on without the notes and logs of session {session_id}: {error}");
             Default::default()
         });
-    let db_ms = db_start.elapsed().as_millis() as u64;
-    ((ledger_text, db_files, tool_logs), db_ms)
+    (history, db_start.elapsed().as_millis() as u64)
 }
 
-/// 回合结束写入预取效果事件；本回合没有注入切片时不写。
-/// Write the prefetch outcome event at turn end; never write when nothing was injected.
-#[allow(dead_code)]
-pub(super) fn write_prefetch_outcome(
-    dispatcher: &Dispatcher,
-    stream_id: &str,
-    input_id: &str,
-    run_id: &str,
-    status: &str,
-    slices: &[harness_types::PrefetchedSlice],
-    reads: &[crate::prefetch_outcome::ObservedRead],
-    signals: crate::prefetch_outcome::TurnSignals<'_>,
-) {
-    write_prefetch_outcome_with_meta(dispatcher, stream_id, input_id, run_id, status, slices, reads, signals, None);
-}
-
+/// Writes the prefetch outcome event at the end of a turn. A turn that got nothing injected has none.
 pub(super) fn write_prefetch_outcome_with_meta(
     dispatcher: &Dispatcher,
     stream_id: &str,

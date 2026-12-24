@@ -1,3 +1,6 @@
+import { errorText } from "./lib/errors.ts";
+import { omitKey } from "./record.ts";
+
 export interface McpServerConfig {
   enabled: boolean;
   command: string;
@@ -103,9 +106,7 @@ export function upsertMcpServer(config: McpConfig, name: string, server: McpServ
 }
 
 export function removeMcpServer(config: McpConfig, name: string): McpConfig {
-  const next = { ...config.servers };
-  delete next[name];
-  return { servers: next };
+  return { servers: omitKey(config.servers, name) };
 }
 
 export function parseCommaList(raw: string): string[] {
@@ -167,7 +168,7 @@ export function validateAndBuildMcpConfig(
       try {
         args = parseArgsText(raw.args);
       } catch (err) {
-        return { ok: false, error: `${name} 参数无效：${err instanceof Error ? err.message : String(err)}` };
+        return { ok: false, error: `${name} 参数无效：${errorText(err)}` };
       }
     }
     let env = srv.env;
@@ -175,7 +176,7 @@ export function validateAndBuildMcpConfig(
       try {
         env = parseEnvJson(raw.env);
       } catch (err) {
-        return { ok: false, error: `${name} 环境变量无效：${err instanceof Error ? err.message : String(err)}` };
+        return { ok: false, error: `${name} 环境变量无效：${errorText(err)}` };
       }
     }
     nextServers[name] = { ...srv, command, args, env };

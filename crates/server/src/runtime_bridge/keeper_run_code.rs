@@ -6,12 +6,12 @@ use harness_tools::{
     exec::keeper::{KeeperBash, Silence},
     jobs::{JobExecution, KeeperRunCodeJob},
     run_code::{decode_exec_result, encode_tools_error_info, resolve_runner_script, RunCodeConfig, RunCodeExecOutcome},
-    BashOptions, BashShell,
+    BashOptions,
 };
 use harness_types::JobId;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
-use tool_dispatch::RunCodeWorkerResult;
+use tool_dispatch::{RunCodeWorkerResult, Script, ScriptRun, ToolCall};
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Config {
@@ -255,37 +255,30 @@ impl SessionToolRunner {
         &self,
         processes: Arc<dyn KeeperProcesses>,
         job: &crate::agy_mcp::jobs::RunningJob,
-        call: CallId,
-        code: String,
-        timeout_ms: Option<u64>,
-        cancel: CancellationToken,
-        features: HarnessFeatures,
-        policy: String,
-        output_cap: usize,
-        squash: bool,
-        hint: Option<harness_runtime::SoftGateHint>,
+        call: &ToolCall,
+        script: Script,
     ) -> ToolExecResult {
         let cfg = Config {
             job: self.jobs.keeper_run_code_identity(&job.id).expect("managed run_code job"),
-            features,
-            policy,
-            output_cap,
-            squash,
-            hint,
-            timeout_ms: timeout_ms.unwrap_or(30_000),
+            features: call.features.clone(),
+            policy: call.policy.clone(),
+            output_cap: script.output_cap,
+            squash: script.squash,
+            hint: script.hint,
+            timeout_ms: script.timeout_ms.unwrap_or(tool_dispatch::default_timeout().as_millis() as u64),
             lease_ready: None,
         };
         let runner = self.clone();
         let output = job.progress.clone();
         let execution = job.execution.clone();
-        let job_cancel = cancel.clone();
+        let job_cancel = call.cancel.clone();
         let tokio = tokio::runtime::Handle::current();
         let work_cfg = cfg.clone();
         let joined = tokio::task::spawn_blocking(move || {
             runner.run_keeper_program(
                 processes.as_ref(),
                 &work_cfg,
-                Start::New(code, execution),
+                Start::New(script.code, execution),
                 job_cancel,
                 output,
                 tokio,
@@ -299,7 +292,7 @@ impl SessionToolRunner {
         if result_is_timeout(&joined) {
             *job.exec_status.lock().unwrap() = Some((harness_tools::ExecStatus::TimedOut, None));
         }
-        self.finish_run_code_tool(call, cfg.output_cap, cfg.squash, cfg.features, cfg.hint, joined)
+        self.finish_run_code_tool(&call.id, cfg.output_cap, cfg.squash, &cfg.features, cfg.hint, joined)
     }
 
     pub(super) async fn adopt_keeper_run_code(
@@ -357,10 +350,10 @@ impl SessionToolRunner {
             }
             let timed_out = result_is_timeout(&joined);
             let result = runner.finish_run_code_tool(
-                cfg.job.call_id,
+                &cfg.job.call_id,
                 cfg.output_cap,
                 cfg.squash,
-                cfg.features,
+                &cfg.features,
                 cfg.hint,
                 joined,
             );
@@ -460,7 +453,7 @@ impl SessionToolRunner {
                 managed_timeout_ms: Some(cfg.timeout_ms),
                 images: saved.images,
                 session_id: self.session_id.clone(),
-                permission_session: self.api_parent_id.clone().unwrap_or_else(|| self.session_id.clone()),
+                permission_session: self.permission_session().to_owned(),
                 call_id: cfg.job.call_id.to_string(),
                 policy: self.policy_id.clone(),
                 job_execution: execution,
@@ -500,20 +493,16 @@ impl SessionToolRunner {
             let root = host.gateway.lock().unwrap().workspace_root().to_owned();
             host.h_summary.add_shell_json_diagnostics(&root, &mut report);
             let mut hot_files = host.h_summary.take_hot_files();
-            for change in &report.changes {
-                if !change.is_unchanged() {
-                    run_code_host::upsert_hot_file_in_batch(&mut hot_files, &change.path, &change.after_rev_short);
-                }
-            }
-            Ok((
-                exec_res,
+            run_code_host::add_changed_files(&mut hot_files, &report);
+            Ok(ScriptRun {
+                outcome: exec_res,
                 report,
-                host.tracked_op_succeeded,
-                host.slump_outcomes,
-                host.images,
-                host.h_summary,
+                tracked_op_succeeded: host.tracked_op_succeeded,
+                slump_outcomes: host.slump_outcomes,
+                images: host.images,
+                h_summary: host.h_summary,
                 hot_files,
-            ))
+            })
         })();
         watchdog.abort();
         if matches!(self.keeper_run_code.states.lock().unwrap().remove(id), Some(Program::Detached)) {
@@ -532,9 +521,9 @@ enum Start {
 
 fn result_is_timeout(joined: &RunCodeWorkerResult) -> bool {
     match joined {
-        Ok((Ok(outcome), ..)) => outcome.error.as_ref().is_some_and(|e| e.code == "TIMEOUT"),
-        Ok((Err(ToolsError::RunCode { code, .. }), ..)) | Err(ToolsError::RunCode { code, .. }) => code == "TIMEOUT",
-        _ => false,
+        Ok(run) => tool_dispatch::timed_out(&run.outcome),
+        Err(ToolsError::RunCode { code, .. }) => code == "TIMEOUT",
+        Err(_) => false,
     }
 }
 
@@ -810,17 +799,7 @@ impl KeeperCallback<'_> {
         args: Value,
         inner: &CancelToken,
     ) -> std::result::Result<Value, ToolsError> {
-        #[derive(Deserialize)]
-        struct Args {
-            cmd: String,
-            cwd: Option<String>,
-            timeout_ms: Option<u64>,
-            #[serde(default)]
-            shell: BashShell,
-            #[serde(default)]
-            pipefail: bool,
-        }
-        let a: Args = serde_json::from_value(args)?;
+        let a = harness_tools::BashCall::parse(&args)?;
         stopped(self.cancel, self.guest)?;
         let (root, write, background) = {
             let gw = host.gateway.lock().unwrap();

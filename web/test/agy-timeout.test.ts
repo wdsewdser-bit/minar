@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { zhOnly } from "../src/prefs.ts";
-import { explainError } from "../src/providerCore.ts";
+import { explainError } from "../src/lib/errors.ts";
 
 test("quota exhaustion takes precedence over a transport error and preserves the reset time", () => {
   const claude = "You've hit your 5-hour limit · resets 4:20am (Asia/Singapore) · out of usage credits";
@@ -10,7 +9,7 @@ test("quota exhaustion takes precedence over a transport error and preserves the
     "rate limited (retry_after_ms=None): " + claude,
     'rate limited (retry_after_ms=Some(1000)): HTTP 429 rate limited: {"message":"Quota exceeded; resets at 16:30 UTC"}',
   ]) {
-    const summary = zhOnly(explainError(reason));
+    const summary = explainError(reason);
     assert.match(summary, /额度已用尽/);
     assert.doesNotMatch(summary, /连接中断/);
     assert.ok(
@@ -26,11 +25,11 @@ test("canonical overload and billing codes precede generic limits and network di
     'rate limited: API Error: 429 {"type":"overloaded_error"}',
     "transport error: HTTP 529 overloaded",
   ]) {
-    const summary = zhOnly(explainError(reason));
+    const summary = explainError(reason);
     assert.match(summary, /供应商暂时过载/);
     assert.doesNotMatch(summary, /额度|限流|连接中断/);
   }
-  const billing = zhOnly(explainError('rate limited: HTTP 429 {"code":"insufficient_quota"}'));
+  const billing = explainError('rate limited: HTTP 429 {"code":"insufficient_quota"}');
   assert.match(billing, /余额不足.*计费上限/);
   assert.doesNotMatch(billing, /等待额度恢复|连接中断/);
 });

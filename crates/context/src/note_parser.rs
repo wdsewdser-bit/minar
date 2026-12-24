@@ -61,6 +61,11 @@ fn extract_notes_internal(
         return NoteExtractionResult { notes: Vec::new(), diagnostics: Vec::new(), cleaned_text: text };
     }
 
+    // Most replies hold no note; skip the Markdown parse for them.
+    if !text.contains("<note") {
+        return NoteExtractionResult { notes: Vec::new(), diagnostics: Vec::new(), cleaned_text: text };
+    }
+
     let mut mask_text = text.clone();
     let mut masks = compute_code_masks(&mask_text);
     let mut notes = Vec::new();
@@ -442,15 +447,15 @@ fn strip_ranges(text: &str, ranges: &[(usize, usize)]) -> String {
     out.trim().to_string()
 }
 
-/// 窗口内历史 thinking 安全摘除（SPEC 4.3）：剥离 `Block::Reasoning` 后清空失效的 `canonical_bytes_ref`，并移除空消息。
-/// Strip assistant reasoning before the latest real user input, or throughout the request when the protocol allows it.
+/// Remove assistant reasoning before the latest real user input, or everywhere when the protocol allows it.
+/// Messages that hold nothing else are dropped.
 pub fn strip_historical_thinking(
-    messages: &[Message],
+    messages: &mut Vec<Message>,
     features: &HarnessFeatures,
     capabilities: &RequestCapabilities,
-) -> Vec<Message> {
+) {
     if !features.enable_rationale || !capabilities.can_strip_thinking_in_window {
-        return messages.to_vec();
+        return;
     }
 
     let strip_end = if capabilities.can_strip_thinking_mid_tool_loop {
@@ -458,22 +463,16 @@ pub fn strip_historical_thinking(
     } else {
         Message::active_user_turn_start(messages)
     };
-    messages
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, msg)| {
-            if idx >= strip_end || msg.role != Role::Assistant {
-                return Some(msg.clone());
-            }
-            let mut cloned = msg.clone();
-            strip_thinking_from_message(&mut cloned);
-            if cloned.blocks.is_empty() {
-                None
-            } else {
-                Some(cloned)
-            }
-        })
-        .collect()
+    let mut index = 0;
+    messages.retain_mut(|msg| {
+        let historical = index < strip_end;
+        index += 1;
+        if !historical || msg.role != Role::Assistant {
+            return true;
+        }
+        strip_thinking_from_message(msg);
+        !msg.blocks.is_empty()
+    });
 }
 
 /// 剥离消息中的思考块与思考类 native_items（保留 token_usage / actual_model / request_backend 等元数据及工具调用）。

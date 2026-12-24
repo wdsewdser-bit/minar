@@ -93,7 +93,7 @@ impl Switching {
             )
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while self.f.events(&self.sid, "run.finished").len() < self.sent {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }

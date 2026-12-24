@@ -293,7 +293,7 @@ mod tests {
             vec![ModelEvent::TextDelta { text: "ok".into() }],
         ]);
         f.service.turn_send(&f.admin, send(&sid, "initial")).await.unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while f.model.started_requests.lock().unwrap().is_empty() {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }

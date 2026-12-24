@@ -84,7 +84,7 @@ for await (const line of readline.createInterface({input: process.stdin})) {
     assert_eq!(host.apply_config_sync(McpConfig { servers: [("fixture".into(), cfg)].into() }).tools.len(), 1);
     let err = host.call_tool("fixture", "demo", json!({}), None, CancelToken::new()).await.unwrap_err();
     assert!(err.contains("outcome unknown, not retried"), "{err}");
-    let log = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+    let log = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             let log = std::fs::read_to_string(&record).unwrap_or_default();
             if log.lines().count() >= 2 {

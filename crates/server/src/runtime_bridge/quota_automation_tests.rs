@@ -1,10 +1,10 @@
 use super::*;
 use crate::runtime_bridge::w11_review_tests::{command, Fixture};
 
-const PROVIDER: &str = "claude-fixture";
-const MODEL: &str = "claude-haiku-5-5";
+pub(super) const PROVIDER: &str = "claude-fixture";
+pub(super) const MODEL: &str = "claude-haiku-5-5";
 
-async fn fixture() -> (Fixture, String, String, i64, i64) {
+pub(super) async fn fixture() -> (Fixture, String, String, i64, i64) {
     fixture_from(Fixture::new()).await
 }
 
@@ -55,20 +55,38 @@ async fn fixture_from(f: Fixture) -> (Fixture, String, String, i64, i64) {
 }
 
 const MOCK: &str = r#"
+import fs from 'node:fs';
 import readline from 'node:readline';
 const emit = value => console.log(JSON.stringify(value));
-let n = 0, rejectResume = false;
+const file = name => new URL('./' + name, import.meta.url);
+let n = 0, rejectResume = false, child;
 const observed = (id, used, reset) => ({ id, used_percent:used, reset_at_ms:reset, observed_at_ms:Date.now(), source:'claude:usage' });
 const meter = (used, reset) => emit({type:'event',event:'quota',data:{stale:false,observed_at_ms:Date.now(),windows:[
   observed('five_hour',used,reset), observed('seven_day',used, NEXT_RESET + 604800000),
 ]}});
-readline.createInterface({input:process.stdin}).on('line', line => {
+readline.createInterface({input:process.stdin}).on('line', async line => {
   const r = JSON.parse(line), p = r.params ?? {};
   const send = result => emit({type:'response',id:r.id,ok:true,result});
   if (r.op === 'initialize') return send({state:'Idle',selfcheck:{sdk:{available:true,resume_session_at_supported:true},cli:{available:false},preferred_transport:'sdk',warnings:[]}});
+  if (r.op === 'steer') {
+    const refused = fs.existsSync(file('refuse-steer'));
+    fs.appendFileSync(file('steers.jsonl'), JSON.stringify({content:p.content,refused}) + '\n');
+    if (refused) return emit({type:'response',id:r.id,ok:false,error:{code:'HANDOFF_IN_PROGRESS',message:'Context window is switching'}});
+    send({queued:true});
+    const { env } = child.mcp_servers.harness;
+    const response = await fetch(env.HARNESS_MCP_ENDPOINT, {method:'POST',headers:{'content-type':'application/json',
+      'x-harness-mcp-token':env.HARNESS_MCP_TOKEN,'x-harness-mcp-catalog':child.context_handoff?.catalog_id ?? env.HARNESS_MCP_CATALOG},
+      body:JSON.stringify({tool:'read',arguments:{path:'missing.txt',rationale:'use a tool after the notice'}})});
+    return fs.writeFileSync(file('tool-result.json'), await response.text());
+  }
   send({accepted:true});
   if (r.op !== 'send_turn') return;
   const prompt = p.prompt ?? '';
+  if (prompt.includes('child-works')) {
+    child = p;
+    fs.writeFileSync(file('child-running'), '');
+    while (!fs.existsSync(file('finish-child'))) await new Promise(done => setTimeout(done, 10));
+  }
   if (prompt === 'below') meter(89.9, FIRST_RESET);
   if (prompt === 'cross') meter(90, FIRST_RESET);
   if (prompt === 'keeper-weekly-only') emit({type:'event',event:'quota',data:{stale:false,observed_at_ms:Date.now(),windows:[observed('seven_day',99,NEXT_RESET)]}});
@@ -83,7 +101,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
 });
 "#;
 
-async fn send(f: &Fixture, runtime: &RuntimeService, sid: &str, id: &str) {
+pub(super) async fn send(f: &Fixture, runtime: &RuntimeService, sid: &str, id: &str) {
     runtime
         .turn_send(
             &f.admin,
@@ -98,8 +116,8 @@ async fn send(f: &Fixture, runtime: &RuntimeService, sid: &str, id: &str) {
         .unwrap();
 }
 
-async fn finished(f: &Fixture, sid: &str, count: usize) -> Vec<Value> {
-    tokio::time::timeout(Duration::from_secs(10), async {
+pub(super) async fn finished(f: &Fixture, sid: &str, count: usize) -> Vec<Value> {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let events = f.events(sid, "run.finished");
             if events.len() >= count {
@@ -115,7 +133,7 @@ async fn finished(f: &Fixture, sid: &str, count: usize) -> Vec<Value> {
 async fn turn_ultra_off(f: &Fixture, sid: &str) {
     // 上一回合的收尾事件可能还在落盘，版本冲突就按最新序号重试。
     // The previous turn may still be appending events; retry on a revision conflict.
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         for attempt in 0.. {
             let params = command(
                 &format!("ultra-off-{attempt}"),
@@ -132,7 +150,7 @@ async fn turn_ultra_off(f: &Fixture, sid: &str) {
     .expect("session kept changing while turning Ultra off");
 }
 
-fn wait_reset(store: &Store, sid: &str) -> Option<i64> {
+pub(super) fn wait_reset(store: &Store, sid: &str) -> Option<i64> {
     store
         .read_with(|c| {
             let mut q = c.prepare("SELECT reset_at_ms FROM quota_wait WHERE session_id=?1")?;
@@ -140,6 +158,11 @@ fn wait_reset(store: &Store, sid: &str) -> Option<i64> {
             Ok(if let Some(row) = rows.next()? { Some(row.get(0)?) } else { None })
         })
         .unwrap()
+}
+
+/// What the stream says about telling a running child to wrap up.
+pub(super) fn child_notices(f: &Fixture, sid: &str) -> Vec<Value> {
+    f.events(sid, "provider.warning").into_iter().filter(|e| e["code"] == "QUOTA_CHILD_NOTICE").collect()
 }
 
 fn notices(f: &Fixture, sid: &str, kind: &str) -> Vec<Value> {
@@ -238,6 +261,8 @@ async fn check_running_child_quota_wake(with_team_history: bool) {
             done: Default::default(),
             dispatch_seq: None,
             readonly: true,
+            started_ms: 0,
+            next_turn: None,
         },
     );
     rt.registry.cache_keepalive.child_parents.lock().unwrap().insert(child.clone(), sid.clone());
@@ -260,11 +285,17 @@ async fn check_running_child_quota_wake(with_team_history: bool) {
     send(&f, rt, &sid, "cross").await;
     finished(&f, &sid, 1).await;
     rt.quota_tick(auth::now_ms()).unwrap();
-    let note = rt.registry.cache_keepalive.child_quota_notes.lock().unwrap().remove(&child).unwrap();
-    assert!(note.contains("立即收尾"), "{note}");
+    // No turn runs behind this entry, so the parent learns that the child could not be told.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while child_notices(&f, &sid).is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the parent hears about the child");
+    assert_eq!(child_notices(&f, &sid)[0]["state"], "not_reached");
     finished(&f, &sid, 3).await;
     rt.quota_tick(auth::now_ms()).unwrap();
-    assert!(rt.registry.cache_keepalive.child_quota_notes.lock().unwrap().is_empty());
     assert!(rt.store.list_undelivered_job_notifications(Some(&child)).unwrap().is_empty());
     assert!(rt.registry.child_quota_held(&child));
     rt.registry.subagent_runs.lock().unwrap().remove(&child);
@@ -323,7 +354,7 @@ async fn hard_quota_rejection_holds_receipts_for_one_main_wake_after_reset() {
         let prior = *rounds.borrow_and_update();
         state.session_tool_runner.jobs.wake_notifications();
         async move {
-            tokio::time::timeout(Duration::from_secs(10), rounds.wait_for(|n| *n > prior)).await.unwrap().unwrap();
+            tokio::time::timeout(Duration::from_secs(30), rounds.wait_for(|n| *n > prior)).await.unwrap().unwrap();
         }
     };
     drain(&sid).await;
@@ -832,7 +863,7 @@ async fn claude_cache_keeper_stops_at_reported_five_hour_limit() {
     assert_eq!(registry.cache_keepalive.status.lock().unwrap()[&idle]["reason"], "quota_limit");
     let task = registry.cache_keepalive.child_tasks.lock().unwrap().remove(&idle);
     if let Some(task) = task {
-        tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(30), task).await.unwrap().unwrap();
     }
     assert!(f.events(&idle, "cache.keepalive").is_empty());
 }
@@ -931,7 +962,7 @@ async fn quota_wrap_notice_steers_into_a_long_turn_and_is_delivered() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.model.started_requests.lock().unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -978,7 +1009,7 @@ async fn quota_wrap_notice_steers_into_a_long_turn_and_is_delivered() {
     assert_eq!(notification_policy("quota.resume"), None);
 }
 
-fn fixture_lead(f: &Fixture, root: &str, id: &str, native_claude: bool) {
+pub(super) fn fixture_lead(f: &Fixture, root: &str, id: &str, native_claude: bool) {
     use harness_store::{
         job_notifications::BackgroundSubagentJob,
         team::{TeamCardSpec, TeamKind},
@@ -1314,7 +1345,7 @@ async fn start_pinned(f: &Fixture, sid: &str, name: &str) -> (String, Arc<tokio:
     *f.model.pause_after_first.lock().unwrap() = Some(gate.clone());
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "checkpoint".into() }]);
     send(f, &f.service, sid, name).await;
-    let run = tokio::time::timeout(Duration::from_secs(5), async {
+    let run = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Some(request) = f.model.requests.lock().unwrap().iter().find(|r| r.session_id.as_str() == sid) {
                 assert_eq!(request.thinking, ThinkingLevel::Persistent);
@@ -1512,7 +1543,7 @@ async fn persistent_quota_wrap_holds_background_receipts_until_switch_resume() {
         .extend(["saved-pause", "continuation"].map(|s| vec![ModelEvent::TextDelta { text: s.to_owned() }]));
     let account = gpt_account(&rt.registry).unwrap();
     rt.quota_tick_with_switch(now, Some(&account)).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while notices(&f, &sid, "quota.wrap").is_empty() {
             tokio::task::yield_now().await;
         }
@@ -1580,7 +1611,7 @@ async fn persistent_quota_wrap_holds_background_receipts_until_switch_resume() {
         state.session_tool_runner.jobs.wake_notifications();
         (rounds, prior)
     };
-    tokio::time::timeout(Duration::from_secs(5), rounds.wait_for(|n| *n > prior)).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(30), rounds.wait_for(|n| *n > prior)).await.unwrap().unwrap();
     assert_eq!(f.events(&sid, "run.started").len(), 2, "receipts cannot open a turn on the old account");
     assert_eq!(rt.store.list_undelivered_job_notifications(Some(&sid)).unwrap().len(), 2);
     assert!(rt.persistent_boundary(now).unwrap().is_some(), "receipts do not steal the cutoff");

@@ -1,3 +1,6 @@
+/// Only a hang takes this long: on a loaded machine the first reply can take more than 20 s.
+const TUI_WAIT: Duration = Duration::from_secs(60);
+
 // Same TUI controller and renderer as the interactive binary, connected to a real temporary serve.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tui_real_serve_bidirectional_browser_flow() {
@@ -32,7 +35,7 @@ async fn tui_real_serve_bidirectional_browser_flow() {
     ))
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(TUI_WAIT, async {
         loop {
             tui.receive().await.unwrap();
             if tui.state.current().is_some_and(|s| {
@@ -76,7 +79,7 @@ async fn tui_real_serve_bidirectional_browser_flow() {
     assert!(text.contains("model: cli-mock"));
     println!("TUI real serve snapshot:\n{text}");
     web.send(&id, "APPROVE_TEST").await;
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(TUI_WAIT, async {
         while tui.state.current().unwrap().approvals.is_empty() {
             tui.receive().await.unwrap();
         }
@@ -93,7 +96,7 @@ async fn tui_real_serve_bidirectional_browser_flow() {
     tui.approve("once").await.unwrap();
     let resolved = web.until("event", Some("permission.resolved")).await;
     assert_eq!(resolved["params"]["data"]["decision"], "once");
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(TUI_WAIT, async {
         loop {
             tui.receive().await.unwrap();
             if tui.state.current().unwrap().approvals.is_empty()
@@ -107,7 +110,7 @@ async fn tui_real_serve_bidirectional_browser_flow() {
     .unwrap();
     assert!(f.dir.path().join("approved.txt").is_file());
     web.send(&id, "APPROVE_TEST AGAIN").await;
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(TUI_WAIT, async {
         while tui.state.current().unwrap().approvals.is_empty() {
             tui.receive().await.unwrap();
         }
@@ -128,7 +131,7 @@ async fn tui_real_serve_bidirectional_browser_flow() {
         json!({"permission_id":approval["permission_id"],"decision":"reject"}),
     )
     .await;
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(TUI_WAIT, async {
         loop {
             tui.receive().await.unwrap();
             if tui.state.current().unwrap().approvals.is_empty()
@@ -142,7 +145,7 @@ async fn tui_real_serve_bidirectional_browser_flow() {
     .unwrap();
     // Key handling uses the same Ctrl+C path in raw-mode Windows Terminal.
     web.send(&id, "SLOW_TEST").await;
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(TUI_WAIT, async {
         loop {
             tui.receive().await.unwrap();
             if tui.state.current().unwrap().run.is_some() {
@@ -160,7 +163,7 @@ async fn tui_real_serve_bidirectional_browser_flow() {
         ))
         .await
         .unwrap());
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(TUI_WAIT, async {
         loop {
             tui.receive().await.unwrap();
             let session = tui.state.current().unwrap();
@@ -195,7 +198,7 @@ async fn tui_real_serve_bidirectional_browser_flow() {
             json!({"workspace_path":f.dir.path(),"title":"web created"}),
         )
         .await;
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(TUI_WAIT, async {
         loop {
             tui.receive().await.unwrap();
             tui.tick().await.unwrap();

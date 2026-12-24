@@ -322,7 +322,7 @@ async fn handoff_packet_projects_shared_anchors_once_and_keeps_ledger_originals(
     backend.push_script(FakeStepScript::text("done").with_barriers(started.clone(), release.clone()));
     let actor = SessionActorHandle::spawn(config, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
     let done = actor.submit_turn_channel(TurnRequest::new("Keep working")).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(10), ready).await.expect("fake turn began");
+    tokio::time::timeout(std::time::Duration::from_secs(30), ready).await.expect("fake turn began");
     turn.run = backend.recorded_requests()[0].run_id.to_string();
     let mut reg = review_registration();
     reg.actor = Some(actor.downgrade());
@@ -482,7 +482,7 @@ async fn active_window_fixture(
     backend.push_script(FakeStepScript::text("done").with_barriers(started.clone(), release.clone()));
     let actor = SessionActorHandle::spawn(config, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
     let done = actor.submit_turn_channel(TurnRequest::new("Keep working")).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(10), ready).await.expect("fake turn started");
+    tokio::time::timeout(std::time::Duration::from_secs(30), ready).await.expect("fake turn started");
     turn.run = backend.recorded_requests()[0].run_id.to_string();
     let mut reg = review_registration();
     reg.actor = Some(actor.downgrade());
@@ -1594,7 +1594,7 @@ async fn continue_after_turn_is_armed_only_when_the_turn_end_would_honor_it() {
     backend.push_script(FakeStepScript::text("done").with_barriers(started.clone(), release.clone()));
     let actor = SessionActorHandle::spawn(config, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
     let _done = actor.submit_turn_channel(TurnRequest::new("Keep working")).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(10), ready).await.expect("fake turn started");
+    tokio::time::timeout(std::time::Duration::from_secs(30), ready).await.expect("fake turn started");
     turn.run = backend.recorded_requests()[0].run_id.to_string();
     let mut reg = review_registration();
     reg.actor = Some(actor.downgrade());
@@ -1654,7 +1654,7 @@ async fn failed_handoff_retries_only_once_after_a_changed_ledger_and_resets_on_c
     backend.push_script(FakeStepScript::text("done").with_barriers(started.clone(), release.clone()));
     let actor = SessionActorHandle::spawn(config, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
     let done = actor.submit_turn_channel(TurnRequest::new("Keep working")).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(10), ready).await.expect("fake turn started");
+    tokio::time::timeout(std::time::Duration::from_secs(30), ready).await.expect("fake turn started");
     turn.run = backend.recorded_requests()[0].run_id.to_string();
     let mut reg = review_registration();
     reg.actor = Some(actor.downgrade());

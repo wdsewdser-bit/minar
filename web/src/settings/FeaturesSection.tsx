@@ -1,6 +1,9 @@
 import { createMemo, For, Show } from "solid-js";
 import { CacheKeepaliveSettings, type createKeepaliveDraft } from "../CacheKeepaliveSettings.tsx";
-import { parseOutputLimitInput } from "../outputLimitCore.ts";
+import { LoadError } from "../components/LoadError.tsx";
+import { NumberField } from "../components/NumberField.tsx";
+import { SettingsCard, SettingsRow } from "../components/SettingsCard.tsx";
+import { parseContextWindowInput, parseOutputLimitInput } from "../lib/format/tokens.ts";
 import {
   detectPreset,
   FEATURE_CATEGORIES,
@@ -9,7 +12,6 @@ import {
   type FeatureFlagMeta,
   validateHandoffThresholds,
 } from "../settingsCore.ts";
-import { parseContextWindowInput } from "../turnCore.ts";
 import type { FeaturePreset, HarnessFeatures } from "../types.ts";
 import { Select, Toggle } from "../ui.tsx";
 
@@ -43,7 +45,6 @@ export interface FeaturesSectionProps {
   onRetrySessionFlags: () => void;
   keepalive?: ReturnType<typeof createKeepaliveDraft>;
   hasCacheKeepalive: boolean;
-  onSave: () => void;
 }
 
 function matchesQuery(q: string, ...fields: Array<string | undefined>): boolean {
@@ -102,26 +103,29 @@ export function FeaturesSection(props: FeaturesSectionProps) {
   const renderFlagRow = (flag: FeatureFlagMeta) => {
     const tier2Blocked = () => flag.key === "enable_tier2_preflight" && !props.features.enable_silent_preflight;
     return (
-      <div class="row">
-        <div class="row-l">
-          <div class="sv2-row-title">
+      <SettingsRow
+        title={
+          <span class="sv2-row-title">
             <span>{flag.zh}</span>
             <Show when={flag.group === "experimental"}>
               <span class="micro-badge">实验</span>
             </Show>
-          </div>
-          <div class="row-d">{flag.descZh}</div>
+          </span>
+        }
+        desc={flag.descZh}
+        note={
           <Show when={tier2Blocked()}>
             <div class="row-d warn-text">需先开启上方的「文件写入静默语法预检」才会生效。</div>
           </Show>
-        </div>
+        }
+      >
         <Toggle
           label={flag.zh}
           disabled={props.featuresUnavailable}
           checked={Boolean(props.features[flag.key])}
           onChange={(v) => props.onPatchFeatures({ [flag.key]: v })}
         />
-      </div>
+      </SettingsRow>
     );
   };
 
@@ -145,20 +149,13 @@ export function FeaturesSection(props: FeaturesSectionProps) {
           showImageTtl()
         }
       >
-        <section class="sv2-card">
-          <div class="sv2-card-head">
-            <div>
-              <h3 class="sv2-card-title">上下文与换窗</h3>
-              <p class="sv2-card-sub">管理上下文窗口上限、自动换窗阈值、图片跨窗留存与历史压缩。</p>
-            </div>
-          </div>
+        <SettingsCard title="上下文与换窗" sub="管理上下文窗口上限、自动换窗阈值、图片跨窗留存与历史压缩。">
           <div class="sv2-card-body">
             <Show when={showGlobalWindow()}>
-              <div class="row">
-                <div class="row-l">
-                  <div>全局默认上下文上限</div>
-                  <div class="row-d">未单独配置供应商或模型上限时的兜底值（支持 k 后缀，留空恢复 256k）。</div>
-                </div>
+              <SettingsRow
+                title="全局默认上下文上限"
+                desc="未单独配置供应商或模型上限时的兜底值（支持 k 后缀，留空恢复 256k）。"
+              >
                 <div class="settings-window">
                   <input
                     class="ctx-win-input"
@@ -179,15 +176,14 @@ export function FeaturesSection(props: FeaturesSectionProps) {
                     </div>
                   </Show>
                 </div>
-              </div>
+              </SettingsRow>
             </Show>
 
             <Show when={showGlobalOutput()}>
-              <div class="row">
-                <div class="row-l">
-                  <div>全局默认最大输出上限</div>
-                  <div class="row-d">模型未声明输出上限时的单次回复上限（支持 k 后缀，留空恢复系统默认）。</div>
-                </div>
+              <SettingsRow
+                title="全局默认最大输出上限"
+                desc="模型未声明输出上限时的单次回复上限（支持 k 后缀，留空恢复系统默认）。"
+              >
                 <div class="settings-window">
                   <input
                     class="ctx-win-input"
@@ -208,17 +204,14 @@ export function FeaturesSection(props: FeaturesSectionProps) {
                     </div>
                   </Show>
                 </div>
-              </div>
+              </SettingsRow>
             </Show>
 
             <Show when={showHandoffThresholds()}>
-              <div class="row">
-                <div class="row-l">
-                  <div>换窗软提醒阈值（%）</div>
-                  <div class="row-d">
-                    上下文用量达到该比例时在回合间隙提示准备换窗（10–95）。留空按通道自动：Claude 75%，其他通道 65%。
-                  </div>
-                </div>
+              <SettingsRow
+                title="换窗软提醒阈值（%）"
+                desc="上下文用量达到该比例时在回合间隙提示准备换窗（10–95）。留空按通道自动：Claude 75%，其他通道 65%。"
+              >
                 <div class="sv2-num-inline">
                   <input
                     class="num"
@@ -247,15 +240,12 @@ export function FeaturesSection(props: FeaturesSectionProps) {
                     </button>
                   </Show>
                 </div>
-              </div>
+              </SettingsRow>
 
-              <div class="row">
-                <div class="row-l">
-                  <div>自动换窗阈值（%）</div>
-                  <div class="row-d">
-                    上下文用量达到该比例时要求补账并触发换窗（15–99，须高于软提醒阈值）。留空按通道自动：Claude
-                    90%，其他通道 75%。
-                  </div>
+              <SettingsRow
+                title="自动换窗阈值（%）"
+                desc="上下文用量达到该比例时要求补账并触发换窗（15–99，须高于软提醒阈值）。留空按通道自动：Claude 90%，其他通道 75%。"
+                note={
                   <Show when={handoffError()}>
                     {(err) => (
                       <div class="inline-alert" role="alert">
@@ -263,7 +253,8 @@ export function FeaturesSection(props: FeaturesSectionProps) {
                       </div>
                     )}
                   </Show>
-                </div>
+                }
+              >
                 <div class="sv2-num-inline">
                   <input
                     class="num"
@@ -290,60 +281,39 @@ export function FeaturesSection(props: FeaturesSectionProps) {
                     </button>
                   </Show>
                 </div>
-              </div>
+              </SettingsRow>
             </Show>
 
             <Show when={showImageTtl()}>
-              <div class="row">
-                <div class="row-l">
-                  <div>历史图片跨窗留存轮数</div>
-                  <div class="row-d">
-                    非钉住图片在换窗与历史压缩时最多保留的最近用户轮数（默认 3，0
-                    表示换窗时全部折叠）；不会修改活跃窗口前缀以保护 KV-Cache。
-                  </div>
-                </div>
-                <input
-                  class="num"
-                  type="number"
-                  min="0"
-                  max="50"
-                  step="1"
-                  aria-label="历史图片跨窗留存轮数"
+              <SettingsRow
+                title="历史图片跨窗留存轮数"
+                desc="非钉住图片在换窗与历史压缩时最多保留的最近用户轮数（默认 3，0 表示换窗时全部折叠）；不会修改活跃窗口前缀以保护 KV-Cache。"
+              >
+                <NumberField
+                  label="历史图片跨窗留存轮数"
+                  min={0}
+                  max={50}
                   disabled={props.featuresUnavailable}
                   value={props.features.image_ttl_turns}
-                  onInput={(e) => {
-                    const n = Number(e.currentTarget.value);
-                    if (Number.isFinite(n) && n >= 0) {
-                      props.onPatchFeatures({ image_ttl_turns: Math.min(50, Math.floor(n)) });
-                    }
-                  }}
+                  onChange={(n) => props.onPatchFeatures({ image_ttl_turns: n })}
                 />
-              </div>
+              </SettingsRow>
             </Show>
 
             <For each={flagsByCategory("context")}>{renderFlagRow}</For>
           </div>
-        </section>
+        </SettingsCard>
       </Show>
 
       {/* ==================== 2. 工具面与安全预检 ==================== */}
       <Show when={flagsByCategory("tooling").length > 0 || showToolSurface()}>
-        <section class="sv2-card">
-          <div class="sv2-card-head">
-            <div>
-              <h3 class="sv2-card-title">工具面与安全预检</h3>
-              <p class="sv2-card-sub">控制工具暴露形式、写后语法/编译预检、命令输出折叠与内置浏览器。</p>
-            </div>
-          </div>
+        <SettingsCard title="工具面与安全预检" sub="控制工具暴露形式、写后语法/编译预检、命令输出折叠与内置浏览器。">
           <div class="sv2-card-body">
             <Show when={showToolSurface()}>
-              <div class="row">
-                <div class="row-l">
-                  <div>工具面模式</div>
-                  <div class="row-d">
-                    精简入口只暴露 run_code 与调档工具以大幅减少工具描述开销；传统工具集逐个展开读写与命令工具。
-                  </div>
-                </div>
+              <SettingsRow
+                title="工具面模式"
+                desc="精简入口只暴露 run_code 与调档工具以大幅减少工具描述开销；传统工具集逐个展开读写与命令工具。"
+              >
                 <div title={props.features.tool_surface_mode}>
                   <Select
                     ariaLabel="工具面模式"
@@ -359,30 +329,23 @@ export function FeaturesSection(props: FeaturesSectionProps) {
                     ]}
                   />
                 </div>
-              </div>
+              </SettingsRow>
             </Show>
             <For each={flagsByCategory("tooling")}>{renderFlagRow}</For>
           </div>
-        </section>
+        </SettingsCard>
       </Show>
 
       {/* ==================== 3. 路由与防滑坡 ==================== */}
       <Show when={flagsByCategory("routing").length > 0 || showAntiSlumpMode()}>
-        <section class="sv2-card">
-          <div class="sv2-card-head">
-            <div>
-              <h3 class="sv2-card-title">路由与防滑坡</h3>
-              <p class="sv2-card-sub">在轻量档连续报错或停滞时提供自动支援与前置代码切片预取。</p>
-            </div>
-          </div>
+        <SettingsCard title="路由与防滑坡" sub="在轻量档连续报错或停滞时提供自动支援与前置代码切片预取。">
           <div class="sv2-card-body">
             <For each={flagsByCategory("routing")}>{renderFlagRow}</For>
             <Show when={showAntiSlumpMode()}>
-              <div class="row">
-                <div class="row-l">
-                  <div>防滑坡接手方式</div>
-                  <div class="row-d">轻量档触发防滑坡保护后，选择派主力档子代理协助还是下一轮临时借用主力档。</div>
-                </div>
+              <SettingsRow
+                title="防滑坡接手方式"
+                desc="轻量档触发防滑坡保护后，选择派主力档子代理协助还是下一轮临时借用主力档。"
+              >
                 <Select
                   ariaLabel="防滑坡模式"
                   placement="bottom-end"
@@ -395,21 +358,15 @@ export function FeaturesSection(props: FeaturesSectionProps) {
                     { value: "borrow", label: "下一轮临时借用主力档" },
                   ]}
                 />
-              </div>
+              </SettingsRow>
             </Show>
           </div>
-        </section>
+        </SettingsCard>
       </Show>
 
       {/* ==================== 4. 子代理与用量追踪 + 当前会话覆盖 ==================== */}
       <Show when={flagsByCategory("subagents").length > 0 || showSessionOverrides()}>
-        <section class="sv2-card">
-          <div class="sv2-card-head">
-            <div>
-              <h3 class="sv2-card-title">子代理与用量追踪</h3>
-              <p class="sv2-card-sub">控制子代理协作权限、回合额度采样，以及当前选中会话的单独覆盖。</p>
-            </div>
-          </div>
+        <SettingsCard title="子代理与用量追踪" sub="控制子代理协作权限、回合额度采样，以及当前选中会话的单独覆盖。">
           <div class="sv2-card-body">
             <For each={flagsByCategory("subagents")}>{renderFlagRow}</For>
             <Show when={showSessionOverrides()}>
@@ -424,11 +381,7 @@ export function FeaturesSection(props: FeaturesSectionProps) {
                 >
                   {(session) => (
                     <>
-                      <div class="row">
-                        <div class="row-l">
-                          <div>当前会话允许子代理</div>
-                          <div class="row-d">只影响这个会话，不影响全局设置。</div>
-                        </div>
+                      <SettingsRow title="当前会话允许子代理" desc="只影响这个会话，不影响全局设置。">
                         <Toggle
                           label="当前会话允许子代理"
                           checked={Boolean(
@@ -442,19 +395,14 @@ export function FeaturesSection(props: FeaturesSectionProps) {
                           }
                           onChange={(v) => props.onChangeSessionExperiment({ enable_subagents: v })}
                         />
-                      </div>
+                      </SettingsRow>
                       <Show when={props.sessionFlagsLoading}>
                         <p class="row-d" role="status">
                           正在读取会话设置…
                         </p>
                       </Show>
                       <Show when={props.sessionFlagsError}>
-                        <p class="inline-alert">
-                          未能读取会话设置。
-                          <button type="button" class="btn-link" onClick={props.onRetrySessionFlags}>
-                            重试
-                          </button>
-                        </p>
+                        <LoadError message="未能读取会话设置。" onRetry={props.onRetrySessionFlags} />
                       </Show>
                     </>
                   )}
@@ -462,29 +410,23 @@ export function FeaturesSection(props: FeaturesSectionProps) {
               </div>
             </Show>
           </div>
-        </section>
+        </SettingsCard>
       </Show>
 
       {/* ==================== 5. 提示缓存保活 ==================== */}
       <Show when={showKeepalive() && props.keepalive}>
         <section class="sv2-card sv2-card-embed">
-          <CacheKeepaliveSettings onSave={props.onSave} state={props.keepalive!} saving={props.saving} />
+          <CacheKeepaliveSettings state={props.keepalive!} saving={props.saving} />
         </section>
       </Show>
 
       {/* ==================== 6. 实验功能 ==================== */}
       <Show when={flagsByCategory("experimental").length > 0}>
-        <section class="sv2-card">
-          <div class="sv2-card-head">
-            <div>
-              <h3 class="sv2-card-title">实验功能</h3>
-              <p class="sv2-card-sub">面向特定通道或实验性工作流的可选增强，默认保持精简稳定。</p>
-            </div>
-          </div>
+        <SettingsCard title="实验功能" sub="面向特定通道或实验性工作流的可选增强，默认保持精简稳定。">
           <div class="sv2-card-body">
             <For each={flagsByCategory("experimental")}>{renderFlagRow}</For>
           </div>
-        </section>
+        </SettingsCard>
       </Show>
 
       <details class="advanced">

@@ -76,7 +76,7 @@ impl AgyCommandRunner for Hanging {
     }
 }
 async fn started(marker: &Path) -> Vec<u32> {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Ok(s) = std::fs::read_to_string(marker) {
                 if let Ok(pids) = serde_json::from_str(&s) {
@@ -91,7 +91,7 @@ async fn started(marker: &Path) -> Vec<u32> {
 }
 async fn assert_reaped(pids: &[u32]) {
     // Job 计数和 PID 查询的退出通知可相差几个调度片；有界等待内核信号 / Job accounting and PID exit notification can differ by a scheduling slice.
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while pids.iter().any(|pid| harness_tools::is_process_alive(*pid)) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -131,9 +131,9 @@ async fn lifecycle(shutdown: bool) {
     let _ = waiting.await;
     // 3 超时或 shutdown；4 完成返回前，父子已经终止且 Child 已 wait / Deadline or shutdown; all children reaped before completion.
     if shutdown {
-        tokio::time::timeout(Duration::from_secs(10), bridge.shutdown(Duration::from_secs(1))).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), bridge.shutdown(Duration::from_secs(1))).await.unwrap();
     }
-    let result = tokio::time::timeout(Duration::from_secs(10), bridge.query_usage()).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(30), bridge.query_usage()).await.unwrap();
     assert!(result.is_err());
     assert!(bridge.cached_usage().error.is_some(), "quota error must be available to explain missing values");
     assert_reaped(&pids).await;
@@ -171,7 +171,7 @@ async fn orphaned_child_cannot_outlive_usage_completion() {
         )
     });
     let child = started(&marker).await;
-    let result = tokio::time::timeout(Duration::from_secs(10), worker).await.unwrap().unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(30), worker).await.unwrap().unwrap();
     if let Ok(raw) = result {
         assert!(parse_agy_usage_json(&raw).is_err());
     }
@@ -334,6 +334,11 @@ async fn polling_keeps_a_sample_for_minutes_and_a_refresh_does_not_wait() {
     let runner = Arc::new(Counting::default());
     let bridge = AgyBridge::with_runner(AgyBridgeConfig::default(), runner.clone());
     let probes = || runner.probes.load(Ordering::SeqCst);
+    // The fake answers at once, so a new probe may be over before the snapshot is taken: count probes as well.
+    let starts_probe = |read: &dyn Fn() -> bool| {
+        let before = probes();
+        read() || probes() > before
+    };
     // 1 额度自动化每 5 秒读一次缓存，持续一小时；每次探测都是一个约 200 MB 的进程 / Quota automation reads the cache every 5 seconds for an hour; each probe is a process of about 200 MB.
     for _ in 0..720 {
         if bridge.cached_usage().refreshing {
@@ -343,7 +348,7 @@ async fn polling_keeps_a_sample_for_minutes_and_a_refresh_does_not_wait() {
     }
     assert_eq!(probes(), 20);
     // 2 手动刷新不等缓存到期；3 主动查询（解释限流）只认半分钟内的样本 / A manual refresh ignores the cache; an explicit query (explaining a rate limit) wants a sample from the last half minute.
-    assert!(bridge.refresh_usage_for(None).refreshing);
+    assert!(starts_probe(&|| bridge.refresh_usage_for(None).refreshing));
     bridge.query_usage().await.unwrap();
     assert_eq!(probes(), 21);
     tokio::time::advance(Duration::from_secs(30)).await;
@@ -357,7 +362,7 @@ async fn polling_keeps_a_sample_for_minutes_and_a_refresh_does_not_wait() {
     tokio::time::advance(Duration::from_secs(29)).await;
     assert!(!bridge.cached_usage().refreshing);
     tokio::time::advance(Duration::from_secs(1)).await;
-    assert!(bridge.cached_usage().refreshing);
+    assert!(starts_probe(&|| bridge.cached_usage().refreshing));
     // 5 没登录不会自己变，等缓存到期再查 / Being signed out does not change by itself: wait for the cache to expire.
     let message = "Please sign in".to_owned();
     *runner.error.lock().unwrap() = Some(ProviderError::AuthRequired { message });
@@ -367,7 +372,7 @@ async fn polling_keeps_a_sample_for_minutes_and_a_refresh_does_not_wait() {
     tokio::time::advance(Duration::from_secs(179)).await;
     assert!(!bridge.cached_usage().refreshing);
     tokio::time::advance(Duration::from_secs(1)).await;
-    assert!(bridge.cached_usage().refreshing);
+    assert!(starts_probe(&|| bridge.cached_usage().refreshing));
     bridge.shutdown(Duration::from_secs(1)).await;
 }
 

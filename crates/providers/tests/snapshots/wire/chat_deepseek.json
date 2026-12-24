@@ -1,0 +1,382 @@
+{
+  "active_tool_loop": {
+    "body": {
+      "max_tokens": 32000,
+      "messages": [
+        {
+          "content": "Rules.\n\nProject.\n\nHandoff.",
+          "role": "system"
+        },
+        {
+          "content": "Fix the build.",
+          "role": "user"
+        },
+        {
+          "content": "Reading two files.",
+          "reasoning_content": "reasoning 2",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"limit\":20,\"path\":\"src/main.rs\"}",
+                "name": "read_file"
+              },
+              "id": "call_2a",
+              "type": "function"
+            },
+            {
+              "function": {
+                "arguments": "{\"path\":\"missing.rs\"}",
+                "name": "read_file"
+              },
+              "id": "call_2b",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "fn main() {}\n\n截图已保存：shot.png，8x4，模型不可见",
+          "role": "tool",
+          "tool_call_id": "call_2a"
+        },
+        {
+          "content": "{\"error\":\"NOT_FOUND\"}",
+          "role": "tool",
+          "tool_call_id": "call_2b"
+        }
+      ],
+      "model": "deepseek-v4-pro",
+      "reasoning_effort": "high",
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      },
+      "thinking": {
+        "type": "enabled"
+      },
+      "tools": [
+        {
+          "function": {
+            "description": "Read a file.",
+            "name": "read_file",
+            "parameters": {
+              "properties": {
+                "limit": {
+                  "type": "integer"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Report progress.",
+            "name": "report",
+            "parameters": {
+              "properties": {},
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
+    },
+    "body_blake3": "13cd60110fa5c376100e524b5db198ecbad3fabc05a60bbe56b6a035d8f8d582",
+    "bytes": 1139,
+    "headers": [
+      "content-type: application/json",
+      "authorization: Bearer <key>"
+    ],
+    "url": "https://api.deepseek.com/v1/chat/completions"
+  },
+  "finished_turn_then_question": {
+    "body": {
+      "max_tokens": 32000,
+      "messages": [
+        {
+          "content": "Rules.\n\nProject.\n\nHandoff.",
+          "role": "system"
+        },
+        {
+          "content": "Fix the build.",
+          "role": "user"
+        },
+        {
+          "content": "Reading two files.",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"limit\":20,\"path\":\"src/main.rs\"}",
+                "name": "read_file"
+              },
+              "id": "call_2a",
+              "type": "function"
+            },
+            {
+              "function": {
+                "arguments": "{\"path\":\"missing.rs\"}",
+                "name": "read_file"
+              },
+              "id": "call_2b",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "fn main() {}\n",
+          "role": "tool",
+          "tool_call_id": "call_2a"
+        },
+        {
+          "content": "{\"error\":\"NOT_FOUND\"}",
+          "role": "tool",
+          "tool_call_id": "call_2b"
+        },
+        {
+          "content": "Done.",
+          "role": "assistant"
+        },
+        {
+          "content": "Thanks. What next?",
+          "role": "user"
+        }
+      ],
+      "model": "deepseek-v4-pro",
+      "reasoning_effort": "high",
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      },
+      "thinking": {
+        "type": "enabled"
+      },
+      "tools": [
+        {
+          "function": {
+            "description": "Read a file.",
+            "name": "read_file",
+            "parameters": {
+              "properties": {
+                "limit": {
+                  "type": "integer"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Report progress.",
+            "name": "report",
+            "parameters": {
+              "properties": {},
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
+    },
+    "body_blake3": "a84fc23dc715b617a809aa6d1fb6a86fdfa94b522441909fb612d26037774eaa",
+    "bytes": 1139,
+    "headers": [
+      "content-type: application/json",
+      "authorization: Bearer <key>"
+    ],
+    "url": "https://api.deepseek.com/v1/chat/completions"
+  },
+  "first_turn_with_image": {
+    "refused": "capability unsupported: vision image blob b177ec1b is not supported by DeepSeek Chat Completions"
+  },
+  "history_without_native_items": {
+    "body": {
+      "max_tokens": 32000,
+      "messages": [
+        {
+          "content": "Rules.\n\nProject.\n\nHandoff.",
+          "role": "system"
+        },
+        {
+          "content": "Fix the build.",
+          "role": "user"
+        },
+        {
+          "content": "Reading two files.",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"limit\":20,\"path\":\"src/main.rs\"}",
+                "name": "read_file"
+              },
+              "id": "call_2a",
+              "type": "function"
+            },
+            {
+              "function": {
+                "arguments": "{\"path\":\"missing.rs\"}",
+                "name": "read_file"
+              },
+              "id": "call_2b",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "fn main() {}\n",
+          "role": "tool",
+          "tool_call_id": "call_2a"
+        },
+        {
+          "content": "{\"error\":\"NOT_FOUND\"}",
+          "role": "tool",
+          "tool_call_id": "call_2b"
+        },
+        {
+          "content": "Done.",
+          "role": "assistant"
+        },
+        {
+          "content": "Again.",
+          "role": "user"
+        }
+      ],
+      "model": "deepseek-v4-pro",
+      "reasoning_effort": "high",
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      },
+      "thinking": {
+        "type": "enabled"
+      },
+      "tools": [
+        {
+          "function": {
+            "description": "Read a file.",
+            "name": "read_file",
+            "parameters": {
+              "properties": {
+                "limit": {
+                  "type": "integer"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Report progress.",
+            "name": "report",
+            "parameters": {
+              "properties": {},
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
+    },
+    "body_blake3": "774ca6d5d108d35bd7c84b57f286e0a85f69f88cd8215b374a89a6288b7f21f1",
+    "bytes": 1127,
+    "headers": [
+      "content-type: application/json",
+      "authorization: Bearer <key>"
+    ],
+    "url": "https://api.deepseek.com/v1/chat/completions"
+  },
+  "squash_prefetch_and_notes": {
+    "body": {
+      "max_tokens": 32000,
+      "messages": [
+        {
+          "content": "Rules.\n\nProject.\n\nHandoff.",
+          "role": "system"
+        },
+        {
+          "content": "Summary of 40 messages.\nExtra system text.",
+          "role": "system"
+        },
+        {
+          "content": "[prefetch src/lib.rs:3..4 @ abcd1234]\n3: a\n4: b\nContinue.\n<harness_note source=\"clock\">\nIt is noon.\n</harness_note>",
+          "role": "user"
+        }
+      ],
+      "model": "deepseek-v4-pro",
+      "reasoning_effort": "high",
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      },
+      "thinking": {
+        "type": "enabled"
+      },
+      "tools": [
+        {
+          "function": {
+            "description": "Read a file.",
+            "name": "read_file",
+            "parameters": {
+              "properties": {
+                "limit": {
+                  "type": "integer"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Report progress.",
+            "name": "report",
+            "parameters": {
+              "properties": {},
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
+    },
+    "body_blake3": "30bd61ebfc29fb6f765edce3d6233bee499cca98d8c85ceee6493c85d89c5eb5",
+    "bytes": 794,
+    "headers": [
+      "content-type: application/json",
+      "authorization: Bearer <key>"
+    ],
+    "url": "https://api.deepseek.com/v1/chat/completions"
+  }
+}

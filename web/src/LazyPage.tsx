@@ -1,4 +1,5 @@
 import { createSignal, type JSX, Show } from "solid-js";
+import { errorText } from "./lib/errors.ts";
 
 /** 用到才下载的页面：到手后一直留着；没下载成可以再试 / A page downloaded on first use and kept afterwards; a failed download can be tried again. */
 export function createLazyPage<T extends object>(load: () => Promise<T>) {
@@ -13,7 +14,7 @@ export function createLazyPage<T extends object>(load: () => Promise<T>) {
       const loaded = await load();
       setModule(() => loaded);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(errorText(err));
     } finally {
       loading = false;
     }

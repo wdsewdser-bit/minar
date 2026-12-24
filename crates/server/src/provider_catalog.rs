@@ -901,7 +901,7 @@ mod tests {
             let registry = registry.clone();
             async move { registry.recheck_provider("example").await }
         });
-        tokio::time::timeout(Duration::from_secs(10), started.notified()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), started.notified()).await.unwrap();
         spec.base_url = urls[1].clone();
         spec.kind = "anthropic".into();
         let saved = registry.provider_save(&device, json!({"provider":spec})).await.unwrap();

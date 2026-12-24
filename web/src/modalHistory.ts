@@ -9,6 +9,9 @@
 
 export const MODAL_STATE_KEY = "minarModal";
 
+/** A step back that the browser has not finished after this time was dropped. */
+const RETURN_MS = 1500;
+
 export interface ModalHistoryPort {
   readonly state: unknown;
   pushState(data: unknown, unused: string): void;
@@ -38,18 +41,9 @@ export function modalSerial(state: unknown, token?: string): number {
 }
 
 export function modalHistoryState(state: unknown, token: string, serial: number): Record<string, unknown> {
-  // 保留其他键（右侧面板的导航栈），否则面板会以为自己的条目被改写 / Keep other keys such as the side-panel stack.
   const base = state && typeof state === "object" ? { ...(state as Record<string, unknown>) } : {};
   base[MODAL_STATE_KEY] = { token, serial };
   return base;
-}
-
-/** 去掉条目里的弹层标记（别的导航压新条目时用）/ Strip the modal marker before another navigator pushes an entry. */
-export function withoutModalMarker(state: unknown): unknown {
-  if (!state || typeof state !== "object" || !(MODAL_STATE_KEY in (state as Record<string, unknown>))) return state;
-  const copy = { ...(state as Record<string, unknown>) };
-  delete copy[MODAL_STATE_KEY];
-  return copy;
 }
 
 export function createModalHistory(options: ModalHistoryOptions) {
@@ -61,10 +55,16 @@ export function createModalHistory(options: ModalHistoryOptions) {
   const layers: Layer[] = [];
   const closed = new Set<number>();
   let next = 0;
+  let returning: { serial: number; until: number } | undefined;
+  /** history.back() finishes later. Remember which layers existed, so its popstate cannot close one opened meanwhile. */
+  const stepBack = () => {
+    returning = { serial: next, until: Date.now() + RETURN_MS };
+    options.history.back();
+  };
 
   // Reload loses the layers, not their history entries. Walk back to the underlying page.
   const stale = (state: unknown) => modalSerial(state) !== 0 && !modalSerial(state, options.token);
-  if (stale(options.history.state)) options.history.back();
+  if (stale(options.history.state)) stepBack();
 
   const push = (serial: number) =>
     options.history.pushState(modalHistoryState(options.history.state, options.token, serial), "");
@@ -82,12 +82,19 @@ export function createModalHistory(options: ModalHistoryOptions) {
         closed.add(layer.serial);
         if (layer.popped) return;
         defer(() => {
-          if (modalSerial(options.history.state, options.token) === layer.serial) options.history.back();
+          if (modalSerial(options.history.state, options.token) === layer.serial) stepBack();
         });
       };
     },
     popstate(state: unknown) {
       const serial = modalSerial(state, options.token);
+      const newest = returning && Date.now() < returning.until ? returning.serial : next;
+      returning = undefined;
+      const opened = layers.filter((layer) => layer.serial > newest);
+      if (opened.length) {
+        for (const layer of opened) push(layer.serial);
+        return;
+      }
       // 退到这一格以上的弹层都要关，从最上面开始 / Close every layer above the entry we landed on, top first.
       for (let i = layers.length - 1; i >= 0; i--) {
         const layer = layers[i];
@@ -105,7 +112,7 @@ export function createModalHistory(options: ModalHistoryOptions) {
           closed.add(layer.serial);
         }
       }
-      if (stale(state) || (serial && closed.has(serial))) options.history.back();
+      if (stale(state) || (serial && closed.has(serial))) stepBack();
     },
     depth: () => layers.length,
   };

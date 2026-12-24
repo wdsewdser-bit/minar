@@ -107,7 +107,7 @@ test("standalone sendTurn run is deterministic, synthetic, private and covers al
     Object.keys(expected),
   );
   assert.equal(new Set(cases.map((row) => row.cut_sha256)).size, cases.length);
-  const documented = readFileSync(new URL("./continuation-eval.md", import.meta.url), "utf8")
+  const documented = readFileSync(new URL("../../docs/development/benchmarks-tools.md", import.meta.url), "utf8")
     .split(/\r?\n/)
     .filter((line) => /^\| [^|]+ \| \d+ \|/.test(line));
   assert.equal(documented.length, cases.length);
@@ -117,7 +117,7 @@ test("standalone sendTurn run is deterministic, synthetic, private and covers al
     const cells = documented[index].split("|").map((cell) => cell.trim());
     assert.deepEqual(cells.slice(2, 4), [
       String(baseline.first_text_utf8_bytes),
-      String(candidate.first_text_utf8_bytes ?? "无首包"),
+      String(candidate.first_text_utf8_bytes ?? "none"),
     ]);
     assert.deepEqual(workspace_only, {
       mode: "workspace_only",

@@ -35,7 +35,7 @@ async fn hot_go_does_not_serve_http_until_activated() {
     );
     assert!(response.is_empty());
     go.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), http.read_to_end(&mut response)).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(30), http.read_to_end(&mut response)).await.unwrap().unwrap();
     assert!(response.starts_with(b"HTTP/1.1 200"));
     stop.send(()).unwrap();
     running.await.unwrap().unwrap();

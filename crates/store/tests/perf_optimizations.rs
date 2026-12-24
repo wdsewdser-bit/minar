@@ -9,12 +9,15 @@ use harness_store::{
     RUN_CODE_OUTPUT_SOURCE, SUBAGENT_REPORT_SOURCE,
 };
 use harness_types::{
-    BlobRef, CommandId, DeviceId, DeviceScope, EventId, PreparedRequest, ProviderId, QuotaBucketId, RunId, SessionId,
-    StepId, StreamId, ThinkingLevel, Tier, TokenUsage, WorkspaceId,
+    BlobRef, CommandId, EventId, PreparedRequest, ProviderId, QuotaBucketId, RunId, SessionId, StepId, StreamId,
+    ThinkingLevel, Tier, TokenUsage, WorkspaceId,
 };
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
+use support::insert_device;
 use tempfile::TempDir;
+
+mod support;
 
 #[test]
 fn migration_0035_perf_indexes_apply_and_are_used_by_query_planner() {
@@ -206,12 +209,9 @@ fn staged_blob_writes_dedup_concurrent_and_evidence_lookup_without_session_scan(
     assert!(leftover_tmp.is_empty(), "leftover tmp files: {leftover_tmp:?}");
 
     // 2. Evidence handle lookup and truncation resolution work without scanning unrelated session blobs.
-    let dev = DeviceId::new("dev-perf");
+    let dev = insert_device(&store, "dev-perf");
     let ws = WorkspaceId::new("ws-perf");
     let sess = SessionId::new("sess-perf");
-    store
-        .register_device(dev.clone(), "dev", "cli", "tok-perf", &[DeviceScope::Read, DeviceScope::Send], 1)
-        .expect("reg device");
     store.create_workspace(ws.clone(), "/tmp/perf", "/tmp/perf", 1).expect("create ws");
     store
         .create_session(CreateSessionRequest {
@@ -295,8 +295,9 @@ fn staged_blob_writes_dedup_concurrent_and_evidence_lookup_without_session_scan(
         )
         .expect("append target event");
 
-    let ref_slice =
-        store.read_evidence_slice(sess.as_str(), &target_ref.blake3, 0, Some(64)).expect("read_evidence_slice");
+    let ref_slice = store
+        .read_evidence_slice_metered(sess.as_str(), &target_ref.blake3, 0, Some(64), "ref", None)
+        .expect("read_evidence_slice");
     assert_eq!(ref_slice.text, target_body);
     assert!(ref_slice.truncated, "truncation flag must resolve via indexed evidence_handle lookup");
 

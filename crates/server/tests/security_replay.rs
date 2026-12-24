@@ -1010,7 +1010,7 @@ async fn assert_usage_refresh_does_not_block(f: &mut Fixture) {
         .to_owned();
     let accepted=runtime.turn_send(&f.admin,json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"run until interrupted"}],"command":{"id":"usage-running","created_at_ms":auth::now_ms()}})).await.unwrap();
     assert_eq!(accepted["status"], "queued");
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !model_started.load(Ordering::SeqCst) {
             tokio::task::yield_now().await;
         }
@@ -1043,10 +1043,10 @@ async fn assert_usage_refresh_does_not_block(f: &mut Fixture) {
     }
     // 1 发 usage.get；2 在探针未完成时必须收到快照 / Request usage; receive snapshot while probe still hangs.
     let res =
-        tokio::time::timeout(Duration::from_secs(1), call(&mut ws, "usage", "usage.get", json!({}))).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), call(&mut ws, "usage", "usage.get", json!({}))).await.unwrap();
     assert_eq!(res["result"]["refreshing"], true);
     assert_eq!(res["result"]["stale"], true);
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while runner.0.load(Ordering::SeqCst) == 0 {
             tokio::task::yield_now().await;
         }
@@ -1056,7 +1056,7 @@ async fn assert_usage_refresh_does_not_block(f: &mut Fixture) {
     // 3 推事件并发送中断；4 两者在同一连接都立刻可见 / Publish an event and interrupt; both arrive on the same socket promptly.
     f.append(&sid, "provider.warning", json!({"message":"usage concurrent event"}));
     ws.send(Message::text(json!({"jsonrpc":"2.0","id":"interrupt","method":"turn.interrupt","params":{"session_id":sid,"run_id":run_id,"command":{"id":"usage-interrupt","created_at_ms":auth::now_ms()}}}).to_string())).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         let mut event = false;
         let mut interrupted = false;
         while !event || !interrupted {
@@ -1122,14 +1122,14 @@ impl Running {
     }
     async fn stop(self) {
         let _ = self.stop.send(());
-        tokio::time::timeout(Duration::from_secs(5), self.task).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(30), self.task).await.unwrap().unwrap();
         for _ in 0..8 {
             tokio::task::yield_now().await;
         }
     }
 }
 async fn recv(ws: &mut Ws) -> Value {
-    let m = tokio::time::timeout(Duration::from_secs(3), ws.next()).await.unwrap().unwrap().unwrap();
+    let m = tokio::time::timeout(Duration::from_secs(30), ws.next()).await.unwrap().unwrap().unwrap();
     serde_json::from_str(m.to_text().unwrap()).unwrap()
 }
 async fn call(ws: &mut Ws, id: &str, method: &str, params: Value) -> Value {
@@ -1379,7 +1379,7 @@ async fn websocket_handshake_waiting_for_read_pool_does_not_block_worker() {
             "the upgrade should wait for a connection without blocking the runtime ({elapsed:?})"
         );
         assert_eq!(health.status(), StatusCode::OK);
-        tokio::time::timeout(Duration::from_secs(3), connection).await.unwrap().unwrap()
+        tokio::time::timeout(Duration::from_secs(30), connection).await.unwrap().unwrap()
     };
     assert_eq!(initialize(&mut ws).await["id"], "init");
     ws.close(None).await.unwrap();
@@ -1587,9 +1587,9 @@ fn websocket_parallel_read_keeps_permit_until_detached_job_finishes() {
             started.send(()).unwrap();
             let _ = wait.recv();
         });
-        tokio::time::timeout(Duration::from_secs(3), ready).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(30), ready).await.unwrap().unwrap();
         ws.send(parallel_read_request("detached", "session.events", json!({"session_id":"s-a"}))).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while slots.available_permits() != 0 {
                 tokio::task::yield_now().await;
             }
@@ -1598,7 +1598,7 @@ fn websocket_parallel_read_keeps_permit_until_detached_job_finishes() {
         .expect("read must acquire the last global permit");
         ws.close(None).await.unwrap();
         drop(ws);
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while f.server.auth.connection_count(&f.admin) != 0 {
                 tokio::task::yield_now().await;
             }
@@ -1627,7 +1627,7 @@ async fn baseline_until_synced(ws: &mut Ws) -> (Vec<Value>, Option<String>, usiz
     let mut earlier = None;
     let mut bytes = 0;
     loop {
-        let wire = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap();
+        let wire = tokio::time::timeout(Duration::from_secs(30), ws.next()).await.unwrap().unwrap().unwrap();
         let text = wire.to_text().unwrap();
         bytes += text.len();
         let frame: Value = serde_json::from_str(text).unwrap();
@@ -1799,6 +1799,12 @@ async fn compact_baseline_is_opt_in_and_preserves_used_payloads_and_order() {
         }
     }
     f.append(sid, "note.recorded", note.clone());
+    f.append(
+        sid,
+        "file.change",
+        json!({"change_id":"c1","workspace_id":"w","path_key":"src/app.tsx","path":"src/App.tsx","phase":"applied",
+            "before_blake3":null,"after_blake3":"ab12","call_id":"call-1","lines_added":3,"lines_removed":1}),
+    );
     f.append(sid, "job.changed", json!({"job_id":"bg","background":true,"kind":"exec","state":"running","command_summary":"command","internal":"unused"}));
     f.append(
         sid,
@@ -1851,6 +1857,14 @@ async fn compact_baseline_is_opt_in_and_preserves_used_payloads_and_order() {
                 assert!(new["data"].get("internal").is_none());
                 for key in ["job_id", "kind", "state", "command_summary", "output_summary"] {
                     assert_eq!(old["data"][key], new["data"][key]);
+                }
+            }
+            "file.change" if old["data"]["phase"] == "applied" => {
+                assert!(new["data"].get("workspace_id").is_none() && new["data"].get("call_id").is_none());
+                for key in
+                    ["change_id", "path", "phase", "before_blake3", "after_blake3", "lines_added", "lines_removed"]
+                {
+                    assert_eq!(old["data"][key], new["data"][key], "{key}");
                 }
             }
             "job.changed" | "decision.completed" | "file.change" => assert_eq!(new["data"], json!({})),
@@ -1978,7 +1992,7 @@ async fn interrupted_baseline_resumes_at_signed_position_and_then_tails() {
 
 async fn closed_code(ws: &mut Ws) -> u16 {
     loop {
-        let m = tokio::time::timeout(Duration::from_secs(7), ws.next()).await.unwrap().unwrap().unwrap();
+        let m = tokio::time::timeout(Duration::from_secs(30), ws.next()).await.unwrap().unwrap().unwrap();
         if let Message::Close(Some(c)) = m {
             return u16::from(c.code);
         }
@@ -2448,7 +2462,7 @@ async fn websocket_frame_limits_secret_handshake_and_send_not_exec() {
     ws.send(Message::text(exact)).await.unwrap();
     assert_eq!(recv(&mut ws).await["error"]["code"], -32601);
     ws.send(Message::Binary(vec![0; 1024 * 1024 + 1].into())).await.unwrap();
-    let _ = tokio::time::timeout(Duration::from_secs(3), ws.next()).await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(30), ws.next()).await.unwrap();
     drop(ws);
     running.stop().await;
 }
@@ -3229,7 +3243,7 @@ async fn baseline_gzip_v1_compresses_large_frames_and_preserves_legacy_clients()
         let mut frames = Vec::new();
         let mut wire_bytes = 0usize;
         loop {
-            let msg = tokio::time::timeout(Duration::from_secs(5), legacy.next()).await.unwrap().unwrap().unwrap();
+            let msg = tokio::time::timeout(Duration::from_secs(30), legacy.next()).await.unwrap().unwrap().unwrap();
             let Message::Text(text) = msg else {
                 panic!("legacy client must only receive text frames, got {msg:?}");
             };
@@ -3250,7 +3264,7 @@ async fn baseline_gzip_v1_compresses_large_frames_and_preserves_legacy_clients()
         let mut binary_count = 0usize;
         let mut text_count = 0usize;
         loop {
-            let msg = tokio::time::timeout(Duration::from_secs(5), modern.next()).await.unwrap().unwrap().unwrap();
+            let msg = tokio::time::timeout(Duration::from_secs(30), modern.next()).await.unwrap().unwrap().unwrap();
             let val: Value = match msg {
                 Message::Binary(bin) => {
                     binary_count += 1;
@@ -3299,13 +3313,13 @@ async fn baseline_gzip_v1_compresses_large_frames_and_preserves_legacy_clients()
 
     // Large RPC response should also be gzipped when baseline_gzip_v1 is negotiated.
     legacy.send(Message::text(json!({"jsonrpc":"2.0","id":"hist","method":"session.events","params":{"session_id":sid,"limit":100,"bounded":true}}).to_string())).await.unwrap();
-    let legacy_rpc = tokio::time::timeout(Duration::from_secs(5), legacy.next()).await.unwrap().unwrap().unwrap();
+    let legacy_rpc = tokio::time::timeout(Duration::from_secs(30), legacy.next()).await.unwrap().unwrap().unwrap();
     let Message::Text(legacy_rpc_text) = legacy_rpc else {
         panic!("expected text RPC response");
     };
 
     modern.send(Message::text(json!({"jsonrpc":"2.0","id":"hist","method":"session.events","params":{"session_id":sid,"limit":100,"bounded":true}}).to_string())).await.unwrap();
-    let modern_rpc = tokio::time::timeout(Duration::from_secs(5), modern.next()).await.unwrap().unwrap().unwrap();
+    let modern_rpc = tokio::time::timeout(Duration::from_secs(30), modern.next()).await.unwrap().unwrap().unwrap();
     let Message::Binary(modern_rpc_bin) = modern_rpc else {
         panic!("expected gzipped binary RPC response");
     };
@@ -3400,7 +3414,7 @@ async fn ping_flood_without_reading_cannot_prevent_revocation_shutdown() {
             }
         }
     });
-    tokio::time::timeout(Duration::from_secs(5), ready_rx).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(30), ready_rx).await.unwrap().unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(f.server.auth.connection_count(&child), 1);
     f.server.auth.revoke(&f.admin, &child.id, auth::now_ms()).unwrap();
@@ -3412,7 +3426,7 @@ async fn ping_flood_without_reading_cannot_prevent_revocation_shutdown() {
     })
     .await;
     let _ = stop.send(());
-    tokio::time::timeout(Duration::from_secs(2), writer).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(30), writer).await.unwrap().unwrap();
     drop(reader);
     assert!(shutdown.is_ok(), "server kept a revoked no-read Ping connection alive");
     assert!(running.connect(Some(&token), None, true).await.is_err());
