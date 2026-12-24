@@ -41,7 +41,7 @@ test("Vite proxies interrupt and attachment uploads without changing the method,
         ["/api/turn/interrupt", '{"session_id":"s"}'],
         ["/api/sessions/s/attachments/upload/a.txt", "attachment bytes"],
       ]) {
-        const response = await fetch("http://127.0.0.1:" + local.port + path, { method: "POST", body });
+        const response: Response = await fetch("http://127.0.0.1:" + local.port + path, { method: "POST", body });
         assert.equal(response.status, 200);
         assert.deepEqual(await response.json(), ["POST", path, body]);
       }

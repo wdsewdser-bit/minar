@@ -83,12 +83,12 @@ test("a connection that answers is kept, whatever it sends", async (t) => {
 
 test("silence is no proof while the server still works on an earlier request", async (t) => {
   const { client, sockets, pass } = await connected(t);
-  const slow = client.call("session.archive");
+  const slow = client.call("device.list");
   client.wake();
   await pass(10_000);
   assert.equal(client.isConnected, true);
-  sockets[0].answer(sockets[0].requests()[1].id, { archived: true });
-  assert.deepEqual(await slow, { archived: true });
+  sockets[0].answer(sockets[0].requests()[1].id, { items: [] });
+  assert.deepEqual(await slow, { items: [] });
 });
 
 test("a client that was disconnected on purpose stays disconnected", async (t) => {

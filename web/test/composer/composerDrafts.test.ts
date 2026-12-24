@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { ComposerDrafts } from "../../src/features/composer/composerDrafts.ts";
 import { reduceState } from "../../src/state/reducer.ts";
 import { createInitialState } from "../../src/state/selectors.ts";
-import type { DurableEvent } from "../../src/types.ts";
+import { event } from "../helpers/events.ts";
 
 test("restoring explicitly withdrawn input fills only an empty draft in the intended session", () => {
   const drafts = new ComposerDrafts();
@@ -33,14 +33,8 @@ test("a text without a session survives a refresh until a session is chosen", ()
     keepHome: true,
   });
   assert.equal(s.activeSessionId, null);
-  const event = {
-    stream_id: "other",
-    seq: "2",
-    gseq: "5",
-    type: "session.created",
-    data: { title: "other" },
-  } as DurableEvent;
-  s = reduceState(s, { type: "event.received", event, keepHome: true });
+  const created = event(2, "session.created", { title: "other" }, { stream_id: "other", gseq: "5" });
+  s = reduceState(s, { type: "event.received", event: created, keepHome: true });
   assert.equal(s.activeSessionId, null);
   assert.equal(s.sessions.other.title, "other");
   s = reduceState(s, { type: "session.select", sessionId: "new" });

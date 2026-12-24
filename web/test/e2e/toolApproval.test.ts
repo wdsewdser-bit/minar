@@ -207,12 +207,13 @@ test("a real server runs tools and asks for permission first", async (t) => {
   });
   await client.connect();
 
-  const created = await client.mutate<{ session_id: string }>("session.create", {
+  const created = await client.mutate("session.create", {
     workspace_id: wsDir,
     title: "W11 Tools E2E",
     baseline_tier: "med",
     policy_id: "default",
   });
+  assert.ok(created.session_id);
   targetSessionId = created.session_id;
   await client.subscribe([targetSessionId], false);
 
@@ -244,7 +245,10 @@ test("a real server runs tools and asks for permission first", async (t) => {
   });
   await waitUntil(() => sessionEvents.some((e) => e.type === "permission.requested"), STEP_MS, "permission requested");
   const permission = sessionEvents.find((e) => e.type === "permission.requested")!;
-  await client.mutate("permission.reply", { permission_id: permission.data.permission_id, decision: "reject" });
+  await client.mutate("permission.reply", {
+    permission_id: String(permission.data.permission_id),
+    decision: "reject",
+  });
   await waitUntil(
     () =>
       sessionEvents.filter(

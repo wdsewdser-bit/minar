@@ -187,7 +187,6 @@ test("a lost connection rejects the running commands, and a retry starts a new o
   const client = new HarnessRpcClient({
     url: "ws://127.0.0.1:8787/rpc",
     WebSocketImpl: Socket,
-    autoReconnect: false,
   });
   const open = client.connect();
   const ws = sockets.at(-1)!;
@@ -199,7 +198,7 @@ test("a lost connection rejects the running commands, and a retry starts a new o
     result: { protocol: { major: 1, minor: 0 }, device: { id: "d", scopes: ["read", "send"] }, log_epoch: "e" },
   });
   await open;
-  const old = client.mutate("turn.send", { session_id: "s", content: [] });
+  const old = client.mutate("turn.send", { session_id: "s", content: [], delivery: "queue" });
   const rejected = assert.rejects(old, /disconnect|closed/);
   client.disconnect();
   await rejected;
@@ -213,7 +212,7 @@ test("a lost connection rejects the running commands, and a retry starts a new o
     result: { protocol: { major: 1, minor: 0 }, device: { id: "d", scopes: ["read", "send"] }, log_epoch: "e" },
   });
   await reconnect;
-  const retry = client.mutate("turn.send", { session_id: "s", content: [] });
+  const retry = client.mutate("turn.send", { session_id: "s", content: [], delivery: "queue" });
   assert.notEqual(retry, old);
   const request = JSON.parse(next.sent.at(-1)!);
   next.receive({ jsonrpc: "2.0", id: request.id, result: { status: "queued" } });

@@ -9,8 +9,8 @@ import {
 } from "../../src/features/composer/pendingSends.ts";
 import type { HarnessRpcClient } from "../../src/rpc/client.ts";
 import { isTransientDisconnectError, sendComposerDraft } from "../../src/rpc/turn.ts";
-import type { DurableEvent } from "../../src/types.ts";
 import { connectedClient } from "../helpers/connectedClient.ts";
+import { streamEvent } from "../helpers/events.ts";
 
 test("the text stays when sending fails and goes away when it succeeds", async () => {
   const { client, ws } = await connectedClient();
@@ -146,49 +146,21 @@ test("a message whose answer was lost is found again by device and command, and 
   ]);
 
   // Non-matching device_id or command_id or missing command_id must not clear pending
-  const nonMatching: DurableEvent[] = [
-    {
-      event_id: "e-other-dev",
-      stream_id: "s1",
-      seq: "1",
-      gseq: "1",
-      at_ms: 100,
-      type: "input.enqueued",
-      data: { device_id: "dev-other", command_id: "cmd-1", text: "lost ack msg" },
-    },
-    {
-      event_id: "e-other-cmd",
-      stream_id: "s1",
-      seq: "2",
-      gseq: "2",
-      at_ms: 101,
-      type: "input.enqueued",
-      data: { device_id: "dev-1", command_id: "cmd-other", text: "lost ack msg" },
-    },
-    {
-      event_id: "e-no-cmd",
-      stream_id: "s2",
-      seq: "1",
-      gseq: "3",
-      at_ms: 102,
-      type: "input.enqueued",
-      data: { device_id: "dev-1", text: "still pending msg" },
-    },
+  const nonMatching = [
+    streamEvent(1, "s1", "input.enqueued", { device_id: "dev-other", command_id: "cmd-1", text: "lost ack msg" }),
+    streamEvent(2, "s1", "input.enqueued", { device_id: "dev-1", command_id: "cmd-other", text: "lost ack msg" }),
+    streamEvent(3, "s2", "input.enqueued", { device_id: "dev-1", text: "still pending msg" }),
   ];
   const r0 = reconcilePendingSends(pending, nonMatching);
   assert.equal(r0.confirmed.length, 0);
   assert.equal(r0.remaining.size, 2);
 
   // Replay baseline.commit matches s1 by (device_id, command_id)
-  const replayEvent: DurableEvent = {
-    event_id: "e-s1",
-    stream_id: "s1",
-    seq: "3",
-    gseq: "4",
-    at_ms: 200,
-    type: "input.enqueued",
-    data: { device_id: "dev-1", command_id: "cmd-1", text: "lost ack msg" },
-  };
+  const replayEvent = streamEvent(4, "s1", "input.enqueued", {
+    device_id: "dev-1",
+    command_id: "cmd-1",
+    text: "lost ack msg",
+  });
   const removedKeys: string[] = [];
   const r1 = reconcilePendingSends(pending, [replayEvent]);
   assert.equal(r1.confirmed.length, 1);
@@ -201,15 +173,11 @@ test("a message whose answer was lost is found again by device and command, and 
   assert.deepEqual(removedKeys, ["att-1"]);
 
   // Live event.received matches s2 and clears its unchanged draft
-  const liveEvent: DurableEvent = {
-    event_id: "e-s2",
-    stream_id: "s2",
-    seq: "2",
-    gseq: "5",
-    at_ms: 300,
-    type: "input.enqueued",
-    data: { device_id: "dev-1", command_id: "cmd-2", text: "still pending msg" },
-  };
+  const liveEvent = streamEvent(5, "s2", "input.enqueued", {
+    device_id: "dev-1",
+    command_id: "cmd-2",
+    text: "still pending msg",
+  });
   const r2 = reconcilePendingSends(r1.remaining, [liveEvent]);
   assert.equal(r2.confirmed.length, 1);
   assert.equal(r2.remaining.size, 0);

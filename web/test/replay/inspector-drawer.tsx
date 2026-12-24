@@ -22,6 +22,8 @@ render(
           active="agents"
           counts={{}}
           onTab={() => {}}
+          approvals={0}
+          onApprovals={() => {}}
           onClose={() => setOpen(false)}
           onBack={() => detail() && !setDetail(false)}
         >

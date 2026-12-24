@@ -98,7 +98,7 @@ test("a warning finds the reading of a provider with its own name", () => {
     provider_class: "claude-bridge",
     quota_bucket_ids: ["claude:weekly"],
     cache_only: false,
-    selection_status: "available",
+    selection_status: "valid",
   };
   assert.deepEqual(currentQuotaWarning(warning, { ...now, current }), { label: "Claude", usedPercent: 95 });
   assert.deepEqual(currentQuotaWarning(warning, { ...now, current: null }), { label: "my-claude", usedPercent: 90.1 });
