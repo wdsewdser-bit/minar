@@ -11,6 +11,15 @@ type Hot<T> = std::result::Result<T, String>;
 const STREAM_CUT_AFTER: Duration = Duration::from_secs(3);
 const STREAM_CUT_RETRY: Duration = Duration::from_millis(250);
 
+/// Why the old brain did not hand over its turns.
+#[derive(Debug)]
+pub enum HotDetachError {
+    /// Found before the first change: this brain still owns every turn and `hot_abort` resumes them.
+    Refused(String),
+    /// Some turns may already be given up, so this brain cannot go on serving.
+    Failed(String),
+}
+
 #[derive(Serialize, Deserialize)]
 struct Parked {
     actor: ActorHandoff,
@@ -903,43 +912,81 @@ impl RuntimeService {
         *self.hot_prepared.lock().unwrap() = Some((manifest.deploy, prepared));
         Ok(())
     }
-    pub async fn hot_commit_detach(&self, id: u64, bytes: &[u8]) -> Hot<()> {
-        let m = decode(bytes)?;
-        if m.deploy != id {
+    /// Give every parked turn up to the next brain. A refusal leaves this brain in charge of all of them.
+    pub async fn hot_commit_detach(&self, id: u64, bytes: &[u8]) -> std::result::Result<(), HotDetachError> {
+        let manifest = decode(bytes).map_err(HotDetachError::Refused)?;
+        let handles: HashMap<_, _> = self.hot_sessions().into_iter().map(|(sid, handle, _)| (sid, handle)).collect();
+        self.hot_check_detach(id, &manifest, &handles).await.map_err(HotDetachError::Refused)?;
+        self.hot_detach_checked(id, manifest, &handles).await.map_err(HotDetachError::Failed)
+    }
+
+    /// Everything that can stop the handover, looked at without changing anything.
+    async fn hot_check_detach(
+        &self,
+        id: u64,
+        manifest: &Manifest,
+        handles: &HashMap<String, SessionActorHandle>,
+    ) -> Hot<()> {
+        if manifest.deploy != id {
             return Err("wrong deployment".into());
         }
+        if self.registry.agy_mcp().hot_requests_pending() != 0 {
+            return Err("MCP callbacks have not settled".into());
+        }
         let bridge = self.registry.claude_bridge().ok_or("Claude SDK unavailable")?;
-        for turn in &m.turns {
-            if matches!(turn.supervisor, Supervisor::Child { .. })
-                && self.registry.hot_child_snapshot(turn.actor.session_id.as_str()).is_none()
-            {
-                return Err("child supervisor stopped before commit".into());
+        for turn in &manifest.turns {
+            let (sid, run) = (turn.actor.session_id.as_str(), turn.actor.run_id().as_str());
+            // Parked since the fence, so anything but an immediate answer means the turn moved on.
+            tokio::time::timeout(Duration::from_secs(1), bridge.hot_wait_parked(sid, run, id))
+                .await
+                .map_err(|_| format!("Claude turn left its boundary before commit: session_id={sid}"))?
+                .map_err(serr)?;
+        }
+        let claude = manifest.turns.iter().map(|t| (&t.actor, matches!(t.supervisor, Supervisor::Child { .. })));
+        let native = manifest.native_turns.iter().map(|t| (&t.actor, t.child.is_some()));
+        for (actor, is_child) in claude.chain(native) {
+            let sid = actor.session_id.as_str();
+            if is_child && self.registry.hot_child_snapshot(sid).is_none() {
+                return Err(format!("child supervisor stopped before commit: session_id={sid}"));
+            }
+            if actor.is_native_stream_fence() && !self.registry.native_stream_tracker.has_active_session(sid) {
+                return Err(format!("native stream closed before commit: session_id={sid}"));
+            }
+            let handle = handles.get(sid).ok_or("actor disappeared")?;
+            if handle.hot_native_parked_run(id).await.map_err(serr)?.as_ref() != Some(actor.run_id()) {
+                return Err(format!("turn left its boundary before commit: session_id={sid}"));
             }
         }
-        for turn in &m.turns {
+        Ok(())
+    }
+
+    async fn hot_detach_checked(
+        &self,
+        id: u64,
+        manifest: Manifest,
+        handles: &HashMap<String, SessionActorHandle>,
+    ) -> Hot<()> {
+        let bridge = self.registry.claude_bridge().ok_or("Claude SDK unavailable")?;
+        for turn in &manifest.turns {
             bridge.hot_preserve(turn.actor.session_id.as_str(), turn.actor.run_id().as_str()).map_err(serr)?;
         }
-        let handles: HashMap<_, _> = self.hot_sessions().into_iter().map(|(sid, handle, _)| (sid, handle)).collect();
-        for turn in &m.turns {
+        // Detaching drops the old TurnReply; it is not a failed child or a reason
+        // to close the keeper-owned process. Mark this before detaching any actor.
+        for turn in &manifest.turns {
             if matches!(turn.supervisor, Supervisor::Child { .. }) {
-                // Detaching drops the old TurnReply; it is not a failed child or a reason
-                // to close the keeper-owned process. Mark this before detaching any actor.
                 self.registry.hot_detach_child(turn.actor.session_id.as_str())?;
             }
         }
-        for turn in &m.native_turns {
+        for turn in &manifest.native_turns {
             if turn.actor.is_native_stream_fence() {
                 self.registry.native_stream_tracker.preserve_session(turn.actor.session_id.as_str());
             }
             if turn.child.is_some() {
-                if self.registry.hot_child_snapshot(turn.actor.session_id.as_str()).is_none() {
-                    return Err("child supervisor stopped before commit".into());
-                }
                 self.registry.hot_detach_child(turn.actor.session_id.as_str())?;
             }
         }
-        let actors = m.turns.into_iter().map(|t| t.actor).chain(m.native_turns.into_iter().map(|t| t.actor));
-        for actor in actors {
+        let native = manifest.native_turns.into_iter().map(|t| t.actor);
+        for actor in manifest.turns.into_iter().map(|t| t.actor).chain(native) {
             handles.get(actor.session_id.as_str()).ok_or("actor disappeared")?.hot_detach(id).await.map_err(serr)?;
         }
         self.registry.agy_mcp().release_hot_listener().await?;
@@ -949,6 +996,7 @@ impl RuntimeService {
         }
         Ok(())
     }
+
     pub async fn hot_attach_after_go(&self, bytes: &[u8]) -> Hot<()> {
         let manifest = decode(bytes)?;
         let (deploy, turns) = self.hot_prepared.lock().unwrap().take().ok_or("candidate was not prepared")?;

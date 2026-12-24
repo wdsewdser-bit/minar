@@ -390,6 +390,62 @@ async fn hot_deploy_parks_background_api_subagent_and_notifies_parent_once_on_ne
     new.shutdown().await;
 }
 
+/// A child that stops between the fence and the commit refuses the switch. Nothing may have
+/// changed by then: the other parked child still finishes on the old version and reports back.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hot_deploy_refused_at_commit_keeps_the_other_subagent_on_the_old_version() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    let old = f.service.clone();
+    old.registry.set_claude_bridge(Arc::new(ClaudeBridge::new(Default::default())));
+    let gates = [Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new())];
+    for gate in &gates {
+        provider.med_scripts.lock().unwrap().push_back(ScriptAction::Wait(
+            gate.clone(),
+            tool_call_events(
+                "child-read",
+                "read",
+                json!({"path":"missing.txt", "rationale":"inspect a file before the hot switch"}),
+            ),
+        ));
+    }
+    provider
+        .med_scripts
+        .lock()
+        .unwrap()
+        .push_back(ScriptAction::Events(vec![ModelEvent::TextDelta { text: "KEPT_DONE_ON_OLD".into() }]));
+    provider.push_low(tool_call_events("bg-kept", "subagent", json!({"brief":"scan", "context":"fresh"})));
+    provider.push_low(tool_call_events("bg-stopped", "subagent", json!({"brief":"scan", "context":"fresh"})));
+    provider.push_low(vec![ModelEvent::TextDelta { text: "parent idle".into() }]);
+    send(&f, &sid, "hot-refused-parent").await;
+    f.finalized(&sid).await;
+    let started = f.events(&sid, "subagent.started");
+    let [kept, stopped] = [0, 1].map(|i| started[i]["child_id"].as_str().unwrap().to_owned());
+    let child_requests = || provider.requests.lock().unwrap().iter().filter(|r| r.session_id.as_str() != sid).count();
+    wait_for(|| (child_requests() == 2).then_some(())).await;
+    let fence = {
+        let old = old.clone();
+        tokio::spawn(async move { old.hot_fence_manifest(62, &crate::HotWriteGate::default()).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    gates.iter().for_each(|gate| gate.notify_one());
+    let manifest = tokio::time::timeout(Duration::from_secs(20), fence).await.unwrap().unwrap().unwrap();
+    let mut packed: Value = serde_json::from_slice(&manifest).unwrap();
+    // The stopped child comes last, so an early change to the other one would show.
+    packed["native_turns"].as_array_mut().unwrap().sort_by_key(|turn| turn["child"]["child_id"] == stopped.as_str());
+    assert_eq!(packed["native_turns"][0]["child"]["child_id"], kept.as_str());
+    old.registry.subagent_runs.lock().unwrap()[&stopped].cancel.cancel();
+    let refused = old.hot_commit_detach(62, &serde_json::to_vec(&packed).unwrap()).await;
+    assert!(refused.is_err(), "a stopped child cannot be handed over");
+    for _ in 0..2 {
+        provider.push_low(vec![ModelEvent::TextDelta { text: "parent read the notice".into() }]);
+    }
+    old.hot_abort(62, None, "[部署 62] 未切换").await.unwrap();
+    let done = wait_for(|| notice(&f, &sid, "succeeded")).await;
+    assert_eq!(done["notification"]["child_id"], kept.as_str());
+    assert!(done["notification"]["output"].as_str().unwrap().contains("KEPT_DONE_ON_OLD"));
+    f.shutdown().await;
+}
+
 #[harness_fixture_test::test]
 async fn running_subagent_reads_the_quota_notice_with_its_next_tool_result() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;

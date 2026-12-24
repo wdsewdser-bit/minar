@@ -496,7 +496,7 @@ pub struct RuntimeService {
 }
 
 mod hot;
-pub use hot::HOT_HANDOFF_VERSION;
+pub use hot::{HotDetachError, HOT_HANDOFF_VERSION};
 mod config_tiers;
 mod context_usage;
 mod data_controls;
