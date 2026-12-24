@@ -710,5 +710,4 @@ impl RuntimeService {
 }
 
 #[cfg(test)]
-#[path = "checkpoints_tests.rs"]
 mod tests;

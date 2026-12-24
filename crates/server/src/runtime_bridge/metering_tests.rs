@@ -218,10 +218,7 @@ async fn claude_assistant_usage_updates_live_context_without_extra_metering() {
                 // event to release this fixture's gate.
                 BackendEvent::Model(ModelEvent::Finished { .. } | ModelEvent::RequestCacheUsage { .. }) => (),
                 BackendEvent::Model(ModelEvent::NativeItemCaptured { item })
-                    if item.backend == "claude-bridge" && item.kind == "response_observation" =>
-                {
-                    ()
-                }
+                    if item.backend == "claude-bridge" && item.kind == "response_observation" => {}
                 BackendEvent::Model(event) => script.push(event),
                 event => panic!("unexpected bridge event: {event:?}"),
             }
