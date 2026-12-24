@@ -211,12 +211,20 @@ impl ProviderRegistry {
         self.cancel_matching_subagents(Some(parent), None, true).await
     }
 
+    pub(super) fn has_live_subagents(&self, parent: &str) -> bool {
+        !self.matching_subagents(Some(parent), None, false).is_empty()
+    }
+
     async fn cancel_matching_subagents(
         &self,
         parent: Option<&str>,
         cutoff: Option<u64>,
         writable_only: bool,
     ) -> Result<bool> {
+        Self::stop_live_children(self.matching_subagents(parent, cutoff, writable_only)).await
+    }
+
+    fn matching_subagents(&self, parent: Option<&str>, cutoff: Option<u64>, writable_only: bool) -> Vec<LiveRun> {
         // A lead may have finished its own turn before a background member.
         let owned_leads = parent
             .and_then(|parent| {
@@ -234,29 +242,26 @@ impl ProviderRegistry {
                     .ok()
             })
             .unwrap_or_default();
-        let runs: Vec<_> = {
-            let live = self.subagent_runs.lock().expect("subagent runs");
-            let selected: std::collections::HashSet<_> = live
-                .iter()
-                .filter_map(|(id, run)| {
-                    (parent.is_none_or(|p| p == run.parent)
-                        && (!writable_only || !run.readonly)
-                        && cutoff.is_none_or(|seq| run.dispatch_seq.is_some_and(|start| start > seq)))
-                    .then_some(id.as_str())
-                })
-                .collect();
-            // Bridge children can hold edits after their lead receives Stop or a rewind.
-            // The tree only gained one layer; cancel descendants before waiting for either run.
-            live.iter()
-                .filter(|(id, run)| {
-                    selected.contains(id.as_str())
-                        || ((selected.contains(run.parent.as_str()) || owned_leads.contains(&run.parent))
-                            && (!writable_only || !run.readonly))
-                })
-                .map(|(_, run)| run.clone())
-                .collect()
-        };
-        Self::stop_live_children(runs).await
+        let live = self.subagent_runs.lock().expect("subagent runs");
+        let selected: std::collections::HashSet<_> = live
+            .iter()
+            .filter_map(|(id, run)| {
+                (parent.is_none_or(|p| p == run.parent)
+                    && (!writable_only || !run.readonly)
+                    && cutoff.is_none_or(|seq| run.dispatch_seq.is_some_and(|start| start > seq)))
+                .then_some(id.as_str())
+            })
+            .collect();
+        // Bridge children can hold edits after their lead receives Stop or a rewind.
+        // The tree only gained one layer; cancel descendants before waiting for either run.
+        live.iter()
+            .filter(|(id, run)| {
+                selected.contains(id.as_str())
+                    || ((selected.contains(run.parent.as_str()) || owned_leads.contains(&run.parent))
+                        && (!writable_only || !run.readonly))
+            })
+            .map(|(_, run)| run.clone())
+            .collect()
     }
 }
 

@@ -24,6 +24,8 @@ pub(crate) use hot::HotMcpSession;
 pub(crate) mod team;
 use harness_providers::tool_activity::ToolActivity;
 
+/// How long a stop waits for background jobs to end.
+const JOB_STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 const ALLOWED_MCP_TOOLS: &[&str] = &[
     "read",
     "write",
@@ -881,43 +883,45 @@ impl AgyMcpServer {
         })
     }
 
+    fn jobs_of(&self, session: &str) -> Option<harness_tools::JobRegistry> {
+        let sessions = self.inner.sessions.lock().expect("mcp_sessions");
+        sessions.get(session)?.tool_runner.bridge_job_registry()
+    }
+
     pub(crate) fn wake_jobs(&self, session: &str) {
-        if let Some(jobs) = self
-            .inner
-            .sessions
-            .lock()
-            .expect("mcp_sessions")
-            .get(session)
-            .and_then(|reg| reg.tool_runner.bridge_job_registry())
-        {
+        if let Some(jobs) = self.jobs_of(session) {
             jobs.wake_notifications();
         }
     }
 
+    pub(crate) fn has_background_jobs(&self, session: &str) -> bool {
+        self.jobs_of(session).is_some_and(|jobs| !jobs.bridge_jobs_after(None).is_empty())
+    }
+
+    /// Stops the background jobs of a session, or only those of some runs, and waits for their end. Returns whether
+    /// there were any. A job may ignore the stop, so the wait has a limit.
     pub(crate) async fn cancel_background(
         &self,
         session: &str,
         origins: Option<&std::collections::HashSet<String>>,
-    ) -> bool {
-        let jobs = self
-            .inner
-            .sessions
-            .lock()
-            .expect("mcp_sessions")
-            .get(session)
-            .and_then(|reg| reg.tool_runner.bridge_job_registry());
-        if let Some(jobs) = jobs {
-            let ids = jobs.bridge_jobs_after(origins);
-            let mut updates = jobs.subscribe();
-            for id in &ids {
-                jobs.cancel(id);
-            }
-            while ids.iter().any(|id| !jobs.is_settled(id)) {
+    ) -> crate::Result<bool> {
+        let Some(jobs) = self.jobs_of(session) else { return Ok(false) };
+        let ids = jobs.bridge_jobs_after(origins);
+        let mut updates = jobs.subscribe();
+        for id in &ids {
+            jobs.cancel(id);
+        }
+        let running = || ids.iter().filter(|id| !jobs.is_settled(id)).count();
+        let settled = async {
+            while running() > 0 {
                 let _ = updates.changed().await;
             }
-            return !ids.is_empty();
+        };
+        if tokio::time::timeout(JOB_STOP_LIMIT, settled).await.is_err() {
+            eprintln!("job cancellation deadline of session {session}: {} still running", running());
+            return Err(crate::Error::rpc(-32006, "JOB_STOP_TIMEOUT"));
         }
-        false
+        Ok(!ids.is_empty())
     }
 
     /// Keep tools/list available to an in-process keeper, but retire the run itself.
@@ -1893,14 +1897,10 @@ mod tests {
             ));
         }
         let only_a = std::collections::HashSet::from(["origin-a".to_owned()]);
-        assert!(tokio::time::timeout(std::time::Duration::from_secs(30), srv.cancel_background("jobs", Some(&only_a)))
-            .await
-            .unwrap());
+        assert!(srv.cancel_background("jobs", Some(&only_a)).await.unwrap());
         assert_eq!(runner.jobs.get(&ids[0]).unwrap().state, harness_tools::JobState::Cancelled);
         assert_eq!(runner.jobs.get(&ids[1]).unwrap().state, harness_tools::JobState::Running);
-        assert!(tokio::time::timeout(std::time::Duration::from_secs(30), srv.cancel_background("jobs", None))
-            .await
-            .unwrap());
+        assert!(srv.cancel_background("jobs", None).await.unwrap());
         assert_eq!(runner.jobs.get(&ids[1]).unwrap().state, harness_tools::JobState::Cancelled);
     }
 

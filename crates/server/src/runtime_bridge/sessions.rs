@@ -640,12 +640,7 @@ impl RuntimeService {
 
     pub async fn session_delete(&self, device: &Device, params: Value) -> Result<Value> {
         device.require(harness_types::DeviceScope::Manage)?;
-        let _update_guard = self.update_gate.lock().await;
         let cmd = parse_idempotent_command(device, "session.delete", &params)?;
-        if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
-            return Ok(replayed);
-        }
-
         let session_id = params
             .get("session_id")
             .and_then(Value::as_str)
@@ -655,41 +650,17 @@ impl RuntimeService {
         let expected_seq =
             params.get("expected_seq").map(|v| v.as_str().ok_or_else(Error::invalid).and_then(decimal)).transpose()?;
 
-        if self.pending_submissions.lock().expect("pending").get(&session_id).copied().unwrap_or(0) > 0 {
-            return Err(Error::rpc(-32006, "SESSION_BUSY"));
+        let hold = self.bring_to_rest(&session_id, expected_seq).await;
+        // A repeated request finds the session gone, and gets the answer of the first one.
+        if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
+            return Ok(replayed);
         }
-
-        self.reject_while_rewinding(&session_id)?;
-        let live_handle = self.live_handle(&session_id);
-        if let Some(handle) = &live_handle {
-            let snap = handle.snapshot().await.map_err(runtime_rpc_error)?;
-            if snap.state != harness_runtime::SessionActorState::Idle || snap.pending_turns > 0 {
-                return Err(Error::rpc(-32006, "SESSION_BUSY"));
-            }
-        }
-
+        let hold = hold?;
         let sid = session_id.clone();
         let cmd_clone = cmd.clone();
         let now = auth::now_ms();
         let evt_id = format!("evt_{}", auth::random_secret()?);
-
-        if let Some(expected) = expected_seq {
-            let actual = self.store.read_with(|c| {
-                Ok(c.query_row("SELECT last_seq FROM stream WHERE id=?1", [&session_id], |r| r.get::<_, u64>(0))?)
-            })?;
-            if expected != actual {
-                return Err(Error::rpc(-32005, "REVISION_CONFLICT"));
-            }
-        }
-        let stopped_jobs = self.registry.agy_mcp().cancel_background(&session_id, None).await;
-        let stopped_children = self.registry.cancel_subagents(Some(&session_id), None).await?;
-        let expected_seq = if (stopped_jobs || stopped_children) && expected_seq.is_some() {
-            Some(self.store.read_with(|c| {
-                Ok(c.query_row("SELECT last_seq FROM stream WHERE id=?1", [&session_id], |r| r.get(0))?)
-            })?)
-        } else {
-            expected_seq
-        };
+        let expected_seq = hold.expected_seq;
         let (out, files_to_delete, deleted_children) = self.dispatcher.commit(move |store| {
             store
                 .write_with(move |tx, root_dir| {
@@ -720,53 +691,9 @@ impl RuntimeService {
                 .map_err(Error::from)
         })?;
 
-        // 事务已提交：清理内存中的 Actor、MCP、Bridge 会话、活块以及无引用的外部 blob 文件。
-        let removed_state = {
-            let mut map = self.sessions.lock().expect("sessions");
-            map.remove(&session_id)
-        };
-        if let Some(st) = removed_state {
-            st._job_notifications.shutdown().await;
-            let _ = st.handle.shutdown().await;
-        }
-        self.delete_background_session(&session_id);
-        self.registry.agy_mcp().unregister_session(&session_id);
-        if let Some(agy) = self.registry.agy_bridge() {
-            agy.close_session(&session_id);
-        }
-        if let Some(claude) = self.registry.claude_bridge() {
-            claude.close_session(&session_id);
-        }
-        self.permissions.forget_deleted_session(&session_id);
-        self.dispatcher.remove_session_live(&session_id);
-        self.registry.clear_child_cache(&session_id);
-        self.session_init_locks.lock().expect("init locks").remove(&session_id);
-        self.session_gates.lock().expect("session_gates").remove(&session_id);
-        self.registry.subagent_projections.lock().expect("subagent projections").remove(&session_id);
-        self.usage_projections.lock().expect("usage projections").remove(&session_id);
-        self.registry.safety_window_switch.lock().expect("safety_window_switch").remove(&session_id);
+        self.forget_session_runtime(&session_id).await;
         for child in deleted_children {
-            let state = self.sessions.lock().expect("sessions").remove(&child);
-            if let Some(st) = state {
-                st._job_notifications.shutdown().await;
-                let _ = st.handle.shutdown().await;
-            }
-            self.delete_background_session(&child);
-            self.registry.clear_child_cache(&child);
-            self.registry.agy_mcp().unregister_session(&child);
-            if let Some(agy) = self.registry.agy_bridge() {
-                agy.close_session(&child);
-            }
-            if let Some(claude) = self.registry.claude_bridge() {
-                claude.close_session(&child);
-            }
-            self.permissions.forget_deleted_session(&child);
-            self.dispatcher.remove_session_live(&child);
-            self.session_init_locks.lock().expect("init locks").remove(&child);
-            self.session_gates.lock().expect("session_gates").remove(&child);
-            self.registry.subagent_projections.lock().expect("subagent projections").remove(&child);
-            self.usage_projections.lock().expect("usage projections").remove(&child);
-            self.registry.safety_window_switch.lock().expect("safety_window_switch").remove(&child);
+            self.forget_session_runtime(&child).await;
         }
         self.store.cleanup_deleted_session_files(files_to_delete);
 
