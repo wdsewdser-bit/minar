@@ -37,14 +37,12 @@ fn hash_sealed_layer3(features: &HarnessFeatures, sealed_layer3: Option<&str>) -
 }
 
 impl TowerEngine {
-    /// 失效缓存的纪元系统前缀，确保开关变更、Pin/Layer 3 重建、RewindSquash 或回退立即生效。
     /// Drop the cached epoch prefix, so that the next request builds its standing layers from current state.
     pub fn invalidate_epoch_prefix(&mut self) {
         self.epoch_prefix = None;
         self.state.inherited_prompt_prefix = None;
     }
 
-    /// 在请求组装时按 15k 预算锁定 Layer 3 并生成四层三明治（同 epoch 内前缀字节严格一致）。
     /// Assemble 4-layer sandwich request with epoch-locked 15k Layer 3 and byte-stable prefix.
     pub fn assemble_request(
         &mut self,
@@ -105,7 +103,6 @@ impl TowerEngine {
     {
         let budget = self.tower_budget();
 
-        // 若开启抽骨换窗且当前 epoch 尚未锁定 Layer 3，则在首次组装时按 15k 预算构建并锁定。
         // Lock Layer 3 on first assembly of the epoch so intra-epoch prefix bytes never drift.
         let image_ttl_turns = features.effective_image_ttl_turns(self.config.image_ttl_turns);
         if features.enable_skeletal_handoff && self.state.sealed_layer3_text.is_none() {

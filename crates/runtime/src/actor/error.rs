@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// 会话 Actor 运行时错误 / Runtime errors returned by `SessionActorHandle`.
+/// Runtime errors returned by `SessionActorHandle`.
 #[derive(Clone, Debug, PartialEq, Error)]
 pub enum RuntimeError {
     #[error(transparent)]

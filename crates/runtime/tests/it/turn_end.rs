@@ -25,7 +25,7 @@ async fn empty_model_turn_and_empty_user_input_behave_cleanly() {
 
     let actor = spawn_actor(Tier::Med, HarnessFeatures::ultra_saver(), Arc::clone(&backend), tools);
 
-    // 空输入边界拒绝，不影响状态机继续服务 / Empty user input rejected cleanly.
+    // Empty user input rejected cleanly.
     let err = actor
         .submit_turn(TurnRequest::new(
             "   
@@ -36,7 +36,7 @@ async fn empty_model_turn_and_empty_user_input_behave_cleanly() {
     assert_eq!(err, RuntimeError::EmptyTurnInput);
     assert_eq!(actor.snapshot().await.expect("snap").state, SessionActorState::Idle);
 
-    // 模型空回合（无文本、无工具调用），仍执行归还档位与只读保缓存。
+    // An empty reply still gives the borrowed tier back and keeps the cache.
     let sel = ModelSelector {
         tier: None,
         explicit_model: Some("claude/fable".to_string()),

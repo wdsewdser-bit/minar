@@ -1,4 +1,5 @@
-//! 15k 3-tier skeletal memory tower (with permanent Pins), image TTL folding, and ratio-based handoff (SPEC 4.1 & DESIGN 5.7).
+//! The memory tower: what a new window still knows of the old one. Tier 1 holds pins, notes and files, tier 2 a card
+//! for each old chapter, tier 3 the skeleton of the latest messages.
 
 use std::collections::BTreeSet;
 
@@ -26,7 +27,6 @@ mod tier2;
 mod tier3;
 mod types;
 
-/// 行拼接精确预算追踪器（将行间 `\n` 纳入计算，与 `estimate_tokens(&lines.join("\n"))` 100% 吻合）。
 /// Exact newline-aware token accumulator matching `estimate_tokens(&lines.join("\n"))`.
 #[derive(Default)]
 struct LineTokenTracker {
@@ -67,7 +67,6 @@ impl LineTokenTracker {
     }
 }
 
-/// 构建 15k 三级抽骨记忆塔（纯函数，字节确定性输出）。
 /// Build the 3-level skeletal memory tower (pure & byte-deterministic).
 pub fn build_skeletal_tower(input: &SkeletalTowerInput, features: &HarnessFeatures) -> SkeletalTower {
     build_skeletal_tower_with_live_pins(input, features, &BTreeSet::new())
@@ -107,12 +106,9 @@ pub fn build_skeletal_tower_with_live_pins(
         build_tier1(input, &messages, live_pins, latest_user.map(|m| &m.id), old_history_budget);
     let effective_t2_budget = input.budget.tier2_tokens.min(old_history_budget.saturating_sub(tier1_tokens));
 
-    // -------------------------------------------------------------------------
-    // Tier 2: 远古历史章节卡目录（连续后缀，保留 user_quotes 与 [start_seq..end_seq]）
-    // -------------------------------------------------------------------------
     let (tier2_text, tier2_tokens) = build_tier2(&input.chapter_cards, effective_t2_budget);
 
-    // 预留至多 2 个跨层分隔符 `\n\n` (~1 tok) 以确保渲染后总 Token 不突破 total_tokens
+    // The blank lines between the tiers count too.
     let section_sep_reserve = if tier2_text.is_empty() { 1 } else { 2 };
     let remaining_after_t2 = input
         .budget

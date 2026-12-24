@@ -144,7 +144,6 @@ fn features_presets_and_individual_toggles_roundtrip() {
     assert_eq!(balanced.matching_preset(), Some(FeaturePreset::Balanced));
     assert_eq!(vanilla.matching_preset(), Some(FeaturePreset::VanillaClassic));
 
-    // 独立切换 10 个开关并校验往返与 preset 失配
     // Independently toggle all 10 feature switches and verify JSON roundtrip.
     let mut toggles: Vec<HarnessFeatures> = Vec::new();
     let mut f = ultra.clone();
@@ -231,12 +230,12 @@ fn context_limits_have_defaults_and_refuse_ratios_out_of_order_or_range() {
     assert!(limits.validate().is_ok());
     assert_eq!(roundtrip(&limits), limits);
 
-    // 显式开启 AGY 微窗口比例时应校验通过并可往返序列化
+    // An explicit micro window ratio is valid and survives a round trip.
     let with_micro = ContextLimits { agy_micro_window_ratio: Some(0.10), ..Default::default() };
     assert!(with_micro.validate().is_ok());
     assert_eq!(roundtrip(&with_micro), with_micro);
 
-    // 非法阈值边界检验 / Validation rejects out-of-order or out-of-range ratios.
+    // Validation rejects out-of-order or out-of-range ratios.
     let bad_cases = [
         ContextLimits { limit_tokens: 0, ..Default::default() },
         ContextLimits { thresholds: ContextThresholds { hint: 0.0, urge: 0.75, force: 0.90 }, ..Default::default() },

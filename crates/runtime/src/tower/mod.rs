@@ -21,7 +21,7 @@ mod pins;
 mod retention;
 mod state;
 
-/// 抽骨记忆塔与确定性三明治请求组装协调器 / Coordinator for 15k skeletal tower & byte-stable context assembly.
+/// Coordinator for 15k skeletal tower & byte-stable context assembly.
 #[derive(Clone, Debug)]
 pub struct TowerEngine {
     config: ContextAssemblyConfig,
@@ -44,7 +44,6 @@ impl TowerEngine {
     }
 
     pub fn from_snapshot(config: ContextAssemblyConfig, mut state: TowerStateSnapshot) -> Self {
-        // 旧版本存下的快照里还带着工具原始输出。
         // Snapshots written by earlier versions still carry raw tool output.
         state.recent_skeletal_history.retain(stays_in_skeletal_history);
         let routed_base_thresholds = config.limits.thresholds.clone();
@@ -62,7 +61,6 @@ impl TowerEngine {
         }
     }
 
-    /// 同步来自 `HarnessFeatures` 的用户自定义换窗阈值，确保路由刷新 `update_model_context` 后仍严格生效。
     /// Sync user-configured handoff thresholds from `HarnessFeatures` so `update_model_context` always respects them.
     pub fn set_feature_handoff_thresholds(&mut self, soft_remind_percent: Option<u8>, force_percent: Option<u8>) {
         self.feature_handoff_thresholds = (soft_remind_percent, force_percent);
@@ -90,7 +88,6 @@ impl TowerEngine {
         limits
     }
 
-    /// 每次路由后更新容量，离开 AGY 时恢复原配置；默认阈值沿用路由窗口 0.50/0.65/0.75，并保留显式自定义 ContextLimits 与用户配置阈值。
     /// Refresh model window after routing (0.50/0.65/0.75 for default limits) while preserving explicit custom ContextLimits and feature thresholds.
     pub fn update_model_context(&mut self, window: Option<u64>, local_data_bytes: u64) {
         self.resolved_window = None;
@@ -124,7 +121,6 @@ impl TowerEngine {
         }
     }
 
-    /// 替换全部塔快照状态（用于 `RestoreFromStoreEvents`），同步清除旧内存 `epoch_prefix` 缓存。
     /// Replace full tower snapshot state (e.g. on restore) while clearing any stale in-memory `epoch_prefix`.
     pub fn replace_state(&mut self, state: TowerStateSnapshot) {
         self.state = state;
@@ -147,14 +143,13 @@ impl TowerEngine {
         &mut self.state
     }
 
-    /// 计算当前模型有效上限与 15k 抽骨预算 / Compute effective context limit and 15k tower budget.
+    /// Compute effective context limit and 15k tower budget.
     pub fn tower_budget(&self) -> TowerBudget {
         let effective_limit =
             effective_context_limit(&self.config.limits, self.config.model_window, self.config.max_output_reserve);
         TowerBudget::for_effective_limit(effective_limit)
     }
 
-    /// 重新构建并锁定当前 epoch 的 Layer 3 抽骨文本（在 Pin 变更或回退后调用）。
     /// Rebuild and lock Layer 3 skeletal tower text for the current state.
     pub fn rebuild_sealed_layer3(&mut self, features: &HarnessFeatures, window_messages: &[Message]) -> SkeletalTower {
         if !features.enable_skeletal_handoff {
@@ -180,7 +175,6 @@ impl TowerEngine {
         tower
     }
 
-    /// 为当前上下文规范拼装结果计算一个独立于具体消息的上下文 Spec BlobRef。
     /// Compute deterministic BlobRef for serialized tower state snapshot.
     pub fn snapshot_blob(&self) -> BlobRef {
         let bytes = serde_json::to_vec(&self.state).unwrap_or_default();

@@ -1,4 +1,4 @@
-//! harness-store: SQLite persistence, content-addressed blobs and migrations (W02).
+//! harness-store: SQLite persistence, content-addressed blobs and migrations.
 
 pub mod attachments;
 pub mod blobs;

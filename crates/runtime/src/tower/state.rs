@@ -4,7 +4,7 @@ use harness_context::{ChapterCard, HandoffReason, HotFileEntry, LedgerNoteEntry,
 use harness_types::{EpochId, Message};
 use serde::{Deserialize, Serialize};
 
-/// 抽骨记忆塔与纪元运行时快照 / Runtime snapshot of the 15k skeletal tower and active epoch.
+/// Runtime snapshot of the 15k skeletal tower and active epoch.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TowerStateSnapshot {
     /// Epoch, system layers and tool catalog of the run that this delegation continues.
@@ -59,7 +59,7 @@ impl Default for TowerStateSnapshot {
     }
 }
 
-/// 抽骨换窗执行结果 / Result of executing a 15k skeletal handoff transition.
+/// Result of executing a 15k skeletal handoff transition.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SkeletalHandoffResult {
     pub previous_epoch_no: u64,

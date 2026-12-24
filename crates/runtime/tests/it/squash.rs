@@ -455,7 +455,7 @@ async fn readonly_exploration_turn_does_not_auto_squash_and_preflight_failure_bl
     )
     .unwrap();
 
-    // 1. 只读探查回合（无写入且无 squash_transaction=true）：严禁自动 Squash，保留热缓存与前缀！
+    // A turn that only read is not squashed; the prefix stays cached.
     let ro_out = handle.submit_turn(TurnRequest::new("Explore SessionActor safely")).await.unwrap();
     assert_eq!(ro_out.status, RunStatus::Succeeded);
     assert!(!ro_out.squash_triggered);
@@ -464,10 +464,10 @@ async fn readonly_exploration_turn_does_not_auto_squash_and_preflight_failure_bl
         ro_out.rejections.iter().any(|r| r.code == RejectionCode::ReadonlyTxNoAutoSquash),
         "readonly exploration turn should surface READONLY_TX_NO_AUTO_SQUASH"
     );
-    // 用量达到 52.5% -> 应产出 Hint 提示，不强制换窗
+    // At 52.5 % the decision is a hint, not a handoff.
     assert_eq!(ro_out.handoff_decision.as_ref().map(|d| d.action), Some(HandoffAction::Hint));
 
-    // 2. 有写入但批次预检失败：同样拒绝 Squash 并保留热缓存（PREFLIGHT_FAILED_NO_SQUASH）
+    // Neither is a turn whose check failed.
     let pf_out = handle.submit_turn(TurnRequest::new("Edit code with compile error")).await.unwrap();
     assert!(!pf_out.squash_triggered);
     assert!(pf_out.hot_cache_preserved);
@@ -668,7 +668,7 @@ async fn readonly_turn_skips_squash_and_preserves_hot_cache() {
     ));
     assert!(outcome.rejections.iter().any(|r| r.code == RejectionCode::ReadonlyTxNoAutoSquash));
 
-    // 对比：存在 applied 写入且 preflight 通过时允许 Squash；preflight 失败时禁止 Squash 且保留热缓存。
+    // With a write, the check decides.
     let pass_decision = evaluate_idle_squash_policy(&IdleSquashContext {
         features: HarnessFeatures::ultra_saver(),
         capabilities: RequestCapabilities::native_api(300),
@@ -692,7 +692,7 @@ async fn readonly_turn_skips_squash_and_preserves_hot_cache() {
     assert!(fail_decision.keep_hot_cache());
     assert!(matches!(fail_decision, SquashDecision::Skip { reason: SquashSkipReason::PreflightFailedNoSquash, .. }));
 
-    // agy-bridge 不支持 Rewind-Squash，应跳过并保持热缓存。
+    // A bridge that cannot go back to a checkpoint skips the squash.
     let agy_decision = evaluate_idle_squash_policy(&IdleSquashContext {
         features: HarnessFeatures::ultra_saver(),
         capabilities: RequestCapabilities::agy_cli(),

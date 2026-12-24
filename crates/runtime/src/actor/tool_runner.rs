@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// 工具执行输出摘要 / Outcome of executing a single host tool call.
+/// What one tool call returned.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolExecResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -17,14 +17,13 @@ pub struct ToolExecResult {
     pub preflight_status: Option<PreflightCompileStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slump_signal: Option<SlumpSignal>,
-    /// 有序内部结果：None 成功重置，Some 失败。/ Ordered inner outcomes: None resets on success, Some records failure.
+    /// Outcomes of the calls inside a script, in order. `None` is a success; it ends a slump.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slump_outcomes: Vec<Option<SlumpSignal>>,
-    /// Harness 运行时补充通告（独立通道注入，不混入工具输出）。/ Harness runtime notes injected outside tool results.
+    /// (source, text): messages for the model that follow the tool results.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub harness_notes: Vec<(String, String)>,
-    /// 本次工具调用产生并需要登记到会话热文件工作集的条目（已按批合并去重）。
-    /// Hot-file workset entries produced by this tool call (merged within the batch).
+    /// Files the session keeps track of because of this call.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hot_files: Vec<HotFileEntry>,
 }
@@ -88,8 +87,7 @@ impl ToolExecResult {
         })
     }
 
-    /// 构造 D4 行为软拒绝结果（独立分类，不计入工具失败或防滑坡升级）。
-    /// Construct an isolated D4 BehaviorSoftReject result.
+    /// The behaviour gate did not run the call. That is no failure of the tool, so the slump guard ignores it.
     pub fn behavior_soft_reject(reject: &crate::behavior_gate::BehaviorSoftReject) -> Self {
         let payload = serde_json::json!({
             "status": "behavior_soft_reject",
@@ -102,20 +100,17 @@ impl ToolExecResult {
         Self::ok_readonly(payload.to_string()).with_harness_note("behavior_gate_soft_reject", reject.code.clone())
     }
 
-    /// 判断是否为 D4 行为软拒绝结果。
     pub fn is_behavior_soft_reject(&self) -> bool {
         self.harness_notes.iter().any(|(src, _)| src == "behavior_gate_soft_reject")
     }
 
-    /// 附加本次工具调用产生的热文件工作集条目 / Attach hot-file workset entries from this tool call.
     pub fn with_hot_files(mut self, hot_files: Vec<HotFileEntry>) -> Self {
         self.hot_files = hot_files;
         self
     }
 }
 
-/// 判断内置工具名称是否为无副作用的只读查询工具（可在单步工具批次内并发执行）。
-/// Whether a built-in tool name is side-effect-free read-only and safe to run concurrently in a batch.
+/// Built-in tools without side effects: neighbouring calls of one step run at the same time.
 pub fn is_builtin_read_only_tool(name: &str) -> bool {
     matches!(
         name,
@@ -158,7 +153,7 @@ pub enum WindowVerdict {
     Switch,
 }
 
-/// 工具执行器抽象（无 `'a` 生命周期）/ Host tool runner trait (lifetime-free).
+/// Runs the tools of a session.
 pub trait ToolRunner: Send + Sync + 'static {
     /// Reset per-logical-call parameter repair budgets at a complete turn boundary.
     fn on_turn_start(&self) {}
@@ -193,7 +188,7 @@ pub trait ToolRunner: Send + Sync + 'static {
         Box::pin(async { None })
     }
     fn on_turn_context(&self, _user_input: String, _tier: Tier) {}
-    /// 返回已连接 MCP 服务器的工具定义（已规范化）。
+    /// Definitions of the tools of all connected MCP servers.
     fn mcp_tools_schema(&self) -> Vec<Value> {
         Vec::new()
     }
@@ -219,22 +214,22 @@ pub trait ToolRunner: Send + Sync + 'static {
     ) -> BoxFuture<ToolExecResult> {
         self.execute_in_turn(run, call, name, input, cancel)
     }
-    /// 返回已连接 MCP 服务器的指令摘要（写入 Layer 2 静态锚点）。
+    /// What the connected MCP servers say about themselves; part of the second standing layer.
     fn mcp_skills_entries(&self) -> Vec<String> {
         Vec::new()
     }
-    /// 挂载（或卸载）Actor 持有的 D4 BehaviorGate 状态机。
+    /// Hands over the behaviour gate of the actor, for calls that do not pass through the actor; `None` takes it back.
     fn attach_behavior_gate(
         &self,
         _gate: Option<Arc<std::sync::Mutex<crate::behavior_gate::BehaviorGate>>>,
         _clock: Option<Arc<dyn Clock>>,
     ) {
     }
-    /// 同步 Actor 计算的上下文 token 估算及子代理工具面暴露状态。
+    /// The estimated size of the context, and whether the model can delegate to subagents.
     fn on_behavior_gate_context(&self, _context_tokens: u64, _subagent_exposed: bool) {}
     /// Associate bridge tools with one native model response, when observed.
     fn on_behavior_gate_sdk_batch(&self, _batch: &(String, String)) {}
-    /// 返回用于流式用量实时回写的原子槽（仅 soft_gate 开启时使用）。
+    /// Where the usage of a running step is written, for a gate that judges calls in the middle of the step.
     fn behavior_gate_context_sink(&self) -> Option<Arc<std::sync::atomic::AtomicU64>> {
         None
     }
@@ -259,7 +254,7 @@ pub trait ToolRunner: Send + Sync + 'static {
     }
 }
 
-/// 回合中单次工具调用的记录（含可能注入的防滑坡头）/ Tool execution record for a turn.
+/// One tool call of a finished turn.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolOutputRecord {
     pub call_id: CallId,

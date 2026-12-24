@@ -1,4 +1,3 @@
-//! 窗口占用以单请求快照为准，累加用量和失败回合都不能覆盖它。
 //! Window occupancy follows the single-request snapshot, even for summed usage and failed turns.
 use std::sync::Arc;
 
@@ -43,7 +42,7 @@ async fn occupancy(events: Vec<Result<ModelEvent, ProviderError>>) -> u64 {
     let mut script = FakeStepScript::text("done");
     script.events = events;
     backend.push_scripts([script]);
-    // 只看记录到的占用，不让强制换窗清掉它 / Inspect the recorded size without forced handoff clearing it.
+    // Inspect the recorded size without forced handoff clearing it.
     let mut context = ContextAssemblyConfig::default();
     context.auto_handoff_on_force = false;
     let config = stored_config(SessionId("sess-sample".into()), HarnessFeatures::ultra_saver(), router())

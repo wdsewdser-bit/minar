@@ -192,7 +192,7 @@ async fn cancelled_turn_keeps_user_input_in_context_online_and_after_restart() {
     let request = backend.recorded_requests().pop().unwrap();
     let sent = serde_json::to_string(&request.messages).unwrap();
     assert_eq!(sent.matches("original task").count(), 1);
-    // 取消的输入与新输入之间必须隔着助手消息 / An assistant message must separate the cancelled input from the new one.
+    // An assistant message must separate the cancelled input from the new one.
     let old =
         request.messages.iter().position(|m| serde_json::to_string(m).unwrap().contains("original task")).unwrap();
     assert_eq!(request.messages[old + 1].role, harness_types::Role::Assistant);
@@ -300,7 +300,7 @@ async fn run_unfinished_notification_tool_turn(cancel_while_running: bool) {
     assert!(window.iter().any(|m| m.blocks.iter().any(|b| matches!(b, Block::ToolUse { .. }))));
     assert_tool_calls_paired(&window, "live window");
     if cancel_while_running {
-        // 已执行的调用保留真实输出，未开始的调用标为取消。
+        // A finished call keeps its output; a call that never started is marked as cancelled.
         let result_of = |id: &str| {
             window
                 .iter()

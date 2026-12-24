@@ -3,14 +3,13 @@
 use std::panic::Location;
 use std::time::Duration;
 
-/// 读连接等了这么久才拿到就记一行 / Log a read that waited this long for a connection.
+/// Log a read that waited this long for a connection.
 const SLOW_READ_WAIT: Duration = Duration::from_millis(100);
-/// 读连接被占用这么久就记一行 / Log a read that held its connection this long.
+/// Log a read that held its connection this long.
 const SLOW_READ_HOLD: Duration = Duration::from_millis(250);
-/// 写入从排队到回执超过这么久就记一行 / Log a write whose queue-to-ack time exceeds this.
+/// Log a write whose queue-to-ack time exceeds this.
 const SLOW_WRITE_TOTAL: Duration = Duration::from_millis(500);
 
-/// 慢读的日志行：只有调用位置和时长，不含 SQL 与参数。等待久说明池被占满，持有久说明这次读本身慢。
 /// Log line for a slow read: call site and durations only, never SQL or parameters. A long wait
 /// means the pool was exhausted; a long hold means this read itself is slow.
 pub(super) fn slow_read_line(wait: Duration, hold: Duration, pool_size: usize, at: &Location<'_>) -> Option<String> {

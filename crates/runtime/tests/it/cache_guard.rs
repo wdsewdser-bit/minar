@@ -64,12 +64,12 @@ async fn cache_guard_downgrades_on_60_percent_drop_warns_and_routes_next_switch_
 
     let actor = SessionActorHandle::spawn(cfg, backend, tools).expect("spawn");
 
-    // Turn 1：建立基线 cache_read = 10_000。
+    // Turn 1 sets the baseline: 10_000 tokens read from the cache.
     let t1 = actor.submit_turn(TurnRequest::new("turn 1")).await.expect("t1");
     assert!(t1.cache_downgrades.is_empty());
     assert!(t1.warnings.is_empty());
 
-    // Turn 2：同模型仅切思考（High -> XHigh），首次走路径 A (InPlace)，但实测暴跌 60% -> 降级并告警。
+    // Turn 2 only changes the thinking, in place. The cache read drops by 60 %: the capability is withdrawn, with a warning.
     let switch_sel = ModelSelector {
         tier: None,
         explicit_model: None,
@@ -89,7 +89,7 @@ async fn cache_guard_downgrades_on_60_percent_drop_warns_and_routes_next_switch_
             if code == CACHE_INVALIDATION_WARNING_CODE
     ));
 
-    // Turn 3：同一模型+通道再次切思考，必须读到降级后的 false 而走路径 B (ShadowConsultAndInject)。
+    // Turn 3 changes it again on the same channel: now beside the main line.
     let t3 = actor.submit_turn(TurnRequest::new("turn 3").with_override(switch_sel)).await.expect("t3");
     assert_eq!(t3.override_outcomes.len(), 1);
     assert_eq!(t3.override_outcomes[0].routing_mode, RoutingMode::ShadowConsultAndInject);
@@ -157,7 +157,7 @@ async fn cache_guard_does_not_downgrade_on_40_percent_drop() {
     assert!(t2.cache_downgrades.is_empty());
     assert!(t2.warnings.is_empty());
 
-    // 下一次切换仍应保持路径 A (InPlace)。
+    // The next switch is still done in place.
     let t3 = actor.submit_turn(TurnRequest::new("t3").with_override(switch_sel)).await.expect("t3");
     assert_eq!(t3.override_outcomes[0].routing_mode, RoutingMode::InPlace);
 
@@ -174,7 +174,7 @@ fn cache_guard_isolates_opus_downgrade_from_haiku_and_other_backend_same_model()
     let claude = ProviderId("claude".into());
     let bedrock = ProviderId("bedrock".into());
 
-    // 预热 claude/opus 后切思考并发生 60% 暴跌，仅降级 ("claude", "opus")。
+    // A drop of 60 % withdraws the capability of claude/opus only.
     assert!(router.cache_guard_mut().observe_usage(&claude, "opus", 10_000).is_none());
     let ov1 = router
         .apply_override(
@@ -197,7 +197,7 @@ fn cache_guard_isolates_opus_downgrade_from_haiku_and_other_backend_same_model()
     assert!(router.cache_guard().effective_lossless_thinking_switch(&claude, "haiku", true));
     assert!(router.cache_guard().effective_lossless_thinking_switch(&bedrock, "opus", true));
 
-    // claude/opus 再次切思考走路径 B。
+    // From now on claude/opus switches beside the main line.
     let opus_again = router
         .apply_override(
             ModelSelector {
@@ -213,7 +213,7 @@ fn cache_guard_isolates_opus_downgrade_from_haiku_and_other_backend_same_model()
     assert_eq!(opus_again.routing_mode, RoutingMode::ShadowConsultAndInject);
     let _ = router.on_turn_finished();
 
-    // 切到 claude/haiku（Pinned）后同模型切思考仍走路径 A。
+    // Another model of the provider still switches in place,
     let _ = router
         .apply_override(
             ModelSelector {
@@ -241,7 +241,7 @@ fn cache_guard_isolates_opus_downgrade_from_haiku_and_other_backend_same_model()
     assert_eq!(haiku_switch.routing_mode, RoutingMode::InPlace);
     let _ = router.on_turn_finished();
 
-    // 切到另一后端同名模型 bedrock/opus（Pinned）后同模型切思考也仍走路径 A。
+    // and so does the model of the same name at another provider.
     let _ = router
         .apply_override(
             ModelSelector {
@@ -284,12 +284,12 @@ async fn cache_guard_no_switch_drop_does_not_downgrade() {
     let actor = SessionActorHandle::spawn(cfg, backend, tools).expect("spawn");
 
     let _ = actor.submit_turn(TurnRequest::new("t1")).await.expect("t1");
-    // Turn 2：无切换，即使 cache_read 跌 90% 也不降级。
+    // Turn 2 switches nothing: even a drop of 90 % withdraws nothing.
     let t2 = actor.submit_turn(TurnRequest::new("t2")).await.expect("t2");
     assert!(t2.cache_downgrades.is_empty());
     assert!(t2.warnings.is_empty());
 
-    // Turn 3：跨模型借调 claude/fable（走路径 B），也不降级。
+    // Turn 3 borrows another model: nothing is withdrawn either.
     let cross_sel = ModelSelector {
         tier: None,
         explicit_model: Some("claude/fable".into()),
@@ -300,7 +300,7 @@ async fn cache_guard_no_switch_drop_does_not_downgrade() {
     assert_eq!(t3.override_outcomes[0].routing_mode, RoutingMode::ShadowConsultAndInject);
     assert!(t3.cache_downgrades.is_empty());
 
-    // Turn 4：之后对 claude/opus 做同模型切思考仍走路径 A (InPlace)。
+    // Turn 4: the thinking of claude/opus still changes in place.
     let t4 = actor
         .submit_turn(TurnRequest::new("t4").with_override(ModelSelector {
             tier: None,
@@ -320,7 +320,7 @@ async fn cache_guard_cold_start_zero_does_not_false_positive() {
     let (backend, cfg) = lossless_backend_with_opus_baseline();
     let tools = Arc::new(FakeToolRunner::new());
 
-    // 冷启动前 cache_read = 0，切思考后仍为 0，不得误判降级。
+    // Nothing was cached before the switch, so nothing can drop.
     backend.push_scripts([
         FakeStepScript::text_with_cache_read("cold switch", 0),
         FakeStepScript::text_with_cache_read("second switch still path A", 0),
@@ -352,7 +352,7 @@ async fn cache_guard_backend_declared_false_is_not_monitored() {
     let backend = Arc::new(FakeBackend::new(caps));
     let tools = Arc::new(FakeToolRunner::new());
 
-    // 小窗口（< 4k）下即使原位切换，由于后端已声明 lossless_thinking_switch = false，也不参与监控与告警。
+    // A small window switches in place even though its cache does not survive that; no check follows.
     let cfg = stored_config(
         SessionId("sess-declared-false".into()),
         HarnessFeatures::ultra_saver(),
@@ -404,7 +404,7 @@ async fn cache_guard_emits_both_persistent_event_and_ephemeral_warning() {
         .await
         .expect("t2");
 
-    // 同时发出持久事件 backend.capability_downgraded 与瞬时 server.warning。
+    // Both the stored event and the warning on the wire.
     assert!(t2.events.iter().any(|ev| matches!(
         ev,
         PersistentEvent::BackendCapabilityDowngraded {
@@ -500,7 +500,7 @@ async fn cache_guard_multi_frame_usage_pinned_cross_turn_and_shadow_compaction_p
         .expect("o2");
     assert!(o2.cache_downgrades.is_empty());
 
-    // 回合外应用 Pinned 切思考，下一回合 cache_read 暴跌应能跨越 Turn 边界捕获降级
+    // A pinned switch between turns: the drop shows in the next turn.
     handle
         .set_effort(ModelSelector {
             tier: None,

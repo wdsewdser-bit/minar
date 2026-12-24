@@ -166,8 +166,6 @@ fn a_checkpoint_whose_files_were_taken_back_is_unreachable() {
     });
 }
 
-// “仅上下文”回退把文件留在磁盘上，它的检查点就得把这些改动算作“已保留”，
-// 之后回到这个检查点（或紧接着换窗封存的检查点）时不能再撤掉它们。
 // A context-only revert leaves files on disk, so its checkpoint must count those writes as kept.
 #[tokio::test]
 async fn context_only_revert_checkpoint_keeps_the_files_it_left_on_disk() {
@@ -209,7 +207,6 @@ async fn context_only_revert_checkpoint_keeps_the_files_it_left_on_disk() {
     handle.submit_turn(TurnRequest::new("state A")).await.unwrap();
     let start = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
 
-    // 先有一次已经撤销过的改动：新切点不能因此变成“不可达”。
     // An already undone write must not make the new cut unreachable.
     write(b"A", b"X", 1);
     handle.submit_turn(TurnRequest::new("state X")).await.unwrap();
@@ -223,7 +220,7 @@ async fn context_only_revert_checkpoint_keeps_the_files_it_left_on_disk() {
     assert_eq!(fs::read(&path).unwrap(), b"B");
     let kept = kept.new_checkpoint.unwrap().checkpoint_id;
 
-    // 换窗检查点沿用内存里的切点。/ A handoff checkpoint inherits the in-memory cut.
+    // A handoff checkpoint inherits the in-memory cut.
     handle
         .compact(ActorCompactRequest {
             mode: CompactMode::SkeletalHandoff,
@@ -301,7 +298,7 @@ async fn external_modification_conflict_rejects_file_revert_without_overwriting(
     );
     handle.submit_turn(TurnRequest::new("Turn 2 wrote clean and dirty")).await.unwrap();
 
-    // 外部编辑器手工改动 dirty.txt，制造 BLAKE3 不匹配！
+    // The user edits dirty.txt by hand.
     let external_content = b"USER HAND EDITED - MUST NOT OVERWRITE";
     fs::write(&dirty_path, external_content).unwrap();
 
@@ -323,7 +320,7 @@ async fn external_modification_conflict_rejects_file_revert_without_overwriting(
     assert_eq!(rep.conflicts.len(), 1);
     assert_eq!(rep.conflicts[0].path_display, "dirty.txt");
     assert_eq!(rep.conflicts[0].code, RejectionCode::RestoreExternalModified);
-    // SPEC 1.8：绝不覆盖用户外部修改（保留冲突文件），其余无冲突文件按计划恢复！
+    // The user's edit stays; the other files are restored.
     assert_eq!(fs::read(&dirty_path).unwrap(), external_content);
     assert_eq!(fs::read(&clean_path).unwrap(), b"clean-v1");
     assert_eq!(rep.restored_paths, vec!["clean.txt".to_string()]);
@@ -382,7 +379,7 @@ async fn revert_preflight_fails_with_zero_disk_changes_on_expired_seq_or_bad_blo
     );
     handle.submit_turn(TurnRequest::new("Turn 2 wrote a & b")).await.unwrap();
 
-    // 1A: 过期 expected_seq -> 返回 RevisionConflict 且磁盘零改动
+    // An outdated expected_seq.
     let err_seq = handle
         .revert(ActorRevertRequest {
             target: RevertTarget::Checkpoint(cp1.clone()),
@@ -397,7 +394,7 @@ async fn revert_preflight_fails_with_zero_disk_changes_on_expired_seq_or_bad_blo
     assert_eq!(fs::read(&a_path).unwrap(), b"a-v2");
     assert_eq!(fs::read(&b_path).unwrap(), b"b-v2");
 
-    // 1B: 篡改第二个文件的前置快照 Blob 内容使其 BLAKE3 不匹配 -> 第一个文件 a.txt 也必须零改动！
+    // A damaged copy of the second file: not even the first one may change.
     let _ = ((), ());
     let b_blob: String = store
         .read_with(|conn| {
@@ -836,7 +833,7 @@ async fn context_revert_after_handoff_and_squash_restores_target_dialogue() {
         .await
         .unwrap();
 
-    // 回退至 handoff 之前的 cp1：必须精确恢复第一轮对话！
+    // Back to cp1, before the handoff: the dialogue of the first turn is back.
     let rev1 = handle
         .revert(ActorRevertRequest {
             target: RevertTarget::Checkpoint(cp1.clone()),
@@ -855,7 +852,7 @@ async fn context_revert_after_handoff_and_squash_restores_target_dialogue() {
         "post-target note must be excluded"
     );
 
-    // 再执行 Squash 折叠后回退到回退前/目标检查点 cp1：同样恢复第一轮对话，去掉 SystemSquash！
+    // The same after a squash; its summary is gone.
     record_disk_and_store_write(
         &store,
         &workspace_id,

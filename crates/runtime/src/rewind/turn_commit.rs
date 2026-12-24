@@ -4,7 +4,6 @@ use crate::input_dispatch::DispatchPhase;
 
 use super::*;
 
-/// 在单写事务中提交回合产出的消息、内联笔记与封口检查点（供重启后事件重建）。
 /// Commit turn messages, extracted notes, and a sealed checkpoint in one single-write transaction.
 pub fn persist_turn_commit(store: &Store, req: &mut StoreTurnCommitRequest) -> Result<TurnCommitOutcome, RuntimeError> {
     persist_turn_commit_with_notifications(store, req, None, None)

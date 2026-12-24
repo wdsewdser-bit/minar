@@ -96,7 +96,7 @@ where
             return None;
         }
         let mut escalation_record = None;
-        // 逐条重放内部结果，经典工具仍走原判定。/ Replay inner outcomes; preserve classic tool rules.
+        // A script reports the outcome of each of its calls, in order; any other tool has one outcome.
         let outcomes = if res.slump_outcomes.is_empty() {
             if let Some(sig) = res.slump_signal.take() {
                 vec![Some(sig)]
@@ -192,7 +192,7 @@ pub(super) fn effort_result(outcome: &OverrideOutcome) -> ToolExecResult {
 pub(super) fn parse_effort_selector(input: &Value) -> Result<ModelSelector, String> {
     let obj = input.as_object().ok_or_else(|| "INVALID_ARGUMENT: effort input must be a JSON object".to_string())?;
 
-    // 严格按 DESIGN.md 6.3 effort schema 校验键名，拒绝未知字段（含旧别名 explicit_model）。
+    // An unknown field is an error, so that a model that uses an old name (explicit_model) is told.
     for key in obj.keys() {
         if !matches!(key.as_str(), "tier" | "model" | "thinking" | "duration" | "reason") {
             return Err(format!("INVALID_ARGUMENT: unknown field '{key}' in effort tool input"));
