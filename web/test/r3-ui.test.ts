@@ -120,7 +120,7 @@ test("render window: tail stays mounted, placeholders reuse measured heights, sc
 });
 
 test("session find includes distant messages, joining parts at their actual slot instead of the final footer", async () => {
-  const { loadedMessageRows } = await load("/src/features/timeline/Messages.tsx");
+  const { loadedMessageRows } = await load("/src/features/timeline/SessionFind.tsx");
   const ids = Array.from({ length: 80 }, (_, i) => "u" + i);
   const messages = new Map(ids.map((slot) => [slot, { text: "问题 " + slot }]));
   messages.set("reply", { text: "远处回答" });
@@ -480,7 +480,7 @@ test("offline sidebar stays usable: list and search render enabled, mutations ar
 });
 
 test("offline timeline: a session whose history never loaded explains instead of spinning", async () => {
-  const { MessageList } = await load("/src/features/timeline/Messages.tsx");
+  const { MessageList } = await load("/src/features/timeline/MessageList.tsx");
   const render = (offline: boolean) =>
     renderToString(() =>
       MessageList({

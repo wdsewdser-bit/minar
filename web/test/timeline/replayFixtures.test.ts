@@ -273,7 +273,7 @@ test("job.bridge: render a typed, collapsed result, without changing delivery or
 });
 
 test("failed plain input may be restored, not resent; uncertain, attached, partial or busy have no retry action", async () => {
-  const { MessageList } = await load("/src/features/timeline/Messages.tsx");
+  const { MessageList } = await load("/src/features/timeline/MessageList.tsx");
   const base = get("job-notification").session;
   for (const variant of ["failed", "uncertain", "partial", "attachment", "busy", "deferred"]) {
     const message = {

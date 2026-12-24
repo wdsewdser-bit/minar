@@ -132,3 +132,5 @@ function ThinkingText(props: ThinkingTextProps) {
     </pre>
   );
 }
+
+export const thinkingFoldId = (messageId: string) => `think:${messageId}`;
