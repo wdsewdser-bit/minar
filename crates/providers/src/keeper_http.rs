@@ -44,6 +44,8 @@ const ATTACH_CHANNEL_CAPACITY: usize = 32;
 /// backoff retries can always call `http_reopen` without racing against active-stream eviction.
 const REOPEN_SPEC_TTL: Duration = Duration::from_secs(300);
 const MAX_REOPEN_SPECS: usize = 512;
+/// How long a finished stream waits for its reader.
+const FINISHED_STREAM_TTL: Duration = Duration::from_secs(120);
 pub const NATIVE_KEEPER_BACKEND: &str = "native-keeper";
 pub const KEEPER_FENCE_KIND: &str = "keeper_fence";
 
@@ -468,7 +470,6 @@ struct StreamBufferState {
     body_error: Option<KeeperHttpFrame>,
     attachment_gen: u64,
     fenced_deploy: Option<u64>,
-    finished_and_drained: bool,
 }
 
 struct ManagedHttpStream {
@@ -476,12 +477,22 @@ struct ManagedHttpStream {
     state: Mutex<StreamBufferState>,
     notify: Notify,
     cancel: CancellationToken,
+    /// Set when the reader has everything or nobody will read any more: the buffer can go.
+    drained: CancellationToken,
     agy_gen_id: Option<String>,
     gen_hooks: Option<GenRefHooks>,
     released_gen: AtomicBool,
 }
 
 impl ManagedHttpStream {
+    /// Stops the upstream request; nobody reads the rest.
+    fn give_up(&self) {
+        self.cancel.cancel();
+        self.drained.cancel();
+        self.notify.notify_waiters();
+        self.release_gen_once();
+    }
+
     fn release_gen_once(&self) {
         if !self.released_gen.swap(true, Ordering::AcqRel) {
             if let (Some(gen_id), Some(hooks)) = (&self.agy_gen_id, &self.gen_hooks) {
@@ -581,10 +592,10 @@ impl HttpStreamHub {
                 body_error: None,
                 attachment_gen: 0,
                 fenced_deploy: None,
-                finished_and_drained: false,
             }),
             notify: Notify::new(),
             cancel: cancel.clone(),
+            drained: CancellationToken::new(),
             released_gen: AtomicBool::new(false),
         });
         self.streams.lock().unwrap().insert(id.clone(), Arc::clone(&entry));
@@ -696,21 +707,8 @@ impl HttpStreamHub {
             // Release AGY generation refcount as soon as the upstream HTTP connection finishes.
             entry.release_gen_once();
 
-            // Retain completed stream briefly for late handoff attach, then reap automatically.
-            let reap_deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-            loop {
-                {
-                    let st = entry.state.lock().unwrap();
-                    if st.finished_and_drained {
-                        break;
-                    }
-                }
-                let now = tokio::time::Instant::now();
-                if now >= reap_deadline {
-                    break;
-                }
-                let _ = tokio::time::timeout(reap_deadline - now, entry.notify.notified()).await;
-            }
+            // Keep the finished stream for a while: after a hot switch the new server still reads it.
+            let _ = tokio::time::timeout(FINISHED_STREAM_TTL, entry.drained.cancelled()).await;
             streams_map.lock().unwrap().remove(&stream_id);
         });
 
@@ -768,7 +766,7 @@ impl HttpStreamHub {
             loop {
                 let notified = entry.notify.notified();
                 let next_frame: Option<(KeeperHttpFrame, bool)> = {
-                    let mut st = entry.state.lock().unwrap();
+                    let st = entry.state.lock().unwrap();
                     if st.attachment_gen != my_gen {
                         break;
                     }
@@ -779,9 +777,8 @@ impl HttpStreamHub {
                                 Some((KeeperHttpFrame::Head { status: *status, headers: headers.clone() }, false))
                             }
                             StreamHeadState::Failed(err) => {
-                                let cloned = err.clone();
-                                st.finished_and_drained = true;
-                                Some((cloned, true))
+                                entry.drained.cancel();
+                                Some((err.clone(), true))
                             }
                             StreamHeadState::Pending => {
                                 if let Some(deploy_id) = st.fenced_deploy {
@@ -826,10 +823,10 @@ impl HttpStreamHub {
                         if found.is_some() {
                             found
                         } else if st.eof {
-                            st.finished_and_drained = true;
+                            entry.drained.cancel();
                             Some((KeeperHttpFrame::Eof { total_bytes: st.total_bytes }, true))
                         } else if let Some(err) = st.body_error.clone() {
-                            st.finished_and_drained = true;
+                            entry.drained.cancel();
                             Some((err, true))
                         } else {
                             None
@@ -868,7 +865,7 @@ impl HttpStreamHub {
         };
         let fenced = {
             let mut st = entry.state.lock().unwrap();
-            if !st.replayable || st.finished_and_drained {
+            if !st.replayable || entry.drained.is_cancelled() {
                 false
             } else {
                 st.fenced_deploy = Some(deploy_id);
@@ -894,14 +891,9 @@ impl HttpStreamHub {
 
     pub fn cancel_stream(&self, stream_id: &str) {
         self.reopen_specs.lock().unwrap().remove(stream_id);
-        if let Some(entry) = self.streams.lock().unwrap().remove(stream_id) {
-            entry.cancel.cancel();
-            {
-                let mut st = entry.state.lock().unwrap();
-                st.finished_and_drained = true;
-            }
-            entry.notify.notify_waiters();
-            entry.release_gen_once();
+        let entry = self.streams.lock().unwrap().remove(stream_id);
+        if let Some(entry) = entry {
+            entry.give_up();
         }
     }
 
@@ -910,13 +902,7 @@ impl HttpStreamHub {
         let entries: Vec<Arc<ManagedHttpStream>> =
             self.streams.lock().unwrap().drain().map(|(_, entry)| entry).collect();
         for entry in entries {
-            entry.cancel.cancel();
-            {
-                let mut st = entry.state.lock().unwrap();
-                st.finished_and_drained = true;
-            }
-            entry.notify.notify_waiters();
-            entry.release_gen_once();
+            entry.give_up();
         }
     }
 }
@@ -1674,6 +1660,24 @@ mod tests {
             }
         });
         (url, hits)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_stream_is_freed_as_soon_as_it_was_read() {
+        let (_, transport) = scripted_bodies(vec![vec!["data: {}\n\n".into()]]);
+        let hub = HttpStreamHub::with_transport(transport);
+        let spec = HttpRequestSpec { url: "https://upstream.test/v1".into(), headers: vec![], body: json!({}) };
+        let request = KeeperModelRequest::new(spec, NativeDecoderSpec::Anthropic { quota_bucket_id: "test".into() });
+        let id = hub.open_stream(KeeperHttpOpen::new(&request, None));
+        let stream = Arc::downgrade(&hub.streams.lock().unwrap()[&id]);
+
+        let started = tokio::time::Instant::now();
+        let mut frames = hub.attach_stream(&id, 0).unwrap();
+        while frames.recv().await.is_some() {}
+        while stream.strong_count() > 0 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert!(started.elapsed() < FINISHED_STREAM_TTL / 2, "{:?}", started.elapsed());
     }
 
     #[tokio::test]
