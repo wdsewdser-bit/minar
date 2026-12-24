@@ -686,7 +686,7 @@ test("compact replay restores final bodies and preserves timeline, jobs, ledger,
       context: session.contextUsage,
       undo: undoableRevert(session.events),
       panel,
-      flow: turnFlow(getSessionTimelineProjection(session.events).byOwner.get("u") ?? []),
+      flow: turnFlow(getSessionTimelineProjection(session.events).byAnchor.get("u") ?? []),
       usage: getSessionTimelineProjection(session.events).turnUsages,
     };
   };
@@ -1628,7 +1628,7 @@ test("rewind squash keeps a human input that interrupted an automatic wake", () 
     assert.equal(session.messages[0].text, "New request");
     assert.equal(session.messages[0].attachmentDelivery, "files");
     assert.deepEqual(
-      turnFlow(getSessionTimelineProjection(session.events).byOwner.get("human") ?? []).map((part) => part.kind),
+      turnFlow(getSessionTimelineProjection(session.events).byAnchor.get("human") ?? []).map((part) => part.kind),
       ["text"],
     );
   }
@@ -1721,7 +1721,7 @@ test("rewind squash keeps a notification whose run produced tool calls and text"
     );
     assert.equal(session.messages[0].role, "system_notification", name);
     assert.deepEqual(
-      turnFlow(getSessionTimelineProjection(session.events).byOwner.get("wake") ?? []).map((part) => part.kind),
+      turnFlow(getSessionTimelineProjection(session.events).byAnchor.get("wake") ?? []).map((part) => part.kind),
       ["text", "tool"],
       name,
     );
