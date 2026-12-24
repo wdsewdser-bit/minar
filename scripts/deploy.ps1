@@ -1018,13 +1018,48 @@ function Smoke($Running, $Release) {
     Assert-HarnessListener $Running $Port
     Log "Smoke passed: correct PID and clean startup logs"
 }
+# Ends the script: 0 after a verified switch, 1 for any other verdict of the keeper.
+function InvokeHotDeploy($Target, $Owner, $State) {
+    $keeper = RunningKeeper $Owner
+    if (!$keeper -or !$Owner.brain_id) { throw '-Hot requires a running keeper created by deploy.ps1 -Managed; no cold fallback' }
+    if (!$Owner.keeper_writes_deploy_state) {
+        throw '-Hot requires a keeper that writes deploy state; cold-start this release once with -Managed. No cold fallback.'
+    }
+    if (!(HasKeeperProtocol $Target)) { throw 'Staged release is not hot-capable; no cold fallback' }
+    if (SameRelease $Owner.descriptor $Target.commit $Target) { throw 'Already current; refusing a redundant hot deploy' }
+    $queued = InvokeKeeper $keeper.exe @('deploy','--hot',$Target.release,'--keeper-ipc',$keeper.endpoint)
+    if ($queued.status -ne 'queued' -or !$queued.deploy_id) { throw 'Invalid hot queue acknowledgement; no cold fallback' }
+    Log "Hot deploy $($queued.deploy_id) queued"
+    $terminal = WaitHotResult $keeper $queued.deploy_id
+    ConvertTo-Json -InputObject $terminal -Compress -Depth 8 | Write-Output
+    $verdict = $terminal.status
+    if ($verdict.status -ne 'switched') {
+        $message = "Hot deploy $($queued.deploy_id) $($verdict.status): $($verdict.reason); no cold fallback"
+        WriteHistory "hot-$($verdict.status)" $message
+        Log $message
+        exit 1
+    }
+    Log "Hot deploy $($queued.deploy_id) switched"
+    $verified = WaitManagedOwner $State $keeper (Get-Process -Id $keeper.id)
+    if (!(SameRelease $verified.descriptor $Target.commit $Target)) {
+        throw 'Hot verdict was switched, but the requested release is no longer serving; no cold fallback'
+    }
+    $running = [pscustomobject]@{id=$verified.brain_id; ticks=$verified.brain_ticks; keeper=$keeper; stdout=$null; stderr=$null}
+    AssertHotDeploymentState $verified.descriptor $Owner.descriptor $running
+    Smoke $running $Target
+    InstallCli $verified.descriptor
+    WriteHistory 'hot-switched'
+    try { PruneDeploymentCopies } catch { Log "Old copies were not deleted (service is healthy): $_" }
+    exit 0
+}
 # The release and state.previous are the real rollback target. Keep only one
 # extra predecessor per file; retry any occupied Windows binaries next time.
 function PrunePreviousCopies([string]$Path) {
     $leaf = [IO.Path]::GetFileName($Path)
-    $pattern = '^' + [regex]::Escape($leaf) + '\.\d{8}T\d{9}-\d+-[0-9a-f]{8}\.[0-9a-f]{32}\.previous$'
+    # harness-service.ps1 marks its run IDs with "service-".
+    $pattern = '^' + [regex]::Escape($leaf) + '\.(?:service-)?(?<stamp>\d{8}T\d{9})-\d+-[0-9a-f]{8}\.[0-9a-f]{32}\.previous$'
     $copies = @(Get-ChildItem -LiteralPath (Split-Path -Parent $Path) -File -Filter "$leaf.*.previous" |
-        Where-Object Name -match $pattern | Sort-Object Name -Descending)
+        Where-Object Name -match $pattern | Sort-Object { [regex]::Match($_.Name, $pattern).Groups['stamp'].Value } -Descending)
     foreach ($old in @($copies | Select-Object -Skip 1)) {
         try { Remove-Item -LiteralPath $old.FullName -Force -ErrorAction Stop }
         catch { Log "  could not delete $($old.FullName); will retry after next deployment: $_" }
@@ -1132,37 +1167,7 @@ try {
     if ($StageOnly) { Log "Staged $($Target.commit) at $($Target.release); listener unchanged"; exit 0 }
     $owner = InspectCurrent $state
     $managedOwner = RunningKeeper $owner
-    if ($Hot) {
-        if (!$managedOwner -or !$owner.brain_id) { throw '-Hot requires a running keeper created by deploy.ps1 -Managed; no cold fallback' }
-        if (!$owner.keeper_writes_deploy_state) {
-            throw '-Hot requires a keeper that writes deploy state; cold-start this release once with -Managed. No cold fallback.'
-        }
-        if (!(HasKeeperProtocol $Target)) { throw 'Staged release is not hot-capable; no cold fallback' }
-        if (SameRelease $owner.descriptor $Hash $Target) { throw 'Already current; refusing a redundant hot deploy' }
-        $queued = InvokeKeeper $managedOwner.exe @('deploy','--hot',$Target.release,'--keeper-ipc',$managedOwner.endpoint)
-        if ($queued.status -ne 'queued' -or !$queued.deploy_id) { throw 'Invalid hot queue acknowledgement; no cold fallback' }
-        Log "Hot deploy $($queued.deploy_id) queued"
-        $terminal = WaitHotResult $managedOwner $queued.deploy_id
-        ConvertTo-Json -InputObject $terminal -Compress -Depth 8 | Write-Output
-        $verdict = $terminal.status
-        if ($verdict.status -ne 'switched') {
-            $message = "Hot deploy $($queued.deploy_id) $($verdict.status): $($verdict.reason); no cold fallback"
-            WriteHistory "hot-$($verdict.status)" $message
-            Log $message
-            exit 1
-        }
-        Log "Hot deploy $($queued.deploy_id) switched"
-        $verified = WaitManagedOwner $state $managedOwner (Get-Process -Id $managedOwner.id)
-        if (!(SameRelease $verified.descriptor $Hash $Target)) {
-            throw 'Hot verdict was switched, but the requested release is no longer serving; no cold fallback'
-        }
-        $running = [pscustomobject]@{id=$verified.brain_id; ticks=$verified.brain_ticks; keeper=$managedOwner; stdout=$null; stderr=$null}
-        AssertHotDeploymentState $verified.descriptor $owner.descriptor $running
-        Smoke $running $Target
-        InstallCli $verified.descriptor
-        WriteHistory 'hot-switched'
-        exit 0
-    }
+    if ($Hot) { InvokeHotDeploy $Target $owner $state }
     $CliStartLease = AcquireCliStartLease (Join-Path $HarnessHome "cli-start-$Port.lock")
     if ($Rollback) {
         if (!$managedOwner -and $state -and $state.PSObject.Properties['keeper'] -and $state.keeper) {
