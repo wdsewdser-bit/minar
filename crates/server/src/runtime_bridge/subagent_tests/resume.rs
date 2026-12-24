@@ -112,7 +112,7 @@ async function turn(p, env) {
     // Pre-upgrade legacy <session>-subagent-<random> without session row / backend_resume
     let legacy_id = format!("{sid}-subagent-legacy999");
     let now = auth::now_ms();
-    append_observed_event(
+    observe_event(
         &f.service.dispatcher,
         &sid,
         "subagent.started",
@@ -129,7 +129,7 @@ async function turn(p, env) {
         None,
         now,
     );
-    append_observed_event(
+    observe_event(
         &f.service.dispatcher,
         &sid,
         "tool.state",
@@ -145,7 +145,7 @@ async function turn(p, env) {
         None,
         now + 1,
     );
-    append_observed_event(
+    observe_event(
         &f.service.dispatcher,
         &sid,
         "subagent.completed",
@@ -235,7 +235,7 @@ async function turn(p, env) {
             [("user", "OLD_DIRECT_BRIEF", None), ("assistant", "OLD_DIRECT_REPORT", Some(old_run.as_str()))]
         {
             if run.is_some() {
-                append_internal_event(
+                commit_event(
                     &f.service.dispatcher,
                     &old_id,
                     "run.started",
@@ -247,7 +247,7 @@ async function turn(p, env) {
                 .unwrap();
             }
             let blob = f.service.store.put_blob(text.as_bytes(), "text/plain").unwrap();
-            append_internal_event(
+            commit_event(
                 &f.service.dispatcher,
                 &old_id,
                 "message.finalized",
@@ -259,7 +259,7 @@ async function turn(p, env) {
             )
             .unwrap();
         }
-        persistence::append_finished_event(
+        persistence::commit_run_finished(
             &f.service.dispatcher,
             &old_id,
             &old_run,
@@ -512,7 +512,7 @@ async fn resume_fallback_summary_keeps_the_task_and_the_latest_entries() {
     // 1. Session events: a long history keeps the first task and the newest entries, in order.
     let sid = f.create();
     let ev = |kind: &str, payload: Value| {
-        append_internal_event(&f.service.dispatcher, &sid, kind, Some("r1"), payload, None, auth::now_ms()).unwrap();
+        commit_event(&f.service.dispatcher, &sid, kind, Some("r1"), payload, None, auth::now_ms()).unwrap();
     };
     ev(
         "message.finalized",
@@ -551,7 +551,7 @@ async fn resume_fallback_summary_keeps_the_task_and_the_latest_entries() {
         ("tool.state", json!({"state": "failed", "name": "bash", "call_id": "c", "error": "命令失败"})),
         ("message.finalized", json!({"message_id": "m2", "role": "assistant", "text": "已处理"})),
     ] {
-        append_internal_event(&f.service.dispatcher, &short, kind, Some("r1"), payload, None, auth::now_ms()).unwrap();
+        commit_event(&f.service.dispatcher, &short, kind, Some("r1"), payload, None, auth::now_ms()).unwrap();
     }
     assert_eq!(
         build_child_history_fallback_summary(&f.service.store, &short, &[]),
@@ -563,7 +563,7 @@ async fn resume_fallback_summary_keeps_the_task_and_the_latest_entries() {
         .session_create(&f.admin, command("create-oversized-brief", json!({"workspace_id":"isolated"})))
         .unwrap();
     let huge = huge["session_id"].as_str().unwrap();
-    append_internal_event(
+    commit_event(
         &f.service.dispatcher,
         huge,
         "message.finalized",

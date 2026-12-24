@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { test } from "node:test";
 import {
   ANODE_DEFAULT_SERVER,
   formatMcpStatusText,
+  isMcpDraftDirty,
   parseArgsText,
   parseCommaList,
   parseEnvJson,
   readNewServer,
+  validateAndBuildMcpConfig,
   validateMcpServerName,
 } from "../../src/features/settings/cards/mcp.ts";
 import type { McpConfig } from "../../src/rpc/wire.ts";
@@ -62,4 +64,31 @@ test("server names, lists and the status text are read and written as people typ
     formatMcpStatusText({ name: "anode", enabled: false, state: "disabled", tool_count: 0, tools: [] }),
     "未启用",
   );
+});
+
+test("wrong arguments or variables are refused, and an edit is noticed", () => {
+  const saved: McpConfig = { servers: { anode: { ...ANODE_DEFAULT_SERVER } } };
+  const draft = structuredClone(saved);
+
+  const invalidEnv = validateAndBuildMcpConfig(draft, { anode: { env: "{bad json" } });
+  assert.equal(invalidEnv.ok, false);
+  if (!invalidEnv.ok) assert.match(invalidEnv.error, /环境变量无效/);
+
+  const invalidArgs = validateAndBuildMcpConfig(draft, { anode: { args: '["unclosed' } });
+  assert.equal(invalidArgs.ok, false);
+  if (!invalidArgs.ok) assert.match(invalidArgs.error, /参数无效/);
+
+  const valid = validateAndBuildMcpConfig(draft, { anode: { args: '["mcp","--fast"]', env: '{"A":"1"}' } });
+  assert.equal(valid.ok, true);
+  if (valid.ok) {
+    assert.deepEqual(valid.config.servers.anode.args, ["mcp", "--fast"]);
+    assert.deepEqual(valid.config.servers.anode.env, { A: "1" });
+  }
+
+  assert.equal(isMcpDraftDirty(saved, draft, {}), false);
+  assert.equal(isMcpDraftDirty(saved, draft, { anode: { env: "{bad" } }), true);
+  const edited = structuredClone(saved);
+  edited.servers.anode.command = "custom-anode";
+  assert.equal(isMcpDraftDirty(saved, edited, {}), true);
+  assert.equal(isMcpDraftDirty(saved, draft, {}, { name: "srv", command: "", args: "", env: "{}", allow: "" }), true);
 });

@@ -5,17 +5,7 @@ import { reactiveServer } from "../helpers/viteServer.ts";
 
 const { load } = await reactiveServer();
 const { createRoot, createSignal } = await load("solid-js");
-const { createUsagePolling } = await load("/src/features/usage/createUsagePolling.ts");
-const { createAppStore } = await load("/src/state/store.ts");
-const createSystemHealth = (deps: any) =>
-  createUsagePolling({
-    ...createAppStore(),
-    running: () => false,
-    activeSession: () => null,
-    activeEvents: () => [],
-    currentTarget: () => ({}),
-    ...deps,
-  }).systemHealth;
+const { createSystemHealth } = await load("/src/features/usage/createSystemHealth.ts");
 
 test("the state of the machine is asked for while the server offers it, and forgotten without a connection", async (t) => {
   let dispose = () => {};

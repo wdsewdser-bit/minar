@@ -471,11 +471,10 @@ async fn metering_subagent_prefetch_are_separate_and_mirrors_not_billed() {
         let p = json!({"call_id":"reused-tool-call-id","usage_request_key":call,"trigger":trigger,"tier":"low","provider":"claude-bridge","model":"haiku","duration_ms":5,"usage":TokenUsage{input_tokens:2,output_tokens:4,cache_write_tokens:12,cache_write_known:true,..Default::default()}});
         // Duplicate delivery and tool/outcome mirrors must not create extra cost rows.
         for _ in 0..2 {
-            append_internal_event(&f.service.dispatcher, &sid, kind, None, p.clone(), None, auth::now_ms()).unwrap();
+            commit_event(&f.service.dispatcher, &sid, kind, None, p.clone(), None, auth::now_ms()).unwrap();
         }
-        append_internal_event(&f.service.dispatcher, &sid, "tool.state", None, p.clone(), None, auth::now_ms())
-            .unwrap();
-        append_internal_event(&f.service.dispatcher, &sid, "prefetch.outcome", None, p, None, auth::now_ms()).unwrap();
+        commit_event(&f.service.dispatcher, &sid, "tool.state", None, p.clone(), None, auth::now_ms()).unwrap();
+        commit_event(&f.service.dispatcher, &sid, "prefetch.outcome", None, p, None, auth::now_ms()).unwrap();
     }
     f.service.store.read_with(|c| {
         let mut q=c.prepare("SELECT purpose,count(*),sum(input_uncached),sum(cache_write_total),cache_write_5m,cache_write_1h FROM usage GROUP BY purpose ORDER BY purpose")?;
@@ -510,7 +509,7 @@ async fn metering_dropped_request_keeps_partial_usage_idempotently() {
         meter.usage = Some(TokenUsage { input_tokens: 19, output_tokens: 8, ..Default::default() });
         // Dropping a cancelled/erroring stream runs the same finalization guard.
     }
-    append_internal_event(
+    commit_event(
         &f.service.dispatcher,
         &sid,
         "run.finished",
@@ -541,7 +540,7 @@ async fn metering_sql_errors_roll_back_event_and_are_logged() {
     let f = Fixture::new();
     let sid = f.create();
     f.service.store.write_with(|tx,_|{tx.execute_batch("CREATE TEMP TRIGGER fail_meter BEFORE INSERT ON run BEGIN SELECT RAISE(ABORT,'meter injected failure'); END;")?;Ok(())}).unwrap();
-    append_observed_event(
+    observe_event(
         &f.service.dispatcher,
         &sid,
         "run.started",
@@ -595,8 +594,7 @@ async fn turn_finished_summarizes_multistep_usage_tool_display_and_excludes_keep
             ..Default::default()
         }
     });
-    append_internal_event(&f.service.dispatcher, &sid, "cache.keepalive", None, ka_payload, None, auth::now_ms())
-        .unwrap();
+    commit_event(&f.service.dispatcher, &sid, "cache.keepalive", None, ka_payload, None, auth::now_ms()).unwrap();
 
     // Step 1: tool call read + usage
     f.model.scripts.lock().unwrap().push_back(vec![

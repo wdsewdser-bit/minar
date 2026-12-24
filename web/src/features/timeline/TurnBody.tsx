@@ -54,6 +54,7 @@ export function TurnBody(props: {
   inBackground?: (callId: string) => boolean;
   leadingNotices?: string[];
   notices?: string[];
+  nextTryMs?: number;
   truncation?: TruncationInfo | null;
   onContinue?: () => void;
   continueBusy?: boolean;
@@ -172,7 +173,7 @@ export function TurnBody(props: {
           </For>
         </article>
       </Show>
-      <TurnNotes events={events()} notices={props.notices} />
+      <TurnNotes events={events()} notices={props.notices} nextTryMs={props.nextTryMs} />
       <Show when={!props.running && props.truncation}>
         {(info) => <TruncatedNotice reason={info().reason} onContinue={props.onContinue} busy={props.continueBusy} />}
       </Show>

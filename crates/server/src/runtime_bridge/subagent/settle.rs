@@ -122,7 +122,7 @@ impl SessionToolRunner {
             "partial": report.partial,
         });
         let observe = |kind: &str, payload: Value| {
-            append_observed_event(&self.dispatcher, &self.session_id, kind, None, payload, None, now);
+            observe_event(&self.dispatcher, &self.session_id, kind, None, payload, None, now);
         };
         let mut event = shared.clone();
         event["context"] = json!(terminal.actual_context);

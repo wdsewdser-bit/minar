@@ -73,34 +73,34 @@ test("model list highlight follows mouse, stays consistent with arrow keys, and 
   const keys = ["anthropic\u0001haiku-5.5", "anthropic\u0001sonnet-4", "openai\u0001gpt-5"];
   const h = listHighlight();
 
-  // 打开弹窗时不预设常驻高亮项
+  // Opening highlights nothing by itself.
   assert.equal(h.active(keys), null);
 
-  // 悬停高亮跟随鼠标
+  // The highlight follows the pointer.
   h.hover(keys[1]);
   assert.equal(h.active(keys), keys[1]);
   h.hover(keys[2]);
   assert.equal(h.active(keys), keys[2]);
 
-  // 鼠标移出列表且之前未用键盘时，不显示高亮
+  // When the pointer leaves and no key was used, nothing is highlighted.
   h.leave();
   assert.equal(h.active(keys), null);
 
-  // 键盘上下键从当前活动项继续移动，最后一次操作为准
+  // The arrow keys go on from the active item; the last action wins.
   h.hover(keys[1]);
   assert.equal(h.active(keys), keys[1]);
   assert.equal(h.move(keys, 1), keys[2]);
   assert.equal(h.active(keys), keys[2]);
 
-  // 鼠标再次移入另一项，覆盖键盘高亮
+  // The pointer on another item takes the highlight over from the keyboard.
   h.hover(keys[0]);
   assert.equal(h.active(keys), keys[0]);
 
-  // 鼠标移出列表后回到最近的键盘活动项
+  // When the pointer leaves, the last item of the keyboard is active again.
   h.leave();
   assert.equal(h.active(keys), keys[2]);
 
-  // 向上键正常回绕；搜索过滤掉当前活动项时不返回无效 key
+  // The up key wraps around; an active item that the search filtered out gives no stale key.
   assert.equal(h.move(keys, -1), keys[1]);
   assert.equal(h.active([keys[0], keys[2]]), null);
 });

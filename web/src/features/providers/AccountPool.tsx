@@ -174,7 +174,7 @@ export function AccountPool<A extends PoolAccount>(props: {
         </Show>
         <Show when={pool.status()}>
           {(status) => (
-            <div class="sv2-card-body">
+            <div class="settings-card-body">
               <SettingsRow
                 title={`已配置 ${status().accounts.length} 个 ${props.name} 账号`}
                 desc={<span role="status">{pool.notice() || props.state}</span>}

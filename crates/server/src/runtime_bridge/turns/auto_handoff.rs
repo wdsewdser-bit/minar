@@ -18,15 +18,7 @@ fn note_handoff_skipped(store: &Store, dispatcher: &Dispatcher, sid: &str, run: 
         if let Some(message) = message {
             payload["message"] = json!(message);
         }
-        append_observed_event(
-            dispatcher,
-            sid,
-            "context.bridge_auto_handoff_skipped",
-            Some(run),
-            payload,
-            None,
-            auth::now_ms(),
-        );
+        observe_event(dispatcher, sid, "context.bridge_auto_handoff_skipped", Some(run), payload, None, auth::now_ms());
     }
 }
 
@@ -74,7 +66,7 @@ pub(in crate::runtime_bridge) async fn consider_auto_handoff(
     if queued {
         registry.agy_mcp.wake_jobs(sid);
     } else {
-        append_observed_event(
+        observe_event(
             dispatcher,
             sid,
             "context.bridge_auto_handoff_cancelled",

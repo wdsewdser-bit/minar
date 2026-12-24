@@ -33,7 +33,7 @@ export function SubagentListStatus(props: {
 }) {
   return (
     <>
-      {/* 已有列表时静默刷新：插一行占位会把列表顶下去，返回时滚动位置就对不上 / Refreshing a populated list stays silent so rows don't shift. */}
+      {/* Refreshing a populated list stays silent so rows don't shift. */}
       <Show when={props.loading && !props.hasItems}>
         <p class="muted" role="status">
           正在加载子代理列表…
@@ -79,7 +79,7 @@ export function SubagentList(props: {
     return byChild;
   });
   const byKey = createMemo(() => new Map(props.items.map((item) => [subagentKey(item), item])));
-  // 按 id 做 key：5 秒刷新换了对象也不重建行，焦点和展开状态才留得住 / Keyed by id so refreshes keep rows, focus and thumbnails.
+  // Keyed by id so refreshes keep rows, focus and thumbnails.
   const runningKeys = createMemo(() => groups().running.map(subagentKey));
   const finishedKeys = createMemo(() => groups().finished.map(subagentKey));
   const doneOpen = () => props.doneOpen ?? groups().running.length === 0;
@@ -102,7 +102,7 @@ export function SubagentList(props: {
     if (memory.sessionId !== props.sessionId) return;
     const { childId, scrollTop } = memory;
     memory.childId = undefined;
-    // 看过的子代理在详情期间结束了会挪进折叠组，先展开 / It may have moved into the finished group meanwhile.
+    // It may have moved into the finished group meanwhile.
     if (childId && finishedKeys().includes(childId)) props.onDoneToggle(true);
     scroller.scrollTop = scrollTop;
     if (!childId) return;

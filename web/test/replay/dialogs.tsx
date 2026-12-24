@@ -3,7 +3,7 @@ import { render } from "solid-js/web";
 import { Dialog } from "../../src/components/Dialog.tsx";
 import { createLazyPage, LazyDialog } from "../../src/components/LazyPage.tsx";
 import { Sheet } from "../../src/components/Sheet.tsx";
-import "../../src/styles/base.css";
+import "../../src/styles/index.css";
 
 // A sheet over a page, and a dialog over the sheet.
 const [sheet, setSheet] = createSignal(false);

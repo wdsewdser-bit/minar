@@ -4,7 +4,7 @@ import { formatBytes } from "../../lib/format/bytes.ts";
 import type { UploadedAttachment } from "../../types.ts";
 import { attachmentUrl } from "./attachments.ts";
 
-/** 消息里的附件只显示文件卡（名称、大小）；给模型的内部提示不显示 / Message attachments show file cards only. */
+/** Attachments of a message as file cards with name and size; the hints meant for the model are not shown. */
 export function MessageAttachments(props: { items?: UploadedAttachment[]; delivery?: string }) {
   return (
     <Show when={props.items?.length}>

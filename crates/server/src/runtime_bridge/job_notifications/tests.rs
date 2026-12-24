@@ -74,17 +74,9 @@ fn script_metered_reply(f: &Fixture) {
 }
 
 fn seed_origin(f: &Fixture, sid: &str, run: &str) {
-    append_internal_event(
-        &f.service.dispatcher,
-        sid,
-        "run.started",
-        Some(run),
-        json!({"tier":"med"}),
-        None,
-        auth::now_ms(),
-    )
-    .unwrap();
-    append_internal_event(
+    commit_event(&f.service.dispatcher, sid, "run.started", Some(run), json!({"tier":"med"}), None, auth::now_ms())
+        .unwrap();
+    commit_event(
         &f.service.dispatcher,
         sid,
         "run.finished",

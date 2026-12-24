@@ -296,7 +296,7 @@ async fn decision_warm_rpc_never_touches_the_generation_endpoint() {
     let _ = task.await;
 }
 fn negative_prefetch_outcome(f: &Fixture, sid: &str) {
-    append_observed_event(
+    observe_event(
         &f.service.dispatcher,
         sid,
         "prefetch.outcome",

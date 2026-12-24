@@ -207,7 +207,7 @@ impl RuntimeService {
         waiting_for("context_snapshot");
         let quota = turn_quota::request_end_sample(registry, store, &sid, &run);
         self.note_context_usage(&sid, &handle, &outcome).await;
-        let note = |kind, payload| append_observed_event(dispatcher, &sid, kind, None, payload, None, auth::now_ms());
+        let note = |kind, payload| observe_event(dispatcher, &sid, kind, None, payload, None, auth::now_ms());
         if let Some(harness_context::SquashOutcome::DegradeToHandoffOnly { warning }) = &outcome.squash_outcome {
             note("provider.warning", json!({"code":"SQUASH_HANDOFF_ONLY","message":warning}));
         }
@@ -267,7 +267,7 @@ impl RuntimeService {
         };
         value["settled"] = json!(settled);
         let run = outcome.run_id.as_str();
-        append_observed_event(&self.dispatcher, sid, "context.usage", Some(run), value, None, auth::now_ms());
+        observe_event(&self.dispatcher, sid, "context.usage", Some(run), value, None, auth::now_ms());
     }
 
     /// Compares what the turn read with what the prefetch gave it. A prefetch that costs more than it saves is switched

@@ -15,6 +15,9 @@ fn fixture_script() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hot-busy-bridge.mjs")
 }
 
+/// Each of these tests keeps a dozen processes busy. All at the same time they would starve one another.
+static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
 struct Busy {
     f: Fixture,
     keeper: Keeper,
@@ -23,6 +26,7 @@ struct Busy {
     deploy: AtomicU64,
     /// Tools of the children in a brain that has handed them over.
     left: Mutex<Vec<Arc<SessionToolRunner>>>,
+    _slot: tokio::sync::SemaphorePermit<'static>,
 }
 
 impl Drop for Busy {
@@ -47,6 +51,7 @@ impl Drop for Busy {
 
 impl Busy {
     async fn start() -> Self {
+        let slot = SLOTS.acquire().await.unwrap();
         let f = Fixture::new();
         let workspace = f._dir.path().join("data/workspaces/isolated");
         std::fs::create_dir_all(&workspace).unwrap();
@@ -63,7 +68,7 @@ impl Busy {
         let parent = created["session_id"].as_str().unwrap().to_owned();
         let text = json!({"session_id":parent, "skip_prefetch":true, "content":[{"type":"text","text":"DISPATCH"}]});
         f.service.turn_send(&f.admin, command("busy-dispatch", text)).await.unwrap();
-        let busy = Self { f, keeper, parent, workspace, deploy: 80.into(), left: Default::default() };
+        let busy = Self { f, keeper, parent, workspace, deploy: 80.into(), left: Default::default(), _slot: slot };
         busy.f.until("both children run commands", || busy.finished("A") >= 2 && busy.finished("B") >= 2).await;
         busy
     }
@@ -97,7 +102,7 @@ impl Busy {
         self.log(child).len()
     }
     fn started(&self, child: &str) -> usize {
-        (1..).take_while(|n| self.workspace.join(format!("start-{child}-{n}")).exists()).count()
+        self.keeper.commands.started().iter().filter(|line| line.contains(&format!("relay {child} "))).count()
     }
 
     /// Wait until each child runs a command that does not end: A a shell, B a script with a shell.
@@ -314,11 +319,28 @@ async fn a_drain_holds_the_next_commands_and_lets_them_run_when_it_is_given_up()
         } else {
             busy.fence(async {}).await;
         }
-        let started = (busy.started("A"), busy.started("B"));
+        let started = busy.keeper.commands.started();
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!((busy.started("A"), busy.started("B")), started, "no command starts during the drain");
+        assert_eq!(busy.keeper.commands.started(), started, "no command starts during the drain");
         busy.give_up().await;
         busy.go_on().await;
     }
     busy.assert_nothing_lost(&["A", "B"]).await;
+}
+
+/// The brain ends because its keeper is gone, before there was a verdict. A thread that waited for one would
+/// keep the process alive for ever.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 4)]
+async fn frozen_commands_let_a_brain_end_whose_keeper_is_gone() {
+    let busy = Busy::start().await;
+    busy.hold_commands().await;
+    busy.fence(async {}).await;
+    let service = &busy.f.service;
+    let runners: Vec<_> = service.registry.hot_child_actors().into_iter().map(|(_, _, runner)| runner).collect();
+    busy.keeper.commands.gone.store(true, Ordering::Release);
+    service.shutdown_backends(Duration::from_secs(5)).await;
+    let waits = |runner: &Arc<SessionToolRunner>| runner.jobs.list().iter().any(|job| !job.state.is_terminal());
+    busy.f.until("both commands are given up", || !runners.iter().any(waits)).await;
+    // The process would be gone now. Here the parked turns still have to end.
+    let _ = service.hot_abort(busy.deploy.load(Ordering::Acquire), None, "").await;
 }

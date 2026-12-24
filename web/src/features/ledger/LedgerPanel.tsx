@@ -13,10 +13,7 @@ import type { NoteActions, PinControl } from "./NoteButtons.tsx";
 
 const KIND_LABELS: Record<string, string> = { message: "消息", file_slice: "文件片段", note: "笔记" };
 
-/**
- * 账本：概况、已钉住、按任务归并的笔记，记忆塔内部字段收在底部“技术信息”里 /
- * Ledger: overview, pins and notes grouped by task; tower internals live in a collapsed technical section.
- */
+/** Ledger: overview, pins and notes grouped by task; tower internals live in a collapsed technical section. */
 export function LedgerPanel(props: {
   session: SessionView | null;
   tower: TowerSnapshot | null;

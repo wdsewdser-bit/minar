@@ -14,12 +14,12 @@ export interface QuotaProps {
   cacheEvents?: readonly DurableEvent[];
   connection: string;
   deviceId?: string;
-  /** 主会话回合进行中 / A main-session turn is running. */
+  /** A main-session turn is running. */
   turnRunning?: boolean;
   chatGptFast?: boolean;
-  /** usage.get 的当前供应商归属；缺省时（旧后端）按全部额度显示 / Current provider attribution from usage.get. */
+  /** The current provider according to usage.get; an older server does not say, then every quota is shown. */
   current?: CurrentProvider | null;
-  /** 马上重新读取额度；只有 AGY 需要，别家本来就跟着用量更新 / Read the quota again now. Only AGY needs it; the others update as they are used. */
+  /** Read the quota again now. Only AGY needs it; the others update as they are used. */
   onRefresh?: () => void;
   refreshing?: boolean;
 }
@@ -31,7 +31,7 @@ export const CLASS_LABELS: Record<string, string> = {
   custom_api: "自定义 API",
 };
 
-/** 当前供应商的额度桶：只按 quota_bucket_ids 选，不猜 / Buckets of the current provider, chosen by id only. */
+/** Buckets of the current provider, chosen by id only. */
 export function currentBucketIds(props: QuotaProps): string[] | null {
   if (!props.current) return null;
   return props.current.quota_bucket_ids;
@@ -83,7 +83,7 @@ function BucketRows(props: { id: string; qb?: QuotaBucketStatus }) {
   );
 }
 
-/** 额度明细：当前供应商在上，“全部额度”可展开；缓存与保活、连接同处 / Current provider first, all buckets on expand. */
+/** Quota details: the current provider first, all others on demand; cache, keep-alive and connection below. */
 export function QuotaDetails(props: QuotaProps) {
   const ids = () => currentBucketIds(props);
   const others = () => props.order.filter((id) => !(ids() ?? []).includes(id));

@@ -134,11 +134,11 @@ mod usage_receipt;
 #[cfg(test)]
 use turns::cancel_with_agy_fallback;
 mod persistence;
-pub(crate) use persistence::append_internal_event;
-pub(crate) use persistence::append_observed_event;
+pub(crate) use persistence::commit_event;
 use persistence::commit_persistent_event;
 use persistence::insert_dedupe_in_tx;
 use persistence::lookup_dedupe;
+pub(crate) use persistence::observe_event;
 use persistence::parse_idempotent_command;
 use persistence::query_dedupe_in_tx;
 use persistence::record_runtime_error;
@@ -531,6 +531,7 @@ impl RuntimeService {
     }
 
     pub async fn shutdown(&self) {
+        self.resume_frozen_commands();
         self.registry.stop_child_keepers();
         let sessions: Vec<_> = {
             let mut map = self.sessions.lock().expect("sessions");
@@ -557,6 +558,9 @@ impl RuntimeService {
     /// Shut down both backend bridges and their child processes when the service ends, bounded by the timeout.
     /// Returns how many sessions of AGY and of Claude it closed.
     pub async fn shutdown_backends(&self, timeout: Duration) -> (usize, usize) {
+        // The keeper may be gone in the middle of a switch. A command that waits for its verdict would keep
+        // the process alive for ever.
+        self.resume_frozen_commands();
         if let Some(sidecar) = &self.registry.agy_gateway_sidecar {
             sidecar.shutdown(timeout).await;
         }

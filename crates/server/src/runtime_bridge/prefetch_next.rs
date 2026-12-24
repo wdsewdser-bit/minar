@@ -31,7 +31,7 @@ impl Progress {
     }
     fn emit(&self, state: &str, reason: &str) {
         let stages = self.timings.lock().expect("timings").prefetch_stages.clone();
-        append_observed_event(
+        observe_event(
             &self.registry.dispatcher,
             &self.sid,
             "prefetch.progress",

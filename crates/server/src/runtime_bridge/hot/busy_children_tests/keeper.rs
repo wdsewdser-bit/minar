@@ -28,8 +28,12 @@ impl Keeper {
 #[derive(Default)]
 pub(super) struct KeptCommands {
     all: Mutex<HashMap<String, Arc<KeptCommand>>>,
+    /// The command line of every process so far.
+    started: Mutex<Vec<String>>,
     /// As long as this is set, questions about the processes of a script get no answer.
     pub scripts_are_silent: AtomicBool,
+    /// From then on nobody answers.
+    pub gone: AtomicBool,
 }
 
 struct KeptCommand {
@@ -67,7 +71,15 @@ impl KeptCommands {
         while id.starts_with("job-run_code") && self.scripts_are_silent.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_millis(5));
         }
+        if self.gone.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::ConnectionRefused.into());
+        }
         self.all.lock().unwrap().get(id).cloned().ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+
+    /// What the brains have started. A command that writes a mark by itself does so an unknown time later.
+    pub fn started(&self) -> Vec<String> {
+        self.started.lock().unwrap().clone()
     }
 
     pub fn running(&self) -> Vec<String> {
@@ -79,6 +91,8 @@ impl KeptCommands {
 
 impl KeeperProcesses for KeptCommands {
     fn spawn(&self, spec: SpawnProcess) -> io::Result<ProcessStatus> {
+        let line = [spec.args.join(" "), spec.windows_raw_arg.clone().unwrap_or_default()].concat();
+        self.started.lock().unwrap().push(line);
         let mut cmd = harness_process::command(&spec.program);
         cmd.args(spec.args).envs(spec.env).stdout(Stdio::piped()).stderr(Stdio::piped());
         let talks = matches!(spec.output, ProcessOutput::DuplexJob { .. });

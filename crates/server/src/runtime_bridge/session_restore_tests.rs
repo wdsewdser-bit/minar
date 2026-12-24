@@ -7,7 +7,7 @@ use super::*;
 async fn concurrent_first_restore_has_one_actor_and_unique_run_ids() {
     let f = Fixture::new();
     let sid = f.create();
-    append_internal_event(
+    commit_event(
         &f.service.dispatcher,
         &sid,
         "run.started",

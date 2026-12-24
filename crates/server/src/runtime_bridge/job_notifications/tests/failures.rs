@@ -533,3 +533,79 @@ async fn user_stop_keeps_old_and_late_receipts_without_starting_turns() {
     );
     f.shutdown().await;
 }
+
+/// A session whose job notice `child` started a turn that failed because the model could not be reached.
+async fn session_with_a_failed_wake() -> (Fixture, String) {
+    let f = Fixture::new();
+    let sid = f.create();
+    f.service.ensure_session(&sid).unwrap();
+    let (jobs, _) = worker_state(&f.service, &sid);
+    *f.model.failure_after_script.lock().unwrap() =
+        Some(ProviderError::Transport { message: "bridge start timed out".into(), retryable: true });
+    let data = json!({"job_id":"child","job_kind":"job.subagent","status":"succeeded","summary":"CHILD_RESULT"});
+    let store = &f.service.store;
+    assert!(store.enqueue_job_notification("child", &sid, "job.subagent", &data.to_string(), 1).unwrap());
+    jobs.wake_notifications();
+    runs_finish(&f, &sid, 1).await;
+    (f, sid)
+}
+
+async fn runs_finish(f: &Fixture, sid: &str, runs: usize) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while f.events(sid, "run.finished").len() < runs {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the run starts and ends by itself");
+}
+
+fn wake_retry_at(f: &Fixture, sid: &str) -> Option<i64> {
+    f.service.store.read_with(|db| harness_store::job_notifications::wake_retry_at(db, sid)).unwrap()
+}
+
+/// Instead of in half a minute.
+fn end_pause_soon(f: &Fixture, sid: &str) {
+    let (key, value) = (format!("job_wake_paused:{sid}"), json!({"retry_at_ms": auth::now_ms() + 300}));
+    f.service.store.write_with(move |tx, _| meta::set(tx, &key, &value)).unwrap();
+}
+
+/// The second try delivered the notice, and nothing of the failure is left.
+async fn assert_second_try_worked(f: &Fixture, sid: &str) {
+    runs_finish(f, sid, 2).await;
+    let second = &f.events(sid, "run.finished")[1];
+    assert_eq!((&second["status"], &second["retry_at_ms"]), (&json!("succeeded"), &Value::Null));
+    assert!(delivered(f, "child").await.delivered_at.is_some());
+    assert_eq!(f.events(sid, "input.enqueued").len(), 1, "both tries belong to the same card");
+    assert_eq!(wake_retry_at(f, sid), None);
+    let failures = f.service.store.read_with(|db| meta::get_raw(db, &format!("job_wake_failures:{sid}")));
+    assert_eq!(failures.unwrap(), None, "the next failure is the first one again");
+}
+
+#[harness_fixture_test::test]
+async fn a_wake_that_failed_for_a_passing_reason_is_tried_again_without_the_user() {
+    let before = auth::now_ms();
+    let (f, sid) = session_with_a_failed_wake().await;
+    let at_ms = wake_retry_at(&f, &sid).expect("the pause has an end");
+    assert!((before + 30_000..=auth::now_ms() + 30_000).contains(&at_ms));
+    assert_eq!(f.events(&sid, "run.finished")[0]["retry_at_ms"], at_ms, "the page can say when");
+    assert_eq!(f.service.store.get_job_notification("child").unwrap().unwrap().delivered_at, None);
+
+    // One round during the pause sets the timer. Nobody wakes the session after that.
+    script_reply(&f);
+    end_pause_soon(&f, &sid);
+    worker_state(&f.service, &sid).0.wake_notifications();
+    assert_second_try_worked(&f, &sid).await;
+    f.shutdown().await;
+}
+
+#[harness_fixture_test::test]
+async fn a_failed_wake_is_tried_again_after_a_restart() {
+    let (f, sid) = session_with_a_failed_wake().await;
+    f.service.shutdown().await;
+    script_reply(&f);
+    end_pause_soon(&f, &sid);
+    f.restart();
+    assert_second_try_worked(&f, &sid).await;
+    f.shutdown().await;
+}

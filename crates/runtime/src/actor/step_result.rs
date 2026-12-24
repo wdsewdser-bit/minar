@@ -145,6 +145,7 @@ where
         }
         turn.interrupted_text = text;
         turn.provider_failed = true;
+        turn.failure_can_pass = matches!(error, ProviderError::Transport { retryable: true, .. });
         turn.quota_recovery_scheduled = self.backend.schedule_quota_recovery(&self.session_id, &turn.run_id, &error);
         self.finish_turn(turn, RunStatus::Failed, Some(message)).await;
     }

@@ -89,7 +89,7 @@ export function AutomationEditor(
 
   return (
     <form class="auto-editor" onSubmit={(event) => void submit(event)}>
-      <div class="sv2-subblock-h">{initial.id ? "编辑定时任务" : "新建定时任务"}</div>
+      <div class="settings-subblock-h">{initial.id ? "编辑定时任务" : "新建定时任务"}</div>
       <div class="auto-grid">
         <label class="field">
           <span>任务名称</span>

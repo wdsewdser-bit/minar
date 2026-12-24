@@ -2,8 +2,10 @@ import type { AuthSessionInfo } from "../types.ts";
 
 export type AuthProbeResult = "valid" | "invalid" | "unknown";
 
-/** 请求一次 /auth/session：401/403 说明设备已被撤销或过期，其它失败按网络问题处理。
- *  Ask /auth/session once: 401/403 means the device was revoked or expired, anything else is a network problem. */
+/**
+ * Ask /auth/session once: 401/403 means the device was revoked or expired, anything else is a network
+ * problem.
+ */
 export async function probeAuthSession(baseUrl = ""): Promise<AuthProbeResult> {
   if (typeof fetch !== "function") return "unknown";
   try {

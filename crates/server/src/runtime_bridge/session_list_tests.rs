@@ -23,7 +23,7 @@ async fn backdated_job_advances_directory_cursor_without_regressing_activity() {
     let sid = created["session_id"].as_str().unwrap();
     let workspace_id = &created["workspace_id"];
     let recent = auth::now_ms() + 60_000;
-    append_internal_event(
+    commit_event(
         &f.service.dispatcher,
         sid,
         "message.part",
@@ -45,7 +45,7 @@ async fn backdated_job_advances_directory_cursor_without_regressing_activity() {
         })
         .unwrap();
     let before = f.service.session_list(json!({})).unwrap();
-    append_internal_event(
+    commit_event(
         &f.service.dispatcher,
         sid,
         "job.changed",

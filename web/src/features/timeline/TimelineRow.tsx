@@ -70,6 +70,7 @@ export function TimelineRow(props: {
           onSkipPrefetch={(callId) => props.commands.onSkipPrefetch(props.msg.session_id, callId)}
           leadingNotices={props.rows.leadingNotices(props.id)}
           notices={props.rows.tailNotices(props.id)}
+          nextTryMs={props.rows.nextTryMs(props.id)}
           truncation={props.rows.truncationOf(props.id)}
           onContinue={
             !props.rows.activeRunId() && props.rows.isLastTurn(props.id) ? props.commands.onContinue : undefined

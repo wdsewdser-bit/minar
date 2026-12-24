@@ -47,7 +47,7 @@ test("Rust 的生命周期不是字符串，shell 里的撇号不会把后面整
   const sh = highlight("echo don't stop\nif true; then ls; fi", "bash");
   assert.deepEqual(kinds(sh, "str"), []);
   assert.deepEqual(kinds(sh, "kw"), ["if", "then", "fi"]);
-  // URL 里的 # 和 shell 的 $# 不是注释 / A '#' inside a URL or in $# is not a comment.
+  // A '#' inside a URL or in $# is not a comment.
   assert.deepEqual(kinds(highlight("url: http://x/#frag # real", "yaml"), "com"), ["# real"]);
 });
 

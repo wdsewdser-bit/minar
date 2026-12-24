@@ -200,7 +200,7 @@ async fn stored_parts_keep_the_order_of_text_reasoning_and_tools() {
     use futures_util::StreamExt;
     stream.next().await;
     stream.next().await;
-    append_observed_event(
+    observe_event(
         &f.service.dispatcher,
         &sid,
         "tool.state",
@@ -539,7 +539,7 @@ async fn after_a_restart_usage_comes_from_the_stored_reports_and_the_current_win
         usage["context_tokens"] = json!(tokens);
         usage["source"] = json!(source);
         usage["model_id"] = json!(model);
-        append_observed_event(&f.service.dispatcher, &sid, "context.usage", None, usage, None, auth::now_ms());
+        observe_event(&f.service.dispatcher, &sid, "context.usage", None, usage, None, auth::now_ms());
     }
     let restarted = f.restart();
     let before = restarted.usage_get(json!({"session_id":sid})).unwrap();
@@ -561,7 +561,7 @@ async fn after_a_restart_usage_comes_from_the_stored_reports_and_the_current_win
     assert_eq!(after["context_usage"]["used_percent"], 12.34);
     let mut usage = sample;
     usage["context_tokens"] = json!(2_000);
-    append_observed_event(&f.service.dispatcher, &sid, "context.usage", None, usage, None, auth::now_ms());
+    observe_event(&f.service.dispatcher, &sid, "context.usage", None, usage, None, auth::now_ms());
     let newer = restarted.usage_get(json!({"session_id":sid})).unwrap();
     assert_ne!(newer["context_usage_view_revision"], after["context_usage_view_revision"]);
     assert_eq!(newer["context_usage"]["context_tokens"], 2_000);
@@ -875,7 +875,7 @@ async fn one_saved_decision_key_can_be_deleted() {
     let r = f
         .service
         .registry
-        .decision_set(&f.admin, json!({"config":{},"api_key":"fixture-key-one\nui2-fixture-key-two"}))
+        .decision_set(&f.admin, json!({"config":{},"api_key":"fixture-key-one\nfixture-key-two"}))
         .unwrap();
     let id = r["saved_keys"][0]["key_id"].clone();
     assert_eq!(r["saved_keys"].as_array().unwrap().len(), 2);

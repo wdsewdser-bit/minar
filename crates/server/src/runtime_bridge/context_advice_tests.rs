@@ -40,7 +40,7 @@ async fn soft_watermarks_do_not_prompt_or_emit_advice_before_or_after_restart() 
     }
     let epoch_id =
         reconstruct_session_context_from_events(&f.service.store, &SessionId::new(&sid)).unwrap().tower_state.epoch_id;
-    append_internal_event(&f.service.dispatcher, &sid, "context.handoff_advised", None,
+    commit_event(&f.service.dispatcher, &sid, "context.handoff_advised", None,
         json!({"epoch_id":epoch_id,"level":"urge","current_usage_tokens":130_000,"effective_limit":180_000,"message":"Legacy advice must never reach the model"}), None, auth::now_ms()).unwrap();
     let restart = f.restart();
     f.model.scripts.lock().unwrap().push_back(vec![
@@ -174,7 +174,7 @@ async fn legacy_handoff_advice_replay_keeps_only_epoch_scoped_status() {
             if kind != "run.started" {
                 serde_json::from_value::<PersistentEvent>(json!({"type":kind,"data":payload})).unwrap();
             }
-            append_internal_event(&f.service.dispatcher, &sid, kind, None, payload, None, auth::now_ms()).unwrap();
+            commit_event(&f.service.dispatcher, &sid, kind, None, payload, None, auth::now_ms()).unwrap();
         };
         let advice = |epoch: &str, level: &str| {
             append(

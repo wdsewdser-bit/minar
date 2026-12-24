@@ -176,7 +176,7 @@ fn setup(f: &Fixture, wire: &Arc<Wire>) -> (String, Arc<SessionToolRunner>) {
     let runner = old.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
     let run = "original-run";
     for (event, data) in [("run.started", json!({"tier":"med"})), ("run.finished", json!({"status":"succeeded"}))] {
-        append_internal_event(&old.dispatcher, &sid, event, Some(run), data, None, now_ms()).unwrap();
+        commit_event(&old.dispatcher, &sid, event, Some(run), data, None, now_ms()).unwrap();
     }
     (sid, runner)
 }

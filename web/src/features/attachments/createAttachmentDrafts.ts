@@ -10,7 +10,7 @@ export function createAttachmentDrafts(
 ) {
   const [all, setAll] = createSignal<AttachmentDraft[]>([]);
   const aborters = new Map<string, () => void>();
-  // 没有会话时附件先暂存在本机（session 为空串），首条消息建好会话后再上传 / Without a session, files are staged locally and uploaded once the first send creates one.
+  // Without a session, files are staged locally and uploaded once the first send creates one.
   const items = () => all().filter((a) => a.session === (session() ?? ""));
   const patch = (key: string, value: Partial<AttachmentDraft>) =>
     setAll((a) => a.map((x) => (x.key === key ? { ...x, ...value } : x)));
@@ -61,7 +61,7 @@ export function createAttachmentDrafts(
       if (sid) void upload(a).catch(() => {});
     }
   };
-  /** 把暂存的附件交给新建好的会话并上传，全部成功才返回 id / Hand staged files to the new session; resolves with ids once all uploaded. */
+  /** Hands the staged files to the new session; answers with the ids once all are uploaded. */
   const adopt = async (sid: string): Promise<string[]> => {
     const staged = all().filter((a) => a.session === "" && a.status === "staged");
     if (!staged.length) return [];

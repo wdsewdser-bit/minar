@@ -506,7 +506,7 @@ impl RuntimeService {
             let warning = json!({"code":"SQUASH_HANDOFF_ONLY","message":warning});
             let expected = crate::blocking(move || {
                 let at = auth::now_ms();
-                append_internal_event(&service.dispatcher, &warned, "provider.warning", None, warning, None, at)?;
+                commit_event(&service.dispatcher, &warned, "provider.warning", None, warning, None, at)?;
                 service.store.get_stream_last_seq(&warned)?.ok_or_else(Error::not_found)
             })
             .await?;

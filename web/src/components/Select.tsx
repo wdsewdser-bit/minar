@@ -5,10 +5,10 @@ import { type Placement, Popover } from "./Popover.tsx";
 export interface SelectOption {
   value: string;
   label: string;
-  /** 次要说明，显示在选项右侧或下方 / Secondary hint. */
+  /** Secondary text, beside or below the option. */
   hint?: string;
   disabled?: boolean;
-  /** 分组标题；相邻同组选项归在同一标题下 / Group heading for adjacent options. */
+  /** Group heading for adjacent options. */
   group?: string;
 }
 
@@ -21,7 +21,7 @@ export function Select(props: {
   placeholder?: string;
   disabled?: boolean;
   class?: string;
-  /** 触发按钮前的小标签 / Small key label inside the trigger. */
+  /** Small key label inside the trigger. */
   prefix?: string;
   width?: number;
   placement?: Placement;

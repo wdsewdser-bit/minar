@@ -53,7 +53,7 @@ function formatMcpValue(value: unknown): string {
   return JSON.stringify(value, null, 2) ?? String(value);
 }
 
-/** 优先使用服务端下发的 display 展示字段，保留行号且不含哈希与转义 / Prefer server-formatted display payload. */
+/** Prefers the text the server prepared for display: with line numbers, without hashes and escapes. */
 export function formatToolDisplay(display: unknown, name?: string): string | null {
   if (!display || typeof display !== "object" || Array.isArray(display)) return null;
   const d = display as Record<string, unknown>;
@@ -75,7 +75,7 @@ export function formatToolDisplay(display: unknown, name?: string): string | nul
   return `${summary}\n\n${body}`;
 }
 
-/** 工具输出转成可读文本：读文件类只显示带行号的正文，其余 JSON 缩进展示 / Human-readable tool output. */
+/** Tool output as readable text: files as numbered lines, other JSON indented. */
 export function formatToolOutput(raw: unknown, name?: string): string {
   if (isMcpTool(name)) {
     if (typeof raw === "string") {

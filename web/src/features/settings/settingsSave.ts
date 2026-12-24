@@ -26,7 +26,7 @@ export interface SaveResult {
   message: string;
 }
 
-/** 顺序执行，单项失败不影响其他项 / Run sequentially; one failure does not stop the rest. */
+/** Run sequentially; one failure does not stop the rest. */
 export async function runSaveItems(items: SaveItem[]): Promise<SaveResult[]> {
   const results: SaveResult[] = [];
   for (const item of items) {
@@ -68,7 +68,7 @@ export interface SaveSummary {
   text: string;
 }
 
-/** 只有全部成功才说“已保存”；部分成功必须点名失败项 / Only all-success says saved; partial names failures. */
+/** Only all-success says saved; partial names failures. */
 export function summarizeSave(results: SaveResult[]): SaveSummary {
   if (results.length === 0) return { tone: "idle", text: "" };
   const failed = results.filter((r) => !r.ok);
@@ -81,7 +81,7 @@ export function summarizeSave(results: SaveResult[]): SaveSummary {
   };
 }
 
-/** 草稿与已保存值的差异 / Keys that differ between saved and draft features. */
+/** Keys that differ between saved and draft features. */
 export function featurePatch(saved: HarnessFeatures, draft: HarnessFeatures): Partial<HarnessFeatures> {
   const s = normalizeFeatures(saved);
   const d = normalizeFeatures(draft);
@@ -95,10 +95,7 @@ export function featurePatch(saved: HarnessFeatures, draft: HarnessFeatures): Pa
 export type FeatureSaveRequest =
   { kind: "preset"; preset: FeaturePreset } | { kind: "patch"; patch: Partial<HarnessFeatures> };
 
-/**
- * 预设原样未改时按预设保存，否则只提交改动的键 / Save as a preset only when the draft still equals it,
- * otherwise submit just the changed keys.
- */
+/** Save as a preset only when the draft still equals it, otherwise submit just the changed keys. */
 export function featureSaveRequest(
   saved: HarnessFeatures,
   draft: HarnessFeatures,

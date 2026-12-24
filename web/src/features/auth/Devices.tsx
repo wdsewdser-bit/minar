@@ -24,7 +24,7 @@ export interface DevicesProps {
   onNotice: (message: string) => void;
 }
 
-/** 电脑端配对与设备管理页：一次性短码 + 二维码 + 撤销 / Desktop pairing and device management. */
+/** Pairing and managing devices on the desktop: one-time code, QR code, revoking. */
 export function Devices(props: DevicesProps) {
   const [pair, setPair] = createSignal<PairInfo | null>(null);
   const [devices, setDevices] = createSignal<DeviceRow[]>([]);
@@ -47,7 +47,7 @@ export function Devices(props: DevicesProps) {
         label: "手机配对二维码",
       });
     } catch {
-      // 载荷过长等情况下退回手输短码 / Fall back to the typed code when the payload cannot be encoded.
+      // Fall back to the typed code when the payload cannot be encoded.
       return "";
     }
   });
@@ -120,7 +120,7 @@ export function Devices(props: DevicesProps) {
           <span class="tag warn">已撤销</span>
         </Show>
       </div>
-      {/* auth.key 对应的根设备不能被撤销 / The root device bound to auth.key cannot be revoked. */}
+      {/* The root device bound to auth.key cannot be revoked. */}
       <Show when={device.id !== ROOT_DEVICE_ID} fallback={<span class="tag">根设备，不可撤销</span>}>
         <button
           type="button"

@@ -322,7 +322,7 @@ impl SessionToolRunner {
     /// Shows the child in its parent and answers a caller that does not wait for it.
     fn announce_child(&self, dispatch: &mut Dispatch<'_>) {
         let (started, now) = (dispatch.started_event(), auth::now_ms());
-        append_observed_event(&self.dispatcher, &self.session_id, "subagent.started", None, started, None, now);
+        observe_event(&self.dispatcher, &self.session_id, "subagent.started", None, started, None, now);
         if dispatch.route.team_kind == Some(TeamKind::Resident) {
             self.resident_board_changed();
         }

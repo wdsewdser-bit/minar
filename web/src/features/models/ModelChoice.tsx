@@ -14,8 +14,8 @@ import {
 import { optionKey, providerModels, SEP, THINKING_LABELS, thinkingLabel } from "./modelLabels.ts";
 
 /**
- * 按供应商分组的模型下拉 + 思考强度 + 供应商状态 / Provider-grouped model picker with thinking and status.
- * 当前保存但不在可选池里的模型仍保留并标“当前保存值” / The saved model stays selectable even when hidden.
+ * Model picker grouped by provider, with thinking level and provider status.
+ * The saved model stays in the list and is marked, even when it is no longer among the usable ones.
  */
 export function ModelChoice(props: {
   target: TierBindingTarget;

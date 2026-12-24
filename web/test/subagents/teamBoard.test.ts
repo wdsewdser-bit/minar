@@ -1,14 +1,19 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { test } from "node:test";
+import { towerDigest } from "../../src/features/ledger/ledgerGroups.ts";
 import { boardChanged, SubagentRefreshGate } from "../../src/features/subagents/subagentPoll.ts";
 import type { TeamBoard } from "../../src/types.ts";
 import { htmlOf } from "../helpers/html.ts";
 import { ssrServer } from "../helpers/viteServer.ts";
 
 const { load } = await ssrServer();
+
 const { SubagentList } = await load("/src/features/subagents/SubagentList.tsx");
+
 const { TeamCards } = await load("/src/features/subagents/TeamCards.tsx");
+
 const renderTeam = (board?: TeamBoard) => htmlOf(() => TeamCards({ sessionId: "root", board }));
+
 const renderAgents = (board?: TeamBoard) =>
   htmlOf(() =>
     SubagentList({
@@ -24,6 +29,7 @@ const renderAgents = (board?: TeamBoard) =>
       memory: { sessionId: "root", scrollTop: 0 },
     }),
   );
+
 test("team board distinguishes a successful job from pending acceptance; renders evidence and open questions", () => {
   const board: TeamBoard = {
     cards: [
@@ -99,3 +105,19 @@ test("the last board change during a fetch causes one trailing read, even when p
 });
 
 test("visible team usage polls the board, even when quota-paused residents have no running jobs", () => {});
+
+test("the digest reports only the fields that exist", () => {
+  const d = towerDigest({
+    epoch_no: 3,
+    chapter_cards: [1, 2],
+    notes: [],
+    core_ledger_summary: " 重点 ",
+    budget: { total: 3000 },
+  });
+  assert.deepEqual(
+    d.rows.map((r) => r.label),
+    ["纪元", "章节卡", "笔记", "预算 · total"],
+  );
+  assert.equal(d.summary, "重点");
+  assert.deepEqual(towerDigest(null), { rows: [], summary: "" });
+});

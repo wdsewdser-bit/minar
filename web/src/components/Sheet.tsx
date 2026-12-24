@@ -3,7 +3,7 @@ import { registerModal } from "../lib/modalStack.ts";
 import { Backdrop } from "./Backdrop.tsx";
 import { Icon } from "./Icon.tsx";
 
-/** 手机底部弹层：可滚动、可返回、可关闭，关闭后焦点回到触发处 / Mobile bottom sheet with back/close and focus restore. */
+/** Mobile bottom sheet with back/close and focus restore. */
 export function Sheet(props: { title: string; onClose: () => void; onBack?: () => void; children: JSX.Element }) {
   let el: HTMLDivElement | undefined;
   const modal = registerModal({ root: () => el, close: () => props.onClose(), initial: ".sheet-head button" });
