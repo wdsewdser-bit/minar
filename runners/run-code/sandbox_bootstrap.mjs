@@ -190,6 +190,8 @@ export const SANDBOX_BOOTSTRAP = `"use strict";
       );
     }
 
+    // The answer comes far from the script, so remember which line has asked.
+    const place = new _Error();
     return new _Promise((resolve, reject) => {
       const accepted = bridge("rpc", tool, payloadJson, (ok, resJson, errJson) => {
         if (ok) {
@@ -216,7 +218,10 @@ export const SANDBOX_BOOTSTRAP = `"use strict";
           } catch {
             errInfo = { code: "TOOL_ERROR", message: _String(errJson) };
           }
-          reject(makeCodedError(errInfo.code || "TOOL_ERROR", errInfo.message || "tool call failed", errInfo.detailJson));
+          const err = makeCodedError(errInfo.code || "TOOL_ERROR", errInfo.message || "tool call failed", errInfo.detailJson);
+          const frames = _String(place.stack);
+          err.stack = err.name + ": " + err.message + frames.slice(frames.indexOf("\\n"));
+          reject(err);
         }
       });
       if (!accepted) {
@@ -250,7 +255,7 @@ export const SANDBOX_BOOTSTRAP = `"use strict";
       return _String(val);
     }
     if (val instanceof _Error) {
-      return val.stack || val.message || _String(val);
+      return val.stack ? bridge("errorText", val.stack, val.message) : val.message || _String(val);
     }
     try {
       const s = _JSON_stringify(val, function (_key, v) {
