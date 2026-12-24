@@ -214,7 +214,12 @@ impl RuntimeService {
             params["baseline_tier"] = json!(session_settings::ultra_default_tiers(&self.store)?.main);
         }
         let baseline_tier = parse_tier(params["baseline_tier"].as_str().unwrap_or("med"))?;
-        let policy_id = params.get("policy_id").and_then(Value::as_str).unwrap_or("default").to_owned();
+        let policy_id = match params.get("policy_id") {
+            None | Some(Value::Null) => "default",
+            Some(name) => name.as_str().ok_or_else(Error::invalid)?,
+        }
+        .to_owned();
+        session_settings::known_policy(&policy_id)?;
         // A configured automation carries its owner's Manage grant; running it only takes Send.
         if automation_cfg.is_none() {
             session_settings::require_policy_scope(device, Some(&policy_id))?;

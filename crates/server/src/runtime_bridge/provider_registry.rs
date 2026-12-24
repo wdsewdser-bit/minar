@@ -385,7 +385,7 @@ impl RuntimeService {
             // An actor that has ended reads the new catalog when its session is opened again.
             let Ok(snap) = handle.snapshot().await else { continue };
             let mut cfg = self.load_tier_config(&sid, snap.baseline.tier, Some(&ws))?;
-            self.keep_selected_model(&self.session_selector(&sid, snap.baseline.tier, None)?, &mut cfg.enabled_pool);
+            self.keep_selected_model(&self.session_selector(&sid, snap.baseline.tier)?, &mut cfg.enabled_pool);
             handle.refresh_tier_bindings(cfg.tier_bindings, cfg.enabled_pool).await.map_err(|_| Error::internal())?;
         }
         Ok(())

@@ -331,7 +331,7 @@ impl RuntimeService {
                     })
                     .collect();
                 for (id, mine) in live {
-                    self.apply_live_features(&id, mine).await;
+                    let _ = self.apply_live_features(&id, mine, "features.set").await;
                 }
             }
             if has_model_overrides {
@@ -339,15 +339,23 @@ impl RuntimeService {
             }
         }
         if scope == "session" {
-            self.apply_live_features(&owner_id, features).await;
+            let _ = self.apply_live_features(&owner_id, features, "features.set").await;
         }
 
         Ok(out)
     }
 
-    /// 已提交的开关送到运行中的会话 / Push committed features into a live session.
-    async fn apply_live_features(&self, session_id: &str, features: HarnessFeatures) {
-        self.apply_agy_resident_setting(session_id, &features);
+    /// Brings committed switches to a running session. An actor that does not take them is dropped: the next turn builds
+    /// it again from the store.
+    pub(super) async fn apply_live_features(
+        &self,
+        session_id: &str,
+        features: HarnessFeatures,
+        change: &'static str,
+    ) -> Result<()> {
+        if let Some(agy) = self.registry.agy_bridge() {
+            agy.set_resident_enabled(session_id, features.agy_resident);
+        }
         let mcp = self.registry.agy_mcp();
         mcp.set_subagents_enabled(session_id, features.enable_subagents);
         mcp.set_skeletal_handoff_enabled(session_id, features.enable_skeletal_handoff);
@@ -356,13 +364,22 @@ impl RuntimeService {
             st.handle.clone()
         });
         if let Some(actor) = actor {
-            let _ = actor.update_features(features).await;
+            if let Err(error) = actor.update_features(features).await {
+                return Err(self.drop_failed_actor(session_id, change, &error).await);
+            }
         }
+        Ok(())
     }
 
-    pub(super) fn apply_agy_resident_setting(&self, session_id: &str, features: &HarnessFeatures) {
-        if let Some(agy) = self.registry.agy_bridge() {
-            agy.set_resident_enabled(session_id, features.agy_resident);
-        }
+    /// Ends the actor of a session that could not take a committed change.
+    pub(super) async fn drop_failed_actor(
+        &self,
+        session_id: &str,
+        change: &'static str,
+        error: &RuntimeError,
+    ) -> Error {
+        record_runtime_error(&self.dispatcher, session_id, None, change, &error.to_string());
+        self.stop_actor(session_id).await;
+        Error::internal()
     }
 }
