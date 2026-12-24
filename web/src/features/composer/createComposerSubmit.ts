@@ -44,7 +44,7 @@ export type PendingSend = {
 export const ROUTE_CHECKING_HINT = "正在检查当前模型的登录状态，草稿会保留";
 export const UNCONFIRMED_SEND_HINT = "送达未确认；连接恢复后可重试确认上一条，当前草稿会保留";
 
-export function useComposerSubmit(opts: {
+export function createComposerSubmit(opts: {
   client: HarnessRpcClient;
   safeRpc: SafeRpc;
   state: () => AppState;

@@ -354,11 +354,11 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
         workspacePath: typeof d.workspace_path === "string" && d.workspace_path ? d.workspace_path : next.workspacePath,
         title: typeof d.title === "string" && d.title ? d.title : next.title,
         origin: typeof d.origin === "string" ? d.origin : next.origin,
-        auto_tier_selection: ownCopy(d.auto_tier_selection as SessionView["auto_tier_selection"]),
-        baseline_tier: (d.baseline_tier as Tier) ?? next.baseline_tier,
-        active_tier: (d.active_tier as Tier) ?? next.active_tier,
+        autoTierSelection: ownCopy(d.auto_tier_selection as SessionView["autoTierSelection"]),
+        baselineTier: (d.baseline_tier as Tier) ?? next.baselineTier,
+        activeTier: (d.active_tier as Tier) ?? next.activeTier,
         model: typeof d.model === "string" ? d.model : next.model,
-        explicit_model: typeof d.explicit_model === "string" ? d.explicit_model : null,
+        explicitModel: typeof d.explicit_model === "string" ? d.explicit_model : null,
         thinking: d.thinking as SessionView["thinking"],
         policyId: typeof d.policy_id === "string" ? d.policy_id : "default",
       };
@@ -373,17 +373,17 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
         ...next,
         title: typeof patch.title === "string" ? patch.title : next.title,
         archived: typeof patch.archived === "boolean" ? patch.archived : next.archived,
-        explicit_model:
-          patch.explicit_model !== undefined ? (patch.explicit_model as string | null) : next.explicit_model,
+        explicitModel:
+          patch.explicit_model !== undefined ? (patch.explicit_model as string | null) : next.explicitModel,
         thinking: patch.thinking !== undefined ? (patch.thinking as SessionView["thinking"]) : next.thinking,
         policyId: typeof patch.policy_id === "string" ? patch.policy_id : next.policyId,
-        auto_tier_selection:
-          ownCopy(patch.auto_tier_selection as SessionView["auto_tier_selection"]) ?? next.auto_tier_selection,
-        baseline_tier: (patch.baseline_tier as Tier) ?? next.baseline_tier,
-        active_tier: (patch.active_tier as Tier) ?? (patch.baseline_tier as Tier) ?? next.active_tier,
+        autoTierSelection:
+          ownCopy(patch.auto_tier_selection as SessionView["autoTierSelection"]) ?? next.autoTierSelection,
+        baselineTier: (patch.baseline_tier as Tier) ?? next.baselineTier,
+        activeTier: (patch.active_tier as Tier) ?? (patch.baseline_tier as Tier) ?? next.activeTier,
       };
-      if (typeof next.explicit_model === "string" && typeof next.thinking === "string")
-        next = { ...next, thinkingByModel: { ...next.thinkingByModel, [next.explicit_model]: next.thinking } };
+      if (typeof next.explicitModel === "string" && typeof next.thinking === "string")
+        next = { ...next, thinkingByModel: { ...next.thinkingByModel, [next.explicitModel]: next.thinking } };
       next = applyUltra(next, patch.ultra, evt.seq);
       break;
     }
@@ -391,21 +391,21 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
       const advice = d.advice as Record<string, unknown> | undefined;
       next = {
         ...next,
-        active_tier: (d.selected as Tier) ?? next.active_tier,
+        activeTier: (d.selected as Tier) ?? next.activeTier,
         thinking: (d.selected_effort as SessionView["thinking"]) ?? next.thinking,
       };
       if (d.reason !== "explicit_selection" && d.reason !== "anti_slump_priority")
         next = {
           ...next,
-          baseline_tier: (d.selected as Tier) ?? next.baseline_tier,
-          ...(advice?.mode === "tier" ? { explicit_model: null } : {}),
+          baselineTier: (d.selected as Tier) ?? next.baselineTier,
+          ...(advice?.mode === "tier" ? { explicitModel: null } : {}),
         };
       break;
     }
     case "effort.changed": {
       next = {
         ...next,
-        active_tier: (d.active_tier as Tier) ?? next.active_tier,
+        activeTier: (d.active_tier as Tier) ?? next.activeTier,
         model: typeof d.active_model === "string" ? d.active_model : next.model,
       };
       break;
@@ -462,8 +462,8 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
           String(d.status),
           typeof d.reason === "string" ? d.reason : undefined,
         ),
-        active_tier:
-          typeof d.reverted_to_baseline_tier === "string" ? (d.reverted_to_baseline_tier as Tier) : next.active_tier,
+        activeTier:
+          typeof d.reverted_to_baseline_tier === "string" ? (d.reverted_to_baseline_tier as Tier) : next.activeTier,
       };
       break;
     }
@@ -1034,8 +1034,8 @@ export function reduceState(state: AppState, action: StateAction): AppState {
                 ? current.lastEventGseq
                 : history.lastEventGseq,
             pendingPermissions: [],
-            baseline_tier: current.baseline_tier,
-            active_tier: current.active_tier,
+            baselineTier: current.baselineTier,
+            activeTier: current.activeTier,
           },
         },
       };
@@ -1078,8 +1078,8 @@ export function reduceState(state: AppState, action: StateAction): AppState {
           workspaceId: item.workspace_id ?? prev.workspaceId,
           workspacePath: item.workspace_path ?? prev.workspacePath,
           title: stale ? prev.title : (item.title ?? prev.title),
-          baseline_tier: stale ? prev.baseline_tier : (item.baseline_tier ?? prev.baseline_tier),
-          active_tier: stale ? prev.active_tier : (item.active_tier ?? prev.active_tier),
+          baselineTier: stale ? prev.baselineTier : (item.baseline_tier ?? prev.baselineTier),
+          activeTier: stale ? prev.activeTier : (item.active_tier ?? prev.activeTier),
           archived: stale
             ? prev.archived
             : typeof item.archived === "boolean"

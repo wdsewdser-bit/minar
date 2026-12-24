@@ -13,8 +13,8 @@ import {
   looksLikeKey,
   type ProviderDraft,
   providerPayload,
-  usePastedKey,
   validateProviderDraft,
+  withPastedKey,
 } from "./providerDraft.ts";
 import { providerAvailability, unavailableProviderLabel } from "./providerStatus.ts";
 
@@ -178,7 +178,7 @@ function ProviderForm(props: {
                   type="button"
                   class="btn-secondary btn-sm"
                   onClick={() => {
-                    setD(usePastedKey(d()));
+                    setD(withPastedKey(d()));
                     setMsg(null);
                   }}
                 >

@@ -1,13 +1,13 @@
-import type { useComposerSubmit } from "../features/composer/createComposerSubmit.ts";
+import type { createComposerSubmit } from "../features/composer/createComposerSubmit.ts";
 import { thinkingLabel } from "../features/models/ModelChoice.tsx";
 import { displayTarget, modelLabel, restoreThinking } from "../features/providers/providerStatus.ts";
-import type { useSessionCrud } from "../features/sessions/createSessionCrud.ts";
+import type { createSessionCrud } from "../features/sessions/createSessionCrud.ts";
 import type { SettingsSection } from "../features/settings/settingsIndex.ts";
-import type { useUsagePolling } from "../features/usage/createUsagePolling.ts";
+import type { createUsagePolling } from "../features/usage/createUsagePolling.ts";
 import type { HarnessRpcClient } from "../rpc/client.ts";
 import type { SafeRpc } from "../rpc/safeRpc.ts";
 import type { AppState, SessionView, ThinkingLevel, Tier, TierBindingTarget } from "../types.ts";
-import type { useRpcBootstrap } from "./createRpcBootstrap.ts";
+import type { createRpcBootstrap } from "./createRpcBootstrap.ts";
 
 /** What the model, tier and permission controls of the open session show and do. Values are getters: a control follows only what it reads. */
 export function createSessionControls(deps: {
@@ -17,10 +17,10 @@ export function createSessionControls(deps: {
   ready: () => boolean;
   running: () => boolean;
   activeSession: () => SessionView | null;
-  bootstrap: ReturnType<typeof useRpcBootstrap>;
-  sessionCrud: ReturnType<typeof useSessionCrud>;
-  composer: Pick<ReturnType<typeof useComposerSubmit>, "delivery" | "setDelivery">;
-  currentProvider: ReturnType<typeof useUsagePolling>["currentProvider"];
+  bootstrap: ReturnType<typeof createRpcBootstrap>;
+  sessionCrud: ReturnType<typeof createSessionCrud>;
+  composer: Pick<ReturnType<typeof createComposerSubmit>, "delivery" | "setDelivery">;
+  currentProvider: ReturnType<typeof createUsagePolling>["currentProvider"];
   openSettings: (section: SettingsSection) => void;
 }) {
   const {
@@ -39,10 +39,10 @@ export function createSessionControls(deps: {
   const shortModel = (id: string) =>
     modelLabel(id, state().availableModels, sessionCrud.currentTarget().provider_id).replace(/\s\(.*\)$/, "");
   const selection = () =>
-    activeSession()?.auto_tier_selection ?? {
+    activeSession()?.autoTierSelection ?? {
       tier_auto: false,
       effort_auto: false,
-      baseline_tier: activeSession()?.baseline_tier ?? "med",
+      baseline_tier: activeSession()?.baselineTier ?? "med",
       baseline_effort: activeSession()?.thinking ?? "medium",
     };
   const mobileSummary = () => {
@@ -52,7 +52,7 @@ export function createSessionControls(deps: {
     const tier =
       bootstrap.autoConfig()?.auto_tier && bootstrap.autoConfig()?.auto_tier_mode === "tier" && selection().tier_auto
         ? "自动"
-        : s.baseline_tier;
+        : s.baselineTier;
     return `${tier} · ${t.model_id ? shortModel(t.model_id) : "未选模型"} · 思考：${selection().effort_auto && bootstrap.autoConfig()?.auto_tier ? "自动" : thinkingLabel(t.default_thinking)}`;
   };
 
@@ -72,7 +72,7 @@ export function createSessionControls(deps: {
     },
     tierReady: (t: string) => bootstrap.tierReady(t as Tier),
     get baselineTier() {
-      return activeSession()?.baseline_tier;
+      return activeSession()?.baselineTier;
     },
     get autoConfig() {
       return bootstrap.autoConfig();
@@ -150,7 +150,7 @@ export function createSessionControls(deps: {
     },
     tierReady: (t: string) => bootstrap.tierReady(t as Tier),
     get tierValue() {
-      return activeSession()?.baseline_tier;
+      return activeSession()?.baselineTier;
     },
     get tierAuto() {
       return tierAutoMode() && selection().tier_auto;

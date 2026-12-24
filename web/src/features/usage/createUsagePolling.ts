@@ -41,7 +41,7 @@ const EMPTY_CACHE_META: ServerCacheMeta = {
 
 const HEALTH_POLL_MS = 20_000;
 
-export function useUsagePolling(opts: {
+export function createUsagePolling(opts: {
   client: HarnessRpcClient;
   safeRpc: SafeRpc;
   state: () => AppState;

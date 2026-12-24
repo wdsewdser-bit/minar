@@ -1,5 +1,5 @@
 import { createSignal, onCleanup } from "solid-js";
-import type { useUsagePolling } from "../features/usage/createUsagePolling.ts";
+import type { createUsagePolling } from "../features/usage/createUsagePolling.ts";
 import { errorText } from "../lib/errors.ts";
 import { compareSeq, laterSeq } from "../lib/seq.ts";
 import { visibleTimer } from "../lib/visibility.ts";
@@ -15,7 +15,7 @@ import type { SafeRpc } from "../rpc/safeRpc.ts";
 import type { StateAction } from "../state/reducer.ts";
 import type { AppState } from "../types.ts";
 import type { createBuildReload } from "./createBuildReload.ts";
-import type { useRpcBootstrap } from "./createRpcBootstrap.ts";
+import type { createRpcBootstrap } from "./createRpcBootstrap.ts";
 
 /** The connection to the server: signing on, catching up after a gap, and the list of sessions, which follows every change. */
 export function createConnection(deps: {
@@ -28,8 +28,8 @@ export function createConnection(deps: {
   openDrafts: (logEpoch: string, deviceId: string) => void;
   /** Made later, with this client. */
   later: () => {
-    bootstrap: ReturnType<typeof useRpcBootstrap>;
-    usage: Pick<ReturnType<typeof useUsagePolling>, "readUsage">;
+    bootstrap: ReturnType<typeof createRpcBootstrap>;
+    usage: Pick<ReturnType<typeof createUsagePolling>, "readUsage">;
     keepHome: () => boolean;
   };
 }) {

@@ -9,7 +9,7 @@ import { isLanEntry, normalizePairCode, PHONE_PAIR_SCOPES } from "./pairing.ts";
 
 const LOGIN_RETRY_MS = 5000;
 
-export function useAuth(opts: {
+export function createAuth(opts: {
   client: HarnessRpcClient;
   connectAndBootstrap: () => Promise<void>;
   resetBootstrap: () => void;

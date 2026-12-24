@@ -21,7 +21,7 @@ import type { ComposerDrafts } from "../composer/composerDrafts.ts";
 import type { FirstSession } from "../composer/firstSession.ts";
 import { isChoiceOverrideActive, type SessionChoiceOverride } from "./choiceOverride.ts";
 
-export function useSessionCrud(opts: {
+export function createSessionCrud(opts: {
   client: HarnessRpcClient;
   safeRpc: SafeRpc;
   state: () => AppState;
@@ -89,16 +89,16 @@ export function useSessionCrud(opts: {
     const s = opts.activeSession();
     const override = sessionChoices()[s?.session_id ?? ""];
     if (isChoiceOverrideActive(override, s?.lastSeq)) return override.target;
-    if (s?.explicit_model) {
-      const slash = s.explicit_model.indexOf("/");
+    if (s?.explicitModel) {
+      const slash = s.explicitModel.indexOf("/");
       return {
-        provider_id: s.explicit_model.slice(0, slash),
-        model_id: s.explicit_model.slice(slash + 1),
+        provider_id: s.explicitModel.slice(0, slash),
+        model_id: s.explicitModel.slice(slash + 1),
         default_thinking: s.thinking ?? "off",
       };
     }
     const binding =
-      opts.state().tiers.find((t) => t.tier === (s?.baseline_tier ?? defaultBaselineTier())) ?? opts.state().tiers[0];
+      opts.state().tiers.find((t) => t.tier === (s?.baselineTier ?? defaultBaselineTier())) ?? opts.state().tiers[0];
     if (
       binding?.fallback &&
       opts.providerUnavailable(binding.primary.provider_id) &&

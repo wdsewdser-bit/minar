@@ -16,7 +16,7 @@ function sameSubagentItems(a: readonly SubagentItem[], b: readonly SubagentItem[
   return a.length === b.length && a.every((item, i) => item === b[i] || JSON.stringify(item) === JSON.stringify(b[i]));
 }
 
-export function useSubagentSync(opts: {
+export function createSubagentSync(opts: {
   client: HarnessRpcClient;
   safeRpc: SafeRpc;
   state: () => AppState;

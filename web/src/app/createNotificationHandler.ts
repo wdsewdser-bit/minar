@@ -1,9 +1,9 @@
 import type { Setter } from "solid-js";
-import type { useComposerSubmit } from "../features/composer/createComposerSubmit.ts";
+import type { createComposerSubmit } from "../features/composer/createComposerSubmit.ts";
 import { restartChildPollOnDispatch } from "../features/subagents/childView.ts";
-import type { useSubagentSync } from "../features/subagents/createSubagentSync.ts";
+import type { createSubagentSync } from "../features/subagents/createSubagentSync.ts";
 import { boardChanged } from "../features/subagents/subagentPoll.ts";
-import type { useUsagePolling } from "../features/usage/createUsagePolling.ts";
+import type { createUsagePolling } from "../features/usage/createUsagePolling.ts";
 import { notifyPref } from "../lib/prefs.ts";
 import type { HarnessRpcClient, RpcNotification } from "../rpc/client.ts";
 import type { SafeRpc } from "../rpc/safeRpc.ts";
@@ -27,9 +27,9 @@ export function createNotificationHandler(deps: {
   /** Made later, with the client whose messages arrive here. */
   later: () => {
     client: HarnessRpcClient;
-    composer: Pick<ReturnType<typeof useComposerSubmit>, "keepHome" | "reconcileUnconfirmedSends">;
-    subagents: Pick<ReturnType<typeof useSubagentSync>, "childView" | "refreshSubagents" | "restartChildPoll">;
-    usage: Pick<ReturnType<typeof useUsagePolling>, "noteStreamActivity" | "setUsageRefreshPending">;
+    composer: Pick<ReturnType<typeof createComposerSubmit>, "keepHome" | "reconcileUnconfirmedSends">;
+    subagents: Pick<ReturnType<typeof createSubagentSync>, "childView" | "refreshSubagents" | "restartChildPoll">;
+    usage: Pick<ReturnType<typeof createUsagePolling>, "noteStreamActivity" | "setUsageRefreshPending">;
     refreshProviders: () => Promise<unknown>;
   };
 }) {

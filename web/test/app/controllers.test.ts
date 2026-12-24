@@ -15,12 +15,12 @@ const { load } = await reactiveServer();
 const solidReactive = await load("solid-js");
 const { createAppStore, createLogMemo, isMethodUnsupported, partitionSessions } = await load("/src/state/store.ts");
 const { createSafeRpc } = await load("/src/rpc/safeRpc.ts");
-const { useAuth } = await load("/src/features/auth/createAuth.ts");
-const { useRpcBootstrap } = await load("/src/app/createRpcBootstrap.ts");
-const { useSessionCrud } = await load("/src/features/sessions/createSessionCrud.ts");
-const { useUsagePolling } = await load("/src/features/usage/createUsagePolling.ts");
-const { useComposerSubmit } = await load("/src/features/composer/createComposerSubmit.ts");
-const { useSubagentSync } = await load("/src/features/subagents/createSubagentSync.ts");
+const { createAuth } = await load("/src/features/auth/createAuth.ts");
+const { createRpcBootstrap } = await load("/src/app/createRpcBootstrap.ts");
+const { createSessionCrud } = await load("/src/features/sessions/createSessionCrud.ts");
+const { createUsagePolling } = await load("/src/features/usage/createUsagePolling.ts");
+const { createComposerSubmit } = await load("/src/features/composer/createComposerSubmit.ts");
+const { createSubagentSync } = await load("/src/features/subagents/createSubagentSync.ts");
 
 function withStubDocument<T>(fn: () => T): T {
   const hadDoc = "document" in globalThis;
@@ -58,7 +58,7 @@ test("App renders cleanly without TDZ errors or ErrorBoundary fallback on initia
   assert.ok(html.includes("今天做点什么？"), "App should render home prompt without crashing");
 });
 
-test("Full reactive App hook wiring (useSessionCrud -> useUsagePolling -> useComposerSubmit -> useSubagentSync) initializes cleanly in browser createRoot", async () => {
+test("Full reactive App hook wiring (createSessionCrud -> createUsagePolling -> createComposerSubmit -> createSubagentSync) initializes cleanly in browser createRoot", async () => {
   const { createMemo, createRoot, createSignal } = solidReactive;
   let setUsageRefreshCallsDuringInit = 0;
   let initialized = false;
@@ -90,7 +90,7 @@ test("Full reactive App hook wiring (useSessionCrud -> useUsagePolling -> useCom
         const firstSession = new FirstSession();
         const sessionRevisions = new SessionRevisions();
 
-        const auth = useAuth({
+        const auth = createAuth({
           client,
           connectAndBootstrap: async () => {},
           resetBootstrap: () => {},
@@ -118,7 +118,7 @@ test("Full reactive App hook wiring (useSessionCrud -> useUsagePolling -> useCom
         const isUnsupported = (method: string) =>
           isMethodUnsupported(state().connection.advertisedMethods, state().connection.unsupportedMethods, method);
 
-        const bootstrap = useRpcBootstrap({
+        const bootstrap = createRpcBootstrap({
           client,
           safeRpc,
           state,
@@ -128,7 +128,7 @@ test("Full reactive App hook wiring (useSessionCrud -> useUsagePolling -> useCom
           timelineContainer,
         });
 
-        const sessionCrud = useSessionCrud({
+        const sessionCrud = createSessionCrud({
           client,
           safeRpc,
           state,
@@ -163,10 +163,10 @@ test("Full reactive App hook wiring (useSessionCrud -> useUsagePolling -> useCom
         assert.equal(
           setUsageRefreshCallsDuringInit,
           0,
-          "useSessionCrud must never call setUsageRefreshPending synchronously during init",
+          "createSessionCrud must never call setUsageRefreshPending synchronously during init",
         );
 
-        const usage = useUsagePolling({
+        const usage = createUsagePolling({
           client,
           safeRpc,
           state,
@@ -180,7 +180,7 @@ test("Full reactive App hook wiring (useSessionCrud -> useUsagePolling -> useCom
         });
         initialized = true;
 
-        const composer = useComposerSubmit({
+        const composer = createComposerSubmit({
           client,
           safeRpc,
           state,
@@ -212,7 +212,7 @@ test("Full reactive App hook wiring (useSessionCrud -> useUsagePolling -> useCom
           getDraftOwner: () => undefined,
         });
 
-        const subagents = useSubagentSync({
+        const subagents = createSubagentSync({
           client,
           safeRpc,
           state,
@@ -275,15 +275,15 @@ test("Full reactive App hook wiring (useSessionCrud -> useUsagePolling -> useCom
   );
 });
 
-test("useUsagePolling computes contextUsage and promptCacheState from activeSession + model default TTL without circular opts", () => {
+test("createUsagePolling computes contextUsage and promptCacheState from activeSession + model default TTL without circular opts", () => {
   const { createRoot } = solidReactive;
   const now = Date.now();
   const active: SessionView = {
     session_id: "s-live",
     title: "Live Session",
-    baseline_tier: "med",
-    active_tier: "med",
-    explicit_model: "anthropic/claude-opus-4-6",
+    baselineTier: "med",
+    activeTier: "med",
+    explicitModel: "anthropic/claude-opus-4-6",
     thinking: "high",
     events: [],
     seenGseqs: {},
@@ -332,7 +332,7 @@ test("useUsagePolling computes contextUsage and promptCacheState from activeSess
           ],
         });
 
-        const sessionCrud = useSessionCrud({
+        const sessionCrud = createSessionCrud({
           client,
           safeRpc,
           state,
@@ -358,7 +358,7 @@ test("useUsagePolling computes contextUsage and promptCacheState from activeSess
           setActionFeedback: () => {},
         });
 
-        const usage = useUsagePolling({
+        const usage = createUsagePolling({
           client,
           safeRpc,
           state,
@@ -400,7 +400,7 @@ test("refreshing the quota asks for a new reading once and stays busy until it a
             calls.push(params);
             return replies[calls.length - 1] ?? {};
           };
-        const usage = useUsagePolling({
+        const usage = createUsagePolling({
           client,
           safeRpc: createSafeRpc(dispatch),
           state,
@@ -439,7 +439,7 @@ test("a change while the usage is being read asks for another reading", async ()
           new Promise((resolve) => {
             answer = resolve;
           });
-        const usage = useUsagePolling({
+        const usage = createUsagePolling({
           client,
           safeRpc: createSafeRpc(dispatch),
           state,
@@ -484,7 +484,7 @@ test("the session cache totals come from usage.get and are dropped when another 
         const { state, dispatch } = createAppStore();
         const client = new HarnessRpcClient({ url: "ws://127.0.0.1:8787/rpc" });
         (client as unknown as { call: () => Promise<unknown> }).call = async () => ({ session_usage: totals });
-        const usage = useUsagePolling({
+        const usage = createUsagePolling({
           client,
           safeRpc: createSafeRpc(dispatch),
           state,

@@ -507,7 +507,7 @@ export interface SessionView {
   contextUsageSeq?: string;
   selectionStatus?: SelectionStatus;
   providerClass?: ProviderClass;
-  auto_tier_selection?: AutoTierSelection;
+  autoTierSelection?: AutoTierSelection;
   policyId?: string;
   workspaceId?: string;
   workspacePath?: string;
@@ -518,11 +518,11 @@ export interface SessionView {
   lastEventGseq?: string;
   session_id: string;
   title: string;
-  baseline_tier: Tier;
-  active_tier: Tier;
+  baselineTier: Tier;
+  activeTier: Tier;
   model?: string;
   thinking?: ThinkingLevel;
-  explicit_model?: string | null;
+  explicitModel?: string | null;
   /** 本会话每个模型最后一次使用的思考档位 / Last thinking level used per provider/model in this session. */
   thinkingByModel?: Record<string, string>;
   events: DurableEvent[];

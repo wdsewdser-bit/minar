@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   changedDecisionLabels,
+  createDecisionWarmer,
   DECISION_WARM_INTERVAL_MS,
   decisionNotice,
   decisionPatch,
-  makeDecisionWarmer,
   prefetchAutoOffNotice,
 } from "../../src/features/settings/cards/decision.ts";
 import type { DecisionSettings } from "../../src/rpc/wire.ts";
@@ -44,7 +44,7 @@ test("selected decision backend reports missing, invalid and successful key stat
 test("composer focus warms the decision backend at most once per throttle window", async () => {
   let calls = 0;
   let clock = 1_000;
-  const warm = makeDecisionWarmer(
+  const warm = createDecisionWarmer(
     async () => {
       calls += 1;
     },
@@ -61,7 +61,7 @@ test("composer focus warms the decision backend at most once per throttle window
   assert.equal(calls, 2);
 });
 test("warm failures are swallowed so focusing never breaks sending", async () => {
-  const warm = makeDecisionWarmer(
+  const warm = createDecisionWarmer(
     () => Promise.reject(new Error("offline")),
     30_000,
     () => 0,

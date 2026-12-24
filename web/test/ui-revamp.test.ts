@@ -4,8 +4,8 @@ import { towerDigest } from "../src/features/ledger/ledgerGroups.ts";
 import {
   looksLikeKey,
   providerPayload,
-  usePastedKey,
   validateProviderDraft,
+  withPastedKey,
 } from "../src/features/providers/providerDraft.ts";
 import { activityGroup, filterSessions } from "../src/features/sessions/sessionFilter.ts";
 import { FEATURE_FLAGS_META, PRESET_META } from "../src/features/settings/featureMeta.ts";
@@ -114,7 +114,7 @@ test("native provider form accepts a variable name, never a URL-less or key-look
   const env = { id: "ds", kind: "anthropic", url: "https://example.test", keyEnv: "sk-fixture" };
   assert.ok(looksLikeKey(env.keyEnv));
   assert.ok(looksLikeKey("a-very-long.key-value"));
-  const direct = usePastedKey(env);
+  const direct = withPastedKey(env);
   assert.equal(validateProviderDraft(direct), null);
   assert.deepEqual(providerPayload(direct, []), {
     id: "ds",

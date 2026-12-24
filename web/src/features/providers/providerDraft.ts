@@ -110,7 +110,7 @@ export function looksLikeKey(value: string): boolean {
   return /^sk-/i.test(text) || (text.length >= 16 && /[^A-Za-z0-9_]/.test(text));
 }
 
-export function usePastedKey(d: ProviderDraft): ProviderDraft {
+export function withPastedKey(d: ProviderDraft): ProviderDraft {
   return { ...d, keyMode: "direct", key: d.keyEnv.trim(), keyEnv: "" };
 }
 

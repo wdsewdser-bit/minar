@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { mountServer, stubPage } from "../helpers/mountNodes.ts";
 
 const { load } = await mountServer();
-const { useSubagentSync } = await load("/src/features/subagents/createSubagentSync.ts");
+const { createSubagentSync } = await load("/src/features/subagents/createSubagentSync.ts");
 const { createRoot, createSignal } = await load("solid-js");
 
 test("the subagent list is read every 5 s while a subagent runs, and the board while its tab is open", async (t) => {
@@ -14,7 +14,7 @@ test("the subagent list is read every 5 s while a subagent runs, and the board w
   const [tabOpen, setTabOpen] = createSignal(false);
   const never = () => null;
   const dispose = createRoot((dispose: () => void) => {
-    useSubagentSync({
+    createSubagentSync({
       client: {
         call: async (_method: string, params: { include_team_board?: boolean }) => {
           reads.push(params.include_team_board ? "board" : "list");

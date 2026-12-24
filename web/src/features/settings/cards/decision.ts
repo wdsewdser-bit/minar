@@ -5,7 +5,7 @@ export const DECISION_WARM_INTERVAL_MS = 30_000;
 
 /** 输入框聚焦时预热决策后端：节流到每窗口一次，失败静默，绝不阻塞发送。
  *  Warm the decision backend on composer focus: once per window, silent on failure, never blocks sending. */
-export function makeDecisionWarmer(
+export function createDecisionWarmer(
   warm: () => Promise<unknown>,
   intervalMs = DECISION_WARM_INTERVAL_MS,
   now: () => number = () => Date.now(),

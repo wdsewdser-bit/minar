@@ -219,8 +219,8 @@ test("the quota pill, its details and the context tab never say 缓存已过期 
       session: {
         session_id: "s1",
         title: "Live Turn",
-        baseline_tier: "med",
-        active_tier: "med",
+        baselineTier: "med",
+        activeTier: "med",
         events: [],
         seenGseqs: {},
         seenEventIds: {},
