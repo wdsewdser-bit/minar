@@ -1,6 +1,9 @@
 import { createSignal } from "solid-js";
 
-/** 列表悬停与键盘上下键统一高亮状态：最后一次操作为准，鼠标移出回到键盘活动项 / Unified hover + keyboard active state for listboxes. */
+/**
+ * One highlight for the pointer and the arrow keys: the last action wins, and when the pointer leaves it
+ * returns to the item of the keyboard.
+ */
 export function listHighlight() {
   const [hovered, setHovered] = createSignal<string | null>(null);
   const [keyboard, setKeyboard] = createSignal<string | null>(null);

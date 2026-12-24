@@ -46,7 +46,7 @@ function FeatureCard(props: { category: FeatureCategory; query: string; children
   return (
     <Show when={showsCard(props.category, props.query)}>
       <SettingsCard title={meta().title} sub={meta().sub}>
-        <div class="sv2-card-body">{props.children}</div>
+        <div class="settings-card-body">{props.children}</div>
       </SettingsCard>
     </Show>
   );
@@ -58,7 +58,7 @@ function FlagRows(props: CardProps & { category: FeatureCategory }) {
       {(flag) => (
         <SettingsRow
           title={
-            <span class="sv2-row-title">
+            <span class="settings-row-title">
               <span>{flag.zh}</span>
               <Show when={flag.group === "experimental"}>
                 <span class="micro-badge">实验</span>
@@ -124,7 +124,7 @@ function PercentRow(props: {
   };
   return (
     <SettingsRow title={props.title} desc={props.desc} note={props.note}>
-      <div class="sv2-num-inline">
+      <div class="settings-num-inline">
         <input
           class="num"
           type="number"
@@ -277,8 +277,8 @@ function RoutingCard(props: CardProps) {
 function SessionOverrides(props: { overrides: SessionOverrideDraft; locked: boolean }) {
   const { session, flags, loading, failed, retry, edit } = props.overrides;
   return (
-    <div class="sv2-subblock">
-      <div class="sv2-subblock-h">
+    <div class="settings-subblock">
+      <div class="settings-subblock-h">
         当前会话单独覆盖
         <Show when={session()?.title}>{(title) => <span class="muted"> · {title()}</span>}</Show>
       </div>
@@ -348,12 +348,12 @@ export function FeaturesSection(props: FeaturesSectionProps) {
   const showsKeepalive = () => props.keepalive.available() && showsRow(props.query, "cache_keepalive");
   const found = () => showsKeepalive() || FEATURE_CATEGORIES.some(({ id }) => showsCard(id, props.query));
   return (
-    <div class="settings-v2-stack">
+    <div class="settings-stack">
       <Show when={props.features.unsupported()}>
         <p class="inline-alert">当前服务不支持修改功能开关（features.set 不可用）</p>
       </Show>
       <Show when={!found()}>
-        <div class="sv2-empty-search">未找到与「{props.query.trim()}」匹配的功能或选项。</div>
+        <div class="settings-empty-search">未找到与「{props.query.trim()}」匹配的功能或选项。</div>
       </Show>
       <ContextCard {...props} />
       <ToolingCard {...props} />
@@ -365,7 +365,7 @@ export function FeaturesSection(props: FeaturesSectionProps) {
         </Show>
       </FeatureCard>
       <Show when={showsKeepalive()}>
-        <section class="sv2-card sv2-card-embed">
+        <section class="settings-card settings-card-embed">
           <CacheKeepaliveCard state={props.keepalive} saving={props.saving} />
         </section>
       </Show>

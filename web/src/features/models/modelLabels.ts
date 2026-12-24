@@ -19,7 +19,7 @@ export const SEP = "\u0001";
 
 export const optionKey = (provider: string, model: string) => provider + SEP + model;
 
-/** 某供应商在可选池里的模型：有共享启用池就用它，否则用发现列表 / Enabled pool models for a provider. */
+/** The usable models of a provider: its enabled pool, else the discovered ones. */
 export function providerModels(p: ProviderStatus | undefined, pool?: ModelPoolItem[]): string[] {
   if (!p) return [];
   if (pool)
@@ -29,6 +29,6 @@ export function providerModels(p: ProviderStatus | undefined, pool?: ModelPoolIt
   return modelChoices(p);
 }
 
-/** 模型简称：优先查统一能力表显示名，Claude 去掉括号里的 ID / Short model label. */
+/** Short name of a model: its display name in the capability table, for Claude without the id in brackets. */
 export const shortModelLabel = (id: string, pool?: ModelPoolItem[], providerId?: string, p?: ProviderStatus) =>
   modelLabel(id, pool, providerId, p).replace(/\s\(.*\)$/, "");

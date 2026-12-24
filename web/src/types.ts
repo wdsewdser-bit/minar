@@ -179,7 +179,10 @@ export interface ModelPoolItem {
   clamped?: boolean;
   context_window_override?: number | null;
   max_output_tokens: number;
-  /** 优先级：override（按模型设置） > known（目录/动态已知） > default（全局默认输出上限） */
+  /**
+   * Where the value comes from, strongest first: override (set per model), known (catalog or discovered),
+   * default (global output limit).
+   */
   max_output_source?: "override" | "known" | "default";
   max_output_override?: number | null;
   default_cache_ttl_secs?: number;
@@ -308,9 +311,9 @@ export interface TimelineMessage {
   run_id?: string;
   status?: string;
   failureReason?: string;
-  /** 正文可通过有界 RPC 加载 / Full text can be loaded with bounded RPC chunks. */
+  /** Full text can be loaded with bounded RPC chunks. */
   contentDeferred?: boolean;
-  /** 思考内容被截断，展开时按需分页拉取 / Reasoning was truncated and can be loaded via RPC. */
+  /** Reasoning was truncated and can be loaded via RPC. */
   reasoningDeferred?: boolean;
   message_id: string;
   session_id: string;
@@ -324,7 +327,7 @@ export interface TimelineMessage {
   extracted_notes?: string[];
 }
 
-/** 比“这类操作总是允许”更窄的长期规则：一种命令，或一个文件夹 / A lasting rule narrower than the whole kind of operation: one command or one folder. */
+/** A lasting rule narrower than the whole kind of operation: one command or one folder. */
 export interface PermissionRule {
   directory?: string;
   command_prefix?: string;
@@ -389,7 +392,7 @@ export interface WorkspaceInfo {
   created_at_ms?: number;
   last_active_at_ms?: number;
   session_count?: number;
-  /** 目录当前是否仍然存在 / Whether the directory still exists on disk. */
+  /** Whether the directory still exists on disk. */
   exists?: boolean;
 }
 
@@ -408,7 +411,7 @@ export interface SessionDirectoryItem {
   created_at_ms?: number;
   updated_at_ms?: number;
   last_active_at_ms?: number;
-  /** 用户最后一次发消息的时间 / When the user last sent a message. */
+  /** When the user last sent a message. */
   last_user_at_ms?: number | null;
   last_event_gseq?: string;
   active_run_id?: string | null;
@@ -445,13 +448,13 @@ export interface SubagentItem {
   timed_out?: boolean;
   partial?: boolean;
   error?: string;
-  /** 服务端整理好的可读失败原因（failed / interrupted / paused 才有）/ Readable failure reason from session.subagents. */
+  /** Readable failure reason from session.subagents. */
   failure_reason?: string | null;
-  /** 已完成、结果还没送进主会话（主会话回合结束后才送达）/ Finished but the result has not been delivered to the parent yet. */
+  /** Finished but the result has not been delivered to the parent yet. */
   result_pending?: boolean;
-  /** 能否续跑（服务端判断；网页暂无续跑接口）/ Whether the child could be resumed (no web RPC yet). */
+  /** Whether the child could be resumed (no web RPC yet). */
   resumable?: boolean;
-  /** 子代理最近一条汇报（服务端从子会话取）/ Latest report of the child, computed by the server. */
+  /** Latest report of the child, computed by the server. */
   latest_report?: LatestReport | null;
 }
 
@@ -513,7 +516,7 @@ export interface SessionView {
   workspacePath?: string;
   archived?: boolean;
   lastActivityAtMs?: number;
-  /** 用户最后一次发消息的时间，侧栏按它排序 / Last user message time; drives sidebar order. */
+  /** Last user message time; drives sidebar order. */
   lastUserAtMs?: number;
   lastEventGseq?: string;
   session_id: string;
@@ -523,13 +526,13 @@ export interface SessionView {
   model?: string;
   thinking?: ThinkingLevel;
   explicitModel?: string | null;
-  /** 本会话每个模型最后一次使用的思考档位 / Last thinking level used per provider/model in this session. */
+  /** Last thinking level used per provider/model in this session. */
   thinkingByModel?: Record<string, string>;
   events: DurableEvent[];
   historyBeforeSeq?: string;
   seenGseqs: Record<string, true>;
   seenEventIds: Record<string, true>;
-  /** 换窗后移出模型上下文、但界面仍显示的消息 / Messages folded out of model context yet still shown. */
+  /** Messages folded out of model context yet still shown. */
   foldedMessageIds?: string[];
   liveBlocks: Record<string, SessionLiveBlock>;
   messages: TimelineMessage[];

@@ -4,7 +4,7 @@ import { Popover } from "../../components/Popover.tsx";
 import { ModelThinkingPanel, type ModelThinkingProps } from "./ModelThinkingPanel.tsx";
 import { shortModelLabel, thinkingLabel } from "./modelLabels.ts";
 
-/** 输入框里的“模型 · 思考”胶囊，点开是弹层 / The “model · thinking” pill inside the composer. */
+/** The pill with the model and the thinking level inside the composer; it opens a popover. */
 export function ModelThinkingPill(props: ModelThinkingProps) {
   const label = () => {
     const m = props.target.model_id

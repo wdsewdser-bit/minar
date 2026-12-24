@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-const css = readFileSync(new URL("../../src/styles/base.css", import.meta.url), "utf8").replace(
-  /\/\*[\s\S]*?\*\//g,
-  "",
-);
+const css = ["tokens.css", "base.css"]
+  .map((name) => readFileSync(new URL(`../../src/styles/${name}`, import.meta.url), "utf8"))
+  .join("\n")
+  .replace(/\/\*[\s\S]*?\*\//g, "");
 type Declarations = Record<string, string>;
 
 /** What the rules for exactly this selector declare, the last one wins. */

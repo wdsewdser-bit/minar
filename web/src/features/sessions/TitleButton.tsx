@@ -2,7 +2,7 @@ import { For, type JSX, Show } from "solid-js";
 import { Icon } from "../../components/Icon.tsx";
 import { Popover } from "../../components/Popover.tsx";
 
-/** 顶栏标题；点开看工作区、生效档位与模型等会话详情 / Title opens a session detail popover. */
+/** The title in the top bar; it opens the details of the session: workspace, tier and model in use. */
 export function TitleButton(props: { title: string; details?: Array<[string, JSX.Element]> }) {
   return (
     <Show when={props.details && props.details.length > 0} fallback={<span class="top-title">{props.title}</span>}>

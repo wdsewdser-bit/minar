@@ -7,7 +7,7 @@ import { isClosedStatus, type LedgerCard, type LedgerRecord, recordLine } from "
 import { NoteActionButtons, type NoteActions, PinButton, type PinControl } from "./NoteButtons.tsx";
 import { Flags, StatusChip } from "./NoteMarks.tsx";
 
-/** 决定与标记过的旧记录：不能只藏在历史里 / Older decisions and flagged records kept visible. */
+/** Older decisions and flagged records kept visible. */
 function KeptRecord(props: { record: LedgerRecord; foldId: string; pin?: PinControl }) {
   return (
     <li class="lg-record">

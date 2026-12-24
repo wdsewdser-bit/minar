@@ -4,7 +4,8 @@ import { createComponent, renderToString } from "solid-js/web";
 import { buildChildSessionView } from "../../src/features/subagents/childView.ts";
 import { mergeSubagentItems } from "../../src/features/subagents/subagentPoll.ts";
 import { turnFlow } from "../../src/features/timeline/turnFlow.ts";
-import type { DurableEvent, SubagentItem } from "../../src/types.ts";
+import type { SubagentItem } from "../../src/types.ts";
+import { event } from "../helpers/events.ts";
 import { ssrServer } from "../helpers/viteServer.ts";
 
 const { load } = await ssrServer();
@@ -17,18 +18,8 @@ const IMG = {
   height: 480,
   path: "D:/ws/shot.png",
 };
-const ev = (seq: number, type: string, data: Record<string, unknown>, stream = "s1"): DurableEvent =>
-  ({
-    event_id: stream + seq,
-    gseq: String(seq),
-    seq: String(seq),
-    stream_id: stream,
-    run_id: "r1",
-    event_version: 1,
-    at_ms: seq,
-    type,
-    data,
-  }) as unknown as DurableEvent;
+const ev = (seq: number, type: string, data: Record<string, unknown>, stream_id = "s1") =>
+  event(seq, type, data, { stream_id, event_id: stream_id + seq, run_id: "r1" });
 
 test("report segment carries images from the completed event", () => {
   const flow = turnFlow([

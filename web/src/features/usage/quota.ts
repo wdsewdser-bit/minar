@@ -10,7 +10,7 @@ export function latestChatGptFast(events: readonly { type: string; data: unknown
   return false;
 }
 
-/** Claude 订阅窗口没有 window_minutes，按已知 id 给中文名 / Chinese names for Claude window ids. */
+/** Chinese names for Claude window ids. */
 const WINDOW_NAMES: Record<string, string> = {
   five_hour: "5 小时",
   seven_day: "7 天",
@@ -62,7 +62,10 @@ function inferWindowPeriodMinutes(window: QuotaWindow): number {
   return Number.MAX_SAFE_INTEGER;
 }
 
-/** 选出当前会话所用通道中最短周期且含有效剩余%和重置时间的额度窗口；无数据时返回 null。 */
+/**
+ * The shortest quota window of the channel this session uses that has a remaining percentage and a reset
+ * time; else null.
+ */
 export function selectExpiringQuotaWindow(params: {
   current?: CurrentProvider | null;
   buckets: Record<string, QuotaBucketStatus>;
@@ -100,7 +103,7 @@ export function selectExpiringQuotaWindow(params: {
   return best;
 }
 
-/** 额度常驻指示取最紧张的池，不把不同池相加 / The resident meter shows the most constrained pool, never a sum. */
+/** The resident meter shows the most constrained pool, never a sum. */
 export function worstQuotaPercent(
   buckets: Array<{ windows: Array<{ used_percent?: number }> } | undefined>,
 ): number | null {

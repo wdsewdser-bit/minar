@@ -12,9 +12,9 @@ interface SearchProps {
 export function SettingsHeader(props: SearchProps) {
   const section = () => SETTINGS_SECTIONS.find((item) => item.id === props.section)!;
   return (
-    <header class="settings-heading sv2-heading">
-      <div class="sv2-heading-main">
-        <div class="sv2-heading-title-row">
+    <header class="settings-heading">
+      <div class="settings-heading-main">
+        <div class="settings-heading-title-row">
           <h2>{section().title}</h2>
           <Show when={section().advanced}>
             <span class="micro-badge">高级</span>
@@ -22,7 +22,7 @@ export function SettingsHeader(props: SearchProps) {
         </div>
         <p class="lead">{section().lead}</p>
       </div>
-      <label class="sv2-search" aria-label="筛选设置项">
+      <label class="settings-search" aria-label="筛选设置项">
         <Icon name="search" size={14} />
         <input
           type="search"
@@ -33,7 +33,7 @@ export function SettingsHeader(props: SearchProps) {
         <Show when={props.query}>
           <button
             type="button"
-            class="icon-btn sv2-search-clear"
+            class="icon-btn settings-search-clear"
             aria-label="清空搜索"
             onClick={() => props.onQuery("")}
           >
@@ -50,20 +50,16 @@ export function SettingsSearchResults(props: SearchProps & { onSection: (section
   const hits = createMemo(() => searchSettings(props.query));
   return (
     <Show when={props.query.trim() && props.section !== "advanced"}>
-      <div class="sv2-search-results" role="region" aria-label="设置搜索结果">
+      <div class="settings-search-results" role="region" aria-label="设置搜索结果">
         <Show
           when={hits().length > 0}
-          fallback={
-            <div class="muted" style={{ "font-size": "12.5px" }}>
-              未找到与「{props.query.trim()}」相关的设置项。
-            </div>
-          }
+          fallback={<div class="muted">未找到与「{props.query.trim()}」相关的设置项。</div>}
         >
           <For each={hits()}>
             {(hit) => (
               <button
                 type="button"
-                class="sv2-search-hit"
+                class="settings-search-hit"
                 onClick={() => {
                   props.onSection(hit.section);
                   if (hit.section !== "advanced") props.onQuery("");

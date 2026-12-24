@@ -17,7 +17,6 @@ export function directorySynced(state: AppState, action: ActionOf<"session.direc
         ? item.last_event_gseq
         : prev.lastEventGseq;
     const lastSeq = laterSeq(item.seq ?? "0", prev.lastSeq);
-    // 目录响应可能比会话事件晚到；较旧的目录快照不能把标题改回占位符。
     // Do not let an older directory reply overwrite newer timeline state.
     const stale = compareSeq(item.last_event_gseq, prev.lastEventGseq) < 0;
     nextSessions[sid] = {

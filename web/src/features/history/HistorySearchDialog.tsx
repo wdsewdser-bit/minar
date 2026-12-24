@@ -7,7 +7,6 @@ import { HistoryMessage } from "./HistoryMessage.tsx";
 import { SearchForm } from "./SearchForm.tsx";
 import { SearchResults } from "./SearchResults.tsx";
 import type { HistoryClient, HistoryTarget, ScopedHit } from "./searchQuery.ts";
-import "./history-search.css";
 
 export function HistorySearchDialog(props: {
   sessionId: string;

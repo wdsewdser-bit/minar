@@ -11,7 +11,7 @@ export interface MenuItem {
   onSelect: () => void;
 }
 
-/** ⋯ 菜单：菜单项是真正的按钮，键盘上下键可切换 / Kebab menu with real buttons and arrow-key navigation. */
+/** Kebab menu with real buttons and arrow-key navigation. */
 export function MoreMenu(props: {
   items: MenuItem[];
   ariaLabel: string;

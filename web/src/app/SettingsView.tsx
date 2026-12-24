@@ -31,6 +31,7 @@ export function SettingsView() {
     settingsDirty,
     settingsSection,
     state,
+    systemHealth,
     usage,
   } = useApp();
   return (
@@ -43,7 +44,7 @@ export function SettingsView() {
       <Settings
         section={settingsSection()}
         onSection={setSettingsSection}
-        systemHealth={usage.systemHealth()}
+        systemHealth={systemHealth()}
         providers={bootstrap.providers()}
         accountAction={(method, params) => client.call(method, params)}
         onAccountsChanged={() => safeRpc(bootstrap.refreshProviders)}

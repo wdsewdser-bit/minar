@@ -5,9 +5,8 @@ import { contextRingInfo, type SessionWindow, windowLabel } from "./contextUsage
 import { formatTurnUsage } from "./turnUsage.ts";
 
 /**
- * 上下文用量条：当前窗口用量、第几窗（换窗标记）和本次运行的用量。handoffPercent 是换窗触发点在条上的位置，
- * 后端还没给这个字段时不画；费用同理 / Context meter: usage of the current window, the window number,
- * the switch point (when the server reports it) and this run's usage. Cost is shown once the server reports it.
+ * Context meter: usage of the current window, the window number, the switch point (when the server reports
+ * it) and this run's usage. Cost is shown once the server reports it.
  */
 export function ContextMeter(props: {
   usage?: ContextUsage | null;

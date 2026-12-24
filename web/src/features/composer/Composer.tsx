@@ -4,12 +4,12 @@ import { pasteHandling } from "../attachments/attachments.ts";
 import { DeliveryToggle } from "./DeliveryToggle.tsx";
 
 /**
- * 输入框：Enter 发送（输入法组字中不发送）；上沿只可能有审批卡；底栏左侧附件、权限、运行中的排队 | 插话，
- * 右侧 Ultra、模型·思考、停止与发送。上下文用量、额度和运行状态在输入框下面的状态行。/
- * Composer: only an approval card may sit on top; the bar holds attachments, policy, queue|steer, Ultra, model, stop and send.
+ * Composer: Enter sends, but not while an input method composes. Only an approval card may stand on its upper
+ * edge; the bar holds attachments, permissions and queue or steer on the left, Ultra, model, stop and send on
+ * the right. Context, quota and run state are in the status line below.
  */
 export function Composer(props: {
-  /** 贴在输入框上沿的审批卡 / Approval card docked on top. */
+  /** Approval card docked on top. */
   approval?: JSX.Element;
   attachments?: JSX.Element;
   attachButton?: JSX.Element;
@@ -42,7 +42,7 @@ export function Composer(props: {
   left?: JSX.Element;
   right?: JSX.Element;
 }) {
-  // 拖放由整个窗口接收（App 里的整窗拖放），表单不再单独处理，免得加两次 / Drops are handled window-wide in App.
+  // The whole window takes drops (in App); the form does not, or files would be added twice.
   let area: HTMLTextAreaElement | undefined;
   let form: HTMLFormElement | undefined;
   onCleanup(() => props.onCompositionChange?.(false));

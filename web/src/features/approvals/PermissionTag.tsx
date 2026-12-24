@@ -3,7 +3,7 @@ import { Icon } from "../../components/Icon.tsx";
 import { Popover } from "../../components/Popover.tsx";
 import { POLICY_OPTIONS, policyLabel } from "./approvals.ts";
 
-/** 输入框左下的权限小标签（类似 Codex“完全访问”）/ Permission tag at the composer's bottom-left. */
+/** Permission tag at the composer's bottom-left. */
 export function PermissionTag(props: { policyId?: string; disabled?: boolean; onPolicy: (id: string) => void }) {
   const id = () => props.policyId ?? "default";
   return (

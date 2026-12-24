@@ -54,7 +54,17 @@ export const mountable = (): Plugin[] => [
 /** Loads source files for `mountWith`: Solid's browser build, and components that render onto plain nodes. */
 export async function mountServer() {
   const { vite, load } = await reactiveServer(mountable());
-  return { vite, load, nodes: await load("virtual:nodes") };
+  const solid = await load("solid-js");
+  /** Runs in a reactive root and always disposes it, so a failed assertion cannot leave timers behind. */
+  const inRoot = (run: () => Promise<void>) =>
+    solid.createRoot(async (dispose: () => void) => {
+      try {
+        await run();
+      } finally {
+        dispose();
+      }
+    });
+  return { vite, load, solid, inRoot, nodes: await load("virtual:nodes") };
 }
 
 const mounted = new Set<() => void>();

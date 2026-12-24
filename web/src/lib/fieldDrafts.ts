@@ -47,14 +47,11 @@ export function createFieldDrafts() {
 
 export type FieldDrafts = ReturnType<typeof createFieldDrafts>;
 
-/**
- * 设置页的统一保存不是事务：决策、档位、功能、供应商各走独立接口，逐项执行逐项报告 /
- * The save bar is not atomic: each dirty section calls its own RPC and reports on its own.
- */
+/** The save bar is not atomic: each dirty section calls its own RPC and reports on its own. */
 export interface SaveItem {
   key: string;
   label: string;
   run: () => Promise<string | void>;
-  /** 失败文案改写，例如密钥相关错误不回显原文 / Rewrite failures, e.g. never echo secrets. */
+  /** Rewrite failures, e.g. never echo secrets. */
   describeError?: (err: unknown) => string;
 }

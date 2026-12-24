@@ -2,8 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { FEATURE_FLAGS_META } from "../../src/features/settings/featureMeta.ts";
 import { searchSettings, showsFlag, showsRow } from "../../src/features/settings/settingsIndex.ts";
+import { ssrServer } from "../helpers/viteServer.ts";
 
 const labels = (query: string) => searchSettings(query).map((hit) => hit.label);
+
+const { load } = await ssrServer();
+
+const { SETTINGS_SECTIONS } = await load("/src/features/settings/settingsIndex.ts");
 
 test("the search finds sections, single rows and feature flags, sections first", () => {
   assert.deepEqual(labels("  "), []);
@@ -23,4 +28,20 @@ test("a query leaves only the rows on the page that it finds", () => {
   assert.ok(!showsRow("run_code", "image_ttl_turns"));
   assert.ok(showsFlag(flag.key, flag));
   assert.ok(!showsFlag("no such setting", flag));
+});
+
+test("the basic sections are presets, models, providers, devices and appearance", () => {
+  const ids = (advanced: boolean) =>
+    SETTINGS_SECTIONS.filter((section: { advanced?: true }) => !!section.advanced === advanced).map(
+      (section: { id: string }) => section.id,
+    );
+  assert.deepEqual(ids(false), ["features", "tiers", "providers", "devices", "appearance"]);
+  assert.deepEqual(ids(true), ["advanced", "decision", "mcp"]);
+});
+
+test("the switch for subagents is offered", () => {
+  assert.ok(
+    FEATURE_FLAGS_META.some((f) => f.key === "enable_subagents"),
+    "enable_subagents must be exposed in FEATURE_FLAGS_META",
+  );
 });

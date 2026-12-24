@@ -32,7 +32,7 @@ function formatLooseText(record: LedgerRecord): string {
   return raw;
 }
 
-/** 任务卡（进行中的展开，结束的收进一组）加零散笔记 / Task cards plus loose notes; shared with the subagent ledger tab. */
+/** Task cards plus loose notes; shared with the subagent ledger tab. */
 export function LedgerTasks(props: {
   model: LedgerModel;
   foldPrefix: string;
@@ -44,7 +44,7 @@ export function LedgerTasks(props: {
   const closedIds = createMemo(() => props.model.closed.map((card) => card.id));
   const byId = createMemo(() => new Map([...props.model.open, ...props.model.closed].map((card) => [card.id, card])));
   const closedKey = () => props.foldPrefix + ":closed";
-  // 按任务编号做 key，新记录到达时卡片和展开状态保持 / Keyed by task id so new records keep cards and fold state.
+  // Keyed by task id so new records keep cards and fold state.
   const Card = (cardProps: { id: string }) => (
     <Show when={byId().get(cardProps.id)}>
       {(card) => (

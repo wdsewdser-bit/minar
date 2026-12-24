@@ -44,7 +44,7 @@ export const POLICY_OPTIONS: Array<[string, string, string]> = [
 export const policyLabel = (id: string | undefined) =>
   POLICY_OPTIONS.find((p) => p[0] === (id ?? "default"))?.[1] ?? id ?? "每次询问";
 
-/** 权限动作的人话名称；没收录的按原名显示 / Plain-language names for permission actions. */
+/** Plain-language names for permission actions. */
 const ACTION_LABELS: Record<string, string> = {
   bash: "运行命令",
   write: "写文件",
@@ -57,13 +57,13 @@ const ACTION_LABELS: Record<string, string> = {
 };
 
 export const permissionActionLabel = (action: string) => {
-  const name = action.replace(/^h\./, ""); // 脚本里的 h.bash 就是 bash / A script's h.bash is the same tool.
+  const name = action.replace(/^h\./, ""); // h.bash in a script is the bash tool.
   return (
     ACTION_LABELS[name] ?? (name.startsWith("mcp__") ? `调用 MCP 工具 ${name.split("__").slice(1).join(" · ")}` : name)
   );
 };
 
-/** 建议规则的按钮文字和说明；文件夹只写最后一级，全路径在说明里 / Button text and tooltip of a suggested rule. */
+/** Text and tooltip of a suggested rule: the button names only the last folder, the tooltip the full path. */
 export const ruleLabel = (rule: PermissionRule, action: string) => {
   if (rule.command_prefix)
     return {

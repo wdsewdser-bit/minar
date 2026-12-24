@@ -1,0 +1,293 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { renderToString } from "solid-js/web";
+import { runTruncationReason, turnTruncation } from "../../src/features/runs/truncation.ts";
+import { reduceState } from "../../src/state/reducer.ts";
+import { createInitialState } from "../../src/state/selectors.ts";
+import type { DurableEvent } from "../../src/types.ts";
+import { nextEvent, restartEvents, runEvent } from "../helpers/events.ts";
+import { htmlOf } from "../helpers/html.ts";
+import { sessionHtml, sessionWith } from "../helpers/timeline.ts";
+import { ssrServer } from "../helpers/viteServer.ts";
+
+const { load } = await ssrServer();
+
+const { ReplayTimeline } = await load("/test/replay/ReplayTimeline.tsx");
+
+const { MessageList } = await load("/src/features/timeline/MessageList.tsx");
+
+test("a warning stands in the turn it belongs to", () => {
+  const events: DurableEvent[] = [
+    runEvent(1, "input.enqueued", { input_id: "i1", message_id: "u1", role: "user", text: "第一问" }, ""),
+    runEvent(2, "run.started", { input_ids: ["i1"] }, "r1"),
+    runEvent(3, "run.finished", { status: "succeeded" }, "r1"),
+    runEvent(4, "input.enqueued", { input_id: "i2", message_id: "u2", role: "user", text: "第二问" }, ""),
+    runEvent(5, "run.started", { input_ids: ["i2"] }, "r2"),
+    runEvent(
+      6,
+      "provider.warning",
+      { code: "BACKEND_CONTEXT_RESET", message: "BACKEND_CONTEXT_RESET: 期望续接旧会话" },
+      "r2",
+    ),
+    runEvent(7, "run.finished", { status: "succeeded" }, "r2"),
+    runEvent(8, "context.bridge_auto_handoff_planned", { message: "将自动换窗；5 秒内发送消息可取消。" }, ""),
+  ];
+  const messages = [
+    { message_id: "u1", role: "user", text: "第一问", created_at_ms: 100 },
+    { message_id: "a1", role: "assistant", text: "第一答", created_at_ms: 200, run_id: "r1" },
+    { message_id: "u2", role: "user", text: "第二问", created_at_ms: 300 },
+    { message_id: "a2", role: "assistant", text: "第二答", created_at_ms: 400, run_id: "r2" },
+  ];
+  const html = renderToString(() => ReplayTimeline({ session: sessionWith(events, messages) }));
+  const iQ1 = html.indexOf("第一问");
+  const iA1 = html.indexOf("第一答");
+  const iQ2 = html.indexOf("第二问");
+  const iWarn = html.indexOf("BACKEND_CONTEXT_RESET: 期望续接旧会话");
+  const iA2 = html.indexOf("第二答");
+  const iUnscoped = html.indexOf("将自动换窗");
+  assert.ok(iQ1 >= 0 && iA1 > iQ1 && iQ2 > iA1 && iA2 > iQ2);
+  assert.ok(iWarn > iQ2 && iWarn < iA2, "turn-scoped warning should render inside turn 2, not above history");
+  assert.ok(iUnscoped > iA2, "unscoped notice should render at bottom after messages, not above history");
+  assert.equal((html.match(/class="inline-alert"/g) ?? []).length, 2);
+});
+
+test("the reason of a failed turn is shown once", () => {
+  const reason = "protocol error: HTTP 400 INVALID_ARGUMENT";
+  const events: DurableEvent[] = [
+    runEvent(1, "input.enqueued", { input_id: "i1", message_id: "u1", role: "user", text: "提问" }, ""),
+    runEvent(2, "run.started", { input_ids: ["i1"] }, "r1"),
+    runEvent(3, "run.finished", { status: "failed", reason }, "r1"),
+  ];
+  const withFailureMsg = renderToString(() =>
+    ReplayTimeline({
+      session: sessionWith(events, [
+        { message_id: "u1", role: "user", text: "提问", created_at_ms: 100 },
+        {
+          message_id: "a1",
+          role: "assistant",
+          text: "",
+          status: "failed",
+          failureReason: reason,
+          created_at_ms: 200,
+          run_id: "r1",
+        },
+      ]),
+    }),
+  );
+  assert.equal((withFailureMsg.match(/class="inline-alert"/g) ?? []).length, 1);
+  assert.doesNotMatch(withFailureMsg, /<summary>原始信息<\/summary>/);
+  assert.ok(withFailureMsg.indexOf("提问") < withFailureMsg.indexOf(reason));
+
+  const withoutFailureMsg = renderToString(() =>
+    ReplayTimeline({
+      session: sessionWith(events, [{ message_id: "u1", role: "user", text: "提问", created_at_ms: 100 }]),
+    }),
+  );
+  assert.equal((withoutFailureMsg.match(/class="inline-alert"/g) ?? []).length, 1);
+  assert.ok(withoutFailureMsg.indexOf("提问") < withoutFailureMsg.indexOf(reason));
+});
+
+test("a warning stands above the steps of its turn, a failure below", () => {
+  const events: DurableEvent[] = [
+    runEvent(1, "input.enqueued", { input_id: "i1", message_id: "u1", role: "user", text: "开始长任务" }, ""),
+    runEvent(2, "run.started", { input_ids: ["i1"] }, "r1"),
+    runEvent(3, "provider.warning", { code: "QUOTA_HIGH", message: "订阅额度提醒：5 小时额度已用 90%" }, "r1"),
+    runEvent(4, "message.part", { message_id: "a1", kind: "text", text: "正在持续输出正文内容" }, "r1"),
+    runEvent(5, "run.finished", { status: "failed", reason: "upstream timeout at end" }, "r1"),
+  ];
+  const html = renderToString(() =>
+    ReplayTimeline({
+      session: sessionWith(events, [{ message_id: "u1", role: "user", text: "开始长任务", created_at_ms: 100 }]),
+    }),
+  );
+  const iWarn = html.indexOf("订阅额度提醒：5 小时额度已用 90%");
+  const iFlow = html.indexOf("正在持续输出正文内容");
+  const iFail = html.indexOf("upstream timeout at end");
+  assert.ok(
+    iWarn >= 0 && iFlow > iWarn,
+    "non-terminal warning should stay above turn-flow instead of hanging at bottom",
+  );
+  assert.ok(iFail > iFlow, "terminal run failure should render after turn-flow");
+});
+
+test("the last finished run of a turn says whether it was cut off", () => {
+  assert.equal(runTruncationReason({ reason: "truncated", truncation: "max_tokens" }), "max_tokens");
+  assert.equal(runTruncationReason({ reason: "truncated" }), "truncated", "a log from before the field");
+  assert.equal(runTruncationReason({ reason: "succeeded", truncation: null }), null);
+  assert.deepEqual(
+    turnTruncation([
+      runEvent(1, "run.finished", { reason: "succeeded" }, "r0"),
+      runEvent(2, "run.finished", { reason: "truncated", truncation: "max_tokens" }, "r1"),
+    ]),
+    { runId: "r1", reason: "max_tokens" },
+  );
+  assert.equal(
+    turnTruncation([
+      runEvent(1, "run.finished", { reason: "truncated", truncation: "max_tokens" }, "r0"),
+      runEvent(2, "run.finished", { reason: "succeeded" }, "r1"),
+    ]),
+    null,
+    "only the last finish counts",
+  );
+});
+
+test("a turn that was cut off offers to continue", () => {
+  const events = [
+    runEvent(1, "input.enqueued", { message_id: "u1", input_id: "i1" }),
+    runEvent(2, "run.started", { input_ids: ["i1"] }),
+    runEvent(3, "message.part", { message_id: "m1", kind: "text", text: "写到一半" }),
+    runEvent(4, "run.finished", { status: "succeeded", reason: "truncated", truncation: "max_tokens" }),
+  ];
+  const html = renderToString(() => ReplayTimeline({ session: sessionWith(events) }));
+  assert.match(html, /class="turn-truncated"/);
+  assert.match(html, /回答到达输出上限被截断/);
+});
+
+test("a blocker that the model reports is a state, not a failed message", () => {
+  restartEvents();
+  const events = [
+    nextEvent("input.enqueued", { message_id: "u1", input_id: "i1", text: "Build it" }),
+    nextEvent("run.started", { input_ids: ["i1"] }, "r1"),
+    nextEvent("message.finalized", { message_id: "u1", role: "user", text: "Build it" }, "r1"),
+    nextEvent("run.finished", { status: "failed", reason: "needs_human: 缺少签名密钥；已检查环境。" }, "r1"),
+  ];
+  let state = createInitialState();
+  for (const event of events) state = reduceState(state, { type: "event.received", event });
+  const session = state.sessions.s;
+  assert.equal(session.activeRunId, null);
+  const html = htmlOf(() =>
+    MessageList({
+      session,
+      live: [],
+      noProvider: false,
+      waiting: null,
+      unsupported: () => false,
+      onConfigure() {},
+      onPin() {},
+      onRevert() {},
+      onLoadFull() {},
+      onSkipPrefetch: async () => {},
+      onFeedback() {},
+    }),
+  );
+  assert.match(html, /class="inline-note" role="status">需要人工介入：缺少签名密钥；已检查环境。/);
+  assert.equal(html.match(/需要人工介入/g)?.length, 1);
+  assert.doesNotMatch(html, /发送失败|后续步骤失败|needs_human/);
+});
+
+test("safety retries and a confirmed block are notes in the timeline", () => {
+  restartEvents();
+  const events = [
+    nextEvent("input.enqueued", { message_id: "u1", input_id: "i1", text: "Do it" }),
+    nextEvent("run.started", { input_ids: ["i1"] }, "r1"),
+    nextEvent("message.finalized", { message_id: "u1", role: "user", text: "Do it" }, "r1"),
+    nextEvent(
+      "provider.warning",
+      { code: "SAFETY_BLOCK_RETRY", message: "回复被安全分类器拦截，正在自动重试（第 1 次） / Reply blocked" },
+      "r1",
+    ),
+    nextEvent(
+      "provider.warning",
+      { code: "SAFETY_BLOCK_RETRY", message: "回复被安全分类器拦截，正在自动重试（第 2 次） / Reply blocked" },
+      "r1",
+    ),
+    nextEvent("run.finished", { status: "failed", reason: "safety_block: 请求涉及窃取凭据。" }, "r1"),
+  ];
+  let state = createInitialState();
+  for (const event of events) state = reduceState(state, { type: "event.received", event });
+  const session = state.sessions.s;
+  const html = htmlOf(() =>
+    MessageList({
+      session,
+      live: [],
+      noProvider: false,
+      waiting: null,
+      unsupported: () => false,
+      onConfigure() {},
+      onPin() {},
+      onRevert() {},
+      onLoadFull() {},
+      onSkipPrefetch: async () => {},
+      onFeedback() {},
+    }),
+  );
+  assert.match(html, /回复被安全分类器拦截，正在自动重试（第 1 次）/);
+  assert.match(html, /回复被安全分类器拦截，正在自动重试（第 2 次）/);
+  assert.match(html, /class="inline-note" role="status">模型确认拦截：请求涉及窃取凭据。/);
+  assert.doesNotMatch(html, /发送失败|后续步骤失败|safety_block/);
+});
+
+test("safety retries that are used up show that the turn stopped", () => {
+  restartEvents();
+  const events = [
+    nextEvent("input.enqueued", { message_id: "u1", input_id: "i1", text: "Do it" }),
+    nextEvent("run.started", { input_ids: ["i1"] }, "r1"),
+    nextEvent("message.finalized", { message_id: "u1", role: "user", text: "Do it" }, "r1"),
+    nextEvent(
+      "provider.warning",
+      { code: "SAFETY_BLOCK_RETRY_EXHAUSTED", message: "连续被拦截 4 次，已停止自动重试 / Blocked 4 times" },
+      "r1",
+    ),
+    nextEvent("run.finished", { status: "succeeded", reason: "succeeded" }, "r1"),
+  ];
+  let state = createInitialState();
+  for (const event of events) state = reduceState(state, { type: "event.received", event });
+  const session = state.sessions.s;
+  const html = htmlOf(() =>
+    MessageList({
+      session,
+      live: [],
+      noProvider: false,
+      waiting: null,
+      unsupported: () => false,
+      onConfigure() {},
+      onPin() {},
+      onRevert() {},
+      onLoadFull() {},
+      onSkipPrefetch: async () => {},
+      onFeedback() {},
+    }),
+  );
+  assert.match(html, /连续被拦截 4 次，已停止自动重试/);
+  assert.doesNotMatch(html, /Blocked 4 times/);
+});
+
+test("the end of the quota is one note and does not stop background output", () => {
+  restartEvents();
+  const events = [
+    nextEvent("input.enqueued", { message_id: "u1", input_id: "i1", text: "original" }),
+    nextEvent("run.started", { input_ids: ["i1"] }, "r1"),
+    nextEvent("message.finalized", { message_id: "m1", role: "assistant", text: "first fragment" }, "r1"),
+    nextEvent("message.finalized", { message_id: "m2", role: "assistant", text: "second fragment" }, "r1"),
+    nextEvent("tool.state", { call_id: "long", name: "run_code", state: "running" }),
+    nextEvent("job.changed", {
+      job_id: "j1",
+      kind: "run_code",
+      state: "running",
+      background: true,
+      call_id: "long",
+      origin_run_id: "r1",
+    }),
+    nextEvent("run.finished", { status: "cancelled", reason: "quota_paused" }, "r1"),
+    nextEvent("input.enqueued", { message_id: "u2", input_id: "i2", text: "second turn" }),
+    nextEvent("run.started", { input_ids: ["i2"] }, "r2"),
+    nextEvent("message.finalized", { message_id: "m3", role: "assistant", text: "normal stop" }, "r2"),
+    nextEvent("run.finished", { status: "cancelled", reason: "user_cancelled" }, "r2"),
+    nextEvent("input.enqueued", {
+      role: "system_notification",
+      message_id: "receipt",
+      input_id: "i3",
+      text: "daemon failed, exit code 1",
+      notification: { kind: "daemon", status: "failed", exit_code: 1 },
+    }),
+  ];
+  const html = sessionHtml(MessageList, events, null);
+  assert.equal(html.match(/旧回合已因额度收尾/g)?.length, 1);
+  assert.equal(html.match(/已中断/g)?.length, 1, "only the manual stop retains its interruption badge");
+  assert.match(html, /后台运行中/);
+  assert.match(html, /daemon failed, exit code 1/);
+  assert.match(html, /first fragment/);
+  assert.match(html, /second fragment/);
+  const pausedWithoutOutput = sessionHtml(MessageList, events.slice(0, 2).concat(events[6]!), null);
+  assert.match(pausedWithoutOutput, /旧回合已因额度收尾/);
+});

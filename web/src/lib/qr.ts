@@ -1,15 +1,12 @@
 /**
- * 最小二维码编码器：字节模式、ECC M、版本 1–5、只产出 SVG。
- * Minimal QR encoder: byte mode, ECC level M, versions 1–5, SVG output only.
- *
- * 不引入第三方依赖；手机扫码内容就是配对链接（一次性短码）。
- * No third-party dependency; the scanned payload is the one-shot pairing link.
+ * Minimal QR encoder: byte mode, ECC level M, versions 1 to 5, SVG only.
+ * No third-party dependency; what the phone scans is the pairing link with its one-time code.
  */
 
 export interface QrMatrix {
   version: number;
   size: number;
-  /** modules[row][col]，true 表示深色 / true means dark */
+  /** true means dark */
   modules: boolean[][];
 }
 
@@ -23,8 +20,10 @@ interface VersionSpec {
   remainder: number;
 }
 
-/** 版本 1–5 的 ECC M 参数（总码字 / 数据码字 / 每块 ECC / 块数 / 对齐图样中心 / 补齐位）。
- *  ECC-M parameters for versions 1–5 (total codewords / data codewords / ecc per block / blocks / alignment centers / remainder bits). */
+/**
+ * ECC-M parameters for versions 1–5 (total codewords / data codewords / ecc per block / blocks / alignment
+ * centers / remainder bits).
+ */
 const SPECS: VersionSpec[] = [
   { version: 1, total: 26, data: 16, ecc: 10, blocks: 1, align: [], remainder: 0 },
   { version: 2, total: 44, data: 28, ecc: 16, blocks: 1, align: [6, 18], remainder: 7 },
@@ -33,7 +32,7 @@ const SPECS: VersionSpec[] = [
   { version: 5, total: 134, data: 86, ecc: 24, blocks: 2, align: [6, 30], remainder: 7 },
 ];
 
-/** 格式信息里的 ECC 等级位：M = 0 / ECC level bits in the format information: M = 0. */
+/** ECC level bits in the format information: M is 0. */
 const ECC_M_BITS = 0;
 
 function gfMul(x: number, y: number): number {
@@ -85,8 +84,8 @@ function encodeData(bytes: number[], spec: VersionSpec): number[] {
   const push = (value: number, width: number) => {
     for (let i = width - 1; i >= 0; i--) bits.push((value >>> i) & 1);
   };
-  push(0b0100, 4); // 字节模式 / byte mode
-  push(bytes.length, 8); // 版本 1–9 的字符计数为 8 位 / 8-bit count for versions 1–9
+  push(0b0100, 4); // byte mode
+  push(bytes.length, 8); // 8-bit count for versions 1–9
   for (const byte of bytes) push(byte, 8);
   const capacity = spec.data * 8;
   for (let i = 0; i < 4 && bits.length < capacity; i++) bits.push(0);
@@ -187,7 +186,7 @@ class Builder {
 
     for (let i = 0; i < 8; i++) this.setFunction(this.size - 1 - i, 8, bit(i));
     for (let i = 8; i < 15; i++) this.setFunction(8, this.size - 15 + i, bit(i));
-    this.setFunction(8, this.size - 8, true); // 固定深色模块 / fixed dark module
+    this.setFunction(8, this.size - 8, true); // fixed dark module
   }
 
   applyMask(mask: number): void {
@@ -229,7 +228,7 @@ function placeCodewords(builder: Builder, codewords: number[], remainder: number
 
 function penaltyScore(modules: boolean[][], size: number): number {
   let score = 0;
-  // 规则 1：同色连续 5 个以上 / rule 1: runs of five or more
+  // rule 1: runs of five or more
   for (let y = 0; y < size; y++) {
     let run = 1;
     for (let x = 1; x < size; x++) {
@@ -254,7 +253,7 @@ function penaltyScore(modules: boolean[][], size: number): number {
     }
     if (run >= 5) score += 3 + (run - 5);
   }
-  // 规则 2：2x2 同色块 / rule 2: 2x2 blocks
+  // rule 2: 2x2 blocks
   for (let y = 0; y < size - 1; y++) {
     for (let x = 0; x < size - 1; x++) {
       const color = modules[y][x];
@@ -263,7 +262,7 @@ function penaltyScore(modules: boolean[][], size: number): number {
       }
     }
   }
-  // 规则 3：类定位图样 1:1:3:1:1 / rule 3: finder-like patterns
+  // Rule 3: patterns that look like a finder, 1:1:3:1:1
   const patterns = [
     [true, false, true, true, true, false, true, false, false, false, false],
     [false, false, false, false, true, false, true, true, true, false, true],
@@ -282,7 +281,7 @@ function penaltyScore(modules: boolean[][], size: number): number {
       for (const pattern of patterns) if (matches(line, y, pattern)) score += 40;
     }
   }
-  // 规则 4：深色比例偏离 50% / rule 4: dark module balance
+  // Rule 4: the share of dark modules away from 50%
   let dark = 0;
   for (const row of modules) for (const cell of row) if (cell) dark++;
   const percent = (dark * 100) / (size * size);
@@ -297,7 +296,6 @@ export function qrMatrix(text: string): QrMatrix {
   const builder = new Builder(spec.version);
   const size = builder.size;
 
-  // 时序图样先画，定位图样后画并覆盖其上（定位图样的第 6 行/列是深色）
   // Timing first; finders are drawn afterwards and overwrite the modules they own.
   for (let i = 0; i < size; i++) {
     builder.setFunction(6, i, i % 2 === 0);
@@ -313,7 +311,7 @@ export function qrMatrix(text: string): QrMatrix {
       if (!corner) builder.drawAlignment(align[i], align[j]);
     }
   }
-  builder.drawFormatBits(0); // 占位并标记功能区 / reserve format modules
+  builder.drawFormatBits(0); // reserve format modules
 
   const codewords = interleave(encodeData(bytes, spec), spec);
   placeCodewords(builder, codewords, spec.remainder);
@@ -348,8 +346,7 @@ function escapeXml(value: string): string {
   return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
-/** 生成自包含 SVG；深色模块走白底，扫码器在暗色主题下也能读。
- *  Self-contained SVG on a light background so scanners work in dark themes. */
+/** Self-contained SVG on a light background so scanners work in dark themes. */
 export function qrSvg(text: string, options: QrSvgOptions = {}): string {
   const scale = options.scale ?? 6;
   const margin = options.margin ?? 4;

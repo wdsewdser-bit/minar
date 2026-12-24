@@ -206,7 +206,6 @@ export class TimelineFeed {
     try {
       return await this.client.call("event.subscribe", params);
     } catch (err) {
-      // 被拒时复位，避免阶段卡在 baseline_pending 使游标永不前进。
       // Reset on rejection so the phase never sticks at baseline_pending.
       this.subscribePhase = "idle";
       throw err;
