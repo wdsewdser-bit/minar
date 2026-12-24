@@ -1411,60 +1411,6 @@ impl ChatGptSession {
             json!({"verification_url":format!("{}/codex/device",native::ISSUER),"user_code":prompt_code,"interval":interval,"expires_in":900,"method":"device"}),
         )
     }
-    /// Read-only live probe: isolate a Team account and never refresh its credential.
-    #[doc(hidden)]
-    pub async fn team_probe_provider(self: &Arc<Self>, mode: FastMode) -> Result<Arc<dyn RequestProvider>, AuthError> {
-        struct ReadOnly(TokenSet);
-        impl TokenKeyring for ReadOnly {
-            fn load(&self) -> Result<Option<TokenSet>, AuthError> {
-                Ok(Some(self.0.clone()))
-            }
-            fn store(&self, _: &TokenSet) -> Result<(), AuthError> {
-                Err(AuthError::KeyringUnavailable)
-            }
-        }
-        struct NoRefresh;
-        impl OAuthTransport for NoRefresh {
-            fn exchange(&self, _: CodeExchange) -> BoxFuture<Result<TokenSet, AuthError>> {
-                Box::pin(async { Err(AuthError::LoginRequired) })
-            }
-            fn refresh(&self, _: TokenSet) -> BoxFuture<Result<TokenSet, AuthError>> {
-                Box::pin(async { Err(AuthError::LoginRequired) })
-            }
-        }
-        let _op = self.operation.lock().await;
-        self.load().await?;
-        let team_accounts: Vec<Account> = {
-            let accounts = self.accounts.lock().unwrap();
-            accounts.entries.iter().filter(|a| a.is_team()).cloned().collect()
-        };
-        for mut account in team_accounts {
-            let Some(tokens) = self.slot_load_async(account.record.slot.clone()).await? else { continue };
-            if tokens.expires_at_secs <= auth::unix_now() + 180 {
-                continue;
-            }
-            account.auth = Arc::new(AuthManager::new(
-                true,
-                native::ISSUER.into(),
-                tokens.account_id.clone(),
-                Arc::new(ReadOnly(tokens)),
-                Arc::new(NoRefresh),
-            )?);
-            let isolated = Arc::new(Self {
-                accounts: Mutex::new(Accounts {
-                    active: Some(account.record.key.clone()),
-                    entries: vec![account],
-                    auto_rotate: false,
-                    fast_mode: mode,
-                    credits_fallback: false,
-                }),
-                loaded: AtomicBool::new(true),
-                ..Default::default()
-            });
-            return Ok(isolated.provider(None));
-        }
-        Err(AuthError::LoginRequired)
-    }
 
     pub fn provider(self: &Arc<Self>, resolver: Option<Arc<dyn ImageResolver>>) -> Arc<dyn RequestProvider> {
         Arc::new(SessionProvider { session: self.clone(), resolver, prepared: self.prepared.clone() })
