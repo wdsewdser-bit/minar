@@ -304,9 +304,7 @@ readline.createInterface({{input:process.stdin}}).on('line',line=>{{
     assert!(
         matches!(out.event, PersistentEvent::PrefetchCompleted { action:harness_types::events::PrefetchAction::Skipped, reason:Some(ref reason), .. } if reason.contains("deadline exceeded"))
     );
-    let mut main_blocks = vec![Block::Text { text: "continue main turn".into() }];
-    out.append_to(&mut main_blocks);
-    assert_eq!(main_blocks.len(), 1);
+    assert!(out.slices.is_empty() && out.harness_notes.is_empty(), "the main turn continues without additions");
     assert!(bridge.claude_session_id(&sid).is_none());
     assert!(f.events(&sid, "message.finalized").is_empty());
     bridge.shutdown(Duration::from_secs(2)).await;

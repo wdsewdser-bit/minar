@@ -25,8 +25,11 @@ foreach ($name in @(${names.map(quote).join(", ")})) {
 }
 `;
 
-/** Runs code with the strictness of the deploy scripts. Does not block, so a test can serve requests meanwhile. */
-export async function runPowerShell(code, { cwd = repo, timeout = 30_000 } = {}) {
+/**
+ * Runs code with the strictness of the deploy scripts. Does not block, so a test can serve requests meanwhile.
+ * The time limit only ends a hang: a busy machine can need more than ten times as long as an idle one.
+ */
+export async function runPowerShell(code, { cwd = repo, timeout = 120_000 } = {}) {
   const strict = `$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; Set-StrictMode -Version Latest\n${code}`;
   const child = spawn(
     powershell,
@@ -45,7 +48,8 @@ export async function runPowerShell(code, { cwd = repo, timeout = 30_000 } = {})
     child[name].setEncoding("utf8").on("data", (text) => {
       output[name] += text;
     });
-  const [status] = await once(child, "close");
+  const [status, signal] = await once(child, "close");
+  assert.equal(signal, null, `PowerShell was stopped after ${timeout / 1000} s:\n${output.stdout}${output.stderr}`);
   return { status, ...output, out: output.stdout + output.stderr };
 }
 
