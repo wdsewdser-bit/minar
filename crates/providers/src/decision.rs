@@ -1188,12 +1188,11 @@ mod tests {
         assert!((td.file_scores["file_3"] - 0.9845).abs() < 1e-12);
         assert!((0.0..=1.0).contains(&td.file_scores["file_3"]));
         assert_eq!(td.anchor_scores["anchor_0"], 1.0);
-        let audit_list = audits.lock().unwrap();
+        let audit_list = std::mem::take(&mut *audits.lock().unwrap());
         let completed = audit_list.iter().find(|a| a.phase == "completed").expect("completed audit");
         let logged = completed.result["answers"]["file_3"].as_f64().expect("audit file_3");
         assert!((logged - 0.9845).abs() < 1e-12, "audit must record normalized 0..1 score, got {logged}");
         assert_eq!(completed.result["answers"]["anchor_0"].as_f64(), Some(1.0));
-        drop(audit_list);
 
         let bad_payload =
             json!({"answers":{"prefetch":{"type":"noul","noul":0.9},"file_3":{"type":"score","score":2.5}}})

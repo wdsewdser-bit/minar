@@ -750,7 +750,7 @@ mod status_and_generation {
             matches!(old.await.unwrap(), Err(ProviderError::AuthRequired { message }) if message.contains("after refresh"))
         );
         assert_eq!(t.refreshes.load(Ordering::SeqCst), 1);
-        let seen = h.seen.lock().unwrap();
+        let seen = std::mem::take(&mut *h.seen.lock().unwrap());
         assert_eq!(seen.len(), 4);
         assert_eq!(header(&seen[3]), "Bearer access-refreshed");
         assert_eq!(a.access_token(unix_now()).await.unwrap(), "access-refreshed");
