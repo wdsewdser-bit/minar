@@ -16,6 +16,7 @@ after(() => vite.close());
 const { createRoot } = await vite.ssrLoadModule("solid-js");
 const { createPoll } = await vite.ssrLoadModule("/src/poll.ts");
 const { ChatGptLogin } = await vite.ssrLoadModule("/src/ChatGptLogin.tsx");
+const { useAuth } = await vite.ssrLoadModule("/src/hooks/useAuth.ts");
 const nodes = await vite.ssrLoadModule("virtual:nodes");
 
 /** A visible tab whose timers the test moves by hand. */
@@ -128,5 +129,44 @@ test("a ChatGPT login finishes on the page although one status request failed", 
   state = { login_state: "complete", logged_in: true, accounts: [] };
   await pass(2000);
   assert.equal(message(), "ChatGPT 已登录；模型从订阅端点获取。");
+  dispose();
+});
+
+test("the cookie login is restored as soon as the server answers again", async (t) => {
+  const { pass, settle } = page(t);
+  Object.assign(globalThis, { window: { location: { hostname: "192.0.2.7" } } });
+  t.after(() => Reflect.deleteProperty(globalThis, "window"));
+  let asked = 0;
+  let answer = (): unknown => {
+    throw new TypeError("fetch failed");
+  };
+  t.mock.method(globalThis, "fetch", async () => {
+    asked++;
+    return answer();
+  });
+  let connections = 0;
+  const { auth, dispose } = createRoot((dispose: () => void) => ({
+    dispose,
+    auth: useAuth({
+      client: { isConnected: false },
+      connectAndBootstrap: async () => {
+        connections++;
+      },
+    }),
+  }));
+  void auth.restoreLogin();
+  await settle();
+  answer = () => ({ ok: false, status: 503 });
+  await pass(5000);
+  assert.deepEqual([asked, connections, auth.authSession()], [2, 0, null]);
+
+  answer = () => ({ ok: true, status: 200, json: async () => ({ device_id: "phone", scopes: ["read"] }) });
+  auth.retryRestore();
+  await settle();
+  assert.deepEqual([asked, connections, auth.authSession()?.device_id], [3, 1, "phone"]);
+
+  auth.retryRestore();
+  await pass(60_000);
+  assert.equal(asked, 3, "nothing is asked once the server has answered");
   dispose();
 });

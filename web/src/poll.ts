@@ -42,9 +42,14 @@ export function createPoll<T>(options: {
     if (mine === generation) resume();
   };
 
+  /** Asks now if the next request is still waiting for its time. */
+  const wake = () => {
+    if (cancel) void refresh();
+  };
+
   onCleanup(() => {
     disposed = true;
     stop();
   });
-  return { refresh, resume, stop };
+  return { refresh, resume, stop, wake };
 }

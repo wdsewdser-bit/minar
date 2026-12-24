@@ -444,6 +444,8 @@ export function App() {
     setPairError,
     pairBusy,
     restoreCookie,
+    restoreLogin,
+    retryRestore,
     refreshAuth,
     pairWith,
     handlePair,
@@ -957,12 +959,18 @@ export function App() {
       return restoreCookie();
     });
     const authTimer = visibleTimer(() => void refreshAuth(), 12 * 60 * 60 * 1000);
+    const wake = () => {
+      client.wake();
+      retryRestore();
+    };
     const visible = () => {
       if (document.visibilityState === "visible" || !document.hidden) {
         setUnreadCount(nextUnreadCount(unreadCount, { hidden: false, decision: null }));
+        wake();
       }
     };
     document.addEventListener("visibilitychange", visible);
+    window.addEventListener("online", wake);
 
     onCleanup(() => {
       client.disconnect();
@@ -978,15 +986,11 @@ export function App() {
       fragments.dispose();
       authTimer();
       document.removeEventListener("visibilitychange", visible);
+      window.removeEventListener("online", wake);
       setUnreadCount(0);
     });
 
-    if (await fragments.initial) return;
-    try {
-      await restoreCookie();
-    } catch {
-      /* Not authenticated yet or offline. */
-    }
+    if (!(await fragments.initial)) void restoreLogin();
   });
 
   let lastPending = 0;
