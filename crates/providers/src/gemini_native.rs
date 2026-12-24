@@ -15,9 +15,13 @@ use serde_json::{json, Map, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::capabilities::{CapabilityTable, DEFAULT_NATIVE_CACHE_TTL_SECS};
+use crate::keeper_http::{
+    current_native_stream_context, is_loopback_url, open_keeper_model_stream, KeeperModelRequest, NativeDecoderSpec,
+};
 use crate::stream::{
-    post_within_budget, HttpRequestSpec, HttpStatusFailure, HttpTimeoutConfig, HttpTransport, HttpTransportError,
-    ReqwestTransport, RetryBudget, RetryPolicy, SharedRetryBudget, SseEvent, SseEventDecoder, DEFAULT_CONNECT_TIMEOUT,
+    post_within_budget, ClientOptions, HttpRequestSpec, HttpStatusFailure, HttpTimeoutConfig, HttpTransport,
+    HttpTransportError, ReqwestTransport, RetryBudget, RetryPolicy, SharedRetryBudget, SseEvent, SseEventDecoder,
+    DEFAULT_CONNECT_TIMEOUT,
 };
 use crate::{
     build_request_key, compute_wire_hash, extract_tool_definitions, resolve_image_base64, resolve_quota_bucket,
@@ -139,12 +143,11 @@ pub struct GeminiNativeProvider {
 
 impl GeminiNativeProvider {
     pub fn new(config: GeminiNativeConfig) -> Self {
-        let transport = if crate::keeper_http::is_loopback_url(&config.base_url) {
-            Arc::new(ReqwestTransport::with_timeouts_no_proxy(config.http_timeouts))
-        } else {
-            Arc::new(ReqwestTransport::with_timeouts(config.http_timeouts))
-        };
-        Self::with_transport(config, transport)
+        let transport = ReqwestTransport::with_options(ClientOptions {
+            loopback: is_loopback_url(&config.base_url),
+            ..ClientOptions::new(config.http_timeouts.connect_timeout)
+        });
+        Self::with_transport(config, Arc::new(transport))
     }
 
     pub fn with_transport(config: GeminiNativeConfig, transport: Arc<dyn HttpTransport>) -> Self {
@@ -258,21 +261,18 @@ impl RequestProvider for GeminiNativeProvider {
                 headers.push(("x-goog-api-key".to_owned(), key));
             }
             let base_spec = HttpRequestSpec { url, headers, body };
-            if let Some(mut ctx) = crate::keeper_http::current_native_stream_context() {
+            if let Some(mut ctx) = current_native_stream_context() {
                 ctx.agy_gen_id = agy_gen_id;
-                return crate::keeper_http::open_keeper_model_stream_with_agy_accounts(
-                    ctx,
-                    base_spec,
-                    http_timeouts,
-                    idle_timeout,
+                let decoder = NativeDecoderSpec::GeminiNative { quota_bucket_id: bucket.0 };
+                let request = KeeperModelRequest {
+                    timeouts: http_timeouts,
                     retry_policy,
-                    MAX_AGY_HEADER_TIMEOUT_RETRY_TOTAL,
-                    crate::keeper_http::NativeDecoderSpec::GeminiNative { quota_bucket_id: bucket.0 },
+                    max_header_wait: MAX_AGY_HEADER_TIMEOUT_RETRY_TOTAL,
                     agy_accounts,
-                    crate::stream::current_retry_observer(),
-                    cancel,
-                )
-                .await;
+                    retry_observer: crate::stream::current_retry_observer(),
+                    ..KeeperModelRequest::new(base_spec, decoder)
+                };
+                return open_keeper_model_stream(ctx, request, cancel).await;
             }
             let opener = Arc::new(move |budget: SharedRetryBudget, cancel: CancellationToken| -> BoxFuture<Result<(crate::stream::HttpSseResponse, HttpRequestSpec), ProviderError>> {
                 let (transport, spec, accounts) = (Arc::clone(&transport), base_spec.clone(), agy_accounts.clone());

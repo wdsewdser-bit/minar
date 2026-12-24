@@ -681,9 +681,41 @@ impl HttpTransportError {
     }
 }
 
+/// How the HTTP client behaves; clients with equal options are interchangeable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ClientOptions {
+    pub connect_timeout: Duration,
+    /// A service on this machine: never through the system proxy.
+    pub loopback: bool,
+    /// Off: a redirect is an error, so that the request cannot reach another host.
+    pub follow_redirects: bool,
+}
+
+impl ClientOptions {
+    pub fn new(connect_timeout: Duration) -> Self {
+        Self { connect_timeout, loopback: false, follow_redirects: true }
+    }
+
+    pub fn build(self) -> reqwest::Client {
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(self.connect_timeout)
+            .pool_max_idle_per_host(if self.loopback { 16 } else { 8 })
+            .pool_idle_timeout(Duration::from_secs(30))
+            .tcp_keepalive(Some(Duration::from_secs(30)));
+        if self.loopback {
+            builder = builder.no_proxy();
+        }
+        if !self.follow_redirects {
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
+        builder.build().expect("reqwest rustls client builder should succeed")
+    }
+}
+
+type HeaderObserver = Arc<dyn Fn(&reqwest::header::HeaderMap) + Send + Sync>;
+
 /// 基于 `reqwest`（`rustls-tls`）的默认生产 HTTP SSE 传输实现（含连接超时配置）。
 /// Default HTTP SSE transport backed by `reqwest` (`rustls-tls`) with explicit connect timeout.
-type HeaderObserver = Arc<dyn Fn(&reqwest::header::HeaderMap) + Send + Sync>;
 #[derive(Clone)]
 pub struct ReqwestTransport {
     client: reqwest::Client,
@@ -711,40 +743,11 @@ impl ReqwestTransport {
 
     /// 使用指定超时配置构建 `rustls` 客户端 / Construct with explicit `HttpTimeoutConfig`.
     pub fn with_timeouts(timeouts: HttpTimeoutConfig) -> Self {
-        let client = reqwest::Client::builder()
-            .connect_timeout(timeouts.connect_timeout)
-            .pool_max_idle_per_host(8)
-            .pool_idle_timeout(Duration::from_secs(30))
-            .tcp_keepalive(Some(Duration::from_secs(30)))
-            .build()
-            .expect("reqwest rustls client builder should succeed");
-        Self::with_client(client)
+        Self::with_options(ClientOptions::new(timeouts.connect_timeout))
     }
 
-    /// 面向本机回环地址构建跳过系统代理的 `rustls` 客户端（避免 Windows/Clash 系统代理劫持或额外查找）。
-    /// Construct a `rustls` client with `.no_proxy()` for loopback sidecar endpoints.
-    pub(crate) fn with_timeouts_no_proxy(timeouts: HttpTimeoutConfig) -> Self {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(timeouts.connect_timeout)
-            .pool_max_idle_per_host(16)
-            .pool_idle_timeout(Duration::from_secs(30))
-            .tcp_keepalive(Some(Duration::from_secs(30)))
-            .build()
-            .expect("reqwest rustls loopback client builder should succeed");
-        Self::with_client(client)
-    }
-
-    pub(crate) fn without_redirects(timeouts: HttpTimeoutConfig) -> Self {
-        let client = reqwest::Client::builder()
-            .connect_timeout(timeouts.connect_timeout)
-            .pool_max_idle_per_host(8)
-            .pool_idle_timeout(Duration::from_secs(30))
-            .tcp_keepalive(Some(Duration::from_secs(30)))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("reqwest rustls client builder should succeed");
-        Self::with_client(client)
+    pub(crate) fn with_options(options: ClientOptions) -> Self {
+        Self::with_client(options.build())
     }
 
     /// 使用自定义 `reqwest::Client` 构建传输实例 / Construct with a preconfigured `reqwest::Client`.
@@ -1608,7 +1611,10 @@ mod stream_hardening_tests {
             let _ = peer.read(&mut [0u8; 4096]).await;
             peer.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\npart").await.unwrap();
         });
-        let transport = ReqwestTransport::with_timeouts_no_proxy(HttpTimeoutConfig::default());
+        let transport = ReqwestTransport::with_options(ClientOptions {
+            loopback: true,
+            ..ClientOptions::new(Duration::from_secs(10))
+        });
         let post = |port: u16| {
             let url = format!("http://127.0.0.1:{port}/v1/messages?key=secret-in-query");
             transport.post_sse(HttpRequestSpec { url, headers: vec![], body: json!({}) }, CancellationToken::new())

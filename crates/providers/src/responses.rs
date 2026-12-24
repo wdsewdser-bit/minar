@@ -22,9 +22,12 @@ use crate::capabilities::{
     resolve_openai_reasoning_effort, CapabilityTable, ChannelTtlConfig, OpenAiReasoningMode, ProviderThinkingMode,
     DEFAULT_NATIVE_CACHE_TTL_SECS,
 };
+use crate::keeper_http::{
+    current_native_stream_context, open_keeper_model_stream, KeeperModelRequest, NativeDecoderSpec,
+};
 use crate::stream::{
-    classify_inband_error, labelled_error_message, open_model_stream, HttpRequestSpec, HttpTimeoutConfig,
-    HttpTransport, ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
+    classify_inband_error, labelled_error_message, open_model_stream, ClientOptions, HttpRequestSpec,
+    HttpTimeoutConfig, HttpTransport, ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
 };
 use crate::{
     build_request_key, compute_wire_hash, extract_tool_definitions, resolve_image_base64, resolve_quota_bucket,
@@ -101,6 +104,11 @@ impl ResponsesConfig {
     fn stable_prefix_enabled(&self) -> bool {
         self.stable_developer_prefix && is_official_responses_endpoint(&self.base_url)
     }
+
+    /// An opted-in first-party payload must not leave this endpoint via a redirect.
+    fn follow_redirects(&self) -> bool {
+        !self.stable_prefix_enabled()
+    }
 }
 
 /// OpenAI Responses API 适配器 / OpenAI Responses API provider.
@@ -114,13 +122,11 @@ pub struct ResponsesProvider {
 
 impl ResponsesProvider {
     pub fn new(config: ResponsesConfig) -> Self {
-        let transport = Arc::new(if config.stable_prefix_enabled() {
-            // An opted-in first-party payload must not leave this endpoint via a redirect.
-            ReqwestTransport::without_redirects(config.http_timeouts)
-        } else {
-            ReqwestTransport::with_timeouts(config.http_timeouts)
+        let transport = ReqwestTransport::with_options(ClientOptions {
+            follow_redirects: config.follow_redirects(),
+            ..ClientOptions::new(config.http_timeouts.connect_timeout)
         });
-        Self::with_transport(config, transport)
+        Self::with_transport(config, Arc::new(transport))
     }
 
     pub fn with_transport(config: ResponsesConfig, transport: Arc<dyn HttpTransport>) -> Self {
@@ -234,6 +240,7 @@ impl RequestProvider for ResponsesProvider {
             )
         });
         let body = request.payload;
+        let follow_redirects = self.config.follow_redirects();
 
         Box::pin(async move {
             let key = api_key.ok_or_else(|| ProviderError::AuthRequired {
@@ -247,22 +254,16 @@ impl RequestProvider for ResponsesProvider {
                 ],
                 body,
             };
-            if let Some(ctx) = crate::keeper_http::current_native_stream_context() {
-                return crate::keeper_http::open_keeper_model_stream(
-                    ctx,
-                    spec,
-                    http_timeouts,
-                    idle_timeout,
+            if let Some(ctx) = current_native_stream_context() {
+                let decoder = NativeDecoderSpec::Responses { quota_bucket_id: bucket.0, read_openai_cache_writes };
+                let request = KeeperModelRequest {
+                    timeouts: http_timeouts,
                     retry_policy,
-                    crate::stream::MAX_HEADER_TIMEOUT_RETRY_TOTAL,
-                    crate::keeper_http::NativeDecoderSpec::Responses {
-                        quota_bucket_id: bucket.0,
-                        read_openai_cache_writes,
-                    },
-                    crate::stream::current_retry_observer(),
-                    cancel,
-                )
-                .await;
+                    follow_redirects,
+                    retry_observer: crate::stream::current_retry_observer(),
+                    ..KeeperModelRequest::new(spec, decoder)
+                };
+                return open_keeper_model_stream(ctx, request, cancel).await;
             }
             open_model_stream(transport, spec, retry_policy, cancel, idle_timeout, move || {
                 let mut decoder = ResponsesStreamDecoder::new(bucket.clone());
