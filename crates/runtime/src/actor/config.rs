@@ -21,7 +21,6 @@ pub struct SessionActorConfig {
     pub(super) in_turn_rollover_limit: Option<u64>,
     pub(super) initial_prompt_prefix: Option<(Vec<String>, Value)>,
     pub(super) delegation_tools_schema: Option<Value>,
-    pub(super) downgrade_store: Option<(Arc<dyn CapabilityDowngradeStore>, String, Arc<dyn Clock>)>,
     /// 跨重启单调起始回合序号（默认 1）/ Initial monotonic run sequence across restarts (default: 1).
     pub initial_run_seq: u64,
     pub initial_baseline: Option<ModelSelector>,
@@ -45,7 +44,6 @@ impl std::fmt::Debug for SessionActorConfig {
             .field("estimated_window_tokens", &self.estimated_window_tokens)
             .field("max_steps_per_turn", &self.max_steps_per_turn)
             .field("max_pending_turns", &self.max_pending_turns)
-            .field("has_downgrade_store", &self.downgrade_store.is_some())
             .finish()
     }
 }
@@ -67,7 +65,6 @@ impl SessionActorConfig {
             in_turn_rollover_limit: None,
             initial_prompt_prefix: None,
             delegation_tools_schema: None,
-            downgrade_store: None,
             initial_run_seq: 1,
             initial_baseline: None,
             store: None,
@@ -136,17 +133,6 @@ impl SessionActorConfig {
     /// 设置估计的上下文窗口 Token 数（用于路径 A/B 路由判断）/ Set estimated window token count.
     pub fn with_estimated_window_tokens(mut self, tokens: u64) -> Self {
         self.estimated_window_tokens = tokens;
-        self
-    }
-
-    /// 绑定跨会话能力降级持久化存储、能力表版本与时钟 / Attach cross-session downgrade store.
-    pub fn with_downgrade_store(
-        mut self,
-        store: Arc<dyn CapabilityDowngradeStore>,
-        capability_table_version: impl Into<String>,
-        clock: Arc<dyn Clock>,
-    ) -> Self {
-        self.downgrade_store = Some((store, capability_table_version.into(), clock));
         self
     }
 

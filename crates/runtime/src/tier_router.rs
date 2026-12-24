@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
 
-use crate::cache_guard::{CacheDowngradeEvent, CacheInvalidationGuard, PersistDowngradeTask};
+use crate::cache_guard::{CacheDowngradeEvent, CacheInvalidationGuard};
 
 /// 大上下文窗口下触发「影子会诊注入」的 Token 阈值（SPEC 0.6）。
 /// Context window token threshold above which cross-model or non-lossless turn overrides
@@ -106,8 +106,7 @@ impl TierRouter {
         Self::new_with_guard(config, CacheInvalidationGuard::new())
     }
 
-    /// 使用预加载的 `CacheInvalidationGuard` 构建路由器（支持跨会话降级持久化）。
-    /// Construct a `TierRouter` with a pre-loaded `CacheInvalidationGuard`.
+    /// A router whose guard already knows the downgrades of earlier sessions.
     pub fn new_with_guard(
         config: TierRouterConfig,
         cache_guard: CacheInvalidationGuard,
@@ -213,19 +212,7 @@ impl TierRouter {
         )
     }
 
-    /// 观测单步 `usage.cache_read_tokens` 并在命中暴跌 >50% 时动态降级（返回同步存储事务）。
-    /// Observe `cache_read_tokens` and return an optional synchronous store transaction.
-    pub fn observe_usage_deferred(
-        &mut self,
-        provider_id: &ProviderId,
-        model_id: &str,
-        cache_read_tokens: u64,
-    ) -> Option<(CacheDowngradeEvent, Option<PersistDowngradeTask>)> {
-        self.cache_guard.observe_usage_deferred(provider_id, model_id, cache_read_tokens)
-    }
-
-    /// 观测单步 `usage.cache_read_tokens` 并在命中暴跌 >50% 时动态降级（同步写盘版本）。
-    /// Observe `cache_read_tokens` for a completed step and trigger downgrade if needed.
+    /// See [`CacheInvalidationGuard::observe_usage`].
     pub fn observe_usage(
         &mut self,
         provider_id: &ProviderId,

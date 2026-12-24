@@ -458,7 +458,6 @@ where
                     pending_turns: self.pending_turns.len(),
                     hot_cache_preserved: self.hot_cache_preserved,
                     completed_turns: self.completed_turns,
-                    startup_warnings: self.tier_router.cache_guard().startup_warnings().to_vec(),
                     epoch_no: self.current_epoch_no(),
                     window_message_count: self.window_messages.len(),
                     prefix_blake3,

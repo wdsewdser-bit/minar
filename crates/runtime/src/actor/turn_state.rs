@@ -432,7 +432,6 @@ pub(super) struct SessionActor<B, T> {
     pub(super) next_run_seq: u64,
     pub(super) next_input_seq: u64,
     pub(super) next_msg_seq: u64,
-    pub(super) startup_warnings_emitted: bool,
     pub(super) next_step_routing_mode: RoutingMode,
     pub(super) pending_once_override: Option<ModelSelector>,
     pub(super) tier_history: harness_types::auto_tier::TierHistory,

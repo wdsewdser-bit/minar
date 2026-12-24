@@ -27,10 +27,10 @@ use harness_types::message::PrefetchedSlice;
 use harness_types::rpc::{CompactMode, RevertMode};
 use harness_types::tool_schema::tool_surface_for_features;
 use harness_types::{
-    clock, BlobRef, Block, CallId, CheckpointId, DeviceId, EphemeralNotification, EpochId, HandoffTrigger,
+    clock, BlobRef, Block, CallId, CheckpointId, Clock, DeviceId, EphemeralNotification, EpochId, HandoffTrigger,
     HarnessFeatures, InputId, Message, MessageId, ModelEvent, ModelSelector, OperationId, OverrideDuration,
     PersistentEvent, PreparedRequest, Provenance, ProviderError, ProviderId, QuotaBucketId, RejectionError,
-    RequestCapabilities, Role, RunId, SessionId, StepId, ThinkingLevel, Tier, TokenUsage, WorkspaceId,
+    RequestCapabilities, Role, RunId, SessionId, StepId, SystemClock, ThinkingLevel, Tier, TokenUsage, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -58,7 +58,9 @@ use self::turn_state::{
     TOOL_LOOP_NUDGE,
 };
 use self::window_size::{estimate_local_window_tokens, estimate_serialized_window_bytes};
-use crate::cache_guard::{CacheDowngradeEvent, CacheInvalidationGuard, CapabilityDowngradeStore, Clock, SystemClock};
+use crate::cache_guard::{
+    load_downgrades, save_downgrade, CacheDowngradeEvent, CacheInvalidationGuard, CAPABILITY_TABLE_VERSION,
+};
 use crate::early_stop::{EarlyStopContext, EarlyStopDecision, CONTINUE_NOTE};
 use crate::policy::{evaluate_idle_squash_policy, IdleSquashContext, SquashDecision, SquashSkipReason};
 use crate::rewind::{

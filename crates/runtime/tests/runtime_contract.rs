@@ -3,6 +3,8 @@
 
 mod support;
 
+#[path = "cases/capability_downgrades.rs"]
+mod capability_downgrades;
 #[path = "cases/tool_images.rs"]
 mod tool_image_cases;
 
@@ -10,12 +12,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use harness_runtime::{
-    default_capability_downgrades_path, evaluate_idle_squash_policy, ActorCompactRequest, CacheInvalidationGuard,
-    CapabilityDowngradeStore, Clock, ContextAssemblyConfig, DowngradeRecord, FakeBackend, FakeStepScript,
-    FakeToolRunner, FileCapabilityDowngradeStore, IdleSquashContext, ManualClock, ModelChannelKey, RoutingMode,
-    RuntimeError, SessionActorConfig, SessionActorHandle, SessionActorState, SlumpGuard, SlumpSignal, SquashDecision,
-    SquashSkipReason, TierRouter, TierRouterConfig, ToolExecResult, TurnRequest, CACHE_INVALIDATION_WARNING_CODE,
-    CAPABILITY_DOWNGRADE_FILE_CORRUPTED_WARNING_CODE, CAPABILITY_DOWNGRADE_PERSIST_FAILED_WARNING_CODE,
+    evaluate_idle_squash_policy, ActorCompactRequest, ContextAssemblyConfig, FakeBackend, FakeStepScript,
+    FakeToolRunner, IdleSquashContext, ModelChannelKey, RoutingMode, RuntimeError, SessionActorConfig,
+    SessionActorHandle, SessionActorState, SlumpGuard, SlumpSignal, SquashDecision, SquashSkipReason, TierRouter,
+    TierRouterConfig, ToolExecResult, TurnRequest, CACHE_INVALIDATION_WARNING_CODE,
     CAPABILITY_NAME_LOSSLESS_THINKING_SWITCH, RUN_FINISHED_REASON_EMPTY_RESPONSE, RUN_FINISHED_REASON_SUCCEEDED,
     SLUMP_HEADER,
 };
@@ -1919,251 +1919,6 @@ async fn cache_guard_emits_both_persistent_event_and_ephemeral_warning() {
     actor.shutdown().await.expect("shutdown");
 }
 
-#[tokio::test]
-async fn cache_guard_persists_across_sessions_and_routes_new_session_to_path_b() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let store_path = default_capability_downgrades_path(tmp.path());
-    let store = Arc::new(FileCapabilityDowngradeStore::new(&store_path));
-    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
-
-    // 会话 1：触发 claude/opus 降级并落盘到临时目录状态文件。
-    let (backend1, mut cfg1) = lossless_backend_with_opus_baseline();
-    cfg1 = cfg1.with_downgrade_store(
-        Arc::clone(&store) as Arc<dyn CapabilityDowngradeStore>,
-        "v1",
-        Arc::clone(&clock) as Arc<dyn Clock>,
-    );
-    backend1.push_scripts([
-        FakeStepScript::text_with_cache_read("warm", 10_000),
-        FakeStepScript::text_with_cache_read("dropped", 4_000),
-    ]);
-    let actor1 = SessionActorHandle::spawn(cfg1, backend1, Arc::new(FakeToolRunner::new())).expect("spawn 1");
-    let _ = actor1.submit_turn(TurnRequest::new("t1")).await.expect("t1");
-    let t2 = actor1
-        .submit_turn(TurnRequest::new("t2").with_override(ModelSelector {
-            tier: None,
-            explicit_model: None,
-            thinking: Some(ThinkingLevel::XHigh),
-            duration: OverrideDuration::Turn,
-        }))
-        .await
-        .expect("t2");
-    assert_eq!(t2.cache_downgrades.len(), 1);
-    assert!(store_path.exists());
-    actor1.shutdown().await.expect("shutdown 1");
-
-    // 会话 2：全新 Actor 从同一文件加载，claude/opus 同模型切思考直接走路径 B！
-    let (backend2, mut cfg2) = lossless_backend_with_opus_baseline();
-    cfg2 = cfg2.with_downgrade_store(
-        Arc::clone(&store) as Arc<dyn CapabilityDowngradeStore>,
-        "v1",
-        Arc::clone(&clock) as Arc<dyn Clock>,
-    );
-    backend2.push_script(FakeStepScript::text_with_cache_read("path b", 4_000));
-    let actor2 = SessionActorHandle::spawn(cfg2, backend2, Arc::new(FakeToolRunner::new())).expect("spawn 2");
-    let s2_turn = actor2
-        .submit_turn(TurnRequest::new("new session").with_override(ModelSelector {
-            tier: None,
-            explicit_model: None,
-            thinking: Some(ThinkingLevel::XHigh),
-            duration: OverrideDuration::Turn,
-        }))
-        .await
-        .expect("s2 turn");
-    assert_eq!(s2_turn.override_outcomes[0].routing_mode, RoutingMode::ShadowConsultAndInject);
-    actor2.shutdown().await.expect("shutdown 2");
-}
-
-#[test]
-fn cache_guard_invalidates_and_prunes_on_capability_table_version_change() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let store_path = default_capability_downgrades_path(tmp.path());
-    let store = Arc::new(FileCapabilityDowngradeStore::new(&store_path));
-    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
-    let claude = ProviderId("claude".into());
-
-    // 在能力表版本 v1 下写入降级。
-    let mut g_v1 = CacheInvalidationGuard::with_store(
-        "v1",
-        Arc::clone(&clock) as Arc<dyn Clock>,
-        Arc::clone(&store) as Arc<dyn CapabilityDowngradeStore>,
-    );
-    g_v1.observe_usage(&claude, "opus", 10_000);
-    g_v1.arm_in_place_thinking_switch(&claude, "opus", true, true);
-    assert!(g_v1.observe_usage(&claude, "opus", 3_000).is_some());
-
-    // 能力表升级至 v2 后重新加载：v1 降级自动失效（视为不存在）。
-    let mut g_v2 = CacheInvalidationGuard::with_store(
-        "v2",
-        Arc::clone(&clock) as Arc<dyn Clock>,
-        Arc::clone(&store) as Arc<dyn CapabilityDowngradeStore>,
-    );
-    assert!(g_v2.effective_lossless_thinking_switch(&claude, "opus", true));
-
-    // v2 下触发一次新的写入（例如 haiku 降级），应顺带从磁盘清除旧的 v1 条目。
-    g_v2.observe_usage(&claude, "haiku", 8_000);
-    g_v2.arm_in_place_thinking_switch(&claude, "haiku", true, true);
-    assert!(g_v2.observe_usage(&claude, "haiku", 2_000).is_some());
-
-    let raw = store.read_raw_entries().expect("read raw");
-    assert_eq!(raw.len(), 1);
-    assert_eq!(raw[0].model_id, "haiku");
-    assert_eq!(raw[0].capability_table_version, "v2");
-}
-
-#[test]
-fn cache_guard_expires_after_7_days_and_prunes_on_next_write() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let store_path = default_capability_downgrades_path(tmp.path());
-    let store = Arc::new(FileCapabilityDowngradeStore::new(&store_path));
-    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
-    let claude = ProviderId("claude".into());
-
-    let mut g1 = CacheInvalidationGuard::with_store(
-        "v1",
-        Arc::clone(&clock) as Arc<dyn Clock>,
-        Arc::clone(&store) as Arc<dyn CapabilityDowngradeStore>,
-    );
-    g1.observe_usage(&claude, "opus", 10_000);
-    g1.arm_in_place_thinking_switch(&claude, "opus", true, true);
-    assert!(g1.observe_usage(&claude, "opus", 4_000).is_some());
-
-    // 第 6 天仍有效。
-    clock.advance_days(6);
-    let g_day6 = CacheInvalidationGuard::with_store(
-        "v1",
-        Arc::clone(&clock) as Arc<dyn Clock>,
-        Arc::clone(&store) as Arc<dyn CapabilityDowngradeStore>,
-    );
-    assert!(!g_day6.effective_lossless_thinking_switch(&claude, "opus", true));
-
-    // 超过 7 天（第 7 天 + 1 秒）后失效，加载视为无降级。
-    clock.advance_days(1);
-    clock.advance_ms(1_000);
-    let mut g_day7 = CacheInvalidationGuard::with_store(
-        "v1",
-        Arc::clone(&clock) as Arc<dyn Clock>,
-        Arc::clone(&store) as Arc<dyn CapabilityDowngradeStore>,
-    );
-    assert!(g_day7.effective_lossless_thinking_switch(&claude, "opus", true));
-
-    // 下次写入 haiku 时，已过期的 opus 条目应从磁盘文件中清除。
-    g_day7.observe_usage(&claude, "haiku", 10_000);
-    g_day7.arm_in_place_thinking_switch(&claude, "haiku", true, true);
-    assert!(g_day7.observe_usage(&claude, "haiku", 2_000).is_some());
-
-    let raw = store.read_raw_entries().expect("read raw");
-    assert_eq!(raw.len(), 1);
-    assert_eq!(raw[0].model_id, "haiku");
-}
-
-#[tokio::test]
-async fn cache_guard_corrupted_store_file_falls_back_gracefully_with_warning() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let store_path = default_capability_downgrades_path(tmp.path());
-    std::fs::create_dir_all(store_path.parent().expect("parent")).expect("mkdir");
-    std::fs::write(&store_path, b"{broken json not valid!!!").expect("write corrupt");
-
-    let store = Arc::new(FileCapabilityDowngradeStore::new(&store_path));
-    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
-    let (backend, mut cfg) = lossless_backend_with_opus_baseline();
-    cfg = cfg.with_downgrade_store(store as Arc<dyn CapabilityDowngradeStore>, "v1", clock as Arc<dyn Clock>);
-
-    let actor = SessionActorHandle::spawn(cfg, backend, Arc::new(FakeToolRunner::new()))
-        .expect("spawn must not crash on corrupted file");
-    let snap = actor.snapshot().await.expect("snapshot");
-    assert!(snap.startup_warnings.iter().any(|w| matches!(
-        w,
-        EphemeralNotification::ServerWarning { code, .. }
-            if code == CAPABILITY_DOWNGRADE_FILE_CORRUPTED_WARNING_CODE
-    )));
-
-    // 损坏时按无降级处理：同模型切思考走路径 A。
-    let t = actor
-        .submit_turn(TurnRequest::new("run").with_override(ModelSelector {
-            tier: None,
-            explicit_model: None,
-            thinking: Some(ThinkingLevel::XHigh),
-            duration: OverrideDuration::Turn,
-        }))
-        .await
-        .expect("turn");
-    assert_eq!(t.override_outcomes[0].routing_mode, RoutingMode::InPlace);
-
-    actor.shutdown().await.expect("shutdown");
-}
-
-#[test]
-fn cache_guard_atomic_write_failure_preserves_previous_file() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let store_path = default_capability_downgrades_path(tmp.path());
-    let store = FileCapabilityDowngradeStore::new(&store_path);
-    let claude = ProviderId("claude".into());
-
-    store
-        .upsert(
-            DowngradeRecord {
-                provider_id: claude.clone(),
-                model_id: "opus".into(),
-                capability_table_version: "v1".into(),
-                capability: CAPABILITY_NAME_LOSSLESS_THINKING_SWITCH.into(),
-                downgraded_at_ms: 1_700_000_000_000,
-                expected_cache_read: 10_000,
-                actual_cache_read: 4_000,
-            },
-            "v1",
-            1_700_000_000_000,
-        )
-        .expect("initial write");
-    let original_bytes = std::fs::read(&store_path).expect("read initial bytes");
-
-    // 模拟写入临时文件后、rename 之前发生故障（例如半途写入/断电/IO 错误）。
-    let failing_store = FileCapabilityDowngradeStore::new(&store_path).with_before_rename_hook(Arc::new(|tmp_file| {
-        // 故意破坏临时文件内容并报错，验证不会覆盖目标旧文件，且临时文件被清理。
-        std::fs::write(tmp_file, b"{half-written")?;
-        Err(std::io::Error::other("simulated mid-write crash before rename"))
-    }));
-
-    let err = failing_store
-        .upsert(
-            DowngradeRecord {
-                provider_id: claude,
-                model_id: "haiku".into(),
-                capability_table_version: "v1".into(),
-                capability: CAPABILITY_NAME_LOSSLESS_THINKING_SWITCH.into(),
-                downgraded_at_ms: 1_700_000_001_000,
-                expected_cache_read: 8_000,
-                actual_cache_read: 2_000,
-            },
-            "v1",
-            1_700_000_001_000,
-        )
-        .expect_err("simulated failure must fail upsert");
-    assert_eq!(err.kind(), std::io::ErrorKind::Other);
-
-    // 旧文件字节 100% 完好，且无残留临时文件。
-    let after_bytes = std::fs::read(&store_path).expect("read after failed upsert");
-    assert_eq!(after_bytes, original_bytes);
-    let raw = store.read_raw_entries().expect("raw still valid");
-    assert_eq!(raw.len(), 1);
-    assert_eq!(raw[0].model_id, "opus");
-
-    let entries_in_dir: Vec<_> = std::fs::read_dir(store_path.parent().expect("parent"))
-        .expect("read_dir")
-        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
-        .collect();
-    assert!(
-        entries_in_dir.iter().any(|f| f == "capability_downgrades.json"),
-        "expected target file in {:?}",
-        entries_in_dir
-    );
-    assert!(
-        entries_in_dir.iter().all(|f| f == "capability_downgrades.json" || f.ends_with(".lock")),
-        "unexpected temp files remaining: {:?}",
-        entries_in_dir
-    );
-}
-
 struct BarrierToolRunner {
     started: Arc<Notify>,
     release: Arc<Notify>,
@@ -2777,40 +2532,6 @@ async fn cache_guard_multi_frame_usage_pinned_cross_turn_and_shadow_compaction_p
     assert!(shadow_turn.cache_downgrades.is_empty());
 }
 
-#[test]
-fn cache_guard_concurrent_store_writes_preserve_all_entries() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let store_path = default_capability_downgrades_path(tmp.path());
-
-    std::thread::scope(|s| {
-        for idx in 0..8 {
-            let path = store_path.clone();
-            s.spawn(move || {
-                let st = FileCapabilityDowngradeStore::new(&path);
-                st.upsert(
-                    DowngradeRecord {
-                        provider_id: ProviderId(format!("prov-{}", idx % 2)),
-                        model_id: format!("model-{idx}"),
-                        capability_table_version: "v1".into(),
-                        capability: CAPABILITY_NAME_LOSSLESS_THINKING_SWITCH.into(),
-                        downgraded_at_ms: 1_700_000_000_000 + idx as i64,
-                        expected_cache_read: 10_000,
-                        actual_cache_read: 2_000,
-                    },
-                    "v1",
-                    1_700_000_000_100,
-                )
-                .expect("concurrent upsert must succeed");
-            });
-        }
-    });
-
-    let store = FileCapabilityDowngradeStore::new(&store_path);
-    let loaded = store.load("v1", 1_700_000_000_200);
-    assert!(loaded.warnings.is_empty());
-    assert_eq!(loaded.entries.len(), 8, "all 8 concurrent entries must survive");
-}
-
 #[tokio::test]
 async fn slump_guard_compact2_run_code_resets_only_when_tracked_op_succeeded() {
     let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
@@ -3405,38 +3126,6 @@ async fn consecutive_queued_empty_inputs_do_not_recurse_and_run_finished_tracks_
 }
 
 #[tokio::test]
-async fn corrupted_store_startup_warning_surfaces_on_first_turn_only() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let store_path = default_capability_downgrades_path(tmp.path());
-    std::fs::create_dir_all(store_path.parent().expect("parent")).expect("mkdir");
-    std::fs::write(&store_path, b"{corrupted json!!!").expect("write corrupt");
-
-    let store: Arc<dyn CapabilityDowngradeStore> = Arc::new(FileCapabilityDowngradeStore::new(&store_path));
-    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(1_700_000_000_000));
-    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
-    backend.push_scripts([FakeStepScript::text("t1"), FakeStepScript::text("t2")]);
-    let tools = Arc::new(FakeToolRunner::new());
-
-    let cfg = stored_config(SessionId("sess-warn".into()), HarnessFeatures::default(), test_router_config(Tier::Low))
-        .with_downgrade_store(store, "v1", clock);
-    let handle = SessionActorHandle::spawn(cfg, backend, tools).expect("spawn");
-
-    let o1 = handle.submit_turn(TurnRequest::new("t1")).await.expect("o1");
-    assert!(o1.warnings.iter().any(|w| matches!(
-        w,
-        EphemeralNotification::ServerWarning { code, .. }
-            if code == CAPABILITY_DOWNGRADE_FILE_CORRUPTED_WARNING_CODE
-    )));
-
-    let o2 = handle.submit_turn(TurnRequest::new("t2")).await.expect("o2");
-    assert!(!o2.warnings.iter().any(|w| matches!(
-        w,
-        EphemeralNotification::ServerWarning { code, .. }
-            if code == CAPABILITY_DOWNGRADE_FILE_CORRUPTED_WARNING_CODE
-    )));
-}
-
-#[tokio::test]
 async fn squash_policy_and_slump_shadow_consult_contract() {
     let squash_caps = harness_runtime::RuntimeBackend::capabilities(&FakeBackend::default());
     let dec = evaluate_idle_squash_policy(&IdleSquashContext {
@@ -3501,32 +3190,6 @@ async fn squash_policy_and_slump_shadow_consult_contract() {
     let borrowed = handle_shadow.submit_turn(TurnRequest::new("next complete turn")).await.unwrap();
     assert_eq!(borrowed.effective_target.tier, Tier::Med);
     assert_eq!(borrowed.override_outcomes[0].routing_mode, RoutingMode::ShadowConsultAndInject);
-}
-
-#[tokio::test]
-async fn synchronous_store_held_file_lock_times_out_with_persist_warning() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("state.json");
-    let store = Arc::new(FileCapabilityDowngradeStore::new(&path).with_lock_timeout(Duration::from_millis(50)));
-    let actor = disk_actor(Arc::clone(&store) as Arc<dyn CapabilityDowngradeStore>);
-    actor.submit_turn(TurnRequest::new("warm")).await.expect("warm");
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(store.lock_path())
-        .expect("lock file");
-    lock.lock().expect("hold lock");
-    let outcome = actor.submit_turn(disk_switch()).await.expect("disk timeout is a warning");
-    assert_eq!(outcome.status, RunStatus::Succeeded);
-    assert!(
-        outcome.warnings.iter().any(|warning| matches!(warning,
-        EphemeralNotification::ServerWarning { code, .. } if code == CAPABILITY_DOWNGRADE_PERSIST_FAILED_WARNING_CODE))
-    );
-    drop(lock);
-    actor.snapshot().await.expect("responsive after bounded synchronous I/O");
-    actor.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test]
@@ -3721,67 +3384,6 @@ async fn set_effort_once_during_ending_step_does_not_pollute_current_turn_and_ap
     assert_eq!(reqs.iter().map(|r| r.tier).collect::<Vec<_>>(), vec![Tier::Low, Tier::High, Tier::Low]);
 }
 
-#[test]
-fn cache_guard_read_failure_on_upsert_aborts_write_and_preserves_old_file() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let store_path = default_capability_downgrades_path(tmp.path());
-    let store = FileCapabilityDowngradeStore::new(&store_path);
-    let claude = ProviderId("claude".into());
-
-    store
-        .upsert(
-            DowngradeRecord {
-                provider_id: claude.clone(),
-                model_id: "opus".into(),
-                capability_table_version: "v1".into(),
-                capability: CAPABILITY_NAME_LOSSLESS_THINKING_SWITCH.into(),
-                downgraded_at_ms: 1_700_000_000_000,
-                expected_cache_read: 10_000,
-                actual_cache_read: 4_000,
-            },
-            "v1",
-            1_700_000_000_000,
-        )
-        .expect("initial write");
-    let original_bytes = std::fs::read(&store_path).expect("read initial bytes");
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // 独占打开（share_mode=0）使后续读取旧文件稳定报 PermissionDenied/共享冲突。
-        let exclusive_guard =
-            std::fs::OpenOptions::new().read(true).share_mode(0).open(&store_path).expect("open exclusive handle");
-
-        let err = store
-            .upsert(
-                DowngradeRecord {
-                    provider_id: claude.clone(),
-                    model_id: "haiku".into(),
-                    capability_table_version: "v1".into(),
-                    capability: CAPABILITY_NAME_LOSSLESS_THINKING_SWITCH.into(),
-                    downgraded_at_ms: 1_700_000_001_000,
-                    expected_cache_read: 8_000,
-                    actual_cache_read: 2_000,
-                },
-                "v1",
-                1_700_000_001_000,
-            )
-            .expect_err("read failure must abort upsert instead of wiping file");
-        assert!(
-            err.raw_os_error() == Some(32) || err.kind() == std::io::ErrorKind::PermissionDenied,
-            "unexpected err: {:?}",
-            err
-        );
-        drop(exclusive_guard);
-    }
-
-    let after_bytes = std::fs::read(&store_path).expect("read after aborted upsert");
-    assert_eq!(after_bytes, original_bytes, "existing file bytes must be preserved intact");
-    let loaded = store.load("v1", 1_700_000_001_500);
-    assert_eq!(loaded.entries.len(), 1);
-    assert_eq!(loaded.entries[0].model_id, "opus");
-}
-
 #[tokio::test]
 async fn shutdown_awaits_aborted_tasks_closes_queue_and_rejects_remaining_commands() {
     let started = Arc::new(Notify::new());
@@ -3817,57 +3419,6 @@ async fn shutdown_awaits_aborted_tasks_closes_queue_and_rejects_remaining_comman
     assert_eq!(rx1.await.expect("r1"), Err(RuntimeError::ActorClosed));
     assert_eq!(rx2.await.expect("r2"), Err(RuntimeError::ActorClosed));
     assert_eq!(handle.submit_turn(TurnRequest::new("after shutdown")).await, Err(RuntimeError::ActorClosed));
-}
-
-fn disk_actor(store: Arc<dyn CapabilityDowngradeStore>) -> SessionActorHandle {
-    let (backend, cfg) = lossless_backend_with_opus_baseline();
-    backend.push_scripts([
-        FakeStepScript::text_with_cache_read("warm", 10_000),
-        FakeStepScript::text_with_cache_read("drop", 4_000),
-    ]);
-    SessionActorHandle::spawn(
-        cfg.with_downgrade_store(store, "v1", Arc::new(ManualClock::new(1_700_000_000_000))),
-        backend,
-        Arc::new(FakeToolRunner::new()),
-    )
-    .expect("spawn disk actor")
-}
-fn disk_switch() -> TurnRequest {
-    TurnRequest::new("switch").with_override(ModelSelector {
-        tier: None,
-        explicit_model: None,
-        thinking: Some(ThinkingLevel::XHigh),
-        duration: OverrideDuration::Turn,
-    })
-}
-async fn assert_restart_routing(path: &std::path::Path, expected: RoutingMode) {
-    let actor = disk_actor(Arc::new(FileCapabilityDowngradeStore::new(path)));
-    let result = actor.submit_turn(disk_switch()).await.expect("restart turn");
-    assert_eq!(result.override_outcomes[0].routing_mode, expected);
-    actor.shutdown().await.expect("restart shutdown");
-}
-
-#[tokio::test]
-async fn two_live_actors_share_path_and_both_initialize_read_and_write() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("state.json");
-    let first = disk_actor(Arc::new(FileCapabilityDowngradeStore::new(&path)));
-    let second = disk_actor(Arc::new(FileCapabilityDowngradeStore::new(&path)));
-    first.snapshot().await.expect("first initialized");
-    second.snapshot().await.expect("second initialized while first lives");
-    first.submit_turn(TurnRequest::new("warm a")).await.expect("warm a");
-    second.submit_turn(TurnRequest::new("warm b")).await.expect("warm b");
-    assert_restart_routing(&path, RoutingMode::InPlace).await;
-    assert_eq!(first.submit_turn(disk_switch()).await.expect("write a").cache_downgrades.len(), 1);
-    // A third live session synchronously reads the committed downgrade.
-    assert_restart_routing(&path, RoutingMode::ShadowConsultAndInject).await;
-    // The second session loaded the file before that write and records the same drop again.
-    assert_eq!(second.submit_turn(disk_switch()).await.expect("write b").cache_downgrades.len(), 1);
-    assert_eq!(FileCapabilityDowngradeStore::new(&path).read_raw_entries().expect("read").len(), 1);
-    assert_restart_routing(&path, RoutingMode::ShadowConsultAndInject).await;
-    first.shutdown().await.expect("shutdown a");
-    second.snapshot().await.expect("b survives a closing");
-    second.shutdown().await.expect("shutdown b");
 }
 
 #[tokio::test]

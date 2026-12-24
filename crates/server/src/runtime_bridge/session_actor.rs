@@ -231,17 +231,9 @@ impl RuntimeService {
         let job_wake = Arc::new(tokio::sync::Notify::new());
         let (idle_wake_tx, idle_wake_rx) = tokio::sync::mpsc::channel(1);
         let (busy_wake_tx, busy_wake_rx) = tokio::sync::mpsc::channel(1);
-        let downgrade_store = Arc::new(harness_runtime::FileCapabilityDowngradeStore::new(
-            harness_runtime::default_capability_downgrades_path(self.store.root_dir()),
-        ));
         let mut cfg = SessionActorConfig::new(SessionId::new(session_id), features.clone(), router_config)
             .with_initial_run_seq(initial_run_seq)
             .with_clock(Arc::clone(&self.registry.clock))
-            .with_downgrade_store(
-                downgrade_store,
-                harness_runtime::DEFAULT_CAPABILITY_TABLE_VERSION,
-                Arc::clone(&self.registry.clock),
-            )
             .with_store(Arc::new(self.store.clone()))
             .with_workspace(WorkspaceId::new(&workspace_id), workspace_root.clone())
             .with_context_config(ContextAssemblyConfig::default())

@@ -212,8 +212,9 @@ where
                                 self.tier_router.observe_usage(&turn.step_provider_id, &turn.step_model_id, last);
                             }
                             if let Some(alert) = alert {
-                                if let Some(warning) = &alert.persist_warning {
-                                    turn.warnings.push(warning.clone());
+                                let record = alert.record(self.clock.now_ms());
+                                if let Err(err) = save_downgrade(&self.store, record) {
+                                    turn.warnings.push(alert.not_saved_warning(&err));
                                 }
                                 turn.events.push(alert.persistent_event.clone());
                                 turn.warnings.push(alert.notification.clone());

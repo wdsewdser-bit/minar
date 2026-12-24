@@ -290,13 +290,6 @@ where
             authorization_ref: "local".to_string(),
         });
 
-        let initial_warnings = if !self.startup_warnings_emitted {
-            self.startup_warnings_emitted = true;
-            self.tier_router.cache_guard().startup_warnings().to_vec()
-        } else {
-            Vec::new()
-        };
-
         let mut user_msg = self.make_message_with_id(
             Role::User,
             queued.request.content_blocks(),
@@ -409,7 +402,7 @@ where
             override_outcomes: initial_overrides,
             slump_escalations: Vec::new(),
             cache_downgrades: Vec::new(),
-            warnings: initial_warnings,
+            warnings: Vec::new(),
             rejections: Vec::new(),
             tool_outputs: Vec::new(),
             tool_failure_streak: None,

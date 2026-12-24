@@ -20,11 +20,10 @@ use harness_runtime::behavior_gate::ActionSignature;
 use harness_runtime::cache_keepalive::{Policy, Probe, SavedKeeper, Settings};
 use harness_runtime::prefetch_locate::locate_in_workspace;
 use harness_runtime::{
-    ActorRevertRequest, CapabilityDowngradeStore, ContextAssemblyConfig, ContextRevertMode, DowngradeRecord,
-    FakeBackend, FakeStepScript, FakeToolRunner, FileCapabilityDowngradeStore, InputDisposition, InputPolicy,
-    ManualClock, RevertTarget, RoutingMode, RuntimeBackend, SessionActorConfig, SessionActorHandle, SlumpSignal,
-    TierRouter, TierRouterConfig, ToolExecResult, ToolRunner, TowerEngine, TurnRequest,
-    CAPABILITY_NAME_LOSSLESS_THINKING_SWITCH,
+    ActorRevertRequest, ContextAssemblyConfig, ContextRevertMode, FakeBackend, FakeStepScript, FakeToolRunner,
+    InputDisposition, InputPolicy, ManualClock, RevertTarget, RoutingMode, RuntimeBackend, SessionActorConfig,
+    SessionActorHandle, SlumpSignal, TierRouter, TierRouterConfig, ToolExecResult, ToolRunner, TowerEngine,
+    TurnRequest,
 };
 use harness_store::{
     CompletePreparedFileChangeRequest, CreateSessionRequest, RecordFileChangeRequest, Store, StoreConfig,
@@ -1028,35 +1027,6 @@ fn rewind_squash_parses_unified_diff_and_preserves_frozen_prefix_reasoning_and_r
     let mut zero_input = input;
     zero_input.through_seq = 0;
     assert_eq!(assemble_rewind_squash(&zero_input), SquashOutcome::NoActiveTransaction);
-}
-
-#[test]
-fn cache_guard_store_self_heals_corrupt_json_on_upsert() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("capability_downgrades.json");
-    std::fs::write(&path, b"{this is corrupt json!!!").unwrap();
-
-    let store = FileCapabilityDowngradeStore::new(&path);
-    store
-        .upsert(
-            DowngradeRecord {
-                provider_id: ProviderId::new("claude"),
-                model_id: "opus".into(),
-                capability_table_version: "v1".into(),
-                capability: CAPABILITY_NAME_LOSSLESS_THINKING_SWITCH.into(),
-                downgraded_at_ms: 1_700_000_000_000,
-                expected_cache_read: 10_000,
-                actual_cache_read: 2_000,
-            },
-            "v1",
-            1_700_000_000_000,
-        )
-        .expect("corrupt JSON file must self-heal on upsert instead of permanently failing");
-
-    let loaded = store.load("v1", 1_700_000_001_000);
-    assert!(loaded.warnings.is_empty());
-    assert_eq!(loaded.entries.len(), 1);
-    assert_eq!(loaded.entries[0].model_id, "opus");
 }
 
 #[test]

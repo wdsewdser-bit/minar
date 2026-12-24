@@ -39,12 +39,8 @@ impl SessionActorHandle {
         let store = config
             .store
             .ok_or_else(|| RuntimeError::InvalidArgument("a session actor needs the store of its session".into()))?;
-        // Initialization completes synchronously before a handle is exposed.
-        // The tiny downgrade file uses path-scoped in-process and OS file locks.
-        let guard = match config.downgrade_store {
-            Some((store, version, clock)) => CacheInvalidationGuard::with_store(version, clock, store),
-            None => CacheInvalidationGuard::new(),
-        };
+        let downgrades = load_downgrades(&store, CAPABILITY_TABLE_VERSION, config.clock.now_ms())?;
+        let guard = CacheInvalidationGuard::with_downgrades(downgrades);
         let mut router = TierRouter::new_with_guard(config.router_config.clone(), guard)?;
         if let Some(selector) = config.initial_baseline {
             router.update_baseline(selector).map_err(RuntimeError::Rejected)?;
@@ -194,7 +190,6 @@ impl SessionActorHandle {
             next_run_seq: config.initial_run_seq.max(1),
             next_input_seq: 1,
             next_msg_seq,
-            startup_warnings_emitted: false,
             next_step_routing_mode: RoutingMode::InPlace,
             pending_once_override: None,
             tier_history: Default::default(),
