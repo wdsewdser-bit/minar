@@ -19,10 +19,10 @@ use harness_types::tiers::Tier;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-const FIXTURE_NOTES: &str = include_str!("fixtures/note_parser_cases.json");
-const FIXTURE_SANDWICH: &str = include_str!("fixtures/sandwich_features_cases.json");
-const FIXTURE_TOWER: &str = include_str!("fixtures/skeletal_tower_cases.json");
-const FIXTURE_REWIND: &str = include_str!("fixtures/rewind_squash_cases.json");
+const FIXTURE_NOTES: &str = include_str!("../fixtures/note_parser_cases.json");
+const FIXTURE_SANDWICH: &str = include_str!("../fixtures/sandwich_features_cases.json");
+const FIXTURE_TOWER: &str = include_str!("../fixtures/skeletal_tower_cases.json");
+const FIXTURE_REWIND: &str = include_str!("../fixtures/rewind_squash_cases.json");
 
 #[derive(Deserialize)]
 struct NoteFixtureFile {
