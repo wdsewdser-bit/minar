@@ -288,6 +288,38 @@ impl Busy {
         (1..).take_while(|n| self.workspace.join(format!("start-{child}-{n}")).exists()).count()
     }
 
+    /// Drain the old brain, and run `during` at the same time.
+    async fn fence(&self, during: impl std::future::Future<Output = ()>) -> Vec<u8> {
+        let ingress = crate::HotWriteGate::default();
+        let fence = self.f.service.hot_fence_manifest(DEPLOY, &ingress);
+        let (manifest, ()) = tokio::join!(tokio::time::timeout(Duration::from_secs(30), fence), during);
+        let manifest = manifest.expect("the drain finds a moment to switch").unwrap();
+        let packed: Value = serde_json::from_slice(&manifest).unwrap();
+        assert_eq!(packed["turns"].as_array().unwrap().len(), 2, "both children are handed over");
+        manifest
+    }
+
+    /// Let a new brain take the children over, and wait until both go on there.
+    async fn take_over(&self, manifest: &[u8]) {
+        let old = &self.f.service;
+        let before = (self.finished("A"), self.finished("B"));
+        old.hot_commit_detach(DEPLOY, manifest).await.unwrap();
+        // The old process would be gone by now. Here it still shuts down, and must not wait for these children.
+        old.registry.subagent_runs.lock().unwrap().values().for_each(|run| run.done.cancel());
+        let dispatcher = Dispatcher::new(old.store.clone()).unwrap();
+        let registry = Arc::new(ProviderRegistry::new(dispatcher.clone()));
+        Self::configure(&self.f, &registry, &self.kept, &self.pipe);
+        let bindings = old.default_bindings.lock().unwrap().clone();
+        let new = Arc::new(RuntimeService::assemble_pre_resume(old.store.clone(), dispatcher, registry, bindings));
+        self.f.restarts.lock().unwrap().push(new.clone());
+        new.hot_bind_manifest(manifest).await.unwrap();
+        new.hot_attach_after_go(manifest).await.unwrap();
+        self.verdict.set("switched");
+        self.kept.release_all();
+        new.hot_resume_native(DEPLOY, None, Some("[部署 81] 已切换到 next。")).await.unwrap();
+        self.until("both children go on", || self.finished("A") > before.0 && self.finished("B") > before.1).await;
+    }
+
     /// Let both children end. Every command ran once, and its child has read the result.
     async fn assert_nothing_lost(&self) {
         std::fs::write(self.workspace.join("stop"), "").unwrap();
@@ -300,10 +332,9 @@ impl Busy {
         };
         self.until("both results reach the parent", || output("A").is_some() && output("B").is_some()).await;
         for child in ["A", "B"] {
-            let log = self.log(child);
-            assert_eq!(log, (1..=log.len()).collect::<Vec<_>>(), "commands of {child} that ran");
-            let read: Vec<_> = log.iter().map(usize::to_string).collect();
-            assert_eq!(output(child).unwrap(), read.join(","), "results that {child} read");
+            let (log, read) = (self.log(child), output(child).unwrap());
+            assert_eq!(log, (1..=log.len()).collect::<Vec<_>>(), "commands of {child} that ran; it read {read}");
+            assert_eq!(read, log.iter().map(usize::to_string).collect::<Vec<_>>().join(","), "results of {child}");
         }
     }
 }
@@ -311,33 +342,29 @@ impl Busy {
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 4)]
 async fn switch_goes_through_while_two_children_are_always_running_a_command() {
     let busy = Busy::start().await;
-    let old = &busy.f.service;
+    let manifest = busy.fence(async {}).await;
+    busy.take_over(&manifest).await;
+    busy.assert_nothing_lost().await;
+}
 
-    let manifest =
-        tokio::time::timeout(Duration::from_secs(30), old.hot_fence_manifest(DEPLOY, &crate::HotWriteGate::default()))
-            .await
-            .expect("the drain finds a moment to switch")
-            .unwrap();
-    let packed: Value = serde_json::from_slice(&manifest).unwrap();
-    assert_eq!(packed["turns"].as_array().unwrap().len(), 2, "both children are handed over");
-    let before = (busy.finished("A"), busy.finished("B"));
-    old.hot_commit_detach(DEPLOY, &manifest).await.unwrap();
-
-    // The old process would be gone by now. Here it still shuts down, and must not wait for these children.
-    old.registry.subagent_runs.lock().unwrap().values().for_each(|run| run.done.cancel());
-    let dispatcher = Dispatcher::new(old.store.clone()).unwrap();
-    let registry = Arc::new(ProviderRegistry::new(dispatcher.clone()));
-    Busy::configure(&busy.f, &registry, &busy.kept, &busy.pipe);
-    let bindings = old.default_bindings.lock().unwrap().clone();
-    let new = Arc::new(RuntimeService::assemble_pre_resume(old.store.clone(), dispatcher, registry, bindings));
-    busy.f.restarts.lock().unwrap().push(new.clone());
-    new.hot_bind_manifest(&manifest).await.unwrap();
-    new.hot_attach_after_go(&manifest).await.unwrap();
-    busy.verdict.set("switched");
-    busy.kept.release_all();
-    new.hot_resume_native(DEPLOY, None, Some("[部署 81] 已切换到 next。")).await.unwrap();
-
-    busy.until("both children go on", || busy.finished("A") > before.0 && busy.finished("B") > before.1).await;
+/// The model of A was still thinking when the drain began. The first command of its next batch is held, and
+/// the SDK does not even send the second one, so both are open tools that no brain has started.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 4)]
+async fn switch_goes_through_when_a_held_child_sends_its_next_batch() {
+    let busy = Busy::start().await;
+    let think = busy.workspace.join("think-A");
+    std::fs::write(&think, "").unwrap();
+    busy.until("A thinks", || busy.workspace.join("thinking-A").exists()).await;
+    let started = busy.started("A");
+    let mcp = busy.f.service.registry.agy_mcp();
+    let manifest = busy
+        .fence(async {
+            busy.until("both children are held", || mcp.hot_blocked_sessions() == 2).await;
+            std::fs::remove_file(&think).unwrap();
+        })
+        .await;
+    assert_eq!(busy.started("A"), started, "the old brain does not start the batch");
+    busy.take_over(&manifest).await;
     busy.assert_nothing_lost().await;
 }
 
@@ -345,17 +372,21 @@ async fn switch_goes_through_while_two_children_are_always_running_a_command() {
 async fn a_drain_holds_the_next_commands_and_lets_them_run_when_it_is_given_up() {
     let busy = Busy::start().await;
     let old = &busy.f.service;
+    let mcp = old.registry.agy_mcp();
     for round in 0..2 {
         busy.verdict.set("queued");
         let ingress = crate::HotWriteGate::default();
         let fence = old.hot_fence_manifest(DEPLOY + round, &ingress);
         if round == 0 {
             // The keeper gives up while the last commands still run.
-            let held = tokio::time::timeout(Duration::from_millis(200), fence).await;
-            assert!(held.is_err(), "a command is still running: {held:?}");
+            tokio::select! {
+                done = fence => panic!("a command is still running: {done:?}"),
+                () = busy.until("both children are held", || mcp.hot_blocked_sessions() == 2) => {}
+            }
         } else {
             tokio::time::timeout(Duration::from_secs(30), fence).await.unwrap().unwrap();
         }
+        busy.until("the last commands end", || mcp.hot_requests_pending() == 0).await;
         let started = (busy.started("A"), busy.started("B"));
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!((busy.started("A"), busy.started("B")), started, "no command starts during the drain");

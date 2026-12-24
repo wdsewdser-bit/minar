@@ -469,6 +469,11 @@ impl AgyMcpServer {
         self.inner.hot_admission.lock().expect("MCP admission").blocked.entry(sid.to_owned()).or_default();
     }
 
+    #[cfg(test)]
+    pub(crate) fn hot_blocked_sessions(&self) -> usize {
+        self.inner.hot_admission.lock().expect("MCP admission").blocked.len()
+    }
+
     /// Tool calls of this session admitted before the block and not yet finished or frozen.
     pub(crate) fn hot_session_inflight(&self, sid: &str) -> usize {
         self.inner.hot_admission.lock().expect("MCP admission").by_session.get(sid).copied().unwrap_or(0)
