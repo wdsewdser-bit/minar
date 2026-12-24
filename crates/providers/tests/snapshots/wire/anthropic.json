@@ -107,6 +107,7 @@
         }
       ],
       "thinking": {
+        "display": "summarized",
         "type": "adaptive"
       },
       "tools": [
@@ -141,8 +142,8 @@
         }
       ]
     },
-    "body_blake3": "19e954d402a9643e6304908fc82bb2ac62cbcf95911cb4b4dabbea23e451df6a",
-    "bytes": 1434,
+    "body_blake3": "f80368f427316bcbae56efdbeeeb08144c54a79de19de3a29e1f0398d65ab6f0",
+    "bytes": 1457,
     "headers": [
       "content-type: application/json",
       "x-api-key: <key>",
@@ -272,6 +273,7 @@
         }
       ],
       "thinking": {
+        "display": "summarized",
         "type": "adaptive"
       },
       "tools": [
@@ -306,8 +308,8 @@
         }
       ]
     },
-    "body_blake3": "86c5dae4c8f838bafb434df99f84cb0fbd25878d77f4fde7230a105d23584ef5",
-    "bytes": 1566,
+    "body_blake3": "b13a7db17c33fff90f7bf3981cb0448ff4b4e8a81820c088861a644d1732b00f",
+    "bytes": 1589,
     "headers": [
       "content-type: application/json",
       "x-api-key: <key>",
@@ -366,6 +368,7 @@
         }
       ],
       "thinking": {
+        "display": "summarized",
         "type": "adaptive"
       },
       "tools": [
@@ -400,8 +403,8 @@
         }
       ]
     },
-    "body_blake3": "657f59ec4e1cc864273736e8ce6035b92829cc7fff22cb41d44f9c2cb5b79409",
-    "bytes": 827,
+    "body_blake3": "fb1ed4c131007e15101c1eb4eaca68ee6cc83d12dff1aed4c6f95fe9da0d9a63",
+    "bytes": 850,
     "headers": [
       "content-type: application/json",
       "x-api-key: <key>",
@@ -513,6 +516,7 @@
         }
       ],
       "thinking": {
+        "display": "summarized",
         "type": "adaptive"
       },
       "tools": [
@@ -547,8 +551,8 @@
         }
       ]
     },
-    "body_blake3": "c5aa02e3ccf2f11f92132b179a67aa8794d96294b4da54926ed53ebe5fe4a15f",
-    "bytes": 1346,
+    "body_blake3": "4436597f9f4c5a84e4a983f0714b9196e2af2605549ea23b7b975cb6727b24f5",
+    "bytes": 1369,
     "headers": [
       "content-type: application/json",
       "x-api-key: <key>",
@@ -615,6 +619,7 @@
         }
       ],
       "thinking": {
+        "display": "summarized",
         "type": "adaptive"
       },
       "tools": [
@@ -649,8 +654,8 @@
         }
       ]
     },
-    "body_blake3": "c208da78ea012be4d4a2c129bbb1a0d25e782e45ca04153033afde7c7b3d3e0c",
-    "bytes": 995,
+    "body_blake3": "a0091d14b54479a559a20b36a64ce3f444b5d4f8aa10294224ac463fb2de0e0e",
+    "bytes": 1018,
     "headers": [
       "content-type: application/json",
       "x-api-key: <key>",

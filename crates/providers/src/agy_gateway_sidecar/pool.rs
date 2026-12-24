@@ -356,5 +356,4 @@ impl KeeperAgyGatewayPool {
 }
 
 #[cfg(test)]
-#[path = "pool_tests.rs"]
 mod tests;

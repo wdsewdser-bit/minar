@@ -335,36 +335,16 @@ pub fn normalize_claude_model(model_id: &str) -> String {
     crate::capabilities::CapabilityTable::default().normalize_claude_model(model_id)
 }
 
-/// 将 `ThinkingLevel` 映射为 Claude `effort` 与 `max_thinking_tokens`（查统一能力表）。
+/// The effort and the thinking budget that Claude Code gets for a level.
 pub fn thinking_level_to_bridge_params(model_id: &str, thinking: ThinkingLevel) -> (Option<&'static str>, Option<u64>) {
-    let table = crate::capabilities::CapabilityTable::default();
-    use crate::capabilities::{
-        anthropic_upper_effort, AnthropicMaxEffort, AnthropicThinkingMode, ProviderThinkingMode,
-    };
-    let thinking = match thinking {
-        ThinkingLevel::XHigh | ThinkingLevel::Max => {
-            let limit = match table.resolve("claude-bridge", "claude-bridge", model_id).map(|e| e.thinking_mode) {
-                Some(ProviderThinkingMode::Anthropic(AnthropicThinkingMode::Adaptive { max_effort, .. })) => max_effort,
-                _ if model_id.to_ascii_lowercase().contains("haiku") => AnthropicMaxEffort::High,
-                _ => AnthropicMaxEffort::Max,
-            };
-            anthropic_upper_effort(limit, thinking)
-        }
-        level => level,
-    };
-    bridge_effort_params(thinking)
+    let table = crate::capabilities::CapabilityTable::shared();
+    bridge_effort_params(table.claude_level("claude-bridge", "claude-bridge", model_id, thinking))
 }
 
-pub(super) fn bridge_effort_params(thinking: ThinkingLevel) -> (Option<&'static str>, Option<u64>) {
-    match thinking {
-        ThinkingLevel::Off => (None, Some(0)),
-        ThinkingLevel::Low => (Some("low"), Some(1024)),
-        ThinkingLevel::Medium => (Some("medium"), Some(4096)),
-        ThinkingLevel::High => (Some("high"), Some(8192)),
-        ThinkingLevel::XHigh => (Some("xhigh"), Some(16384)),
-        ThinkingLevel::Max => (Some("max"), Some(16384)),
-        ThinkingLevel::Persistent => (None, None),
-    }
+/// For a level the model is known to have.
+pub(super) fn bridge_effort_params(level: ThinkingLevel) -> (Option<&'static str>, Option<u64>) {
+    let effort = (level != ThinkingLevel::Off).then(|| crate::capabilities::thinking_level_suffix(level));
+    (effort, Some(crate::capabilities::claude_thinking_budget(level)))
 }
 
 /// 剥离 `mcp__harness__` 前缀还原经典工具名 / Restore canonical tool name from MCP prefix.
