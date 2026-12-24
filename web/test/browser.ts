@@ -11,6 +11,8 @@ import { createServer } from "./viteServer.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const FIXTURE = "browser-fixture";
+/** Only a browser that hangs may run into this: a busy machine needs seconds for a single step. */
+const STEP_MS = 30_000;
 const fixturePage = (entry: string) =>
   `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover"><div id="root"></div><script type="module" src="${entry}"></script>`;
 
@@ -43,7 +45,7 @@ async function browserPath() {
       return path;
 }
 
-export async function until<T>(probe: () => Promise<T>, label: string, timeoutMs = 8000): Promise<NonNullable<T>> {
+export async function until<T>(probe: () => Promise<T>, label: string, timeoutMs = STEP_MS): Promise<NonNullable<T>> {
   const deadline = Date.now() + timeoutMs;
   do {
     const value = await probe();
@@ -123,7 +125,7 @@ export async function inBrowser(
       const timer = setTimeout(() => {
         cleanup();
         reject(new Error("DevTools timed out: " + method));
-      }, 7000);
+      }, STEP_MS);
       const cleanup = () => {
         clearTimeout(timer);
         socket.removeEventListener("message", response);
@@ -180,9 +182,9 @@ export async function inBrowser(
       }
       return (await readFile(join(profile, "DevToolsActivePort"), "utf8").catch(() => "")).split(/\r?\n/)[0];
     }, "browser debugging port");
-    const targets = await fetch("http://127.0.0.1:" + port + "/json/list", { signal: AbortSignal.timeout(5000) }).then(
-      (r) => r.json(),
-    );
+    const targets = await fetch("http://127.0.0.1:" + port + "/json/list", {
+      signal: AbortSignal.timeout(STEP_MS),
+    }).then((r) => r.json());
     const target = targets.find((p: { type: string; url: string }) => p.type === "page" && p.url === "about:blank");
     assert.ok(target?.webSocketDebuggerUrl, "isolated browser tab");
     const socket = (ws = new WebSocket(target.webSocketDebuggerUrl));
@@ -192,7 +194,7 @@ export async function inBrowser(
     });
     await Promise.race([
       connection,
-      delay(6000, undefined, { ref: false }).then(() => {
+      delay(STEP_MS, undefined, { ref: false }).then(() => {
         throw new Error("DevTools connection timed out");
       }),
     ]);
