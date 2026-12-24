@@ -84,10 +84,11 @@ export function ToolCard(props: {
   const conclusion = () =>
     isFailed() ? (tool().error ?? tool().output) : (tool().output ?? tool().summary ?? tool().error);
   const usageText = () => (isSubagent() ? usageLabel(tool().usage) : null);
-  const foldId = () => `tool:${String(tool().call_id ?? "")}`;
+  const foldId = createMemo(() => `tool:${String(tool().call_id ?? "")}`);
+  const open = createMemo(() => isFoldOpen(foldId()));
   createEffect(() => {
     const ref = contentRef();
-    if (ref && isFoldOpen(foldId())) void loadContent(ref);
+    if (ref && open()) void loadContent(ref);
   });
   const elapsed = () =>
     isRunning() && (isPrefetch() || typeof tool().started_at_ms === "number")
