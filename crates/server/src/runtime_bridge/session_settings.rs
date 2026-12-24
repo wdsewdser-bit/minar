@@ -16,17 +16,6 @@ pub(super) fn ultra_default_tiers(store: &Store) -> Result<UltraDefaultTiers> {
 }
 
 impl RuntimeService {
-    /// Drops a session's runtime after a settings apply failure, stopping it first so the
-    /// old actor and its job worker do not keep running detached. The next use rebuilds it
-    /// from the persisted settings.
-    async fn stop_and_drop_session(&self, session_id: &str) {
-        let removed = self.sessions.lock().expect("sessions").remove(session_id);
-        if let Some(state) = removed {
-            state._job_notifications.shutdown().await;
-            let _ = state.handle.shutdown().await;
-        }
-    }
-
     pub(super) fn seed_tiers_if_empty(&self) -> Result<()> {
         let count: i64 = self.store.read_with(|c| {
             Ok(c.query_row(
@@ -333,7 +322,7 @@ impl RuntimeService {
                     };
                     if let Err(e) = applied {
                         record_runtime_error(&self.dispatcher, &sid, None, "tier.set.apply", &e);
-                        self.stop_and_drop_session(&sid).await;
+                        self.stop_actor(&sid).await;
                     }
                 }
             }
@@ -681,23 +670,49 @@ impl RuntimeService {
     }
 
     pub async fn session_update(&self, device: &Device, params: Value) -> Result<Value> {
-        let _update_guard = self.update_gate.lock().await;
         if params.get("patch").and_then(|p| p.get(session_constraint::KEY)).is_some() {
             // A model, read/view device, or send-only device cannot promote text into an active rule.
             device.require(harness_types::DeviceScope::Send)?;
             device.require(harness_types::DeviceScope::Manage)?;
         }
         let cmd = parse_idempotent_command(device, "session.update", &params)?;
-        if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
-            return Ok(replayed);
-        }
-
         let session_id = params.get("session_id").and_then(Value::as_str).ok_or_else(Error::invalid)?.to_owned();
         let expected_seq =
             params.get("expected_seq").and_then(Value::as_str).map(decimal).transpose()?.ok_or_else(Error::invalid)?;
-        self.reject_while_rewinding(&session_id)?;
         let mut patch = params.get("patch").cloned().ok_or_else(Error::invalid)?;
         let patch_obj = patch.as_object().ok_or_else(Error::invalid)?;
+        // Reject unimplemented patch keys instead of emitting a fake session.changed event; -32007 is only for unwired methods.
+        for key in patch_obj.keys() {
+            if !matches!(
+                key.as_str(),
+                "title"
+                    | "baseline_tier"
+                    | "explicit_model"
+                    | "thinking"
+                    | "features_patch"
+                    | "policy_id"
+                    | "archived"
+                    | "auto_tier_selection"
+                    | "ultra"
+                    | session_constraint::KEY
+            ) {
+                return Err(Error::rpc(-32019, "PATCH_FIELD_UNSUPPORTED"));
+            }
+        }
+        if sessions::is_child_session(&self.store, &session_id)? {
+            return Err(Error::rpc(-32602, "PRIVATE_SUBAGENT_SESSION"));
+        }
+
+        let hold = if patch["archived"] == true {
+            self.bring_to_rest(&session_id, Some(expected_seq)).await
+        } else {
+            self.hold_settings(&session_id, expected_seq).await
+        };
+        // A repeated request finds the session changed, and gets the answer of the first one.
+        if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
+            return Ok(replayed);
+        }
+        let hold = hold?;
         let constraint_upd = patch_obj
             .get(session_constraint::KEY)
             .map(|raw| {
@@ -741,29 +756,6 @@ impl RuntimeService {
         };
         let patch_obj = patch.as_object().ok_or_else(Error::invalid)?;
 
-        // 检查未装配字段：凡不支持的字段直接拒绝，不伪造 session.changed；-32007 只留给没有装配的方法
-        // Reject unimplemented patch keys instead of emitting a fake session.changed event; -32007 is only for unwired methods.
-        for key in patch_obj.keys() {
-            if !matches!(
-                key.as_str(),
-                "title"
-                    | "baseline_tier"
-                    | "explicit_model"
-                    | "thinking"
-                    | "features_patch"
-                    | "policy_id"
-                    | "archived"
-                    | "auto_tier_selection"
-                    | "ultra"
-                    | session_constraint::KEY
-            ) {
-                return Err(Error::rpc(-32019, "PATCH_FIELD_UNSUPPORTED"));
-            }
-        }
-
-        if sessions::is_child_session(&self.store, &session_id)? {
-            return Err(Error::rpc(-32602, "PRIVATE_SUBAGENT_SESSION"));
-        }
         let handle =
             if selector_patch { Some(self.ensure_session(&session_id)?) } else { self.live_handle(&session_id) };
         let now = auth::now_ms();
@@ -824,16 +816,8 @@ impl RuntimeService {
             return Err(Error::rpc(-32019, "SESSION_ARCHIVED"));
         }
         let require_idle = constraint_touched || archived_upd == Some(true);
-        if require_idle {
-            if self.pending_submissions.lock().expect("pending").get(&session_id).copied().unwrap_or(0) > 0 {
-                return Err(Error::rpc(-32006, "SESSION_BUSY"));
-            }
-            if let Some(handle) = &handle {
-                let snap = handle.snapshot().await.map_err(runtime_rpc_error)?;
-                if snap.state != harness_runtime::SessionActorState::Idle || snap.pending_turns > 0 {
-                    return Err(Error::rpc(-32006, "SESSION_BUSY"));
-                }
-            }
+        if constraint_touched {
+            self.require_idle(&session_id).await?;
         }
 
         // 先在单写事务内做 expected_seq CAS 校验 + 落盘更新 + session.changed + command_dedupe
@@ -846,12 +830,13 @@ impl RuntimeService {
         let title_clone = title_upd.clone();
         let policy_clone = policy_upd.clone();
         let cmd_clone = cmd.clone();
+        let expected_seq = hold.expected_seq;
 
-        let out = self.dispatcher.commit(move |store| {
+        let (out, family) = self.dispatcher.commit(move |store| {
             store
                 .write_with(move |tx, _| {
                     if let Some(prev) = query_dedupe_in_tx(tx, &cmd_clone)? {
-                        return Ok(prev);
+                        return Ok((prev, Vec::new()));
                     }
                     let actual_seq: Option<i64> = tx
                         .query_row(
@@ -868,7 +853,7 @@ impl RuntimeService {
                         });
                     };
                     let actual_seq = actual_seq_i64 as u64;
-                    if actual_seq != expected_seq {
+                    if let Some(expected_seq) = expected_seq.filter(|seen| *seen != actual_seq) {
                         return Err(harness_store::StoreError::RevisionConflict {
                             stream_id: sid,
                             expected_seq,
@@ -926,22 +911,20 @@ impl RuntimeService {
                             (&pjson, now, &sid),
                         )?;
                     }
+                    let mut family = Vec::new();
                     if let Some(arch) = archived_upd {
                         let st = if arch { "archived" } else { "idle" };
-                        tx.execute(
-                            "UPDATE session SET state=?1, updated_at_ms=?2 WHERE id=?3",
-                            (st, now, &sid),
-                        )?;
-                        tx.execute(
-                            "WITH RECURSIVE descendants(id) AS (
-                                SELECT id FROM session WHERE parent_session_id=?3
+                        let mut change = tx.prepare(
+                            "WITH RECURSIVE family(id) AS (
+                                VALUES (?3)
                                 UNION ALL
-                                SELECT s.id FROM session s JOIN descendants d ON s.parent_session_id=d.id
+                                SELECT s.id FROM session s JOIN family f ON s.parent_session_id=f.id
                              )
                              UPDATE session SET state=?1, updated_at_ms=?2
-                             WHERE id IN (SELECT id FROM descendants) AND state<>'deleted'",
-                            (st, now, &sid),
+                             WHERE id IN (SELECT id FROM family) AND state<>'deleted' RETURNING id",
                         )?;
+                        let ids = change.query_map((st, now, &sid), |r| r.get(0))?;
+                        family = ids.collect::<rusqlite::Result<Vec<String>>>()?;
                     }
                     let next_seq = actual_seq + 1;
                     let revision_reason = if let (Some(text), Some(device)) =
@@ -977,7 +960,7 @@ impl RuntimeService {
                     });
                     let acceptance_str = serde_json::to_string(&acceptance)?;
                     insert_dedupe_in_tx(tx, &cmd_clone, gseq, &acceptance_str)?;
-                    Ok(acceptance)
+                    Ok((acceptance, family))
                 })
                 .map_err(Error::from)
         })?;
@@ -996,7 +979,7 @@ impl RuntimeService {
         if let (Some(selector), Some(handle)) = (selector, &handle) {
             if let Err(e) = handle.update_baseline(selector).await {
                 record_runtime_error(&self.dispatcher, &session_id, None, "session.update.apply", &e.to_string());
-                self.stop_and_drop_session(&session_id).await;
+                self.stop_actor(&session_id).await;
                 return Err(Error::internal());
             }
             if let Some(model) = agy_prewarm_model.as_deref() {
@@ -1021,7 +1004,7 @@ impl RuntimeService {
                         "session.update.features",
                         &e.to_string(),
                     );
-                    self.stop_and_drop_session(&session_id).await;
+                    self.stop_actor(&session_id).await;
                     return Err(Error::internal());
                 }
             }
@@ -1033,37 +1016,8 @@ impl RuntimeService {
             }
         }
         if archived_upd == Some(true) {
-            self.registry.agy_mcp().cancel_background(&session_id, None).await;
-            let _ = self.registry.cancel_subagents(Some(&session_id), None).await;
-            self.stop_and_drop_session(&session_id).await;
-            self.registry.clear_child_cache(&session_id);
-            self.registry.agy_mcp().unregister_session(&session_id);
-            if let Some(agy) = self.registry.agy_bridge() {
-                agy.close_session(&session_id);
-            }
-            if let Some(claude) = self.registry.claude_bridge() {
-                claude.close_session(&session_id);
-            }
-            self.dispatcher.remove_session_live(&session_id);
-            let children: Vec<String> = self
-                .store
-                .read_with(|c| {
-                    let mut q = c.prepare("SELECT id FROM session WHERE parent_session_id=?1 AND state<>'deleted'")?;
-                    let rows = q.query_map([&session_id], |r| r.get(0))?;
-                    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
-                })
-                .unwrap_or_default();
-            for child in children {
-                self.stop_and_drop_session(&child).await;
-                self.registry.clear_child_cache(&child);
-                self.registry.agy_mcp().unregister_session(&child);
-                if let Some(agy) = self.registry.agy_bridge() {
-                    agy.close_session(&child);
-                }
-                if let Some(claude) = self.registry.claude_bridge() {
-                    claude.close_session(&child);
-                }
-                self.dispatcher.remove_session_live(&child);
+            for id in &family {
+                self.retire_session_runtime(id).await;
             }
         } else if archived_upd == Some(false) {
             // 取消归档：MCP 凭证在归档时被注销，而 Actor 仍在 sessions 中，
