@@ -28,9 +28,8 @@ use crate::support::messages::mk_msg;
 use crate::support::scripted::{spawn_actor, RecordingBackend, ScriptedStep, ScriptedToolRunner};
 use crate::support::{open_store_with_session, stored_config};
 
-// 连续省略目标的 Claude 挤压复用第一个已封口的原生基点。
 #[tokio::test]
-async fn w17_r1_consecutive_implicit_claude_squash_reuses_sealed_basis() {
+async fn claude_squashes_without_a_target_keep_the_first_sealed_native_basis() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("workspace");
     fs::create_dir_all(&root).unwrap();
@@ -440,17 +439,11 @@ async fn readonly_exploration_turn_does_not_auto_squash_and_preflight_failure_bl
     let tools = Arc::new(ScriptedToolRunner::new(vec![
         ToolExecResult::ok_readonly("match at actor.rs:1"),
         ToolExecResult {
-            images: Vec::new(),
-            output: "patched src/lib.rs with syntax error".to_string(),
-            is_error: false,
             applied_file_changes: 1,
             squash_requested: true,
             tracked_op_succeeded: true,
             preflight_status: Some(PreflightCompileStatus::Failed),
-            slump_signal: None,
-            slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(),
-            hot_files: Vec::new(),
+            ..ToolExecResult::ok_readonly("patched src/lib.rs with syntax error")
         },
     ]));
 

@@ -580,17 +580,8 @@ async fn update_baseline_preserves_active_slump_override_and_skips_fake_revert_w
                 Box::pin(async move {
                     if idx < 2 {
                         ToolExecResult {
-                            images: Vec::new(),
-                            output: "bash fail".into(),
-                            is_error: true,
-                            applied_file_changes: 0,
-                            tracked_op_succeeded: false,
-                            squash_requested: false,
-                            preflight_status: None,
                             slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 1 }),
-                            slump_outcomes: Vec::new(),
-                            harness_notes: Vec::new(),
-                            hot_files: Vec::new(),
+                            ..ToolExecResult::failed("bash fail")
                         }
                     } else {
                         started.notify_waiters();
@@ -662,17 +653,8 @@ async fn update_baseline_preserves_active_slump_override_and_skips_fake_revert_w
                 Box::pin(async move {
                     if idx < 2 {
                         ToolExecResult {
-                            images: Vec::new(),
-                            output: "bash fail".into(),
-                            is_error: true,
-                            applied_file_changes: 0,
-                            tracked_op_succeeded: false,
-                            squash_requested: false,
-                            preflight_status: None,
                             slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 1 }),
-                            slump_outcomes: Vec::new(),
-                            harness_notes: Vec::new(),
-                            hot_files: Vec::new(),
+                            ..ToolExecResult::failed("bash fail")
                         }
                     } else {
                         started.notify_waiters();

@@ -597,12 +597,12 @@ fn tier_router_arms_reverse_thinking_switch_check_on_revert_and_compares_against
     assert!(router.cache_guard_mut().observe_usage(&claude, "opus", 20_000).is_none());
     assert!(router.cache_guard().pending_check().is_none());
 
-    // Turn finishes and reverts XHigh -> High: W08 must arm reverse thinking-switch check!
+    // The turn ends and goes back from XHigh to High.
     let rev = router.on_turn_finished();
     assert!(rev.reverted);
     assert!(
         router.cache_guard().pending_check().is_some(),
-        "W08 must arm reverse thinking-switch check when reverting back to baseline after consumed forward step"
+        "the way back to the baseline is a thinking switch of its own and needs a check"
     );
 
     // If cache drops >50% on the return leg back at baseline thinking, downgrade triggers!

@@ -6,20 +6,24 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use harness_context::SquashOutcome;
 use harness_runtime::{
-    ActorRevertRequest, ContextRevertMode, RevertOutcome, RevertTarget, RuntimeError, SessionActorConfig,
-    SessionActorHandle, TurnRequest,
+    ActorCompactRequest, ActorRevertRequest, ContextRevertMode, RevertOutcome, RevertTarget, RuntimeError,
+    SessionActorConfig, SessionActorHandle, ToolExecResult, TurnRequest,
 };
 use harness_store::{CompletePreparedFileChangeRequest, RecordFileChangeRequest, Store};
-use harness_types::events::RunStatus;
+use harness_types::events::{PreflightCompileStatus, RunStatus};
 use harness_types::features::ContextLimits;
-use harness_types::rpc::RevertMode;
-use harness_types::{ChangeId, CheckpointId, EventId, HarnessFeatures, RequestCapabilities, SessionId, WorkspaceId};
+use harness_types::rpc::{CompactMode, RevertMode};
+use harness_types::{
+    CallId, ChangeId, CheckpointId, EventId, HarnessFeatures, ModelEvent, RequestCapabilities, SessionId, WorkspaceId,
+};
+use serde_json::json;
 use tempfile::TempDir;
 
 use crate::support::config::{one_provider_router, test_context_config};
 use crate::support::open_store_with_session;
-use crate::support::scripted::{RecordingBackend, ScriptedToolRunner};
+use crate::support::scripted::{RecordingBackend, ScriptedStep, ScriptedToolRunner};
 
 pub(crate) fn record_disk_and_store_write(
     store: &Store,
@@ -88,6 +92,7 @@ pub(crate) struct WorkspaceActor {
     pub(crate) backend: Arc<RecordingBackend>,
     pub(crate) handle: SessionActorHandle,
     pub(crate) session: SessionId,
+    tools: Arc<ScriptedToolRunner>,
     workspace: WorkspaceId,
     root: PathBuf,
     changes: Cell<u64>,
@@ -106,8 +111,8 @@ impl WorkspaceActor {
                 .with_workspace(workspace.clone(), root.clone())
                 .with_context_config(test_context_config(200_000, ContextLimits::default()));
         let tools = Arc::new(ScriptedToolRunner::new(vec![]));
-        let handle = SessionActorHandle::spawn(config, Arc::clone(&backend), tools).unwrap();
-        Self { store, backend, handle, session, workspace, root, changes: Cell::new(0) }
+        let handle = SessionActorHandle::spawn(config, Arc::clone(&backend), Arc::clone(&tools)).unwrap();
+        Self { store, backend, handle, session, tools, workspace, root, changes: Cell::new(0) }
     }
 
     pub(crate) fn file(&self, path: &str) -> Option<Vec<u8>> {
@@ -145,11 +150,39 @@ impl WorkspaceActor {
         );
     }
 
+    /// The next turn calls a tool that changes a file and reports how the check of the change went.
+    pub(crate) fn next_turn_patches_a_file(&self, check: PreflightCompileStatus) {
+        let name = "apply_patch".to_string();
+        let call = ModelEvent::ToolCall { call_id: CallId::new("call-patch"), name, input: json!({}) };
+        let finish = ModelEvent::Finished { finish_reason: "tool_calls".to_string(), native_finish_reason: None };
+        self.backend.steps.lock().unwrap().push_back(ScriptedStep { events: vec![call, finish] });
+        self.tools.results.lock().unwrap().push_back(ToolExecResult {
+            applied_file_changes: 1,
+            tracked_op_succeeded: true,
+            preflight_status: Some(check),
+            ..ToolExecResult::ok_readonly("applied")
+        });
+    }
+
     /// Runs a turn and returns the checkpoint it ends with.
     pub(crate) async fn turn(&self, text: &str) -> CheckpointId {
         let turn = self.handle.submit_turn(TurnRequest::new(text)).await.unwrap();
         assert_eq!(turn.status, RunStatus::Succeeded);
-        self.handle.context_snapshot().await.unwrap().active_checkpoint_id.expect("a turn ends with a checkpoint")
+        self.checkpoint().await
+    }
+
+    pub(crate) async fn checkpoint(&self) -> CheckpointId {
+        self.handle.context_snapshot().await.unwrap().active_checkpoint_id.expect("the session has a checkpoint")
+    }
+
+    /// Asks for a squash as session.compact does.
+    pub(crate) async fn squash(&self, basis: Option<&CheckpointId>, explicit: bool) -> SquashOutcome {
+        let request = ActorCompactRequest {
+            mode: CompactMode::RewindSquash,
+            target_checkpoint_id: basis.cloned(),
+            explicit_squash_requested: explicit,
+        };
+        self.handle.compact(request).await.unwrap().squash_outcome.expect("a squash was asked for")
     }
 
     pub(crate) async fn revert(
