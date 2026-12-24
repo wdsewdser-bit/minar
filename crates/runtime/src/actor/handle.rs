@@ -335,17 +335,6 @@ impl SessionActorHandle {
         reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
     }
 
-    /// 通知运行时上下文已执行 `Rewind-Squash` / `Skeletal Handoff`，重置缓存守卫基线。
-    /// Notify runtime that context compaction occurred, resetting cache guard baselines.
-    pub async fn notify_context_compacted(&self) -> Result<(), RuntimeError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(ActorCommand::NotifyContextCompacted { reply: reply_tx })
-            .await
-            .map_err(|_| RuntimeError::ActorClosed)?;
-        reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
-    }
-
     /// 显式设置模型/思考越级（`Once` / `Turn` / `Pinned`）/ Apply an explicit effort override.
     pub async fn set_effort(&self, selector: ModelSelector) -> Result<OverrideOutcome, RuntimeError> {
         Self::send_effort(&self.tx, selector).await
@@ -435,30 +424,6 @@ impl SessionActorHandle {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(ActorCommand::RefreshTierBindings { tier_bindings, enabled_pool, reply: reply_tx })
-            .await
-            .map_err(|_| RuntimeError::ActorClosed)?;
-        reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
-    }
-
-    /// 手动清除指定「模型 + 通道」的跨会话降级记录 / Clear downgrade for a specific model+channel.
-    pub async fn clear_capability_downgrade(
-        &self,
-        provider_id: ProviderId,
-        model_id: impl Into<String>,
-    ) -> Result<(), RuntimeError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(ActorCommand::ClearCapabilityDowngrade { provider_id, model_id: model_id.into(), reply: reply_tx })
-            .await
-            .map_err(|_| RuntimeError::ActorClosed)?;
-        reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
-    }
-
-    /// 手动清除全部能力降级记录 / Clear all capability downgrades.
-    pub async fn clear_all_capability_downgrades(&self) -> Result<(), RuntimeError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(ActorCommand::ClearAllCapabilityDowngrades { reply: reply_tx })
             .await
             .map_err(|_| RuntimeError::ActorClosed)?;
         reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
@@ -565,44 +530,10 @@ impl SessionActorHandle {
         reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
     }
 
-    /// 登记或更新热文件工作集摘要 / Upsert a hot file workset entry into the skeletal tower.
-    pub async fn upsert_hot_file(&self, file: HotFileEntry) -> Result<(), RuntimeError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(ActorCommand::UpsertHotFile { file, reply: reply_tx })
-            .await
-            .map_err(|_| RuntimeError::ActorClosed)?;
-        reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
-    }
-
     /// 读取当前上下文窗口、记忆塔与检查点的只读快照 / Read point-in-time context & tower snapshot.
     pub async fn context_snapshot(&self) -> Result<ContextStateSnapshot, RuntimeError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx.send(ActorCommand::ContextSnapshot { reply: reply_tx }).await.map_err(|_| RuntimeError::ActorClosed)?;
-        reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
-    }
-
-    /// 按当前会话窗口拼装一次 15k 四层三明治请求（便于校验前缀缓存稳定与预算）/ Assemble current 15k sandwich context.
-    pub async fn assemble_current_context(
-        &self,
-        prefetched_slices: Vec<PrefetchedSlice>,
-        user_steer_notes: Vec<String>,
-    ) -> Result<AssembledContext, RuntimeError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(ActorCommand::AssembleCurrentContext { prefetched_slices, user_steer_notes, reply: reply_tx })
-            .await
-            .map_err(|_| RuntimeError::ActorClosed)?;
-        reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
-    }
-
-    /// 从 Store 事件流重建并覆盖会话内存上下文与记忆塔状态 / Reconstruct live context state from Store events.
-    pub async fn restore_from_store_events(&self) -> Result<ContextStateSnapshot, RuntimeError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(ActorCommand::RestoreFromStoreEvents { reply: reply_tx })
-            .await
-            .map_err(|_| RuntimeError::ActorClosed)?;
         reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
     }
 

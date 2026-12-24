@@ -521,8 +521,6 @@ pub enum RuntimeError {
     ActorClosed,
     #[error("rejected: {0}")]
     Rejected(#[from] RejectionError),
-    #[error("max steps per turn ({0}) exceeded")]
-    MaxStepsExceeded(usize),
     #[error("capability downgrade store i/o error: {0}")]
     DowngradeStoreIo(String),
     #[error("automatic job notification is deferred")]
@@ -1026,9 +1024,6 @@ pub(super) enum ActorCommand {
         selector: ModelSelector,
         reply: oneshot::Sender<Result<OverrideOutcome, RuntimeError>>,
     },
-    NotifyContextCompacted {
-        reply: oneshot::Sender<Result<(), RuntimeError>>,
-    },
     UpdateFeatures {
         features: HarnessFeatures,
         reply: oneshot::Sender<Result<(), RuntimeError>>,
@@ -1048,14 +1043,6 @@ pub(super) enum ActorCommand {
     RefreshTierBindings {
         tier_bindings: Vec<harness_types::TierBindingInfo>,
         enabled_pool: Vec<harness_types::ModelPoolItem>,
-        reply: oneshot::Sender<Result<(), RuntimeError>>,
-    },
-    ClearCapabilityDowngrade {
-        provider_id: ProviderId,
-        model_id: String,
-        reply: oneshot::Sender<Result<(), RuntimeError>>,
-    },
-    ClearAllCapabilityDowngrades {
         reply: oneshot::Sender<Result<(), RuntimeError>>,
     },
     Revert {
@@ -1088,19 +1075,7 @@ pub(super) enum ActorCommand {
         note: LedgerNoteEntry,
         reply: oneshot::Sender<Result<(), RuntimeError>>,
     },
-    UpsertHotFile {
-        file: HotFileEntry,
-        reply: oneshot::Sender<Result<(), RuntimeError>>,
-    },
     ContextSnapshot {
-        reply: oneshot::Sender<Result<ContextStateSnapshot, RuntimeError>>,
-    },
-    AssembleCurrentContext {
-        prefetched_slices: Vec<PrefetchedSlice>,
-        user_steer_notes: Vec<String>,
-        reply: oneshot::Sender<Result<AssembledContext, RuntimeError>>,
-    },
-    RestoreFromStoreEvents {
         reply: oneshot::Sender<Result<ContextStateSnapshot, RuntimeError>>,
     },
     Snapshot {

@@ -384,13 +384,6 @@ where
                 let _ = reply.send(res);
                 None
             }
-            ActorCommand::NotifyContextCompacted { reply } => {
-                self.invalidate_cache("configuration_changed");
-                self.publish_cache_status(self.active_turn.is_some());
-                self.tier_router.notify_all_context_compacted();
-                let _ = reply.send(Ok(()));
-                None
-            }
             ActorCommand::UpdateFeatures { features, reply } => {
                 if !features.enable_anti_slump {
                     self.slump_guard.reset();
@@ -498,22 +491,6 @@ where
                 let _ = reply.send(res);
                 None
             }
-            ActorCommand::ClearCapabilityDowngrade { provider_id, model_id, reply } => {
-                let result = self
-                    .tier_router
-                    .clear_capability_downgrade(&provider_id, &model_id)
-                    .map_err(|e| RuntimeError::DowngradeStoreIo(e.to_string()));
-                let _ = reply.send(result);
-                None
-            }
-            ActorCommand::ClearAllCapabilityDowngrades { reply } => {
-                let result = self
-                    .tier_router
-                    .clear_all_capability_downgrades()
-                    .map_err(|e| RuntimeError::DowngradeStoreIo(e.to_string()));
-                let _ = reply.send(result);
-                None
-            }
             ActorCommand::Revert { request, reply } => {
                 let res = self.handle_revert_command(request).await;
                 let _ = reply.send(res);
@@ -570,68 +547,8 @@ where
                 let _ = reply.send(res);
                 None
             }
-            ActorCommand::UpsertHotFile { file, reply } => {
-                let res = if let Some(engine) = self.tower_engine.as_mut() {
-                    // Merge into a copy of the list, which keeps existing pins; the live state only
-                    // changes once the entry is stored.
-                    let mut hot_files = engine.state().hot_files.clone();
-                    let merged_file = TowerEngine::merge_hot_file_entry(&mut hot_files, file);
-                    let stored = match self.store.clone() {
-                        Some(store) => {
-                            let sid = self.session_id.clone();
-                            tokio::task::spawn_blocking(move || {
-                                execute_store_upsert_hot_file(&store, &sid, &merged_file)
-                            })
-                            .await
-                            .unwrap_or_else(|err| {
-                                Err(RuntimeError::Store(format!("upsert_hot_file task failed: {err}")))
-                            })
-                            .map(|_| ())
-                        }
-                        None => Ok(()),
-                    };
-                    if stored.is_ok() {
-                        engine.state_mut().hot_files = hot_files;
-                    }
-                    stored
-                } else {
-                    Err(RuntimeError::InvalidArgument("context_config is required for upsert_hot_file".to_string()))
-                };
-                let _ = reply.send(res);
-                None
-            }
             ActorCommand::ContextSnapshot { reply } => {
                 let _ = reply.send(Ok(self.build_context_snapshot()));
-                None
-            }
-            ActorCommand::AssembleCurrentContext { prefetched_slices, user_steer_notes, reply } => {
-                let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
-                let is_first = self.completed_turns == 0;
-                let mcp_tools = self.tools.mcp_tools_schema();
-                let mcp_skills = self.tools.mcp_skills_entries();
-                if let Some(engine) = self.tower_engine.as_mut() {
-                    let assembled = engine.assemble_request_with_mcp(
-                        &self.features,
-                        &caps,
-                        &self.window_messages,
-                        &prefetched_slices,
-                        &user_steer_notes,
-                        is_first,
-                        &mcp_tools,
-                        &mcp_skills,
-                    );
-                    self.last_assembled = Some(assembled.clone());
-                    let _ = reply.send(Ok(assembled));
-                } else {
-                    let _ = reply.send(Err(RuntimeError::InvalidArgument(
-                        "context_config is required for assemble_current_context".to_string(),
-                    )));
-                }
-                None
-            }
-            ActorCommand::RestoreFromStoreEvents { reply } => {
-                let res = self.handle_restore_from_events_command().await;
-                let _ = reply.send(res);
                 None
             }
             ActorCommand::DropReadReports { reply } => {

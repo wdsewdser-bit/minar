@@ -373,7 +373,7 @@ fn handoff_strips_orphan_tool_results_and_never_starts_with_assistant_in_delegat
 // =============================================================================
 
 #[tokio::test]
-async fn epoch_prefix_invalidates_on_update_features_pin_layer3_rebuild_restore_and_squash() {
+async fn epoch_prefix_invalidates_on_update_features_pin_and_layer3_rebuild() {
     let tmp = tempfile::tempdir().unwrap();
     let ws = tmp.path().join("ws");
     std::fs::create_dir_all(&ws).unwrap();
@@ -385,23 +385,27 @@ async fn epoch_prefix_invalidates_on_update_features_pin_layer3_rebuild_restore_
     features.enable_inline_notes = true;
     let backend = Arc::new(FakeBackend::new(RequestCapabilities::native_api(300)));
     backend.push_scripts([FakeStepScript::text("step 1"), FakeStepScript::text("step 2")]);
-    let cfg = SessionActorConfig::new(sid.clone(), features.clone(), router_config("sess-prefix-inv", Tier::Med))
+    let cfg = SessionActorConfig::new(sid, features.clone(), router_config("sess-prefix-inv", Tier::Med))
         .with_store(store.clone())
         .with_workspace(wid, ws)
         .with_context_config(ContextAssemblyConfig::default().with_auto_handoff_on_force(false));
     let actor = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
 
-    // First assembly populates epoch_prefix with [INLINE_NOTES_SPEC].
-    let a1 = actor.assemble_current_context(vec![], vec![]).await.unwrap();
-    assert!(a1.system_layers[0].contains("[INLINE_NOTES_SPEC]"));
+    // The first request fills epoch_prefix with [INLINE_NOTES_SPEC].
+    let before = actor.submit_turn(TurnRequest::new("hello store")).await.unwrap();
+    assert!(backend.recorded_requests()[0].system_layers[0].contains("[INLINE_NOTES_SPEC]"));
 
     // (a) UpdateFeatures toggles enable_inline_notes -> epoch_prefix MUST invalidate immediately!
     let mut updated = features.clone();
     updated.enable_inline_notes = false;
     actor.update_features(updated.clone()).await.unwrap();
-    let a2 = actor.assemble_current_context(vec![], vec![]).await.unwrap();
-    assert!(!a2.system_layers[0].contains("[INLINE_NOTES_SPEC]"), "UpdateFeatures must invalidate cached epoch_prefix");
-    assert_ne!(a1.prefix_blob.blake3, a2.prefix_blob.blake3);
+    let after = actor.submit_turn(TurnRequest::new("hello again")).await.unwrap();
+    assert!(
+        !backend.recorded_requests()[1].system_layers[0].contains("[INLINE_NOTES_SPEC]"),
+        "UpdateFeatures must invalidate cached epoch_prefix"
+    );
+    assert!(before.prefix_blake3.is_some());
+    assert_ne!(before.prefix_blake3, after.prefix_blake3);
 
     // (b) toggle_pin when Layer 3 was not yet sealed (even if epoch_prefix was already cached)
     //     invalidates epoch_prefix and surfaces the newly pinned FileSlice in Layer 3!
@@ -447,13 +451,6 @@ async fn epoch_prefix_invalidates_on_update_features_pin_layer3_rebuild_restore_
         "rebuild_sealed_layer3 must invalidate cached epoch_prefix"
     );
     assert_ne!(d1.prefix_blob.blake3, d2.prefix_blob.blake3);
-
-    // (d) RestoreFromStoreEvents clears stale in-memory epoch_prefix.
-    actor.submit_turn(TurnRequest::new("hello store")).await.unwrap();
-    let snap = actor.restore_from_store_events().await.unwrap();
-    assert_eq!(snap.epoch_no, 1);
-    let a4 = actor.assemble_current_context(vec![], vec![]).await.unwrap();
-    assert!(!a4.system_layers[0].contains("[INLINE_NOTES_SPEC]"));
 
     actor.shutdown().await.unwrap();
 }
@@ -1385,9 +1382,10 @@ async fn in_memory_revert_and_manual_squash_invalidate_cache_keeper() {
     assert!(backend.persisted.lock().unwrap().is_some());
 
     // In-memory revert must invalidate cache_keeper and persisted cache!
+    let after_first_turn = actor.context_snapshot().await.unwrap().checkpoints[0].checkpoint_id.clone();
     actor
         .revert(ActorRevertRequest {
-            target: RevertTarget::Turn(1),
+            target: RevertTarget::Checkpoint(after_first_turn),
             mode: RevertMode::ContextOnly,
             context_revert_mode: ContextRevertMode::Truncate,
             expected_seq: None,
@@ -1414,6 +1412,10 @@ struct ImageProducingTools {
     tool_release: Arc<Notify>,
 }
 
+fn touched(path: &str, rev: &str) -> HotFileEntry {
+    HotFileEntry { path_display: path.into(), rev_short: rev.into(), last_touched_seq: 0, is_pinned: false }
+}
+
 impl ToolRunner for ImageProducingTools {
     fn execute(&self, _call_id: CallId, name: String, _: Value, _: CancellationToken) -> BoxFuture<ToolExecResult> {
         let entered = self.tool_entered.clone();
@@ -1427,11 +1429,13 @@ impl ToolRunner for ImageProducingTools {
                     width: 1024,
                     height: 768,
                 }];
-                return res;
+                return res.with_hot_files(vec![touched("src/app.rs", "r1")]);
             }
             if name == "slow_check" {
                 entered.notify_one();
                 release.notified().await;
+                return ToolExecResult::ok_readonly("ok:slow_check")
+                    .with_hot_files(vec![touched("src/cache.rs", "r2")]);
             }
             ToolExecResult::ok_readonly(format!("ok:{name}"))
         })
@@ -1457,6 +1461,7 @@ async fn active_window_kv_cache_prefix_immutable_across_tools_images_midrun_inpu
         FakeStepScript::text("turn 3 done after midrun input"),
         // Turn 4: pushes user_turns well past image_ttl_turns = 2
         FakeStepScript::text("turn 4 done"),
+        FakeStepScript::text("first turn of the next window"),
     ]);
 
     let mut features = HarnessFeatures::ultra_saver();
@@ -1482,16 +1487,8 @@ async fn active_window_kv_cache_prefix_immutable_across_tools_images_midrun_inpu
     ];
     actor.submit_turn(turn1).await.unwrap();
 
-    // Record hot file and ledger note mid-epoch — MUST NOT mutate frozen Layer 1-3 prefix!
-    actor
-        .upsert_hot_file(HotFileEntry {
-            path_display: "src/app.rs".into(),
-            rev_short: "r1".into(),
-            last_touched_seq: 1,
-            is_pinned: false,
-        })
-        .await
-        .unwrap();
+    // The tool of turn 1 touched a hot file. That and a ledger note mid-epoch MUST NOT mutate the
+    // frozen Layer 1-3 prefix!
     actor
         .record_note(LedgerNoteEntry {
             id: "note-1".into(),
@@ -1508,8 +1505,8 @@ async fn active_window_kv_cache_prefix_immutable_across_tools_images_midrun_inpu
     // Turn 2
     actor.submit_turn(TurnRequest::new("second turn")).await.unwrap();
 
-    // Turn 3 starts slow_check; while running, inject a mid-run user message with StepDispatch
-    // AND upsert another hot file.
+    // Turn 3 starts slow_check, which touches another hot file; while it runs, inject a mid-run user
+    // message with StepDispatch.
     let run3 = actor.submit_turn_channel(TurnRequest::new("third turn starts tool")).await.unwrap();
     tool_entered.notified().await;
 
@@ -1518,16 +1515,6 @@ async fn active_window_kv_cache_prefix_immutable_across_tools_images_midrun_inpu
             TurnRequest::new("mid-run queued user message that bumps user_turns").with_input_id("midrun-q1"),
             InputPolicy::Queue,
         )
-        .await
-        .unwrap();
-
-    actor
-        .upsert_hot_file(HotFileEntry {
-            path_display: "src/cache.rs".into(),
-            rev_short: "r2".into(),
-            last_touched_seq: 3,
-            is_pinned: false,
-        })
         .await
         .unwrap();
     tool_release.notify_one();
@@ -1540,6 +1527,7 @@ async fn active_window_kv_cache_prefix_immutable_across_tools_images_midrun_inpu
 
     // Turn 4 pushes turn age well beyond image_ttl_turns = 2.
     actor.submit_turn(TurnRequest::new("fourth turn")).await.unwrap();
+    assert_eq!(actor.context_snapshot().await.unwrap().tower_state.hot_files.len(), 2);
 
     let reqs = backend.recorded_requests();
     assert_eq!(reqs.len(), 6, "expected 6 model steps across 4 turns");
@@ -1601,7 +1589,8 @@ async fn active_window_kv_cache_prefix_immutable_across_tools_images_midrun_inpu
         .await
         .unwrap();
     assert_eq!(compact.epoch_no, 2);
-    let after_handoff = actor.assemble_current_context(vec![], vec![]).await.unwrap();
+    actor.submit_turn(TurnRequest::new("fifth turn")).await.unwrap();
+    let after_handoff = backend.recorded_requests().pop().unwrap();
     assert!(
         !after_handoff.messages.iter().any(|m| m.blocks.iter().any(|b| matches!(b, Block::Image { .. }))),
         "expired unpinned user image must fold at SkeletalHandoff window transition"
@@ -1679,21 +1668,20 @@ async fn configurable_handoff_thresholds_override_model_context_and_reset_withou
     )
     .unwrap();
 
-    actor.submit_turn(TurnRequest::new("turn 1")).await.unwrap();
-    let prefix_before = actor.assemble_current_context(vec![], vec![]).await.unwrap().prefix_blob;
+    let before = actor.submit_turn(TurnRequest::new("turn 1")).await.unwrap();
     let mut updated = HarnessFeatures::ultra_saver();
     updated.handoff_soft_remind_percent = Some(70);
     updated.handoff_force_percent = Some(85);
     updated.image_ttl_turns = 5;
     updated.enable_tier2_preflight = true;
     actor.update_features(updated).await.unwrap();
-    let prefix_after = actor.assemble_current_context(vec![], vec![]).await.unwrap().prefix_blob;
-    actor.submit_turn(TurnRequest::new("turn 2")).await.unwrap();
+    let after = actor.submit_turn(TurnRequest::new("turn 2")).await.unwrap();
 
     let reqs = backend.recorded_requests();
     assert_eq!(reqs.len(), 2);
+    assert!(before.prefix_blake3.is_some());
     assert_eq!(
-        prefix_before, prefix_after,
+        before.prefix_blake3, after.prefix_blake3,
         "tuning handoff thresholds, image_ttl_turns, or enable_tier2_preflight must not bust prefix_blake3"
     );
     assert_eq!(

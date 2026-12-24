@@ -75,8 +75,7 @@ pub use compaction::{
 };
 
 pub use mutations::{
-    execute_store_pin_toggle, execute_store_record_note, execute_store_upsert_hot_file, execute_store_upsert_hot_files,
-    query_tx_writes_and_preflight,
+    execute_store_pin_toggle, execute_store_record_note, execute_store_upsert_hot_files, query_tx_writes_and_preflight,
 };
 
 pub use turn_commit::persist_turn_commit;

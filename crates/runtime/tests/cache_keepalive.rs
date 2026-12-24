@@ -304,7 +304,7 @@ async fn cache_keepalive_cooldown_does_not_block_foreground_turn() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn actor_threshold_limit_reset_and_compaction() {
+async fn probes_wait_for_the_threshold_keep_to_the_limit_and_stop_after_a_model_change() {
     let b = Arc::new(Mock::new(1));
     b.fake.push_scripts((0..3).map(|_| FakeStepScript::text_with_cache_read("OK", 8000)));
     let a = spawn(b.clone());
@@ -318,7 +318,7 @@ async fn actor_threshold_limit_reset_and_compaction() {
     a.submit_turn(TurnRequest::new("real again")).await.unwrap();
     advance(&a, 245).await;
     assert_eq!(b.probes.load(Ordering::SeqCst), 2);
-    a.notify_context_compacted().await.unwrap();
+    a.update_baseline(pinned(Tier::High)).await.unwrap();
     advance(&a, 245).await;
     assert_eq!(b.probes.load(Ordering::SeqCst), 2);
     a.shutdown().await.unwrap();
@@ -380,7 +380,7 @@ async fn snapshot_and_control_remain_responsive_during_cache_probe() {
     let snapshot = tokio::time::timeout(deadline, a.snapshot()).await.unwrap().unwrap();
     assert_eq!(snapshot.completed_turns, 1);
     assert!(!tokio::time::timeout(deadline, a.cancel_active_turn()).await.unwrap().unwrap());
-    tokio::time::timeout(deadline, a.notify_context_compacted()).await.unwrap().unwrap();
+    tokio::time::timeout(deadline, a.update_baseline(pinned(Tier::High))).await.unwrap().unwrap();
     assert_eq!(b.status.lock().unwrap()["reason"], "configuration_changed");
     b.gate.notify_one();
     // Completion is polled before a snapshot when both are ready. An invalidated
@@ -396,7 +396,7 @@ async fn settings_changed_before_the_first_turn_still_build_a_baseline() {
     let b = Arc::new(Mock::new(1));
     b.fake.push_script(FakeStepScript::text_with_cache_read("OK", 0));
     let a = spawn(b.clone());
-    a.notify_context_compacted().await.unwrap();
+    a.update_baseline(pinned(Tier::High)).await.unwrap();
     a.submit_turn(TurnRequest::new("first")).await.unwrap();
     a.snapshot().await.unwrap();
     assert_ne!(b.status.lock().unwrap()["reason"], "configuration_changed");

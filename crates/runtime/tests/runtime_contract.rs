@@ -8,15 +8,17 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use harness_runtime::{
-    default_capability_downgrades_path, evaluate_idle_squash_policy, CacheInvalidationGuard, CapabilityDowngradeStore,
-    Clock, DowngradeRecord, FakeBackend, FakeStepScript, FakeToolRunner, FileCapabilityDowngradeStore,
-    IdleSquashContext, ManualClock, ModelChannelKey, RoutingMode, RuntimeError, SessionActorConfig, SessionActorHandle,
-    SessionActorState, SlumpGuard, SlumpSignal, SquashDecision, SquashSkipReason, TierRouter, TierRouterConfig,
-    ToolExecResult, TurnRequest, CACHE_INVALIDATION_WARNING_CODE, CAPABILITY_DOWNGRADE_FILE_CORRUPTED_WARNING_CODE,
-    CAPABILITY_DOWNGRADE_PERSIST_FAILED_WARNING_CODE, CAPABILITY_NAME_LOSSLESS_THINKING_SWITCH,
-    RUN_FINISHED_REASON_EMPTY_RESPONSE, RUN_FINISHED_REASON_SUCCEEDED, SLUMP_HEADER,
+    default_capability_downgrades_path, evaluate_idle_squash_policy, ActorCompactRequest, CacheInvalidationGuard,
+    CapabilityDowngradeStore, Clock, ContextAssemblyConfig, DowngradeRecord, FakeBackend, FakeStepScript,
+    FakeToolRunner, FileCapabilityDowngradeStore, IdleSquashContext, ManualClock, ModelChannelKey, RoutingMode,
+    RuntimeError, SessionActorConfig, SessionActorHandle, SessionActorState, SlumpGuard, SlumpSignal, SquashDecision,
+    SquashSkipReason, TierRouter, TierRouterConfig, ToolExecResult, TurnRequest, CACHE_INVALIDATION_WARNING_CODE,
+    CAPABILITY_DOWNGRADE_FILE_CORRUPTED_WARNING_CODE, CAPABILITY_DOWNGRADE_PERSIST_FAILED_WARNING_CODE,
+    CAPABILITY_NAME_LOSSLESS_THINKING_SWITCH, RUN_FINISHED_REASON_EMPTY_RESPONSE, RUN_FINISHED_REASON_SUCCEEDED,
+    SLUMP_HEADER,
 };
 use harness_types::events::{EphemeralNotification, PersistentEvent, PreflightCompileStatus, RunStatus};
+use harness_types::rpc::CompactMode;
 use harness_types::{
     CallId, HarnessFeatures, ModelPoolItem, ModelSelector, OverrideDuration, ProviderError, ProviderId, RejectionCode,
     RequestCapabilities, SessionId, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget,
@@ -2062,90 +2064,6 @@ fn cache_guard_expires_after_7_days_and_prunes_on_next_write() {
 }
 
 #[tokio::test]
-async fn cache_guard_manual_clear_channel_and_clear_all_restore_path_a() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let store_path = default_capability_downgrades_path(tmp.path());
-    let store = Arc::new(FileCapabilityDowngradeStore::new(&store_path));
-    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
-    let claude = ProviderId("claude".into());
-
-    // 先写入 opus 与 haiku 两条降级记录。
-    store
-        .upsert(
-            DowngradeRecord {
-                provider_id: claude.clone(),
-                model_id: "opus".into(),
-                capability_table_version: "v1".into(),
-                capability: CAPABILITY_NAME_LOSSLESS_THINKING_SWITCH.into(),
-                downgraded_at_ms: clock.now_ms(),
-                expected_cache_read: 10_000,
-                actual_cache_read: 3_000,
-            },
-            "v1",
-            clock.now_ms(),
-        )
-        .expect("seed opus");
-    store
-        .upsert(
-            DowngradeRecord {
-                provider_id: claude.clone(),
-                model_id: "haiku".into(),
-                capability_table_version: "v1".into(),
-                capability: CAPABILITY_NAME_LOSSLESS_THINKING_SWITCH.into(),
-                downgraded_at_ms: clock.now_ms(),
-                expected_cache_read: 10_000,
-                actual_cache_read: 3_000,
-            },
-            "v1",
-            clock.now_ms(),
-        )
-        .expect("seed haiku");
-
-    let (backend, mut cfg) = lossless_backend_with_opus_baseline();
-    cfg = cfg.with_downgrade_store(
-        Arc::clone(&store) as Arc<dyn CapabilityDowngradeStore>,
-        "v1",
-        Arc::clone(&clock) as Arc<dyn Clock>,
-    );
-    backend.push_script(FakeStepScript::text_with_cache_read("after clear", 10_000));
-    let actor = SessionActorHandle::spawn(cfg, backend, Arc::new(FakeToolRunner::new())).expect("spawn");
-
-    // 仅清除 claude/opus：opus 恢复路径 A，haiku 仍保持降级。
-    actor.clear_capability_downgrade(claude.clone(), "opus").await.expect("clear opus");
-
-    let t = actor
-        .submit_turn(TurnRequest::new("opus restored").with_override(ModelSelector {
-            tier: None,
-            explicit_model: None,
-            thinking: Some(ThinkingLevel::XHigh),
-            duration: OverrideDuration::Turn,
-        }))
-        .await
-        .expect("turn");
-    assert_eq!(t.override_outcomes[0].routing_mode, RoutingMode::InPlace);
-
-    let reloaded_mid = CacheInvalidationGuard::with_store(
-        "v1",
-        Arc::clone(&clock) as Arc<dyn Clock>,
-        Arc::clone(&store) as Arc<dyn CapabilityDowngradeStore>,
-    );
-    assert!(reloaded_mid.effective_lossless_thinking_switch(&claude, "opus", true));
-    assert!(!reloaded_mid.effective_lossless_thinking_switch(&claude, "haiku", true));
-
-    // 清空全部降级：haiku 也恢复。
-    actor.clear_all_capability_downgrades().await.expect("clear all");
-    let reloaded_end = CacheInvalidationGuard::with_store(
-        "v1",
-        Arc::clone(&clock) as Arc<dyn Clock>,
-        Arc::clone(&store) as Arc<dyn CapabilityDowngradeStore>,
-    );
-    assert!(reloaded_end.effective_lossless_thinking_switch(&claude, "haiku", true));
-    assert!(store.read_raw_entries().expect("raw").is_empty());
-
-    actor.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test]
 async fn cache_guard_corrupted_store_file_falls_back_gracefully_with_warning() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let store_path = default_capability_downgrades_path(tmp.path());
@@ -2806,7 +2724,7 @@ async fn cache_guard_multi_frame_usage_pinned_cross_turn_and_shadow_compaction_p
     let o3 = handle.submit_turn(TurnRequest::new("t3")).await.expect("o3");
     assert_eq!(o3.cache_downgrades.len(), 1);
 
-    // ShadowConsultAndInject 与 notify_context_compacted 不误降级
+    // Neither a compaction nor a shadow consult may be taken for a lost cache.
     let backend2 =
         Arc::new(FakeBackend::new(RequestCapabilities { lossless_thinking_switch: true, ..Default::default() }));
     backend2.push_scripts([
@@ -2821,6 +2739,7 @@ async fn cache_guard_multi_frame_usage_pinned_cross_turn_and_shadow_compaction_p
         HarnessFeatures::default(),
         test_router_config(Tier::Low),
     )
+    .with_context_config(ContextAssemblyConfig::default().with_auto_handoff_on_force(false))
     .with_estimated_window_tokens(50_000);
     let handle2 = SessionActorHandle::spawn(cfg, backend2, tools2).expect("spawn2");
 
@@ -2834,7 +2753,15 @@ async fn cache_guard_multi_frame_usage_pinned_cross_turn_and_shadow_compaction_p
         })
         .await
         .expect("pinned switch");
-    handle2.notify_context_compacted().await.expect("notify compacted");
+    let compacted = handle2
+        .compact(ActorCompactRequest {
+            mode: CompactMode::SkeletalHandoff,
+            target_checkpoint_id: None,
+            explicit_squash_requested: false,
+        })
+        .await
+        .expect("compact");
+    assert_eq!(compacted.epoch_no, 2);
     assert!(handle2
         .submit_turn(TurnRequest::new("after compact"))
         .await
@@ -3987,55 +3914,17 @@ async fn two_live_actors_share_path_and_both_initialize_read_and_write() {
     second.snapshot().await.expect("second initialized while first lives");
     first.submit_turn(TurnRequest::new("warm a")).await.expect("warm a");
     second.submit_turn(TurnRequest::new("warm b")).await.expect("warm b");
-    assert_eq!(first.submit_turn(disk_switch()).await.expect("write a").cache_downgrades.len(), 1);
-    second.clear_all_capability_downgrades().await.expect("b clears a");
-    assert_eq!(second.submit_turn(disk_switch()).await.expect("write b").cache_downgrades.len(), 1);
-    // A third live session synchronously reads B's committed downgrade.
-    assert_restart_routing(&path, RoutingMode::ShadowConsultAndInject).await;
-    first.clear_capability_downgrade(ProviderId("claude".into()), "opus").await.expect("a clears b");
     assert_restart_routing(&path, RoutingMode::InPlace).await;
+    assert_eq!(first.submit_turn(disk_switch()).await.expect("write a").cache_downgrades.len(), 1);
+    // A third live session synchronously reads the committed downgrade.
+    assert_restart_routing(&path, RoutingMode::ShadowConsultAndInject).await;
+    // The second session loaded the file before that write and records the same drop again.
+    assert_eq!(second.submit_turn(disk_switch()).await.expect("write b").cache_downgrades.len(), 1);
+    assert_eq!(FileCapabilityDowngradeStore::new(&path).read_raw_entries().expect("read").len(), 1);
+    assert_restart_routing(&path, RoutingMode::ShadowConsultAndInject).await;
     first.shutdown().await.expect("shutdown a");
     second.snapshot().await.expect("b survives a closing");
     second.shutdown().await.expect("shutdown b");
-}
-
-#[tokio::test]
-async fn synchronous_write_then_channel_or_global_clear_stays_cleared_after_restart() {
-    for all in [false, true] {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("state.json");
-        let actor = disk_actor(Arc::new(FileCapabilityDowngradeStore::new(&path)));
-        actor.submit_turn(TurnRequest::new("warm")).await.expect("warm");
-        actor.submit_turn(disk_switch()).await.expect("write");
-        if all {
-            actor.clear_all_capability_downgrades().await.expect("clear all");
-        } else {
-            actor.clear_capability_downgrade(ProviderId("claude".into()), "opus").await.expect("clear channel");
-        }
-        actor.shutdown().await.expect("shutdown");
-        let store = FileCapabilityDowngradeStore::new(&path);
-        assert!(store.read_raw_entries().expect("read").is_empty());
-        assert_restart_routing(&path, RoutingMode::InPlace).await;
-    }
-}
-
-#[tokio::test]
-async fn synchronous_clear_then_new_write_survives_restart() {
-    for all in [false, true] {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("state.json");
-        let actor = disk_actor(Arc::new(FileCapabilityDowngradeStore::new(&path)));
-        actor.submit_turn(TurnRequest::new("warm")).await.expect("warm");
-        if all {
-            actor.clear_all_capability_downgrades().await.expect("clear all");
-        } else {
-            actor.clear_capability_downgrade(ProviderId("claude".into()), "opus").await.expect("clear channel");
-        }
-        actor.submit_turn(disk_switch()).await.expect("write");
-        actor.shutdown().await.expect("shutdown");
-        assert_eq!(FileCapabilityDowngradeStore::new(&path).read_raw_entries().expect("read").len(), 1);
-        assert_restart_routing(&path, RoutingMode::ShadowConsultAndInject).await;
-    }
 }
 
 #[tokio::test]

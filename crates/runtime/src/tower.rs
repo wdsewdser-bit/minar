@@ -1189,12 +1189,6 @@ impl TowerEngine {
         }
     }
 
-    /// 新增或更新热文件工作集条目（按 path_display 幂等更新，保留已有 is_pinned）。
-    /// Insert or update a hot file workset entry by path_display, preserving existing Pin.
-    pub fn upsert_hot_file(&mut self, file: HotFileEntry) {
-        let _ = Self::merge_hot_file_entry(&mut self.state.hot_files, file);
-    }
-
     /// 重新构建并锁定当前 epoch 的 Layer 3 抽骨文本（在 Pin 变更或回退后调用）。
     /// Rebuild and lock Layer 3 skeletal tower text for the current state.
     pub fn rebuild_sealed_layer3(&mut self, features: &HarnessFeatures, window_messages: &[Message]) -> SkeletalTower {

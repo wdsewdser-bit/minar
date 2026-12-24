@@ -19,7 +19,6 @@ pub(super) fn now_unix_ms() -> i64 {
 pub enum RevertTarget {
     Checkpoint(CheckpointId),
     Seq(u64),
-    Turn(u64),
 }
 
 /// 对话回退时对目标点之后历史的处理方式 / Context handling mode on context/both revert.

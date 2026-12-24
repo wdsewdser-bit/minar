@@ -124,18 +124,6 @@ pub trait CapabilityDowngradeStore: Send + Sync + 'static {
 
     /// 写入或更新一条降级记录，并在写入时顺带清除过期或版本不匹配的条目。
     fn upsert(&self, record: DowngradeRecord, current_table_version: &str, now_ms: i64) -> std::io::Result<()>;
-
-    /// 手动清除指定 `(provider_id, model_id)` 的降级记录（并清理过期/旧版本条目）。
-    fn clear_channel(
-        &self,
-        provider_id: &ProviderId,
-        model_id: &str,
-        current_table_version: &str,
-        now_ms: i64,
-    ) -> std::io::Result<()>;
-
-    /// 手动清除全部降级记录 / Manually clear all persisted downgrade entries.
-    fn clear_all(&self) -> std::io::Result<()>;
 }
 
 /// 测试用写入前故障注入钩子（在写入临时文件后、原子 `rename` 之前调用）。
@@ -470,38 +458,6 @@ impl CapabilityDowngradeStore for FileCapabilityDowngradeStore {
 
         self.write_atomic_locked(&CapabilityDowngradeFile { schema_version: 1, entries: next_entries })
     }
-
-    fn clear_channel(
-        &self,
-        provider_id: &ProviderId,
-        model_id: &str,
-        current_table_version: &str,
-        now_ms: i64,
-    ) -> std::io::Result<()> {
-        let _guard = self.io_lock.lock().expect("store io_lock");
-        let _file_lock = self.acquire_process_lock()?;
-        if !self.path.exists() {
-            return Ok(());
-        }
-        let existing = self.read_existing_strict_locked()?;
-        let next_entries: Vec<DowngradeRecord> = existing
-            .into_iter()
-            .filter(|rec| {
-                rec.is_valid_for(current_table_version, now_ms)
-                    && !(rec.provider_id == *provider_id && rec.model_id == model_id)
-            })
-            .collect();
-        self.write_atomic_locked(&CapabilityDowngradeFile { schema_version: 1, entries: next_entries })
-    }
-
-    fn clear_all(&self) -> std::io::Result<()> {
-        let _guard = self.io_lock.lock().expect("store io_lock");
-        let _file_lock = self.acquire_process_lock()?;
-        if !self.path.exists() {
-            return Ok(());
-        }
-        self.write_atomic_locked(&CapabilityDowngradeFile::default())
-    }
 }
 
 /// 待核验的同模型原位切思考记录 / Pending post-switch cache read verification.
@@ -687,17 +643,6 @@ impl CacheInvalidationGuard {
         }
     }
 
-    /// 在发生 `Rewind-Squash` 或 `Skeletal Handoff` 等上下文压缩后调用，重置基线并清除挂起核验，
-    /// 避免窗口变小造成 `cache_read` 下跌误判。
-    /// Reset cached baseline and pending check after context compaction (`Rewind-Squash` / `Skeletal Handoff`).
-    pub fn on_context_compacted(&mut self, provider_id: &ProviderId, model_id: &str) {
-        let key = ModelChannelKey::new(provider_id.clone(), model_id);
-        self.last_cache_read.remove(&key);
-        if self.pending_check.as_ref().is_some_and(|p| p.key == key) {
-            self.pending_check = None;
-        }
-    }
-
     /// 在整个会话发生上下文折叠后重置全部模型基线 / Reset all cache baselines after session compaction.
     pub fn on_all_context_compacted(&mut self) {
         self.last_cache_read.clear();
@@ -719,41 +664,6 @@ impl CacheInvalidationGuard {
         self.downgraded =
             load_result.entries.into_iter().map(|r| ModelChannelKey::new(r.provider_id, r.model_id)).collect();
         self.startup_warnings = load_result.warnings;
-    }
-
-    /// 仅更新内存降级集合并返回同步清理凭据。
-    pub fn clear_channel_in_memory(
-        &mut self,
-        provider_id: &ProviderId,
-        model_id: &str,
-    ) -> Option<(Arc<dyn CapabilityDowngradeStore>, String, i64)> {
-        let key = ModelChannelKey::new(provider_id.clone(), model_id);
-        self.downgraded.remove(&key);
-        self.store.as_ref().map(|s| (Arc::clone(s), self.capability_table_version.clone(), self.clock.now_ms()))
-    }
-
-    /// 仅清空内存降级集合并返回同步清理句柄。
-    pub fn clear_all_in_memory(&mut self) -> Option<Arc<dyn CapabilityDowngradeStore>> {
-        self.downgraded.clear();
-        self.store.as_ref().map(Arc::clone)
-    }
-
-    /// 手动清除指定 `(provider_id, model_id)` 的降级标记并同步更新持久化存储。
-    /// Manually clear downgrade state for `(provider_id, model_id)` in memory and store.
-    pub fn clear_channel(&mut self, provider_id: &ProviderId, model_id: &str) -> std::io::Result<()> {
-        if let Some((store, version, now_ms)) = self.clear_channel_in_memory(provider_id, model_id) {
-            store.clear_channel(provider_id, model_id, &version, now_ms)?;
-        }
-        Ok(())
-    }
-
-    /// 手动清除全部降级标记并同步清空持久化存储。
-    /// Manually clear all downgrade entries in memory and store.
-    pub fn clear_all(&mut self) -> std::io::Result<()> {
-        if let Some(store) = self.clear_all_in_memory() {
-            store.clear_all()?;
-        }
-        Ok(())
     }
 
     /// 当发生「同模型、仅改思考强度」的原位切换时调用（默认按临时切换 `is_temporary = true` 挂起）。
@@ -881,55 +791,32 @@ impl CacheInvalidationGuard {
 #[cfg(test)]
 mod path_lock_tests {
     use super::*;
-    use crate::{FakeBackend, FakeToolRunner, SessionActorConfig, SessionActorHandle, TierRouterConfig};
-    use harness_types::{
-        HarnessFeatures, RequestCapabilities, SessionId, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget,
-    };
 
-    fn actor(path: &Path) -> SessionActorHandle {
-        let session_id = SessionId("path-lock-cycle".into());
-        let config = TierRouterConfig {
-            session_id: session_id.clone(),
-            baseline_tier: Tier::Low,
-            tier_bindings: vec![TierBindingInfo {
-                tier: Tier::Low,
-                primary: TierBindingTarget {
-                    provider_id: ProviderId("test".into()),
-                    model_id: "model".into(),
-                    default_thinking: ThinkingLevel::Off,
-                },
-                fallback: None,
-            }],
-            enabled_pool: Vec::new(),
-        };
-        SessionActorHandle::spawn(
-            SessionActorConfig::new(session_id, HarnessFeatures::default(), config).with_downgrade_store(
-                Arc::new(FileCapabilityDowngradeStore::new(path)),
-                "v1",
-                Arc::new(ManualClock::new(0)),
-            ),
-            Arc::new(FakeBackend::new(RequestCapabilities::default())),
-            Arc::new(FakeToolRunner::new()),
-        )
-        .expect("spawn")
+    fn downgrade(model_id: &str) -> DowngradeRecord {
+        DowngradeRecord {
+            provider_id: ProviderId("test".into()),
+            model_id: model_id.into(),
+            capability_table_version: "v1".into(),
+            capability: CAPABILITY_NAME_LOSSLESS_THINKING_SWITCH.into(),
+            downgraded_at_ms: 0,
+            expected_cache_read: 10_000,
+            actual_cache_read: 1_000,
+        }
     }
 
-    #[tokio::test]
-    async fn alternating_same_path_actors_reuse_one_lock_and_registry_returns_to_empty() {
+    #[test]
+    fn alternating_same_path_stores_reuse_one_lock_and_registry_returns_to_empty() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("state.json");
         let key = path_lock_key(&path);
-        let mut a = actor(&path);
+        let mut a = FileCapabilityDowngradeStore::new(&path);
         for _ in 0..32 {
-            let b = actor(&path);
-            b.snapshot().await.expect("b initializes while a lives");
-            a.clear_all_capability_downgrades().await.expect("a write");
-            b.clear_all_capability_downgrades().await.expect("b write");
-            a.shutdown().await.expect("close a");
+            let b = FileCapabilityDowngradeStore::new(&path);
+            a.upsert(downgrade("a"), "v1", 0).expect("a write");
+            b.upsert(downgrade("b"), "v1", 0).expect("b write");
             drop(a);
-            let c = actor(&path);
-            c.snapshot().await.expect("c initializes while b lives");
-            b.shutdown().await.expect("close b");
+            let c = FileCapabilityDowngradeStore::new(&path);
+            assert_eq!(c.load("v1", 0).entries.len(), 2, "c reads both records while b lives");
             drop(b);
             let locks = PATH_LOCKS.get().expect("registry").lock().expect("locks");
             let entry = locks.get(&key).expect("one active path entry");
@@ -937,11 +824,10 @@ mod path_lock_tests {
             drop(locks);
             a = c;
         }
-        a.shutdown().await.expect("final close");
         drop(a);
         assert!(
             !PATH_LOCKS.get().expect("registry").lock().expect("locks").contains_key(&key),
-            "no per-path entry remains after all actors exit"
+            "no per-path entry remains after the last store is gone"
         );
     }
 

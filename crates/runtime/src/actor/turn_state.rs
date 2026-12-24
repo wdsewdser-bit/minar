@@ -481,10 +481,7 @@ pub(super) fn reply_error_to_command(cmd: ActorCommand, error: RuntimeError) {
         ActorCommand::SetEffort { reply, .. } | ActorCommand::UpdateBaseline { reply, .. } => {
             let _ = reply.send(Err(error));
         }
-        ActorCommand::ClearCapabilityDowngrade { reply, .. }
-        | ActorCommand::ClearAllCapabilityDowngrades { reply }
-        | ActorCommand::NotifyContextCompacted { reply }
-        | ActorCommand::UpdateFeatures { reply, .. } => {
+        ActorCommand::UpdateFeatures { reply, .. } => {
             let _ = reply.send(Err(error));
         }
         ActorCommand::CancelActiveTurn { reply }
@@ -510,13 +507,10 @@ pub(super) fn reply_error_to_command(cmd: ActorCommand, error: RuntimeError) {
         ActorCommand::BridgeHandoff { reply, .. } => {
             let _ = reply.send(Err(error));
         }
-        ActorCommand::RecordNote { reply, .. } | ActorCommand::UpsertHotFile { reply, .. } => {
+        ActorCommand::RecordNote { reply, .. } => {
             let _ = reply.send(Err(error));
         }
-        ActorCommand::ContextSnapshot { reply } | ActorCommand::RestoreFromStoreEvents { reply } => {
-            let _ = reply.send(Err(error));
-        }
-        ActorCommand::AssembleCurrentContext { reply, .. } => {
+        ActorCommand::ContextSnapshot { reply } => {
             let _ = reply.send(Err(error));
         }
         ActorCommand::Snapshot { reply } => {
