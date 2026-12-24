@@ -3,16 +3,9 @@ import { Dialog } from "../../components/ui.tsx";
 import { errorText } from "../../lib/errors.ts";
 import { formatTime } from "../../lib/format/time.ts";
 import type { HarnessRpcClient } from "../../rpc/client.ts";
+import type { ReceiptAttempt, RunReceipt } from "../../rpc/wire.ts";
 import { RunDiagnostics } from "./RunDiagnostics.tsx";
-import {
-  RECEIPT_TOKEN_FIELDS,
-  type ReceiptAttempt,
-  type RunReceipt,
-  readRunReceipt,
-  receiptBillingProfile,
-  receiptTokens,
-  runElapsedMs,
-} from "./receipt.ts";
+import { RECEIPT_TOKEN_FIELDS, readRunReceipt, receiptBillingProfile, receiptTokens, runElapsedMs } from "./receipt.ts";
 import "./run-receipt.css";
 
 const STATUS = { complete: "完整记录", partial: "部分记录", unknown: "未知" } as const;

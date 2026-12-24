@@ -5,12 +5,10 @@ import test from "node:test";
 import { runActivity } from "../../src/features/runs/runStatus.ts";
 import { buildChildSessionView, mergeChildEvents } from "../../src/features/subagents/childView.ts";
 import { mergeSubagentItems } from "../../src/features/subagents/subagentPoll.ts";
-import {
-  getSessionTimelineProjection,
-  orderMessagesByRun,
-  turnFlow,
-  turnQuotaByRun,
-} from "../../src/features/timeline/turns.ts";
+import { orderMessagesByRun } from "../../src/features/timeline/messageOrder.ts";
+import { getSessionTimelineProjection } from "../../src/features/timeline/projection.ts";
+import { turnFlow } from "../../src/features/timeline/turnFlow.ts";
+import { turnQuotaByRun } from "../../src/features/timeline/turnQuota.ts";
 import { reduceState } from "../../src/state/reducer.ts";
 import { backendNotices, createInitialState, runPhaseLabel } from "../../src/state/selectors.ts";
 import type { DurableEvent } from "../../src/types.ts";

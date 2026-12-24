@@ -30,7 +30,3 @@ export function splitSubagents(items: readonly SubagentItem[]): { running: Subag
   for (const item of items) (item.state === "running" ? running : finished).push(item);
   return { running, finished };
 }
-
-export function asStr(v: unknown): string | undefined {
-  return typeof v === "string" && v.length > 0 ? v : undefined;
-}

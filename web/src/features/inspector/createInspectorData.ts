@@ -1,16 +1,16 @@
 import { createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
 import { createBusy } from "../../lib/busy.ts";
 import { createPoll } from "../../lib/poll.ts";
-import type { Can } from "../../rpc/can.ts";
-import { readError } from "../../rpc/can.ts";
+import { type Can, readError } from "../../rpc/can.ts";
 import type { HarnessRpcClient } from "../../rpc/client.ts";
 import type { RpcArgs } from "../../rpc/methods.ts";
 import type { SafeRpc } from "../../rpc/safeRpc.ts";
+import type { DaemonRecord, JobRecord } from "../../rpc/wire.ts";
 import type { DurableEvent, SessionView } from "../../types.ts";
 import { extractDiffFilesFromEvents } from "./diffFiles.ts";
 import { jobsFromEvents } from "./jobs.ts";
 import type { NoteDraft } from "./LedgerTab.tsx";
-import type { DaemonRecord, DiffFileSummary, JobRecord, WorkbenchTab } from "./types.ts";
+import type { DiffFileSummary, WorkbenchTab } from "./types.ts";
 
 const DAEMON_FEEDBACK = { start: "已启动", stop: "已停止", restart: "已重启" };
 

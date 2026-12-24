@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { turnFlow, windowSwitchDetail } from "../../src/features/timeline/turns.ts";
+import { turnFlow, windowSwitchDetail } from "../../src/features/timeline/turnFlow.ts";
 import type { DurableEvent } from "../../src/types.ts";
 
 const ev = (seq: number, type: string, data: Record<string, unknown>) =>

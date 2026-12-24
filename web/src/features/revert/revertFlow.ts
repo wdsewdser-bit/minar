@@ -1,3 +1,4 @@
+import type { RevertReply } from "../../rpc/wire.ts";
 import type { DurableEvent, RevertMode } from "../../types.ts";
 
 /**
@@ -18,18 +19,6 @@ export function undoableRevert(events: DurableEvent[]): boolean {
     );
   }
   return false;
-}
-
-/** session.revert 的回包里与文件恢复有关的部分 / The file-restore part of a session.revert reply. */
-export interface RevertReply {
-  file_report?: {
-    restored_paths?: string[];
-    conflicts?: Array<{ path_display?: string }>;
-    unrestored_paths?: string[];
-    partial_io_error?: string | null;
-    all_restored?: boolean;
-  } | null;
-  rejection?: { reason?: string; message?: string } | null;
 }
 
 /**

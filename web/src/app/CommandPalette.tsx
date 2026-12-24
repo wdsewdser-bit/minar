@@ -1,8 +1,8 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { Backdrop } from "../components/Backdrop.tsx";
 import { Icon } from "../components/ui.tsx";
-import type { CommandPaletteItem } from "../features/inspector/types.ts";
 import { registerModal } from "../lib/modalStack.ts";
+import type { CommandPaletteItem } from "./commands.ts";
 
 export function CommandPalette(props: { items: CommandPaletteItem[]; onClose: () => void }) {
   const [query, setQuery] = createSignal("");

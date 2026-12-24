@@ -2,10 +2,10 @@ import { createSignal } from "solid-js";
 import { errorText } from "../../lib/errors.ts";
 import { createPoll } from "../../lib/poll.ts";
 import { fetchAuthSession, type HarnessRpcClient, logoutSession, pairConsume } from "../../rpc/client.ts";
+import type { DeviceRow, PairInfo } from "../../rpc/wire.ts";
 import type { AuthSessionInfo } from "../../types.ts";
-import type { SettingsSection } from "../settings/settingsIndex.ts";
 import { AuthGeneration, requireCookie } from "./authGeneration.ts";
-import { type DeviceRow, isLanEntry, normalizePairCode, type PairInfo, PHONE_PAIR_SCOPES } from "./pairing.ts";
+import { isLanEntry, normalizePairCode, PHONE_PAIR_SCOPES } from "./pairing.ts";
 
 const LOGIN_RETRY_MS = 5000;
 
@@ -13,7 +13,7 @@ export function useAuth(opts: {
   client: HarnessRpcClient;
   connectAndBootstrap: () => Promise<void>;
   resetBootstrap: () => void;
-  openSettings: (section?: SettingsSection) => void;
+  openDevices: () => void;
   setSettingsDirty: (dirty: boolean) => void;
   setActionFeedback: (msg: string) => void;
 }) {
@@ -63,7 +63,7 @@ export function useAuth(opts: {
       await pairConsume(codeOrKey, label, "", local);
       opts.resetBootstrap();
       opts.client.disconnect();
-      if (local) opts.openSettings("devices");
+      if (local) opts.openDevices();
       setPairCode("");
       if (window.location.hash.startsWith("#p=")) {
         window.history.replaceState(null, "", window.location.pathname);

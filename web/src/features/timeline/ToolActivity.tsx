@@ -11,10 +11,10 @@ import { toolDisplayName, toolVerb } from "../../lib/toolNames.ts";
 import { visibleClock } from "../../lib/visibility.ts";
 import type { DurableEvent, SubagentItem } from "../../types.ts";
 import { ChatImageThumbs, chatImagePreviewOn } from "../attachments/ChatImagePreview.tsx";
+import { prefetchReasonLabel } from "./prefetch.ts";
 import { subagentEventState } from "./toolCalls.ts";
 import { formatToolDisplay, formatToolOutput } from "./toolOutput.ts";
 import { timelineMark } from "./toolTimeline.ts";
-import { prefetchReasonLabel } from "./turns.ts";
 
 type Rec = Record<string, unknown>;
 export const ChildSessionOpener = createContext<(id: string) => void>();

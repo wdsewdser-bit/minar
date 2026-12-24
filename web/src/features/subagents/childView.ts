@@ -1,7 +1,7 @@
 import { compareSeq } from "../../lib/seq.ts";
+import { asStr } from "../../lib/text.ts";
 import { createFoldCache, foldEvents } from "../../state/foldEvents.ts";
 import type { ChildNote, DurableEvent, LatestReport } from "../../types.ts";
-import { asStr } from "./subagents.ts";
 
 export function restartChildPollOnDispatch(
   event: DurableEvent,

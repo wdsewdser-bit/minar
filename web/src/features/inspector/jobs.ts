@@ -1,6 +1,6 @@
+import type { JobRecord } from "../../rpc/wire.ts";
 import { backgroundJobsFromEvents } from "../../state/reducer.ts";
 import type { DurableEvent } from "../../types.ts";
-import type { JobRecord } from "./types.ts";
 
 export const isActiveJob = (job: Pick<JobRecord, "state">) => job.state === "running" || job.state === "queued";
 

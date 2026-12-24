@@ -10,7 +10,7 @@ import {
   restartChildPollOnDispatch,
 } from "../../src/features/subagents/childView.ts";
 import { mergeSubagentItems } from "../../src/features/subagents/subagentPoll.ts";
-import { turnFlow } from "../../src/features/timeline/turns.ts";
+import { turnFlow } from "../../src/features/timeline/turnFlow.ts";
 import { stateLabel } from "../../src/lib/labels.ts";
 import type { DurableEvent, SubagentItem } from "../../src/types.ts";
 import { ssrServer } from "../helpers/viteServer.ts";

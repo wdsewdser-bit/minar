@@ -1,5 +1,4 @@
 import { createEffect, createMemo, createSignal, onCleanup, onMount, untrack } from "solid-js";
-import type { InboxSession } from "../features/approvals/approvals.ts";
 import { createApprovalBadge } from "../features/approvals/createApprovalBadge.ts";
 import { setChatImagePreviewOn } from "../features/attachments/ChatImagePreview.tsx";
 import { useAuth } from "../features/auth/createAuth.ts";
@@ -15,7 +14,7 @@ import { useSessionCrud } from "../features/sessions/createSessionCrud.ts";
 import type { SessionFilter } from "../features/sessions/sessionFilter.ts";
 import { makeDecisionWarmer } from "../features/settings/cards/decision.ts";
 import { useSubagentSync } from "../features/subagents/createSubagentSync.ts";
-import { getSessionTimelineProjection } from "../features/timeline/turns.ts";
+import { getSessionTimelineProjection } from "../features/timeline/projection.ts";
 import { type InputWithdrawal, withdrawInput } from "../features/timeline/withdrawInput.ts";
 import { useUsagePolling } from "../features/usage/createUsagePolling.ts";
 import { latestChatGptFast, selectExpiringQuotaWindow } from "../features/usage/usage.ts";
@@ -24,6 +23,7 @@ import { applyTheme, inspectorOpenPref, inspectorTabPref } from "../lib/prefs.ts
 import { visibleTimer } from "../lib/visibility.ts";
 import { createCan } from "../rpc/can.ts";
 import { createSafeRpc } from "../rpc/safeRpc.ts";
+import type { InboxSession } from "../rpc/wire.ts";
 import { backgroundJobsFromEvents } from "../state/reducer.ts";
 import { SessionRevisions } from "../state/revisions.ts";
 import { createAppStore, createLogMemo, isMethodUnsupported, partitionSessions } from "../state/store.ts";
@@ -152,7 +152,7 @@ export function createApp() {
     client,
     connectAndBootstrap,
     resetBootstrap: forgetBootstrap,
-    openSettings,
+    openDevices: () => openSettings("devices"),
     setSettingsDirty,
     setActionFeedback,
   });

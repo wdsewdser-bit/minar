@@ -2,7 +2,10 @@ import { For, Show } from "solid-js";
 import { LoadError } from "../../../components/LoadError.tsx";
 import { SettingsCard, SettingsRow } from "../../../components/SettingsCard.tsx";
 import { Icon, Select } from "../../../components/ui.tsx";
+import type { createFieldDrafts } from "../../../lib/fieldDrafts.ts";
 import { TIER_LABELS } from "../../../lib/labels.ts";
+import type { ProviderStatus } from "../../../rpc/wire.ts";
+import { setUltraRoleTier } from "../../../state/features.ts";
 import type {
   ModelListResponse,
   ModelPoolItem,
@@ -12,11 +15,9 @@ import type {
   UltraDefaultTiers,
 } from "../../../types.ts";
 import { ModelChoice, thinkingLabel } from "../../models/ModelChoice.tsx";
-import type { ProviderStatus } from "../../providers/providerStatus.ts";
 import type { createKeepaliveDraft } from "../cards/CacheKeepaliveCard.tsx";
-import { setUltraRoleTier, TIER_ORDER, ULTRA_ROLES } from "../features.ts";
+import { TIER_ORDER, ULTRA_ROLES } from "../featureMeta.ts";
 import { ModelPoolDropdown } from "../ModelPool.tsx";
-import type { createFieldDrafts } from "../settingsDraft.ts";
 
 export interface ModelsSectionProps {
   tiers: TierBindingInfo[];

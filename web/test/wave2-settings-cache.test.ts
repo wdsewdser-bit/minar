@@ -1,17 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { displayAutomationName } from "../src/features/automations/automationName.ts";
-import {
-  detectPreset,
-  FEATURE_FLAGS_META,
-  normalizeFeatures,
-  PRESET_FEATURES,
-  validateHandoffThresholds,
-} from "../src/features/settings/features.ts";
+import { FEATURE_FLAGS_META } from "../src/features/settings/featureMeta.ts";
 import { featurePatch } from "../src/features/settings/settingsSave.ts";
-import { normalizeSystemHealth, type SystemHealthResponse } from "../src/features/usage/systemHealth.ts";
+import { normalizeSystemHealth } from "../src/features/usage/systemHealth.ts";
 import { resolvePromptCacheState } from "../src/features/usage/usage.ts";
 import { formatBytes } from "../src/lib/format/bytes.ts";
+import type { SystemHealthResponse } from "../src/rpc/wire.ts";
+import { detectPreset, normalizeFeatures, PRESET_FEATURES, validateHandoffThresholds } from "../src/state/features.ts";
 import type { DurableEvent, SessionView } from "../src/types.ts";
 import { htmlOf } from "./helpers/html.ts";
 import { ssrServer } from "./helpers/viteServer.ts";

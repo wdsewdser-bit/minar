@@ -1,28 +1,3 @@
-import type { ApprovalInboxSnapshot } from "../features/approvals/approvals.ts";
-import type { DeviceRow, PairInfo } from "../features/auth/pairing.ts";
-import type { HistorySearchResult } from "../features/history/searchQuery.ts";
-import type {
-  AutomationDeleteResponse,
-  AutomationInput,
-  AutomationListResponse,
-  AutomationRunResponse,
-  AutomationSaveResponse,
-  DaemonControlResponse,
-  DaemonListResponse,
-  JobCancelResponse,
-  JobListResponse,
-  LedgerUpdateResponse,
-  SessionForkResponse,
-} from "../features/inspector/types.ts";
-import type { EvidenceAddress } from "../features/ledger/ledgerEvidence.ts";
-import type { ProviderStatus } from "../features/providers/providerStatus.ts";
-import type { RevertReply } from "../features/revert/revertFlow.ts";
-import type { RunReceipt } from "../features/runs/receipt.ts";
-import type { DecisionSettings } from "../features/settings/cards/decision.ts";
-import type { McpConfig, McpStateResponse } from "../features/settings/cards/mcp.ts";
-import type { ProviderSave } from "../features/settings/settingsSave.ts";
-import type { CacheKeepaliveConfig } from "../features/usage/cacheKeepalive.ts";
-import type { SystemHealthResponse } from "../features/usage/systemHealth.ts";
 import type {
   ClaudeChannel,
   DurableEvent,
@@ -44,6 +19,33 @@ import type {
   UsageResult,
 } from "../types.ts";
 import type { SessionDirectory } from "./history.ts";
+import type {
+  ApprovalInboxSnapshot,
+  AutomationDeleteResponse,
+  AutomationInput,
+  AutomationListResponse,
+  AutomationRunResponse,
+  AutomationSaveResponse,
+  CacheKeepaliveConfig,
+  DaemonControlResponse,
+  DaemonListResponse,
+  DecisionSettings,
+  DeviceRow,
+  EvidenceAddress,
+  HistorySearchResult,
+  JobCancelResponse,
+  JobListResponse,
+  LedgerUpdateResponse,
+  McpConfig,
+  McpStateResponse,
+  PairInfo,
+  ProviderSave,
+  ProviderStatus,
+  RevertReply,
+  RunReceipt,
+  SessionForkResponse,
+  SystemHealthResponse,
+} from "./wire.ts";
 
 /** A long text is read in parts. */
 export interface TextChunk {

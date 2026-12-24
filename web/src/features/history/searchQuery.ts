@@ -1,26 +1,8 @@
 import type { HarnessRpcClient } from "../../rpc/client.ts";
 import type { TextChunk } from "../../rpc/methods.ts";
+import type { HistorySearchHit, HistorySearchResult } from "../../rpc/wire.ts";
 
 type HistoryClient = Pick<HarnessRpcClient, "call">;
-
-export interface HistorySearchHit {
-  message_id: string;
-  seq: string;
-  role: "user" | "assistant";
-  at_ms: number;
-  snippet: string;
-  match_start: number;
-  match_end: number;
-  /** The message was folded by a context action; this is not the session's archive flag. */
-  archived: boolean;
-}
-
-export interface HistorySearchResult {
-  hits: HistorySearchHit[];
-  next_cursor: string | null;
-  through_seq: string;
-  skipped_messages: number;
-}
 
 export function historyQuery(raw: string): string | undefined {
   const query = raw.trim();
@@ -110,7 +92,9 @@ export interface HistoryTarget {
   title: string;
   cursor?: string;
 }
+
 export type ScopedHit = HistorySearchHit & { target: HistoryTarget };
+
 /**
  * No global query on the server. A user-selected cross-session search walks
  * the visible directory round-robin: one request at a time, bounded per click.

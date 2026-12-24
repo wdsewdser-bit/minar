@@ -1,14 +1,13 @@
 import { For, Show } from "solid-js";
 import { SettingsCard } from "../../../components/SettingsCard.tsx";
+import type { createFieldDrafts } from "../../../lib/fieldDrafts.ts";
+import type { ProviderSave, ProviderStatus } from "../../../rpc/wire.ts";
 import type { ProviderDeleteResult } from "../../../types.ts";
 import type { AccountAction, AccountCardProps } from "../../providers/AccountPool.tsx";
 import { AgyLogin } from "../../providers/AgyLogin.tsx";
 import { ChatGptLogin } from "../../providers/ChatGptLogin.tsx";
 import { ProvidersSection } from "../../providers/Providers.tsx";
-import type { ProviderStatus } from "../../providers/providerStatus.ts";
 import { ClaudeChannelSettings, type createChannelDraft } from "../cards/ClaudeChannelCard.tsx";
-import type { createFieldDrafts } from "../settingsDraft.ts";
-import type { ProviderSave } from "../settingsSave.ts";
 
 export function ProvidersSettingsSection(props: {
   providers: ProviderStatus[];

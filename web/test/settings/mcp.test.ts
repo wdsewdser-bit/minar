@@ -3,13 +3,13 @@ import test from "node:test";
 import {
   ANODE_DEFAULT_SERVER,
   formatMcpStatusText,
-  type McpConfig,
   parseArgsText,
   parseCommaList,
   parseEnvJson,
   toggleMcpServer,
   validateMcpServerName,
 } from "../../src/features/settings/cards/mcp.ts";
+import type { McpConfig } from "../../src/rpc/wire.ts";
 
 test("anode default config is disabled and matches integration spec", () => {
   assert.equal(ANODE_DEFAULT_SERVER.enabled, false);

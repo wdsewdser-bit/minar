@@ -4,8 +4,8 @@ import { errorText } from "../../lib/errors.ts";
 import { formatTime } from "../../lib/format/time.ts";
 import type { HarnessRpcClient } from "../../rpc/client.ts";
 import type { TextChunk } from "../../rpc/methods.ts";
+import type { HistorySearchHit } from "../../rpc/wire.ts";
 import {
-  type HistorySearchHit,
   type HistoryTarget,
   historyHitText,
   historyQuery,

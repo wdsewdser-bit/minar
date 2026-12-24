@@ -1,4 +1,3 @@
-import { detectPreset, normalizeFeatures } from "../features/settings/features.ts";
 import { compareSeq, laterSeq } from "../lib/seq.ts";
 import type { AssembledBaseline } from "../rpc/client.ts";
 import type {
@@ -20,6 +19,7 @@ import type {
   TimelineMessage,
   WorkspaceInfo,
 } from "../types.ts";
+import { detectPreset, normalizeFeatures } from "./features.ts";
 import { nextLiveBlock } from "./liveBlocks.ts";
 import {
   blockerSummary,

@@ -1,8 +1,8 @@
 import { createSignal } from "solid-js";
 import { render } from "solid-js/web";
-import { buildTierSetParams, normalizeFeatures } from "../../src/features/settings/features.ts";
 import { Settings } from "../../src/features/settings/Settings.tsx";
 import type { SettingsSection } from "../../src/features/settings/settingsIndex.ts";
+import { buildTierSetParams, normalizeFeatures } from "../../src/state/features.ts";
 import "../../src/styles/base.css";
 
 // The settings page against a server that only records what it is asked to save.

@@ -1,53 +1,6 @@
 import { errorText } from "../../../lib/errors.ts";
 import { omitKey } from "../../../lib/record.ts";
-
-export interface McpServerConfig {
-  enabled: boolean;
-  command: string;
-  args: string[];
-  env: Record<string, string>;
-  cwd?: string;
-  timeout_secs: number;
-  allowed_tools: string[];
-  blocked_tools: string[];
-}
-
-export interface McpConfig {
-  servers: Record<string, McpServerConfig>;
-}
-
-export type McpConnectionState = "disabled" | "connecting" | "connected" | "disconnected" | "error";
-
-export interface McpServerStatus {
-  name: string;
-  enabled: boolean;
-  state: McpConnectionState;
-  error?: string;
-  tool_count: number;
-  tools: string[];
-  instructions?: string;
-  pid?: number;
-}
-
-export interface McpToolInfo {
-  server: string;
-  name: string;
-  qualified_name: string;
-  description: string;
-  read_only_hint?: boolean;
-  destructive_hint?: boolean;
-}
-
-export interface McpRuntimeState {
-  servers: McpServerStatus[];
-  catalog_fingerprint: string;
-  tools: McpToolInfo[];
-}
-
-export interface McpStateResponse {
-  config: McpConfig;
-  runtime: McpRuntimeState;
-}
+import type { McpConfig, McpServerConfig, McpServerStatus } from "../../../rpc/wire.ts";
 
 export const ANODE_DEFAULT_SERVER: McpServerConfig = {
   enabled: false,

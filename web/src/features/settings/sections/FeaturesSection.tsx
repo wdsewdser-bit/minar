@@ -4,16 +4,10 @@ import { NumberField } from "../../../components/NumberField.tsx";
 import { SettingsCard, SettingsRow } from "../../../components/SettingsCard.tsx";
 import { Select, Toggle } from "../../../components/ui.tsx";
 import { parseContextWindowInput, parseOutputLimitInput } from "../../../lib/format/tokens.ts";
+import { detectPreset, validateHandoffThresholds } from "../../../state/features.ts";
 import type { FeaturePreset, HarnessFeatures } from "../../../types.ts";
 import { CacheKeepaliveSettings, type createKeepaliveDraft } from "../cards/CacheKeepaliveCard.tsx";
-import {
-  detectPreset,
-  FEATURE_CATEGORIES,
-  FEATURE_FLAGS_META,
-  type FeatureCategory,
-  type FeatureFlagMeta,
-  validateHandoffThresholds,
-} from "../features.ts";
+import { FEATURE_CATEGORIES, FEATURE_FLAGS_META, type FeatureCategory, type FeatureFlagMeta } from "../featureMeta.ts";
 import { showsFlag, showsRow } from "../settingsIndex.ts";
 
 export type SessionExperimentFlags = {

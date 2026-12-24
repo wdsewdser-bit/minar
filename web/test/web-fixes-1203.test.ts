@@ -4,11 +4,11 @@ import { acquireSendSlot, isSendSlotActive, releaseSendSlot } from "../src/featu
 import {
   ANODE_DEFAULT_SERVER,
   isMcpDraftDirty,
-  type McpConfig,
   validateAndBuildMcpConfig,
 } from "../src/features/settings/cards/mcp.ts";
 import { buildChildSessionView } from "../src/features/subagents/childView.ts";
 import { trapFocusTarget } from "../src/lib/focusTrap.ts";
+import type { McpConfig } from "../src/rpc/wire.ts";
 import { createInitialState, reduceState } from "../src/state/reducer.ts";
 import type { DurableEvent } from "../src/types.ts";
 

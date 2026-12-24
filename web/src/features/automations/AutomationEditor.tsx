@@ -1,9 +1,8 @@
 import { createSignal, type JSX, Show } from "solid-js";
 import { Select } from "../../components/ui.tsx";
+import type { AutomationInput, AutomationRecord, AutomationSchedule, ProviderStatus } from "../../rpc/wire.ts";
 import type { ModelPoolItem, ThinkingLevel, TierBindingTarget } from "../../types.ts";
-import type { AutomationInput, AutomationRecord, AutomationSchedule } from "../inspector/types.ts";
 import { ModelChoice } from "../models/ModelChoice.tsx";
-import type { ProviderStatus } from "../providers/providerStatus.ts";
 import { displayAutomationName } from "./automationName.ts";
 import type { Automations } from "./createAutomations.ts";
 

@@ -1,6 +1,5 @@
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
-import { type ProviderStatus, providerAvailability } from "../features/providers/providerStatus.ts";
-import type { DecisionSettings } from "../features/settings/cards/decision.ts";
+import { providerAvailability } from "../features/providers/providerStatus.ts";
 import { adjustTimelineScroll } from "../features/timeline/followScroll.ts";
 import { revealNearSlots } from "../features/timeline/Messages.tsx";
 import { visibleTimer } from "../lib/visibility.ts";
@@ -11,6 +10,7 @@ import {
   refreshProviderCatalog,
 } from "../rpc/client.ts";
 import type { SafeRpc } from "../rpc/safeRpc.ts";
+import type { DecisionSettings, ProviderStatus } from "../rpc/wire.ts";
 import type { StateAction } from "../state/store.ts";
 import type { AppState, SessionView, Tier, UltraDefaultTiers } from "../types.ts";
 

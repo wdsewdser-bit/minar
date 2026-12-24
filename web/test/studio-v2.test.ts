@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { jobsFromEvents } from "../src/features/inspector/jobs.ts";
-import { FEATURE_FLAGS_META } from "../src/features/settings/features.ts";
-import { orderMessagesByRun } from "../src/features/timeline/turns.ts";
+import { FEATURE_FLAGS_META } from "../src/features/settings/featureMeta.ts";
+import { orderMessagesByRun } from "../src/features/timeline/messageOrder.ts";
 import {
   HarnessRpcClient,
   interruptTurn,

@@ -1,5 +1,5 @@
+import type { CacheKeepaliveConfig } from "../../rpc/wire.ts";
 import {
-  type CacheKeepaliveConfig,
   formatDurationLabel,
   parseDurationInput,
   parseKeepaliveCountInput,

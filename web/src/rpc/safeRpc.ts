@@ -1,7 +1,6 @@
-import type { StateAction } from "../state/reducer.ts";
 import { RpcError, rpcErrorText } from "./client.ts";
 
-export function createSafeRpc(dispatch: (action: StateAction) => void) {
+export function createSafeRpc(dispatch: (action: { type: "notice.push"; message: string }) => void) {
   async function safeRpc<T>(fn: () => Promise<T>): Promise<{ ok: true; value: T } | { ok: false }> {
     try {
       const value = await fn();

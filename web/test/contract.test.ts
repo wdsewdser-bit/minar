@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { undoableRevert } from "../src/features/revert/revertFlow.ts";
-import { applyPreset, buildTierSetParams, detectPreset, updateTierBinding } from "../src/features/settings/features.ts";
-import { getSessionTimelineProjection, turnFlow } from "../src/features/timeline/turns.ts";
+import { getSessionTimelineProjection } from "../src/features/timeline/projection.ts";
+import { turnFlow } from "../src/features/timeline/turnFlow.ts";
 import { randomUuid } from "../src/lib/uuid.ts";
 import {
   BaselineAssembler,
@@ -12,6 +12,7 @@ import {
   RPC_SUBPROTOCOL,
   RpcError,
 } from "../src/rpc/client.ts";
+import { applyPreset, buildTierSetParams, detectPreset, updateTierBinding } from "../src/state/features.ts";
 import { backendNotices, backgroundJobsFromEvents, createInitialState, reduceState } from "../src/state/reducer.ts";
 import type { DurableEvent, InitializeResult } from "../src/types.ts";
 

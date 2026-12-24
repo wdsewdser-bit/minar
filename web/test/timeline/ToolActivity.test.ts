@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToString } from "solid-js/web";
-import { getSessionTimelineProjection } from "../../src/features/timeline/turns.ts";
+import { getSessionTimelineProjection } from "../../src/features/timeline/projection.ts";
 import type { DurableEvent } from "../../src/types.ts";
 import { visibleText } from "../helpers/html.ts";
 import { ssrServer } from "../helpers/viteServer.ts";

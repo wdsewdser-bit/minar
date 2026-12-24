@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { type ProviderStatus, restoreThinking } from "../../src/features/providers/providerStatus.ts";
+import { restoreThinking } from "../../src/features/providers/providerStatus.ts";
+import type { ProviderStatus } from "../../src/rpc/wire.ts";
 
 const provider = {
   kind: "chatgpt",

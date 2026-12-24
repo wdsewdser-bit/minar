@@ -14,7 +14,7 @@ import {
 const { load, nodes } = await mountServer();
 const { createSignal } = await load("solid-js");
 const { ModelPoolDropdown } = await load("/src/features/settings/ModelPool.tsx");
-const { createFieldDrafts } = await load("/src/features/settings/settingsDraft.ts");
+const { createFieldDrafts } = await load("/src/lib/fieldDrafts.ts");
 
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
 const rows = (root: MountedNode) => findAll(root, (node) => String(node.props.class).startsWith("pool-item"));

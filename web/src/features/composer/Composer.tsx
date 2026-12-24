@@ -3,6 +3,7 @@ import { Choices } from "../../components/Choices.tsx";
 import { Icon, Popover, Select } from "../../components/ui.tsx";
 import { formatCountdown, formatTime } from "../../lib/format/time.ts";
 import { formatTokens } from "../../lib/format/tokens.ts";
+import type { DecisionSettings, ProviderStatus } from "../../rpc/wire.ts";
 import type {
   AutoTierSelection,
   ContextUsage,
@@ -16,9 +17,8 @@ import type {
 } from "../../types.ts";
 import { pasteHandling } from "../attachments/attachments.ts";
 import { ModelChoice, thinkingLabel } from "../models/ModelChoice.tsx";
-import type { ProviderStatus } from "../providers/providerStatus.ts";
-import type { DecisionSettings } from "../settings/cards/decision.ts";
-import { contextRingInfo, formatTurnUsage, type SessionWindow, windowLabel } from "../timeline/turns.ts";
+import { contextRingInfo, type SessionWindow, windowLabel } from "../usage/contextUsage.ts";
+import { formatTurnUsage } from "../usage/turnUsage.ts";
 import type { ExpiringQuotaWindow } from "../usage/usage.ts";
 
 export const POLICY_OPTIONS: Array<[string, string, string]> = [

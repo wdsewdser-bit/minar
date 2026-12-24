@@ -13,7 +13,7 @@ import {
 } from "../helpers/mountNodes.ts";
 
 const { load, nodes } = await mountServer();
-const { createFieldDrafts } = await load("/src/features/settings/settingsDraft.ts");
+const { createFieldDrafts } = await load("/src/lib/fieldDrafts.ts");
 const { authorizationUrl } = await load("/src/features/providers/AccountPool.tsx");
 
 const cooling = Date.UTC(2030, 0, 2, 3, 4);

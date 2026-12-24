@@ -1,4 +1,3 @@
-import { PRESET_FEATURES } from "../features/settings/features.ts";
 import { compareSeq } from "../lib/seq.ts";
 import type { NewSession } from "../rpc/methods.ts";
 import type {
@@ -11,6 +10,7 @@ import type {
   Tier,
   UsageResult,
 } from "../types.ts";
+import { PRESET_FEATURES } from "./features.ts";
 import { createFoldCache, foldEvents } from "./foldEvents.ts";
 
 // Only transient banners are bounded; never evict durable notification turns or approvals.

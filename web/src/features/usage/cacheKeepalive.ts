@@ -1,21 +1,6 @@
 import { formatTime } from "../../lib/format/time.ts";
+import type { CacheKeepaliveConfig } from "../../rpc/wire.ts";
 import type { CacheKeepaliveStatus, DurableEvent } from "../../types.ts";
-
-export interface CacheKeepaliveConfig {
-  enabled: boolean;
-  max_idle_keepalives: number;
-  subagent_max_idle_keepalives: number;
-  min_prefix_tokens: number;
-  max_consecutive_failures: number;
-  max_rate_limit_percent: number;
-  keepalive_interval_secs?: number | null;
-  providers: Record<string, number>;
-  models: Record<string, Record<string, number>>;
-  provider_keepalive_intervals?: Record<string, number>;
-  model_keepalive_intervals?: Record<string, Record<string, number>>;
-  provider_max_idle_keepalives: Record<string, number>;
-  model_max_idle_keepalives: Record<string, Record<string, number>>;
-}
 
 // Only replay changes relative to the loaded form. Unedited provider/model keys
 // may have changed in another settings client since the draft was opened.

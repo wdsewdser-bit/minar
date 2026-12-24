@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PRESET_FEATURES, setUltraRoleTier, TIER_ORDER, ULTRA_ROLES } from "../../src/features/settings/features.ts";
+import { TIER_ORDER, ULTRA_ROLES } from "../../src/features/settings/featureMeta.ts";
+import { PRESET_FEATURES, setUltraRoleTier } from "../../src/state/features.ts";
 import { buildCreateSessionParams } from "../../src/state/reducer.ts";
 import type { Tier, TierBindingInfo, UltraDefaultTiers } from "../../src/types.ts";
 import { htmlOf } from "../helpers/html.ts";

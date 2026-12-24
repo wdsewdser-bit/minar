@@ -12,6 +12,7 @@ import {
   sendComposerDraft,
 } from "../../rpc/client.ts";
 import type { SafeRpc } from "../../rpc/safeRpc.ts";
+import type { ProviderStatus } from "../../rpc/wire.ts";
 import type { SessionRevisions } from "../../state/revisions.ts";
 import type { StateAction } from "../../state/store.ts";
 import type {
@@ -24,7 +25,7 @@ import type {
 } from "../../types.ts";
 import { createAttachmentDrafts } from "../attachments/AttachmentPicker.tsx";
 import { visionNotice } from "../attachments/attachments.ts";
-import { modelVisionSupport, type ProviderStatus, providerAvailability } from "../providers/providerStatus.ts";
+import { modelVisionSupport, providerAvailability } from "../providers/providerStatus.ts";
 import type { SentMark } from "../runs/runStatus.ts";
 import { CONTINUE_TEXT } from "../runs/truncation.ts";
 import type { ComposerDrafts, SubmittedDraft } from "./composerDrafts.ts";

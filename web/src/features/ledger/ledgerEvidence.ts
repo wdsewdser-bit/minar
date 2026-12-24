@@ -1,7 +1,7 @@
 import { formatTime } from "../../lib/format/time.ts";
+import type { EvidenceAddress } from "../../rpc/wire.ts";
 import type { LedgerRecord } from "./ledgerView.ts";
 
-export type EvidenceAddress = { session_id: string; note_id: string; seq: string };
 export type ReadEvidence = (address: EvidenceAddress) => Promise<unknown>;
 
 function decimal(value: unknown): string | undefined {

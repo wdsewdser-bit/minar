@@ -8,7 +8,7 @@ import {
   parseModelExtraBody,
   providerPayload,
   validateProviderDraft,
-} from "../../src/features/settings/settingsSave.ts";
+} from "../../src/features/providers/providerDraft.ts";
 
 const base = {
   id: "or",

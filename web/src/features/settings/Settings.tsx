@@ -13,6 +13,7 @@ import { confirmDialog } from "../../components/ConfirmDialog.tsx";
 import { SettingsCard, SettingsRow } from "../../components/SettingsCard.tsx";
 import { Icon } from "../../components/ui.tsx";
 import { errorText } from "../../lib/errors.ts";
+import { createFieldDrafts, type SaveItem } from "../../lib/fieldDrafts.ts";
 import { parseContextWindowInput, parseOutputLimitInput, tokenInput } from "../../lib/format/tokens.ts";
 import { TIER_LABELS } from "../../lib/labels.ts";
 import {
@@ -26,6 +27,21 @@ import {
   showTimePref,
   themePref,
 } from "../../lib/prefs.ts";
+import type {
+  CacheKeepaliveConfig,
+  DecisionSettings as DecisionConfig,
+  McpConfig,
+  McpStateResponse,
+  ProviderSave,
+  ProviderStatus,
+} from "../../rpc/wire.ts";
+import {
+  buildTierSetParams,
+  detectPreset,
+  normalizeFeatures,
+  updateTierBinding,
+  validateHandoffThresholds,
+} from "../../state/features.ts";
 import { isMethodUnsupported } from "../../state/store.ts";
 import type {
   ClaudeChannel,
@@ -44,27 +60,14 @@ import type { DevicesProps } from "../auth/Devices.tsx";
 import { AutomationsCard } from "../automations/AutomationList.tsx";
 import type { Automations } from "../automations/createAutomations.ts";
 import type { AccountAction, AccountCardProps } from "../providers/AccountPool.tsx";
-import type { ProviderStatus } from "../providers/providerStatus.ts";
-import type { CacheKeepaliveConfig } from "../usage/cacheKeepalive.ts";
 import type { SystemHealthInfo } from "../usage/systemHealth.ts";
 import { createKeepaliveDraft } from "./cards/CacheKeepaliveCard.tsx";
 import { createChannelDraft } from "./cards/ClaudeChannelCard.tsx";
 import { DecisionSection } from "./cards/DecisionCard.tsx";
-import { changedDecisionLabels, type DecisionSettings as DecisionConfig, decisionPatch } from "./cards/decision.ts";
+import { changedDecisionLabels, decisionPatch } from "./cards/decision.ts";
 import { createMcpDraft } from "./cards/McpCard.tsx";
-import type { McpConfig, McpStateResponse } from "./cards/mcp.ts";
 import { createQuotaDraft, QuotaAutomationSettings } from "./cards/QuotaAutomationCard.tsx";
-import {
-  buildTierSetParams,
-  detectPreset,
-  FEATURE_FLAGS_META,
-  normalizeFeatures,
-  PRESET_META,
-  TIER_ORDER,
-  ULTRA_ROLES,
-  updateTierBinding,
-  validateHandoffThresholds,
-} from "./features.ts";
+import { FEATURE_FLAGS_META, PRESET_META, TIER_ORDER, ULTRA_ROLES } from "./featureMeta.ts";
 import { SettingsNav } from "./SettingsNav.tsx";
 import { AppearanceSection, type AppearanceState } from "./sections/AppearanceSection.tsx";
 import { DevicesSection } from "./sections/DevicesSection.tsx";
@@ -73,13 +76,10 @@ import { McpSettingsSection } from "./sections/McpSection.tsx";
 import { ModelsSection } from "./sections/ModelsSection.tsx";
 import { PresetsSection } from "./sections/PresetsSection.tsx";
 import { ProvidersSettingsSection } from "./sections/ProvidersSection.tsx";
-import { createFieldDrafts } from "./settingsDraft.ts";
 import { SETTINGS_SECTIONS, type SettingsSection, searchSettings } from "./settingsIndex.ts";
 import {
   featureSaveRequest,
-  type ProviderSave,
   runSaveItems,
-  type SaveItem,
   type SaveResult,
   sameBinding,
   saveSetting,

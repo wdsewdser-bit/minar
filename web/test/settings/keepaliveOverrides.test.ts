@@ -6,7 +6,7 @@ import {
   overrideOf,
   overridePlaceholder,
 } from "../../src/features/settings/keepaliveOverrides.ts";
-import type { CacheKeepaliveConfig } from "../../src/features/usage/cacheKeepalive.ts";
+import type { CacheKeepaliveConfig } from "../../src/rpc/wire.ts";
 
 const config: CacheKeepaliveConfig = {
   enabled: true,

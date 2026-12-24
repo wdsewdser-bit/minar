@@ -1,4 +1,4 @@
-import { FEATURE_FLAGS_META, type FeatureFlagMeta } from "./features.ts";
+import { FEATURE_FLAGS_META, type FeatureFlagMeta } from "./featureMeta.ts";
 
 export type SettingsSection =
   "features" | "tiers" | "decision" | "providers" | "mcp" | "devices" | "appearance" | "advanced";
