@@ -2,6 +2,7 @@
 use super::*;
 use harness_providers::tool_activity::ToolActivity;
 use harness_runtime::rollover::ROLLOVER_PAUSE_PREFIX;
+use std::time::Instant;
 
 /// 子会话账本里每个任务的最新状态，只列未结束的 / Latest state per child ledger task, unfinished ones only.
 fn unfinished_tasks(store: &Store, child_id: &str) -> String {
@@ -97,32 +98,67 @@ pub(in crate::runtime_bridge) struct Execution {
     meter: Option<ChildUsageMeter>,
 }
 
+/// Interim counts grow with every token, and one row update per second is enough to show them.
+const INTERIM_USAGE_INTERVAL: Duration = Duration::from_secs(1);
+
 struct ChildUsageMeter {
     store: Store,
     parent: String,
     job: Option<String>,
     identity: Value,
     started_at: i64,
+    interim_stored: Mutex<Option<Instant>>,
 }
 
 impl ChildUsageMeter {
-    fn checkpoint(&self, state: &SubagentPartialState) {
+    fn new(store: Store, parent: String, job: Option<String>, identity: Value, started_at: i64) -> Self {
+        Self { store, parent, job, identity, started_at, interim_stored: Mutex::new(None) }
+    }
+
+    fn interim_due(&self, now: Instant) -> bool {
+        let mut stored = self.interim_stored.lock().unwrap_or_else(|e| e.into_inner());
+        let due = stored.is_none_or(|at| now.saturating_duration_since(at) >= INTERIM_USAGE_INTERVAL);
+        if due {
+            *stored = Some(now);
+        }
+        due
+    }
+
+    /// Queue the running total without waiting for its commit. The store queue is FIFO:
+    /// the final receipt is written later and still wins.
+    fn checkpoint(&self, usage: Option<TokenUsage>, actual_model: Option<String>) {
         let mut payload = self.identity.clone();
-        payload["usage"] = json!(state.total_usage());
-        payload["actual_model"] = json!(state.actual_model);
+        payload["usage"] = json!(usage);
+        payload["actual_model"] = json!(actual_model);
         let now = auth::now_ms();
         payload["duration_ms"] = json!(now.saturating_sub(self.started_at));
         let parent = self.parent.clone();
         let job = self.job.clone();
-        if let Err(error) = self.store.write_with(move |tx, _| {
-            if let Some(job) = job {
-                let live = tx.execute("UPDATE job SET spec_json=json_set(spec_json,'$.usage_request_key',?2) WHERE id=?1 AND state='running'",
-                    (&job, payload["usage_request_key"].as_str()))?;
-                if live == 0 { return Ok(()); }
-            }
-            harness_store::metering::project_subagent_usage_in_tx(tx, &parent, &payload, now, None)
-        }) {
-            eprintln!("child usage checkpoint failed for {}: {error}", self.identity["usage_request_key"]);
+        let key = self.identity["usage_request_key"].clone();
+        let report =
+            move |error: harness_store::StoreError| eprintln!("child usage checkpoint failed for {key}: {error}");
+        let failed = report.clone();
+        let queued = self.store.enqueue_stream_write(
+            move |tx| {
+                if let Some(job) = &job {
+                    let live = tx.execute(
+                        "UPDATE job SET spec_json=json_set(spec_json,'$.usage_request_key',?2) WHERE id=?1 AND state='running'",
+                        (job, payload["usage_request_key"].as_str()),
+                    )?;
+                    if live == 0 {
+                        return Ok(());
+                    }
+                }
+                harness_store::metering::project_subagent_usage_in_tx(tx, &parent, &payload, now, None)
+            },
+            move |result| {
+                if let Err(error) = result {
+                    failed(error);
+                }
+            },
+        );
+        if let Err(error) = queued {
+            report(error);
         }
     }
 }
@@ -169,6 +205,7 @@ impl Execution {
         }
         self.activity.touch();
         let mut partial = self.partial.lock().expect("partial");
+        let mut store_usage = false;
         match event {
             ModelEvent::TextDelta { text } => partial.push_delta(text),
             ModelEvent::NativeItemCaptured { item } if item.kind == "actual_model" => {
@@ -183,22 +220,28 @@ impl Execution {
             ModelEvent::RequestCacheUsage { cache_read_tokens, cache_write_tokens } if self.claude.is_some() => {
                 registry.child_cache_request_usage(id, *cache_read_tokens, *cache_write_tokens);
             }
-            ModelEvent::PartialUsage { usage } if self.meter.is_some() => {
+            ModelEvent::PartialUsage { usage } => {
                 if let Some(meter) = &self.meter {
                     partial.step_usage = Some((usage.clone(), true));
-                    meter.checkpoint(&partial);
+                    store_usage = meter.interim_due(Instant::now());
                 }
             }
             ModelEvent::Usage { usage } => {
                 registry.child_cache_usage(id, usage);
-                if let Some(meter) = &self.meter {
+                if self.meter.is_some() {
                     partial.step_usage = Some((usage.clone(), false));
-                    meter.checkpoint(&partial);
+                    store_usage = true;
                 } else {
                     partial.add_usage(usage.clone());
                 }
             }
             _ => {}
+        }
+        if let Some(meter) = self.meter.as_ref().filter(|_| store_usage) {
+            let (usage, actual_model) = (partial.total_usage(), partial.actual_model.clone());
+            // Tools, the timeout and a hot switch need this state while the queue may be full.
+            drop(partial);
+            meter.checkpoint(usage, actual_model);
         }
     }
 
@@ -337,13 +380,15 @@ impl SessionToolRunner {
         }
         // Native residents can also span several real requests per resume;
         // reuse the same live snapshot and final overwrite as the Claude path.
-        let meter = (is_claude || dispatch.team_kind==Some(TeamKind::Resident)).then(|| ChildUsageMeter {
-            store: self.store.clone(),
-            parent: self.session_id.clone(),
-            job: job.as_ref().map(|job| job.id.clone()),
-            identity: json!({"call_id":dispatch.call_id,"usage_request_key":dispatch.usage_request_key,
-                "trigger":dispatch.trigger,"tier":dispatch.tier,"provider":dispatch.provider_id,"model":dispatch.model_id}),
-            started_at: auth::now_ms(),
+        let meter = (is_claude || dispatch.team_kind == Some(TeamKind::Resident)).then(|| {
+            ChildUsageMeter::new(
+                self.store.clone(),
+                self.session_id.clone(),
+                job.as_ref().map(|job| job.id.clone()),
+                json!({"call_id":dispatch.call_id,"usage_request_key":dispatch.usage_request_key,
+                    "trigger":dispatch.trigger,"tier":dispatch.tier,"provider":dispatch.provider_id,"model":dispatch.model_id}),
+                auth::now_ms(),
+            )
         });
         let prep = if dispatch.insert_row {
             sessions::insert_api_child_session(
@@ -1288,9 +1333,9 @@ impl RuntimeService {
             claude:is_claude.then(||ClaudeChild {team:r.team_job.is_some(),team_resume:r.team_resume,max_rollovers:r.settings.max_rollovers,
                 fork_catalog:r.fork_catalog.as_ref().map(|(id,tools)|crate::agy_mcp::PinnedBridgeCatalog { id:id.clone(),tools:tools.clone().into()}),
                 readonly:r.settings.readonly,parent_browser_enabled:r.parent_browser_enabled}),
-            meter:is_claude.then(||ChildUsageMeter {store:self.store.clone(),parent:saved.parent_id.clone(),job:saved.job.as_ref().map(|(id,_)|id.clone()),
-                identity:json!({"call_id":t.call_id,"usage_request_key":t.usage_request_key,"trigger":t.trigger,"tier":t.resolved_tier,
-                    "provider":t.resolved_provider,"model":t.resolved_model}),started_at:saved.started_at}),
+            meter:is_claude.then(||ChildUsageMeter::new(self.store.clone(),saved.parent_id.clone(),saved.job.as_ref().map(|(id,_)|id.clone()),
+                json!({"call_id":t.call_id,"usage_request_key":t.usage_request_key,"trigger":t.trigger,"tier":t.resolved_tier,
+                    "provider":t.resolved_provider,"model":t.resolved_model}),saved.started_at)),
             partial:Mutex::new(saved.partial.clone()),..Execution::default()});
         let ctx =
             reconstruct_session_context_from_events(&self.store, &SessionId::new(id)).map_err(|e| e.to_string())?;
@@ -1572,5 +1617,90 @@ mod hot_child_tests {
             [],|r|Ok((r.get(0)?,r.get(1)?)))?)).unwrap();
         assert_eq!(state, "failed");
         assert_eq!(reports, 1);
+    }
+}
+
+#[cfg(test)]
+mod execution_tests {
+    use super::*;
+    use crate::runtime_bridge::w11_review_tests::Fixture;
+    use std::sync::mpsc;
+
+    fn metered(f: &Fixture, parent: &str) -> Execution {
+        let identity = json!({"call_id":"call","usage_request_key":"call","trigger":"manual","tier":"low",
+            "provider":"test","model":"one"});
+        let meter = ChildUsageMeter::new(f.service.store.clone(), parent.into(), None, identity, auth::now_ms());
+        Execution { meter: Some(meter), ..Execution::default() }
+    }
+
+    fn output(tokens: u64) -> TokenUsage {
+        TokenUsage { output_tokens: tokens, ..Default::default() }
+    }
+
+    #[harness_fixture_test::test]
+    async fn a_child_keeps_streaming_while_another_write_holds_the_store() {
+        let f = Fixture::new();
+        let parent = f.create();
+        let execution = metered(&f, &parent);
+        let (release, held) = mpsc::channel::<()>();
+        let (entered, ready) = mpsc::channel();
+        let store = f.service.store.clone();
+        let writer = std::thread::spawn(move || {
+            store.write_with(move |_, _| {
+                entered.send(()).unwrap();
+                let _ = held.recv();
+                Ok(())
+            })
+        });
+        ready.recv().unwrap();
+        let (done, observed) = mpsc::channel();
+        let registry = f.service.registry.clone();
+        let child = std::thread::spawn(move || {
+            execution.observe("child", &registry, &ModelEvent::PartialUsage { usage: output(7) });
+            execution.observe("child", &registry, &ModelEvent::Usage { usage: output(9) });
+            done.send(()).unwrap();
+        });
+        let returned = observed.recv_timeout(Duration::from_secs(5)).is_ok();
+        drop(release);
+        writer.join().unwrap().unwrap();
+        child.join().unwrap();
+        assert!(returned, "a usage event waited for the other write");
+        f.service.store.flush_stream_parts().unwrap();
+        assert_eq!(stored_output(&f), 9);
+    }
+
+    #[harness_fixture_test::test]
+    async fn interim_usage_needs_few_commits_and_the_final_count_is_stored() {
+        let f = Fixture::new();
+        let parent = f.create();
+        let execution = metered(&f, &parent);
+        let before = f.service.store.write_generation();
+        for tokens in 1..=50 {
+            execution.observe("child", &f.service.registry, &ModelEvent::PartialUsage { usage: output(tokens) });
+        }
+        execution.observe("child", &f.service.registry, &ModelEvent::Usage { usage: output(60) });
+        f.service.store.flush_stream_parts().unwrap();
+        let commits = f.service.store.write_generation() - before;
+        assert!(commits <= 5, "{commits} commits for one request");
+        assert_eq!(stored_output(&f), 60);
+    }
+
+    #[harness_fixture_test::test]
+    async fn interim_usage_is_stored_once_per_second() {
+        let f = Fixture::new();
+        let parent = f.create();
+        let meter = metered(&f, &parent).meter.unwrap();
+        let start = Instant::now();
+        let due_after = |ms| meter.interim_due(start + Duration::from_millis(ms));
+        assert_eq!([0, 1, 999, 1000, 1001, 2500].map(due_after), [true, false, false, true, false, true]);
+    }
+
+    fn stored_output(f: &Fixture) -> i64 {
+        f.service
+            .store
+            .read_with(
+                |c| Ok(c.query_row("SELECT output_total FROM usage WHERE request_key='call'", [], |r| r.get(0))?),
+            )
+            .unwrap()
     }
 }
