@@ -11,14 +11,13 @@ fn is_job_notification_message(msg: &Message) -> bool {
         && msg.native_items.iter().any(|item| item.backend == "harness" && item.kind == "job_notification")
 }
 
-/// 骨架历史只留能渲染进塔的消息。工具原始输出没有骨架，永远不会被淘汰，却会让之后每回合的快照都再存一份。
 /// Keep only what the tower can render: raw tool output has no skeleton, so nothing would ever
 /// evict it and every later snapshot would store it again.
 pub(super) fn stays_in_skeletal_history(msg: &Message) -> bool {
     msg.is_pinned || has_skeleton(msg)
 }
 
-pub(super) fn is_active_turn_trigger(msg: &Message) -> bool {
+fn is_active_turn_trigger(msg: &Message) -> bool {
     msg.is_real_user_input()
         || is_job_notification_message(msg)
         || (msg.role == Role::User
@@ -26,12 +25,11 @@ pub(super) fn is_active_turn_trigger(msg: &Message) -> bool {
             && msg.blocks.iter().any(|b| matches!(b, Block::Text { .. } | Block::Image { .. })))
 }
 
-/// 回合中途换窗保留的触发请求上的说明：请求已在前面窗口处理过，防止模型把它当新请求重做。
 /// Note on a turn trigger kept across an in-turn rollover so the model resumes instead of restarting.
 pub(crate) const RESUMED_TURN_TRIGGER_NOTE: &str = "[Harness 换窗说明] 上面是本回合开始时的请求，不是新消息。前面的窗口已经处理过它并执行了若干步骤（已执行步骤见上下文中的「已执行」列表，最后一步及其结果在下方）。不要从头重做、不要重读已读过的文件，从最后一步之后接着做。";
 
 /// Annotate the kept turn trigger when earlier steps of the same turn were dropped from the window.
-pub(super) fn mark_resumed_turn_trigger(source: &[Message], retained: &mut [Message]) {
+fn mark_resumed_turn_trigger(source: &[Message], retained: &mut [Message]) {
     let kept: BTreeSet<&str> = retained.iter().map(|m| m.id.0.as_str()).collect();
     // Only the current turn's trigger; an older kept (pinned) request was answered in its own turn.
     let Some(t_idx) = source.iter().rposition(is_active_turn_trigger) else {
@@ -55,131 +53,131 @@ pub(super) fn mark_resumed_turn_trigger(source: &[Message], retained: &mut [Mess
     }
 }
 
-/// Close retained indices over `call_id` pairs, strip any still-unmatched ToolUse/ToolResult blocks,
-/// and ensure the retained window never begins with `Role::Assistant` or `Role::Tool`.
-pub(super) fn finalize_handoff_retained(source: &[Message], mut keep: Vec<bool>) -> Vec<Message> {
-    if source.is_empty() || !keep.iter().any(|&k| k) {
-        return Vec::new();
+/// What an API conversation goes on with after a handoff: the message that started the active turn (the user's, a job
+/// notification or a synthetic continuation) and the last tool exchange of that turn. Never an old question that was
+/// already answered, a tool result without its call, or an assistant message first.
+pub(super) fn retain_for_api(window: &[Message]) -> Vec<Message> {
+    let mut keep = vec![false; window.len()];
+    let last_user = |from: usize| window[from..].iter().rposition(|m| m.role == Role::User).map(|idx| from + idx);
+    let trigger = window.iter().rposition(is_active_turn_trigger).or_else(|| last_user(0));
+    if let Some(trigger) = trigger {
+        keep[trigger] = true;
+    }
+    let from = trigger.unwrap_or(0);
+    if !keep_last_tool_exchange(window, from, &mut keep) {
+        // No tool has run yet, but notes for the model may have arrived behind the trigger.
+        if let Some(note) = last_user(from).filter(|&note| Some(note) != trigger) {
+            keep[note..].fill(true);
+        }
+    }
+    finish_retained(window, keep)
+}
+
+/// What a delegation session goes on with: every pinned brief and the last tool exchange.
+pub(super) fn retain_for_delegation(history: &[Message]) -> Vec<Message> {
+    let mut keep: Vec<bool> = history.iter().map(|msg| msg.is_pinned).collect();
+    keep_last_tool_exchange(history, 0, &mut keep);
+    finish_retained(history, keep)
+}
+
+/// Keeps the last tool result behind `from` with the results of the same parallel batch and everything after it.
+fn keep_last_tool_exchange(messages: &[Message], from: usize, keep: &mut [bool]) -> bool {
+    let Some(last) = messages[from..].iter().rposition(|m| m.role == Role::Tool) else {
+        return false;
+    };
+    let mut first = from + last;
+    while first > from && messages[first - 1].role == Role::Tool {
+        first -= 1;
+    }
+    keep[first..].fill(true);
+    true
+}
+
+/// Turns a choice of messages into a valid start of a window: a tool call and its result stay together or go together,
+/// and the first message is a user message.
+fn finish_retained(source: &[Message], mut keep: Vec<bool>) -> Vec<Message> {
+    let matched = keep_tool_partners(source, &mut keep);
+    let needs_user = |msg: &Message| matches!(msg.role, Role::Assistant | Role::Tool);
+    if let Some(first) = keep.iter().position(|&kept| kept).filter(|&first| needs_user(&source[first])) {
+        let before = &source[..first];
+        let user = before
+            .iter()
+            .rposition(is_active_turn_trigger)
+            .or_else(|| before.iter().rposition(|m| m.role == Role::User));
+        if let Some(user) = user {
+            keep[user] = true;
+        }
     }
 
-    // Fixed-point closure on call_id across source messages so paired ToolUse/ToolResult travel together.
+    let mut retained: Vec<Message> = source
+        .iter()
+        .zip(&keep)
+        .filter(|(_, kept)| **kept)
+        .filter_map(|(msg, _)| without_unmatched_calls(msg, &matched))
+        .collect();
+    // Providers refuse a window that starts with the assistant.
+    if let Some(first) = retained.first().filter(|first| needs_user(first)) {
+        retained.insert(0, continuation_anchor(first.seq.saturating_sub(1)));
+    }
+    mark_resumed_turn_trigger(source, &mut retained);
+    retained
+}
+
+fn call_id(block: &Block) -> Option<&str> {
+    match block {
+        Block::ToolUse { call_id, .. } | Block::ToolResult { call_id, .. } => Some(&call_id.0),
+        _ => None,
+    }
+}
+
+/// Keeps the other half of every kept call and result as well. Returns the ids of the complete exchanges.
+fn keep_tool_partners<'a>(source: &'a [Message], keep: &mut [bool]) -> BTreeSet<&'a str> {
+    // A partner can bring further calls along, so repeat until nothing changes.
     loop {
-        let mut kept_uses: BTreeSet<String> = BTreeSet::new();
-        let mut kept_results: BTreeSet<String> = BTreeSet::new();
-        for (idx, msg) in source.iter().enumerate() {
-            if !keep[idx] {
-                continue;
-            }
-            for block in &msg.blocks {
-                match block {
-                    Block::ToolUse { call_id, .. } => {
-                        kept_uses.insert(call_id.0.clone());
-                    }
-                    Block::ToolResult { call_id, .. } => {
-                        kept_results.insert(call_id.0.clone());
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let unmatched: BTreeSet<String> = kept_uses.symmetric_difference(&kept_results).cloned().collect();
-        if unmatched.is_empty() {
-            break;
-        }
-        let mut added = false;
-        for (idx, msg) in source.iter().enumerate() {
-            if keep[idx] {
-                continue;
-            }
-            if msg.blocks.iter().any(|b| match b {
-                Block::ToolUse { call_id, .. } | Block::ToolResult { call_id, .. } => unmatched.contains(&call_id.0),
+        let (mut uses, mut results) = (BTreeSet::new(), BTreeSet::new());
+        for block in source.iter().zip(&*keep).filter(|(_, kept)| **kept).flat_map(|(msg, _)| &msg.blocks) {
+            match block {
+                Block::ToolUse { call_id, .. } => uses.insert(call_id.0.as_str()),
+                Block::ToolResult { call_id, .. } => results.insert(call_id.0.as_str()),
                 _ => false,
-            }) {
-                keep[idx] = true;
+            };
+        }
+        let is_half = |id: &str| uses.contains(id) != results.contains(id);
+        let mut added = false;
+        for (msg, kept) in source.iter().zip(keep.iter_mut()) {
+            if !*kept && msg.blocks.iter().filter_map(call_id).any(is_half) {
+                *kept = true;
                 added = true;
             }
         }
         if !added {
-            break;
+            return uses.intersection(&results).copied().collect();
         }
     }
+}
 
-    // Compute exact matched call_ids so any dangling ToolUse/ToolResult in source can never leak as an orphan.
-    let mut all_uses: BTreeSet<String> = BTreeSet::new();
-    let mut all_results: BTreeSet<String> = BTreeSet::new();
-    for (idx, msg) in source.iter().enumerate() {
-        if !keep[idx] {
-            continue;
-        }
-        for block in &msg.blocks {
-            match block {
-                Block::ToolUse { call_id, .. } => {
-                    all_uses.insert(call_id.0.clone());
-                }
-                Block::ToolResult { call_id, .. } => {
-                    all_results.insert(call_id.0.clone());
-                }
-                _ => {}
-            }
-        }
+fn without_unmatched_calls(msg: &Message, matched: &BTreeSet<&str>) -> Option<Message> {
+    let mut msg = msg.clone();
+    let before = msg.blocks.len();
+    msg.blocks.retain(|block| call_id(block).is_none_or(|id| matched.contains(id)));
+    if msg.blocks.len() != before {
+        msg.canonical_bytes_ref = None;
     }
-    let matched_calls: BTreeSet<String> = all_uses.intersection(&all_results).cloned().collect();
+    (!msg.blocks.is_empty()).then_some(msg)
+}
 
-    // Ensure the first kept message is never Role::Assistant or Role::Tool by pulling the closest preceding Role::User.
-    if let Some(first_kept) = keep.iter().position(|&k| k) {
-        if matches!(source[first_kept].role, Role::Assistant | Role::Tool) {
-            if let Some(prev_user) = source[..first_kept]
-                .iter()
-                .rposition(is_active_turn_trigger)
-                .or_else(|| source[..first_kept].iter().rposition(|m| m.role == Role::User))
-            {
-                keep[prev_user] = true;
-            }
-        }
+fn continuation_anchor(seq: u64) -> Message {
+    Message {
+        id: MessageId(format!("handoff-continuation-anchor-{seq}")),
+        seq,
+        role: Role::User,
+        blocks: vec![Block::Text { text: "[Continuation after context handoff]".to_string() }],
+        extracted_notes: Vec::new(),
+        skeletal_summary: String::new(),
+        canonical_bytes_ref: None,
+        source: Provenance::CoreSynthetic,
+        is_pinned: false,
+        complete: true,
+        native_items: Vec::new(),
     }
-
-    let mut out: Vec<Message> = Vec::new();
-    for (idx, msg) in source.iter().enumerate() {
-        if !keep[idx] {
-            continue;
-        }
-        let mut cloned = msg.clone();
-        let before = cloned.blocks.len();
-        cloned.blocks.retain(|b| match b {
-            Block::ToolUse { call_id, .. } | Block::ToolResult { call_id, .. } => matched_calls.contains(&call_id.0),
-            _ => true,
-        });
-        if cloned.blocks.len() != before {
-            cloned.canonical_bytes_ref = None;
-        }
-        if !cloned.blocks.is_empty() {
-            out.push(cloned);
-        }
-    }
-
-    // Final safety net: if retained still starts with Assistant or Tool (no User message existed in source),
-    // prepend a minimal synthetic User continuation anchor so providers never reject an Assistant-first window.
-    if let Some(first) = out.first() {
-        if matches!(first.role, Role::Assistant | Role::Tool) {
-            let anchor_seq = first.seq.saturating_sub(1);
-            out.insert(
-                0,
-                Message {
-                    id: MessageId(format!("handoff-continuation-anchor-{anchor_seq}")),
-                    seq: anchor_seq,
-                    role: Role::User,
-                    blocks: vec![Block::Text { text: "[Continuation after context handoff]".to_string() }],
-                    extracted_notes: Vec::new(),
-                    skeletal_summary: String::new(),
-                    canonical_bytes_ref: None,
-                    source: Provenance::CoreSynthetic,
-                    is_pinned: false,
-                    complete: true,
-                    native_items: Vec::new(),
-                },
-            );
-        }
-    }
-
-    out
 }
