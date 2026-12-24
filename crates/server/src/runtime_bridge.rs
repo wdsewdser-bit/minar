@@ -209,6 +209,7 @@ struct SessionBackend {
     session_id: String,
     provider: Mutex<String>,
     api_child: Option<Arc<subagent::api::Execution>>,
+    observations: crate::prefetch_outcome::TurnObservations,
 }
 /// Real prefetch decision adapter calling the low-tier RequestProvider and parsing JSON slice decisions.
 #[derive(Default, Clone, Debug, serde::Serialize)]

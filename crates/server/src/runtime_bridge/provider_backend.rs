@@ -455,6 +455,7 @@ impl RuntimeBackend for SessionBackend {
         events: &[PersistentEvent],
         user_turn: bool,
     ) -> std::result::Result<(), RuntimeError> {
+        self.observations.begin(run.as_str());
         if user_turn && self.api_child.is_none() {
             turn_quota::on_turn_start(&self.registry, session.as_str(), run.as_str(), events);
         }

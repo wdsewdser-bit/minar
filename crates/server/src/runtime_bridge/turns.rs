@@ -407,15 +407,10 @@ impl RuntimeService {
         skip_prefetch: bool,
     ) -> Result<()> {
         use harness_runtime::InputDisposition;
-        let (workspace_id, workspace_root, prefetch_observations, session_tool_runner) = {
+        let (workspace_id, workspace_root, session_tool_runner) = {
             let map = self.sessions.lock().expect("sessions");
             let st = map.get(session_id).ok_or_else(Error::not_found)?;
-            (
-                st.workspace_id.clone(),
-                st.workspace_root.clone(),
-                st.observations.clone(),
-                Arc::clone(&st.session_tool_runner),
-            )
+            (st.workspace_id.clone(), st.workspace_root.clone(), Arc::clone(&st.session_tool_runner))
         };
         let inp_id = request.input_id.clone().ok_or_else(Error::invalid)?;
         let accepted_message_id = request.accepted_message_id.clone().ok_or_else(Error::invalid)?;
@@ -732,9 +727,6 @@ impl RuntimeService {
             if !prefetch_harness_notes.is_empty() {
                 req = req.with_harness_notes(prefetch_harness_notes);
             }
-            // 清空上一回合遗留的观察，保证统计只覆盖本回合。
-            // Clear stale observations so the stats cover this turn only.
-            prefetch_observations.clear();
 
             // 2. 向 SessionActor 提交回合，若 QueueFull 或关闭则显式落盘终态 input.cancelled
             // 2. Submit turn to SessionActor; commit terminal input.cancelled if QueueFull/closed.
@@ -804,6 +796,7 @@ impl RuntimeService {
     pub(super) fn hot_user_epilogue(
         &self,
         sid: &str,
+        run_id: &str,
         input_id: Option<&str>,
     ) -> std::result::Result<HotUserEpilogue, String> {
         let unsupported = "active turn has no transferable user supervisor";
@@ -851,7 +844,7 @@ impl RuntimeService {
             })
         };
         let (reads, tool_inputs) = if user.tracks_observations() {
-            self.turn_observations(sid).ok_or("missing parked session")?.at_fence()
+            self.turn_observations(sid).ok_or("missing parked session")?.at_fence(run_id)
         } else {
             (vec![], vec![])
         };
@@ -861,10 +854,12 @@ impl RuntimeService {
     pub(super) fn restore_user_epilogue(
         &self,
         sid: &str,
+        run_id: &str,
         saved: HotUserEpilogue,
     ) -> std::result::Result<Arc<UserEpilogue>, String> {
         if saved.user.tracks_observations() {
-            self.turn_observations(sid).ok_or("missing adopted session")?.adopt(saved.reads, saved.tool_inputs);
+            let observations = self.turn_observations(sid).ok_or("missing adopted session")?;
+            observations.adopt(run_id, saved.reads, saved.tool_inputs);
         }
         let user = Arc::new(saved.user);
         self.track_user_epilogue(sid, &user);
@@ -967,11 +962,10 @@ impl RuntimeService {
                 auth::now_ms(),
             );
         }
-        // 回合结束：取走本回合的观察并写判定事件（agent 模式也记录耗时、token 与超时）。
-        // Turn end: drain this turn's observations and write the verdict event.
+        // Compare what this turn read with what prefetch gave it. Agent mode also records its cost.
         if let Some(prefetch_observations) = self.turn_observations(&sid).filter(|_| user.tracks_observations()) {
             waiting_for("prefetch_outcome");
-            let (reads, tool_inputs) = prefetch_observations.drain();
+            let (reads, tool_inputs) = prefetch_observations.take(&run_id_str);
             let status_str = serde_json::to_value(outcome.status)
                 .ok()
                 .and_then(|v| v.as_str().map(str::to_owned))
@@ -1620,6 +1614,9 @@ fn load_session_seqs(store: &Store, session_id: &str) -> BTreeSet<u64> {
 }
 
 #[cfg(test)]
+mod observation_tests;
+
+#[cfg(test)]
 mod hot_epilogue_tests {
     use super::*;
     use crate::runtime_bridge::w11_review_tests::Fixture;
@@ -1692,14 +1689,14 @@ mod hot_epilogue_tests {
         let guard = UserSupervisorGuard(&f.service, key);
         let live = vec![(sid.clone(), "synthetic-run".to_owned())];
         assert!(!f.service.hot_user_epilogue_unsettled(&live));
-        assert!(f.service.hot_user_epilogue(&sid, Some("unrelated-wake")).is_err());
+        assert!(f.service.hot_user_epilogue(&sid, "synthetic-run", Some("unrelated-wake")).is_err());
         f.service.store.enqueue_job_notification("job-wake", &sid, "job.bridge", "{}", 1).unwrap();
-        let wake = f.service.hot_user_epilogue(&sid, Some("jinp_job-wake")).unwrap();
+        let wake = f.service.hot_user_epilogue(&sid, "synthetic-run", Some("jinp_job-wake")).unwrap();
         assert_eq!(wake.user.input_id, "jinp_job-wake");
-        assert!(f.service.hot_user_epilogue(&sid, Some("jinp_missing")).is_err());
-        let saved = f.service.hot_user_epilogue(&sid, Some(&input)).unwrap();
+        assert!(f.service.hot_user_epilogue(&sid, "synthetic-run", Some("jinp_missing")).is_err());
+        let saved = f.service.hot_user_epilogue(&sid, "synthetic-run", Some(&input)).unwrap();
         let saved = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
-        let restored = f.service.restore_user_epilogue(&sid, saved).unwrap();
+        let restored = f.service.restore_user_epilogue(&sid, "synthetic-run", saved).unwrap();
         assert_eq!(restored.input_id, input);
         assert_eq!(restored.features, recipe.features);
         // SDK leaves the live list before terminal writes / the automatic handoff delay finish.
