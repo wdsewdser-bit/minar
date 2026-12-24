@@ -7,7 +7,7 @@ where
 {
     // API tools are paired by close_open_tool_calls before this point. A bridge owns
     // its transcript and prompts with the trailing user run, so keep its old boundary.
-    pub(super) fn keep_interrupted_input(
+    pub(super) async fn keep_interrupted_input(
         &mut self,
         turn: &mut ActiveTurn,
         status: RunStatus,
@@ -64,7 +64,7 @@ where
             return Ok(());
         }
         let prefix = if failed { "ckpt-failed" } else { "ckpt-cancelled" };
-        self.persist_turn_segment(turn, prefix, self.last_canonical_input_usage)
+        self.persist_turn_segment(turn, prefix, self.last_canonical_input_usage).await
     }
 
     pub(super) async fn finish_turn(&mut self, mut turn: ActiveTurn, status: RunStatus, error: Option<String>) {
@@ -200,7 +200,7 @@ where
         // A member wake uses the atomic notification checkpoint below even on
         // failure. It persists completed tool actions without the unprocessed notice.
         if self.in_turn_rollover_limit.is_some() && !lead_member_wake && status != RunStatus::Succeeded {
-            if let Err(error) = self.persist_delegation_segment(&mut turn) {
+            if let Err(error) = self.persist_delegation_segment(&mut turn).await {
                 turn.warnings.push(EphemeralNotification::ServerWarning {
                     code: "TURN_PERSIST_SKIPPED".into(),
                     message: error.to_string(),
@@ -232,13 +232,7 @@ where
             if let Some(message) = turn_messages.iter_mut().rev().find(|m| m.role == Role::Assistant) {
                 message.id = MessageId::new(format!("msg_{}", turn.run_id.as_str()));
             }
-            let stored_seqs = match self.store.clone() {
-                Some(store) if self.may_hold_notes(&turn_messages) => {
-                    let sid = self.session_id.to_string();
-                    tokio::task::spawn_blocking(move || stored_message_seqs(&store, &sid)).await.unwrap_or_default()
-                }
-                _ => BTreeSet::new(),
-            };
+            let stored_seqs = self.stored_note_evidence(&turn_messages).await;
             let mut extracted_notes =
                 self.extract_turn_notes_with_stored(&mut turn_messages, &mut turn.rejections, stored_seqs);
 
@@ -796,14 +790,14 @@ where
             && turn.quota_recovery_scheduled
             && effective_target.thinking == ThinkingLevel::Persistent
         {
-            if let Err(error) = self.persist_turn_segment(&mut turn, "ckpt-persistent-quota", None) {
+            if let Err(error) = self.persist_turn_segment(&mut turn, "ckpt-persistent-quota", None).await {
                 turn.warnings.push(EphemeralNotification::ServerWarning {
                     code: "TURN_PERSIST_SKIPPED".into(),
                     message: error.to_string(),
                 });
             }
         } else if ordinary_turn && !reported_blocker && matches!(status, RunStatus::Cancelled | RunStatus::Failed) {
-            if let Err(error) = self.keep_interrupted_input(&mut turn, status) {
+            if let Err(error) = self.keep_interrupted_input(&mut turn, status).await {
                 turn.warnings.push(EphemeralNotification::ServerWarning {
                     code: "TURN_PERSIST_SKIPPED".into(),
                     message: error.to_string(),
