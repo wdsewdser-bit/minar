@@ -1,7 +1,7 @@
 import { For, Show } from "solid-js";
-import { SessionControls } from "../Composer.tsx";
-import { connectionLabel, QuotaDetails } from "../TopBar.tsx";
-import { Icon, Sheet } from "../ui.tsx";
+import { Icon, Sheet } from "../components/ui.tsx";
+import { SessionControls } from "../features/composer/Composer.tsx";
+import { connectionLabel, QuotaDetails } from "../features/usage/TopBar.tsx";
 import { useApp } from "./context.ts";
 import { SessionNav } from "./SessionNav.tsx";
 import { StopButton } from "./StopButton.tsx";

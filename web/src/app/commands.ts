@@ -1,12 +1,12 @@
+import type { CommandPaletteItem } from "../features/inspector/types.ts";
 import {
   inspectorOpenPref,
   setInspectorOpenPref,
   setSidebarCollapsed,
   setThemePref,
   sidebarCollapsed,
-} from "../prefs.ts";
-import { shortcut } from "../shortcut.ts";
-import type { CommandPaletteItem } from "../workbenchTypes.ts";
+} from "../lib/prefs.ts";
+import { shortcut } from "../lib/shortcut.ts";
 import type { AppModel } from "./context.ts";
 
 /** Everything the command palette offers right now. */

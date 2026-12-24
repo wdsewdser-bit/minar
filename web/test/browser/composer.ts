@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { inApp, SCENARIO_MS } from "../browser.ts";
+import { inApp, SCENARIO_MS } from "../helpers/browser.ts";
 
 test("the composer", { timeout: SCENARIO_MS }, async (t) => {
   await inApp(t, async ({ evaluate, keyboard, tab, seen, start }) => {

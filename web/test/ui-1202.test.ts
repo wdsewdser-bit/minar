@@ -1,27 +1,28 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { cacheKeepaliveText } from "../src/cacheKeepaliveCore.ts";
-import { formatElapsed } from "../src/lib/format/time.ts";
-import { idleBackgroundNote, runActivity } from "../src/runStatusCore.ts";
-import { createInitialState, reduceState } from "../src/stateCore.ts";
-import { mergeSubagentItems, splitSubagents } from "../src/subagentCore.ts";
+import { idleBackgroundNote, runActivity } from "../src/features/runs/runStatus.ts";
+import { mergeSubagentItems } from "../src/features/subagents/subagentPoll.ts";
+import { splitSubagents } from "../src/features/subagents/subagents.ts";
 import {
   callInBackground,
   callRunEnded,
   getSessionTimelineProjection,
   orderMessagesByRun,
   turnFlow,
-} from "../src/turnCore.ts";
+} from "../src/features/timeline/turns.ts";
+import { cacheKeepaliveText } from "../src/features/usage/cacheKeepalive.ts";
+import { lastRealRequestAtMs, runCacheRemainingMs } from "../src/features/usage/usage.ts";
+import { formatElapsed } from "../src/lib/format/time.ts";
+import { createInitialState, reduceState } from "../src/state/reducer.ts";
 import type { DurableEvent, SubagentItem } from "../src/types.ts";
-import { lastRealRequestAtMs, runCacheRemainingMs } from "../src/usageCore.ts";
-import { htmlOf } from "./html.ts";
-import { ssrServer } from "./viteServer.ts";
+import { htmlOf } from "./helpers/html.ts";
+import { ssrServer } from "./helpers/viteServer.ts";
 
 const { load } = await ssrServer();
-const { MessageList } = await load("/src/Messages.tsx");
-const { SubagentButtons } = await load("/src/SubagentButton.tsx");
-const { Thinking } = await load("/src/Thinking.tsx");
+const { MessageList } = await load("/src/features/timeline/Messages.tsx");
+const { SubagentButtons } = await load("/src/features/subagents/SubagentButton.tsx");
+const { Thinking } = await load("/src/features/timeline/Thinking.tsx");
 
 let n = 0;
 const ev = (type: string, data: Record<string, unknown>, run_id?: string, at = 1000 + n): DurableEvent => {

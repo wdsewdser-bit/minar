@@ -1,7 +1,7 @@
+import type { ProviderStatus } from "../features/providers/providerStatus.ts";
 import { compareSeq } from "../lib/seq.ts";
-import type { ProviderStatus } from "../providerCore.ts";
-import type { HarnessRpcClient } from "../rpcCore.ts";
 import type { DurableEvent, ModelPoolItem, SessionDirectoryItem, TierBindingInfo, WorkspaceInfo } from "../types.ts";
+import type { HarnessRpcClient } from "./client.ts";
 import { RpcError } from "./codec.ts";
 import type { TextChunk } from "./methods.ts";
 

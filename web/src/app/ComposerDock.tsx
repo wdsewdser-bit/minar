@@ -1,10 +1,10 @@
 import { Show } from "solid-js";
-import { AttachmentPicker } from "../AttachmentPicker.tsx";
-import { ApprovalCards, Composer, ContextMeter, PermissionTag, QuotaExpiry } from "../Composer.tsx";
-import { ModelThinkingPill } from "../ModelChoice.tsx";
-import { SessionConstraintCard } from "../SessionConstraintCard.tsx";
-import { constraintPatch } from "../sessionConstraintCore.ts";
-import { shortcut } from "../shortcut.ts";
+import { AttachmentPicker } from "../features/attachments/AttachmentPicker.tsx";
+import { ApprovalCards, Composer, ContextMeter, PermissionTag, QuotaExpiry } from "../features/composer/Composer.tsx";
+import { SessionConstraintCard } from "../features/composer/SessionConstraintCard.tsx";
+import { constraintPatch } from "../features/composer/sessionConstraint.ts";
+import { ModelThinkingPill } from "../features/models/ModelChoice.tsx";
+import { shortcut } from "../lib/shortcut.ts";
 import { useApp } from "./context.ts";
 
 /** The input with everything around it: approvals, attachments, the model, and the status line. */

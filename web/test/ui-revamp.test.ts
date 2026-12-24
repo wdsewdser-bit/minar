@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { zhOnly } from "../src/lib/text.ts";
-import { resolveTheme } from "../src/prefs.ts";
+import { towerDigest } from "../src/features/ledger/ledgerGroups.ts";
+import { activityGroup, filterSessions } from "../src/features/sessions/sessionFilter.ts";
 import {
   applyPreset,
   detectPreset,
@@ -9,7 +9,7 @@ import {
   normalizeFeatures,
   PRESET_FEATURES,
   PRESET_META,
-} from "../src/settingsCore.ts";
+} from "../src/features/settings/features.ts";
 import {
   featurePatch,
   featureSaveRequest,
@@ -19,9 +19,11 @@ import {
   summarizeSave,
   usePastedKey,
   validateProviderDraft,
-} from "../src/settingsSave.ts";
-import { createEmptySession, createInitialState, reduceState } from "../src/stateCore.ts";
-import { activityGroup, filterSessions, towerDigest, worstQuotaPercent } from "../src/uiCore.ts";
+} from "../src/features/settings/settingsSave.ts";
+import { worstQuotaPercent } from "../src/features/usage/usage.ts";
+import { resolveTheme } from "../src/lib/prefs.ts";
+import { zhOnly } from "../src/lib/text.ts";
+import { createEmptySession, createInitialState, reduceState } from "../src/state/reducer.ts";
 
 test("save bar runs every dirty section independently and never reports partial success as saved", async () => {
   const calls: string[] = [];

@@ -1,5 +1,5 @@
 import { createEffect, createSignal, onCleanup, onMount } from "solid-js";
-import { claimBuildReload, createBuildVersionCheck, watchBuildVisibility, webCommit } from "../buildVersion.ts";
+import { claimBuildReload, createBuildVersionCheck, watchBuildVisibility, webCommit } from "./buildVersion.ts";
 
 /** Compares this page with the build of the server: warns about a difference, and reloads once nothing can be lost. */
 export function createBuildReload(idle: () => boolean) {

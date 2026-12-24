@@ -1,11 +1,17 @@
 export type DeviceScope = "read" | "send" | "approve" | "manage" | "exec";
 
 export type Tier = "low" | "med" | "high" | "xhigh";
+
 export type ThinkingLevel = "off" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent";
+
 export type ToolSurfaceMode = "compact_2" | "classic_tools";
+
 export type AntiSlumpMode = "subagent" | "borrow";
+
 export type FeaturePreset = "ultra_saver" | "balanced" | "vanilla_classic";
+
 export type RevertMode = "context_only" | "files_only" | "both";
+
 export type PermissionDecision = "once" | "always" | "reject";
 
 export interface HarnessFeatures {
@@ -43,9 +49,13 @@ export interface HarnessFeatures {
 }
 
 export type SelectionStatus = "valid" | "provider_deleted";
+
 export type ThinkingStatus = "returned" | "not_thought" | "text_unavailable" | "unknown";
+
 export type ProviderClass = "claude-bridge" | "gpt" | "agy" | "custom_api";
+
 export type ContextWindowSource = "model" | "provider" | "global";
+
 export interface ContextUsage {
   context_tokens: number | null;
   context_window: number | null;
@@ -59,12 +69,15 @@ export interface ContextUsage {
   observed_at_ms: number;
   settled?: boolean;
 }
+
 export type TurnQuotaReadings = Record<string, Record<string, unknown>>;
+
 export interface TurnQuotaUpdate {
   session_id: string;
   pending: boolean;
   readings: TurnQuotaReadings;
 }
+
 export interface TurnUsageSummary {
   input_tokens: number;
   uncached_input_tokens: number;
@@ -73,6 +86,7 @@ export interface TurnUsageSummary {
   cache_write_tokens?: number | null;
   cache_hit_rate: number;
 }
+
 export interface MessagePart {
   message_id: string;
   step_id: string;
@@ -80,6 +94,7 @@ export interface MessagePart {
   kind: "text" | "reasoning";
   text?: string;
 }
+
 export interface CurrentProvider {
   provider_id: string;
   provider_class: ProviderClass;
@@ -87,6 +102,7 @@ export interface CurrentProvider {
   cache_only: boolean;
   selection_status: SelectionStatus;
 }
+
 export interface ProviderDeleteResult {
   deleted: boolean;
   confirmation_required: boolean;
@@ -102,8 +118,9 @@ export interface ProviderDeleteResult {
   }>;
   selection_status?: SelectionStatus;
 }
+
 export interface UsageResult {
-  cache_keepalive?: import("./cacheKeepaliveCore.ts").CacheKeepaliveStatus | null;
+  cache_keepalive?: CacheKeepaliveStatus | null;
   turn_quota?: TurnQuotaUpdate;
   quota_buckets: QuotaBucketStatus[];
   current_provider?: CurrentProvider;
@@ -112,7 +129,7 @@ export interface UsageResult {
   cache_ttl_remaining_ms: number | null;
   cache_backend?: string;
   /** Wave-2 server-side live cache status & activity telemetry. */
-  cache_status?: import("./cacheKeepaliveCore.ts").CacheHealthStatus | string;
+  cache_status?: CacheHealthStatus | string;
   cache_last_activity_ms?: number | null;
   cache_ttl_ms?: number | null;
   cache_expires_at_ms?: number | null;
@@ -121,7 +138,9 @@ export interface UsageResult {
   /** Main requests of every turn in this session, including the running one. */
   session_usage?: TurnUsageSummary | null;
 }
+
 export type UltraRole = "main" | "lead" | "one_shot" | "resident" | "review";
+
 export type UltraDefaultTiers = Record<UltraRole, Tier>;
 
 export interface TierBindingTarget {
@@ -167,11 +186,13 @@ export interface ModelPoolItem {
   prices?: ModelPrices;
   source?: "builtin" | "dynamic" | "override";
 }
+
 export interface ProviderWindowInfo {
   context_window: number | null;
   effective_window: number;
   source: "provider" | "global";
 }
+
 export interface ModelListResponse {
   items: ModelPoolItem[];
   global_context_window?: number;
@@ -277,7 +298,7 @@ export interface TimelineMessage {
   thinkingStatus?: ThinkingStatus;
   parts?: MessagePart[];
   orderSource?: "durable_parts" | "legacy_aggregated";
-  attachments?: import("./attachmentsCore.ts").UploadedAttachment[];
+  attachments?: UploadedAttachment[];
   attachmentDelivery?: string;
   rawThinkingTokens?: number;
   backend?: string;
@@ -399,6 +420,7 @@ export interface AutoTierSelection {
   baseline_tier: Tier;
   baseline_effort: ThinkingLevel;
 }
+
 export interface SubagentItem {
   child_id: string;
   name?: string;
@@ -551,4 +573,43 @@ export interface QuotaAutomationConfig {
   enabled: boolean;
   threshold_percent: number;
   credits_fallback: boolean;
+}
+
+export interface ChildNote {
+  seq: string;
+  content: string;
+  taskKey?: string;
+  status?: string;
+  kind?: string;
+}
+
+export type CacheHealthStatus = "active_turn" | "warm" | "expired" | "unknown";
+
+export interface CacheKeepaliveStatus {
+  cache_metrics_note?: string;
+  state?: string;
+  reason?: string | null;
+  ttl_secs?: number;
+  ttl_source?: string;
+  interval_secs?: number;
+  interval_source?: string;
+  count?: number;
+  max_idle_keepalives?: number;
+  next_at_ms?: number | null;
+  background_active?: boolean;
+  /** Wave-2 live cache telemetry fields from server / runtime. */
+  last_activity_ms?: number | null;
+  ttl_ms?: number | null;
+  expires_at_ms?: number | null;
+  remaining_ms?: number | null;
+  turn_running?: boolean;
+  cache_status?: CacheHealthStatus | string;
+}
+
+export interface UploadedAttachment {
+  id: string;
+  session_id: string;
+  name: string;
+  blob: { blake3: string; bytes: number; media_type: string };
+  url?: string;
 }

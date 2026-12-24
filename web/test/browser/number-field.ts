@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { inBrowser, SCENARIO_MS } from "../browser.ts";
+import { inBrowser, SCENARIO_MS } from "../helpers/browser.ts";
 
 test("a number field keeps what is typed and reports only finished numbers", { timeout: SCENARIO_MS }, async (t) => {
   await inBrowser(t, "test/replay/settings-fields.tsx", async (evaluate, keyboard) => {

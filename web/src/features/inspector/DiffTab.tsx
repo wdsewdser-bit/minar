@@ -1,6 +1,6 @@
 import { For, Show } from "solid-js";
 import type { SessionView } from "../../types.ts";
-import type { DiffFileSummary } from "../../workbenchTypes.ts";
+import type { DiffFileSummary } from "./types.ts";
 
 /** The files the session changed, the lines of one of them, and what a revert can go back to. */
 export function DiffTab(props: {

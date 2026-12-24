@@ -1,4 +1,4 @@
-import { Icon } from "../ui.tsx";
+import { Icon } from "../components/ui.tsx";
 import { useApp } from "./context.ts";
 
 /** Stops the running turn. `offline`: also while the message connection is down, because stopping has its own way to the server. */

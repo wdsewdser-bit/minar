@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { inBrowser, SCENARIO_MS } from "../browser.ts";
+import { inBrowser, SCENARIO_MS } from "../helpers/browser.ts";
 
 test("large counts never push an inspector tab out of reach", { timeout: SCENARIO_MS }, async (t) => {
   await inBrowser(t, "test/replay/inspector-tabs.tsx", async (evaluate) => {

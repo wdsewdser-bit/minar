@@ -1,9 +1,9 @@
 import { For, Show } from "solid-js";
 import { ErrorText } from "../components/ErrorNote.tsx";
+import { Icon } from "../components/ui.tsx";
+import { QuotaBanners } from "../features/usage/QuotaBanner.tsx";
+import { quotaWarnings } from "../features/usage/quotaWarning.ts";
 import { zhOnly } from "../lib/text.ts";
-import { QuotaBanners } from "../QuotaBanner.tsx";
-import { quotaWarnings } from "../quotaWarning.ts";
-import { Icon } from "../ui.tsx";
 import { useApp } from "./context.ts";
 
 /** Notices over the page: a new build, the connection, quotas, and errors. */

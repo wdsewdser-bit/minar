@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { inBrowser, SCENARIO_MS, until } from "../browser.ts";
+import { inBrowser, SCENARIO_MS, until } from "../helpers/browser.ts";
 
 test("the settings page", { timeout: SCENARIO_MS }, async (t) => {
   await inBrowser(t, "test/replay/settings-page.tsx", async (evaluate, keyboard, tab) => {

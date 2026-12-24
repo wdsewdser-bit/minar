@@ -1,9 +1,9 @@
 import { createEffect, createMemo, createSignal, on } from "solid-js";
-import type { SafeRpc } from "../../appRpc.ts";
 import { createBusy } from "../../lib/busy.ts";
 import { type Can, readError } from "../../rpc/can.ts";
-import type { HarnessRpcClient } from "../../rpcCore.ts";
-import type { AutomationInput, AutomationRecord } from "../../workbenchTypes.ts";
+import type { HarnessRpcClient } from "../../rpc/client.ts";
+import type { SafeRpc } from "../../rpc/safeRpc.ts";
+import type { AutomationInput, AutomationRecord } from "../inspector/types.ts";
 import { displayAutomationName } from "./automationName.ts";
 
 export type Automations = ReturnType<typeof createAutomations>;

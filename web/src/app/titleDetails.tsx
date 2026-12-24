@@ -1,6 +1,6 @@
 import type { JSX } from "solid-js";
-import { policyLabel } from "../Composer.tsx";
-import { thinkingLabel } from "../ModelChoice.tsx";
+import { policyLabel } from "../features/composer/Composer.tsx";
+import { thinkingLabel } from "../features/models/ModelChoice.tsx";
 import type { AppModel } from "./context.ts";
 
 /** What the title of the open session unfolds to. */

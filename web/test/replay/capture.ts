@@ -2,7 +2,7 @@
 import { mkdir, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { closeBrowser, inBrowser, until } from "../browser.ts";
+import { closeBrowser, inBrowser, until } from "../helpers/browser.ts";
 
 const from = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 const output = from("../../../review/ui-audit/replay/");

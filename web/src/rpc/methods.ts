@@ -1,15 +1,28 @@
-import type { ApprovalInboxSnapshot } from "../approvalInboxCore.ts";
-import type { CacheKeepaliveConfig } from "../cacheKeepaliveCore.ts";
-import type { DecisionSettings } from "../decisionCore.ts";
-import type { HistorySearchResult } from "../historySearchCore.ts";
-import type { RevertReply } from "../interactionCore.ts";
-import type { EvidenceAddress } from "../ledgerEvidence.ts";
-import type { McpConfig, McpStateResponse } from "../mcpCore.ts";
-import type { DeviceRow, PairInfo } from "../pairingCore.ts";
-import type { ProviderStatus } from "../providerCore.ts";
-import type { RunReceipt } from "../runReceiptCore.ts";
-import type { ProviderSave } from "../settingsSave.ts";
-import type { SystemHealthResponse } from "../systemHealth.ts";
+import type { ApprovalInboxSnapshot } from "../features/approvals/approvals.ts";
+import type { DeviceRow, PairInfo } from "../features/auth/pairing.ts";
+import type { HistorySearchResult } from "../features/history/searchQuery.ts";
+import type {
+  AutomationDeleteResponse,
+  AutomationInput,
+  AutomationListResponse,
+  AutomationRunResponse,
+  AutomationSaveResponse,
+  DaemonControlResponse,
+  DaemonListResponse,
+  JobCancelResponse,
+  JobListResponse,
+  LedgerUpdateResponse,
+  SessionForkResponse,
+} from "../features/inspector/types.ts";
+import type { EvidenceAddress } from "../features/ledger/ledgerEvidence.ts";
+import type { ProviderStatus } from "../features/providers/providerStatus.ts";
+import type { RevertReply } from "../features/revert/revertFlow.ts";
+import type { RunReceipt } from "../features/runs/receipt.ts";
+import type { DecisionSettings } from "../features/settings/cards/decision.ts";
+import type { McpConfig, McpStateResponse } from "../features/settings/cards/mcp.ts";
+import type { ProviderSave } from "../features/settings/settingsSave.ts";
+import type { CacheKeepaliveConfig } from "../features/usage/cacheKeepalive.ts";
+import type { SystemHealthResponse } from "../features/usage/systemHealth.ts";
 import type {
   ClaudeChannel,
   DurableEvent,
@@ -30,19 +43,6 @@ import type {
   UltraDefaultTiers,
   UsageResult,
 } from "../types.ts";
-import type {
-  AutomationDeleteResponse,
-  AutomationInput,
-  AutomationListResponse,
-  AutomationRunResponse,
-  AutomationSaveResponse,
-  DaemonControlResponse,
-  DaemonListResponse,
-  JobCancelResponse,
-  JobListResponse,
-  LedgerUpdateResponse,
-  SessionForkResponse,
-} from "../workbenchTypes.ts";
 import type { SessionDirectory } from "./history.ts";
 
 /** A long text is read in parts. */

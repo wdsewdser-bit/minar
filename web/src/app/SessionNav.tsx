@@ -1,5 +1,5 @@
-import { GlobalActions, SessionPanel } from "../Sidebar.tsx";
-import { QuotaIndicator } from "../TopBar.tsx";
+import { GlobalActions, SessionPanel } from "../features/sessions/Sidebar.tsx";
+import { QuotaIndicator } from "../features/usage/TopBar.tsx";
 import { useApp } from "./context.ts";
 
 /** The list of sessions with the actions below it, for the sidebar and for the sheet on a phone. */

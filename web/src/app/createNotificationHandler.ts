@@ -1,15 +1,16 @@
 import type { Setter } from "solid-js";
-import type { SafeRpc } from "../appRpc.ts";
-import { evaluateAwayNotification, nextUnreadCount } from "../awayNotifyCore.ts";
-import type { useComposerSubmit } from "../hooks/useComposerSubmit.ts";
-import type { useSubagentSync } from "../hooks/useSubagentSync.ts";
-import type { useUsagePolling } from "../hooks/useUsagePolling.ts";
-import { notifyPref } from "../prefs.ts";
-import type { HarnessRpcClient, RpcNotification } from "../rpcCore.ts";
-import { needsPartBaseline } from "../state.tsx";
-import type { StateAction } from "../stateCore.ts";
-import { boardChanged, restartChildPollOnDispatch } from "../subagentCore.ts";
+import type { useComposerSubmit } from "../features/composer/createComposerSubmit.ts";
+import { restartChildPollOnDispatch } from "../features/subagents/childView.ts";
+import type { useSubagentSync } from "../features/subagents/createSubagentSync.ts";
+import { boardChanged } from "../features/subagents/subagentPoll.ts";
+import type { useUsagePolling } from "../features/usage/createUsagePolling.ts";
+import { notifyPref } from "../lib/prefs.ts";
+import type { HarnessRpcClient, RpcNotification } from "../rpc/client.ts";
+import type { SafeRpc } from "../rpc/safeRpc.ts";
+import type { StateAction } from "../state/reducer.ts";
+import { needsPartBaseline } from "../state/store.ts";
 import type { AppState, DurableEvent } from "../types.ts";
+import { evaluateAwayNotification, nextUnreadCount } from "./awayNotify.ts";
 import type { createUnreadTitle } from "./createUnreadTitle.ts";
 
 /** What the messages of the server mean for the parts beside the store. */

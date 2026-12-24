@@ -1,10 +1,10 @@
 import { Show } from "solid-js";
-import { setSidebarCollapsed } from "../prefs.ts";
-import { SettingsNav } from "../settings/SettingsNav.tsx";
-import { shortcut } from "../shortcut.ts";
-import { connectionLabel } from "../TopBar.tsx";
+import { Icon } from "../components/ui.tsx";
+import { SettingsNav } from "../features/settings/SettingsNav.tsx";
+import { connectionLabel } from "../features/usage/TopBar.tsx";
+import { setSidebarCollapsed } from "../lib/prefs.ts";
+import { shortcut } from "../lib/shortcut.ts";
 import type { AuthSessionInfo } from "../types.ts";
-import { Icon } from "../ui.tsx";
 import { useApp } from "./context.ts";
 import { SessionNav } from "./SessionNav.tsx";
 

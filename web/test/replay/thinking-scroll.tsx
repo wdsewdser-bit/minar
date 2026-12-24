@@ -1,8 +1,8 @@
 import { render } from "solid-js/web";
-import { createAppStore } from "../../src/state.tsx";
+import { createAppStore } from "../../src/state/store.ts";
 import type { DurableEvent, LiveBlock } from "../../src/types.ts";
 import { ReplayTimeline } from "./ReplayTimeline.tsx";
-import "../../src/styles.css";
+import "../../src/styles/base.css";
 
 const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
 const sampleText = (tag: string) =>

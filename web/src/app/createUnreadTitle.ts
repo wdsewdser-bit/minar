@@ -1,5 +1,5 @@
 import { onCleanup } from "solid-js";
-import { formatDocumentTitle } from "../awayNotifyCore.ts";
+import { formatDocumentTitle } from "./awayNotify.ts";
 
 /** The number of turns that ended while the tab was hidden, shown in its title. */
 export function createUnreadTitle() {

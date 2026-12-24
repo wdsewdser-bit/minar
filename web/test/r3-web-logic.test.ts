@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { type CacheKeepaliveConfig, mergeKeepalive } from "../src/cacheKeepaliveCore.ts";
-import { HarnessRpcClient } from "../src/rpcCore.ts";
-import { createFieldDrafts } from "../src/settingsDraft.ts";
-import { runSaveItems, saveWithSecret } from "../src/settingsSave.ts";
-import { backendNotices, createInitialState, reduceState } from "../src/stateCore.ts";
-import { getSessionTimelineProjection } from "../src/turnCore.ts";
+import { createFieldDrafts } from "../src/features/settings/settingsDraft.ts";
+import { runSaveItems, saveWithSecret } from "../src/features/settings/settingsSave.ts";
+import { getSessionTimelineProjection } from "../src/features/timeline/turns.ts";
+import { type CacheKeepaliveConfig, mergeKeepalive } from "../src/features/usage/cacheKeepalive.ts";
+import { HarnessRpcClient } from "../src/rpc/client.ts";
+import { backendNotices, createInitialState, reduceState } from "../src/state/reducer.ts";
 import type { DurableEvent } from "../src/types.ts";
 
 test("decision key is retained on failure, cleared on success, and a newer edit survives", async () => {

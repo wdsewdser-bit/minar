@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToString } from "solid-js/web";
-import { zhOnly, zhReason } from "../src/lib/text.ts";
 import {
   contextRingInfo,
   getSessionTimelineProjection,
   prefetchReasonLabel,
   selectContextUsage,
   turnFlow,
-} from "../src/turnCore.ts";
-import { visibleText } from "./html.ts";
-import { ssrServer } from "./viteServer.ts";
+} from "../src/features/timeline/turns.ts";
+import { zhOnly, zhReason } from "../src/lib/text.ts";
+import { visibleText } from "./helpers/html.ts";
+import { ssrServer } from "./helpers/viteServer.ts";
 
 test("replay associates injected input without duplicating the owning turn", () => {
   const event = (seq: number, type: string, data: Record<string, unknown>) => ({
@@ -65,15 +65,15 @@ test("restored usage wins over replay, but later settled readings can decrease",
   assert.equal(selectContextUsage(undefined, undefined, { usage: restored }), restored);
 });
 
+import { quotaWindowLabel } from "../src/features/usage/usage.ts";
 import type { DurableEvent } from "../src/types.ts";
-import { quotaWindowLabel } from "../src/usageCore.ts";
 
 const WARM_CACHE = { status: "warm", remainingMs: 1000, detailLabel: "00:01", shortLabel: "00:01", tone: "ok" };
 
 const { load, openTools } = await ssrServer();
-const { ToolActivity, toolActivity } = await load("/src/ToolActivity.tsx");
-const { QuotaIndicator, QuotaDetails } = await load("/src/TopBar.tsx");
-const { Thinking } = await load("/src/Thinking.tsx");
+const { ToolActivity, toolActivity } = await load("/src/features/timeline/ToolActivity.tsx");
+const { QuotaIndicator, QuotaDetails } = await load("/src/features/usage/TopBar.tsx");
+const { Thinking } = await load("/src/features/timeline/Thinking.tsx");
 const ev = (seq: number, type: string, data: Record<string, unknown>, run_id?: string) =>
   ({ seq: String(seq), gseq: String(seq), type, data, run_id }) as unknown as DurableEvent;
 

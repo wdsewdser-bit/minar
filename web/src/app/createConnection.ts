@@ -1,9 +1,8 @@
 import { createSignal, onCleanup } from "solid-js";
-import type { SafeRpc } from "../appRpc.ts";
-import type { useRpcBootstrap } from "../hooks/useRpcBootstrap.ts";
-import type { useUsagePolling } from "../hooks/useUsagePolling.ts";
+import type { useUsagePolling } from "../features/usage/createUsagePolling.ts";
 import { errorText } from "../lib/errors.ts";
 import { compareSeq, laterSeq } from "../lib/seq.ts";
+import { visibleTimer } from "../lib/visibility.ts";
 import {
   bootstrapSessionSubscription,
   directoryReplyIsCurrent,
@@ -11,11 +10,12 @@ import {
   type RpcNotification,
   SESSION_DIRECTORY_LIMIT,
   type SessionDirectory,
-} from "../rpcCore.ts";
-import type { StateAction } from "../stateCore.ts";
+} from "../rpc/client.ts";
+import type { SafeRpc } from "../rpc/safeRpc.ts";
+import type { StateAction } from "../state/reducer.ts";
 import type { AppState } from "../types.ts";
-import { visibleTimer } from "../visibility.ts";
 import type { createBuildReload } from "./createBuildReload.ts";
+import type { useRpcBootstrap } from "./createRpcBootstrap.ts";
 
 /** The connection to the server: signing on, catching up after a gap, and the list of sessions, which follows every change. */
 export function createConnection(deps: {

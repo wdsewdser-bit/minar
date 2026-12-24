@@ -1,6 +1,6 @@
+import { PRESET_FEATURES } from "../features/settings/features.ts";
 import { compareSeq } from "../lib/seq.ts";
 import type { NewSession } from "../rpc/methods.ts";
-import { PRESET_FEATURES } from "../settingsCore.ts";
 import type {
   AppState,
   ContextUsage,

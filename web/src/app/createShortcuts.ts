@@ -1,5 +1,5 @@
 import { onCleanup, onMount } from "solid-js";
-import { inspectorOpenPref, setInspectorOpenPref, setSidebarCollapsed, sidebarCollapsed } from "../prefs.ts";
+import { inspectorOpenPref, setInspectorOpenPref, setSidebarCollapsed, sidebarCollapsed } from "../lib/prefs.ts";
 
 /** Keys that work everywhere in the app. Each action returns false where the browser should keep the key. */
 export function createShortcuts(deps: {

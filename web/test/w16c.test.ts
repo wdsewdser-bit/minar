@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parsePairFragment, watchLoginFragments } from "../src/pairingCore.ts";
-import { fetchAuthSession, pairConsume } from "../src/rpcCore.ts";
+import { parsePairFragment, watchLoginFragments } from "../src/features/auth/pairing.ts";
+import { fetchAuthSession, pairConsume } from "../src/rpc/client.ts";
 
 function browser(hash: string) {
   const listeners = new Map<string, () => void>();
