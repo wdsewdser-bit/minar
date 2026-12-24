@@ -163,12 +163,77 @@ enum Scope {
 const MID_WORK_NOTICE_HINT: &str =
     "If this arrived while other work was in progress, take it into account and continue that work.\n";
 
+/// Why this version can never turn the notice into a turn.
+fn unreadable(row: &JobNotificationRecord) -> Option<serde_json::Error> {
+    if row.kind == AUTO_WAKE_KIND {
+        if let Err(error) = serde_json::from_str::<AutoHandoff>(&row.payload) {
+            return Some(error);
+        }
+    }
+    serde_json::from_str::<JobNotificationPayload>(&row.payload).err()
+}
+
+/// Left in the queue, such a notice would end every round before the later ones.
+fn settle_unreadable(dispatcher: &Dispatcher, row: &JobNotificationRecord, error: &serde_json::Error) {
+    let (id, sid, now) = (row.id.clone(), row.session_id.clone(), auth::now_ms());
+    let message = format!("notification {id} ({}) cannot be read: {error}", row.kind);
+    eprintln!("{message}; session={sid}");
+    let payload = json!({"code": "NOTIFICATION_UNREADABLE", "scope": "job.notification", "session_id": sid,
+        "message_key": message, "retryable": false, "terminal": false});
+    let settled = dispatcher.commit(move |store| {
+        store.write_with(move |tx, _| {
+            if harness_store::mark_job_notification_delivered_in_tx(tx, &id, now)? {
+                let event = harness_store::event_log::NewEvent {
+                    event_id: &format!("evt_jnotif_unreadable_{id}"),
+                    stream_id: &sid,
+                    kind: "error.recorded",
+                    at_ms: now,
+                    operation_id: None,
+                    run_id: None,
+                    payload: &payload,
+                };
+                harness_store::event_log::append_in_tx(tx, &event)?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    });
+    if let Err(error) = settled {
+        eprintln!("could not settle notification {}: {error}", row.id);
+    }
+}
+
 /// Completions, including child results, may follow the current tool batch.
 pub(super) fn delivers_at_tool_boundary(kind: &str) -> bool {
     kind == "daemon" || kind.starts_with("job.")
 }
 
 impl Drain {
+    fn new(
+        svc: &RuntimeService,
+        sid: String,
+        handle: SessionActorHandle,
+        jobs: harness_tools::JobRegistry,
+        features: Arc<Mutex<HarnessFeatures>>,
+    ) -> Self {
+        Self {
+            hot_drain: svc.hot_drain.clone(),
+            store: svc.store.clone(),
+            dispatcher: svc.dispatcher.clone(),
+            registry: Arc::clone(&svc.registry),
+            submissions: Arc::clone(&svc.pending_submissions),
+            update_gate: Arc::clone(&svc.update_gate),
+            rewinding: Arc::clone(&svc.rewinding),
+            sid,
+            handle,
+            jobs,
+            features,
+            inflight: Default::default(),
+            retry_armed: Default::default(),
+            retry_attempt: AtomicU32::new(0),
+        }
+    }
+
     /// The undelivered notices this scope may admit, oldest first.
     fn pending(&self, scope: Scope) -> Result<Vec<JobNotificationRecord>> {
         let (store, sid) = (&self.store, &self.sid);
@@ -220,6 +285,14 @@ impl Drain {
         if self.store.read_with(|conn| harness_store::job_notifications::job_wake_pause_quota_owned(conn, &self.sid))? {
             rows.retain(|row| row.kind.starts_with("quota."));
         }
+        // Last: a held notice is still delivered with the next user turn, which reads less of it.
+        rows.retain(|row| match unreadable(row) {
+            Some(error) => {
+                settle_unreadable(&self.dispatcher, row, &error);
+                false
+            }
+            None => true,
+        });
         Ok(rows)
     }
 
@@ -456,10 +529,11 @@ impl Drain {
                 break;
             }
         }
-        if !retry {
-            self.retry_attempt.store(0, Ordering::Release);
-        } else {
+        if retry {
             self.arm_retry();
+        } else if scope == Scope::All {
+            // The other scopes never see a cue, so they cannot tell that none waits.
+            self.retry_attempt.store(0, Ordering::Release);
         }
         Ok(())
     }
@@ -510,23 +584,8 @@ impl NotificationWorker {
         mut wake: mpsc::Receiver<()>,
         mut busy_wake: mpsc::Receiver<()>,
     ) -> Self {
-        let inflight = Arc::new(Mutex::new(BTreeSet::new()));
-        let drain = Arc::new(Drain {
-            hot_drain: svc.hot_drain.clone(),
-            store: svc.store.clone(),
-            dispatcher: svc.dispatcher.clone(),
-            registry: Arc::clone(&svc.registry),
-            submissions: Arc::clone(&svc.pending_submissions),
-            update_gate: Arc::clone(&svc.update_gate),
-            rewinding: Arc::clone(&svc.rewinding),
-            sid,
-            handle,
-            jobs,
-            features,
-            inflight: Arc::clone(&inflight),
-            retry_armed: Arc::new(AtomicBool::new(false)),
-            retry_attempt: AtomicU32::new(0),
-        });
+        let drain = Arc::new(Drain::new(svc, sid, handle, jobs, features));
+        let inflight = Arc::clone(&drain.inflight);
         #[cfg(test)]
         let (round_tx, rounds) = tokio::sync::watch::channel(0);
         let main = Arc::clone(&drain);
@@ -1190,6 +1249,65 @@ mod tests {
             .store
             .enqueue_job_notification(&format!("notif-subagent-{job}"), sid, "job.subagent", &payload.to_string(), at)
             .unwrap());
+    }
+
+    /// Left in the queue, a notice nobody can read ends every round before the later ones.
+    #[harness_fixture_test::test]
+    async fn an_unreadable_notice_is_recorded_and_the_later_ones_go_on() {
+        let f = Fixture::new();
+        let sid = f.create();
+        f.service.ensure_session(&sid).unwrap();
+        let (jobs, _) = worker_state(&f.service, &sid);
+        script_reply(&f);
+        let store = &f.service.store;
+        let no_text = r#"{"job_id":7}"#;
+        let broken = [
+            ("deploy.continue", no_text),
+            ("quota.resume", no_text),
+            ("quota.wrap", no_text),
+            ("job.subagent", no_text),
+            ("job.bridge", no_text),
+            (AUTO_WAKE_KIND, r#"{"job_id":"no route"}"#),
+        ];
+        for (at, (kind, payload)) in (1..).zip(broken) {
+            store.enqueue_job_notification(&format!("broken-{kind}"), &sid, kind, payload, at).unwrap();
+        }
+        let whole = json!({"job_id": "whole", "status": "succeeded", "summary": "WHOLE"}).to_string();
+        store.enqueue_job_notification("whole", &sid, "job.bridge", &whole, 9).unwrap();
+        jobs.wake_notifications();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the notice behind the unreadable ones was not delivered");
+        let requests = f.model.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        assert!(serde_json::to_string(&requests[0].messages).unwrap().contains("WHOLE"));
+        let errors: Vec<_> = f.events(&sid, "error.recorded").iter().map(|e| e["message_key"].to_string()).collect();
+        assert_eq!(errors.len(), broken.len(), "{errors:?}");
+        for (kind, _) in broken {
+            assert!(errors.iter().any(|error| error.contains(&format!("broken-{kind}"))), "{kind}: {errors:?}");
+        }
+        f.shutdown().await;
+    }
+
+    /// Only a full round knows whether a cue still waits: the other listeners never see one.
+    #[harness_fixture_test::test]
+    async fn rounds_of_the_other_listeners_do_not_restart_the_retry_delay() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let handle = f.service.ensure_session(&sid).unwrap();
+        let (jobs, _) = worker_state(&f.service, &sid);
+        let drain = Drain::new(&f.service, sid, handle, jobs, Default::default());
+        drain.retry_attempt.store(3, Ordering::Release);
+        for (scope, attempt) in [(Scope::Running, 3), (Scope::Urgent, 3), (Scope::All, 0)] {
+            drain.round(scope).await.unwrap();
+            assert_eq!(drain.retry_attempt.load(Ordering::Acquire), attempt);
+        }
+        drop(drain);
+        f.shutdown().await;
     }
 
     #[harness_fixture_test::test]
