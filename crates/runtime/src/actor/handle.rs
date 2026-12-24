@@ -169,7 +169,7 @@ impl SessionActorHandle {
         }
         if let (Some(engine), Some((layers, schema))) = (&mut tower_engine, config.initial_prompt_prefix) {
             let state = engine.state_mut();
-            state.legacy_prompt_prefix = Some((state.epoch_no, layers, schema));
+            state.inherited_prompt_prefix = Some((state.epoch_no, layers, schema));
         }
         let mut actor = SessionActor {
             session_id: config.session_id,

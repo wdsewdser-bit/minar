@@ -165,22 +165,7 @@ where
     }
 
     pub(super) fn build_context_snapshot(&self) -> ContextStateSnapshot {
-        let tower_state = self.tower_engine.as_ref().map(|e| e.state().clone()).unwrap_or_else(|| TowerStateSnapshot {
-            legacy_prompt_prefix: None,
-            handoff_advice_level: 0,
-            handoff_advice_prompt: None,
-            epoch_no: 1,
-            epoch_id: EpochId("epoch-1".to_string()),
-            sealed_layer3_text: None,
-            core_ledger_summary: String::new(),
-            pinned_items: Vec::new(),
-            notes: Vec::new(),
-            hot_files: Vec::new(),
-            chapter_cards: Vec::new(),
-            recent_skeletal_history: Vec::new(),
-            last_prefix_blake3: None,
-            last_canonical_blake3: None,
-        });
+        let tower_state = self.tower_engine.as_ref().map(|e| e.state().clone()).unwrap_or_default();
         let (effective_window_tokens, window_usage_source) = self.effective_window_input_tokens();
         ContextStateSnapshot {
             epoch_no: tower_state.epoch_no,

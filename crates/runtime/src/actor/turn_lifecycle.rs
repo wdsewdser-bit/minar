@@ -1302,20 +1302,13 @@ where
         let measure_native_finalization = deploy_schema.is_some();
         let (system_layers, mut req_messages, tools_schema, stable_prefix) =
             if let Some(engine) = self.tower_engine.as_mut() {
-                if engine.should_hydrate_legacy_prompt() {
-                    if let (Some(store), Some(hash)) = (&self.store, &engine.state().last_canonical_blake3) {
-                        if let Ok(Some(bytes)) = store.get_blob(hash) {
-                            engine.retain_legacy_prompt_from_canonical(&bytes);
-                        }
-                    }
-                }
                 // The only copy of the prompt in this step; the request owns it from here on.
                 let mut combined_window = Vec::with_capacity(self.window_messages.len() + turn.messages.len());
                 combined_window.extend_from_slice(&self.window_messages);
                 combined_window.extend_from_slice(&turn.messages);
                 let mcp_skills = self.tools.mcp_skills_entries();
-                // An epoch retained from an unmanaged (or managed) restart has the old
-                // catalog, so this one host tool is patched in.
+                // An inherited prompt keeps the tool catalog of its own run, so this one host
+                // tool is patched in afterwards.
                 let mut assembled = engine.assemble_request_with_mcp_and_tools_patch(
                     &self.features,
                     &caps,
@@ -1330,9 +1323,9 @@ where
                         }
                     },
                 );
-                // Only freshly assembled standing layers are classified. A retained
-                // handoff can carry a flattened legacy prompt of unknown provenance.
-                let stable_prefix = (engine.state().legacy_prompt_prefix.is_none()
+                // Only freshly assembled standing layers are classified. An inherited
+                // prompt can be one flattened layer of unknown provenance.
+                let stable_prefix = (engine.state().inherited_prompt_prefix.is_none()
                     && route_kind == "responses"
                     && self.in_turn_rollover_limit.is_none())
                 .then(|| StableDeveloperPrefix::capture(&assembled.system_layers))
