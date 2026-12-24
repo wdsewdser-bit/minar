@@ -888,7 +888,7 @@ async fn real_node_bridge_offline_strip_tail_rewrites_transcript_in_idle_state()
     assert!(sc.can_tail_strip_thinking, "selfcheck tail strip should pass: {sc:?}");
 
     assert!(sc.available, "node bridge should be available: {sc:?}");
-    assert_eq!(sc.preferred_transport, "sdk");
+    assert_eq!(sc.preferred_transport, "sdk", "needs the SDK of the bridge: run `npm ci` in bridge/claude; {sc:?}");
     assert!(sc.rewind_available);
 
     // Directly exercise the real Node process (bridge/claude/main.mjs):
