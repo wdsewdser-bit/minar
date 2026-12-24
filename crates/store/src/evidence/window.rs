@@ -4,10 +4,121 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use rusqlite::Connection;
+use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{EvidenceAnchor, MAX_EVIDENCE_SLICE_BYTES};
-use crate::blobs::{get_blob_meta_with_conn, BlobStorageKind};
+use crate::blobs::{get_blob_meta_with_conn, BlobRecord, BlobStorageKind};
+use crate::cached_sql::CachedSql;
+use crate::StoreError;
+
+/// A checked part of a blob.
+pub(super) struct EvidenceWindow {
+    bytes: Vec<u8>,
+    /// Offset of the first byte in the blob.
+    base: usize,
+    /// Length of the whole blob.
+    pub(super) total_len: usize,
+}
+
+/// A page of a blob. No end of it lies inside a UTF-8 character.
+pub(super) struct EvidencePage {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) text: String,
+    /// Where the next page starts, counted from the side the request counted from.
+    pub(super) next_offset: usize,
+    pub(super) has_more: bool,
+    /// The page cap or the read quota allowed less than the request wanted.
+    pub(super) clipped: bool,
+}
+
+impl EvidenceWindow {
+    /// Reads what a page at this offset needs and checks it against the hash of the blob.
+    pub(super) fn load(
+        conn: &Connection,
+        root_dir: &Path,
+        record: &BlobRecord,
+        anchor: EvidenceAnchor,
+        offset: usize,
+    ) -> Result<Self, StoreError> {
+        let hash = record.blob_ref.blake3.as_str();
+        let missing = |entity| StoreError::NotFound { entity, id: hash.to_owned() };
+        let corrupted = |kind| {
+            StoreError::InvalidArgument(format!("EVIDENCE_BLOB_CORRUPTED: {kind} blob '{hash}' failed integrity check"))
+        };
+        let total_len = usize::try_from(record.blob_ref.bytes)
+            .map_err(|_| StoreError::InvalidArgument(format!("blob byte_len overflow for {hash}")))?;
+        let (bytes, base) = match record.storage {
+            BlobStorageKind::Evicted => return Err(missing("blob")),
+            BlobStorageKind::File => {
+                let relpath = record
+                    .relpath
+                    .as_deref()
+                    .ok_or_else(|| StoreError::InvalidArgument(format!("missing relpath for file blob {hash}")))?;
+                let path = root_dir.join(relpath);
+                if !path.exists() {
+                    return Err(missing("blob_file"));
+                }
+                evidence_window(&path, total_len, hash, anchor, offset)?.ok_or_else(|| corrupted("disk"))?
+            }
+            BlobStorageKind::Inline => {
+                let data: Option<Vec<u8>> = conn
+                    .query_row_cached("SELECT inline_data FROM blob WHERE hash = ?1", params![hash], |r| r.get(0))
+                    .optional()?
+                    .flatten();
+                let data = data.ok_or_else(|| missing("blob"))?;
+                if data.len() != total_len || blake3::hash(&data).to_hex().as_str() != hash {
+                    return Err(corrupted("inline"));
+                }
+                (data, 0)
+            }
+        };
+        Ok(Self { bytes, base, total_len })
+    }
+
+    /// `length_field` is the name under which the tool reports the length of the blob.
+    pub(super) fn check_offset(&self, offset: usize, length_field: &str) -> Result<(), StoreError> {
+        if offset > 0 && offset >= self.total_len {
+            return Err(StoreError::InvalidArgument(format!(
+                "OUT_OF_BOUNDS: evidence_slice offset {offset} is out of bounds ({length_field}: {})",
+                self.total_len
+            )));
+        }
+        Ok(())
+    }
+
+    /// Cuts out the page this window was loaded for.
+    pub(super) fn page(
+        &self,
+        anchor: EvidenceAnchor,
+        offset: usize,
+        limit: Option<usize>,
+        quota_left: usize,
+    ) -> Result<EvidencePage, StoreError> {
+        let wanted = limit.unwrap_or(MAX_EVIDENCE_SLICE_BYTES);
+        let capped = wanted.min(MAX_EVIDENCE_SLICE_BYTES);
+        let allowed = capped.min(quota_left);
+        let local_offset = match anchor {
+            EvidenceAnchor::Head => offset - self.base,
+            EvidenceAnchor::Tail => offset - (self.total_len - self.base - self.bytes.len()),
+        };
+        let (start, end, text) = cut_page(&self.bytes, anchor, local_offset, allowed);
+        let (start, end) = (self.base + start, self.base + end);
+        let next_offset = match anchor {
+            EvidenceAnchor::Head => end,
+            EvidenceAnchor::Tail => self.total_len - start,
+        };
+        let has_more = next_offset < self.total_len;
+        // A quota smaller than the next character would return the same empty page forever.
+        if start == end && has_more && 0 < allowed && allowed < capped {
+            return Err(StoreError::InvalidArgument(
+                "QUOTA_EXCEEDED: evidence_slice remaining read quota is smaller than the next UTF-8 character"
+                    .to_owned(),
+            ));
+        }
+        Ok(EvidencePage { start, end, text, next_offset, has_more, clipped: wanted > allowed })
+    }
+}
 
 /// Checks a large evidence file before the writer is taken, because hashing it would hold up every
 /// other write. The page digests stay cached, so the transaction only checks the pages it returns.
@@ -92,124 +203,33 @@ pub(super) fn evidence_window(
     Ok(Some((bytes, base)))
 }
 
-pub(super) fn slice_utf8_safe(bytes: &[u8], offset: usize, effective_limit: usize) -> (usize, String, usize, bool) {
-    let total_len = bytes.len();
-    if total_len == 0 {
-        return (0, String::new(), 0, true);
-    }
-    if let Ok(full_str) = std::str::from_utf8(bytes) {
-        let mut start = offset.min(total_len);
-        while start > 0 && !full_str.is_char_boundary(start) {
-            start -= 1;
+/// Cuts at most `limit` bytes that start (head) or end (tail) `offset` bytes from that side. An end
+/// inside a character moves to its border; bytes that are not UTF-8 are replaced in the text.
+fn cut_page(bytes: &[u8], anchor: EvidenceAnchor, offset: usize, limit: usize) -> (usize, usize, String) {
+    let is_inside = |at: usize| bytes.get(at).is_some_and(|byte| byte & 0xC0 == 0x80);
+    let character_start = |mut at: usize| {
+        let lowest = at.saturating_sub(3);
+        while at > lowest && is_inside(at) {
+            at -= 1;
         }
-        if effective_limit == 0 {
-            return (start, String::new(), 0, start >= total_len);
-        }
-        let raw_end = start.saturating_add(effective_limit).min(total_len);
-        let mut end = raw_end;
-        while end > start && !full_str.is_char_boundary(end) {
-            end -= 1;
-        }
-        let sub = &full_str[start..end];
-        let len = end - start;
-        let eof = end >= total_len;
-        return (start, sub.to_owned(), len, eof);
-    }
-    let mut start = offset.min(total_len);
-    let mut back = 0usize;
-    while back < 3 && start > 0 && (bytes[start] & 0xC0) == 0x80 {
-        start -= 1;
-        back += 1;
-    }
-    if effective_limit == 0 {
-        return (start, String::new(), 0, start >= total_len);
-    }
-    let tail = &bytes[start..];
-    let len = utf8_safe_prefix_len(tail, effective_limit);
-    let end = start + len;
-    let text = String::from_utf8_lossy(&bytes[start..end]).into_owned();
-    (start, text, len, end >= total_len)
-}
-
-pub(super) fn slice_utf8_safe_anchored(
-    bytes: &[u8],
-    anchor: EvidenceAnchor,
-    offset: usize,
-    effective_limit: usize,
-) -> (usize, usize, String, bool, usize) {
-    let total_len = bytes.len();
-    if total_len == 0 {
-        return (0, 0, String::new(), false, 0);
-    }
-    match anchor {
+        at
+    };
+    let (start, end) = match anchor {
         EvidenceAnchor::Head => {
-            if let Ok(full_str) = std::str::from_utf8(bytes) {
-                let mut start = offset.min(total_len);
-                while start > 0 && !full_str.is_char_boundary(start) {
-                    start -= 1;
-                }
-                if effective_limit == 0 {
-                    return (start, start, String::new(), start < total_len, start);
-                }
-                let raw_end = start.saturating_add(effective_limit).min(total_len);
-                let mut end = raw_end;
-                while end > start && !full_str.is_char_boundary(end) {
-                    end -= 1;
-                }
-                let sub = &full_str[start..end];
-                return (start, end, sub.to_owned(), end < total_len, end);
-            }
-            let mut start = offset.min(total_len);
-            let mut back = 0usize;
-            while back < 3 && start > 0 && (bytes[start] & 0xC0) == 0x80 {
-                start -= 1;
-                back += 1;
-            }
-            if effective_limit == 0 {
-                return (start, start, String::new(), start < total_len, start);
-            }
-            let tail = &bytes[start..];
-            let len = utf8_safe_prefix_len(tail, effective_limit);
-            let end = start + len;
-            let text = String::from_utf8_lossy(&bytes[start..end]).into_owned();
-            (start, end, text, end < total_len, end)
+            let start = character_start(offset.min(bytes.len()));
+            (start, start + utf8_safe_prefix_len(&bytes[start..], limit))
         }
         EvidenceAnchor::Tail => {
-            if let Ok(full_str) = std::str::from_utf8(bytes) {
-                let mut end = total_len.saturating_sub(offset);
-                while end > 0 && !full_str.is_char_boundary(end) {
-                    end -= 1;
-                }
-                if effective_limit == 0 {
-                    return (end, end, String::new(), end > 0, total_len - end);
-                }
-                let raw_start = end.saturating_sub(effective_limit);
-                let mut start = raw_start;
-                while start < end && !full_str.is_char_boundary(start) {
-                    start += 1;
-                }
-                let sub = &full_str[start..end];
-                return (start, end, sub.to_owned(), start > 0, total_len - start);
-            }
-            let mut end = total_len.saturating_sub(offset);
-            let mut back = 0usize;
-            while back < 3 && end > 0 && end < total_len && (bytes[end] & 0xC0) == 0x80 {
-                end -= 1;
-                back += 1;
-            }
-            if effective_limit == 0 {
-                return (end, end, String::new(), end > 0, total_len - end);
-            }
-            let mut start = end.saturating_sub(effective_limit);
-            let mut fwd = 0usize;
-            while fwd < 3 && start < end && (bytes[start] & 0xC0) == 0x80 {
+            let end = character_start(bytes.len().saturating_sub(offset));
+            let mut start = end.saturating_sub(limit);
+            let highest = end.min(start + 3);
+            while start < highest && is_inside(start) {
                 start += 1;
-                fwd += 1;
             }
-            let text = String::from_utf8_lossy(&bytes[start..end]).into_owned();
-            (start, end, text, start > 0, total_len - start)
+            (start, end)
         }
-    }
+    };
+    (start, end, String::from_utf8_lossy(&bytes[start..end]).into_owned())
 }
 
 fn utf8_safe_prefix_len(buf: &[u8], max_len: usize) -> usize {
@@ -268,12 +288,30 @@ mod tests {
                     EvidenceAnchor::Head => offset - base,
                     EvidenceAnchor::Tail => offset - (text.len() - base - window.len()),
                 };
-                let (s, e, t, _, _) = slice_utf8_safe_anchored(&window, anchor, local, 8192);
-                let (a, b, expected, _, _) = slice_utf8_safe_anchored(text.as_bytes(), anchor, offset, 8192);
+                let (s, e, t) = cut_page(&window, anchor, local, 8192);
+                let (a, b, expected) = cut_page(text.as_bytes(), anchor, offset, 8192);
                 assert_eq!((s + base, e + base, t), (a, b, expected));
             }
         }
         fs::write(&path, vec![b'x'; text.len()]).unwrap();
         assert!(evidence_window(&path, text.len(), &hash, EvidenceAnchor::Head, 0).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_page_ends_at_the_character_borders_of_the_standard_library() {
+        let text = "a甲😀é乙b";
+        for (offset, limit) in
+            (0..=text.len()).flat_map(|offset| (0..=text.len() + 1).map(move |limit| (offset, limit)))
+        {
+            let start = text.floor_char_boundary(offset);
+            let end = text.floor_char_boundary(start + limit);
+            let head = cut_page(text.as_bytes(), EvidenceAnchor::Head, offset, limit);
+            assert_eq!(head, (start, end, text[start..end].to_owned()), "head, offset {offset}, limit {limit}");
+
+            let end = text.floor_char_boundary(text.len() - offset);
+            let start = text.ceil_char_boundary(end.saturating_sub(limit));
+            let tail = cut_page(text.as_bytes(), EvidenceAnchor::Tail, offset, limit);
+            assert_eq!(tail, (start, end, text[start..end].to_owned()), "tail, offset {offset}, limit {limit}");
+        }
     }
 }

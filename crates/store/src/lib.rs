@@ -32,9 +32,9 @@ pub use cached_sql::CachedSql;
 pub use commands::{AppendEventRequest, AppendEventResult, CommandOutcome, IdempotentCommand};
 pub use event_links::{link_event_blob_in_tx, link_event_blobs_in_tx};
 pub use evidence::{
-    issue_evidence_handle_in_tx, read_evidence_slice_by_handle_in_tx, read_evidence_slice_in_tx, EvidenceAnchor,
-    EvidenceHandleMeta, EvidenceSlice, EvidenceSliceRequest, HandleEvidenceSlice, DEFAULT_MAX_HANDLE_READ_BYTES,
-    DEFAULT_MAX_SESSION_EVIDENCE_READ_BYTES, MAX_EVIDENCE_SLICE_BYTES, RUN_CODE_OUTPUT_SOURCE, SUBAGENT_REPORT_SOURCE,
+    EvidenceAnchor, EvidenceHandleMeta, EvidenceSlice, EvidenceSliceRequest, HandleEvidenceSlice,
+    DEFAULT_MAX_HANDLE_READ_BYTES, DEFAULT_MAX_SESSION_EVIDENCE_READ_BYTES, MAX_EVIDENCE_SLICE_BYTES,
+    RUN_CODE_OUTPUT_SOURCE, SUBAGENT_REPORT_SOURCE,
 };
 pub use file_changes::{CompletePreparedFileChangeRequest, RecordFileChangeRequest};
 pub use job_notifications::{

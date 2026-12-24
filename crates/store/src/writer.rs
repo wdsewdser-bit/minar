@@ -34,8 +34,10 @@ pub mod test_support;
 pub const DEFAULT_QUEUE_CAPACITY: usize = 256;
 // Auth checks, handshakes, replay pages and RPC reads all borrow from this pool.
 pub const READ_POOL_SIZE: usize = 8;
-pub const WARN_FREE_BYTES_DEFAULT: u64 = 2 * 1024 * 1024 * 1024;
-pub const FAIL_CLOSED_FREE_BYTES_DEFAULT: u64 = 1024 * 1024 * 1024;
+pub use crate::disk_space::{
+    DEFAULT_FAIL_CLOSED_FREE_BYTES as FAIL_CLOSED_FREE_BYTES_DEFAULT,
+    DEFAULT_WARN_FREE_BYTES as WARN_FREE_BYTES_DEFAULT,
+};
 
 #[derive(Clone, Debug)]
 pub struct StoreConfig {

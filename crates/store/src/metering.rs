@@ -5,11 +5,12 @@ use rusqlite::{params, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::blobs::is_bare_blake3_hex;
 use crate::event_log::{append_in_tx, NewEvent};
 use crate::{CachedSql, Store, StoreError};
 
 fn opaque_account_ref(value: Option<&str>) -> Option<String> {
-    value.filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())).map(str::to_owned)
+    value.filter(|v| is_bare_blake3_hex(v)).map(str::to_owned)
 }
 
 /// Request identity is stable across updates/replay; no tool.state/prefetch mirrors are billed.
