@@ -623,12 +623,10 @@ struct ActiveChatToolCall {
 pub struct ChatCompletionsStreamDecoder {
     quota_bucket_id: QuotaBucketId,
     tool_calls: Vec<ActiveChatToolCall>,
-    saw_done: bool,
     finish_reason: Option<String>,
     refusal: BTreeMap<usize, String>,
     latest_usage: Option<TokenUsage>,
-    emitted_usage: bool,
-    emitted_finished: bool,
+    finished: bool,
 }
 
 impl ChatCompletionsStreamDecoder {
@@ -636,12 +634,10 @@ impl ChatCompletionsStreamDecoder {
         Self {
             quota_bucket_id,
             tool_calls: Vec::new(),
-            saw_done: false,
             finish_reason: None,
             refusal: BTreeMap::new(),
             latest_usage: None,
-            emitted_usage: false,
-            emitted_finished: false,
+            finished: false,
         }
     }
 
@@ -671,11 +667,29 @@ impl ChatCompletionsStreamDecoder {
         }
     }
 
-    fn flush_tool_calls(&mut self, out: &mut Vec<ModelEvent>) {
+    /// Whether the model came to an end. Until then a tool call can still be cut off.
+    fn is_answered(&self) -> bool {
+        self.finish_reason.is_some()
+    }
+
+    /// What is only known once the stream is over: the calls, the usage, and why the answer ended.
+    fn finish(&mut self) -> Vec<ModelEvent> {
+        if !self.is_answered() || std::mem::replace(&mut self.finished, true) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
         for call in std::mem::take(&mut self.tool_calls) {
             let input = harness_types::decode_tool_arguments(&call.arguments);
             out.push(ModelEvent::ToolCall { call_id: CallId::new(call.id), name: call.name, input });
         }
+        out.extend(self.latest_usage.take().map(|usage| ModelEvent::Usage { usage }));
+        let refused = self.refusal.values().any(|text| !text.is_empty());
+        let finish_reason = match self.finish_reason.as_deref() {
+            Some("stop") if refused => "refusal".to_owned(),
+            native => map_chat_finish_reason(native),
+        };
+        out.push(ModelEvent::Finished { finish_reason, native_finish_reason: self.finish_reason.clone() });
+        out
     }
 
     /// Adds one fragment to the call it belongs to.
@@ -727,31 +741,7 @@ impl SseEventDecoder for ChatCompletionsStreamDecoder {
         }
 
         if trimmed == "[DONE]" {
-            self.saw_done = true;
-            let mut out = Vec::new();
-            if self.finish_reason.is_some() {
-                self.flush_tool_calls(&mut out);
-                if !self.emitted_usage {
-                    if let Some(usage) = self.latest_usage.take() {
-                        self.emitted_usage = true;
-                        out.push(ModelEvent::Usage { usage });
-                    }
-                }
-                if !self.emitted_finished {
-                    self.emitted_finished = true;
-                    out.push(ModelEvent::Finished {
-                        finish_reason: if self.refusal.values().any(|r| !r.is_empty())
-                            && matches!(self.finish_reason.as_deref(), Some("stop") | None)
-                        {
-                            "refusal".to_owned()
-                        } else {
-                            map_chat_finish_reason(self.finish_reason.as_deref())
-                        },
-                        native_finish_reason: self.finish_reason.clone(),
-                    });
-                }
-            }
-            return Ok(out);
+            return Ok(self.finish());
         }
 
         let val: Value = serde_json::from_str(trimmed)
@@ -786,13 +776,13 @@ impl SseEventDecoder for ChatCompletionsStreamDecoder {
                     }
                 }
                 if let Some(delta) = choice.get("delta") {
-                    if let Some(reasoning) =
-                        delta.get("reasoning_content").and_then(Value::as_str).filter(|s| !s.is_empty())
-                    {
-                        out.push(ModelEvent::ReasoningDelta { text: reasoning.to_owned() });
+                    let text = |field: &str| delta[field].as_str().filter(|text| !text.is_empty()).map(str::to_owned);
+                    // The same text under both names, or under the one the server knows.
+                    if let Some(text) = text("reasoning_content").or_else(|| text("reasoning")) {
+                        out.push(ModelEvent::ReasoningDelta { text });
                     }
-                    if let Some(text) = delta.get("content").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                        out.push(ModelEvent::TextDelta { text: text.to_owned() });
+                    if let Some(text) = text("content") {
+                        out.push(ModelEvent::TextDelta { text });
                     }
                     for fragment in delta["tool_calls"].as_array().into_iter().flatten() {
                         self.add_tool_call_fragment(fragment);
@@ -808,14 +798,14 @@ impl SseEventDecoder for ChatCompletionsStreamDecoder {
     }
 
     fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ProviderError> {
-        if !self.saw_done || self.finish_reason.is_none() {
+        if !self.is_answered() {
             // S2: 提前 EOF 不得刷新未确认的 tool_calls，必须显式报协议错误。
-            self.tool_calls.clear();
             return Err(ProviderError::Protocol {
-                message: "Chat Completions SSE stream ended prematurely without finish_reason and [DONE]".to_owned(),
+                message: "Chat Completions SSE stream ended prematurely without a finish_reason".to_owned(),
             });
         }
-        Ok(Vec::new())
+        // Some compatible servers never send [DONE].
+        Ok(self.finish())
     }
 }
 

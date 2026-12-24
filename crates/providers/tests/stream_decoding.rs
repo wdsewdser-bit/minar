@@ -147,3 +147,38 @@ fn chat_calls_without_an_index_or_with_the_same_one_stay_separate() {
         assert_eq!(tool_calls(&events), [("call-1", "read", &a), ("call-2", "read", &b)], "index {index}");
     }
 }
+
+#[test]
+fn chat_answers_are_complete_with_a_finish_reason_even_without_a_done_marker() {
+    let call =
+        chat_call(json!({"index": 0, "id": "call-1", "function": {"name": "read", "arguments": "{\"path\":\"a\"}"}}));
+    let usage = json!({"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 7}});
+    let [finish, done] = chat_end();
+    let marked = chat(&[call.clone(), finish.clone(), usage.clone(), done]);
+    assert_eq!(tool_calls(&marked), [("call-1", "read", &json!({"path": "a"}))]);
+    assert!(matches!(&marked[1..], [ModelEvent::Usage { usage }, ModelEvent::Finished { finish_reason, .. }]
+        if usage.output_tokens == 7 && finish_reason == "tool_calls"));
+    assert_eq!(chat(&[call.clone(), finish, usage]), marked);
+
+    // Nothing says that the arguments are complete, so the call must not run.
+    let broken_off = decode(ChatCompletionsStreamDecoder::new(QuotaBucketId::new("test")), &[call]);
+    assert!(matches!(broken_off, Err(ProviderError::Protocol { .. })), "{broken_off:?}");
+}
+
+#[test]
+fn chat_reads_reasoning_from_the_field_a_server_uses() {
+    let delta = |delta: Value| json!({"choices": [{"index": 0, "delta": delta}]});
+    let [finish, done] = chat_end();
+    let events = chat(&[
+        delta(json!({"reasoning": "a"})),
+        delta(json!({"reasoning_content": "b", "reasoning": null})),
+        delta(json!({"reasoning_content": "c", "reasoning": "c", "content": "d"})),
+        finish,
+        done,
+    ]);
+    let reasoning = |text: &str| ModelEvent::ReasoningDelta { text: text.into() };
+    assert_eq!(
+        events[..4],
+        [reasoning("a"), reasoning("b"), reasoning("c"), ModelEvent::TextDelta { text: "d".into() }]
+    );
+}
