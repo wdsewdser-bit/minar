@@ -2,6 +2,7 @@ import { createEffect, createMemo, createSignal, onCleanup, onMount } from "soli
 import type { SafeRpc } from "../appRpc.ts";
 import type { CacheKeepaliveStatus } from "../cacheKeepaliveCore.ts";
 import { omitKey } from "../record.ts";
+import type { Can } from "../rpc/can.ts";
 import type { HarnessRpcClient } from "../rpc.tsx";
 import type { StateAction } from "../state.tsx";
 import { fetchSystemHealthRpc, normalizeSystemHealth, type SystemHealthInfo } from "../systemHealth.ts";
@@ -20,7 +21,6 @@ import type {
 } from "../types.ts";
 import { type PromptCacheState, resolvePromptCacheState } from "../usageCore.ts";
 import { visibleClock, visibleTimer } from "../visibility.ts";
-import { supportsRpcMethod } from "../workbenchRpc.ts";
 
 interface ServerCacheMeta {
   cacheStatus: string | null;
@@ -44,6 +44,7 @@ export function useUsagePolling(opts: {
   state: () => AppState;
   dispatch: (action: StateAction) => void;
   ready: () => boolean;
+  can: Can;
   running: () => boolean;
   activeSession: () => SessionView | null;
   activeEvents: () => DurableEvent[];
@@ -156,17 +157,9 @@ export function useUsagePolling(opts: {
     if (!res.ok) setQuotaRefreshing(false);
   };
 
-  const hasSystemHealth = createMemo(() =>
-    supportsRpcMethod(
-      opts.state().connection.advertisedMethods,
-      opts.state().connection.unsupportedMethods,
-      "system.health",
-    ),
-  );
-
   let healthBusy = false;
   const pollSystemHealth = async () => {
-    if (!opts.ready() || !hasSystemHealth() || healthBusy) return;
+    if (!opts.ready() || !opts.can("system.health") || healthBusy) return;
     const connection = opts.client.initResult;
     healthBusy = true;
     try {
@@ -181,7 +174,7 @@ export function useUsagePolling(opts: {
   };
 
   createEffect(() => {
-    if (!opts.ready() || !hasSystemHealth()) {
+    if (!opts.ready() || !opts.can("system.health")) {
       if (!opts.ready()) setSystemHealth(null);
       return;
     }
@@ -328,7 +321,6 @@ export function useUsagePolling(opts: {
     sessionUsage,
     turnQuotaBySession,
     systemHealth,
-    hasSystemHealth,
     pollSystemHealth,
     applyUsage,
     fetchUsageOnce,

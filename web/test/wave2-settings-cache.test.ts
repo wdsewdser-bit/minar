@@ -9,7 +9,7 @@ import { featurePatch } from "../src/settingsSave.ts";
 import { normalizeSystemHealth, type SystemHealthResponse } from "../src/systemHealth.ts";
 import type { DurableEvent, SessionView } from "../src/types.ts";
 import { resolvePromptCacheState } from "../src/usageCore.ts";
-import { displayAutomationName, fallbackAutomationsFromMakefun } from "../src/workbenchRpc.ts";
+import { displayAutomationName } from "../src/workbenchRpc.ts";
 import { ssrServer } from "./viteServer.ts";
 
 const { load } = await ssrServer();
@@ -292,16 +292,8 @@ test("SSR QuotaIndicator, QuotaDetails, and WorkbenchInspector NEVER render 缓�
         canUpdateLedger: false,
         onAddLedgerNote: async () => false,
         ledgerView: null,
-        automations: [],
-        autoLoading: false,
-        canSaveAutomation: false,
-        canDeleteAutomation: false,
-        canRunAutomation: false,
-        onRefreshAutomations: () => {},
-        onSaveAutomation: async () => false,
-        onDeleteAutomation: () => {},
-        onRunAutomation: () => {},
-        onOpenAutomationSettings: () => {},
+        autoCount: 0,
+        automationsView: null,
         busyAction: "",
       }),
     ),
@@ -396,6 +388,28 @@ test("Wave-2 HarnessFeatures fields normalize, validate thresholds, and emit exp
 });
 
 test("Settings v2 SSR renders redesigned sections, unified automations, and zero legacy make.fun/autofun copy", () => {
+  const tasks = [
+    {
+      id: "auto-1",
+      name: "Auto Make.fun",
+      template: "auto_makefun" as const,
+      enabled: true,
+      schedule: { kind: "hourly" as const },
+      concurrency_limit: 2,
+      prompt_template: "Run nightly check",
+      completion_markers: [],
+    },
+    {
+      id: "auto-2",
+      name: "夜间回归巡检",
+      template: "generic" as const,
+      enabled: false,
+      schedule: { kind: "cron" as const, expr: "0 3 * * *" },
+      concurrency_limit: 1,
+      prompt_template: "Run regression suite",
+      completion_markers: [],
+    },
+  ];
   const baseProps = {
     tiers: [],
     providers: [],
@@ -417,39 +431,23 @@ test("Settings v2 SSR renders redesigned sections, unified automations, and zero
     onSaveTier: async () => {},
     onSaveFeatures: async () => {},
     setGlobalMaxOutput: async () => {},
-    automations: [
-      {
-        id: "auto-1",
-        name: "Auto Make.fun",
-        template: "auto_makefun" as const,
-        enabled: true,
-        schedule: { kind: "hourly" as const },
-        concurrency_limit: 2,
-        prompt_template: "Run nightly check",
-        completion_markers: [],
-      },
-      {
-        id: "auto-2",
-        name: "夜间回归巡检",
-        template: "generic" as const,
-        enabled: false,
-        schedule: { kind: "cron" as const, expr: "0 3 * * *" },
-        concurrency_limit: 1,
-        prompt_template: "Run regression suite",
-        completion_markers: [],
-      },
-    ],
-    canSaveAutomation: true,
-    canDeleteAutomation: true,
-    canRunAutomation: true,
-    onSaveAutomation: async () => true,
-    onDeleteAutomation: () => {},
-    onRunAutomation: () => {},
+    automations: {
+      available: () => true,
+      items: () => tasks,
+      enabledCount: () => 1,
+      loading: () => false,
+      error: () => "",
+      busy: () => "",
+      can: () => true,
+      refresh: async () => {},
+      save: async () => true,
+      remove: async () => {},
+      run: async () => {},
+    },
   };
 
   assert.equal(displayAutomationName({ name: "Auto Make.fun", template: "auto_makefun" }), "定时自动化任务");
   assert.equal(displayAutomationName({ name: "夜间回归巡检", template: "generic" }), "夜间回归巡检");
-  assert.equal(fallbackAutomationsFromMakefun({ enabled: true, limit: 2 })[0].name, "定时自动化任务");
 
   const advancedHtml = strip(renderToString(() => Settings({ ...baseProps, section: "advanced" })));
   assert.ok(advancedHtml.includes("上下文与换窗"));

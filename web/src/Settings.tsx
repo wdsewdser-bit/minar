@@ -18,6 +18,8 @@ import { SettingsCard, SettingsRow } from "./components/SettingsCard.tsx";
 import { DecisionSection } from "./DecisionSettings.tsx";
 import type { DevicesProps } from "./Devices.tsx";
 import { type DecisionSettings as DecisionConfig, decisionPatch } from "./decisionCore.ts";
+import { AutomationsCard } from "./features/automations/AutomationList.tsx";
+import type { Automations } from "./features/automations/createAutomations.ts";
 import { errorText } from "./lib/errors.ts";
 import { parseContextWindowInput, parseOutputLimitInput, tokenInput } from "./lib/format/tokens.ts";
 import { createMcpDraft } from "./McpSettings.tsx";
@@ -36,7 +38,6 @@ import {
 import type { ProviderStatus } from "./providerCore.ts";
 import { createQuotaDraft, type QuotaAutomationConfig, QuotaAutomationSettings } from "./QuotaAutomationSettings.tsx";
 import { AppearanceSection, type AppearanceState } from "./settings/AppearanceSection.tsx";
-import { AutomationsSection } from "./settings/AutomationsSection.tsx";
 import { DevicesSection } from "./settings/DevicesSection.tsx";
 import { FeaturesSection, type SessionExperimentFlags } from "./settings/FeaturesSection.tsx";
 import { McpSettingsSection } from "./settings/McpSettingsSection.tsx";
@@ -71,7 +72,6 @@ import {
 import { isMethodUnsupported } from "./state.tsx";
 import type { SystemHealthInfo } from "./systemHealth.ts";
 import type {
-  AutoMakefunSettings,
   FeaturePreset,
   HarnessFeatures,
   ModelListResponse,
@@ -83,8 +83,6 @@ import type {
   UltraDefaultTiers,
 } from "./types.ts";
 import { Icon } from "./ui.tsx";
-import { fallbackAutomationsFromMakefun } from "./workbenchRpc.ts";
-import type { AutomationInput, AutomationRecord } from "./workbenchTypes.ts";
 
 const SECTION_DESC: Record<SettingsSection, string> = {
   features: "一键选择工作模式预设，并实时查看磁盘、数据库与热更新健康状态。",
@@ -174,21 +172,9 @@ export interface SettingsProps {
   loadDecision?: () => Promise<DecisionConfig>;
   saveDecision?: (config: Partial<DecisionConfig>, key?: string) => Promise<DecisionConfig>;
   tiers: TierBindingInfo[];
-  /** Legacy fallback only when connected to older servers without `automation.list`. */
-  autoMakefun?: AutoMakefunSettings;
-  /** Unified workflow automation engine bindings (`automation.*` RPC). */
-  automations?: AutomationRecord[];
-  automationsLoading?: boolean;
-  automationsError?: string;
-  canSaveAutomation?: boolean;
-  canDeleteAutomation?: boolean;
-  canRunAutomation?: boolean;
-  automationBusyAction?: string;
+  automations?: Automations;
+  /** The folder that a new automation starts with. */
   defaultWorkspaceRoot?: string;
-  onRefreshAutomations?: () => void;
-  onSaveAutomation?: (input: AutomationInput) => Promise<boolean>;
-  onDeleteAutomation?: (id: string) => Promise<void> | void;
-  onRunAutomation?: (id: string) => Promise<void> | void;
   systemHealth?: SystemHealthInfo | null;
   ultraDefaultTiers?: UltraDefaultTiers;
   onSaveUltraDefaultTiers?: (tiers: UltraDefaultTiers) => Promise<void>;
@@ -317,10 +303,6 @@ export function Settings(props: SettingsProps) {
       .catch(() => {
         if (!stale) setProjectTierStatus("error");
       });
-  });
-
-  createEffect(() => {
-    if (props.section === "decision") props.onRefreshAutomations?.();
   });
 
   const tierRpcUnavailable = () =>
@@ -788,10 +770,6 @@ export function Settings(props: SettingsProps) {
     (featureDraft() ? detectPreset(featureDraft()!) : (props.activePreset ?? detectPreset(props.features)));
   const sectionTitle = () => SETTINGS_SECTIONS.find(([id]) => id === props.section)?.[1] ?? "";
 
-  const effectiveAutomations = createMemo<AutomationRecord[]>(
-    () => props.automations ?? fallbackAutomationsFromMakefun(props.autoMakefun),
-  );
-
   const quickSearchHits = createMemo(() => {
     const q = searchQuery().trim().toLowerCase();
     if (!q) return [];
@@ -971,24 +949,18 @@ export function Settings(props: SettingsProps) {
 
             <Show when={props.section === "decision"}>
               <div class="settings-v2-stack">
-                <AutomationsSection
-                  automations={effectiveAutomations()}
-                  loading={Boolean(props.automationsLoading)}
-                  loadError={props.automationsError}
-                  canSave={Boolean(props.canSaveAutomation && props.onSaveAutomation)}
-                  canDelete={Boolean(props.canDeleteAutomation && props.onDeleteAutomation)}
-                  canRun={Boolean(props.canRunAutomation && props.onRunAutomation)}
-                  busyAction={props.automationBusyAction ?? ""}
-                  providers={props.providers}
-                  pool={props.pool ?? props.availableModels}
-                  defaultWorkspaceRoot={props.defaultWorkspaceRoot}
-                  onRefresh={() => props.onRefreshAutomations?.()}
-                  onSave={async (input) => (props.onSaveAutomation ? await props.onSaveAutomation(input) : false)}
-                  onDelete={(id) => props.onDeleteAutomation?.(id)}
-                  onRun={(id) => props.onRunAutomation?.(id)}
-                  onConfigureProviders={() => props.onSection("providers")}
-                  onRecheckProvider={props.onRecheck}
-                />
+                <Show when={props.automations}>
+                  {(tasks) => (
+                    <AutomationsCard
+                      tasks={tasks()}
+                      workspaceRoot={props.defaultWorkspaceRoot}
+                      providers={props.providers}
+                      pool={props.pool ?? props.availableModels}
+                      onConfigureProviders={() => props.onSection("providers")}
+                      onRecheckProvider={props.onRecheck}
+                    />
+                  )}
+                </Show>
 
                 <Show when={props.loadQuotaAutomation}>
                   <section class="sv2-card sv2-card-embed">

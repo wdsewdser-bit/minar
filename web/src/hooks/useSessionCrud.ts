@@ -10,11 +10,12 @@ import {
 } from "../interactionCore.ts";
 import { explainError } from "../lib/errors.ts";
 import { omitKey } from "../record.ts";
+import type { Can } from "../rpc/can.ts";
 import { type HarnessRpcClient, RpcError, RpcUnconfirmedError, rpcErrorText } from "../rpc.tsx";
 import { buildCreateSessionParams, type StateAction } from "../state.tsx";
 import type { AppState, PermissionDecision, PermissionRule, SessionView, Tier, TierBindingTarget } from "../types.ts";
 import { randomUuid } from "../uuid.ts";
-import { forkSessionRpc, supportsRpcMethod } from "../workbenchRpc.ts";
+import { forkSessionRpc } from "../workbenchRpc.ts";
 
 export function useSessionCrud(opts: {
   client: HarnessRpcClient;
@@ -22,6 +23,7 @@ export function useSessionCrud(opts: {
   state: () => AppState;
   dispatch: (action: StateAction) => void;
   ready: () => boolean;
+  can: Can;
   canManage: () => boolean;
   activeSession: () => SessionView | null;
   activeSessions: () => SessionView[];
@@ -382,16 +384,7 @@ export function useSessionCrud(opts: {
     }
   };
 
-  const canForkSession = createMemo(
-    () =>
-      opts.ready() &&
-      !!opts.activeSession() &&
-      supportsRpcMethod(
-        opts.state().connection.advertisedMethods,
-        opts.state().connection.unsupportedMethods,
-        "session.fork",
-      ),
-  );
+  const canForkSession = createMemo(() => opts.ready() && !!opts.activeSession() && opts.can("session.fork"));
 
   const handleForkSession = async (fromSeq?: string, label?: string) => {
     const s = opts.activeSession();

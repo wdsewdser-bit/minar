@@ -8,7 +8,7 @@ import { createInspectorData } from "./appInspectorData.ts";
 import { createLedgerReader } from "./appLedger.ts";
 import { createRevert } from "./appRevert.tsx";
 import { createSafeRpc } from "./appRpc.ts";
-import { approvalInboxAvailable, type InboxSession } from "./approvalInboxCore.ts";
+import type { InboxSession } from "./approvalInboxCore.ts";
 import { evaluateAwayNotification, formatDocumentTitle, nextUnreadCount } from "./awayNotifyCore.ts";
 import { claimBuildReload, createBuildVersionCheck, watchBuildVisibility, webCommit } from "./buildVersion.ts";
 import { setChatImagePreviewOn } from "./ChatImagePreview.tsx";
@@ -25,6 +25,8 @@ import {
 import { ConfirmHost, confirmDialog } from "./components/ConfirmDialog.tsx";
 import { ComposerDrafts } from "./composerDraftCore.ts";
 import { type DecisionSettings, makeDecisionWarmer } from "./decisionCore.ts";
+import { AutomationsTab } from "./features/automations/AutomationList.tsx";
+import { createAutomations } from "./features/automations/createAutomations.ts";
 import { FirstSession } from "./firstSessionCore.ts";
 import { followTimeline, resetTimelineFollow } from "./followScroll.ts";
 import { HistorySearchDialog } from "./HistorySearch.tsx";
@@ -36,7 +38,7 @@ import { useSessionCrud } from "./hooks/useSessionCrud.ts";
 import { useSubagentSync } from "./hooks/useSubagentSync.ts";
 import { useUsagePolling } from "./hooks/useUsagePolling.ts";
 import { createDocked } from "./InspectorShell.tsx";
-import { canWithdrawInput, type InputWithdrawal, withdrawInput } from "./inputCancelCore.ts";
+import { type InputWithdrawal, withdrawInput } from "./inputCancelCore.ts";
 import { SessionRevisions } from "./interactionCore.ts";
 import { createLazyPage, LazyPage } from "./LazyPage.tsx";
 import { LedgerPanel } from "./Ledger.tsx";
@@ -64,6 +66,7 @@ import { displayTarget, modelLabel, providerAvailability, restoreThinking } from
 import { QuotaBanners } from "./QuotaBanner.tsx";
 import { quotaWarnings } from "./quotaWarning.ts";
 import { RunReceiptDialog } from "./RunReceipt.tsx";
+import { createCan } from "./rpc/can.ts";
 import {
   bootstrapSessionSubscription,
   directoryReplyIsCurrent,
@@ -71,7 +74,6 @@ import {
   SESSION_DIRECTORY_LIMIT,
   type SessionDirectory,
 } from "./rpc.tsx";
-import { receiptAvailable } from "./runReceiptCore.ts";
 import { idleBackgroundNote, liveThinkingProgress, runActivity, waitingSinceMs } from "./runStatusCore.ts";
 import { SessionConstraintCard } from "./SessionConstraintCard.tsx";
 import { GlobalActions, LogoutButton, SessionPanel } from "./Sidebar.tsx";
@@ -461,15 +463,16 @@ export function App() {
         interrupted: "重启中断",
       }) as Record<string, string>
     )[status] ?? status;
-  const canManage = createMemo(() =>
-    (state().connection.device?.scopes ?? authSession()?.scopes ?? []).includes("manage"),
-  );
+  const connection = createMemo(() => state().connection);
+  const scopes = createMemo(() => connection().device?.scopes ?? authSession()?.scopes ?? []);
+  const canManage = createMemo(() => scopes().includes("manage"));
+  const can = createCan(connection, scopes);
   const liveBlockList = createMemo(() => {
     const s = activeSession();
     return s ? Object.values(s.liveBlocks) : [];
   });
   const isUnsupported = (method: string) =>
-    isMethodUnsupported(state().connection.advertisedMethods, state().connection.unsupportedMethods, method);
+    isMethodUnsupported(connection().advertisedMethods, connection().unsupportedMethods, method);
 
   const bootstrap = useRpcBootstrap({
     client,
@@ -566,6 +569,7 @@ export function App() {
     state,
     dispatch,
     ready,
+    can,
     canManage,
     activeSession,
     activeSessions,
@@ -591,6 +595,7 @@ export function App() {
     state,
     dispatch,
     ready,
+    can,
     running,
     activeSession,
     activeEvents,
@@ -681,7 +686,7 @@ export function App() {
     safeRpc,
     state,
     dispatch,
-    authSession,
+    scopes,
     activeSession,
     activeSessionId,
     activeArchived,
@@ -697,9 +702,7 @@ export function App() {
   });
 
   const [shownReceipt, setShownReceipt] = createSignal<{ sessionId: string; runId: string }>();
-  const canReadReceipt = createMemo(
-    () => ready() && receiptAvailable(state().connection.advertisedMethods, state().connection.unsupportedMethods),
-  );
+  const canReadReceipt = createMemo(() => ready() && can("usage.receipt"));
   createEffect(() => {
     const shown = shownReceipt();
     if (shown && (!canReadReceipt() || shown.sessionId !== activeSessionId() || view() !== "chat"))
@@ -709,14 +712,7 @@ export function App() {
     if (canReadReceipt() && sessionId === activeSessionId()) setShownReceipt({ sessionId, runId });
   };
 
-  const queueWithdrawalEnabled = createMemo(() => {
-    const { advertisedMethods, unsupportedMethods, device } = state().connection;
-    return (
-      ready() &&
-      !activeArchived() &&
-      canWithdrawInput(advertisedMethods, unsupportedMethods, device?.scopes ?? authSession()?.scopes ?? [])
-    );
-  });
+  const queueWithdrawalEnabled = createMemo(() => ready() && !activeArchived() && can("input.cancel", "send"));
   const cancelQueuedInput = async (sessionId: string, inputId: string): Promise<InputWithdrawal> =>
     queueWithdrawalEnabled() && sessionId === activeSessionId()
       ? withdrawInput(client, sessionId, inputId)
@@ -938,10 +934,7 @@ export function App() {
   };
 
   const [approvalInboxOpen, setApprovalInboxOpen] = createSignal(false);
-  const approvalInboxSupported = createMemo(() => {
-    const { advertisedMethods, unsupportedMethods, device } = state().connection;
-    return approvalInboxAvailable(advertisedMethods, unsupportedMethods, device?.scopes ?? authSession()?.scopes ?? []);
-  });
+  const approvalInboxSupported = () => can("permission.inbox", "read", "approve");
   const currentApprovalCount = createMemo(() => pendingPermissions().length);
   const { pendingBadge } = createApprovalBadge({
     client,
@@ -1269,12 +1262,22 @@ export function App() {
     inspectorTab: inspectorTabPref,
     activeSession,
     activeEvents,
-    advertisedMethods: () => state().connection.advertisedMethods,
-    unsupportedMethods: () => state().connection.unsupportedMethods,
-    autoMakefun: bootstrap.autoMakefun,
+    can,
     setActionFeedback,
-    refreshSessionDirectory: () => refreshSessionDirectory(false),
   });
+  const automations = createAutomations({
+    client,
+    safeRpc,
+    ready,
+    can,
+    feedback: setActionFeedback,
+    onRun: () => void refreshSessionDirectory(false),
+  });
+
+  const recheckProvider = async (id: string) => {
+    await client.call("provider.check", { provider_id: id });
+    await bootstrap.refreshProviders();
+  };
 
   const commandItems = createMemo<CommandPaletteItem[]>(() => {
     const items: CommandPaletteItem[] = [
@@ -1602,12 +1605,7 @@ export function App() {
         towerBusy={towerBusy()}
         pinUnsupported={pinUnsupported()}
         readEvidence={
-          ready() &&
-          state().connection.advertisedMethods.includes("ledger.evidence") &&
-          !isUnsupported("ledger.evidence") &&
-          (state().connection.device?.scopes ?? authSession()?.scopes ?? []).includes("read")
-            ? (address) => client.call("ledger.evidence", address)
-            : undefined
+          ready() && can("ledger.evidence", "read") ? (address) => client.call("ledger.evidence", address) : undefined
         }
         noteActions={inspectorData.ledgerNoteActions()}
         onRefreshTower={() => void refreshTower()}
@@ -1909,10 +1907,7 @@ export function App() {
                       providers={bootstrap.providers()}
                       accountAction={(method, params = {}) => client.call<Record<string, unknown>>(method, params)}
                       onAccountsChanged={() => safeRpc(bootstrap.refreshProviders)}
-                      onRecheck={async (id) => {
-                        await client.call("provider.check", { provider_id: id });
-                        await bootstrap.refreshProviders();
-                      }}
+                      onRecheck={recheckProvider}
                       onSaveProvider={async (provider) => {
                         await client.call("provider.save", { provider });
                         await bootstrap.refreshProviders();
@@ -1922,19 +1917,8 @@ export function App() {
                           : "已保存；尚未取得检测结果";
                       }}
                       tiers={state().tiers}
-                      autoMakefun={bootstrap.autoMakefun()}
-                      automations={inspectorData.automations()}
-                      automationsLoading={inspectorData.autoLoading()}
-                      automationsError={inspectorData.autoError()}
-                      canSaveAutomation={inspectorData.capabilities.automationSave()}
-                      canDeleteAutomation={inspectorData.capabilities.automationDelete()}
-                      canRunAutomation={inspectorData.capabilities.automationRun()}
-                      automationBusyAction={inspectorData.busyAction()}
+                      automations={automations}
                       defaultWorkspaceRoot={activeSession()?.workspacePath}
-                      onRefreshAutomations={() => void inspectorData.refreshAutomations()}
-                      onSaveAutomation={(input) => inspectorData.saveAutomation(input)}
-                      onDeleteAutomation={(id) => void inspectorData.deleteAutomation(id)}
-                      onRunAutomation={(id) => void inspectorData.runAutomation(id)}
                       ultraDefaultTiers={bootstrap.ultraDefaultTiers()}
                       onSaveUltraDefaultTiers={async (tiers) => {
                         await client.mutate("features.set", { scope: "machine", ultra_default_tiers: tiers });
@@ -2092,7 +2076,7 @@ export function App() {
                                 !activeArchived() &&
                                 !running() &&
                                 !composer.sending() &&
-                                (state().connection.device?.scopes ?? authSession()?.scopes ?? []).includes("send"),
+                                scopes().includes("send"),
                             }
                           : undefined
                       }
@@ -2134,7 +2118,7 @@ export function App() {
                         onNotice: (message) => dispatch({ type: "notice.push", message }),
                         canManage: canManage(),
                         deviceId: state().connection.device?.id,
-                        scopes: state().connection.device?.scopes ?? authSession()?.scopes ?? [],
+                        scopes: scopes(),
                       }}
                       localDrafts={
                         ready()
@@ -2394,10 +2378,7 @@ export function App() {
                               ? bootstrap.providerStatus(sessionCrud.currentTarget().provider_id)?.kind
                               : undefined
                           }
-                          canManage={
-                            canManage() &&
-                            (state().connection.device?.scopes ?? authSession()?.scopes ?? []).includes("send")
-                          }
+                          canManage={canManage() && scopes().includes("send")}
                           canEdit={
                             canManage() &&
                             !activeArchived() &&
@@ -2479,9 +2460,9 @@ export function App() {
                   void inspectorData.refreshJobsAndDaemons();
                   void subagents.loadSubagentList();
                 }}
-                canCancelJob={inspectorData.capabilities.jobCancel()}
+                canCancelJob={can("job.cancel")}
                 onCancelJob={(id) => void inspectorData.cancelJob(id)}
-                canControlDaemon={inspectorData.capabilities.daemonControl()}
+                canControlDaemon={can("daemon.control")}
                 onControlDaemon={(dm, act) => void inspectorData.controlDaemon(dm, act)}
                 subagentCount={subagents.subagentCount()}
                 runningSubagents={subagents.runningSubagents()}
@@ -2569,20 +2550,21 @@ export function App() {
                   </Show>
                 }
                 ledgerCount={ledgerCount()}
-                canUpdateLedger={inspectorData.capabilities.ledgerUpdate()}
+                canUpdateLedger={can("ledger.update")}
                 onAddLedgerNote={(kind, content, pin) => inspectorData.addLedgerNote(kind, content, pin)}
                 ledgerView={ledgerPanel()}
-                automations={inspectorData.automations()}
-                autoLoading={inspectorData.autoLoading()}
-                autoError={inspectorData.autoError()}
-                canSaveAutomation={inspectorData.capabilities.automationSave()}
-                canDeleteAutomation={inspectorData.capabilities.automationDelete()}
-                canRunAutomation={inspectorData.capabilities.automationRun()}
-                onRefreshAutomations={() => void inspectorData.refreshAutomations()}
-                onSaveAutomation={(input) => inspectorData.saveAutomation(input)}
-                onDeleteAutomation={(id) => void inspectorData.deleteAutomation(id)}
-                onRunAutomation={(id) => void inspectorData.runAutomation(id)}
-                onOpenAutomationSettings={() => openSettings("decision")}
+                autoCount={automations.enabledCount()}
+                automationsView={
+                  <AutomationsTab
+                    tasks={automations}
+                    workspaceRoot={activeSession()?.workspacePath}
+                    providers={bootstrap.providers()}
+                    pool={state().availableModels}
+                    onConfigureProviders={() => openSettings("providers")}
+                    onRecheckProvider={recheckProvider}
+                    onOpenSettings={() => openSettings("decision")}
+                  />
+                }
                 busyAction={inspectorData.busyAction()}
               />
             </div>

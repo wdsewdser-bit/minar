@@ -50,19 +50,12 @@ export interface RunReceipt {
   attempts_truncated: boolean;
 }
 
-export function receiptAvailable(
-  advertised: readonly string[],
-  unsupported: Readonly<Record<string, boolean>>,
-): boolean {
-  return advertised.includes(RUN_RECEIPT_METHOD) && !unsupported[RUN_RECEIPT_METHOD];
-}
-
 export async function readRunReceipt(
   client: Pick<HarnessRpcClient, "call">,
   sessionId: string,
   runId: string,
 ): Promise<RunReceipt> {
-  const receipt = await client.call<RunReceipt>(RUN_RECEIPT_METHOD, { session_id: sessionId, run_id: runId });
+  const receipt = await client.call<RunReceipt>("usage.receipt", { session_id: sessionId, run_id: runId });
   if (
     receipt?.version !== 1 ||
     receipt.session_id !== sessionId ||

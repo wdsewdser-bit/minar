@@ -1,17 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { canWithdrawInput, withdrawInput } from "../src/inputCancelCore.ts";
+import { withdrawInput } from "../src/inputCancelCore.ts";
 import { type HarnessRpcClient, RpcError } from "../src/rpcCore.ts";
 import { getSessionTimelineProjection } from "../src/turnCore.ts";
 import type { DurableEvent } from "../src/types.ts";
-
-const methods = ["initialize", "turn.send", "input.cancel"];
-test("queue cancellation shows only with explicit support and send permission", () => {
-  assert.equal(canWithdrawInput(methods, {}, ["send"]), true);
-  assert.equal(canWithdrawInput(methods, {}, ["read"]), false);
-  assert.equal(canWithdrawInput(methods.slice(0, 2), {}, ["send"]), false);
-  assert.equal(canWithdrawInput(methods, { "input.cancel": true }, ["send"]), false);
-});
 
 test("a cancel is bound to the specific input: not-pending and no confirmation differ from a success", async () => {
   const client = (value: unknown, error?: unknown) =>

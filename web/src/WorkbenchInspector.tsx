@@ -1,21 +1,12 @@
 import { createEffect, createMemo, createSignal, For, type JSX, Show } from "solid-js";
 import { type CacheKeepaliveStatus, cacheKeepaliveText } from "./cacheKeepaliveCore.ts";
 import { KeyedFor } from "./components/KeyedFor.tsx";
-import { LoadError } from "./components/LoadError.tsx";
 import { InspectorShell } from "./InspectorShell.tsx";
 import { formatTokens } from "./lib/format/tokens.ts";
 import { contextRingInfo, formatTurnUsage, type SessionWindow } from "./turnCore.ts";
 import type { ContextUsage, SessionView, TurnUsageSummary } from "./types.ts";
 import type { PromptCacheState } from "./usageCore.ts";
-import { displayAutomationName } from "./workbenchRpc.ts";
-import type {
-  AutomationInput,
-  AutomationRecord,
-  DaemonRecord,
-  DiffFileSummary,
-  JobRecord,
-  WorkbenchTab,
-} from "./workbenchTypes.ts";
+import type { DaemonRecord, DiffFileSummary, JobRecord, WorkbenchTab } from "./workbenchTypes.ts";
 
 export interface WorkbenchInspectorProps {
   open: boolean;
@@ -70,27 +61,12 @@ export interface WorkbenchInspectorProps {
   canUpdateLedger: boolean;
   onAddLedgerNote: (kind: string, content: string, isPinned?: boolean) => Promise<boolean>;
   ledgerView: JSX.Element;
-  // Tab 5: Workflow Automations
-  automations: AutomationRecord[];
-  autoLoading: boolean;
-  autoError?: string;
-  canSaveAutomation: boolean;
-  canDeleteAutomation: boolean;
-  canRunAutomation: boolean;
-  onRefreshAutomations: () => void;
-  onSaveAutomation: (input: AutomationInput) => Promise<boolean>;
-  onDeleteAutomation: (id: string) => void;
-  onRunAutomation: (id: string) => void;
-  onOpenAutomationSettings: () => void;
+  // Tab 5: automations
+  /** Enabled tasks. */
+  autoCount: number;
+  automationsView: JSX.Element;
   busyAction: string;
 }
-
-const scheduleLabel = (a: AutomationRecord) => {
-  if (a.schedule.kind === "hourly") return "每小时整点";
-  if (a.schedule.kind === "interval") return `每 ${a.schedule.minutes ?? 60} 分钟`;
-  if (a.schedule.kind === "cron") return `Cron: ${a.schedule.expr ?? "0 * * * *"}`;
-  return "手动触发";
-};
 
 export function WorkbenchInspector(props: WorkbenchInspectorProps) {
   const [selectedFile, setSelectedFile] = createSignal<string>("");
@@ -98,14 +74,6 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
   const [noteKind, setNoteKind] = createSignal("constraint");
   const [noteText, setNoteText] = createSignal("");
   const [notePin, setNotePin] = createSignal(true);
-  const [addingAuto, setAddingAuto] = createSignal(false);
-  const [autoName, setAutoName] = createSignal("");
-  const [autoScheduleKind, setAutoScheduleKind] = createSignal<"hourly" | "interval" | "cron" | "manual">("hourly");
-  const [autoMinutes, setAutoMinutes] = createSignal("60");
-  const [autoExpr, setAutoExpr] = createSignal("0 * * * *");
-  const [autoLimit, setAutoLimit] = createSignal("2");
-  const [autoRoot, setAutoRoot] = createSignal("");
-  const [autoPrompt, setAutoPrompt] = createSignal("");
 
   createEffect(() => {
     const files = props.diffFiles;
@@ -147,37 +115,12 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
     }
   };
 
-  const submitAuto = async (e: Event) => {
-    e.preventDefault();
-    if (!autoName().trim() || !autoPrompt().trim()) return;
-    const kind = autoScheduleKind();
-    const ok = await props.onSaveAutomation({
-      name: autoName().trim(),
-      template: "generic",
-      enabled: true,
-      schedule: {
-        kind,
-        ...(kind === "interval" ? { minutes: Math.max(1, Number(autoMinutes()) || 60) } : {}),
-        ...(kind === "cron" ? { expr: autoExpr().trim() || "0 * * * *" } : {}),
-      },
-      concurrency_limit: Math.max(1, Math.min(10, Number(autoLimit()) || 2)),
-      workspace_root: autoRoot().trim() || props.session?.workspacePath || null,
-      prompt_template: autoPrompt().trim(),
-      completion_markers: [],
-    });
-    if (ok) {
-      setAutoName("");
-      setAutoPrompt("");
-      setAddingAuto(false);
-    }
-  };
-
   const tabCounts = () => ({
     diff: props.diffFiles.length,
     jobs: runningJobCount(),
     agents: props.runningSubagents || props.subagentCount,
     ledger: props.ledgerCount,
-    auto: props.automations.filter((a) => a.enabled).length,
+    auto: props.autoCount,
   });
 
   return (
@@ -653,173 +596,7 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
           <div class="insp-ledger-host">{props.ledgerView}</div>
         </Show>
 
-        {/* ==================== TAB 5: WORKFLOW AUTOMATIONS ==================== */}
-        <Show when={props.tab === "auto"}>
-          <div class="sec-head">
-            <span>定时自动化</span>
-            <div style={{ display: "flex", gap: "8px", "align-items": "center" }}>
-              <Show when={props.canSaveAutomation}>
-                <button type="button" class="usage-link" onClick={() => setAddingAuto((v) => !v)}>
-                  {addingAuto() ? "收起" : "+ 新建"}
-                </button>
-              </Show>
-              <button type="button" class="op-link" onClick={props.onOpenAutomationSettings}>
-                设置
-              </button>
-            </div>
-          </div>
-
-          <div class="muted" style={{ "font-size": "12px", "line-height": 1.55 }}>
-            定时运行 · 并发上限 · 独立模型覆盖 · 完成后自动归档。
-          </div>
-
-          <Show when={addingAuto() && props.canSaveAutomation}>
-            <form class="panel-card insp-form" onSubmit={(e) => void submitAuto(e)}>
-              <input
-                type="text"
-                placeholder="工作流名称（如 夜间回归巡检）"
-                value={autoName()}
-                onInput={(e) => setAutoName(e.currentTarget.value)}
-              />
-              <div class="insp-form-row">
-                <select
-                  aria-label="调度类型"
-                  value={autoScheduleKind()}
-                  onChange={(e) =>
-                    setAutoScheduleKind(e.currentTarget.value as "hourly" | "interval" | "cron" | "manual")
-                  }
-                >
-                  <option value="hourly">每小时整点</option>
-                  <option value="interval">固定间隔(分)</option>
-                  <option value="cron">Cron 表达式</option>
-                  <option value="manual">仅手动运行</option>
-                </select>
-                <Show when={autoScheduleKind() === "interval"}>
-                  <input
-                    type="number"
-                    min="1"
-                    style={{ width: "76px" }}
-                    value={autoMinutes()}
-                    onInput={(e) => setAutoMinutes(e.currentTarget.value)}
-                  />
-                </Show>
-                <Show when={autoScheduleKind() === "cron"}>
-                  <input
-                    type="text"
-                    placeholder="0 3 * * *"
-                    value={autoExpr()}
-                    onInput={(e) => setAutoExpr(e.currentTarget.value)}
-                  />
-                </Show>
-                <input
-                  type="number"
-                  min="1"
-                  max="10"
-                  style={{ width: "64px" }}
-                  title="并发上限"
-                  value={autoLimit()}
-                  onInput={(e) => setAutoLimit(e.currentTarget.value)}
-                />
-              </div>
-              <input
-                type="text"
-                placeholder="工作目录（留空沿用当前工作区）"
-                value={autoRoot()}
-                onInput={(e) => setAutoRoot(e.currentTarget.value)}
-              />
-              <textarea
-                rows={3}
-                placeholder="提示词模板（触发时自动创建会话并发送）"
-                value={autoPrompt()}
-                onInput={(e) => setAutoPrompt(e.currentTarget.value)}
-              />
-              <div class="insp-form-actions">
-                <button type="button" class="btn-secondary btn-sm" onClick={() => setAddingAuto(false)}>
-                  取消
-                </button>
-                <button type="submit" class="btn-primary btn-sm" disabled={!autoName().trim() || !autoPrompt().trim()}>
-                  保存模板
-                </button>
-              </div>
-            </form>
-          </Show>
-
-          <Show when={props.autoError}>
-            <LoadError
-              message={"自动化任务读取失败：" + props.autoError}
-              busy={props.autoLoading}
-              onRetry={props.onRefreshAutomations}
-            />
-          </Show>
-          <Show
-            when={props.automations.length > 0}
-            fallback={
-              <Show when={!props.autoError}>
-                <div class="panel-card">
-                  <div class="muted" style={{ "font-size": "12px" }}>
-                    {props.autoLoading ? "正在加载自动化任务…" : "暂无自动化工作流模板。"}
-                  </div>
-                </div>
-              </Show>
-            }
-          >
-            <For each={props.automations}>
-              {(auto) => (
-                <div class="panel-card">
-                  <div class="kv-row">
-                    <span style={{ "font-weight": 600, "font-size": "12.5px" }}>{displayAutomationName(auto)}</span>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={auto.enabled}
-                      aria-label={`切换 ${displayAutomationName(auto)}`}
-                      class={`toggle-sw${auto.enabled ? " on" : ""}`}
-                      disabled={!props.canSaveAutomation}
-                      onClick={() => void props.onSaveAutomation({ ...auto, enabled: !auto.enabled })}
-                    >
-                      <i />
-                    </button>
-                  </div>
-                  <div class="muted" style={{ "font-size": "12px" }}>
-                    {scheduleLabel(auto)} · 并发 {auto.concurrency_limit}
-                  </div>
-                  <Show when={auto.main_model || auto.workspace_root}>
-                    <div class="mono muted" style={{ "font-size": "11px" }}>
-                      {auto.main_model ? `模型 ${auto.main_model}` : auto.workspace_root}
-                    </div>
-                  </Show>
-                  <Show when={auto.status?.last_error}>
-                    <div class="warn-text" style={{ "font-size": "11.5px" }}>
-                      {auto.status!.last_error}
-                    </div>
-                  </Show>
-                  <div class="kv-row">
-                    <span class="mono muted" style={{ "font-size": "11px" }}>
-                      {auto.status?.running ? `运行中 ${auto.status.running}` : auto.enabled ? "已开启" : "未开启"}
-                    </span>
-                    <div style={{ display: "flex", gap: "8px" }}>
-                      <Show when={props.canRunAutomation}>
-                        <button
-                          type="button"
-                          class="usage-link"
-                          disabled={props.busyAction === `auto:run:${auto.id}`}
-                          onClick={() => props.onRunAutomation(auto.id)}
-                        >
-                          ▶ 运行
-                        </button>
-                      </Show>
-                      <Show when={props.canDeleteAutomation}>
-                        <button type="button" class="op-link danger" onClick={() => props.onDeleteAutomation(auto.id)}>
-                          删除
-                        </button>
-                      </Show>
-                    </div>
-                  </div>
-                </div>
-              )}
-            </For>
-          </Show>
-        </Show>
+        <Show when={props.tab === "auto"}>{props.automationsView}</Show>
       </InspectorShell>
     </Show>
   );
