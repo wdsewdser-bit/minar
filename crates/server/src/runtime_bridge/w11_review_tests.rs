@@ -1473,12 +1473,32 @@ async fn w12_run_code_permission_denied_and_cancel() {
     assert!(res_cancel.output.contains("CANCELLED"), "expected CANCELLED, got: {}", res_cancel.output);
 }
 
+/// Runs code that never ends by itself. Its time has to be long enough to get as far as the point of the test, and that
+/// depends on the machine: the time doubles until `reached` says so.
+async fn run_into_timeout(
+    runner: &SessionToolRunner,
+    code: &str,
+    reached: impl Fn(&CallId) -> bool,
+) -> (CallId, ToolExecResult) {
+    let mut timeout_ms = 400;
+    loop {
+        let call_id = CallId::new(format!("rc-timeout-{timeout_ms}"));
+        let args = json!({ "code": code, "timeout_ms": timeout_ms, "rationale": "Run into the time limit" });
+        let result = runner.execute(call_id.clone(), "run_code".into(), args, CancellationToken::new()).await;
+        if reached(&call_id) {
+            return (call_id, result);
+        }
+        assert!(timeout_ms < 60_000, "the code never gets there: {}", result.output);
+        timeout_ms *= 2;
+    }
+}
+
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w12_review_timeout_cancels_permission_wait_and_blocks_late_approval() {
     let f = Fixture::new();
     let sid = f.create();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
-    let runner = Arc::new(SessionToolRunner::new(
+    let runner = SessionToolRunner::new(
         sid.clone(),
         "isolated".into(),
         root.clone(),
@@ -1487,57 +1507,26 @@ async fn w12_review_timeout_cancels_permission_wait_and_blocks_late_approval() {
         Arc::new(Mutex::new("default".into())),
         f.service.dispatcher.clone(),
         f.service.permissions.clone(),
-    ));
-
-    let runner_clone = Arc::clone(&runner);
-    let exec_task = tokio::spawn(async move {
-        runner_clone
-            .execute(
-                CallId::new("rc-perm-timeout"),
-                "run_code".into(),
-                json!({
-                    "code": "await h.write('late-approved.txt', 'must-not-exist'); return 'done';",
-                    "timeout_ms": 400,
-                    "rationale": "Test overall timeout cancelling pending permission before late approval"
-                }),
-                CancellationToken::new(),
-            )
-            .await
-    });
-
-    // Wait for permission.requested event
-    let perm_id = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let evts = f.events(&sid, "permission.requested");
-            if let Some(last) = evts.last() {
-                if last["call_id"] == "rc-perm-timeout" {
-                    break last["permission_id"].as_str().unwrap().to_owned();
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-    })
-    .await
-    .unwrap();
-
-    // Wait past overall timeout_ms (400ms), then approve
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    let reply_res = f.service.permissions.reply(&f.admin, &perm_id, PermissionDecisionKind::Once).unwrap();
-    assert_eq!(reply_res["status"], "already_resolved");
-
-    let res = exec_task.await.unwrap();
-    assert!(res.is_error);
-    assert!(
-        res.output.contains("TIMEOUT") || res.output.contains("CANCELLED"),
-        "expected TIMEOUT/CANCELLED, got: {}",
-        res.output
     );
-    assert!(!root.join("late-approved.txt").exists());
-    assert_eq!(res.applied_file_changes, 0);
+    let permission = |call_id: &CallId| {
+        let asked = f.events(&sid, "permission.requested").into_iter().find(|e| e["call_id"] == call_id.as_str())?;
+        Some(asked["permission_id"].as_str().unwrap().to_owned())
+    };
+
+    for write in ["await h.write('late.txt', 'must-not-exist')", "h.write('late.txt', 'must-not-exist')"] {
+        let code = format!("{write}; return 'done';");
+        let (call_id, result) = run_into_timeout(&runner, &code, |call_id| permission(call_id).is_some()).await;
+        let late = f.service.permissions.reply(&f.admin, &permission(&call_id).unwrap(), PermissionDecisionKind::Once);
+        assert_eq!(late.unwrap()["status"], "already_resolved", "{write}");
+        assert!(result.is_error, "{write}");
+        assert!(result.output.contains("TIMEOUT"), "{write}: {}", result.output);
+        assert_eq!(result.applied_file_changes, 0, "{write}");
+        assert!(!root.join("late.txt").exists(), "{write}");
+    }
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn w12_review_unawaited_write_drained_on_approve_reject_and_timeout() {
+async fn w12_review_unawaited_write_is_drained_on_approve_and_reject() {
     let f = Fixture::new();
     let sid = f.create();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
@@ -1620,41 +1609,6 @@ async fn w12_review_unawaited_write_drained_on_approve_reject_and_timeout() {
     assert!(!root.join("b.txt").exists());
     let v2: Value = serde_json::from_str(&res2.output).unwrap();
     assert_eq!(v2["error"]["code"], "PERMISSION_DENIED");
-
-    // 3. Timeout -> unawaited h.write('c.txt', 'x') times out and late approval does not write
-    let r3 = Arc::clone(&runner);
-    let t3 = tokio::spawn(async move {
-        r3.execute(
-            CallId::new("rc-unawaited-timeout"),
-            "run_code".into(),
-            json!({
-                "code": "h.write('c.txt', 'x'); return 'done';",
-                "timeout_ms": 400,
-                "rationale": "Test unawaited h.write cancels on overall timeout and late approval does not write"
-            }),
-            CancellationToken::new(),
-        )
-        .await
-    });
-    let perm3 = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            if let Some(e) =
-                f.events(&sid, "permission.requested").into_iter().find(|e| e["call_id"] == "rc-unawaited-timeout")
-            {
-                break e["permission_id"].as_str().unwrap().to_owned();
-            }
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-    })
-    .await
-    .unwrap();
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    let _ = f.service.permissions.reply(&f.admin, &perm3, PermissionDecisionKind::Once);
-    let res3 = t3.await.unwrap();
-    assert!(res3.is_error);
-    assert_eq!(res3.applied_file_changes, 0);
-    assert!(!root.join("c.txt").exists());
-    assert!(res3.output.contains("TIMEOUT"));
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1732,18 +1686,10 @@ async fn w12_review_failure_preserves_batch_report_preflight_and_structured_erro
         ("kept.json", PreflightCompileStatus::Passed, "passed"),
         ("kept.txt", PreflightCompileStatus::Skipped, "skipped"),
     ] {
-        let res_crash = runner
-            .execute(
-                CallId::new(format!("rc-crash-after-write-{status}")),
-                "run_code".into(),
-                json!({
-                    "code": format!("await h.write('{path}', '{{}}'); queueMicrotask(() => {{ throw new Error('crash'); }}); await new Promise(() => {{}});"),
-                    "timeout_ms": 1000,
-                    "rationale": "Verify abnormal run_code failure preserves BatchReport applied_file_changes and preflight"
-                }),
-                CancellationToken::new(),
-            )
-            .await;
+        let code = format!(
+            "await h.write('{path}', '{{}}'); queueMicrotask(() => {{ throw new Error('crash'); }}); await new Promise(() => {{}});"
+        );
+        let (_, res_crash) = run_into_timeout(&runner, &code, |_| root.join(path).exists()).await;
         assert!(res_crash.is_error);
         assert_eq!(res_crash.applied_file_changes, 1);
         assert_eq!(res_crash.preflight_status, Some(expected));
