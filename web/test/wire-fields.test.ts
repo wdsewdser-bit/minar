@@ -19,7 +19,7 @@ function fields(file: string, name: string) {
 }
 
 test("Rust and TypeScript feature flags have the same keys", () => {
-  const features = source("../../crates/types/src/features.rs");
+  const features = source("../../crates/types/src/features/mod.rs");
   assert.deepEqual(keys("HarnessFeatures"), fields(features, "HarnessFeatures").sort());
 });
 
