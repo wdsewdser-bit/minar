@@ -29,6 +29,24 @@ impl WindowCheck {
     }
 }
 
+/// The window of a running turn between two steps.
+struct StepBoundary {
+    input_tokens: u64,
+    effective_limit: u64,
+    /// Space kept free for the answer.
+    reserve: u64,
+    /// Why the window has to change now.
+    reason: Option<HandoffReason>,
+}
+
+/// What the budget of a delegated turn says about another window.
+struct RolloverBudget {
+    notes: u64,
+    /// Windows in a row without progress, including this one.
+    stalled: u64,
+    spent: bool,
+}
+
 impl<B, T> SessionActor<B, T>
 where
     B: RuntimeBackend,
@@ -194,41 +212,75 @@ where
         Ok(())
     }
 
+    /// Moves a running turn to a new window between two steps if the window is full or the window controller asks for
+    /// it. `has_notes`: the step was an answer with notes and not a batch of tools. Returns whether the window changed.
     pub(super) async fn maybe_roll_over(
         &mut self,
         turn: &mut ActiveTurn,
         has_notes: bool,
     ) -> Result<bool, RuntimeError> {
+        let Some(boundary) = self.measure_boundary(turn, has_notes) else {
+            return Ok(false);
+        };
+        let verdict = match self.question_for_controller(turn, &boundary).filter(|_| !has_notes) {
+            Some(question) => self.tools.window_boundary(&turn.run_id, question).await,
+            None => None,
+        };
+        let managed = match verdict {
+            Some(WindowVerdict::Stay(notice)) => {
+                if let Some(text) = notice {
+                    self.push_note(turn, "context_window", text);
+                }
+                return Ok(false);
+            }
+            Some(WindowVerdict::Switch) => true,
+            None => false,
+        };
+        let reason = match boundary.reason {
+            Some(reason) => reason,
+            None if managed => HandoffReason::UrgeThreshold,
+            None => return Ok(false),
+        };
+        match self.in_turn_rollover_limit {
+            Some(limit) => {
+                self.persist_delegation_segment(turn).await?;
+                if !self.charge_rollover(turn, limit, reason)? {
+                    return Ok(false);
+                }
+            }
+            None => self.persist_turn_segment(turn, "ckpt-api-step", None).await?,
+        }
+        self.roll_over(turn, reason, managed)?;
+        if managed {
+            self.open_managed_window(turn).await;
+        }
+        Ok(true)
+    }
+
+    /// `None` where the window of a running turn cannot change.
+    fn measure_boundary(&self, turn: &ActiveTurn, has_notes: bool) -> Option<StepBoundary> {
         let limit = self.in_turn_rollover_limit;
-        // The completed step owns the usage sample, even when an effort tool
-        // has already changed the router's target for the next step.
+        // The completed step owns the usage sample, even when an effort tool has already changed the router's target
+        // for the next step.
         let provider = &turn.step_provider_id;
         if self.is_claude_window(provider) {
-            return Ok(false);
+            return None;
         }
-        let Some(engine) = self.tower_engine.as_ref() else {
-            return Ok(false);
-        };
-        if limit.is_none()
-            && (turn.cancel.is_cancelled()
-            // Capability, not a kind list: only routes where the actor owns the tool loop (Api)
-            // can be cut mid-turn; agy native (NextTurn) and Claude bridges cannot.
-            || self.backend.input_boundary(&self.session_id, provider, &turn.run_id) != InputBoundary::Api)
-        {
-            return Ok(false);
+        let engine = self.tower_engine.as_ref()?;
+        if limit.is_none() && (turn.cancel.is_cancelled() || !self.owns_tool_loop(turn)) {
+            return None;
         }
-        let caps = self.backend.capabilities_for(provider);
-        let sample = turn.context_sample.load(std::sync::atomic::Ordering::Relaxed);
-        let input = if sample > 0 {
-            sample
-        } else {
-            turn.last_usage
+        let input_tokens = match turn.context_sample.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => turn
+                .last_usage
                 .as_ref()
-                .map(|u| compute_handoff_input_usage(u).total_input_tokens)
+                .map(|usage| compute_handoff_input_usage(usage).total_input_tokens)
                 .or_else(|| turn.estimated_prepared_input_tokens())
-                .unwrap_or(0)
+                .unwrap_or(0),
+            sample => sample,
         };
-        let decision = engine.evaluate_handoff(input, &self.features, &caps, None);
+        let caps = self.backend.capabilities_for(provider);
+        let decision = engine.evaluate_handoff(input_tokens, &self.features, &caps, None);
         let auto_force = limit.is_some() || engine.config().auto_handoff_on_force;
         let reason = match decision.action {
             HandoffAction::ForceHandoff { reason } if auto_force => Some(reason),
@@ -240,129 +292,116 @@ where
         };
         let effective_limit = decision.effective_limit;
         let reserve = engine.config().max_output_reserve.min(effective_limit / 20);
-        // Ask the window controller only at a tool boundary on a route the actor can cut.
-        let mut managed = false;
-        if !has_notes
-            && self.features.enable_skeletal_handoff
-            && self.backend.input_boundary(&self.session_id, &turn.step_provider_id, &turn.run_id) == InputBoundary::Api
-        {
-            let forced = reason.is_some();
-            // What the finished batch adds to the next request.
-            let batch: u64 = turn
-                .messages
-                .iter()
-                .rev()
-                .take_while(|m| m.role == Role::Tool)
-                .map(|m| serde_json::to_string(m).map_or(0, |s| (s.len() as u64).div_ceil(4)))
-                .sum();
-            let spent = limit
-                .map(|limit| {
-                    let progressed = turn.applied_file_changes > turn.window_start_changes
-                        || self.distinct_note_count() > turn.window_start_notes;
-                    turn.rollovers >= limit
-                        || (!progressed && turn.stalled_windows + 1 >= crate::rollover::ROLLOVER_STALL_WINDOWS)
-                })
-                .unwrap_or(false);
-            // A child at its budget keeps the existing interrupt below.
-            if !(forced && spent) {
-                let hard = forced
-                    && (limit.is_some()
-                        || !matches!(reason, Some(HandoffReason::ForceThreshold | HandoffReason::AgyMicroWindow))
-                        || input.saturating_add(batch).saturating_add(reserve) >= effective_limit);
-                let boundary = WindowBoundary {
-                    input_tokens: input,
-                    forced,
-                    hard,
-                    has_steer: false,
-                    blocked: spent
-                        .then(|| "the rollover budget is used up or recent windows recorded no progress".into()),
-                };
-                match self.tools.window_boundary(&turn.run_id, boundary).await {
-                    Some(WindowVerdict::Switch) => managed = true,
-                    Some(WindowVerdict::Stay(notice)) => {
-                        if let Some(text) = notice {
-                            self.push_note(turn, "context_window", text);
-                        }
-                        return Ok(false);
-                    }
-                    None => {}
-                }
-            }
+        Some(StepBoundary { input_tokens, effective_limit, reserve, reason })
+    }
+
+    /// A turn can only be cut where the actor itself calls the tools, and not in a native run.
+    pub(super) fn owns_tool_loop(&self, turn: &ActiveTurn) -> bool {
+        self.backend.input_boundary(&self.session_id, &turn.step_provider_id, &turn.run_id) == InputBoundary::Api
+    }
+
+    /// What to ask the window controller after a batch of tools.
+    fn question_for_controller(&self, turn: &ActiveTurn, boundary: &StepBoundary) -> Option<WindowBoundary> {
+        if !self.features.enable_skeletal_handoff || !self.owns_tool_loop(turn) {
+            return None;
         }
-        let reason = match reason {
-            Some(reason) => reason,
-            None if managed => HandoffReason::UrgeThreshold,
-            None => return Ok(false),
-        };
-        if let Some(limit) = limit {
-            self.persist_delegation_segment(turn).await?;
-            let notes = self.distinct_note_count();
-            let progressed = turn.applied_file_changes > turn.window_start_changes || notes > turn.window_start_notes;
-            let stalled = if progressed { 0 } else { turn.stalled_windows + 1 };
-            if turn.rollovers >= limit || stalled >= crate::rollover::ROLLOVER_STALL_WINDOWS {
-                // 主动换窗可以不换；只有强制线才中断 / A voluntary switch is skipped; only the force line interrupts.
-                if matches!(reason, HandoffReason::UrgeThreshold) {
-                    return Ok(false);
-                }
-                return Err(RuntimeError::InvalidArgument(crate::rollover::rollover_pause_message(
-                    turn.rollovers,
-                    limit,
-                )));
-            }
-            turn.stalled_windows = stalled;
-            turn.window_start_changes = turn.applied_file_changes;
-            turn.window_start_notes = notes;
-        } else {
-            self.persist_turn_segment(turn, "ckpt-api-step", None).await?;
+        let limit = self.in_turn_rollover_limit;
+        let spent = limit.is_some_and(|limit| self.rollover_budget(turn, limit).spent);
+        let forced = boundary.reason.is_some();
+        if forced && spent {
+            // Not a question any more: `charge_rollover` interrupts the turn.
+            return None;
         }
-        let engine = self.tower_engine.as_mut().expect("checked above");
-        // The new window's first message carries the standing rules.
+        // What the finished batch adds to the next request.
+        let batch: u64 = turn
+            .messages
+            .iter()
+            .rev()
+            .take_while(|m| m.role == Role::Tool)
+            .map(|m| serde_json::to_string(m).map_or(0, |s| (s.len() as u64).div_ceil(4)))
+            .sum();
+        let next_request = boundary.input_tokens.saturating_add(batch).saturating_add(boundary.reserve);
+        let hard = forced
+            && (limit.is_some()
+                || !matches!(boundary.reason, Some(HandoffReason::ForceThreshold | HandoffReason::AgyMicroWindow))
+                || next_request >= boundary.effective_limit);
+        Some(WindowBoundary {
+            input_tokens: boundary.input_tokens,
+            forced,
+            hard,
+            has_steer: false,
+            blocked: spent.then(|| "the rollover budget is used up or recent windows recorded no progress".into()),
+        })
+    }
+
+    fn rollover_budget(&self, turn: &ActiveTurn, limit: u64) -> RolloverBudget {
+        let notes = self.distinct_note_count();
+        let progressed = turn.applied_file_changes > turn.window_start_changes || notes > turn.window_start_notes;
+        let stalled = if progressed { 0 } else { turn.stalled_windows + 1 };
+        let spent = turn.rollovers >= limit || stalled >= crate::rollover::ROLLOVER_STALL_WINDOWS;
+        RolloverBudget { notes, stalled, spent }
+    }
+
+    /// Books the new window of a delegated turn. `false`: nothing is left for it, and the old window still has room.
+    fn charge_rollover(&self, turn: &mut ActiveTurn, limit: u64, reason: HandoffReason) -> Result<bool, RuntimeError> {
+        let budget = self.rollover_budget(turn, limit);
+        if budget.spent {
+            if matches!(reason, HandoffReason::UrgeThreshold) {
+                return Ok(false);
+            }
+            let message = crate::rollover::rollover_pause_message(turn.rollovers, limit);
+            return Err(RuntimeError::InvalidArgument(message));
+        }
+        turn.stalled_windows = budget.stalled;
+        turn.window_start_changes = turn.applied_file_changes;
+        turn.window_start_notes = budget.notes;
+        Ok(true)
+    }
+
+    /// Stores the change of window, and the turn goes on in the new one.
+    fn roll_over(&mut self, turn: &mut ActiveTurn, reason: HandoffReason, managed: bool) -> Result<(), RuntimeError> {
+        let engine = self.tower_engine.as_mut().expect("measure_boundary found an engine");
+        // The first message of a managed window carries the standing rules.
         engine.set_omit_standing_notes(managed);
-        let handoff = {
-            let outcome = crate::rewind::execute_store_api_delegation_handoff(
-                &self.store,
-                &self.session_id,
-                engine,
-                &self.features,
-                &self.window_messages,
-                reason,
-                self.last_file_change_cut,
-            );
-            if outcome.is_err() {
-                engine.set_omit_standing_notes(false);
-            }
-            let outcome = outcome?;
-            turn.events.extend(outcome.persisted_events.into_iter().map(|(_, event)| event));
-            apply_checkpoint_sealed(
-                &mut self.checkpoints,
-                &mut self.active_checkpoint,
-                &mut self.tx_start_checkpoint,
-                outcome.sealed_checkpoint,
-            );
-            outcome.handoff
-        };
-        self.tower_engine.as_mut().expect("checked above").set_omit_standing_notes(false);
+        let outcome = crate::rewind::execute_store_api_delegation_handoff(
+            &self.store,
+            &self.session_id,
+            engine,
+            &self.features,
+            &self.window_messages,
+            reason,
+            self.last_file_change_cut,
+        );
+        engine.set_omit_standing_notes(false);
+        let outcome = outcome?;
+        turn.events.extend(outcome.persisted_events.into_iter().map(|(_, event)| event));
+        apply_checkpoint_sealed(
+            &mut self.checkpoints,
+            &mut self.active_checkpoint,
+            &mut self.tx_start_checkpoint,
+            outcome.sealed_checkpoint,
+        );
         turn.rollovers += 1;
         turn.note_only_without_rollover = false;
         self.invalidate_cache("context_changed");
-        self.adopt_window(handoff.retained_messages, 0);
+        self.adopt_window(outcome.handoff.retained_messages, 0);
         turn.forget_window_samples();
         turn.last_usage = None;
-        if managed {
-            let retained = self
-                .window_messages
-                .iter()
-                .flat_map(|m| &m.blocks)
-                .filter_map(|block| match block {
-                    Block::ToolUse { name, input, .. } => Some((name.clone(), input.clone())),
-                    _ => None,
-                })
-                .collect();
-            if let Some(text) = self.tools.window_switched(&turn.run_id, retained).await {
-                self.push_note(turn, "context_window", text);
-            }
+        Ok(())
+    }
+
+    /// Tells the window controller which calls the new window still shows. Its answer is the first message there.
+    async fn open_managed_window(&mut self, turn: &mut ActiveTurn) {
+        let blocks = self.window_messages.iter().flat_map(|message| &message.blocks);
+        let retained = blocks
+            .filter_map(|block| match block {
+                Block::ToolUse { name, input, .. } => Some((name.clone(), input.clone())),
+                _ => None,
+            })
+            .collect();
+        if let Some(text) = self.tools.window_switched(&turn.run_id, retained).await {
+            self.push_note(turn, "context_window", text);
         }
-        Ok(true)
     }
 }
 
