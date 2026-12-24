@@ -1,11 +1,18 @@
 //! A model that loses its cache on a thinking switch is remembered for every session of the store.
 
-use super::*;
+use std::sync::Arc;
+
 use harness_runtime::{
-    load_downgrades, ManualClock, CAPABILITY_DOWNGRADE_PERSIST_FAILED_WARNING_CODE, CAPABILITY_TABLE_VERSION,
+    load_downgrades, FakeStepScript, FakeToolRunner, ManualClock, RoutingMode, SessionActorHandle, TurnRequest,
+    CAPABILITY_DOWNGRADE_PERSIST_FAILED_WARNING_CODE, CAPABILITY_TABLE_VERSION,
 };
 use harness_store::{meta, Store};
-use harness_types::WorkspaceId;
+use harness_types::events::RunStatus;
+use harness_types::live::EphemeralNotification;
+use harness_types::{ModelSelector, OverrideDuration, SessionId, ThinkingLevel, WorkspaceId};
+
+use crate::cache_guard::lossless_backend_with_opus_baseline;
+use crate::support;
 
 const NOW: i64 = 1_700_000_000_000;
 

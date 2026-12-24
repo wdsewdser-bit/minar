@@ -10,6 +10,11 @@ use harness_types::{EventId, HarnessFeatures, SessionId, Tier, WorkspaceId};
 use serde_json::json;
 use tempfile::TempDir;
 
+pub mod config;
+pub mod files;
+pub mod messages;
+pub mod scripted;
+
 /// A store that goes away together with its directory.
 struct TempStore {
     store: Arc<Store>,

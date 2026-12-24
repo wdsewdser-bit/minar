@@ -1,17 +1,17 @@
 //! Prefetch contracts with a fake model and a temporary workspace; no network.
-use harness_runtime::{prefetch::*, TierRouter, TierRouterConfig};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use harness_runtime::prefetch::*;
+use harness_runtime::{TierRouter, TierRouterConfig};
+use harness_types::events::PrefetchAction;
 use harness_types::{
-    events::PrefetchAction, BlobRef, HarnessFeatures, InputId, PersistentEvent, ProviderId, SessionId, ThinkingLevel,
-    Tier, TierBindingInfo, TierBindingTarget,
-};
-use std::{
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
-    time::Duration,
+    BlobRef, HarnessFeatures, InputId, PersistentEvent, ProviderId, SessionId, ThinkingLevel, Tier, TierBindingInfo,
+    TierBindingTarget,
 };
 use tempfile::TempDir;
+
 #[derive(Default)]
 struct Events(Mutex<Vec<PersistentEvent>>);
 impl PrefetchEvents for Events {

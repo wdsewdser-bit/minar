@@ -1,12 +1,13 @@
 //! 本地确定性行段定位契约；临时工作区、无网络、无模型调用。
 //! Local deterministic locate contracts; temp workspace, no network, no model call.
+use std::path::Path;
+
 use harness_runtime::prefetch_locate::{
     locate_in_workspace, terms, FALLBACK_HEAD_LINES, MAX_FILE_LINES, MAX_WINDOW_LINES,
 };
-use std::path::Path;
 use tempfile::TempDir;
 
-fn write(dir: &TempDir, name: &str, content: &str) {
+pub(crate) fn write(dir: &TempDir, name: &str, content: &str) {
     std::fs::write(dir.path().join(name), content).unwrap();
 }
 
@@ -20,7 +21,7 @@ fn numbered(total: usize, marker: &[(usize, &str)]) -> String {
         .join("\n")
 }
 
-fn contains(slices: &[harness_runtime::prefetch::SliceCoordinate], line: u32) -> bool {
+pub(crate) fn contains(slices: &[harness_runtime::prefetch::SliceCoordinate], line: u32) -> bool {
     slices.iter().any(|s| s.start_line <= line && line <= s.end_line)
 }
 
@@ -219,4 +220,15 @@ fn rare_identifier_beats_dense_file_stem() {
     assert!(slices[0].reason.contains("settle_timeout_window"), "{}", slices[0].reason);
     let used: u32 = slices.iter().map(|s| s.end_line - s.start_line + 1).sum();
     assert!(used <= MAX_FILE_LINES as u32, "{slices:?}");
+}
+
+#[test]
+fn prefetch_locate_matches_lines_with_non_ascii_text_case_insensitively() {
+    let dir = tempfile::tempdir().unwrap();
+    let content = "// 中文注释: 初始化 SessionActor 配置\nfn init_sessionactor() {}\n";
+    std::fs::write(dir.path().join("cn.rs"), content).unwrap();
+    let (slices, _) = locate_in_workspace(dir.path(), &["cn.rs".to_owned()], "sessionactor", "");
+    assert_eq!(slices.len(), 1, "{slices:?}");
+    assert_eq!(slices[0].start_line, 1);
+    assert_eq!(slices[0].reason, "local match: sessionactor");
 }

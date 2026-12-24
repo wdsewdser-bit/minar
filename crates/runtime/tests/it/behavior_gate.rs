@@ -1,24 +1,23 @@
 //! D4 动态软闸门离线验收矩阵（路线图 §23.11、§24.3、§25.3）。
 //! Offline acceptance matrix for D4 Dynamic Soft Gate (no real model calls).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use harness_runtime::actor::{BoxFuture, ModelStream, RuntimeBackend};
+use harness_runtime::actor::{BoxFuture, ModelStream};
 use harness_runtime::behavior_gate::{
     apply_hint_to_output, ActionSignature, BehaviorGate, GatePhase, PreExecDecision, PrecheckContext, RuleId,
     BEHAVIOR_SOFT_REJECT_CODE, DEFAULT_GRACE_DURATION_MS, MICRO_HINT_MAX_PER_SESSION,
 };
 use harness_runtime::{
-    FakeBackend, FakeStepScript, FakeToolRunner, SessionActorHandle, SlumpSignal, TierRouterConfig, ToolExecResult,
-    TurnRequest,
+    FakeBackend, FakeStepScript, FakeToolRunner, RuntimeBackend, SessionActorHandle, SlumpSignal, TierRouterConfig,
+    ToolExecResult, TurnRequest,
 };
+use harness_types::tool_schema::tool_surface_for_features;
 use harness_types::{
-    tool_schema::tool_surface_for_features, CallId, FeaturePreset, HarnessFeatures, HarnessFeaturesPatch,
-    PreparedRequest, ProviderError, ProviderId, RequestCapabilities, SessionId, ThinkingLevel, Tier, TierBindingInfo,
-    TierBindingTarget,
+    CallId, FeaturePreset, HarnessFeatures, HarnessFeaturesPatch, PreparedRequest, ProviderError, ProviderId,
+    RequestCapabilities, SessionId, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget,
 };
 use serde_json::Value;
-use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::support::stored_config;
@@ -863,4 +862,23 @@ fn sdk_guard_uses_native_message_not_individual_tool_ids() {
     assert_eq!(gate.no_write_streak(sid), 6);
     assert!(gate.stalled(sid, 23_000, &RuleId::HighContextStall));
     assert!(!gate.stalled(sid, 22_000, &RuleId::HighContextStall));
+}
+
+#[test]
+fn behavior_gate_matches_an_action_key_only_at_a_separator() {
+    assert!(
+        ActionSignature::new("bash_exec", "cargo test").matches(&ActionSignature::new("bash_exec", "cargo test --lib"))
+    );
+    assert!(ActionSignature::new("grep_search", "src/").matches(&ActionSignature::new("grep_search", "src/lib.rs")));
+    assert!(
+        ActionSignature::new("read_file", "src/lib.rs").matches(&ActionSignature::new("read_file", "src/lib.rs:10-20"))
+    );
+    assert!(
+        !ActionSignature::new("read_file", "src/app").matches(&ActionSignature::new("read_file", "src/app_v2.rs")),
+        "prefix without separator must NOT match sibling path"
+    );
+    assert!(
+        !ActionSignature::new("read_file", "").matches(&ActionSignature::new("read_file", "src/a.rs")),
+        "empty key must NOT wildcard-match non-empty path"
+    );
 }

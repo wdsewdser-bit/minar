@@ -1,3 +1,5 @@
+//! The system prompt asks for a short reason with every tool call.
+
 use harness_runtime::{ContextAssemblyConfig, TowerEngine};
 use harness_types::{HarnessFeatures, RequestCapabilities};
 

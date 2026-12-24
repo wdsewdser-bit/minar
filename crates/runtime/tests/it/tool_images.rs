@@ -1,4 +1,16 @@
-use super::*;
+//! Images that tools return.
+
+use std::sync::Arc;
+
+use harness_runtime::{
+    ContextAssemblyConfig, FakeBackend, FakeStepScript, FakeToolRunner, SessionActorHandle, ToolExecResult, TurnRequest,
+};
+use harness_types::{CallId, HarnessFeatures, RequestCapabilities, SessionId, Tier};
+use serde_json::json;
+
+use crate::support::config::agy_claude_router;
+use crate::support::stored_config;
+
 #[tokio::test]
 async fn typed_tool_images_reach_followup_request_and_remain_blob_refs() {
     let backend = Arc::new(FakeBackend::new(RequestCapabilities::native_api(3600)));
@@ -22,7 +34,7 @@ async fn typed_tool_images_reach_followup_request_and_remain_blob_refs() {
         FakeStepScript::text("next"),
     ]);
     let config =
-        stored_config(SessionId::new("sess-test"), HarnessFeatures::ultra_saver(), test_router_config(Tier::Med))
+        stored_config(SessionId::new("sess-test"), HarnessFeatures::ultra_saver(), agy_claude_router(Tier::Med))
             .with_context_config(ContextAssemblyConfig::default());
     let actor = SessionActorHandle::spawn(config, backend.clone(), tools).unwrap();
     actor.submit_turn(TurnRequest::new("take screenshot")).await.unwrap();
