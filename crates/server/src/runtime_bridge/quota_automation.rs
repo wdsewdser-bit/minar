@@ -11,13 +11,16 @@ pub(super) mod persistent;
 #[path = "quota_team.rs"]
 pub(super) mod team;
 
+#[path = "quota_child.rs"]
+pub(super) mod child;
+
 const ACTIVE_MS: i64 = 600_000;
 const POLL: Duration = Duration::from_secs(5);
 const RESUME_SAFETY_MS: i64 = 90_000;
 /// 唤醒时间过后仍为子代理保活的时长：主会话被唤醒后要逐个续用它们。
 /// How long past the wake a child stays warm while the woken parent resumes its children one by one.
 pub(crate) const CHILD_HOLD_GRACE_MS: i64 = 900_000;
-const CHILD_WRAP: &str = "请立即收尾：只快速完成当前这一步，然后结束并提交最终报告，写清已完成并验证的结果、未完成事项和下一步。不要开始新工作。额度重置后主会话会被唤醒，再续用你继续。";
+const CHILD_WRAP: &str = "请立即收尾：只快速完成当前这一步；没做完的改动先提交，不适合提交就记进账本，写清改到哪里。然后结束本回合并提交最终报告，写清已完成并验证的结果、未完成事项和下一步。不要开始新工作。额度重置后主会话会被唤醒，再续用你继续。";
 const SETTINGS: &str = "SELECT COALESCE((SELECT value_json FROM meta WHERE key='quota_automation_settings'), '{}')";
 pub(super) const ENABLED: &str =
     "SELECT COALESCE((SELECT json_extract(value_json,'$.enabled') FROM meta WHERE key='quota_automation_settings'),1)";
@@ -274,10 +277,19 @@ impl ProviderRegistry {
             return Some(reset.saturating_add(RESUME_SAFETY_MS)).filter(|wake| *wake >= now);
         }
         let floor = self.clock.now_ms().saturating_sub(RESUME_SAFETY_MS + CHILD_HOLD_GRACE_MS);
-        store.read_with(|c| Ok(c.query_row("SELECT MAX(reset_at_ms) FROM (
+        store
+            .read_with(|c| {
+                Ok(c.query_row(
+                    "SELECT MAX(reset_at_ms) FROM (
                 SELECT reset_at_ms FROM quota_wait WHERE session_id=?1 AND account=?3
-                UNION ALL SELECT reset_at_ms FROM quota_notice WHERE session_id=?2 AND account=?3 AND window='five_hour' AND reset_at_ms>=?4)",
-            (parent, child, &account, floor), |r| r.get::<_, Option<i64>>(0))?)).ok().flatten()
+                UNION ALL SELECT reset_at_ms FROM quota_notice WHERE session_id=?2 AND account=?3
+                    AND window IN ('five_hour','five_hour_missed') AND reset_at_ms>=?4)",
+                    (parent, child, &account, floor),
+                    |r| r.get::<_, Option<i64>>(0),
+                )?)
+            })
+            .ok()
+            .flatten()
             .map(|reset| reset.saturating_add(RESUME_SAFETY_MS))
     }
 }
@@ -458,40 +470,6 @@ fn record_notice_with_switch(
     })?))
 }
 
-/// 给运行中的子代理记一次收尾，通知随它的下一个工具结果送达；子代理从不被额度自动唤醒。
-/// Marks a running child for wrap-up; the notice rides its next tool result. Children are never woken by quota.
-fn record_child_notice(
-    registry: &ProviderRegistry,
-    store: &Store,
-    child: &str,
-    account: &str,
-    window: Window,
-    now: i64,
-) -> Result<()> {
-    let Window { period, used, reset } = window;
-    let (sid, account) = (child.to_owned(), account.to_owned());
-    let fresh = store.write_with(move |tx, _| {
-        if !tx.query_row(ENABLED, [], |r| r.get::<_, bool>(0))? {
-            return Ok(0);
-        }
-        Ok(tx.execute(
-            "INSERT INTO quota_notice(session_id,account,window,reset_at_ms)
-             SELECT ?1,?2,?3,?4 WHERE EXISTS(SELECT 1 FROM session WHERE id=?1 AND state IN ('idle','running'))
-             ON CONFLICT(session_id,account,window) DO UPDATE SET reset_at_ms=excluded.reset_at_ms
-             WHERE quota_notice.reset_at_ms<=?5",
-            (&sid, &account, period.id(), reset, now),
-        )?)
-    })?;
-    if fresh > 0 {
-        let minutes = reset.saturating_sub(now).saturating_add(59_999) / 60_000;
-        registry.cache_keepalive.child_quota_notes.lock().expect("child quota notes").insert(
-            child.to_owned(),
-            format!("【Harness 额度自动通知】{}已用 {used:.1}%，约 {minutes} 分钟后重置。{CHILD_WRAP}", period.label()),
-        );
-    }
-    Ok(())
-}
-
 /// Called only for the terminal provider failure of an actual session turn, never for an isolated probe.
 fn rejected_at_key(account: &str, provider: &str, model: &str) -> String {
     format!("quota_rejected_at:{}", json!([account, provider, model]))
@@ -646,8 +624,8 @@ pub(super) fn schedule_rejection(
 // The legacy path keeps its original lookup. On the team path, cards
 // already follow their own wait and completion rules, so omit them here.
 const PAUSED_SUBAGENTS: &str = "SELECT COALESCE(json_extract(s.settings_json,'$.subagent_name'),s.id) FROM session s
-     JOIN quota_notice n ON n.session_id=s.id WHERE s.parent_session_id=?1 AND n.account=?2 AND n.window='five_hour'
-     AND n.reset_at_ms BETWEEN ?3 AND ?4 AND s.state<>'deleted'
+     JOIN quota_notice n ON n.session_id=s.id WHERE s.parent_session_id=?1 AND n.account=?2
+     AND n.window IN ('five_hour','five_hour_missed') AND n.reset_at_ms BETWEEN ?3 AND ?4 AND s.state<>'deleted'
      AND (NOT ?5 OR NOT EXISTS(SELECT 1 FROM team_card WHERE child=s.id))
      ORDER BY s.created_at_ms";
 
@@ -834,22 +812,22 @@ impl RuntimeService {
                 (!windows.is_empty()).then_some((account, windows))
             })
             .collect();
-        // 运行中的子代理：(子会话, 父会话, provider, model)。
-        let children: Vec<(String, String, String, String)> = {
-            let runs: Vec<(String, String)> = self
+        // Running subagents: (child, parent, provider, model, start of the run).
+        let children: Vec<(String, String, String, String, i64)> = {
+            let runs: Vec<(String, String, i64)> = self
                 .registry
                 .subagent_runs
                 .lock()
                 .expect("subagent runs")
                 .iter()
-                .map(|(child, run)| (child.clone(), run.parent.clone()))
+                .map(|(child, run)| (child.clone(), run.parent.clone(), run.started_ms))
                 .collect();
             let baselines = self.registry.cache_keepalive.children.lock().expect("children");
             runs.into_iter()
-                .filter_map(|(child, parent)| {
+                .filter_map(|(child, parent, started_ms)| {
                     let request = &baselines.get(&child)?.request;
                     let route = (request.provider_id.as_str().to_owned(), request.model_id.clone());
-                    Some((child, parent, route.0, route.1))
+                    Some((child, parent, route.0, route.1, started_ms))
                 })
                 .collect()
         };
@@ -901,7 +879,7 @@ impl RuntimeService {
                 }
             }
         }
-        for (child, parent, provider, model) in children {
+        for (child, parent, provider, model, started_ms) in children {
             if team::is_member(&self.store, &child)? {
                 continue;
             }
@@ -917,6 +895,13 @@ impl RuntimeService {
             // The parent owns the wake. It is asked to stop only when it spends the same account.
             let parent_account =
                 self.session_route(&parent)?.and_then(|(p, m)| current_account(&self.registry, &p, &m));
+            let running = child::RunningChild {
+                id: child,
+                parent: parent.clone(),
+                provider: provider.clone(),
+                account: account.clone(),
+                started_ms,
+            };
             let target = Target { sid: parent, account: account.clone(), provider, model };
             if parent_account.as_deref() == Some(account.as_str()) {
                 record_notice(&self.dispatcher, &target, *window, now, false)?;
@@ -927,7 +912,7 @@ impl RuntimeService {
                     Ok(())
                 })?;
             }
-            record_child_notice(&self.registry, &self.store, &child, &account, *window, now)?;
+            self.wrap_child(running, *window, now)?;
         }
         team::tick(self, &cache, now)?;
         self.quota_deliver_due(now)

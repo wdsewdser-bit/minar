@@ -312,7 +312,6 @@ impl Drop for ChildGuard {
         if let Some(n) = self.registry.cache_keepalive.subagents.lock().expect("subagents").get_mut(&self.parent_id) {
             *n = n.saturating_sub(1);
         }
-        self.registry.cache_keepalive.child_quota_notes.lock().expect("child quota notes").remove(&self.id);
         // Team cards never go back to ordinary idle protection. Only a resident
         // with an unfinished quota wait can keep its reusable baseline.
         let team_kind = self
@@ -1541,6 +1540,8 @@ impl SessionToolRunner {
                                 dispatch_seq: None,
                                 readonly,
                                 hot: None,
+                                started_ms: auth::now_ms(),
+                                next_turn: None,
                             });
                             false
                         }
@@ -1667,7 +1668,6 @@ impl SessionToolRunner {
                         };
                         child.is_subagent = true;
                         child.child_event_session_id = Some(child_id.clone());
-                        child.quota_notes = Some(Arc::clone(&registry.cache_keepalive.child_quota_notes));
                         // 子代理用自己的作业表：注销时的 cancel_all 不能波及父会话 / Own job table so teardown cannot cancel parent jobs.
                         child.jobs = Default::default();
                         child.readonly_tool_access = readonly.then_some(true);
@@ -1911,7 +1911,7 @@ impl SessionToolRunner {
                                 };
                                 let streamed_partial = {
                                     let state = partial_state.lock().expect("partial");
-                                    usage_out = state.usage.clone();
+                                    usage_out = state.total_usage();
                                     usage_is_partial = state.usage_is_partial();
                                     actual_model = state.actual_model.clone();
                                     state.current_text.clone()
@@ -2357,7 +2357,6 @@ impl SessionToolRunner {
             } else {
                 registry.agy_mcp().pin_tools(&child_id, &schema)?
             };
-            let provider_cancel = cancel.child_token();
             let (catalog, window) = registry.agy_mcp().pin_agy_window(
                 &child_id,
                 catalog,
@@ -2367,16 +2366,19 @@ impl SessionToolRunner {
                 registry.model_window(&provider_id, &model_id),
                 false,
             );
-            registry.agy_mcp().set_turn_cancel(&child_id, provider_cancel.clone());
             registry.agy_mcp().set_bridge_window(&child_id, window.clone());
-            let mcp_env = AgyMcpSessionEnv {
-                catalog_id: Some(catalog.id),
-                tool_definitions: catalog.tools,
-                endpoint,
-                token,
-                tool_cancel: Some(provider_cancel.clone()),
-                on_turn_tool_cancel: None,
-                tool_activity: registry.agy_mcp().tool_activity(&child_id),
+            // Interrupting a turn cancels its token, so every turn gets its own.
+            let turn_env = |tool_cancel: CancellationToken| {
+                registry.agy_mcp().set_turn_cancel(&child_id, tool_cancel.clone());
+                AgyMcpSessionEnv {
+                    catalog_id: Some(catalog.id.clone()),
+                    tool_definitions: catalog.tools.clone(),
+                    endpoint: endpoint.clone(),
+                    token: token.clone(),
+                    tool_cancel: Some(tool_cancel),
+                    on_turn_tool_cancel: None,
+                    tool_activity: registry.agy_mcp().tool_activity(&child_id),
+                }
             };
 
             let mut prompt_to_send = brief.clone();
@@ -2403,21 +2405,10 @@ impl SessionToolRunner {
                         Some("native_agy_conversation_unavailable_reconstructed_from_history".to_owned());
                 }
             }
-            let stream = agy
-                .run_subagent_turn(
-                    &child_id,
-                    &child_id,
-                    &agy_model,
-                    self.workspace_root.to_string_lossy().into_owned(),
-                    system,
-                    &prompt_to_send,
-                    Some(mcp_env),
-                    provider_cancel,
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            // The writer serves every session: merge waiting fragments and share their commits.
-            let mut stream = ready_deltas::backend(stream);
+            let (next_turn, mut inputs) = tokio::sync::mpsc::unbounded_channel();
+            if let Some(run) = registry.subagent_runs.lock().expect("subagent runs").get_mut(&child_id) {
+                run.next_turn = Some(next_turn);
+            }
             let part_failure = Arc::new(Mutex::new(None));
             let store_part = |kind: &str, text: &str| {
                 let payload = json!({"message_id": child_msg_id, "step_id": "step-1", "kind": kind, "text": text});
@@ -2430,49 +2421,103 @@ impl SessionToolRunner {
             };
             let mut text = String::new();
             let mut persisted_resume_ref = false;
-            let mut stream_error = None;
-            while let Some(event) = stream.next().await {
-                activity.touch();
-                if !persisted_resume_ref {
-                    if let Some(conv_id) = agy.session_conversation_id(&child_id) {
-                        checkpoints::persist_backend_resume(
-                            &self.store,
-                            &entry.kind,
-                            &child_id,
-                            &conv_id,
-                            &child_run_id,
-                        );
-                        persisted_resume_ref = true;
-                    }
+            // The CLI reads input only when a turn starts. An input that arrives meanwhile ends the turn
+            // between two tool calls, and the next turn of the same conversation begins with it.
+            let mut input: Option<quota_automation::child::NextTurnInput> = None;
+            let stream_error = loop {
+                let turn_cancel = cancel.child_token();
+                let stream = agy
+                    .run_subagent_turn(
+                        &child_id,
+                        &child_id,
+                        &agy_model,
+                        self.workspace_root.to_string_lossy().into_owned(),
+                        system.clone(),
+                        &prompt_to_send,
+                        Some(turn_env(turn_cancel.clone())),
+                        turn_cancel,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let Some(input) = input.take() {
+                    let _ = input.started.send(());
                 }
-                let event = match event {
-                    Ok(event) => event,
-                    Err(error) => {
-                        stream_error = Some(error);
-                        break;
-                    }
-                };
-                match event {
-                    BackendEvent::Model(ModelEvent::TextDelta { text: delta }) => {
-                        // Stream the full answer; parent_report bounds the result and archives omitted bytes.
-                        text.push_str(&delta);
-                        partial_state.lock().expect("partial").push_delta(&delta);
-                        store_part("text", &delta);
-                    }
-                    BackendEvent::Model(ModelEvent::ReasoningDelta { text: delta }) => store_part("reasoning", &delta),
-                    BackendEvent::Model(ModelEvent::NativeItemCaptured { item }) if item.kind == "actual_model" => {
-                        partial_state.lock().expect("partial").actual_model =
-                            item.payload["model"].as_str().map(str::to_owned);
-                    }
-                    BackendEvent::AgyUsage { usage, turn_total } => {
-                        let accepted = partial_state.lock().expect("partial").record_agy_usage(&usage, turn_total);
-                        if accepted {
-                            registry.child_cache_usage(&child_id, &usage);
+                // The writer serves every session: merge waiting fragments and share their commits.
+                let mut stream = ready_deltas::backend(stream);
+                // Until the model answers, the conversation may not hold the task yet.
+                let mut answering = false;
+                let mut interrupted = false;
+                let mut stream_error = None;
+                loop {
+                    let event = tokio::select! {
+                        event = stream.next() => match event {
+                            Some(event) => event,
+                            None => break,
+                        },
+                        Some(next) = inputs.recv(), if input.is_none() => {
+                            input = Some(next);
+                            continue;
+                        }
+                        _ = activity.wait_inactive(), if input.is_some() && answering && !interrupted => {
+                            interrupted = true;
+                            let run_id = RunId::new(&child_id);
+                            let _ = harness_providers::BackendControl::command(&*agy, harness_types::BackendCommand::Steer { run_id, text: String::new() }).await;
+                            continue;
+                        }
+                    };
+                    activity.touch();
+                    if !persisted_resume_ref {
+                        if let Some(conv_id) = agy.session_conversation_id(&child_id) {
+                            checkpoints::persist_backend_resume(
+                                &self.store,
+                                &entry.kind,
+                                &child_id,
+                                &conv_id,
+                                &child_run_id,
+                            );
+                            persisted_resume_ref = true;
                         }
                     }
-                    _ => {}
+                    let event = match event {
+                        Ok(event) => event,
+                        Err(error) => {
+                            stream_error = Some(error);
+                            break;
+                        }
+                    };
+                    answering |= matches!(event, BackendEvent::Model(_) | BackendEvent::AgyUsage { .. });
+                    match event {
+                        BackendEvent::Model(ModelEvent::TextDelta { text: delta }) => {
+                            // Stream the full answer; parent_report bounds the result and archives omitted bytes.
+                            text.push_str(&delta);
+                            partial_state.lock().expect("partial").push_delta(&delta);
+                            store_part("text", &delta);
+                        }
+                        BackendEvent::Model(ModelEvent::ReasoningDelta { text: delta }) => {
+                            store_part("reasoning", &delta)
+                        }
+                        BackendEvent::Model(ModelEvent::NativeItemCaptured { item }) if item.kind == "actual_model" => {
+                            partial_state.lock().expect("partial").actual_model =
+                                item.payload["model"].as_str().map(str::to_owned);
+                        }
+                        BackendEvent::AgyUsage { usage, turn_total } => {
+                            let accepted = partial_state.lock().expect("partial").record_agy_usage(&usage, turn_total);
+                            if accepted {
+                                registry.child_cache_usage(&child_id, &usage);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
-            }
+                let cut_for_input =
+                    interrupted && !cancel.is_cancelled() && matches!(stream_error, Some(ProviderError::Cancelled));
+                let Some(next) = input.as_ref().filter(|_| cut_for_input) else { break stream_error };
+                prompt_to_send = next.text.clone();
+                partial_state.lock().expect("partial").next_turn();
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+            };
             let dispatcher = self.dispatcher.clone();
             let flushed = crate::blocking(move || dispatcher.flush_stream_parts()).await;
             let lost = part_failure.lock().unwrap_or_else(|e| e.into_inner()).take();

@@ -117,7 +117,6 @@ impl SessionToolRunner {
             team_job: None,
             api_child: None,
             child_event_session_id: None,
-            quota_notes: None,
             window_server: Default::default(),
             subagent_registry: None,
             child_slots: None,
@@ -528,19 +527,12 @@ impl ToolRunner for SessionToolRunner {
             .filter(|child| child.claude.is_some() && name != "report")
             .map(|child| (Arc::clone(child), name.clone(), input.clone()));
         let execution = self.execute_checked(call_id, name, input, cancel);
-        let Some(notes) = self.quota_notes.clone() else {
+        let Some((child, name, input)) = evidence else {
             return execution;
         };
-        let child = self.child_event_session_id.clone().unwrap_or_else(|| self.session_id.clone());
         Box::pin(async move {
-            let mut result = execution.await;
-            if let Some((child, name, input)) = evidence {
-                child.tool_finding(&name, &input, &result);
-            }
-            if let Some(note) = notes.lock().expect("child quota notes").remove(&child) {
-                result.output.push_str("\n\n");
-                result.output.push_str(&note);
-            }
+            let result = execution.await;
+            child.tool_finding(&name, &input, &result);
             result
         })
     }

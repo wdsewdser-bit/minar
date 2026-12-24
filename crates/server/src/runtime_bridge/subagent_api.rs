@@ -731,7 +731,6 @@ impl SessionToolRunner {
         }
         runner.team_job = team_job.clone();
         runner.api_child = Some(Arc::clone(&execution));
-        runner.quota_notes = Some(Arc::clone(&registry.cache_keepalive.child_quota_notes));
         let backend = Arc::new(SessionBackend {
             registry: Arc::clone(&registry),
             session_id: child_id.clone(),
@@ -1359,6 +1358,8 @@ impl RuntimeService {
                 dispatch_seq,
                 readonly,
                 hot: Some(state.clone()),
+                started_ms: auth::now_ms(),
+                next_turn: None,
             },
         );
         if dispatch_seq.is_some() {

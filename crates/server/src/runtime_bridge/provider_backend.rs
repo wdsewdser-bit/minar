@@ -639,8 +639,14 @@ impl RuntimeBackend for SessionBackend {
             registry.child_cache_start(request.clone());
             None
         };
-        let stream =
-            registry.run_step_after_initial_check(request, cancel, Some(Arc::clone(&child)), None, input_control, None);
+        let stream = registry.run_step_after_initial_check(
+            request,
+            cancel,
+            Some(Arc::clone(&child)),
+            dispatch,
+            input_control,
+            None,
+        );
         Box::pin(async move {
             let stream = stream.await?;
             if let Some((request, started)) = resident_baseline {
@@ -1072,8 +1078,9 @@ impl ProviderRegistry {
                 if let Some(dispatch) = &dispatch {
                     dispatch.remove_planned_messages(&mut request.messages);
                 }
-            } else if dispatch.is_some() {
+            } else if dispatch.is_some() && !api_child {
                 // A user reply selected at an API tool boundary skips normal turn preparation.
+                // A child only gets inputs from Harness, which answer no blocked task.
                 // Add the hint to this wire request only, not the durable user message.
                 if let Some(store) = resume_store.as_ref() {
                     if let Ok(Some(text)) = ledger_nudge::reminder(store, &session_id, false) {

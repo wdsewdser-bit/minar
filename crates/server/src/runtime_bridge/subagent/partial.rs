@@ -16,6 +16,9 @@ pub(super) struct SubagentPartialState {
     pub(super) actual_model: Option<String>,
     pub(super) usage_is_partial: bool,
     pub(super) step_usage: Option<(TokenUsage, bool)>,
+    /// What the CLI turns before the current one used, and whether that is only a part of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    earlier_turns: Option<(TokenUsage, bool)>,
 }
 
 impl SubagentPartialState {
@@ -104,6 +107,15 @@ impl SubagentPartialState {
         true
     }
 
+    /// A CLI turn reports its own total at the end; set aside what the turns before it used.
+    pub(super) fn next_turn(&mut self) {
+        let partial = self.usage_is_partial();
+        self.earlier_turns = self.total_usage().map(|usage| (usage, partial));
+        self.usage = None;
+        self.step_usage = None;
+        self.usage_is_partial = false;
+    }
+
     pub(super) fn finish_step_usage(&mut self) {
         if let Some((usage, partial)) = self.step_usage.take() {
             self.add_usage(usage);
@@ -113,14 +125,14 @@ impl SubagentPartialState {
 
     pub(super) fn total_usage(&self) -> Option<TokenUsage> {
         let mut total = self.usage.clone();
-        if let Some((usage, _)) = &self.step_usage {
+        for (usage, _) in self.step_usage.iter().chain(&self.earlier_turns) {
             Self::accumulate(&mut total, usage.clone());
         }
         total
     }
 
     pub(super) fn usage_is_partial(&self) -> bool {
-        self.usage_is_partial || self.step_usage.as_ref().is_some_and(|(_, partial)| *partial)
+        self.usage_is_partial || self.step_usage.iter().chain(&self.earlier_turns).any(|(_, partial)| *partial)
     }
 
     pub(super) fn render_partial(&self) -> Option<String> {
