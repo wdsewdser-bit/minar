@@ -1,6 +1,7 @@
 import { createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
 import { createChildSession } from "../appChildSession.ts";
 import type { SafeRpc } from "../appRpc.ts";
+import { omitKey } from "../record.ts";
 import { type HarnessRpcClient, RpcError } from "../rpc.tsx";
 import {
   buildChildSessionView,
@@ -11,7 +12,7 @@ import {
 } from "../subagentCore.ts";
 import type { SubagentLiveInfo } from "../ToolActivity.tsx";
 import type { AppState, DurableEvent, SessionView, SubagentItem, TeamBoard } from "../types.ts";
-import { visibleTimer } from "../visibility.ts";
+import { visibleClock, visibleTimer } from "../visibility.ts";
 
 function sameSubagentItems(a: readonly SubagentItem[], b: readonly SubagentItem[]): boolean {
   return a.length === b.length && a.every((item, i) => item === b[i] || JSON.stringify(item) === JSON.stringify(b[i]));
@@ -26,9 +27,8 @@ export function useSubagentSync(opts: {
   activeSessionId: () => string | null;
   activeEvents: () => DurableEvent[];
   activeRunId: () => string | null;
-  subagentListOpen: () => boolean;
-  teamBoardOpen: () => boolean;
-  boardPanelOpen: () => boolean;
+  /** The tab with the team board and the subagents is on screen. */
+  agentsTabOpen: () => boolean;
 }) {
   const [subagentsBySession, setSubagentsBySession] = createSignal<Record<string, SubagentItem[]>>({});
   const [teamBoards, setTeamBoards] = createSignal<Record<string, TeamBoard | undefined>>({});
@@ -51,11 +51,7 @@ export function useSubagentSync(opts: {
       if (includeBoard) setTeamBoards((prev) => ({ ...prev, [sessionId]: res.team_board }));
       setSubagentsBySession((prev) => ({ ...prev, [sessionId]: res.items ?? [] }));
       setSubagentCountsBySession((prev) => ({ ...prev, [sessionId]: (res.items ?? []).length }));
-      setSubagentListErrors((prev) => {
-        const next = { ...prev };
-        delete next[sessionId];
-        return next;
-      });
+      setSubagentListErrors((prev) => omitKey(prev, sessionId));
     } catch (error) {
       if (error instanceof RpcError && error.isCapabilityUnsupported) return;
       setSubagentListErrors((prev) => ({
@@ -63,7 +59,7 @@ export function useSubagentSync(opts: {
         [sessionId]: error instanceof Error ? error.message : String(error),
       }));
     } finally {
-      if (subagentRefreshGate.leave(sessionId) && opts.boardPanelOpen() && opts.state().activeSessionId === sessionId) {
+      if (subagentRefreshGate.leave(sessionId) && opts.agentsTabOpen() && opts.state().activeSessionId === sessionId) {
         void refreshSubagents(sessionId, true);
       }
     }
@@ -76,7 +72,7 @@ export function useSubagentSync(opts: {
     const key = `${opts.state().connection.serverInstanceId ?? ""}:${sid}`;
     if (key === subagentFetchedKey) return;
     subagentFetchedKey = key;
-    if (!opts.subagentListOpen()) void refreshSubagents(sid);
+    if (!opts.agentsTabOpen()) void refreshSubagents(sid);
   });
 
   const activeSubagents = createMemo(
@@ -105,20 +101,22 @@ export function useSubagentSync(opts: {
     activeSubagents,
   });
 
-  const childViewUnfinished = createMemo(() => {
-    const cv = child.childView();
-    return !!cv && !buildChildSessionView(cv.events).finished;
-  });
-
-  const pollBehindTimeline = createMemo(() =>
-    subagentPanelPoll(!opts.subagentListOpen(), opts.teamBoardOpen(), runningSubagents() > 0),
-  );
+  const polled = createMemo(() => subagentPanelPoll(opts.agentsTabOpen(), runningSubagents() > 0));
   createEffect(() => {
     const sid = opts.state().activeSessionId;
-    const mode = pollBehindTimeline();
+    const mode = polled();
     if (!opts.ready() || !sid || !mode) return;
-    const id = visibleTimer(() => void refreshSubagents(sid, mode === "board"), 5000);
-    onCleanup(() => id());
+    onCleanup(visibleTimer(() => void refreshSubagents(sid, mode === "board"), 5000));
+  });
+
+  const durationsTick = createMemo(() => {
+    const shown = child.childView();
+    return runningSubagents() > 0 || (!!shown && !buildChildSessionView(shown.events).finished);
+  });
+  createEffect(() => {
+    if (!durationsTick()) return;
+    setSubagentListNow(Date.now());
+    onCleanup(visibleClock(() => setSubagentListNow(Date.now()), 1000));
   });
 
   const subagentLookup = createMemo(() => {
@@ -151,7 +149,7 @@ export function useSubagentSync(opts: {
 
   createEffect(
     on(
-      () => opts.boardPanelOpen() && opts.ready() && opts.state().activeSessionId,
+      () => opts.agentsTabOpen() && opts.ready() && opts.state().activeSessionId,
       (sid) => {
         if (sid) void loadSubagentList();
       },
@@ -159,30 +157,10 @@ export function useSubagentSync(opts: {
   );
 
   const purgeSubagentCaches = (sid: string) => {
-    setSubagentsBySession((prev) => {
-      if (!(sid in prev)) return prev;
-      const next = { ...prev };
-      delete next[sid];
-      return next;
-    });
-    setTeamBoards((prev) => {
-      if (!(sid in prev)) return prev;
-      const next = { ...prev };
-      delete next[sid];
-      return next;
-    });
-    setSubagentCountsBySession((prev) => {
-      if (!(sid in prev)) return prev;
-      const next = { ...prev };
-      delete next[sid];
-      return next;
-    });
-    setSubagentListErrors((prev) => {
-      if (!(sid in prev)) return prev;
-      const next = { ...prev };
-      delete next[sid];
-      return next;
-    });
+    setSubagentsBySession((prev) => omitKey(prev, sid));
+    setTeamBoards((prev) => omitKey(prev, sid));
+    setSubagentCountsBySession((prev) => omitKey(prev, sid));
+    setSubagentListErrors((prev) => omitKey(prev, sid));
   };
 
   return {
@@ -194,7 +172,6 @@ export function useSubagentSync(opts: {
     subagentDoneOpen,
     setSubagentDoneOpen,
     subagentListNow,
-    setSubagentListNow,
     refreshSubagents,
     loadSubagentList,
     activeSubagents,
@@ -202,7 +179,6 @@ export function useSubagentSync(opts: {
     serverSubagentTotal,
     subagentCount,
     subagentLive,
-    childViewUnfinished,
     purgeSubagentCaches,
     ...child,
   };

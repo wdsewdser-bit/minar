@@ -3,7 +3,7 @@ import { cacheKeepaliveText, latestCacheKeepaliveText } from "./cacheKeepaliveCo
 import type { CurrentProvider, DurableEvent, QuotaBucketStatus } from "./types.ts";
 import { Icon, Popover } from "./ui.tsx";
 import { worstQuotaPercent } from "./uiCore.ts";
-import { formatCacheDisplay, formatQuotaPool, type PromptCacheState, quotaWindowLabel } from "./usageCore.ts";
+import { formatQuotaPool, type PromptCacheState, quotaWindowLabel } from "./usageCore.ts";
 
 export const CONNECTION_LABELS: Record<string, string> = {
   connected: "已连接",
@@ -18,8 +18,7 @@ export const connectionLabel = (status: string) => CONNECTION_LABELS[status] ?? 
 export interface QuotaProps {
   order: string[];
   buckets: Record<string, QuotaBucketStatus>;
-  cacheMs: number | null;
-  cacheState?: PromptCacheState | null;
+  cacheState: PromptCacheState;
   cacheKeepalive?: import("./cacheKeepaliveCore.ts").CacheKeepaliveStatus | null;
   cacheEvents?: readonly DurableEvent[];
   connection: string;
@@ -111,13 +110,6 @@ function BucketRows(props: { id: string; qb?: QuotaBucketStatus }) {
 export function QuotaDetails(props: QuotaProps) {
   const ids = () => currentBucketIds(props);
   const others = () => props.order.filter((id) => !(ids() ?? []).includes(id));
-  const cacheDisplay = () =>
-    formatCacheDisplay({
-      cacheMs: props.cacheMs,
-      turnRunning: props.turnRunning,
-      cacheState: props.cacheState,
-      cacheKeepalive: props.cacheKeepalive,
-    });
   return (
     <div class="quota-details">
       <Show
@@ -176,9 +168,9 @@ export function QuotaDetails(props: QuotaProps) {
       <div class="kv">
         <span>提示缓存剩余</span>
         <b
-          class={`mono${cacheDisplay().tone === "ok" ? " ok-text" : cacheDisplay().tone === "warn" ? " warn-text" : " muted"}`}
+          class={`mono${props.cacheState.tone === "ok" ? " ok-text" : props.cacheState.tone === "warn" ? " warn-text" : " muted"}`}
         >
-          {cacheDisplay().detailLabel}
+          {props.cacheState.detailLabel}
         </b>
       </div>
       <div class="kv">
@@ -217,14 +209,6 @@ export function QuotaIndicator(props: QuotaProps) {
     const first = cur.quota_bucket_ids.map((id) => props.buckets[id]?.label).find(Boolean);
     return first ?? CLASS_LABELS[cur.provider_class] ?? "额度";
   };
-  const cacheDisplay = () =>
-    formatCacheDisplay({
-      cacheMs: props.cacheMs,
-      turnRunning: props.turnRunning,
-      cacheState: props.cacheState,
-      cacheKeepalive: props.cacheKeepalive,
-    });
-  const cacheShort = () => cacheDisplay().shortLabel;
   return (
     <Popover
       ariaLabel="额度、缓存与连接详情"
@@ -247,7 +231,7 @@ export function QuotaIndicator(props: QuotaProps) {
             <span class="sep" aria-hidden="true" />
           </Show>
           <span>缓存</span>
-          <span class="mono">{cacheShort()}</span>
+          <span class="mono">{props.cacheState.shortLabel}</span>
         </>
       }
     >
@@ -257,7 +241,7 @@ export function QuotaIndicator(props: QuotaProps) {
 }
 
 /** 顶栏标题；点开看工作区、生效档位与模型等会话详情 / Title opens a session detail popover. */
-export function TitleButton(props: { title: string; details?: Array<[string, JSX.Element]>; workspace?: string }) {
+export function TitleButton(props: { title: string; details?: Array<[string, JSX.Element]> }) {
   return (
     <Show when={props.details && props.details.length > 0} fallback={<span class="top-title">{props.title}</span>}>
       <Popover

@@ -18,6 +18,7 @@ import {
   type ProviderStatus,
   providerAvailability,
 } from "../providerCore.ts";
+import { omitKey } from "../record.ts";
 import {
   type ComposerSendParams,
   type HarnessRpcClient,
@@ -43,6 +44,8 @@ import { randomUuid } from "../uuid.ts";
 export type PendingSend = {
   draft: SubmittedDraft;
   params: ComposerSendParams;
+  /** The last event known when the message left; a later one answers it. */
+  afterSeq: string;
   commandId: string;
   deviceId: string;
 };
@@ -87,6 +90,8 @@ export function useComposerSubmit(opts: {
   const [sendingSessions, setSendingSessions] = createSignal<Record<string, number>>({});
   const [sendingSince, setSendingSince] = createSignal<Record<string, SentMark>>({});
   const [unconfirmedSends, setUnconfirmedSends] = createSignal(new Map<string, PendingSend>());
+  const forgetUnconfirmed = (sid: string) =>
+    setUnconfirmedSends((sends) => (sends.has(sid) ? new Map([...sends].filter(([id]) => id !== sid)) : sends));
   const [stopInFlight, setStopInFlight] = createSignal<{ sessionId: string; runId: string }>();
   const [continuing, setContinuing] = createSignal(false);
 
@@ -302,27 +307,21 @@ export function useComposerSubmit(opts: {
         }
       }
       const sid = sendSessionKey;
-      const expectedSeq = s?.lastSeq ?? opts.sessionRevisions.next(sid, opts.state().sessions[sid]?.lastSeq ?? "0");
       const attempt: PendingSend = retry ?? {
         draft,
         deviceId: connection.device.id,
         commandId: randomUuid(),
+        afterSeq: s?.lastSeq ?? opts.sessionRevisions.next(sid, opts.state().sessions[sid]?.lastSeq ?? "0"),
         params: {
           session_id: sid,
-          expected_seq: expectedSeq,
           text: draft.text,
           attachments: attachmentIds,
           delivery: submittedDelivery,
         },
       };
-      const forget = () =>
-        setUnconfirmedSends((old) => {
-          const next = new Map(old);
-          next.delete(sid);
-          return next;
-        });
+      const forget = () => forgetUnconfirmed(sid);
       opts.setActionFeedback("");
-      setSendingSince((v) => ({ ...v, [sid]: { atMs: Date.now(), afterSeq: attempt.params.expected_seq } }));
+      setSendingSince((v) => ({ ...v, [sid]: { atMs: Date.now(), afterSeq: attempt.afterSeq } }));
       composerDrafts.submitting(draft);
       try {
         await sendComposerDraft(
@@ -413,9 +412,9 @@ export function useComposerSubmit(opts: {
       draft: { session: sid, text: CONTINUE_TEXT, version: 0, attachmentKeys: [] },
       deviceId: opts.client.initResult?.device.id ?? "",
       commandId: randomUuid(),
+      afterSeq: s.lastSeq ?? opts.sessionRevisions.next(sid, "0"),
       params: {
         session_id: sid,
-        expected_seq: s.lastSeq ?? opts.sessionRevisions.next(sid, "0"),
         text: CONTINUE_TEXT,
         attachments: [],
         delivery: "queue",
@@ -444,18 +443,8 @@ export function useComposerSubmit(opts: {
   };
 
   const purgeSessionSendState = (sid: string) => {
-    setSendingSince((prev) => {
-      if (!(sid in prev)) return prev;
-      const next = { ...prev };
-      delete next[sid];
-      return next;
-    });
-    setUnconfirmedSends((prev) => {
-      if (!prev.has(sid)) return prev;
-      const next = new Map(prev);
-      next.delete(sid);
-      return next;
-    });
+    setSendingSince((prev) => omitKey(prev, sid));
+    forgetUnconfirmed(sid);
   };
 
   return {

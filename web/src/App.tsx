@@ -34,17 +34,16 @@ import { useRpcBootstrap } from "./hooks/useRpcBootstrap.ts";
 import { useSessionCrud } from "./hooks/useSessionCrud.ts";
 import { useSubagentSync } from "./hooks/useSubagentSync.ts";
 import { useUsagePolling } from "./hooks/useUsagePolling.ts";
+import { createDocked } from "./InspectorShell.tsx";
 import { canWithdrawInput, type InputWithdrawal, withdrawInput } from "./inputCancelCore.ts";
 import { SessionRevisions } from "./interactionCore.ts";
 import { createLazyPage, LazyPage } from "./LazyPage.tsx";
 import { LedgerPanel } from "./Ledger.tsx";
 import { MessageList, revealMessage } from "./Messages.tsx";
 import { ModelThinkingPill, thinkingLabel } from "./ModelChoice.tsx";
-import { withoutModalMarker } from "./modalHistory.ts";
 import { hasActiveModal } from "./modalStack.ts";
 import { PersistentCompanion } from "./PersistentCompanion.tsx";
 import { isLanEntry, watchLoginFragments } from "./pairingCore.ts";
-import { createPanelNav, type PanelStack, panelTab, panelTop } from "./panelNav.ts";
 import {
   applyTheme,
   inspectorOpenPref,
@@ -79,7 +78,6 @@ import {
 } from "./runStatusCore.ts";
 import { SessionConstraintCard } from "./SessionConstraintCard.tsx";
 import { GlobalActions, LogoutButton, SessionPanel } from "./Sidebar.tsx";
-import { createDocked } from "./SidePanel.tsx";
 import { SubagentButtons } from "./SubagentButton.tsx";
 import { type ListMemory, SubagentDetail, SubagentList, TeamCards } from "./SubagentPanel.tsx";
 import { constraintPatch } from "./sessionConstraintCore.ts";
@@ -97,7 +95,7 @@ import {
   workspaceOptionLabel,
 } from "./state.tsx";
 import { backgroundJobsFromEvents } from "./stateCore.ts";
-import { boardChanged, hasRunningSubagent, restartChildPollOnDispatch } from "./subagentCore.ts";
+import { boardChanged, restartChildPollOnDispatch } from "./subagentCore.ts";
 import { ChildSessionOpener, SubagentLive, ToolContentReader } from "./ToolActivity.tsx";
 import { connectionLabel, QuotaDetails, QuotaIndicator, TitleButton } from "./TopBar.tsx";
 import { getSessionTimelineProjection } from "./turnCore.ts";
@@ -114,8 +112,7 @@ import type {
 import { Icon, Select, Sheet } from "./ui.tsx";
 import type { SessionFilter } from "./uiCore.ts";
 import { latestChatGptFast, selectExpiringQuotaWindow } from "./usageCore.ts";
-import { randomUuid } from "./uuid.ts";
-import { visibleClock, visibleTimer } from "./visibility.ts";
+import { visibleTimer } from "./visibility.ts";
 import { WorkbenchInspector } from "./WorkbenchInspector.tsx";
 import type { CommandPaletteItem, WorkbenchTab } from "./workbenchTypes.ts";
 
@@ -210,55 +207,29 @@ export function App() {
     if (typeof document !== "undefined") document.title = formatDocumentTitle(baseTitle, unreadCount);
   };
 
-  const [panelStack, setPanelStack] = createSignal<PanelStack>([]);
-  const panelView = createMemo(() => panelTop(panelStack()));
   const openInspectorTab = (tab: WorkbenchTab) => {
     setInspectorTabPref(tab);
     setInspectorOpenPref(true);
-    if (tab !== "agents" && panelView()?.kind === "agent") panelNav.close();
+    if (tab !== "agents") subagents.closeChildSession();
+  };
+  const closeInspector = () => {
+    setInspectorOpenPref(false);
+    subagents.closeChildSession();
   };
   const showInspectorTab = (tab: WorkbenchTab) => {
     if (leaveSettings()) openInspectorTab(tab);
   };
-  const ledgerOpen = () => panelView()?.kind === "ledger" || (inspectorOpenPref() && inspectorTabPref() === "ledger");
-  const subagentListOpen = () =>
-    panelView()?.kind === "agents" ||
-    (inspectorOpenPref() && inspectorTabPref() === "agents" && panelView()?.kind !== "agent");
-  const teamBoardOpen = () =>
-    view() === "chat" && (panelTab(panelView()) === "team" || (inspectorOpenPref() && inspectorTabPref() === "agents"));
-  const boardPanelOpen = () => subagentListOpen() || teamBoardOpen();
+  const inspectorShows = (tab: WorkbenchTab) => view() === "chat" && inspectorOpenPref() && inspectorTabPref() === tab;
+  const ledgerOpen = () => inspectorShows("ledger");
+  const agentsTabOpen = () => inspectorShows("agents");
   const docked = createDocked();
   const listMemory: ListMemory = { sessionId: "", scrollTop: 0 };
-  let panelOpener: HTMLElement | null = null;
-  let approvalsWanted = false;
-  const restoreFocusAfterPanel = () =>
-    queueMicrotask(() => {
-      if (approvalsWanted) {
-        approvalsWanted = false;
-        document.querySelector<HTMLElement>(".approvals button:not([disabled])")?.focus();
-        return;
-      }
-      const active = document.activeElement;
-      if ((!active || active === document.body) && panelOpener?.isConnected) panelOpener.focus({ preventScroll: true });
-    });
-  const panelNav = createPanelNav({
-    history: {
-      get state() {
-        return window.history.state;
-      },
-      pushState: (data, unused) => window.history.pushState(withoutModalMarker(data), unused),
-      replaceState: (data, unused) => window.history.replaceState(data, unused),
-      go: (delta) => window.history.go(delta),
-    },
-    token: randomUuid(),
-    onChange: (stack, previous, how) => {
-      if (!previous.length && stack.length && how === "push")
-        panelOpener = document.activeElement as HTMLElement | null;
-      if (!stack.length) Object.assign(listMemory, { sessionId: "", scrollTop: 0, childId: undefined, reveal: false });
-      setPanelStack(stack);
-      if (previous.length && !stack.length) restoreFocusAfterPanel();
-    },
-  });
+  /** From the drawer, which covers the chat, to the request that waits there. */
+  const showApprovals = () => {
+    closeInspector();
+    // The drawer gives the focus back to its opener first.
+    queueMicrotask(() => document.querySelector<HTMLElement>(".approvals")?.focus());
+  };
 
   const wsUrl = () => {
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -377,7 +348,7 @@ export function App() {
             );
           }
           dispatch({ type: "event.received", event: note.event, keepHome: composer.keepHome() });
-          if (boardChanged(note.event.type) && note.event.stream_id === state().activeSessionId && boardPanelOpen()) {
+          if (boardChanged(note.event.type) && note.event.stream_id === state().activeSessionId && agentsTabOpen()) {
             void subagents.refreshSubagents(note.event.stream_id, true);
           }
           if (
@@ -674,63 +645,19 @@ export function App() {
     activeSessionId,
     activeEvents,
     activeRunId,
-    subagentListOpen,
-    teamBoardOpen,
-    boardPanelOpen,
+    agentsTabOpen,
   });
 
-  // Kept explicit in App.tsx so subagent polling lifecycle invariants remain immediately auditable.
-  const hasRunningSubagentInList = createMemo(
-    () => subagentListOpen() && hasRunningSubagent(subagents.activeSubagents()),
-  );
-  const subagentTimerNeeded = createMemo(
-    () => hasRunningSubagentInList() || subagents.childViewUnfinished() || subagents.runningSubagents() > 0,
-  );
-  createEffect(() => {
-    const sid = state().activeSessionId;
-    if (!sid || !hasRunningSubagentInList()) return;
-    const id = visibleTimer(() => void subagents.refreshSubagents(sid), 5000);
-    onCleanup(() => id());
-  });
-  createEffect(() => {
-    if (!subagentTimerNeeded()) return;
-    subagents.setSubagentListNow(Date.now());
-    const id = visibleClock(() => subagents.setSubagentListNow(Date.now()), 1000);
-    onCleanup(() => id());
-  });
-
-  createEffect(() => {
-    const pv = panelView();
-    untrack(() => {
-      if (pv?.kind === "agent") {
-        if (subagents.childView()?.id !== pv.childId) void subagents.openChildSession(pv.childId, pv.parentId);
-      } else if (subagents.childView()) subagents.closeChildSession();
-    });
-  });
-  createEffect(() => {
-    const sid = state().activeSessionId ?? undefined;
-    panelStack();
-    if (sid) untrack(() => panelNav.followSession(sid));
-  });
-
+  const subagentListOpen = () => agentsTabOpen() && !subagents.childView();
   const openSubagentList = () => {
-    setInspectorTabPref("agents");
-    setInspectorOpenPref(true);
-    if (panelView()?.kind === "agent") panelNav.close();
+    openInspectorTab("agents");
+    subagents.closeChildSession();
   };
-  const toggleSubagentList = () => {
-    if (inspectorOpenPref() && inspectorTabPref() === "agents" && panelView()?.kind !== "agent")
-      setInspectorOpenPref(false);
-    else openSubagentList();
-  };
-  const toggleLedger = () => {
-    if (inspectorOpenPref() && inspectorTabPref() === "ledger") setInspectorOpenPref(false);
-    else openInspectorTab("ledger");
-  };
+  const toggleSubagentList = () => (subagentListOpen() ? setInspectorOpenPref(false) : openSubagentList());
+  const toggleLedger = () => (ledgerOpen() ? setInspectorOpenPref(false) : openInspectorTab("ledger"));
   const openSubagent = (childId: string) => {
-    setInspectorTabPref("agents");
-    setInspectorOpenPref(true);
-    panelNav.open({ kind: "agent", childId, parentId: state().activeSessionId ?? undefined });
+    openInspectorTab("agents");
+    void subagents.openChildSession(childId);
   };
 
   const { loadToolContent, loadChildToolContent, loadMessageContent, loadChildMessageContent, fullMessageText } =
@@ -955,9 +882,6 @@ export function App() {
     window.addEventListener("dragover", over);
     window.addEventListener("drop", drop);
 
-    const onPopState = (event: PopStateEvent) => panelNav.popstate(event.state);
-    window.addEventListener("popstate", onPopState);
-
     const fragments = watchLoginFragments(window, pairWith, async () => {
       setPairError("链接已失效：配对链接已过期或已被使用");
       return restoreCookie();
@@ -985,8 +909,6 @@ export function App() {
       window.removeEventListener("dragleave", leave);
       window.removeEventListener("dragover", over);
       window.removeEventListener("drop", drop);
-      window.removeEventListener("popstate", onPopState);
-      panelNav.dispose();
       fragments.dispose();
       authTimer();
       document.removeEventListener("visibilitychange", visible);
@@ -1000,12 +922,7 @@ export function App() {
   let lastPending = 0;
   createEffect(() => {
     const n = pendingPermissions().length;
-    if (n > lastPending) {
-      setSheet((s) => (s === "controls" || s === "sessions" || s === "quota" ? null : s));
-      untrack(() => {
-        if (!docked() && ledgerOpen()) panelNav.close();
-      });
-    }
+    if (n > lastPending) setSheet((s) => (s === "controls" || s === "sessions" || s === "quota" ? null : s));
     lastPending = n;
   });
 
@@ -1037,7 +954,7 @@ export function App() {
     const session = state().sessions[sessionId];
     if (!session || (view() === "settings" && !leaveSettings())) return;
     selectSession(session);
-    if (panelView()) panelNav.close();
+    subagents.closeChildSession();
     setApprovalInboxOpen(false);
   }
   const openInboxSession = (item: InboxSession) => {
@@ -1311,7 +1228,6 @@ export function App() {
 
   const quotaOrder = ["agy:gemini", "claude:weekly", "gpt:subscription"];
   const quotaProps = createMemo(() => {
-    const cacheState = usage.promptCacheState();
     return {
       current:
         running() || usage.currentProvider()?.provider_id === sessionCrud.currentTarget().provider_id
@@ -1320,8 +1236,7 @@ export function App() {
       order: quotaOrder,
       chatGptFast: latestChatGptFast(activeEvents()),
       buckets: state().quotaBuckets,
-      cacheMs: cacheState.remainingMs,
-      cacheState,
+      cacheState: usage.promptCacheState(),
       cacheKeepalive: usage.cacheKeepalive(),
       cacheEvents: activeEvents(),
       turnRunning: running(),
@@ -1707,11 +1622,9 @@ export function App() {
     );
   };
 
-  const panelAgent = () => {
-    const pv = panelView();
-    return pv?.kind === "agent"
-      ? subagents.activeSubagents().find((child) => child.child_id === pv.childId)
-      : undefined;
+  const shownAgent = () => {
+    const shown = subagents.childView()?.id;
+    return shown ? subagents.activeSubagents().find((child) => child.child_id === shown) : undefined;
   };
   const panelBoard = () => subagents.teamBoards()[state().activeSessionId ?? ""];
   const teamCount = () => panelBoard()?.cards.length ?? 0;
@@ -2542,10 +2455,9 @@ export function App() {
                 docked={docked()}
                 tab={inspectorTabPref()}
                 onTab={(tab) => openInspectorTab(tab)}
-                onClose={() => {
-                  setInspectorOpenPref(false);
-                  if (panelView()) panelNav.close();
-                }}
+                onClose={closeInspector}
+                approvals={pendingPermissions().length}
+                onApprovals={showApprovals}
                 ready={ready()}
                 session={activeSession()}
                 diffFiles={inspectorData.diffFiles()}
@@ -2558,7 +2470,6 @@ export function App() {
                 lastRunUsage={lastRunUsage()}
                 isLiveRunUsage={!!liveActiveTurnUsage()}
                 sessionUsage={usage.sessionUsage()}
-                cacheMs={usage.promptCacheState().remainingMs}
                 cacheState={usage.promptCacheState()}
                 cacheKeepalive={usage.cacheKeepalive()}
                 turnRunning={running()}
@@ -2586,12 +2497,13 @@ export function App() {
                 onControlDaemon={(dm, act) => void inspectorData.controlDaemon(dm, act)}
                 subagentCount={subagents.subagentCount()}
                 runningSubagents={subagents.runningSubagents()}
-                showingAgentDetail={panelView()?.kind === "agent" && !!subagents.childView()?.id}
-                agentDetailTitle={panelAgent()?.name || "子代理"}
-                onBackFromAgentDetail={() => panelNav.back()}
+                showingAgentDetail={!!subagents.childView()}
+                agentDetailTitle={shownAgent()?.name || "子代理"}
+                onBackFromAgentDetail={subagents.closeChildSession}
                 subagentView={
                   <Show
-                    when={panelView()?.kind === "agent" && subagents.childView()?.id}
+                    when={subagents.childView()?.id}
+                    keyed
                     fallback={
                       <Show when={state().activeSessionId} keyed>
                         {(sid) => (
@@ -2619,55 +2531,53 @@ export function App() {
                       </Show>
                     }
                   >
-                    <Show when={subagents.childView()?.id} keyed>
-                      {(id) => (
-                        <SubagentDetail
-                          view={subagents.childView()!}
-                          item={subagents.activeSubagents().find((child) => child.child_id === id)}
-                          tab={subagents.childTab()}
-                          now={subagents.subagentListNow()}
-                          onTab={subagents.switchChildTab}
-                          onScroll={subagents.childScrolled}
-                          showLatest={subagents.childHasNew()}
-                          onLatest={subagents.scrollChildBottom}
-                          onShowAll={() => panelNav.back()}
-                          readTool={loadChildToolContent}
-                          readMessage={loadChildMessageContent}
-                          footer={(isRunningChild) => (
-                            <>
-                              <Show
-                                when={
-                                  isRunningChild &&
-                                  subagents.childView()?.parentId &&
-                                  !isUnsupported("session.subagent_stop")
-                                }
-                              >
-                                <button
-                                  type="button"
-                                  class="btn-danger-ghost btn-sm"
-                                  disabled={!ready() || subagents.stoppingChild() === id}
-                                  onClick={() =>
-                                    void subagents.stopChildSession(subagents.childView()!.parentId!, id as string)
-                                  }
-                                >
-                                  停止子代理
-                                </button>
-                              </Show>
+                    {(id) => (
+                      <SubagentDetail
+                        view={subagents.childView()!}
+                        item={shownAgent()}
+                        tab={subagents.childTab()}
+                        now={subagents.subagentListNow()}
+                        onTab={subagents.switchChildTab}
+                        onScroll={subagents.childScrolled}
+                        showLatest={subagents.childHasNew()}
+                        onLatest={subagents.scrollChildBottom}
+                        onShowAll={subagents.closeChildSession}
+                        readTool={loadChildToolContent}
+                        readMessage={loadChildMessageContent}
+                        footer={(isRunningChild) => (
+                          <>
+                            <Show
+                              when={
+                                isRunningChild &&
+                                subagents.childView()?.parentId &&
+                                !isUnsupported("session.subagent_stop")
+                              }
+                            >
                               <button
                                 type="button"
-                                class="btn-secondary btn-sm"
-                                disabled={subagents.childView()?.loading}
+                                class="btn-danger-ghost btn-sm"
+                                disabled={!ready() || subagents.stoppingChild() === id}
                                 onClick={() =>
-                                  void subagents.openChildSession(id as string, subagents.childView()?.parentId)
+                                  void subagents.stopChildSession(subagents.childView()!.parentId!, id as string)
                                 }
                               >
-                                刷新
+                                停止子代理
                               </button>
-                            </>
-                          )}
-                        />
-                      )}
-                    </Show>
+                            </Show>
+                            <button
+                              type="button"
+                              class="btn-secondary btn-sm"
+                              disabled={subagents.childView()?.loading}
+                              onClick={() =>
+                                void subagents.openChildSession(id as string, subagents.childView()?.parentId)
+                              }
+                            >
+                              刷新
+                            </button>
+                          </>
+                        )}
+                      />
+                    )}
                   </Show>
                 }
                 ledgerCount={ledgerCount()}
@@ -2700,8 +2610,7 @@ export function App() {
                   if (!leaveSettings()) return;
                 }
                 setSheet(null);
-                setInspectorOpenPref(false);
-                if (panelView()) panelNav.close();
+                closeInspector();
               }}
             >
               <Icon name="chat" size={19} />

@@ -9,6 +9,7 @@ import {
   type SessionRevisions,
 } from "../interactionCore.ts";
 import { explainError } from "../providerCore.ts";
+import { omitKey } from "../record.ts";
 import { type HarnessRpcClient, RpcError, RpcUnconfirmedError } from "../rpc.tsx";
 import { buildCreateSessionParams, type StateAction } from "../state.tsx";
 import type { AppState, PermissionDecision, PermissionRule, SessionView, Tier, TierBindingTarget } from "../types.ts";
@@ -108,11 +109,7 @@ export function useSessionCrud(opts: {
     if (!s) return;
     const override = sessionChoices()[s.session_id];
     if (override && !isChoiceOverrideActive(override, s.lastSeq)) {
-      setSessionChoices((prev) => {
-        const next = { ...prev };
-        delete next[s.session_id];
-        return next;
-      });
+      setSessionChoices((prev) => omitKey(prev, s.session_id));
     }
   });
 
@@ -334,12 +331,9 @@ export function useSessionCrud(opts: {
       if (res.ok) {
         opts.sessionRevisions.acknowledge(s.session_id, res.value.seq);
         if (!Object.hasOwn(patch, "ultra")) {
-          setSessionChoices((prev) => {
-            const next = { ...prev };
-            if (target) next[s.session_id] = { target, seq: res.value.seq };
-            else delete next[s.session_id];
-            return next;
-          });
+          setSessionChoices((prev) =>
+            target ? { ...prev, [s.session_id]: { target, seq: res.value.seq } } : omitKey(prev, s.session_id),
+          );
         }
         opts.setUsageRefreshPending(true);
         opts.setActionFeedback("会话设置已更新");
@@ -385,11 +379,7 @@ export function useSessionCrud(opts: {
       );
       if (reply.ok && !expired) opts.setActionFeedback(permissionReplyFeedback(decision));
     } finally {
-      setSubmittingPermissions((prev) => {
-        const next = { ...prev };
-        delete next[permissionId];
-        return next;
-      });
+      setSubmittingPermissions((prev) => omitKey(prev, permissionId));
     }
   };
 
@@ -436,12 +426,7 @@ export function useSessionCrud(opts: {
   };
 
   const purgeChoiceCache = (sid: string) => {
-    setSessionChoices((prev) => {
-      if (!(sid in prev)) return prev;
-      const next = { ...prev };
-      delete next[sid];
-      return next;
-    });
+    setSessionChoices((prev) => omitKey(prev, sid));
   };
 
   return {

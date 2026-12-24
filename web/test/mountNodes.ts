@@ -17,7 +17,7 @@ import { createRenderer } from "solid-js/universal";
 const box = { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
 const detach = (node) => { if (node.parent) { node.parent.children.splice(node.parent.children.indexOf(node), 1); node.parent = null; } };
 export const { render, effect, memo, createComponent, createElement, createTextNode, insertNode, insert, spread, setProp, mergeProps, use } = createRenderer({
-  createElement: (tag) => ({ tag, props: {}, children: [], parent: null, getBoundingClientRect: () => box, contains: () => false, querySelector: () => null, focus() {} }),
+  createElement: (tag) => ({ tag, props: {}, children: [], parent: null, getBoundingClientRect: () => box, contains: () => false, querySelector: () => null, focus() {}, addEventListener() {}, removeEventListener() {} }),
   createTextNode: (text) => ({ tag: "", text: String(text), props: {}, children: [], parent: null }),
   replaceText: (node, text) => { node.text = text; },
   isTextNode: (node) => node.text !== undefined,

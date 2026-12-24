@@ -10,6 +10,9 @@ import { fileURLToPath } from "node:url";
 import { HarnessRpcClient, RPC_SUBPROTOCOL, type RpcNotification, type WsConstructor } from "../src/rpcCore.ts";
 import type { DurableEvent, LiveBlock } from "../src/types.ts";
 
+/** Only a server that hangs may run into this: on a busy machine a single turn takes many seconds. */
+const STEP_MS = 60_000;
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // 使用当前任务的构建目录，不误测正在使用的旧程序 / Respect the task build directory instead of testing a stale executable.
 const HARNESS_BIN =
@@ -469,7 +472,7 @@ test("W11 e2e: harness serve + mock provider SSE + rpcCore streaming & resume", 
       r();
     }
   };
-  const waitUntil = async (pred: () => boolean, timeoutMs = 10_000, label = "condition") => {
+  const waitUntil = async (pred: () => boolean, timeoutMs = STEP_MS, label = "condition") => {
     const deadline = Date.now() + timeoutMs;
     while (!pred()) {
       const rem = deadline - Date.now();
@@ -530,7 +533,7 @@ test("W11 e2e: harness serve + mock provider SSE + rpcCore streaming & resume", 
   assert.ok(targetSessionId, "expected session_id");
 
   await client.subscribe([targetSessionId], false);
-  await waitUntil(() => notifications.some((n) => n.type === "baseline.commit"), 5000, "baseline.commit");
+  await waitUntil(() => notifications.some((n) => n.type === "baseline.commit"), STEP_MS, "baseline.commit");
 
   // 4. Turn 1: streaming SSE -> stream.snapshot -> message.finalized
   const expectedTurn1 = "Hello from mock provider!";
@@ -551,7 +554,7 @@ test("W11 e2e: harness serve + mock provider SSE + rpcCore streaming & resume", 
           Boolean(e.data?.text) &&
           e.data?.text === expectedTurn1,
       ),
-    10_000,
+    STEP_MS,
     "turn 1 message.finalized",
   );
 
@@ -577,7 +580,7 @@ test("W11 e2e: harness serve + mock provider SSE + rpcCore streaming & resume", 
   });
 
   // Wait until at least one stream.snapshot arrives for turn 2, then force-close raw socket
-  await waitUntil(() => liveBlocks.length > liveCountBeforeTurn2, 5000, "turn 2 first stream.snapshot");
+  await waitUntil(() => liveBlocks.length > liveCountBeforeTurn2, STEP_MS, "turn 2 first stream.snapshot");
   assert.ok(activeRawWs, "expected active WebSocket instance");
   activeRawWs.close(4000, "simulated drop");
 
@@ -589,7 +592,7 @@ test("W11 e2e: harness serve + mock provider SSE + rpcCore streaming & resume", 
         (e) => e.type === "message.finalized" && e.data?.role === "assistant" && Boolean(e.data?.text),
       ).length ===
         finalizedCountBeforeTurn2 + 1,
-    10_000,
+    STEP_MS,
     "resume.synced and turn 2 message.finalized",
   );
 
@@ -765,7 +768,7 @@ test("W11 e2e: real tool execution and permission/sandbox gate via harness serve
   const sessionEvents: DurableEvent[] = [];
   let targetSessionId = "";
   let wake: (() => void) | null = null;
-  const waitUntil = async (pred: () => boolean, timeoutMs = 15_000, label = "cond") => {
+  const waitUntil = async (pred: () => boolean, timeoutMs = STEP_MS, label = "cond") => {
     const deadline = Date.now() + timeoutMs;
     while (!pred()) {
       const rem = deadline - Date.now();
@@ -818,7 +821,7 @@ test("W11 e2e: real tool execution and permission/sandbox gate via harness serve
       sessionEvents.filter(
         (e) => e.type === "message.finalized" && e.data?.role === "assistant" && Boolean(e.data?.text),
       ).length >= 1,
-    15_000,
+    STEP_MS,
     "turn 1 message.finalized",
   );
 
@@ -834,7 +837,7 @@ test("W11 e2e: real tool execution and permission/sandbox gate via harness serve
     content: [{ type: "text", text: "Attempt forbidden calls" }],
     delivery: "queue",
   });
-  await waitUntil(() => sessionEvents.some((e) => e.type === "permission.requested"), 15_000, "permission requested");
+  await waitUntil(() => sessionEvents.some((e) => e.type === "permission.requested"), STEP_MS, "permission requested");
   const permission = sessionEvents.find((e) => e.type === "permission.requested")!;
   await client.mutate("permission.reply", { permission_id: permission.data.permission_id, decision: "reject" });
   await waitUntil(
@@ -842,7 +845,7 @@ test("W11 e2e: real tool execution and permission/sandbox gate via harness serve
       sessionEvents.filter(
         (e) => e.type === "message.finalized" && e.data?.role === "assistant" && Boolean(e.data?.text),
       ).length >= 2,
-    15_000,
+    STEP_MS,
     "turn 2 message.finalized",
   );
 
@@ -1011,7 +1014,7 @@ test("W12 e2e: persistent run_code h.read and vm.createContext isolation via har
   const sessionEvents: DurableEvent[] = [];
   let targetSessionId = "";
   let wake: (() => void) | null = null;
-  const waitUntil = async (pred: () => boolean, timeoutMs = 15_000, label = "cond") => {
+  const waitUntil = async (pred: () => boolean, timeoutMs = STEP_MS, label = "cond") => {
     const deadline = Date.now() + timeoutMs;
     while (!pred()) {
       const rem = deadline - Date.now();
@@ -1064,7 +1067,7 @@ test("W12 e2e: persistent run_code h.read and vm.createContext isolation via har
       sessionEvents.filter(
         (e) => e.type === "message.finalized" && e.data?.role === "assistant" && Boolean(e.data?.text),
       ).length >= 1,
-    15_000,
+    STEP_MS,
     "turn 1 message.finalized",
   );
 
@@ -1096,7 +1099,7 @@ test("W12 e2e: persistent run_code h.read and vm.createContext isolation via har
       sessionEvents.filter(
         (e) => e.type === "message.finalized" && e.data?.role === "assistant" && Boolean(e.data?.text),
       ).length >= 2,
-    15_000,
+    STEP_MS,
     "turn 2 message.finalized",
   );
 

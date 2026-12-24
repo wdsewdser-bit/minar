@@ -107,7 +107,3 @@
     max-width: calc(100% - 14px);
   }
 }
-.subagent-row-report,
-.child-session-report {
-  min-width: 0;
-}

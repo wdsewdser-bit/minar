@@ -282,69 +282,6 @@ export function resolvePromptCacheState(input: ResolvePromptCacheInput): PromptC
   };
 }
 
-/** Component-level safe fallback when rendered with primitive props (`cacheMs` + `turnRunning`). */
-export function formatCacheDisplay(opts: {
-  cacheMs: number | null;
-  turnRunning?: boolean;
-  cacheState?: PromptCacheState | null;
-  cacheKeepalive?: CacheKeepaliveStatus | null;
-}): PromptCacheState {
-  if (opts.cacheState) return opts.cacheState;
-  const active = Boolean(
-    opts.turnRunning ||
-      opts.cacheKeepalive?.turn_running === true ||
-      opts.cacheKeepalive?.reason === "turn_running" ||
-      opts.cacheKeepalive?.cache_status === "active_turn",
-  );
-  if (active) {
-    if (opts.cacheMs !== null && opts.cacheMs > 0) {
-      return {
-        status: "active_turn",
-        remainingMs: opts.cacheMs,
-        detailLabel: `${formatCountdown(opts.cacheMs)} · 回合维持中`,
-        shortLabel: formatCountdown(opts.cacheMs),
-        tone: "ok",
-      };
-    }
-    return {
-      status: "active_turn",
-      remainingMs: null,
-      detailLabel: "回合维持中",
-      shortLabel: "维持中",
-      tone: "ok",
-    };
-  }
-  const zeroTtl =
-    (typeof opts.cacheKeepalive?.ttl_secs === "number" && opts.cacheKeepalive.ttl_secs <= 0) ||
-    (typeof opts.cacheKeepalive?.ttl_ms === "number" && opts.cacheKeepalive.ttl_ms <= 0);
-  const explicitUnknown = opts.cacheKeepalive?.cache_status === "unknown";
-  if (opts.cacheMs === null || ((zeroTtl || explicitUnknown) && opts.cacheMs <= 0)) {
-    return {
-      status: "unknown",
-      remainingMs: null,
-      detailLabel: zeroTtl ? "暂不可用：缓存 TTL 未启用" : formatCountdown(null),
-      shortLabel: "—",
-      tone: "muted",
-    };
-  }
-  if (opts.cacheMs <= 0) {
-    return {
-      status: "expired",
-      remainingMs: 0,
-      detailLabel: formatCountdown(0),
-      shortLabel: "已过期",
-      tone: "warn",
-    };
-  }
-  return {
-    status: "warm",
-    remainingMs: opts.cacheMs,
-    detailLabel: formatCountdown(opts.cacheMs),
-    shortLabel: formatCountdown(opts.cacheMs),
-    tone: "ok",
-  };
-}
-
 /** Claude 订阅窗口没有 window_minutes，按已知 id 给中文名 / Chinese names for Claude window ids. */
 const WINDOW_NAMES: Record<string, string> = {
   five_hour: "5 小时",

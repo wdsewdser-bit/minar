@@ -247,9 +247,7 @@ test("Full reactive App hook wiring (useSessionCrud -> useUsagePolling -> useCom
           activeSessionId,
           activeEvents,
           activeRunId,
-          subagentListOpen: () => false,
-          teamBoardOpen: () => false,
-          boardPanelOpen: () => false,
+          agentsTabOpen: () => false,
         });
 
         // Synchronous memos must be immediately valid (never undefined).

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { canWithdrawInput, withdrawInput } from "../src/inputCancelCore.ts";
 import { type HarnessRpcClient, RpcError } from "../src/rpcCore.ts";
-import { inputDeliveryByMessage } from "../src/turnCore.ts";
+import { getSessionTimelineProjection } from "../src/turnCore.ts";
 import type { DurableEvent } from "../src/types.ts";
 
 const methods = ["initialize", "turn.send", "input.cancel"];
@@ -58,19 +58,19 @@ test("only certified pending user text is cancelable, until its claim/start or t
     requested_delivery: "queue",
   });
   const events = [queue, other, legacy, steer, notification];
-  assert.equal(inputDeliveryByMessage(events).get("m")?.cancelInputId, "i");
-  for (const id of ["legacy", "insert", "sys"])
-    assert.equal(inputDeliveryByMessage(events).get(id)?.cancelInputId, undefined);
+  const delivery = (list: DurableEvent[]) => getSessionTimelineProjection(list).inputDelivery;
+  assert.equal(delivery(events).get("m")?.cancelInputId, "i");
+  for (const id of ["legacy", "insert", "sys"]) assert.equal(delivery(events).get(id)?.cancelInputId, undefined);
   const dispatch = event(6, "input.dispatching", { input_id: "i", message_id: "m" });
-  assert.deepEqual(inputDeliveryByMessage([...events, dispatch]).get("m"), { label: "正在投递 · 不可撤回" });
+  assert.deepEqual(delivery([...events, dispatch]).get("m"), { label: "正在投递 · 不可撤回" });
   const start = event(7, "run.started", { input_ids: ["i"], run_id: "run" });
-  assert.equal(inputDeliveryByMessage([...events, start]).get("m"), undefined);
+  assert.equal(delivery([...events, start]).get("m"), undefined);
   const cancelled = event(8, "input.cancelled", {
     input_id: "i",
     message_id: "m",
     reason: "user_cancelled_before_delivery",
   });
-  const projected = inputDeliveryByMessage([...events, cancelled]);
+  const projected = delivery([...events, cancelled]);
   assert.deepEqual(projected.get("m"), { label: "已撤回 · 未投递" });
   assert.equal(projected.get("m2")?.cancelInputId, "i2");
 });

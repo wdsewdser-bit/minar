@@ -4,7 +4,7 @@ import test, { after } from "node:test";
 import { renderToString } from "solid-js/web";
 import type { Plugin } from "vite";
 import solid from "vite-plugin-solid";
-import { eventsByTurn, turnFlow } from "../src/turnCore.ts";
+import { getSessionTimelineProjection, turnFlow } from "../src/turnCore.ts";
 import { type ReplayFixture, replaySession } from "./replay/replay.ts";
 import { createServer } from "./viteServer.ts";
 
@@ -100,7 +100,7 @@ test("job-notification: the unique system card owns its model reply and per-turn
   assert.equal(messages.length, 1);
   assert.equal(messages[0].role, "system_notification");
   assert.equal(messages[0].notification?.exit_code, 0);
-  assert.equal(turnFlow(eventsByTurn(session.events).get(id) ?? [])[0]?.kind, "text");
+  assert.equal(turnFlow(getSessionTimelineProjection(session.events).byOwner.get(id) ?? [])[0]?.kind, "text");
   const html = render("job-notification");
   assert.match(
     html,
@@ -148,7 +148,7 @@ test("read-rpc: first durable tool occupies its seq slot in the reply", () => {
   const { session } = get("read-rpc");
   const firstUser = session.messages.find((m) => m.role === "user");
   assert.ok(firstUser);
-  const events = eventsByTurn(session.events).get(firstUser.message_id);
+  const events = getSessionTimelineProjection(session.events).byOwner.get(firstUser.message_id);
   assert.ok(events);
   const flow = turnFlow(events);
   assert.deepEqual(

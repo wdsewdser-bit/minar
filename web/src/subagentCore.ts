@@ -616,22 +616,9 @@ function buildRound(sorted: readonly DurableEvent[]): ChildSessionViewData {
   return finalizeChildRound(acc);
 }
 
-export function hasRunningSubagent(items: readonly SubagentItem[]): boolean {
-  return items.some((item) => item.state === "running");
-}
-
-export function shouldPollSubagents(open: boolean, items: readonly SubagentItem[]): boolean {
-  return open && hasRunningSubagent(items);
-}
-
-/** A visible team view includes billing that can change even with no live children. */
-export function subagentPanelPoll(
-  allowProgressPoll: boolean,
-  teamOpen: boolean,
-  running: boolean,
-): "board" | "items" | undefined {
-  if (teamOpen) return "board";
-  if (allowProgressPoll && running) return "items";
+/** What to read regularly. An open board shows costs, which can change even when no subagent runs. */
+export function subagentPanelPoll(boardOpen: boolean, running: boolean): "board" | "items" | undefined {
+  return boardOpen ? "board" : running ? "items" : undefined;
 }
 
 /** Board reads follow committed parent-stream changes, including when no job is running. */
@@ -660,9 +647,6 @@ export class SubagentRefreshGate {
   leave(sessionId: string): boolean {
     this.inFlight.delete(sessionId);
     return this.pendingBoard.delete(sessionId);
-  }
-  isInFlight(sessionId: string): boolean {
-    return this.inFlight.has(sessionId);
   }
 }
 

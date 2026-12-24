@@ -150,9 +150,7 @@ test("A1. safeRpc and the subagent list report a business error that shares the 
       ready: () => false,
       activeSession: () => null,
       activeSessionId: () => null,
-      boardPanelOpen: () => false,
-      teamBoardOpen: () => false,
-      subagentListOpen: () => false,
+      agentsTabOpen: () => false,
     });
     await sync.refreshSubagents("s1");
     assert.equal(sync.subagentListErrors().s1, "SESSION_NOT_READY");
@@ -622,7 +620,7 @@ test("B6. a code block keeps its coloured part while it streams and recolours ev
 
 test("B8. holding Enter or Esc answers one approval, not the queue behind it", () => {
   const [items, setItems] = solidReactive.createSignal(
-    ["p1", "p2", "p3"].map((permission_id) => ({ permission_id, action: "shell.exec", resources: ["git push"] })),
+    ["p1", "p2", "p3"].map((permission_id) => ({ permission_id, action: "bash", resources: ["git push"] })),
   );
   const replies: string[] = [];
   const { root, dispose } = mountWith(nodes, ApprovalCards, {
@@ -753,7 +751,7 @@ const inspector = (props: object) => {
     diffFiles: [],
     contextUsage: null,
     currentWindow: { number: 3, fromStart: true },
-    cacheMs: 0,
+    cacheState: { status: "unknown", remainingMs: null, detailLabel: "—", shortLabel: "—", tone: "muted" },
     turnRunning: false,
     handoffUrgePercent: 65,
     handoffForcePercent: 75,

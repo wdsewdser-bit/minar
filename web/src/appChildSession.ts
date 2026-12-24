@@ -1,5 +1,6 @@
-import { createSignal, onCleanup } from "solid-js";
+import { createEffect, createSignal, onCleanup } from "solid-js";
 import type { SafeRpc } from "./appRpc.ts";
+import { openHistoryLayer } from "./modalStack.ts";
 import { type HarnessRpcClient, readSessionEventsNewestFirst, readSessionEventsSince } from "./rpc.tsx";
 import { type ChildTab, childNearBottom, childScroller, followChildSessionEvents } from "./SubagentPanel.tsx";
 import {
@@ -13,6 +14,7 @@ import {
 import type { AppState, SubagentItem } from "./types.ts";
 import { visibleTimer } from "./visibility.ts";
 
+/** The session of a subagent, shown in the inspector over the list. Back in the browser returns to the list. */
 export function createChildSession({
   client,
   safeRpc,
@@ -53,10 +55,23 @@ export function createChildSession({
     }
   };
   onCleanup(clearChildPoll);
+  let leaveHistory: (() => void) | undefined;
+  let opener: Element | null = null;
   const closeChildSession = () => {
+    if (!childView()) return;
     clearChildPoll();
     setChildView(undefined);
+    leaveHistory?.();
+    // The list finds its own row again. A button in the chat gets the focus back here.
+    queueMicrotask(() => {
+      if (document.activeElement === document.body && opener instanceof HTMLElement && opener.isConnected)
+        opener.focus({ preventScroll: true });
+    });
   };
+  createEffect(() => {
+    const parent = childView()?.parentId;
+    if (parent && parent !== state().activeSessionId) closeChildSession();
+  });
 
   const scheduleChildPoll = (id: string, gen: number) => {
     if (childPollGen !== gen || childView()?.id !== id) return;
@@ -114,6 +129,10 @@ export function createChildSession({
   async function openChildSession(id: string, parentId = state().activeSessionId ?? undefined) {
     clearChildPoll();
     const gen = childPollGen;
+    if (!childView()) {
+      opener = document.activeElement;
+      leaveHistory = openHistoryLayer(closeChildSession);
+    }
     if (childView()?.id !== id) {
       setChildTab("log");
       setChildHasNew(false);

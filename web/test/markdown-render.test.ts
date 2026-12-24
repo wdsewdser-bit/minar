@@ -12,7 +12,9 @@ const vite = await createServer({
   appType: "custom",
 });
 after(() => vite.close());
-const { Markdown } = await vite.ssrLoadModule("/src/Markdown.tsx");
+const { Markdown, createBlockParser, reuseBlocks } = await vite.ssrLoadModule("/src/Markdown.tsx");
+/** A fresh parser has nothing to reuse, so this is the full parse. */
+const parseBlocks = (text: string) => createBlockParser()(text);
 const { stripNotes } = await vite.ssrLoadModule("/src/turnCore.ts");
 test("real Markdown rendering supports bold, lists, code blocks and safe links", () => {
   const html = renderToString(() =>
@@ -67,7 +69,6 @@ test("inline notes are hidden, quoted ones are kept", () => {
   assert.equal(stripNotes("a < b <notes>"), "a < b <notes>");
 });
 test("incremental block parser matches full parse through partial delimiters and replacements", async () => {
-  const { createBlockParser, parseBlocks } = await vite.ssrLoadModule("/src/Markdown.tsx");
   const parse = createBlockParser();
   const text =
     "# title\r\n\r\nintro\n- a\n\n- b\n\n|a|b|\n|---|---|\n|x|y|\n\n> c\n\n\x60\x60\x60ts\nbody\n\x60\x60\x60\n\nend";
@@ -80,7 +81,6 @@ test("incremental block parser matches full parse through partial delimiters and
   assert.deepEqual(parse("changed\n\n" + text), parseBlocks("changed\n\n" + text));
 });
 test("streamed appends keep earlier blocks and rebuild only the changed tail", async () => {
-  const { reuseBlocks, parseBlocks } = await vite.ssrLoadModule("/src/Markdown.tsx");
   const first = reuseBlocks([], parseBlocks("# T\n\nsame\n\nsame\n\n- a\n- b\n\ntail"));
   assert.notEqual(first[1], first[2], "identical paragraphs stay distinct objects");
   const second = reuseBlocks(first, parseBlocks("# T\n\nsame\n\nsame\n\n- a\n- b\n\ntail grows\n\nnew"));
@@ -107,7 +107,6 @@ test("code blocks show their language, a copy button and coloured tokens as text
   assert.match(html, /tk-str[^>]*>&quot;&lt;b>&quot;|tk-str[^>]*>"&lt;b>"|tk-str[^>]*>&quot;&lt;b&gt;&quot;/);
   assert(!html.includes("<b>"));
   assert.equal((html.match(/<pre[^>]*><code/g) || []).length, 2);
-  const { reuseBlocks, parseBlocks } = await vite.ssrLoadModule("/src/Markdown.tsx");
   const first = reuseBlocks([], parseBlocks("\x60\x60\x60js\nx\n\x60\x60\x60"));
   assert.equal(first[0].lang, "js");
   assert.equal(reuseBlocks(first, parseBlocks("\x60\x60\x60js\nx\n\x60\x60\x60"))[0], first[0]);
@@ -118,7 +117,6 @@ test("code blocks show their language, a copy button and coloured tokens as text
   );
 });
 test("a longer fence keeps shorter fences inside it; only a bare fence closes", async () => {
-  const { parseBlocks } = await vite.ssrLoadModule("/src/Markdown.tsx");
   const F = "\x60\x60\x60";
   const nested = parseBlocks(F + "\x60md\n" + F + "js\nx\n" + F + "\n" + F + "\x60\n\nafter");
   assert.equal(nested.length, 2);
@@ -132,7 +130,6 @@ test("a longer fence keeps shorter fences inside it; only a bare fence closes", 
   assert.equal(parseBlocks(F + "js\nopen while streaming")[0].text, "open while streaming");
 });
 test("indented list items nest instead of flattening or splitting the list", async () => {
-  const { parseBlocks, reuseBlocks } = await vite.ssrLoadModule("/src/Markdown.tsx");
   const src = "1. a\n   - x\n   - y\n2. b";
   const list = parseBlocks(src);
   assert.equal(list.length, 1);
@@ -154,7 +151,6 @@ test("indented list items nest instead of flattening or splitting the list", asy
   );
 });
 test("loose numbered lists stay one list and interrupted lists keep their start number", async () => {
-  const { parseBlocks } = await vite.ssrLoadModule("/src/Markdown.tsx");
   const F = "\x60\x60\x60";
   const loose = parseBlocks("1. first\n\n2. second\n\n3. third");
   assert.equal(loose.length, 1);
@@ -192,7 +188,6 @@ test("loose numbered lists stay one list and interrupted lists keep their start 
   );
 });
 test("a line opening with inline triple-backtick code is not a fence", async () => {
-  const { parseBlocks } = await vite.ssrLoadModule("/src/Markdown.tsx");
   const F = "\x60\x60\x60";
   const src = F + "bash" + F + "\nrest of message";
   const parsed = parseBlocks(src);
@@ -226,7 +221,6 @@ test("link URLs keep balanced parentheses", () => {
   );
 });
 test("a list cannot absorb a thematic break or the header of a table", async () => {
-  const { parseBlocks } = await vite.ssrLoadModule("/src/Markdown.tsx");
   const kinds = (text: string) => parseBlocks(text).map((b: { kind: string }) => b.kind);
   for (const marker of ["-", "*"]) {
     for (const gap of ["\n", "\n\n"]) {

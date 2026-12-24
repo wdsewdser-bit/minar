@@ -29,18 +29,11 @@ export const policyLabel = (id: string | undefined) =>
 
 /** 权限动作的人话名称；没收录的按原名显示 / Plain-language names for permission actions. */
 const ACTION_LABELS: Record<string, string> = {
-  "shell.exec": "运行命令",
-  shell: "运行命令",
   bash: "运行命令",
-  "fs.write": "写文件",
   write: "写文件",
-  "fs.edit": "修改文件",
   edit: "修改文件",
   apply_patch: "修改文件",
-  "fs.read": "读取文件",
   read: "读取文件",
-  "net.fetch": "访问网络",
-  fetch: "访问网络",
   browser: "使用浏览器",
   run_code: "运行代码",
   subagent: "派发子代理",

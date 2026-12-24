@@ -1,3 +1,5 @@
+import { omitKey } from "./record.ts";
+
 export interface McpServerConfig {
   enabled: boolean;
   command: string;
@@ -103,9 +105,7 @@ export function upsertMcpServer(config: McpConfig, name: string, server: McpServ
 }
 
 export function removeMcpServer(config: McpConfig, name: string): McpConfig {
-  const next = { ...config.servers };
-  delete next[name];
-  return { servers: next };
+  return { servers: omitKey(config.servers, name) };
 }
 
 export function parseCommaList(raw: string): string[] {

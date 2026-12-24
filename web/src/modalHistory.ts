@@ -41,18 +41,9 @@ export function modalSerial(state: unknown, token?: string): number {
 }
 
 export function modalHistoryState(state: unknown, token: string, serial: number): Record<string, unknown> {
-  // 保留其他键（右侧面板的导航栈），否则面板会以为自己的条目被改写 / Keep other keys such as the side-panel stack.
   const base = state && typeof state === "object" ? { ...(state as Record<string, unknown>) } : {};
   base[MODAL_STATE_KEY] = { token, serial };
   return base;
-}
-
-/** 去掉条目里的弹层标记（别的导航压新条目时用）/ Strip the modal marker before another navigator pushes an entry. */
-export function withoutModalMarker(state: unknown): unknown {
-  if (!state || typeof state !== "object" || !(MODAL_STATE_KEY in (state as Record<string, unknown>))) return state;
-  const copy = { ...(state as Record<string, unknown>) };
-  delete copy[MODAL_STATE_KEY];
-  return copy;
 }
 
 export function createModalHistory(options: ModalHistoryOptions) {

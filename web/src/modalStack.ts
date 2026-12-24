@@ -11,7 +11,8 @@ function connectHistory() {
   return history;
 }
 const modalHistory = connectHistory();
-function historyLayer(close: () => void, busy?: () => boolean): () => void {
+/** One step in the browser history, so that Back closes the layer. Returns how to leave it. */
+export function openHistoryLayer(close: () => void, busy?: () => boolean): () => void {
   return modalHistory?.open(close, busy) ?? (() => {});
 }
 
@@ -107,7 +108,7 @@ export function registerModal(options: ModalOptions) {
   }
   stack.push(entry);
   setHasActiveModal(true);
-  const releaseHistory = historyLayer(() => options.close(), options.busy);
+  const releaseHistory = openHistoryLayer(() => options.close(), options.busy);
   const isTop = () => top() === entry;
   queueMicrotask(() => {
     if (isTop()) focusInitial(entry);

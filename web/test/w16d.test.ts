@@ -1,7 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
-import { compatibilityKeys } from "../../scripts/import-w16d-keys.mjs";
 import {
   explainError,
   family,
@@ -80,19 +78,4 @@ test("W16d failed and interrupted turns retain immediate user input on replay", 
     ),
   });
   assert.equal(s.sessions.s.messages[2].status, "cancelled");
-});
-test("W16d key importer reads only compatibility upstreams without config plaintext keys", () => {
-  const source =
-    'providers:\n    openai-compatibility:\n        - base-url: "http://127.0.0.1:8788/v1"\n          keys:\n            - api-key: "fake-w"\n        - base-url: "https://api.deepseek.com"\n          keys:\n            - api-key: "fake-d"\n        - base-url: "https://api.commandcode.ai/provider/v1"\n          keys:\n            - api-key: "fake-c"\n        - base-url: "https://moyuu.cc/v1"\n          keys:\n            - api-key: "fake-m"\n';
-  assert.deepEqual(Object.keys(compatibilityKeys(source)), [
-    "HARNESS_KEY_WORKBUDDY",
-    "HARNESS_KEY_DEEPSEEK",
-    "HARNESS_KEY_COMMAND",
-    "HARNESS_KEY_MOYUU",
-  ]);
-  assert.deepEqual(Object.keys(compatibilityKeys(source, "command")), ["HARNESS_KEY_COMMAND"]);
-  assert.deepEqual(Object.keys(compatibilityKeys(source, "workbuddy")), ["HARNESS_KEY_WORKBUDDY"]);
-  const script = readFileSync(new URL("../../scripts/import-w16d-keys.mjs", import.meta.url), "utf8");
-  assert.match(script, /Object.keys\(keys\)/);
-  assert.ok(!script.includes("console.log(keys)"));
 });

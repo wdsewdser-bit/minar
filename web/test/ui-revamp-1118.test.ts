@@ -4,11 +4,9 @@ import { renderToString } from "solid-js/web";
 import solid from "vite-plugin-solid";
 import {
   contextRingInfo,
-  eventsByTurn,
-  inputDeliveryByMessage,
+  getSessionTimelineProjection,
   parseContextWindowInput,
   prefetchReasonLabel,
-  runIdsByUserTurn,
   selectContextUsage,
   turnFlow,
 } from "../src/turnCore.ts";
@@ -37,9 +35,10 @@ test("replay associates injected input without duplicating the owning turn", () 
     effective_at: "next_step",
   });
   const history = [delivered, queued, first, steer, started];
-  assert.deepEqual(inputDeliveryByMessage(history).get("u2"), { label: "已注入当前回合", runId: "run" });
-  assert.match(inputDeliveryByMessage(history).get("u3")!.label, /打断当前输出后送达/);
-  assert.deepEqual([...runIdsByUserTurn(history)], [["u1", "run"]]);
+  const { inputDelivery, runIdsByUserTurn } = getSessionTimelineProjection(history);
+  assert.deepEqual(inputDelivery.get("u2"), { label: "已注入当前回合", runId: "run" });
+  assert.match(inputDelivery.get("u3")!.label, /打断当前输出后送达/);
+  assert.deepEqual([...runIdsByUserTurn], [["u1", "run"]]);
 });
 
 test("restored usage wins over replay, but later settled readings can decrease", () => {
@@ -69,6 +68,8 @@ test("restored usage wins over replay, but later settled readings can decrease",
 import { zhOnly, zhReason } from "../src/prefs.ts";
 import type { DurableEvent } from "../src/types.ts";
 import { quotaWindowLabel } from "../src/usageCore.ts";
+
+const WARM_CACHE = { status: "warm", remainingMs: 1000, detailLabel: "00:01", shortLabel: "00:01", tone: "ok" };
 
 const vite = await createServer({
   configFile: false,
@@ -117,7 +118,7 @@ test("turn ownership follows run.started input ids, and a reused call id stays i
     ev(7, "tool.state", { call_id: "call_read_1", state: "running" }, "r2"),
     ev(8, "prefetch.completed", { input_id: "i2", action: "pass" }),
   ];
-  const turns = eventsByTurn(events);
+  const turns = getSessionTimelineProjection(events).byOwner;
   assert.deepEqual(
     turns.get("u1")!.map((e) => e.seq),
     ["4", "5"],
@@ -349,7 +350,7 @@ test("top bar follows the current provider: Claude bucket for Claude, cache only
       ],
     },
   };
-  const base = { order: ["agy:gemini", "claude:weekly"], buckets, cacheMs: 1000, connection: "connected" };
+  const base = { order: ["agy:gemini", "claude:weekly"], buckets, cacheState: WARM_CACHE, connection: "connected" };
   const claude = visible(
     renderToString(() =>
       QuotaIndicator({
@@ -432,7 +433,7 @@ test("cache panel shows the observed probe, not its legacy flag", () => {
       usage: { cache_read_tokens: 100, cache_write_tokens: 99_900, cache_write_known: true },
     }),
   ];
-  const props = { order: [], buckets: {}, cacheMs: 1000, connection: "connected", cacheEvents };
+  const props = { order: [], buckets: {}, cacheState: WARM_CACHE, connection: "connected", cacheEvents };
   const idle = visible(renderToString(() => QuotaDetails(props)));
   assert.match(idle, /读取 100，另写入 99,900 缓存 token/);
   const running = visible(renderToString(() => QuotaDetails({ ...props, turnRunning: true })));

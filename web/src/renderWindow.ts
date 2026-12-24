@@ -42,10 +42,6 @@ export class SlotWindow {
     return this.heights.size ? Math.round(this.total / this.heights.size) : this.estimate;
   }
 
-  measured(id: string): boolean {
-    return this.heights.has(id);
-  }
-
   record(id: string, height: number) {
     if (!(height > 0)) return;
     this.total += height - (this.heights.get(id) ?? 0);
@@ -63,12 +59,5 @@ export class SlotWindow {
     const before = beforeHeight !== undefined && beforeHeight > 0 ? beforeHeight : this.placeholder(id);
     this.record(id, height);
     return slotScrollAdjust(slotTop, viewTop, before, height);
-  }
-
-  forget(id: string) {
-    const h = this.heights.get(id);
-    if (h === undefined) return;
-    this.total -= h;
-    this.heights.delete(id);
   }
 }

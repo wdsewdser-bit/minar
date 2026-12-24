@@ -64,7 +64,6 @@ const TURN_TYPES = (t: string) =>
   t.startsWith("prefetch.") ||
   t.startsWith("subagent.");
 
-/** Group events by the input that owns the run, independent of display position. */
 function ensureSortedBySeq(events: readonly DurableEvent[]): readonly DurableEvent[] {
   for (let i = 1; i < events.length; i++) {
     if (compareDecimal(events[i - 1].seq ?? "0", events[i].seq ?? "0") > 0) {
@@ -90,7 +89,9 @@ export function windowLabel(window: SessionWindow): string {
 
 export interface SessionTimelineProjection {
   window: SessionWindow;
+  /** Events of a turn by the input that owns its run, wherever they are shown. */
   byOwner: Map<string, DurableEvent[]>;
+  /** Events by the message they are shown under: an input arriving mid-run splits the display, not the ownership. */
   byAnchor: Map<string, DurableEvent[]>;
   runOwners: Map<string, string>;
   firstPartAnchor: Map<string, string>;
@@ -101,6 +102,7 @@ export interface SessionTimelineProjection {
   backgroundCalls: Map<string, string>;
   runIdsByUserTurn: Map<string, string>;
   runStarts: Map<string, string>;
+  /** Delivery state by input message; it says nothing about who owns the reply, the tools or the usage. */
   inputDelivery: Map<string, InputDelivery>;
   dismissedQuotaMessages: Set<string>;
   turnUsages: Map<string, TurnUsageSummary>;
@@ -111,7 +113,6 @@ export interface SessionTimelineProjection {
   partMessageIds: Set<string>;
   partOffsets: Map<string, { text: number; reasoning: number; textStep?: unknown; step?: unknown; anchor: string }>;
   /** 按回合锚点归属的后端告警，随各自回合展示而非堆在历史最顶部 / Backend notices grouped by turn anchor. */
-  noticesByAnchor: Map<string, string[]>;
   /** 非终态回合告警（展示在 turn-flow 上方，不随工具输出一直挂在底部）/ Non-terminal turn notices shown above turn-flow. */
   leadingNoticesByAnchor: Map<string, string[]>;
   /** 终态回合失败告警（run.finished 失败等，展示在 turn-flow 末尾）/ Terminal turn failure notices shown after turn-flow. */
@@ -161,7 +162,6 @@ function createProjectionAcc(): ProjectionAcc {
     partTurns: new Set(),
     partMessageIds: new Set(),
     partOffsets: new Map(),
-    noticesByAnchor: new Map(),
     leadingNoticesByAnchor: new Map(),
     tailNoticesByAnchor: new Map(),
     orphanNotices: [],
@@ -350,9 +350,6 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
   if (notice !== null) {
     const noticeAnchor = (explicitRun ? st.runOwners.get(explicitRun) : undefined) ?? st.continuation ?? st.owner;
     if (noticeAnchor) {
-      const list = st.noticesByAnchor.get(noticeAnchor);
-      if (!list) st.noticesByAnchor.set(noticeAnchor, [notice]);
-      else if (!list.includes(notice)) list.push(notice);
       const afterReply =
         e.type === "run.finished" ||
         e.type === "context.bridge_auto_handoff_skipped" ||
@@ -503,7 +500,6 @@ function projectionView(st: ProjectionAcc): SessionTimelineProjection {
     partTurns: st.partTurns,
     partMessageIds: st.partMessageIds,
     partOffsets: st.partOffsets,
-    noticesByAnchor: st.noticesByAnchor,
     leadingNoticesByAnchor: st.leadingNoticesByAnchor,
     tailNoticesByAnchor: st.tailNoticesByAnchor,
     orphanNotices: st.orphanNotices,
@@ -546,11 +542,6 @@ export function getSessionTimelineProjection(events: readonly DurableEvent[]): S
   return projectionView(st);
 }
 
-/** Group events by the input that owns the run, independent of display position. */
-export function eventsByTurn(events: DurableEvent[]): Map<string, DurableEvent[]> {
-  return layoutTurnEvents(events).byOwner;
-}
-
 /**
  * 工具所在的回合是否已经结束。回合被打断（比如服务重启）时工具收不到结束事件，
  * 之后会话又开始新回合，旧工具不能继续按“进行中”显示。按回合判断而不按界面上的
@@ -581,17 +572,6 @@ export function callInBackground(backgroundCalls: ReadonlyMap<string, string>, c
   return state === "running" || state === "queued";
 }
 
-/** An input arriving mid-run breaks the display flow, not the run's ownership. */
-export function layoutTurnEvents(events: DurableEvent[], activeRunId?: string | null) {
-  const proj = getSessionTimelineProjection(events);
-  return {
-    byOwner: proj.byOwner,
-    byAnchor: proj.byAnchor,
-    runOwners: proj.runOwners,
-    firstPartAnchor: proj.firstPartAnchor,
-    runningAnchor: activeRunId ? proj.runningAnchorByRun.get(activeRunId) : undefined,
-  };
-}
 export type GroupChildSegment =
   { kind: "reasoning"; key: string; text: string; messageId: string } | { kind: "tool"; key: string; callId: string };
 
@@ -1102,8 +1082,6 @@ export function orderMessagesByRun<M extends { message_id: string; role?: string
   return out;
 }
 
-export const hasDurableParts = (events: DurableEvent[]) => events.some((e) => e.type === "message.part");
-
 export const CACHE_INVALIDATION_WRITE_THRESHOLD = 1024;
 
 export function parseTurnUsage(data: Record<string, unknown> | undefined): TurnUsageSummary | null {
@@ -1125,10 +1103,6 @@ export function parseTurnUsage(data: Record<string, unknown> | undefined): TurnU
     cache_write_tokens: typeof u.cache_write_tokens === "number" ? u.cache_write_tokens : null,
     cache_hit_rate: u.cache_hit_rate,
   };
-}
-
-export function turnUsageByRun(events: DurableEvent[]): Map<string, TurnUsageSummary> {
-  return getSessionTimelineProjection(events).turnUsages;
 }
 
 export const TURN_QUOTA_HINT = "这是账号级读数，包含同时段其他会话的消耗，不等于本回合单独扣除的额度。";
@@ -1184,15 +1158,6 @@ export function turnQuotaByRun(events: DurableEvent[], latest: TurnQuotaReadings
   }
   if (!hasLatest) proj.quotaDefaultBox.value = result;
   return result;
-}
-
-export function runIdsByUserTurn(events: DurableEvent[]): Map<string, string> {
-  return getSessionTimelineProjection(events).runIdsByUserTurn;
-}
-
-/** Delivery belongs to the input card, not ownership of the assistant, tools or usage. */
-export function inputDeliveryByMessage(events: DurableEvent[]): Map<string, InputDelivery> {
-  return getSessionTimelineProjection(events).inputDelivery;
 }
 
 /** 12300 → 12.3k；800 → 800；1.2M 同理 / Compact token counts with one decimal under 100k. */

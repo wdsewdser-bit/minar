@@ -1051,7 +1051,7 @@ function WindowSwitchCard(props: { detail: string }) {
   );
 }
 
-/** 步骤列表的滚动位置，跨重新挂载保留；Infinity 表示停在底部 / Step list scroll offsets kept across remounts; Infinity means pinned to the bottom. */
+/** Offsets of the step lists that were scrolled up, kept across remounts. All others follow their end. */
 const flowGroupScroll = new Map<string, number>();
 
 function ToolGroup(props: {
@@ -1077,18 +1077,17 @@ function ToolGroup(props: {
     if (isServer) return;
     const atBottom = () => el.scrollHeight - el.scrollTop - el.clientHeight <= 4;
     const restore = () => {
-      const saved = flowGroupScroll.get(foldId());
-      if (saved === undefined || saved === Infinity) el.scrollTop = el.scrollHeight;
-      else el.scrollTop = saved;
+      el.scrollTop = flowGroupScroll.get(foldId()) ?? el.scrollHeight;
     };
     let restoring = true;
     const onScroll = () => {
-      if (!restoring) flowGroupScroll.set(foldId(), atBottom() ? Infinity : el.scrollTop);
+      if (restoring) return;
+      if (atBottom()) flowGroupScroll.delete(foldId());
+      else flowGroupScroll.set(foldId(), el.scrollTop);
     };
     el.addEventListener("scroll", onScroll, { passive: true });
     const follow = () => {
-      if (flowGroupScroll.get(foldId()) === Infinity || flowGroupScroll.get(foldId()) === undefined)
-        el.scrollTop = el.scrollHeight;
+      if (!flowGroupScroll.has(foldId())) el.scrollTop = el.scrollHeight;
     };
     const mo = new MutationObserver(follow);
     mo.observe(el, { childList: true, subtree: true, characterData: true });

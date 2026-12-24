@@ -176,7 +176,6 @@ export interface SettingsProps {
   tiers: TierBindingInfo[];
   /** Legacy fallback only when connected to older servers without `automation.list`. */
   autoMakefun?: AutoMakefunSettings;
-  onSaveAutoMakefun?: (config: AutoMakefunSettings) => Promise<void>;
   /** Unified workflow automation engine bindings (`automation.*` RPC). */
   automations?: AutomationRecord[];
   automationsLoading?: boolean;
@@ -944,7 +943,6 @@ export function Settings(props: SettingsProps) {
                 tiers={props.tiers}
                 providers={props.providers}
                 pool={props.pool}
-                availableModels={props.availableModels}
                 scope={scope()}
                 workspaceId={props.workspaceId}
                 onScope={setScope}
