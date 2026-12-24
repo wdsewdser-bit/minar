@@ -140,13 +140,7 @@ async fn submit_deferred_results_turn(f: &Fixture, sid: &str, label: &str) {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(sid, "run.finished").len() < expected {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(sid, expected).await;
     assert_eq!(f.events(sid, "run.finished").last().unwrap()["status"], "succeeded");
 }
 

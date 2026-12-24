@@ -21,13 +21,7 @@ async fn hot_epilogue_reports_active_api_actor_before_finalization() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.model.started_requests.lock().unwrap().is_empty() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    f.until("a request to the model", || !f.model.started_requests.lock().unwrap().is_empty()).await;
     assert!(f.service.hot_user_epilogue_unsettled(&[]));
     let text = f.service.transient_hot_blocker(&[]).await.unwrap().unwrap();
     gate.notify_one();
@@ -39,13 +33,7 @@ async fn hot_epilogue_reports_active_api_actor_before_finalization() {
         "{text}"
     );
     f.finalized(&sid).await;
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.service.hot_user_epilogue_unsettled(&[]) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    f.until("the stored end of the turn", || !f.service.hot_user_epilogue_unsettled(&[])).await;
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]

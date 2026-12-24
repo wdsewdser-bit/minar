@@ -63,13 +63,7 @@ async fn mcp_settings_rpc_returns_while_tools_list_is_gated() {
         "env":{"FAKE_MCP_LIST_GATE":gate}, "timeout_secs":60,
     }}}});
     let wait_for_gate = || async {
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while !waiting.exists() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("fake server did not reach tools/list");
+        f.until("the fake server to reach tools/list", || waiting.exists()).await;
     };
     let check_get = |server: crate::Server, admin: Device| async move {
         let value =
@@ -174,27 +168,16 @@ async fn claude_loopback_serializes_concurrent_run_code_batches() {
     "#,
     );
     let second = async {
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while !root.join("first-in-batch.txt").exists() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("first run_code did not enter its batch");
+        f.until("the batch of the first run_code", || root.join("first-in-batch.txt").exists()).await;
         call("second", "return 'second:' + (await h.read('shared.txt')).content;").await
     };
     let release = async {
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while !f
-                .events(&sid, "tool.state")
+        f.until("the second run_code while the first batch is active", || {
+            f.events(&sid, "tool.state")
                 .iter()
                 .any(|e| e["state"] == "running" && e["call_id"].as_str().is_some_and(|id| id.ends_with("_second")))
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
         })
-        .await
-        .expect("second run_code did not arrive while the first batch was active");
+        .await;
         std::fs::write(root.join("release-first.txt"), "go").unwrap();
     };
     let (first, second, ()) =
@@ -520,13 +503,7 @@ async fn server_mcp_host_rpc_persistence_startup_permissions_and_wire_stability(
 
     let fin1 = f.finalized(&sid).await;
     assert_eq!(fin1["text"], "done");
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 1).await;
 
     let tool_states = f.events(&sid, "tool.state");
     assert!(tool_states.iter().any(|e| e["name"] == "mcp__fake__ping"
@@ -585,13 +562,7 @@ async fn server_mcp_host_rpc_persistence_startup_permissions_and_wire_stability(
         .unwrap();
     let fin2 = f.finalized(&sid).await;
     assert_eq!(fin2["text"], "rejected-real");
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").len() < 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 2).await;
 
     // 5. Reconnect with reversed server order & verify wire tools_schema byte-for-byte stability!
     std::fs::write(&state_file, r#"{"reverseOrder":true,"extraTool":false}"#).unwrap();
@@ -616,13 +587,7 @@ async fn server_mcp_host_rpc_persistence_startup_permissions_and_wire_stability(
         .await
         .unwrap();
     f.finalized(&sid).await;
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").len() < 3 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 3).await;
 
     let reqs = f.model.requests.lock().unwrap().clone();
     let req_before = &reqs[0];
@@ -654,13 +619,7 @@ async fn server_mcp_host_rpc_persistence_startup_permissions_and_wire_stability(
         .await
         .unwrap();
     f.finalized(&sid).await;
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").len() < 4 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 4).await;
 
     let req_changed = f.model.requests.lock().unwrap().last().unwrap().clone();
     assert_ne!(
@@ -774,13 +733,7 @@ async fn classic_tools_mode_and_rpc_routes_expose_mcp_tools() {
         .unwrap();
     let fin = f.finalized(&sid).await;
     assert_eq!(fin["text"], "classic-ok");
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 1).await;
 
     let req = f.model.requests.lock().unwrap().last().unwrap().clone();
     assert_eq!(req.tools_schema["mode"], "classic_tools");

@@ -49,13 +49,10 @@ async fn real_bash_jobs_report_terminal_status_and_queued_cancel_does_not_wait_f
     assert_eq!(result["job"]["exit_code"], 7);
     let holder = start(sleep, shell, 60_000).await;
     let holder_id = holder["job_id"].as_str().unwrap();
-    tokio::time::timeout(Duration::from_secs(60), async {
-        while runner.jobs.get(&harness_types::JobId::new(holder_id)).unwrap().pid.is_none() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    f.until("the process of the first job", || {
+        runner.jobs.get(&harness_types::JobId::new(holder_id)).unwrap().pid.is_some()
     })
-    .await
-    .unwrap();
+    .await;
     assert!(runner.gateway.try_lock().is_ok(), "Bash must release the gateway while its child exists");
     let queued = start(sleep_queued, shell, 60_000).await;
     let queued_id = queued["job_id"].as_str().unwrap();
@@ -298,13 +295,7 @@ async fn real_run_code_soft_wait_keeps_one_execution_and_hard_watchdog_still_win
             .unwrap()
         })
     };
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while !root.join("script-once.txt").is_file() && !launched.is_finished() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.until("the file of the script", || root.join("script-once.txt").is_file() || launched.is_finished()).await;
     assert!(root.join("script-once.txt").is_file() && !launched.is_finished());
     tokio::time::pause();
     tokio::time::advance(Duration::from_millis(600001)).await;

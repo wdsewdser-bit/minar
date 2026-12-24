@@ -258,26 +258,87 @@ impl Fixture {
             .unwrap()
             .to_string()
     }
+    /// The last answer, once its turn is over.
     pub(super) async fn finalized(&self, sid: &str) -> Value {
-        tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                // run.finished 是回合的最后一个事件（收尾屏障），等它到齐再返回，避免与后续断言竞争。
-                // run.finished is the last event of a turn (finalization fence); wait for it so later assertions do not race.
-                if let Some(event) = self
-                    .events(sid, "message.finalized")
-                    .iter()
-                    .rev()
-                    .find(|e| e["role"] == "assistant" && e["text"].as_str().is_some())
-                {
-                    if self.events(sid, "run.finished").len() >= self.events(sid, "run.started").len() {
-                        break event.clone();
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+        let answered = |event: &Value| event["role"] == "assistant" && event["text"].as_str().is_some();
+        self.until("the answer of a finished turn", || {
+            // run.finished is the last event of a turn. Before it, more events could come between two assertions.
+            let over = self.events(sid, "run.finished").len() >= self.events(sid, "run.started").len();
+            over.then(|| self.events(sid, "message.finalized").into_iter().rfind(answered)).flatten()
         })
         .await
-        .unwrap()
+    }
+    /// Waits until the session has finished `count` turns since it was created.
+    #[track_caller]
+    pub(super) fn runs_finish<'a>(&'a self, sid: &'a str, count: usize) -> impl std::future::Future<Output = ()> + 'a {
+        self.until("the end of a turn", move || self.events(sid, "run.finished").len() >= count)
+    }
+    /// Like the function `until`. A failure also shows the last events of every session.
+    #[track_caller]
+    pub(super) fn until<'a, T: Awaited + 'a>(
+        &'a self,
+        what: &'a str,
+        ready: impl FnMut() -> T + 'a,
+    ) -> impl std::future::Future<Output = T::Value> + 'a {
+        until_or(what, ready, || self.last_events())
+    }
+    fn last_events(&self) -> String {
+        let last = "SELECT group_concat(line, ' <- ') FROM (SELECT type || substr(payload_json, 1, 120) AS line
+            FROM event WHERE stream_id = session.id ORDER BY seq DESC LIMIT 8)";
+        let sessions = self.service.store.read_with(|conn| {
+            let mut query = conn.prepare(&format!("SELECT id, state, ({last}) FROM session"))?;
+            let line = |row: &rusqlite::Row| {
+                let (id, state, events): (String, String, Option<String>) = (row.get(0)?, row.get(1)?, row.get(2)?);
+                Ok(format!("\n{id} {state}: {}", events.unwrap_or_default()))
+            };
+            let lines = query.query_map([], line)?.collect::<rusqlite::Result<String>>();
+            Ok(lines?)
+        });
+        sessions.unwrap()
+    }
+}
+/// What a test waits for: a condition, or a value that is there at some point.
+pub(super) trait Awaited {
+    type Value;
+    fn value(self) -> Option<Self::Value>;
+}
+impl Awaited for bool {
+    type Value = ();
+    fn value(self) -> Option<()> {
+        self.then_some(())
+    }
+}
+impl<T> Awaited for Option<T> {
+    type Value = T;
+    fn value(self) -> Option<T> {
+        self
+    }
+}
+/// Waits for something that has to happen. The limit only ends a test that hangs, so it is long, and it counts
+/// real time even where the clock of the runtime stands still.
+#[track_caller]
+pub(super) fn until<'a, T: Awaited + 'a>(
+    what: &'a str,
+    ready: impl FnMut() -> T + 'a,
+) -> impl std::future::Future<Output = T::Value> + 'a {
+    until_or(what, ready, String::new)
+}
+#[track_caller]
+fn until_or<'a, T: Awaited + 'a>(
+    what: &'a str,
+    mut ready: impl FnMut() -> T + 'a,
+    state: impl Fn() -> String + 'a,
+) -> impl std::future::Future<Output = T::Value> + 'a {
+    let caller = std::panic::Location::caller();
+    async move {
+        let limit = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(value) = ready().value() {
+                return value;
+            }
+            assert!(std::time::Instant::now() < limit, "{caller}: still waiting for {what}{}", state());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 }
 #[test]
@@ -339,13 +400,4 @@ fn fixture_teardown_preserves_the_body_panic_and_deletes_directory() {
 pub(super) fn command(id: &str, mut value: Value) -> Value {
     value["command"] = json!({"id": id, "created_at_ms": auth::now_ms()});
     value
-}
-
-/// Waits for something that has to happen. The limit only ends a test that hangs.
-pub(super) async fn until(what: &str, mut done: impl FnMut() -> bool) {
-    let limit = std::time::Instant::now() + Duration::from_secs(30);
-    while !done() {
-        assert!(std::time::Instant::now() < limit, "still waiting for {what}");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
 }

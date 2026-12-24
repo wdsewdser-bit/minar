@@ -18,13 +18,7 @@ async fn w17_r1_cancel_then_immediate_revert_waits_for_partial_finalization() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").is_empty() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 1).await;
     let cp =
         f.service.session_get(json!({"session_id":sid,"include":"tower"})).unwrap()["active_checkpoint_id"].clone();
     let partial = r#"discard partial <note kind="progress" status="active">discard note</note>"#;
@@ -58,13 +52,7 @@ async fn w17_r1_cancel_then_immediate_revert_waits_for_partial_finalization() {
     .await
     .unwrap();
     f.service.turn_interrupt(&f.admin, command("cancel-now", json!({"session_id":sid,"run_id":run}))).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").len() < 2 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 2).await;
     f.service
         .session_context_mutate(
             &f.admin,
@@ -178,13 +166,7 @@ async fn w17_r1_rpc_implicit_squash_checks_fallback_native_deliverability() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").is_empty() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 1).await;
     let cp =
         f.service.session_get(json!({"session_id":sid,"include":"tower"})).unwrap()["active_checkpoint_id"].clone();
     f.service
@@ -392,13 +374,7 @@ async fn w17_agy_squash_degrades_to_warned_handoff_and_new_conversation() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").len() < 2 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 2).await;
     assert!(!mock.last_argv().contains("--conversation conv-old"));
     let agent = std::fs::read_to_string(agents.join(format!("harness-{sid}")).join("agent.md")).unwrap();
     assert!(agent.contains("W17_AGY_T1"), "{agent}");

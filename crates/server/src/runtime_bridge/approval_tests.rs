@@ -44,13 +44,7 @@ async fn approval_deadline_matches_event_and_cancellation_is_retained() {
             .execute(CallId::new("waiting"), "write".into(), json!({"path":"cancelled.txt","content":"no"}), token)
             .await
     });
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "permission.requested").len() < 3 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.until("the third question", || f.events(&sid, "permission.requested").len() >= 3).await;
     cancel.cancel();
     let result = tokio::time::timeout(Duration::from_secs(30), task).await.unwrap().unwrap();
     assert!(result.is_error);
@@ -66,13 +60,7 @@ async fn approval_deadline_matches_event_and_cancellation_is_retained() {
             )
             .await
     });
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "permission.requested").len() < 4 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.until("the fourth question", || f.events(&sid, "permission.requested").len() >= 4).await;
     clock.advance_ms(300_000);
     let result = tokio::time::timeout(Duration::from_secs(30), task).await.unwrap().unwrap();
     assert!(result.is_error);

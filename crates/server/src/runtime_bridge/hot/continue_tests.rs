@@ -73,13 +73,7 @@ async fn hot_native_deployer_continues_one_run_after_writer_handoff() {
     )
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while releases.load(Ordering::SeqCst) == 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("native deploy tool did not arm its own run");
+    f.until("the run armed by the native deploy tool", || releases.load(Ordering::SeqCst) != 0).await;
     let gate = crate::HotWriteGate::default();
     let manifest = old.hot_fence_manifest(43, &gate).await.unwrap();
     let packed: Value = serde_json::from_slice(&manifest).unwrap();
@@ -113,13 +107,7 @@ async fn hot_native_deployer_continues_one_run_after_writer_handoff() {
     assert_eq!(f.model.requests.lock().unwrap().len(), 1, "request before serving acknowledgment");
     let verdict = "synthetic switched to new brain";
     new.hot_resume_native(43, Some(&sid), Some(verdict)).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("adopted native turn did not finish");
+    f.runs_finish(&sid, 1).await;
     let reqs = f.model.requests.lock().unwrap();
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[1].run_id, reqs[0].run_id);
@@ -199,13 +187,7 @@ async fn hot_adopted_notification_turn_is_not_queued_again() {
     old.store.enqueue_job_notification("notif-daemon-hit", &sid, "daemon", &payload, auth::now_ms()).unwrap();
     let runner = old.sessions.lock().unwrap().get(&sid).unwrap().session_tool_runner.clone();
     runner.jobs.wake_notifications();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while !armed.load(Ordering::Acquire) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the notice did not start a run");
+    f.until("the run that the notice starts", || armed.load(Ordering::Acquire)).await;
     let manifest = old.hot_fence_manifest(47, &crate::HotWriteGate::default()).await.unwrap();
     old.hot_commit_detach(47, &manifest).await.unwrap();
 
@@ -225,13 +207,7 @@ async fn hot_adopted_notification_turn_is_not_queued_again() {
     // Let the new worker look at the undelivered notice while the adopted run is still parked.
     tokio::time::sleep(Duration::from_millis(300)).await;
     new.hot_resume_native(47, Some(&sid), Some("switched")).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the adopted run did not finish");
+    f.runs_finish(&sid, 1).await;
     let finished = f.events(&sid, "run.finished");
     assert_ne!(finished[0]["reason"], "batch_boundary", "{finished:?}");
     assert_eq!(finished[0]["pending_input_ids"], json!([]));
@@ -243,13 +219,7 @@ async fn hot_adopted_notification_turn_is_not_queued_again() {
     new.store.enqueue_job_notification("notif-daemon-next", &sid, "daemon", &payload, auth::now_ms()).unwrap();
     let runner = new.sessions.lock().unwrap().get(&sid).unwrap().session_tool_runner.clone();
     runner.jobs.wake_notifications();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").len() < 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("a later notice did not start a run");
+    f.runs_finish(&sid, 2).await;
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -337,13 +307,7 @@ async fn exercise_persistent_hot_verdict(switched: bool) {
     )
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while !queued.load(Ordering::Acquire) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.until("the queued turn", || queued.load(Ordering::Acquire)).await;
 
     let gate = crate::HotWriteGate::default();
     let manifest = old.hot_fence_manifest(59, &gate).await.unwrap();
@@ -465,20 +429,11 @@ async fn hot_deploy_continue_retries_when_terminal_not_yet_durable() {
         None,
         auth::now_ms(),
     );
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.started").is_empty() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+    f.until("deploy.continue again after its terminal is durable", || !f.events(&sid, "run.started").is_empty()).await;
+    f.until("the delivery of deploy.continue", || {
+        svc.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty()
     })
-    .await
-    .expect("deploy.continue was never retried after its terminal became durable");
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while !svc.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("deploy.continue stayed undelivered");
+    .await;
 }
 
 /// A deploy.continue cue whose source run ended as batch_boundary (hot deploy lost the race with a
@@ -537,20 +492,11 @@ async fn hot_deploy_continue_opens_turn_after_batch_boundary_terminal() {
         None,
         auth::now_ms(),
     );
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while f.events(&sid, "run.started").is_empty() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+    f.until("the turn opened by deploy.continue", || !f.events(&sid, "run.started").is_empty()).await;
+    f.until("the delivery of deploy.continue", || {
+        svc.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty()
     })
-    .await
-    .expect("deploy.continue marked delivered without opening a turn");
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while !svc.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("deploy.continue stayed undelivered");
+    .await;
 }
 
 #[test]

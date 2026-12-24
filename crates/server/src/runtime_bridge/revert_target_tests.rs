@@ -10,13 +10,7 @@ pub(super) async fn send(f: &Fixture, sid: &str, id: &str) {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(sid, "run.finished").len() == count {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(sid, count + 1).await;
 }
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn decision_request_and_prefetch_history_exclude_reverted_reply() {
@@ -429,13 +423,7 @@ async fn send_failing(f: &Fixture, sid: &str, id: &str) {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(sid, "run.finished").len() == count {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(sid, count + 1).await;
 }
 fn user_ids(f: &Fixture, sid: &str) -> Vec<String> {
     f.service

@@ -492,13 +492,7 @@ async fn ui2_interrupted_turn_keeps_last_reported_usage() {
     *f.model.failure_after_script.lock().unwrap() =
         Some(ProviderError::Transport { message: "out of usage credits".into(), retryable: false });
     f.service.turn_send(&f.admin, send("usage-failure")).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").len() < 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 2).await;
     assert_eq!(f.events(&sid, "run.finished")[1]["status"], "failed");
     let samples = f.events(&sid, "context.usage");
     assert!(samples.iter().all(|sample| sample["context_tokens"] != 0));
@@ -529,13 +523,7 @@ async fn ui2_interrupted_turn_keeps_last_reported_usage() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").len() < 3 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 3).await;
     assert_eq!(f.events(&sid, "run.finished")[2]["status"], "cancelled");
     assert_eq!(f.events(&sid, "context.usage").last().unwrap()["context_tokens"], 1234);
 
@@ -550,13 +538,7 @@ async fn ui2_interrupted_turn_keeps_last_reported_usage() {
     // A completed request can legitimately have a smaller context.
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::ContextSnapshot { input_tokens: 56 }]);
     restarted.turn_send(&f.admin, send("usage-smaller-success")).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").len() < 4 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 4).await;
     assert_eq!(f.events(&sid, "run.finished")[3]["status"], "succeeded");
     assert_eq!(restarted.usage_get(json!({"session_id":sid})).unwrap()["context_usage"]["context_tokens"], 56);
 }

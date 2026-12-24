@@ -186,13 +186,10 @@ async fn hot_keeper_daemon_terminal_wait_settles_notice_without_waking_owner() {
     jobs.restore_keeper_wait(&call, KeeperJobWait { job_id: id.clone(), deadline_ms: Some(1), finished: None });
     keeper.0.store(true, Ordering::Release);
     let drain = Drain::new(&f.service, sid.clone(), handle.clone(), jobs.clone(), runner.features.clone());
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while jobs.keeper_daemon(&id).unwrap().borrow().state == harness_types::events::DaemonState::Running {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    f.until("the end of the fixture daemon", || {
+        jobs.keeper_daemon(&id).unwrap().borrow().state != harness_types::events::DaemonState::Running
     })
-    .await
-    .expect("fixture daemon did not finish");
+    .await;
     assert!(f.service.store.get_job_notification(&id).unwrap().unwrap().delivered_at.is_none());
     assert!(drain.pending(Scope::Running).unwrap().is_empty(), "completion must wait for the adapter to claim it");
     assert!(drain.pending(Scope::All).unwrap().is_empty());

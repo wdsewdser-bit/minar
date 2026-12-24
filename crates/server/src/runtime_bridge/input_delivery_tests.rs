@@ -1,19 +1,6 @@
 use super::test_support::{command, Fixture};
 use super::*;
 
-async fn until<T>(mut predicate: impl FnMut() -> Option<T>) -> T {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            if let Some(value) = predicate() {
-                return value;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("test barrier was not reached")
-}
-
 fn input(sid: &str, command_id: &str, text: &str, delivery: &str) -> Value {
     command(
         command_id,
@@ -56,11 +43,15 @@ async fn steer_hands_off_the_same_shell_and_does_not_start_the_unopened_call() {
         vec![ModelEvent::TextDelta { text:"replacement finished".into() }],
     ]);
     f.service.turn_send(&f.admin, input(&sid, "initial", "start shell", "queue")).await.unwrap();
-    let pid = until(|| std::fs::read_to_string(root.join("started.pid")).ok()?.trim().parse::<u32>().ok()).await;
+    let pid = f
+        .until("the process of the job", || {
+            std::fs::read_to_string(root.join("started.pid")).ok()?.trim().parse::<u32>().ok()
+        })
+        .await;
     let steer = input(&sid, "interrupt-input", "follow-up", "steer");
     let acceptance = f.service.turn_send(&f.admin, steer.clone()).await.unwrap();
     assert_eq!(f.service.turn_send(&f.admin, steer).await.unwrap(), acceptance);
-    until(|| (f.events(&sid, "run.finished").len() == 2).then_some(())).await;
+    f.runs_finish(&sid, 2).await;
     assert!(!root.join("unopened.txt").exists());
     assert_eq!(f.events(&sid, "input.enqueued").len(), 2);
     assert_eq!(f.events(&sid, "run.finished")[0]["reason"], "user_steered");
@@ -68,7 +59,8 @@ async fn steer_hands_off_the_same_shell_and_does_not_start_the_unopened_call() {
         Ok(c.query_row("SELECT id FROM job WHERE session_id=?1 AND json_extract(spec_json,'$.detach_reason')='user_steer' AND json_extract(spec_json,'$.call_id')='worker'", [&sid], |r| r.get::<_,String>(0))?)
     }).unwrap();
     std::fs::write(root.join("release.go"), "go").unwrap();
-    until(|| f.service.store.get_job_notification(&format!("notif-job-{job}")).unwrap()).await;
+    f.until("the notice of the job", || f.service.store.get_job_notification(&format!("notif-job-{job}")).unwrap())
+        .await;
     let state = f
         .service
         .store
@@ -121,15 +113,19 @@ async fn steer_hands_off_a_script_that_is_waiting_on_its_shell_command() {
         vec![ModelEvent::TextDelta { text: "replacement finished".into() }],
     ]);
     f.service.turn_send(&f.admin, input(&sid, "initial", "start script", "queue")).await.unwrap();
-    until(|| std::fs::read_to_string(root.join("started.pid")).ok()?.trim().parse::<u32>().ok()).await;
+    f.until("the process of the job", || {
+        std::fs::read_to_string(root.join("started.pid")).ok()?.trim().parse::<u32>().ok()
+    })
+    .await;
     f.service.turn_send(&f.admin, input(&sid, "interrupt-input", "follow-up", "steer")).await.unwrap();
-    until(|| (f.events(&sid, "run.finished").len() == 2).then_some(())).await;
+    f.runs_finish(&sid, 2).await;
     assert_eq!(f.events(&sid, "run.finished")[0]["reason"], "user_steered");
     let job = f.service.store.read_with(|c| {
         Ok(c.query_row("SELECT id FROM job WHERE session_id=?1 AND json_extract(spec_json,'$.detach_reason')='user_steer' AND json_extract(spec_json,'$.call_id')='script'", [&sid], |r| r.get::<_,String>(0))?)
     }).unwrap();
     std::fs::write(root.join("release.go"), "go").unwrap();
-    until(|| f.service.store.get_job_notification(&format!("notif-job-{job}")).unwrap()).await;
+    f.until("the notice of the job", || f.service.store.get_job_notification(&format!("notif-job-{job}")).unwrap())
+        .await;
     let state = f
         .service
         .store
@@ -160,10 +156,11 @@ fn steered_jobs(f: &Fixture, sid: &str) -> Vec<String> {
 }
 
 async fn approve(f: &Fixture, sid: &str, nth: usize) {
-    let id = until(|| {
-        f.events(sid, "permission.requested").get(nth).and_then(|e| e["permission_id"].as_str().map(str::to_owned))
-    })
-    .await;
+    let id = f
+        .until("the question", || {
+            f.events(sid, "permission.requested").get(nth).and_then(|e| e["permission_id"].as_str().map(str::to_owned))
+        })
+        .await;
     f.service.permissions.reply(&f.admin, &id, PermissionDecisionKind::Once).unwrap();
 }
 
@@ -196,10 +193,13 @@ async fn steer_hands_off_a_script_that_already_wrote_a_file() {
         vec![ModelEvent::TextDelta { text:"job result noted".into() }],
     ]);
     f.service.turn_send(&f.admin, input(&sid, "initial", "start script", "queue")).await.unwrap();
-    until(|| std::fs::read_to_string(root.join("started.pid")).ok()?.trim().parse::<u32>().ok()).await;
+    f.until("the process of the job", || {
+        std::fs::read_to_string(root.join("started.pid")).ok()?.trim().parse::<u32>().ok()
+    })
+    .await;
     assert_eq!(std::fs::read_to_string(root.join("pre.txt")).unwrap(), "pre");
     f.service.turn_send(&f.admin, input(&sid, "interrupt-input", "follow-up", "steer")).await.unwrap();
-    until(|| (f.events(&sid, "run.finished").len() == 2).then_some(())).await;
+    f.runs_finish(&sid, 2).await;
     assert_eq!(f.events(&sid, "run.finished")[0]["reason"], "user_steered");
     assert!(!root.join("post.txt").exists(), "the script is still waiting on its command");
     let jobs = steered_jobs(&f, &sid);
@@ -220,12 +220,13 @@ async fn steer_hands_off_a_script_that_already_wrote_a_file() {
         f.events(&sid, "job.changed")
     );
     // The steer's own turn is sealed; the script has not reported back yet.
-    until(|| (f.events(&sid, "checkpoint.sealed").len() == 2).then_some(())).await;
+    f.until("the checkpoint of the turn", || f.events(&sid, "checkpoint.sealed").len() == 2).await;
     let checkpoint =
         f.service.session_get(json!({"session_id":sid})).unwrap()["active_checkpoint_id"].as_str().unwrap().to_owned();
     std::fs::write(root.join("release.go"), "go").unwrap();
-    until(|| f.service.store.get_job_notification(&format!("notif-job-{job}")).unwrap()).await;
-    until(|| (f.events(&sid, "run.finished").len() == 3).then_some(())).await;
+    f.until("the notice of the job", || f.service.store.get_job_notification(&format!("notif-job-{job}")).unwrap())
+        .await;
+    f.runs_finish(&sid, 3).await;
     let state = f
         .service
         .store
@@ -239,7 +240,7 @@ async fn steer_hands_off_a_script_that_already_wrote_a_file() {
         Ok(rows.map(|r| r.unwrap()).collect())
     }).unwrap();
     assert_eq!(journalled, ["pre.txt", "post.txt"]);
-    until(|| (f.events(&sid, "checkpoint.sealed").len() == 3).then_some(())).await;
+    f.until("the checkpoint of the turn", || f.events(&sid, "checkpoint.sealed").len() == 3).await;
     // The wake turn has sealed its checkpoint; the session may need a moment more to go idle.
     tokio::time::timeout(Duration::from_secs(30), async {
         for attempt in 0.. {
@@ -276,19 +277,25 @@ async fn steer_refused_during_an_approval_hands_off_once_the_command_runs() {
         vec![ModelEvent::TextDelta { text:"job result noted".into() }],
     ]);
     f.service.turn_send(&f.admin, input(&sid, "initial", "start script", "queue")).await.unwrap();
-    until(|| (!f.events(&sid, "permission.requested").is_empty()).then_some(())).await;
+    f.until("the question", || !f.events(&sid, "permission.requested").is_empty()).await;
     f.service.turn_send(&f.admin, input(&sid, "interrupt-input", "follow-up", "steer")).await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(f.events(&sid, "run.finished").is_empty(), "an approval in progress is not handed off");
     assert!(steered_jobs(&f, &sid).is_empty());
     approve(&f, &sid, 0).await;
-    until(|| std::fs::read_to_string(root.join("started.pid")).ok()?.trim().parse::<u32>().ok()).await;
-    until(|| (f.events(&sid, "run.finished").len() == 2).then_some(())).await;
+    f.until("the process of the job", || {
+        std::fs::read_to_string(root.join("started.pid")).ok()?.trim().parse::<u32>().ok()
+    })
+    .await;
+    f.runs_finish(&sid, 2).await;
     assert_eq!(f.events(&sid, "run.finished")[0]["reason"], "user_steered");
     let jobs = steered_jobs(&f, &sid);
     assert_eq!(jobs.len(), 1, "{jobs:?}");
     std::fs::write(root.join("release.go"), "go").unwrap();
-    until(|| f.service.store.get_job_notification(&format!("notif-job-{}", jobs[0])).unwrap()).await;
+    f.until("the notice of the job", || {
+        f.service.store.get_job_notification(&format!("notif-job-{}", jobs[0])).unwrap()
+    })
+    .await;
 }
 
 /// A detached script cannot ask for approval. Unless everything is approved automatically, a
@@ -328,7 +335,10 @@ async fn script_that_wrote_keeps_the_foreground(policy: Option<&str>, before: us
     for nth in 0..before {
         approve(&f, &sid, nth).await;
     }
-    until(|| std::fs::read_to_string(root.join("started.pid")).ok()?.trim().parse::<u32>().ok()).await;
+    f.until("the process of the job", || {
+        std::fs::read_to_string(root.join("started.pid")).ok()?.trim().parse::<u32>().ok()
+    })
+    .await;
     f.service.turn_send(&f.admin, input(&sid, "interrupt-input", "follow-up", "steer")).await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(f.events(&sid, "run.finished").is_empty(), "the script keeps the foreground");
@@ -336,7 +346,7 @@ async fn script_that_wrote_keeps_the_foreground(policy: Option<&str>, before: us
     for nth in before..before + after {
         approve(&f, &sid, nth).await;
     }
-    until(|| (f.events(&sid, "run.finished").len() == 2).then_some(())).await;
+    f.runs_finish(&sid, 2).await;
     assert_eq!(std::fs::read_to_string(root.join("post.txt")).unwrap(), "post");
     assert!(steered_jobs(&f, &sid).is_empty());
     assert_eq!(f.events(&sid, "permission.requested").len(), before + after);
@@ -378,7 +388,7 @@ async fn queue_claim_failure_falls_back_but_post_dispatch_failure_is_uncertain()
             vec![ModelEvent::TextDelta { text: "after batch".into() }],
         ]);
         let first = f.service.turn_send(&f.admin, input(&sid, "first", "first", "queue")).await.unwrap();
-        until(|| (!f.model.started_requests.lock().unwrap().is_empty()).then_some(())).await;
+        f.until("the next request to the model", || !f.model.started_requests.lock().unwrap().is_empty()).await;
         let next = f.service.turn_send(&f.admin, input(&sid, "second", "second", "queue")).await.unwrap();
         let handle = f.service.ensure_session(&sid).unwrap();
         assert_eq!(handle.snapshot().await.unwrap().pending_turns, 1);
@@ -398,7 +408,7 @@ async fn queue_claim_failure_falls_back_but_post_dispatch_failure_is_uncertain()
         };
         let verify = async {
             let (runs, uncertain) = if reject == "input.dispatching" { (2, 0) } else { (1, 1) };
-            until(|| (f.events(&sid, "run.finished").len() == runs).then_some(())).await;
+            f.runs_finish(&sid, runs).await;
             assert_eq!(f.events(&sid, "input.delivered").len(), 0);
             assert_eq!(f.events(&sid, "input.uncertain").len(), uncertain);
             let committed = f.events(&sid, "run.started");

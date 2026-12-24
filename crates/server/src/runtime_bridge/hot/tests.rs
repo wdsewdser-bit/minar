@@ -1,7 +1,7 @@
 //! A hot switch adopts every turn it can, and one it cannot adopt ends by itself.
 
 use super::*;
-use crate::runtime_bridge::test_support::{command, Fixture};
+use crate::runtime_bridge::test_support::{command, until, Fixture};
 use harness_providers::keeper_http::{KeeperHttpFrame, KeeperHttpOpen};
 use harness_providers::BoxFuture;
 use std::future::Future;
@@ -54,16 +54,6 @@ impl KeeperHttpClient for LostStreams {
 }
 fn gone() -> ProviderError {
     ProviderError::Transport { message: "synthetic: no such stream".into(), retryable: false }
-}
-
-async fn until(what: &str, mut ready: impl FnMut() -> bool) {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while !ready() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("timed out: {what}"));
 }
 
 /// An old brain whose `deploy_hot` tool parks the calling turn at its next step.

@@ -64,7 +64,7 @@ impl Busy {
         let text = json!({"session_id":parent, "skip_prefetch":true, "content":[{"type":"text","text":"DISPATCH"}]});
         f.service.turn_send(&f.admin, command("busy-dispatch", text)).await.unwrap();
         let busy = Self { f, keeper, parent, workspace, deploy: 80.into(), left: Default::default() };
-        busy.until("both children run commands", || busy.finished("A") >= 2 && busy.finished("B") >= 2).await;
+        busy.f.until("both children run commands", || busy.finished("A") >= 2 && busy.finished("B") >= 2).await;
         busy
     }
 
@@ -88,37 +88,6 @@ impl Busy {
         });
     }
 
-    async fn until(&self, what: &str, mut ready: impl FnMut() -> bool) {
-        let waited = tokio::time::timeout(Duration::from_secs(60), async {
-            while !ready() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        });
-        if waited.await.is_err() {
-            panic!("timed out: {what}; A ended {:?}, B {:?}{}", self.log("A"), self.log("B"), self.last_events());
-        }
-    }
-
-    /// The end of the log of each session: where a child stands that does not go on.
-    fn last_events(&self) -> String {
-        let last = "SELECT group_concat(line, ' <- ') FROM (SELECT type || substr(payload_json, 1, 120) AS line
-            FROM event WHERE stream_id = session.id ORDER BY seq DESC LIMIT 8)";
-        let sessions = self.f.service.store.read_with(|conn| {
-            let mut query = conn.prepare(&format!("SELECT id, state, ({last}) FROM session"))?;
-            let line = |row: &rusqlite::Row| {
-                Ok(format!(
-                    "\n{} {}: {:?}",
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?
-                ))
-            };
-            let lines = query.query_map([], line)?.collect::<rusqlite::Result<String>>();
-            Ok(lines?)
-        });
-        sessions.unwrap()
-    }
-
     /// The commands of one child that ended, in their order.
     fn log(&self, child: &str) -> Vec<usize> {
         let text = std::fs::read_to_string(self.workspace.join(format!("log-{child}.txt"))).unwrap_or_default();
@@ -138,7 +107,7 @@ impl Busy {
             std::fs::write(self.workspace.join(format!("hold-{child}")), "").unwrap();
         }
         let held = |child: &str| self.workspace.join(format!("holding-{child}")).exists();
-        self.until("a long command of each child runs", || held("A") && held("B")).await;
+        self.f.until("a long command of each child runs", || held("A") && held("B")).await;
     }
     fn let_command_end(&self, child: &str) {
         let _ = std::fs::remove_file(self.workspace.join(format!("hold-{child}")));
@@ -149,7 +118,8 @@ impl Busy {
         let before = (self.finished("A"), self.finished("B"));
         self.let_command_end("A");
         self.let_command_end("B");
-        self.until("both children go on", || self.finished("A") > before.0 + 1 && self.finished("B") > before.1 + 1)
+        self.f
+            .until("both children go on", || self.finished("A") > before.0 + 1 && self.finished("B") > before.1 + 1)
             .await;
     }
 
@@ -205,7 +175,7 @@ impl Busy {
             let from = text.find(&mark)? + mark.len();
             Some(text[from..].split(';').next()?.to_owned())
         };
-        self.until("the results reach the parent", || children.iter().all(|child| output(child).is_some())).await;
+        self.f.until("the results reach the parent", || children.iter().all(|child| output(child).is_some())).await;
         for child in children {
             let (log, read) = (self.log(child), output(child).unwrap());
             assert_eq!(log, (1..=log.len()).collect::<Vec<_>>(), "commands of {child} that ran; it read {read}");
@@ -230,12 +200,12 @@ async fn switch_goes_through_when_a_held_child_sends_its_next_batch() {
     let busy = Busy::start().await;
     let think = busy.workspace.join("think-A");
     std::fs::write(&think, "").unwrap();
-    busy.until("A thinks", || busy.workspace.join("thinking-A").exists()).await;
+    busy.f.until("A thinks", || busy.workspace.join("thinking-A").exists()).await;
     let started = busy.started("A");
     let mcp = busy.f.service.registry.agy_mcp();
     let manifest = busy
         .fence(async {
-            busy.until("both children are held", || mcp.hot_blocked_sessions() == 2).await;
+            busy.f.until("both children are held", || mcp.hot_blocked_sessions() == 2).await;
             std::fs::remove_file(&think).unwrap();
         })
         .await;
@@ -268,7 +238,7 @@ async fn frozen_commands_return_to_the_old_brain_when_the_switch_is_given_up() {
         busy.fence(async {}).await;
         busy.give_up().await;
         if tries_again {
-            busy.until("both calls are back", || mcp.hot_requests_pending() == 2).await;
+            busy.f.until("both calls are back", || mcp.hot_requests_pending() == 2).await;
             let manifest = busy.fence(async {}).await;
             busy.take_over(&manifest).await;
         }
@@ -287,12 +257,13 @@ async fn a_result_that_comes_after_the_freeze_is_handed_over() {
     commands.scripts_are_silent.store(true, Ordering::Release);
     let manifest = busy
         .fence(async {
-            busy.until("both calls are frozen", || mcp.hot_requests_pending() == 0).await;
+            busy.f.until("both calls are frozen", || mcp.hot_requests_pending() == 0).await;
             busy.let_command_end("A");
             // Without this wait the old brain may not have read that end yet. Then it hands the shell itself over.
             let kept = |runner: &SessionToolRunner| !runner.kept_calls.finished().is_empty();
             let sessions = || busy.f.service.hot_sessions();
-            busy.until("the old brain keeps the result of A", || sessions().iter().any(|(_, _, tools)| kept(tools)))
+            busy.f
+                .until("the old brain keeps the result of A", || sessions().iter().any(|(_, _, tools)| kept(tools)))
                 .await;
             commands.scripts_are_silent.store(false, Ordering::Release);
         })
@@ -318,9 +289,9 @@ async fn a_child_that_is_stopped_after_the_switch_stops_its_command() {
     let finished = busy.finished("A");
     new.session_stop_subagent(json!({"session_id":busy.parent, "subagent_id":a})).unwrap();
     let running = || busy.keeper.commands.running();
-    busy.until("the shell of A is stopped", || !running().iter().any(|id| id.starts_with("job-exec"))).await;
+    busy.f.until("the shell of A is stopped", || !running().iter().any(|id| id.starts_with("job-exec"))).await;
     busy.let_command_end("B");
-    busy.until("B goes on", || busy.finished("B") > finished + 1).await;
+    busy.f.until("B goes on", || busy.finished("B") > finished + 1).await;
     assert_eq!(busy.finished("A"), finished);
     busy.assert_nothing_lost(&["B"]).await;
 }
@@ -337,7 +308,7 @@ async fn a_drain_holds_the_next_commands_and_lets_them_run_when_it_is_given_up()
             silent.store(true, Ordering::Release);
             tokio::select! {
                 _ = busy.fence(async {}) => panic!("the script of B cannot be handed over"),
-                () = busy.until("both children are held", || mcp.hot_blocked_sessions() == 2) => {}
+                () = busy.f.until("both children are held", || mcp.hot_blocked_sessions() == 2) => {}
             }
             silent.store(false, Ordering::Release);
         } else {

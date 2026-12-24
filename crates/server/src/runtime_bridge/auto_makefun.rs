@@ -843,13 +843,7 @@ mod tests {
             .await
             .unwrap();
         f.finalized(&sid).await;
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while !sessions::is_archived(&f.service.store, &sid).unwrap() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        f.until("the archived session", || sessions::is_archived(&f.service.store, &sid).unwrap()).await;
         stop.send(true).unwrap();
         worker.await.unwrap();
     }

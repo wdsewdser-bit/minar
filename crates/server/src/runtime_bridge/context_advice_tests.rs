@@ -29,13 +29,7 @@ async fn soft_watermarks_do_not_prompt_or_emit_advice_before_or_after_restart() 
             .await
             .unwrap();
         f.finalized(&sid).await;
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while f.events(&sid, "run.finished").len() < i + 1 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        f.runs_finish(&sid, i + 1).await;
         let advice = f.events(&sid, "context.handoff_advised");
         assert!(advice.is_empty());
     }
@@ -64,13 +58,7 @@ async fn soft_watermarks_do_not_prompt_or_emit_advice_before_or_after_restart() 
         .await
         .unwrap();
     f.finalized(&sid).await;
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").len() < 5 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 5).await;
     assert_eq!(f.events(&sid, "context.handoff_advised").len(), 1, "only the seeded legacy event remains");
     let requests = f.model.requests.lock().unwrap();
     assert_soft_watermarks_leave_request_unchanged(&requests[3], &requests[4]);
@@ -130,13 +118,7 @@ async fn soft_watermarks_stay_silent_in_a_fresh_epoch_after_restart() {
             .await
             .unwrap();
         f.finalized(&sid).await;
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while f.events(&sid, "run.finished").len() < i + 1 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        f.runs_finish(&sid, i + 1).await;
     }
     assert!(f.events(&sid, "context.handoff_advised").is_empty());
     let old_epoch =
@@ -170,13 +152,7 @@ async fn soft_watermarks_stay_silent_in_a_fresh_epoch_after_restart() {
             .await
             .unwrap();
         f.finalized(&sid).await;
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while f.events(&sid, "run.finished").len() < i + 3 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        f.runs_finish(&sid, i + 3).await;
         assert!(f.events(&sid, "context.handoff_advised").is_empty());
         let state = reconstruct_session_context_from_events(&f.service.store, &SessionId::new(&sid)).unwrap();
         assert_eq!(state.tower_state.handoff_advice_level, 0);

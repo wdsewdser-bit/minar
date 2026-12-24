@@ -270,13 +270,7 @@ async fn running_session_cannot_be_deleted_and_delete_leaves_no_orphans() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&s1, "run.finished").is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&s1, 1).await;
     gate.notify_waiters();
 
     // Non-manage device must be rejected with FORBIDDEN (-32002).

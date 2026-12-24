@@ -1,4 +1,4 @@
-use super::test_support::{command, Fixture};
+use super::test_support::{command, until, Fixture};
 use super::*;
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -24,13 +24,7 @@ async fn restart_skips_malformed_pending_input_and_resumes_the_next() {
     }
     f.service.shutdown().await;
     let restarted = f.restart();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 1).await;
     let starts = f.events(&sid, "run.started");
     assert_eq!(starts.len(), 1);
     assert_eq!(starts[0]["input_ids"], json!(["good"]));
@@ -308,13 +302,7 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
             )
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while f.events(&sid, "permission.requested").len() < index + 1 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        until("the next question", || f.events(&sid, "permission.requested").len() > index).await;
         let permission = f.events(&sid, "permission.requested").last().unwrap()["permission_id"].clone();
         if index == 1 {
             f.service
@@ -327,13 +315,7 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
                 .await
                 .unwrap();
         }
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while f.events(&sid, "run.finished").len() < index + 1 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        f.runs_finish(&sid, index + 1).await;
         assert_eq!(
             f.events(&sid, "run.finished").last().unwrap()["status"],
             if index == 1 { "succeeded" } else { "cancelled" }

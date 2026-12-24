@@ -91,13 +91,7 @@ async function turn(p, env) {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").len() < 2 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 2).await;
     let msgs2 = f.events(&sid, "message.finalized");
     let fin2 = msgs2.into_iter().rfind(|m| m["role"] == "assistant" && m["complete"] == true).unwrap();
     let txt2 = fin2["text"].as_str().unwrap();
@@ -179,13 +173,7 @@ async function turn(p, env) {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").len() < 3 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 3).await;
     let msgs3 = f.events(&sid, "message.finalized");
     let fin3 = msgs3.into_iter().rfind(|m| m["role"] == "assistant" && m["complete"] == true).unwrap();
     let txt3 = fin3["text"].as_str().unwrap();
@@ -290,13 +278,7 @@ async function turn(p, env) {
         service2.turn_send(&f.admin, command(&format!("res-old-direct-{idx}"), json!({
             "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":format!("RESUME:{old_id}:FOLLOWUP_OLD_DIRECT")}]
         }))).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while f.events(&sid, "run.finished").len() < idx {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
+        f.runs_finish(&sid, idx).await;
         let text = f
             .events(&sid, "message.finalized")
             .into_iter()
