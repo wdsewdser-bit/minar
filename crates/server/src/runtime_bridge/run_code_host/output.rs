@@ -2,9 +2,8 @@
 
 use super::*;
 
-/// applied_changes 的模型视图：去掉 unified_diff 全文和 blake3（模型刚写过这些改动，回显全文是重复上下文），
-/// 只留路径、操作、版本与改动行范围；界面/事件仍用完整结构。
-/// Model view of applied_changes: drop the full unified_diff and blake3 hashes, keep path/op/revs and hunk ranges.
+/// The changes as the model reads them: path, operation, revisions and line ranges. It has just written the text itself,
+/// so the full diff and the hashes would only repeat it. Events and the web page keep the whole structure.
 pub(in crate::runtime_bridge) fn model_view_applied_changes(
     changes: &[harness_tools::FileMutationResult],
     compact: bool,
@@ -13,7 +12,6 @@ pub(in crate::runtime_bridge) fn model_view_applied_changes(
         changes
             .iter()
             .map(|c| {
-                // 内容未变时显式标出，免得模型把"执行成功"当成"改到了"。
                 // Flag no-op mutations so the model cannot mistake success for an actual change.
                 if compact {
                     let mut ack =
@@ -177,7 +175,7 @@ pub(in crate::runtime_bridge) fn dedup_preflight_diagnostics(obj: &mut serde_jso
 
 const DEFAULT_OUTPUT_CHARS: usize = 8_000;
 
-/// 读取 maxChars 并夹到 1000..=50000 / Read maxChars, clamped to 1000..=50000.
+/// How many characters of the result the model asked for, within 1,000 to 50,000.
 pub(in crate::runtime_bridge) fn output_cap(input: &Value) -> usize {
     input.get("maxChars").and_then(Value::as_u64).map_or(DEFAULT_OUTPUT_CHARS, |n| n.clamp(1_000, 50_000) as usize)
 }

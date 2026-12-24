@@ -66,8 +66,7 @@ impl HSummary {
     }
 }
 
-/// 在单次工具批次内合并热文件条目（按规范化路径去重并保留最新修订）。
-/// Merge hot-file entries within a single tool batch by normalized path.
+/// Adds a file to those of one batch. The same path counts once, with its latest revision.
 pub(in crate::runtime_bridge) fn upsert_hot_file_in_batch(
     hot_files: &mut Vec<harness_context::HotFileEntry>,
     path: &str,
@@ -95,8 +94,7 @@ pub(in crate::runtime_bridge) fn add_changed_files(
     }
 }
 
-/// 从 read / h.read 返回载荷提取 (path, rev_short)。
-/// Extract (path, rev_short) from a successful read / h.read payload.
+/// The path and the short revision in the result of a read.
 pub(in crate::runtime_bridge) fn extract_read_hot_file(val: &Value) -> Option<(&str, &str)> {
     let path = val.get("path").and_then(Value::as_str).filter(|s| !s.is_empty())?;
     let rev_short = val
@@ -342,7 +340,6 @@ impl HSummaryTracker {
         }
     }
 
-    /// h.write 的 JSON 已有预检；shell 写出的在这里补查，只提醒，不影响结果。
     /// Batch preflight covers h.write; check JSON written by shell commands here. A reminder only.
     pub(in crate::runtime_bridge) fn add_shell_json_diagnostics(&self, root: &Path, report: &mut BatchReport) {
         let Some(since) = self.shell_json_since_ms.and_then(|ms| u64::try_from(ms).ok()) else { return };

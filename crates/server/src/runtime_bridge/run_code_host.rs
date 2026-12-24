@@ -1,6 +1,8 @@
-//! Bridge between the run_code runner and per-session tools.
+//! Serves the calls that a script makes through `h.*`, under the rules of its session.
 
 use super::*;
+use harness_tools::jobs::JobExecution;
+use keeper_run_code::KeeperCallback;
 use permissions::{ApprovalPolicy, Gate};
 
 mod abort;
@@ -20,6 +22,38 @@ pub(super) use summary::{
     HSummary, HSummaryTracker,
 };
 
+type Served<T = Value> = std::result::Result<T, ToolsError>;
+
+/// A script that runs, and what its calls have left behind so far.
+pub(super) struct SessionRunCodeHost {
+    /// Answers `h.subagent_wait`. `None` where subagents are switched off.
+    pub(super) child_runner: Option<SessionToolRunner>,
+    /// Accounts for `h.image_gen`.
+    pub(super) chatgpt: Option<Arc<harness_providers::chatgpt::session::ChatGptSession>>,
+    pub(super) job_execution: Option<JobExecution>,
+    /// The policy at the start of a job. It still holds after the job has left the foreground.
+    pub(super) pinned_policy: Option<String>,
+    /// Set in a read-only session; the value says whether `session_logs` is allowed.
+    pub(super) readonly_tool_access: Option<bool>,
+    pub(super) managed_timeout_ms: Option<u64>,
+    pub(super) images: Vec<harness_types::ToolImage>,
+    pub(super) session_id: String,
+    /// The session that is asked for approvals: the parent of an API child, otherwise this session.
+    pub(super) permission_session: String,
+    pub(super) call_id: String,
+    pub(super) policy: Arc<Mutex<String>>,
+    pub(super) permissions: Arc<PermissionManager>,
+    pub(super) gateway: Arc<Mutex<ToolGateway>>,
+    pub(super) browser: harness_tools::browser::BrowserSession,
+    pub(super) store: Store,
+    pub(super) tokio_handle: tokio::runtime::Handle,
+    pub(super) async_cancel: CancellationToken,
+    pub(super) tracked_op_succeeded: bool,
+    pub(super) slump_outcomes: Vec<Option<harness_runtime::SlumpSignal>>,
+    pub(super) observations: crate::prefetch_outcome::TurnObservations,
+    pub(super) h_summary: HSummaryTracker,
+}
+
 pub(super) fn session_logs_result(
     store: &Store,
     session_id: &str,
@@ -33,12 +67,7 @@ pub(super) fn session_logs_result(
 }
 
 impl RunCodeHost for SessionRunCodeHost {
-    fn call_tool(
-        &mut self,
-        tool: &str,
-        args: Value,
-        cancel: Option<CancelToken>,
-    ) -> std::result::Result<Value, ToolsError> {
+    fn call_tool(&mut self, tool: &str, args: Value, cancel: Option<CancelToken>) -> Served {
         self.call_tool_with_keeper(tool, args, cancel, None)
     }
 }
@@ -49,54 +78,54 @@ impl SessionRunCodeHost {
         tool: &str,
         mut args: Value,
         cancel: Option<CancelToken>,
-        keeper: Option<&keeper_run_code::KeeperCallback<'_>>,
-    ) -> std::result::Result<Value, ToolsError> {
-        let canonical = tool.strip_prefix("h.").unwrap_or(tool);
-        let meta = HSummaryTracker::extract_meta(canonical, &args);
-        if let Some(obj) = args.as_object_mut() {
-            obj.remove("_object_overload");
+        keeper: Option<&KeeperCallback<'_>>,
+    ) -> Served {
+        let name = canonical_permission_action(tool);
+        let meta = HSummaryTracker::extract_meta(name, &args);
+        if let Some(args) = args.as_object_mut() {
+            args.remove("_object_overload");
         }
         if tool == "h.read_many" {
-            let batch = self.call_tool_inner(tool, args.clone(), cancel, keeper);
-            if let Ok(Value::Array(items)) = batch {
-                // Keep observations, hot files, dedup and progress on the serial host, in order.
-                // No read is credited when the whole callback failed or was cancelled.
-                let mut results = Vec::with_capacity(items.len());
-                for (i, value) in items.into_iter().enumerate() {
-                    let input = &args["reads"][i];
-                    let value = self.observe_callback("h.read", input, Ok(value))?;
-                    self.h_summary.record_call("read", &HSummaryTracker::extract_meta("read", input), Ok(&value));
-                    results.push(value);
-                }
-                return Ok(Value::Array(results));
+            let batch = self.serve(tool, &args, cancel, keeper);
+            let Ok(Value::Array(items)) = batch else {
+                self.h_summary.record_call(name, &meta, batch.as_ref());
+                return batch;
+            };
+            // Observations, hot files, dedup and progress stay on this serial host, in order. No read is credited when
+            // the whole call failed or was cancelled.
+            let mut results = Vec::with_capacity(items.len());
+            for (i, value) in items.into_iter().enumerate() {
+                let input = &args["reads"][i];
+                let value = self.observe_callback("h.read", input, Ok(value))?;
+                self.h_summary.record_call("read", &HSummaryTracker::extract_meta("read", input), Ok(&value));
+                results.push(value);
             }
-            self.h_summary.record_call(canonical, &meta, batch.as_ref());
-            return batch;
+            return Ok(Value::Array(results));
         }
-        if canonical == "bash" {
+        if name == "bash" {
             self.h_summary.note_shell_json(&args);
         }
-        let written = if canonical == "write" {
-            // Resolve the handle first: approval, journal and audit must all see the real content.
-            if let Err(err) = self.resolve_kept_write(&mut args) {
-                self.h_summary.record_call(canonical, &meta, Err(&err));
-                return Err(err);
-            }
-            args["path"].as_str().zip(args["content"].as_str()).map(|(p, c)| (p.to_owned(), c.to_owned()))
-        } else {
-            None
-        };
-        let mut res = self.call_tool_inner(tool, args, cancel, keeper);
-        if let (Some((path, content)), Err(ToolsError::Rejection(rejection))) = (written, &mut res) {
-            if rejection.code == harness_types::RejectionCode::StaleRevision {
-                self.offer_kept_write(rejection, &path, &content);
+        if name == "write" {
+            // Comes first: approval, journal and audit must all see the real content.
+            if let Err(error) = self.resolve_kept_write(&mut args) {
+                self.h_summary.record_call(name, &meta, Err(&error));
+                return Err(error);
             }
         }
-        self.h_summary.record_call(canonical, &meta, res.as_ref());
-        res
+        let mut result = self.serve(tool, &args, cancel, keeper);
+        if let ("write", Err(ToolsError::Rejection(rejection))) = (name, &mut result) {
+            let written = args["path"].as_str().zip(args["content"].as_str());
+            if let Some((path, content)) =
+                written.filter(|_| rejection.code == harness_types::RejectionCode::StaleRevision)
+            {
+                self.offer_kept_write(rejection, path, content);
+            }
+        }
+        self.h_summary.record_call(name, &meta, result.as_ref());
+        result
     }
 
-    fn resolve_kept_write(&self, args: &mut Value) -> std::result::Result<(), ToolsError> {
+    fn resolve_kept_write(&self, args: &mut Value) -> Served<()> {
         let Some(kept) = args.as_object_mut().and_then(|o| o.remove("kept")).filter(|v| !v.is_null()) else {
             return Ok(());
         };
@@ -109,8 +138,7 @@ impl SessionRunCodeHost {
         Ok(())
     }
 
-    /// 覆盖检查不放松：只省去重发内容，写入时仍要对上当前版本。
-    /// The overwrite check stays: this only saves resending; the write must still match the current revision.
+    /// Saves the model from sending the content again. The write must still match the current revision.
     fn offer_kept_write(&self, rejection: &mut harness_types::RejectionError, path: &str, content: &str) {
         let Some(id) = self.gateway.lock().expect("gateway").keep_refused_write(path, content) else { return };
         let rev = rejection
@@ -125,443 +153,392 @@ impl SessionRunCodeHost {
             detail["kept"] = json!(id);
         }
     }
-}
 
-impl SessionRunCodeHost {
-    fn call_tool_inner(
+    fn is_over(&self, cancel: Option<&CancelToken>) -> bool {
+        self.async_cancel.is_cancelled() || cancel.is_some_and(CancelToken::is_cancelled)
+    }
+
+    fn workspace_root(&self) -> PathBuf {
+        self.gateway.lock().expect("gateway").workspace_root().to_owned()
+    }
+
+    /// Answers one call. The checks come in a fixed order: may this session use the tool, does it exist, may it change
+    /// something.
+    fn serve(
         &mut self,
         tool: &str,
-        args: Value,
+        args: &Value,
         cancel: Option<CancelToken>,
-        keeper: Option<&keeper_run_code::KeeperCallback<'_>>,
-    ) -> std::result::Result<Value, ToolsError> {
-        if self.async_cancel.is_cancelled() || cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+        keeper: Option<&KeeperCallback<'_>>,
+    ) -> Served {
+        if self.is_over(cancel.as_ref()) {
             return Err(ToolsError::Cancelled("CANCELLED: run_code call already cancelled or timed out".to_owned()));
         }
-
-        // read_many is private to run_code and can only issue ordinary checked reads.
-        let name = if tool == "h.read_many" { "read" } else { tool.strip_prefix("h.").unwrap_or(tool) };
-        if name == "history" {
-            return workbench::history_tool_from_store(&self.store, &self.session_id, &args);
+        let name = canonical_permission_action(tool);
+        let read_only = self.readonly_tool_access;
+        match name {
+            "history" => return workbench::history_tool_from_store(&self.store, &self.session_id, args),
+            "ledger" => {
+                let (dispatcher, session) = (self.permissions.dispatcher(), &self.session_id);
+                return workbench::ledger_tool_from_store(&self.store, dispatcher, session, args, read_only.is_some());
+            }
+            _ => (),
         }
-        if name == "ledger" {
-            return workbench::ledger_tool_from_store(
-                &self.store,
-                self.permissions.dispatcher(),
-                &self.session_id,
-                &args,
-                self.readonly_tool_access.is_some(),
-            );
-        }
-        if let Some(allow_session_logs) = self.readonly_tool_access {
-            if !harness_types::features::readonly_tool_allowed(name, allow_session_logs) {
+        // Exists for scripts only, and is nothing but a number of ordinary checked reads.
+        let read_many = tool == "h.read_many";
+        if let Some(session_logs) = read_only {
+            if !harness_types::features::readonly_tool_allowed(if read_many { "read" } else { name }, session_logs) {
                 return Err(ToolsError::PermissionDenied(format!(
                     "PERMISSION_DENIED: '{tool}' is not available in a readonly session"
                 )));
             }
         }
-        if tool == "h.read_many" {
-            let root = self.gateway.lock().expect("gateway").workspace_root().to_owned();
-            let values = if let Some(k) = keeper {
-                k.scan(self, cancel.as_ref().unwrap(), |token| harness_tools::read_many(&root, &args, Some(&token)))?
-            } else {
-                harness_tools::read_many(&root, &args, cancel.as_ref())?
-            };
-            if self.async_cancel.is_cancelled() {
-                return Err(ToolsError::Cancelled("CANCELLED: read_many".into()));
-            }
-            return Ok(values);
-        }
-        if name == "subagent_wait" {
-            let runner =
-                self.child_runner.as_ref().ok_or_else(|| ToolsError::PermissionDenied("subagents disabled".into()))?;
-            let mut input = args;
-            input["action"] = json!("wait");
-            let wait = self.async_cancel.child_token();
-            let _hook = AbortHook::cancels(cancel.as_ref(), &wait);
-            let (value, changes) = self
-                .tokio_handle
-                .block_on(runner.child_results(&input, &wait, keeper.map(|k| (k, &*self))))
-                .map_err(ToolsError::InvalidArgument)?;
-            self.h_summary.child_changes += changes;
-            return Ok(value);
-        }
-        if name == "session_logs" {
-            if self.readonly_tool_access != Some(true) {
+        match name {
+            _ if read_many => return self.read_many(args, cancel.as_ref(), keeper),
+            "subagent_wait" => return self.subagent_wait(args, cancel.as_ref(), keeper),
+            "session_logs" if read_only != Some(true) => {
                 return Err(ToolsError::PermissionDenied(
                     "PERMISSION_DENIED: session_logs is not enabled for this session".to_owned(),
                 ));
             }
-            return Ok(session_logs_result(&self.store, &self.session_id, &args)?);
+            "session_logs" => return Ok(session_logs_result(&self.store, &self.session_id, args)?),
+            "evidence_slice" => {
+                let gateway = self.gateway.lock().expect("gateway");
+                return gateway.evidence_slice_from_args_with_caller(Some(&self.session_id), args, "ptc");
+            }
+            "browser" => {
+                if let Some(execution) = &self.job_execution {
+                    execution.block_steer();
+                    if execution.was_steered() {
+                        return Err(ToolsError::PermissionDenied(
+                            "PERMISSION_DENIED: a steered job cannot enter the browser approval flow".into(),
+                        ));
+                    }
+                }
+                return browser::call_sync(self, args.clone(), cancel, keeper);
+            }
+            _ => self.check(tool, args)?,
         }
-        if name == "evidence_slice" {
-            let gw = self.gateway.lock().expect("gateway");
-            return gw.evidence_slice_from_args_with_caller(Some(&self.session_id), &args, "ptc");
-        }
-        if matches!(tool, "browser" | "h.browser") {
+
+        // A steer cannot hand the script off in the middle of a call that changes something.
+        let mutating = is_mutating_tool(tool);
+        let fence = self.job_execution.as_ref().filter(|_| mutating).map(JobExecution::protect_from_steer);
+        // A detached script cannot ask for approval. Only where nothing needs approval does a script that has changed
+        // something stay steerable; otherwise it keeps the foreground and finishes, instead of stopping halfway at a
+        // later step that would have to ask.
+        if mutating && name != "bash" && self.pinned_policy.as_deref() != Some("auto_approve") {
             if let Some(execution) = &self.job_execution {
                 execution.block_steer();
-                if execution.was_steered() {
-                    return Err(ToolsError::PermissionDenied(
-                        "PERMISSION_DENIED: a steered job cannot enter the browser approval flow".into(),
-                    ));
-                }
-            }
-            return browser::call_sync(self, args, cancel, keeper);
-        }
-        if matches!(tool, "bash" | "h.bash") {
-            if args.get("background").is_some_and(|value| value != false) || args.get("foreground_wait_ms").is_some() {
-                return Err(ToolsError::InvalidArgument("Nested h.bash cannot use background or foreground_wait_ms; omit both options and split longer work into shorter foreground calls".to_owned()));
-            }
-            harness_tools::BashCall::parse(&args)?;
-        }
-        if !is_supported_gateway_tool(tool) {
-            return Err(ToolsError::CapabilityUnsupported(format!(
-                "CAPABILITY_UNSUPPORTED: tool '{tool}' is not supported"
-            )));
-        }
-        if matches!(tool, "verify_targets" | "h.verify_targets") {
-            let enabled = self.gateway.lock().expect("gateway").features().targeted_verify;
-            if !enabled {
-                return Err(ToolsError::CapabilityUnsupported(
-                    "CAPABILITY_UNSUPPORTED: tool 'verify_targets' is disabled (HarnessFeatures::targeted_verify = false)".to_owned(),
-                ));
             }
         }
-        if matches!(tool, "patch_proof" | "h.patch_proof") {
-            let enabled = self.gateway.lock().expect("gateway").features().proof_carrying_patch;
-            if !enabled {
-                return Err(ToolsError::CapabilityUnsupported(
-                    "CAPABILITY_UNSUPPORTED: tool 'patch_proof' is disabled (HarnessFeatures::proof_carrying_patch = false)".to_owned(),
-                ));
-            }
+        if mutating && !keeper.is_some_and(|keeper| keeper.already_launched()) {
+            self.approve(tool, args, cancel.as_ref(), keeper)?;
         }
-
-        let execution = self.job_execution.as_ref();
-        // 改动类调用进行期间，插话不能把脚本转后台。bash 只护到审批结束：命令本身正是插话要带走的。
-        // A steer cannot hand the script off in the middle of a mutating call. bash is fenced
-        // through its approval only, because its command is what a steer hands off.
-        let mut steer_fence = if is_mutating_tool(tool) { execution.map(|e| e.protect_from_steer()) } else { None };
-        if let Some(execution) = execution {
-            // 转后台的脚本不能再申请审批。只有全部免审批时，改过东西的脚本才照样可转；
-            // 否则它留在前台把活做完，不会因为后面某一步要审批而停在半截。
-            // A detached script cannot ask for approval. Only where nothing needs approval does a
-            // script that has changed something stay steerable; otherwise it keeps the foreground
-            // and finishes, instead of stopping halfway at a later step that would have to ask.
-            let unapproved_when_detached = self.pinned_policy.as_deref() == Some("auto_approve");
-            if is_mutating_tool(tool) && name != "bash" && !unapproved_when_detached {
-                execution.block_steer();
-            }
-        }
-        if is_mutating_tool(tool) && !keeper.is_some_and(|k| k.already_launched()) {
-            let detached = execution.is_some_and(|e| e.was_steered());
-            let action = canonical_permission_action(tool);
-            let ws_root = self.gateway.lock().expect("gateway").workspace_root().to_owned();
-            let resources = permissions::approval_resources(tool, &args, Some(&ws_root));
-            let policy = if detached {
-                self.pinned_policy.as_deref().map_or(ApprovalPolicy::DenyUnapproved, ApprovalPolicy::from)
-            } else {
-                ApprovalPolicy::from(self.policy.lock().expect("policy").as_str())
-            };
-            let gate = if keeper.is_some_and(|k| k.resuming_approval(tool)) {
-                Gate::Ask
-            } else {
-                policy.gate(is_file_write_tool(tool), || {
-                    let names = [tool, action];
-                    !detached && self.permissions.always_allows(&self.permission_session, &names, &resources)
-                })
-            };
-            if gate != Gate::Allow {
-                if detached {
-                    return Err(ToolsError::PermissionDenied(
-                        "PERMISSION_DENIED: a steered job cannot acquire new foreground approval".into(),
-                    ));
-                }
-                if gate == Gate::Deny {
-                    return Err(ToolsError::PermissionDenied(permissions::denied(tool)));
-                }
-
-                // Not a child of the script's token: the message tells which of the two ended the wait.
-                let rpc_async_cancel = CancellationToken::new();
-                let _hook = AbortHook::cancels(cancel.as_ref(), &rpc_async_cancel);
-
-                let decision = if let Some(k) = keeper {
-                    self.tokio_handle.block_on(k.permission(
-                        self,
-                        tool,
-                        resources,
-                        tool_permission_preview(&ws_root, tool, &args),
-                        &self.async_cancel,
-                        Some(&rpc_async_cancel),
-                    ))?
-                } else {
-                    let (perm_id, rx, deadline) = self
-                        .permissions
-                        .request_permission_details(
-                            &self.permission_session,
-                            &self.call_id,
-                            tool,
-                            resources,
-                            tool_permission_preview(&ws_root, tool, &args),
-                        )
-                        .map_err(|_| {
-                            ToolsError::PermissionDenied(
-                                "PERMISSION_DENIED: failed to open permission request".to_owned(),
-                            )
-                        })?;
-                    let permissions = Arc::clone(&self.permissions);
-                    let async_cancel = self.async_cancel.clone();
-                    self.tokio_handle.block_on(async move {
-                        permissions
-                            .await_decision(&perm_id, rx, deadline, &async_cancel, Some(&rpc_async_cancel))
-                            .await
-                            .map_err(|extra| {
-                                ToolsError::Cancelled(if extra {
-                                    "CANCELLED: run_code call timed out or cancelled while awaiting permission"
-                                        .to_owned()
-                                } else {
-                                    "CANCELLED: tool call cancelled while awaiting permission".to_owned()
-                                })
-                            })
-                    })?
-                };
-
-                if decision == PermissionDecisionKind::Reject {
-                    return Err(ToolsError::PermissionDenied(format!("PERMISSION_DENIED: '{tool}' was not approved")));
-                }
-            }
-        }
-
-        if self.async_cancel.is_cancelled() || cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+        if self.is_over(cancel.as_ref()) {
             return Err(ToolsError::Cancelled(
                 "CANCELLED: run_code call expired or cancelled before gateway execution".to_owned(),
             ));
         }
-
-        if name == "bash" {
-            steer_fence = None;
-        }
-        if name == "image_gen" {
-            let root = self.gateway.lock().expect("gateway").workspace_root().to_owned();
-            let wait = self.async_cancel.child_token();
-            let _hook = AbortHook::cancels(cancel.as_ref(), &wait);
-            let result =
-                self.tokio_handle.block_on(image_gen::generate(&root, self.chatgpt.as_deref(), &args, &wait))?;
-            if let Some(job) = &self.h_summary.receipt_job {
-                job.record_write()?;
-            }
-            return Ok(result);
-        }
-        if name == "makefun_deliver" {
-            // Now gated by standard permission checks above (no P0 bypass).
-            let repo = makefun_deliver::repo_arg(&args)?;
-            let mut cfg = makefun_deliver::DeliverConfig::production(&repo, crate::provider_catalog::known_secrets());
-            let sid = self.session_id.clone();
-            let repo_for_plan = repo.canonicalize().unwrap_or_else(|_| repo.clone());
-            let repo_for_plan = PathBuf::from(repo_for_plan.to_string_lossy().trim_start_matches(r"\\?\"));
-            let data_root = self.store.root_dir().to_path_buf();
-            let claude_dir = harness_providers::claude_bridge::resolve_claude_config_dir(None);
-            let mcp_server = harness_providers::agy_bridge::default_mcp_server_script().map(|script| {
-                let node = harness_providers::claude_bridge::resolve_node_bin(None);
-                let node = harness_process::path_for_node(&node);
-                let script = harness_process::path_for_node(&script);
-                format!("harness=stdio:{} {}", node.to_string_lossy(), script.to_string_lossy())
-            });
-            cfg.sessions = Some(
-                self.store
-                    .read_with(move |c| {
-                        let mut plan = makefun_deliver::plan_sessions(
-                            c,
-                            &data_root,
-                            &sid,
-                            claude_dir.as_deref(),
-                            Some(repo_for_plan.as_path()),
-                        );
-                        plan.mcp_server = mcp_server;
-                        Ok(plan)
-                    })
-                    .map_err(|e| {
-                        ToolsError::InvalidArgument(format!("makefun_deliver: cannot read session family: {e}"))
-                    })?,
-            );
-            let token = cancel.clone();
-            let async_cancel = self.async_cancel.clone();
-            let cancelled =
-                move || async_cancel.is_cancelled() || token.as_ref().is_some_and(CancelToken::is_cancelled);
-            let result = makefun_deliver::deliver(&args, &cfg, &cancelled)?;
-            if result.get("session_notice").is_some() {
-                let slug = args["competition"].as_str().unwrap_or("?");
-                let log = result["log"].as_str().unwrap_or("?");
-                makefun_deliver::record_failure(
-                    &self.store,
-                    &format!("makefun_deliver {slug}: 会话记录检查未通过，详见日志 {log}"),
-                );
-            }
-            return Ok(result);
-        }
-        let recorded_args = args.clone();
-        let result = {
-            let (feat, root, result) = if matches!(tool, "bash" | "h.bash") {
-                let mut args = args;
-                // A managed program can keep running after promotion; don't give its
-                // shell a separate 30-second default. Honor explicit shell timeouts.
-                if let Some(timeout_ms) = self.managed_timeout_ms {
-                    if args.is_object() && args["timeout_ms"].is_null() {
-                        args["timeout_ms"] = json!(timeout_ms);
-                    }
-                }
-                if let Some(bash) = keeper {
-                    let result = bash.run(self, args, cancel.as_ref().unwrap());
-                    return self.observe_callback(tool, &recorded_args, result);
-                }
-                let (feat, root, execute) = {
-                    let gw = self.gateway.lock().expect("gateway");
-                    (gw.features().clone(), gw.workspace_root().to_owned(), gw.prepare_bash_call(args, cancel)?)
-                };
-                let result = team_receipts::bash(self.h_summary.receipt_job.as_ref(), &root, &recorded_args, execute)
-                    .and_then(|mut output| {
-                        self.gateway.lock().expect("gateway").finish_bash(&mut output);
-                        Ok((serde_json::to_value(output)?, Vec::new()))
-                    });
-                (feat, root, result)
-            } else if let Some(k) = keeper.filter(|_| matches!(name, "read" | "grep" | "glob")) {
-                let result = k.scan(self, cancel.as_ref().unwrap(), |token| {
-                    self.gateway.lock().unwrap().call_tool_with_images(tool, args.clone(), Some(token))
-                });
-                let gw = self.gateway.lock().unwrap();
-                (gw.features().clone(), gw.workspace_root().to_owned(), result)
-            } else if let Some(k) = keeper.filter(|_| name == "daemon_start") {
-                let result = k.daemon_start(self, args, cancel);
-                return self.observe_callback(tool, &recorded_args, result);
-            } else if matches!(
-                tool.strip_prefix("h.").unwrap_or(tool),
-                "grep" | "glob" | "daemon_start" | "daemon_stop" | "daemon_logs"
-            ) {
-                let (feat, root, execute) = {
-                    let gw = self.gateway.lock().expect("gateway");
-                    (gw.features().clone(), gw.workspace_root().to_owned(), gw.independent_call(tool, args, cancel))
-                };
-                (feat, root, execute().map(|val| (val, Vec::new())))
-            } else if matches!(tool, "verify_targets" | "h.verify_targets") {
-                let (feat, root) = {
-                    let gw = self.gateway.lock().expect("gateway");
-                    (gw.features().clone(), gw.workspace_root().to_owned())
-                };
-                let result =
-                    team_receipts::exact_verify(self.h_summary.receipt_job.as_ref(), &root, &recorded_args, || {
-                        let res = if let Some(k) = keeper {
-                            k.verify(self, &args, cancel.as_ref().unwrap())?
-                        } else {
-                            ToolGateway::verify_targets_shared(&self.gateway, &args, cancel)?
-                        };
-                        Ok((serde_json::to_value(res)?, Vec::new()))
-                    });
-                (feat, root, result)
-            } else {
-                let mut gw = self.gateway.lock().expect("gateway");
-                let result = gw.call_tool_with_images(tool, args, cancel);
-                // Record the successful inner edit before allowing the next h.* call.
-                // run_code's JS value and end-of-batch report lose this ordering.
-                if let Some(job) = &self.h_summary.receipt_job {
-                    match &result {
-                        Ok((value, _)) => {
-                            if is_file_write_tool(tool)
-                                && value["after_blake3"].as_str().is_some()
-                                && value["after_blake3"] != value["before_blake3"]
-                            {
-                                job.record_write()?;
-                            }
-                            if tool == "h.apply_patch"
-                                && value
-                                    .as_array()
-                                    .is_some_and(|files| files.iter().any(|f| f["after_blake3"] != f["before_blake3"]))
-                            {
-                                job.record_write()?;
-                            }
-                        }
-                        Err(err) if tool == "h.apply_patch" => {
-                            let partial_applied = err
-                                .rejection_detail()
-                                .and_then(|d| d.get("applied"))
-                                .and_then(Value::as_array)
-                                .is_some_and(|arr| !arr.is_empty());
-                            if partial_applied {
-                                job.record_write()?;
-                            }
-                        }
-                        Err(_) => {}
-                    }
-                }
-                (gw.features().clone(), gw.workspace_root().to_owned(), result)
-            };
-            result.map(|(value, images)| {
+        // A shell command is fenced only until it is approved, because the command is what a steer hands off.
+        let fence = fence.filter(|_| name != "bash");
+        let result = match (name, keeper) {
+            ("image_gen", _) => return self.image_gen(args, cancel.as_ref()),
+            ("makefun_deliver", _) => return self.makefun_deliver(args, cancel.as_ref()),
+            ("bash", Some(keeper)) => keeper.run(self, self.shell_args(args), token(cancel.as_ref())),
+            _ => self.run_gateway_call(tool, args, cancel, keeper).map(|(value, images)| {
                 self.images.extend(images);
-                if feat.compact_edit_ack && is_file_write_tool(tool) {
-                    harness_tools::project_file_mutation_ack(tool, &value).into_owned()
-                } else if (feat.trace_bundling || feat.receipt_facts)
-                    && matches!(tool, "bash" | "h.bash" | "verify_targets" | "h.verify_targets")
-                {
-                    harness_tools::project_tool_result_js_additive(tool, &value, &feat, Some(&root)).into_owned()
-                } else {
-                    value
-                }
-            })
+                self.project(tool, value)
+            }),
         };
-        drop(steer_fence);
-        self.observe_callback(tool, &recorded_args, result)
+        drop(fence);
+        self.observe_callback(tool, args, result)
     }
 
-    fn observe_callback(
-        &mut self,
+    /// Refuses a call that cannot run, before anybody is asked about it.
+    fn check(&self, tool: &str, args: &Value) -> Served<()> {
+        if canonical_permission_action(tool) == "bash" {
+            if args.get("background").is_some_and(|value| value != false) || args.get("foreground_wait_ms").is_some() {
+                return Err(ToolsError::InvalidArgument("Nested h.bash cannot use background or foreground_wait_ms; omit both options and split longer work into shorter foreground calls".to_owned()));
+            }
+            harness_tools::BashCall::parse(args)?;
+        }
+        let refusal = if is_supported_gateway_tool(tool) {
+            tool_dispatch::switched_off(tool, self.gateway.lock().expect("gateway").features())
+        } else {
+            Some(format!("CAPABILITY_UNSUPPORTED: tool '{tool}' is not supported"))
+        };
+        refusal.map_or(Ok(()), |message| Err(ToolsError::CapabilityUnsupported(message)))
+    }
+
+    /// Returns once the call may run.
+    fn approve(
+        &self,
         tool: &str,
-        recorded_args: &Value,
-        result: std::result::Result<Value, ToolsError>,
-    ) -> std::result::Result<Value, ToolsError> {
-        let signal = gateway_slump_signal(tool, result.as_ref());
-        if let Some(signal) = signal {
+        args: &Value,
+        cancel: Option<&CancelToken>,
+        keeper: Option<&KeeperCallback<'_>>,
+    ) -> Served<()> {
+        let refused = |message: String| Err(ToolsError::PermissionDenied(message));
+        let detached = self.job_execution.as_ref().is_some_and(JobExecution::was_steered);
+        let root = self.workspace_root();
+        let resources = permissions::approval_resources(tool, args, Some(&root));
+        let policy = if detached {
+            self.pinned_policy.as_deref().map_or(ApprovalPolicy::DenyUnapproved, ApprovalPolicy::from)
+        } else {
+            ApprovalPolicy::from(self.policy.lock().expect("policy").as_str())
+        };
+        let gate = if keeper.is_some_and(|keeper| keeper.resuming_approval(tool)) {
+            Gate::Ask
+        } else {
+            policy.gate(is_file_write_tool(tool), || {
+                let names = [tool, canonical_permission_action(tool)];
+                !detached && self.permissions.always_allows(&self.permission_session, &names, &resources)
+            })
+        };
+        match gate {
+            Gate::Allow => return Ok(()),
+            _ if detached => {
+                return refused("PERMISSION_DENIED: a steered job cannot acquire new foreground approval".into());
+            }
+            Gate::Deny => return refused(permissions::denied(tool)),
+            Gate::Ask => (),
+        }
+        let preview = tool_permission_preview(&root, tool, args);
+        // Not a child of the script's token: the message tells which of the two ended the wait.
+        let call_over = CancellationToken::new();
+        let _hook = AbortHook::cancels(cancel, &call_over);
+        let decision = if let Some(keeper) = keeper {
+            let answer = keeper.permission(self, tool, resources, preview, &self.async_cancel, Some(&call_over));
+            self.tokio_handle.block_on(answer)?
+        } else {
+            let (permissions, session) = (&self.permissions, &self.permission_session);
+            let request = permissions.request_permission_details(session, &self.call_id, tool, resources, preview);
+            let Ok((id, answer, deadline)) = request else {
+                return refused("PERMISSION_DENIED: failed to open permission request".to_owned());
+            };
+            let answer = permissions.await_decision(&id, answer, deadline, &self.async_cancel, Some(&call_over));
+            self.tokio_handle.block_on(answer).map_err(|call_over| {
+                ToolsError::Cancelled(if call_over {
+                    "CANCELLED: run_code call timed out or cancelled while awaiting permission".to_owned()
+                } else {
+                    "CANCELLED: tool call cancelled while awaiting permission".to_owned()
+                })
+            })?
+        };
+        if decision == PermissionDecisionKind::Reject {
+            return refused(format!("PERMISSION_DENIED: '{tool}' was not approved"));
+        }
+        Ok(())
+    }
+
+    fn read_many(&self, args: &Value, cancel: Option<&CancelToken>, keeper: Option<&KeeperCallback<'_>>) -> Served {
+        let root = self.workspace_root();
+        let values = match keeper {
+            Some(keeper) => {
+                keeper.scan(self, token(cancel), |token| harness_tools::read_many(&root, args, Some(&token)))?
+            }
+            None => harness_tools::read_many(&root, args, cancel)?,
+        };
+        if self.async_cancel.is_cancelled() {
+            return Err(ToolsError::Cancelled("CANCELLED: read_many".into()));
+        }
+        Ok(values)
+    }
+
+    fn subagent_wait(
+        &mut self,
+        args: &Value,
+        cancel: Option<&CancelToken>,
+        keeper: Option<&KeeperCallback<'_>>,
+    ) -> Served {
+        let runner =
+            self.child_runner.as_ref().ok_or_else(|| ToolsError::PermissionDenied("subagents disabled".into()))?;
+        let mut input = args.clone();
+        input["action"] = json!("wait");
+        let wait = self.async_cancel.child_token();
+        let _hook = AbortHook::cancels(cancel, &wait);
+        let (value, changes) = self
+            .tokio_handle
+            .block_on(runner.child_results(&input, &wait, keeper.map(|keeper| (keeper, &*self))))
+            .map_err(ToolsError::InvalidArgument)?;
+        self.h_summary.child_changes += changes;
+        Ok(value)
+    }
+
+    fn image_gen(&self, args: &Value, cancel: Option<&CancelToken>) -> Served {
+        let root = self.workspace_root();
+        let wait = self.async_cancel.child_token();
+        let _hook = AbortHook::cancels(cancel, &wait);
+        let result = self.tokio_handle.block_on(image_gen::generate(&root, self.chatgpt.as_deref(), args, &wait))?;
+        if let Some(job) = &self.h_summary.receipt_job {
+            job.record_write()?;
+        }
+        Ok(result)
+    }
+
+    fn makefun_deliver(&self, args: &Value, cancel: Option<&CancelToken>) -> Served {
+        let repo = makefun_deliver::repo_arg(args)?;
+        let mut cfg = makefun_deliver::DeliverConfig::production(&repo, crate::provider_catalog::known_secrets());
+        let sid = self.session_id.clone();
+        let repo_for_plan = repo.canonicalize().unwrap_or_else(|_| repo.clone());
+        let repo_for_plan = PathBuf::from(repo_for_plan.to_string_lossy().trim_start_matches(r"\\?\"));
+        let data_root = self.store.root_dir().to_path_buf();
+        let claude_dir = harness_providers::claude_bridge::resolve_claude_config_dir(None);
+        let mcp_server = harness_providers::agy_bridge::default_mcp_server_script().map(|script| {
+            let node = harness_providers::claude_bridge::resolve_node_bin(None);
+            let node = harness_process::path_for_node(&node);
+            let script = harness_process::path_for_node(&script);
+            format!("harness=stdio:{} {}", node.to_string_lossy(), script.to_string_lossy())
+        });
+        cfg.sessions = Some(
+            self.store
+                .read_with(move |c| {
+                    let mut plan = makefun_deliver::plan_sessions(
+                        c,
+                        &data_root,
+                        &sid,
+                        claude_dir.as_deref(),
+                        Some(repo_for_plan.as_path()),
+                    );
+                    plan.mcp_server = mcp_server;
+                    Ok(plan)
+                })
+                .map_err(|e| {
+                    ToolsError::InvalidArgument(format!("makefun_deliver: cannot read session family: {e}"))
+                })?,
+        );
+        let result = makefun_deliver::deliver(args, &cfg, &|| self.is_over(cancel))?;
+        if result.get("session_notice").is_some() {
+            let slug = args["competition"].as_str().unwrap_or("?");
+            let log = result["log"].as_str().unwrap_or("?");
+            makefun_deliver::record_failure(
+                &self.store,
+                &format!("makefun_deliver {slug}: 会话记录检查未通过，详见日志 {log}"),
+            );
+        }
+        Ok(result)
+    }
+
+    /// Runs a tool of the gateway. Shells, checks and searches run outside its lock.
+    fn run_gateway_call(
+        &self,
+        tool: &str,
+        args: &Value,
+        cancel: Option<CancelToken>,
+        keeper: Option<&KeeperCallback<'_>>,
+    ) -> Served<(Value, Vec<harness_types::ToolImage>)> {
+        let receipts = self.h_summary.receipt_job.as_ref();
+        let gateway = || self.gateway.lock().expect("gateway");
+        let value = match (canonical_permission_action(tool), keeper) {
+            ("read" | "grep" | "glob", Some(keeper)) => {
+                return keeper.scan(self, token(cancel.as_ref()), |token| {
+                    gateway().call_tool_with_images(tool, args.clone(), Some(token))
+                });
+            }
+            ("daemon_start", Some(keeper)) => keeper.daemon_start(self, args.clone(), cancel)?,
+            ("bash", _) => {
+                let root = self.workspace_root();
+                let execute = gateway().prepare_bash_call(self.shell_args(args), cancel)?;
+                let mut output = team_receipts::bash(receipts, &root, args, execute)?;
+                gateway().finish_bash(&mut output);
+                serde_json::to_value(output)?
+            }
+            ("grep" | "glob" | "daemon_start" | "daemon_stop" | "daemon_logs", _) => {
+                let execute = gateway().independent_call(tool, args.clone(), cancel);
+                execute()?
+            }
+            ("verify_targets", _) => {
+                let (value, ()) = team_receipts::exact_verify(receipts, &self.workspace_root(), args, || {
+                    let result = match keeper {
+                        Some(keeper) => keeper.verify(self, args, token(cancel.as_ref()))?,
+                        None => ToolGateway::verify_targets_shared(&self.gateway, args, cancel)?,
+                    };
+                    Ok((serde_json::to_value(result)?, ()))
+                })?;
+                value
+            }
+            _ => {
+                let result = gateway().call_tool_with_images(tool, args.clone(), cancel);
+                // Recorded at once: the value of the script and the report at its end lose the order of the calls.
+                if let Some(job) = receipts.filter(|_| wrote(tool, &result)) {
+                    job.record_write()?;
+                }
+                return result;
+            }
+        };
+        Ok((value, Vec::new()))
+    }
+
+    /// A program of the keeper can go on after it was moved to the background, so its shells do not get the usual
+    /// 30 seconds. A timeout that the script names itself stays.
+    fn shell_args(&self, args: &Value) -> Value {
+        let mut args = args.clone();
+        if let Some(timeout_ms) = self.managed_timeout_ms.filter(|_| args["timeout_ms"].is_null()) {
+            if args.is_object() {
+                args["timeout_ms"] = json!(timeout_ms);
+            }
+        }
+        args
+    }
+
+    /// The result as the script sees it.
+    fn project(&self, tool: &str, value: Value) -> Value {
+        let gateway = self.gateway.lock().expect("gateway");
+        let (features, name) = (gateway.features(), canonical_permission_action(tool));
+        if features.compact_edit_ack && is_file_write_tool(tool) {
+            harness_tools::project_file_mutation_ack(tool, &value).into_owned()
+        } else if (features.trace_bundling || features.receipt_facts) && matches!(name, "bash" | "verify_targets") {
+            let root = Some(gateway.workspace_root());
+            harness_tools::project_tool_result_js_additive(tool, &value, features, root).into_owned()
+        } else {
+            value
+        }
+    }
+
+    /// Notes how a call ended, for the gates that watch the progress of the turn.
+    fn observe_callback(&mut self, tool: &str, args: &Value, result: Served) -> Served {
+        if let Some(signal) = gateway_slump_signal(tool, result.as_ref()) {
             self.slump_outcomes.push(Some(signal));
             self.tracked_op_succeeded = false;
         }
-        let val = result?;
-        // h.read 已成功返回，才计入本回合的读取观察。
-        // Count h.read only after it returned successfully.
-        if !self.job_execution.as_ref().is_some_and(|e| e.was_steered()) {
-            self.observations.record_read_tool_call(tool, recorded_args);
+        let value = result?;
+        if !self.job_execution.as_ref().is_some_and(JobExecution::was_steered) {
+            self.observations.record_read_tool_call(tool, args);
         }
-        if is_mutating_tool(tool) {
-            let bash_aborted = matches!(tool, "bash" | "h.bash") && val["status"] != "succeeded";
-            if !bash_aborted && gateway_slump_signal(tool, Ok(&val)).is_none() {
-                self.slump_outcomes.push(None);
-                self.tracked_op_succeeded = true;
-            }
+        let aborted = canonical_permission_action(tool) == "bash" && value["status"] != "succeeded";
+        if is_mutating_tool(tool) && !aborted && gateway_slump_signal(tool, Ok(&value)).is_none() {
+            self.slump_outcomes.push(None);
+            self.tracked_op_succeeded = true;
         }
-        Ok(val)
-    }
-    pub(super) fn finish_keeper_bash(
-        &self,
-        mut output: harness_tools::BashResult,
-        tool: &str,
-    ) -> std::result::Result<Value, ToolsError> {
-        let gateway = self.gateway.lock().unwrap();
-        gateway.finish_bash(&mut output);
-        let value = serde_json::to_value(output)?;
-        let features = gateway.features();
-        Ok(if features.trace_bundling || features.receipt_facts {
-            harness_tools::project_tool_result_js_additive(tool, &value, features, Some(gateway.workspace_root()))
-                .into_owned()
-        } else {
-            value
-        })
+        Ok(value)
     }
 
-    pub(super) fn observe_resumed_bash(
-        &mut self,
-        tool: &str,
-        args: &Value,
-        result: std::result::Result<Value, ToolsError>,
-    ) -> std::result::Result<Value, ToolsError> {
+    pub(super) fn finish_keeper_bash(&self, mut output: harness_tools::BashResult, tool: &str) -> Served {
+        self.gateway.lock().expect("gateway").finish_bash(&mut output);
+        Ok(self.project(tool, serde_json::to_value(output)?))
+    }
+
+    pub(super) fn observe_resumed_bash(&mut self, tool: &str, args: &Value, result: Served) -> Served {
         let result = self.observe_callback(tool, args, result);
         self.h_summary.record_call("bash", &HSummaryTracker::extract_meta("bash", args), result.as_ref());
         result
+    }
+}
+
+fn token(cancel: Option<&CancelToken>) -> &CancelToken {
+    cancel.expect("a call through the keeper has a token")
+}
+
+/// Whether a call has changed files. A patch that failed halfway lists those it had changed by then.
+fn wrote<T>(tool: &str, result: &Served<(Value, T)>) -> bool {
+    let changed = |file: &Value| file["after_blake3"] != file["before_blake3"];
+    match result {
+        Ok((value, _)) if tool == "h.apply_patch" => value.as_array().is_some_and(|files| files.iter().any(changed)),
+        Ok((value, _)) => is_file_write_tool(tool) && changed(value),
+        Err(error) if tool == "h.apply_patch" => error
+            .rejection_detail()
+            .and_then(|detail| detail["applied"].as_array())
+            .is_some_and(|files| !files.is_empty()),
+        Err(_) => false,
     }
 }
