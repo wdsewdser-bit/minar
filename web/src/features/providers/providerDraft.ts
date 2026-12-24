@@ -89,19 +89,22 @@ export function parseModelExtraBody(text: string | undefined): JsonObjectResult 
   return { ok: true, value: v };
 }
 
-/** 编辑已有供应商时，把后端状态转成表单里的三项自定义字段。 */
-export function customDraftFields(p: {
-  discover_models?: boolean;
-  custom_models?: string[];
-  extra_body?: Record<string, unknown>;
-  model_extra_body?: Record<string, unknown>;
-}) {
+const jsonText = (value: Record<string, unknown> | undefined) =>
+  value && Object.keys(value).length ? JSON.stringify(value, null, 2) : "";
+
+/** The form of a provider that exists. The key itself never comes back from the server. */
+export function savedProviderDraft(p: ProviderStatus): ProviderDraft {
   return {
+    id: p.provider_id,
+    url: p.base_url,
+    keyEnv: p.api_key_env,
+    keyMode: p.key_source ?? (p.api_key_env ? "env" : "direct"),
+    keepKey: !p.api_key_env && p.key_set,
+    kind: p.kind,
     discoverModels: p.discover_models !== false,
     customModels: [...(p.custom_models ?? [])],
-    extraBodyText: p.extra_body && Object.keys(p.extra_body).length ? JSON.stringify(p.extra_body, null, 2) : "",
-    modelExtraText:
-      p.model_extra_body && Object.keys(p.model_extra_body).length ? JSON.stringify(p.model_extra_body, null, 2) : "",
+    extraBodyText: jsonText(p.extra_body),
+    modelExtraText: jsonText(p.model_extra_body),
   };
 }
 
@@ -168,6 +171,9 @@ export const KIND_OPTIONS = [
   { value: "deepseek", label: "DeepSeek" },
   { value: "anthropic", label: "Anthropic" },
 ];
+
+/** A provider this program calls itself, with an address and a key from the user. */
+export const isNativeApi = (kind: string) => KIND_OPTIONS.some((option) => option.value === kind);
 
 /** 保存时只回传自动拉取的模型；手动模型单独保存，避免删除后残留 / Send only discovered models; manual ones travel separately. */
 export function discoveredModels(p: ProviderStatus | undefined): string[] {
