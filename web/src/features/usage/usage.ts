@@ -118,7 +118,7 @@ export interface PromptCacheState {
 
 export interface ResolvePromptCacheInput {
   turnRunning: boolean;
-  /** Decayed server remaining ms (from usage.get cache_ttl_remaining_ms / cache_remaining_ms), or null if unknown. */
+  /** What is left now: cache_ttl_remaining_ms of usage.get minus the time since that answer; null when unknown. */
   serverRemainingMs: number | null;
   serverCacheStatus?: string | null;
   serverLastActivityMs?: number | null;
