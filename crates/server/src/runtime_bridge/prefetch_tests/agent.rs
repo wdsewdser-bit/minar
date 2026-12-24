@@ -154,7 +154,7 @@ async fn prefetch_agent_mode_invokes_readonly_low_subagent_and_extracts_outcome_
     }).unwrap();
 
     // Verify subagent request only exposed readonly tools (including restricted run_code) and tier=low.
-    let sub_reqs = f.model.requests.lock().unwrap();
+    let sub_reqs = f.model.requests.lock().unwrap().clone();
     assert_eq!(sub_reqs.len(), 2);
     assert_eq!(sub_reqs[0].tier, Tier::Low);
     let tool_names: Vec<&str> =

@@ -140,7 +140,7 @@ async fn ultra_dispatch_snapshots_actual_route_and_resume_never_reapplies_defaul
     let low = json!(["low", "tiered", "model-low", "off"]).to_string();
     let med = json!(["med", "tiered", "model-med", "medium"]).to_string();
     let high = json!(["high", "tiered", "model-high", "high"]).to_string();
-    assert_eq!(snapshots(&first), [low.clone()]);
+    assert_eq!(snapshots(&first), [low.as_str()]);
     // A mutable child-session selector isn't the historical job's actual selector.
     let mutable = first.clone();
     f.service.store.write_with(move |tx,_| {
@@ -193,7 +193,7 @@ async fn ultra_dispatch_snapshots_actual_route_and_resume_never_reapplies_defaul
         admit("explicit", json!({"kind":"one_shot","tier":"med","task":"Explicit override"})).await,
     )
     .await;
-    assert_eq!(snapshots(&next), [high.clone()]);
+    assert_eq!(snapshots(&next), [high.as_str()]);
     assert_eq!(snapshots(&explicit), [med]);
     let review =
         completed(&f, &sid, admit("old-lens", json!({"perspective":"correctness","task":"Review fixture"})).await)

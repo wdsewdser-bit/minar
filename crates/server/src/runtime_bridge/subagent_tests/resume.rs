@@ -8,105 +8,25 @@ async fn subagent_resume_claude_native_restart_and_legacy_fallback() {
     let ws = f._dir.path().join("data/workspaces/isolated");
     std::fs::create_dir_all(&ws).unwrap();
 
-    let script = f._dir.path().join("claude-resume-mock.mjs");
-    std::fs::write(&script, r#"
-import readline from 'node:readline';
-const emit = (x) => console.log(JSON.stringify(x));
-let initSessionId = null;
-readline.createInterface({ input: process.stdin }).on('line', async (line) => {
-  const r = JSON.parse(line), p = r.params ?? {};
-  if (r.op === 'initialize') {
-    initSessionId = p.session_id ?? null;
-    emit({ type: 'response', id: r.id, ok: true, result: { state: 'Idle', selfcheck: { sdk: { available: true, resume_session_at_supported: true }, cli: { available: false }, preferred_transport: 'sdk', warnings: [] } } });
-    return;
-  }
-  emit({ type: 'response', id: r.id, ok: true, result: { accepted: true } });
-  if (r.op !== 'send_turn') return;
-  const env = Object.values(p.mcp_servers)[0].env;
+    let (bridge1, sid) = scripted_claude_bridge(
+        &f,
+        r#"
+async function turn(p, env) {
   const prompt = String(p.prompt ?? '');
   if (p.model === 'claude-low') {
-    let args;
-    const m = prompt.match(/^RESUME:([^:]+):(.*)$/);
-    if (m) {
-      args = { resume: m[1], background: false, brief: m[2] };
-    } else {
-      args = { background: false, brief: 'INITIAL_CLAUDE_BRIEF', context: 'fresh', tier: 'med', allow_write: false, trigger_reason: '初轮只读排查' };
-    }
-    const res = await fetch(env.HARNESS_MCP_ENDPOINT, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Harness-Mcp-Token': env.HARNESS_MCP_TOKEN },
-      body: JSON.stringify({ call_id: 'call-' + Math.random(), tool: 'subagent', arguments: args }),
-    });
-    const out = await res.json();
-    emit({ type: 'event', event: 'stream_message', data: { type: 'assistant', session_id: 'p-sess', uuid: 'p-1', message: { content: [{ type: 'text', text: out.output }] } } });
-    emit({ type: 'event', event: 'turn_completed', data: { session_id: 'p-sess', is_error: false } });
-    emit({ type: 'event', event: 'state_changed', data: { to: 'Idle' } });
+    const resume = prompt.match(/^RESUME:([^:]+):(.*)$/);
+    const args = resume
+      ? { resume: resume[1], background: false, brief: resume[2] }
+      : { background: false, brief: 'INITIAL_CLAUDE_BRIEF', context: 'fresh', tier: 'med', allow_write: false, trigger_reason: '初轮只读排查' };
+    const out = await call(env, 'subagent', args, 'call-' + Math.random());
+    reply('p-sess', 'p-1', out.output);
   } else {
-    const csid = initSessionId ?? 'claude-native-123';
-    const reply = JSON.stringify({ initSessionId, prompt, model: p.model });
-    emit({ type: 'event', event: 'stream_message', data: { type: 'assistant', session_id: csid, uuid: 'c-1', message: { content: [{ type: 'text', text: reply }] } } });
-    emit({ type: 'event', event: 'turn_completed', data: { session_id: csid, is_error: false } });
-    emit({ type: 'event', event: 'state_changed', data: { to: 'Idle' } });
+    reply(resumed ?? 'claude-native-123', 'c-1', JSON.stringify({ initSessionId: resumed, prompt, model: p.model }));
   }
-});
-"#).unwrap();
-
-    let register_cb = |service: &RuntimeService, script_path: PathBuf| {
-        let bridge = Arc::new(ClaudeBridge::new(ClaudeBridgeConfig {
-            bridge_script: Some(script_path),
-            auto_strip_tail_on_idle: false,
-            ..Default::default()
-        }));
-        service.registry.set_claude_bridge(bridge.clone());
-        service.registry.register(ProviderEntry {
-            id: "cb".into(),
-            kind: "claude-bridge".into(),
-            base_url: "cli://cb".into(),
-            models: vec!["claude-low".into(), "claude-med".into()],
-            has_key: true,
-            provider: None,
-        });
-        bridge
-    };
-
-    let bridge1 = register_cb(&f.service, script.clone());
-    bridge1.startup_self_check().await;
-    for (tier_s, model, thinking) in
-        [("low", "claude-low", ThinkingLevel::Off), ("med", "claude-med", ThinkingLevel::Medium)]
-    {
-        f.service
-            .tier_set(
-                &f.admin,
-                command(
-                    &format!("res-tier-{tier_s}"),
-                    json!({
-                        "scope": "machine",
-                        "tier": tier_s,
-                        "primary": { "provider_id": "cb", "model_id": model, "default_thinking": thinking }
-                    }),
-                ),
-            )
-            .await
-            .unwrap();
-    }
-    let sid = f
-        .service
-        .session_create(
-            &f.admin,
-            command(
-                "res-create",
-                json!({
-                    "workspace_id": "isolated",
-                    "baseline_tier": "low",
-                    "policy_id": "auto_approve",
-                    "features_override": {"enable_rationale": false, "enable_prefetch": false}
-                }),
-            ),
-        )
-        .unwrap()["session_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+}
+"#,
+    )
+    .await;
 
     // Turn 1: create initial Claude subagent
     f.service
@@ -138,8 +58,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
         f.service.default_bindings.lock().unwrap().clone(),
     )
     .unwrap();
-    let bridge2 = register_cb(&service2, script.clone());
-    bridge2.startup_self_check().await;
+    let bridge2 = connect_claude_bridge(&service2, &f).await;
 
     // Also alter med tier binding before resume to prove resume inherits original child model!
     service2
