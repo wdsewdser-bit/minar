@@ -10,15 +10,15 @@ use std::task::Context;
 
 use futures_core::Stream;
 use harness_providers::claude_bridge::{
-    compute_claude_project_slug, default_claude_bridge_script, normalize_claude_model,
-    resolve_claude_transcript_path, resolve_node_bin, restore_mcp_tool_name,
-    thinking_level_to_bridge_params, ClaudeBridge, ClaudeBridgeConfig, ClaudeBridgeRunner,
-    ClaudeMcpSessionEnv, ClaudeStreamParser, ClaudeTurnOptions, SpawnedClaudeBridge, SystemClaudeBridgeRunner,
+    compute_claude_project_slug, default_claude_bridge_script, normalize_claude_model, resolve_claude_transcript_path,
+    resolve_node_bin, restore_mcp_tool_name, thinking_level_to_bridge_params, ClaudeBridge, ClaudeBridgeConfig,
+    ClaudeBridgeRunner, ClaudeMcpSessionEnv, ClaudeStreamParser, ClaudeTurnOptions, SpawnedClaudeBridge,
+    SystemClaudeBridgeRunner,
 };
 use harness_providers::{BackendControl, SessionBackendFactory};
 use harness_types::{
-    BackendCommand, BackendEvent, CheckpointId, ModelEvent, OpenSession, ProviderError,
-    ProviderId, SessionId, SquashStrategy, ThinkingLevel,
+    BackendCommand, BackendEvent, CheckpointId, ModelEvent, OpenSession, ProviderError, ProviderId, SessionId,
+    SquashStrategy, ThinkingLevel,
 };
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -26,10 +26,17 @@ use tokio_util::sync::CancellationToken;
 
 #[test]
 fn selfcheck_false_without_upstream_warnings_still_explains_degradation() {
-    let report=harness_providers::claude_bridge::parse_selfcheck_from_init_result(&json!({"selfcheck":{"sdk":{"available":true,"resume_session_at_supported":false},"cli":{"available":false},"preferred_transport":"sdk","rewind_available":false,"can_tail_strip_thinking":false,"warnings":[]}}),true);
-    assert!(report.available);assert!(!report.rewind_available);
-    assert!(report.warnings.iter().any(|w|w.code=="REWIND_UNAVAILABLE_DEGRADED"&&w.message.contains("仍可正常对话")));
-    assert!(report.warnings.iter().any(|w|w.code=="TAIL_STRIP_UNAVAILABLE_DEGRADED"));
+    let report = harness_providers::claude_bridge::parse_selfcheck_from_init_result(
+        &json!({"selfcheck":{"sdk":{"available":true,"resume_session_at_supported":false},"cli":{"available":false},"preferred_transport":"sdk","rewind_available":false,"can_tail_strip_thinking":false,"warnings":[]}}),
+        true,
+    );
+    assert!(report.available);
+    assert!(!report.rewind_available);
+    assert!(report
+        .warnings
+        .iter()
+        .any(|w| w.code == "REWIND_UNAVAILABLE_DEGRADED" && w.message.contains("仍可正常对话")));
+    assert!(report.warnings.iter().any(|w| w.code == "TAIL_STRIP_UNAVAILABLE_DEGRADED"));
 }
 
 struct TempDir {
@@ -40,11 +47,7 @@ impl TempDir {
     fn new(prefix: &str) -> Self {
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "harness_claude_test_{prefix}_{}_{}",
-            std::process::id(),
-            id
-        ));
+        let path = std::env::temp_dir().join(format!("harness_claude_test_{prefix}_{}_{}", std::process::id(), id));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("create temp dir");
         Self { path }
@@ -58,9 +61,7 @@ impl Drop for TempDir {
 }
 
 fn fixture_path(rel: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../bridge/claude/fixtures")
-        .join(rel)
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bridge/claude/fixtures").join(rel)
 }
 
 fn read_fixture(rel: &str) -> String {
@@ -166,10 +167,7 @@ impl ClaudeBridgeRunner for MockClaudeBridgeRunner {
     ) -> Result<SpawnedClaudeBridge, ProviderError> {
         self.spawn_env.lock().unwrap().push(env_vars.to_vec());
         if let Some(ref err) = self.fail_spawn {
-            return Err(ProviderError::Transport {
-                message: err.clone(),
-                retryable: false,
-            });
+            return Err(ProviderError::Transport { message: err.clone(), retryable: false });
         }
         let (in_tx, mut in_rx) = mpsc::unbounded_channel::<String>();
         let (out_tx, out_rx) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -180,7 +178,10 @@ impl ClaudeBridgeRunner for MockClaudeBridgeRunner {
 
         let out_tx_clone = out_tx.clone();
         let emit = move |v: Value| {
-            if v.is_null() { let _ = out_tx_clone.send(Vec::new()); return; }
+            if v.is_null() {
+                let _ = out_tx_clone.send(Vec::new());
+                return;
+            }
             let mut s = serde_json::to_string(&v).unwrap();
             s.push('\n');
             let _ = out_tx_clone.send(s.into_bytes());
@@ -204,11 +205,7 @@ impl ClaudeBridgeRunner for MockClaudeBridgeRunner {
         let out_tx_kill = out_tx;
         Ok(SpawnedClaudeBridge {
             stdin: Box::new(ChannelWriter { tx: in_tx, buf: String::new() }),
-            stdout: Box::new(ChannelReader {
-                rx: out_rx,
-                cur: Vec::new(),
-                pos: 0,
-            }),
+            stdout: Box::new(ChannelReader { rx: out_rx, cur: Vec::new(), pos: 0 }),
             kill: Arc::new(move || {
                 kill_flag.store(true, Ordering::Release);
                 let _ = out_tx_kill.send(Vec::new());
@@ -225,11 +222,14 @@ async fn switching_claude_sdk_labels_changes_selfcheck_spawn_env() {
             "preferred_transport":"sdk","selfcheck":{"sdk":{"available":true,"resume_session_at_supported":true}}
         }}));
     })));
-    let bridge = ClaudeBridge::with_runner(ClaudeBridgeConfig {
-        bridge_script: Some(PathBuf::from("fake_main.mjs")),
-        extra_env: vec![("CLAUDE_CODE_ENTRYPOINT".into(), "existing".into())],
-        ..Default::default()
-    }, runner.clone());
+    let bridge = ClaudeBridge::with_runner(
+        ClaudeBridgeConfig {
+            bridge_script: Some(PathBuf::from("fake_main.mjs")),
+            extra_env: vec![("CLAUDE_CODE_ENTRYPOINT".into(), "existing".into())],
+            ..Default::default()
+        },
+        runner.clone(),
+    );
     assert_eq!(bridge.channel(), ClaudeChannel::Sdk);
     assert!(bridge.startup_self_check().await.available);
     bridge.set_channel(ClaudeChannel::SdkHarness);
@@ -238,10 +238,10 @@ async fn switching_claude_sdk_labels_changes_selfcheck_spawn_env() {
     bridge.set_channel(ClaudeChannel::Sdk);
     assert!(bridge.startup_self_check().await.available);
     let envs = runner.spawn_env.lock().unwrap();
-    let value = |i: usize, key: &str| envs[i].iter().find(|(k,_)| k == key).unwrap().1.as_str();
-    assert_eq!((value(0,"HARNESS_CLAUDE_CHANNEL"),value(0,"CLAUDE_CODE_ENTRYPOINT")), ("sdk","existing"));
-    assert_eq!((value(1,"HARNESS_CLAUDE_CHANNEL"),value(1,"CLAUDE_CODE_ENTRYPOINT")), ("sdk_harness","harness"));
-    assert_eq!(value(2,"CLAUDE_CODE_ENTRYPOINT"), "existing");
+    let value = |i: usize, key: &str| envs[i].iter().find(|(k, _)| k == key).unwrap().1.as_str();
+    assert_eq!((value(0, "HARNESS_CLAUDE_CHANNEL"), value(0, "CLAUDE_CODE_ENTRYPOINT")), ("sdk", "existing"));
+    assert_eq!((value(1, "HARNESS_CLAUDE_CHANNEL"), value(1, "CLAUDE_CODE_ENTRYPOINT")), ("sdk_harness", "harness"));
+    assert_eq!(value(2, "CLAUDE_CODE_ENTRYPOINT"), "existing");
 }
 
 #[tokio::test]
@@ -255,24 +255,58 @@ async fn interactive_channel_does_not_resume_an_sdk_native_reference() {
             }})),
             Some("send_turn") => {
                 emit(json!({"type":"response","id":id,"ok":true,"result":{"accepted":true}}));
-                emit(json!({"type":"event","event":"turn_completed","data":{"session_id":"old-sdk-reference","is_error":false}}));
+                emit(
+                    json!({"type":"event","event":"turn_completed","data":{"session_id":"old-sdk-reference","is_error":false}}),
+                );
                 emit(json!({"type":"event","event":"state_changed","data":{"from":"Draining","to":"Idle"}}));
             }
             _ => emit(json!({"type":"response","id":id,"ok":true,"result":{}})),
         }
     })));
-    let bridge = ClaudeBridge::with_runner(ClaudeBridgeConfig {
-        bridge_script: Some(PathBuf::from("fake_main.mjs")), auto_strip_tail_on_idle: false, ..Default::default()
-    }, runner.clone());
-    let mut first = bridge.run_turn("session","first","claude-haiku-5-5",".",vec![],"hello",None,ThinkingLevel::Low,CancellationToken::new()).await.unwrap();
+    let bridge = ClaudeBridge::with_runner(
+        ClaudeBridgeConfig {
+            bridge_script: Some(PathBuf::from("fake_main.mjs")),
+            auto_strip_tail_on_idle: false,
+            ..Default::default()
+        },
+        runner.clone(),
+    );
+    let mut first = bridge
+        .run_turn(
+            "session",
+            "first",
+            "claude-haiku-5-5",
+            ".",
+            vec![],
+            "hello",
+            None,
+            ThinkingLevel::Low,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
     while let Some(frame) = std::future::poll_fn(|cx| first.as_mut().poll_next(cx)).await {
         assert!(frame.is_ok(), "unexpected fake stream error: {frame:?}");
     }
     assert_eq!(bridge.claude_session_id("session").as_deref(), Some("old-sdk-reference"));
     bridge.set_channel(ClaudeChannel::InteractiveCli);
-    let second = bridge.run_turn("session","second","claude-haiku-5-5",".",vec![],"hello",None,ThinkingLevel::Low,CancellationToken::new()).await;
-    assert!(matches!(second, Err(ProviderError::CapabilityUnsupported{capability}) if capability.contains("另一 Claude 配置目录")));
-    assert_eq!(runner.spawn_env.lock().unwrap().len(),1);
+    let second = bridge
+        .run_turn(
+            "session",
+            "second",
+            "claude-haiku-5-5",
+            ".",
+            vec![],
+            "hello",
+            None,
+            ThinkingLevel::Low,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(
+        matches!(second, Err(ProviderError::CapabilityUnsupported{capability}) if capability.contains("另一 Claude 配置目录"))
+    );
+    assert_eq!(runner.spawn_env.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -296,10 +330,28 @@ async fn usage_refresh_runs_in_background_and_is_single_flight() {
             _ => emit(json!({"type":"response","id":id,"ok":true,"result":{}})),
         }
     })));
-    let bridge = Arc::new(ClaudeBridge::with_runner(ClaudeBridgeConfig {
-        bridge_script: Some(PathBuf::from("fake_main.mjs")), auto_strip_tail_on_idle: false, ..Default::default()
-    }, runner.clone()));
-    let mut turn = bridge.run_turn("session","first","claude-haiku-5-5",".",vec![],"hello",None,ThinkingLevel::Low,CancellationToken::new()).await.unwrap();
+    let bridge = Arc::new(ClaudeBridge::with_runner(
+        ClaudeBridgeConfig {
+            bridge_script: Some(PathBuf::from("fake_main.mjs")),
+            auto_strip_tail_on_idle: false,
+            ..Default::default()
+        },
+        runner.clone(),
+    ));
+    let mut turn = bridge
+        .run_turn(
+            "session",
+            "first",
+            "claude-haiku-5-5",
+            ".",
+            vec![],
+            "hello",
+            None,
+            ThinkingLevel::Low,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
     while let Some(frame) = std::future::poll_fn(|cx| turn.as_mut().poll_next(cx)).await {
         assert!(frame.is_ok(), "unexpected fake stream error: {frame:?}");
     }
@@ -314,24 +366,36 @@ async fn usage_refresh_runs_in_background_and_is_single_flight() {
     assert_eq!(bridge.cached_usage()["stale"], false);
     assert!(started.elapsed() < std::time::Duration::from_millis(200), "{:?}", started.elapsed());
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        while usage_calls() == 0 { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
-    }).await.expect("background refresh reaches the bridge");
+        while usage_calls() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("background refresh reaches the bridge");
     bridge.request_usage_refresh();
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert_eq!(usage_calls(), 1, "an in-flight refresh must absorb later requests");
 
     // 超时后标记过期并保留旧读数，下一次触发才会再问桥接 / After the timeout the reading is kept but stale, and the next kick asks again.
     tokio::time::timeout(std::time::Duration::from_secs(4), async {
-        while bridge.cached_usage()["stale"] != true { tokio::time::sleep(std::time::Duration::from_millis(20)).await; }
-    }).await.expect("timed-out refresh marks the cache stale");
+        while bridge.cached_usage()["stale"] != true {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("timed-out refresh marks the cache stale");
     assert_eq!(bridge.cached_usage()["windows"][0]["used_percent"], 35.0);
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
         loop {
             bridge.request_usage_refresh();
-            if usage_calls() == 2 { break; }
+            if usage_calls() == 2 {
+                break;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-    }).await.expect("a finished refresh releases the single-flight slot");
+    })
+    .await
+    .expect("a finished refresh releases the single-flight slot");
 }
 
 #[test]
@@ -346,17 +410,22 @@ fn parses_sanitized_fixtures_including_tools_thinking_usage_and_safe_anchors() {
     assert_eq!(p1.claude_session_id(), Some("3f51934c-30cf-4a74-bff0-5a820b22a3b7"));
     assert_eq!(p1.safe_rewind_anchor(), Some("a3fcc5b7-eae5-469f-ae82-56d7307eb297"));
     assert!(evs1.iter().any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::TextDelta { text })) if text == "OK")));
-    let u1 = evs1.iter().find_map(|e| match e {
-        Ok(BackendEvent::Model(ModelEvent::Usage { usage })) => Some(usage.clone()),
-        _ => None,
-    }).expect("usage in 07-rw-t1");
+    let u1 = evs1
+        .iter()
+        .find_map(|e| match e {
+            Ok(BackendEvent::Model(ModelEvent::Usage { usage })) => Some(usage.clone()),
+            _ => None,
+        })
+        .expect("usage in 07-rw-t1");
     assert_eq!(u1.input_tokens, 2);
     assert_eq!(u1.output_tokens, 4);
     assert_eq!(u1.cache_write_tokens, 7830);
     assert!(u1.cache_write_known);
     assert_eq!(u1.cache_write_1h_tokens, Some(7830));
     assert_eq!(u1.quota_bucket_id.as_ref().map(|q| q.as_str()), Some("claude:weekly"));
-    assert!(evs1.iter().any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::Finished { finish_reason, .. })) if finish_reason == "stop")));
+    assert!(evs1.iter().any(
+        |e| matches!(e, Ok(BackendEvent::Model(ModelEvent::Finished { finish_reason, .. })) if finish_reason == "stop")
+    ));
 
     // 2. Tool use/result boundary fixture (12-tt-t1-tool.jsonl)
     // Ensure open tool_use UUID (cd29dc0a-...) is NOT captured as safe_rewind_anchor!
@@ -366,14 +435,19 @@ fn parses_sanitized_fixtures_including_tools_thinking_usage_and_safe_anchors() {
     for line in tt1.lines() {
         evs2.extend(p2.feed_line(line));
     }
-    assert!(!evs2.iter().any(|e| matches!(
-        e,
-        Ok(BackendEvent::CheckpointCaptured { backend_checkpoint_ref })
-        if backend_checkpoint_ref == "cd29dc0a-56cc-406c-82e8-bb2158e2443b"
-    )), "unclosed tool_use assistant UUID must NEVER become a safe rewind anchor");
+    assert!(
+        !evs2.iter().any(|e| matches!(
+            e,
+            Ok(BackendEvent::CheckpointCaptured { backend_checkpoint_ref })
+            if backend_checkpoint_ref == "cd29dc0a-56cc-406c-82e8-bb2158e2443b"
+        )),
+        "unclosed tool_use assistant UUID must NEVER become a safe rewind anchor"
+    );
     assert_eq!(p2.safe_rewind_anchor(), Some("794f9bef-3486-4eed-be38-fc153b679671"));
     assert!(evs2.iter().any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::ToolCall { .. })))));
-    assert!(evs2.iter().any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::NativeItemCaptured { item })) if item.kind == "thinking")));
+    assert!(evs2.iter().any(
+        |e| matches!(e, Ok(BackendEvent::Model(ModelEvent::NativeItemCaptured { item })) if item.kind == "thinking")
+    ));
 
     // 3. Thinking fixture (01-think-t1.jsonl)
     let th1 = read_fixture("sanitized/01-think-t1.jsonl");
@@ -382,7 +456,9 @@ fn parses_sanitized_fixtures_including_tools_thinking_usage_and_safe_anchors() {
     for line in th1.lines() {
         evs3.extend(p3.feed_line(line));
     }
-    assert!(evs3.iter().any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::NativeItemCaptured { item })) if item.kind == "thinking")));
+    assert!(evs3.iter().any(
+        |e| matches!(e, Ok(BackendEvent::Model(ModelEvent::NativeItemCaptured { item })) if item.kind == "thinking")
+    ));
     assert_eq!(p3.safe_rewind_anchor(), Some("b28931f9-ead2-4b96-8d12-f3484aa99100"));
 }
 
@@ -451,8 +527,12 @@ async fn selfcheck_degradation_is_explicit_and_rejects_rewind_with_reason() {
                 }));
             }
             "send_turn" => {
-                emit(json!({ "type": "response", "id": id, "ok": true, "result": { "accepted": true, "turn_id": "t1" } }));
-                emit(json!({ "type": "event", "event": "state_changed", "data": { "from": "Idle", "to": "Requesting" } }));
+                emit(
+                    json!({ "type": "response", "id": id, "ok": true, "result": { "accepted": true, "turn_id": "t1" } }),
+                );
+                emit(
+                    json!({ "type": "event", "event": "state_changed", "data": { "from": "Idle", "to": "Requesting" } }),
+                );
                 emit(json!({ "type": "event", "event": "stream_message", "data": {
                     "type": "assistant", "session_id": "cs-deg", "uuid": "u-deg-1",
                     "message": { "role": "assistant", "content": [{ "type": "text", "text": "hello" }] }
@@ -461,7 +541,9 @@ async fn selfcheck_degradation_is_explicit_and_rejects_rewind_with_reason() {
                     "session_id": "cs-deg", "safe_rewind_anchor": "u-deg-1", "is_error": false,
                     "usage": { "resultUsage": { "input": 5, "cache_read": 0, "cache_write": 100, "output": 2 } }
                 }}));
-                emit(json!({ "type": "event", "event": "state_changed", "data": { "from": "Draining", "to": "Idle" } }));
+                emit(
+                    json!({ "type": "event", "event": "state_changed", "data": { "from": "Draining", "to": "Idle" } }),
+                );
             }
             "shutdown" => {
                 emit(json!({ "type": "response", "id": id, "ok": true, "result": { "state": "Closed" } }));
@@ -471,25 +553,37 @@ async fn selfcheck_degradation_is_explicit_and_rejects_rewind_with_reason() {
     })));
 
     let bridge_deg = ClaudeBridge::with_runner(cfg, runner_no_rewind);
-    let opened = bridge_deg.open(OpenSession {
-        session_id: SessionId::new("s-deg"),
-        provider_id: ProviderId::new("claude-bridge"),
-        model_id: "haiku".to_owned(),
-        thinking: ThinkingLevel::Medium,
-        workspace_root: std::env::temp_dir().to_string_lossy().into_owned(),
-        system_layers: vec!["sys".to_owned()],
-        tools_schema: json!([]),
-        resume_checkpoint_ref: None,
-    }).await.expect("open degraded bridge succeeds with rewind_available=false");
+    let opened = bridge_deg
+        .open(OpenSession {
+            session_id: SessionId::new("s-deg"),
+            provider_id: ProviderId::new("claude-bridge"),
+            model_id: "haiku".to_owned(),
+            thinking: ThinkingLevel::Medium,
+            workspace_root: std::env::temp_dir().to_string_lossy().into_owned(),
+            system_layers: vec!["sys".to_owned()],
+            tools_schema: json!([]),
+            resume_checkpoint_ref: None,
+        })
+        .await
+        .expect("open degraded bridge succeeds with rewind_available=false");
     assert_eq!(opened.capabilities.squash_strategy, SquashStrategy::ResumeSessionAt);
     assert!(!opened.capabilities.rewind_available);
     assert!(!bridge_deg.capabilities().rewind_available);
 
-    let mut stream = bridge_deg.run_turn(
-        "s-deg", "r-1", "haiku",
-        std::env::temp_dir().to_string_lossy().into_owned(),
-        vec!["sys".to_owned()], "hi", None, ThinkingLevel::Low, CancellationToken::new(),
-    ).await.expect("turn succeeds in degraded mode");
+    let mut stream = bridge_deg
+        .run_turn(
+            "s-deg",
+            "r-1",
+            "haiku",
+            std::env::temp_dir().to_string_lossy().into_owned(),
+            vec!["sys".to_owned()],
+            "hi",
+            None,
+            ThinkingLevel::Low,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("turn succeeds in degraded mode");
     let mut warnings = Vec::new();
     while let Some(item) = next_item(&mut stream).await {
         if let Ok(BackendEvent::Warning { message }) = item {
@@ -498,11 +592,14 @@ async fn selfcheck_degradation_is_explicit_and_rejects_rewind_with_reason() {
     }
     assert!(warnings.iter().any(|w| w.contains("REWIND_UNAVAILABLE_DEGRADED")));
 
-    let rewind_err = bridge_deg.command(BackendCommand::RewindTo {
-        checkpoint_id: CheckpointId::new("cp-1"),
-        backend_checkpoint_ref: Some("u-deg-1".to_owned()),
-        system_squash: "summary".to_owned(),
-    }).await.expect_err("rewind must explicitly fail when degraded");
+    let rewind_err = bridge_deg
+        .command(BackendCommand::RewindTo {
+            checkpoint_id: CheckpointId::new("cp-1"),
+            backend_checkpoint_ref: Some("u-deg-1".to_owned()),
+            system_squash: "summary".to_owned(),
+        })
+        .await
+        .expect_err("rewind must explicitly fail when degraded");
     assert!(matches!(rewind_err, ProviderError::CapabilityUnsupported { .. }));
 }
 
@@ -546,8 +643,12 @@ async fn cross_turn_continuation_rewind_to_and_idle_tail_strip_with_cache_degrad
                 let n = turn_no_cb.fetch_add(1, Ordering::SeqCst) + 1;
                 let anchor = format!("uuid-turn-{n}");
                 let csid = if req["params"]["prompt"] == "other session" { "cs-live-2" } else { "cs-live-1" };
-                emit(json!({ "type": "response", "id": id, "ok": true, "result": { "accepted": true, "turn_id": format!("t-{n}") } }));
-                emit(json!({ "type": "event", "event": "state_changed", "data": { "from": "Idle", "to": "Requesting" } }));
+                emit(
+                    json!({ "type": "response", "id": id, "ok": true, "result": { "accepted": true, "turn_id": format!("t-{n}") } }),
+                );
+                emit(
+                    json!({ "type": "event", "event": "state_changed", "data": { "from": "Idle", "to": "Requesting" } }),
+                );
                 emit(json!({ "type": "event", "event": "stream_message", "data": {
                     "type": "assistant", "session_id": csid, "uuid": anchor,
                     "message": { "role": "assistant", "content": [{ "type": "text", "text": format!("reply-{n}") }] }
@@ -574,7 +675,9 @@ async fn cross_turn_continuation_rewind_to_and_idle_tail_strip_with_cache_degrad
                     "cache_check": cache_check, "tail_strip_guard": guard,
                     "usage": { "resultUsage": { "input": 4, "cache_read": 9000, "cache_write": 600, "output": 5 } }
                 }}));
-                emit(json!({ "type": "event", "event": "state_changed", "data": { "from": "Draining", "to": "Idle" } }));
+                emit(
+                    json!({ "type": "event", "event": "state_changed", "data": { "from": "Draining", "to": "Idle" } }),
+                );
             }
             "strip_tail" => {
                 emit(json!({
@@ -598,11 +701,20 @@ async fn cross_turn_continuation_rewind_to_and_idle_tail_strip_with_cache_degrad
     let bridge = ClaudeBridge::with_runner(cfg, Arc::clone(&runner) as Arc<dyn ClaudeBridgeRunner>);
 
     // Turn 1
-    let mut s1 = bridge.run_turn(
-        "sess-1", "run-1", "haiku",
-        ws_dir.to_string_lossy().into_owned(),
-        vec!["sys".to_owned()], "remember ORANGE", None, ThinkingLevel::Medium, CancellationToken::new(),
-    ).await.unwrap();
+    let mut s1 = bridge
+        .run_turn(
+            "sess-1",
+            "run-1",
+            "haiku",
+            ws_dir.to_string_lossy().into_owned(),
+            vec!["sys".to_owned()],
+            "remember ORANGE",
+            None,
+            ThinkingLevel::Medium,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
     let mut events1 = Vec::new();
     while let Some(item) = next_item(&mut s1).await {
         events1.push(item.unwrap());
@@ -611,11 +723,20 @@ async fn cross_turn_continuation_rewind_to_and_idle_tail_strip_with_cache_degrad
     assert_eq!(bridge.session_safe_rewind_anchor("sess-1").as_deref(), Some("uuid-turn-1"));
 
     // Turn 2: cross-turn continuation must send session_id="cs-live-1"
-    let mut s2 = bridge.run_turn(
-        "sess-1", "run-2", "haiku",
-        ws_dir.to_string_lossy().into_owned(),
-        vec!["sys".to_owned()], "remember NOISE", None, ThinkingLevel::Medium, CancellationToken::new(),
-    ).await.unwrap();
+    let mut s2 = bridge
+        .run_turn(
+            "sess-1",
+            "run-2",
+            "haiku",
+            ws_dir.to_string_lossy().into_owned(),
+            vec!["sys".to_owned()],
+            "remember NOISE",
+            None,
+            ThinkingLevel::Medium,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
     while let Some(item) = next_item(&mut s2).await {
         item.unwrap();
     }
@@ -629,21 +750,31 @@ async fn cross_turn_continuation_rewind_to_and_idle_tail_strip_with_cache_degrad
     assert_eq!(bridge.validate_rewind("sess-1", "uuid-turn-1").unwrap(), "uuid-turn-1");
 
     // Schedule valid RewindTo Turn 1 anchor via BackendControl
-    let ack = bridge.command(BackendCommand::RewindTo {
-        checkpoint_id: CheckpointId::new("cp-1"),
-        backend_checkpoint_ref: Some("uuid-turn-1".to_owned()),
-        system_squash: "Turn1 summary".to_owned(),
-    }).await.unwrap();
+    let ack = bridge
+        .command(BackendCommand::RewindTo {
+            checkpoint_id: CheckpointId::new("cp-1"),
+            backend_checkpoint_ref: Some("uuid-turn-1".to_owned()),
+            system_squash: "Turn1 summary".to_owned(),
+        })
+        .await
+        .unwrap();
     assert!(ack.accepted);
     assert_eq!(ack.ack_ref.as_deref(), Some("uuid-turn-1"));
 
     // Turn 3: executes rewind + triggers cache-miss tail-strip degradation
-    let mut s3 = bridge.run_turn_with_options(
-        "sess-1", "run-3", "haiku",
-        ws_dir.to_string_lossy().into_owned(),
-        vec!["sys".to_owned()], "what is codeword?", ClaudeTurnOptions::with_thinking(ThinkingLevel::Low),
-        CancellationToken::new(),
-    ).await.unwrap();
+    let mut s3 = bridge
+        .run_turn_with_options(
+            "sess-1",
+            "run-3",
+            "haiku",
+            ws_dir.to_string_lossy().into_owned(),
+            vec!["sys".to_owned()],
+            "what is codeword?",
+            ClaudeTurnOptions::with_thinking(ThinkingLevel::Low),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
     let mut saw_cache_warn = false;
     while let Some(item) = next_item(&mut s3).await {
         if let Ok(BackendEvent::Warning { message }) = item {
@@ -662,26 +793,49 @@ async fn cross_turn_continuation_rewind_to_and_idle_tail_strip_with_cache_degrad
 
     let other_file = proj_dir.join("cs-live-2.jsonl");
     std::fs::write(&other_file, "{}\n").unwrap();
-    let mut other = bridge.run_turn(
-        "sess-2", "other-run", "haiku", ws_dir.to_string_lossy().into_owned(),
-        vec![], "other session", None, ThinkingLevel::Medium, CancellationToken::new(),
-    ).await.unwrap();
-    while let Some(item) = next_item(&mut other).await { item.unwrap(); }
+    let mut other = bridge
+        .run_turn(
+            "sess-2",
+            "other-run",
+            "haiku",
+            ws_dir.to_string_lossy().into_owned(),
+            vec![],
+            "other session",
+            None,
+            ThinkingLevel::Medium,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    while let Some(item) = next_item(&mut other).await {
+        item.unwrap();
+    }
     let healthy = bridge.session_capabilities("sess-2");
     assert!(healthy.can_tail_strip_thinking);
     assert!(!healthy.thinking_counts_in_later_input);
-    assert!(matches!(bridge.strip_tail("sess-1", Some(&transcript_file), true).await,
-        Err(ProviderError::CapabilityUnsupported { .. })));
+    assert!(matches!(
+        bridge.strip_tail("sess-1", Some(&transcript_file), true).await,
+        Err(ProviderError::CapabilityUnsupported { .. })
+    ));
     assert!(bridge.strip_tail("sess-2", Some(&other_file), true).await.is_ok());
 
-    let strip_count = || runner.recorded_rpcs.lock().unwrap().iter()
-        .filter(|rpc| rpc["op"] == "strip_tail").count();
+    let strip_count = || runner.recorded_rpcs.lock().unwrap().iter().filter(|rpc| rpc["op"] == "strip_tail").count();
     let before_retry = strip_count();
     for cooldown_turn in 1..=3 {
-        let mut retry = bridge.run_turn(
-            "sess-1", format!("retry-{cooldown_turn}"), "haiku", ws_dir.to_string_lossy().into_owned(),
-            vec![], "after degradation", None, ThinkingLevel::Medium, CancellationToken::new(),
-        ).await.unwrap();
+        let mut retry = bridge
+            .run_turn(
+                "sess-1",
+                format!("retry-{cooldown_turn}"),
+                "haiku",
+                ws_dir.to_string_lossy().into_owned(),
+                vec![],
+                "after degradation",
+                None,
+                ThinkingLevel::Medium,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
         let mut saw_restored = false;
         while let Some(item) = next_item(&mut retry).await {
             if let BackendEvent::Warning { message } = item.unwrap() {
@@ -741,27 +895,27 @@ async fn real_node_bridge_offline_strip_tail_rewrites_transcript_in_idle_state()
     // initialize -> strip_tail (Idle) -> shutdown, and verify thinking block is removed + backup created.
     let node_bin = resolve_node_bin(None);
     let script = default_claude_bridge_script().expect("default_claude_bridge_script");
-    let mut spawned = SystemClaudeBridgeRunner
-        .spawn(&node_bin, &script, &tmp.path, &[])
-        .expect("spawn real node claude bridge");
+    let mut spawned =
+        SystemClaudeBridgeRunner.spawn(&node_bin, &script, &tmp.path, &[]).expect("spawn real node claude bridge");
     let mut stdout_reader = BufReader::new(spawned.stdout);
 
-    let send_rpc = |stdin: &mut Box<dyn Write + Send>, reader: &mut BufReader<Box<dyn Read + Send>>, req: Value| -> Value {
-        let mut line = serde_json::to_string(&req).unwrap();
-        line.push('\n');
-        stdin.write_all(line.as_bytes()).unwrap();
-        stdin.flush().unwrap();
-        let req_id = req["id"].clone();
-        loop {
-            let mut resp_line = String::new();
-            let n = reader.read_line(&mut resp_line).unwrap();
-            assert!(n > 0, "unexpected EOF waiting for RPC response to {req}");
-            let val: Value = serde_json::from_str(resp_line.trim()).unwrap();
-            if val.get("id") == Some(&req_id) {
-                return val;
+    let send_rpc =
+        |stdin: &mut Box<dyn Write + Send>, reader: &mut BufReader<Box<dyn Read + Send>>, req: Value| -> Value {
+            let mut line = serde_json::to_string(&req).unwrap();
+            line.push('\n');
+            stdin.write_all(line.as_bytes()).unwrap();
+            stdin.flush().unwrap();
+            let req_id = req["id"].clone();
+            loop {
+                let mut resp_line = String::new();
+                let n = reader.read_line(&mut resp_line).unwrap();
+                assert!(n > 0, "unexpected EOF waiting for RPC response to {req}");
+                let val: Value = serde_json::from_str(resp_line.trim()).unwrap();
+                if val.get("id") == Some(&req_id) {
+                    return val;
+                }
             }
-        }
-    };
+        };
 
     let init_resp = send_rpc(
         &mut spawned.stdin,
@@ -778,11 +932,7 @@ async fn real_node_bridge_offline_strip_tail_rewrites_transcript_in_idle_state()
     assert_eq!(strip_resp["ok"], true, "strip_tail ok: {strip_resp}");
     assert_eq!(strip_resp["result"]["changed"], true);
 
-    let shut_resp = send_rpc(
-        &mut spawned.stdin,
-        &mut stdout_reader,
-        json!({"id": 3, "op": "shutdown", "params": {}}),
-    );
+    let shut_resp = send_rpc(&mut spawned.stdin, &mut stdout_reader, json!({"id": 3, "op": "shutdown", "params": {}}));
     assert_eq!(shut_resp["ok"], true, "shutdown ok: {shut_resp}");
     drop(spawned.stdin);
     (spawned.kill)();
@@ -795,15 +945,9 @@ async fn real_node_bridge_offline_strip_tail_rewrites_transcript_in_idle_state()
 #[test]
 fn parser_ignores_junk_and_eof_without_result_is_explicit() {
     let mut p = ClaudeStreamParser::new();
-    for junk in [
-        "",
-        "   ",
-        "not json at all",
-        "[]",
-        "42",
-        "\"a string\"",
-        r#"{"type":"event","event":"unknown_event"}"#,
-    ] {
+    for junk in
+        ["", "   ", "not json at all", "[]", "42", "\"a string\"", r#"{"type":"event","event":"unknown_event"}"#]
+    {
         assert!(p.feed_line(junk).is_empty(), "junk line must not emit: {junk:?}");
     }
 
@@ -824,15 +968,9 @@ fn parser_ignores_junk_and_eof_without_result_is_explicit() {
 
     // A completed result finalizes quietly instead.
     let mut done = ClaudeStreamParser::new();
-    let evs = done.feed_line(
-        r#"{"type":"result","is_error":false,"result":"done","usage":{"input":1,"output":2}}"#,
-    );
-    assert!(evs
-        .iter()
-        .any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::TextDelta { text })) if text == "done")));
-    assert!(evs
-        .iter()
-        .any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::Finished { .. })))));
+    let evs = done.feed_line(r#"{"type":"result","is_error":false,"result":"done","usage":{"input":1,"output":2}}"#);
+    assert!(evs.iter().any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::TextDelta { text })) if text == "done")));
+    assert!(evs.iter().any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::Finished { .. })))));
     assert!(done.has_finished());
     assert!(done.finish_on_eof(None).is_empty());
 }
@@ -840,32 +978,16 @@ fn parser_ignores_junk_and_eof_without_result_is_explicit() {
 #[test]
 fn transcript_path_rejects_unsafe_session_ids() {
     let tmp = TempDir::new("txpath");
-    for bad in [
-        "",
-        "   ",
-        "../escape",
-        "a/b",
-        "a\\b",
-        "id with space",
-        "id?x",
-        "id:stream",
-    ] {
+    for bad in ["", "   ", "../escape", "a/b", "a\\b", "id with space", "id?x", "id:stream"] {
         assert!(
             resolve_claude_transcript_path(bad, &tmp.path, Some(&tmp.path)).is_none(),
             "unsafe session id must be rejected: {bad:?}"
         );
     }
-    let ok = resolve_claude_transcript_path(
-        "3f51934c-30cf-4a74-bff0-5a820b22a3b7",
-        &tmp.path,
-        Some(&tmp.path),
-    )
-    .expect("valid session id resolves");
+    let ok = resolve_claude_transcript_path("3f51934c-30cf-4a74-bff0-5a820b22a3b7", &tmp.path, Some(&tmp.path))
+        .expect("valid session id resolves");
     assert!(ok.starts_with(tmp.path.join("projects")));
-    assert_eq!(
-        ok.file_name().and_then(|n| n.to_str()),
-        Some("3f51934c-30cf-4a74-bff0-5a820b22a3b7.jsonl")
-    );
+    assert_eq!(ok.file_name().and_then(|n| n.to_str()), Some("3f51934c-30cf-4a74-bff0-5a820b22a3b7.jsonl"));
     // Even a not-yet-existing workspace yields a separator-free project slug.
     let missing = tmp.path.join("missing-ws");
     let slug = compute_claude_project_slug(&missing);
@@ -888,14 +1010,9 @@ async fn tail_strip_and_rewind_refusals_are_explicit() {
     let mut enabled = ClaudeBridgeConfig::default();
     enabled.bridge_script = Some(PathBuf::from("fake_main.mjs"));
     let bridge = ClaudeBridge::new(enabled);
-    let err = bridge
-        .strip_tail("sess-missing", None, false)
-        .await
-        .expect_err("unknown session must fail explicitly");
+    let err = bridge.strip_tail("sess-missing", None, false).await.expect_err("unknown session must fail explicitly");
     assert!(matches!(err, ProviderError::Protocol { .. }), "{err:?}");
-    let err = bridge
-        .prepare_rewind("sess-missing", None, "")
-        .expect_err("unknown session rewind must fail explicitly");
+    let err = bridge.prepare_rewind("sess-missing", None, "").expect_err("unknown session rewind must fail explicitly");
     assert!(matches!(err, ProviderError::Protocol { .. }), "{err:?}");
 }
 
@@ -932,10 +1049,7 @@ async fn no_transport_selfcheck_degrades_explicitly_and_blocks_turns() {
     assert!(!rep.can_tail_strip_thinking);
     let err_msg = rep.error.clone().unwrap_or_default();
     assert!(err_msg.contains("No Claude transport available"), "{err_msg}");
-    assert!(
-        err_msg.contains("sdk not installed") && err_msg.contains("claude cli missing"),
-        "{err_msg}"
-    );
+    assert!(err_msg.contains("sdk not installed") && err_msg.contains("claude cli missing"), "{err_msg}");
     assert!(rep.warnings.iter().any(|w| w.code == "NO_TRANSPORT_AVAILABLE"));
 
     let turn = bridge
@@ -977,10 +1091,16 @@ async fn idle_without_result_is_an_explicit_error() {
                 }
             })),
             "send_turn" => {
-                emit(json!({ "type": "response", "id": id, "ok": true, "result": { "accepted": true, "turn_id": "t-x" } }));
-                emit(json!({ "type": "event", "event": "state_changed", "data": { "from": "Idle", "to": "Requesting" } }));
+                emit(
+                    json!({ "type": "response", "id": id, "ok": true, "result": { "accepted": true, "turn_id": "t-x" } }),
+                );
+                emit(
+                    json!({ "type": "event", "event": "state_changed", "data": { "from": "Idle", "to": "Requesting" } }),
+                );
                 // No turn_completed/result at all: the bridge jumps straight back to Idle.
-                emit(json!({ "type": "event", "event": "state_changed", "data": { "from": "Draining", "to": "Idle" } }));
+                emit(
+                    json!({ "type": "event", "event": "state_changed", "data": { "from": "Draining", "to": "Idle" } }),
+                );
             }
             "shutdown" => emit(json!({ "type": "response", "id": id, "ok": true, "result": { "state": "Closed" } })),
             _ => {}
@@ -1047,7 +1167,9 @@ async fn restored_claude_session_id_is_used_on_first_turn_after_restart() {
                 }));
             }
             "send_turn" => {
-                emit(json!({ "type": "response", "id": id, "ok": true, "result": { "accepted": true, "turn_id": "t1" } }));
+                emit(
+                    json!({ "type": "response", "id": id, "ok": true, "result": { "accepted": true, "turn_id": "t1" } }),
+                );
                 emit(json!({ "type": "event", "event": "stream_message", "data": {
                     "type": "assistant", "session_id": "cs-restored-1", "uuid": "u-restored-1",
                     "message": { "role": "assistant", "content": [{ "type": "text", "text": "resumed" }] }
@@ -1056,7 +1178,9 @@ async fn restored_claude_session_id_is_used_on_first_turn_after_restart() {
                     "session_id": "cs-restored-1", "safe_rewind_anchor": "u-restored-1", "is_error": false,
                     "usage": { "resultUsage": { "input": 4, "cache_read": 0, "cache_write": 0, "output": 1 } }
                 }}));
-                emit(json!({ "type": "event", "event": "state_changed", "data": { "from": "Draining", "to": "Idle" } }));
+                emit(
+                    json!({ "type": "event", "event": "state_changed", "data": { "from": "Draining", "to": "Idle" } }),
+                );
             }
             "strip_tail" => {
                 emit(json!({
@@ -1073,8 +1197,7 @@ async fn restored_claude_session_id_is_used_on_first_turn_after_restart() {
 
     let mut cfg = ClaudeBridgeConfig::default();
     cfg.bridge_script = Some(PathBuf::from("fake_main.mjs"));
-    let bridge =
-        ClaudeBridge::with_runner(cfg, Arc::clone(&runner) as Arc<dyn ClaudeBridgeRunner>);
+    let bridge = ClaudeBridge::with_runner(cfg, Arc::clone(&runner) as Arc<dyn ClaudeBridgeRunner>);
 
     // 模拟进程重启：全新 bridge（内存无会话），只靠持久化读回的 claude_session_id 续接。
     assert_eq!(bridge.claude_session_id("sess-restart"), None);
@@ -1095,35 +1218,24 @@ async fn restored_claude_session_id_is_used_on_first_turn_after_restart() {
         .expect("turn after restart");
     while next_item(&mut stream).await.is_some() {}
 
-    let inits: Vec<Value> = runner
-        .recorded_rpcs
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|r| r["op"] == "initialize")
-        .cloned()
-        .collect();
+    let inits: Vec<Value> =
+        runner.recorded_rpcs.lock().unwrap().iter().filter(|r| r["op"] == "initialize").cloned().collect();
     assert_eq!(inits.len(), 1, "one process init expected");
     assert_eq!(
         inits[0]["params"]["session_id"], "cs-restored-1",
         "restored claude_session_id must be passed to bridge initialize"
     );
-    assert_eq!(
-        bridge.claude_session_id("sess-restart").as_deref(),
-        Some("cs-restored-1")
-    );
+    assert_eq!(bridge.claude_session_id("sess-restart").as_deref(), Some("cs-restored-1"));
 }
 
 // W13b review regressions: all offline; null in the mock stream means stdout EOF.
 fn regression_init(req: &Value, emit: &dyn Fn(Value)) {
-    emit(
-        json!({"type":"response", "id":req["id"], "ok":true, "result": {
-            "state":"Idle", "preferred_transport":"sdk",
-            "selfcheck": { "sdk":{"available":true,"resume_session_at_supported":true},
-                "cli":{"available":false}, "rewind_available":true,
-                "preferred_transport":"sdk", "can_tail_strip_thinking":true, "warnings":[] }
-        }}),
-    );
+    emit(json!({"type":"response", "id":req["id"], "ok":true, "result": {
+        "state":"Idle", "preferred_transport":"sdk",
+        "selfcheck": { "sdk":{"available":true,"resume_session_at_supported":true},
+            "cli":{"available":false}, "rewind_available":true,
+            "preferred_transport":"sdk", "can_tail_strip_thinking":true, "warnings":[] }
+    }}));
 }
 
 fn regression_ack(req: &Value, emit: &dyn Fn(Value)) {
@@ -1171,9 +1283,7 @@ fn regression_tool_options(slot: Arc<Mutex<Option<CancellationToken>>>) -> Claud
     options
 }
 
-async fn regression_drain(
-    mut stream: harness_providers::BackendStream,
-) -> Vec<Result<BackendEvent, ProviderError>> {
+async fn regression_drain(mut stream: harness_providers::BackendStream) -> Vec<Result<BackendEvent, ProviderError>> {
     tokio::time::timeout(std::time::Duration::from_secs(10), async move {
         let mut items = Vec::new();
         while let Some(item) = next_item(&mut stream).await {
@@ -1193,14 +1303,28 @@ async fn bridge_timeout_preserves_observed_usage_without_double_counting_a_resul
                 regression_init(req, emit);
             } else if req["op"] == "send_turn" {
                 regression_ack(req, emit);
-                for (id, model, parent) in [("child", "haiku", Some("tool")), ("synthetic", "<synthetic>", None), ("m1", "haiku", None)] {
-                    emit(json!({"type":"event","event":"stream_message","data":{"type":"stream_event","parent_tool_use_id":parent,"event":{"type":"message_start","message":{"id":id,"model":model,"usage":{"input_tokens":10,"cache_read_input_tokens":4000,"cache_creation_input_tokens":8000}}}}}));
+                for (id, model, parent) in
+                    [("child", "haiku", Some("tool")), ("synthetic", "<synthetic>", None), ("m1", "haiku", None)]
+                {
+                    emit(
+                        json!({"type":"event","event":"stream_message","data":{"type":"stream_event","parent_tool_use_id":parent,"event":{"type":"message_start","message":{"id":id,"model":model,"usage":{"input_tokens":10,"cache_read_input_tokens":4000,"cache_creation_input_tokens":8000}}}}}),
+                    );
                 }
-                for (id, input, output, parent) in [("m1", 10, 1, None), ("m1", 10, 5, None), ("m1", 10, 5, None), ("m2", 20, 7, None), ("child", 99, 99, Some("tool"))] {
-                    emit(json!({"type":"event","event":"stream_message","data":{"type":"assistant","parent_tool_use_id":parent,"message":{"id":id,"usage":{"input_tokens":input,"output_tokens":output}}}}));
+                for (id, input, output, parent) in [
+                    ("m1", 10, 1, None),
+                    ("m1", 10, 5, None),
+                    ("m1", 10, 5, None),
+                    ("m2", 20, 7, None),
+                    ("child", 99, 99, Some("tool")),
+                ] {
+                    emit(
+                        json!({"type":"event","event":"stream_message","data":{"type":"assistant","parent_tool_use_id":parent,"message":{"id":id,"usage":{"input_tokens":input,"output_tokens":output}}}}),
+                    );
                 }
                 if has_result {
-                    emit(json!({"type":"event","event":"stream_message","data":{"type":"result","usage":{"input_tokens":40,"output_tokens":15}}}));
+                    emit(
+                        json!({"type":"event","event":"stream_message","data":{"type":"result","usage":{"input_tokens":40,"output_tokens":15}}}),
+                    );
                 }
                 // No Idle: the assembled turn fails rather than silently succeeding.
             }
@@ -1208,33 +1332,59 @@ async fn bridge_timeout_preserves_observed_usage_without_double_counting_a_resul
         let mut config = regression_config();
         config.turn_timeout = std::time::Duration::from_millis(250);
         let bridge = ClaudeBridge::with_runner(config, runner);
-        let stream = bridge.run_turn_with_options(
-            "timeout-meter", "run", "haiku", ".", vec![], "go",
-            ClaudeTurnOptions::default(), CancellationToken::new(),
-        ).await.unwrap();
+        let stream = bridge
+            .run_turn_with_options(
+                "timeout-meter",
+                "run",
+                "haiku",
+                ".",
+                vec![],
+                "go",
+                ClaudeTurnOptions::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
         let items = regression_drain(stream).await;
-        let usage = items.iter().filter_map(|item| match item {
-            Ok(BackendEvent::Model(ModelEvent::Usage { usage })) => Some((false, usage.input_tokens, usage.output_tokens)),
-            Ok(BackendEvent::Model(ModelEvent::PartialUsage { usage })) => Some((true, usage.input_tokens, usage.output_tokens)),
-            _ => None,
-        }).collect::<Vec<_>>();
+        let usage = items
+            .iter()
+            .filter_map(|item| match item {
+                Ok(BackendEvent::Model(ModelEvent::Usage { usage })) => {
+                    Some((false, usage.input_tokens, usage.output_tokens))
+                }
+                Ok(BackendEvent::Model(ModelEvent::PartialUsage { usage })) => {
+                    Some((true, usage.input_tokens, usage.output_tokens))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
         // The duplicate and child emit no checkpoint; the same ID's changed counters replace its prior value.
         let mut expected = vec![(true, 10, 1), (true, 10, 5), (true, 30, 12)];
         if has_result {
             expected.push((false, 40, 15));
         }
         assert_eq!(usage, expected);
-        let snapshots: Vec<_> = items.iter().filter_map(|item| match item {
-            Ok(BackendEvent::Model(ModelEvent::ContextSnapshot { input_tokens })) => Some(*input_tokens),
-            _ => None,
-        }).collect();
+        let snapshots: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                Ok(BackendEvent::Model(ModelEvent::ContextSnapshot { input_tokens })) => Some(*input_tokens),
+                _ => None,
+            })
+            .collect();
         assert_eq!(snapshots, [10, 20]);
-        let cache_requests: Vec<_> = items.iter().filter_map(|item| match item {
-            Ok(BackendEvent::Model(ModelEvent::RequestCacheUsage { cache_read_tokens, cache_write_tokens })) => Some((*cache_read_tokens, *cache_write_tokens)),
-            _ => None,
-        }).collect();
+        let cache_requests: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                Ok(BackendEvent::Model(ModelEvent::RequestCacheUsage { cache_read_tokens, cache_write_tokens })) => {
+                    Some((*cache_read_tokens, *cache_write_tokens))
+                }
+                _ => None,
+            })
+            .collect();
         assert_eq!(cache_requests, [(4000, 8000), (0, 0)]);
-        assert!(matches!(items.last(), Some(Err(ProviderError::Transport { message, .. })) if message.contains("timed out")));
+        assert!(
+            matches!(items.last(), Some(Err(ProviderError::Transport { message, .. })) if message.contains("timed out"))
+        );
     }
 }
 
@@ -1254,20 +1404,35 @@ async fn an_api_error_reported_by_the_cli_is_a_warning_and_not_part_of_the_answe
         }
     })));
     let bridge = ClaudeBridge::with_runner(regression_config(), runner);
-    let stream = bridge.run_turn_with_options(
-        "synthetic-error", "run", "haiku", ".", vec![], "go",
-        ClaudeTurnOptions::default(), CancellationToken::new(),
-    ).await.unwrap();
+    let stream = bridge
+        .run_turn_with_options(
+            "synthetic-error",
+            "run",
+            "haiku",
+            ".",
+            vec![],
+            "go",
+            ClaudeTurnOptions::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
     let items = regression_drain(stream).await;
-    let answer: String = items.iter().filter_map(|item| match item {
-        Ok(BackendEvent::Model(ModelEvent::TextDelta { text })) => Some(text.as_str()),
-        _ => None,
-    }).collect();
+    let answer: String = items
+        .iter()
+        .filter_map(|item| match item {
+            Ok(BackendEvent::Model(ModelEvent::TextDelta { text })) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
     assert_eq!(answer, "done");
-    let warnings: Vec<_> = items.iter().filter_map(|item| match item {
-        Ok(BackendEvent::Warning { message }) => Some(message.as_str()),
-        _ => None,
-    }).collect();
+    let warnings: Vec<_> = items
+        .iter()
+        .filter_map(|item| match item {
+            Ok(BackendEvent::Warning { message }) => Some(message.as_str()),
+            _ => None,
+        })
+        .collect();
     assert_eq!(warnings, ["[CLAUDE_API_ERROR] API Error: Connection closed mid-response."]);
     assert!(items.iter().all(Result::is_ok), "a recovered request must not fail the turn");
 }
@@ -1277,28 +1442,58 @@ fn window_metering_replaces_snapshots_and_preserves_rejected_candidate() {
     use harness_providers::ClaudeStreamParser;
     for rejected in [false, true] {
         let mut parser = ClaudeStreamParser::new();
-        let mut feed = |event: &str, data: Value| parser.feed_value(&json!({"type":"event","event":event,"data":data}))
-            .into_iter().filter_map(|item| match item.ok()? {
-                BackendEvent::Model(ModelEvent::Usage { usage }) => Some((false, usage.input_tokens, usage.cache_read_tokens, usage.output_tokens)),
-                BackendEvent::Model(ModelEvent::PartialUsage { usage }) => Some((true, usage.input_tokens, usage.cache_read_tokens, usage.output_tokens)),
-                _ => None,
-            }).collect::<Vec<_>>();
-        let start = |id: &str, input, read| json!({"type":"stream_event","event":{"type":"message_start","message":{"id":id,
-            "usage":{"input_tokens":input,"cache_read_input_tokens":read}}}});
-        let delta = |output| json!({"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":output}}});
+        let mut feed = |event: &str, data: Value| {
+            parser
+                .feed_value(&json!({"type":"event","event":event,"data":data}))
+                .into_iter()
+                .filter_map(|item| match item.ok()? {
+                    BackendEvent::Model(ModelEvent::Usage { usage }) => {
+                        Some((false, usage.input_tokens, usage.cache_read_tokens, usage.output_tokens))
+                    }
+                    BackendEvent::Model(ModelEvent::PartialUsage { usage }) => {
+                        Some((true, usage.input_tokens, usage.cache_read_tokens, usage.output_tokens))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let start = |id: &str, input, read| {
+            json!({"type":"stream_event","event":{"type":"message_start","message":{"id":id,
+            "usage":{"input_tokens":input,"cache_read_input_tokens":read}}}})
+        };
+        let delta =
+            |output| json!({"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":output}}});
         assert!(feed("stream_message", start("old", 10, 20)).is_empty());
         assert_eq!(feed("stream_message", delta(6)), [(true, 10, 20, 6)]);
-        assert!(feed("stream_message", json!({"type":"assistant","message":{"id":"old","usage":{"input_tokens":10,"output_tokens":2}}})).is_empty());
-        assert_eq!(feed("window_usage", json!({"usage":{"input_tokens":10,"cache_read_input_tokens":20,"output_tokens":8}})), [(true, 10, 20, 8)]);
-        let (extra_in, extra_read, extra_out) = if rejected { (2, 40, 1) } else { (0,0,0) };
+        assert!(feed(
+            "stream_message",
+            json!({"type":"assistant","message":{"id":"old","usage":{"input_tokens":10,"output_tokens":2}}})
+        )
+        .is_empty());
+        assert_eq!(
+            feed("window_usage", json!({"usage":{"input_tokens":10,"cache_read_input_tokens":20,"output_tokens":8}})),
+            [(true, 10, 20, 8)]
+        );
+        let (extra_in, extra_read, extra_out) = if rejected { (2, 40, 1) } else { (0, 0, 0) };
         if rejected {
-            assert_eq!(feed("window_usage", json!({"rejected_candidate":true,"usage":{"input_tokens":2,"cache_read_input_tokens":40,"output_tokens":1}})), [(true, 12, 60, 9)]);
+            assert_eq!(
+                feed(
+                    "window_usage",
+                    json!({"rejected_candidate":true,"usage":{"input_tokens":2,"cache_read_input_tokens":40,"output_tokens":1}})
+                ),
+                [(true, 12, 60, 9)]
+            );
         }
         assert!(feed("stream_message", start("new", 15, 30)).is_empty());
         assert_eq!(feed("stream_message", delta(7)), [(true, 25 + extra_in, 50 + extra_read, 15 + extra_out)]);
-        assert_eq!(feed("stream_message", json!({"type":"result","usage":{"input_tokens":25 + extra_in,"output_tokens":20 + extra_out},
-            "harness_window_result_usage":{"input_tokens":15,"cache_read_input_tokens":30,"output_tokens":12}})),
-            [(rejected, 25 + extra_in, 50 + extra_read, 20 + extra_out)]);
+        assert_eq!(
+            feed(
+                "stream_message",
+                json!({"type":"result","usage":{"input_tokens":25 + extra_in,"output_tokens":20 + extra_out},
+            "harness_window_result_usage":{"input_tokens":15,"cache_read_input_tokens":30,"output_tokens":12}})
+            ),
+            [(rejected, 25 + extra_in, 50 + extra_read, 20 + extra_out)]
+        );
     }
 }
 
@@ -1313,10 +1508,7 @@ async fn old_turn_timeout_kills_and_reaps_before_channel_handoff() {
             "initialize" => regression_init(req, emit),
             "send_turn" => {
                 if req["params"]["prompt"] == "next" {
-                    assert!(
-                        check_killed.load(Ordering::Acquire),
-                        "old process must be killed before new send_turn"
-                    );
+                    assert!(check_killed.load(Ordering::Acquire), "old process must be killed before new send_turn");
                     assert!(check_token.lock().unwrap().as_ref().unwrap().is_cancelled());
                 }
                 regression_ack(req, emit);
@@ -1348,17 +1540,7 @@ async fn old_turn_timeout_kills_and_reaps_before_channel_handoff() {
         .await
         .unwrap();
     let new = bridge
-        .run_turn(
-            "handoff",
-            "new",
-            "haiku",
-            ".",
-            vec![],
-            "next",
-            None,
-            ThinkingLevel::Low,
-            CancellationToken::new(),
-        )
+        .run_turn("handoff", "new", "haiku", ".", vec![], "next", None, ThinkingLevel::Low, CancellationToken::new())
         .await
         .unwrap();
     assert!(regression_drain(old).await.iter().any(Result::is_err));
@@ -1366,29 +1548,13 @@ async fn old_turn_timeout_kills_and_reaps_before_channel_handoff() {
         .await
         .iter()
         .any(|i| matches!(i, Ok(BackendEvent::Model(ModelEvent::Finished { .. })))));
-    assert_eq!(
-        runner
-            .recorded_rpcs
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|r| r["op"] == "initialize")
-            .count(),
-        2
-    );
+    assert_eq!(runner.recorded_rpcs.lock().unwrap().iter().filter(|r| r["op"] == "initialize").count(), 2);
     bridge.close_session("handoff");
 }
 
 #[tokio::test]
 async fn every_failed_turn_exit_cancels_host_tool_token() {
-    for mode in [
-        "eof",
-        "fault",
-        "fault_without_error",
-        "idle_without_result",
-        "rpc_rejected",
-        "timeout",
-    ] {
+    for mode in ["eof", "fault", "fault_without_error", "idle_without_result", "rpc_rejected", "timeout"] {
         let runner = Arc::new(MockClaudeBridgeRunner::new(Arc::new(move |req, emit| {
             if req["op"] == "initialize" {
                 regression_init(req, emit);
@@ -1405,9 +1571,7 @@ async fn every_failed_turn_exit_cancels_host_tool_token() {
                 match mode {
                     "eof" => emit(Value::Null),
                     "fault" => {
-                        emit(
-                            json!({"type":"event","event":"state_changed","data":{"to":"Uncertain"}}),
-                        );
+                        emit(json!({"type":"event","event":"state_changed","data":{"to":"Uncertain"}}));
                         emit(
                             json!({"type":"event","event":"error","data":{"fatal":true,"code":"TOOL_STREAM_BROKEN","message":"tool in flight"}}),
                         );
@@ -1415,9 +1579,7 @@ async fn every_failed_turn_exit_cancels_host_tool_token() {
                     "fault_without_error" => {
                         emit(json!({"type":"event","event":"state_changed","data":{"to":"Failed"}}))
                     }
-                    "idle_without_result" => {
-                        emit(json!({"type":"event","event":"state_changed","data":{"to":"Idle"}}))
-                    }
+                    "idle_without_result" => emit(json!({"type":"event","event":"state_changed","data":{"to":"Idle"}})),
                     _ => {}
                 }
             }
@@ -1441,18 +1603,11 @@ async fn every_failed_turn_exit_cancels_host_tool_token() {
             )
             .await;
         match result {
-            Ok(stream) => assert!(
-                regression_drain(stream).await.iter().any(Result::is_err),
-                "{mode}"
-            ),
+            Ok(stream) => assert!(regression_drain(stream).await.iter().any(Result::is_err), "{mode}"),
             Err(_) => assert_eq!(mode, "rpc_rejected"),
         }
         assert!(
-            slot.lock()
-                .unwrap()
-                .as_ref()
-                .expect("token installed before launch")
-                .is_cancelled(),
+            slot.lock().unwrap().as_ref().expect("token installed before launch").is_cancelled(),
             "{mode} left a host tool running"
         );
     }
@@ -1474,26 +1629,15 @@ async fn rewind_without_session_identity_or_with_duplicate_anchor_is_rejected() 
     let mut config = regression_config();
     config.claude_config_dir = Some(tmp.path.clone());
     let cwd = std::env::current_dir().unwrap();
-    let transcript = resolve_claude_transcript_path(
-        "cs-regression", &cwd, config.claude_config_dir.as_deref(),
-    ).unwrap();
+    let transcript =
+        resolve_claude_transcript_path("cs-regression", &cwd, config.claude_config_dir.as_deref()).unwrap();
     std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
     write_rewind_transcript(&transcript, "cs-regression", "shared-anchor");
     let bridge = ClaudeBridge::with_runner(config, runner.clone());
     for sid in ["A", "B"] {
         regression_drain(
             bridge
-                .run_turn(
-                    sid,
-                    sid,
-                    "haiku",
-                    ".",
-                    vec![],
-                    "seed",
-                    None,
-                    ThinkingLevel::Low,
-                    CancellationToken::new(),
-                )
+                .run_turn(sid, sid, "haiku", ".", vec![], "seed", None, ThinkingLevel::Low, CancellationToken::new())
                 .await
                 .unwrap(),
         )
@@ -1534,16 +1678,8 @@ async fn rewind_without_session_identity_or_with_duplicate_anchor_is_rejected() 
         .lock()
         .unwrap()
         .iter()
-        .any(|r| r["op"] == "rewind"
-            || r["params"]["prompt"]
-                .as_str()
-                .is_some_and(|p| p.contains("PRIVATE SUMMARY"))));
-    assert_eq!(
-        bridge
-            .prepare_rewind("A", Some("shared-anchor"), "explicit session")
-            .unwrap(),
-        "shared-anchor"
-    );
+        .any(|r| r["op"] == "rewind" || r["params"]["prompt"].as_str().is_some_and(|p| p.contains("PRIVATE SUMMARY"))));
+    assert_eq!(bridge.prepare_rewind("A", Some("shared-anchor"), "explicit session").unwrap(), "shared-anchor");
     bridge.close_session("A");
     bridge.close_session("B");
 }
@@ -1593,17 +1729,12 @@ async fn terminal_fault_preserves_real_error_and_next_request_rebuilds_without_o
                 let errors: Vec<_> = items.iter().filter_map(|i| i.as_ref().err()).collect();
                 assert_eq!(errors.len(), 1, "{items:?}");
                 let error = errors[0].to_string();
-                assert!(
-                    error.contains("SDK_SPECIFIC_ERROR") && error.contains("actual SDK diagnostic"),
-                    "{error}"
-                );
+                assert!(error.contains("SDK_SPECIFIC_ERROR") && error.contains("actual SDK diagnostic"), "{error}");
             }
         }
         assert!(runner.killed.load(Ordering::Acquire));
         assert!(bridge.session_observed_anchors("fault-session").is_empty());
-        assert!(bridge
-            .prepare_rewind("fault-session", Some("seed"), "old")
-            .is_err());
+        assert!(bridge.prepare_rewind("fault-session", Some("seed"), "old").is_err());
         regression_drain(
             bridge
                 .run_turn(
@@ -1621,23 +1752,9 @@ async fn terminal_fault_preserves_real_error_and_next_request_rebuilds_without_o
                 .unwrap(),
         )
         .await;
-        assert_eq!(
-            runner
-                .recorded_rpcs
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|r| r["op"] == "initialize")
-                .count(),
-            2
-        );
-        assert_eq!(
-            bridge.session_observed_anchors("fault-session"),
-            vec!["new-anchor"]
-        );
-        assert!(bridge
-            .prepare_rewind("fault-session", Some("seed"), "stale")
-            .is_err());
+        assert_eq!(runner.recorded_rpcs.lock().unwrap().iter().filter(|r| r["op"] == "initialize").count(), 2);
+        assert_eq!(bridge.session_observed_anchors("fault-session"), vec!["new-anchor"]);
+        assert!(bridge.prepare_rewind("fault-session", Some("seed"), "stale").is_err());
         bridge.close_session("fault-session");
     }
 }
@@ -1645,19 +1762,13 @@ async fn terminal_fault_preserves_real_error_and_next_request_rebuilds_without_o
 #[tokio::test]
 async fn auto_strip_failure_diagnostics_and_success_event_precede_finished() {
     for fails in [false, true] {
-        let tmp = TempDir::new(if fails {
-            "strip_failure"
-        } else {
-            "strip_success"
-        });
+        let tmp = TempDir::new(if fails { "strip_failure" } else { "strip_success" });
         let root = tmp.path.join("config");
-        let dir = root
-            .join("projects")
-            .join(compute_claude_project_slug(&tmp.path));
+        let dir = root.join("projects").join(compute_claude_project_slug(&tmp.path));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("cs-regression.jsonl"), "{}\n").unwrap();
-        let runner = Arc::new(MockClaudeBridgeRunner::new(Arc::new(
-            move |req, emit| match req["op"].as_str().unwrap_or("") {
+        let runner = Arc::new(MockClaudeBridgeRunner::new(Arc::new(move |req, emit| {
+            match req["op"].as_str().unwrap_or("") {
                 "initialize" => regression_init(req, emit),
                 "send_turn" => {
                     regression_ack(req, emit);
@@ -1679,8 +1790,8 @@ async fn auto_strip_failure_diagnostics_and_success_event_precede_finished() {
                     }
                 }
                 _ => regression_ack(req, emit),
-            },
-        )));
+            }
+        })));
         let mut cfg = regression_config();
         cfg.auto_strip_tail_on_idle = true;
         cfg.claude_config_dir = Some(root);
@@ -1705,10 +1816,8 @@ async fn auto_strip_failure_diagnostics_and_success_event_precede_finished() {
         let diagnostic = items.iter().position(|i| if fails {
             matches!(i, Ok(BackendEvent::Warning {message}) if message.contains("TAIL_STRIP_VERIFICATION_FAILED_RESTORED") && message.contains("restored backup"))
         } else { matches!(i, Ok(BackendEvent::StateChanged {state}) if state == "tail_stripped:2:1") }).expect("strip event was lost");
-        let finished = items
-            .iter()
-            .position(|i| matches!(i, Ok(BackendEvent::Model(ModelEvent::Finished { .. }))))
-            .unwrap();
+        let finished =
+            items.iter().position(|i| matches!(i, Ok(BackendEvent::Model(ModelEvent::Finished { .. })))).unwrap();
         assert!(diagnostic < finished);
         bridge.close_session("strip");
     }
@@ -1720,10 +1829,7 @@ fn cache_miss_warning_and_summary_emit_exactly_one_warning_in_either_order() {
     let summary = json!({"type":"event","event":"turn_completed","data":{"cache_check":{"degrade":true,"reason":"cache dropped"}}});
     for values in [[&warning, &summary], [&summary, &warning]] {
         let mut parser = ClaudeStreamParser::new();
-        let items: Vec<_> = values
-            .into_iter()
-            .flat_map(|v| parser.feed_value(v))
-            .collect();
+        let items: Vec<_> = values.into_iter().flat_map(|v| parser.feed_value(v)).collect();
         assert_eq!(items.iter().filter(|i| matches!(i, Ok(BackendEvent::Warning {message}) if message.contains("TAIL_STRIP_CACHE_MISS_DEGRADED"))).count(), 1);
         assert!(parser.is_tail_strip_degraded());
         assert_eq!(parser.tail_strip_degrade_reason(), Some("cache dropped"));
@@ -1777,19 +1883,11 @@ async fn hard_cancel_discards_old_whitelist_and_rebuilt_process_rejects_stale_an
     })
     .await
     .unwrap();
-    assert_eq!(
-        bridge.session_observed_anchors("hard-cancel"),
-        vec!["middle-anchor"]
-    );
-    assert!(bridge
-        .prepare_rewind("hard-cancel", Some("open-tool-anchor"), "bad")
-        .is_err());
+    assert_eq!(bridge.session_observed_anchors("hard-cancel"), vec!["middle-anchor"]);
+    assert!(bridge.prepare_rewind("hard-cancel", Some("open-tool-anchor"), "bad").is_err());
     assert!(bridge.signal_session_cancel("hard-cancel"));
     assert!(bridge.signal_session_cancel("hard-cancel"));
-    assert!(regression_drain(stream)
-        .await
-        .iter()
-        .any(|i| matches!(i, Err(ProviderError::Cancelled))));
+    assert!(regression_drain(stream).await.iter().any(|i| matches!(i, Err(ProviderError::Cancelled))));
     assert!(bridge.session_observed_anchors("hard-cancel").is_empty());
     assert_eq!(bridge.session_safe_rewind_anchor("hard-cancel"), None);
     regression_drain(
@@ -1809,23 +1907,9 @@ async fn hard_cancel_discards_old_whitelist_and_rebuilt_process_rejects_stale_an
             .unwrap(),
     )
     .await;
-    assert_eq!(
-        bridge.session_observed_anchors("hard-cancel"),
-        vec!["fresh-anchor"]
-    );
-    assert!(bridge
-        .prepare_rewind("hard-cancel", Some("middle-anchor"), "stale")
-        .is_err());
-    assert_eq!(
-        runner
-            .recorded_rpcs
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|r| r["op"] == "initialize")
-            .count(),
-        2
-    );
+    assert_eq!(bridge.session_observed_anchors("hard-cancel"), vec!["fresh-anchor"]);
+    assert!(bridge.prepare_rewind("hard-cancel", Some("middle-anchor"), "stale").is_err());
+    assert_eq!(runner.recorded_rpcs.lock().unwrap().iter().filter(|r| r["op"] == "initialize").count(), 2);
     bridge.close_session("hard-cancel");
 }
 
@@ -1870,10 +1954,7 @@ async fn dropped_startup_rpc_future_releases_channel_and_kills_accepted_query() 
         _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => panic!("send_turn not received"),
     }
     drop(start);
-    assert!(
-        runner.killed.load(Ordering::Acquire),
-        "drop must stop the accepted query"
-    );
+    assert!(runner.killed.load(Ordering::Acquire), "drop must stop the accepted query");
     assert!(token.lock().unwrap().as_ref().unwrap().is_cancelled());
     assert!(!bridge.has_active_turn("drop-start"));
     let recovered = tokio::time::timeout(
@@ -1897,16 +1978,7 @@ async fn dropped_startup_rpc_future_releases_channel_and_kills_accepted_query() 
         .await
         .iter()
         .any(|item| matches!(item, Ok(BackendEvent::Model(ModelEvent::Finished { .. })))));
-    assert_eq!(
-        runner
-            .recorded_rpcs
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|r| r["op"] == "initialize")
-            .count(),
-        2
-    );
+    assert_eq!(runner.recorded_rpcs.lock().unwrap().iter().filter(|r| r["op"] == "initialize").count(), 2);
     bridge.close_session("drop-start");
 }
 
@@ -1937,9 +2009,8 @@ async fn accepted_rewind_survives_bridge_process_loss() {
         let mut config = regression_config();
         config.claude_config_dir = Some(tmp.path.clone());
         let cwd = std::env::current_dir().unwrap();
-        let transcript = resolve_claude_transcript_path(
-            "cs-regression", &cwd, config.claude_config_dir.as_deref(),
-        ).unwrap();
+        let transcript =
+            resolve_claude_transcript_path("cs-regression", &cwd, config.claude_config_dir.as_deref()).unwrap();
         std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
         write_rewind_transcript(&transcript, "cs-regression", "reserved-anchor");
         let bridge = ClaudeBridge::with_runner(config, runner.clone());
@@ -1980,21 +2051,12 @@ async fn accepted_rewind_survives_bridge_process_loss() {
         } else {
             None
         };
-        bridge
-            .prepare_rewind("reserved", Some("reserved-anchor"), "accepted summary")
-            .unwrap();
+        bridge.prepare_rewind("reserved", Some("reserved-anchor"), "accepted summary").unwrap();
         if let Some(stream) = fault_stream {
             release.send(()).unwrap();
             assert!(regression_drain(stream).await.iter().any(Result::is_err));
         } else {
-            runner
-                .stdout_control
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .send(Vec::new())
-                .unwrap();
+            runner.stdout_control.lock().unwrap().as_ref().unwrap().send(Vec::new()).unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(2), async {
                 while !bridge.session_observed_anchors("reserved").is_empty() {
                     tokio::time::sleep(std::time::Duration::from_millis(1)).await;
@@ -2017,18 +2079,20 @@ async fn accepted_rewind_survives_bridge_process_loss() {
                 CancellationToken::new(),
             )
             .await;
-        let events=regression_drain(result.unwrap()).await;
+        let events = regression_drain(result.unwrap()).await;
         assert!(events.iter().all(Result::is_ok));
-        assert!(!events.iter().any(|e|matches!(e,Ok(BackendEvent::Warning{message}) if message.contains("REWIND_RECOVERED"))));
-        let calls=runner.recorded_rpcs.lock().unwrap()[before..].to_vec();
-        let init=calls.iter().find(|r|r["op"]=="initialize").unwrap();
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e,Ok(BackendEvent::Warning{message}) if message.contains("REWIND_RECOVERED"))));
+        let calls = runner.recorded_rpcs.lock().unwrap()[before..].to_vec();
+        let init = calls.iter().find(|r| r["op"] == "initialize").unwrap();
         assert_eq!(init["params"]["session_id"], "cs-regression");
-        let resumed=calls.iter().find(|r|r["op"]=="rewind").unwrap();
+        let resumed = calls.iter().find(|r| r["op"] == "rewind").unwrap();
         assert_eq!(resumed["params"]["resume_session_at"], "reserved-anchor");
         assert_eq!(resumed["params"]["transcript_path"], json!(transcript));
         assert!(resumed["params"]["prompt"].as_str().unwrap().contains("accepted summary"));
         assert!(!init["params"]["system_prompt"].as_str().unwrap_or("").contains("accepted summary"));
-        assert!(!calls.iter().any(|r|r["op"]=="send_turn"));
+        assert!(!calls.iter().any(|r| r["op"] == "send_turn"));
         // 恢复之后下一回合仍可继续 / The next turn continues after recovery.
         regression_drain(
             bridge
@@ -2054,50 +2118,33 @@ async fn accepted_rewind_survives_bridge_process_loss() {
 #[test]
 fn split_thinking_entries_are_not_public_rewind_anchors() {
     let mut parser = ClaudeStreamParser::new();
-    let items: Vec<_> = read_fixture("sanitized/12-tt-t1-tool.jsonl")
-        .lines()
-        .flat_map(|line| parser.feed_line(line))
-        .collect();
+    let items: Vec<_> =
+        read_fixture("sanitized/12-tt-t1-tool.jsonl").lines().flat_map(|line| parser.feed_line(line)).collect();
     let anchors: Vec<_> = items
         .iter()
         .filter_map(|item| match item {
-            Ok(BackendEvent::CheckpointCaptured {
-                backend_checkpoint_ref,
-            }) => Some(backend_checkpoint_ref.as_str()),
+            Ok(BackendEvent::CheckpointCaptured { backend_checkpoint_ref }) => Some(backend_checkpoint_ref.as_str()),
             _ => None,
         })
         .collect();
-    assert_eq!(
-        anchors,
-        vec![
-            "a4c863c7-1574-4b0a-a7ee-38653a2dc1a6",
-            "794f9bef-3486-4eed-be38-fc153b679671"
-        ]
-    );
+    assert_eq!(anchors, vec!["a4c863c7-1574-4b0a-a7ee-38653a2dc1a6", "794f9bef-3486-4eed-be38-fc153b679671"]);
     assert_eq!(parser.observed_safe_anchors(), anchors);
     for kind in ["thinking", "redacted_thinking"] {
         let items = parser.feed_value(&json!({"type":"assistant","uuid":"pure-tail",
             "message":{"content":[{"type":kind,"thinking":"hidden","data":"hidden"}]}}));
-        assert!(!items
-            .iter()
-            .any(|i| matches!(i, Ok(BackendEvent::CheckpointCaptured { .. }))));
+        assert!(!items.iter().any(|i| matches!(i, Ok(BackendEvent::CheckpointCaptured { .. }))));
         assert_eq!(parser.last_assistant_uuid(), Some("pure-tail"));
-        assert_eq!(
-            parser.safe_rewind_anchor(),
-            Some("794f9bef-3486-4eed-be38-fc153b679671")
-        );
+        assert_eq!(parser.safe_rewind_anchor(), Some("794f9bef-3486-4eed-be38-fc153b679671"));
     }
 }
 
 /// 回合超时按空闲计：桥持续出帧时，总时长超过 turn_timeout 也不能被杀。
 #[tokio::test]
 async fn claude_idle_pauses_for_silent_host_tool_and_restarts_after_it() {
-    let runner = Arc::new(MockClaudeBridgeRunner::new(Arc::new(move |req, emit| {
-        match req["op"].as_str() {
-            Some("initialize") => regression_init(req, emit),
-            Some("send_turn") => regression_ack(req, emit),
-            _ => {},
-        }
+    let runner = Arc::new(MockClaudeBridgeRunner::new(Arc::new(move |req, emit| match req["op"].as_str() {
+        Some("initialize") => regression_init(req, emit),
+        Some("send_turn") => regression_ack(req, emit),
+        _ => {}
     })));
     let idle = std::time::Duration::from_millis(250);
     let mut config = regression_config();
@@ -2107,11 +2154,15 @@ async fn claude_idle_pauses_for_silent_host_tool_and_restarts_after_it() {
     let tool = activity.start();
     let mut options = ClaudeTurnOptions::default();
     options.mcp_env = Some(ClaudeMcpSessionEnv { tool_activity: activity, ..Default::default() });
-    let mut stream = bridge.run_turn_with_options("silent-tool", "run", "haiku", ".", vec![], "go", options, CancellationToken::new()).await.unwrap();
+    let mut stream = bridge
+        .run_turn_with_options("silent-tool", "run", "haiku", ".", vec![], "go", options, CancellationToken::new())
+        .await
+        .unwrap();
     assert!(tokio::time::timeout(idle * 2, next_item(&mut stream)).await.is_err());
     drop(tool);
     assert!(tokio::time::timeout(idle / 2, next_item(&mut stream)).await.is_err());
-    let result = tokio::time::timeout(std::time::Duration::from_secs(3), next_item(&mut stream)).await.unwrap().unwrap();
+    let result =
+        tokio::time::timeout(std::time::Duration::from_secs(3), next_item(&mut stream)).await.unwrap().unwrap();
     assert!(matches!(result, Err(ProviderError::Transport { message, .. }) if message.contains("timed out")));
 }
 
@@ -2124,7 +2175,9 @@ async fn turn_timeout_is_idle_based_while_frames_keep_arriving() {
             regression_ack(req, emit);
             for i in 0..6 {
                 std::thread::sleep(std::time::Duration::from_millis(100));
-                emit(json!({"type":"event","event":"stream_message","data":{"type":"assistant","message":{"id":format!("m{i}"),"usage":{"input_tokens":1,"output_tokens":1}}}}));
+                emit(
+                    json!({"type":"event","event":"stream_message","data":{"type":"assistant","message":{"id":format!("m{i}"),"usage":{"input_tokens":1,"output_tokens":1}}}}),
+                );
             }
             regression_complete(emit, "anchor-idle");
         }
@@ -2132,12 +2185,26 @@ async fn turn_timeout_is_idle_based_while_frames_keep_arriving() {
     let mut config = regression_config();
     config.turn_timeout = std::time::Duration::from_millis(250);
     let bridge = ClaudeBridge::with_runner(config, runner);
-    let stream = bridge.run_turn_with_options(
-        "idle-timeout", "run", "haiku", ".", vec![], "go",
-        ClaudeTurnOptions::default(), CancellationToken::new(),
-    ).await.unwrap();
+    let stream = bridge
+        .run_turn_with_options(
+            "idle-timeout",
+            "run",
+            "haiku",
+            ".",
+            vec![],
+            "go",
+            ClaudeTurnOptions::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
     let items = regression_drain(stream).await;
-    assert!(!items.iter().any(|i| matches!(i, Err(ProviderError::Transport { message, .. }) if message.contains("timed out"))), "{items:?}");
+    assert!(
+        !items
+            .iter()
+            .any(|i| matches!(i, Err(ProviderError::Transport { message, .. }) if message.contains("timed out"))),
+        "{items:?}"
+    );
 }
 
 #[test]
@@ -2244,42 +2311,61 @@ fn d4_claude_history_restore_stable_after_soft_reject_and_hint() {
 
 #[test]
 fn hot_parser_checkpoint_does_not_repeat_the_previous_assistant_snapshot() {
-    fn assistant(text:&str)->Value {
+    fn assistant(text: &str) -> Value {
         json!({"type":"assistant","session_id":"native-test","uuid":"turn-u",
             "message":{"id":"message-a","content":[{"type":"text","text":text}]}})
     }
-    let mut old=ClaudeStreamParser::new().with_defer_finished(true);
-    let texts=|events:Vec<Result<BackendEvent,ProviderError>>| -> String {
-        events.into_iter().filter_map(|e| match e.unwrap() {
-            BackendEvent::Model(ModelEvent::TextDelta{text})=>Some(text),
-            _=>None
-        }).collect()
+    let mut old = ClaudeStreamParser::new().with_defer_finished(true);
+    let texts = |events: Vec<Result<BackendEvent, ProviderError>>| -> String {
+        events
+            .into_iter()
+            .filter_map(|e| match e.unwrap() {
+                BackendEvent::Model(ModelEvent::TextDelta { text }) => Some(text),
+                _ => None,
+            })
+            .collect()
     };
-    assert_eq!(texts(old.feed_value(&assistant("prefix"))),"prefix");
-    let mut new:ClaudeStreamParser=serde_json::from_slice(&serde_json::to_vec(&old).unwrap()).unwrap();
-    assert_eq!(new.claude_session_id(),old.claude_session_id());
-    assert_eq!(texts(new.feed_value(&assistant("prefix"))),"");
-    assert_eq!(texts(new.feed_value(&assistant("prefix suffix")))," suffix");
+    assert_eq!(texts(old.feed_value(&assistant("prefix"))), "prefix");
+    let mut new: ClaudeStreamParser = serde_json::from_slice(&serde_json::to_vec(&old).unwrap()).unwrap();
+    assert_eq!(new.claude_session_id(), old.claude_session_id());
+    assert_eq!(texts(new.feed_value(&assistant("prefix"))), "");
+    assert_eq!(texts(new.feed_value(&assistant("prefix suffix"))), " suffix");
 }
 
 #[test]
 fn hot_ready_reserves_the_existing_transport_without_spawning_reading_or_killing() {
     struct Unread;
     impl Read for Unread {
-        fn read(&mut self,_:&mut[u8])->std::io::Result<usize>{panic!("pre-GO consumed the suffix")}
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            panic!("pre-GO consumed the suffix")
+        }
     }
     struct Runner;
     impl ClaudeBridgeRunner for Runner {
-        fn supports_hot_attach(&self)->bool {true}
-        fn spawn(&self,_:&Path,_:&Path,_:&Path,_:&[(String,String)])->Result<SpawnedClaudeBridge,ProviderError>{
+        fn supports_hot_attach(&self) -> bool {
+            true
+        }
+        fn spawn(
+            &self,
+            _: &Path,
+            _: &Path,
+            _: &Path,
+            _: &[(String, String)],
+        ) -> Result<SpawnedClaudeBridge, ProviderError> {
             panic!("a missing retained transport must not cause a new Claude turn")
         }
-        fn attach_session(&self,s:&str)->Result<SpawnedClaudeBridge,ProviderError>{
-            if s!="retained" {return Err(ProviderError::Protocol{message:"no retained bridge".into()})}
-            Ok(SpawnedClaudeBridge{stdin:Box::new(std::io::sink()),stdout:Box::new(Unread),kill:Arc::new(||panic!("aborted candidate killed the SDK"))})
+        fn attach_session(&self, s: &str) -> Result<SpawnedClaudeBridge, ProviderError> {
+            if s != "retained" {
+                return Err(ProviderError::Protocol { message: "no retained bridge".into() });
+            }
+            Ok(SpawnedClaudeBridge {
+                stdin: Box::new(std::io::sink()),
+                stdout: Box::new(Unread),
+                kill: Arc::new(|| panic!("aborted candidate killed the SDK")),
+            })
         }
     }
-    let bridge=ClaudeBridge::with_runner(ClaudeBridgeConfig::default(),Arc::new(Runner));
+    let bridge = ClaudeBridge::with_runner(ClaudeBridgeConfig::default(), Arc::new(Runner));
     assert!(bridge.prepare_running_batch("missing").is_err());
     drop(bridge.prepare_running_batch("retained").unwrap());
 }
@@ -2287,26 +2373,51 @@ fn hot_ready_reserves_the_existing_transport_without_spawning_reading_or_killing
 #[tokio::test]
 async fn reset_waits_for_background_close_before_respawning_same_keeper_bridge() {
     // Mirrors the keeper: session:<id> stays registered until its kill (bridge_stop) runs.
-    struct KeeperLike { inner: MockClaudeBridgeRunner, live: Arc<Mutex<std::collections::HashSet<String>>> }
+    struct KeeperLike {
+        inner: MockClaudeBridgeRunner,
+        live: Arc<Mutex<std::collections::HashSet<String>>>,
+    }
     impl ClaudeBridgeRunner for KeeperLike {
-        fn spawn_session(&self, sid: &str, node: &Path, script: &Path, cwd: &Path, env: &[(String, String)]) -> Result<SpawnedClaudeBridge, ProviderError> {
+        fn spawn_session(
+            &self,
+            sid: &str,
+            node: &Path,
+            script: &Path,
+            cwd: &Path,
+            env: &[(String, String)],
+        ) -> Result<SpawnedClaudeBridge, ProviderError> {
             let id = format!("session:{sid}");
             if !self.live.lock().unwrap().insert(id.clone()) {
-                return Err(ProviderError::Transport { message: "Claude keeper: bridge already exists".into(), retryable: false });
+                return Err(ProviderError::Transport {
+                    message: "Claude keeper: bridge already exists".into(),
+                    retryable: false,
+                });
             }
             let mut spawned = self.inner.spawn(node, script, cwd, env)?;
             let (inner_kill, live) = (spawned.kill.clone(), self.live.clone());
-            spawned.kill = Arc::new(move || { inner_kill(); live.lock().unwrap().remove(&id); });
+            spawned.kill = Arc::new(move || {
+                inner_kill();
+                live.lock().unwrap().remove(&id);
+            });
             Ok(spawned)
         }
-        fn spawn(&self, node: &Path, script: &Path, cwd: &Path, env: &[(String, String)]) -> Result<SpawnedClaudeBridge, ProviderError> {
+        fn spawn(
+            &self,
+            node: &Path,
+            script: &Path,
+            cwd: &Path,
+            env: &[(String, String)],
+        ) -> Result<SpawnedClaudeBridge, ProviderError> {
             self.inner.spawn(node, script, cwd, env)
         }
     }
     let runner = Arc::new(KeeperLike {
         inner: MockClaudeBridgeRunner::new(Arc::new(|req, emit| match req["op"].as_str().unwrap_or("") {
             "initialize" => regression_init(req, emit),
-            "send_turn" => { regression_ack(req, emit); regression_complete(emit, "anchor"); }
+            "send_turn" => {
+                regression_ack(req, emit);
+                regression_complete(emit, "anchor");
+            }
             // The old bridge is slow to answer shutdown, so the close runs in the background for a while.
             "shutdown" => std::thread::sleep(std::time::Duration::from_millis(300)),
             _ => regression_ack(req, emit),
@@ -2321,7 +2432,10 @@ async fn reset_waits_for_background_close_before_respawning_same_keeper_bridge()
             .run_turn("reset", prompt, "haiku", ".", vec![], prompt, None, ThinkingLevel::Low, CancellationToken::new())
             .await
             .unwrap_or_else(|e| panic!("{prompt}: {e}"));
-        assert!(regression_drain(stream).await.iter().any(|i| matches!(i, Ok(BackendEvent::Model(ModelEvent::Finished { .. })))));
+        assert!(regression_drain(stream)
+            .await
+            .iter()
+            .any(|i| matches!(i, Ok(BackendEvent::Model(ModelEvent::Finished { .. })))));
         // Context handoff / model switch: drop the native conversation, then start right away.
         bridge.close_session("reset");
     }

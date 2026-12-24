@@ -14,7 +14,10 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Component, Path, PathBuf},
     pin::Pin,
-    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -22,37 +25,32 @@ use std::{
 use futures_util::{Stream, StreamExt};
 use harness_context::extract_notes_with_seqs;
 use harness_providers::{
-    AgyBridge, AgyMcpSessionEnv, BackendStream, ClaudeBridge, ClaudeMcpSessionEnv,
-    ClaudeTurnOptions, RequestProvider,
+    AgyBridge, AgyMcpSessionEnv, BackendStream, ClaudeBridge, ClaudeMcpSessionEnv, ClaudeTurnOptions, RequestProvider,
 };
 use harness_runtime::{
     actor::{
-        BoxFuture, ModelStream, RuntimeBackend, SessionActorConfig, SessionActorHandle,
-        ToolExecResult, ToolRunner, TurnRequest,
+        BoxFuture, ModelStream, RuntimeBackend, SessionActorConfig, SessionActorHandle, ToolExecResult, ToolRunner,
+        TurnRequest,
     },
     prefetch::{
-        HotFile, PrefetchDecision, PrefetchEvents, PrefetchInput, PrefetchModel, PrefetchPrompt,
-        SliceCoordinate, SmartSlicePrefetcher,
+        HotFile, PrefetchDecision, PrefetchEvents, PrefetchInput, PrefetchModel, PrefetchPrompt, SliceCoordinate,
+        SmartSlicePrefetcher,
     },
-    reconstruct_session_context_from_events, ActorCompactRequest, ActorRevertRequest,
-    ContextAssemblyConfig, ContextRevertMode, RevertTarget, RuntimeError, TierRouter,
-    TierRouterConfig,
+    reconstruct_session_context_from_events, ActorCompactRequest, ActorRevertRequest, ContextAssemblyConfig,
+    ContextRevertMode, RevertTarget, RuntimeError, TierRouter, TierRouterConfig,
 };
 use harness_store::{IdempotentCommand, Store};
 use harness_tools::{
-    encode_tools_error_info, BatchOptions, BatchReport, CancelToken, PreflightStatus,
-    RunCodeConfig, RunCodeErrorInfo, RunCodeHost, RunCodeRunner, ToolGateway, ToolsError,
+    encode_tools_error_info, BatchOptions, BatchReport, CancelToken, PreflightStatus, RunCodeConfig, RunCodeErrorInfo,
+    RunCodeHost, RunCodeRunner, ToolGateway, ToolsError,
 };
 use harness_types::{
     events::{Block, PreflightCompileStatus, RunStatus},
     features::FeaturePreset,
-    ids::{
-        CallId, CommandId, DeviceId, InputId, ProviderId, QuotaBucketId, RunId, SessionId, StepId,
-        WorkspaceId,
-    },
+    ids::{CallId, CommandId, DeviceId, InputId, ProviderId, QuotaBucketId, RunId, SessionId, StepId, WorkspaceId},
     tiers::{ModelPoolItem, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget},
-    BackendEvent, HarnessFeatures, HarnessFeaturesPatch, Message, ModelEvent, PersistentEvent,
-    PreparedRequest, Provenance, ProviderError, RequestCapabilities, Role,
+    BackendEvent, HarnessFeatures, HarnessFeaturesPatch, Message, ModelEvent, PersistentEvent, PreparedRequest,
+    Provenance, ProviderError, RequestCapabilities, Role,
 };
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
@@ -65,18 +63,18 @@ use crate::{
 };
 
 mod backend_streams;
-mod ready_deltas;
 mod checkpoints;
+mod ready_deltas;
 use checkpoints::acknowledge_backend_context;
 use checkpoints::checkpoint_native_ref;
 use checkpoints::load_backend_resume;
 use checkpoints::pending_backend_context;
 mod provider_backend;
 use provider_backend::message_text;
+mod keeper_run_code;
+mod keeper_tools;
 mod prefetch_model;
 mod provider_registry;
-mod keeper_tools;
-mod keeper_run_code;
 pub use keeper_tools::KeeperToolHandoff;
 #[cfg(test)]
 use prefetch_model::build_prefetch_agent_brief;
@@ -99,8 +97,8 @@ use prefetch_context::query_session_logs;
 #[cfg(test)]
 use prefetch_context::write_prefetch_outcome;
 use prefetch_context::write_prefetch_outcome_with_meta;
-mod permissions;
 mod permission_inbox;
+mod permissions;
 mod tool_dispatch;
 
 pub(crate) const HIGH_CONTEXT_STALL_MESSAGE: &str = "上下文占用较高，连续多轮没有新增读取得到的证据或文件修改。若在重复探索，请收敛范围或验证已有结论；不要为了提示而改文件。";
@@ -110,37 +108,36 @@ use tool_dispatch::is_file_write_tool;
 use tool_dispatch::is_mutating_tool;
 use tool_dispatch::is_supported_gateway_tool;
 use tool_dispatch::tool_permission_preview;
-mod run_code_host;
 mod image_gen;
+mod run_code_host;
 use harness_server_export::{makefun_atif, makefun_deliver};
 mod team_receipts;
 use run_code_host::format_run_code_failure_json;
-mod session_actor;
 #[cfg(all(test, any(windows, target_os = "linux")))]
 mod background_tests;
 #[cfg(test)]
 mod drain_wait_tests;
+mod session_actor;
 mod sessions;
 use sessions::derive_session_title;
 use sessions::is_placeholder_session_title;
-mod session_settings;
 mod session_constraint;
+mod session_settings;
 use session_settings::parse_session_selector;
 use session_settings::parse_thinking;
 use session_settings::parse_tier;
 use session_settings::thinking_to_str;
 use session_settings::tier_to_str;
-mod metering;
-mod usage_receipt;
 pub(crate) mod ledger_nudge;
-mod turns;
+mod metering;
 mod pending_input;
 pub(crate) mod turn_quota;
+mod turns;
+mod usage_receipt;
 #[cfg(test)]
 use turns::cancel_with_agy_fallback;
 mod persistence;
 pub(crate) use persistence::append_internal_event;
-pub(crate) use sessions::build_child_history_fallback_summary;
 pub(crate) use persistence::append_observed_event;
 use persistence::commit_persistent_event;
 use persistence::insert_dedupe_in_tx;
@@ -149,6 +146,7 @@ use persistence::parse_idempotent_command;
 use persistence::query_dedupe_in_tx;
 use persistence::record_runtime_error;
 use persistence::runtime_rpc_error;
+pub(crate) use sessions::build_child_history_fallback_summary;
 /// 供应商公开元数据（不含密钥）/ Public provider metadata (no secrets).
 #[derive(Clone)]
 pub struct ProviderEntry {
@@ -259,9 +257,7 @@ pub struct ProviderRegistry {
     /// 由 RuntimeService 注入，用于持久化后端原生会话引用。
     /// Injected by RuntimeService to persist backend-native resume refs.
     store: Mutex<Option<Store>>,
-    config_model_overrides: Mutex<
-        BTreeMap<String, BTreeMap<String, harness_providers::ModelCapabilityOverride>>,
-    >,
+    config_model_overrides: Mutex<BTreeMap<String, BTreeMap<String, harness_providers::ModelCapabilityOverride>>>,
     prefetch_controls: Arc<Mutex<HashMap<String, (String, CancellationToken)>>>,
     makefun: automation::AutomationEngine,
     subagent_runs: Mutex<HashMap<String, subagent_background::LiveRun>>,
@@ -307,9 +303,7 @@ struct PrefetchStageTimings {
     input_id: String,
     main_model: String,
     #[serde(skip)]
-    turn_decision: Option<
-        harness_providers::decision::DecisionResult<harness_providers::decision::TurnDecision>,
-    >,
+    turn_decision: Option<harness_providers::decision::DecisionResult<harness_providers::decision::TurnDecision>>,
     #[serde(skip)]
     prefetch_stages: harness_types::events::PrefetchStages,
     #[serde(skip)]
@@ -323,10 +317,10 @@ struct PrefetchStageTimings {
 }
 
 mod auto_makefun;
-mod automation;
-mod workbench;
 mod auto_selection;
+mod automation;
 mod prefetch_next;
+mod workbench;
 
 struct ProviderPrefetchModel {
     registry: Arc<ProviderRegistry>,
@@ -493,7 +487,7 @@ pub struct RuntimeService {
     hot_drain_started: Arc<tokio::sync::Notify>,
     /// Upper bound (ms) a send waits for the drain to end before HOT_DEPLOY_DRAINING.
     hot_drain_wait_ms: Arc<std::sync::atomic::AtomicU64>,
-    hot_user_turns: Arc<Mutex<HashMap<(String,String), turns::TrackedUserTurn>>>,
+    hot_user_turns: Arc<Mutex<HashMap<(String, String), turns::TrackedUserTurn>>>,
     hot_native_prepared: Arc<Mutex<Option<(u64, Vec<hot::NativePrepared>)>>>,
     hot_prepared: Arc<Mutex<Option<(u64, Vec<hot::Prepared>)>>>,
     hot_detached_tools: Arc<Mutex<Option<KeeperToolHandoff>>>,
@@ -511,8 +505,8 @@ mod data_controls_tests;
 mod job_notifications;
 mod quota_automation;
 pub(crate) use quota_automation::CHILD_HOLD_GRACE_MS;
-mod subagent_background;
 mod recovery;
+mod subagent_background;
 
 impl RuntimeService {
     pub fn new(
@@ -551,17 +545,19 @@ impl RuntimeService {
         default_bindings: Vec<TierBindingInfo>,
     ) -> Self {
         let workspaces_base_dir = store.root_dir().join("workspaces");
-        let permissions = Arc::new(PermissionManager::with_clock(
-            dispatcher.clone(),
-            Arc::clone(&registry.clock),
-        ).with_store(store.clone()));
+        let permissions = Arc::new(
+            PermissionManager::with_clock(dispatcher.clone(), Arc::clone(&registry.clock)).with_store(store.clone()),
+        );
         // 让后端桥接层能持久化/恢复原生会话引用（重启续接）。
         registry.set_store(store.clone());
         let registry_ref = Arc::downgrade(&registry);
         let builtin_prices = harness_providers::prefetch_cost::default_prices();
         registry.decision.set_model_price_source(Arc::new(move || {
             registry_ref.upgrade().map_or_else(BTreeMap::new, |registry| {
-                registry.capability_table().default_prices().into_iter()
+                registry
+                    .capability_table()
+                    .default_prices()
+                    .into_iter()
                     .filter(|(key, price)| builtin_prices.get(key) != Some(price))
                     .collect()
             })
@@ -621,7 +617,9 @@ impl RuntimeService {
     }
 
     fn close_background_session(&self, session: &str) {
-        if let Err(error) = self.background_owner(session).close() { eprintln!("background session cleanup failed: {error}"); }
+        if let Err(error) = self.background_owner(session).close() {
+            eprintln!("background session cleanup failed: {error}");
+        }
     }
 
     fn delete_background_session(&self, session: &str) {
@@ -634,9 +632,13 @@ impl RuntimeService {
 
     pub(crate) fn close_background_sessions(&self) {
         // A hot handoff replaces the brain, not the session. Policy applies only on real close.
-        if self.hot_drain.load(Ordering::Acquire) { return; }
+        if self.hot_drain.load(Ordering::Acquire) {
+            return;
+        }
         let ids: Vec<_> = self.sessions.lock().expect("sessions").keys().cloned().collect();
-        for id in ids { self.close_background_session(&id); }
+        for id in ids {
+            self.close_background_session(&id);
+        }
     }
 
     pub async fn shutdown(&self) {
@@ -684,14 +686,17 @@ mod review_feature_signal_tests {
     use super::*;
     #[test]
     fn anti_slump_ignores_permissions_cancellation_and_timeout() {
-        let failed=json!({"status":"failed","exit_code":7});
-        assert!(matches!(gateway_slump_signal("bash",Ok(&failed)),Some(harness_runtime::SlumpSignal::BashNonZeroExit{exit_code:7})));
-        for status in ["cancelled","timed_out","succeeded"] {
-            assert!(gateway_slump_signal("bash",Ok(&json!({"status":status,"exit_code":7}))).is_none());
+        let failed = json!({"status":"failed","exit_code":7});
+        assert!(matches!(
+            gateway_slump_signal("bash", Ok(&failed)),
+            Some(harness_runtime::SlumpSignal::BashNonZeroExit { exit_code: 7 })
+        ));
+        for status in ["cancelled", "timed_out", "succeeded"] {
+            assert!(gateway_slump_signal("bash", Ok(&json!({"status":status,"exit_code":7}))).is_none());
         }
-        assert!(gateway_slump_signal("bash",Err(&ToolsError::PermissionDenied("denied".into()))).is_none());
-        assert!(gateway_slump_signal("bash",Err(&ToolsError::Cancelled("cancelled".into()))).is_none());
-        assert!(gateway_slump_signal("read",Ok(&failed)).is_none());
+        assert!(gateway_slump_signal("bash", Err(&ToolsError::PermissionDenied("denied".into()))).is_none());
+        assert!(gateway_slump_signal("bash", Err(&ToolsError::Cancelled("cancelled".into()))).is_none());
+        assert!(gateway_slump_signal("read", Ok(&failed)).is_none());
     }
 }
 #[cfg(test)]
@@ -699,8 +704,6 @@ mod review_feature_signal_tests {
 mod attachment_tests;
 #[path = "runtime_bridge/browser.rs"]
 mod browser;
-#[path = "runtime_bridge/tool_display.rs"]
-pub(crate) mod tool_display;
 #[cfg(test)]
 #[path = "runtime_bridge/cache_keepalive_off_tests.rs"]
 mod cache_keepalive_off_tests;
@@ -709,13 +712,23 @@ mod cache_keepalive_off_tests;
 mod cache_keepalive_tests;
 #[cfg(test)]
 mod chatgpt_tests;
+#[path = "runtime_bridge/tool_display.rs"]
+pub(crate) mod tool_display;
 
 #[cfg(test)]
 #[path = "runtime_bridge/claude_channel_tests.rs"]
 mod claude_channel_tests;
 #[cfg(test)]
+mod d4_behavior_gate_tests;
+#[cfg(test)]
 #[path = "decision_settings_tests.rs"]
 mod decision_settings_tests;
+#[cfg(test)]
+mod history_search_tests;
+#[cfg(test)]
+mod input_delivery_tests;
+#[cfg(test)]
+mod ledger_evidence_tests;
 #[cfg(test)]
 mod mcp_host_tests;
 #[cfg(test)]
@@ -725,25 +738,19 @@ mod model_pool_tests;
 #[cfg(test)]
 mod native_tool_tests;
 #[cfg(test)]
-mod provider_switch_tests;
-#[cfg(test)]
 mod policy_tests;
 #[cfg(test)]
 mod prefetch_next_tests;
 #[cfg(test)]
 mod prefetch_tests;
 #[cfg(test)]
+mod provider_switch_tests;
+#[cfg(test)]
 mod recovery_tests;
 #[cfg(test)]
-mod input_delivery_tests;
-#[cfg(test)]
-mod history_search_tests;
-#[cfg(test)]
-mod ledger_evidence_tests;
+mod revert_preview_tests;
 #[cfg(test)]
 mod revert_target_tests;
-#[cfg(test)]
-mod revert_preview_tests;
 #[cfg(test)]
 mod session_list_tests;
 #[path = "runtime_bridge/subagent.rs"]
@@ -755,8 +762,6 @@ mod thinking_tests;
 #[cfg(test)]
 #[path = "runtime_bridge/tool_image_tests.rs"]
 mod tool_image_tests;
-#[cfg(test)]
-mod d4_behavior_gate_tests;
 #[cfg(test)]
 pub(crate) mod w11_review_tests;
 #[cfg(test)]

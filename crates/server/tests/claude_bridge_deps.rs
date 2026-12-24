@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
-use axum::{body::Body, http::{Request, StatusCode}};
-use harness_providers::{
-    claude_bridge::CLAUDE_BRIDGE_DEPS_MISSING_HINT, ClaudeBridge, ClaudeBridgeConfig,
+use axum::{
+    body::Body,
+    http::{Request, StatusCode},
 };
+use harness_providers::{claude_bridge::CLAUDE_BRIDGE_DEPS_MISSING_HINT, ClaudeBridge, ClaudeBridgeConfig};
 use harness_server::{
     auth::Allowlist,
     runtime_bridge::{ProviderRegistry, RuntimeService},
@@ -22,27 +23,23 @@ async fn query_healthz(bridge_dir: &std::path::Path) -> (StatusCode, Value) {
 
     let registry = Arc::new(ProviderRegistry::new(server.dispatcher.clone()));
     let script_path = bridge_dir.join("main.mjs");
-    std::fs::write(&script_path, "// test stub
-").unwrap();
+    std::fs::write(
+        &script_path,
+        "// test stub
+",
+    )
+    .unwrap();
     let claude = Arc::new(ClaudeBridge::new(ClaudeBridgeConfig {
         bridge_script: Some(script_path),
         ..ClaudeBridgeConfig::default()
     }));
     registry.set_claude_bridge(claude);
 
-    let runtime = Arc::new(
-        RuntimeService::new(store, server.dispatcher.clone(), registry, Vec::new()).unwrap(),
-    );
+    let runtime = Arc::new(RuntimeService::new(store, server.dispatcher.clone(), registry, Vec::new()).unwrap());
     let app = server.with_runtime(runtime).router();
 
     let response = app
-        .oneshot(
-            Request::builder()
-                .uri("/healthz")
-                .header("host", "127.0.0.1")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(Request::builder().uri("/healthz").header("host", "127.0.0.1").body(Body::empty()).unwrap())
         .await
         .unwrap();
     let status = response.status();
@@ -59,9 +56,7 @@ async fn healthz_exposes_warning_when_claude_bridge_node_modules_missing() {
     assert_eq!(body["ok"], true);
     let warnings = body["warnings"].as_array().expect("warnings array present");
     assert!(
-        warnings
-            .iter()
-            .any(|w| w.as_str() == Some(CLAUDE_BRIDGE_DEPS_MISSING_HINT)),
+        warnings.iter().any(|w| w.as_str() == Some(CLAUDE_BRIDGE_DEPS_MISSING_HINT)),
         "expected missing deps hint in warnings: {body}"
     );
 }
@@ -73,8 +68,5 @@ async fn healthz_has_no_warning_when_claude_bridge_node_modules_present() {
     let (status, body) = query_healthz(bridge_dir.path()).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["ok"], true);
-    assert!(
-        body.get("warnings").is_none(),
-        "expected no warnings when node_modules exists: {body}"
-    );
+    assert!(body.get("warnings").is_none(), "expected no warnings when node_modules exists: {body}");
 }

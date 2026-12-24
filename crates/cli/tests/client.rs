@@ -42,19 +42,12 @@ impl Provider {
             while !flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => serve_provider(stream, &disconnect_gate),
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5))
-                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
                     Err(e) => panic!("{e}"),
                 }
             }
         });
-        Self {
-            port,
-            stop,
-            worker: Some(worker),
-            disconnect_continue,
-        }
+        Self { port, stop, worker: Some(worker), disconnect_continue }
     }
 }
 impl Drop for Provider {
@@ -64,9 +57,7 @@ impl Drop for Provider {
     }
 }
 fn serve_provider(mut stream: TcpStream, disconnect_gate: &std::sync::mpsc::Receiver<()>) {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let mut bytes = Vec::new();
     let mut buf = [0; 8192];
     let split = loop {
@@ -83,9 +74,7 @@ fn serve_provider(mut stream: TcpStream, disconnect_gate: &std::sync::mpsc::Rece
     let length = headers
         .lines()
         .find_map(|l| {
-            l.to_ascii_lowercase()
-                .strip_prefix("content-length:")
-                .and_then(|s| s.trim().parse::<usize>().ok())
+            l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|s| s.trim().parse::<usize>().ok())
         })
         .unwrap_or(0);
     let get = headers.starts_with("GET");
@@ -98,29 +87,23 @@ fn serve_provider(mut stream: TcpStream, disconnect_gate: &std::sync::mpsc::Rece
     }
     if get {
         let body = r#"{"data":[{"id":"cli-mock"}]}"#;
-        let _=write!(stream,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{}",body.len(),body);
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{}",
+            body.len(),
+            body
+        );
         return;
     }
     let request: Value = serde_json::from_slice(&bytes[split..split + length]).unwrap();
     let messages = request["messages"].as_array().unwrap();
-    let prompt = messages
-        .iter()
-        .rev()
-        .find(|m| m["role"] == "user")
-        .map(|m| m["content"].to_string())
-        .unwrap_or_default();
+    let prompt =
+        messages.iter().rev().find(|m| m["role"] == "user").map(|m| m["content"].to_string()).unwrap_or_default();
     if prompt.contains("FAIL_TEST") {
-        let _ = write!(
-            stream,
-            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        );
+        let _ = write!(stream, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
     }
-    let has_tool = messages
-        .iter()
-        .rev()
-        .take_while(|m| m["role"] != "user")
-        .any(|m| m["role"] == "tool");
+    let has_tool = messages.iter().rev().take_while(|m| m["role"] != "user").any(|m| m["role"] == "tool");
     let mut deltas = vec![];
     if prompt.contains("APPROVE_TEST") && !has_tool {
         let tool = request["tools"]
@@ -143,15 +126,8 @@ fn serve_provider(mut stream: TcpStream, disconnect_gate: &std::sync::mpsc::Rece
             deltas.push(json!({"content":"from mock"}));
         }
     }
-    let finish = if prompt.contains("APPROVE_TEST") && !has_tool {
-        "tool_calls"
-    } else {
-        "stop"
-    };
-    let _ = write!(
-        stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
-    );
+    let finish = if prompt.contains("APPROVE_TEST") && !has_tool { "tool_calls" } else { "stop" };
+    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
     for (i, delta) in deltas.into_iter().enumerate() {
         let _ = write!(
             stream,
@@ -171,10 +147,14 @@ fn serve_provider(mut stream: TcpStream, disconnect_gate: &std::sync::mpsc::Rece
         }));
     }
     if prompt.contains("DISCONNECT_TEST") || prompt.contains("JSON_NO_STREAM") {
-        let _ = write!(stream, "data: {}\n\n", json!({
-            "id":"cli","object":"chat.completion.chunk","model":"cli-mock","choices":[],
-            "usage":{"prompt_tokens":37,"completion_tokens":11,"total_tokens":48}
-        }));
+        let _ = write!(
+            stream,
+            "data: {}\n\n",
+            json!({
+                "id":"cli","object":"chat.completion.chunk","model":"cli-mock","choices":[],
+                "usage":{"prompt_tokens":37,"completion_tokens":11,"total_tokens":48}
+            })
+        );
     }
     let _ = write!(
         stream,
@@ -195,11 +175,7 @@ impl Fixture {
     fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let provider = Provider::start();
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         assert_ne!(port, 8787);
         let mut cfg = serde_json::to_value(AppConfig::default()).unwrap();
         cfg["schema_version"] = json!(20);
@@ -208,8 +184,7 @@ impl Fixture {
             cfg["tiers"][tier] = json!({"primary":{"provider_id":"cli-fixture","model_id":"cli-mock","default_thinking":"off"},"fallback":null});
         }
         cfg["decision_api"]["api_key_env"] = json!("HARNESS_CLI_NO_DECISION_KEY");
-        cfg["decision_api"]["endpoint"] =
-            json!(format!("http://127.0.0.1:{}/unused", provider.port));
+        cfg["decision_api"]["endpoint"] = json!(format!("http://127.0.0.1:{}/unused", provider.port));
         cfg["decision_api"]["prefetch_mode"] = json!("local");
         std::fs::write(dir.path().join("config.json"), cfg.to_string()).unwrap();
         // Complete migrations before serve starts; avoid competing first-open migrations.
@@ -217,13 +192,7 @@ impl Fixture {
         let log = std::fs::File::create(dir.path().join("serve.log")).unwrap();
         let server = Process(
             harness_process::command(env!("CARGO_BIN_EXE_harness"))
-                .args([
-                    "serve",
-                    "--no-open",
-                    "--port",
-                    &port.to_string(),
-                    "--config",
-                ])
+                .args(["serve", "--no-open", "--port", &port.to_string(), "--config"])
                 .arg(dir.path().join("config.json"))
                 .arg("--auth-dir")
                 .arg(dir.path().join("auth"))
@@ -260,13 +229,7 @@ impl Fixture {
         let auth = Auth::new(self.store.clone());
         auth.create_pair_short(
             &auth.local_admin().unwrap(),
-            vec![
-                DeviceScope::Read,
-                DeviceScope::Send,
-                DeviceScope::Exec,
-                DeviceScope::Manage,
-                DeviceScope::Approve,
-            ],
+            vec![DeviceScope::Read, DeviceScope::Send, DeviceScope::Exec, DeviceScope::Manage, DeviceScope::Approve],
             300,
             now_ms(),
         )
@@ -290,13 +253,7 @@ impl Fixture {
                 .spawn()
                 .unwrap(),
         );
-        child
-            .0
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(stdin.as_bytes())
-            .unwrap();
+        child.0.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(45);
         let status = loop {
             if let Some(s) = child.0.try_wait().unwrap() {
@@ -309,13 +266,9 @@ impl Fixture {
                 std::fs::read_to_string(self.dir.path().join("serve.log")).unwrap(),
                 self.store
                     .read_with(|c| {
-                        let mut q = c.prepare(
-                            "SELECT type,payload_json FROM event ORDER BY gseq DESC LIMIT 8",
-                        )?;
+                        let mut q = c.prepare("SELECT type,payload_json FROM event ORDER BY gseq DESC LIMIT 8")?;
                         let rows = q
-                            .query_map([], |r| {
-                                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                            })?
+                            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
                             .collect::<Result<Vec<_>, _>>()?;
                         Ok(rows)
                     })
@@ -323,83 +276,50 @@ impl Fixture {
             );
             thread::sleep(Duration::from_millis(20));
         };
-        (
-            status.code().unwrap_or(-1),
-            std::fs::read_to_string(out).unwrap(),
-            std::fs::read_to_string(err).unwrap(),
-        )
+        (status.code().unwrap_or(-1), std::fs::read_to_string(out).unwrap(), std::fs::read_to_string(err).unwrap())
     }
     fn devices(&self) -> u64 {
         self.store
-            .read_with(|c| {
-                Ok(
-                    c.query_row("SELECT count(*) FROM device WHERE label='CLI'", [], |r| {
-                        r.get(0)
-                    })?,
-                )
-            })
+            .read_with(|c| Ok(c.query_row("SELECT count(*) FROM device WHERE label='CLI'", [], |r| r.get(0))?))
             .unwrap()
     }
     async fn setup(&self) {
         // Test administration uses the temporary daemon's own master key, never the production one.
         let key = std::fs::read_to_string(self.dir.path().join("auth/auth.key")).unwrap();
         let mut rpc = TestRpc::connect(&self.url, &key).await;
-        rpc.call(
-            "features.set",
-            json!({"scope":"machine","preset":"balanced"}),
-        )
-        .await;
+        rpc.call("features.set", json!({"scope":"machine","preset":"balanced"})).await;
     }
     async fn session(&self, workspace: &Path) -> String {
-        let saved: Value =
-            serde_json::from_str(&std::fs::read_to_string(&self.token).unwrap()).unwrap();
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&self.token).unwrap()).unwrap();
         let mut rpc = TestRpc::connect(&self.url, saved["token"].as_str().unwrap()).await;
         rpc.call("session.create",json!({"workspace_path":workspace,"title":"approval fixture","features_override":{"tool_surface_mode":"classic_tools","enable_rationale":false,"enable_prefetch":false}})).await["session_id"].as_str().unwrap().into()
     }
 }
 struct TestRpc {
-    ws: tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
+    ws: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
     id: u64,
     notifications: std::collections::VecDeque<Value>,
 }
 impl TestRpc {
     async fn connect(url: &str, key: &str) -> Self {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-        let mut request = format!("{}/rpc", url.replacen("http", "ws", 1))
-            .into_client_request()
-            .unwrap();
-        request
-            .headers_mut()
-            .insert("Authorization", format!("Bearer {key}").parse().unwrap());
-        request
-            .headers_mut()
-            .insert("Sec-WebSocket-Protocol", "harness.rpc.v1".parse().unwrap());
+        let mut request = format!("{}/rpc", url.replacen("http", "ws", 1)).into_client_request().unwrap();
+        request.headers_mut().insert("Authorization", format!("Bearer {key}").parse().unwrap());
+        request.headers_mut().insert("Sec-WebSocket-Protocol", "harness.rpc.v1".parse().unwrap());
         let (ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
-        let mut rpc = Self {
-            ws,
-            id: 0,
-            notifications: Default::default(),
-        };
+        let mut rpc = Self { ws, id: 0, notifications: Default::default() };
         rpc.call("initialize",json!({"client":{"name":"fixture","version":"1"},"protocol":{"major":1,"min_minor":0,"max_minor":0},"features":[],"client_instance_id":"cli-test"})).await;
         rpc
     }
     async fn call(&mut self, method: &str, mut params: Value) -> Value {
         self.id += 1;
-        params["command"] =
-            json!({"id":format!("fixture-{}-{}",self.id,now_ms()),"created_at_ms":now_ms()});
-        if matches!(
-            method,
-            "initialize" | "event.subscribe" | "session.list" | "session.get" | "message.content"
-        ) {
+        params["command"] = json!({"id":format!("fixture-{}-{}",self.id,now_ms()),"created_at_ms":now_ms()});
+        if matches!(method, "initialize" | "event.subscribe" | "session.list" | "session.get" | "message.content") {
             params.as_object_mut().unwrap().remove("command");
         }
         self.ws
             .send(tokio_tungstenite::tungstenite::Message::Text(
-                json!({"jsonrpc":"2.0","id":self.id.to_string(),"method":method,"params":params})
-                    .to_string()
-                    .into(),
+                json!({"jsonrpc":"2.0","id":self.id.to_string(),"method":method,"params":params}).to_string().into(),
             ))
             .await
             .unwrap();
@@ -433,7 +353,11 @@ async fn run_recovers_through_baseline_when_resume_cursor_expires() {
 async fn run_through_disconnect(expire_cursor: bool) {
     use tokio_tungstenite::{
         accept_hdr_async,
-        tungstenite::{client::IntoClientRequest, handshake::server::{Request, Response}, Message},
+        tungstenite::{
+            client::IntoClientRequest,
+            handshake::server::{Request, Response},
+            Message,
+        },
     };
 
     let mut f = Fixture::start();
@@ -459,7 +383,9 @@ async fn run_through_disconnect(expire_cursor: bool) {
                 request.headers_mut().insert("Authorization", incoming.headers()["Authorization"].clone());
                 result.headers_mut().insert("Sec-WebSocket-Protocol", "harness.rpc.v1".parse().unwrap());
                 Ok(result)
-            }).await.unwrap();
+            })
+            .await
+            .unwrap();
             request.headers_mut().insert("Sec-WebSocket-Protocol", "harness.rpc.v1".parse().unwrap());
             let (mut server, _) = tokio_tungstenite::connect_async(request).await.unwrap();
             let mut saw_resume = false;
@@ -511,15 +437,27 @@ async fn run_through_disconnect(expire_cursor: bool) {
             }
             drop(client);
             drop(server);
-            let finished = || store.read_with(|c| Ok(c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND type='run.finished')", [&stream], |r| r.get::<_, bool>(0),
-            )?)).unwrap();
+            let finished = || {
+                store
+                    .read_with(|c| {
+                        Ok(c.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND type='run.finished')",
+                            [&stream],
+                            |r| r.get::<_, bool>(0),
+                        )?)
+                    })
+                    .unwrap()
+            };
             assert!(!finished(), "the original client must disconnect before the provider completes");
             continue_run.send(()).unwrap();
             // Do not reconnect upstream until the run has finished without any subscriber.
             tokio::time::timeout(Duration::from_secs(10), async {
-                while !finished() { tokio::time::sleep(Duration::from_millis(20)).await; }
-            }).await.unwrap();
+                while !finished() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
         }
         panic!("did not deliver replayed run.finished");
     });
@@ -531,7 +469,9 @@ async fn run_through_disconnect(expire_cursor: bool) {
     let events: Vec<Value> = result.1.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(events.iter().filter(|v| v["params"]["type"] == "run.started").count(), 1);
     assert_eq!(events.iter().filter(|v| v["params"]["type"] == "run.finished").count(), 1);
-    assert!(events.iter().any(|v| v["params"]["type"] == "run.finished" && v["params"]["data"]["status"] == "succeeded"));
+    assert!(events
+        .iter()
+        .any(|v| v["params"]["type"] == "run.finished" && v["params"]["data"]["status"] == "succeeded"));
     let mut ids = std::collections::HashSet::new();
     assert!(events.iter().filter_map(|v| v["params"]["event_id"].as_str()).all(|id| ids.insert(id)));
     let (inputs, usage) = f.store.read_with(|c| {
@@ -556,23 +496,15 @@ async fn real_serve_cli_roundtrip_and_demo() {
     assert_eq!(result.1, "hello from mock\n");
     assert_eq!(f.devices(), 1);
     let unmapped:u64=f.store.read_with(|c|Ok(c.query_row("SELECT count(*) FROM event r WHERE r.type='run.started' AND NOT EXISTS(SELECT 1 FROM event i WHERE i.stream_id=r.stream_id AND i.type='input.enqueued' AND json_extract(i.payload_json,'$.input_id')=json_extract(r.payload_json,'$.input_ids[0]'))",[],|r|r.get(0))?)).unwrap();
-    assert_eq!(
-        unmapped, 0,
-        "turn.send acceptance must correlate with run.started"
-    );
+    assert_eq!(unmapped, 0, "turn.send acceptance must correlate with run.started");
     let credential = std::fs::read(&f.token).unwrap();
     let result = f.cli(&["run", "JSON_TEST", "--json"], "");
     println!("$ harness run JSON_TEST --json");
     assert_eq!(result.0, 0, "{}", result.2);
-    let events: Vec<Value> = result
-        .1
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
+    let events: Vec<Value> = result.1.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert!(events
         .iter()
-        .any(|v| v["params"]["type"] == "run.finished"
-            && v["params"]["data"]["status"] == "succeeded"));
+        .any(|v| v["params"]["type"] == "run.finished" && v["params"]["data"]["status"] == "succeeded"));
     assert!(events.iter().any(|v| v["method"] == "stream.snapshot"));
     let mut live = None::<harness_types::events::LiveBlock>;
     let mut deltas = 0;
@@ -591,10 +523,7 @@ async fn real_serve_cli_roundtrip_and_demo() {
     }
     assert!(deltas > 0, "the opted-in JSON CLI must emit deltas, not re-expanded snapshots");
     assert_eq!(live.unwrap().text, "hello from mock");
-    for event in events
-        .iter()
-        .filter(|v| v["params"]["type"] == "run.finished")
-    {
+    for event in events.iter().filter(|v| v["params"]["type"] == "run.finished") {
         println!("{event}");
     }
     println!("[exit {}]", result.0);
@@ -603,18 +532,10 @@ async fn real_serve_cli_roundtrip_and_demo() {
     let result = f.cli(&["run", "LONG_TEST"], "");
     assert_eq!(result.0, 0, "{}", result.2);
     assert_eq!(result.1.trim_end().len(), 45000);
-    let long_sid = result
-        .2
-        .lines()
-        .find_map(|line| line.strip_prefix("Session: "))
-        .unwrap()
-        .to_owned();
+    let long_sid = result.2.lines().find_map(|line| line.strip_prefix("Session: ")).unwrap().to_owned();
     let history = f.cli(&["chat", "--session", &long_sid], "/exit\n");
     assert_eq!(history.0, 0, "{}", history.2);
-    assert!(
-        history.1.contains(&"L".repeat(45000)),
-        "baseline must retrieve complete deferred message content"
-    );
+    assert!(history.1.contains(&"L".repeat(45000)), "baseline must retrieve complete deferred message content");
     let result = f.cli(&["run", "FAIL_TEST"], "");
     println!("$ harness run FAIL_TEST\n{}[exit {}]", result.2, result.0);
     assert_eq!(result.0, 1);
@@ -624,9 +545,7 @@ async fn real_serve_cli_roundtrip_and_demo() {
         .1
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .any(
-            |e| e["params"]["type"] == "run.finished" && e["params"]["data"]["status"] == "failed"
-        ));
+        .any(|e| e["params"]["type"] == "run.finished" && e["params"]["data"]["status"] == "failed"));
     for choice in ["once", "always", "reject", ""] {
         let ws = f.dir.path().join(format!("ws-{choice}"));
         std::fs::create_dir(&ws).unwrap();
@@ -639,20 +558,8 @@ async fn real_serve_cli_roundtrip_and_demo() {
             "$ harness run APPROVE_TEST --session <temporary>  # {choice:?}\n{}{}[exit {}]",
             result.2, result.1, result.0
         );
-        assert_eq!(
-            result.0,
-            if choice == "reject" || choice.is_empty() {
-                3
-            } else {
-                0
-            },
-            "{}",
-            result.2
-        );
-        assert_eq!(
-            ws.join("approved.txt").exists(),
-            choice == "once" || choice == "always"
-        );
+        assert_eq!(result.0, if choice == "reject" || choice.is_empty() { 3 } else { 0 }, "{}", result.2);
+        assert_eq!(ws.join("approved.txt").exists(), choice == "once" || choice == "always");
         if choice == "always" {
             let again = f.cli(&["run", "APPROVE_TEST AGAIN", "--session", &sid], "");
             assert_eq!(again.0, 0, "{}", again.2);
@@ -662,21 +569,21 @@ async fn real_serve_cli_roundtrip_and_demo() {
     let ws = f.dir.path().join("ws-no-stream");
     std::fs::create_dir(&ws).unwrap();
     let sid = f.session(&ws).await;
-    let result = f.cli(&["run", "APPROVE_TEST JSON_NO_STREAM", "--session", &sid, "--json", "--no-stream"], "/approve once\n");
+    let result =
+        f.cli(&["run", "APPROVE_TEST JSON_NO_STREAM", "--session", &sid, "--json", "--no-stream"], "/approve once\n");
     assert_eq!(result.0, 0, "{}", result.2);
     let events: Vec<Value> = result.1.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
     assert!(events.iter().all(|event| !matches!(event["method"].as_str(), Some("stream.snapshot" | "stream.delta"))));
     for kind in ["run.started", "tool.state", "message.finalized", "run.finished"] {
         assert!(events.iter().any(|event| event["params"]["type"] == kind), "missing {kind}: {events:?}");
     }
-    assert!(events.iter().any(|event| event["params"]["type"] == "run.finished" && event["params"]["data"]["usage"].is_object()));
+    assert!(events
+        .iter()
+        .any(|event| event["params"]["type"] == "run.finished" && event["params"]["data"]["usage"].is_object()));
     assert!(ws.join("approved.txt").exists());
     let cwd = f.dir.path().to_string_lossy().into_owned();
     let result = f.cli(&["chat", "--new", "--cwd", &cwd], "CHAT_TEST\n/exit\n");
-    println!(
-        "$ harness chat --new --cwd <temporary>\n{}{}[exit {}]",
-        result.2, result.1, result.0
-    );
+    println!("$ harness chat --new --cwd <temporary>\n{}{}[exit {}]", result.2, result.1, result.0);
     assert_eq!(result.0, 0, "{}", result.2);
     assert!(result.1.contains("hello from mock"));
     assert_eq!(result.2.matches("[thinking]").count(), 1);
@@ -687,26 +594,14 @@ async fn real_serve_cli_roundtrip_and_demo() {
     assert_eq!(f.devices(), 1);
     let result = f.cli(&["run", "NO_SUCH_SESSION", "--session", "missing"], "");
     assert_eq!(result.0, 1);
-    let out = harness_process::command(env!("CARGO_BIN_EXE_harness"))
-        .args(["run"])
-        .output()
-        .unwrap();
+    let out = harness_process::command(env!("CARGO_BIN_EXE_harness")).args(["run"]).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
     let auth = Auth::new(f.store.clone());
-    let device: String = f
-        .store
-        .read_with(
-            |c| Ok(c.query_row("SELECT id FROM device WHERE label='CLI'", [], |r| r.get(0))?),
-        )
-        .unwrap();
-    auth.revoke(&auth.local_admin().unwrap(), &device, now_ms())
-        .unwrap();
+    let device: String =
+        f.store.read_with(|c| Ok(c.query_row("SELECT id FROM device WHERE label='CLI'", [], |r| r.get(0))?)).unwrap();
+    auth.revoke(&auth.local_admin().unwrap(), &device, now_ms()).unwrap();
     assert_eq!(f.cli(&["sessions"], "").0, 0);
-    assert_eq!(
-        f.devices(),
-        2,
-        "local revoked token must reauthenticate (never resurrect revoked device)"
-    );
+    assert_eq!(f.devices(), 2, "local revoked token must reauthenticate (never resurrect revoked device)");
     // Fixture Drop kills/waits for serve and joins provider; TempDir removes all test data.
 }
 
@@ -714,36 +609,20 @@ async fn real_serve_cli_roundtrip_and_demo() {
 async fn settings_help_version_and_chat_local_commands() {
     // 1. --version / -V / help / --help
     for args in [["--version"].as_slice(), &["-V"]] {
-        let out = harness_process::command(env!("CARGO_BIN_EXE_harness"))
-            .args(args)
-            .output()
-            .unwrap();
+        let out = harness_process::command(env!("CARGO_BIN_EXE_harness")).args(args).output().unwrap();
         assert_eq!(out.status.code(), Some(0));
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(stdout.contains("harness"), "version stdout: {stdout}");
     }
-    for args in [
-        ["help", "settings"].as_slice(),
-        &["settings", "--help"],
-        &["--help"],
-    ] {
-        let out = harness_process::command(env!("CARGO_BIN_EXE_harness"))
-            .args(args)
-            .output()
-            .unwrap();
+    for args in [["help", "settings"].as_slice(), &["settings", "--help"], &["--help"]] {
+        let out = harness_process::command(env!("CARGO_BIN_EXE_harness")).args(args).output().unwrap();
         assert_eq!(out.status.code(), Some(0));
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(stdout.contains("Harness CLI"), "help stdout: {stdout}");
         assert!(stdout.contains("harness settings"), "help stdout: {stdout}");
     }
-    for bad in [
-        ["settings", "nonexistent"].as_slice(),
-        &["settings", "--session", "s1"],
-    ] {
-        let out = harness_process::command(env!("CARGO_BIN_EXE_harness"))
-            .args(bad)
-            .output()
-            .unwrap();
+    for bad in [["settings", "nonexistent"].as_slice(), &["settings", "--session", "s1"]] {
+        let out = harness_process::command(env!("CARGO_BIN_EXE_harness")).args(bad).output().unwrap();
         assert_eq!(out.status.code(), Some(2), "expected exit 2 for {bad:?}");
     }
 
@@ -773,8 +652,8 @@ async fn settings_help_version_and_chat_local_commands() {
         assert_eq!(txt.0, 0, "section {sec} failed: {}", txt.2);
         let js = f.cli(&["settings", sec, "--json"], "");
         assert_eq!(js.0, 0, "section {sec} --json failed: {}", js.2);
-        let parsed: Value = serde_json::from_str(&js.1)
-            .unwrap_or_else(|e| panic!("invalid json for {sec}: {e}\n{}", js.1));
+        let parsed: Value =
+            serde_json::from_str(&js.1).unwrap_or_else(|e| panic!("invalid json for {sec}: {e}\n{}", js.1));
         assert!(parsed.is_object(), "expected object for {sec}");
     }
 
@@ -789,10 +668,7 @@ async fn settings_help_version_and_chat_local_commands() {
 
     // Chat local slash commands (/help, /settings appearance) must not trigger model run
     let cwd = f.dir.path().to_string_lossy().into_owned();
-    let chat = f.cli(
-        &["chat", "--new", "--cwd", &cwd],
-        "/help\n/settings appearance\n/exit\n",
-    );
+    let chat = f.cli(&["chat", "--new", "--cwd", &cwd], "/help\n/settings appearance\n/exit\n");
     assert_eq!(chat.0, 0, "chat stderr: {}", chat.2);
     assert!(chat.1.contains("Chat commands:"), "chat stdout: {}", chat.1);
     assert!(chat.1.contains("Appearance & Language (appearance)"), "chat stdout: {}", chat.1);

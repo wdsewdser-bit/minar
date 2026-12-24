@@ -1,6 +1,8 @@
 //! Opt-in keeper entry points: managed brain handoff, process ownership and preflight.
 
-use crate::{hot_bridge::BridgeBroker, hot_http::HttpBroker, hot_ipc, hot_process::ProcessBroker, hot_switch::StatusBook};
+use crate::{
+    hot_bridge::BridgeBroker, hot_http::HttpBroker, hot_ipc, hot_process::ProcessBroker, hot_switch::StatusBook,
+};
 use harness_cli::config::AppConfig;
 use harness_providers::{ClaudeBridgeRunner, SpawnedClaudeBridge};
 use harness_types::ProviderError;
@@ -43,17 +45,9 @@ pub(crate) async fn entry(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         );
         let (end, ended) = tokio::sync::oneshot::channel::<()>();
         // The initial brain already needs the broker for its Claude startup probe.
-        let relay = tokio::spawn(serve_with(
-            listener,
-            broker.clone(),
-            processes,
-            http,
-            book,
-            manager.clone(),
-            async {
-                let _ = ended.await;
-            },
-        ));
+        let relay = tokio::spawn(serve_with(listener, broker.clone(), processes, http, book, manager.clone(), async {
+            let _ = ended.await;
+        }));
         let result = match startup.await {
             Ok(active) => {
                 active.supervise();
@@ -66,22 +60,12 @@ pub(crate) async fn entry(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         relay.await??;
         return Ok(result?);
     }
-    match args
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["run", endpoint] => {
             let listener = hot_ipc::bind(endpoint)?;
-            serve(
-                listener,
-                BridgeBroker::default(),
-                Arc::new(StatusBook::default()),
-                async {
-                    let _ = tokio::signal::ctrl_c().await;
-                },
-            )
+            serve(listener, BridgeBroker::default(), Arc::new(StatusBook::default()), async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
             .await?;
         }
         ["status", endpoint] => {
@@ -89,11 +73,7 @@ pub(crate) async fn entry(args: Vec<String>) -> Result<(), Box<dyn Error>> {
             println!("{health}");
         }
         ["status", endpoint, id] => {
-            let deployment = request(
-                endpoint,
-                &json!({"op":"keeper_status","deploy_id":id.parse::<u64>()?}),
-            )
-            .await?;
+            let deployment = request(endpoint, &json!({"op":"keeper_status","deploy_id":id.parse::<u64>()?})).await?;
             println!("{deployment}");
         }
         ["preflight", release, data, config] => {
@@ -109,21 +89,11 @@ pub(crate) async fn entry(args: Vec<String>) -> Result<(), Box<dyn Error>> {
 
 pub(crate) fn preflight(release: &Path, data: &Path, config: &Path) -> Result<(), Box<dyn Error>> {
     let meta: Value = serde_json::from_slice(&std::fs::read(release.join("deploy-release.json"))?)?;
-    if !meta["commit"]
-        .as_str()
-        .is_some_and(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
+    if !meta["commit"].as_str().is_some_and(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())) {
         return Err("invalid staged release commit".into());
     }
-    for file in [
-        if cfg!(windows) {
-            "harness.exe"
-        } else {
-            "harness"
-        },
-        "web/dist/index.html",
-        "bridge/claude/main.mjs",
-    ] {
+    for file in [if cfg!(windows) { "harness.exe" } else { "harness" }, "web/dist/index.html", "bridge/claude/main.mjs"]
+    {
         if !release.join(file).is_file() {
             return Err(format!("staged release missing {file}").into());
         }
@@ -143,16 +113,7 @@ pub(crate) async fn serve(
     statuses: Arc<StatusBook>,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> io::Result<()> {
-    serve_with(
-        listener,
-        broker,
-        ProcessBroker::default(),
-        HttpBroker::new(),
-        statuses,
-        Arc::default(),
-        shutdown,
-    )
-    .await
+    serve_with(listener, broker, ProcessBroker::default(), HttpBroker::new(), statuses, Arc::default(), shutdown).await
 }
 
 type Managed = Arc<std::sync::OnceLock<Arc<crate::hot_managed::Manager>>>;
@@ -212,20 +173,12 @@ async fn dispatch(
     if msg["op"] == "keeper_deploy" {
         let result = match (managed.get(), msg["release"].as_str()) {
             (Some(manager), Some(release)) => {
-                manager
-                    .queue(
-                        Path::new(release),
-                        msg["session"].as_str().map(str::to_owned),
-                    )
-                    .await
+                manager.queue(Path::new(release), msg["session"].as_str().map(str::to_owned)).await
             }
             _ => Err("a managed --brain keeper and staged release are required".into()),
         }
         .unwrap_or_else(|error| json!({"ok":false,"error":error}));
-        return link
-            .get_mut()
-            .write_all(format!("{result}\n").as_bytes())
-            .await;
+        return link.get_mut().write_all(format!("{result}\n").as_bytes()).await;
     }
     if msg["op"] == "keeper_status" {
         let status = match msg["deploy_id"].as_u64() {
@@ -233,14 +186,12 @@ async fn dispatch(
                 Some(status) => json!({"ok":true,"keeper_pid":std::process::id(),"deploy_id":id,"status":status}),
                 None => json!({"ok":false,"error":"unknown deploy id"}),
             },
-            None => managed.get().map(|m| m.status()).unwrap_or_else(||
+            None => managed.get().map(|m| m.status()).unwrap_or_else(|| {
                 json!({"ok":true,"keeper_pid":std::process::id(),"live_deploy_enabled":false,
-                    "deployment_in_progress":false,"brain_pid":null,"brain_commit":null,"brain_release":null})),
+                    "deployment_in_progress":false,"brain_pid":null,"brain_commit":null,"brain_release":null})
+            }),
         };
-        return link
-            .get_mut()
-            .write_all(format!("{status}\n").as_bytes())
-            .await;
+        return link.get_mut().write_all(format!("{status}\n").as_bytes()).await;
     }
     if msg["op"].as_str().is_some_and(|op| op.starts_with("process_")) {
         let command = serde_json::from_value(msg)?;
@@ -248,38 +199,26 @@ async fn dispatch(
         let response = result.unwrap_or_else(|error| json!({"ok":false,"error":error.to_string()}));
         return link.get_mut().write_all(format!("{response}\n").as_bytes()).await;
     }
-    if msg["op"]
-        .as_str()
-        .is_some_and(|op| op.starts_with("http_") || op == "agy_gateway_ensure")
-    {
+    if msg["op"].as_str().is_some_and(|op| op.starts_with("http_") || op == "agy_gateway_ensure") {
         return http.serve(msg, link).await;
     }
     broker.serve(serde_json::from_value(msg)?, link).await
 }
 
-pub(crate) async fn queue_deploy(
-    endpoint: &str,
-    release: &Path,
-    session: Option<&str>,
-) -> io::Result<Value> {
+pub(crate) async fn queue_deploy(endpoint: &str, release: &Path, session: Option<&str>) -> io::Result<Value> {
     let release = std::fs::canonicalize(release)?;
-    request(
-        endpoint,
-        &json!({"op":"keeper_deploy","release":release,"session":session}),
-    )
-    .await
+    request(endpoint, &json!({"op":"keeper_deploy","release":release,"session":session})).await
 }
 
 pub(crate) async fn request(endpoint: &str, msg: &Value) -> io::Result<Value> {
     tokio::time::timeout(std::time::Duration::from_secs(20), request_inner(endpoint, msg))
-        .await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "keeper response deadline"))?
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "keeper response deadline"))?
 }
 
 pub(crate) async fn request_inner(endpoint: &str, msg: &Value) -> io::Result<Value> {
     let mut link = BufReader::new(hot_ipc::connect(endpoint).await?);
-    link.get_mut()
-        .write_all(format!("{msg}\n").as_bytes())
-        .await?;
+    link.get_mut().write_all(format!("{msg}\n").as_bytes()).await?;
     let mut line = String::new();
     link.read_line(&mut line).await?;
     checked_response(&line)
@@ -290,11 +229,7 @@ fn checked_response(line: &str) -> io::Result<Value> {
     if result["ok"] == true {
         Ok(result)
     } else {
-        Err(io::Error::other(
-            result["error"]
-                .as_str()
-                .unwrap_or("keeper rejected request"),
-        ))
+        Err(io::Error::other(result["error"].as_str().unwrap_or("keeper rejected request")))
     }
 }
 
@@ -306,23 +241,19 @@ pub(crate) struct KeeperClaudeRunner {
 
 impl KeeperClaudeRunner {
     pub(crate) fn new(endpoint: String) -> Self {
-        Self {
-            endpoint,
-            seq: AtomicU64::new(1),
-        }
+        Self { endpoint, seq: AtomicU64::new(1) }
     }
 }
 
 async fn open_link(endpoint: &str, command: &Value) -> io::Result<BufReader<hot_ipc::Stream>> {
     tokio::time::timeout(std::time::Duration::from_secs(20), open_link_inner(endpoint, command))
-        .await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "keeper response deadline"))?
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "keeper response deadline"))?
 }
 
 async fn open_link_inner(endpoint: &str, command: &Value) -> io::Result<BufReader<hot_ipc::Stream>> {
     let mut link = BufReader::new(hot_ipc::connect(endpoint).await?);
-    link.get_mut()
-        .write_all(format!("{command}\n").as_bytes())
-        .await?;
+    link.get_mut().write_all(format!("{command}\n").as_bytes()).await?;
     let mut line = String::new();
     link.read_line(&mut line).await?;
     checked_response(&line)?;
@@ -337,9 +268,7 @@ struct BridgeInput(mpsc::UnboundedSender<Vec<u8>>);
 
 impl Write for BridgeInput {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0
-            .send(buf.to_vec())
-            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        self.0.send(buf.to_vec()).map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
         Ok(buf.len())
     }
 
@@ -366,10 +295,7 @@ impl Read for BridgeOutput {
 }
 
 fn ipc_runtime() -> io::Result<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .enable_time()
-        .build()
+    tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build()
 }
 
 impl ClaudeBridgeRunner for KeeperClaudeRunner {
@@ -383,11 +309,7 @@ impl ClaudeBridgeRunner for KeeperClaudeRunner {
         cwd: &Path,
         env_vars: &[(String, String)],
     ) -> Result<SpawnedClaudeBridge, ProviderError> {
-        let id = format!(
-            "{}-{}",
-            std::process::id(),
-            self.seq.fetch_add(1, Ordering::Relaxed)
-        );
+        let id = format!("{}-{}", std::process::id(), self.seq.fetch_add(1, Ordering::Relaxed));
         self.spawn_with_id(id, node, script, cwd, env_vars)
     }
 
@@ -421,15 +343,9 @@ impl KeeperClaudeRunner {
         self.connect_bridge(bridge_id, Some(spawn))
     }
 
-    fn connect_bridge(
-        &self,
-        bridge_id: String,
-        spawn: Option<Value>,
-    ) -> Result<SpawnedClaudeBridge, ProviderError> {
-        let transport = |e: io::Error| ProviderError::Transport {
-            message: format!("Claude keeper: {e}"),
-            retryable: false,
-        };
+    fn connect_bridge(&self, bridge_id: String, spawn: Option<Value>) -> Result<SpawnedClaudeBridge, ProviderError> {
+        let transport =
+            |e: io::Error| ProviderError::Transport { message: format!("Claude keeper: {e}"), retryable: false };
         let endpoint = self.endpoint.clone();
         let attach = json!({"op":"bridge_attach","bridge_id":bridge_id});
         let stop = json!({"op":"bridge_stop","bridge_id":bridge_id});
@@ -491,9 +407,7 @@ impl KeeperClaudeRunner {
                             }
                         }
                     };
-                    if let Err(e) =
-                        tokio::select! { result = write => result, result = read => result }
-                    {
+                    if let Err(e) = tokio::select! { result = write => result, result = read => result } {
                         let _ = output_tx.try_send(Err(e));
                     }
                 });
@@ -550,33 +464,25 @@ mod tests {
         let listener = hot_ipc::bind(&endpoint).unwrap();
         let book = Arc::new(StatusBook::default());
         let deploy_id = book.queue();
-        book.finish(
-            deploy_id,
-            crate::hot_switch::DeployStatus::RecoveryFailed {
-                reason: "synthetic".into(),
-            },
-        );
+        book.finish(deploy_id, crate::hot_switch::DeployStatus::RecoveryFailed { reason: "synthetic".into() });
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(serve(listener, BridgeBroker::default(), book, async {
             let _ = stopped.await;
         }));
-        let status = request(
-            &endpoint,
-            &json!({"op":"keeper_status","deploy_id":deploy_id}),
-        )
-        .await
-        .unwrap();
+        let status = request(&endpoint, &json!({"op":"keeper_status","deploy_id":deploy_id})).await.unwrap();
         assert_eq!(status["status"]["status"], "recovery_failed");
 
         let path = dir.path().join("fixture.cjs");
-        std::fs::write(&path, b"require('node:readline').createInterface({input:process.stdin}).on('line',s=>console.log(s));").unwrap();
+        std::fs::write(
+            &path,
+            b"require('node:readline').createInterface({input:process.stdin}).on('line',s=>console.log(s));",
+        )
+        .unwrap();
         let checkout = dir.path().to_owned();
         let deadline = Instant::now() + Duration::from_secs(10);
         let bridge_id = "duplex-fixture";
         let runner = KeeperClaudeRunner::new(endpoint.clone());
-        let SpawnedClaudeBridge {
-            mut stdin, stdout, ..
-        } = duplex_phase(deadline, "spawn/attach", async move {
+        let SpawnedClaudeBridge { mut stdin, stdout, .. } = duplex_phase(deadline, "spawn/attach", async move {
             tokio::task::spawn_blocking(move || {
                 runner.spawn_with_id(bridge_id.into(), Path::new("node"), &path, &checkout, &[])
             })
@@ -595,9 +501,7 @@ mod tests {
                     stdout.read_line(&mut line)?;
                     Ok(line)
                 });
-                ready
-                    .recv()
-                    .map_err(|_| io::Error::other("echo reader exited before starting"))?;
+                ready.recv().map_err(|_| io::Error::other("echo reader exited before starting"))?;
                 writeln!(stdin, "duplex")?;
                 let line = read.join().expect("echo reader panicked")?;
                 Ok((line, stdin))
@@ -610,12 +514,8 @@ mod tests {
 
         // The production kill closure sends this same IPC request but discards the
         // reply; check the actual keeper acknowledgement to isolate cleanup failures.
-        duplex_phase(
-            deadline,
-            "stop ACK",
-            request(&endpoint, &json!({"op":"bridge_stop","bridge_id":bridge_id})),
-        )
-        .await;
+        duplex_phase(deadline, "stop ACK", request(&endpoint, &json!({"op":"bridge_stop","bridge_id":bridge_id})))
+            .await;
         stop.send(()).unwrap();
         server.await.unwrap().unwrap();
     }

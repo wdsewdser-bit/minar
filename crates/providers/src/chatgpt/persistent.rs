@@ -23,14 +23,18 @@ pub(super) struct Policy {
 }
 impl Policy {
     pub(super) fn from_model(model: &Value) -> Option<Self> {
-        if model["slug"] != MODEL || model["visibility"] == "hide"
+        if model["slug"] != MODEL
+            || model["visibility"] == "hide"
             || model["use_responses_lite"] != true
-            || !model["supported_reasoning_levels"].as_array()?.iter().any(|v| v["effort"] == "persistent") {
+            || !model["supported_reasoning_levels"].as_array()?.iter().any(|v| v["effort"] == "persistent")
+        {
             return None;
         }
         let budget = model.pointer("/model_messages/persistent_turn_budget")?;
         let budget_seconds = budget["budget_seconds"].as_i64()?;
-        if !(1..=86_400).contains(&budget_seconds) { return None; }
+        if !(1..=86_400).contains(&budget_seconds) {
+            return None;
+        }
         let refresh_seconds = match budget["refresh_interval_seconds"].as_i64() {
             None | Some(0) => None,
             Some(seconds) if (1..budget_seconds).contains(&seconds) => Some(seconds),
@@ -41,7 +45,8 @@ impl Policy {
 }
 
 pub(super) fn is_wire(payload: &Value) -> bool {
-    payload["model"] == MODEL && payload["reasoning"]["effort"] == "disabled"
+    payload["model"] == MODEL
+        && payload["reasoning"]["effort"] == "disabled"
         && payload["reasoning"]["context"] == "all_turns"
 }
 
@@ -53,10 +58,12 @@ fn item_id(kind: &str, value: &Value) -> String {
 
 pub(super) fn encode(payload: &mut Value, deadline: DateTime<Utc>) -> Result<(), ProviderError> {
     let object = payload.as_object_mut().ok_or_else(unavailable)?;
-    if object.get("model") != Some(&json!(MODEL)) { return Err(unavailable()); }
+    if object.get("model") != Some(&json!(MODEL)) {
+        return Err(unavailable());
+    }
     let functions = object.remove("tools").unwrap_or_else(|| json!([]));
-    let functions = functions.as_array().filter(|a| a.iter().all(|x| x["type"] == "function"))
-        .ok_or_else(unavailable)?;
+    let functions =
+        functions.as_array().filter(|a| a.iter().all(|x| x["type"] == "function")).ok_or_else(unavailable)?;
     let instructions = object.remove("instructions");
     let input = object.get_mut("input").and_then(Value::as_array_mut).ok_or_else(unavailable)?;
     for item in input.iter_mut() {
@@ -77,17 +84,23 @@ pub(super) fn encode(payload: &mut Value, deadline: DateTime<Utc>) -> Result<(),
     }));
     if let Some(text) = instructions.as_ref().and_then(Value::as_str).filter(|s| !s.is_empty()) {
         let content = json!([{"type":"input_text","text":text}]);
-        input.insert(0, json!({"type":"message", "id":item_id("msg", &content),
-            "role":"developer", "content":content}));
+        input.insert(
+            0,
+            json!({"type":"message", "id":item_id("msg", &content),
+            "role":"developer", "content":content}),
+        );
     }
     if !functions.is_empty() {
         let tools = json!([{
             "type":"namespace", "name":NAMESPACE, "description":"Minar session tools", "tools":functions,
         }]);
-        input.insert(0, json!({
-            "type":"additional_tools", "id":item_id("at", &tools),
-            "role":"developer", "tools":tools,
-        }));
+        input.insert(
+            0,
+            json!({
+                "type":"additional_tools", "id":item_id("at", &tools),
+                "role":"developer", "tools":tools,
+            }),
+        );
     }
     object.insert("reasoning".into(), json!({"effort":"disabled","context":"all_turns","summary":"auto"}));
     object.insert("tool_choice".into(), json!("auto"));
@@ -104,9 +117,11 @@ mod tests {
         let mut model = json!({"slug":MODEL,"use_responses_lite":true,
             "supported_reasoning_levels":[{"effort":"max"},{"effort":"persistent"}],
             "model_messages":{"persistent_turn_budget":{"budget_seconds":86400,"refresh_interval_seconds":43200}}});
-        assert_eq!(Policy::from_model(&model), Some(Policy { budget_seconds:86400, refresh_seconds:Some(43200) }));
-        model["visibility"] = json!("hide"); assert!(Policy::from_model(&model).is_none());
-        model["visibility"] = json!("list"); model["slug"] = json!("gpt-6.2-astra");
+        assert_eq!(Policy::from_model(&model), Some(Policy { budget_seconds: 86400, refresh_seconds: Some(43200) }));
+        model["visibility"] = json!("hide");
+        assert!(Policy::from_model(&model).is_none());
+        model["visibility"] = json!("list");
+        model["slug"] = json!("gpt-6.2-astra");
         assert!(Policy::from_model(&model).is_none());
     }
 
@@ -116,7 +131,7 @@ mod tests {
             "input":[{"type":"function_call","call_id":"c1","name":"read","arguments":"{}"},
                      {"type":"function_call_output","call_id":"c1","output":"saved"}],
             "tools":[{"type":"function","name":"read","parameters":{"type":"object"}}]});
-        encode(&mut p, DateTime::from_timestamp(86_400,0).unwrap()).unwrap();
+        encode(&mut p, DateTime::from_timestamp(86_400, 0).unwrap()).unwrap();
         assert!(is_wire(&p));
         assert!(p.get("tools").is_none());
         assert_eq!(p["input"][0]["tools"][0]["tools"][0]["name"], "read");
@@ -131,11 +146,20 @@ mod tests {
         let call = json!({"type":"function_call","call_id":"c1","name":"read","arguments":"{}"});
         let out = json!({"type":"function_call_output","call_id":"c1","output":"saved"});
         let tools = json!([{"type":"function","name":"read","parameters":{"type":"object"}}]);
-        let mk = |input: Vec<Value>| json!({"model":MODEL,"reasoning":{"effort":"max"},
-            "instructions":"sys","input":input,"tools":tools});
-        let mut a = mk(vec![json!({"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}), call.clone()]);
-        let mut b = mk(vec![a["input"][0].clone(), call, out,
-            json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]})]);
+        let mk = |input: Vec<Value>| {
+            json!({"model":MODEL,"reasoning":{"effort":"max"},
+            "instructions":"sys","input":input,"tools":tools})
+        };
+        let mut a = mk(vec![
+            json!({"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}),
+            call.clone(),
+        ]);
+        let mut b = mk(vec![
+            a["input"][0].clone(),
+            call,
+            out,
+            json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}),
+        ]);
         encode(&mut a, DateTime::from_timestamp(86_400, 0).unwrap()).unwrap();
         // Deadline differs (refresh) between the two steps.
         encode(&mut b, DateTime::from_timestamp(86_460, 0).unwrap()).unwrap();

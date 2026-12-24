@@ -7,16 +7,27 @@ where
 {
     // API tools are paired by close_open_tool_calls before this point. A bridge owns
     // its transcript and prompts with the trailing user run, so keep its old boundary.
-    pub(super) fn keep_interrupted_input(&mut self, turn: &mut ActiveTurn, status: RunStatus) -> Result<(), RuntimeError> {
-        let api = self.backend.input_boundary(&self.session_id, &turn.step_provider_id, &turn.run_id) == InputBoundary::Api;
+    pub(super) fn keep_interrupted_input(
+        &mut self,
+        turn: &mut ActiveTurn,
+        status: RunStatus,
+    ) -> Result<(), RuntimeError> {
+        let api =
+            self.backend.input_boundary(&self.session_id, &turn.step_provider_id, &turn.run_id) == InputBoundary::Api;
         if !api {
-            if status != RunStatus::Cancelled { return Ok(()); }
+            if status != RunStatus::Cancelled {
+                return Ok(());
+            }
             turn.messages.retain(|m| m.role == Role::User && matches!(m.source, Provenance::User { .. }));
-            if turn.messages.is_empty() { return Ok(()); }
+            if turn.messages.is_empty() {
+                return Ok(());
+            }
         }
         if turn.deferred_job_receipts.is_some() {
             for message in &mut turn.messages {
-                message.blocks.retain(|block| !matches!(block, Block::HarnessNote { source, .. } if source == "background_job"));
+                message
+                    .blocks
+                    .retain(|block| !matches!(block, Block::HarnessNote { source, .. } if source == "background_job"));
             }
         }
         let failed = status == RunStatus::Failed;
@@ -28,9 +39,16 @@ where
             self.backend.streamed_assistant_text(&turn.run_id).unwrap_or_else(|| turn.assistant_text.clone())
         };
         if text.is_empty() {
-            text = if failed { "（上一回合失败，未完成。）" } else { "（上一回合已被取消，未完成。）" }.into();
+            text = if failed {
+                "（上一回合失败，未完成。）"
+            } else {
+                "（上一回合已被取消，未完成。）"
+            }
+            .into();
         } else if api {
-            if !turn.assistant_text.is_empty() { turn.assistant_text.push('\n'); }
+            if !turn.assistant_text.is_empty() {
+                turn.assistant_text.push('\n');
+            }
             turn.assistant_text.push_str(&text);
         }
         let mut closing = self.make_message_with_id(
@@ -58,12 +76,19 @@ where
             gate.lock().expect("behavior gate").finish_model_turn(self.session_id.as_str());
         }
         turn.input_control.hard_stop(); // Retire this native lease even if the next run changes providers.
-        if std::mem::take(&mut self.job_wake_deferred) { self.job_wake.notify_one(); }
+        if std::mem::take(&mut self.job_wake_deferred) {
+            self.job_wake.notify_one();
+        }
         // A job notice that directly follows this run continues its work, so it keeps the tier or
         // model the user chose for this turn only.
-        if let Some(selector) = turn.request.override_selector.as_ref().filter(|selector| selector.duration == OverrideDuration::Turn) {
-            if let Some(next) = self.pending_turns.front_mut().filter(|next| next.request.job_notification_meta.is_some()
-                && !next.steers() && next.request.override_selector.is_none()) {
+        if let Some(selector) =
+            turn.request.override_selector.as_ref().filter(|selector| selector.duration == OverrideDuration::Turn)
+        {
+            if let Some(next) = self.pending_turns.front_mut().filter(|next| {
+                next.request.job_notification_meta.is_some()
+                    && !next.steers()
+                    && next.request.override_selector.is_none()
+            }) {
                 next.request.override_selector = Some(selector.clone());
             }
         }
@@ -102,59 +127,52 @@ where
         let mut squash_outcome: Option<SquashOutcome> = None;
         let mut handoff_decision: Option<HandoffDecision> = None;
 
-        let is_empty_response = status == RunStatus::Succeeded
-            && turn.assistant_text.trim().is_empty()
-            && turn.tool_outputs.is_empty();
+        let is_empty_response =
+            status == RunStatus::Succeeded && turn.assistant_text.trim().is_empty() && turn.tool_outputs.is_empty();
         if self.features.enable_inline_notes && self.tower_engine.is_some() {
             if turn.assistant_text.contains("<note") {
-                turn.assistant_text =
-                    harness_context::extract_notes(&turn.assistant_text, &self.features)
-                        .cleaned_text;
+                turn.assistant_text = harness_context::extract_notes(&turn.assistant_text, &self.features).cleaned_text;
             }
             if turn.final_assistant_text.contains("<note") {
                 turn.final_assistant_text =
-                    harness_context::extract_notes(&turn.final_assistant_text, &self.features)
-                        .cleaned_text;
+                    harness_context::extract_notes(&turn.final_assistant_text, &self.features).cleaned_text;
             }
         }
-        let wrap = |request: &TurnRequest| !request.job_notification_ids.is_empty()
-            && request.job_notification_meta.as_ref().is_some_and(|m| m["kind"] == "quota.wrap");
+        let wrap = |request: &TurnRequest| {
+            !request.job_notification_ids.is_empty()
+                && request.job_notification_meta.as_ref().is_some_and(|m| m["kind"] == "quota.wrap")
+        };
         // A wrap can finish as a notification run, or close the original CLI
         // run at its next native boundary. Do not infer it from model prose,
         // a percentage warning, a weekly reminder, or an unrelated old wait.
         let boundary_wrap = matches!(turn.end_reason.as_deref(), Some("batch_boundary" | "user_steered"))
-            .then(|| self.pending_turns.front()).flatten()
+            .then(|| self.pending_turns.front())
+            .flatten()
             .filter(|pending| wrap(&pending.request))
             .and_then(|pending| pending.request.job_notification_meta.as_ref());
         let own_wrap = turn.request.job_notification_meta.as_ref().filter(|_| wrap(&turn.request));
-        let paused = (status == RunStatus::Succeeded ||
-            (status == RunStatus::Cancelled && boundary_wrap.is_some() && turn.end_reason.as_deref() == Some("user_steered")))
-            && self.backend.quota_pause_confirmed(&self.session_id, &turn.run_id,
-                &effective_target, boundary_wrap.or(own_wrap));
-        let finish_reason = if paused {
-            Some(RUN_FINISHED_REASON_QUOTA_PAUSED)
-        } else {
-            turn.end_reason.as_deref()
-        };
+        let paused = (status == RunStatus::Succeeded
+            || (status == RunStatus::Cancelled
+                && boundary_wrap.is_some()
+                && turn.end_reason.as_deref() == Some("user_steered")))
+            && self.backend.quota_pause_confirmed(
+                &self.session_id,
+                &turn.run_id,
+                &effective_target,
+                boundary_wrap.or(own_wrap),
+            );
+        let finish_reason = if paused { Some(RUN_FINISHED_REASON_QUOTA_PAUSED) } else { turn.end_reason.as_deref() };
         let finish_reason = finish_reason.map(str::to_owned).unwrap_or_else(|| match status {
-            RunStatus::Succeeded if is_empty_response => {
-                RUN_FINISHED_REASON_EMPTY_RESPONSE.to_string()
-            }
+            RunStatus::Succeeded if is_empty_response => RUN_FINISHED_REASON_EMPTY_RESPONSE.to_string(),
             RunStatus::Succeeded if turn.truncation.is_some() => RUN_FINISHED_REASON_TRUNCATED.to_string(),
             RunStatus::Succeeded => RUN_FINISHED_REASON_SUCCEEDED.to_string(),
-            RunStatus::Cancelled => error
-                .clone()
-                .unwrap_or_else(|| RUN_FINISHED_REASON_CANCELLED.to_string()),
-            RunStatus::Failed | RunStatus::Uncertain => error
-                .clone()
-                .unwrap_or_else(|| RUN_FINISHED_REASON_FAILED.to_string()),
+            RunStatus::Cancelled => error.clone().unwrap_or_else(|| RUN_FINISHED_REASON_CANCELLED.to_string()),
+            RunStatus::Failed | RunStatus::Uncertain => {
+                error.clone().unwrap_or_else(|| RUN_FINISHED_REASON_FAILED.to_string())
+            }
         });
 
-        let pending_input_ids = self
-            .pending_turns
-            .iter()
-            .map(|q| q.input_id.clone())
-            .collect();
+        let pending_input_ids = self.pending_turns.iter().map(|q| q.input_id.clone()).collect();
         let mut terminal = PersistentEvent::RunFinished {
             run_id: turn.run_id.clone(),
             status,
@@ -169,38 +187,50 @@ where
             self.safety_retry_count = MAX_SAFETY_RETRIES;
         }
         let reported_blocker = status == RunStatus::Failed
-            && error.as_deref().is_some_and(|reason| reason.starts_with(RUN_FINISHED_REASON_BLOCKER_PREFIX) || reason.starts_with(RUN_FINISHED_REASON_SAFETY_BLOCK_PREFIX));
+            && error.as_deref().is_some_and(|reason| {
+                reason.starts_with(RUN_FINISHED_REASON_BLOCKER_PREFIX)
+                    || reason.starts_with(RUN_FINISHED_REASON_SAFETY_BLOCK_PREFIX)
+            });
         let notification_turn = !turn.request.job_notification_ids.is_empty();
         let lead_member_wake = self.is_lead_member_wake(&turn.request);
-        let pause_job_wakes = notification_turn && (status == RunStatus::Uncertain
-            || (status == RunStatus::Failed && turn.provider_failed && !turn.quota_recovery_scheduled)
-            || (lead_member_wake && status != RunStatus::Succeeded));
+        let pause_job_wakes = notification_turn
+            && (status == RunStatus::Uncertain
+                || (status == RunStatus::Failed && turn.provider_failed && !turn.quota_recovery_scheduled)
+                || (lead_member_wake && status != RunStatus::Succeeded));
         // A member wake uses the atomic notification checkpoint below even on
         // failure. It persists completed tool actions without the unprocessed notice.
         if self.in_turn_rollover_limit.is_some() && !lead_member_wake && status != RunStatus::Succeeded {
             if let Err(error) = self.persist_delegation_segment(&mut turn) {
                 turn.warnings.push(EphemeralNotification::ServerWarning {
-                    code: "TURN_PERSIST_SKIPPED".into(), message: error.to_string(),
+                    code: "TURN_PERSIST_SKIPPED".into(),
+                    message: error.to_string(),
                 });
             }
         }
         if notification_turn && (self.store.is_none() || self.tower_engine.is_none()) {
             self.state = SessionActorState::Closed;
             if let Some(reply) = turn.reply.take() {
-                let _ = reply.send(Err(RuntimeError::Store("notification checkpoint requires a store and context tower".into())));
+                let _ = reply.send(Err(RuntimeError::Store(
+                    "notification checkpoint requires a store and context tower".into(),
+                )));
             }
             return;
         }
-        if (status == RunStatus::Succeeded || notification_turn || turn.closed_for_steer
-            || (reported_blocker && self.in_turn_rollover_limit.is_none())) && self.tower_engine.is_some() {
+        if (status == RunStatus::Succeeded
+            || notification_turn
+            || turn.closed_for_steer
+            || (reported_blocker && self.in_turn_rollover_limit.is_none()))
+            && self.tower_engine.is_some()
+        {
             let mut turn_messages = std::mem::take(&mut turn.messages);
             if pause_job_wakes || (notification_turn && turn.quota_recovery_scheduled) {
                 // Keep the timeline card, but do not carry its failed prompt in model history.
-                turn_messages.retain(|message| !message.native_items.iter().any(|item| item.kind == "job_notification"));
+                turn_messages
+                    .retain(|message| !message.native_items.iter().any(|item| item.kind == "job_notification"));
             }
             // 最终助手消息与流式活块共享 ID / Final assistant and live block share an ID.
-            if let Some(message) = turn_messages.iter_mut().rev().find(|m|m.role == Role::Assistant) {
-                message.id = MessageId::new(format!("msg_{}",turn.run_id.as_str()));
+            if let Some(message) = turn_messages.iter_mut().rev().find(|m| m.role == Role::Assistant) {
+                message.id = MessageId::new(format!("msg_{}", turn.run_id.as_str()));
             }
             let stored_seqs = if let Some(store) = self.store.clone() {
                 let sid = self.session_id.to_string();
@@ -224,12 +254,8 @@ where
                     .as_ref()
                     .and_then(|u| u.reasoning_tokens)
                     .unwrap_or_else(|| estimate_tokens(&turn.reasoning_text));
-                self.cumulative_tx_exploration_tokens = self
-                    .cumulative_tx_exploration_tokens
-                    .saturating_add(exp);
-                self.cumulative_tx_thinking_tokens = self
-                    .cumulative_tx_thinking_tokens
-                    .saturating_add(think);
+                self.cumulative_tx_exploration_tokens = self.cumulative_tx_exploration_tokens.saturating_add(exp);
+                self.cumulative_tx_thinking_tokens = self.cumulative_tx_thinking_tokens.saturating_add(think);
                 (exp, think)
             } else {
                 (0, 0)
@@ -239,8 +265,8 @@ where
             // Bridge turn usage sums every request; the single-request snapshot is the real window occupancy.
             let sample = turn.context_sample.load(std::sync::atomic::Ordering::Relaxed);
             let sample = if sample == 0 && status != RunStatus::Succeeded { turn.last_reported_sample } else { sample };
-            let canonical = turn.last_usage.as_ref().map(compute_handoff_input_usage)
-                .filter(|usage| usage.total_input_tokens > 0);
+            let canonical =
+                turn.last_usage.as_ref().map(compute_handoff_input_usage).filter(|usage| usage.total_input_tokens > 0);
             if let Some(tokens) = (sample > 0).then_some(sample).or(canonical.map(|u| u.total_input_tokens)) {
                 if status == RunStatus::Succeeded || self.can_keep_interrupted_sample(tokens) {
                     if sample > 0 {
@@ -253,7 +279,8 @@ where
                 }
             } else if status == RunStatus::Succeeded || self.last_canonical_input_usage.is_none() {
                 self.last_canonical_input_usage = None;
-                self.estimated_window_tokens = turn.estimated_prepared_input_tokens()
+                self.estimated_window_tokens = turn
+                    .estimated_prepared_input_tokens()
                     .unwrap_or_else(|| estimate_local_window_tokens(self.tower_engine.as_ref(), &turn_messages));
                 self.window_usage_source = WindowUsageSource::LocalEstimated;
             }
@@ -269,9 +296,9 @@ where
                     // it cannot replace the last eligible transaction boundary.
                     // API sessions have no anchors and must keep the cancelled input before the boundary.
                     let anchored = self.active_checkpoint.as_ref().is_some_and(|active| {
-                        self.checkpoints.iter().any(|cp| {
-                            cp.epoch_no == active.epoch_no && cp.backend_checkpoint_ref.is_some()
-                        })
+                        self.checkpoints
+                            .iter()
+                            .any(|cp| cp.epoch_no == active.epoch_no && cp.backend_checkpoint_ref.is_some())
                     });
                     let eligible = |cp: &CheckpointEntry| {
                         !anchored
@@ -279,10 +306,16 @@ where
                             || cp.backend_checkpoint_ref.is_some()
                     };
                     self.exploration_basis_checkpoint = self.active_checkpoint.as_ref().and_then(|active| {
-                        if eligible(active) { return Some(active.clone()); }
-                        self.checkpoints.iter().rev().find(|cp| {
-                            cp.epoch_no == active.epoch_no && cp.through_seq < active.through_seq && eligible(cp)
-                        }).cloned()
+                        if eligible(active) {
+                            return Some(active.clone());
+                        }
+                        self.checkpoints
+                            .iter()
+                            .rev()
+                            .find(|cp| {
+                                cp.epoch_no == active.epoch_no && cp.through_seq < active.through_seq && eligible(cp)
+                            })
+                            .cloned()
                     });
                 }
                 let tx_start_target = self
@@ -297,32 +330,20 @@ where
                     Some(&tx_start_target),
                 );
                 let is_curr = marked_tx_start_id.as_ref() == Some(&cp_id);
-                let prior = marked_tx_start_id
-                    .as_ref()
-                    .filter(|id| *id != &cp_id)
-                    .cloned();
+                let prior = marked_tx_start_id.as_ref().filter(|id| *id != &cp_id).cloned();
                 (is_curr, prior)
             } else {
                 (false, None)
             };
 
-            let context_hash = turn
-                .last_assembled
-                .as_ref()
-                .map(|a| a.prefix_blob.blake3.clone())
-                .unwrap_or_else(|| {
-                    self.tower_engine
-                        .as_ref()
-                        .map(|e| e.snapshot_blob().blake3)
-                        .unwrap_or_default()
+            let context_hash =
+                turn.last_assembled.as_ref().map(|a| a.prefix_blob.blake3.clone()).unwrap_or_else(|| {
+                    self.tower_engine.as_ref().map(|e| e.snapshot_blob().blake3).unwrap_or_default()
                 });
 
             if let Some(store) = self.store.clone() {
-                let tower_snapshot = self
-                    .tower_engine
-                    .as_ref()
-                    .map(|e| e.state().clone())
-                    .expect("tower_engine checked above");
+                let tower_snapshot =
+                    self.tower_engine.as_ref().map(|e| e.state().clone()).expect("tower_engine checked above");
                 let mut commit_req = StoreTurnCommitRequest {
                     session_id: self.session_id.clone(),
                     run_id: turn.run_id.clone(),
@@ -342,8 +363,12 @@ where
                 };
                 let notification = notification_turn.then(|| NotificationTurnCommit {
                     ids: std::mem::take(&mut turn.request.job_notification_ids),
-                    started: turn.events.iter().find(|event| matches!(event, PersistentEvent::RunStarted { .. }))
-                        .expect("active turn always has a start event").clone(),
+                    started: turn
+                        .events
+                        .iter()
+                        .find(|event| matches!(event, PersistentEvent::RunStarted { .. }))
+                        .expect("active turn always has a start event")
+                        .clone(),
                     finished: terminal.clone(),
                     pause_wakes: pause_job_wakes,
                     quota_recovery_scheduled: turn.quota_recovery_scheduled,
@@ -365,7 +390,9 @@ where
                 let (commit_req, commit_result) = persist_res;
                 match commit_result {
                     Ok(outcome) => {
-                        if outcome.job_wakes_resumed { self.job_wake.notify_one(); }
+                        if outcome.job_wakes_resumed {
+                            self.job_wake.notify_one();
+                        }
                         turn_messages = commit_req.messages;
                         extracted_notes = commit_req.extracted_notes;
                         if let Some(max_msg_seq) = turn_messages.iter().map(|m| m.seq).max() {
@@ -377,11 +404,7 @@ where
                         }
                         self.last_file_change_cut = outcome.checkpoint.file_change_cut;
                         if let Some(ref prior_id) = mark_prior_tx_start_id {
-                            if let Some(cp) = self
-                                .checkpoints
-                                .iter_mut()
-                                .find(|c| &c.checkpoint_id == prior_id)
-                            {
+                            if let Some(cp) = self.checkpoints.iter_mut().find(|c| &c.checkpoint_id == prior_id) {
                                 cp.is_tx_start = true;
                                 self.tx_start_checkpoint = Some(cp.clone());
                             }
@@ -421,11 +444,7 @@ where
                     .max()
                     .unwrap_or_else(|| self.window_messages.iter().map(|m| m.seq).max().unwrap_or(0));
                 if let Some(ref prior_id) = mark_prior_tx_start_id {
-                    if let Some(cp) = self
-                        .checkpoints
-                        .iter_mut()
-                        .find(|c| &c.checkpoint_id == prior_id)
-                    {
+                    if let Some(cp) = self.checkpoints.iter_mut().find(|c| &c.checkpoint_id == prior_id) {
                         cp.is_tx_start = true;
                         self.tx_start_checkpoint = Some(cp.clone());
                     }
@@ -468,10 +487,7 @@ where
             let idle_squash_enabled = self.features.enable_rewind_squash
                 && (turn.explicit_squash_requested
                     || !self.features.enable_skeletal_handoff
-                    || !self
-                        .tower_engine
-                        .as_ref()
-                        .is_some_and(|t| t.config().auto_handoff_on_force));
+                    || !self.tower_engine.as_ref().is_some_and(|t| t.config().auto_handoff_on_force));
             if !idle_squash_enabled {
                 SquashDecision::Skip {
                     reason: SquashSkipReason::FeatureDisabled,
@@ -493,18 +509,10 @@ where
                 })
             }
         } else {
-            SquashDecision::Skip {
-                reason: SquashSkipReason::TurnNotSucceeded,
-                keep_hot_cache: true,
-                rejection: None,
-            }
+            SquashDecision::Skip { reason: SquashSkipReason::TurnNotSucceeded, keep_hot_cache: true, rejection: None }
         };
 
-        if let SquashDecision::Skip {
-            rejection: Some(ref rej),
-            ..
-        } = squash_decision
-        {
+        if let SquashDecision::Skip { rejection: Some(ref rej), .. } = squash_decision {
             turn.rejections.push(rej.clone());
         }
 
@@ -515,12 +523,18 @@ where
                 // 原生回退到不了的边界不能挤压：使用本回合真实执行的 effective_target 与 effective_caps。
                 let provider = effective_target.provider_id.clone();
                 let caps = effective_caps.clone();
-                let needs_anchor = caps.rewind_available && caps.squash_strategy == harness_types::SquashStrategy::ResumeSessionAt;
+                let needs_anchor =
+                    caps.rewind_available && caps.squash_strategy == harness_types::SquashStrategy::ResumeSessionAt;
                 let tx_cp = self.automatic_squash_basis(needs_anchor).cloned();
                 let tx_anchor = tx_cp.as_ref().and_then(|cp| self.checkpoint_anchor(cp));
                 let validation = if needs_anchor && tx_cp.is_some() {
-                    tx_anchor.as_deref()
-                        .ok_or_else(|| RuntimeError::InvalidArgument("UNSAFE_REWIND_ANCHOR: no deliverable native checkpoint".into()))
+                    tx_anchor
+                        .as_deref()
+                        .ok_or_else(|| {
+                            RuntimeError::InvalidArgument(
+                                "UNSAFE_REWIND_ANCHOR: no deliverable native checkpoint".into(),
+                            )
+                        })
                         .and_then(|anchor| self.backend.validate_rewind_target(&self.session_id, &provider, anchor))
                 } else {
                     Ok(())
@@ -529,7 +543,8 @@ where
                     // A newly committed native window cannot rewind to the
                     // old UUID. The first automatic squash has no safe cut
                     // until a new native turn is sealed; this is expected.
-                    if !turn.explicit_squash_requested && tx_anchor.is_none()
+                    if !turn.explicit_squash_requested
+                        && tx_anchor.is_none()
                         && tx_cp.as_ref().is_some_and(|cp| cp.checkpoint_id.as_str().starts_with("ckpt-handoff-"))
                     {
                         tracing::info!(session_id = %self.session_id.0,
@@ -572,11 +587,8 @@ where
                     };
 
                     let executed_outcome = if let Some(store) = self.store.clone() {
-                        let tower_snapshot = self
-                            .tower_engine
-                            .as_ref()
-                            .map(|e| e.state().clone())
-                            .expect("tower_engine checked above");
+                        let tower_snapshot =
+                            self.tower_engine.as_ref().map(|e| e.state().clone()).expect("tower_engine checked above");
                         let squash_req = StoreRewindSquashRequest {
                             session_id: self.session_id.clone(),
                             squash_input,
@@ -585,11 +597,12 @@ where
                             rebuild_layer3: false,
                             features: self.features.clone(),
                         };
-                        let squash_res = tokio::task::spawn_blocking(move || {
-                            execute_store_rewind_squash(&store, &squash_req)
-                        })
-                        .await
-                        .unwrap_or_else(|e| Err(RuntimeError::Store(format!("rewind squash task failed: {e}"))));
+                        let squash_res =
+                            tokio::task::spawn_blocking(move || execute_store_rewind_squash(&store, &squash_req))
+                                .await
+                                .unwrap_or_else(|e| {
+                                    Err(RuntimeError::Store(format!("rewind squash task failed: {e}")))
+                                });
                         match squash_res {
                             Ok(store_out) => {
                                 for (_, ev) in store_out.persisted_events {
@@ -618,9 +631,7 @@ where
                     };
 
                     match &executed_outcome {
-                        SquashOutcome::Executed {
-                            rewound_messages, ..
-                        } => {
+                        SquashOutcome::Executed { rewound_messages, .. } => {
                             self.window_messages = rewound_messages.clone();
                             if let Some(engine) = self.tower_engine.as_mut() {
                                 engine.invalidate_epoch_prefix();
@@ -636,10 +647,8 @@ where
                             self.last_assembled = None;
                             // 与手动 Squash 一致：上下文已变，旧规范用量失效，回落到本地估算。
                             self.last_canonical_input_usage = None;
-                            self.estimated_window_tokens = estimate_local_window_tokens(
-                                self.tower_engine.as_ref(),
-                                &self.window_messages,
-                            );
+                            self.estimated_window_tokens =
+                                estimate_local_window_tokens(self.tower_engine.as_ref(), &self.window_messages);
                             self.window_usage_source = WindowUsageSource::LocalEstimated;
                         }
                         SquashOutcome::DegradeToHandoffOnly { warning } => {
@@ -657,36 +666,34 @@ where
                 } else {
                     squash_outcome = Some(SquashOutcome::NoActiveTransaction);
                 }
-            } else if let SquashDecision::Skip {
-                rejection: Some(ref rej),
-                ..
-            } = squash_decision
-            {
+            } else if let SquashDecision::Skip { rejection: Some(ref rej), .. } = squash_decision {
                 squash_outcome = Some(SquashOutcome::Rejected(rej.clone()));
             }
 
             let target = &effective_target;
             let window = self.backend.context_window_for(&target.provider_id, &target.model_id);
             let native_bytes = self.backend.session_data_bytes(&self.session_id);
-            let serialized_bytes = if window.is_some() {
-                estimate_serialized_window_bytes(&self.window_messages)
-            } else {
-                0
-            };
+            let serialized_bytes =
+                if window.is_some() { estimate_serialized_window_bytes(&self.window_messages) } else { 0 };
             if let Some(engine) = self.tower_engine.as_mut() {
                 engine.update_routed_context(window, native_bytes.max(serialized_bytes));
             }
 
-            if let Some(engine) = self.tower_engine.as_ref().filter(|_| self.in_turn_rollover_limit.is_none() && turn.end_reason.is_none()) {
+            if let Some(engine) = self
+                .tower_engine
+                .as_ref()
+                .filter(|_| self.in_turn_rollover_limit.is_none() && turn.end_reason.is_none())
+            {
                 let (usage_tokens, _usage_source) = self.effective_window_input_tokens();
-                let idle_secs = self
-                    .last_cache_activity_ms
-                    .map(|last| ((self.clock.now_ms() - last).max(0) / 1000) as u64);
+                let idle_secs =
+                    self.last_cache_activity_ms.map(|last| ((self.clock.now_ms() - last).max(0) / 1000) as u64);
                 let caps = self.backend.capabilities_for(&effective_target.provider_id);
                 let decision = engine.evaluate_handoff(usage_tokens, &self.features, &caps, idle_secs);
                 let decision = if self.model_managed_window(&effective_target.provider_id) {
                     engine.soften_for_model_managed(decision, &self.features, &caps, idle_secs)
-                } else { decision };
+                } else {
+                    decision
+                };
                 let force_reason = match decision.action {
                     HandoffAction::ForceHandoff { reason } => Some(reason),
                     HandoffAction::MicroWindowRebuild => Some(HandoffReason::AgyMicroWindow),
@@ -699,7 +706,9 @@ where
                 };
 
                 if let Some(reason) = force_reason {
-                    if engine.config().auto_handoff_on_force && !self.handoff_blocked_by_background(&effective_target.provider_id) {
+                    if engine.config().auto_handoff_on_force
+                        && !self.handoff_blocked_by_background(&effective_target.provider_id)
+                    {
                         let store_opt = self.store.clone();
                         let engine_mut = self.tower_engine.as_mut().expect("tower_engine");
                         let res = if let Some(store) = store_opt {
@@ -751,11 +760,7 @@ where
                                 }
                             }
                         } else {
-                            Some(engine_mut.execute_handoff(
-                                &self.features,
-                                &self.window_messages,
-                                reason,
-                            ))
+                            Some(engine_mut.execute_handoff(&self.features, &self.window_messages, reason))
                         };
 
                         if let Some(handoff) = res {
@@ -765,7 +770,7 @@ where
                             self.cumulative_tx_exploration_tokens = 0;
                             self.cumulative_tx_thinking_tokens = 0;
                             self.last_cache_activity_ms = None;
-                             self.invalidate_cache("context_changed");
+                            self.invalidate_cache("context_changed");
                             self.last_canonical_input_usage = None;
                             self.estimated_window_tokens = 0;
                             self.window_usage_source = WindowUsageSource::LocalEstimated;
@@ -790,26 +795,31 @@ where
         // A rejected Persistent step has no valid provider continuation. Seal
         // the local user input and completed exchanges, not a partially streamed
         // reply. Notification turns already have an atomic checkpoint above.
-        let ordinary_turn = !notification_turn && !turn.closed_for_steer
-            && self.in_turn_rollover_limit.is_none() && self.tower_engine.is_some();
-        if ordinary_turn && status == RunStatus::Failed && turn.quota_recovery_scheduled
+        let ordinary_turn = !notification_turn
+            && !turn.closed_for_steer
+            && self.in_turn_rollover_limit.is_none()
+            && self.tower_engine.is_some();
+        if ordinary_turn
+            && status == RunStatus::Failed
+            && turn.quota_recovery_scheduled
             && effective_target.thinking == ThinkingLevel::Persistent
         {
             if let Err(error) = self.persist_turn_segment(&mut turn, "ckpt-persistent-quota", None) {
                 turn.warnings.push(EphemeralNotification::ServerWarning {
-                    code: "TURN_PERSIST_SKIPPED".into(), message: error.to_string(),
+                    code: "TURN_PERSIST_SKIPPED".into(),
+                    message: error.to_string(),
                 });
             }
         } else if ordinary_turn && !reported_blocker && matches!(status, RunStatus::Cancelled | RunStatus::Failed) {
             if let Err(error) = self.keep_interrupted_input(&mut turn, status) {
                 turn.warnings.push(EphemeralNotification::ServerWarning {
-                    code: "TURN_PERSIST_SKIPPED".into(), message: error.to_string(),
+                    code: "TURN_PERSIST_SKIPPED".into(),
+                    message: error.to_string(),
                 });
             }
         }
 
         self.hot_cache_preserved = hot_cache_preserved;
-
 
         let mut turn_usage = None;
         if let Some(store) = self.store.clone().filter(|_| !notification_turn) {
@@ -851,8 +861,7 @@ where
         self.state = SessionActorState::Idle;
         self.cache_keeper.background(self.tools.has_background_work());
         if let Some((req, _)) = &self.cache_request {
-            self.cache_keeper
-                .set_quota_wake(self.backend.cache_keepalive_quota_wake(req));
+            self.cache_keeper.set_quota_wake(self.backend.cache_keepalive_quota_wake(req));
         }
         // Only persist the cache baseline when the active window was NOT rewritten by Squash/Handoff.
         if status == RunStatus::Succeeded && hot_cache_preserved {
@@ -861,14 +870,8 @@ where
         self.publish_cache_status(false);
 
         let epoch_no = self.current_epoch_no();
-        let prefix_blake3 = turn
-            .last_assembled
-            .as_ref()
-            .map(|a| a.prefix_blob.blake3.clone());
-        let canonical_blake3 = turn
-            .last_assembled
-            .as_ref()
-            .map(|a| a.canonical_blob.blake3.clone());
+        let prefix_blake3 = turn.last_assembled.as_ref().map(|a| a.prefix_blob.blake3.clone());
+        let canonical_blake3 = turn.last_assembled.as_ref().map(|a| a.canonical_blob.blake3.clone());
 
         if let Some(reply) = turn.reply.take() {
             let _ = reply.send(Ok(TurnOutcome {
@@ -908,7 +911,9 @@ where
     /// 否则持久化的历史会带着孤立调用，下一次请求被提供方拒绝。
     /// Pair every unanswered tool_use of the last assistant message before the turn is persisted.
     pub(super) fn close_open_tool_calls(&mut self, turn: &mut ActiveTurn, mut results: Vec<Block>, reason: &str) {
-        let Some(pos) = turn.messages.iter().rposition(|m| m.role == Role::Assistant) else { return; };
+        let Some(pos) = turn.messages.iter().rposition(|m| m.role == Role::Assistant) else {
+            return;
+        };
         let answered: Vec<CallId> = turn.messages[pos + 1..]
             .iter()
             .flat_map(|m| m.blocks.iter())
@@ -939,7 +944,6 @@ where
         let message = self.make_message(Role::Tool, results, Provenance::CoreSynthetic);
         turn.messages.push(message);
     }
-
 }
 
 /// A failed request whose error text is the provider's safety-classifier block
@@ -952,7 +956,9 @@ pub(super) fn is_safety_block_error(message: &str) -> bool {
 /// A provider stop that means the safety classifier blocked the reply
 /// (Anthropic stop_reason "refusal"; OpenAI finish_reason / incomplete_details.reason "content_filter").
 pub(super) fn is_safety_block(finish_reason: &str, native: Option<&str>) -> bool {
-    [finish_reason, native.unwrap_or("")].iter().any(|raw| matches!(raw.to_ascii_lowercase().as_str(), "refusal" | "content_filter"))
+    [finish_reason, native.unwrap_or("")]
+        .iter()
+        .any(|raw| matches!(raw.to_ascii_lowercase().as_str(), "refusal" | "content_filter"))
 }
 
 /// Maps a provider stop/finish reason that means "output limit hit" to a stable label.
@@ -1012,25 +1018,15 @@ pub(super) fn estimate_serialized_window_bytes(messages: &[Message]) -> u64 {
                 Block::Reasoning { text, signature } => {
                     48 + text.len() as u64 + signature.as_deref().map_or(0, |s| s.len() as u64)
                 }
-                Block::ToolUse {
-                    call_id,
-                    name,
-                    rationale,
-                    ..
-                } => {
+                Block::ToolUse { call_id, name, rationale, .. } => {
                     128 + call_id.0.len() as u64
                         + name.len() as u64
                         + rationale.as_deref().map_or(0, |r| r.len() as u64)
                 }
-                Block::ToolResult {
-                    call_id,
-                    content,
-                    images,
-                    ..
-                } => 64 + call_id.0.len() as u64 + content.len() as u64 + (images.len() as u64) * 192,
-                Block::Image { alt_text, .. } => {
-                    160 + alt_text.as_deref().map_or(0, |a| a.len() as u64)
+                Block::ToolResult { call_id, content, images, .. } => {
+                    64 + call_id.0.len() as u64 + content.len() as u64 + (images.len() as u64) * 192
                 }
+                Block::Image { alt_text, .. } => 160 + alt_text.as_deref().map_or(0, |a| a.len() as u64),
                 Block::PrefetchedContext { slices } => slices
                     .iter()
                     .map(|s| 64 + s.path.len() as u64 + s.verbatim_lines.len() as u64 + s.reason.len() as u64)
@@ -1050,40 +1046,28 @@ pub(super) fn estimate_serialized_window_bytes(messages: &[Message]) -> u64 {
         return rough;
     }
     let mut counter = CountingWriter(0);
-    serde_json::to_writer(&mut counter, messages)
-        .map(|()| counter.0)
-        .unwrap_or(u64::MAX)
+    serde_json::to_writer(&mut counter, messages).map(|()| counter.0).unwrap_or(u64::MAX)
 }
 
-pub(super) fn estimate_local_window_tokens(
-    engine: Option<&TowerEngine>,
-    window_messages: &[Message],
-) -> u64 {
+pub(super) fn estimate_local_window_tokens(engine: Option<&TowerEngine>, window_messages: &[Message]) -> u64 {
     // A restart may not know the final provider prefix, but known message
     // blocks must have the same weights as assembly (including image refs).
     let msg_tokens: u64 = window_messages.iter().map(harness_context::estimate_message_tokens).sum();
-    let layer3_tokens = engine
-        .and_then(|e| e.state().sealed_layer3_text.as_deref())
-        .map(estimate_tokens)
-        .unwrap_or(0);
+    let layer3_tokens = engine.and_then(|e| e.state().sealed_layer3_text.as_deref()).map(estimate_tokens).unwrap_or(0);
     msg_tokens.saturating_add(layer3_tokens)
 }
 
 pub(crate) fn now_unix_ms_actor() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 pub(super) fn to_preflight_gate_status(status: Option<PreflightCompileStatus>) -> PreflightGateStatus {
     match status {
         None => PreflightGateStatus::NotRun,
         Some(PreflightCompileStatus::Passed) => PreflightGateStatus::Passed,
-        Some(PreflightCompileStatus::Failed) => PreflightGateStatus::Failed {
-            diagnostics: vec!["preflight compile/typecheck failed".to_string()],
-        },
+        Some(PreflightCompileStatus::Failed) => {
+            PreflightGateStatus::Failed { diagnostics: vec!["preflight compile/typecheck failed".to_string()] }
+        }
         Some(PreflightCompileStatus::Skipped) => PreflightGateStatus::SkippedTimeout,
     }
 }
-

@@ -8,9 +8,7 @@ pub fn quota_backoff_ms(attempt: u8) -> i64 {
 }
 
 pub fn parse_quota_reset_time(value: &str) -> Option<i64> {
-    DateTime::parse_from_rfc3339(value.trim())
-        .ok()
-        .map(|at| at.timestamp_millis())
+    DateTime::parse_from_rfc3339(value.trim()).ok().map(|at| at.timestamp_millis())
 }
 
 /// Parse Go/Google duration strings like "2h30m15s", "45m", "9000s", "39.5s", "500ms", "1d 2h 15m".
@@ -112,11 +110,28 @@ fn extract_leading_duration_ms(tail: &str) -> Option<i64> {
         let unit = s[unit_start..j].to_ascii_lowercase();
         let valid_unit = matches!(
             unit.as_str(),
-            "ms" | "msec" | "msecs" | "millisecond" | "milliseconds"
-                | "s" | "sec" | "secs" | "second" | "seconds"
-                | "m" | "min" | "mins" | "minute" | "minutes"
-                | "h" | "hr" | "hrs" | "hour" | "hours"
-                | "d" | "day" | "days"
+            "ms" | "msec"
+                | "msecs"
+                | "millisecond"
+                | "milliseconds"
+                | "s"
+                | "sec"
+                | "secs"
+                | "second"
+                | "seconds"
+                | "m"
+                | "min"
+                | "mins"
+                | "minute"
+                | "minutes"
+                | "h"
+                | "hr"
+                | "hrs"
+                | "hour"
+                | "hours"
+                | "d"
+                | "day"
+                | "days"
         );
         if !valid_unit {
             // Undo whitespace if there was a trailing word after a valid unit.
@@ -134,12 +149,10 @@ fn extract_leading_duration_ms(tail: &str) -> Option<i64> {
 
 pub fn quota_reset_from_message(message: &str, now: i64) -> Option<i64> {
     let future = |at: i64| at > now;
-    if let Some(obj) = message.find('{').and_then(|start| {
-        serde_json::Deserializer::from_str(&message[start..])
-            .into_iter::<Value>()
-            .next()?
-            .ok()
-    }) {
+    if let Some(obj) = message
+        .find('{')
+        .and_then(|start| serde_json::Deserializer::from_str(&message[start..]).into_iter::<Value>().next()?.ok())
+    {
         let fields = obj.get("error").unwrap_or(&obj);
         let absolute = ["resets_at", "reset_at", "resetsAt", "quotaResetTimeStamp"]
             .iter()
@@ -166,10 +179,8 @@ pub fn quota_reset_from_message(message: &str, now: i64) -> Option<i64> {
         if let Some(details) = fields.get("details").and_then(Value::as_array) {
             for detail in details {
                 if let Some(meta) = detail.get("metadata") {
-                    if let Some(at) = meta["quotaResetTimeStamp"]
-                        .as_str()
-                        .and_then(parse_quota_reset_time)
-                        .filter(|at| future(*at))
+                    if let Some(at) =
+                        meta["quotaResetTimeStamp"].as_str().and_then(parse_quota_reset_time).filter(|at| future(*at))
                     {
                         return Some(at);
                     }
@@ -189,9 +200,7 @@ pub fn quota_reset_from_message(message: &str, now: i64) -> Option<i64> {
     }
     // AGY's reset_time field and some Claude CLI errors carry an ISO time.
     for word in message.split(|c: char| c.is_whitespace() || c == '"' || c == '\'') {
-        if let Some(at) = parse_quota_reset_time(word.trim_end_matches([',', '.', ')', ';']))
-            .filter(|at| future(*at))
-        {
+        if let Some(at) = parse_quota_reset_time(word.trim_end_matches([',', '.', ')', ';'])).filter(|at| future(*at)) {
             return Some(at);
         }
     }
@@ -219,16 +228,11 @@ pub fn quota_reset_from_message(message: &str, now: i64) -> Option<i64> {
     let date = date.trim();
     let clock = clock.trim().trim_start_matches("at ").to_ascii_lowercase().replace(' ', "");
     // chrono cannot parse a time without minutes, so "4am" becomes "4:00am".
-    let clock = match clock
-        .strip_suffix("am")
-        .or_else(|| clock.strip_suffix("pm"))
-    {
+    let clock = match clock.strip_suffix("am").or_else(|| clock.strip_suffix("pm")) {
         Some(hour) if !hour.contains(':') => format!("{hour}:00{}", &clock[hour.len()..]),
         _ => clock,
     };
-    let time = ["%I:%M%P", "%H:%M"]
-        .iter()
-        .find_map(|fmt| NaiveTime::parse_from_str(&clock, fmt).ok())?;
+    let time = ["%I:%M%P", "%H:%M"].iter().find_map(|fmt| NaiveTime::parse_from_str(&clock, fmt).ok())?;
     use chrono::{Datelike, NaiveDate};
     let days = if date.is_empty() {
         [Some(today), today.succ_opt()]
@@ -238,20 +242,17 @@ pub fn quota_reset_from_message(message: &str, now: i64) -> Option<i64> {
         [Some(first), first.checked_add_days(chrono::Days::new(7))]
     } else {
         [today.year(), today.year() + 1].map(|year| {
-            ["%b %d %Y", "%B %d %Y"].iter().find_map(|fmt| {
-                NaiveDate::parse_from_str(&format!("{date} {year}"), fmt).ok()
-            })
+            ["%b %d %Y", "%B %d %Y"]
+                .iter()
+                .find_map(|fmt| NaiveDate::parse_from_str(&format!("{date} {year}"), fmt).ok())
         })
     };
-    days
-        .into_iter()
-        .flatten()
-        .find_map(|day| {
-            zone.from_local_datetime(&day.and_time(time))
-                .earliest()
-                .map(|at| at.timestamp_millis())
-                .filter(|at| future(*at))
-        })
+    days.into_iter().flatten().find_map(|day| {
+        zone.from_local_datetime(&day.and_time(time))
+            .earliest()
+            .map(|at| at.timestamp_millis())
+            .filter(|at| future(*at))
+    })
 }
 
 #[cfg(test)]
@@ -261,15 +262,9 @@ mod tests {
     #[test]
     fn parses_subscription_resets() {
         let t = |s| parse_quota_reset_time(s).unwrap();
+        assert_eq!(quota_reset_from_message(r#"HTTP 429 {"error":{"resets_in_seconds":300}}"#, 1000), Some(301_000));
         assert_eq!(
-            quota_reset_from_message(r#"HTTP 429 {"error":{"resets_in_seconds":300}}"#, 1000),
-            Some(301_000)
-        );
-        assert_eq!(
-            quota_reset_from_message(
-                "rejected: resets 4:20am (Asia/Singapore)",
-                t("2026-11-16T16:00:00Z")
-            ),
+            quota_reset_from_message("rejected: resets 4:20am (Asia/Singapore)", t("2026-11-16T16:00:00Z")),
             Some(t("2026-11-16T20:20:00Z"))
         );
         assert_eq!(
@@ -280,10 +275,7 @@ mod tests {
             Some(t("2026-11-16T20:20:00Z"))
         );
         assert_eq!(
-            quota_reset_from_message(
-                "rejected: resets 4am (Asia/Singapore)",
-                t("2026-11-16T16:00:00Z")
-            ),
+            quota_reset_from_message("rejected: resets 4am (Asia/Singapore)", t("2026-11-16T16:00:00Z")),
             Some(t("2026-11-16T20:00:00Z"))
         );
         assert_eq!(
@@ -309,11 +301,9 @@ mod tests {
         let body = r#"HTTP 429 {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"reason":"QUOTA_EXHAUSTED","metadata":{"quotaResetDelay":"2h30m0s"}}]}}"#;
         assert_eq!(quota_reset_from_message(body, 1_000), Some(1_000 + (2 * 3600 + 30 * 60) * 1000));
 
-        let body_ts = r#"{"error":{"code":429,"details":[{"metadata":{"quotaResetTimeStamp":"2026-12-20T10:00:00Z"}}]}}"#;
-        assert_eq!(
-            quota_reset_from_message(body_ts, t("2026-12-20T08:00:00Z")),
-            Some(t("2026-12-20T10:00:00Z"))
-        );
+        let body_ts =
+            r#"{"error":{"code":429,"details":[{"metadata":{"quotaResetTimeStamp":"2026-12-20T10:00:00Z"}}]}}"#;
+        assert_eq!(quota_reset_from_message(body_ts, t("2026-12-20T08:00:00Z")), Some(t("2026-12-20T10:00:00Z")));
 
         let body_retry = r#"{"error":{"code":429,"details":[{"retryDelay":"120s"}]}}"#;
         assert_eq!(quota_reset_from_message(body_retry, 5_000), Some(125_000));

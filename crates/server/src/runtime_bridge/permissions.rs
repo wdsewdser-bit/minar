@@ -16,7 +16,10 @@ impl RuleScope {
         let obj = rule.as_object().ok_or_else(Error::invalid)?;
         // Other restriction kinds (resources, expiry, ...) stay unsupported: never silently broaden them.
         if obj.keys().any(|k| k != "directory" && k != "command_prefix") {
-            return Err(Error::rpc(-32019, "PERMISSION_RULE_UNSUPPORTED: only directory / command_prefix can restrict a rule"));
+            return Err(Error::rpc(
+                -32019,
+                "PERMISSION_RULE_UNSUPPORTED: only directory / command_prefix can restrict a rule",
+            ));
         }
         let get = |key: &str| match obj.get(key) {
             None | Some(Value::Null) => Ok(String::new()),
@@ -24,7 +27,9 @@ impl RuleScope {
             _ => Err(Error::invalid()),
         };
         let (directory, command_prefix) = (get("directory")?, get("command_prefix")?);
-        if directory.is_empty() == command_prefix.is_empty() { return Err(Error::invalid()); }
+        if directory.is_empty() == command_prefix.is_empty() {
+            return Err(Error::invalid());
+        }
         if !directory.is_empty() {
             let p = Path::new(&directory);
             if !p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
@@ -37,16 +42,11 @@ impl RuleScope {
 
 /// Resolve relative `input["path"]` (or `input["repo"]`) against the session workspace so
 /// directory-scoped always rules match relative tool paths and can canonicalize symlinks.
-pub(super) fn approval_resources_in_workspace(
-    input: &Value,
-    workspace_root: Option<&Path>,
-) -> Value {
+pub(super) fn approval_resources_in_workspace(input: &Value, workspace_root: Option<&Path>) -> Value {
     if let Some(path_val) = input.get("path").or_else(|| input.get("repo")) {
         if let Some(raw) = path_val.as_str() {
             let resolved = match workspace_root {
-                Some(root) if !Path::new(raw).is_absolute() => {
-                    root.join(raw).to_string_lossy().into_owned()
-                }
+                Some(root) if !Path::new(raw).is_absolute() => root.join(raw).to_string_lossy().into_owned(),
                 _ => raw.to_owned(),
             };
             return json!([resolved]);
@@ -79,9 +79,7 @@ fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
 /// Canonicalize an absolute path (resolving symlinks on the target or nearest existing ancestor).
 /// Fails closed (returns `None`) if the path contains `..` or hits a dangling/unresolvable symlink.
 fn canonicalize_scope_path(path: &Path) -> Option<PathBuf> {
-    if !path.is_absolute()
-        || path.components().any(|c| matches!(c, Component::ParentDir))
-    {
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
         return None;
     }
     let mut current = path.to_path_buf();
@@ -123,7 +121,11 @@ fn scoped_rule_matches(directory: &str, prefix: &str, item: &str) -> bool {
         return false;
     };
     let norm = |p: PathBuf| -> PathBuf {
-        if cfg!(windows) { PathBuf::from(p.to_string_lossy().to_lowercase()) } else { p }
+        if cfg!(windows) {
+            PathBuf::from(p.to_string_lossy().to_lowercase())
+        } else {
+            p
+        }
     };
     norm(path).starts_with(norm(dir))
 }
@@ -153,8 +155,13 @@ fn command_rule_prefix(command: &str) -> Option<&str> {
     let mut at = 0;
     for (n, word) in command.split_whitespace().enumerate() {
         at += command[at..].find(word)? + word.len();
-        if n > 0 && word.starts_with(['-', '/']) { break; }
-        if n > 0 && word != "run" { end = at; break; }
+        if n > 0 && word.starts_with(['-', '/']) {
+            break;
+        }
+        if n > 0 && word != "run" {
+            end = at;
+            break;
+        }
     }
     let prefix = &command[..end];
     (!prefix.is_empty() && !prefix.contains(['"', '\'', '`', '='])).then_some(prefix)
@@ -195,8 +202,12 @@ impl PermissionManager {
     /// Attaches the database and loads the persisted "always allow" rules.
     pub(super) fn with_store(mut self, store: Store) -> Self {
         let rows = store.read_with(|c| {
-            let mut q = c.prepare("SELECT session_id, action, directory, command_prefix FROM permission_always_rule")?;
-            let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?
+            let mut q =
+                c.prepare("SELECT session_id, action, directory, command_prefix FROM permission_always_rule")?;
+            let rows = q
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+                })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             Ok(rows)
         });
@@ -223,12 +234,16 @@ impl PermissionManager {
         if names.iter().any(|name| self.has_always_rule(session_id, name)) {
             return true;
         }
-        let items: Vec<&str> = resources.as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-        if items.is_empty() { return false; }
+        let items: Vec<&str> =
+            resources.as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+        if items.is_empty() {
+            return false;
+        }
         let canonical: Vec<&str> = names.iter().map(|n| canonical_permission_action(n)).collect();
         let rules = self.scoped_rules.lock().expect("scoped_rules");
         rules.iter().any(|(rule_sid, action, dir, prefix)| {
-            rule_sid == sid && canonical.contains(&action.as_str())
+            rule_sid == sid
+                && canonical.contains(&action.as_str())
                 && items.iter().all(|item| scoped_rule_matches(dir, prefix, item))
         })
     }
@@ -257,16 +272,29 @@ impl PermissionManager {
 
     pub(super) fn for_background_child(&self, parent: &str, child: &str) -> Self {
         Self {
-            dispatcher: self.dispatcher.clone(), entries: self.entries.clone(), hot_resends: self.hot_resends.clone(), always_rules: self.always_rules.clone(), scoped_rules: self.scoped_rules.clone(), store: self.store.clone(),
-            clock: self.clock.clone(), background_child: Some((self.approval_session(parent).to_owned(), child.to_owned())),
+            dispatcher: self.dispatcher.clone(),
+            entries: self.entries.clone(),
+            hot_resends: self.hot_resends.clone(),
+            always_rules: self.always_rules.clone(),
+            scoped_rules: self.scoped_rules.clone(),
+            store: self.store.clone(),
+            clock: self.clock.clone(),
+            background_child: Some((self.approval_session(parent).to_owned(), child.to_owned())),
         }
     }
 
     pub(super) fn cancel_background_child(&self, child: &str) {
-        let ids: Vec<_> = self.entries.lock().expect("permissions").iter()
+        let ids: Vec<_> = self
+            .entries
+            .lock()
+            .expect("permissions")
+            .iter()
             .filter(|(_, entry)| entry.background_child.as_deref() == Some(child) && entry.resolved_decision.is_none())
-            .map(|(id, _)| id.clone()).collect();
-        for id in ids { self.resolve_cancelled(&id); }
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            self.resolve_cancelled(&id);
+        }
     }
 
     fn approval_session<'a>(&'a self, session_id: &'a str) -> &'a str {
@@ -286,11 +314,10 @@ impl PermissionManager {
     }
 
     pub(super) fn restore_hot_always_rules(&self, rules: BTreeSet<(String, String)>) {
-        self.always_rules.lock().expect("always_rules").extend(
-            rules
-                .into_iter()
-                .map(|(sid, action)| (sid, canonical_permission_action(&action).to_owned())),
-        );
+        self.always_rules
+            .lock()
+            .expect("always_rules")
+            .extend(rules.into_iter().map(|(sid, action)| (sid, canonical_permission_action(&action).to_owned())));
     }
 
     pub(super) fn hot_scoped_rules(&self) -> BTreeSet<(String, String, String, String)> {
@@ -299,9 +326,9 @@ impl PermissionManager {
 
     pub(super) fn restore_hot_scoped_rules(&self, rules: BTreeSet<(String, String, String, String)>) {
         self.scoped_rules.lock().expect("scoped_rules").extend(
-            rules.into_iter().map(|(sid, action, dir, prefix)| {
-                (sid, canonical_permission_action(&action).to_owned(), dir, prefix)
-            }),
+            rules
+                .into_iter()
+                .map(|(sid, action, dir, prefix)| (sid, canonical_permission_action(&action).to_owned(), dir, prefix)),
         );
     }
 
@@ -312,9 +339,7 @@ impl PermissionManager {
         let resends = self.hot_resends.lock().expect("hot resends");
         let cutoff = now.saturating_sub(DEFAULT_PERMISSION_TIMEOUT.as_millis() as i64);
         entries.retain(|id, e| {
-            e.resolved_decision.is_none()
-                || e.expires_at_ms > cutoff
-                || resends.get(&e.call_id) == Some(id)
+            e.resolved_decision.is_none() || e.expires_at_ms > cutoff || resends.get(&e.call_id) == Some(id)
         });
     }
 
@@ -326,7 +351,10 @@ impl PermissionManager {
         self.scoped_rules.lock().expect("scoped_rules").retain(|(sid, ..)| sid != session);
         if let Some(store) = &self.store {
             let sid = session.to_owned();
-            if let Err(error) = store.write_with(move |tx, _| { tx.execute("DELETE FROM permission_always_rule WHERE session_id=?1", [&sid])?; Ok(()) }) {
+            if let Err(error) = store.write_with(move |tx, _| {
+                tx.execute("DELETE FROM permission_always_rule WHERE session_id=?1", [&sid])?;
+                Ok(())
+            }) {
                 eprintln!("could not delete persisted always-allow rules of {session}: {error}");
             }
         }
@@ -338,11 +366,7 @@ impl PermissionManager {
         call_id: &str,
         action: &str,
         resources: Value,
-    ) -> Result<(
-        String,
-        oneshot::Receiver<PermissionDecisionKind>,
-        tokio::time::Instant,
-    )> {
+    ) -> Result<(String, oneshot::Receiver<PermissionDecisionKind>, tokio::time::Instant)> {
         self.request_permission_details(session_id, call_id, action, resources, Value::Null)
     }
 
@@ -353,11 +377,7 @@ impl PermissionManager {
         action: &str,
         resources: Value,
         preview: Value,
-    ) -> Result<(
-        String,
-        oneshot::Receiver<PermissionDecisionKind>,
-        tokio::time::Instant,
-    )> {
+    ) -> Result<(String, oneshot::Receiver<PermissionDecisionKind>, tokio::time::Instant)> {
         let session_id = self.approval_session(session_id);
         let background_child = self.background_child.as_ref().map(|(_, child)| child.clone());
         let permission_id = format!("perm_{}", auth::random_secret()?);
@@ -411,62 +431,46 @@ impl PermissionManager {
     /// The HTTP handler has stopped polling its tool future. Only the ordinary top-level
     /// file gate has performed no observable action beyond tool.state and permission.requested.
     pub(super) fn hot_wait_ref(&self, session: &str, call: &CallId) -> Option<Value> {
-        self.entries
-            .lock()
-            .expect("permissions")
-            .iter()
-            .find_map(|(id, e)| {
-                (e.session_id == session
-                    && e.call_id == call.as_str()
-                    && e.background_child.is_none()
-                    && matches!(e.action.as_str(), "write" | "edit")
-                    && e.resolved_decision.is_none()
-                    && e.waiter.is_some())
-                .then(|| {
-                    json!({
-                        "kind":"file_approval", "id":id, "action":e.action,
-                        "expires_at_ms":e.expires_at_ms,"seq":e.seq
-                    })
+        self.entries.lock().expect("permissions").iter().find_map(|(id, e)| {
+            (e.session_id == session
+                && e.call_id == call.as_str()
+                && e.background_child.is_none()
+                && matches!(e.action.as_str(), "write" | "edit")
+                && e.resolved_decision.is_none()
+                && e.waiter.is_some())
+            .then(|| {
+                json!({
+                    "kind":"file_approval", "id":id, "action":e.action,
+                    "expires_at_ms":e.expires_at_ms,"seq":e.seq
                 })
             })
+        })
     }
 
-    pub(super) fn restore_hot_wait(
-        &self,
-        session: &str,
-        call: &CallId,
-        v: &Value,
-    ) -> std::result::Result<(), String> {
+    pub(super) fn restore_hot_wait(&self, session: &str, call: &CallId, v: &Value) -> std::result::Result<(), String> {
         let action = v["action"].as_str().ok_or("missing approval action")?;
         if v["kind"] != "file_approval" || !matches!(action, "write" | "edit") {
             return Err("unsupported approval continuation".into());
         }
         let id = v["id"].as_str().ok_or("missing permission id")?;
-        let expires = v["expires_at_ms"]
-            .as_i64()
-            .ok_or("missing permission deadline")?;
+        let expires = v["expires_at_ms"].as_i64().ok_or("missing permission deadline")?;
         let seq = v["seq"].as_u64().ok_or("missing permission event")?;
         let mut guard = self.entries.lock().expect("permissions");
-        let entry = guard
-            .entry(id.to_owned())
-            .or_insert_with(|| PendingPermission {
-                session_id: session.into(),
-                call_id: call.as_str().into(),
-                action: action.into(),
-                expires_at_ms: expires,
-                seq,
-                background_child: None,
-                resolved_decision: None,
-                waiter: None,
-            });
+        let entry = guard.entry(id.to_owned()).or_insert_with(|| PendingPermission {
+            session_id: session.into(),
+            call_id: call.as_str().into(),
+            action: action.into(),
+            expires_at_ms: expires,
+            seq,
+            background_child: None,
+            resolved_decision: None,
+            waiter: None,
+        });
         if entry.session_id != session || entry.call_id != call.as_str() || entry.action != action {
             return Err("approval continuation identity mismatch".into());
         }
         entry.waiter.take(); // old handler already relinquished its future (rollback)
-        self.hot_resends
-            .lock()
-            .expect("hot resends")
-            .insert(call.as_str().into(), id.into());
+        self.hot_resends.lock().expect("hot resends").insert(call.as_str().into(), id.into());
         Ok(())
     }
 
@@ -475,21 +479,13 @@ impl PermissionManager {
         session: &str,
         call: &CallId,
         action: &str,
-    ) -> Option<(
-        String,
-        oneshot::Receiver<PermissionDecisionKind>,
-        tokio::time::Instant,
-    )> {
+    ) -> Option<(String, oneshot::Receiver<PermissionDecisionKind>, tokio::time::Instant)> {
         if !matches!(action, "write" | "edit") {
             return None;
         }
         // Same order as restore/prune: no gap between unpinning and reading.
         let mut guard = self.entries.lock().expect("permissions");
-        let id = self
-            .hot_resends
-            .lock()
-            .expect("hot resends")
-            .remove(call.as_str())?;
+        let id = self.hot_resends.lock().expect("hot resends").remove(call.as_str())?;
         let e = guard.get_mut(&id)?;
         debug_assert_eq!(e.session_id, session);
         debug_assert_eq!(e.action, action);
@@ -500,12 +496,7 @@ impl PermissionManager {
             e.waiter = Some(tx);
         }
         let remaining = e.expires_at_ms.saturating_sub(self.clock.now_ms()).max(0) as u64;
-        Some((
-            id,
-            rx,
-            harness_runtime::clock_util::now(self.clock.as_ref())
-                + Duration::from_millis(remaining),
-        ))
+        Some((id, rx, harness_runtime::clock_util::now(self.clock.as_ref()) + Duration::from_millis(remaining)))
     }
 
     fn record_resolution(
@@ -540,9 +531,8 @@ impl PermissionManager {
         let evt_id = format!("evt_{}", auth::random_secret()?);
         let payload_str = serde_json::to_string(&payload)?;
         let action = canonical_permission_action(&entry.action).to_owned();
-        let (dir, prefix) = scope.map_or((String::new(), String::new()), |s| {
-            (s.directory.clone(), s.command_prefix.clone())
-        });
+        let (dir, prefix) =
+            scope.map_or((String::new(), String::new()), |s| (s.directory.clone(), s.command_prefix.clone()));
         let is_always = decision == PermissionDecisionKind::Always;
         let persist_rule = is_always && self.store.is_some();
         let status_label = if reason == "timeout" { "already_resolved" } else { "applied" };
@@ -607,8 +597,7 @@ impl PermissionManager {
             if dir.is_empty() && prefix.is_empty() {
                 self.always_rules.lock().expect("always_rules").insert((entry.session_id.clone(), action));
             } else {
-                self.scoped_rules.lock().expect("scoped_rules")
-                    .insert((entry.session_id.clone(), action, dir, prefix));
+                self.scoped_rules.lock().expect("scoped_rules").insert((entry.session_id.clone(), action, dir, prefix));
             }
         }
         if let Some(tx) = entry.waiter.take() {
@@ -627,9 +616,7 @@ impl PermissionManager {
         if entry.resolved_decision.is_some() {
             return;
         }
-        if let Err(e) =
-            self.record_resolution(id, entry, PermissionDecisionKind::Reject, reason, None, None)
-        {
+        if let Err(e) = self.record_resolution(id, entry, PermissionDecisionKind::Reject, reason, None, None) {
             record_runtime_error(
                 &self.dispatcher,
                 &entry.session_id,
@@ -646,12 +633,7 @@ impl PermissionManager {
         self.reject_unresolved(id, "cancelled")
     }
 
-    pub fn reply(
-        &self,
-        device: &Device,
-        permission_id: &str,
-        decision: PermissionDecisionKind,
-    ) -> Result<Value> {
+    pub fn reply(&self, device: &Device, permission_id: &str, decision: PermissionDecisionKind) -> Result<Value> {
         self.reply_scoped(device, permission_id, decision, None)
     }
 
@@ -703,11 +685,7 @@ impl PermissionManager {
             entry,
             decision.clone(),
             if expired { "timeout" } else { "user_reply" },
-            if expired {
-                None
-            } else {
-                Some(device.id.as_str())
-            },
+            if expired { None } else { Some(device.id.as_str()) },
             scope,
             cmd,
         )?;
@@ -724,14 +702,8 @@ impl RuntimeService {
             return Ok(replayed);
         }
 
-        let permission_id = params
-            .get("permission_id")
-            .and_then(Value::as_str)
-            .ok_or_else(Error::invalid)?;
-        let decision_s = params
-            .get("decision")
-            .and_then(Value::as_str)
-            .ok_or_else(Error::invalid)?;
+        let permission_id = params.get("permission_id").and_then(Value::as_str).ok_or_else(Error::invalid)?;
+        let decision_s = params.get("decision").and_then(Value::as_str).ok_or_else(Error::invalid)?;
         let decision = match decision_s {
             "once" => PermissionDecisionKind::Once,
             "always" => {
@@ -746,7 +718,9 @@ impl RuntimeService {
         let scope = match params.get("rule").filter(|r| !r.is_null()) {
             None => None,
             Some(rule) => {
-                if decision != PermissionDecisionKind::Always { return Err(Error::invalid()); }
+                if decision != PermissionDecisionKind::Always {
+                    return Err(Error::invalid());
+                }
                 Some(RuleScope::parse(rule)?)
             }
         };
@@ -768,12 +742,14 @@ mod hot_tests {
         manager.reply_scoped(&f.admin, &id, PermissionDecisionKind::Always, Some(&scope)).unwrap();
         let dir = std::env::temp_dir().join("approved-dir");
         let dir_scope = RuleScope::parse(&json!({"directory": dir.to_string_lossy()})).unwrap();
-        let (id, _rx, _) = manager.request_permission(&sid, "c3", "edit", json!([dir.join("a.rs").to_string_lossy()])).unwrap();
+        let (id, _rx, _) =
+            manager.request_permission(&sid, "c3", "edit", json!([dir.join("a.rs").to_string_lossy()])).unwrap();
         manager.reply_scoped(&f.admin, &id, PermissionDecisionKind::Always, Some(&dir_scope)).unwrap();
 
         // A brand new manager over the same database stands in for a restart.
-        let restarted = PermissionManager::with_clock(f.service.dispatcher.clone(), Arc::new(harness_types::SystemClock))
-            .with_store(f.service.store.clone());
+        let restarted =
+            PermissionManager::with_clock(f.service.dispatcher.clone(), Arc::new(harness_types::SystemClock))
+                .with_store(f.service.store.clone());
         assert!(restarted.has_always_rule(&sid, "write"));
         assert!(restarted.has_always_rule(&sid, "h.write"));
         assert!(!restarted.has_always_rule(&sid, "bash"));
@@ -810,7 +786,8 @@ mod hot_tests {
         let rel_res = approval_resources_in_workspace(&json!({"path": "src/nested/new_file.rs"}), Some(ws.path()));
         assert!(manager.always_allows(&sid, &["edit"], &rel_res));
         // Path traversal relative to workspace_root is rejected.
-        let escape_res = approval_resources_in_workspace(&json!({"path": "src/../outside/secret.txt"}), Some(ws.path()));
+        let escape_res =
+            approval_resources_in_workspace(&json!({"path": "src/../outside/secret.txt"}), Some(ws.path()));
         assert!(!manager.always_allows(&sid, &["edit"], &escape_res));
 
         // Symlink inside approved dir pointing outside must be rejected after canonicalization.
@@ -820,7 +797,8 @@ mod hot_tests {
         #[cfg(windows)]
         let symlink_ok = std::os::windows::fs::symlink_dir(&outside, &link_path).is_ok();
         if symlink_ok {
-            let sym_res = approval_resources_in_workspace(&json!({"path": "src/escape_link/secret.txt"}), Some(ws.path()));
+            let sym_res =
+                approval_resources_in_workspace(&json!({"path": "src/escape_link/secret.txt"}), Some(ws.path()));
             assert!(!manager.always_allows(&sid, &["edit"], &sym_res), "symlink escape must not match directory rule");
         }
 
@@ -841,9 +819,7 @@ mod hot_tests {
         let f = Fixture::new();
         let sid = f.create();
         let manager = &f.service.permissions;
-        let (id, _rx, _) = manager
-            .request_permission(&sid, "atomic-call", "write", json!(["fixture"]))
-            .unwrap();
+        let (id, _rx, _) = manager.request_permission(&sid, "atomic-call", "write", json!(["fixture"])).unwrap();
         f.service.store.write_with(|tx, _| {
             tx.execute_batch("CREATE TRIGGER fail_perm_atomic BEFORE INSERT ON event WHEN NEW.type='permission.resolved' BEGIN SELECT RAISE(ABORT,'boom'); END")?;
             Ok(())
@@ -854,14 +830,23 @@ mod hot_tests {
             "decision": "always",
         });
         assert!(f.service.permission_reply(&f.admin, cmd.clone()).is_err());
-        let dedupe_count: i64 = f.service.store.read_with(|c| {
-            Ok(c.query_row("SELECT COUNT(*) FROM command_dedupe WHERE command_id='perm-atomic-1'", [], |r| r.get(0))?)
-        }).unwrap();
+        let dedupe_count: i64 = f
+            .service
+            .store
+            .read_with(|c| {
+                Ok(c.query_row("SELECT COUNT(*) FROM command_dedupe WHERE command_id='perm-atomic-1'", [], |r| {
+                    r.get(0)
+                })?)
+            })
+            .unwrap();
         assert_eq!(dedupe_count, 0, "failed permission.reply must not commit command_dedupe");
-        f.service.store.write_with(|tx, _| {
-            tx.execute_batch("DROP TRIGGER fail_perm_atomic")?;
-            Ok(())
-        }).unwrap();
+        f.service
+            .store
+            .write_with(|tx, _| {
+                tx.execute_batch("DROP TRIGGER fail_perm_atomic")?;
+                Ok(())
+            })
+            .unwrap();
         let ok = f.service.permission_reply(&f.admin, cmd).unwrap();
         assert_eq!(ok["status"], "applied");
     }
@@ -876,7 +861,8 @@ mod hot_tests {
         let manager = &f.service.permissions;
         let suggested = |action: &str, resources: Value| {
             let (id, _rx, _) = manager.request_permission(&sid, "call", action, resources).unwrap();
-            let asked = f.events(&sid, "permission.requested").into_iter().find(|e| e["permission_id"] == json!(id)).unwrap();
+            let asked =
+                f.events(&sid, "permission.requested").into_iter().find(|e| e["permission_id"] == json!(id)).unwrap();
             (id, asked["suggested_rule"].clone())
         };
         for (command, prefix) in [
@@ -898,7 +884,9 @@ mod hot_tests {
 
         let (id, rule) = suggested("h.edit", json!([src.join("a.rs")]));
         assert_eq!(rule, json!({"directory": src}));
-        manager.reply_scoped(&f.admin, &id, PermissionDecisionKind::Always, Some(&RuleScope::parse(&rule).unwrap())).unwrap();
+        manager
+            .reply_scoped(&f.admin, &id, PermissionDecisionKind::Always, Some(&RuleScope::parse(&rule).unwrap()))
+            .unwrap();
         assert!(manager.always_allows(&sid, &["edit"], &json!([src.join("b.rs")])));
         assert!(!manager.always_allows(&sid, &["edit"], &json!([ws.path().join("c.rs")])));
     }
@@ -920,20 +908,13 @@ mod hot_tests {
         let f = Fixture::new();
         let sid = f.create();
         let manager = &f.service.permissions;
-        let (id, mut rx, _) = manager
-            .request_permission(&sid, "synthetic-call", "write", json!(["fixture"]))
-            .unwrap();
+        let (id, mut rx, _) = manager.request_permission(&sid, "synthetic-call", "write", json!(["fixture"])).unwrap();
         f.service.store.write_with(|tx,_| {
             tx.execute_batch("CREATE TRIGGER fail_approval BEFORE INSERT ON event WHEN NEW.type='permission.resolved' BEGIN SELECT RAISE(ABORT,'synthetic failure'); END")?;
             Ok(())
         }).unwrap();
-        assert!(manager
-            .reply(&f.admin, &id, PermissionDecisionKind::Always)
-            .is_err());
-        assert!(matches!(
-            rx.try_recv(),
-            Err(oneshot::error::TryRecvError::Empty)
-        ));
+        assert!(manager.reply(&f.admin, &id, PermissionDecisionKind::Always).is_err());
+        assert!(matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
         assert!(!manager.has_always_rule(&sid, "write"));
         assert!(f.events(&sid, "permission.resolved").is_empty());
         f.service
@@ -943,9 +924,7 @@ mod hot_tests {
                 Ok(())
             })
             .unwrap();
-        manager
-            .reply(&f.admin, &id, PermissionDecisionKind::Always)
-            .unwrap();
+        manager.reply(&f.admin, &id, PermissionDecisionKind::Always).unwrap();
         assert_eq!(rx.await.unwrap(), PermissionDecisionKind::Always);
         assert_eq!(f.events(&sid, "permission.resolved").len(), 1);
     }
@@ -957,17 +936,14 @@ mod hot_tests {
         let sid = f.create();
         let old = PermissionManager::with_clock(f.service.dispatcher.clone(), clock.clone());
         let call = CallId::new("mcp_synthetic");
-        let (id, rx, deadline) = old
-            .request_permission(&sid, call.as_str(), "write", json!(["fixture"]))
-            .unwrap();
+        let (id, rx, deadline) = old.request_permission(&sid, call.as_str(), "write", json!(["fixture"])).unwrap();
         let wait = old.hot_wait_ref(&sid, &call).unwrap();
         drop(rx);
         clock.advance_ms(42_000);
         let next = PermissionManager::with_clock(f.service.dispatcher.clone(), clock.clone());
         next.restore_hot_wait(&sid, &call, &wait).unwrap();
         // Original UI approval can arrive immediately after GO, before the adapter resends.
-        next.reply(&f.admin, &id, PermissionDecisionKind::Once)
-            .unwrap();
+        next.reply(&f.admin, &id, PermissionDecisionKind::Once).unwrap();
         let (restored, rx, new_deadline) = next.take_hot_wait(&sid, &call, "write").unwrap();
         assert_eq!(id, restored);
         assert_eq!(new_deadline, deadline);
@@ -982,9 +958,7 @@ mod hot_tests {
         let f = Fixture::new();
         let sid = f.create();
         let manager = PermissionManager::new(f.service.dispatcher.clone());
-        let (id, _rx, _) = manager
-            .request_permission(&sid, "rc-call", "h.write", json!(["a.txt"]))
-            .unwrap();
+        let (id, _rx, _) = manager.request_permission(&sid, "rc-call", "h.write", json!(["a.txt"])).unwrap();
         manager.reply(&f.admin, &id, PermissionDecisionKind::Always).unwrap();
         assert!(manager.has_always_rule(&sid, "write"));
         assert!(manager.has_always_rule(&sid, "h.write"));
@@ -1012,7 +986,10 @@ mod hot_tests {
         let wait = manager.hot_wait_ref(&sid, &call).unwrap();
         manager.restore_hot_wait(&sid, &call, &wait).unwrap();
         manager.reply(&f.admin, &detached, PermissionDecisionKind::Once).unwrap();
-        assert_eq!(manager.reply(&f.admin, &old, PermissionDecisionKind::Reject).unwrap()["status"], "already_resolved");
+        assert_eq!(
+            manager.reply(&f.admin, &old, PermissionDecisionKind::Reject).unwrap()["status"],
+            "already_resolved"
+        );
         clock.advance_ms(601_000);
         let (_new, _rx, _) = request("more");
         assert!(!manager.entries.lock().unwrap().contains_key(&old));

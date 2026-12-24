@@ -46,12 +46,7 @@ fn native_process_tree() {
         std::thread::sleep(Duration::from_secs(60));
     } else {
         let mut child = harness_process::command(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "windows_job_fixture::native_process_tree",
-                "--ignored",
-                "--nocapture",
-            ])
+            .args(["--exact", "windows_job_fixture::native_process_tree", "--ignored", "--nocapture"])
             .env("HARNESS_JOB_FIXTURE_LEAF", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -62,11 +57,7 @@ fn native_process_tree() {
             let code: i32 = code_str.parse().unwrap_or(1);
             let deadline = Instant::now() + Duration::from_secs(10);
             while Instant::now() < deadline {
-                if std::fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u32>().ok())
-                    .is_some()
-                {
+                if std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse::<u32>().ok()).is_some() {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -83,19 +74,11 @@ fn timeout_before_fixture_ready_is_not_a_tree_cleanup_failure() {
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("not-ready.pid");
     let mut cmd = harness_process::command(std::env::current_exe().unwrap());
-    cmd.args([
-        "--exact",
-        "windows_job_fixture::native_process_tree",
-        "--ignored",
-        "--nocapture",
-    ])
-    .env("HARNESS_JOB_FIXTURE_PID", &path)
-    .env("HARNESS_JOB_FIXTURE_DELAY_MS", "1500");
+    cmd.args(["--exact", "windows_job_fixture::native_process_tree", "--ignored", "--nocapture"])
+        .env("HARNESS_JOB_FIXTURE_PID", &path)
+        .env("HARNESS_JOB_FIXTURE_DELAY_MS", "1500");
     let result = harness_tools::run_command_with_timeout(cmd, None, Duration::from_millis(100));
-    assert!(matches!(
-        result,
-        harness_tools::CommandExecOutcome::TimedOut
-    ));
+    assert!(matches!(result, harness_tools::CommandExecOutcome::TimedOut));
     assert!(
         !path.exists(),
         "Timeout may correctly kill the process before PID readiness; waiting for that file must not be a cleanup assertion"

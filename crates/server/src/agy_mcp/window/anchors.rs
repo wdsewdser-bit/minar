@@ -1,6 +1,6 @@
 //! Bounded, revision-aware workspace excerpts for the Claude continuation packet.
 
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{hash_map::Entry, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -93,9 +93,9 @@ pub(super) fn snippets(workspace: &Path, entries: &[Value]) -> String {
             }
             order += 1;
             let req = Request { order, path, text, rev: anchor["rev"].as_str(), task: entry["task_id"].as_str() };
-            let target = resolved.entry(path).or_insert_with(|| {
-                workspace.join(path).canonicalize().ok().filter(|p| p.starts_with(&workspace))
-            });
+            let target = resolved
+                .entry(path)
+                .or_insert_with(|| workspace.join(path).canonicalize().ok().filter(|p| p.starts_with(&workspace)));
             let Some(target) = target else {
                 fragments.push(failure(req, UNAVAILABLE));
                 continue;
@@ -140,7 +140,8 @@ pub(super) fn snippets(workspace: &Path, entries: &[Value]) -> String {
             let excerpt = match excerpts.entry((start, end)) {
                 Entry::Occupied(e) => e.into_mut(),
                 Entry::Vacant(e) => {
-                    let body = lines[start..end].iter()
+                    let body = lines[start..end]
+                        .iter()
                         .flat_map(|s| s.chars().take(160).chain(std::iter::once('\n')))
                         .collect();
                     e.insert(Excerpt { first: req, tasks: Vec::new(), body })
@@ -160,7 +161,10 @@ pub(super) fn snippets(workspace: &Path, entries: &[Value]) -> String {
             };
             let text = format!(
                 "\n{:?} lines {}-{end} (rev {rev}, tasks={}){extra}:\n{}\n",
-                excerpt.first.path, start + 1, serde_json::json!(shown), excerpt.body,
+                excerpt.first.path,
+                start + 1,
+                serde_json::json!(shown),
+                excerpt.body,
             );
             fragments.push((excerpt.first.order, text));
         }

@@ -18,12 +18,10 @@ use serde::{Deserialize, Serialize};
 pub const CACHE_INVALIDATION_WARNING_CODE: &str = "CACHE_INVALIDATION_GUARD_DOWNGRADED";
 
 /// 持久化文件损坏时发出的 `server.warning` 事件码 / Warning code when downgrade store JSON is corrupted.
-pub const CAPABILITY_DOWNGRADE_FILE_CORRUPTED_WARNING_CODE: &str =
-    "CAPABILITY_DOWNGRADE_STORE_CORRUPTED";
+pub const CAPABILITY_DOWNGRADE_FILE_CORRUPTED_WARNING_CODE: &str = "CAPABILITY_DOWNGRADE_STORE_CORRUPTED";
 
 /// 持久化写入失败时发出的 `server.warning` 事件码 / Warning code when store persistence fails.
-pub const CAPABILITY_DOWNGRADE_PERSIST_FAILED_WARNING_CODE: &str =
-    "CAPABILITY_DOWNGRADE_STORE_PERSIST_FAILED";
+pub const CAPABILITY_DOWNGRADE_PERSIST_FAILED_WARNING_CODE: &str = "CAPABILITY_DOWNGRADE_STORE_PERSIST_FAILED";
 
 /// 能力名称常量 / Capability name recorded in `backend.capability_downgraded` events and store records.
 pub const CAPABILITY_NAME_LOSSLESS_THINKING_SWITCH: &str = "lossless_thinking_switch";
@@ -46,10 +44,7 @@ static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 /// 推荐的默认持久状态文件路径（基于用户家目录）：`<home>/.harness/state/capability_downgrades.json`。
 /// Recommended default path relative to a user's home directory.
 pub fn default_capability_downgrades_path(home_dir: &Path) -> PathBuf {
-    home_dir
-        .join(".harness")
-        .join("state")
-        .join("capability_downgrades.json")
+    home_dir.join(".harness").join("state").join("capability_downgrades.json")
 }
 
 pub use harness_types::{Clock, ManualClock, SystemClock};
@@ -63,10 +58,7 @@ pub struct ModelChannelKey {
 
 impl ModelChannelKey {
     pub fn new(provider_id: ProviderId, model_id: impl Into<String>) -> Self {
-        Self {
-            provider_id,
-            model_id: model_id.into(),
-        }
+        Self { provider_id, model_id: model_id.into() }
     }
 }
 
@@ -114,10 +106,7 @@ struct CapabilityDowngradeFile {
 
 impl Default for CapabilityDowngradeFile {
     fn default() -> Self {
-        Self {
-            schema_version: 1,
-            entries: Vec::new(),
-        }
+        Self { schema_version: 1, entries: Vec::new() }
     }
 }
 
@@ -134,12 +123,7 @@ pub trait CapabilityDowngradeStore: Send + Sync + 'static {
     fn load(&self, current_table_version: &str, now_ms: i64) -> CapabilityDowngradeLoadResult;
 
     /// 写入或更新一条降级记录，并在写入时顺带清除过期或版本不匹配的条目。
-    fn upsert(
-        &self,
-        record: DowngradeRecord,
-        current_table_version: &str,
-        now_ms: i64,
-    ) -> std::io::Result<()>;
+    fn upsert(&self, record: DowngradeRecord, current_table_version: &str, now_ms: i64) -> std::io::Result<()>;
 
     /// 手动清除指定 `(provider_id, model_id)` 的降级记录（并清理过期/旧版本条目）。
     fn clear_channel(
@@ -199,10 +183,7 @@ struct PathIoLock {
 impl PathIoLock {
     fn new(path: &Path) -> Self {
         let key = path_lock_key(path);
-        let mut locks = PATH_LOCKS
-            .get_or_init(Default::default)
-            .lock()
-            .expect("path lock registry");
+        let mut locks = PATH_LOCKS.get_or_init(Default::default).lock().expect("path lock registry");
         let inner = locks.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
             let lock = Arc::new(Mutex::new(()));
             locks.insert(key.clone(), Arc::downgrade(&lock));
@@ -219,10 +200,7 @@ impl std::ops::Deref for PathIoLock {
 }
 impl Drop for PathIoLock {
     fn drop(&mut self) {
-        let mut locks = PATH_LOCKS
-            .get_or_init(Default::default)
-            .lock()
-            .expect("path lock registry");
+        let mut locks = PATH_LOCKS.get_or_init(Default::default).lock().expect("path lock registry");
         // New instances take this same registry lock before upgrading the Weak.
         if Arc::strong_count(&self.inner) == 1 {
             locks.remove(&self.key);
@@ -281,22 +259,14 @@ impl FileCapabilityDowngradeStore {
             return Ok(Vec::new());
         }
         let raw = self.read_to_string_with_retry()?;
-        let parsed: CapabilityDowngradeFile = serde_json::from_str(&raw)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let parsed: CapabilityDowngradeFile =
+            serde_json::from_str(&raw).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         Ok(parsed.entries)
     }
 
     fn lock_file_path(&self) -> PathBuf {
-        let parent = self
-            .path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let stem = self
-            .path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("capability_downgrades");
+        let parent = self.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let stem = self.path.file_stem().and_then(|s| s.to_str()).unwrap_or("capability_downgrades");
         parent.join(format!(".{stem}.lock"))
     }
 
@@ -309,12 +279,7 @@ impl FileCapabilityDowngradeStore {
                 fs::create_dir_all(parent)?;
             }
         }
-        let lock_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)?;
+        let lock_file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path)?;
         let deadline = Instant::now() + self.lock_timeout;
         loop {
             match lock_file.try_lock() {
@@ -382,9 +347,7 @@ impl FileCapabilityDowngradeStore {
         }
     }
 
-    fn read_existing_or_empty_locked(
-        &self,
-    ) -> (Vec<DowngradeRecord>, Option<EphemeralNotification>) {
+    fn read_existing_or_empty_locked(&self) -> (Vec<DowngradeRecord>, Option<EphemeralNotification>) {
         if !self.path.exists() {
             return (Vec::new(), None);
         }
@@ -406,11 +369,7 @@ impl FileCapabilityDowngradeStore {
                     Vec::new(),
                     Some(EphemeralNotification::ServerWarning {
                         code: CAPABILITY_DOWNGRADE_FILE_CORRUPTED_WARNING_CODE.to_string(),
-                        message: format!(
-                            "能力降级状态文件 {} 已损坏（{}），已按无降级处理",
-                            self.path.display(),
-                            err
-                        ),
+                        message: format!("能力降级状态文件 {} 已损坏（{}），已按无降级处理", self.path.display(), err),
                     }),
                 ),
             },
@@ -418,11 +377,7 @@ impl FileCapabilityDowngradeStore {
                 Vec::new(),
                 Some(EphemeralNotification::ServerWarning {
                     code: CAPABILITY_DOWNGRADE_FILE_CORRUPTED_WARNING_CODE.to_string(),
-                    message: format!(
-                        "读取能力降级状态文件 {} 失败（{}），已按无降级处理",
-                        self.path.display(),
-                        err
-                    ),
+                    message: format!("读取能力降级状态文件 {} 失败（{}），已按无降级处理", self.path.display(), err),
                 }),
             ),
         }
@@ -435,27 +390,16 @@ impl FileCapabilityDowngradeStore {
             }
         }
 
-        let bytes = serde_json::to_vec_pretty(data)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let bytes =
+            serde_json::to_vec_pretty(data).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
-        let parent = self
-            .path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let file_name = self
-            .path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("capability_downgrades.json");
+        let parent = self.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let file_name = self.path.file_name().and_then(|n| n.to_str()).unwrap_or("capability_downgrades.json");
         let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
 
         {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp_path)?;
             if let Err(err) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
                 drop(file);
                 let _ = fs::remove_file(&tmp_path);
@@ -512,38 +456,23 @@ impl CapabilityDowngradeStore for FileCapabilityDowngradeStore {
             }
         };
         let (raw_entries, warning) = self.read_existing_or_empty_locked();
-        let valid_entries = raw_entries
-            .into_iter()
-            .filter(|rec| rec.is_valid_for(current_table_version, now_ms))
-            .collect();
-        CapabilityDowngradeLoadResult {
-            entries: valid_entries,
-            warnings: warning.into_iter().collect(),
-        }
+        let valid_entries =
+            raw_entries.into_iter().filter(|rec| rec.is_valid_for(current_table_version, now_ms)).collect();
+        CapabilityDowngradeLoadResult { entries: valid_entries, warnings: warning.into_iter().collect() }
     }
 
-    fn upsert(
-        &self,
-        record: DowngradeRecord,
-        current_table_version: &str,
-        now_ms: i64,
-    ) -> std::io::Result<()> {
+    fn upsert(&self, record: DowngradeRecord, current_table_version: &str, now_ms: i64) -> std::io::Result<()> {
         let _guard = self.io_lock.lock().expect("store io_lock");
         let _file_lock = self.acquire_process_lock()?;
         let existing = self.read_existing_strict_locked()?;
         let target_key = record.key();
         let mut next_entries: Vec<DowngradeRecord> = existing
             .into_iter()
-            .filter(|rec| {
-                rec.is_valid_for(current_table_version, now_ms) && rec.key() != target_key
-            })
+            .filter(|rec| rec.is_valid_for(current_table_version, now_ms) && rec.key() != target_key)
             .collect();
         next_entries.push(record);
 
-        self.write_atomic_locked(&CapabilityDowngradeFile {
-            schema_version: 1,
-            entries: next_entries,
-        })
+        self.write_atomic_locked(&CapabilityDowngradeFile { schema_version: 1, entries: next_entries })
     }
 
     fn clear_channel(
@@ -566,10 +495,7 @@ impl CapabilityDowngradeStore for FileCapabilityDowngradeStore {
                     && !(rec.provider_id == *provider_id && rec.model_id == model_id)
             })
             .collect();
-        self.write_atomic_locked(&CapabilityDowngradeFile {
-            schema_version: 1,
-            entries: next_entries,
-        })
+        self.write_atomic_locked(&CapabilityDowngradeFile { schema_version: 1, entries: next_entries })
     }
 
     fn clear_all(&self) -> std::io::Result<()> {
@@ -618,11 +544,7 @@ impl PersistDowngradeTask {
     /// 同步完成读、合并与原子写回；调用返回后无后台存储操作。
     /// Complete persistence synchronously, with no detached I/O after return.
     pub fn execute(self) -> std::io::Result<()> {
-        self.store.upsert(
-            self.record.clone(),
-            &self.capability_table_version,
-            self.record.downgraded_at_ms,
-        )
+        self.store.upsert(self.record.clone(), &self.capability_table_version, self.record.downgraded_at_ms)
     }
 
     /// 返回目标 `provider_id` / Return target `provider_id`.
@@ -643,10 +565,7 @@ impl PersistDowngradeTask {
     ) -> EphemeralNotification {
         EphemeralNotification::ServerWarning {
             code: CAPABILITY_DOWNGRADE_PERSIST_FAILED_WARNING_CODE.to_string(),
-            message: format!(
-                "持久化 {}/{} 能力降级记录失败（{}），当前进程内降级仍生效",
-                provider_id.0, model_id, err
-            ),
+            message: format!("持久化 {}/{} 能力降级记录失败（{}），当前进程内降级仍生效", provider_id.0, model_id, err),
         }
     }
 }
@@ -735,12 +654,7 @@ impl CacheInvalidationGuard {
     }
 
     /// 返回指定「模型 + 通道」的有效 `lossless_thinking_switch` 值。
-    pub fn effective_lossless_thinking_switch(
-        &self,
-        provider_id: &ProviderId,
-        model_id: &str,
-        declared: bool,
-    ) -> bool {
+    pub fn effective_lossless_thinking_switch(&self, provider_id: &ProviderId, model_id: &str, declared: bool) -> bool {
         if !declared {
             return false;
         }
@@ -806,11 +720,8 @@ impl CacheInvalidationGuard {
         self.capability_table_version = capability_table_version.into();
         self.clock = clock;
         self.store = Some(store);
-        self.downgraded = load_result
-            .entries
-            .into_iter()
-            .map(|r| ModelChannelKey::new(r.provider_id, r.model_id))
-            .collect();
+        self.downgraded =
+            load_result.entries.into_iter().map(|r| ModelChannelKey::new(r.provider_id, r.model_id)).collect();
         self.startup_warnings = load_result.warnings;
     }
 
@@ -822,13 +733,7 @@ impl CacheInvalidationGuard {
     ) -> Option<(Arc<dyn CapabilityDowngradeStore>, String, i64)> {
         let key = ModelChannelKey::new(provider_id.clone(), model_id);
         self.downgraded.remove(&key);
-        self.store.as_ref().map(|s| {
-            (
-                Arc::clone(s),
-                self.capability_table_version.clone(),
-                self.clock.now_ms(),
-            )
-        })
+        self.store.as_ref().map(|s| (Arc::clone(s), self.capability_table_version.clone(), self.clock.now_ms()))
     }
 
     /// 仅清空内存降级集合并返回同步清理句柄。
@@ -839,13 +744,8 @@ impl CacheInvalidationGuard {
 
     /// 手动清除指定 `(provider_id, model_id)` 的降级标记并同步更新持久化存储。
     /// Manually clear downgrade state for `(provider_id, model_id)` in memory and store.
-    pub fn clear_channel(
-        &mut self,
-        provider_id: &ProviderId,
-        model_id: &str,
-    ) -> std::io::Result<()> {
-        if let Some((store, version, now_ms)) = self.clear_channel_in_memory(provider_id, model_id)
-        {
+    pub fn clear_channel(&mut self, provider_id: &ProviderId, model_id: &str) -> std::io::Result<()> {
+        if let Some((store, version, now_ms)) = self.clear_channel_in_memory(provider_id, model_id) {
             store.clear_channel(provider_id, model_id, &version, now_ms)?;
         }
         Ok(())
@@ -861,12 +761,7 @@ impl CacheInvalidationGuard {
     }
 
     /// 当发生「同模型、仅改思考强度」的原位切换时调用（默认按临时切换 `is_temporary = true` 挂起）。
-    pub fn arm_in_place_thinking_switch(
-        &mut self,
-        provider_id: &ProviderId,
-        model_id: &str,
-        declared_lossless: bool,
-    ) {
+    pub fn arm_in_place_thinking_switch(&mut self, provider_id: &ProviderId, model_id: &str, declared_lossless: bool) {
         self.arm_in_place_thinking_switch_with_kind(provider_id, model_id, declared_lossless, true);
     }
 
@@ -890,11 +785,7 @@ impl CacheInvalidationGuard {
             return;
         }
 
-        self.pending_check = Some(PendingSwitchCheck {
-            key,
-            expected_cache_read,
-            is_temporary,
-        });
+        self.pending_check = Some(PendingSwitchCheck { key, expected_cache_read, is_temporary });
     }
 
     /// 仅执行内存态观测与降级裁决，返回供调用者同步执行的持久化事务。
@@ -916,8 +807,7 @@ impl CacheInvalidationGuard {
         let expected = pending.expected_cache_read;
         if (cache_read_tokens as u128) * 2 < (expected as u128) {
             self.downgraded.insert(key.clone());
-            let drop_percent =
-                (((expected - cache_read_tokens) as u128 * 100) / (expected as u128)) as u64;
+            let drop_percent = (((expected - cache_read_tokens) as u128 * 100) / (expected as u128)) as u64;
             let now_ms = self.clock.now_ms();
 
             let persist_task = self.store.as_ref().map(|store| PersistDowngradeTask {
@@ -952,10 +842,8 @@ impl CacheInvalidationGuard {
                 drop_percent,
                 CACHE_DROP_THRESHOLD_PERCENT
             );
-            let notification = EphemeralNotification::ServerWarning {
-                code: CACHE_INVALIDATION_WARNING_CODE.to_string(),
-                message,
-            };
+            let notification =
+                EphemeralNotification::ServerWarning { code: CACHE_INVALIDATION_WARNING_CODE.to_string(), message };
 
             Some((
                 CacheDowngradeEvent {
@@ -982,15 +870,12 @@ impl CacheInvalidationGuard {
         model_id: &str,
         cache_read_tokens: u64,
     ) -> Option<CacheDowngradeEvent> {
-        let (mut event, persist_task) =
-            self.observe_usage_deferred(provider_id, model_id, cache_read_tokens)?;
+        let (mut event, persist_task) = self.observe_usage_deferred(provider_id, model_id, cache_read_tokens)?;
         if let Some(task) = persist_task {
             let pid = task.record.provider_id.clone();
             let mid = task.record.model_id.clone();
             if let Err(err) = task.execute() {
-                event.persist_warning = Some(PersistDowngradeTask::make_persist_failed_warning(
-                    &pid, &mid, &err,
-                ));
+                event.persist_warning = Some(PersistDowngradeTask::make_persist_failed_warning(&pid, &mid, &err));
             }
         }
         Some(event)
@@ -1000,12 +885,9 @@ impl CacheInvalidationGuard {
 #[cfg(test)]
 mod path_lock_tests {
     use super::*;
-    use crate::{
-        FakeBackend, FakeToolRunner, SessionActorConfig, SessionActorHandle, TierRouterConfig,
-    };
+    use crate::{FakeBackend, FakeToolRunner, SessionActorConfig, SessionActorHandle, TierRouterConfig};
     use harness_types::{
-        HarnessFeatures, RequestCapabilities, SessionId, ThinkingLevel, Tier, TierBindingInfo,
-        TierBindingTarget,
+        HarnessFeatures, RequestCapabilities, SessionId, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget,
     };
 
     fn actor(path: &Path) -> SessionActorHandle {
@@ -1025,12 +907,11 @@ mod path_lock_tests {
             enabled_pool: Vec::new(),
         };
         SessionActorHandle::spawn(
-            SessionActorConfig::new(session_id, HarnessFeatures::default(), config)
-                .with_downgrade_store(
-                    Arc::new(FileCapabilityDowngradeStore::new(path)),
-                    "v1",
-                    Arc::new(ManualClock::new(0)),
-                ),
+            SessionActorConfig::new(session_id, HarnessFeatures::default(), config).with_downgrade_store(
+                Arc::new(FileCapabilityDowngradeStore::new(path)),
+                "v1",
+                Arc::new(ManualClock::new(0)),
+            ),
             Arc::new(FakeBackend::new(RequestCapabilities::default())),
             Arc::new(FakeToolRunner::new()),
         )
@@ -1056,23 +937,14 @@ mod path_lock_tests {
             drop(b);
             let locks = PATH_LOCKS.get().expect("registry").lock().expect("locks");
             let entry = locks.get(&key).expect("one active path entry");
-            assert_eq!(
-                entry.strong_count(),
-                1,
-                "only the surviving store owns this lock"
-            );
+            assert_eq!(entry.strong_count(), 1, "only the surviving store owns this lock");
             drop(locks);
             a = c;
         }
         a.shutdown().await.expect("final close");
         drop(a);
         assert!(
-            !PATH_LOCKS
-                .get()
-                .expect("registry")
-                .lock()
-                .expect("locks")
-                .contains_key(&key),
+            !PATH_LOCKS.get().expect("registry").lock().expect("locks").contains_key(&key),
             "no per-path entry remains after all actors exit"
         );
     }

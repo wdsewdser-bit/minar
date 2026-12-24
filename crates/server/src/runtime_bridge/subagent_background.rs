@@ -9,10 +9,19 @@ pub(super) fn failure_reason(raw: &str, model: Option<&str>, timed_out: bool, in
     let excerpt = raw.chars().take(160).collect::<String>().replace(['\r', '\n', '\t'], " ");
     let aup = lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "aup");
     if !interrupted && !timed_out && (aup || has(&["safeguards flagged", "reasoning_extraction"])) {
-        let tag = if lower.contains("reasoning_extraction") { "reasoning_extraction" } else {
-            lower.split_once("details:").and_then(|(_, rest)| rest.trim_start().strip_prefix('['))
-                .and_then(|rest| rest.split_once(']')).map(|(tag, _)| tag)
-                .filter(|tag| !tag.is_empty() && tag.len() <= 40 && tag.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+        let tag = if lower.contains("reasoning_extraction") {
+            "reasoning_extraction"
+        } else {
+            lower
+                .split_once("details:")
+                .and_then(|(_, rest)| rest.trim_start().strip_prefix('['))
+                .and_then(|rest| rest.split_once(']'))
+                .map(|(tag, _)| tag)
+                .filter(|tag| {
+                    !tag.is_empty()
+                        && tag.len() <= 40
+                        && tag.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                })
                 .unwrap_or(if aup { "AUP" } else { "未提供" })
         };
         let model = model.filter(|s| !s.trim().is_empty()).unwrap_or("未知");
@@ -28,7 +37,21 @@ pub(super) fn failure_reason(raw: &str, model: Option<&str>, timed_out: bool, in
         "超时"
     } else if has(&["connection refused", "connection reset", "econnrefused", "econnreset", "broken pipe"]) {
         "传输错误"
-    } else if has(&["denied", "forbidden", "unauthorized", "permission", "auth required", "refused", "rejected", "rate limit", "status 401", "status 403", "status 429", "被拒", "权限"]) {
+    } else if has(&[
+        "denied",
+        "forbidden",
+        "unauthorized",
+        "permission",
+        "auth required",
+        "refused",
+        "rejected",
+        "rate limit",
+        "status 401",
+        "status 403",
+        "status 429",
+        "被拒",
+        "权限",
+    ]) {
         "被拒"
     } else if has(&["transport", "connection", "broken pipe", "socket", "network", "eof", "传输", "连接"]) {
         "传输错误"
@@ -39,8 +62,8 @@ pub(super) fn failure_reason(raw: &str, model: Option<&str>, timed_out: bool, in
 }
 
 fn notification(job: &Job, event: &Value, output: &str, changes: usize) -> Value {
-    let name = event["subagent_name"].as_str().map(str::to_owned)
-        .unwrap_or_else(|| sessions::legacy_child_name(&job.child));
+    let name =
+        event["subagent_name"].as_str().map(str::to_owned).unwrap_or_else(|| sessions::legacy_child_name(&job.child));
     let task = event["task_summary"].as_str().filter(|s| !s.is_empty()).unwrap_or("未记录任务摘要");
     let status = event["status"].as_str().unwrap_or("failed");
     let error = event["failure_reason"].as_str();
@@ -59,22 +82,36 @@ fn notification(job: &Job, event: &Value, output: &str, changes: usize) -> Value
     })
 }
 
-pub(super) fn finish(job: &Job, dispatcher: &Dispatcher, state: &str, event: Value, output: &str, changes: usize, now: i64,
-    exact: Option<harness_store::team::CheckTicket>) -> Result<bool> {
+pub(super) fn finish(
+    job: &Job,
+    dispatcher: &Dispatcher,
+    state: &str,
+    event: Value,
+    output: &str,
+    changes: usize,
+    now: i64,
+    exact: Option<harness_store::team::CheckTicket>,
+) -> Result<bool> {
     let payload = notification(job, &event, output, changes);
     let job = job.clone();
     let state = state.to_owned();
-    dispatcher.commit(move |store| store.write_with(move |tx, _| {
-        let Some(ticket) = &exact else {
-            return settle_background_subagent_in_tx(tx, &job, &state, event, payload, now);
-        };
-        tx.execute_batch("SAVEPOINT exact_team_settlement")?;
-        harness_store::team::finish_check(tx, ticket, Some(0))?;
-        let settled = settle_background_subagent_in_tx(tx, &job, &state, event, payload, now)?;
-        if !settled { tx.execute_batch("ROLLBACK TO exact_team_settlement")?; }
-        tx.execute_batch("RELEASE exact_team_settlement")?;
-        Ok(settled)
-    }).map_err(Error::from))
+    dispatcher.commit(move |store| {
+        store
+            .write_with(move |tx, _| {
+                let Some(ticket) = &exact else {
+                    return settle_background_subagent_in_tx(tx, &job, &state, event, payload, now);
+                };
+                tx.execute_batch("SAVEPOINT exact_team_settlement")?;
+                harness_store::team::finish_check(tx, ticket, Some(0))?;
+                let settled = settle_background_subagent_in_tx(tx, &job, &state, event, payload, now)?;
+                if !settled {
+                    tx.execute_batch("ROLLBACK TO exact_team_settlement")?;
+                }
+                tx.execute_batch("RELEASE exact_team_settlement")?;
+                Ok(settled)
+            })
+            .map_err(Error::from)
+    })
 }
 
 pub(super) fn recover(dispatcher: &Dispatcher) -> Result<()> {
@@ -120,14 +157,16 @@ pub(super) struct LiveRun {
 
 impl ProviderRegistry {
     fn residents_of_job(store: &Store, lead_job: &str) -> Vec<String> {
-        store.read_with(|db| {
-            let mut q = db.prepare("SELECT child FROM team_card WHERE resident_owner_job=?1")?;
-            let rows = q.query_map([lead_job], |r| r.get::<_, String>(0))?;
-            Ok(rows.collect::<std::result::Result<Vec<_>,_>>()?)
-        }).unwrap_or_else(|err| {
-            eprintln!("could not read residents of lead job {lead_job}: {err}");
-            Vec::new()
-        })
+        store
+            .read_with(|db| {
+                let mut q = db.prepare("SELECT child FROM team_card WHERE resident_owner_job=?1")?;
+                let rows = q.query_map([lead_job], |r| r.get::<_, String>(0))?;
+                Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+            })
+            .unwrap_or_else(|err| {
+                eprintln!("could not read residents of lead job {lead_job}: {err}");
+                Vec::new()
+            })
     }
 
     pub(super) async fn stop_residents(&self, store: &Store, lead_job: &str) {
@@ -140,12 +179,21 @@ impl ProviderRegistry {
     }
 
     async fn stop_live_children(runs: Vec<LiveRun>) -> Result<bool> {
-        for run in &runs { run.cancel.cancel(); }
+        for run in &runs {
+            run.cancel.cancel();
+        }
         tokio::time::timeout(Duration::from_secs(30), async {
-            for run in &runs { run.done.cancelled().await; }
-        }).await.map_err(|_| {
-            eprintln!("subagent cancellation deadline: {} still stopping", runs.iter().filter(|r| !r.done.is_cancelled()).count());
-            Error::rpc(-32006,"SUBAGENT_STOP_TIMEOUT")
+            for run in &runs {
+                run.done.cancelled().await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            eprintln!(
+                "subagent cancellation deadline: {} still stopping",
+                runs.iter().filter(|r| !r.done.is_cancelled()).count()
+            );
+            Error::rpc(-32006, "SUBAGENT_STOP_TIMEOUT")
         })?;
         Ok(!runs.is_empty())
     }
@@ -159,43 +207,68 @@ impl ProviderRegistry {
         self.cancel_matching_subagents(Some(parent), None, true).await
     }
 
-    async fn cancel_matching_subagents(&self, parent: Option<&str>, cutoff: Option<u64>, writable_only: bool) -> Result<bool> {
+    async fn cancel_matching_subagents(
+        &self,
+        parent: Option<&str>,
+        cutoff: Option<u64>,
+        writable_only: bool,
+    ) -> Result<bool> {
         // A lead may have finished its own turn before a background member.
-        let owned_leads = parent.and_then(|parent| {
-            let store = self.store.lock().expect("store").clone()?;
-            store.read_with(|db| {
-                let mut q = db.prepare("SELECT c.child FROM team_card c JOIN job j ON j.id=c.job_id
+        let owned_leads = parent
+            .and_then(|parent| {
+                let store = self.store.lock().expect("store").clone()?;
+                store
+                    .read_with(|db| {
+                        let mut q = db.prepare(
+                            "SELECT c.child FROM team_card c JOIN job j ON j.id=c.job_id
                     WHERE j.session_id=?1 AND c.kind='lead'
-                    AND (?2 IS NULL OR json_extract(j.spec_json,'$.dispatch_seq')>?2)")?;
-                let rows = q.query_map((parent, cutoff), |r| r.get::<_, String>(0))?;
-                Ok(rows.collect::<std::result::Result<std::collections::HashSet<_>,_>>()?)
-            }).ok()
-        }).unwrap_or_default();
+                    AND (?2 IS NULL OR json_extract(j.spec_json,'$.dispatch_seq')>?2)",
+                        )?;
+                        let rows = q.query_map((parent, cutoff), |r| r.get::<_, String>(0))?;
+                        Ok(rows.collect::<std::result::Result<std::collections::HashSet<_>, _>>()?)
+                    })
+                    .ok()
+            })
+            .unwrap_or_default();
         let runs: Vec<_> = {
             let live = self.subagent_runs.lock().expect("subagent runs");
-            let selected: std::collections::HashSet<_> = live.iter().filter_map(|(id, run)| {
-                (parent.is_none_or(|p| p == run.parent)
-                    && (!writable_only || !run.readonly)
-                    && cutoff.is_none_or(|seq| run.dispatch_seq.is_some_and(|start| start > seq)))
+            let selected: std::collections::HashSet<_> = live
+                .iter()
+                .filter_map(|(id, run)| {
+                    (parent.is_none_or(|p| p == run.parent)
+                        && (!writable_only || !run.readonly)
+                        && cutoff.is_none_or(|seq| run.dispatch_seq.is_some_and(|start| start > seq)))
                     .then_some(id.as_str())
-            }).collect();
+                })
+                .collect();
             // Bridge children can hold edits after their lead receives Stop or a rewind.
             // The tree only gained one layer; cancel descendants before waiting for either run.
-            live.iter().filter(|(id, run)| selected.contains(id.as_str())
-                || ((selected.contains(run.parent.as_str()) || owned_leads.contains(&run.parent))
-                    && (!writable_only || !run.readonly)))
-                .map(|(_, run)| run.clone()).collect()
+            live.iter()
+                .filter(|(id, run)| {
+                    selected.contains(id.as_str())
+                        || ((selected.contains(run.parent.as_str()) || owned_leads.contains(&run.parent))
+                            && (!writable_only || !run.readonly))
+                })
+                .map(|(_, run)| run.clone())
+                .collect()
         };
         Self::stop_live_children(runs).await
     }
 }
 
 #[cfg(test)]
-#[tokio::test(start_paused=true)]
+#[tokio::test(start_paused = true)]
 async fn stuck_child_stop_deadline() {
-    let cancel=CancellationToken::new();
-    let run=LiveRun{parent:"p".into(),cancel:cancel.clone(),done:CancellationToken::new(),dispatch_seq:None,readonly:false,hot:None};
-    assert_eq!(ProviderRegistry::stop_live_children(vec![run]).await.unwrap_err().message,"SUBAGENT_STOP_TIMEOUT");
+    let cancel = CancellationToken::new();
+    let run = LiveRun {
+        parent: "p".into(),
+        cancel: cancel.clone(),
+        done: CancellationToken::new(),
+        dispatch_seq: None,
+        readonly: false,
+        hot: None,
+    };
+    assert_eq!(ProviderRegistry::stop_live_children(vec![run]).await.unwrap_err().message, "SUBAGENT_STOP_TIMEOUT");
     assert!(cancel.is_cancelled());
 }
 
@@ -212,16 +285,22 @@ impl RuntimeService {
         let detached = if is_owned_lead {
             let child = child.to_owned();
             let parent = parent.to_owned();
-            self.store.write_with(move |tx,_| {
-                Ok(tx.execute("UPDATE team_card SET resident_owner_job=NULL WHERE resident_owner_job=(
+            self.store.write_with(move |tx, _| {
+                Ok(tx.execute(
+                    "UPDATE team_card SET resident_owner_job=NULL WHERE resident_owner_job=(
                     SELECT job_id FROM team_cards WHERE child=?1 AND owner=?2 AND kind='lead'
                       AND state IN ('succeeded','failed','uncertain') AND card_state<>'accepted')",
-                    (&child, &parent))? > 0)
+                    (&child, &parent),
+                )? > 0)
             })?
-        } else { false };
+        } else {
+            false
+        };
         let runs = self.registry.subagent_runs.lock().expect("subagent runs");
         let mut requested = runs.get(child).is_some_and(|run| {
-            if run.parent != parent { return false; }
+            if run.parent != parent {
+                return false;
+            }
             run.cancel.cancel();
             true
         });

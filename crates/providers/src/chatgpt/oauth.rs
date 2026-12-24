@@ -57,8 +57,7 @@ impl AuthorizationAttempt {
         let state = URL_SAFE_NO_PAD.encode(&random[..32]);
         let verifier = URL_SAFE_NO_PAD.encode(&random[32..]);
         let challenge = pkce_challenge(&verifier)?;
-        let mut url =
-            Url::parse(&config.authorization_url).map_err(|_| AuthError::InvalidConfig)?;
+        let mut url = Url::parse(&config.authorization_url).map_err(|_| AuthError::InvalidConfig)?;
         url.query_pairs_mut()
             .append_pair("response_type", "code")
             .append_pair("client_id", &config.client_id)
@@ -67,15 +66,7 @@ impl AuthorizationAttempt {
             .append_pair("state", &state)
             .append_pair("code_challenge", &challenge)
             .append_pair("code_challenge_method", "S256");
-        Ok((
-            Self {
-                config,
-                state,
-                verifier,
-                created: Instant::now(),
-            },
-            url.into(),
-        ))
+        Ok((Self { config, state, verifier, created: Instant::now() }, url.into()))
     }
     /// 消耗 attempt，任何失败都不能重放。/ Consumes the attempt, preventing replay even after failure.
     pub fn finish(self, callback: &str) -> Result<CodeExchange, AuthError> {
@@ -110,9 +101,7 @@ impl AuthorizationAttempt {
 }
 pub fn pkce_challenge(verifier: &str) -> Result<String, AuthError> {
     if !(43..=128).contains(&verifier.len())
-        || !verifier
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+        || !verifier.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
     {
         return Err(AuthError::InvalidVerifier);
     }

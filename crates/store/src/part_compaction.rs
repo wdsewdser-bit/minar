@@ -22,9 +22,7 @@ fn corrupt() -> StoreError {
 pub fn coalesce_part(previous: &mut Value, next: &Value) -> bool {
     if previous["type"] != "message.part"
         || next["type"] != "message.part"
-        || ["stream_id", "run_id", "event_version", "operation_id"]
-            .iter()
-            .any(|k| previous[*k] != next[*k])
+        || ["stream_id", "run_id", "event_version", "operation_id"].iter().any(|k| previous[*k] != next[*k])
         || number(previous, "seq").and_then(|x| x.checked_add(1)) != number(next, "seq")
         || number(next, "seq").is_none()
     {
@@ -33,10 +31,8 @@ pub fn coalesce_part(previous: &mut Value, next: &Value) -> bool {
     let (Some(a), Some(b)) = (previous["data"].as_object(), next["data"].as_object()) else {
         return false;
     };
-    let (Some(head), Some(tail)) = (
-        a.get("text").and_then(Value::as_str),
-        b.get("text").and_then(Value::as_str),
-    ) else {
+    let (Some(head), Some(tail)) = (a.get("text").and_then(Value::as_str), b.get("text").and_then(Value::as_str))
+    else {
         return false;
     };
     let extra = |key: &String| key == "text" || key == FROM;
@@ -141,12 +137,8 @@ fn decode(event: &Value, mut bytes: &[u8]) -> Result<Vec<Boundary>> {
     if !(2..=GROUP_ROWS as u64).contains(&count) {
         return Err(corrupt());
     }
-    let gseq = number(event, "gseq")
-        .and_then(|n| n.checked_sub(count - 1))
-        .ok_or_else(corrupt)?;
-    let seq = number(event, "seq")
-        .and_then(|n| n.checked_sub(count - 1))
-        .ok_or_else(corrupt)?;
+    let gseq = number(event, "gseq").and_then(|n| n.checked_sub(count - 1)).ok_or_else(corrupt)?;
+    let seq = number(event, "seq").and_then(|n| n.checked_sub(count - 1)).ok_or_else(corrupt)?;
     if event["data"][FROM].as_str().and_then(|v| v.parse().ok()) != Some(gseq) {
         return Err(corrupt());
     }
@@ -154,9 +146,7 @@ fn decode(event: &Value, mut bytes: &[u8]) -> Result<Vec<Boundary>> {
     let mut end = 0usize;
     let mut parts = Vec::with_capacity(count as usize);
     for i in 0..count {
-        end = end
-            .checked_add(usize::try_from(get(&mut bytes)?).map_err(|_| corrupt())?)
-            .ok_or_else(corrupt)?;
+        end = end.checked_add(usize::try_from(get(&mut bytes)?).map_err(|_| corrupt())?).ok_or_else(corrupt)?;
         let at_ms = last_at.wrapping_add(unsigned(get(&mut bytes)?));
         let id = if i + 1 == count {
             event["event_id"].as_str().ok_or_else(corrupt)?.to_owned()
@@ -169,19 +159,9 @@ fn decode(event: &Value, mut bytes: &[u8]) -> Result<Vec<Boundary>> {
             bytes = rest;
             std::str::from_utf8(id).map_err(|_| corrupt())?.to_owned()
         };
-        parts.push(Boundary {
-            gseq: gseq + i,
-            seq: seq + i,
-            end,
-            at_ms,
-            id,
-        });
+        parts.push(Boundary { gseq: gseq + i, seq: seq + i, end, at_ms, id });
     }
-    if !bytes.is_empty()
-        || event["data"]["text"]
-            .as_str()
-            .is_none_or(|s| s.len() != end)
-    {
+    if !bytes.is_empty() || event["data"]["text"].as_str().is_none_or(|s| s.len() != end) {
         return Err(corrupt());
     }
     Ok(parts)
@@ -206,37 +186,22 @@ impl EventBounds {
 
 /// Clip to logical boundaries. Expanded envelopes are built only as the caller
 /// consumes them (e.g. a one-event page never clones the rest of a packed group).
-pub fn slice_event(
-    mut event: Value,
-    meta: Option<&[u8]>,
-    bounds: EventBounds,
-    raw: bool,
-) -> Result<EventSlices> {
+pub fn slice_event(mut event: Value, meta: Option<&[u8]>, bounds: EventBounds, raw: bool) -> Result<EventSlices> {
     let Some(meta) = meta else {
-        let keep = bounds.includes(
-            number(&event, "seq").ok_or_else(corrupt)?,
-            number(&event, "gseq").ok_or_else(corrupt)?,
-        );
+        let keep =
+            bounds.includes(number(&event, "seq").ok_or_else(corrupt)?, number(&event, "gseq").ok_or_else(corrupt)?);
         return Ok(EventSlices::Single(keep.then_some(event)));
     };
     let parts = decode(&event, meta)?;
     let first = parts.partition_point(|p| p.seq <= bounds.after_seq || p.gseq <= bounds.after_gseq);
     let last = parts.partition_point(|p| {
-        bounds.through_seq.is_none_or(|n| p.seq <= n)
-            && bounds.through_gseq.is_none_or(|n| p.gseq <= n)
+        bounds.through_seq.is_none_or(|n| p.seq <= n) && bounds.through_gseq.is_none_or(|n| p.gseq <= n)
     });
     if first >= last {
         return Ok(EventSlices::Single(None));
     }
     let body = event["data"]["text"].take();
-    Ok(EventSlices::Packed(PackedSlices {
-        event,
-        body,
-        parts,
-        next: first,
-        end: last,
-        raw,
-    }))
+    Ok(EventSlices::Packed(PackedSlices { event, body, parts, next: first, end: last, raw }))
 }
 
 pub enum EventSlices {
@@ -274,11 +239,7 @@ impl PackedSlices {
         let initial = &self.parts[start];
         let final_part = &self.parts[end - 1];
         let offset = start.checked_sub(1).map_or(0, |i| self.parts[i].end);
-        let text = self
-            .body
-            .as_str()
-            .and_then(|s| s.get(offset..final_part.end))
-            .ok_or_else(corrupt)?;
+        let text = self.body.as_str().and_then(|s| s.get(offset..final_part.end)).ok_or_else(corrupt)?;
         let mut value = self.event.clone();
         value["seq"] = json!(final_part.seq.to_string());
         value["gseq"] = json!(final_part.gseq.to_string());
@@ -288,16 +249,14 @@ impl PackedSlices {
         if end - start > 1 {
             value["data"][FROM] = json!(initial.gseq.to_string());
         } else {
-            value["data"]
-                .as_object_mut()
-                .ok_or_else(corrupt)?
-                .remove(FROM);
+            value["data"].as_object_mut().ok_or_else(corrupt)?.remove(FROM);
         }
         Ok(value)
     }
 }
 
-pub(crate) const EVENT_COLS: &str = "gseq,event_id,stream_id,seq,type,event_version,at_ms,operation_id,run_id,payload_json,part_boundaries";
+pub(crate) const EVENT_COLS: &str =
+    "gseq,event_id,stream_id,seq,type,event_version,at_ms,operation_id,run_id,payload_json,part_boundaries";
 
 pub(crate) fn read_event(row: &Row<'_>) -> Result<(Value, Option<Vec<u8>>)> {
     let data: String = row.get(9)?;
@@ -319,10 +278,7 @@ pub(crate) fn record(mut event: Value) -> Result<EventRecord> {
         stream_id: StreamId::new(string("stream_id")?),
         seq: number(&event, "seq").ok_or_else(corrupt)?,
         event_type: string("type")?,
-        event_version: event["event_version"]
-            .as_u64()
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(corrupt)?,
+        event_version: event["event_version"].as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(corrupt)?,
         at_ms: event["at_ms"].as_i64().ok_or_else(corrupt)?,
         operation_id: event["operation_id"].as_str().map(OperationId::new),
         run_id: event["run_id"].as_str().map(RunId::new),
@@ -333,18 +289,30 @@ pub(crate) fn record(mut event: Value) -> Result<EventRecord> {
 /// Find an inclusive turn start. A window is unnecessary unless at least one earlier
 /// turn exists. Also keep an open/overlapping run and its owning queued input intact.
 pub fn recent_window(
-    c: &Connection, session: &str, cut: u64, keep_open: bool, turns: usize,
+    c: &Connection,
+    session: &str,
+    cut: u64,
+    keep_open: bool,
+    turns: usize,
 ) -> Result<Option<(u64, u64)>> {
-    let mut q = c.prepare_cached("SELECT seq,gseq FROM event INDEXED BY event_stream_gseq
+    let mut q = c.prepare_cached(
+        "SELECT seq,gseq FROM event INDEXED BY event_stream_gseq
         WHERE stream_id=?1 AND gseq<=?2 AND type='input.enqueued'
-        ORDER BY gseq DESC LIMIT ?3 OFFSET ?4")?;
+        ORDER BY gseq DESC LIMIT ?3 OFFSET ?4",
+    )?;
     let mut rows = q.query((session, cut, 2, turns.saturating_sub(1)))?;
-    let Some(row) = rows.next()? else { return Ok(None); };
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
     let (mut seq, mut gseq): (u64, u64) = (row.get(0)?, row.get(1)?);
-    if rows.next()?.is_none() { return Ok(None); }
+    if rows.next()?.is_none() {
+        return Ok(None);
+    }
     if keep_open {
         // Keep the run crossing the start and any earlier queued input used by a visible run.
-        let older: Option<(u64, u64)> = c.query_row("WITH prior AS (
+        let older: Option<(u64, u64)> = c
+            .query_row(
+                "WITH prior AS (
             SELECT seq,gseq,type,payload_json FROM event INDEXED BY event_stream_gseq
             WHERE stream_id=?1 AND gseq<?3 AND type IN ('run.started','run.finished')
             ORDER BY gseq DESC LIMIT 1
@@ -360,9 +328,13 @@ pub fn recent_window(
                 SELECT ids.value FROM runs, json_each(runs.payload_json,'$.input_ids') AS ids
               )
         ) SELECT seq,gseq FROM candidates ORDER BY gseq LIMIT 1",
-            (session, cut, gseq), |r| Ok((r.get(0)?, r.get(1)?)))
+                (session, cut, gseq),
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .optional()?;
-        if let Some(older) = older { (seq, gseq) = older; }
+        if let Some(older) = older {
+            (seq, gseq) = older;
+        }
     }
     Ok(Some((seq, gseq)))
 }
@@ -390,13 +362,8 @@ pub fn first_seq(seq: u64, gseq: u64, packed: bool, data: &Value) -> Result<u64>
     if !packed {
         return Ok(seq);
     }
-    let start: u64 = data[FROM]
-        .as_str()
-        .and_then(|x| x.parse().ok())
-        .ok_or_else(corrupt)?;
-    gseq.checked_sub(start)
-        .and_then(|delta| seq.checked_sub(delta))
-        .ok_or_else(corrupt)
+    let start: u64 = data[FROM].as_str().and_then(|x| x.parse().ok()).ok_or_else(corrupt)?;
+    gseq.checked_sub(start).and_then(|delta| seq.checked_sub(delta)).ok_or_else(corrupt)
 }
 
 /// Read compact headers rather than all texts to validate logical evidence seqs.
@@ -411,9 +378,7 @@ pub fn session_seqs(c: &Connection, sid: &str, through: u64) -> Result<BTreeSet<
         let gseq: u64 = r.get(1)?;
         let start = r
             .get::<_, Option<u64>>(2)?
-            .map_or(Some(end), |a| {
-                gseq.checked_sub(a).and_then(|d| end.checked_sub(d))
-            })
+            .map_or(Some(end), |a| gseq.checked_sub(a).and_then(|d| end.checked_sub(d)))
             .ok_or_else(corrupt)?;
         found.extend(start..=end.min(through as u64));
     }
@@ -446,24 +411,23 @@ pub fn compact_pending(tx: &Transaction<'_>, sid: &str, run: &str, after: u64) -
     if !pending {
         return Ok(None);
     }
-    let terminal:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND run_id=?2 AND type='run.finished')",(sid,run),|r|r.get(0))?;
+    let terminal: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND run_id=?2 AND type='run.finished')",
+        (sid, run),
+        |r| r.get(0),
+    )?;
     if !terminal {
         return Ok(None);
     }
     let (_, next) = compact_page(tx, sid, run, after)?;
     if next.is_none() {
-        tx.execute(
-            "DELETE FROM part_compaction_pending WHERE stream_id=?1 AND run_id=?2",
-            (sid, run),
-        )?;
+        tx.execute("DELETE FROM part_compaction_pending WHERE stream_id=?1 AND run_id=?2", (sid, run))?;
     }
     Ok(next)
 }
 
 pub fn pending_runs(c: &Connection) -> Result<Vec<(String, String)>> {
-    let mut q = c.prepare(
-        "SELECT stream_id,run_id FROM part_compaction_pending ORDER BY stream_id,run_id",
-    )?;
+    let mut q = c.prepare("SELECT stream_id,run_id FROM part_compaction_pending ORDER BY stream_id,run_id")?;
     let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
@@ -472,9 +436,7 @@ pub fn pending_runs_for(c: &Connection, stream: Option<&str>) -> Result<Vec<(Str
     let Some(sid) = stream else {
         return pending_runs(c);
     };
-    let mut q = c.prepare(
-        "SELECT stream_id,run_id FROM part_compaction_pending WHERE stream_id=?1 ORDER BY run_id",
-    )?;
+    let mut q = c.prepare("SELECT stream_id,run_id FROM part_compaction_pending WHERE stream_id=?1 ORDER BY run_id")?;
     let rows = q.query_map([sid], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
@@ -605,17 +567,9 @@ fn flush(tx: &Transaction<'_>, group: Option<(Value, Vec<Boundary>)>) -> Result<
     let last = parts.last().expect("nonempty group");
     tx.execute(
         "UPDATE event SET payload_json=?1,part_boundaries=?2,part_max_at_ms=?3 WHERE gseq=?4",
-        (
-            event["data"].to_string(),
-            encode(&parts),
-            parts.iter().map(|p| p.at_ms).max(),
-            last.gseq,
-        ),
+        (event["data"].to_string(), encode(&parts), parts.iter().map(|p| p.at_ms).max(), last.gseq),
     )?;
-    let count = tx.execute(
-        "DELETE FROM event WHERE gseq>=?1 AND gseq<?2",
-        (parts[0].gseq, last.gseq),
-    )?;
+    let count = tx.execute("DELETE FROM event WHERE gseq>=?1 AND gseq<?2", (parts[0].gseq, last.gseq))?;
     if count != parts.len() - 1 {
         return Err(corrupt());
     }
@@ -630,11 +584,9 @@ pub fn materialize_seq(tx: &Transaction<'_>, sid: &str, seq: u64) -> Result<()> 
         return Ok(());
     }
     let owner: Option<u64> = tx
-        .query_row(
-            "SELECT gseq FROM event WHERE stream_id=?1 AND gseq>=?2 ORDER BY gseq LIMIT 1",
-            (sid, gseq),
-            |r| r.get(0),
-        )
+        .query_row("SELECT gseq FROM event WHERE stream_id=?1 AND gseq>=?2 ORDER BY gseq LIMIT 1", (sid, gseq), |r| {
+            r.get(0)
+        })
         .optional()?;
     let Some(owner) = owner else {
         return Ok(());
@@ -666,11 +618,13 @@ mod tests {
     fn marking_a_part_looks_at_its_own_run_not_at_every_run_ever_started() {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::Store::open(crate::StoreConfig::new(dir.path())).unwrap();
-        let plan: Vec<String> = store.read_with(|c| {
-            let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {MARK_PENDING}"))?;
-            let rows = q.query_map(("s", "r"), |r| r.get(3))?;
-            Ok(rows.collect::<std::result::Result<_, _>>()?)
-        }).unwrap();
+        let plan: Vec<String> = store
+            .read_with(|c| {
+                let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {MARK_PENDING}"))?;
+                let rows = q.query_map(("s", "r"), |r| r.get(3))?;
+                Ok(rows.collect::<std::result::Result<_, _>>()?)
+            })
+            .unwrap();
         assert!(plan.iter().any(|step| step.contains("event_run (run_id=?")), "{plan:#?}");
     }
 
@@ -678,11 +632,13 @@ mod tests {
     fn folding_a_turn_reads_its_own_parts_not_every_part_ever_streamed() {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::Store::open(crate::StoreConfig::new(dir.path())).unwrap();
-        let plan: Vec<String> = store.read_with(|c| {
-            let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {}", page_sql()))?;
-            let rows = q.query_map(("s", "r", 0, 9), |r| r.get(3))?;
-            Ok(rows.collect::<std::result::Result<_, _>>()?)
-        }).unwrap();
+        let plan: Vec<String> = store
+            .read_with(|c| {
+                let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {}", page_sql()))?;
+                let rows = q.query_map(("s", "r", 0, 9), |r| r.get(3))?;
+                Ok(rows.collect::<std::result::Result<_, _>>()?)
+            })
+            .unwrap();
         assert!(plan[0].contains("event_run (run_id=?"), "{plan:#?}");
     }
 }

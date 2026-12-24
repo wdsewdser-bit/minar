@@ -108,12 +108,8 @@ impl FakeRecordedProvider {
     }
 
     fn push_text_script(&self, chunks: &[&str]) {
-        let mut events: Vec<ModelEvent> = chunks
-            .iter()
-            .map(|c| ModelEvent::TextDelta {
-                text: (*c).to_owned(),
-            })
-            .collect();
+        let mut events: Vec<ModelEvent> =
+            chunks.iter().map(|c| ModelEvent::TextDelta { text: (*c).to_owned() }).collect();
         events.push(Self::usage_event());
         events.push(ModelEvent::Finished {
             finish_reason: "stop".to_owned(),
@@ -122,20 +118,11 @@ impl FakeRecordedProvider {
         self.scripts
             .lock()
             .expect("scripts")
-            .push_back(RecordedScript {
-                chunks: events,
-                delay_per_chunk: Duration::from_millis(45),
-            });
+            .push_back(RecordedScript { chunks: events, delay_per_chunk: Duration::from_millis(45) });
     }
 
     fn push_events_script(&self, events: Vec<ModelEvent>, delay_per_chunk: Duration) {
-        self.scripts
-            .lock()
-            .expect("scripts")
-            .push_back(RecordedScript {
-                chunks: events,
-                delay_per_chunk,
-            });
+        self.scripts.lock().expect("scripts").push_back(RecordedScript { chunks: events, delay_per_chunk });
     }
 
     fn take_requests(&self) -> Vec<PreparedRequest> {
@@ -153,13 +140,9 @@ impl RequestProvider for FakeRecordedProvider {
     }
 
     fn prepare(&self, request: PreparedRequest) -> Result<WireRequest, ProviderError> {
-        self.recorded_requests
-            .lock()
-            .expect("requests")
-            .push(request.clone());
-        let mut payload = serde_json::to_value(&request).map_err(|e| ProviderError::Protocol {
-            message: e.to_string(),
-        })?;
+        self.recorded_requests.lock().expect("requests").push(request.clone());
+        let mut payload =
+            serde_json::to_value(&request).map_err(|e| ProviderError::Protocol { message: e.to_string() })?;
         payload["tools"] = request.tools_schema["tools"].clone();
         Ok(WireRequest {
             request_key: format!("{}:{}", request.run_id.as_str(), request.step_id.as_str()),
@@ -170,47 +153,25 @@ impl RequestProvider for FakeRecordedProvider {
         })
     }
 
-    fn start(
-        &self,
-        request: WireRequest,
-        _cancel: CancellationToken,
-    ) -> BoxFuture<Result<ModelStream, ProviderError>> {
+    fn start(&self, request: WireRequest, _cancel: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
         let is_prefetch = request.request_key.starts_with("prefetch:");
         let script = if is_prefetch {
-            Some(
-                self.prefetch_scripts
-                    .lock()
-                    .expect("prefetch_scripts")
-                    .pop_front()
-                    .unwrap_or(RecordedScript {
-                        chunks: vec![
-                            ModelEvent::TextDelta {
-                                text: r#"{"action":"pass"}"#.to_owned(),
-                            },
-                            ModelEvent::Finished {
-                                finish_reason: "stop".to_owned(),
-                                native_finish_reason: None,
-                            },
-                        ],
-                        delay_per_chunk: Duration::from_millis(5),
-                    }),
-            )
+            Some(self.prefetch_scripts.lock().expect("prefetch_scripts").pop_front().unwrap_or(RecordedScript {
+                chunks: vec![
+                    ModelEvent::TextDelta { text: r#"{"action":"pass"}"#.to_owned() },
+                    ModelEvent::Finished { finish_reason: "stop".to_owned(), native_finish_reason: None },
+                ],
+                delay_per_chunk: Duration::from_millis(5),
+            }))
         } else {
             self.scripts.lock().expect("scripts").pop_front()
         };
         Box::pin(async move {
             let mut s = script.unwrap_or(RecordedScript {
                 chunks: vec![
-                    ModelEvent::TextDelta {
-                        text: "default-part1 ".to_owned(),
-                    },
-                    ModelEvent::TextDelta {
-                        text: "default-part2".to_owned(),
-                    },
-                    ModelEvent::Finished {
-                        finish_reason: "stop".to_owned(),
-                        native_finish_reason: None,
-                    },
+                    ModelEvent::TextDelta { text: "default-part1 ".to_owned() },
+                    ModelEvent::TextDelta { text: "default-part2".to_owned() },
+                    ModelEvent::Finished { finish_reason: "stop".to_owned(), native_finish_reason: None },
                 ],
                 delay_per_chunk: Duration::from_millis(40),
             });
@@ -261,44 +222,22 @@ impl TestHarness {
     ) -> Self {
         let auth_dir = root.join("auth");
         let data_dir = root.join("data");
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let host = format!("127.0.0.1:{port}");
         let origin = format!("http://127.0.0.1:{port}");
 
         let store = Store::open(StoreConfig::new(data_dir)).unwrap();
-        let mut server = Server::new(
-            store.clone(),
-            Allowlist::new(vec![host], vec![origin]).unwrap(),
-        )
-        .unwrap();
+        let mut server = Server::new(store.clone(), Allowlist::new(vec![host], vec![origin]).unwrap()).unwrap();
 
         let provider = Arc::new(FakeRecordedProvider::new());
         let registry = Arc::new(ProviderRegistry::new(server.dispatcher.clone()));
         registry.register(ProviderEntry {
             id: "fake".to_owned(),
-            kind: if bridge.is_some() {
-                "claude-bridge"
-            } else {
-                "anthropic"
-            }
-            .to_owned(),
+            kind: if bridge.is_some() { "claude-bridge" } else { "anthropic" }.to_owned(),
             base_url: "http://127.0.0.1:0".to_owned(),
-            models: vec![
-                "model-low".to_owned(),
-                "model-a".to_owned(),
-                "model-b".to_owned(),
-                "model-xhigh".to_owned(),
-            ],
+            models: vec!["model-low".to_owned(), "model-a".to_owned(), "model-b".to_owned(), "model-xhigh".to_owned()],
             has_key: true,
-            provider: if bridge.is_some() {
-                None
-            } else {
-                Some(Arc::clone(&provider) as Arc<dyn RequestProvider>)
-            },
+            provider: if bridge.is_some() { None } else { Some(Arc::clone(&provider) as Arc<dyn RequestProvider>) },
         });
 
         if let Some(bridge) = bridge {
@@ -343,9 +282,7 @@ impl TestHarness {
             },
         ];
 
-        let runtime = Arc::new(
-            RuntimeService::new(store, server.dispatcher.clone(), registry, bindings).unwrap(),
-        );
+        let runtime = Arc::new(RuntimeService::new(store, server.dispatcher.clone(), registry, bindings).unwrap());
         server = server.with_runtime(runtime);
         if let Some(dist) = web_dist {
             server = server.with_web_dist(dist);
@@ -371,28 +308,13 @@ impl TestHarness {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
-        Self {
-            port,
-            master_token,
-            provider,
-            shutdown: Some(tx),
-        }
+        Self { port, master_token, provider, shutdown: Some(tx) }
     }
 
-    fn http_raw(
-        &self,
-        method: &str,
-        path: &str,
-        origin: Option<&str>,
-        body: Option<&str>,
-    ) -> String {
+    fn http_raw(&self, method: &str, path: &str, origin: Option<&str>, body: Option<&str>) -> String {
         let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let origin_hdr = origin
-            .map(|o| format!("Origin: {o}\r\n"))
-            .unwrap_or_default();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let origin_hdr = origin.map(|o| format!("Origin: {o}\r\n")).unwrap_or_default();
         let req = match body {
             Some(b) => format!(
                 "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{origin_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
@@ -437,12 +359,10 @@ impl TestHarness {
         let origin = format!("http://127.0.0.1:{}", self.port);
         let url = format!("ws://127.0.0.1:{}/rpc", self.port);
         let mut req = url.into_client_request().unwrap();
-        req.headers_mut()
-            .insert("host", format!("127.0.0.1:{}", self.port).parse().unwrap());
+        req.headers_mut().insert("host", format!("127.0.0.1:{}", self.port).parse().unwrap());
         req.headers_mut().insert("origin", origin.parse().unwrap());
         req.headers_mut().insert("cookie", cookie.parse().unwrap());
-        req.headers_mut()
-            .insert("sec-websocket-protocol", "harness.rpc.v1".parse().unwrap());
+        req.headers_mut().insert("sec-websocket-protocol", "harness.rpc.v1".parse().unwrap());
         let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
         ws
     }
@@ -543,10 +463,7 @@ async fn init_and_sub(
     (ws, sid)
 }
 
-async fn collect_until_finalized(
-    ws: &mut WsConn,
-    auto_reply_once: bool,
-) -> (Vec<Value>, Vec<Value>) {
+async fn collect_until_finalized(ws: &mut WsConn, auto_reply_once: bool) -> (Vec<Value>, Vec<Value>) {
     let mut events = Vec::new();
     let mut live = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -569,10 +486,7 @@ async fn collect_until_finalized(
             Some("event") => {
                 let ev_type = v["params"]["type"].as_str().unwrap_or("");
                 if auto_reply_once && ev_type == "permission.requested" {
-                    let pid = v["params"]["data"]["permission_id"]
-                        .as_str()
-                        .unwrap()
-                        .to_owned();
+                    let pid = v["params"]["data"]["permission_id"].as_str().unwrap().to_owned();
                     perm_idx += 1;
                     let req = json!({
                         "jsonrpc": "2.0",
@@ -584,9 +498,7 @@ async fn collect_until_finalized(
                             "command": cmd_envelope(&format!("cmd-perm-{pid}-{perm_idx}")),
                         }
                     });
-                    ws.send(Message::Text(req.to_string().into()))
-                        .await
-                        .unwrap();
+                    ws.send(Message::Text(req.to_string().into())).await.unwrap();
                 }
                 // 用户/工具消息不是回合终态，失败正文也须等待收尾屏障 / User/tool messages are not terminal; failed text also waits for finalization.
                 let done = ev_type == "run.finished";
@@ -607,21 +519,12 @@ where
     F: FnOnce(std::path::PathBuf) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let dir = tempfile::Builder::new()
-        .prefix("harness-w16b-")
-        .tempdir()
-        .unwrap();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        runtime.block_on(test(dir.path().to_path_buf()))
-    }));
+    let dir = tempfile::Builder::new().prefix("harness-w16b-").tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(test(dir.path().to_path_buf()))));
     drop(runtime);
-    dir.close()
-        .expect("remove offline test directory after runtime shutdown");
+    dir.close().expect("remove offline test directory after runtime shutdown");
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);
     }
@@ -637,10 +540,8 @@ fn four_tiers_default_and_session_override_isolation() {
     offline_test(|root| async move {
         let h = TestHarness::start_at(&root, None).await;
         let cookie = h.pair_web("tiers");
-        let (mut ws, sid) =
-            init_and_sub(&h, &cookie, "tiers-a", "tiers-a", "vanilla_classic").await;
-        let (mut other, other_sid) =
-            init_and_sub(&h, &cookie, "tiers-b", "tiers-b", "vanilla_classic").await;
+        let (mut ws, sid) = init_and_sub(&h, &cookie, "tiers-a", "tiers-a", "vanilla_classic").await;
+        let (mut other, other_sid) = init_and_sub(&h, &cookie, "tiers-b", "tiers-b", "vanilla_classic").await;
         for (i, (tier, model, thinking)) in [
             ("low", "model-low", "off"),
             ("med", "model-a", "medium"),
@@ -652,21 +553,13 @@ fn four_tiers_default_and_session_override_isolation() {
         {
             for phase in 0..3 {
                 if phase != 2 {
-                    let (current, _) = rpc_call(
-                        &mut ws,
-                        "revision",
-                        "session.get",
-                        json!({"session_id":sid,"include":"summary"}),
-                    )
-                    .await;
+                    let (current, _) =
+                        rpc_call(&mut ws, "revision", "session.get", json!({"session_id":sid,"include":"summary"}))
+                            .await;
                     let (r, _) = rpc_call(&mut ws, "bind", "session.update", json!({"session_id":sid,"expected_seq":current["result"]["view_revision"],"patch":{"baseline_tier":tier,"explicit_model":if phase==1 {json!("model-xhigh")}else{Value::Null},"thinking":if phase==1 {json!("low")}else{Value::Null}},"command":cmd_envelope(&format!("bind-{i}-{phase}"))})).await;
                     assert!(r["error"].is_null(), "{r}");
                 }
-                let (socket, session) = if phase == 2 {
-                    (&mut other, &other_sid)
-                } else {
-                    (&mut ws, &sid)
-                };
+                let (socket, session) = if phase == 2 { (&mut other, &other_sid) } else { (&mut ws, &sid) };
                 h.provider.take_requests();
                 h.provider.push_text_script(&["ok"]);
                 let (r, _) = rpc_call(socket,"send","turn.send",json!({"session_id":session,"content":[{"type":"text","text":"short"}],"tier_override":if phase==2 {json!(tier)}else{Value::Null},"skip_prefetch":true,"command":cmd_envelope(&format!("tier-{i}-{phase}"))})).await;
@@ -674,14 +567,8 @@ fn four_tiers_default_and_session_override_isolation() {
                 collect_until_finalized(socket, false).await;
                 let reqs = h.provider.take_requests();
                 assert_eq!(reqs.len(), 1);
-                assert_eq!(
-                    reqs[0].model_id,
-                    if phase == 1 { "model-xhigh" } else { model }
-                );
-                assert_eq!(
-                    serde_json::to_value(reqs[0].thinking).unwrap(),
-                    if phase == 1 { "low" } else { thinking }
-                );
+                assert_eq!(reqs[0].model_id, if phase == 1 { "model-xhigh" } else { model });
+                assert_eq!(serde_json::to_value(reqs[0].thinking).unwrap(), if phase == 1 { "low" } else { thinking });
             }
         }
     });
@@ -699,12 +586,8 @@ async fn behavior_turn(
     h.provider.take_requests();
     if !calls.is_empty() {
         let mut calls = calls;
-        calls.push(ModelEvent::Finished {
-            finish_reason: "tool_calls".into(),
-            native_finish_reason: None,
-        });
-        h.provider
-            .push_events_script(calls, Duration::from_millis(5));
+        calls.push(ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None });
+        h.provider.push_events_script(calls, Duration::from_millis(5));
     }
     h.provider.push_text_script(&[reply]);
     let (r,mut notes)=rpc_call(ws,"send","turn.send",json!({"session_id":sid,"content":[{"type":"text","text":label}],"command":cmd_envelope(&format!("{sid}-{label}"))})).await;
@@ -714,11 +597,7 @@ async fn behavior_turn(
     (notes, h.provider.take_requests())
 }
 fn call(id: &str, name: &str, input: Value) -> ModelEvent {
-    ModelEvent::ToolCall {
-        call_id: CallId::new(id),
-        name: name.into(),
-        input,
-    }
+    ModelEvent::ToolCall { call_id: CallId::new(id), name: name.into(), input }
 }
 fn tool_outputs(request: &PreparedRequest) -> Vec<String> {
     request
@@ -744,13 +623,11 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
         use harness_types::features::HarnessFeatures;
         let h = TestHarness::start_at(&root, None).await;
         let fields = serde_json::to_value(HarnessFeatures::vanilla_classic()).unwrap();
-        assert_eq!(
-            fields.as_object().unwrap().len(),
-            22,
-            "new feature requires a behavioral test"
-        );
+        assert_eq!(fields.as_object().unwrap().len(), 22, "new feature requires a behavioral test");
         for key in fields.as_object().unwrap().keys() {
-            if key == "enable_browser" { continue; } // Session-creation-only; covered by browser policy/surface tests.
+            if key == "enable_browser" {
+                continue;
+            } // Session-creation-only; covered by browser policy/surface tests.
             if key == "enable_thinking_tail_strip" {
                 continue;
             } // 由下方实际 Claude 控制器替身链路覆盖。/ Covered by the real Claude controller/mock bridge test below.
@@ -761,21 +638,10 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                 std::fs::create_dir(&work).unwrap();
                 std::fs::write(work.join("slice.txt"), "PREFETCH_SOURCE_SENTINEL\n").unwrap();
                 let token = h.pair_web(&label);
-                let (mut ws, sid) = init_and_sub(
-                    &h,
-                    &token,
-                    &label,
-                    work.to_str().unwrap(),
-                    "vanilla_classic",
-                )
-                .await;
+                let (mut ws, sid) = init_and_sub(&h, &token, &label, work.to_str().unwrap(), "vanilla_classic").await;
                 let mut patch = json!({});
                 if key == "tool_surface_mode" {
-                    patch[key] = json!(if enabled {
-                        "compact_2"
-                    } else {
-                        "classic_tools"
-                    });
+                    patch[key] = json!(if enabled { "compact_2" } else { "classic_tools" });
                 } else if key == "anti_slump_mode" {
                     patch["enable_anti_slump"] = json!(true);
                     patch[key] = json!(if enabled { "subagent" } else { "borrow" });
@@ -788,10 +654,7 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                 } else {
                     patch[key] = json!(enabled);
                 }
-                if matches!(
-                    key.as_str(),
-                    "enable_rationale" | "enable_silent_preflight" | "enable_rewind_squash"
-                ) {
+                if matches!(key.as_str(), "enable_rationale" | "enable_silent_preflight" | "enable_rewind_squash") {
                     patch["tool_surface_mode"] = json!("compact_2");
                 }
                 patch_features(&mut ws, &sid, "feature-patch", patch).await;
@@ -806,8 +669,7 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                         .await;
                         assert!(r["error"].is_null(), "{r}");
                         assert_eq!(r["result"]["features"][key], enabled, "{r}");
-                        let (_, requests) =
-                            behavior_turn(&h, &mut ws, &sid, "schema", vec![], "ok").await;
+                        let (_, requests) = behavior_turn(&h, &mut ws, &sid, "schema", vec![], "ok").await;
                         let schema = &requests.last().unwrap().tools_schema;
                         if enabled {
                             assert_eq!(
@@ -821,8 +683,7 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                         }
                     }
                     "tool_surface_mode" | "enable_skeletal_handoff" => {
-                        let (_, requests) =
-                            behavior_turn(&h, &mut ws, &sid, "schema", vec![], "ok").await;
+                        let (_, requests) = behavior_turn(&h, &mut ws, &sid, "schema", vec![], "ok").await;
                         let req = requests.last().unwrap();
                         if key == "tool_surface_mode" {
                             let names: BTreeSet<_> = req.tools_schema["tools"]
@@ -832,9 +693,31 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                                 .map(|t| t["name"].as_str().unwrap())
                                 .collect();
                             let expected: BTreeSet<_> = if enabled {
-                                vec!["effort", "job", "report", "report_blocker", "report_safety_block", "run_code", "subagent"]
+                                vec![
+                                    "effort",
+                                    "job",
+                                    "report",
+                                    "report_blocker",
+                                    "report_safety_block",
+                                    "run_code",
+                                    "subagent",
+                                ]
                             } else {
-                                vec!["bash", "browser", "edit", "effort", "glob", "grep", "job", "read", "report", "report_blocker", "report_safety_block", "subagent", "write"]
+                                vec![
+                                    "bash",
+                                    "browser",
+                                    "edit",
+                                    "effort",
+                                    "glob",
+                                    "grep",
+                                    "job",
+                                    "read",
+                                    "report",
+                                    "report_blocker",
+                                    "report_safety_block",
+                                    "subagent",
+                                    "write",
+                                ]
                             }
                             .into_iter()
                             .collect();
@@ -842,63 +725,51 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                             assert_eq!(names.contains("run_code"), enabled);
                             assert_eq!(names.contains("read"), !enabled);
                         } else {
-                            assert_eq!(
-                                req.system_layers
-                                    .join("\n")
-                                    .contains("[L3.1 核心账本与 Pin 永驻]"),
-                                enabled
-                            );
+                            assert_eq!(req.system_layers.join("\n").contains("[L3.1 核心账本与 Pin 永驻]"), enabled);
                         }
                     }
                     "enable_prefetch" => {
                         h.provider.prefetch_scripts.lock().unwrap().push_back(RecordedScript{chunks:vec![ModelEvent::TextDelta{text:r#"{"action":"prefetch","slices":[{"path":"slice.txt","start_line":1,"end_line":1,"reason":"test source"}]}"#.into()},ModelEvent::Finished{finish_reason:"stop".into(),native_finish_reason:None}],delay_per_chunk:Duration::from_millis(1)});
                         let (events, requests) =
                             behavior_turn(&h, &mut ws, &sid, "read slice.txt:1", vec![], "ok").await;
-                        let prefetch = events
-                            .iter()
-                            .find(|e| e["params"]["type"] == "prefetch.completed")
-                            .unwrap();
+                        let prefetch = events.iter().find(|e| e["params"]["type"] == "prefetch.completed").unwrap();
+                        assert_eq!(prefetch["params"]["data"]["action"], if enabled { "prefetch" } else { "skipped" });
                         assert_eq!(
-                            prefetch["params"]["data"]["action"],
-                            if enabled { "prefetch" } else { "skipped" }
-                        );
-                        assert_eq!(
-                            requests
-                                .iter()
-                                .filter(|r| r.run_id.as_str() == "prefetch")
-                                .count(),
+                            requests.iter().filter(|r| r.run_id.as_str() == "prefetch").count(),
                             0usize,
                             "explicit path:line requests are located locally without a prefetch model call"
                         );
-                        let main=requests.last().unwrap();
-                        assert!(!main.system_layers.join("\n").contains("PREFETCH_SOURCE_SENTINEL"), "prefetch may not rewrite the system prefix");
-                        assert_eq!(main.messages.iter().rev().take(2).any(|m|m.blocks.iter().any(|b|match b { harness_types::Block::PrefetchedContext{slices} => slices.iter().any(|s|s.verbatim_lines.contains("PREFETCH_SOURCE_SENTINEL")), harness_types::Block::HarnessNote{source,text} => source=="harness_runtime" && text.contains("PREFETCH_SOURCE_SENTINEL"), _ => false })), enabled);
+                        let main = requests.last().unwrap();
+                        assert!(
+                            !main.system_layers.join("\n").contains("PREFETCH_SOURCE_SENTINEL"),
+                            "prefetch may not rewrite the system prefix"
+                        );
+                        assert_eq!(
+                            main.messages.iter().rev().take(2).any(|m| m.blocks.iter().any(|b| match b {
+                                harness_types::Block::PrefetchedContext { slices } =>
+                                    slices.iter().any(|s| s.verbatim_lines.contains("PREFETCH_SOURCE_SENTINEL")),
+                                harness_types::Block::HarnessNote { source, text } =>
+                                    source == "harness_runtime" && text.contains("PREFETCH_SOURCE_SENTINEL"),
+                                _ => false,
+                            })),
+                            enabled
+                        );
                         h.provider.prefetch_scripts.lock().unwrap().clear();
                     }
                     "enable_inline_notes" => {
                         let(events,_)=behavior_turn(&h,&mut ws,&sid,"notes",vec![],"answer <note kind=\"decision\" task_key=\"r1\" status=\"active\" evidence_seq=\"1\">NOTE_SENTINEL</note>").await;
                         assert_eq!(
-                            events
-                                .iter()
-                                .filter(|e| e["params"]["type"] == "note.recorded")
-                                .count(),
+                            events.iter().filter(|e| e["params"]["type"] == "note.recorded").count(),
                             usize::from(enabled)
                         );
                         let final_msg = events
                             .iter()
                             .rev()
                             .find(|e| {
-                                e["params"]["type"] == "message.finalized"
-                                    && e["params"]["data"]["role"] == "assistant"
+                                e["params"]["type"] == "message.finalized" && e["params"]["data"]["role"] == "assistant"
                             })
                             .unwrap();
-                        assert_eq!(
-                            final_msg["params"]["data"]["text"]
-                                .as_str()
-                                .unwrap()
-                                .contains("<note"),
-                            !enabled
-                        );
+                        assert_eq!(final_msg["params"]["data"]["text"].as_str().unwrap().contains("<note"), !enabled);
                     }
                     "enable_rationale" => {
                         let (events, requests) = behavior_turn(
@@ -922,28 +793,32 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                         assert!(outputs.contains("42"));
                     }
                     "enable_silent_preflight" => {
-                        let(events,requests)=behavior_turn(&h,&mut ws,&sid,"preflight",vec![call("preflight","run_code",json!({"code":"return await h.write('broken.json', '{', {force:true});"}))],"ok").await;
-                        assert_eq!(
-                            events
-                                .iter()
-                                .any(|e| e["params"]["type"] == "preflight.checked"),
-                            enabled
-                        );
+                        let (events, requests) = behavior_turn(
+                            &h,
+                            &mut ws,
+                            &sid,
+                            "preflight",
+                            vec![call(
+                                "preflight",
+                                "run_code",
+                                json!({"code":"return await h.write('broken.json', '{', {force:true});"}),
+                            )],
+                            "ok",
+                        )
+                        .await;
+                        assert_eq!(events.iter().any(|e| e["params"]["type"] == "preflight.checked"), enabled);
                         let output = tool_outputs(requests.last().unwrap()).pop().unwrap();
                         let notice = |prefix: &str| output.lines().find_map(|l| l.strip_prefix(prefix));
                         if enabled {
                             let note = |prefix: &str| -> Value {
-                                let text = notice(prefix)
-                                    .unwrap_or_else(|| panic!("missing {prefix}: {output}"));
+                                let text = notice(prefix).unwrap_or_else(|| panic!("missing {prefix}: {output}"));
                                 serde_json::from_str(text).unwrap()
                             };
                             assert_eq!(note("[run_code] preflight: ")["status"], "failed");
                             let diagnostics = note("[run_code] diagnostics: ");
                             assert_eq!(diagnostics[0]["path"], "broken.json", "{output}");
                             assert!(
-                                diagnostics[0]["message"]
-                                    .as_str()
-                                    .is_some_and(|m| m.contains("invalid JSON")),
+                                diagnostics[0]["message"].as_str().is_some_and(|m| m.contains("invalid JSON")),
                                 "{output}"
                             );
                         } else {
@@ -951,37 +826,52 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                             assert!(notice("[run_code] diagnostics: ").is_none(), "{output}");
                             assert!(!output.contains("invalid JSON"), "{output}");
                         }
-                        assert_eq!(
-                            std::fs::read_to_string(work.join("broken.json")).unwrap(),
-                            "{"
-                        );
+                        assert_eq!(std::fs::read_to_string(work.join("broken.json")).unwrap(), "{");
                     }
                     "enable_bash_compress" => {
-                        let(_,requests)=behavior_turn(&h,&mut ws,&sid,"compress",vec![call("bash","bash",json!({"cmd":"node -e \"for(let i=0;i<20;i++)console.log('LINE-'+i+'x'.repeat(80))\""}))],"ok").await;
-                        let result: Value = serde_json::from_str(
-                            tool_outputs(requests.last().unwrap()).last().unwrap(),
+                        let (_, requests) = behavior_turn(
+                            &h,
+                            &mut ws,
+                            &sid,
+                            "compress",
+                            vec![call(
+                                "bash",
+                                "bash",
+                                json!({"cmd":"node -e \"for(let i=0;i<20;i++)console.log('LINE-'+i+'x'.repeat(80))\""}),
+                            )],
+                            "ok",
                         )
-                        .unwrap();
+                        .await;
+                        let result: Value =
+                            serde_json::from_str(tool_outputs(requests.last().unwrap()).last().unwrap()).unwrap();
                         assert_eq!(result["compressed"], enabled, "{result}");
                         assert_eq!(result["exit_code"], 0);
                         let output = result["output"].as_str().unwrap();
-                        assert_eq!(
-                            output.contains("LINE-0"),
-                            !enabled,
-                            "folding must remove the verbose prefix"
-                        );
-                        assert!(
-                            output.contains("LINE-19"),
-                            "the final output line must survive folding"
-                        );
+                        assert_eq!(output.contains("LINE-0"), !enabled, "folding must remove the verbose prefix");
+                        assert!(output.contains("LINE-19"), "the final output line must survive folding");
                     }
                     "anti_slump_mode" => {
-                        let (current, _) = rpc_call(&mut ws, "get", "session.get", json!({"session_id":sid,"include":"summary"})).await;
+                        let (current, _) =
+                            rpc_call(&mut ws, "get", "session.get", json!({"session_id":sid,"include":"summary"}))
+                                .await;
                         let (r, _) = rpc_call(&mut ws, "low", "session.update", json!({"session_id":sid,"expected_seq":current["result"]["view_revision"],"patch":{"baseline_tier":"low"},"command":cmd_envelope(&format!("{sid}-low-mode"))})).await;
                         assert!(r["error"].is_null(), "{r}");
                         h.provider.take_requests();
                         for n in 0..2 {
-                            h.provider.push_events_script(vec![call(&format!("mode-fail-{n}"), "bash", json!({"cmd":"node -e \"process.exit(7)\""})), ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None }], Duration::from_millis(1));
+                            h.provider.push_events_script(
+                                vec![
+                                    call(
+                                        &format!("mode-fail-{n}"),
+                                        "bash",
+                                        json!({"cmd":"node -e \"process.exit(7)\""}),
+                                    ),
+                                    ModelEvent::Finished {
+                                        finish_reason: "tool_calls".into(),
+                                        native_finish_reason: None,
+                                    },
+                                ],
+                                Duration::from_millis(1),
+                            );
                         }
                         if enabled {
                             h.provider.push_text_script(&["subagent advice: check exit code"]);
@@ -992,14 +882,25 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                         collect_until_finalized(&mut ws, true).await;
                         let reqs = h.provider.take_requests();
                         if enabled {
-                            assert!(reqs.iter().any(|req| req.tier == Tier::Med && req.model_id == "model-a" && req.run_id.as_str().contains("subagent")), "subagent must use med tier");
-                            let main_last = reqs.iter().filter(|req| !req.run_id.as_str().contains("subagent")).next_back().unwrap();
+                            assert!(
+                                reqs.iter().any(|req| req.tier == Tier::Med
+                                    && req.model_id == "model-a"
+                                    && req.run_id.as_str().contains("subagent")),
+                                "subagent must use med tier"
+                            );
+                            let main_last = reqs
+                                .iter()
+                                .filter(|req| !req.run_id.as_str().contains("subagent"))
+                                .next_back()
+                                .unwrap();
                             assert_eq!(main_last.model_id, "model-low");
                             let tool_out = tool_outputs(main_last).join("\n");
                             assert!(!tool_out.contains("ANTI-SLUMP SUBAGENT"));
                             assert!(!tool_out.contains("subagent advice: check exit code"));
                             let tail = main_last.messages.last().expect("tail message");
-                            assert!(matches!(tail.blocks.last(), Some(harness_types::Block::HarnessNote { source, text }) if source == "harness_runtime" && text.contains("subagent advice: check exit code")));
+                            assert!(
+                                matches!(tail.blocks.last(), Some(harness_types::Block::HarnessNote { source, text }) if source == "harness_runtime" && text.contains("subagent advice: check exit code"))
+                            );
                         } else {
                             assert!(reqs.iter().all(|req| req.model_id == "model-low"));
                             assert!(tool_outputs(reqs.last().unwrap()).join("\n").contains("ANTI-SLUMP"));
@@ -1008,25 +909,23 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                         assert_eq!(next.last().unwrap().model_id, if enabled { "model-low" } else { "model-a" });
                     }
                     "enable_anti_slump" => {
-                        patch_features(&mut ws, &sid, "anti-borrow", json!({"enable_anti_slump":enabled,"anti_slump_mode":"borrow"})).await;
-                        let (current, _) = rpc_call(
+                        patch_features(
                             &mut ws,
-                            "get",
-                            "session.get",
-                            json!({"session_id":sid,"include":"summary"}),
+                            &sid,
+                            "anti-borrow",
+                            json!({"enable_anti_slump":enabled,"anti_slump_mode":"borrow"}),
                         )
                         .await;
+                        let (current, _) =
+                            rpc_call(&mut ws, "get", "session.get", json!({"session_id":sid,"include":"summary"}))
+                                .await;
                         let(r,_)=rpc_call(&mut ws,"low","session.update",json!({"session_id":sid,"expected_seq":current["result"]["view_revision"],"patch":{"baseline_tier":"low"},"command":cmd_envelope(&format!("{sid}-low"))})).await;
                         assert!(r["error"].is_null(), "{r}");
                         h.provider.take_requests();
                         for n in 0..2 {
                             h.provider.push_events_script(
                                 vec![
-                                    call(
-                                        &format!("fail-{n}"),
-                                        "bash",
-                                        json!({"cmd":"node -e \"process.exit(7)\""}),
-                                    ),
+                                    call(&format!("fail-{n}"), "bash", json!({"cmd":"node -e \"process.exit(7)\""})),
                                     ModelEvent::Finished {
                                         finish_reason: "tool_calls".into(),
                                         native_finish_reason: None,
@@ -1040,50 +939,53 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                         assert!(r["error"].is_null(), "{r}");
                         collect_until_finalized(&mut ws, true).await;
                         let requests = h.provider.take_requests();
-                        assert_eq!(
-                            requests.last().unwrap().model_id,
-                            "model-low"
-                        );
-                        assert_eq!(
-                            tool_outputs(requests.last().unwrap())
-                                .join("\n")
-                                .contains("ANTI-SLUMP"),
-                            enabled
-                        );
-                        let (_, next)=behavior_turn(&h,&mut ws,&sid,"borrow-next",vec![],"reviewed").await;
-                        assert_eq!(next.last().unwrap().model_id,if enabled { "model-a" } else { "model-low" });
+                        assert_eq!(requests.last().unwrap().model_id, "model-low");
+                        assert_eq!(tool_outputs(requests.last().unwrap()).join("\n").contains("ANTI-SLUMP"), enabled);
+                        let (_, next) = behavior_turn(&h, &mut ws, &sid, "borrow-next", vec![], "reviewed").await;
+                        assert_eq!(next.last().unwrap().model_id, if enabled { "model-a" } else { "model-low" });
                     }
                     "enable_rewind_squash" => {
-                        behavior_turn(&h,&mut ws,&sid,"seed",vec![call("seed","run_code",json!({"code":"return await h.write('squash.txt','v1',{force:true});"}))],"seeded").await;
-                        let (before, _) = rpc_call(
+                        behavior_turn(
+                            &h,
                             &mut ws,
-                            "tower",
-                            "session.get",
-                            json!({"session_id":sid,"include":"tower"}),
+                            &sid,
+                            "seed",
+                            vec![call(
+                                "seed",
+                                "run_code",
+                                json!({"code":"return await h.write('squash.txt','v1',{force:true});"}),
+                            )],
+                            "seeded",
                         )
                         .await;
+                        let (before, _) =
+                            rpc_call(&mut ws, "tower", "session.get", json!({"session_id":sid,"include":"tower"}))
+                                .await;
                         let cp = before["result"]["active_checkpoint_id"].clone();
-                        behavior_turn(&h,&mut ws,&sid,"change",vec![call("change","run_code",json!({"code":"return await h.write('squash.txt','v2',{force:true});"}))],"changed").await;
-                        let (before, _) = rpc_call(
+                        behavior_turn(
+                            &h,
                             &mut ws,
-                            "tower",
-                            "session.get",
-                            json!({"session_id":sid,"include":"tower"}),
+                            &sid,
+                            "change",
+                            vec![call(
+                                "change",
+                                "run_code",
+                                json!({"code":"return await h.write('squash.txt','v2',{force:true});"}),
+                            )],
+                            "changed",
                         )
                         .await;
+                        let (before, _) =
+                            rpc_call(&mut ws, "tower", "session.get", json!({"session_id":sid,"include":"tower"}))
+                                .await;
                         let(r,_)=rpc_call(&mut ws,"compact","session.compact",json!({"session_id":sid,"expected_seq":before["result"]["view_revision"],"mode":"rewind_squash","target_checkpoint_id":cp,"command":cmd_envelope(&format!("{sid}-compact"))})).await;
                         assert!(r["error"].is_null(), "{r}");
                         assert_eq!(
                             r["result"]["squash_outcome"]["outcome"],
-                            if enabled {
-                                "executed"
-                            } else {
-                                "skipped_disabled"
-                            },
+                            if enabled { "executed" } else { "skipped_disabled" },
                             "{r}"
                         );
-                        let (_, requests) =
-                            behavior_turn(&h, &mut ws, &sid, "probe", vec![], "ok").await;
+                        let (_, requests) = behavior_turn(&h, &mut ws, &sid, "probe", vec![], "ok").await;
                         assert_eq!(
                             serde_json::to_string(&requests.last().unwrap().messages)
                                 .unwrap()
@@ -1145,8 +1047,7 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                         assert_eq!(r["result"]["features"][key], expected, "{r}");
                     }
                     "soft_gate" => {
-                        let large_content: String =
-                            (1..=210).map(|i| format!("line {i} payload\n")).collect();
+                        let large_content: String = (1..=210).map(|i| format!("line {i} payload\n")).collect();
                         std::fs::write(work.join("large.txt"), large_content).unwrap();
                         let (_, requests) = behavior_turn(
                             &h,
@@ -1190,13 +1091,8 @@ fn anti_slump_tracks_compact_gateway_failures_on_and_off() {
                 json!({"tool_surface_mode":"compact_2","enable_anti_slump":enabled,"anti_slump_mode":"borrow"}),
             )
             .await;
-            let (current, _) = rpc_call(
-                &mut ws,
-                "get",
-                "session.get",
-                json!({"session_id":sid,"include":"summary"}),
-            )
-            .await;
+            let (current, _) =
+                rpc_call(&mut ws, "get", "session.get", json!({"session_id":sid,"include":"summary"})).await;
             let(r,_)=rpc_call(&mut ws,"low","session.update",json!({"session_id":sid,"expected_seq":current["result"]["view_revision"],"patch":{"baseline_tier":"low"},"command":cmd_envelope(&format!("{sid}-low"))})).await;
             assert!(r["error"].is_null(), "{r}");
             h.provider.take_requests();
@@ -1208,10 +1104,7 @@ fn anti_slump_tracks_compact_gateway_failures_on_and_off() {
                             "run_code",
                             json!({"code":"return await h.bash('node -e \"process.exit(7)\"');"}),
                         ),
-                        ModelEvent::Finished {
-                            finish_reason: "tool_calls".into(),
-                            native_finish_reason: None,
-                        },
+                        ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None },
                     ],
                     Duration::from_millis(1),
                 );
@@ -1221,18 +1114,10 @@ fn anti_slump_tracks_compact_gateway_failures_on_and_off() {
             assert!(r["error"].is_null(), "{r}");
             collect_until_finalized(&mut ws, true).await;
             let requests = h.provider.take_requests();
-            assert_eq!(
-                requests.last().unwrap().model_id,
-                "model-low"
-            );
-            assert_eq!(
-                tool_outputs(requests.last().unwrap())
-                    .join("\n")
-                    .contains("ANTI-SLUMP"),
-                enabled
-            );
-            let (_, next)=behavior_turn(&h,&mut ws,&sid,"borrow-next",vec![],"reviewed").await;
-            assert_eq!(next.last().unwrap().model_id,if enabled { "model-a" } else { "model-low" });
+            assert_eq!(requests.last().unwrap().model_id, "model-low");
+            assert_eq!(tool_outputs(requests.last().unwrap()).join("\n").contains("ANTI-SLUMP"), enabled);
+            let (_, next) = behavior_turn(&h, &mut ws, &sid, "borrow-next", vec![], "reviewed").await;
+            assert_eq!(next.last().unwrap().model_id, if enabled { "model-a" } else { "model-low" });
         }
     });
 }
@@ -1260,13 +1145,8 @@ fn anti_slump_two_failures_in_one_run_code_escalate() {
                 json!({"tool_surface_mode":"compact_2","enable_anti_slump":enabled,"anti_slump_mode":"borrow"}),
             )
             .await;
-            let (current, _) = rpc_call(
-                &mut ws,
-                "get",
-                "session.get",
-                json!({"session_id":sid,"include":"summary"}),
-            )
-            .await;
+            let (current, _) =
+                rpc_call(&mut ws, "get", "session.get", json!({"session_id":sid,"include":"summary"})).await;
             let(r,_)=rpc_call(&mut ws,"low","session.update",json!({"session_id":sid,"expected_seq":current["result"]["view_revision"],"patch":{"baseline_tier":"low"},"command":cmd_envelope(&format!("{sid}-low"))})).await;
             assert!(r["error"].is_null(), "{r}");
             h.provider.take_requests();
@@ -1289,18 +1169,10 @@ fn anti_slump_two_failures_in_one_run_code_escalate() {
             assert!(r["error"].is_null(), "{r}");
             collect_until_finalized(&mut ws, true).await;
             let requests = h.provider.take_requests();
-            assert_eq!(
-                requests.last().unwrap().model_id,
-                "model-low"
-            );
-            assert_eq!(
-                tool_outputs(requests.last().unwrap())
-                    .join("\n")
-                    .contains("ANTI-SLUMP"),
-                enabled
-            );
-            let (_, next)=behavior_turn(&h,&mut ws,&sid,"borrow-next",vec![],"reviewed").await;
-            assert_eq!(next.last().unwrap().model_id,if enabled { "model-a" } else { "model-low" });
+            assert_eq!(requests.last().unwrap().model_id, "model-low");
+            assert_eq!(tool_outputs(requests.last().unwrap()).join("\n").contains("ANTI-SLUMP"), enabled);
+            let (_, next) = behavior_turn(&h, &mut ws, &sid, "borrow-next", vec![], "reviewed").await;
+            assert_eq!(next.last().unwrap().model_id, if enabled { "model-a" } else { "model-low" });
         }
     });
 }
@@ -1328,13 +1200,8 @@ fn anti_slump_success_then_failure_in_next_run_code_resets_streak() {
                 json!({"tool_surface_mode":"compact_2","enable_anti_slump":enabled,"anti_slump_mode":"borrow"}),
             )
             .await;
-            let (current, _) = rpc_call(
-                &mut ws,
-                "get",
-                "session.get",
-                json!({"session_id":sid,"include":"summary"}),
-            )
-            .await;
+            let (current, _) =
+                rpc_call(&mut ws, "get", "session.get", json!({"session_id":sid,"include":"summary"})).await;
             let(r,_)=rpc_call(&mut ws,"low","session.update",json!({"session_id":sid,"expected_seq":current["result"]["view_revision"],"patch":{"baseline_tier":"low"},"command":cmd_envelope(&format!("{sid}-low"))})).await;
             assert!(r["error"].is_null(), "{r}");
             h.provider.take_requests();
@@ -1359,15 +1226,8 @@ fn anti_slump_success_then_failure_in_next_run_code_resets_streak() {
             assert!(r["error"].is_null(), "{r}");
             collect_until_finalized(&mut ws, true).await;
             let requests = h.provider.take_requests();
-            assert_eq!(
-                requests.last().unwrap().model_id,
-                "model-low"
-            );
-            assert!(
-                !tool_outputs(requests.last().unwrap())
-                    .join("\n")
-                    .contains("ANTI-SLUMP")
-            );
+            assert_eq!(requests.last().unwrap().model_id, "model-low");
+            assert!(!tool_outputs(requests.last().unwrap()).join("\n").contains("ANTI-SLUMP"));
         }
     });
 }
@@ -1418,31 +1278,14 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
                 std::fs::write(p, "fake-thinking").unwrap();
             }
             let token = h.pair_web(&format!("tail-{enabled}"));
-            let (mut ws, sid) = init_and_sub(
-                &h,
-                &token,
-                &format!("tail-{enabled}"),
-                work.to_str().unwrap(),
-                "vanilla_classic",
-            )
-            .await;
-            patch_features(
-                &mut ws,
-                &sid,
-                "tail",
-                json!({"enable_thinking_tail_strip":enabled}),
-            )
-            .await;
+            let (mut ws, sid) =
+                init_and_sub(&h, &token, &format!("tail-{enabled}"), work.to_str().unwrap(), "vanilla_classic").await;
+            patch_features(&mut ws, &sid, "tail", json!({"enable_thinking_tail_strip":enabled})).await;
             let (r,_)=rpc_call(&mut ws,"send","turn.send",json!({"session_id":sid,"content":[{"type":"text","text":"offline tail test"}],"command":cmd_envelope(&format!("{sid}-tail-turn"))})).await;
             assert!(r["error"].is_null(), "{r}");
             let (events, _) = collect_until_finalized(&mut ws, false).await;
-            let stripped = paths
-                .iter()
-                .any(|p| std::fs::read_to_string(p).unwrap() == "stripped");
-            assert_eq!(
-                stripped, enabled,
-                "session tail feature was ignored: {events:?}"
-            );
+            let stripped = paths.iter().any(|p| std::fs::read_to_string(p).unwrap() == "stripped");
+            assert_eq!(stripped, enabled, "session tail feature was ignored: {events:?}");
         }
         bridge.shutdown(Duration::from_secs(3)).await;
     });
@@ -1465,13 +1308,7 @@ fn revert_and_squash_reconnect_consistency() {
             collect_until_finalized(ws, true).await;
         }
         async fn tower(ws: &mut WsConn, sid: &str) -> Value {
-            let (resp, _) = rpc_call(
-                ws,
-                "tower",
-                "session.get",
-                json!({"session_id":sid,"include":"tower"}),
-            )
-            .await;
+            let (resp, _) = rpc_call(ws, "tower", "session.get", json!({"session_id":sid,"include":"tower"})).await;
             assert!(resp["error"].is_null(), "{resp}");
             resp["result"].clone()
         }
@@ -1481,8 +1318,7 @@ fn revert_and_squash_reconnect_consistency() {
             let dir = root.join(mode);
             std::fs::create_dir(&dir).unwrap();
             let token = harness.pair_web(mode);
-            let (mut ws, sid) =
-                init_and_sub(&harness, &token, mode, dir.to_str().unwrap(), "ultra_saver").await;
+            let (mut ws, sid) = init_and_sub(&harness, &token, mode, dir.to_str().unwrap(), "ultra_saver").await;
             turn(&harness, &mut ws, &sid, 1, Some("v1")).await;
             let target = tower(&mut ws, &sid).await;
             let cp = target["active_checkpoint_id"].clone();
@@ -1490,15 +1326,9 @@ fn revert_and_squash_reconnect_consistency() {
             let requests = harness.provider.take_requests();
             let before_prefix = serde_json::to_string(&requests.last().unwrap().messages).unwrap();
             assert!(before_prefix.contains("turn-1") && before_prefix.contains("turn-2"));
-            assert_eq!(
-                std::fs::read_to_string(dir.join("state.txt")).unwrap(),
-                "v2\n"
-            );
+            assert_eq!(std::fs::read_to_string(dir.join("state.txt")).unwrap(), "v2\n");
             let before = tower(&mut ws, &sid).await;
-            assert_ne!(
-                before["active_checkpoint_id"], cp,
-                "both tracks must be ahead of the target"
-            );
+            assert_ne!(before["active_checkpoint_id"], cp, "both tracks must be ahead of the target");
             let params = json!({"session_id":sid,"expected_seq":before["view_revision"],"target_checkpoint_id":cp,"mode":mode,"command":cmd_envelope(&format!("revert-{mode}"))});
             let (result, _) = rpc_call(&mut ws, "revert", "session.revert", params.clone()).await;
             assert!(result["error"].is_null(), "{result}");
@@ -1506,11 +1336,7 @@ fn revert_and_squash_reconnect_consistency() {
             assert_eq!(result["result"], retry["result"]);
             assert_eq!(
                 std::fs::read_to_string(dir.join("state.txt")).unwrap(),
-                if mode == "context_only" {
-                    "v2\n"
-                } else {
-                    "v1\n"
-                }
+                if mode == "context_only" { "v2\n" } else { "v1\n" }
             );
             let online = tower(&mut ws, &sid).await;
             let mut reconnected = harness.connect_ws(&token).await;
@@ -1519,20 +1345,9 @@ fn revert_and_squash_reconnect_consistency() {
             turn(&harness, &mut ws, &sid, 3, None).await;
             let requests = harness.provider.take_requests();
             let prefix = serde_json::to_string(&requests.last().unwrap().messages).unwrap();
-            assert!(
-                prefix.contains("turn-1") && prefix.contains("turn-3"),
-                "{mode}: {prefix}"
-            );
-            assert_eq!(
-                prefix.contains("turn-2"),
-                mode == "files_only",
-                "{mode}: {prefix}"
-            );
-            assert_eq!(
-                prefix.contains("done-2"),
-                mode == "files_only",
-                "{mode}: {prefix}"
-            );
+            assert!(prefix.contains("turn-1") && prefix.contains("turn-3"), "{mode}: {prefix}");
+            assert_eq!(prefix.contains("turn-2"), mode == "files_only", "{mode}: {prefix}");
+            assert_eq!(prefix.contains("done-2"), mode == "files_only", "{mode}: {prefix}");
             turn(&harness, &mut ws, &sid, 4, Some("v4")).await;
             let before = tower(&mut ws, &sid).await;
             let (bad,_)=rpc_call(&mut ws,"bad","session.revert",json!({"session_id":sid,"expected_seq":before["view_revision"],"target_checkpoint_id":"missing","mode":"both","command":cmd_envelope(&format!("missing-{mode}"))})).await;
@@ -1542,17 +1357,12 @@ fn revert_and_squash_reconnect_consistency() {
             let (compact,_)=rpc_call(&mut ws,"compact","session.compact",json!({"session_id":sid,"expected_seq":before["view_revision"],"mode":"rewind_squash","target_checkpoint_id":cp,"command":cmd_envelope(&format!("compact-{mode}"))})).await;
             assert!(compact["error"].is_null(), "{compact}");
             assert_eq!(compact["result"]["squash_outcome"]["outcome"], "executed");
-            assert_eq!(
-                std::fs::read_to_string(dir.join("state.txt")).unwrap(),
-                "v4\n"
-            );
+            assert_eq!(std::fs::read_to_string(dir.join("state.txt")).unwrap(), "v4\n");
             turn(&harness, &mut ws, &sid, 5, None).await;
             let requests = harness.provider.take_requests();
             let prefix = serde_json::to_string(&requests.last().unwrap().messages).unwrap();
             assert!(
-                prefix.contains("system_squash")
-                    && prefix.contains("state.txt")
-                    && prefix.contains("v4"),
+                prefix.contains("system_squash") && prefix.contains("state.txt") && prefix.contains("v4"),
                 "{prefix}"
             );
             assert!(prefix.contains("Write the requested snapshot for the rewind contract test"));
@@ -1579,17 +1389,14 @@ async fn frame(ws: &mut WsConn) -> Value {
     }
 }
 fn durable(notes: &[Value]) -> Vec<Value> {
-    notes
-        .iter()
-        .filter(|f| f["method"] == "event")
-        .map(|f| f["params"].clone())
-        .collect()
+    notes.iter().filter(|f| f["method"] == "event").map(|f| f["params"].clone()).collect()
 }
 fn gseq(e: &Value) -> u64 {
     e["gseq"].as_str().unwrap().parse().unwrap()
 }
 async fn subscribe(ws: &mut WsConn, sid: &str, cursor: Option<Value>) -> (Value, Vec<Value>) {
-    let mut p = json!({"session_ids":[sid],"include_global":false,"mode":if cursor.is_some(){"resume"}else{"baseline"}});
+    let mut p =
+        json!({"session_ids":[sid],"include_global":false,"mode":if cursor.is_some(){"resume"}else{"baseline"}});
     if let Some(c) = cursor {
         p["cursor"] = c;
     }
@@ -1598,11 +1405,7 @@ async fn subscribe(ws: &mut WsConn, sid: &str, cursor: Option<Value>) -> (Value,
     while !notes.iter().any(|n| n["method"] == "subscription.synced") {
         notes.push(frame(ws).await);
     }
-    let synced = notes
-        .iter()
-        .find(|n| n["method"] == "subscription.synced")
-        .unwrap()["params"]
-        .clone();
+    let synced = notes.iter().find(|n| n["method"] == "subscription.synced").unwrap()["params"].clone();
     (
         json!({"subscription_key":synced["subscription_key"],"log_epoch":synced["log_epoch"],"gseq":synced["gseq"]}),
         durable(&notes),
@@ -1632,19 +1435,12 @@ async fn reconnect_turn(
     while !sent.iter().any(|e| e["type"] == "run.started") {
         sent.extend(durable(&[frame(&mut sender).await]));
     }
-    assert!(
-        !sent.iter().any(|e| e["type"] == "run.finished"),
-        "must disconnect during the turn"
-    );
+    assert!(!sent.iter().any(|e| e["type"] == "run.finished"), "must disconnect during the turn");
     // 不发正常 close，直接丢弃传输，模拟断网。/ Drop transport without close to simulate an abrupt network loss.
     drop(sender);
     let mut sender = reconnect.await;
-    let (running_retry, retry_notes) =
-        rpc_call(&mut sender, "retry-running", "turn.send", params.clone()).await;
-    assert_eq!(
-        running_retry["result"], accepted["result"],
-        "retry after reconnect must retain the active run"
-    );
+    let (running_retry, retry_notes) = rpc_call(&mut sender, "retry-running", "turn.send", params.clone()).await;
+    assert_eq!(running_retry["result"], accepted["result"], "retry after reconnect must retain the active run");
     assert!(durable(&retry_notes).is_empty());
     let mut online = Vec::new();
     finish(observer, &mut online).await;
@@ -1659,37 +1455,17 @@ async fn reconnect_turn(
     sent.extend(replayed);
     assert_eq!(sent, online, "both durable streams must match exactly");
     let ids: Vec<_> = sent.iter().map(gseq).collect();
-    assert!(
-        ids.windows(2).all(|w| w[0] < w[1]),
-        "duplicate or reordered gseq: {ids:?}"
-    );
+    assert!(ids.windows(2).all(|w| w[0] < w[1]), "duplicate or reordered gseq: {ids:?}");
     assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), ids.len());
-    assert_eq!(
-        sent.iter().filter(|e| e["type"] == "run.started").count(),
-        1
-    );
-    assert_eq!(
-        sent.iter().filter(|e| e["type"] == "run.finished").count(),
-        1
-    );
+    assert_eq!(sent.iter().filter(|e| e["type"] == "run.started").count(), 1);
+    assert_eq!(sent.iter().filter(|e| e["type"] == "run.finished").count(), 1);
     assert!(!sent.iter().any(|e| e["type"] == "run.failed"), "{sent:?}");
     let (retry, retry_notes) = rpc_call(&mut sender, "retry", "turn.send", params).await;
-    assert_eq!(
-        retry["result"], accepted["result"],
-        "same command must return original acceptance"
-    );
-    assert!(
-        durable(&retry_notes).is_empty(),
-        "replay emitted durable events"
-    );
+    assert_eq!(retry["result"], accepted["result"], "same command must return original acceptance");
+    assert!(durable(&retry_notes).is_empty(), "replay emitted durable events");
     // 同一连接查询充当顺序屏障；事件计数和最终状态必须不变。/ Query on the same socket is an ordering barrier; replay cannot change state.
-    let (history, notes) = rpc_call(
-        &mut sender,
-        "history",
-        "session.events",
-        json!({"session_id":sid,"after_seq":"0","limit":500}),
-    )
-    .await;
+    let (history, notes) =
+        rpc_call(&mut sender, "history", "session.events", json!({"session_id":sid,"after_seq":"0","limit":500})).await;
     assert!(history["error"].is_null(), "{history}");
     assert!(durable(&notes).is_empty());
     let records = history["result"]["events"].as_array().unwrap();
@@ -1704,27 +1480,16 @@ async fn reconnect_turn(
         }
     }
     let persisted: Vec<_> = records.iter().filter(|e| gseq(e) > baseline_gseq).collect();
-    assert_eq!(
-        sent.len(),
-        persisted.len(),
-        "neither client may lose a persisted event"
-    );
+    assert_eq!(sent.len(), persisted.len(), "neither client may lose a persisted event");
     for (observed, stored) in sent.iter().zip(persisted) {
         assert_persisted(observed, stored);
     }
-    assert_eq!(
-        records
-            .iter()
-            .filter(|e| e["type"] == "run.started")
-            .count(),
-        1,
-        "persistent run count"
-    );
+    assert_eq!(records.iter().filter(|e| e["type"] == "run.started").count(), 1, "persistent run count");
     println!(
         "[W16b {label}] sender={} observer={} persisted={} gseq={}..={} resumed_events={} replay_command=unchanged",
         sent.len(),
         online.len(),
-        records.iter().filter(|e|gseq(e)>baseline_gseq).count(),
+        records.iter().filter(|e| gseq(e) > baseline_gseq).count(),
         ids.first().unwrap(),
         ids.last().unwrap(),
         replay_count
@@ -1740,14 +1505,8 @@ fn desktop_phone_simultaneous_subscriptions_and_exactly_once_replay() {
         std::fs::create_dir(&workspace).unwrap();
         std::fs::write(workspace.as_path().join("marker.txt"), "offline-marker").unwrap();
         let cookie = h.pair_web("desktop-phone");
-        let (mut desktop, sid) = init_and_sub(
-            &h,
-            &cookie,
-            "dual",
-            workspace.as_path().to_str().unwrap(),
-            "vanilla_classic",
-        )
-        .await;
+        let (mut desktop, sid) =
+            init_and_sub(&h, &cookie, "dual", workspace.as_path().to_str().unwrap(), "vanilla_classic").await;
         // init_and_sub 尚未排空同步屏障；此处排空后再开始回合。/ Drain the initial synchronization barrier before sending.
         while frame(&mut desktop).await["method"] != "subscription.synced" {}
         let mut phone = h.connect_ws(&cookie).await;
@@ -1760,10 +1519,7 @@ fn desktop_phone_simultaneous_subscriptions_and_exactly_once_replay() {
                     name: "read".into(),
                     input: json!({"path":"marker.txt"}),
                 },
-                ModelEvent::Finished {
-                    finish_reason: "tool_calls".into(),
-                    native_finish_reason: None,
-                },
+                ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None },
             ],
             Duration::from_millis(75),
         );
@@ -1774,18 +1530,8 @@ fn desktop_phone_simultaneous_subscriptions_and_exactly_once_replay() {
             ws
         };
         let events = reconnect_turn(phone, &mut desktop, &sid, cursor, reconnect, "offline").await;
-        assert_eq!(
-            h.provider.take_requests().len(),
-            2,
-            "one tool request plus final response, no duplicated turn"
-        );
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| e["type"] == "tool.state" && e["data"]["state"] == "completed")
-                .count(),
-            1
-        );
+        assert_eq!(h.provider.take_requests().len(), 2, "one tool request plus final response, no duplicated turn");
+        assert_eq!(events.iter().filter(|e| e["type"] == "tool.state" && e["data"]["state"] == "completed").count(), 1);
     });
 }
 
@@ -1800,10 +1546,7 @@ impl Drop for ServeGuard {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
-            assert!(
-                status.is_ok_and(|s| s.success()),
-                "could not clean serve process tree"
-            );
+            assert!(status.is_ok_and(|s| s.success()), "could not clean serve process tree");
         }
         #[cfg(not(windows))]
         {
@@ -1811,34 +1554,20 @@ impl Drop for ServeGuard {
         }
         let _ = self.0.wait();
         // 强杀不会运行桥接析构，只删除本测试会话的 agent。/ Forced termination skips bridge destructors; remove only this test session agent.
-        if let (Some(sid), Some(dir)) = (
-            self.1.as_deref(),
-            harness_providers::agy_bridge::default_agents_dir(),
-        ) {
-            harness_providers::agy_bridge::remove_session_agent(&dir, sid)
-                .expect("remove test AGY agent");
+        if let (Some(sid), Some(dir)) = (self.1.as_deref(), harness_providers::agy_bridge::default_agents_dir()) {
+            harness_providers::agy_bridge::remove_session_agent(&dir, sid).expect("remove test AGY agent");
         }
     }
 }
-async fn external_ws(
-    ip: Ipv4Addr,
-    port: u16,
-    cookie: Option<&str>,
-    bearer: Option<&str>,
-) -> WsConn {
-    let mut req = format!("ws://{ip}:{port}/rpc")
-        .into_client_request()
-        .unwrap();
-    req.headers_mut()
-        .insert("sec-websocket-protocol", "harness.rpc.v1".parse().unwrap());
+async fn external_ws(ip: Ipv4Addr, port: u16, cookie: Option<&str>, bearer: Option<&str>) -> WsConn {
+    let mut req = format!("ws://{ip}:{port}/rpc").into_client_request().unwrap();
+    req.headers_mut().insert("sec-websocket-protocol", "harness.rpc.v1".parse().unwrap());
     if let Some(c) = cookie {
-        req.headers_mut()
-            .insert("origin", format!("http://{ip}:{port}").parse().unwrap());
+        req.headers_mut().insert("origin", format!("http://{ip}:{port}").parse().unwrap());
         req.headers_mut().insert("cookie", c.parse().unwrap());
     }
     if let Some(b) = bearer {
-        req.headers_mut()
-            .insert("authorization", format!("Bearer {b}").parse().unwrap());
+        req.headers_mut().insert("authorization", format!("Bearer {b}").parse().unwrap());
     }
     let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
     initialize_client(&mut ws, "personal-live").await;
@@ -1854,10 +1583,7 @@ fn refuse_existing_agy_agents(dir: &std::path::Path) -> Result<(), String> {
         if entry.file_name().to_string_lossy().starts_with("harness-")
             && entry.file_type().map_err(|e| e.to_string())?.is_dir()
         {
-            return Err(format!(
-                "live acceptance requires no existing Harness AGY agents: {}",
-                entry.path().display()
-            ));
+            return Err(format!("live acceptance requires no existing Harness AGY agents: {}", entry.path().display()));
         }
     }
     Ok(())
@@ -1876,19 +1602,11 @@ fn live_preflight_preserves_foreign_agy_agents_and_refuses_startup() {
 
 async fn live_backend(kind: &str, model: &str) {
     if let Some(dir) = harness_providers::agy_bridge::default_agents_dir() {
-        refuse_existing_agy_agents(&dir)
-            .expect("stop existing Harness sessions before live acceptance");
+        refuse_existing_agy_agents(&dir).expect("stop existing Harness sessions before live acceptance");
     }
-    assert_eq!(
-        std::env::var("HARNESS_W16B_LIVE").as_deref(),
-        Ok("1"),
-        "set HARNESS_W16B_LIVE=1 to spend live quota"
-    );
+    assert_eq!(std::env::var("HARNESS_W16B_LIVE").as_deref(), Ok("1"), "set HARNESS_W16B_LIVE=1 to spend live quota");
     use harness_cli::config::{AppConfig, ProviderConfig};
-    let root = tempfile::Builder::new()
-        .prefix("harness-w16b-")
-        .tempdir()
-        .unwrap();
+    let root = tempfile::Builder::new().prefix("harness-w16b-").tempdir().unwrap();
     let workspace = root.path().join("workspace");
     std::fs::create_dir(&workspace).unwrap();
     let marker = format!("W16b-{}-{}", std::process::id(), now_ms());
@@ -1902,19 +1620,11 @@ async fn live_backend(kind: &str, model: &str) {
         } else {
             format!("cli://{kind}")
         },
-        api_key_env: if kind == "responses" {
-            "HARNESS_W16B_API_KEY".into()
-        } else {
-            String::new()
-        },
-        models: vec![model.into()], ..Default::default()
+        api_key_env: if kind == "responses" { "HARNESS_W16B_API_KEY".into() } else { String::new() },
+        models: vec![model.into()],
+        ..Default::default()
     }];
-    for t in [
-        &mut cfg.tiers.low,
-        &mut cfg.tiers.med,
-        &mut cfg.tiers.high,
-        &mut cfg.tiers.xhigh,
-    ] {
+    for t in [&mut cfg.tiers.low, &mut cfg.tiers.med, &mut cfg.tiers.high, &mut cfg.tiers.xhigh] {
         t.primary.provider_id = "live".into();
         t.primary.model_id = model.into();
         t.primary.default_thinking = ThinkingLevel::Off;
@@ -1922,23 +1632,12 @@ async fn live_backend(kind: &str, model: &str) {
     }
     let config = root.path().join("config.json");
     std::fs::write(&config, serde_json::to_vec(&cfg).unwrap()).unwrap();
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let ip = harness_server::lan::primary_lan_address().expect("private LAN IPv4 required");
     let auth = root.path().join("auth");
     let mut guard = ServeGuard(
         harness_process::command(env!("CARGO_BIN_EXE_harness"))
-            .args([
-                "serve",
-                "--no-open",
-                "--port",
-                &port.to_string(),
-                "--lan-address",
-                &ip.to_string(),
-            ])
+            .args(["serve", "--no-open", "--port", &port.to_string(), "--lan-address", &ip.to_string()])
             .arg("--config")
             .arg(&config)
             .arg("--auth-dir")
@@ -1964,9 +1663,7 @@ async fn live_backend(kind: &str, model: &str) {
     let code = pair["result"]["code"].as_str().unwrap();
     let body = json!({"code_or_token":code,"label":"w16b-phone","client_kind":"web"}).to_string();
     let mut stream = TcpStream::connect((ip, port)).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     write!(stream,"POST /auth/pair/consume HTTP/1.1\r\nHost: {ip}:{port}\r\nOrigin: http://{ip}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
@@ -1975,8 +1672,7 @@ async fn live_backend(kind: &str, model: &str) {
         .lines()
         .find_map(|l| {
             let (k, v) = l.split_once(':')?;
-            k.eq_ignore_ascii_case("set-cookie")
-                .then(|| v.trim().split(';').next().unwrap().to_owned())
+            k.eq_ignore_ascii_case("set-cookie").then(|| v.trim().split(';').next().unwrap().to_owned())
         })
         .unwrap();
     let mut phone = external_ws(ip, port, Some(&cookie), None).await;
@@ -1998,70 +1694,35 @@ async fn live_backend(kind: &str, model: &str) {
     let (phone_cursor, _) = subscribe(&mut phone, sid, None).await;
     let events = if kind == "responses" {
         let reconnect = external_ws(Ipv4Addr::LOCALHOST, port, None, Some(master.trim()));
-        let events = reconnect_turn(
-            desktop,
-            &mut phone,
-            sid,
-            desktop_cursor,
-            reconnect,
-            "responses-desktop",
-        )
-        .await;
+        let events = reconnect_turn(desktop, &mut phone, sid, desktop_cursor, reconnect, "responses-desktop").await;
         drop(phone);
         events
     } else {
         let reconnect = external_ws(ip, port, Some(&cookie), None);
-        let events = reconnect_turn(
-            phone,
-            &mut desktop,
-            sid,
-            phone_cursor,
-            reconnect,
-            &format!("{kind}-phone"),
-        )
-        .await;
+        let events = reconnect_turn(phone, &mut desktop, sid, phone_cursor, reconnect, &format!("{kind}-phone")).await;
         drop(desktop);
         events
     };
     let serialized = serde_json::to_string(&events).unwrap();
-    assert!(
-        serialized.contains(&marker),
-        "tool must read the random marker: {serialized}"
-    );
-    let tools: Vec<_> = events
-        .iter()
-        .filter(|e| e["type"].as_str().is_some_and(|s| s.starts_with("tool.")))
-        .collect();
+    assert!(serialized.contains(&marker), "tool must read the random marker: {serialized}");
+    let tools: Vec<_> = events.iter().filter(|e| e["type"].as_str().is_some_and(|s| s.starts_with("tool."))).collect();
     assert_eq!(
-        tools
-            .iter()
-            .filter(|e| e["data"]["state"] == "completed")
-            .count(),
+        tools.iter().filter(|e| e["data"]["state"] == "completed").count(),
         1,
         "exactly one real tool completion required"
     );
-    assert!(
-        tools.iter().all(|e| e["data"]["error"].is_null()),
-        "tool must succeed"
-    );
+    assert!(tools.iter().all(|e| e["data"]["error"].is_null()), "tool must succeed");
     println!(
         "[W16b live] backend={kind} model={model} marker={marker} tools={}",
         serde_json::to_string(&tools).unwrap()
     );
-    let messages: Vec<_> = events
-        .iter()
-        .filter(|e| e["type"] == "message.finalized")
-        .collect();
+    let messages: Vec<_> = events.iter().filter(|e| e["type"] == "message.finalized").collect();
     let answers: Vec<_> = messages
         .iter()
         .filter(|e| e["data"]["role"] == "assistant")
         .map(|e| e["data"]["text"].as_str().unwrap_or("").trim())
         .collect();
-    assert_eq!(
-        answers.last().copied(),
-        Some(marker.as_str()),
-        "assistant must return the tool result"
-    );
+    assert_eq!(answers.last().copied(), Some(marker.as_str()), "assistant must return the tool result");
     println!(
         "[W16b evidence] backend={kind} model={model} answer={marker} tools={}",
         tools
@@ -2075,10 +1736,7 @@ async fn live_backend(kind: &str, model: &str) {
             .collect::<Vec<_>>()
             .join(",")
     );
-    println!(
-        "[W16b live] results={}",
-        serde_json::to_string(&messages).unwrap()
-    );
+    println!("[W16b live] results={}", serde_json::to_string(&messages).unwrap());
     drop(guard);
     root.close().expect("remove live temporary directory");
 }

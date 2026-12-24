@@ -12,24 +12,12 @@ pub struct TokenPrices {
 }
 impl TokenPrices {
     pub fn from_io(input: f64, output: f64) -> Self {
-        Self {
-            input,
-            output,
-            cache_read: input * 0.1,
-            cache_write_5m: input * 1.25,
-            cache_write_1h: input * 2.0,
-        }
+        Self { input, output, cache_read: input * 0.1, cache_write_5m: input * 1.25, cache_write_1h: input * 2.0 }
     }
     pub fn valid(&self) -> bool {
-        [
-            self.input,
-            self.output,
-            self.cache_read,
-            self.cache_write_5m,
-            self.cache_write_1h,
-        ]
-        .iter()
-        .all(|v| v.is_finite() && *v >= 0.0)
+        [self.input, self.output, self.cache_read, self.cache_write_5m, self.cache_write_1h]
+            .iter()
+            .all(|v| v.is_finite() && *v >= 0.0)
     }
     fn investigation(&self) -> f64 {
         (6500.0 * self.cache_write_1h + 1000.0 * self.output) / 1e6
@@ -47,12 +35,7 @@ pub struct NetEstimate {
     pub injection_usd: Option<f64>,
     pub net_usd: Option<f64>,
 }
-pub fn estimate(
-    prices: &BTreeMap<String, TokenPrices>,
-    main: &str,
-    child: &str,
-    probability: f64,
-) -> NetEstimate {
+pub fn estimate(prices: &BTreeMap<String, TokenPrices>, main: &str, child: &str, probability: f64) -> NetEstimate {
     let unknown = || NetEstimate {
         allowed: false,
         reason: "unknown_price",

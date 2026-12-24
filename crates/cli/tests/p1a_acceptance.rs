@@ -112,46 +112,31 @@ impl FakeRecordedProvider {
     }
 
     fn push_text_script(&self, chunks: &[&str]) {
-        let mut events: Vec<ModelEvent> = chunks
-            .iter()
-            .map(|c| ModelEvent::TextDelta {
-                text: (*c).to_owned(),
-            })
-            .collect();
+        let mut events: Vec<ModelEvent> =
+            chunks.iter().map(|c| ModelEvent::TextDelta { text: (*c).to_owned() }).collect();
         events.push(Self::usage_event());
         events.push(ModelEvent::Finished {
             finish_reason: "stop".to_owned(),
             native_finish_reason: Some("end_turn".to_owned()),
         });
-        self.scripts.lock().expect("scripts").push_back(RecordedScript {
-            chunks: events,
-            delay_per_chunk: Duration::from_millis(45),
-        });
+        self.scripts
+            .lock()
+            .expect("scripts")
+            .push_back(RecordedScript { chunks: events, delay_per_chunk: Duration::from_millis(45) });
     }
 
     fn push_events_script(&self, events: Vec<ModelEvent>, delay_per_chunk: Duration) {
-        self.scripts.lock().expect("scripts").push_back(RecordedScript {
-            chunks: events,
-            delay_per_chunk,
-        });
+        self.scripts.lock().expect("scripts").push_back(RecordedScript { chunks: events, delay_per_chunk });
     }
 
     fn push_prefetch_script(&self, json_reply: &str) {
-        self.prefetch_scripts
-            .lock()
-            .expect("prefetch_scripts")
-            .push_back(RecordedScript {
-                chunks: vec![
-                    ModelEvent::TextDelta {
-                        text: json_reply.to_owned(),
-                    },
-                    ModelEvent::Finished {
-                        finish_reason: "stop".to_owned(),
-                        native_finish_reason: None,
-                    },
-                ],
-                delay_per_chunk: Duration::from_millis(5),
-            });
+        self.prefetch_scripts.lock().expect("prefetch_scripts").push_back(RecordedScript {
+            chunks: vec![
+                ModelEvent::TextDelta { text: json_reply.to_owned() },
+                ModelEvent::Finished { finish_reason: "stop".to_owned(), native_finish_reason: None },
+            ],
+            delay_per_chunk: Duration::from_millis(5),
+        });
     }
 
     fn take_requests(&self) -> Vec<PreparedRequest> {
@@ -161,17 +146,17 @@ impl FakeRecordedProvider {
 
 impl RequestProvider for FakeRecordedProvider {
     fn capabilities(&self) -> RequestCapabilities {
-        RequestCapabilities { rewind_available: true, squash_strategy: harness_types::SquashStrategy::NativeArrayRewind, ..RequestCapabilities::default() }
+        RequestCapabilities {
+            rewind_available: true,
+            squash_strategy: harness_types::SquashStrategy::NativeArrayRewind,
+            ..RequestCapabilities::default()
+        }
     }
 
     fn prepare(&self, request: PreparedRequest) -> Result<WireRequest, ProviderError> {
-        self.recorded_requests
-            .lock()
-            .expect("requests")
-            .push(request.clone());
-        let mut payload = serde_json::to_value(&request).map_err(|e| ProviderError::Protocol {
-            message: e.to_string(),
-        })?;
+        self.recorded_requests.lock().expect("requests").push(request.clone());
+        let mut payload =
+            serde_json::to_value(&request).map_err(|e| ProviderError::Protocol { message: e.to_string() })?;
         payload["tools"] = request.tools_schema["tools"].clone();
         Ok(WireRequest {
             request_key: format!("{}:{}", request.run_id.as_str(), request.step_id.as_str()),
@@ -182,47 +167,25 @@ impl RequestProvider for FakeRecordedProvider {
         })
     }
 
-    fn start(
-        &self,
-        request: WireRequest,
-        _cancel: CancellationToken,
-    ) -> BoxFuture<Result<ModelStream, ProviderError>> {
+    fn start(&self, request: WireRequest, _cancel: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
         let is_prefetch = request.request_key.starts_with("prefetch:");
         let script = if is_prefetch {
-            Some(
-                self.prefetch_scripts
-                    .lock()
-                    .expect("prefetch_scripts")
-                    .pop_front()
-                    .unwrap_or(RecordedScript {
-                        chunks: vec![
-                            ModelEvent::TextDelta {
-                                text: r#"{"action":"pass"}"#.to_owned(),
-                            },
-                            ModelEvent::Finished {
-                                finish_reason: "stop".to_owned(),
-                                native_finish_reason: None,
-                            },
-                        ],
-                        delay_per_chunk: Duration::from_millis(5),
-                    }),
-            )
+            Some(self.prefetch_scripts.lock().expect("prefetch_scripts").pop_front().unwrap_or(RecordedScript {
+                chunks: vec![
+                    ModelEvent::TextDelta { text: r#"{"action":"pass"}"#.to_owned() },
+                    ModelEvent::Finished { finish_reason: "stop".to_owned(), native_finish_reason: None },
+                ],
+                delay_per_chunk: Duration::from_millis(5),
+            }))
         } else {
             self.scripts.lock().expect("scripts").pop_front()
         };
         Box::pin(async move {
             let mut s = script.unwrap_or(RecordedScript {
                 chunks: vec![
-                    ModelEvent::TextDelta {
-                        text: "default-part1 ".to_owned(),
-                    },
-                    ModelEvent::TextDelta {
-                        text: "default-part2".to_owned(),
-                    },
-                    ModelEvent::Finished {
-                        finish_reason: "stop".to_owned(),
-                        native_finish_reason: None,
-                    },
+                    ModelEvent::TextDelta { text: "default-part1 ".to_owned() },
+                    ModelEvent::TextDelta { text: "default-part2".to_owned() },
+                    ModelEvent::Finished { finish_reason: "stop".to_owned(), native_finish_reason: None },
                 ],
                 delay_per_chunk: Duration::from_millis(40),
             });
@@ -230,7 +193,9 @@ impl RequestProvider for FakeRecordedProvider {
             for event in &mut s.chunks {
                 if let ModelEvent::ToolCall { name, .. } = event {
                     let advertised = request.payload["tools"].as_array().expect("request tools");
-                    let selected = advertised.iter().find(|t| t["name"].as_str() == Some(name.as_str()))
+                    let selected = advertised
+                        .iter()
+                        .find(|t| t["name"].as_str() == Some(name.as_str()))
                         .unwrap_or_else(|| panic!("fake model attempted unadvertised tool {name}"));
                     *name = selected["name"].as_str().unwrap().to_owned();
                 }
@@ -295,11 +260,7 @@ impl TestHarness {
     async fn start_at(root: &std::path::Path, web_dist: Option<std::path::PathBuf>) -> Self {
         let auth_dir = root.join("auth");
         let data_dir = root.join("data");
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let host = format!("127.0.0.1:{port}");
         let origin = format!("http://127.0.0.1:{port}");
 
@@ -312,12 +273,7 @@ impl TestHarness {
             id: "fake".to_owned(),
             kind: "anthropic".to_owned(),
             base_url: "http://127.0.0.1:0".to_owned(),
-            models: vec![
-                "model-low".to_owned(),
-                "model-a".to_owned(),
-                "model-b".to_owned(),
-                "model-xhigh".to_owned(),
-            ],
+            models: vec!["model-low".to_owned(), "model-a".to_owned(), "model-b".to_owned(), "model-xhigh".to_owned()],
             has_key: true,
             provider: Some(Arc::clone(&provider) as Arc<dyn RequestProvider>),
         });
@@ -361,9 +317,7 @@ impl TestHarness {
             },
         ];
 
-        let runtime = Arc::new(
-            RuntimeService::new(store, server.dispatcher.clone(), registry, bindings).unwrap(),
-        );
+        let runtime = Arc::new(RuntimeService::new(store, server.dispatcher.clone(), registry, bindings).unwrap());
         server = server.with_runtime(Arc::clone(&runtime));
         if let Some(dist) = web_dist {
             server = server.with_web_dist(dist);
@@ -404,12 +358,8 @@ impl TestHarness {
 
     fn http_raw(&self, method: &str, path: &str, origin: Option<&str>, body: Option<&str>) -> String {
         let mut stream = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, self.port)).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let origin_hdr = origin
-            .map(|o| format!("Origin: {o}\r\n"))
-            .unwrap_or_default();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let origin_hdr = origin.map(|o| format!("Origin: {o}\r\n")).unwrap_or_default();
         let req = match body {
             Some(b) => format!(
                 "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{origin_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
@@ -454,12 +404,10 @@ impl TestHarness {
         let origin = format!("http://127.0.0.1:{}", self.port);
         let url = format!("ws://127.0.0.1:{}/rpc", self.port);
         let mut req = url.into_client_request().unwrap();
-        req.headers_mut()
-            .insert("host", format!("127.0.0.1:{}", self.port).parse().unwrap());
+        req.headers_mut().insert("host", format!("127.0.0.1:{}", self.port).parse().unwrap());
         req.headers_mut().insert("origin", origin.parse().unwrap());
         req.headers_mut().insert("cookie", cookie.parse().unwrap());
-        req.headers_mut()
-            .insert("sec-websocket-protocol", "harness.rpc.v1".parse().unwrap());
+        req.headers_mut().insert("sec-websocket-protocol", "harness.rpc.v1".parse().unwrap());
         let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
         ws
     }
@@ -499,12 +447,7 @@ fn cmd_envelope(id: &str) -> Value {
     })
 }
 
-async fn run_full_chain_for_preset(
-    harness: &TestHarness,
-    token: &str,
-    preset: &str,
-    expected_prefetch_action: &str,
-) {
+async fn run_full_chain_for_preset(harness: &TestHarness, token: &str, preset: &str, expected_prefetch_action: &str) {
     let mut ws = harness.connect_ws(token).await;
 
     // 1. initialize，核对 capabilities.methods
@@ -520,9 +463,7 @@ async fn run_full_chain_for_preset(
     )
     .await;
     assert!(init_resp["error"].is_null(), "init failed: {init_resp}");
-    let methods = init_resp["result"]["capabilities"]["methods"]
-        .as_array()
-        .expect("methods array");
+    let methods = init_resp["result"]["capabilities"]["methods"].as_array().expect("methods array");
     for required in [
         "session.create",
         "session.list",
@@ -536,15 +477,9 @@ async fn run_full_chain_for_preset(
         "features.set",
         "event.subscribe",
     ] {
-        assert!(
-            methods.iter().any(|m| m.as_str() == Some(required)),
-            "missing capability {required}"
-        );
+        assert!(methods.iter().any(|m| m.as_str() == Some(required)), "missing capability {required}");
     }
-    let log_epoch = init_resp["result"]["log_epoch"]
-        .as_str()
-        .expect("log_epoch")
-        .to_owned();
+    let log_epoch = init_resp["result"]["log_epoch"].as_str().expect("log_epoch").to_owned();
 
     // 2. 切换特性预设（节省上下文 vs 原生经典模式）
     let (fset_resp, _) = rpc_call(
@@ -560,13 +495,7 @@ async fn run_full_chain_for_preset(
     .await;
     assert!(fset_resp["error"].is_null(), "features.set failed: {fset_resp}");
 
-    let (fget_resp, _) = rpc_call(
-        &mut ws,
-        "fget-1",
-        "features.get",
-        json!({"scope": "machine"}),
-    )
-    .await;
+    let (fget_resp, _) = rpc_call(&mut ws, "fget-1", "features.get", json!({"scope": "machine"})).await;
     assert_eq!(fget_resp["result"]["active_preset"], json!(preset));
 
     // 3. session.create + session.list
@@ -584,17 +513,10 @@ async fn run_full_chain_for_preset(
     )
     .await;
     assert!(create_resp["error"].is_null(), "session.create failed: {create_resp}");
-    let session_id = create_resp["result"]["session_id"]
-        .as_str()
-        .expect("session_id")
-        .to_owned();
+    let session_id = create_resp["result"]["session_id"].as_str().expect("session_id").to_owned();
 
     let (list_resp, _) = rpc_call(&mut ws, "sl-1", "session.list", json!({})).await;
-    assert!(list_resp["result"]["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|s| s["session_id"] == session_id));
+    assert!(list_resp["result"]["items"].as_array().unwrap().iter().any(|s| s["session_id"] == session_id));
 
     // 4. event.subscribe (baseline)
     let (sub_resp, _) = rpc_call(
@@ -609,15 +531,10 @@ async fn run_full_chain_for_preset(
     )
     .await;
     assert!(sub_resp["error"].is_null(), "subscribe failed: {sub_resp}");
-    let sub_key = sub_resp["result"]["subscription_key"]
-        .as_str()
-        .expect("subscription_key")
-        .to_owned();
+    let sub_key = sub_resp["result"]["subscription_key"].as_str().expect("subscription_key").to_owned();
 
     // 5. turn.send，接收流式 live.block 与 message.finalized
-    harness
-        .provider
-        .push_text_script(&["hello ", "streaming ", "world!"]);
+    harness.provider.push_text_script(&["hello ", "streaming ", "world!"]);
     let (turn_resp, mut pre_notifs) = rpc_call(
         &mut ws,
         "turn-1",
@@ -658,20 +575,15 @@ async fn run_full_chain_for_preset(
                 }
             }
             Some("event") => {
-                if let Some(g) = item["params"]["gseq"].as_str().and_then(|s| s.parse::<u64>().ok())
-                {
+                if let Some(g) = item["params"]["gseq"].as_str().and_then(|s| s.parse::<u64>().ok()) {
                     last_gseq = last_gseq.max(g);
                 }
                 match item["params"]["type"].as_str() {
                     Some("prefetch.completed") => {
-                        prefetch_action = item["params"]["data"]["action"]
-                            .as_str()
-                            .map(str::to_owned);
+                        prefetch_action = item["params"]["data"]["action"].as_str().map(str::to_owned);
                     }
                     Some("message.finalized") if item["params"]["data"]["role"] == "assistant" => {
-                        finalized_text = item["params"]["data"]["text"]
-                            .as_str()
-                            .map(str::to_owned);
+                        finalized_text = item["params"]["data"]["text"].as_str().map(str::to_owned);
                         break;
                     }
                     _ => {}
@@ -681,28 +593,19 @@ async fn run_full_chain_for_preset(
         }
     }
 
-    assert!(
-        !live_texts.is_empty(),
-        "[{preset}] expected streaming live.block notifications, got none"
-    );
+    assert!(!live_texts.is_empty(), "[{preset}] expected streaming live.block notifications, got none");
     assert_eq!(
         finalized_text.as_deref(),
         Some("hello streaming world!"),
         "[{preset}] expected finalized assistant text"
     );
-    assert_eq!(
-        prefetch_action.as_deref(),
-        Some(expected_prefetch_action),
-        "[{preset}] unexpected prefetch action"
-    );
+    assert_eq!(prefetch_action.as_deref(), Some(expected_prefetch_action), "[{preset}] unexpected prefetch action");
     assert!(last_gseq > 0, "[{preset}] expected non-zero gseq");
 
     // 6. 断线 -> 离线期间产生新回合 -> resume 补发零丢失零重复
     drop(ws);
 
-    harness
-        .provider
-        .push_text_script(&["missed ", "while ", "offline"]);
+    harness.provider.push_text_script(&["missed ", "while ", "offline"]);
     let mut ws2 = harness.connect_ws(token).await;
     let _ = rpc_call(
         &mut ws2,
@@ -742,14 +645,13 @@ async fn run_full_chain_for_preset(
     assert!(turn2["error"].is_null());
     // 等 ws2 确认第二回合已落库完成 / Wait for turn 2 to finalize on ws2.
     loop {
-        let msg = tokio::time::timeout(Duration::from_secs(5), ws2.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws2.next()).await.unwrap().unwrap().unwrap();
         let Message::Text(t) = msg else { continue };
         let v: Value = serde_json::from_str(&t).unwrap();
-        if v["method"] == "event" && v["params"]["type"] == "message.finalized" && v["params"]["data"]["role"] == "assistant" {
+        if v["method"] == "event"
+            && v["params"]["type"] == "message.finalized"
+            && v["params"]["data"]["role"] == "assistant"
+        {
             break;
         }
     }
@@ -790,8 +692,7 @@ async fn run_full_chain_for_preset(
     let mut resumed_finalized = None;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while tokio::time::Instant::now() < deadline {
-        let Ok(Some(Ok(Message::Text(t)))) =
-            tokio::time::timeout(Duration::from_millis(250), ws_resumed.next()).await
+        let Ok(Some(Ok(Message::Text(t)))) = tokio::time::timeout(Duration::from_millis(250), ws_resumed.next()).await
         else {
             if resumed_finalized.is_some() {
                 break;
@@ -801,10 +702,7 @@ async fn run_full_chain_for_preset(
         let v: Value = serde_json::from_str(&t).unwrap();
         if v["method"] == "event" {
             let g: u64 = v["params"]["gseq"].as_str().unwrap().parse().unwrap();
-            assert!(
-                g > last_gseq,
-                "[{preset}] duplicate event gseq={g} <= cursor={last_gseq}"
-            );
+            assert!(g > last_gseq, "[{preset}] duplicate event gseq={g} <= cursor={last_gseq}");
             resumed_gseqs.push(g);
             if v["params"]["type"] == "message.finalized" {
                 resumed_finalized = v["params"]["data"]["text"].as_str().map(str::to_owned);
@@ -813,20 +711,26 @@ async fn run_full_chain_for_preset(
     }
     let unique: BTreeSet<u64> = resumed_gseqs.iter().copied().collect();
     assert_eq!(unique.len(), resumed_gseqs.len(), "[{preset}] duplicate gseqs in resume");
-    assert_eq!(
-        resumed_finalized.as_deref(),
-        Some("missed while offline"),
-        "[{preset}] resume missed finalized turn 2"
-    );
+    assert_eq!(resumed_finalized.as_deref(), Some("missed while offline"), "[{preset}] resume missed finalized turn 2");
 
     // 7. Search over the same authenticated socket after resume, without sending another turn.
-    let (found, _) = rpc_call(&mut ws_resumed, "find-1", "history.search",
-        json!({"session_id":session_id,"query":"while offline","limit":1})).await;
+    let (found, _) = rpc_call(
+        &mut ws_resumed,
+        "find-1",
+        "history.search",
+        json!({"session_id":session_id,"query":"while offline","limit":1}),
+    )
+    .await;
     let first = &found["result"]["hits"][0];
     assert_eq!(first["role"], "assistant", "{found}");
     assert_eq!(first["snippet"], "missed while offline");
-    let (older, _) = rpc_call(&mut ws_resumed, "find-2", "history.search",
-        json!({"session_id":session_id,"query":"while offline","cursor":found["result"]["next_cursor"]})).await;
+    let (older, _) = rpc_call(
+        &mut ws_resumed,
+        "find-2",
+        "history.search",
+        json!({"session_id":session_id,"query":"while offline","cursor":found["result"]["next_cursor"]}),
+    )
+    .await;
     let second = &older["result"]["hits"][0];
     assert_eq!(second["role"], "user", "{older}");
     assert_eq!(second["snippet"], "Turn while offline");
@@ -910,14 +814,13 @@ async fn p1a_end_to_end_dual_presets_resume_and_tier_rebind() {
     )
     .await;
     loop {
-        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap();
         let Message::Text(t) = msg else { continue };
         let v: Value = serde_json::from_str(&t).unwrap();
-        if v["method"] == "event" && v["params"]["type"] == "message.finalized" && v["params"]["data"]["role"] == "assistant" {
+        if v["method"] == "event"
+            && v["params"]["type"] == "message.finalized"
+            && v["params"]["data"]["role"] == "assistant"
+        {
             break;
         }
     }
@@ -958,14 +861,13 @@ async fn p1a_end_to_end_dual_presets_resume_and_tier_rebind() {
     )
     .await;
     loop {
-        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap();
         let Message::Text(t) = msg else { continue };
         let v: Value = serde_json::from_str(&t).unwrap();
-        if v["method"] == "event" && v["params"]["type"] == "message.finalized" && v["params"]["data"]["role"] == "assistant" {
+        if v["method"] == "event"
+            && v["params"]["type"] == "message.finalized"
+            && v["params"]["data"]["role"] == "assistant"
+        {
             break;
         }
     }
@@ -1075,10 +977,7 @@ async fn collect_until_finalized(ws: &mut WsConn, auto_reply_once: bool) -> (Vec
             Some("event") => {
                 let ev_type = v["params"]["type"].as_str().unwrap_or("");
                 if auto_reply_once && ev_type == "permission.requested" {
-                    let pid = v["params"]["data"]["permission_id"]
-                        .as_str()
-                        .unwrap()
-                        .to_owned();
+                    let pid = v["params"]["data"]["permission_id"].as_str().unwrap().to_owned();
                     perm_idx += 1;
                     let req = json!({
                         "jsonrpc": "2.0",
@@ -1125,19 +1024,14 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
                 name: "run_code".to_owned(),
                 input: json!({"code": "return 'NO_RATIONALE: ' + (await h.read('hello.txt')).content;"}),
             },
-            ModelEvent::Finished {
-                finish_reason: "tool_calls".to_owned(),
-                native_finish_reason: None,
-            },
+            ModelEvent::Finished { finish_reason: "tool_calls".to_owned(), native_finish_reason: None },
         ],
         Duration::from_millis(10),
     );
     // Step 1b: run_code with optional rationale -> real file read via h.read
     harness.provider.push_events_script(
         vec![
-            ModelEvent::TextDelta {
-                text: "checking file... ".to_owned(),
-            },
+            ModelEvent::TextDelta { text: "checking file... ".to_owned() },
             ModelEvent::ToolCall {
                 call_id: CallId::new("c_good_read"),
                 name: "run_code".to_owned(),
@@ -1146,10 +1040,7 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
                     "rationale": "Read workspace hello.txt via run_code h.read to verify contents"
                 }),
             },
-            ModelEvent::Finished {
-                finish_reason: "tool_calls".to_owned(),
-                native_finish_reason: None,
-            },
+            ModelEvent::Finished { finish_reason: "tool_calls".to_owned(), native_finish_reason: None },
         ],
         Duration::from_millis(10),
     );
@@ -1164,24 +1055,16 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
                     "rationale": "Create created.txt inside workspace via run_code h.write"
                 }),
             },
-            ModelEvent::Finished {
-                finish_reason: "tool_calls".to_owned(),
-                native_finish_reason: None,
-            },
+            ModelEvent::Finished { finish_reason: "tool_calls".to_owned(), native_finish_reason: None },
         ],
         Duration::from_millis(10),
     );
     // Step 1e: final response
     harness.provider.push_events_script(
         vec![
-            ModelEvent::TextDelta {
-                text: "all-tools-verified".to_owned(),
-            },
+            ModelEvent::TextDelta { text: "all-tools-verified".to_owned() },
             FakeRecordedProvider::usage_event(),
-            ModelEvent::Finished {
-                finish_reason: "stop".to_owned(),
-                native_finish_reason: None,
-            },
+            ModelEvent::Finished { finish_reason: "stop".to_owned(), native_finish_reason: None },
         ],
         Duration::from_millis(10),
     );
@@ -1212,7 +1095,11 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
         "expected preflight.checked on ultra_saver write"
     );
     assert!(!live.is_empty(), "expected live blocks in multi-step turn");
-    let fin_ev = events.iter().rev().find(|e|e["params"]["type"] == "message.finalized" && e["params"]["data"]["role"] == "assistant").unwrap();
+    let fin_ev = events
+        .iter()
+        .rev()
+        .find(|e| e["params"]["type"] == "message.finalized" && e["params"]["data"]["role"] == "assistant")
+        .unwrap();
     let fin_msg_id = fin_ev["params"]["data"]["message_id"].as_str().unwrap();
     let mut prev_rev = 0u64;
     for lb in &live {
@@ -1289,9 +1176,7 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
     assert!(res_acc["error"].is_null(), "resume failed: {res_acc}");
     drop(ws_res);
     let mut ws_res = ws_res2;
-    while let Ok(Some(Ok(Message::Text(t)))) =
-        tokio::time::timeout(Duration::from_millis(120), ws_res.next()).await
-    {
+    while let Ok(Some(Ok(Message::Text(t)))) = tokio::time::timeout(Duration::from_millis(120), ws_res.next()).await {
         res_notifs.push(serde_json::from_str(&t).unwrap());
     }
     assert!(
@@ -1301,8 +1186,7 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
     drop(ws_res);
 
     // 2. vanilla_classic：不强制 rationale，真实 write + permission reject 不写盘
-    let (mut ws_vc, sid_vc) =
-        init_and_sub(&harness, &token, "inst-tools-vc", &ws_str, "vanilla_classic").await;
+    let (mut ws_vc, sid_vc) = init_and_sub(&harness, &token, "inst-tools-vc", &ws_str, "vanilla_classic").await;
     harness.provider.push_events_script(
         vec![
             ModelEvent::ToolCall {
@@ -1310,10 +1194,7 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
                 name: "read".to_owned(),
                 input: json!({"path": "hello.txt"}),
             },
-            ModelEvent::Finished {
-                finish_reason: "tool_calls".to_owned(),
-                native_finish_reason: None,
-            },
+            ModelEvent::Finished { finish_reason: "tool_calls".to_owned(), native_finish_reason: None },
         ],
         Duration::from_millis(10),
     );
@@ -1324,10 +1205,7 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
                 name: "write".to_owned(),
                 input: json!({"path": "should_not_exist.txt", "content": "nope"}),
             },
-            ModelEvent::Finished {
-                finish_reason: "tool_calls".to_owned(),
-                native_finish_reason: None,
-            },
+            ModelEvent::Finished { finish_reason: "tool_calls".to_owned(), native_finish_reason: None },
         ],
         Duration::from_millis(10),
     );
@@ -1348,11 +1226,7 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
     .await;
 
     loop {
-        let msg = tokio::time::timeout(Duration::from_secs(6), ws_vc.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(6), ws_vc.next()).await.unwrap().unwrap().unwrap();
         let Message::Text(t) = msg else { continue };
         let v: Value = serde_json::from_str(&t).unwrap();
         if v["method"] == "event" && v["params"]["type"] == "permission.requested" {
@@ -1368,14 +1242,14 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
                 }
             });
             ws_vc.send(Message::Text(req.to_string().into())).await.unwrap();
-        } else if v["method"] == "event" && v["params"]["type"] == "message.finalized" && v["params"]["data"]["role"] == "assistant" {
+        } else if v["method"] == "event"
+            && v["params"]["type"] == "message.finalized"
+            && v["params"]["data"]["role"] == "assistant"
+        {
             break;
         }
     }
-    assert!(
-        !ws_dir.path().join("should_not_exist.txt").exists(),
-        "rejected write must not create file"
-    );
+    assert!(!ws_dir.path().join("should_not_exist.txt").exists(), "rejected write must not create file");
     let reqs_vc = serde_json::to_string(&harness.provider.take_requests()).unwrap();
     assert!(reqs_vc.contains("line2-beta"), "vanilla read without rationale should succeed");
     assert!(reqs_vc.contains("PERMISSION_DENIED"), "rejected write should return PERMISSION_DENIED");
@@ -1415,11 +1289,7 @@ async fn w11_interrupt_stale_run_and_command_idempotency() {
     .await;
     assert_eq!(sc1["result"], sc2["result"], "session.create retry must replay acceptance");
 
-    let slow_chunks: Vec<ModelEvent> = (0..40)
-        .map(|i| ModelEvent::TextDelta {
-            text: format!("part-{i} "),
-        })
-        .collect();
+    let slow_chunks: Vec<ModelEvent> = (0..40).map(|i| ModelEvent::TextDelta { text: format!("part-{i} ") }).collect();
     harness.provider.push_events_script(slow_chunks, Duration::from_millis(60));
     let (ts1, n1) = rpc_call(
         &mut ws,
@@ -1454,11 +1324,7 @@ async fn w11_interrupt_stale_run_and_command_idempotency() {
         let v = if !pre_buf.is_empty() {
             pre_buf.remove(0)
         } else {
-            let msg = tokio::time::timeout_at(deadline, ws.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
+            let msg = tokio::time::timeout_at(deadline, ws.next()).await.unwrap().unwrap().unwrap();
             let Message::Text(t) = msg else { continue };
             serde_json::from_str(&t).unwrap()
         };
@@ -1498,10 +1364,7 @@ async fn w11_interrupt_stale_run_and_command_idempotency() {
     let slow_b: Vec<ModelEvent> = vec![
         ModelEvent::TextDelta { text: "runB-".to_owned() },
         ModelEvent::TextDelta { text: "ok".to_owned() },
-        ModelEvent::Finished {
-            finish_reason: "stop".to_owned(),
-            native_finish_reason: None,
-        },
+        ModelEvent::Finished { finish_reason: "stop".to_owned(), native_finish_reason: None },
     ];
     harness.provider.push_events_script(slow_b, Duration::from_millis(80));
     let _ = rpc_call(
@@ -1529,7 +1392,11 @@ async fn w11_interrupt_stale_run_and_command_idempotency() {
     .await;
     assert_eq!(stale_int["result"]["status"], json!("already_terminal"));
     let (ev_b, _) = collect_until_finalized(&mut ws, false).await;
-    let fin_b = ev_b.iter().rev().find(|e|e["params"]["type"] == "message.finalized" && e["params"]["data"]["role"] == "assistant").unwrap();
+    let fin_b = ev_b
+        .iter()
+        .rev()
+        .find(|e| e["params"]["type"] == "message.finalized" && e["params"]["data"]["role"] == "assistant")
+        .unwrap();
     assert_eq!(fin_b["params"]["data"]["finish"], json!("stop"));
     assert_eq!(fin_b["params"]["data"]["text"], json!("runB-ok"));
 }
@@ -1538,8 +1405,7 @@ async fn w11_interrupt_stale_run_and_command_idempotency() {
 async fn w11_session_update_get_tiers_isolation_and_workspace_validation() {
     let harness = TestHarness::start(None).await;
     let token = harness.pair_web("cfg-device");
-    let (mut ws, sid_a) =
-        init_and_sub(&harness, &token, "inst-cfg", "ws-proj-a", "vanilla_classic").await;
+    let (mut ws, sid_a) = init_and_sub(&harness, &token, "inst-cfg", "ws-proj-a", "vanilla_classic").await;
 
     let (bad_ws, _) = rpc_call(
         &mut ws,
@@ -1587,14 +1453,8 @@ async fn w11_session_update_get_tiers_isolation_and_workspace_validation() {
     .await;
     let sid_b = sc_b["result"]["session_id"].as_str().unwrap().to_owned();
 
-    for (idx, (tier, exp_model)) in [
-        ("low", "model-low"),
-        ("med", "model-a"),
-        ("high", "model-b"),
-        ("xhigh", "model-xhigh"),
-    ]
-    .iter()
-    .enumerate()
+    for (idx, (tier, exp_model)) in
+        [("low", "model-low"), ("med", "model-a"), ("high", "model-b"), ("xhigh", "model-xhigh")].iter().enumerate()
     {
         let _ = harness.provider.take_requests();
         harness.provider.push_text_script(&[tier]);
@@ -1613,11 +1473,7 @@ async fn w11_session_update_get_tiers_isolation_and_workspace_validation() {
         .await;
         let _ = collect_until_finalized(&mut ws, false).await;
         let reqs = harness.provider.take_requests();
-        assert_eq!(
-            reqs.last().unwrap().model_id,
-            *exp_model,
-            "tier {tier} routed to wrong model"
-        );
+        assert_eq!(reqs.last().unwrap().model_id, *exp_model, "tier {tier} routed to wrong model");
     }
 
     let (tset_p, _) = rpc_call(
@@ -1695,31 +1551,17 @@ async fn w11_session_update_get_tiers_isolation_and_workspace_validation() {
     let _ = collect_until_finalized(&mut ws_b, false).await;
     assert_eq!(harness.provider.take_requests().last().unwrap().model_id, "model-b");
 
-    let (get_sum, _) = rpc_call(
-        &mut ws,
-        "sg-sum",
-        "session.get",
-        json!({"session_id": sid_a, "include": "summary"}),
-    )
-    .await;
+    let (get_sum, _) =
+        rpc_call(&mut ws, "sg-sum", "session.get", json!({"session_id": sid_a, "include": "summary"})).await;
     let cur_seq = get_sum["result"]["view_revision"].as_str().unwrap().to_owned();
 
-    let (get_tl, _) = rpc_call(
-        &mut ws,
-        "sg-tl",
-        "session.get",
-        json!({"session_id": sid_a, "include": "timeline", "limit": 50}),
-    )
-    .await;
+    let (get_tl, _) =
+        rpc_call(&mut ws, "sg-tl", "session.get", json!({"session_id": sid_a, "include": "timeline", "limit": 50}))
+            .await;
     assert!(get_tl["result"]["messages"].as_array().unwrap().len() >= 4);
 
-    let (get_tower, _) = rpc_call(
-        &mut ws,
-        "sg-tw",
-        "session.get",
-        json!({"session_id": sid_a, "include": "tower"}),
-    )
-    .await;
+    let (get_tower, _) =
+        rpc_call(&mut ws, "sg-tw", "session.get", json!({"session_id": sid_a, "include": "tower"})).await;
     assert!(get_tower["error"].is_null());
     assert!(get_tower["result"]["tower_summary"]["epoch_id"].is_string());
 
@@ -1779,7 +1621,6 @@ async fn w11_session_update_get_tiers_isolation_and_workspace_validation() {
     assert_eq!(upd_ok["result"], upd_retry["result"]);
 }
 
-
 // W17: 完整 RPC -> runtime -> backend 契约；快照和断线投影一起验证。
 // W17: Exercise RPC -> runtime -> backend, including snapshots and reconnect projections.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1787,10 +1628,10 @@ async fn w17_three_way_revert_squash_prefix_snapshots_and_reconnect() {
     let harness = TestHarness::start(None).await;
     let dir = tempfile::tempdir().unwrap();
     let token = harness.pair_web("w17");
-    let (mut ws,sid) = init_and_sub(&harness,&token,"w17",dir.path().to_str().unwrap(),"ultra_saver").await;
-    let mut commands=0;
-    async fn turn(h:&TestHarness, ws:&mut WsConn,sid:&str,n:usize,write:Option<&str>) {
-        if let Some(value)=write {
+    let (mut ws, sid) = init_and_sub(&harness, &token, "w17", dir.path().to_str().unwrap(), "ultra_saver").await;
+    let mut commands = 0;
+    async fn turn(h: &TestHarness, ws: &mut WsConn, sid: &str, n: usize, write: Option<&str>) {
+        if let Some(value) = write {
             h.provider.push_events_script(vec![ModelEvent::ToolCall {
                 call_id:CallId::new(format!("w17-{n}")),name:"run_code".into(),
                 input:json!({"code":format!("return await h.write('state.txt', '{}\\n', {{force:true}});",value),"rationale":"Write the requested snapshot for the rewind contract test"}),
@@ -1798,65 +1639,81 @@ async fn w17_three_way_revert_squash_prefix_snapshots_and_reconnect() {
         }
         h.provider.push_text_script(&[&format!("done-{n}")]);
         let (resp,_) = rpc_call(ws,"send","turn.send",json!({"session_id":sid,"content":[{"type":"text","text":format!("turn-{n}")}],"skip_prefetch":true,"command":cmd_envelope(&format!("w17-turn-{n}"))})).await;
-        assert!(resp["error"].is_null(),"{resp}");
-        collect_until_finalized(ws,true).await;
+        assert!(resp["error"].is_null(), "{resp}");
+        collect_until_finalized(ws, true).await;
     }
-    async fn tower(ws:&mut WsConn,sid:&str)->Value {
-        let (resp,_)=rpc_call(ws,"tower","session.get",json!({"session_id":sid,"include":"tower"})).await;
-        assert!(resp["error"].is_null(),"{resp}"); resp["result"].clone()
+    async fn tower(ws: &mut WsConn, sid: &str) -> Value {
+        let (resp, _) = rpc_call(ws, "tower", "session.get", json!({"session_id":sid,"include":"tower"})).await;
+        assert!(resp["error"].is_null(), "{resp}");
+        resp["result"].clone()
     }
-    turn(&harness,&mut ws,&sid,1,Some("v1")).await;
-    let first=tower(&mut ws,&sid).await;
-    let cp=first["active_checkpoint_id"].clone();
-    turn(&harness,&mut ws,&sid,2,Some("v2")).await;
-    for mode in ["context_only","files_only","both"] {
-        commands+=1;
-        let before=tower(&mut ws,&sid).await;
-        let params=json!({"session_id":sid,"expected_seq":before["view_revision"],"target_checkpoint_id":cp,"mode":mode,"command":cmd_envelope(&format!("w17-revert-{commands}"))});
-        let (resp,_)=rpc_call(&mut ws,"revert","session.revert",params.clone()).await;
-        assert!(resp["error"].is_null(),"{resp}");
-        let (retry,_)=rpc_call(&mut ws,"retry","session.revert",params).await;
-        assert_eq!(resp["result"],retry["result"]);
-        let expected=if mode=="context_only" {"v2\n"}else{"v1\n"};
-        assert_eq!(std::fs::read_to_string(dir.path().join("state.txt")).unwrap(),expected);
-        turn(&harness,&mut ws,&sid,2+commands,None).await;
-        let requests=harness.provider.take_requests();
-        let last=requests.last().unwrap();
-        let prefix=serde_json::to_string(&last.messages).unwrap();
+    turn(&harness, &mut ws, &sid, 1, Some("v1")).await;
+    let first = tower(&mut ws, &sid).await;
+    let cp = first["active_checkpoint_id"].clone();
+    turn(&harness, &mut ws, &sid, 2, Some("v2")).await;
+    for mode in ["context_only", "files_only", "both"] {
+        commands += 1;
+        let before = tower(&mut ws, &sid).await;
+        let params = json!({"session_id":sid,"expected_seq":before["view_revision"],"target_checkpoint_id":cp,"mode":mode,"command":cmd_envelope(&format!("w17-revert-{commands}"))});
+        let (resp, _) = rpc_call(&mut ws, "revert", "session.revert", params.clone()).await;
+        assert!(resp["error"].is_null(), "{resp}");
+        let (retry, _) = rpc_call(&mut ws, "retry", "session.revert", params).await;
+        assert_eq!(resp["result"], retry["result"]);
+        let expected = if mode == "context_only" { "v2\n" } else { "v1\n" };
+        assert_eq!(std::fs::read_to_string(dir.path().join("state.txt")).unwrap(), expected);
+        turn(&harness, &mut ws, &sid, 2 + commands, None).await;
+        let requests = harness.provider.take_requests();
+        let last = requests.last().unwrap();
+        let prefix = serde_json::to_string(&last.messages).unwrap();
         assert!(prefix.contains("turn-1"));
-        if mode!="files_only" {assert!(!prefix.contains("turn-2"),"{prefix}");}
+        if mode != "files_only" {
+            assert!(!prefix.contains("turn-2"), "{prefix}");
+        }
     }
-    turn(&harness,&mut ws,&sid,6,Some("v4")).await;
-    let before=tower(&mut ws,&sid).await;
+    turn(&harness, &mut ws, &sid, 6, Some("v4")).await;
+    let before = tower(&mut ws, &sid).await;
     let (bad,_)=rpc_call(&mut ws,"bad","session.revert",json!({"session_id":sid,"expected_seq":before["view_revision"],"target_checkpoint_id":"missing","mode":"both","command":cmd_envelope("w17-missing")})).await;
-    assert_eq!(bad["error"]["code"],-32004);
+    assert_eq!(bad["error"]["code"], -32004);
     let (stale,_)=rpc_call(&mut ws,"stale","session.compact",json!({"session_id":sid,"expected_seq":"0","mode":"rewind_squash","target_checkpoint_id":cp,"command":cmd_envelope("w17-stale")})).await;
-    assert_eq!(stale["error"]["code"],-32005);
+    assert_eq!(stale["error"]["code"], -32005);
     let (compact,_)=rpc_call(&mut ws,"compact","session.compact",json!({"session_id":sid,"expected_seq":before["view_revision"],"mode":"rewind_squash","target_checkpoint_id":cp,"command":cmd_envelope("w17-compact")})).await;
-    assert!(compact["error"].is_null(),"{compact}");
-    assert_eq!(compact["result"]["squash_outcome"]["outcome"],"executed");
-    assert_eq!(std::fs::read_to_string(dir.path().join("state.txt")).unwrap(),"v4\n");
-    turn(&harness,&mut ws,&sid,7,None).await;
-    let requests=harness.provider.take_requests();
-    let last=requests.last().unwrap();
-    let prefix=serde_json::to_string(&last.messages).unwrap();
-    assert!(prefix.contains("system_squash") && prefix.contains("state.txt") && prefix.contains("v4"),"{prefix}");
-    assert!(prefix.contains("Write the requested snapshot for the rewind contract test"),"{prefix}");
-    let online=tower(&mut ws,&sid).await;
+    assert!(compact["error"].is_null(), "{compact}");
+    assert_eq!(compact["result"]["squash_outcome"]["outcome"], "executed");
+    assert_eq!(std::fs::read_to_string(dir.path().join("state.txt")).unwrap(), "v4\n");
+    turn(&harness, &mut ws, &sid, 7, None).await;
+    let requests = harness.provider.take_requests();
+    let last = requests.last().unwrap();
+    let prefix = serde_json::to_string(&last.messages).unwrap();
+    assert!(prefix.contains("system_squash") && prefix.contains("state.txt") && prefix.contains("v4"), "{prefix}");
+    assert!(prefix.contains("Write the requested snapshot for the rewind contract test"), "{prefix}");
+    let online = tower(&mut ws, &sid).await;
     drop(ws);
-    let mut ws=harness.connect_ws(&token).await;
+    let mut ws = harness.connect_ws(&token).await;
     rpc_call(&mut ws,"init","initialize",json!({"client":{"name":"w17","version":"1"},"protocol":{"major":1,"min_minor":0,"max_minor":0},"client_instance_id":"w17-reconnect"})).await;
-    let reconnected=tower(&mut ws,&sid).await;
-    assert_eq!(online,reconnected);
-    let (baseline,mut notes)=rpc_call(&mut ws,"sub","event.subscribe",json!({"session_ids":[sid],"include_global":false,"mode":"baseline"})).await;
+    let reconnected = tower(&mut ws, &sid).await;
+    assert_eq!(online, reconnected);
+    let (baseline, mut notes) = rpc_call(
+        &mut ws,
+        "sub",
+        "event.subscribe",
+        json!({"session_ids":[sid],"include_global":false,"mode":"baseline"}),
+    )
+    .await;
     assert!(baseline["error"].is_null());
-    while !notes.iter().any(|n|n["method"]=="subscription.synced") {
-        let next=tokio::time::timeout(Duration::from_secs(4),ws.next()).await.unwrap().unwrap().unwrap();
-        if let Message::Text(t)=next { notes.push(serde_json::from_str(&t).unwrap()); }
+    while !notes.iter().any(|n| n["method"] == "subscription.synced") {
+        let next = tokio::time::timeout(Duration::from_secs(4), ws.next()).await.unwrap().unwrap().unwrap();
+        if let Message::Text(t) = next {
+            notes.push(serde_json::from_str(&t).unwrap());
+        }
     }
-    let activations:Vec<_>=notes.iter().filter(|n|n["method"]=="subscription.snapshot").flat_map(|n|n["params"]["timeline"].as_array().unwrap().iter()).filter(|e|e["type"]=="context.activated").collect();
+    let activations: Vec<_> = notes
+        .iter()
+        .filter(|n| n["method"] == "subscription.snapshot")
+        .flat_map(|n| n["params"]["timeline"].as_array().unwrap().iter())
+        .filter(|e| e["type"] == "context.activated")
+        .collect();
     assert!(!activations.is_empty());
-    assert!(activations.iter().all(|e|e["data"]["active_message_ids"].is_array()));
+    assert!(activations.iter().all(|e| e["data"]["active_message_ids"].is_array()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1872,10 +1729,16 @@ async fn w11_prefetch_note_extraction_restart_ids_and_queue_full() {
         let token = h1.pair_web("persist-dev");
         let (mut ws, sid) = init_and_sub(&h1, &token, "inst-p1", &ws_str, "ultra_saver").await;
 
-        let (patched, _) = rpc_call(&mut ws, "prefetch-on", "features.set", json!({
-            "scope":"session", "id":sid, "patch":{"enable_prefetch":true},
-            "command":cmd_envelope("cmd-prefetch-on"),
-        })).await;
+        let (patched, _) = rpc_call(
+            &mut ws,
+            "prefetch-on",
+            "features.set",
+            json!({
+                "scope":"session", "id":sid, "patch":{"enable_prefetch":true},
+                "command":cmd_envelope("cmd-prefetch-on"),
+            }),
+        )
+        .await;
         assert!(patched["error"].is_null(), "features.set failed: {patched}");
         h1.provider.push_prefetch_script(
             r#"{"action":"prefetch","slices":[{"path":"notes.txt","start_line":1,"end_line":2,"reason":"read header"}]}"#,
@@ -1901,46 +1764,42 @@ async fn w11_prefetch_note_extraction_restart_ids_and_queue_full() {
         .await;
 
         let (evs, _) = collect_until_finalized(&mut ws, false).await;
-        let pf_ev = evs
-            .iter()
-            .find(|e| e["params"]["type"] == "prefetch.completed")
-            .expect("prefetch.completed");
+        let pf_ev = evs.iter().find(|e| e["params"]["type"] == "prefetch.completed").expect("prefetch.completed");
         assert_eq!(pf_ev["params"]["data"]["action"], json!("prefetch"));
-        let note_evs: Vec<&Value> = evs
-            .iter()
-            .filter(|e| e["params"]["type"] == "note.recorded")
-            .collect();
+        let note_evs: Vec<&Value> = evs.iter().filter(|e| e["params"]["type"] == "note.recorded").collect();
         assert_eq!(note_evs.len(), 2, "expected both note records with verified vs unverified status");
-        let verified = note_evs
-            .iter()
-            .find(|n| n["params"]["data"]["content"] == json!("Use real notes"))
-            .unwrap();
+        let verified = note_evs.iter().find(|n| n["params"]["data"]["content"] == json!("Use real notes")).unwrap();
         assert_eq!(verified["params"]["data"]["evidence_seq"], json!(1));
         assert_eq!(verified["params"]["data"]["status"], json!("active"));
-        let unverified = note_evs
-            .iter()
-            .find(|n| n["params"]["data"]["content"] == json!("Invalid seq"))
-            .unwrap();
+        let unverified = note_evs.iter().find(|n| n["params"]["data"]["content"] == json!("Invalid seq")).unwrap();
         assert!(unverified["params"]["data"]["evidence_seq"].is_null());
         assert_eq!(unverified["params"]["data"]["status"], json!("active"));
         assert_eq!(unverified["params"]["data"]["evidence_status"], json!("unverified_evidence"));
 
-        let fin = evs.iter().rev().find(|e|e["params"]["type"] == "message.finalized" && e["params"]["data"]["role"] == "assistant").unwrap();
-        assert_eq!(
-            fin["params"]["data"]["note_diagnostics"].as_array().unwrap().len(),
-            1
-        );
+        let fin = evs
+            .iter()
+            .rev()
+            .find(|e| e["params"]["type"] == "message.finalized" && e["params"]["data"]["role"] == "assistant")
+            .unwrap();
+        assert_eq!(fin["params"]["data"]["note_diagnostics"].as_array().unwrap().len(), 1);
         assert_eq!(fin["params"]["data"]["text"], json!("Final answer"));
         let run1 = fin["params"]["run_id"].as_str().unwrap().to_owned();
 
-        let main_req = h1
-            .provider
-            .take_requests()
-            .into_iter()
-            .find(|r| r.run_id.as_str() != "prefetch")
-            .unwrap();
-        assert!(!main_req.system_layers.join("\n").contains("line1-ctx"), "prefetch must not mutate cached system layers");
-        assert!(main_req.messages.iter().rev().take(2).any(|m|m.blocks.iter().any(|b|match b { harness_types::Block::PrefetchedContext{slices} => slices.iter().any(|s|s.verbatim_lines.contains("line1-ctx")), harness_types::Block::HarnessNote{source,text} => source=="harness_runtime" && text.contains("line1-ctx"), _ => false })), "prefetched source belongs at the current user tail");
+        let main_req = h1.provider.take_requests().into_iter().find(|r| r.run_id.as_str() != "prefetch").unwrap();
+        assert!(
+            !main_req.system_layers.join("\n").contains("line1-ctx"),
+            "prefetch must not mutate cached system layers"
+        );
+        assert!(
+            main_req.messages.iter().rev().take(2).any(|m| m.blocks.iter().any(|b| match b {
+                harness_types::Block::PrefetchedContext { slices } =>
+                    slices.iter().any(|s| s.verbatim_lines.contains("line1-ctx")),
+                harness_types::Block::HarnessNote { source, text } =>
+                    source == "harness_runtime" && text.contains("line1-ctx"),
+                _ => false,
+            })),
+            "prefetched source belongs at the current user tail"
+        );
         (sid, run1)
     };
 
@@ -1981,21 +1840,19 @@ async fn w11_prefetch_note_extraction_restart_ids_and_queue_full() {
     )
     .await;
     let (evs2, _) = collect_until_finalized(&mut ws2, false).await;
-    let fin2 = evs2.iter().rev().find(|e|e["params"]["type"] == "message.finalized" && e["params"]["data"]["role"] == "assistant").unwrap();
+    let fin2 = evs2
+        .iter()
+        .rev()
+        .find(|e| e["params"]["type"] == "message.finalized" && e["params"]["data"]["role"] == "assistant")
+        .unwrap();
     let run2_id = fin2["params"]["run_id"].as_str().unwrap().to_owned();
     assert_ne!(run1_id, run2_id, "run_id must not be reused after restart");
-    assert!(
-        run2_id.ends_with("-run-2"),
-        "expected monotonic run seq after restart, got {run2_id}"
-    );
+    assert!(run2_id.ends_with("-run-2"), "expected monotonic run seq after restart, got {run2_id}");
     assert_eq!(fin2["params"]["data"]["text"], json!("after-restart"));
 
     // Item 10: QueueFull terminal state (block turn 0, flood >64 queued turns -> input.cancelled)
-    let (mut ws_qf, sid_qf) =
-        init_and_sub(&h2, &token2, "inst-qf", "ws-qf", "vanilla_classic").await;
-    let blocker: Vec<ModelEvent> = (0..50)
-        .map(|_| ModelEvent::TextDelta { text: "x".to_owned() })
-        .collect();
+    let (mut ws_qf, sid_qf) = init_and_sub(&h2, &token2, "inst-qf", "ws-qf", "vanilla_classic").await;
+    let blocker: Vec<ModelEvent> = (0..50).map(|_| ModelEvent::TextDelta { text: "x".to_owned() }).collect();
     h2.provider.push_events_script(blocker, Duration::from_millis(50));
     let _ = rpc_call(
         &mut ws_qf,
@@ -2036,9 +1893,7 @@ async fn w11_prefetch_note_extraction_restart_ids_and_queue_full() {
     let mut saw_cancelled = false;
     let qf_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     while tokio::time::Instant::now() < qf_deadline {
-        if let Ok(Some(Ok(Message::Text(t)))) =
-            tokio::time::timeout(Duration::from_millis(800), ws_qf.next()).await
-        {
+        if let Ok(Some(Ok(Message::Text(t)))) = tokio::time::timeout(Duration::from_millis(800), ws_qf.next()).await {
             let v: Value = serde_json::from_str(&t).unwrap();
             if v["method"] == "event" && v["params"]["type"] == "input.cancelled" {
                 saw_cancelled = true;

@@ -44,10 +44,7 @@ pub fn load_report_images(workspace_root: &Path, store: &Store, paths: &[String]
     }
     let mut out = Vec::with_capacity(paths.len());
     for path in paths {
-        let ext = Path::new(path)
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase());
+        let ext = Path::new(path).extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
         if !matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg" | "webp" | "gif")) {
             return Err(format!("REPORT_IMAGE_NOT_IMAGE: '{path}' is not a png/jpg/webp/gif file"));
         }
@@ -68,9 +65,8 @@ pub fn load_report_images(workspace_root: &Path, store: &Store, paths: &[String]
         let Some((media_type, width, height)) = sniff_image(&bytes) else {
             return Err(format!("REPORT_IMAGE_NOT_IMAGE: '{path}' does not contain png/jpeg/webp/gif image data"));
         };
-        let blob = store
-            .put_blob(&bytes, media_type)
-            .map_err(|e| format!("REPORT_IMAGE_STORE_FAILED: '{path}': {e}"))?;
+        let blob =
+            store.put_blob(&bytes, media_type).map_err(|e| format!("REPORT_IMAGE_STORE_FAILED: '{path}': {e}"))?;
         out.push(ToolImage { blob, path: resolved.to_string_lossy().into_owned(), width, height });
     }
     Ok(out)
@@ -116,8 +112,8 @@ mod tests {
     use harness_store::{Store, StoreConfig};
 
     const PNG: &[u8] = &[
-        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
-        0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00,
+        0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
     ];
 
     fn setup() -> (tempfile::TempDir, std::path::PathBuf, Store) {
@@ -149,17 +145,25 @@ mod tests {
             assert!(e.starts_with("REPORT_IMAGE_OUTSIDE_WORKSPACE"), "{e}");
         }
         std::fs::write(ws.join("notes.txt"), "x").unwrap();
-        assert!(load_report_images(&ws, &store, &["notes.txt".into()]).unwrap_err().starts_with("REPORT_IMAGE_NOT_IMAGE"));
+        assert!(load_report_images(&ws, &store, &["notes.txt".into()])
+            .unwrap_err()
+            .starts_with("REPORT_IMAGE_NOT_IMAGE"));
         std::fs::write(ws.join("fake.png"), "not a png").unwrap();
-        assert!(load_report_images(&ws, &store, &["fake.png".into()]).unwrap_err().starts_with("REPORT_IMAGE_NOT_IMAGE"));
+        assert!(load_report_images(&ws, &store, &["fake.png".into()])
+            .unwrap_err()
+            .starts_with("REPORT_IMAGE_NOT_IMAGE"));
         let big = std::fs::File::create(ws.join("big.png")).unwrap();
         big.set_len(MAX_REPORT_IMAGE_BYTES + 1).unwrap();
         drop(big);
-        assert!(load_report_images(&ws, &store, &["big.png".into()]).unwrap_err().starts_with("REPORT_IMAGE_TOO_LARGE"));
+        assert!(load_report_images(&ws, &store, &["big.png".into()])
+            .unwrap_err()
+            .starts_with("REPORT_IMAGE_TOO_LARGE"));
         let many: Vec<Value> = (0..=MAX_REPORT_IMAGES).map(|i| serde_json::json!(format!("{i}.png"))).collect();
         let e = parse_report_image_paths(Some(&Value::Array(many))).unwrap_err();
         assert!(e.starts_with("REPORT_IMAGES_TOO_MANY") && e.contains("33"), "{e}");
-        assert!(parse_report_image_paths(Some(&serde_json::json!("a.png"))).unwrap_err().starts_with("REPORT_IMAGES_INVALID"));
+        assert!(parse_report_image_paths(Some(&serde_json::json!("a.png")))
+            .unwrap_err()
+            .starts_with("REPORT_IMAGES_INVALID"));
         assert!(parse_report_image_paths(None).unwrap().is_empty());
         assert!(parse_report_image_paths(Some(&Value::Null)).unwrap().is_empty());
     }

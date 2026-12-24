@@ -77,9 +77,7 @@ pub struct ParsedTraceFrame {
 
 fn py_file_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"^\s*File "([^"]+)", line (\d+)(?:, in (\S+))?"#).expect("valid regex")
-    })
+    RE.get_or_init(|| Regex::new(r#"^\s*File "([^"]+)", line (\d+)(?:, in (\S+))?"#).expect("valid regex"))
 }
 
 fn pytest_or_file_line_re() -> &'static Regex {
@@ -95,18 +93,15 @@ fn pytest_or_file_line_re() -> &'static Regex {
 fn rust_trace_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"^\s*(?:at|-->)\s+((?:[A-Za-z]:)?[^\s:*?"<>|]+):(\d+)(?::\d+)?$"#)
-            .expect("valid regex")
+        Regex::new(r#"^\s*(?:at|-->)\s+((?:[A-Za-z]:)?[^\s:*?"<>|]+):(\d+)(?::\d+)?$"#).expect("valid regex")
     })
 }
 
 fn js_stack_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(
-            r#"^\s*at\s+(?:([^\s(]+)\s+\()?((?:[A-Za-z]:)?[^\s():*?"<>|]+):(\d+)(?::\d+)?\)?$"#,
-        )
-        .expect("valid regex")
+        Regex::new(r#"^\s*at\s+(?:([^\s(]+)\s+\()?((?:[A-Za-z]:)?[^\s():*?"<>|]+):(\d+)(?::\d+)?\)?$"#)
+            .expect("valid regex")
     })
 }
 
@@ -118,24 +113,16 @@ pub fn extract_trace_frames(output: &str) -> Vec<ParsedTraceFrame> {
     for raw_line in clean.lines() {
         let trimmed = raw_line.trim_end();
         let parsed = if let Some(caps) = py_file_re().captures(trimmed) {
-            Some((
-                caps[1].to_owned(),
-                caps[2].parse::<usize>().ok(),
-                caps.get(3).map(|m| m.as_str().to_owned()),
-            ))
+            Some((caps[1].to_owned(), caps[2].parse::<usize>().ok(), caps.get(3).map(|m| m.as_str().to_owned())))
         } else if let Some(caps) = pytest_or_file_line_re().captures(trimmed) {
-            Some((
-                caps[1].to_owned(),
-                caps[2].parse::<usize>().ok(),
-                caps.get(3).map(|m| m.as_str().to_owned()),
-            ))
+            Some((caps[1].to_owned(), caps[2].parse::<usize>().ok(), caps.get(3).map(|m| m.as_str().to_owned())))
         } else if let Some(caps) = rust_trace_re().captures(trimmed) {
             Some((caps[1].to_owned(), caps[2].parse::<usize>().ok(), None))
-        } else { js_stack_re().captures(trimmed).map(|caps| (
-                caps[2].to_owned(),
-                caps[3].parse::<usize>().ok(),
-                caps.get(1).map(|m| m.as_str().to_owned()),
-            )) };
+        } else {
+            js_stack_re().captures(trimmed).map(|caps| {
+                (caps[2].to_owned(), caps[3].parse::<usize>().ok(), caps.get(1).map(|m| m.as_str().to_owned()))
+            })
+        };
 
         if let Some((raw_path, Some(line), symbol)) = parsed {
             if line == 0 {
@@ -143,11 +130,7 @@ pub fn extract_trace_frames(output: &str) -> Vec<ParsedTraceFrame> {
             }
             let key = (raw_path.clone(), line);
             if seen.insert(key) {
-                frames.push(ParsedTraceFrame {
-                    raw_path,
-                    line,
-                    symbol,
-                });
+                frames.push(ParsedTraceFrame { raw_path, line, symbol });
             }
         }
     }
@@ -230,9 +213,7 @@ fn bundle_frames(
             continue;
         }
 
-        if frames.len() >= opts.max_frames
-            || total_lines >= opts.max_total_lines
-            || total_bytes >= opts.max_total_bytes
+        if frames.len() >= opts.max_frames || total_lines >= opts.max_total_lines || total_bytes >= opts.max_total_bytes
         {
             truncated = true;
             break;
@@ -334,20 +315,12 @@ pub fn project_trace_bundle<'a>(
             if !failed {
                 return base;
             }
-            let combined = match (
-                raw.get("stdout").and_then(Value::as_str),
-                raw.get("stderr").and_then(Value::as_str),
-            ) {
+            let combined = match (raw.get("stdout").and_then(Value::as_str), raw.get("stderr").and_then(Value::as_str))
+            {
                 (Some(out), Some(err)) => combine_streams(out, err),
-                _ => raw
-                    .get("output")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
+                _ => raw.get("output").and_then(Value::as_str).unwrap_or_default().to_owned(),
             };
-            let ev_ref = raw
-                .get("output_ref")
-                .and_then(|v| BlobRef::deserialize(v).ok());
+            let ev_ref = raw.get("output_ref").and_then(|v| BlobRef::deserialize(v).ok());
             (extract_trace_frames(&combined), ev_ref)
         }
         "verify_targets" | "h.verify_targets" => {
@@ -363,31 +336,27 @@ pub fn project_trace_bundle<'a>(
                     // workspace base. A quoted assertion in the free-form
                     // snippet is not another location, even if it looks like one.
                     let path = item.get("path").or_else(|| item.get("file")).and_then(Value::as_str);
-                    let line = item.get("line").and_then(Value::as_u64)
-                        .and_then(|n| usize::try_from(n).ok()).filter(|&n| n > 0);
+                    let line = item
+                        .get("line")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| usize::try_from(n).ok())
+                        .filter(|&n| n > 0);
                     if let (Some(path), Some(line)) = (path, line) {
-                        frames.push(ParsedTraceFrame {
-                            raw_path: path.to_owned(),
-                            line,
-                            symbol: None,
-                        });
+                        frames.push(ParsedTraceFrame { raw_path: path.to_owned(), line, symbol: None });
                     } else if let Some(msg) = item.get("message").and_then(Value::as_str) {
                         // Older receipts carried unstructured trace text here.
                         frames.extend(extract_trace_frames(msg));
                     }
                 }
             }
-            let ev_ref = raw
-                .get("evidence_ref")
-                .or_else(|| raw.get("output_ref"))
-                .and_then(|v| BlobRef::deserialize(v).ok());
+            let ev_ref =
+                raw.get("evidence_ref").or_else(|| raw.get("output_ref")).and_then(|v| BlobRef::deserialize(v).ok());
             (frames, ev_ref)
         }
         _ => return base,
     };
 
-    let Some(bundle) = bundle_frames(root, frames, evidence_ref, &TraceBundleOptions::default())
-    else {
+    let Some(bundle) = bundle_frames(root, frames, evidence_ref, &TraceBundleOptions::default()) else {
         return base;
     };
     let Ok(bundle_val) = serde_json::to_value(bundle) else {

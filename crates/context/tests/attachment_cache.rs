@@ -1,7 +1,6 @@
 use harness_context::{assemble_sandwich, fold_expired_images, SandwichInput};
 use harness_types::{
-    BlobRef, Block, ContextLimits, DeviceId, HarnessFeatures, Message, MessageId, Provenance,
-    RequestCapabilities, Role,
+    BlobRef, Block, ContextLimits, DeviceId, HarnessFeatures, Message, MessageId, Provenance, RequestCapabilities, Role,
 };
 fn user(seq: u64, blocks: Vec<Block>) -> Message {
     Message {
@@ -12,9 +11,7 @@ fn user(seq: u64, blocks: Vec<Block>) -> Message {
         extracted_notes: vec![],
         skeletal_summary: String::new(),
         canonical_bytes_ref: None,
-        source: Provenance::User {
-            device_id: DeviceId::new("d"),
-        },
+        source: Provenance::User { device_id: DeviceId::new("d") },
         is_pinned: false,
         complete: true,
         native_items: vec![],
@@ -24,10 +21,7 @@ fn user(seq: u64, blocks: Vec<Block>) -> Message {
 fn active_window_does_not_rewrite_cached_image_at_ttl_boundary() {
     let image = user(
         1,
-        vec![Block::Image {
-            blob: BlobRef::from_bytes(b"png", "image/png"),
-            alt_text: Some("picture".into()),
-        }],
+        vec![Block::Image { blob: BlobRef::from_bytes(b"png", "image/png"), alt_text: Some("picture".into()) }],
     );
     let mut pinned = user(
         2,
@@ -59,20 +53,13 @@ fn active_window_does_not_rewrite_cached_image_at_ttl_boundary() {
         extra_tools: vec![],
     };
     let first = assemble_sandwich(&input);
-    let find = |messages: &[Message], id: &MessageId| {
-        messages.iter().find(|m| &m.id == id).unwrap().clone()
-    };
+    let find = |messages: &[Message], id: &MessageId| messages.iter().find(|m| &m.id == id).unwrap().clone();
     assert!(matches!(find(&first.messages, &image.id).blocks[0], Block::Image { .. }));
 
     // Appending later user turns past image_ttl_turns MUST keep earlier active-window messages
     // 100% byte-identical so live KV-cache prefixes are never invalidated mid-epoch.
     for seq in 3..=7 {
-        input.window_messages.push(user(
-            seq,
-            vec![Block::Text {
-                text: format!("turn {seq}"),
-            }],
-        ))
+        input.window_messages.push(user(seq, vec![Block::Text { text: format!("turn {seq}") }]))
     }
     let later = assemble_sandwich(&input);
     assert_eq!(first.prefix_blob, later.prefix_blob);
@@ -91,10 +78,7 @@ fn active_window_does_not_rewrite_cached_image_at_ttl_boundary() {
     // while preserving pinned images.
     let transition = fold_expired_images(&input.window_messages, 3);
     assert!(
-        !transition[0]
-            .blocks
-            .iter()
-            .any(|b| matches!(b, Block::Image { .. })),
+        !transition[0].blocks.iter().any(|b| matches!(b, Block::Image { .. })),
         "explicit window transition must fold expired unpinned images"
     );
     assert!(
@@ -102,8 +86,5 @@ fn active_window_does_not_rewrite_cached_image_at_ttl_boundary() {
         "expected compact placeholder on transition, got {:?}",
         transition[0].blocks
     );
-    assert!(
-        matches!(&transition[1].blocks[0], Block::Image { .. }),
-        "pinned image must survive transition folding"
-    );
+    assert!(matches!(&transition[1].blocks[0], Block::Image { .. }), "pinned image must survive transition folding");
 }

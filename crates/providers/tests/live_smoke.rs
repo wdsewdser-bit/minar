@@ -5,13 +5,11 @@ use std::future::poll_fn;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use harness_providers::{
-    ChatCompletionsConfig, ChatCompletionsProvider, ModelStream, RequestProvider,
-    ResponsesConfig, ResponsesProvider,
+    ChatCompletionsConfig, ChatCompletionsProvider, ModelStream, RequestProvider, ResponsesConfig, ResponsesProvider,
 };
 use harness_types::{
-    Block, DeviceId, Message, MessageId, ModelEvent, NativeItem, PreparedRequest, Provenance,
-    ProviderError, ProviderId, QuotaBucketId, Role, RunId, SessionId, StepId, ThinkingLevel, Tier,
-    TokenUsage,
+    Block, DeviceId, Message, MessageId, ModelEvent, NativeItem, PreparedRequest, Provenance, ProviderError,
+    ProviderId, QuotaBucketId, Role, RunId, SessionId, StepId, ThinkingLevel, Tier, TokenUsage,
 };
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -27,10 +25,7 @@ fn is_live_smoke_enabled() -> bool {
 /// 读取并去除首尾空白的环境变量；缺失或为空返回 None。
 /// Read and trim an env var; returns None if missing or blank.
 fn read_nonempty_env(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
+    std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
 }
 
 /// 规范化 OpenAI 兼容服务根地址，去掉末尾 '/' 与 '/v1'。
@@ -42,11 +37,7 @@ fn read_nonempty_env(name: &str) -> Option<String> {
 /// 与 /v1/responses，因此 config.base_url 不能自带 /v1 后缀。
 fn normalize_base_url(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
-    trimmed
-        .strip_suffix("/v1")
-        .unwrap_or(trimmed)
-        .trim_end_matches('/')
-        .to_owned()
+    trimmed.strip_suffix("/v1").unwrap_or(trimmed).trim_end_matches('/').to_owned()
 }
 
 /// 脱敏文本中的 API 密钥，替换为 sk-***。
@@ -64,9 +55,7 @@ fn sanitize_secret(text: &str, api_key: Option<&str>) -> String {
     while i < bytes.len() {
         if out[i..].starts_with("sk-") {
             let mut j = i + 3;
-            while j < bytes.len()
-                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-' || bytes[j] == b'_')
-            {
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-' || bytes[j] == b'_') {
                 j += 1;
             }
             if j > i + 3 {
@@ -113,9 +102,7 @@ fn make_message(
         skeletal_summary: String::new(),
         canonical_bytes_ref: None,
         source: match role {
-            Role::User | Role::Tool => Provenance::User {
-                device_id: DeviceId::new("dev_live_smoke"),
-            },
+            Role::User | Role::Tool => Provenance::User { device_id: DeviceId::new("dev_live_smoke") },
             Role::Assistant => Provenance::Model {
                 provider_id: ProviderId::new(provider_id),
                 model_id: model_id.to_owned(),
@@ -140,10 +127,7 @@ fn make_prepared_request(
     system_prompt: String,
     messages: Vec<Message>,
 ) -> PreparedRequest {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     PreparedRequest {
         session_id: SessionId::new(format!("sess_smoke_{session_tag}_{ts}")),
         run_id: RunId::new(format!("run_smoke_{session_tag}_{step_num}")),
@@ -181,7 +165,8 @@ async fn collect_round(mut stream: ModelStream) -> Result<RoundOutcome, Provider
             ModelEvent::ReasoningDelta { .. }
             | ModelEvent::ToolCall { .. }
             | ModelEvent::PartialUsage { .. }
-            | ModelEvent::ContextSnapshot { .. } | ModelEvent::RequestCacheUsage { .. }
+            | ModelEvent::ContextSnapshot { .. }
+            | ModelEvent::RequestCacheUsage { .. }
             | ModelEvent::ThinkingProgress { .. }
             | ModelEvent::Finished { .. } => {}
         }
@@ -190,11 +175,7 @@ async fn collect_round(mut stream: ModelStream) -> Result<RoundOutcome, Provider
     let usage = usage.ok_or_else(|| ProviderError::Protocol {
         message: "stream finished without emitting ModelEvent::Usage".to_owned(),
     })?;
-    Ok(RoundOutcome {
-        text,
-        usage,
-        native_items,
-    })
+    Ok(RoundOutcome { text, usage, native_items })
 }
 
 /// 判断错误是否可能是模型/服务端拒绝 Off 推理模式（从而回退到最低档 Low）。
@@ -227,11 +208,7 @@ async fn run_single_round<P: RequestProvider>(
 
 /// 打印单轮 Usage 汇总行 / Print one-line usage summary for a round.
 fn print_round_usage(tag: &str, round: u8, usage: &TokenUsage) {
-    let write_str = if usage.cache_write_known {
-        usage.cache_write_tokens.to_string()
-    } else {
-        "unknown".to_owned()
-    };
+    let write_str = if usage.cache_write_known { usage.cache_write_tokens.to_string() } else { "unknown".to_owned() };
     println!(
         "[live-smoke] {tag} round{round} in={} read={} write={write_str} out={}",
         usage.input_tokens, usage.cache_read_tokens, usage.output_tokens
@@ -295,25 +272,15 @@ async fn execute_two_round_smoke<P: RequestProvider>(
             })
         }
         Err(err) => {
-            panic!(
-                "[live-smoke] {tag} round1 failed: {}",
-                sanitize_secret(&err.to_string(), Some(api_key))
-            );
+            panic!("[live-smoke] {tag} round1 failed: {}", sanitize_secret(&err.to_string(), Some(api_key)));
         }
     };
     print_round_usage(tag, 1, &round1.usage);
 
     // 第 2 轮：携带第 1 轮用户消息与助手回复，询问口令。
     // Round 2: include round 1 user/assistant history and ask for the codeword.
-    let assistant_msg_1 = make_message(
-        "smoke_a1",
-        2,
-        Role::Assistant,
-        round1.text,
-        provider_id,
-        model_id,
-        round1.native_items,
-    );
+    let assistant_msg_1 =
+        make_message("smoke_a1", 2, Role::Assistant, round1.text, provider_id, model_id, round1.native_items);
     let user_msg_2 = make_message(
         "smoke_u2",
         3,
@@ -335,16 +302,10 @@ async fn execute_two_round_smoke<P: RequestProvider>(
         vec![user_msg_1, assistant_msg_1, user_msg_2],
     );
     let round2 = run_single_round(provider, req2).await.unwrap_or_else(|e| {
-        panic!(
-            "[live-smoke] {tag} round2 failed: {}",
-            sanitize_secret(&e.to_string(), Some(api_key))
-        )
+        panic!("[live-smoke] {tag} round2 failed: {}", sanitize_secret(&e.to_string(), Some(api_key)))
     });
     print_round_usage(tag, 2, &round2.usage);
-    println!(
-        "[live-smoke] {tag} round2 answer={}",
-        sanitize_secret(round2.text.trim(), Some(api_key))
-    );
+    println!("[live-smoke] {tag} round2 answer={}", sanitize_secret(round2.text.trim(), Some(api_key)));
 
     // 断言第 2 轮答案包含 ORANGE（大小写不敏感）。
     // Assert round 2 answer contains ORANGE (case-insensitive).
@@ -361,9 +322,7 @@ async fn execute_two_round_smoke<P: RequestProvider>(
         if cache_optional {
             println!("[live-smoke] {tag} cache_read unobservable");
         } else {
-            panic!(
-                "[live-smoke] {tag} expected round2 cache_read > 0, got 0 (set {cache_optional_env}=1 to allow)"
-            );
+            panic!("[live-smoke] {tag} expected round2 cache_read > 0, got 0 (set {cache_optional_env}=1 to allow)");
         }
     }
 }

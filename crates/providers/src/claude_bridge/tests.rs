@@ -3,21 +3,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 
+use super::process::{redact_claude_stderr_line, BridgeOutputFrame, BridgeProcessClient};
 use super::*;
 use harness_types::{BackendEvent, ModelEvent};
 use serde_json::json;
-use super::process::{redact_claude_stderr_line, BridgeOutputFrame, BridgeProcessClient};
 mod review_tests {
     use super::*;
 
     #[test]
     fn stderr_redaction_strips_both_api_key_and_oauth_token() {
         let line = "err key=sk-ant-secret-123 oauth=sk-ant-oat01-token-999 done";
-        let safe = redact_claude_stderr_line(
-            line,
-            Some("sk-ant-secret-123"),
-            Some("sk-ant-oat01-token-999"),
-        );
+        let safe = redact_claude_stderr_line(line, Some("sk-ant-secret-123"), Some("sk-ant-oat01-token-999"));
         assert_eq!(safe, "err key=[REDACTED] oauth=[REDACTED] done");
         assert!(!safe.contains("sk-ant-secret-123"));
         assert!(!safe.contains("sk-ant-oat01-token-999"));
@@ -27,15 +23,9 @@ mod review_tests {
     fn effective_claude_config_dir_honors_extra_env() {
         let mut cfg = ClaudeBridgeConfig::default();
         cfg.extra_env.push(("CLAUDE_CONFIG_DIR".to_owned(), "/tmp/custom-claude".to_owned()));
-        assert_eq!(
-            cfg.effective_claude_config_dir(),
-            Some(Path::new("/tmp/custom-claude"))
-        );
+        assert_eq!(cfg.effective_claude_config_dir(), Some(Path::new("/tmp/custom-claude")));
         cfg.claude_config_dir = Some(PathBuf::from("/tmp/explicit-claude"));
-        assert_eq!(
-            cfg.effective_claude_config_dir(),
-            Some(Path::new("/tmp/explicit-claude"))
-        );
+        assert_eq!(cfg.effective_claude_config_dir(), Some(Path::new("/tmp/explicit-claude")));
     }
 
     #[test]
@@ -138,7 +128,9 @@ mod review_tests {
             "estimated_tokens": 50,
             "estimated_tokens_delta": 50
         }));
-        assert!(e1.iter().any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::ThinkingProgress { estimated_tokens: 50 })))));
+        assert!(e1
+            .iter()
+            .any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::ThinkingProgress { estimated_tokens: 50 })))));
 
         let e2 = parser.feed_value(&json!({
             "type": "stream_event",
@@ -157,7 +149,9 @@ mod review_tests {
             "estimated_tokens": 180,
             "estimated_tokens_delta": 130
         }));
-        assert!(e3.iter().any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::ThinkingProgress { estimated_tokens: 180 })))));
+        assert!(e3
+            .iter()
+            .any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::ThinkingProgress { estimated_tokens: 180 })))));
 
         // Non-empty thinking_delta still streams ReasoningDelta immediately
         let e4 = parser.feed_value(&json!({
@@ -168,7 +162,9 @@ mod review_tests {
                 "delta": { "type": "thinking_delta", "thinking": "Summary arrives.", "estimated_tokens": null }
             }
         }));
-        assert!(e4.iter().any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::ReasoningDelta { text })) if text == "Summary arrives.")));
+        assert!(e4.iter().any(
+            |e| matches!(e, Ok(BackendEvent::Model(ModelEvent::ReasoningDelta { text })) if text == "Summary arrives.")
+        ));
 
         // Next message_start resets fallback state; empty thinking_delta without system.thinking_tokens accumulates delta
         let _ = parser.feed_value(&json!({
@@ -183,7 +179,9 @@ mod review_tests {
                 "delta": { "type": "thinking_delta", "thinking": "", "estimated_tokens": 40 }
             }
         }));
-        assert!(e5.iter().any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::ThinkingProgress { estimated_tokens: 40 })))));
+        assert!(e5
+            .iter()
+            .any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::ThinkingProgress { estimated_tokens: 40 })))));
         assert!(e5.iter().all(|e| !matches!(e, Ok(BackendEvent::Model(ModelEvent::ReasoningDelta { .. })))));
         let e6 = parser.feed_value(&json!({
             "type": "stream_event",
@@ -193,6 +191,8 @@ mod review_tests {
                 "delta": { "type": "thinking_delta", "thinking": "", "estimated_tokens": 60 }
             }
         }));
-        assert!(e6.iter().any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::ThinkingProgress { estimated_tokens: 100 })))));
+        assert!(e6
+            .iter()
+            .any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::ThinkingProgress { estimated_tokens: 100 })))));
     }
 }

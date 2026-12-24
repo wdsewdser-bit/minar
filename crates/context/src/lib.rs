@@ -19,25 +19,21 @@ mod tool_images;
 
 use harness_types::events::{Block, Message};
 
-pub use note_parser::{
-    extract_notes, extract_notes_with_seqs, strip_historical_thinking,
-    NoteExtractionResult,
-};
+pub use note_parser::{extract_notes, extract_notes_with_seqs, strip_historical_thinking, NoteExtractionResult};
 pub use rewind_squash::{
-    assemble_rewind_squash, should_mark_tx_start, PreflightGateStatus, RewindSquashInput,
-    SquashOutcome, SquashedFileDiff, DEFAULT_TX_START_THRESHOLD_TOKENS, SQUASH_EXCERPT_SIDE_CHARS,
-    SQUASH_MAX_FILE_ENTRIES, SQUASH_SUMMARY_MAX_CHARS,
+    assemble_rewind_squash, should_mark_tx_start, PreflightGateStatus, RewindSquashInput, SquashOutcome,
+    SquashedFileDiff, DEFAULT_TX_START_THRESHOLD_TOKENS, SQUASH_EXCERPT_SIDE_CHARS, SQUASH_MAX_FILE_ENTRIES,
+    SQUASH_SUMMARY_MAX_CHARS,
 };
 pub use sandwich::{
-    apply_bridge_tool_surface, assemble_sandwich, assemble_sandwich_with_prefix_and_patch,
-    AssembledContext, BridgeOverheadReport, LayerBudgetUsage, SandwichInput,
+    apply_bridge_tool_surface, assemble_sandwich, assemble_sandwich_with_prefix_and_patch, AssembledContext,
+    BridgeOverheadReport, LayerBudgetUsage, SandwichInput,
 };
 pub use skeletal_tower::{
-    build_skeletal_tower, STANDING_LABEL, compress_messages_to_chapter_card, compute_handoff_input_usage,
-    dehydrate_long_code_blocks, effective_context_limit, evaluate_handoff, fold_expired_images,
-    ChapterCard, HandoffAction, HandoffDecision, HandoffInputUsage, HandoffReason, HotFileEntry,
-    LedgerNoteEntry, PinnedItem, SkeletalTower, SkeletalTowerInput, TowerBudget,
-    DEFAULT_IMAGE_TTL_TURNS,
+    build_skeletal_tower, compress_messages_to_chapter_card, compute_handoff_input_usage, dehydrate_long_code_blocks,
+    effective_context_limit, evaluate_handoff, fold_expired_images, ChapterCard, HandoffAction, HandoffDecision,
+    HandoffInputUsage, HandoffReason, HotFileEntry, LedgerNoteEntry, PinnedItem, SkeletalTower, SkeletalTowerInput,
+    TowerBudget, DEFAULT_IMAGE_TTL_TURNS, STANDING_LABEL,
 };
 
 /// 将文本中的 Windows/Mac 换行符统一归一化为 `\n`，确保跨平台字节与 Token 统计一致。
@@ -172,11 +168,7 @@ pub fn truncate_to_token_budget(text: &str, max_tokens: u64) -> String {
 
     let suffix = "...[已截断]";
     let suffix_tokens = estimate_tokens(suffix);
-    let body_budget = if max_tokens > suffix_tokens + 2 {
-        max_tokens - suffix_tokens
-    } else {
-        max_tokens
-    };
+    let body_budget = if max_tokens > suffix_tokens + 2 { max_tokens - suffix_tokens } else { max_tokens };
     let use_suffix = max_tokens > suffix_tokens + 2;
 
     let mut ascii: u64 = 0;
@@ -222,32 +214,23 @@ pub fn estimate_block_tokens(block: &Block) -> u64 {
         Block::Reasoning { text, signature } => {
             estimate_tokens(text) + signature.as_deref().map(estimate_tokens).unwrap_or(0)
         }
-        Block::ToolUse {
-            name,
-            input,
-            rationale,
-            ..
-        } => {
+        Block::ToolUse { name, input, rationale, .. } => {
             estimate_tokens(name)
                 + estimate_tokens(&input.to_string())
                 + rationale.as_deref().map(estimate_tokens).unwrap_or(0)
                 + 8
         }
-        Block::ToolResult { content, images, .. } => estimate_tokens(content) + 6 + images.iter().map(|i|1000+(i.blob.bytes/1024).min(600)).sum::<u64>(),
+        Block::ToolResult { content, images, .. } => {
+            estimate_tokens(content) + 6 + images.iter().map(|i| 1000 + (i.blob.bytes / 1024).min(600)).sum::<u64>()
+        }
         Block::Image { blob, alt_text } => {
             // 图像未折叠前按保守高权重计入（约 1000 tok + alt_text）
             // Unfolded image carries conservative multimodal weight (~1000 tok + alt_text).
-            1000 + (blob.bytes / 1024).min(600)
-                + alt_text.as_deref().map(estimate_tokens).unwrap_or(0)
+            1000 + (blob.bytes / 1024).min(600) + alt_text.as_deref().map(estimate_tokens).unwrap_or(0)
         }
         Block::PrefetchedContext { slices } => slices
             .iter()
-            .map(|s| {
-                estimate_tokens(&s.path)
-                    + estimate_tokens(&s.verbatim_lines)
-                    + estimate_tokens(&s.reason)
-                    + 8
-            })
+            .map(|s| estimate_tokens(&s.path) + estimate_tokens(&s.verbatim_lines) + estimate_tokens(&s.reason) + 8)
             .sum(),
         Block::SystemSquash { summary, .. } => estimate_tokens(summary) + 8,
         Block::HarnessNote { source, text } => estimate_tokens(source) + estimate_tokens(text) + 8,

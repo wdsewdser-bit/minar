@@ -9,8 +9,7 @@
 use std::collections::BTreeMap;
 
 use harness_types::{
-    ProviderError, ProviderId, QuotaBucketId, RequestCapabilities, ThinkingLevel,
-    ThinkingTextAvailability,
+    ProviderError, ProviderId, QuotaBucketId, RequestCapabilities, ThinkingLevel, ThinkingTextAvailability,
 };
 use serde::{Deserialize, Serialize};
 
@@ -37,9 +36,12 @@ struct ClaudeModel {
     output: u64,
     thinking: AnthropicThinkingMode,
     prices: Option<[f64; 2]>,
-    #[serde(default)] aliases: Vec<String>,
-    #[serde(default)] fallback: bool,
-    #[serde(default)] supplemental: bool,
+    #[serde(default)]
+    aliases: Vec<String>,
+    #[serde(default)]
+    fallback: bool,
+    #[serde(default)]
+    supplemental: bool,
     native_alias: Option<String>,
 }
 
@@ -51,8 +53,11 @@ pub fn set_model_data_dir(dir: &std::path::Path) {
 }
 
 static CLAUDE_MODELS: std::sync::LazyLock<Vec<ClaudeModel>> = std::sync::LazyLock::new(|| {
-    let home = std::env::var_os("HARNESS_HOME").map(std::path::PathBuf::from).or_else(||
-        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(|h| std::path::PathBuf::from(h).join(".harness")));
+    let home = std::env::var_os("HARNESS_HOME").map(std::path::PathBuf::from).or_else(|| {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(|h| std::path::PathBuf::from(h).join(".harness"))
+    });
     if let Some(dir) = MODEL_DIR.get().cloned().or_else(|| home.map(|p| p.join("data"))) {
         let path = dir.join("claude-models.json");
         if let Ok(raw) = std::fs::read_to_string(path) {
@@ -65,10 +70,10 @@ static CLAUDE_MODELS: std::sync::LazyLock<Vec<ClaudeModel>> = std::sync::LazyLoc
     serde_json::from_str(include_str!("claude-models.json")).expect("bundled Claude models")
 });
 
-pub static CLAUDE_FALLBACK: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(||
-    CLAUDE_MODELS.iter().filter(|m| m.fallback).map(|m| m.id.as_str()).collect());
-pub static CLAUDE_KNOWN_AVAILABLE: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(||
-    CLAUDE_MODELS.iter().filter(|m| m.supplemental).map(|m| m.id.as_str()).collect());
+pub static CLAUDE_FALLBACK: std::sync::LazyLock<Vec<&'static str>> =
+    std::sync::LazyLock::new(|| CLAUDE_MODELS.iter().filter(|m| m.fallback).map(|m| m.id.as_str()).collect());
+pub static CLAUDE_KNOWN_AVAILABLE: std::sync::LazyLock<Vec<&'static str>> =
+    std::sync::LazyLock::new(|| CLAUDE_MODELS.iter().filter(|m| m.supplemental).map(|m| m.id.as_str()).collect());
 
 /// 模型能力条目来源（优先级：Override > Dynamic > Builtin）/ Provenance layer for capability entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -101,10 +106,7 @@ pub enum AnthropicMaxEffort {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AnthropicThinkingMode {
-    Adaptive {
-        off_behavior: AnthropicOffBehavior,
-        max_effort: AnthropicMaxEffort,
-    },
+    Adaptive { off_behavior: AnthropicOffBehavior, max_effort: AnthropicMaxEffort },
     Budgeted { allow_disabled: bool },
     None,
 }
@@ -264,9 +266,11 @@ impl ModelCapabilityEntry {
     }
 
     fn routable_levels(&self, levels: impl IntoIterator<Item = ThinkingLevel>) -> Vec<ThinkingLevel> {
-        dedupe_sorted_levels(levels.into_iter().filter(|level| {
-            self.effort_variants.is_empty() || self.effort_variants.contains_key(level)
-        }))
+        dedupe_sorted_levels(
+            levels
+                .into_iter()
+                .filter(|level| self.effort_variants.is_empty() || self.effort_variants.contains_key(level)),
+        )
     }
 }
 
@@ -289,10 +293,7 @@ pub fn split_effort_variant(model_id: &str) -> Option<(&str, ThinkingLevel)> {
 }
 
 /// 判断一组候选项是否应按档位变体折叠为单一基础模型。
-pub fn should_fold_variants(
-    provider_kind: &str,
-    variants: &BTreeMap<ThinkingLevel, String>,
-) -> bool {
+pub fn should_fold_variants(provider_kind: &str, variants: &BTreeMap<ThinkingLevel, String>) -> bool {
     if variants.is_empty() {
         return false;
     }
@@ -300,15 +301,12 @@ pub fn should_fold_variants(
         return true;
     }
     variants.len() >= 2
-        && (variants.contains_key(&ThinkingLevel::Medium)
-            || variants.contains_key(&ThinkingLevel::High))
+        && (variants.contains_key(&ThinkingLevel::Medium) || variants.contains_key(&ThinkingLevel::High))
 }
 
 /// 折叠模型名（去除末尾 `-off/-low/-medium/-high/-xhigh`）/ Fold variant suffix to base model ID.
 pub fn fold_model_id(model_id: &str) -> &str {
-    split_effort_variant(model_id)
-        .map(|(base, _)| base)
-        .unwrap_or(model_id)
+    split_effort_variant(model_id).map(|(base, _)| base).unwrap_or(model_id)
 }
 
 /// 思考档位标准后缀字符串 / Canonical suffix string for a `ThinkingLevel`.
@@ -329,10 +327,8 @@ pub fn derive_display_name(model_id: &str) -> String {
     let trimmed = model_id.trim();
     if let Some(rest) = trimmed.strip_prefix("claude-") {
         let mut parts = rest.split('-');
-        if let (Some(family), Some(major), Some(minor)) = (parts.next(), parts.next(), parts.next())
-        {
-            if major.chars().all(|c| c.is_ascii_digit()) && minor.chars().all(|c| c.is_ascii_digit())
-            {
+        if let (Some(family), Some(major), Some(minor)) = (parts.next(), parts.next(), parts.next()) {
+            if major.chars().all(|c| c.is_ascii_digit()) && minor.chars().all(|c| c.is_ascii_digit()) {
                 let mut chars = family.chars();
                 if let Some(first) = chars.next() {
                     let cap: String = first.to_uppercase().collect::<String>() + chars.as_str();
@@ -347,10 +343,7 @@ pub fn derive_display_name(model_id: &str) -> String {
 /// 从 `ProviderThinkingMode` 推导支持的思考档位列表 / Derive supported levels from protocol mode.
 pub fn levels_from_thinking_mode(mode: ProviderThinkingMode) -> Vec<ThinkingLevel> {
     match mode {
-        ProviderThinkingMode::Anthropic(AnthropicThinkingMode::Adaptive {
-            off_behavior,
-            max_effort,
-        }) => {
+        ProviderThinkingMode::Anthropic(AnthropicThinkingMode::Adaptive { off_behavior, max_effort }) => {
             let mut v = Vec::new();
             if off_behavior != AnthropicOffBehavior::Unsupported {
                 v.push(ThinkingLevel::Off);
@@ -381,11 +374,7 @@ pub fn levels_from_thinking_mode(mode: ProviderThinkingMode) -> Vec<ThinkingLeve
             v
         }
         ProviderThinkingMode::Anthropic(AnthropicThinkingMode::None) => vec![ThinkingLevel::Off],
-        ProviderThinkingMode::OpenAi(OpenAiReasoningMode::Efforts {
-            allow_none,
-            allow_xhigh,
-            allow_max,
-        }) => {
+        ProviderThinkingMode::OpenAi(OpenAiReasoningMode::Efforts { allow_none, allow_xhigh, allow_max }) => {
             let mut v = Vec::new();
             if allow_none {
                 v.push(ThinkingLevel::Off);
@@ -449,7 +438,10 @@ struct OutputDefaults {
 
 #[test]
 fn configured_claude_alias_requires_no_code_change() {
-    let rows: Vec<ClaudeModel> = serde_json::from_str(r#"[{"id":"claude-new","aliases":["new"],"context":65536,"output":4096,"thinking":{"kind":"none"}}]"#).unwrap();
+    let rows: Vec<ClaudeModel> = serde_json::from_str(
+        r#"[{"id":"claude-new","aliases":["new"],"context":65536,"output":4096,"thinking":{"kind":"none"}}]"#,
+    )
+    .unwrap();
     let table = CapabilityTable::with_claude_models(ChannelTtlConfig::default(), &rows);
     assert_eq!(table.normalize_claude_model("new"), "claude-new");
 }
@@ -479,7 +471,9 @@ impl CapabilityTable {
 
         // Native API models and subscription aliases share the same capability rows.
         for model in models {
-            let Some(alias) = model.native_alias.as_deref() else { continue; };
+            let Some(alias) = model.native_alias.as_deref() else {
+                continue;
+            };
             let model_id = model.id.as_str();
             let (context_window, max_output_tokens) = (model.context, model.output);
             let thinking_mode = model.thinking;
@@ -550,11 +544,7 @@ impl CapabilityTable {
                 true,
                 256_000_u64,
                 32_768_u64,
-                OpenAiReasoningMode::Efforts {
-                    allow_none: true,
-                    allow_xhigh: true,
-                    allow_max: true,
-                },
+                OpenAiReasoningMode::Efforts { allow_none: true, allow_xhigh: true, allow_max: true },
             ),
             (
                 "gpt-6-sol",
@@ -562,11 +552,7 @@ impl CapabilityTable {
                 true,
                 256_000_u64,
                 32_768_u64,
-                OpenAiReasoningMode::Efforts {
-                    allow_none: true,
-                    allow_xhigh: true,
-                    allow_max: true,
-                },
+                OpenAiReasoningMode::Efforts { allow_none: true, allow_xhigh: true, allow_max: true },
             ),
             (
                 "gpt-6.1-sol",
@@ -574,11 +560,7 @@ impl CapabilityTable {
                 true,
                 256_000_u64,
                 32_768_u64,
-                OpenAiReasoningMode::Efforts {
-                    allow_none: true,
-                    allow_xhigh: true,
-                    allow_max: true,
-                },
+                OpenAiReasoningMode::Efforts { allow_none: true, allow_xhigh: true, allow_max: true },
             ),
             (
                 "gpt-5.6-sol",
@@ -586,11 +568,7 @@ impl CapabilityTable {
                 true,
                 256_000_u64,
                 32_768_u64,
-                OpenAiReasoningMode::Efforts {
-                    allow_none: true,
-                    allow_xhigh: true,
-                    allow_max: true,
-                },
+                OpenAiReasoningMode::Efforts { allow_none: true, allow_xhigh: true, allow_max: true },
             ),
             (
                 "gpt-5",
@@ -598,11 +576,7 @@ impl CapabilityTable {
                 false,
                 200_000_u64,
                 32_768_u64,
-                OpenAiReasoningMode::Efforts {
-                    allow_none: false,
-                    allow_xhigh: false,
-                    allow_max: false,
-                },
+                OpenAiReasoningMode::Efforts { allow_none: false, allow_xhigh: false, allow_max: false },
             ),
             (
                 "gpt-5-mini",
@@ -610,11 +584,7 @@ impl CapabilityTable {
                 false,
                 200_000_u64,
                 16_384_u64,
-                OpenAiReasoningMode::Efforts {
-                    allow_none: false,
-                    allow_xhigh: false,
-                    allow_max: false,
-                },
+                OpenAiReasoningMode::Efforts { allow_none: false, allow_xhigh: false, allow_max: false },
             ),
             (
                 "o3",
@@ -622,24 +592,21 @@ impl CapabilityTable {
                 false,
                 200_000_u64,
                 32_768_u64,
-                OpenAiReasoningMode::Efforts {
-                    allow_none: false,
-                    allow_xhigh: false,
-                    allow_max: false,
-                },
+                OpenAiReasoningMode::Efforts { allow_none: false, allow_xhigh: false, allow_max: false },
             ),
-            (
-                "gpt-4.1",
-                None,
-                false,
-                1_000_000_u64,
-                32_768_u64,
-                OpenAiReasoningMode::None,
-            ),
+            ("gpt-4.1", None, false, 1_000_000_u64, 32_768_u64, OpenAiReasoningMode::None),
         ];
 
         for (id, short_alias, on_moyuu, window, max_output, mode) in openai_models {
-            entries.extend(openai_capability_rows(id, short_alias, on_moyuu, window, max_output, mode, ttl.openai_cache_ttl_secs));
+            entries.extend(openai_capability_rows(
+                id,
+                short_alias,
+                on_moyuu,
+                window,
+                max_output,
+                mode,
+                ttl.openai_cache_ttl_secs,
+            ));
         }
 
         // 4. DeepSeek / Workbuddy / Command 模型
@@ -796,10 +763,7 @@ impl CapabilityTable {
                 // 服务端拒绝 THINKING_LEVEL_XHIGH（2026-11-18 实测），尽管 `agy models` 列出了 xhigh 变体。
                 // The backend rejects THINKING_LEVEL_XHIGH even though `agy models` lists the variant.
                 vec![ThinkingLevel::Low, ThinkingLevel::Medium, ThinkingLevel::High],
-                vec![
-                    ("gemini-4-hydrogen-high", 512_000_u64),
-                    ("gemini-4-hydrogen-medium", 256_000_u64),
-                ],
+                vec![("gemini-4-hydrogen-high", 512_000_u64), ("gemini-4-hydrogen-medium", 256_000_u64)],
             ),
             (
                 "gemini-4-carbon",
@@ -852,10 +816,7 @@ impl CapabilityTable {
             for &lvl in &levels {
                 effort_variants.insert(lvl, format!("{model_id}-{}", thinking_level_suffix(lvl)));
             }
-            let variant_context_windows = wire_windows
-                .into_iter()
-                .map(|(k, v)| (k.to_owned(), v))
-                .collect();
+            let variant_context_windows = wire_windows.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
             entries.push(ModelCapabilityEntry {
                 provider_id: ProviderId::new("agy"),
                 model_id: model_id.to_owned(),
@@ -881,25 +842,17 @@ impl CapabilityTable {
 
     /// 按 `provider_id` 与 `model_id`（含折叠基础名或别名）查询能力项。
     pub fn get(&self, provider_id: &str, model_id: &str) -> Option<&ModelCapabilityEntry> {
-        self.entries
-            .iter()
-            .find(|e| e.provider_id.as_str() == provider_id && e.model_id == model_id)
-            .or_else(|| {
-                self.entries.iter().find(|e| {
-                    e.provider_id.as_str() == provider_id
-                        && (e.effort_variants.values().any(|wire| wire == model_id)
-                            || e.model_aliases.iter().any(|a| a == model_id))
-                })
+        self.entries.iter().find(|e| e.provider_id.as_str() == provider_id && e.model_id == model_id).or_else(|| {
+            self.entries.iter().find(|e| {
+                e.provider_id.as_str() == provider_id
+                    && (e.effort_variants.values().any(|wire| wire == model_id)
+                        || e.model_aliases.iter().any(|a| a == model_id))
             })
+        })
     }
 
     /// 按 `provider_id`、`provider_kind` 与 `model_id`（含折叠与协议族回退）解析能力项。
-    pub fn resolve(
-        &self,
-        provider_id: &str,
-        provider_kind: &str,
-        model_id: &str,
-    ) -> Option<&ModelCapabilityEntry> {
+    pub fn resolve(&self, provider_id: &str, provider_kind: &str, model_id: &str) -> Option<&ModelCapabilityEntry> {
         if let Some(found) = self.get(provider_id, model_id) {
             return Some(found);
         }
@@ -922,13 +875,12 @@ impl CapabilityTable {
 
     /// 仅按 `model_id`（含折叠基础名或别名）查询能力项。
     pub fn get_by_model_id(&self, model_id: &str) -> Option<&ModelCapabilityEntry> {
-        self.entries
-            .iter()
-            .find(|e| e.model_id == model_id)
-            .or_else(|| self.entries.iter().find(|e| {
+        self.entries.iter().find(|e| e.model_id == model_id).or_else(|| {
+            self.entries.iter().find(|e| {
                 e.effort_variants.values().any(|wire| wire == model_id)
                     || e.model_aliases.iter().any(|alias| alias == model_id)
-            }))
+            })
+        })
     }
 
     /// 按别名（如 `"claude/opus"`）查询能力项 / Lookup capability entry by canonical alias.
@@ -966,9 +918,9 @@ impl CapabilityTable {
 
     /// 注册或覆盖一条模型能力项 / Register or replace a model capability entry.
     pub fn register(&mut self, entry: ModelCapabilityEntry) {
-        if let Some(existing) = self.entries.iter_mut().find(|e| {
-            e.provider_id == entry.provider_id && e.model_id == entry.model_id
-        }) {
+        if let Some(existing) =
+            self.entries.iter_mut().find(|e| e.provider_id == entry.provider_id && e.model_id == entry.model_id)
+        {
             *existing = entry;
         } else {
             self.entries.push(entry);
@@ -996,18 +948,11 @@ impl CapabilityTable {
 
     /// 规范化 Claude 别名或模型名 / Normalize Claude alias or model ID from the unified table.
     pub fn normalize_claude_model(&self, model_id: &str) -> String {
-        let trimmed = model_id
-            .trim()
-            .strip_prefix("claude/")
-            .unwrap_or(model_id.trim());
-        if let Some(entry) = self
-            .entries
-            .iter()
-            .find(|e| {
-                e.provider_id.as_str() == "claude-bridge"
-                    && (e.model_id == trimmed || e.model_aliases.iter().any(|a| a == trimmed))
-            })
-        {
+        let trimmed = model_id.trim().strip_prefix("claude/").unwrap_or(model_id.trim());
+        if let Some(entry) = self.entries.iter().find(|e| {
+            e.provider_id.as_str() == "claude-bridge"
+                && (e.model_id == trimmed || e.model_aliases.iter().any(|a| a == trimmed))
+        }) {
             entry.model_id.clone()
         } else {
             trimmed.to_owned()
@@ -1025,10 +970,7 @@ impl CapabilityTable {
                 continue;
             }
             if provider_id == "deepseek"
-                && matches!(
-                    entry.model_id.as_str(),
-                    "ds4.1f" | "ds4.1-flash" | "deepseek-chat" | "deepseek-reasoner"
-                )
+                && matches!(entry.model_id.as_str(), "ds4.1f" | "ds4.1-flash" | "deepseek-chat" | "deepseek-reasoner")
             {
                 continue;
             }
@@ -1111,19 +1053,12 @@ impl CapabilityTable {
         for (base_id, group) in grouped {
             // 优先查找已有的同 provider/model，否则按协议族克隆默认模板或新建动态条目
             let mut output_defaulted = false;
-            let mut entry = if let Some(existing) = self
-                .entries
-                .iter()
-                .find(|e| e.provider_id.as_str() == provider_id && e.model_id == base_id)
-                .cloned()
+            let mut entry = if let Some(existing) =
+                self.entries.iter().find(|e| e.provider_id.as_str() == provider_id && e.model_id == base_id).cloned()
             {
-                output_defaulted = self
-                    .output_defaults
-                    .defaulted
-                    .contains(&(provider_id.to_owned(), base_id.clone()));
+                output_defaulted = self.output_defaults.defaulted.contains(&(provider_id.to_owned(), base_id.clone()));
                 existing
-            } else if let Some(template) = self.resolve(provider_id, provider_kind, &base_id).cloned()
-            {
+            } else if let Some(template) = self.resolve(provider_id, provider_kind, &base_id).cloned() {
                 let mut cloned = template;
                 cloned.provider_id = ProviderId::new(provider_id);
                 cloned.model_id = base_id.clone();
@@ -1153,8 +1088,7 @@ impl CapabilityTable {
                 }
                 entry.effort_variants = group.variants.clone();
                 entry.supported_thinking_levels = levels;
-                entry.default_thinking =
-                    default_thinking_for(&entry.supported_thinking_levels, entry.default_thinking);
+                entry.default_thinking = default_thinking_for(&entry.supported_thinking_levels, entry.default_thinking);
             }
 
             for wire in entry.effort_variants.values() {
@@ -1167,12 +1101,7 @@ impl CapabilityTable {
             let dyn_patch = dynamic_caps
                 .get(&base_id)
                 .cloned()
-                .or_else(|| {
-                    group
-                        .raw_ids
-                        .iter()
-                        .find_map(|r| dynamic_caps.get(r).cloned())
-                });
+                .or_else(|| group.raw_ids.iter().find_map(|r| dynamic_caps.get(r).cloned()));
             if let Some(patch) = dyn_patch {
                 let mut touched = false;
                 if let Some(name) = patch.display_name.filter(|s| !s.trim().is_empty()) {
@@ -1190,11 +1119,11 @@ impl CapabilityTable {
                 }
                 if let Some(levels) = patch.supported_thinking_levels.filter(|l| !l.is_empty()) {
                     let levels = entry.routable_levels(levels);
-                    if !levels.is_empty() { entry.supported_thinking_levels = levels; }
-                    entry.default_thinking = default_thinking_for(
-                        &entry.supported_thinking_levels,
-                        entry.default_thinking,
-                    );
+                    if !levels.is_empty() {
+                        entry.supported_thinking_levels = levels;
+                    }
+                    entry.default_thinking =
+                        default_thinking_for(&entry.supported_thinking_levels, entry.default_thinking);
                     touched = true;
                 }
                 if let Some(dt) = patch.default_thinking {
@@ -1218,11 +1147,7 @@ impl CapabilityTable {
                 if touched && entry.source == ModelCapabilitySource::Builtin {
                     entry.source = ModelCapabilitySource::Dynamic;
                 }
-            } else if self
-                .entries
-                .iter()
-                .all(|e| !(e.provider_id.as_str() == provider_id && e.model_id == base_id))
-            {
+            } else if self.entries.iter().all(|e| !(e.provider_id.as_str() == provider_id && e.model_id == base_id)) {
                 entry.source = ModelCapabilitySource::Dynamic;
             }
 
@@ -1249,15 +1174,10 @@ impl CapabilityTable {
     ) {
         let base_id = self.get(provider_id, model_id).map_or_else(|| model_id.to_owned(), |e| e.model_id.clone());
         let base_id = base_id.as_str();
-        let mut output_defaulted = self
-            .output_defaults
-            .defaulted
-            .contains(&(provider_id.to_owned(), base_id.to_owned()));
-        let mut entry = if let Some(existing) = self
-            .entries
-            .iter()
-            .find(|e| e.provider_id.as_str() == provider_id && e.model_id == base_id)
-            .cloned()
+        let mut output_defaulted =
+            self.output_defaults.defaulted.contains(&(provider_id.to_owned(), base_id.to_owned()));
+        let mut entry = if let Some(existing) =
+            self.entries.iter().find(|e| e.provider_id.as_str() == provider_id && e.model_id == base_id).cloned()
         {
             existing
         } else if let Some(template) = self.resolve(provider_id, provider_kind, base_id).cloned() {
@@ -1270,13 +1190,7 @@ impl CapabilityTable {
             cloned
         } else {
             output_defaulted = true;
-            default_entry_for_kind(
-                provider_id,
-                provider_kind,
-                base_id,
-                None,
-                self.default_max_output_tokens(),
-            )
+            default_entry_for_kind(provider_id, provider_kind, base_id, None, self.default_max_output_tokens())
         };
 
         if let Some(name) = patch.display_name.as_ref().filter(|s| !s.trim().is_empty()) {
@@ -1294,9 +1208,10 @@ impl CapabilityTable {
         }
         if let Some(levels) = patch.supported_thinking_levels.as_ref().filter(|l| !l.is_empty()) {
             let levels = entry.routable_levels(levels.iter().copied());
-            if !levels.is_empty() { entry.supported_thinking_levels = levels; }
-            entry.default_thinking =
-                default_thinking_for(&entry.supported_thinking_levels, entry.default_thinking);
+            if !levels.is_empty() {
+                entry.supported_thinking_levels = levels;
+            }
+            entry.default_thinking = default_thinking_for(&entry.supported_thinking_levels, entry.default_thinking);
         }
         if let Some(dt) = patch.default_thinking.filter(|dt| entry.supported_thinking_levels.contains(dt)) {
             entry.default_thinking = dt;
@@ -1335,10 +1250,19 @@ impl CapabilityTable {
                 if provider_kind != "agy" && entry.effort_variants.values().any(|id| id == model_id) {
                     return model_id.to_owned();
                 }
-                return entry.effort_variants.get(&thinking)
+                return entry
+                    .effort_variants
+                    .get(&thinking)
                     .or_else(|| match thinking {
-                        ThinkingLevel::Max => [ThinkingLevel::XHigh, ThinkingLevel::High, ThinkingLevel::Medium, ThinkingLevel::Low, ThinkingLevel::Off]
-                            .iter().find_map(|level| entry.effort_variants.get(level)),
+                        ThinkingLevel::Max => [
+                            ThinkingLevel::XHigh,
+                            ThinkingLevel::High,
+                            ThinkingLevel::Medium,
+                            ThinkingLevel::Low,
+                            ThinkingLevel::Off,
+                        ]
+                        .iter()
+                        .find_map(|level| entry.effort_variants.get(level)),
                         ThinkingLevel::XHigh => entry.effort_variants.get(&ThinkingLevel::Max),
                         _ => None,
                     })
@@ -1358,7 +1282,9 @@ impl CapabilityTable {
 
     /// Retain the old AGY per-wire capacity setting without changing sibling variants.
     pub fn apply_wire_context_window(&mut self, provider: &str, wire: &str, window: u64) {
-        if window == 0 { return; }
+        if window == 0 {
+            return;
+        }
         if let Some(mut entry) = self.get(provider, wire).cloned() {
             if entry.model_id == wire {
                 entry.context_window = window;
@@ -1371,12 +1297,7 @@ impl CapabilityTable {
     }
 
     /// 查询上下文窗口（支持 Override > variant_context_windows > entry.context_window）。
-    pub fn context_window_for(
-        &self,
-        provider_id: &str,
-        provider_kind: &str,
-        model_id: &str,
-    ) -> Option<u64> {
+    pub fn context_window_for(&self, provider_id: &str, provider_kind: &str, model_id: &str) -> Option<u64> {
         let entry = self.resolve(provider_id, provider_kind, model_id)?;
         if let Some(&vw) = entry.variant_context_windows.get(model_id) {
             return Some(vw);
@@ -1498,12 +1419,10 @@ fn default_entry_for_kind(
             ProviderThinkingMode::DeepSeek(DeepSeekThinkingMode::Toggleable)
         }
         "deepseek" => ProviderThinkingMode::DeepSeek(DeepSeekThinkingMode::Toggleable),
-        "claude" | "claude-bridge" | "anthropic" => {
-            ProviderThinkingMode::Anthropic(AnthropicThinkingMode::Adaptive {
-                off_behavior: AnthropicOffBehavior::Disabled,
-                max_effort: AnthropicMaxEffort::Max,
-            })
-        }
+        "claude" | "claude-bridge" | "anthropic" => ProviderThinkingMode::Anthropic(AnthropicThinkingMode::Adaptive {
+            off_behavior: AnthropicOffBehavior::Disabled,
+            max_effort: AnthropicMaxEffort::Max,
+        }),
         "responses" | "chatgpt" => ProviderThinkingMode::OpenAi(OpenAiReasoningMode::Efforts {
             allow_none: true,
             allow_xhigh: true,
@@ -1513,8 +1432,7 @@ fn default_entry_for_kind(
             let lower = model_id.to_ascii_lowercase();
             if lower.contains("deepseek") {
                 ProviderThinkingMode::DeepSeek(DeepSeekThinkingMode::Toggleable)
-            } else if lower.contains("gpt-5") || lower.contains("gpt-6") || lower.starts_with("o3")
-            {
+            } else if lower.contains("gpt-5") || lower.contains("gpt-6") || lower.starts_with("o3") {
                 ProviderThinkingMode::OpenAi(OpenAiReasoningMode::Efforts {
                     allow_none: true,
                     allow_xhigh: true,
@@ -1527,11 +1445,7 @@ fn default_entry_for_kind(
     };
     let supported = levels_from_thinking_mode(thinking_mode);
     let default_thinking = default_thinking_for(&supported, ThinkingLevel::Medium);
-    let context_window = if provider_kind == "agy" {
-        256_000
-    } else {
-        0
-    };
+    let context_window = if provider_kind == "agy" { 256_000 } else { 0 };
     // 没有任何已知能力数据的模型：用全局默认输出上限（原先写死 8192，会让 max 档思考被截断）。
     // Unknown model: use the configurable global default instead of the old hard-coded 8192.
     let max_output_tokens = default_max_output_tokens;
@@ -1569,11 +1483,7 @@ pub fn resolve_openai_reasoning_effort(
                 capability: format!("reasoning={other:?} on non-reasoning model {model_id}"),
             }),
         },
-        OpenAiReasoningMode::Efforts {
-            allow_none,
-            allow_xhigh,
-            allow_max,
-        } => match level {
+        OpenAiReasoningMode::Efforts { allow_none, allow_xhigh, allow_max } => match level {
             ThinkingLevel::Off => {
                 if allow_none {
                     Ok(Some("none"))
@@ -1586,8 +1496,16 @@ pub fn resolve_openai_reasoning_effort(
             ThinkingLevel::Low => Ok(Some("low")),
             ThinkingLevel::Medium => Ok(Some("medium")),
             ThinkingLevel::High => Ok(Some("high")),
-            ThinkingLevel::Persistent => Err(ProviderError::CapabilityUnsupported { capability: "native ChatGPT 6.3 Persistent is not a standard effort".into() }),
-            ThinkingLevel::Max => Ok(Some(if allow_max { "max" } else if allow_xhigh { "xhigh" } else { "high" })),
+            ThinkingLevel::Persistent => Err(ProviderError::CapabilityUnsupported {
+                capability: "native ChatGPT 6.3 Persistent is not a standard effort".into(),
+            }),
+            ThinkingLevel::Max => Ok(Some(if allow_max {
+                "max"
+            } else if allow_xhigh {
+                "xhigh"
+            } else {
+                "high"
+            })),
             ThinkingLevel::XHigh => {
                 if allow_xhigh {
                     Ok(Some("xhigh"))
@@ -1608,8 +1526,22 @@ pub fn resolve_openai_reasoning_effort(
 /// providers that previously exposed a wire-only Max as XHigh.
 pub fn advertised_upper_effort(levels: &[ThinkingLevel], requested: ThinkingLevel) -> Option<ThinkingLevel> {
     let candidates = match requested {
-        ThinkingLevel::Max => &[ThinkingLevel::Max, ThinkingLevel::XHigh, ThinkingLevel::High, ThinkingLevel::Medium, ThinkingLevel::Low, ThinkingLevel::Off][..],
-        ThinkingLevel::XHigh => &[ThinkingLevel::XHigh, ThinkingLevel::Max, ThinkingLevel::High, ThinkingLevel::Medium, ThinkingLevel::Low, ThinkingLevel::Off][..],
+        ThinkingLevel::Max => &[
+            ThinkingLevel::Max,
+            ThinkingLevel::XHigh,
+            ThinkingLevel::High,
+            ThinkingLevel::Medium,
+            ThinkingLevel::Low,
+            ThinkingLevel::Off,
+        ][..],
+        ThinkingLevel::XHigh => &[
+            ThinkingLevel::XHigh,
+            ThinkingLevel::Max,
+            ThinkingLevel::High,
+            ThinkingLevel::Medium,
+            ThinkingLevel::Low,
+            ThinkingLevel::Off,
+        ][..],
         _ => return None,
     };
     candidates.iter().copied().find(|level| levels.contains(level))
@@ -1663,11 +1595,7 @@ mod tests {
         table.register_or_fold_provider_models(
             "custom",
             "responses",
-            &[
-                "gemini-4-argon-low".into(),
-                "gemini-4-argon-medium".into(),
-                "gemini-4-argon-high".into(),
-            ],
+            &["gemini-4-argon-low".into(), "gemini-4-argon-medium".into(), "gemini-4-argon-high".into()],
             &BTreeMap::new(),
             None,
         );
@@ -1697,8 +1625,11 @@ mod tests {
         use ThinkingLevel::*;
         let mut table = CapabilityTable::default();
         table.register_or_fold_provider_models(
-            "other", "responses", &["demo-low".into(), "demo-high".into(), "standalone-high".into()],
-            &BTreeMap::new(), None,
+            "other",
+            "responses",
+            &["demo-low".into(), "demo-high".into(), "standalone-high".into()],
+            &BTreeMap::new(),
+            None,
         );
         assert_eq!(table.expand_model("other", "responses", "demo", High), "demo-high");
         assert_eq!(table.expand_model("other", "responses", "demo", Off), "demo-low");
@@ -1707,17 +1638,28 @@ mod tests {
         assert!(table.get("other", "demo-medium").is_none());
         assert_eq!(table.expand_model("agy", "agy", "gemini-4-hydrogen", XHigh), "gemini-4-hydrogen-high");
         assert_eq!(table.expand_model("agy", "agy", "gemini-4-hydrogen", Max), "gemini-4-hydrogen-high");
-        table.register_or_fold_provider_models("agy", "agy", &["gemini-demo-high".into(), "gemini-demo-xhigh".into()], &BTreeMap::new(), None);
+        table.register_or_fold_provider_models(
+            "agy",
+            "agy",
+            &["gemini-demo-high".into(), "gemini-demo-xhigh".into()],
+            &BTreeMap::new(),
+            None,
+        );
         assert_eq!(table.expand_model("agy", "agy", "gemini-demo", Max), "gemini-demo-xhigh");
         assert_eq!(table.expand_model("agy", "agy", "unlisted", High), "unlisted");
         table.apply_wire_context_window("agy", "gemini-4-hydrogen-high", 400_000);
         assert_eq!(table.context_window_for("agy", "agy", "gemini-4-hydrogen-high"), Some(400_000));
         assert_eq!(table.context_window_for("agy", "agy", "gemini-4-hydrogen-medium"), Some(256_000));
-        table.apply_override("agy", "agy", "gemini-4-hydrogen", &ModelCapabilityOverride {
-            supported_thinking_levels: Some(vec![Low, XHigh]),
-            default_thinking: Some(XHigh),
-            ..Default::default()
-        });
+        table.apply_override(
+            "agy",
+            "agy",
+            "gemini-4-hydrogen",
+            &ModelCapabilityOverride {
+                supported_thinking_levels: Some(vec![Low, XHigh]),
+                default_thinking: Some(XHigh),
+                ..Default::default()
+            },
+        );
         let row = table.get("agy", "gemini-4-hydrogen").unwrap();
         assert_eq!(row.supported_thinking_levels, vec![Low]);
         assert_eq!(row.default_thinking, Low);
@@ -1726,10 +1668,7 @@ mod tests {
     #[test]
     fn override_precedence_beats_dynamic_which_beats_builtin() {
         let mut table = CapabilityTable::default();
-        assert_eq!(
-            table.get("openai", "gpt-6.1-sol").unwrap().source,
-            ModelCapabilitySource::Builtin
-        );
+        assert_eq!(table.get("openai", "gpt-6.1-sol").unwrap().source, ModelCapabilitySource::Builtin);
         assert_eq!(table.get("openai", "gpt-6.1-sol").unwrap().context_window, 256_000);
 
         let mut dyn_map = BTreeMap::new();
@@ -1743,13 +1682,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        table.register_or_fold_provider_models(
-            "openai",
-            "responses",
-            &["gpt-6.1-sol".into()],
-            &dyn_map,
-            None,
-        );
+        table.register_or_fold_provider_models("openai", "responses", &["gpt-6.1-sol".into()], &dyn_map, None);
         let after_dyn = table.get("openai", "gpt-6.1-sol").unwrap();
         assert_eq!(after_dyn.source, ModelCapabilitySource::Dynamic);
         assert_eq!(after_dyn.context_window, 400_000);
@@ -1780,10 +1713,18 @@ mod tests {
 
     #[test]
     fn changing_one_builtin_id_updates_openai_moyuu_and_wire_lists() {
-        let mut table = CapabilityTable { output_defaults: OutputDefaults::default(), entries: openai_capability_rows(
-            "gpt-6.2-sol", None, true, 384_000, 32_768,
-            OpenAiReasoningMode::Efforts { allow_none: true, allow_xhigh: true, allow_max: true }, 900,
-        ) };
+        let mut table = CapabilityTable {
+            output_defaults: OutputDefaults::default(),
+            entries: openai_capability_rows(
+                "gpt-6.2-sol",
+                None,
+                true,
+                384_000,
+                32_768,
+                OpenAiReasoningMode::Efforts { allow_none: true, allow_xhigh: true, allow_max: true },
+                900,
+            ),
+        };
         for provider in ["openai", "moyuu"] {
             assert_eq!(table.provider_wire_models(provider), ["gpt-6.2-sol"]);
             let id = table.provider_wire_models(provider).pop().unwrap();
@@ -1805,10 +1746,7 @@ mod tests {
         let table = CapabilityTable::default();
         let moyuu_models = table.provider_wire_models("moyuu");
         assert!(moyuu_models.contains(&"gpt-6.1-sol".to_owned()));
-        assert_eq!(
-            table.default_prices().get("claude-bridge/claude-haiku-5-5").unwrap().input,
-            1.0
-        );
+        assert_eq!(table.default_prices().get("claude-bridge/claude-haiku-5-5").unwrap().input, 1.0);
         assert_eq!(table.normalize_claude_model("haiku"), "claude-haiku-5-5");
     }
 
@@ -1842,14 +1780,8 @@ mod tests {
                 "expected 1M context_window via anthropic for {model}"
             );
         }
-        assert_eq!(
-            table.context_window_for("claude-bridge", "claude-bridge", "claude-haiku-4-5"),
-            Some(200_000)
-        );
-        assert_eq!(
-            table.context_window_for("anthropic", "anthropic", "claude-haiku-4-5"),
-            Some(200_000)
-        );
+        assert_eq!(table.context_window_for("claude-bridge", "claude-bridge", "claude-haiku-4-5"), Some(200_000));
+        assert_eq!(table.context_window_for("anthropic", "anthropic", "claude-haiku-4-5"), Some(200_000));
 
         for model in [
             "claude-fable-5-2",
@@ -1874,10 +1806,7 @@ mod tests {
             ("haiku", "claude-haiku-5-5"),
         ] {
             assert_eq!(table.normalize_claude_model(alias), canonical);
-            assert_eq!(
-                table.context_window_for("claude-bridge", "claude-bridge", alias),
-                Some(1_000_000)
-            );
+            assert_eq!(table.context_window_for("claude-bridge", "claude-bridge", alias), Some(1_000_000));
             let entry = table.resolve("anthropic", "anthropic", alias).unwrap();
             assert_eq!(entry.model_id, canonical);
             assert_eq!(entry.context_window, 1_000_000);
@@ -1891,7 +1820,11 @@ mod tests {
             table.set_default_max_output_tokens(n);
         }
         table.register_or_fold_provider_models(
-            "custom", "chat_completions", &["@preset/dsk".into()], &BTreeMap::new(), None,
+            "custom",
+            "chat_completions",
+            &["@preset/dsk".into()],
+            &BTreeMap::new(),
+            None,
         );
         table
     }
@@ -1914,9 +1847,12 @@ mod tests {
     #[test]
     fn per_model_override_beats_global_default() {
         let mut table = unknown_table(Some(65_536));
-        table.apply_override("custom", "chat_completions", "@preset/dsk", &ModelCapabilityOverride {
-            max_output_tokens: Some(32_000), ..Default::default()
-        });
+        table.apply_override(
+            "custom",
+            "chat_completions",
+            "@preset/dsk",
+            &ModelCapabilityOverride { max_output_tokens: Some(32_000), ..Default::default() },
+        );
         assert_eq!(table.get("custom", "@preset/dsk").unwrap().max_output_tokens, 32_000);
         assert!(!table.max_output_is_default("custom", "@preset/dsk"));
     }
@@ -1927,9 +1863,10 @@ mod tests {
         table.set_default_max_output_tokens(999_999);
         let known = table.entries().iter().find(|e| e.provider_id.as_str() == "openai").cloned();
         let mut dynamic = BTreeMap::new();
-        dynamic.insert("dyn-model".to_owned(), DynamicModelCapabilities {
-            max_output_tokens: Some(4_096), ..Default::default()
-        });
+        dynamic.insert(
+            "dyn-model".to_owned(),
+            DynamicModelCapabilities { max_output_tokens: Some(4_096), ..Default::default() },
+        );
         table.register_or_fold_provider_models("custom", "chat_completions", &["dyn-model".into()], &dynamic, None);
         assert_eq!(table.get("custom", "dyn-model").unwrap().max_output_tokens, 4_096);
         assert!(!table.max_output_is_default("custom", "dyn-model"));
@@ -1939,5 +1876,4 @@ mod tests {
             assert!(!table.max_output_is_default("openai", &k.model_id));
         }
     }
-
 }

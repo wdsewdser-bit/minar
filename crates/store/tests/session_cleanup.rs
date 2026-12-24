@@ -1,6 +1,4 @@
-use harness_store::{
-    delete_session_in_tx, Store, StoreConfig, StoreError, INLINE_BLOB_THRESHOLD,
-};
+use harness_store::{delete_session_in_tx, Store, StoreConfig, StoreError, INLINE_BLOB_THRESHOLD};
 use harness_types::{DeviceScope, WorkspaceId};
 use tempfile::TempDir;
 
@@ -19,9 +17,7 @@ fn hard_delete_cleans_all_session_tables_and_unreferenced_blobs_preserving_share
             1000,
         )
         .unwrap();
-    store
-        .create_workspace(WorkspaceId::new("ws-1"), "/tmp/ws", "/tmp/ws", 1000)
-        .unwrap();
+    store.create_workspace(WorkspaceId::new("ws-1"), "/tmp/ws", "/tmp/ws", 1000).unwrap();
 
     // Put 3 blobs:
     // 1) exclusive inline blob for sess-a
@@ -39,7 +35,8 @@ fn hard_delete_cleans_all_session_tables_and_unreferenced_blobs_preserving_share
     let workset_shared = store.put_blob(b"workset-shared-ab", "text/plain").unwrap();
     let evidence_only_path = dir.path().join("blobs").join(&evidence_only.blake3);
     assert!(evidence_only_path.exists());
-    let (eo_hash, es_hash, ws_hash) = (evidence_only.blake3.clone(), evidence_shared.blake3.clone(), workset_shared.blake3.clone());
+    let (eo_hash, es_hash, ws_hash) =
+        (evidence_only.blake3.clone(), evidence_shared.blake3.clone(), workset_shared.blake3.clone());
 
     let excl_path = dir.path().join("blobs").join(&exclusive_file.blake3);
     let shared_path = dir.path().join("blobs").join(&shared_file.blake3);
@@ -230,19 +227,18 @@ fn hard_delete_cleans_all_session_tables_and_unreferenced_blobs_preserving_share
         .unwrap();
 
     // Revision conflict leaves everything untouched.
-    let err = store
-        .write_with(|tx, root| delete_session_in_tx(tx, root, "sess-a", Some(2)))
-        .unwrap_err();
+    let err = store.write_with(|tx, root| delete_session_in_tx(tx, root, "sess-a", Some(2))).unwrap_err();
     assert!(matches!(err, StoreError::RevisionConflict { .. }));
 
     // Delete with matching seq=3 succeeds.
-    let res = store
-        .write_with(|tx, root| delete_session_in_tx(tx, root, "sess-a", Some(3)))
-        .unwrap();
+    let res = store.write_with(|tx, root| delete_session_in_tx(tx, root, "sess-a", Some(3))).unwrap();
     assert_eq!(res.prior_seq, 3);
     assert_eq!(res.deleted_blobs, 3); // exclusive_inline + exclusive_file + evidence_only
     store.cleanup_deleted_session_files(res.files_to_delete);
-    assert!(!evidence_only_path.exists(), "blob referenced only by the deleted session's evidence handle must be deleted");
+    assert!(
+        !evidence_only_path.exists(),
+        "blob referenced only by the deleted session's evidence handle must be deleted"
+    );
 
     assert!(!excl_path.exists(), "exclusive external blob file must be deleted");
     assert!(shared_path.exists(), "shared external blob file must be preserved");
@@ -320,9 +316,7 @@ fn hard_delete_cleans_all_session_tables_and_unreferenced_blobs_preserving_share
 fn cannot_delete_session_with_active_run() {
     let dir = TempDir::new().unwrap();
     let store = Store::open(StoreConfig::new(dir.path().to_path_buf())).unwrap();
-    store
-        .create_workspace(WorkspaceId::new("ws-1"), "/tmp/ws2", "/tmp/ws2", 1000)
-        .unwrap();
+    store.create_workspace(WorkspaceId::new("ws-1"), "/tmp/ws2", "/tmp/ws2", 1000).unwrap();
     store
         .write_with(|tx, _| {
             tx.execute("INSERT INTO stream(id,kind,last_seq) VALUES ('sess-run','session',1)", [])?;
@@ -340,9 +334,7 @@ fn cannot_delete_session_with_active_run() {
         })
         .unwrap();
 
-    let err = store
-        .write_with(|tx, root| delete_session_in_tx(tx, root, "sess-run", Some(1)))
-        .unwrap_err();
+    let err = store.write_with(|tx, root| delete_session_in_tx(tx, root, "sess-run", Some(1))).unwrap_err();
     assert!(matches!(err, StoreError::SessionBusy { .. }));
 
     // Also verify if state='idle' in session table, an active row in run table STILL blocks deletion.
@@ -352,9 +344,7 @@ fn cannot_delete_session_with_active_run() {
             Ok(())
         })
         .unwrap();
-    let err2 = store
-        .write_with(|tx, root| delete_session_in_tx(tx, root, "sess-run", Some(1)))
-        .unwrap_err();
+    let err2 = store.write_with(|tx, root| delete_session_in_tx(tx, root, "sess-run", Some(1))).unwrap_err();
     assert!(matches!(err2, StoreError::SessionBusy { .. }));
 
     store.shutdown().unwrap();

@@ -13,8 +13,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::resident::{submitted_steps, IncrementalTranscriptReader, ResidentTurnOutcome};
 use super::{
-    build_turn_argv, encode_stdin_user_message, resolve_agy_bin, AgyBridgeConfig, AgyCommandRunner,
-    AgyMcpSessionEnv, AgySessionState, AgyStreamParser,
+    build_turn_argv, encode_stdin_user_message, resolve_agy_bin, AgyBridgeConfig, AgyCommandRunner, AgyMcpSessionEnv,
+    AgySessionState, AgyStreamParser,
 };
 
 pub trait ResidentStdin: Send + Sync {
@@ -48,10 +48,7 @@ pub(super) fn spawn_system_resident(
     env: &[(String, String)],
 ) -> Result<SpawnedAgyResident, ProviderError> {
     fn unavailable(error: impl std::fmt::Display) -> ProviderError {
-        ProviderError::Transport {
-            message: format!("resident spawn: {error}"),
-            retryable: true,
-        }
+        ProviderError::Transport { message: format!("resident spawn: {error}"), retryable: true }
     }
     let mut cmd = harness_process::command(bin);
     cmd.args(args)
@@ -107,12 +104,7 @@ pub(super) fn spawn_system_resident(
         }
         drop(tx);
     });
-    Ok(SpawnedAgyResident {
-        pid,
-        stdin,
-        stdout: rx,
-        kill,
-    })
+    Ok(SpawnedAgyResident { pid, stdin, stdout: rx, kill })
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -160,36 +152,22 @@ fn start(config: &AgyBridgeConfig, runner: &Arc<dyn AgyCommandRunner>, launch: L
         let work = async {
             let (spawn_tx, spawn_rx) = oneshot::channel();
             tokio::task::spawn_blocking(move || {
-                let result =
-                    build_turn_argv(&l.model, &l.agent, l.conversation.as_deref(), &l.settings)
-                        .and_then(|args| runner.spawn_resident(&l.bin, &args, &l.cwd, &l.env));
+                let result = build_turn_argv(&l.model, &l.agent, l.conversation.as_deref(), &l.settings)
+                    .and_then(|args| runner.spawn_resident(&l.bin, &args, &l.cwd, &l.env));
                 // The Job owner is part of the message, even if the receiver has gone away.
                 let _ = spawn_tx.send(result);
             });
-            let mut process = spawn_rx
-                .await
-                .map_err(|e| e.to_string())?
-                .map_err(|e| e.to_string())?;
-            let line = process
-                .stdout
-                .recv()
-                .await
-                .ok_or("AGY exited before init")?;
+            let mut process = spawn_rx.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+            let line = process.stdout.recv().await.ok_or("AGY exited before init")?;
             let v: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
             if v["event"] != "init" {
                 return Err("AGY did not send init".to_owned());
             }
-            let cid = v["conversation_id"]
-                .as_str()
-                .filter(|s| valid_id(s))
-                .ok_or("invalid init conversation ID")?;
+            let cid = v["conversation_id"].as_str().filter(|s| valid_id(s)).ok_or("invalid init conversation ID")?;
             if launch.conversation.as_deref().is_some_and(|old| old != cid) {
                 return Err("AGY did not resume expected conversation".to_owned());
             }
-            Ok(Ready {
-                process,
-                cid: cid.to_owned(),
-            })
+            Ok(Ready { process, cid: cid.to_owned() })
         };
         tokio::select! {
             _ = worker_stop.cancelled() => {},
@@ -199,19 +177,11 @@ fn start(config: &AgyBridgeConfig, runner: &Arc<dyn AgyCommandRunner>, launch: L
         }
     });
     // The task needs to own launch above; this slot is the join point for the next turn.
-    Entry {
-        id: Arc::new(()),
-        launch: slot_launch,
-        stop,
-        process: Some(Process::Warming(rx)),
-    }
+    Entry { id: Arc::new(()), launch: slot_launch, stop, process: Some(Process::Warming(rx)) }
 }
 
 fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 pub(super) fn kill_and_remove_resident(map: &Residents, sid: &str) -> bool {
@@ -228,10 +198,7 @@ pub(super) fn prewarm_model(
 ) {
     let mut map = map.lock().expect("resident sessions");
     if let Some(entry) = map.get_mut(sid) {
-        if entry.process.is_some()
-            && entry.launch.model != model
-            && entry.launch.conversation.is_some()
-        {
+        if entry.process.is_some() && entry.launch.model != model && entry.launch.conversation.is_some() {
             let mut launch = entry.launch.clone();
             launch.model = model.to_owned();
             let old = map.remove(sid);
@@ -279,10 +246,7 @@ pub(super) async fn run_resident_turn_attempt(
     };
     let (slot, lifetime, process) = {
         let mut all = map.lock().expect("resident sessions");
-        if all
-            .get(sid)
-            .is_none_or(|e| e.launch != launch || e.process.is_none())
-        {
+        if all.get(sid).is_none_or(|e| e.launch != launch || e.process.is_none()) {
             drop(all.remove(sid));
             all.insert(sid.to_owned(), start(config, runner, launch.clone()));
         }
@@ -325,14 +289,9 @@ pub(super) async fn run_resident_turn_attempt(
             let _ = events.send(Err(ProviderError::Cancelled));
             return Cancelled;
         }
-        if all
-            .iter()
-            .any(|(key, e)| key != sid && e.launch.conversation.as_deref() == Some(&ready.cid))
-        {
+        if all.iter().any(|(key, e)| key != sid && e.launch.conversation.as_deref() == Some(&ready.cid)) {
             all.remove(sid);
-            return FailedAfterDispatch(
-                "AGY reports a conversation already owned by another session".into(),
-            );
+            return FailedAfterDispatch("AGY reports a conversation already owned by another session".into());
         }
         launch.conversation = Some(ready.cid.clone());
         all.get_mut(sid).unwrap().launch = launch.clone();
@@ -342,10 +301,9 @@ pub(super) async fn run_resident_turn_attempt(
             let cid = ready.cid.clone();
             tokio::task::spawn_blocking(move || {
                 let mut reader = IncrementalTranscriptReader::new();
-                let baseline = reader.turn_start(&dir, &cid).or_else(|| {
-                    (new_conversation && !super::transcript_file_path(&dir, &cid).exists())
-                        .then_some(0)
-                });
+                let baseline = reader
+                    .turn_start(&dir, &cid)
+                    .or_else(|| (new_conversation && !super::transcript_file_path(&dir, &cid).exists()).then_some(0));
                 (reader, baseline)
             })
             .await
@@ -355,9 +313,7 @@ pub(super) async fn run_resident_turn_attempt(
     };
     let generation = transcript.generation;
     let mut transcript = Some(transcript);
-    let mut transcript_poll: Option<
-        tokio::task::JoinHandle<(IncrementalTranscriptReader, usize)>,
-    > = None;
+    let mut transcript_poll: Option<tokio::task::JoinHandle<(IncrementalTranscriptReader, usize)>> = None;
     let mut emitted_thought = std::collections::HashSet::new();
     let mut parser = AgyStreamParser::new(model, version, None);
     parser.saw_init = true;
@@ -381,11 +337,7 @@ pub(super) async fn run_resident_turn_attempt(
     let mut accepted = false;
     let acknowledgment = tokio::time::sleep(config.transcript_stall_timeout);
     tokio::pin!(acknowledgment);
-    let mut tick = tokio::time::interval(
-        config
-            .transcript_poll_interval
-            .max(std::time::Duration::from_millis(10)),
-    );
+    let mut tick = tokio::time::interval(config.transcript_poll_interval.max(std::time::Duration::from_millis(10)));
     let tool_generation = mcp.as_ref().map(|m| m.tool_activity.generation());
     let activity = mcp.as_ref().map(|m| m.tool_activity.clone()).unwrap_or_default();
     let mut idle = tokio::time::Instant::now() + config.idle_timeout;
@@ -457,9 +409,7 @@ pub(super) async fn run_resident_turn_attempt(
                     all.insert(sid.to_owned(), start(config, runner, launch));
                 }
             }
-            let _ = events.send(Ok(BackendEvent::StateChanged {
-                state: "interrupted".into(),
-            }));
+            let _ = events.send(Ok(BackendEvent::StateChanged { state: "interrupted".into() }));
             let _ = events.send(Err(ProviderError::Cancelled));
             return Cancelled;
         };
@@ -478,9 +428,7 @@ pub(super) async fn run_resident_turn_attempt(
         };
         if body["conversation_id"].as_str() != Some(&ready.cid) {
             retire();
-            return FailedAfterDispatch(
-                "AGY emitted a frame for an unexpected conversation".into(),
-            );
+            return FailedAfterDispatch("AGY emitted a frame for an unexpected conversation".into());
         }
         idle = tokio::time::Instant::now() + config.idle_timeout;
         if body["step_type"] == "user_input" {
@@ -495,11 +443,8 @@ pub(super) async fn run_resident_turn_attempt(
                     transcript = Some(reader);
                 }
             }
-            if let (Some(_start), Some(dir), Some(mut reader)) = (
-                baseline,
-                config.brain_dir.clone(),
-                transcript.take(),
-            ) {
+            if let (Some(_start), Some(dir), Some(mut reader)) = (baseline, config.brain_dir.clone(), transcript.take())
+            {
                 let cid = ready.cid.clone();
                 if let Ok(reader) = tokio::task::spawn_blocking(move || {
                     reader.refresh(&dir, &cid);
@@ -507,30 +452,18 @@ pub(super) async fn run_resident_turn_attempt(
                 })
                 .await
                 {
-                    emit_thoughts_from_reader(
-                        &reader,
-                        &mut baseline,
-                        generation,
-                        prompt,
-                        &mut emitted_thought,
-                        events,
-                    );
+                    emit_thoughts_from_reader(&reader, &mut baseline, generation, prompt, &mut emitted_thought, events);
                 }
             }
             if body["status"] != "SUCCESS" {
-                let detail = body["error"]
-                    .as_str()
-                    .unwrap_or("AGY resident returned an error")
-                    .to_owned();
+                let detail = body["error"].as_str().unwrap_or("AGY resident returned an error").to_owned();
                 retire();
                 if super::is_rate_limit_text(&detail) {
                     return RateLimited {
                         message: detail,
                         conv_id: launch.conversation,
                         had_side_effects: parser.had_tool_step
-                            || mcp.as_ref().is_some_and(|m| {
-                                Some(m.tool_activity.generation()) != tool_generation
-                            }),
+                            || mcp.as_ref().is_some_and(|m| Some(m.tool_activity.generation()) != tool_generation),
                         last_tool: parser.last_active_tool,
                     };
                 }
@@ -572,23 +505,14 @@ fn emit_thoughts_from_reader(
         *baseline = None;
         return;
     }
-    for step in submitted_steps(reader.steps.get(start..).unwrap_or_default(), prompt)
-        .iter()
-        .skip(1)
-    {
+    for step in submitted_steps(reader.steps.get(start..).unwrap_or_default(), prompt).iter().skip(1) {
         if step["source"] != "MODEL" {
             continue;
         }
-        if let (Some(index), Some(text)) = (
-            step["step_index"].as_u64(),
-            AgyStreamParser::extract_step_thinking(step),
-        ) {
+        if let (Some(index), Some(text)) = (step["step_index"].as_u64(), AgyStreamParser::extract_step_thinking(step)) {
             if seen.insert(index) {
-                let _ = events.send(Ok(BackendEvent::Model(
-                    harness_types::ModelEvent::ReasoningDelta {
-                        text: text.to_owned(),
-                    },
-                )));
+                let _ = events
+                    .send(Ok(BackendEvent::Model(harness_types::ModelEvent::ReasoningDelta { text: text.to_owned() })));
             }
         }
     }
@@ -601,7 +525,9 @@ mod tests {
 
     struct NoInput;
     impl ResidentStdin for NoInput {
-        fn write_line(&self, _: &str) -> std::io::Result<()> { unreachable!() }
+        fn write_line(&self, _: &str) -> std::io::Result<()> {
+            unreachable!()
+        }
     }
 
     #[test]
@@ -610,12 +536,24 @@ mod tests {
             let killed = Arc::new(AtomicUsize::new(0));
             let flags = killed.clone();
             let (_, stdout) = mpsc::unbounded_channel();
-            let process = SpawnedAgyResident { pid: 0, stdin: Arc::new(NoInput), stdout,
-                kill: Box::new(move || { flags.fetch_add(1, Ordering::SeqCst); }) };
+            let process = SpawnedAgyResident {
+                pid: 0,
+                stdin: Arc::new(NoInput),
+                stdout,
+                kill: Box::new(move || {
+                    flags.fetch_add(1, Ordering::SeqCst);
+                }),
+            };
             let (tx, rx) = oneshot::channel();
-            if drop_first { drop(rx); assert!(tx.send(process).is_err()); }
-            else { assert!(tx.send(process).is_ok()); assert_eq!(killed.load(Ordering::SeqCst),0); drop(rx); }
-            assert_eq!(killed.load(Ordering::SeqCst),1);
+            if drop_first {
+                drop(rx);
+                assert!(tx.send(process).is_err());
+            } else {
+                assert!(tx.send(process).is_ok());
+                assert_eq!(killed.load(Ordering::SeqCst), 0);
+                drop(rx);
+            }
+            assert_eq!(killed.load(Ordering::SeqCst), 1);
         }
     }
 }

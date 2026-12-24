@@ -8,27 +8,24 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harness_types::{
-    BlobRef, CallId, ChangeId, CheckpointId, CommandId, DeviceId, DeviceScope, EventId, JobId,
-    MessageId, OperationId, RevertMode, RunId, SessionId, StreamId, Tier, WorkspaceId,
+    BlobRef, CallId, ChangeId, CheckpointId, CommandId, DeviceId, DeviceScope, EventId, JobId, MessageId, OperationId,
+    RevertMode, RunId, SessionId, StreamId, Tier, WorkspaceId,
 };
-use rusqlite::{
-    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
-};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::blobs::{
-    available_disk_bytes, cleanup_stale_tmp_files, commit_staged_blob_in_tx,
-    get_blob_meta_with_conn, get_blob_with_conn, issue_evidence_handle_in_tx,
-    link_event_blob_in_tx, link_event_blobs_in_tx, put_blob_with_ref_in_tx_with_budget,
-    read_evidence_slice_by_handle_in_tx, read_evidence_slice_in_tx, stage_blob_outside_tx,
-    stage_blob_with_ref_outside_tx, BlobRecord, DiskSpaceBudget, EvidenceHandleMeta,
+    available_disk_bytes, cleanup_stale_tmp_files, commit_staged_blob_in_tx, get_blob_meta_with_conn,
+    get_blob_with_conn, issue_evidence_handle_in_tx, link_event_blob_in_tx, link_event_blobs_in_tx,
+    put_blob_with_ref_in_tx_with_budget, read_evidence_slice_by_handle_in_tx, read_evidence_slice_in_tx,
+    stage_blob_outside_tx, stage_blob_with_ref_outside_tx, BlobRecord, DiskSpaceBudget, EvidenceHandleMeta,
     EvidenceSlice, EvidenceSliceRequest, HandleEvidenceSlice,
 };
 use crate::migrate::apply_migrations;
 use crate::queries::{
-    get_stream_last_seq, list_events, query_revert_plan, search_messages, EventRecord,
-    MessageSearchHit, RevertPlanQueryResult, SearchMessagesQuery,
+    get_stream_last_seq, list_events, query_revert_plan, search_messages, EventRecord, MessageSearchHit,
+    RevertPlanQueryResult, SearchMessagesQuery,
 };
 use crate::StoreError;
 
@@ -211,9 +208,7 @@ pub struct CompletePreparedFileChangeRequest {
     pub at_ms: i64,
 }
 
-type WriteTxOp = Box<
-    dyn FnOnce(&Transaction<'_>, &StoreConfig, &mut Vec<PathBuf>) -> Result<(), StoreError> + Send,
->;
+type WriteTxOp = Box<dyn FnOnce(&Transaction<'_>, &StoreConfig, &mut Vec<PathBuf>) -> Result<(), StoreError> + Send>;
 
 // Stream callbacks contain only SQL and an acknowledgement. They must not
 // re-enter the store. Retrying individually isolates a malformed part from
@@ -243,16 +238,9 @@ impl Drop for StreamWrite {
 enum StoreCommand {
     Stream(StreamWrite),
     Barrier(SyncSender<()>),
-    WriteTx {
-        op: WriteTxOp,
-        ack: SyncSender<Result<(), StoreError>>,
-    },
-    Flush {
-        ack: SyncSender<Result<(), StoreError>>,
-    },
-    Shutdown {
-        ack: SyncSender<Result<(), StoreError>>,
-    },
+    WriteTx { op: WriteTxOp, ack: SyncSender<Result<(), StoreError>> },
+    Flush { ack: SyncSender<Result<(), StoreError>> },
+    Shutdown { ack: SyncSender<Result<(), StoreError>> },
 }
 
 struct CreatedBlobsGuard(Vec<PathBuf>);
@@ -271,11 +259,7 @@ impl Drop for CreatedBlobsGuard {
     }
 }
 
-fn run_write_tx(
-    conn: &mut Connection,
-    config: &StoreConfig,
-    op: WriteTxOp,
-) -> Result<(), StoreError> {
+fn run_write_tx(conn: &mut Connection, config: &StoreConfig, op: WriteTxOp) -> Result<(), StoreError> {
     let mut guard = CreatedBlobsGuard(Vec::new());
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     op(&tx, config, &mut guard.0)?;
@@ -306,9 +290,7 @@ fn checkpoint_wait_duration(now: Instant, next_retry_at: Option<Instant>) -> Dur
 
 fn checkpoint_truncate(conn: &Connection) -> Result<(), StoreError> {
     let (busy, _, _): (i64, i64, i64) =
-        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?;
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     if busy != 0 {
         return Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
@@ -333,12 +315,7 @@ fn checkpoint_in_background(conn: &Connection) -> Result<(), StoreError> {
 }
 
 /// Wait for a quiet period before using the separate connection for best-effort truncation.
-fn run_periodic_checkpoint(
-    conn: Connection,
-    wal_path: &Path,
-    activity: Receiver<()>,
-    committed: &AtomicU64,
-) {
+fn run_periodic_checkpoint(conn: Connection, wal_path: &Path, activity: Receiver<()>, committed: &AtomicU64) {
     let mut last_checked = 0;
     let mut backoff: Option<Duration> = None;
     let mut next_retry_at: Option<Instant> = None;
@@ -415,7 +392,11 @@ fn slow_read_line(wait: Duration, hold: Duration, pool_size: usize, at: &Locatio
     (wait >= SLOW_READ_WAIT || hold >= SLOW_READ_HOLD).then(|| {
         format!(
             "Store read slow: wait_ms={} hold_ms={} pool={} at={}:{}",
-            wait.as_millis(), hold.as_millis(), pool_size, at.file(), at.line()
+            wait.as_millis(),
+            hold.as_millis(),
+            pool_size,
+            at.file(),
+            at.line()
         )
     })
 }
@@ -480,10 +461,7 @@ impl ReadPool {
             flags |= OpenFlags::SQLITE_OPEN_URI;
         }
         for _ in 0..size {
-            let conn = Connection::open_with_flags(
-                db_path,
-                flags,
-            )?;
+            let conn = Connection::open_with_flags(db_path, flags)?;
             conn.execute_batch(
                 "PRAGMA foreign_keys = ON;
                  PRAGMA busy_timeout = 5000;
@@ -495,11 +473,7 @@ impl ReadPool {
             conns.push(conn);
         }
         Ok(Self {
-            state: Mutex::new(ReadPoolState {
-                conns,
-                in_use: 0,
-                closed: false,
-            }),
+            state: Mutex::new(ReadPoolState { conns, in_use: 0, closed: false }),
             cv: Condvar::new(),
             size,
             quiet: immutable,
@@ -532,10 +506,7 @@ impl ReadPool {
         guard.in_use += 1;
         drop(guard);
 
-        let conn_guard = PooledConnGuard {
-            pool: self,
-            conn: Some(conn),
-        };
+        let conn_guard = PooledConnGuard { pool: self, conn: Some(conn) };
         let acquired = Instant::now();
         let out = f(conn_guard.conn.as_ref().expect("guard holds conn"));
         drop(conn_guard);
@@ -551,7 +522,8 @@ impl ReadPool {
 fn open_writer(path: &Path, create: bool) -> Result<Connection, StoreError> {
     let conn = Connection::open_with_flags(
         path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | if create { OpenFlags::SQLITE_OPEN_CREATE } else { OpenFlags::empty() },
     )?;
     conn.execute_batch(
@@ -567,7 +539,9 @@ fn open_writer(path: &Path, create: bool) -> Result<Connection, StoreError> {
 }
 
 fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
-    payload.downcast_ref::<&str>().map(|s| (*s).to_owned())
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
         .or_else(|| payload.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "unknown panic payload".to_owned())
 }
@@ -618,19 +592,25 @@ fn writer_loop(
                 match commit_parts(&mut conn, &parts) {
                     Ok(()) => {
                         on_commit();
-                        for part in &mut parts { part.finish(Ok(())); }
+                        for part in &mut parts {
+                            part.finish(Ok(()));
+                        }
                     }
                     Err(error) if parts.len() == 1 => parts[0].finish(Err(error)),
                     Err(_) => {
                         for part in &mut parts {
                             let result = commit_parts(&mut conn, std::slice::from_ref(part));
-                            if result.is_ok() { on_commit(); }
+                            if result.is_ok() {
+                                on_commit();
+                            }
                             part.finish(result);
                         }
                     }
                 }
             }
-            StoreCommand::Barrier(ack) => { let _ = ack.send(()); }
+            StoreCommand::Barrier(ack) => {
+                let _ = ack.send(());
+            }
             StoreCommand::WriteTx { op, ack } => {
                 let result = run_write_tx(&mut conn, config, op);
                 if result.is_ok() {
@@ -674,12 +654,7 @@ impl Drop for StoreInner {
                 let _ = ack_rx.recv();
             }
         }
-        if let Some(handle) = self
-            .writer_handle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        if let Some(handle) = self.writer_handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = handle.join();
         }
     }
@@ -712,9 +687,7 @@ impl Store {
 
     fn open_mode(config: StoreConfig, hot: bool) -> Result<Self, StoreError> {
         if config.queue_capacity == 0 {
-            return Err(StoreError::InvalidArgument(
-                "queue_capacity must be > 0".to_owned(),
-            ));
+            return Err(StoreError::InvalidArgument("queue_capacity must be > 0".to_owned()));
         }
 
         if !hot {
@@ -742,13 +715,15 @@ impl Store {
         let committed = Arc::new(AtomicU64::new(0));
         let checkpoint_committed = committed.clone();
         let generation = committed.clone();
-        let checkpoint_handle = thread::Builder::new()
-            .name("harness-store-checkpoint".to_owned())
-            .spawn(move || {
+        let checkpoint_handle =
+            thread::Builder::new().name("harness-store-checkpoint".to_owned()).spawn(move || {
                 // Do not create a database here, or wait for locks held by a writer or reader.
                 let Ok(conn) = Connection::open_with_flags(
-                    &db_path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                ) else { return };
+                    &db_path,
+                    OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                ) else {
+                    return;
+                };
                 let _ = conn.execute_batch("PRAGMA synchronous = NORMAL;");
                 if conn.busy_timeout(Duration::ZERO).is_ok() {
                     run_periodic_checkpoint(conn, &wal_path, checkpoint_rx, &checkpoint_committed);
@@ -757,17 +732,25 @@ impl Store {
 
         let writes_enabled = Arc::new(AtomicBool::new(!hot));
         let write_permission = writes_enabled.clone();
-        let handle = thread::Builder::new()
-            .name("harness-store-supervisor".to_owned())
-            .spawn(move || -> Result<(), StoreError> {
+        let handle = thread::Builder::new().name("harness-store-supervisor".to_owned()).spawn(
+            move || -> Result<(), StoreError> {
                 let mut conn = write_conn;
                 let mut deferred = None;
                 let (conn, shutdown) = loop {
                     let outcome = thread::scope(|scope| {
-                        thread::Builder::new().name("harness-store-writer".to_owned())
-                            .spawn_scoped(scope, || writer_loop(
-                                conn, &mut rx, &mut deferred, &config_for_thread, &committed, &checkpoint_tx,
-                            )).map(|worker| worker.join())
+                        thread::Builder::new()
+                            .name("harness-store-writer".to_owned())
+                            .spawn_scoped(scope, || {
+                                writer_loop(
+                                    conn,
+                                    &mut rx,
+                                    &mut deferred,
+                                    &config_for_thread,
+                                    &committed,
+                                    &checkpoint_tx,
+                                )
+                            })
+                            .map(|worker| worker.join())
                     })?;
                     match outcome {
                         Ok(done) => break done,
@@ -782,13 +765,13 @@ impl Store {
                 drop(checkpoint_tx);
                 let _ = checkpoint_handle.join();
                 if let Some(ack) = shutdown {
-                    let result = if write_permission.load(Ordering::Acquire) {
-                        checkpoint_truncate(&conn)
-                    } else { Ok(()) };
+                    let result =
+                        if write_permission.load(Ordering::Acquire) { checkpoint_truncate(&conn) } else { Ok(()) };
                     let _ = ack.send(result);
                 }
                 Ok(())
-            })?;
+            },
+        )?;
 
         Ok(Self {
             inner: Arc::new(StoreInner {
@@ -810,7 +793,9 @@ impl Store {
     pub fn open_offline_snapshot(db: &Path) -> Result<Self, StoreError> {
         let db = if db.is_absolute() { db.to_owned() } else { std::env::current_dir()?.join(db) };
         let invalid = || StoreError::InvalidArgument("offline replay requires a checkpointed DB copy".into());
-        if !db.is_file() { return Err(invalid()); }
+        if !db.is_file() {
+            return Err(invalid());
+        }
         let mut wal = db.as_os_str().to_owned();
         wal.push("-wal");
         match fs::metadata(PathBuf::from(wal)) {
@@ -838,17 +823,19 @@ impl Store {
         }
         uri.push_str("?immutable=1");
         let root = db.parent().ok_or_else(invalid)?.to_path_buf();
-        Ok(Self { inner: Arc::new(StoreInner {
-            committed: Arc::default(),
-            pending_parts: Arc::default(),
-            writes_enabled: Arc::new(AtomicBool::new(false)),
-            config: StoreConfig::new(root),
-            tx: Mutex::new(None),
-            writer_handle: Mutex::new(None),
-            shutdown_lock: Mutex::new(()),
-            read_pool: ReadPool::open_with_flags(Path::new(&uri), 1, true)?,
-            offline_missing_blobs: AtomicU64::new(0),
-        }) })
+        Ok(Self {
+            inner: Arc::new(StoreInner {
+                committed: Arc::default(),
+                pending_parts: Arc::default(),
+                writes_enabled: Arc::new(AtomicBool::new(false)),
+                config: StoreConfig::new(root),
+                tx: Mutex::new(None),
+                writer_handle: Mutex::new(None),
+                shutdown_lock: Mutex::new(()),
+                read_pool: ReadPool::open_with_flags(Path::new(&uri), 1, true)?,
+                offline_missing_blobs: AtomicU64::new(0),
+            }),
+        })
     }
 
     pub fn root_dir(&self) -> &Path {
@@ -856,7 +843,9 @@ impl Store {
     }
 
     /// Called only on the keeper's irreversible GO (after port/MCP readiness).
-    pub fn activate_hot_writer(&self) {self.inner.writes_enabled.store(true,Ordering::Release);}
+    pub fn activate_hot_writer(&self) {
+        self.inner.writes_enabled.store(true, Ordering::Release);
+    }
 
     pub fn read_pool_size(&self) -> usize {
         READ_POOL_SIZE
@@ -909,25 +898,20 @@ impl Store {
     #[track_caller]
     pub(crate) fn write_with_config<F, T>(&self, f: F) -> Result<T, StoreError>
     where
-        F: FnOnce(&Transaction<'_>, &StoreConfig, &mut Vec<PathBuf>) -> Result<T, StoreError>
-            + Send
-            + 'static,
+        F: FnOnce(&Transaction<'_>, &StoreConfig, &mut Vec<PathBuf>) -> Result<T, StoreError> + Send + 'static,
         T: Send + 'static,
     {
-        if !self.inner.writes_enabled.load(Ordering::Acquire) {return Err(StoreError::ChannelClosed);}
+        if !self.inner.writes_enabled.load(Ordering::Acquire) {
+            return Err(StoreError::ChannelClosed);
+        }
         let at = Location::caller();
         let asked = Instant::now();
         let slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
         let slot_writer = Arc::clone(&slot);
         let (ack_tx, ack_rx) = sync_channel(1);
 
-        let sender = self
-            .inner
-            .tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .ok_or(StoreError::ChannelClosed)?;
+        let sender =
+            self.inner.tx.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or(StoreError::ChannelClosed)?;
         sender
             .send(StoreCommand::WriteTx {
                 op: Box::new(move |tx, cfg, created| {
@@ -944,11 +928,7 @@ impl Store {
             report_slow(line);
         }
         acked??;
-        let out = slot
-            .lock()
-            .expect("slot mutex poisoned")
-            .take()
-            .ok_or(StoreError::ChannelClosed)?;
+        let out = slot.lock().expect("slot mutex poisoned").take().ok_or(StoreError::ChannelClosed)?;
         Ok(out)
     }
 
@@ -964,14 +944,11 @@ impl Store {
         op: impl Fn(&Transaction<'_>) -> Result<(), StoreError> + Send + 'static,
         done: impl FnOnce(Result<(), StoreError>) + Send + 'static,
     ) -> Result<(), StoreError> {
-        if !self.inner.writes_enabled.load(Ordering::Acquire) { return Err(StoreError::ChannelClosed); }
-        let sender = self
-            .inner
-            .tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .ok_or(StoreError::ChannelClosed)?;
+        if !self.inner.writes_enabled.load(Ordering::Acquire) {
+            return Err(StoreError::ChannelClosed);
+        }
+        let sender =
+            self.inner.tx.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or(StoreError::ChannelClosed)?;
         let pending = Arc::clone(&self.inner.pending_parts);
         pending.fetch_add(1, Ordering::Release);
         if sender
@@ -992,52 +969,33 @@ impl Store {
     /// Fence queued parts without checkpointing the WAL. Ordinary writes
     /// already act as a fence by virtue of their position in the same FIFO.
     pub fn flush_stream_parts(&self) -> Result<(), StoreError> {
-        if self.inner.pending_parts.load(Ordering::Acquire) == 0 { return Ok(()); }
+        if self.inner.pending_parts.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
         let (ack, done) = sync_channel(1);
-        let sender = self
-            .inner
-            .tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .ok_or(StoreError::ChannelClosed)?;
-        sender
-            .send(StoreCommand::Barrier(ack))
-            .map_err(|_| StoreError::ChannelClosed)?;
+        let sender =
+            self.inner.tx.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or(StoreError::ChannelClosed)?;
+        sender.send(StoreCommand::Barrier(ack)).map_err(|_| StoreError::ChannelClosed)?;
         done.recv().map_err(|_| StoreError::ChannelClosed)
     }
 
     pub fn flush(&self) -> Result<(), StoreError> {
-        if !self.inner.writes_enabled.load(Ordering::Acquire) {return Err(StoreError::ChannelClosed);}
+        if !self.inner.writes_enabled.load(Ordering::Acquire) {
+            return Err(StoreError::ChannelClosed);
+        }
         let (ack_tx, ack_rx) = sync_channel(1);
-        let sender = self
-            .inner
-            .tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .ok_or(StoreError::ChannelClosed)?;
-        sender
-            .send(StoreCommand::Flush { ack: ack_tx })
-            .map_err(|_| StoreError::ChannelClosed)?;
+        let sender =
+            self.inner.tx.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or(StoreError::ChannelClosed)?;
+        sender.send(StoreCommand::Flush { ack: ack_tx }).map_err(|_| StoreError::ChannelClosed)?;
         ack_rx.recv().map_err(|_| StoreError::ChannelClosed)?
     }
 
     pub fn shutdown(&self) -> Result<(), StoreError> {
-        let _shutdown_guard = self
-            .inner
-            .shutdown_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _shutdown_guard = self.inner.shutdown_lock.lock().unwrap_or_else(|e| e.into_inner());
         // Release read-only pool connections (which map SHM under mmap_size) before
         // checkpointing and closing the writer so SQLite unlinks -wal/-shm cleanly.
         self.inner.read_pool.close();
-        let sender = self
-            .inner
-            .tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let sender = self.inner.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
         let checkpoint_res = if let Some(tx) = sender {
             let (ack_tx, ack_rx) = sync_channel(1);
             if tx.send(StoreCommand::Shutdown { ack: ack_tx }).is_err() {
@@ -1052,13 +1010,7 @@ impl Store {
             Ok(())
         };
 
-        if let Some(handle) = self
-            .inner
-            .writer_handle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        if let Some(handle) = self.inner.writer_handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
             handle.join().map_err(|payload| StoreError::WriterPanicked(panic_message(payload)))??;
         }
 
@@ -1097,14 +1049,7 @@ impl Store {
                    token_hash = excluded.token_hash,
                    scopes_json = excluded.scopes_json,
                    auth_revision = device.auth_revision + 1",
-                params![
-                    device_id.as_str(),
-                    label,
-                    client_kind,
-                    token_hash,
-                    scopes_json,
-                    created_at_ms
-                ],
+                params![device_id.as_str(), label, client_kind, token_hash, scopes_json, created_at_ms],
             )?;
             Ok(())
         })
@@ -1120,18 +1065,14 @@ impl Store {
         let path_display = path_display.into();
         let path_key_raw = path_key.into();
         if workspace_id.as_str().trim().is_empty() || path_display.trim().is_empty() {
-            return Err(StoreError::InvalidArgument(
-                "workspace_id and path_display must not be empty".to_owned(),
-            ));
+            return Err(StoreError::InvalidArgument("workspace_id and path_display must not be empty".to_owned()));
         }
         let normalized_key = normalize_workspace_path_key(&path_key_raw)?;
         self.write_with_config(move |tx, _, _| {
             let existing_by_id: Option<String> = tx
-                .query_row(
-                    "SELECT path_key FROM workspace WHERE id = ?1",
-                    params![workspace_id.as_str()],
-                    |row| row.get(0),
-                )
+                .query_row("SELECT path_key FROM workspace WHERE id = ?1", params![workspace_id.as_str()], |row| {
+                    row.get(0)
+                })
                 .optional()?;
             if let Some(existing_key) = existing_by_id {
                 let norm_existing = normalize_workspace_path_key(&existing_key)?;
@@ -1149,10 +1090,7 @@ impl Store {
             while let Some(row) = rows.next()? {
                 let existing_id: String = row.get(0)?;
                 let existing_key: String = row.get(1)?;
-                if normalize_workspace_path_key(&existing_key)
-                    .map(|k| k == normalized_key)
-                    .unwrap_or(false)
-                {
+                if normalize_workspace_path_key(&existing_key).map(|k| k == normalized_key).unwrap_or(false) {
                     return Err(StoreError::InvalidArgument(format!(
                         "workspace path_key {} already bound to workspace {}",
                         normalized_key, existing_id
@@ -1163,21 +1101,13 @@ impl Store {
             tx.execute(
                 "INSERT INTO workspace (id, path_display, path_key, created_at_ms)
                  VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    workspace_id.as_str(),
-                    path_display,
-                    normalized_key,
-                    created_at_ms
-                ],
+                params![workspace_id.as_str(), path_display, normalized_key, created_at_ms],
             )?;
             Ok(())
         })
     }
 
-    pub fn create_session(
-        &self,
-        req: CreateSessionRequest,
-    ) -> Result<CommandOutcome<CreateSessionResult>, StoreError> {
+    pub fn create_session(&self, req: CreateSessionRequest) -> Result<CommandOutcome<CreateSessionResult>, StoreError> {
         if req.session_id.as_str().trim().is_empty()
             || req.workspace_id.as_str().trim().is_empty()
             || req.event_id.as_str().trim().is_empty()
@@ -1242,29 +1172,16 @@ impl Store {
                 "INSERT INTO event (
                     event_id, stream_id, seq, type, event_version, at_ms, payload_json
                  ) VALUES (?1, ?2, 1, 'session.created', 1, ?3, ?4)",
-                params![
-                    req.event_id.as_str(),
-                    req.session_id.as_str(),
-                    req.created_at_ms,
-                    "{}"
-                ],
+                params![req.event_id.as_str(), req.session_id.as_str(), req.created_at_ms, "{}"],
             )?;
             let gseq = tx.last_insert_rowid() as u64;
-            let res = CreateSessionResult {
-                session_id: req.session_id.clone(),
-                seq: 1,
-                gseq,
-            };
+            let res = CreateSessionResult { session_id: req.session_id.clone(), seq: 1, gseq };
 
             if let Some(cmd) = &req.command {
                 record_command_dedupe(tx, cmd, gseq, &res)?;
             }
 
-            Ok(CommandOutcome {
-                replayed: false,
-                accepted_gseq: gseq,
-                result: res,
-            })
+            Ok(CommandOutcome { replayed: false, accepted_gseq: gseq, result: res })
         })
     }
 
@@ -1280,18 +1197,13 @@ impl Store {
             }
 
             let current_seq: Option<i64> = tx
-                .query_row(
-                    "SELECT last_seq FROM stream WHERE id = ?1",
-                    params![req.stream_id.as_str()],
-                    |row| row.get(0),
-                )
+                .query_row("SELECT last_seq FROM stream WHERE id = ?1", params![req.stream_id.as_str()], |row| {
+                    row.get(0)
+                })
                 .optional()?;
 
             let Some(current_seq_i64) = current_seq else {
-                return Err(StoreError::NotFound {
-                    entity: "stream",
-                    id: req.stream_id.to_string(),
-                });
+                return Err(StoreError::NotFound { entity: "stream", id: req.stream_id.to_string() });
             };
             let current_seq = current_seq_i64 as u64;
 
@@ -1338,19 +1250,16 @@ impl Store {
             };
             record_command_dedupe(tx, &cmd, gseq, &result)?;
 
-            Ok(CommandOutcome {
-                replayed: false,
-                accepted_gseq: gseq,
-                result,
-            })
+            Ok(CommandOutcome { replayed: false, accepted_gseq: gseq, result })
         })
     }
 
     /// Write durable snapshots and the records that reference them in one transaction.
     pub fn write_with_snapshot_blobs<F, T>(&self, f: F) -> Result<T, StoreError>
     where
-        F: FnOnce(&Transaction<'_>, &mut dyn FnMut(&[u8]) -> Result<BlobRef, StoreError>)
-            -> Result<T, StoreError> + Send + 'static,
+        F: FnOnce(&Transaction<'_>, &mut dyn FnMut(&[u8]) -> Result<BlobRef, StoreError>) -> Result<T, StoreError>
+            + Send
+            + 'static,
         T: Send + 'static,
     {
         self.write_with_config(move |tx, cfg, created| {
@@ -1371,27 +1280,17 @@ impl Store {
                         )?;
                     }
                 }
-                put_blob_with_ref_in_tx_with_budget(
-                    tx, &cfg.root_dir, bytes, snapshot, now, cfg.disk_budget(), created,
-                )
+                put_blob_with_ref_in_tx_with_budget(tx, &cfg.root_dir, bytes, snapshot, now, cfg.disk_budget(), created)
             })
         })
     }
 
-    pub fn put_blob(
-        &self,
-        bytes: &[u8],
-        media_type: impl Into<String>,
-    ) -> Result<BlobRef, StoreError> {
+    pub fn put_blob(&self, bytes: &[u8], media_type: impl Into<String>) -> Result<BlobRef, StoreError> {
         self.ensure_writable()?;
         let media_type = media_type.into();
         let now_ms = now_unix_ms();
-        let staged = stage_blob_outside_tx(
-            &self.inner.config.root_dir,
-            bytes,
-            &media_type,
-            self.inner.config.disk_budget(),
-        )?;
+        let staged =
+            stage_blob_outside_tx(&self.inner.config.root_dir, bytes, &media_type, self.inner.config.disk_budget())?;
         self.write_with_config(move |tx, cfg, created| {
             commit_staged_blob_in_tx(tx, &cfg.root_dir, staged, now_ms, created)
         })
@@ -1407,11 +1306,9 @@ impl Store {
         // filesystem reads after returning the connection so slow disk I/O never starves ReadPool.
         let row: Option<(String, Option<Vec<u8>>, Option<String>)> = self.read_with(|conn| {
             Ok(conn
-                .query_row(
-                    "SELECT storage, inline_data, relpath FROM blob WHERE hash = ?1",
-                    params![hash],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
+                .query_row("SELECT storage, inline_data, relpath FROM blob WHERE hash = ?1", params![hash], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
                 .optional()?)
         })?;
         let result: Result<Option<Vec<u8>>, StoreError> = match row {
@@ -1419,9 +1316,8 @@ impl Store {
             Some((storage, inline_data, relpath)) => match storage.as_str() {
                 "inline" => Ok(inline_data),
                 "file" => {
-                    let rel = relpath.ok_or_else(|| {
-                        StoreError::InvalidArgument(format!("missing relpath for file blob {hash}"))
-                    })?;
+                    let rel = relpath
+                        .ok_or_else(|| StoreError::InvalidArgument(format!("missing relpath for file blob {hash}")))?;
                     if self.inner.read_pool.quiet {
                         // A supplied database must not redirect offline replay to arbitrary local files.
                         let resolved = root_dir
@@ -1430,8 +1326,7 @@ impl Store {
                             .zip(root_dir.join("blobs").canonicalize().ok())
                             .zip(root_dir.join(&rel).canonicalize().ok())
                             .and_then(|((root, base), path)| {
-                                (base.starts_with(&root) && path.starts_with(&base) && path.is_file())
-                                    .then_some(path)
+                                (base.starts_with(&root) && path.starts_with(&base) && path.is_file()).then_some(path)
                             });
                         match resolved {
                             Some(path) => Ok(Some(fs::read(path)?)),
@@ -1442,9 +1337,7 @@ impl Store {
                     }
                 }
                 "evicted" => Ok(None),
-                other => Err(StoreError::InvalidArgument(format!(
-                    "unknown blob storage kind: {other}"
-                ))),
+                other => Err(StoreError::InvalidArgument(format!("unknown blob storage kind: {other}"))),
             },
         };
         if self.inner.read_pool.quiet && matches!(&result, Ok(None)) {
@@ -1457,12 +1350,7 @@ impl Store {
         self.read_with(|conn| get_blob_meta_with_conn(conn, hash))
     }
 
-    pub fn link_event_blob(
-        &self,
-        event_id: &str,
-        blob_hash: &str,
-        purpose: &str,
-    ) -> Result<(), StoreError> {
+    pub fn link_event_blob(&self, event_id: &str, blob_hash: &str, purpose: &str) -> Result<(), StoreError> {
         let ev = event_id.to_owned();
         let hash = blob_hash.to_owned();
         let purp = purpose.to_owned();
@@ -1504,16 +1392,7 @@ impl Store {
         let hash = blob_hash.to_owned();
         let caller = caller.to_owned();
         self.write_with(move |tx, _| {
-            read_evidence_slice_in_tx(
-                tx,
-                &root_dir,
-                &sid,
-                &hash,
-                offset,
-                limit,
-                &caller,
-                max_session_bytes,
-            )
+            read_evidence_slice_in_tx(tx, &root_dir, &sid, &hash, offset, limit, &caller, max_session_bytes)
         })
     }
 
@@ -1551,13 +1430,8 @@ impl Store {
     pub fn evidence_read_meter(&self, session_id: &str) -> Result<Option<Value>, StoreError> {
         let key = format!("evidence_read_meter:{}", session_id.trim());
         self.read_with(|conn| {
-            let raw: Option<String> = conn
-                .query_row(
-                    "SELECT value_json FROM meta WHERE key = ?1",
-                    params![key],
-                    |r| r.get(0),
-                )
-                .optional()?;
+            let raw: Option<String> =
+                conn.query_row("SELECT value_json FROM meta WHERE key = ?1", params![key], |r| r.get(0)).optional()?;
             match raw {
                 Some(s) => Ok(Some(serde_json::from_str(&s)?)),
                 None => Ok(None),
@@ -1574,14 +1448,8 @@ impl Store {
                 "message_id, session_id, and event_id must not be empty".to_owned(),
             ));
         }
-        if !matches!(
-            req.role.as_str(),
-            "user" | "assistant" | "tool" | "system_squash"
-        ) {
-            return Err(StoreError::InvalidArgument(format!(
-                "invalid message role: {}",
-                req.role
-            )));
+        if !matches!(req.role.as_str(), "user" | "assistant" | "tool" | "system_squash") {
+            return Err(StoreError::InvalidArgument(format!("invalid message role: {}", req.role)));
         }
 
         self.ensure_writable()?;
@@ -1607,25 +1475,14 @@ impl Store {
 
         self.write_with_config(move |tx, cfg, created| {
             let current_seq: i64 = tx
-                .query_row(
-                    "SELECT last_seq FROM stream WHERE id = ?1",
-                    params![session_id.as_str()],
-                    |row| row.get(0),
-                )
+                .query_row("SELECT last_seq FROM stream WHERE id = ?1", params![session_id.as_str()], |row| row.get(0))
                 .optional()?
-                .ok_or_else(|| StoreError::NotFound {
-                    entity: "stream",
-                    id: session_id.to_string(),
-                })?;
+                .ok_or_else(|| StoreError::NotFound { entity: "stream", id: session_id.to_string() })?;
 
-            let body_ref =
-                commit_staged_blob_in_tx(tx, &cfg.root_dir, staged_body, at_ms, created)?;
+            let body_ref = commit_staged_blob_in_tx(tx, &cfg.root_dir, staged_body, at_ms, created)?;
 
             let next_seq = current_seq + 1;
-            tx.execute(
-                "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
-                params![next_seq, session_id.as_str()],
-            )?;
+            tx.execute("UPDATE stream SET last_seq = ?1 WHERE id = ?2", params![next_seq, session_id.as_str()])?;
 
             tx.execute(
                 "INSERT INTO event (
@@ -1668,31 +1525,20 @@ impl Store {
                 )?;
             }
 
-            Ok(RecordMessageResult {
-                message_id,
-                seq: next_seq as u64,
-                gseq,
-                body_ref,
-            })
+            Ok(RecordMessageResult { message_id, seq: next_seq as u64, gseq, body_ref })
         })
     }
 
-    pub fn index_message_search_batch(
-        &self,
-        entries: Vec<MessageSearchEntry>,
-    ) -> Result<usize, StoreError> {
+    pub fn index_message_search_batch(&self, entries: Vec<MessageSearchEntry>) -> Result<usize, StoreError> {
         for entry in &entries {
-            if entry.message_id.as_str().trim().is_empty()
-                || entry.session_id.as_str().trim().is_empty()
-            {
+            if entry.message_id.as_str().trim().is_empty() || entry.session_id.as_str().trim().is_empty() {
                 return Err(StoreError::InvalidArgument(
                     "message_search entry message_id and session_id must not be empty".to_owned(),
                 ));
             }
         }
         self.write_with_config(move |tx, _, _| {
-            let mut del_stmt =
-                tx.prepare_cached("DELETE FROM message_search WHERE message_id = ?1")?;
+            let mut del_stmt = tx.prepare_cached("DELETE FROM message_search WHERE message_id = ?1")?;
             let mut ins_stmt = tx.prepare_cached(
                 "INSERT INTO message_search (message_id, session_id, seq, skeletal_text, rationale_text)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1713,12 +1559,8 @@ impl Store {
     }
 
     pub fn create_checkpoint(&self, req: CreateCheckpointRequest) -> Result<CheckpointId, StoreError> {
-        if req.checkpoint_id.as_str().trim().is_empty()
-            || req.session_id.as_str().trim().is_empty()
-        {
-            return Err(StoreError::InvalidArgument(
-                "checkpoint_id and session_id must not be empty".to_owned(),
-            ));
+        if req.checkpoint_id.as_str().trim().is_empty() || req.session_id.as_str().trim().is_empty() {
+            return Err(StoreError::InvalidArgument("checkpoint_id and session_id must not be empty".to_owned()));
         }
         self.ensure_writable()?;
         let context_spec_bytes = serde_json::to_vec(&req.context_spec_json)?;
@@ -1729,18 +1571,13 @@ impl Store {
             self.inner.config.disk_budget(),
         )?;
         self.write_with_config(move |tx, cfg, created| {
-            let session_exists: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM session WHERE id = ?1)",
-                    params![req.session_id.as_str()],
-                    |row| row.get::<_, i64>(0),
-                )?
-                != 0;
+            let session_exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session WHERE id = ?1)",
+                params![req.session_id.as_str()],
+                |row| row.get::<_, i64>(0),
+            )? != 0;
             if !session_exists {
-                return Err(StoreError::NotFound {
-                    entity: "session",
-                    id: req.session_id.to_string(),
-                });
+                return Err(StoreError::NotFound { entity: "session", id: req.session_id.to_string() });
             }
 
             crate::part_compaction::materialize_seq(tx, req.session_id.as_str(), req.through_seq)?;
@@ -1764,13 +1601,7 @@ impl Store {
                 )));
             }
 
-            let spec_ref = commit_staged_blob_in_tx(
-                tx,
-                &cfg.root_dir,
-                staged_spec,
-                req.created_at_ms,
-                created,
-            )?;
+            let spec_ref = commit_staged_blob_in_tx(tx, &cfg.root_dir, staged_spec, req.created_at_ms, created)?;
 
             tx.execute(
                 "INSERT INTO checkpoint (
@@ -1799,20 +1630,12 @@ impl Store {
                     "UPDATE session
                      SET active_checkpoint_id = ?1, tx_start_checkpoint_id = ?1, updated_at_ms = ?2
                      WHERE id = ?3",
-                    params![
-                        req.checkpoint_id.as_str(),
-                        req.created_at_ms,
-                        req.session_id.as_str()
-                    ],
+                    params![req.checkpoint_id.as_str(), req.created_at_ms, req.session_id.as_str()],
                 )?;
             } else {
                 tx.execute(
                     "UPDATE session SET active_checkpoint_id = ?1, updated_at_ms = ?2 WHERE id = ?3",
-                    params![
-                        req.checkpoint_id.as_str(),
-                        req.created_at_ms,
-                        req.session_id.as_str()
-                    ],
+                    params![req.checkpoint_id.as_str(), req.created_at_ms, req.session_id.as_str()],
                 )?;
             }
 
@@ -1827,7 +1650,9 @@ impl Store {
     /// Record the prospective bridge owner in the same transaction as the pre-write row.
     /// It may never become a durable job if the execution finishes in the foreground.
     pub fn record_file_change_with_origin(
-        &self, req: RecordFileChangeRequest, origin: Option<(JobId, RunId)>,
+        &self,
+        req: RecordFileChangeRequest,
+        origin: Option<(JobId, RunId)>,
     ) -> Result<u64, StoreError> {
         validate_file_change_params(&req)?;
         let normalized_path_key = normalize_workspace_path_key(&req.path_key)?;
@@ -1854,18 +1679,11 @@ impl Store {
         let (after_same_as_before, staged_after) = match req.after_bytes.as_deref() {
             Some(bytes) => {
                 let after_ref = BlobRef::from_bytes(bytes, "application/octet-stream");
-                if staged_before
-                    .as_ref()
-                    .is_some_and(|b| b.blob_ref().blake3 == after_ref.blake3)
-                {
+                if staged_before.as_ref().is_some_and(|b| b.blob_ref().blake3 == after_ref.blake3) {
                     (true, None)
                 } else {
-                    let staged = stage_blob_with_ref_outside_tx(
-                        &self.inner.config.root_dir,
-                        bytes,
-                        after_ref,
-                        stage_budget,
-                    )?;
+                    let staged =
+                        stage_blob_with_ref_outside_tx(&self.inner.config.root_dir, bytes, after_ref, stage_budget)?;
                     (false, Some(staged))
                 }
             }
@@ -1888,17 +1706,12 @@ impl Store {
 
         self.write_with_config(move |tx, cfg, created| {
             let session_ws: Option<String> = tx
-                .query_row(
-                    "SELECT workspace_id FROM session WHERE id = ?1",
-                    params![session_id.as_str()],
-                    |row| row.get(0),
-                )
+                .query_row("SELECT workspace_id FROM session WHERE id = ?1", params![session_id.as_str()], |row| {
+                    row.get(0)
+                })
                 .optional()?;
             let Some(session_ws) = session_ws else {
-                return Err(StoreError::NotFound {
-                    entity: "session",
-                    id: session_id.to_string(),
-                });
+                return Err(StoreError::NotFound { entity: "session", id: session_id.to_string() });
             };
             if session_ws != workspace_id.as_str() {
                 return Err(StoreError::InvalidArgument(format!(
@@ -1908,21 +1721,13 @@ impl Store {
             }
 
             let current_seq: i64 = tx
-                .query_row(
-                    "SELECT last_seq FROM stream WHERE id = ?1",
-                    params![session_id.as_str()],
-                    |row| row.get(0),
-                )
+                .query_row("SELECT last_seq FROM stream WHERE id = ?1", params![session_id.as_str()], |row| row.get(0))
                 .optional()?
-                .ok_or_else(|| StoreError::NotFound {
-                    entity: "stream",
-                    id: session_id.to_string(),
-                })?;
+                .ok_or_else(|| StoreError::NotFound { entity: "stream", id: session_id.to_string() })?;
 
             let (before_exists, before_blob_hash, before_blake3) = match staged_before {
                 Some(staged) => {
-                    let blob =
-                        commit_staged_blob_in_tx(tx, &cfg.root_dir, staged, at_ms, created)?;
+                    let blob = commit_staged_blob_in_tx(tx, &cfg.root_dir, staged, at_ms, created)?;
                     (1i64, Some(blob.blake3.clone()), Some(blob.blake3))
                 }
                 None => (0i64, None, None),
@@ -1933,8 +1738,7 @@ impl Store {
             } else {
                 match staged_after {
                     Some(staged) => {
-                        let blob =
-                            commit_staged_blob_in_tx(tx, &cfg.root_dir, staged, at_ms, created)?;
+                        let blob = commit_staged_blob_in_tx(tx, &cfg.root_dir, staged, at_ms, created)?;
                         (1i64, Some(blob.blake3.clone()), Some(blob.blake3))
                     }
                     None => (0i64, None, None),
@@ -1942,10 +1746,7 @@ impl Store {
             };
 
             let next_seq = current_seq + 1;
-            tx.execute(
-                "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
-                params![next_seq, session_id.as_str()],
-            )?;
+            tx.execute("UPDATE stream SET last_seq = ?1 WHERE id = ?2", params![next_seq, session_id.as_str()])?;
 
             let mut fc_payload = serde_json::json!({
                 "change_id": change_id.as_str(),
@@ -1960,19 +1761,15 @@ impl Store {
                 fc_payload["bridge_job_id"] = serde_json::json!(job);
                 fc_payload["origin_run_id"] = serde_json::json!(run);
                 serde_json::json!({"bridge_job_id":job,"origin_run_id":run}).to_string()
-            } else { "{}".to_owned() };
+            } else {
+                "{}".to_owned()
+            };
             let fc_payload = fc_payload.to_string();
             tx.execute(
                 "INSERT INTO event (
                     event_id, stream_id, seq, type, event_version, at_ms, payload_json
                  ) VALUES (?1, ?2, ?3, 'file.change', 1, ?4, ?5)",
-                params![
-                    event_id.as_str(),
-                    session_id.as_str(),
-                    next_seq,
-                    at_ms,
-                    fc_payload
-                ],
+                params![event_id.as_str(), session_id.as_str(), next_seq, at_ms, fc_payload],
             )?;
             let gseq = tx.last_insert_rowid() as u64;
             let completed_gseq: Option<i64> = match phase.as_str() {
@@ -2010,8 +1807,13 @@ impl Store {
             )?;
 
             if phase == "applied" {
-                crate::team::notice_applied_change(tx, session_id.as_str(), &normalized_path_key,
-                    before_blake3.as_deref(), after_blake3.as_deref())?;
+                crate::team::notice_applied_change(
+                    tx,
+                    session_id.as_str(),
+                    &normalized_path_key,
+                    before_blake3.as_deref(),
+                    after_blake3.as_deref(),
+                )?;
             }
 
             Ok(gseq)
@@ -2027,10 +1829,7 @@ impl Store {
         self.read_with(|conn| query_revert_plan(conn, session_id, target_checkpoint_id, mode))
     }
 
-    pub fn search_messages(
-        &self,
-        query: &SearchMessagesQuery,
-    ) -> Result<Vec<MessageSearchHit>, StoreError> {
+    pub fn search_messages(&self, query: &SearchMessagesQuery) -> Result<Vec<MessageSearchHit>, StoreError> {
         self.read_with(|conn| search_messages(conn, query))
     }
 
@@ -2038,12 +1837,7 @@ impl Store {
         self.read_with(|conn| get_stream_last_seq(conn, stream_id))
     }
 
-    pub fn list_events(
-        &self,
-        stream_id: &str,
-        after_seq: u64,
-        limit: u32,
-    ) -> Result<Vec<EventRecord>, StoreError> {
+    pub fn list_events(&self, stream_id: &str, after_seq: u64, limit: u32) -> Result<Vec<EventRecord>, StoreError> {
         self.flush_stream_parts()?;
         self.read_with(|conn| list_events(conn, stream_id, after_seq, limit))
     }
@@ -2053,13 +1847,8 @@ impl Store {
         change_ids: &[ChangeId],
         preflight_status: &str,
     ) -> Result<usize, StoreError> {
-        if !matches!(
-            preflight_status,
-            "passed" | "failed" | "skipped" | "not_run"
-        ) {
-            return Err(StoreError::InvalidArgument(format!(
-                "invalid preflight_status: {preflight_status}"
-            )));
+        if !matches!(preflight_status, "passed" | "failed" | "skipped" | "not_run") {
+            return Err(StoreError::InvalidArgument(format!("invalid preflight_status: {preflight_status}")));
         }
         self.update_file_change_preflight_results(
             change_ids.iter().map(|id| (id.clone(), preflight_status.to_owned())).collect(),
@@ -2067,11 +1856,10 @@ impl Store {
     }
 
     /// Commit mixed syntax outcomes in one transaction, not one per file.
-    pub fn update_file_change_preflight_results(
-        &self,
-        updates: Vec<(ChangeId, String)>,
-    ) -> Result<usize, StoreError> {
-        if updates.is_empty() { return Ok(0); }
+    pub fn update_file_change_preflight_results(&self, updates: Vec<(ChangeId, String)>) -> Result<usize, StoreError> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
         self.write_with(move |tx, _| {
             let mut updated = 0usize;
             let mut stmt = tx.prepare("UPDATE file_change SET preflight_status = ?1 WHERE id = ?2")?;
@@ -2085,10 +1873,7 @@ impl Store {
         })
     }
 
-    pub fn complete_prepared_file_change(
-        &self,
-        req: CompletePreparedFileChangeRequest,
-    ) -> Result<u64, StoreError> {
+    pub fn complete_prepared_file_change(&self, req: CompletePreparedFileChangeRequest) -> Result<u64, StoreError> {
         if req.change_id.as_str().trim().is_empty()
             || req.session_id.as_str().trim().is_empty()
             || req.event_id.as_str().trim().is_empty()
@@ -2109,14 +1894,7 @@ impl Store {
             )?),
             None => None,
         };
-        let CompletePreparedFileChangeRequest {
-            change_id,
-            session_id,
-            unified_diff,
-            event_id,
-            at_ms,
-            ..
-        } = req;
+        let CompletePreparedFileChangeRequest { change_id, session_id, unified_diff, event_id, at_ms, .. } = req;
 
         self.write_with_config(move |tx, cfg, created| {
             let existing: Option<(String, String, String, String, Option<String>, Option<String>)> = tx
@@ -2124,23 +1902,11 @@ impl Store {
                     "SELECT workspace_id, path_key, operation, phase, before_blake3, call_id
                      FROM file_change WHERE id = ?1",
                     params![change_id.as_str()],
-                    |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                            row.get(5)?,
-                        ))
-                    },
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
                 )
                 .optional()?;
             let Some((fc_ws, fc_path_key, operation, phase, fc_before_blake3, fc_call_id)) = existing else {
-                return Err(StoreError::NotFound {
-                    entity: "file_change",
-                    id: change_id.to_string(),
-                });
+                return Err(StoreError::NotFound { entity: "file_change", id: change_id.to_string() });
             };
             if phase != "prepared" {
                 return Err(StoreError::InvalidArgument(format!(
@@ -2150,17 +1916,12 @@ impl Store {
             }
 
             let session_ws: Option<String> = tx
-                .query_row(
-                    "SELECT workspace_id FROM session WHERE id = ?1",
-                    params![session_id.as_str()],
-                    |row| row.get(0),
-                )
+                .query_row("SELECT workspace_id FROM session WHERE id = ?1", params![session_id.as_str()], |row| {
+                    row.get(0)
+                })
                 .optional()?;
             let Some(session_ws) = session_ws else {
-                return Err(StoreError::NotFound {
-                    entity: "session",
-                    id: session_id.to_string(),
-                });
+                return Err(StoreError::NotFound { entity: "session", id: session_id.to_string() });
             };
             if session_ws != fc_ws {
                 return Err(StoreError::InvalidArgument(format!(
@@ -2179,31 +1940,20 @@ impl Store {
             }
 
             let current_seq: i64 = tx
-                .query_row(
-                    "SELECT last_seq FROM stream WHERE id = ?1",
-                    params![session_id.as_str()],
-                    |row| row.get(0),
-                )
+                .query_row("SELECT last_seq FROM stream WHERE id = ?1", params![session_id.as_str()], |row| row.get(0))
                 .optional()?
-                .ok_or_else(|| StoreError::NotFound {
-                    entity: "stream",
-                    id: session_id.to_string(),
-                })?;
+                .ok_or_else(|| StoreError::NotFound { entity: "stream", id: session_id.to_string() })?;
 
             let (after_exists, after_blob_hash, after_blake3) = match staged_after {
                 Some(staged) => {
-                    let blob =
-                        commit_staged_blob_in_tx(tx, &cfg.root_dir, staged, at_ms, created)?;
+                    let blob = commit_staged_blob_in_tx(tx, &cfg.root_dir, staged, at_ms, created)?;
                     (1i64, Some(blob.blake3.clone()), Some(blob.blake3))
                 }
                 None => (0i64, None, None),
             };
 
             let next_seq = current_seq + 1;
-            tx.execute(
-                "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
-                params![next_seq, session_id.as_str()],
-            )?;
+            tx.execute("UPDATE stream SET last_seq = ?1 WHERE id = ?2", params![next_seq, session_id.as_str()])?;
             let applied_payload = serde_json::json!({
                 "change_id": change_id.as_str(),
                 "workspace_id": &fc_ws,
@@ -2218,13 +1968,7 @@ impl Store {
                 "INSERT INTO event (
                     event_id, stream_id, seq, type, event_version, at_ms, payload_json
                  ) VALUES (?1, ?2, ?3, 'file.change', 1, ?4, ?5)",
-                params![
-                    event_id.as_str(),
-                    session_id.as_str(),
-                    next_seq,
-                    at_ms,
-                    applied_payload
-                ],
+                params![event_id.as_str(), session_id.as_str(), next_seq, at_ms, applied_payload],
             )?;
             let gseq = tx.last_insert_rowid() as u64;
 
@@ -2238,17 +1982,15 @@ impl Store {
                      completed_gseq = ?5,
                      attributed_gseq = ?5
                  WHERE id = ?6 AND phase = 'prepared'",
-                params![
-                    after_exists,
-                    after_blob_hash,
-                    after_blake3,
-                    unified_diff,
-                    gseq as i64,
-                    change_id.as_str(),
-                ],
+                params![after_exists, after_blob_hash, after_blake3, unified_diff, gseq as i64, change_id.as_str(),],
             )?;
-            crate::team::notice_applied_change(tx, session_id.as_str(), &fc_path_key,
-                fc_before_blake3.as_deref(), after_blake3.as_deref())?;
+            crate::team::notice_applied_change(
+                tx,
+                session_id.as_str(),
+                &fc_path_key,
+                fc_before_blake3.as_deref(),
+                after_blake3.as_deref(),
+            )?;
             Ok(gseq)
         })
     }
@@ -2283,18 +2025,11 @@ impl Store {
                 return Ok(false);
             }
             let current_seq: Option<i64> = tx
-                .query_row(
-                    "SELECT last_seq FROM stream WHERE id = ?1",
-                    params![sess_str],
-                    |row| row.get(0),
-                )
+                .query_row("SELECT last_seq FROM stream WHERE id = ?1", params![sess_str], |row| row.get(0))
                 .optional()?;
             if let Some(seq) = current_seq {
                 let next_seq = seq + 1;
-                tx.execute(
-                    "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
-                    params![next_seq, sess_str],
-                )?;
+                tx.execute("UPDATE stream SET last_seq = ?1 WHERE id = ?2", params![next_seq, sess_str])?;
                 let unc_payload = serde_json::json!({
                     "change_id": &change_str,
                     "workspace_id": fc_ws,
@@ -2368,10 +2103,7 @@ impl Store {
             else {
                 return Ok((false, Vec::new()));
             };
-            let deleted = tx.execute(
-                "DELETE FROM file_change WHERE id = ?1 AND phase = 'prepared'",
-                params![id],
-            )?;
+            let deleted = tx.execute("DELETE FROM file_change WHERE id = ?1 AND phase = 'prepared'", params![id])?;
             if deleted == 0 {
                 return Ok((false, Vec::new()));
             }
@@ -2379,26 +2111,14 @@ impl Store {
             // else (session deletion included) can find them once it is gone.
             let mut blob_files = Vec::new();
             for hash in fc_before_blob_hash.into_iter().chain(fc_after_blob_hash) {
-                crate::session_cleanup::delete_unreferenced_blob_in_tx(
-                    tx,
-                    root,
-                    hash,
-                    &mut blob_files,
-                )?;
+                crate::session_cleanup::delete_unreferenced_blob_in_tx(tx, root, hash, &mut blob_files)?;
             }
             let current_seq: Option<i64> = tx
-                .query_row(
-                    "SELECT last_seq FROM stream WHERE id = ?1",
-                    params![stream_id],
-                    |row| row.get(0),
-                )
+                .query_row("SELECT last_seq FROM stream WHERE id = ?1", params![stream_id], |row| row.get(0))
                 .optional()?;
             if let Some(seq) = current_seq {
                 let next_seq = seq + 1;
-                tx.execute(
-                    "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
-                    params![next_seq, stream_id],
-                )?;
+                tx.execute("UPDATE stream SET last_seq = ?1 WHERE id = ?2", params![next_seq, stream_id])?;
                 let now_ms = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_millis() as i64)
@@ -2430,10 +2150,7 @@ impl Store {
         Ok(deleted)
     }
 
-    pub fn get_file_change_status(
-        &self,
-        change_id: &ChangeId,
-    ) -> Result<Option<(String, String)>, StoreError> {
+    pub fn get_file_change_status(&self, change_id: &ChangeId) -> Result<Option<(String, String)>, StoreError> {
         self.read_with(|conn| {
             conn.query_row(
                 "SELECT phase, preflight_status FROM file_change WHERE id = ?1",
@@ -2445,11 +2162,7 @@ impl Store {
         })
     }
 
-    pub fn count_file_changes_in_phase(
-        &self,
-        workspace_id: &WorkspaceId,
-        phase: &str,
-    ) -> Result<usize, StoreError> {
+    pub fn count_file_changes_in_phase(&self, workspace_id: &WorkspaceId, phase: &str) -> Result<usize, StoreError> {
         self.read_with(|conn| {
             let count: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM file_change WHERE workspace_id = ?1 AND phase = ?2",
@@ -2469,9 +2182,7 @@ fn validate_file_change_params(req: &RecordFileChangeRequest) -> Result<(), Stor
         || req.path_key.trim().is_empty()
         || req.event_id.as_str().trim().is_empty()
     {
-        return Err(StoreError::InvalidArgument(
-            "file_change identifiers and paths must not be empty".to_owned(),
-        ));
+        return Err(StoreError::InvalidArgument("file_change identifiers and paths must not be empty".to_owned()));
     }
     let before_exists = req.before_bytes.is_some();
     let after_exists = req.after_bytes.is_some();
@@ -2504,9 +2215,7 @@ fn validate_file_change_params(req: &RecordFileChangeRequest) -> Result<(), Stor
 pub(crate) fn normalize_workspace_path_key(raw: &str) -> Result<String, StoreError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(StoreError::InvalidArgument(
-            "workspace path_key must not be empty".to_owned(),
-        ));
+        return Err(StoreError::InvalidArgument("workspace path_key must not be empty".to_owned()));
     }
     let mut s = trimmed.replace('\\', "/");
     while s.len() > 1 && s.ends_with('/') {
@@ -2547,11 +2256,7 @@ fn check_command_dedupe<T: for<'de> Deserialize<'de>>(
     }
 
     let result: T = serde_json::from_str(&accepted_result_json)?;
-    Ok(Some(CommandOutcome {
-        replayed: true,
-        accepted_gseq: accepted_gseq as u64,
-        result,
-    }))
+    Ok(Some(CommandOutcome { replayed: true, accepted_gseq: accepted_gseq as u64, result }))
 }
 
 fn record_command_dedupe<T: Serialize>(
@@ -2588,10 +2293,7 @@ fn tier_to_str(tier: Tier) -> &'static str {
 }
 
 fn now_unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -2605,30 +2307,43 @@ mod slow_log_tests {
         let (go, gate) = sync_channel(1);
         let (ready, wait) = sync_channel(1);
         let writer = store.clone();
-        let init = thread::spawn(move || writer.write_with(move |tx, _| {
-            tx.execute_batch("CREATE TABLE parts(n INTEGER PRIMARY KEY)")?;
-            ready.send(()).unwrap();
-            gate.recv().unwrap();
-            Ok(())
-        }));
+        let init = thread::spawn(move || {
+            writer.write_with(move |tx, _| {
+                tx.execute_batch("CREATE TABLE parts(n INTEGER PRIMARY KEY)")?;
+                ready.send(()).unwrap();
+                gate.recv().unwrap();
+                Ok(())
+            })
+        });
         wait.recv().unwrap();
         let (sent, received) = sync_channel(10);
         let enqueue = |n: i64| {
             let ack = sent.clone();
-            store.enqueue_stream_write(move |tx| {
-                tx.execute("INSERT INTO parts VALUES(?1)", [n])?;
-                Ok(())
-            }, move |result| ack.send(result.is_ok()).unwrap()).unwrap();
+            store
+                .enqueue_stream_write(
+                    move |tx| {
+                        tx.execute("INSERT INTO parts VALUES(?1)", [n])?;
+                        Ok(())
+                    },
+                    move |result| ack.send(result.is_ok()).unwrap(),
+                )
+                .unwrap();
         };
-        for n in 0..8 { enqueue(n); }
+        for n in 0..8 {
+            enqueue(n);
+        }
         go.send(()).unwrap();
         init.join().unwrap().unwrap();
         store.flush_stream_parts().unwrap();
         assert_eq!(store.write_generation(), 2);
-        for _ in 0..8 { assert!(received.recv().unwrap()); }
+        for _ in 0..8 {
+            assert!(received.recv().unwrap());
+        }
         enqueue(7);
         enqueue(8);
-        let count = store.write_with(|tx, _| Ok(tx.query_row("SELECT count(*) FROM parts", [], |r| r.get::<_,i64>(0))?)).unwrap();
+        let count = store
+            .write_with(|tx, _| Ok(tx.query_row("SELECT count(*) FROM parts", [], |r| r.get::<_, i64>(0))?))
+            .unwrap();
         assert_eq!(count, 9);
         assert!(!received.recv().unwrap());
         assert!(received.recv().unwrap());
@@ -2639,12 +2354,20 @@ mod slow_log_tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(StoreConfig::new(dir.path())).unwrap();
         let (done, wait) = sync_channel(1);
-        store.enqueue_stream_write(|tx| {
-            tx.execute_batch("CREATE TABLE stream_probe(n INTEGER); INSERT INTO stream_probe VALUES (17)")?;
-            Ok(())
-        }, move |result| { let _ = done.send(result); }).unwrap();
+        store
+            .enqueue_stream_write(
+                |tx| {
+                    tx.execute_batch("CREATE TABLE stream_probe(n INTEGER); INSERT INTO stream_probe VALUES (17)")?;
+                    Ok(())
+                },
+                move |result| {
+                    let _ = done.send(result);
+                },
+            )
+            .unwrap();
         wait.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
-        let n = store.read_with(|db| Ok(db.query_row("SELECT n FROM stream_probe", [], |r| r.get::<_,i64>(0))?)).unwrap();
+        let n =
+            store.read_with(|db| Ok(db.query_row("SELECT n FROM stream_probe", [], |r| r.get::<_, i64>(0))?)).unwrap();
         assert_eq!(n, 17);
     }
 
@@ -2659,13 +2382,18 @@ mod slow_log_tests {
             panic!("writer probe");
         });
         assert!(matches!(result, Err(StoreError::ChannelClosed)));
-        let replacement = other.write_with(|tx, _| {
-            tx.execute_batch("CREATE TABLE panic_probe(value INTEGER); INSERT INTO panic_probe VALUES(7)")?;
-            assert_eq!(tx.query_row("PRAGMA foreign_keys", [], |row| row.get::<_, i64>(0))?, 1);
-            Ok(thread::current().id())
-        }).unwrap();
+        let replacement = other
+            .write_with(|tx, _| {
+                tx.execute_batch("CREATE TABLE panic_probe(value INTEGER); INSERT INTO panic_probe VALUES(7)")?;
+                assert_eq!(tx.query_row("PRAGMA foreign_keys", [], |row| row.get::<_, i64>(0))?, 1);
+                Ok(thread::current().id())
+            })
+            .unwrap();
         assert_ne!(original, replacement);
-        assert_eq!(store.read_with(|c| Ok(c.query_row("SELECT value FROM panic_probe", [], |r| r.get::<_, i64>(0))?)).unwrap(), 7);
+        assert_eq!(
+            store.read_with(|c| Ok(c.query_row("SELECT value FROM panic_probe", [], |r| r.get::<_, i64>(0))?)).unwrap(),
+            7
+        );
         store.shutdown().unwrap();
         Store::open_hot(StoreConfig::new(dir.path())).unwrap().shutdown().unwrap();
     }
@@ -2679,7 +2407,8 @@ mod slow_log_tests {
             tx.execute_batch("CREATE TABLE vacuum_probe(value BLOB); INSERT INTO vacuum_probe VALUES(zeroblob(200000)); DELETE FROM vacuum_probe")?;
             Ok(())
         }).unwrap();
-        let free = || store.read_with(|db| Ok(db.query_row("PRAGMA freelist_count", [], |r| r.get::<_,i64>(0))?)).unwrap();
+        let free =
+            || store.read_with(|db| Ok(db.query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0))?)).unwrap();
         assert!(free() > 0);
         Store::vacuum_database(dir.path()).unwrap();
         assert_eq!(free(), 0);
@@ -2703,20 +2432,36 @@ mod slow_log_tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(StoreConfig::new(dir.path())).unwrap();
         let read_line = line!() + 1;
-        store.read_with(|_| { thread::sleep(SLOW_READ_HOLD + Duration::from_millis(20)); Ok(()) }).unwrap();
+        store
+            .read_with(|_| {
+                thread::sleep(SLOW_READ_HOLD + Duration::from_millis(20));
+                Ok(())
+            })
+            .unwrap();
         let write_line = line!() + 1;
-        store.write_with(|_, _| { thread::sleep(SLOW_WRITE_TOTAL + Duration::from_millis(20)); Ok(()) }).unwrap();
+        store
+            .write_with(|_, _| {
+                thread::sleep(SLOW_WRITE_TOTAL + Duration::from_millis(20));
+                Ok(())
+            })
+            .unwrap();
         store.read_with(|_| Ok(())).unwrap();
         let lines = SLOW_LINES.lock().unwrap().clone();
         let here = |line: u32| format!("at={}:{line}", file!());
-        assert!(lines.iter().any(|l| l.starts_with("Store read slow: wait_ms=0 hold_ms=") && l.ends_with(&here(read_line))), "{lines:#?}");
-        assert!(lines.iter().any(|l| l.starts_with("Store write slow: total_ms=") && l.ends_with(&here(write_line))), "{lines:#?}");
+        assert!(
+            lines.iter().any(|l| l.starts_with("Store read slow: wait_ms=0 hold_ms=") && l.ends_with(&here(read_line))),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.starts_with("Store write slow: total_ms=") && l.ends_with(&here(write_line))),
+            "{lines:#?}"
+        );
         assert_eq!(lines.iter().filter(|l| l.contains(file!())).count(), 2, "fast reads stay silent: {lines:#?}");
         store.shutdown().unwrap();
     }
 
     #[test]
-fn a_background_checkpoint_does_not_hold_up_writers_while_it_copies_the_wal() {
+    fn a_background_checkpoint_does_not_hold_up_writers_while_it_copies_the_wal() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("database.sqlite");
         let writer = Connection::open(&path).unwrap();
@@ -2734,15 +2479,24 @@ fn a_background_checkpoint_does_not_hold_up_writers_while_it_copies_the_wal() {
                 let asked = Instant::now();
                 let refused = writer.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").is_err();
                 thread::sleep(Duration::from_millis(1));
-                if refused { blocked += asked.elapsed(); }
+                if refused {
+                    blocked += asked.elapsed();
+                }
             }
             let total = started.elapsed();
             checkpoint.join().unwrap().ok().map(|()| blocked.as_secs_f64() / total.as_secs_f64())
         };
         // Best of a few rounds, because a loaded machine can stall any one of them.
         let shares: Vec<f64> = (0..6).filter_map(|_| locked_out()).take(3).collect();
-        assert!(shares.iter().any(|share| *share < 0.5), "share of the checkpoint in which writes were refused: {shares:?}");
-        assert_eq!(fs::metadata(dir.path().join("database.sqlite-wal")).unwrap().len(), 0, "the WAL is still truncated");
+        assert!(
+            shares.iter().any(|share| *share < 0.5),
+            "share of the checkpoint in which writes were refused: {shares:?}"
+        );
+        assert_eq!(
+            fs::metadata(dir.path().join("database.sqlite-wal")).unwrap().len(),
+            0,
+            "the WAL is still truncated"
+        );
     }
 
     #[test]
@@ -2756,13 +2510,7 @@ fn a_background_checkpoint_does_not_hold_up_writers_while_it_copies_the_wal() {
         }
         let now = Instant::now();
         assert_eq!(checkpoint_wait_duration(now, None), CHECKPOINT_IDLE);
-        assert_eq!(
-            checkpoint_wait_duration(now, Some(now + Duration::from_millis(50))),
-            CHECKPOINT_IDLE
-        );
-        assert_eq!(
-            checkpoint_wait_duration(now, Some(now + Duration::from_secs(4))),
-            Duration::from_secs(4)
-        );
+        assert_eq!(checkpoint_wait_duration(now, Some(now + Duration::from_millis(50))), CHECKPOINT_IDLE);
+        assert_eq!(checkpoint_wait_duration(now, Some(now + Duration::from_secs(4))), Duration::from_secs(4));
     }
 }

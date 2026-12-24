@@ -32,10 +32,7 @@ impl TokenKeyring for Memory {
     }
 }
 fn jwt(value: Value) -> String {
-    format!(
-        "e30.{}.signature",
-        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&value).unwrap())
-    )
+    format!("e30.{}.signature", URL_SAFE_NO_PAD.encode(serde_json::to_vec(&value).unwrap()))
 }
 fn server(replies: Vec<(u16, String, String)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -44,9 +41,7 @@ fn server(replies: Vec<(u16, String, String)>) -> (String, std::thread::JoinHand
         let mut requests = vec![];
         for (status, headers, body) in replies {
             let (mut socket, _) = listener.accept().unwrap();
-            socket
-                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
-                .unwrap();
+            socket.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
             let mut bytes = vec![];
             let mut expected = None;
             loop {
@@ -72,31 +67,26 @@ fn server(replies: Vec<(u16, String, String)>) -> (String, std::thread::JoinHand
                 }
             }
             requests.push(String::from_utf8(bytes).unwrap());
-            write!(socket,"HTTP/1.1 {status} Mock\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",body.len()).unwrap();
+            write!(
+                socket,
+                "HTTP/1.1 {status} Mock\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
+                body.len()
+            )
+            .unwrap();
         }
         requests
     });
     (base, handle)
 }
 fn response(status: u16, value: Value) -> (u16, String, String) {
-    (
-        status,
-        "Content-Type: application/json\r\n".into(),
-        value.to_string(),
-    )
+    (status, "Content-Type: application/json\r\n".into(), value.to_string())
 }
 #[tokio::test]
 async fn native_code_exchange_and_refresh_are_form_encoded_and_rotation_is_retained() {
     let id = jwt(json!({"https://api.openai.com/auth":{"chatgpt_account_id":"alice"}}));
     let (base, requests) = server(vec![
-        response(
-            200,
-            json!({"id_token":id,"access_token":"access-a","refresh_token":"refresh-a","expires_in":3600}),
-        ),
-        response(
-            200,
-            json!({"access_token":"access-b","refresh_token":"refresh-b","expires_in":3600}),
-        ),
+        response(200, json!({"id_token":id,"access_token":"access-a","refresh_token":"refresh-a","expires_in":3600})),
+        response(200, json!({"access_token":"access-b","refresh_token":"refresh-b","expires_in":3600})),
     ]);
     let oauth = NativeOAuth::new(&base);
     let first = oauth
@@ -125,37 +115,16 @@ async fn native_code_exchange_and_refresh_are_form_encoded_and_rotation_is_retai
 async fn device_pending_then_code_exchange_uses_hosted_redirect() {
     let id = jwt(json!({"chatgpt_account_id":"alice"}));
     let (base, requests) = server(vec![
-        response(
-            200,
-            json!({"device_auth_id":"device-secret","user_code":"USER-CODE","interval":"5"}),
-        ),
+        response(200, json!({"device_auth_id":"device-secret","user_code":"USER-CODE","interval":"5"})),
         response(403, json!({"error":"pending"})),
-        response(
-            200,
-            json!({"authorization_code":"device-code","code_verifier":"v".repeat(43)}),
-        ),
-        response(
-            200,
-            json!({"id_token":id,"access_token":"access-a","refresh_token":"refresh-a","expires_in":3600}),
-        ),
+        response(200, json!({"authorization_code":"device-code","code_verifier":"v".repeat(43)})),
+        response(200, json!({"id_token":id,"access_token":"access-a","refresh_token":"refresh-a","expires_in":3600})),
     ]);
     let oauth = NativeOAuth::new(&base);
     let begin = oauth.device_begin().await.unwrap();
     assert_eq!(begin["interval"], "5");
-    assert!(oauth
-        .device_poll("device-secret", "USER-CODE")
-        .await
-        .unwrap()
-        .is_none());
-    assert_eq!(
-        oauth
-            .device_poll("device-secret", "USER-CODE")
-            .await
-            .unwrap()
-            .unwrap()
-            .account_id,
-        "alice"
-    );
+    assert!(oauth.device_poll("device-secret", "USER-CODE").await.unwrap().is_none());
+    assert_eq!(oauth.device_poll("device-secret", "USER-CODE").await.unwrap().unwrap().account_id, "alice");
     let req = requests.join().unwrap();
     assert!(req[0].starts_with("POST /api/accounts/deviceauth/usercode "));
     assert!(req[1].contains("device-secret"));
@@ -164,10 +133,8 @@ async fn device_pending_then_code_exchange_uses_hosted_redirect() {
 }
 #[tokio::test]
 async fn permanent_refresh_errors_are_sanitized_and_not_replayed() {
-    let (base, requests) = server(vec![response(
-        400,
-        json!({"error":"invalid_grant","description":"PRIVATE refresh-secret"}),
-    )]);
+    let (base, requests) =
+        server(vec![response(400, json!({"error":"invalid_grant","description":"PRIVATE refresh-secret"}))]);
     let oauth = NativeOAuth::new(&base);
     let error = oauth
         .refresh(TokenSet {
@@ -212,14 +179,8 @@ async fn refresh_connect_failure_is_temporary_and_does_not_lock_the_account() {
             expires_at_secs: 0,
         })
         .unwrap();
-    let auth = AuthManager::new(
-        true,
-        base.clone(),
-        "alice".into(),
-        keyring,
-        Arc::new(NativeOAuth::new(&base)),
-    )
-    .unwrap();
+    let auth =
+        AuthManager::new(true, base.clone(), "alice".into(), keyring, Arc::new(NativeOAuth::new(&base))).unwrap();
     assert_eq!(auth.access_token(1).await.unwrap_err(), AuthError::Temporary);
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     // Retried rather than stuck on a terminal RefreshUncertain.
@@ -276,14 +237,8 @@ async fn http_401_refresh_replay_headers_payload_and_quota_are_end_to_end() {
         expires_at_secs: auth::unix_now() + 3600,
     }))));
     let auth = Arc::new(
-        AuthManager::new(
-            true,
-            base.clone(),
-            "alice".into(),
-            memory.clone(),
-            Arc::new(NativeOAuth::new(&base)),
-        )
-        .unwrap(),
+        AuthManager::new(true, base.clone(), "alice".into(), memory.clone(), Arc::new(NativeOAuth::new(&base)))
+            .unwrap(),
     );
     let quota = Arc::new(Mutex::new(QuotaSnapshot::default()));
     let cache = quota.clone();
@@ -291,14 +246,10 @@ async fn http_401_refresh_replay_headers_payload_and_quota_are_end_to_end() {
     let transport = Rewrite {
         base,
         seen: seen.clone(),
-        inner: ReqwestTransport::new()
-            .with_header_observer(Arc::new(move |h| cache.lock().unwrap().observe(h, 1234))),
+        inner: ReqwestTransport::new().with_header_observer(Arc::new(move |h| cache.lock().unwrap().observe(h, 1234))),
     };
     let provider = ChatGptProvider::with_transport(
-        ChatGptConfig {
-            enabled: true,
-            responses_url: "https://subscription.test/responses".into(),
-        },
+        ChatGptConfig { enabled: true, responses_url: "https://subscription.test/responses".into() },
         auth,
         Arc::new(transport),
     )
@@ -310,10 +261,7 @@ async fn http_401_refresh_replay_headers_payload_and_quota_are_end_to_end() {
     assert_eq!(wire.payload["reasoning"]["effort"], "high");
     assert!(wire.payload.get("max_output_tokens").is_none());
     assert_eq!(wire.payload["tools"][0]["name"], "lookup");
-    let mut stream = provider
-        .start(wire, CancellationToken::new())
-        .await
-        .unwrap();
+    let mut stream = provider.start(wire, CancellationToken::new()).await.unwrap();
     let mut text = String::new();
     let mut finished = false;
     while let Some(e) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
@@ -343,7 +291,11 @@ async fn http_401_refresh_replay_headers_payload_and_quota_are_end_to_end() {
 fn stale_usage_does_not_replace_newer_stream_headers() {
     let mut q = QuotaSnapshot::default();
     let mut h = reqwest::header::HeaderMap::new();
-    for (name, value) in [("x-codex-primary-used-percent", "88"), ("x-codex-primary-window-minutes", "300"), ("x-codex-primary-reset-at", "100")] {
+    for (name, value) in [
+        ("x-codex-primary-used-percent", "88"),
+        ("x-codex-primary-window-minutes", "300"),
+        ("x-codex-primary-reset-at", "100"),
+    ] {
         h.insert(name, value.parse().unwrap());
     }
     q.observe(&h, 20);
@@ -368,10 +320,7 @@ fn quota_uses_actual_window_sizes_and_missing_fields_do_not_invent_zero() {
         ("x-codex-secondary-used-percent", "NaN"),
         ("x-codex-secondary-window-minutes", "300"),
     ] {
-        h.insert(
-            reqwest::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
-            v.parse().unwrap(),
-        );
+        h.insert(reqwest::header::HeaderName::from_bytes(k.as_bytes()).unwrap(), v.parse().unwrap());
     }
     let mut q = QuotaSnapshot::default();
     q.observe(&h, 42);
@@ -383,11 +332,9 @@ fn quota_uses_actual_window_sizes_and_missing_fields_do_not_invent_zero() {
 }
 #[test]
 fn import_is_explicit_validated_and_does_not_accept_api_key_only_auth() {
-    let access =
-        jwt(json!({"exp":1900000000,"https://api.openai.com/auth":{"chatgpt_account_id":"alice"}}));
+    let access = jwt(json!({"exp":1900000000,"https://api.openai.com/auth":{"chatgpt_account_id":"alice"}}));
     let t = native::parse_codex_auth(
-        &json!({"tokens":{"access_token":access,"refresh_token":"r","account_id":"alice"}})
-            .to_string(),
+        &json!({"tokens":{"access_token":access,"refresh_token":"r","account_id":"alice"}}).to_string(),
     )
     .unwrap();
     assert_eq!(t.expires_at_secs, 1900000000);
@@ -395,15 +342,9 @@ fn import_is_explicit_validated_and_does_not_accept_api_key_only_auth() {
     assert!(native::parse_codex_auth(r#"{"OPENAI_API_KEY":"secret"}"#).is_err());
     assert!(native::parse_codex_auth("not json PRIVATE").is_err());
     let mut value = json!({"tokens":{"access_token":jwt(json!({"exp":1900000000,"chatgpt_account_id":"alice"})),"refresh_token":"r","oauth_provenance":{"issuer":"https://evil.test"}}});
-    assert_eq!(
-        native::parse_codex_auth(&value.to_string()).unwrap_err(),
-        AuthError::IdentityMismatch
-    );
+    assert_eq!(native::parse_codex_auth(&value.to_string()).unwrap_err(), AuthError::IdentityMismatch);
     value["tokens"]["oauth_provenance"] = json!({"client_id":"wrong-client"});
-    assert_eq!(
-        native::parse_codex_auth(&value.to_string()).unwrap_err(),
-        AuthError::IdentityMismatch
-    );
+    assert_eq!(native::parse_codex_auth(&value.to_string()).unwrap_err(), AuthError::IdentityMismatch);
 }
 /// 付费账号样本（数值取自 CLIProxyAPI codex_quota_test.go 的真实形状，换算成 /wham/usage 的秒数字段）：
 /// Plus 为 5 小时 + 每周；部分套餐只有每周窗口且放在 primary 位置。
@@ -447,10 +388,7 @@ fn usage_json_preserves_monthly_arbitrary_and_model_specific_windows() {
     assert_eq!(q.windows[1].window_minutes, 90);
     assert_eq!(q.windows[1].limit_id, "codex-luna");
     assert_eq!(q.windows[2].window_minutes, 10080);
-    q.observe_usage(
-        &json!({"rate_limit":{"primary_window":{"used_percent":-1,"limit_window_seconds":18000}}}),
-        100,
-    );
+    q.observe_usage(&json!({"rate_limit":{"primary_window":{"used_percent":-1,"limit_window_seconds":18000}}}), 100);
     assert_eq!(q.observed_at_ms, Some(99));
 }
 #[test]
@@ -481,10 +419,7 @@ fn subscription_images_reuse_a1_resolver_and_missing_bytes_fail_closed() {
         .unwrap(),
     );
     let p = ChatGptProvider::with_transport(
-        ChatGptConfig {
-            enabled: true,
-            responses_url: native::RESPONSES_URL.into(),
-        },
+        ChatGptConfig { enabled: true, responses_url: native::RESPONSES_URL.into() },
         auth,
         Arc::new(ReqwestTransport::new()),
     )
@@ -494,10 +429,7 @@ fn subscription_images_reuse_a1_resolver_and_missing_bytes_fail_closed() {
         id: "image".into(),
         seq: 1,
         role: Role::User,
-        blocks: vec![Block::Image {
-            blob: BlobRef::from_bytes(&[1, 2, 3], "image/png"),
-            alt_text: None,
-        }],
+        blocks: vec![Block::Image { blob: BlobRef::from_bytes(&[1, 2, 3], "image/png"), alt_text: None }],
         extracted_notes: vec![],
         skeletal_summary: String::new(),
         canonical_bytes_ref: None,
@@ -506,13 +438,7 @@ fn subscription_images_reuse_a1_resolver_and_missing_bytes_fail_closed() {
         complete: true,
         native_items: vec![],
     }];
-    assert!(matches!(
-        p.prepare(r.clone()),
-        Err(ProviderError::CapabilityUnsupported { .. })
-    ));
+    assert!(matches!(p.prepare(r.clone()), Err(ProviderError::CapabilityUnsupported { .. })));
     let wire = p.with_image_resolver(Arc::new(Image)).prepare(r).unwrap();
-    assert!(wire
-        .payload
-        .to_string()
-        .contains("data:image/png;base64,AQID"));
+    assert!(wire.payload.to_string().contains("data:image/png;base64,AQID"));
 }

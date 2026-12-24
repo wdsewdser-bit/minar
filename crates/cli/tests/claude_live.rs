@@ -56,9 +56,7 @@ impl Drop for ClaudeCleanupGuard {
         if let Some(sid) = self.session_id.take() {
             self.claude.close_session(&sid);
         }
-        if let (Some(csid), Some(ws_root)) =
-            (self.claude_session_id.as_deref(), self.ws_root.as_deref())
-        {
+        if let (Some(csid), Some(ws_root)) = (self.claude_session_id.as_deref(), self.ws_root.as_deref()) {
             if let Some(cfg_dir) = resolve_claude_config_dir(None) {
                 let slug = compute_claude_project_slug(ws_root);
                 let proj_dir = cfg_dir.join("projects").join(&slug);
@@ -92,12 +90,8 @@ impl Drop for ClaudeCleanupGuard {
 
 fn http_raw(port: u16, method: &str, path: &str, origin: Option<&str>, body: Option<&str>) -> String {
     let mut stream = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let origin_hdr = origin
-        .map(|o| format!("Origin: {o}\r\n"))
-        .unwrap_or_default();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let origin_hdr = origin.map(|o| format!("Origin: {o}\r\n")).unwrap_or_default();
     let req = match body {
         Some(b) => format!(
             "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{origin_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
@@ -121,13 +115,7 @@ fn pair_web(port: u16, master_token: &str) -> String {
         "client_kind": "web",
     })
     .to_string();
-    let resp = http_raw(
-        port,
-        "POST",
-        "/auth/pair/consume",
-        Some(&origin),
-        Some(&body),
-    );
+    let resp = http_raw(port, "POST", "/auth/pair/consume", Some(&origin), Some(&body));
     let headers = resp.split("\r\n\r\n").next().unwrap_or("");
     headers
         .lines()
@@ -146,14 +134,10 @@ async fn connect_ws(port: u16, cookie: &str) -> WsConn {
     let origin = format!("http://127.0.0.1:{port}");
     let url = format!("ws://127.0.0.1:{port}/rpc");
     let mut req = url.into_client_request().unwrap();
-    req.headers_mut()
-        .insert("host", format!("127.0.0.1:{port}").parse().unwrap());
+    req.headers_mut().insert("host", format!("127.0.0.1:{port}").parse().unwrap());
     req.headers_mut().insert("origin", origin.parse().unwrap());
     req.headers_mut().insert("cookie", cookie.parse().unwrap());
-    req.headers_mut().insert(
-        "sec-websocket-protocol",
-        "harness.rpc.v1".parse().unwrap(),
-    );
+    req.headers_mut().insert("sec-websocket-protocol", "harness.rpc.v1".parse().unwrap());
     let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
     ws
 }
@@ -198,22 +182,12 @@ fn extract_event_records(frame: &Value) -> Vec<(String, Value)> {
             }
         }
         Some("event.batch") => {
-            if let Some(events) = frame
-                .get("params")
-                .and_then(|p| p.get("events").or_else(|| p.get("items")))
-                .and_then(Value::as_array)
+            if let Some(events) =
+                frame.get("params").and_then(|p| p.get("events").or_else(|| p.get("items"))).and_then(Value::as_array)
             {
                 for ev in events {
-                    let kind = ev
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    let data = ev
-                        .get("data")
-                        .or_else(|| ev.get("payload"))
-                        .cloned()
-                        .unwrap_or_else(|| ev.clone());
+                    let kind = ev.get("type").and_then(Value::as_str).unwrap_or("").to_owned();
+                    let data = ev.get("data").or_else(|| ev.get("payload")).cloned().unwrap_or_else(|| ev.clone());
                     out.push((kind, data));
                 }
             }
@@ -223,13 +197,7 @@ fn extract_event_records(frame: &Value) -> Vec<(String, Value)> {
     out
 }
 
-async fn run_turn_and_collect(
-    ws: &mut WsConn,
-    rpc_id: &str,
-    session_id: &str,
-    prompt: &str,
-    label: &str,
-) -> String {
+async fn run_turn_and_collect(ws: &mut WsConn, rpc_id: &str, session_id: &str, prompt: &str, label: &str) -> String {
     let (resp, mut queued_notifs) = rpc_call(
         ws,
         rpc_id,
@@ -272,22 +240,18 @@ async fn run_turn_and_collect(
                         println!("[LIVE {label}] message.finalized={payload}");
                         if let Some(txt) = payload.get("text").and_then(Value::as_str) {
                             finalized_text = txt.to_owned();
-                        } else if let Some(txt) = payload
-                            .get("content")
-                            .and_then(Value::as_array)
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|b| {
-                                        if b.get("type").and_then(Value::as_str) == Some("text") {
-                                            b.get("text").and_then(Value::as_str)
-                                        } else {
-                                            None
-                                        }
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join("")
-                            })
-                        {
+                        } else if let Some(txt) = payload.get("content").and_then(Value::as_array).map(|arr| {
+                            arr.iter()
+                                .filter_map(|b| {
+                                    if b.get("type").and_then(Value::as_str) == Some("text") {
+                                        b.get("text").and_then(Value::as_str)
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join("")
+                        }) {
                             finalized_text = txt;
                         }
                         done = true;
@@ -318,11 +282,7 @@ async fn claude_live_turn_continuation_and_rewind() {
     let auth_dir = root.join("auth");
     let data_dir = root.join("data");
 
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let host = format!("127.0.0.1:{port}");
     let origin = format!("http://127.0.0.1:{port}");
 
@@ -332,7 +292,8 @@ async fn claude_live_turn_continuation_and_rewind() {
         kind: "claude-bridge".to_owned(),
         base_url: "cli://claude-bridge".to_owned(),
         api_key_env: String::new(),
-        models: vec!["haiku".to_owned()], ..Default::default()
+        models: vec!["haiku".to_owned()],
+        ..Default::default()
     }];
     cfg.tiers.low.primary.provider_id = "claude-bridge".to_owned();
     cfg.tiers.low.primary.model_id = "haiku".to_owned();
@@ -344,8 +305,7 @@ async fn claude_live_turn_continuation_and_rewind() {
     cfg.tiers.xhigh.primary.model_id = "haiku".to_owned();
 
     let store = Store::open(StoreConfig::new(data_dir)).unwrap();
-    let mut server =
-        Server::new(store.clone(), Allowlist::new(vec![host], vec![origin]).unwrap()).unwrap();
+    let mut server = Server::new(store.clone(), Allowlist::new(vec![host], vec![origin]).unwrap()).unwrap();
     let registry = cfg.build_registry(server.dispatcher.clone());
     let claude = registry.claude_bridge().expect("claude_bridge attached");
     let mut cleanup = ClaudeCleanupGuard::new(Arc::clone(&claude), tmp);
@@ -366,13 +326,7 @@ async fn claude_live_turn_continuation_and_rewind() {
     assert!(selfcheck.can_tail_strip_thinking, "claude tail strip unavailable: {selfcheck:?}");
 
     let runtime = Arc::new(
-        RuntimeService::new(
-            store.clone(),
-            server.dispatcher.clone(),
-            registry,
-            cfg.to_tier_bindings(),
-        )
-        .unwrap(),
+        RuntimeService::new(store.clone(), server.dispatcher.clone(), registry, cfg.to_tier_bindings()).unwrap(),
     );
     server = server.with_runtime(runtime);
     let master_token = load_or_create_key(&auth_dir).unwrap();
@@ -423,10 +377,7 @@ async fn claude_live_turn_continuation_and_rewind() {
     )
     .await;
     assert!(sc_resp["error"].is_null(), "session.create failed: {sc_resp}");
-    let session_id = sc_resp["result"]["session_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let session_id = sc_resp["result"]["session_id"].as_str().unwrap().to_owned();
     cleanup.session_id = Some(session_id.clone());
 
     let ws_root: PathBuf = store
@@ -500,16 +451,10 @@ async fn claude_live_turn_continuation_and_rewind() {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    println!(
-        "[LIVE T2] claude_session_id={:?} anchor_t2={:?}",
-        claude.claude_session_id(&session_id),
-        anchor_t2
-    );
+    println!("[LIVE T2] claude_session_id={:?} anchor_t2={:?}", claude.claude_session_id(&session_id), anchor_t2);
 
     // Rewind via BackendCommand::RewindTo back to Turn 1 anchor
-    let mut rewind_res = Err(harness_types::ProviderError::Protocol {
-        message: "not run".to_owned(),
-    });
+    let mut rewind_res = Err(harness_types::ProviderError::Protocol { message: "not run".to_owned() });
     for _ in 0..80 {
         rewind_res = claude
             .command(BackendCommand::RewindTo {

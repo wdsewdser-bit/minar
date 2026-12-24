@@ -69,7 +69,11 @@ fn move_preserves_source_encoding_and_preflights_whole_patch() {
     let mut f = fx();
     let gbk = b"\xd6\xd0\xce\xc4\r\n";
     fs::write(f.ws.join("x"), gbk).unwrap();
-    assert!(run(&mut f, "*** Begin Patch\n*** Add File: first\n+ok\n*** Update File: x\n*** Move to: y\n@@\n-中文\n+😀\n*** End Patch").is_err());
+    assert!(run(
+        &mut f,
+        "*** Begin Patch\n*** Add File: first\n+ok\n*** Update File: x\n*** Move to: y\n@@\n-中文\n+😀\n*** End Patch"
+    )
+    .is_err());
     assert!(!f.ws.join("first").exists());
     assert_eq!(fs::read(f.ws.join("x")).unwrap(), gbk.as_ref());
     run(&mut f, "*** Begin Patch\n*** Update File: x\n*** Move to: y\n@@\n-中文\n+文件\n*** End Patch").unwrap();
@@ -91,7 +95,8 @@ fn whole_replacement_can_switch_to_utf8_but_requires_revision_or_force() {
 #[test]
 fn patch_reports_completed_writes_if_next_parent_is_a_file() {
     let mut f = fx();
-    let err = run(&mut f, "*** Begin Patch\n*** Add File: first\n+x\n*** Add File: first/nested\n+y\n*** End Patch").unwrap_err();
+    let err = run(&mut f, "*** Begin Patch\n*** Add File: first\n+x\n*** Add File: first/nested\n+y\n*** End Patch")
+        .unwrap_err();
     assert_eq!(fs::read_to_string(f.ws.join("first")).unwrap(), "x\n");
     assert!(err.to_string().contains("already written: first"), "{err}");
     assert_eq!(err.rejection_detail().unwrap()["written"], json!(["first"]));
@@ -165,11 +170,9 @@ fn delete_removes_file() {
 fn move_renames_and_edits_keeping_crlf() {
     let mut f = fx();
     fs::write(f.ws.join("from.txt"), b"a\r\nb\r\n").unwrap();
-    let out = run(
-        &mut f,
-        "*** Begin Patch\n*** Update File: from.txt\n*** Move to: dir/to.txt\n a\n-b\n+c\n*** End Patch",
-    )
-    .unwrap();
+    let out =
+        run(&mut f, "*** Begin Patch\n*** Update File: from.txt\n*** Move to: dir/to.txt\n a\n-b\n+c\n*** End Patch")
+            .unwrap();
     assert!(!f.ws.join("from.txt").exists());
     assert_eq!(fs::read(f.ws.join("dir/to.txt")).unwrap(), b"a\r\nc\r\n");
     assert_eq!(out.as_array().unwrap().len(), 2);
@@ -216,10 +219,7 @@ fn partial_mode_commits_valid_files_and_reports_failed_files() {
     fs::write(f.ws.join("good.js"), "const a = 1;\n").unwrap();
     fs::write(f.ws.join("bad.js"), "const x = 1;\nconst y = 2;\n").unwrap();
     let patch = "*** Begin Patch\n*** Add File: created.js\n+export const z = 3;\n*** Update File: good.js\n-const a = 1;\n+const a = 42;\n*** Update File: bad.js\n const x = 1;\n-const missing = 2;\n+const y = 99;\n*** End Patch";
-    let err = f
-        .gw
-        .call_tool("h.apply_patch", json!({ "patch": patch, "partial": true }))
-        .unwrap_err();
+    let err = f.gw.call_tool("h.apply_patch", json!({ "patch": patch, "partial": true })).unwrap_err();
     // Valid files are committed to disk while failed file remains untouched
     assert_eq!(fs::read_to_string(f.ws.join("created.js")).unwrap(), "export const z = 3;\n");
     assert_eq!(fs::read_to_string(f.ws.join("good.js")).unwrap(), "const a = 42;\n");

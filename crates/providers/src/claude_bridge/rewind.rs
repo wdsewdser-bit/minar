@@ -15,7 +15,8 @@ use super::config::*;
 use super::process::*;
 use super::session::*;
 
-impl ClaudeBridge {    /// Legacy in-memory command API. Runtime checkpoints use explicit turn options instead.
+impl ClaudeBridge {
+    /// Legacy in-memory command API. Runtime checkpoints use explicit turn options instead.
     pub fn prepare_rewind(
         &self,
         session_id: &str,
@@ -28,26 +29,28 @@ impl ClaudeBridge {    /// Legacy in-memory command API. Runtime checkpoints use
     /// Validate membership of an already sealed anchor in the current native transcript.
     /// The caller is responsible for obtaining the anchor from this session's sealed checkpoints.
     pub fn validate_transcript_rewind(&self, native: &str, cwd: &Path, anchor: &str) -> Result<(), ProviderError> {
-        let unsafe_anchor = |reason: &str| ProviderError::Protocol {
-            message: format!("UNSAFE_REWIND_ANCHOR: {reason}"),
-        };
+        let unsafe_anchor =
+            |reason: &str| ProviderError::Protocol { message: format!("UNSAFE_REWIND_ANCHOR: {reason}") };
         let path = resolve_claude_transcript_path(native, cwd, self.rewind_config_dir())
             .ok_or_else(|| unsafe_anchor("no transcript path for the current Claude session"))?;
         let file = std::fs::File::open(path)
             .map_err(|err| unsafe_anchor(&format!("cannot open the current Claude transcript: {err}")))?;
         for line in BufReader::new(file).lines() {
-            let line = line.map_err(|err| unsafe_anchor(&format!("cannot read the current Claude transcript: {err}")))?;
+            let line =
+                line.map_err(|err| unsafe_anchor(&format!("cannot read the current Claude transcript: {err}")))?;
             let Ok(row) = serde_json::from_str::<Value>(&line) else { continue };
-            if row["uuid"].as_str() != Some(anchor) || anchor.is_empty()
-                || row["type"] != "assistant" || row["isSidechain"] == true
+            if row["uuid"].as_str() != Some(anchor)
+                || anchor.is_empty()
+                || row["type"] != "assistant"
+                || row["isSidechain"] == true
                 || (!row["sessionId"].is_null() && row["sessionId"] != native)
             {
                 continue;
             }
             if row["message"]["content"].as_array().is_some_and(|content| {
-                content.iter().any(|block| block["type"].as_str().is_some_and(|kind|
-                    !matches!(kind, "thinking" | "redacted_thinking")))
-                    && !content.iter().any(|block| block["type"] == "tool_use")
+                content.iter().any(|block| {
+                    block["type"].as_str().is_some_and(|kind| !matches!(kind, "thinking" | "redacted_thinking"))
+                }) && !content.iter().any(|block| block["type"] == "tool_use")
             }) {
                 return Ok(());
             }
@@ -64,23 +67,26 @@ impl ClaudeBridge {    /// Legacy in-memory command API. Runtime checkpoints use
         self.observed_rewind(session_id, Some(anchor), "", false)
     }
 
-    fn observed_rewind(&self, session_id: &str, anchor_uuid: Option<&str>, system_squash: &str, schedule: bool) -> Result<String, ProviderError> {
+    fn observed_rewind(
+        &self,
+        session_id: &str,
+        anchor_uuid: Option<&str>,
+        system_squash: &str,
+        schedule: bool,
+    ) -> Result<String, ProviderError> {
         let caps = self.capabilities();
         if !caps.rewind_available {
             let reason = self
                 .cached_self_check()
                 .and_then(|r| r.error)
-                .unwrap_or_else(|| {
-                    "rewind_available=false (degraded to window-handoff only)".to_owned()
-                });
-            return Err(ProviderError::CapabilityUnsupported {
-                capability: format!("rewind_to: {reason}"),
-            });
+                .unwrap_or_else(|| "rewind_available=false (degraded to window-handoff only)".to_owned());
+            return Err(ProviderError::CapabilityUnsupported { capability: format!("rewind_to: {reason}") });
         }
-        let entry = self.sessions.lock().expect("sessions").get(session_id).cloned()
-            .ok_or_else(|| ProviderError::Protocol {
+        let entry = self.sessions.lock().expect("sessions").get(session_id).cloned().ok_or_else(|| {
+            ProviderError::Protocol {
                 message: format!("UNSAFE_REWIND_ANCHOR: no native session reference for {session_id}"),
-            })?;
+            }
+        })?;
         let mut g = entry.state.try_lock().map_err(|_| ProviderError::Protocol {
             message: format!("claude session {session_id} is busy; cannot schedule rewind during active turn"),
         })?;
@@ -88,25 +94,25 @@ impl ClaudeBridge {    /// Legacy in-memory command API. Runtime checkpoints use
         let _idle = gate.try_lock().map_err(|_| ProviderError::Protocol {
             message: format!("claude session {session_id} is starting; cannot schedule rewind"),
         })?;
-        let target_uuid = anchor_uuid.filter(|s| !s.trim().is_empty())
+        let target_uuid = anchor_uuid
+            .filter(|s| !s.trim().is_empty())
             .or(g.last_safe_rewind_anchor.as_deref())
             .ok_or_else(|| ProviderError::Protocol {
                 message: "UNSAFE_REWIND_ANCHOR: no checkpoint UUID supplied or observed".to_owned(),
-            })?.to_owned();
+            })?
+            .to_owned();
         let native = g.claude_session_id.as_deref().ok_or_else(|| ProviderError::Protocol {
             message: "UNSAFE_REWIND_ANCHOR: no current native Claude session".to_owned(),
         })?;
         // This legacy API has no sealed-checkpoint store; require tool-closed observation
         // for provenance, but not a live process. The runtime passes sealed anchors in options.
         if !g.safe_rewind_anchors.contains(&target_uuid) {
-            return Err(ProviderError::Protocol { message: "UNSAFE_REWIND_ANCHOR: no tool-closed checkpoint provenance".to_owned() });
+            return Err(ProviderError::Protocol {
+                message: "UNSAFE_REWIND_ANCHOR: no tool-closed checkpoint provenance".to_owned(),
+            });
         }
         self.validate_transcript_rewind(native, Path::new(&g.workspace_root), &target_uuid)?;
-        let squash = if system_squash.trim().is_empty() {
-            None
-        } else {
-            Some(system_squash.to_owned())
-        };
+        let squash = if system_squash.trim().is_empty() { None } else { Some(system_squash.to_owned()) };
         if schedule {
             g.pending_rewind = Some(PendingRewind {
                 native_session_id: native.to_owned(),
@@ -177,18 +183,9 @@ impl ClaudeBridge {    /// Legacy in-memory command API. Runtime checkpoints use
                 .await?;
             Ok(ClaudeTailStripResult {
                 changed: res.get("changed").and_then(Value::as_bool).unwrap_or(false),
-                stripped_blocks: res
-                    .get("strippedBlocks")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as usize,
-                dropped_entries: res
-                    .get("droppedEntries")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as usize,
-                backup_path: res
-                    .get("backupPath")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                stripped_blocks: res.get("strippedBlocks").and_then(Value::as_u64).unwrap_or(0) as usize,
+                dropped_entries: res.get("droppedEntries").and_then(Value::as_u64).unwrap_or(0) as usize,
+                backup_path: res.get("backupPath").and_then(Value::as_str).map(str::to_owned),
                 reason: res.get("reason").and_then(Value::as_str).map(str::to_owned),
             })
         })
@@ -201,9 +198,14 @@ impl ClaudeBridge {    /// Legacy in-memory command API. Runtime checkpoints use
         baseline
     }
 
-    pub fn restored_cache_keepalive(&self, session: &str, cwd: PathBuf, baseline: ClaudeCacheBaseline, remaining: Duration, cancel: CancellationToken)
-        -> BoxFuture<Result<(TokenUsage, Option<f64>, Option<u64>), ProviderError>>
-    {
+    pub fn restored_cache_keepalive(
+        &self,
+        session: &str,
+        cwd: PathBuf,
+        baseline: ClaudeCacheBaseline,
+        remaining: Duration,
+        cancel: CancellationToken,
+    ) -> BoxFuture<Result<(TokenUsage, Option<f64>, Option<u64>), ProviderError>> {
         let selected = Arc::clone(&self.channel);
         let cfg = self.config.clone();
         let runner = Arc::clone(&self.runner);
@@ -218,60 +220,106 @@ impl ClaudeBridge {    /// Legacy in-memory command API. Runtime checkpoints use
             let _gate = gate.lock().await;
             {
                 let state = entry.state.lock().await;
-                if active.lock().expect("active turns").get(&session).is_some_and(|turn| !turn.finished.load(Ordering::Acquire)) || state.pending_rewind.is_some() || state.claude_session_id.as_ref().is_some_and(|id| id != &baseline.native_id) {
+                if active
+                    .lock()
+                    .expect("active turns")
+                    .get(&session)
+                    .is_some_and(|turn| !turn.finished.load(Ordering::Acquire))
+                    || state.pending_rewind.is_some()
+                    || state.claude_session_id.as_ref().is_some_and(|id| id != &baseline.native_id)
+                {
                     return Err(mismatch());
                 }
             }
-            if baseline.channel == ClaudeChannel::InteractiveCli || *selected.lock().expect("Claude channel") != baseline.channel {
+            if baseline.channel == ClaudeChannel::InteractiveCli
+                || *selected.lock().expect("Claude channel") != baseline.channel
+            {
                 return Err(mismatch());
             }
-            let transcript = resolve_claude_transcript_path(&baseline.native_id, &cwd, cfg.effective_claude_config_dir())
-                .filter(|p| p.is_file()).ok_or_else(mismatch)?;
+            let transcript =
+                resolve_claude_transcript_path(&baseline.native_id, &cwd, cfg.effective_claude_config_dir())
+                    .filter(|p| p.is_file())
+                    .ok_or_else(mismatch)?;
             let script = cfg.bridge_script.as_deref().ok_or_else(mismatch)?;
-            let client = BridgeProcessClient::start(runner.spawn(&resolve_node_bin(cfg.node_bin.as_deref()), script, &cwd, &env)?, Arc::default());
+            let client = BridgeProcessClient::start(
+                runner.spawn(&resolve_node_bin(cfg.node_bin.as_deref()), script, &cwd, &env)?,
+                Arc::default(),
+            );
             let work = async {
                 let mut init = json!({"cwd":harness_process::path_for_node(&cwd),"model":baseline.recipe.model,"session_id":baseline.native_id});
-                if let Some(exe) = &cfg.cli_executable { init["cli_executable"] = json!(harness_process::path_for_node(exe)); }
+                if let Some(exe) = &cfg.cli_executable {
+                    init["cli_executable"] = json!(harness_process::path_for_node(exe));
+                }
                 client.call_rpc("initialize", init, cfg.init_timeout).await?;
                 let mcp_script = cfg.mcp_server_script.as_deref().map(harness_process::path_for_node);
                 client.call_rpc("restore_cache_baseline", json!({"recipe":baseline.recipe,"transcript_path":harness_process::path_for_node(&transcript),"mcp_script":mcp_script}), cfg.rpc_timeout).await?;
                 if tokio::time::Instant::now() >= expiry {
                     return Err(ProviderError::CapabilityUnsupported { capability: "cache_ttl_expired".into() });
                 }
-                let value = client.call_rpc("cache_keepalive", json!({"timeout_ms":60000}), Duration::from_secs(70)).await?;
-                Ok((parse_claude_usage(&value["usage"], &QuotaBucketId::new("claude:weekly")), value["cost_usd"].as_f64(), value["max_output_tokens"].as_u64()))
+                let value =
+                    client.call_rpc("cache_keepalive", json!({"timeout_ms":60000}), Duration::from_secs(70)).await?;
+                Ok((
+                    parse_claude_usage(&value["usage"], &QuotaBucketId::new("claude:weekly")),
+                    value["cost_usd"].as_f64(),
+                    value["max_output_tokens"].as_u64(),
+                ))
             };
-            let result = tokio::select! { biased; _ = cancel.cancelled() => Err(ProviderError::Cancelled), res = work => res };
+            let result =
+                tokio::select! { biased; _ = cancel.cancelled() => Err(ProviderError::Cancelled), res = work => res };
             client.kill();
             result
         })
     }
 
     /// Ephemeral SDK fork. Shares the real-turn start gate; never changes native refs or emits model messages.
-    pub fn cache_keepalive(&self, session_id: &str) -> BoxFuture<Result<(TokenUsage, Option<f64>, Option<u64>), ProviderError>> {
-        let entry=self.sessions.lock().expect("sessions").get(session_id).cloned();
-        let selected=Arc::clone(&self.channel);
+    pub fn cache_keepalive(
+        &self,
+        session_id: &str,
+    ) -> BoxFuture<Result<(TokenUsage, Option<f64>, Option<u64>), ProviderError>> {
+        let entry = self.sessions.lock().expect("sessions").get(session_id).cloned();
+        let selected = Arc::clone(&self.channel);
         Box::pin(async move {
-            let entry=entry.ok_or_else(||ProviderError::Protocol{message:"keepalive has no live SDK baseline".into()})?;
-            let gate=entry.state.lock().await.start_gate.clone(); let _lock=gate.lock().await;
+            let entry = entry
+                .ok_or_else(|| ProviderError::Protocol { message: "keepalive has no live SDK baseline".into() })?;
+            let gate = entry.state.lock().await.start_gate.clone();
+            let _lock = gate.lock().await;
             let client = {
                 let state = entry.state.lock().await;
                 let channel = *selected.lock().expect("Claude channel");
                 if channel == ClaudeChannel::InteractiveCli {
-                    return Err(ProviderError::CapabilityUnsupported { capability: "Interactive Claude CLI has no verified ephemeral fork; keepalive unavailable".into() });
+                    return Err(ProviderError::CapabilityUnsupported {
+                        capability: "Interactive Claude CLI has no verified ephemeral fork; keepalive unavailable"
+                            .into(),
+                    });
                 }
                 if state.process_channel != channel {
-                    return Err(ProviderError::CapabilityUnsupported { capability: "keepalive requires a completed turn on the selected Claude channel".into() });
+                    return Err(ProviderError::CapabilityUnsupported {
+                        capability: "keepalive requires a completed turn on the selected Claude channel".into(),
+                    });
                 }
-                state.process.clone().ok_or_else(|| ProviderError::Protocol { message: "keepalive bridge closed".into() })?
+                state
+                    .process
+                    .clone()
+                    .ok_or_else(|| ProviderError::Protocol { message: "keepalive bridge closed".into() })?
             };
-            let value=client.call_rpc("cache_keepalive",json!({"timeout_ms":60000}),Duration::from_secs(70)).await?;
-            Ok((parse_claude_usage(&value["usage"],&QuotaBucketId::new("claude:weekly")),value["cost_usd"].as_f64(),value["max_output_tokens"].as_u64()))
+            let value =
+                client.call_rpc("cache_keepalive", json!({"timeout_ms":60000}), Duration::from_secs(70)).await?;
+            Ok((
+                parse_claude_usage(&value["usage"], &QuotaBucketId::new("claude:weekly")),
+                value["cost_usd"].as_f64(),
+                value["max_output_tokens"].as_u64(),
+            ))
         })
     }
 
-    pub async fn hot_control(&self, session_id:&str, run_id:&str, op:&str, id:u64, line:Option<&str>)
-        -> Result<Value, ProviderError> {
+    pub async fn hot_control(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        op: &str,
+        id: u64,
+        line: Option<&str>,
+    ) -> Result<Value, ProviderError> {
         // A cancelling turn cannot be armed, but its interrupt ACK may itself
         // be behind the keeper's stdout fence. Release that exact transport
         // even during cancellation; never target a replacement turn.
@@ -280,51 +328,77 @@ impl ClaudeBridge {    /// Legacy in-memory command API. Runtime checkpoints use
             let Some(turn) = turns.get(session_id).filter(|t| t.run_id == run_id) else {
                 return Ok(json!({"released":false}));
             };
-            turn.process.clone().ok_or_else(|| ProviderError::Protocol {
-                message: "Claude release has no transport".into(),
-            })?
+            turn.process
+                .clone()
+                .ok_or_else(|| ProviderError::Protocol { message: "Claude release has no transport".into() })?
         } else {
             self.hot_turn(session_id, run_id)?.0
         };
         let mut params = json!({"deploy_id":id,"turn_id":run_id});
-        if let Some(line)=line { params["line"]=json!(line); }
+        if let Some(line) = line {
+            params["line"] = json!(line);
+        }
         client.call_rpc(op, params, self.config.rpc_timeout).await
     }
 
     /// Match the SDK's own top-level tool_use IDs, not JSON-RPC IDs or the adapter's UUID.
-    pub async fn hot_park_wait(&self, sid: &str, run: &str, deploy: u64, tools: Vec<String>) -> Result<bool,ProviderError> {
+    pub async fn hot_park_wait(
+        &self,
+        sid: &str,
+        run: &str,
+        deploy: u64,
+        tools: Vec<String>,
+    ) -> Result<bool, ProviderError> {
         let (client, _) = self.hot_turn(sid, run)?;
-        let reply = client.call_rpc("hot_park_wait",json!({"deploy_id":deploy,"tool_use_ids":tools}),self.config.rpc_timeout).await?;
+        let reply = client
+            .call_rpc("hot_park_wait", json!({"deploy_id":deploy,"tool_use_ids":tools}), self.config.rpc_timeout)
+            .await?;
         Ok(reply["parked"] == true)
     }
     /// Park a turn that is still inside one model stream. Err says why it was not cut (open tools,
     /// nested work, host calls, or an older bridge without the op); the caller keeps waiting.
-    pub async fn hot_park_stream(&self, sid: &str, run: &str, deploy: u64) -> Result<(),String> {
+    pub async fn hot_park_stream(&self, sid: &str, run: &str, deploy: u64) -> Result<(), String> {
         let (client, _) = self.hot_turn(sid, run).map_err(|e| e.to_string())?;
-        let reply = client.call_rpc("hot_park_stream",json!({"deploy_id":deploy}),self.config.rpc_timeout).await
+        let reply = client
+            .call_rpc("hot_park_stream", json!({"deploy_id":deploy}), self.config.rpc_timeout)
+            .await
             .map_err(|e| e.to_string())?;
-        if reply["parked"] == true { return Ok(()); }
+        if reply["parked"] == true {
+            return Ok(());
+        }
         Err(reply["reason"].as_str().unwrap_or("bridge refused").to_owned())
     }
-    fn hot_turn(&self, sid:&str, run:&str) -> Result<(Arc<BridgeProcessClient>, Arc<tokio::sync::watch::Sender<Option<u64>>>),ProviderError> {
-        self.active_turns.lock().unwrap().get(sid)
+    fn hot_turn(
+        &self,
+        sid: &str,
+        run: &str,
+    ) -> Result<(Arc<BridgeProcessClient>, Arc<tokio::sync::watch::Sender<Option<u64>>>), ProviderError> {
+        self.active_turns
+            .lock()
+            .unwrap()
+            .get(sid)
             .filter(|t| t.run_id == run && !t.cancel_started.load(Ordering::Acquire))
-            .and_then(|t| Some((t.process.clone()?,t.parked.clone())))
-            .ok_or_else(|| ProviderError::Protocol{message:"Claude turn no longer active".into()})
+            .and_then(|t| Some((t.process.clone()?, t.parked.clone())))
+            .ok_or_else(|| ProviderError::Protocol { message: "Claude turn no longer active".into() })
     }
 
-    pub fn hot_active_turns(&self)->Vec<(String,String)> {
-        self.active_turns.lock().unwrap().iter().map(|(sid,t)|(sid.clone(),t.run_id.clone())).collect()
+    pub fn hot_active_turns(&self) -> Vec<(String, String)> {
+        self.active_turns.lock().unwrap().iter().map(|(sid, t)| (sid.clone(), t.run_id.clone())).collect()
     }
 
-    pub async fn hot_wait_parked(&self, sid:&str, run:&str, id:u64) -> Result<(),ProviderError> {
-        let (_,state) = self.hot_turn(sid,run)?;
+    pub async fn hot_wait_parked(&self, sid: &str, run: &str, id: u64) -> Result<(), ProviderError> {
+        let (_, state) = self.hot_turn(sid, run)?;
         let mut rx = state.subscribe();
-        rx.wait_for(|v| *v == Some(id)).await.map(|_| ()).map_err(|_| ProviderError::Protocol{message:"Claude turn closed before batch boundary".into()})
+        rx.wait_for(|v| *v == Some(id))
+            .await
+            .map(|_| ())
+            .map_err(|_| ProviderError::Protocol { message: "Claude turn closed before batch boundary".into() })
     }
 
     /// Only after a durable, accepted fence; shutdown/drops may not terminate this SDK iterator.
-    pub fn supports_hot_attach(&self) -> bool { self.runner.supports_hot_attach() }
+    pub fn supports_hot_attach(&self) -> bool {
+        self.runner.supports_hot_attach()
+    }
 
     /// Open the retained keeper session before READY. No initialize, command or stream
     /// parser is started, and the keeper still holds all bytes after the fence.
@@ -333,8 +407,8 @@ impl ClaudeBridge {    /// Legacy in-memory command API. Runtime checkpoints use
         Ok(PreparedClaudeBatch { transport, tool_cancel: CancellationToken::new() })
     }
 
-    pub fn hot_preserve(&self, sid:&str, run:&str)->Result<(),ProviderError> {
-        let (p,_) = self.hot_turn(sid,run)?;
+    pub fn hot_preserve(&self, sid: &str, run: &str) -> Result<(), ProviderError> {
+        let (p, _) = self.hot_turn(sid, run)?;
         p.detached.store(true, Ordering::Release);
         Ok(())
     }

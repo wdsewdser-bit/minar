@@ -7,9 +7,7 @@ async fn metering_every_round_has_usage_and_terminal_run() {
     let f = Fixture::new();
     let sid = f.create();
     for i in 0..3 {
-        let mut events = vec![ModelEvent::TextDelta {
-            text: "metered".into(),
-        }];
+        let mut events = vec![ModelEvent::TextDelta { text: "metered".into() }];
         if i < 2 {
             events.push(ModelEvent::NativeItemCaptured {
                 item: NativeItem {
@@ -33,7 +31,16 @@ async fn metering_every_round_has_usage_and_terminal_run() {
             });
         }
         f.model.scripts.lock().unwrap().push_back(events);
-        f.service.turn_send(&f.admin,command(&format!("meter-{i}"),json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"hello"}]}))).await.unwrap();
+        f.service
+            .turn_send(
+                &f.admin,
+                command(
+                    &format!("meter-{i}"),
+                    json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"hello"}]}),
+                ),
+            )
+            .await
+            .unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
             while f.events(&sid, "run.finished").len() < i + 1 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -61,15 +68,25 @@ async fn failed_run_persists_partial_usage_without_a_context_sample() {
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::PartialUsage {
         usage: TokenUsage { input_tokens: 30, output_tokens: 12, ..Default::default() },
     }]);
-    *f.model.failure_after_script.lock().unwrap() = Some(ProviderError::Transport {
-        message: "mock bridge timeout".into(), retryable: false,
-    });
-    f.service.turn_send(&f.admin, command("partial-meter", json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"hello"}]}))).await.unwrap();
+    *f.model.failure_after_script.lock().unwrap() =
+        Some(ProviderError::Transport { message: "mock bridge timeout".into(), retryable: false });
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "partial-meter",
+                json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"hello"}]}),
+            ),
+        )
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         while f.events(&sid, "run.finished").is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let (state, source, input, output, partial) = f.service.store.read_with(|c| Ok(c.query_row(
         "SELECT r.state,u.source,u.input_uncached,u.output_total,json_extract(u.native_json,'$.partial') FROM usage u JOIN run r ON r.id=u.run_id WHERE r.session_id=?1", [&sid],
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, bool>(4)?)),
@@ -92,20 +109,35 @@ async fn live_usage_replaces_one_row_and_survives_cancellation() {
             // Use a smaller authoritative value to catch max() as well as summation.
             ModelEvent::Usage { usage: usage(25, 10) },
         ]);
-        f.service.turn_send(&f.admin, command("live-meter", json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"hello"}]}))).await.unwrap();
+        f.service
+            .turn_send(
+                &f.admin,
+                command(
+                    "live-meter",
+                    json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"hello"}]}),
+                ),
+            )
+            .await
+            .unwrap();
         let snapshots = async |count| {
             tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
                     let events = f.events(&sid, "usage.recorded");
-                    if events.len() >= count { break events; }
+                    if events.len() >= count {
+                        break events;
+                    }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-            }).await.unwrap()
+            })
+            .await
+            .unwrap()
         };
-        let ledger = || f.service.store.read_with(|c| Ok(c.query_row(
+        let ledger = || {
+            f.service.store.read_with(|c| Ok(c.query_row(
             "SELECT count(*) OVER (),input_uncached,output_total,COALESCE(json_extract(native_json,'$.partial'),0) FROM usage WHERE purpose='main'", [],
             |r| Ok((r.get::<_, u64>(0)?,r.get::<_, u64>(1)?,r.get::<_, u64>(2)?,r.get::<_, bool>(3)?)),
-        )?)).unwrap();
+        )?)).unwrap()
+        };
         let first = snapshots(1).await;
         assert_eq!(first[0]["normalized"]["in"], 10);
         assert_eq!(first[0]["normalized"]["partial"], true);
@@ -118,7 +150,13 @@ async fn live_usage_replaces_one_row_and_survives_cancellation() {
         assert_eq!(ledger(), (1, 30, 12, true));
         assert!(f.events(&sid, "run.finished").is_empty());
         if cancel {
-            f.service.turn_interrupt(&f.admin, command("interrupt-live-meter", json!({"session_id":sid,"run_id":first[0]["run_id"]}))).await.unwrap();
+            f.service
+                .turn_interrupt(
+                    &f.admin,
+                    command("interrupt-live-meter", json!({"session_id":sid,"run_id":first[0]["run_id"]})),
+                )
+                .await
+                .unwrap();
         } else {
             gate.notify_one();
             let final_events = snapshots(3).await;
@@ -131,10 +169,14 @@ async fn live_usage_replaces_one_row_and_survives_cancellation() {
         }
         let finished = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if let Some(event) = f.events(&sid, "run.finished").into_iter().next() { break event; }
+                if let Some(event) = f.events(&sid, "run.finished").into_iter().next() {
+                    break event;
+                }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert_eq!(finished["status"], if cancel { "cancelled" } else { "succeeded" });
         assert_eq!(f.events(&sid, "usage.recorded").len(), if cancel { 2 } else { 3 });
         assert_eq!(ledger(), if cancel { (1, 30, 12, true) } else { (1, 25, 10, false) });
@@ -148,12 +190,14 @@ async fn claude_assistant_usage_updates_live_context_without_extra_metering() {
     let gate = Arc::new(tokio::sync::Notify::new());
     *f.model.pause_after_first.lock().unwrap() = Some(gate.clone());
 
-    let assistant = |id, input, read, write, output| json!({
-        "type":"assistant", "message":{"id":id,"usage":{
-            "input_tokens":input,"cache_read_input_tokens":read,
-            "cache_creation_input_tokens":write,"output_tokens":output
-        }}
-    });
+    let assistant = |id, input, read, write, output| {
+        json!({
+            "type":"assistant", "message":{"id":id,"usage":{
+                "input_tokens":input,"cache_read_input_tokens":read,
+                "cache_creation_input_tokens":write,"output_tokens":output
+            }}
+        })
+    };
     let first = assistant("msg_1", 10, 20, 30, 1);
     let mut parser = harness_providers::ClaudeStreamParser::new();
     let mut script = Vec::new();
@@ -172,11 +216,12 @@ async fn claude_assistant_usage_updates_live_context_without_extra_metering() {
                 // This API fixture gates observable events and appends its own Finished.
                 // Native cache and response identity signals have no context or metering
                 // event to release this fixture's gate.
-                BackendEvent::Model(
-                    ModelEvent::Finished { .. } | ModelEvent::RequestCacheUsage { .. },
-                ) => (),
+                BackendEvent::Model(ModelEvent::Finished { .. } | ModelEvent::RequestCacheUsage { .. }) => (),
                 BackendEvent::Model(ModelEvent::NativeItemCaptured { item })
-                    if item.backend == "claude-bridge" && item.kind == "response_observation" => (),
+                    if item.backend == "claude-bridge" && item.kind == "response_observation" =>
+                {
+                    ()
+                }
                 BackendEvent::Model(event) => script.push(event),
                 event => panic!("unexpected bridge event: {event:?}"),
             }
@@ -185,25 +230,35 @@ async fn claude_assistant_usage_updates_live_context_without_extra_metering() {
     assert!(matches!(script.first(), Some(ModelEvent::ContextSnapshot { input_tokens: 60 })));
     assert_eq!(script.iter().filter(|event| matches!(event, ModelEvent::Usage { .. })).count(), 1);
     f.model.scripts.lock().unwrap().push_back(script);
-    f.service.turn_send(&f.admin, command("claude-context", json!({
-        "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"hello"}]
-    }))).await.unwrap();
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "claude-context",
+                json!({
+                    "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"hello"}]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
 
     let (fixture, session_id) = (&f, sid.as_str());
     let wait_for_events = |kind, count| async move {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let events = fixture.events(session_id, kind);
-                if events.len() >= count { break events; }
+                if events.len() >= count {
+                    break events;
+                }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }).await.unwrap_or_else(|_| panic!("waiting for {kind} #{count}"))
+        })
+        .await
+        .unwrap_or_else(|_| panic!("waiting for {kind} #{count}"))
     };
     // Release the next stream item only after the current item's durable event is visible.
-    for (kind, count) in [
-        ("context.usage", 1), ("usage.recorded", 1),
-        ("context.usage", 2), ("usage.recorded", 2),
-    ] {
+    for (kind, count) in [("context.usage", 1), ("usage.recorded", 1), ("context.usage", 2), ("usage.recorded", 2)] {
         let samples = wait_for_events(kind, count).await;
         assert!(f.events(&sid, "run.finished").is_empty());
         if kind == "context.usage" {
@@ -239,7 +294,9 @@ async fn native_claude_cache_keepalive_refreshes_during_a_single_long_step() {
     f.service.shutdown().await;
     let service = f.restart();
     let script = f._dir.path().join("claude-context.mjs");
-    std::fs::write(&script, r#"
+    std::fs::write(
+        &script,
+        r#"
 import { existsSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { setTimeout } from 'node:timers/promises';
@@ -286,7 +343,9 @@ createInterface({input:process.stdin}).on('line', async line => {
         cache_read_input_tokens:0, cache_creation_input_tokens:7476}});
     emit({type:'event', event:'state_changed', data:{to:'Idle'}});
 });
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     let bridge = Arc::new(ClaudeBridge::new(harness_providers::ClaudeBridgeConfig {
         bridge_script: Some(script),
         auto_strip_tail_on_idle: false,
@@ -295,28 +354,45 @@ createInterface({input:process.stdin}).on('line', async line => {
     bridge.startup_self_check().await;
     f.service.registry.set_claude_bridge(bridge.clone());
     f.service.registry.register(ProviderEntry {
-        id: "test".into(), kind: "claude-bridge".into(), base_url: "cli://fixture".into(),
-        models: vec!["one".into()], has_key: true, provider: None,
+        id: "test".into(),
+        kind: "claude-bridge".into(),
+        base_url: "cli://fixture".into(),
+        models: vec!["one".into()],
+        has_key: true,
+        provider: None,
     });
-    let cache_status = || service.registry.cache_keepalive.status.lock().unwrap()
-        .get(&sid).cloned().unwrap_or_default();
+    let cache_status =
+        || service.registry.cache_keepalive.status.lock().unwrap().get(&sid).cloned().unwrap_or_default();
     assert!(cache_status()["expires_at_ms"].is_null());
-    service.turn_send(&f.admin, command("native-claude-context", json!({
-        "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"hello"}]
-    }))).await.unwrap();
+    service
+        .turn_send(
+            &f.admin,
+            command(
+                "native-claude-context",
+                json!({
+                    "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"hello"}]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
 
     tokio::time::timeout(Duration::from_secs(5), async {
         while cache_status()["reason"] != "awaiting_baseline" {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.expect("cold keeper before first model request");
+    })
+    .await
+    .expect("cold keeper before first model request");
     clock.advance_ms(60_000);
     std::fs::write(f._dir.path().join("allow-start"), b"").unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while cache_status()["expires_at_ms"] != clock.now_ms() + TTL_MS {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.expect("first request establishes baseline before assistant or final usage");
+    })
+    .await
+    .expect("first request establishes baseline before assistant or final usage");
     assert!(f.events(&sid, "usage.recorded").is_empty());
     std::fs::write(f._dir.path().join("allow-assistant"), b"").unwrap();
 
@@ -332,7 +408,9 @@ createInterface({input:process.stdin}).on('line', async line => {
                 assert!(f.events(&sid, "run.finished").is_empty(), "run ended before {gate}");
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }).await.expect(gate);
+        })
+        .await
+        .expect(gate);
         assert_eq!(usage_events.len(), index + 1);
         assert_eq!(usage_events[index]["normalized"]["partial"], true);
         // The native wrapper publishes the sample before forwarding PartialUsage to the actor.
@@ -360,10 +438,14 @@ createInterface({input:process.stdin}).on('line', async line => {
     let status = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let status = cache_status();
-            if status["reason"] != "turn_running" { break status; }
+            if status["reason"] != "turn_running" {
+                break status;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.expect("finished keeper status");
+    })
+    .await
+    .expect("finished keeper status");
     assert_eq!(status["state"], "keeping_alive", "{status}");
     assert_eq!(status["background_active"], true);
     assert_eq!(status["max_idle_keepalives"], 1);
@@ -378,9 +460,13 @@ createInterface({input:process.stdin}).on('line', async line => {
             while cache_status()["count"] != count {
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 // Wake the idle timer even if it was armed just after the clock jump.
-                if clock.now_ms() < next_at + 5_000 { clock.advance_ms(1_000); }
+                if clock.now_ms() < next_at + 5_000 {
+                    clock.advance_ms(1_000);
+                }
             }
-        }).await.expect("background keeper probe");
+        })
+        .await
+        .expect("background keeper probe");
     }
     let probes = f.events(&sid, "cache.keepalive");
     assert_eq!(probes.len(), 2);
@@ -403,44 +489,17 @@ createInterface({input:process.stdin}).on('line', async line => {
 async fn metering_subagent_prefetch_are_separate_and_mirrors_not_billed() {
     let f = Fixture::new();
     let sid = f.create();
-    for (call, trigger, kind) in [
-        ("child", "anti_slump", "subagent.completed"),
-        ("prefetch", "prefetch", "subagent.failed"),
-    ] {
+    for (call, trigger, kind) in
+        [("child", "anti_slump", "subagent.completed"), ("prefetch", "prefetch", "subagent.failed")]
+    {
         let p = json!({"call_id":"reused-tool-call-id","usage_request_key":call,"trigger":trigger,"tier":"low","provider":"claude-bridge","model":"haiku","duration_ms":5,"usage":TokenUsage{input_tokens:2,output_tokens:4,cache_write_tokens:12,cache_write_known:true,..Default::default()}});
         // Duplicate delivery and tool/outcome mirrors must not create extra cost rows.
         for _ in 0..2 {
-            append_internal_event(
-                &f.service.dispatcher,
-                &sid,
-                kind,
-                None,
-                p.clone(),
-                None,
-                auth::now_ms(),
-            )
-            .unwrap();
+            append_internal_event(&f.service.dispatcher, &sid, kind, None, p.clone(), None, auth::now_ms()).unwrap();
         }
-        append_internal_event(
-            &f.service.dispatcher,
-            &sid,
-            "tool.state",
-            None,
-            p.clone(),
-            None,
-            auth::now_ms(),
-        )
-        .unwrap();
-        append_internal_event(
-            &f.service.dispatcher,
-            &sid,
-            "prefetch.outcome",
-            None,
-            p,
-            None,
-            auth::now_ms(),
-        )
-        .unwrap();
+        append_internal_event(&f.service.dispatcher, &sid, "tool.state", None, p.clone(), None, auth::now_ms())
+            .unwrap();
+        append_internal_event(&f.service.dispatcher, &sid, "prefetch.outcome", None, p, None, auth::now_ms()).unwrap();
     }
     f.service.store.read_with(|c| {
         let mut q=c.prepare("SELECT purpose,count(*),sum(input_uncached),sum(cache_write_total),cache_write_5m,cache_write_1h FROM usage GROUP BY purpose ORDER BY purpose")?;
@@ -470,16 +529,9 @@ async fn metering_dropped_request_keeps_partial_usage_idempotently() {
         max_output_tokens: 32,
     };
     {
-        let mut meter = harness_store::metering::RequestMeter::new(
-            Some(Arc::new(f.service.store.clone())),
-            &request,
-            1,
-        );
-        meter.usage = Some(TokenUsage {
-            input_tokens: 19,
-            output_tokens: 8,
-            ..Default::default()
-        });
+        let mut meter =
+            harness_store::metering::RequestMeter::new(Some(Arc::new(f.service.store.clone())), &request, 1);
+        meter.usage = Some(TokenUsage { input_tokens: 19, output_tokens: 8, ..Default::default() });
         // Dropping a cancelled/erroring stream runs the same finalization guard.
     }
     append_internal_event(
@@ -496,15 +548,11 @@ async fn metering_dropped_request_keeps_partial_usage_idempotently() {
         .store
         .read_with(|c| {
             assert_eq!(
-                c.query_row(
-                    "SELECT count(*),input_uncached,output_total FROM usage",
-                    [],
-                    |r| Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2)?
-                    ))
-                )?,
+                c.query_row("SELECT count(*),input_uncached,output_total FROM usage", [], |r| Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?
+                )))?,
                 (1, 19, 8)
             );
             Ok(())
@@ -571,16 +619,8 @@ async fn turn_finished_summarizes_multistep_usage_tool_display_and_excludes_keep
             ..Default::default()
         }
     });
-    append_internal_event(
-        &f.service.dispatcher,
-        &sid,
-        "cache.keepalive",
-        None,
-        ka_payload,
-        None,
-        auth::now_ms(),
-    )
-    .unwrap();
+    append_internal_event(&f.service.dispatcher, &sid, "cache.keepalive", None, ka_payload, None, auth::now_ms())
+        .unwrap();
 
     // Step 1: tool call read + usage
     f.model.scripts.lock().unwrap().push_back(vec![
@@ -605,9 +645,7 @@ async fn turn_finished_summarizes_multistep_usage_tool_display_and_excludes_keep
     ]);
     // Step 2: final answer + usage
     f.model.scripts.lock().unwrap().push_back(vec![
-        ModelEvent::TextDelta {
-            text: "Read done.".into(),
-        },
+        ModelEvent::TextDelta { text: "Read done.".into() },
         ModelEvent::Usage {
             usage: TokenUsage {
                 input_tokens: 100,
@@ -766,9 +804,7 @@ async fn tool_state_meta_records_edit_success_and_stale_failure() {
             }),
         },
     ]);
-    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta {
-        text: "done".into(),
-    }]);
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "done".into() }]);
 
     f.service
         .turn_send(
@@ -822,33 +858,63 @@ async fn configured_fallback_meters_actual_route_without_relabelling_the_request
     let f = Fixture::new();
     let sid = f.create();
     f.service.registry.register(ProviderEntry {
-        id: "backup".into(), kind: "responses".into(),
-        base_url: "https://relay.example/v1".into(), models: vec!["two".into()],
-        has_key: true, provider: Some(f.model.clone()),
+        id: "backup".into(),
+        kind: "responses".into(),
+        base_url: "https://relay.example/v1".into(),
+        models: vec!["two".into()],
+        has_key: true,
+        provider: Some(f.model.clone()),
     });
     f.service.registry.set_test_availability("test", false);
     f.service.registry.set_test_availability("backup", true);
     let gate = Arc::new(tokio::sync::Notify::new());
     *f.model.pause_after_first.lock().unwrap() = Some(gate.clone());
-    f.service.store.write_with(|tx, _| {
-        tx.execute("UPDATE tier_binding SET fallback_provider_id='backup',fallback_model_id='two',fallback_thinking='low'", [])?;
-        Ok(())
-    }).unwrap();
+    f.service
+        .store
+        .write_with(|tx, _| {
+            tx.execute(
+                "UPDATE tier_binding SET fallback_provider_id='backup',fallback_model_id='two',fallback_thinking='low'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     f.model.scripts.lock().unwrap().push_back(vec![
-        ModelEvent::PartialUsage { usage: TokenUsage { input_tokens: 30, quota_bucket_id: Some("test:default".into()), ..Default::default() } },
-        ModelEvent::Usage { usage: TokenUsage { input_tokens: 20, quota_bucket_id: Some("backup:reported".into()), ..Default::default() } },
+        ModelEvent::PartialUsage {
+            usage: TokenUsage { input_tokens: 30, quota_bucket_id: Some("test:default".into()), ..Default::default() },
+        },
+        ModelEvent::Usage {
+            usage: TokenUsage {
+                input_tokens: 20,
+                quota_bucket_id: Some("backup:reported".into()),
+                ..Default::default()
+            },
+        },
     ]);
-    f.service.turn_send(&f.admin, command("meter-configured-backup", json!({
-        "session_id": sid, "skip_prefetch": true, "content": [{"type":"text","text":"fixture"}]
-    }))).await.unwrap();
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "meter-configured-backup",
+                json!({
+                    "session_id": sid, "skip_prefetch": true, "content": [{"type":"text","text":"fixture"}]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
     let samples = async |n: usize| {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let rows = f.events(&sid, "usage.recorded");
-                if rows.len() >= n { return rows; }
+                if rows.len() >= n {
+                    return rows;
+                }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-        }).await.unwrap()
+        })
+        .await
+        .unwrap()
     };
     let first = samples(1).await;
     let first = &first[0];
@@ -867,19 +933,37 @@ async fn configured_fallback_meters_actual_route_without_relabelling_the_request
     gate.notify_one();
     f.finalized(&sid).await;
     let restored = f.restart();
-    let values = restored.store.read_with(|c| Ok(c.query_row(
-        "SELECT count(*) OVER (),u.provider_id,u.model_id,u.input_uncached,
+    let values = restored
+        .store
+        .read_with(|c| {
+            Ok(c.query_row(
+                "SELECT count(*) OVER (),u.provider_id,u.model_id,u.input_uncached,
             json_extract(u.native_json,'$.requested_route.provider_id'),
             json_extract(u.native_json,'$.effective_route.route')
          FROM usage u JOIN run r ON r.id=u.run_id WHERE r.session_id=?1",
-        [&sid], |r| Ok((r.get::<_, u64>(0)?,r.get::<_, String>(1)?,r.get::<_, String>(2)?,
-            r.get::<_, u64>(3)?,r.get::<_, String>(4)?,r.get::<_, String>(5)?)),
-    )?)).unwrap();
+                [&sid],
+                |r| {
+                    Ok((
+                        r.get::<_, u64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, u64>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                },
+            )?)
+        })
+        .unwrap();
     assert_eq!(values, (1, "backup".into(), "two".into(), 20, "test".into(), "api".into()));
     let requests = f.model.requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].provider_id.as_str(), "backup");
-    assert_eq!(requests[0].quota_bucket_id.as_str(), "test:default", "do not change the adapter request for bookkeeping");
+    assert_eq!(
+        requests[0].quota_bucket_id.as_str(),
+        "test:default",
+        "do not change the adapter request for bookkeeping"
+    );
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -888,10 +972,18 @@ async fn reattaching_meter_keeps_effective_account_route_and_service_tier_local(
     let f = Fixture::new();
     let sid = f.create();
     let request = PreparedRequest {
-        session_id: sid.clone().into(), run_id: "meter-fenced".into(), step_id: "meter-step".into(),
-        provider_id: "fixture".into(), model_id: "asked".into(), tier: Tier::Low,
-        thinking: ThinkingLevel::Low, quota_bucket_id: "fixture:default".into(),
-        system_layers: vec![], messages: vec![], tools_schema: json!([]), max_output_tokens: 100,
+        session_id: sid.clone().into(),
+        run_id: "meter-fenced".into(),
+        step_id: "meter-step".into(),
+        provider_id: "fixture".into(),
+        model_id: "asked".into(),
+        tier: Tier::Low,
+        thinking: ThinkingLevel::Low,
+        quota_bucket_id: "fixture:default".into(),
+        system_layers: vec![],
+        messages: vec![],
+        tools_schema: json!([]),
+        max_output_tokens: 100,
     };
     let opaque = "1".repeat(64);
     let mut previous = RequestMeter::new(Some(Arc::new(f.service.store.clone())), &request, 0);
@@ -901,11 +993,18 @@ async fn reattaching_meter_keeps_effective_account_route_and_service_tier_local(
     }));
     previous.observe_effective_account(Some("alice@example.test"));
     previous.checkpoint();
-    f.service.store.read_with(|c| {
-        let valid: bool = c.query_row("SELECT json_extract(native_json,'$.effective_account_ref') IS NULL FROM usage", [], |r| r.get(0))?;
-        assert!(valid);
-        Ok(())
-    }).unwrap();
+    f.service
+        .store
+        .read_with(|c| {
+            let valid: bool = c.query_row(
+                "SELECT json_extract(native_json,'$.effective_account_ref') IS NULL FROM usage",
+                [],
+                |r| r.get(0),
+            )?;
+            assert!(valid);
+            Ok(())
+        })
+        .unwrap();
     previous.observe_effective_account(Some(&opaque));
     previous.service_tier = Some("default".into());
     previous.requested_service_tier = Some("priority".into());
@@ -920,28 +1019,35 @@ async fn reattaching_meter_keeps_effective_account_route_and_service_tier_local(
     attached.usage_is_partial = false;
     attached.checkpoint(); // Drop updates the row but does not publish a usage event.
     drop(attached);
-    restored.store.read_with(|c| {
-        let (count, input, raw): (u64,u64,String) = c.query_row(
-            "SELECT count(*) OVER (), input_uncached,native_json FROM usage", [],
-            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
-        )?;
-        assert_eq!((count,input), (1,20));
-        let raw: Value = serde_json::from_str(&raw)?;
-        assert_eq!(raw["effective_account_ref"], opaque);
-        assert_eq!(raw["effective_route"]["billing_profile"], "chatgpt_subscription");
-        assert_eq!(raw["service_tier"], "default");
-        assert_eq!(raw["requested_service_tier"], "priority");
-        Ok(())
-    }).unwrap();
-    restored.store.read_with(|c| {
-        let raw: String = c.query_row(
-            "SELECT payload_json FROM event WHERE stream_id=?1 AND type='usage.recorded'",
-            [&sid], |r| r.get(0),
-        )?;
-        assert!(!raw.contains(&opaque));
-        assert!(!raw.contains("effective_account_ref"));
-        Ok(())
-    }).unwrap();
+    restored
+        .store
+        .read_with(|c| {
+            let (count, input, raw): (u64, u64, String) =
+                c.query_row("SELECT count(*) OVER (), input_uncached,native_json FROM usage", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+            assert_eq!((count, input), (1, 20));
+            let raw: Value = serde_json::from_str(&raw)?;
+            assert_eq!(raw["effective_account_ref"], opaque);
+            assert_eq!(raw["effective_route"]["billing_profile"], "chatgpt_subscription");
+            assert_eq!(raw["service_tier"], "default");
+            assert_eq!(raw["requested_service_tier"], "priority");
+            Ok(())
+        })
+        .unwrap();
+    restored
+        .store
+        .read_with(|c| {
+            let raw: String = c.query_row(
+                "SELECT payload_json FROM event WHERE stream_id=?1 AND type='usage.recorded'",
+                [&sid],
+                |r| r.get(0),
+            )?;
+            assert!(!raw.contains(&opaque));
+            assert!(!raw.contains("effective_account_ref"));
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -949,24 +1055,38 @@ async fn responses_cache_write_lifetimes_survive_projection_and_reopen() {
     let f = Fixture::new();
     let sid = f.create();
     let usage = TokenUsage {
-        input_tokens: 1000, cache_read_tokens: 4000, cache_write_tokens: 7000,
-        cache_write_known: true, cache_write_30m_tokens: Some(3000), cache_write_12h_tokens: Some(4000),
-        output_tokens: 20, ..Default::default()
+        input_tokens: 1000,
+        cache_read_tokens: 4000,
+        cache_write_tokens: 7000,
+        cache_write_known: true,
+        cache_write_30m_tokens: Some(3000),
+        cache_write_12h_tokens: Some(4000),
+        output_tokens: 20,
+        ..Default::default()
     };
     f.model.scripts.lock().unwrap().push_back(vec![
         ModelEvent::PartialUsage { usage: usage.clone() },
         ModelEvent::Usage { usage },
         ModelEvent::TextDelta { text: "fixture response".into() },
     ]);
-    f.service.turn_send(&f.admin, command("ttl-ledger", json!({
-        "session_id":sid, "skip_prefetch": true, "content":[{"type":"text","text":"fixture"}]
-    }))).await.unwrap();
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "ttl-ledger",
+                json!({
+                    "session_id":sid, "skip_prefetch": true, "content":[{"type":"text","text":"fixture"}]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
     f.finalized(&sid).await;
     let events = f.events(&sid, "usage.recorded");
     assert_eq!(events.len(), 2);
-    assert_eq!(events[0]["usage_id"],events[1]["usage_id"]);
-    assert_eq!(events[0]["normalized"]["partial"],true);
-    assert_eq!(events[1]["normalized"]["partial"],false);
+    assert_eq!(events[0]["usage_id"], events[1]["usage_id"]);
+    assert_eq!(events[0]["normalized"]["partial"], true);
+    assert_eq!(events[1]["normalized"]["partial"], false);
     assert_eq!(events[1]["normalized"]["cache_write_30m"], 3000);
     assert_eq!(events[1]["normalized"]["cache_write_12h"], 4000);
     assert!(events[1]["normalized"]["cache_write_5m"].is_null());

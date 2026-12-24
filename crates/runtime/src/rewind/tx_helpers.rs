@@ -25,10 +25,7 @@ pub(super) fn write_external_blob_file(
     let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = blobs_dir.join(format!(".tmp-{}-{pid}-{seq}", b_ref.blake3));
     let res = (|| -> Result<(), StoreError> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp_path)?;
         file.write_all(bytes)?;
         file.flush()?;
         file.sync_all()?;
@@ -136,16 +133,7 @@ macro_rules! append_persistent_event_in_tx {
                 event_id, stream_id, seq, type, event_version, at_ms,
                 operation_id, run_id, payload_json
              ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8)",
-            (
-                $event_id,
-                $stream_id,
-                $seq as i64,
-                ev_type.as_str(),
-                $at_ms,
-                $op_id,
-                $run_id,
-                payload_str.as_str(),
-            ),
+            ($event_id, $stream_id, $seq as i64, ev_type.as_str(), $at_ms, $op_id, $run_id, payload_str.as_str()),
         )?;
         Ok::<u64, StoreError>($tx.last_insert_rowid() as u64)
     }};
@@ -185,10 +173,7 @@ pub(super) fn resolve_target_from_store(
             )?;
             let mut sess_rows = sess_stmt.query((sid.as_str(),))?;
             let Some(sess_row) = sess_rows.next()? else {
-                return Err(StoreError::NotFound {
-                    entity: "session",
-                    id: sid,
-                });
+                return Err(StoreError::NotFound { entity: "session", id: sid });
             };
             let workspace_id = WorkspaceId::new(sess_row.get::<_, String>(0)?);
             let last_seq = sess_row.get::<_, i64>(1)? as u64;
@@ -204,10 +189,7 @@ pub(super) fn resolve_target_from_store(
                     )?;
                     let mut rows = stmt.query((cp_id.as_str(), sid.as_str()))?;
                     let Some(row) = rows.next()? else {
-                        return Err(StoreError::NotFound {
-                            entity: "checkpoint",
-                            id: cp_id.0,
-                        });
+                        return Err(StoreError::NotFound { entity: "checkpoint", id: cp_id.0 });
                     };
                     Ok(ResolvedTargetInfo {
                         checkpoint_id: Some(cp_id),
@@ -278,10 +260,7 @@ pub(super) fn resolve_target_from_store(
 
                     let idx = (turn_no as usize) - 1;
                     let Some(&(through_seq, cut_gseq)) = cuts.get(idx) else {
-                        return Err(StoreError::NotFound {
-                            entity: "turn",
-                            id: turn_no.to_string(),
-                        });
+                        return Err(StoreError::NotFound { entity: "turn", id: turn_no.to_string() });
                     };
 
                     // 注意：目前没有生产调用方构造 Turn 目标（session.revert 只用 Seq/Checkpoint）。
@@ -373,9 +352,7 @@ pub(super) fn query_file_changes_after_cut(
                     id: ChangeId::new(row.get::<_, String>(0)?),
                     workspace_id: WorkspaceId::new(row.get::<_, String>(1)?),
                     call_id: row.get::<_, Option<String>>(2)?.map(CallId::new),
-                    source_checkpoint_id: row
-                        .get::<_, Option<String>>(3)?
-                        .map(CheckpointId::new),
+                    source_checkpoint_id: row.get::<_, Option<String>>(3)?.map(CheckpointId::new),
                     path_display: row.get(4)?,
                     path_key: row.get(5)?,
                     operation: row.get(6)?,
@@ -394,4 +371,3 @@ pub(super) fn query_file_changes_after_cut(
         })
         .map_err(RuntimeError::from)
 }
-

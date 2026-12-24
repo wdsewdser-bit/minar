@@ -1,12 +1,15 @@
 use harness_types::{
-    CallId, ChangeId, CheckpointId, EventId, MessageId, OperationId, RevertMode, RunId, SessionId,
-    StreamId, WorkspaceId,
+    CallId, ChangeId, CheckpointId, EventId, MessageId, OperationId, RevertMode, RunId, SessionId, StreamId,
+    WorkspaceId,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{part_compaction::{read_event, record, slice_event, EventBounds, EVENT_COLS}, StoreError};
+use crate::{
+    part_compaction::{read_event, record, slice_event, EventBounds, EVENT_COLS},
+    StoreError,
+};
 
 /// Latest Claude bridge ledger entry per task at a live or historical session cut.
 /// Keep the handoff budget for open tasks first, not for repeated or completed work.
@@ -50,7 +53,11 @@ pub struct CacheKeeperSession {
     pub cwd: std::path::PathBuf,
 }
 
-pub fn cache_keeper_session(db: &Connection, id: &str, backend: &str) -> Result<Option<CacheKeeperSession>, StoreError> {
+pub fn cache_keeper_session(
+    db: &Connection,
+    id: &str,
+    backend: &str,
+) -> Result<Option<CacheKeeperSession>, StoreError> {
     Ok(db.query_row("SELECT s.backend_id,s.model_id,s.settings_json,s.features_json,s.policy_json,s.baseline_tier,s.current_thinking,
            s.state,w.path_display,
            (SELECT MAX(e.seq) FROM event e WHERE e.stream_id=s.id AND (e.type IN
@@ -168,23 +175,12 @@ pub fn query_revert_plan(
              JOIN session s ON s.id = c.session_id
              WHERE c.id = ?1 AND c.session_id = ?2",
             params![target_checkpoint_id.as_str(), session_id.as_str()],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            },
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )
         .optional()?;
 
     let Some((through_seq, through_gseq, file_change_cut, epoch_no, workspace_id)) = cp else {
-        return Err(StoreError::NotFound {
-            entity: "checkpoint",
-            id: target_checkpoint_id.to_string(),
-        });
+        return Err(StoreError::NotFound { entity: "checkpoint", id: target_checkpoint_id.to_string() });
     };
 
     let mut messages_after = Vec::new();
@@ -235,31 +231,26 @@ pub fn query_revert_plan(
                AND (e.stream_id = ?3 OR e.stream_id = 'global')
              ORDER BY fc.prepared_gseq DESC, fc.id DESC",
         )?;
-        let fc_rows = fc_stmt.query_map(
-            params![workspace_id, file_change_cut, session_id.as_str()],
-            |row| {
-                Ok(FileChangeRecord {
-                    id: ChangeId::new(row.get::<_, String>(0)?),
-                    workspace_id: WorkspaceId::new(row.get::<_, String>(1)?),
-                    call_id: row.get::<_, Option<String>>(2)?.map(CallId::new),
-                    source_checkpoint_id: row
-                        .get::<_, Option<String>>(3)?
-                        .map(CheckpointId::new),
-                    path_display: row.get(4)?,
-                    path_key: row.get(5)?,
-                    operation: row.get(6)?,
-                    before_exists: row.get::<_, i64>(7)? != 0,
-                    before_blob_hash: row.get(8)?,
-                    before_blake3: row.get(9)?,
-                    after_exists: row.get::<_, i64>(10)? != 0,
-                    after_blob_hash: row.get(11)?,
-                    after_blake3: row.get(12)?,
-                    phase: row.get(13)?,
-                    prepared_gseq: row.get::<_, i64>(14)? as u64,
-                    completed_gseq: row.get::<_, Option<i64>>(15)?.map(|v| v as u64),
-                })
-            },
-        )?;
+        let fc_rows = fc_stmt.query_map(params![workspace_id, file_change_cut, session_id.as_str()], |row| {
+            Ok(FileChangeRecord {
+                id: ChangeId::new(row.get::<_, String>(0)?),
+                workspace_id: WorkspaceId::new(row.get::<_, String>(1)?),
+                call_id: row.get::<_, Option<String>>(2)?.map(CallId::new),
+                source_checkpoint_id: row.get::<_, Option<String>>(3)?.map(CheckpointId::new),
+                path_display: row.get(4)?,
+                path_key: row.get(5)?,
+                operation: row.get(6)?,
+                before_exists: row.get::<_, i64>(7)? != 0,
+                before_blob_hash: row.get(8)?,
+                before_blake3: row.get(9)?,
+                after_exists: row.get::<_, i64>(10)? != 0,
+                after_blob_hash: row.get(11)?,
+                after_blake3: row.get(12)?,
+                phase: row.get(13)?,
+                prepared_gseq: row.get::<_, i64>(14)? as u64,
+                completed_gseq: row.get::<_, Option<i64>>(15)?.map(|v| v as u64),
+            })
+        })?;
         for r in fc_rows {
             file_changes_after.push(r?);
         }
@@ -281,19 +272,12 @@ pub fn query_revert_plan(
     })
 }
 
-pub fn search_messages(
-    conn: &Connection,
-    query: &SearchMessagesQuery,
-) -> Result<Vec<MessageSearchHit>, StoreError> {
+pub fn search_messages(conn: &Connection, query: &SearchMessagesQuery) -> Result<Vec<MessageSearchHit>, StoreError> {
     let escaped_query = escape_fts5_query(&query.query);
     if escaped_query.is_empty() {
         return Ok(Vec::new());
     }
-    let limit = if query.limit == 0 {
-        100
-    } else {
-        query.limit.min(500)
-    } as i64;
+    let limit = if query.limit == 0 { 100 } else { query.limit.min(500) } as i64;
     let session_filter = query.session_id.as_ref().map(|s| s.as_str().to_owned());
     let from_seq = query.from_seq.map(|v| v as i64);
     let to_seq = query.to_seq.map(|v| v as i64);
@@ -314,18 +298,15 @@ pub fn search_messages(
     )?;
 
     let rows = stmt
-        .query_map(
-            params![escaped_query, session_filter, from_seq, to_seq, limit],
-            |row| {
-                Ok(MessageSearchHit {
-                    message_id: MessageId::new(row.get::<_, String>(0)?),
-                    session_id: SessionId::new(row.get::<_, String>(1)?),
-                    seq: row.get::<_, i64>(2)? as u64,
-                    snippet: row.get(3)?,
-                    rank: row.get(4)?,
-                })
-            },
-        )
+        .query_map(params![escaped_query, session_filter, from_seq, to_seq, limit], |row| {
+            Ok(MessageSearchHit {
+                message_id: MessageId::new(row.get::<_, String>(0)?),
+                session_id: SessionId::new(row.get::<_, String>(1)?),
+                seq: row.get::<_, i64>(2)? as u64,
+                snippet: row.get(3)?,
+                rank: row.get(4)?,
+            })
+        })
         .map_err(map_fts_query_err)?;
 
     let mut hits = Vec::new();
@@ -336,10 +317,7 @@ pub fn search_messages(
 }
 
 fn escape_fts5_query(raw: &str) -> String {
-    raw.split_whitespace()
-        .map(|tok| format!("\"{}\"", tok.replace('"', "\"\"")))
-        .collect::<Vec<_>>()
-        .join(" ")
+    raw.split_whitespace().map(|tok| format!("\"{}\"", tok.replace('"', "\"\""))).collect::<Vec<_>>().join(" ")
 }
 
 fn map_fts_query_err(err: rusqlite::Error) -> StoreError {
@@ -352,37 +330,49 @@ fn map_fts_query_err(err: rusqlite::Error) -> StoreError {
 }
 
 pub fn get_stream_last_seq(conn: &Connection, stream_id: &str) -> Result<Option<u64>, StoreError> {
-    let val: Option<i64> = conn
-        .query_row(
-            "SELECT last_seq FROM stream WHERE id = ?1",
-            params![stream_id],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let val: Option<i64> =
+        conn.query_row("SELECT last_seq FROM stream WHERE id = ?1", params![stream_id], |row| row.get(0)).optional()?;
     Ok(val.map(|v| v as u64))
 }
 
 pub fn list_events(
-    conn: &Connection, stream_id: &str, after_seq: u64, limit: u32,
+    conn: &Connection,
+    stream_id: &str,
+    after_seq: u64,
+    limit: u32,
 ) -> Result<Vec<EventRecord>, StoreError> {
-    list_event_range(conn, stream_id, EventBounds {after_seq,..Default::default()}, limit, true)
+    list_event_range(conn, stream_id, EventBounds { after_seq, ..Default::default() }, limit, true)
 }
 
 /// Legacy/event export queries keep their original logical row limit; runtime
 /// reconstruction needs only compact envelopes, with the same logical endpoints.
-pub fn list_event_range(conn: &Connection, stream_id: &str, bounds: EventBounds, limit: u32, raw: bool) -> Result<Vec<EventRecord>, StoreError> {
+pub fn list_event_range(
+    conn: &Connection,
+    stream_id: &str,
+    bounds: EventBounds,
+    limit: u32,
+    raw: bool,
+) -> Result<Vec<EventRecord>, StoreError> {
     let clamp = |n| i64::try_from(n).unwrap_or(i64::MAX);
     let mut stmt = conn.prepare_cached(&format!("SELECT {EVENT_COLS} FROM event
         WHERE stream_id=?1 AND seq>?2 AND gseq>?3 AND (seq<=?4 OR seq=(SELECT min(seq) FROM event WHERE stream_id=?1 AND seq>?4))
         AND (gseq<=?5 OR gseq=(SELECT min(gseq) FROM event WHERE stream_id=?1 AND gseq>?5)) ORDER BY seq LIMIT ?6"))?;
-    let mut rows = stmt.query((stream_id, clamp(bounds.after_seq), clamp(bounds.after_gseq),
-        clamp(bounds.through_seq.unwrap_or(u64::MAX)), clamp(bounds.through_gseq.unwrap_or(u64::MAX)), limit))?;
+    let mut rows = stmt.query((
+        stream_id,
+        clamp(bounds.after_seq),
+        clamp(bounds.after_gseq),
+        clamp(bounds.through_seq.unwrap_or(u64::MAX)),
+        clamp(bounds.through_gseq.unwrap_or(u64::MAX)),
+        limit,
+    ))?;
     let mut events = Vec::new();
     while let Some(row) = rows.next()? {
         let (event, meta) = read_event(row)?;
         for event in slice_event(event, meta.as_deref(), bounds, raw)?.take(limit as usize - events.len()) {
             events.push(record(event?)?);
-            if events.len() == limit as usize { return Ok(events); }
+            if events.len() == limit as usize {
+                return Ok(events);
+            }
         }
     }
     Ok(events)
@@ -408,13 +398,8 @@ pub fn list_context_events_up_to(
                AND (gseq<=?5 OR gseq=(SELECT min(gseq) FROM event WHERE stream_id=?1 AND gseq>?5))
              ORDER BY gseq DESC LIMIT 2"
         ))?;
-        let mut tail_rows = tail_stmt.query((
-            stream_id,
-            clamp(bounds.after_seq),
-            clamp(bounds.after_gseq),
-            seq_cap,
-            gseq_cap,
-        ))?;
+        let mut tail_rows =
+            tail_stmt.query((stream_id, clamp(bounds.after_seq), clamp(bounds.after_gseq), seq_cap, gseq_cap))?;
         while let Some(row) = tail_rows.next()? {
             let (event, meta) = read_event(row)?;
             for logical in slice_event(event, meta.as_deref(), bounds, false)? {
@@ -431,13 +416,7 @@ pub fn list_context_events_up_to(
            AND type NOT IN ('message.part','tool.state','job.changed','context.usage','usage.recorded','context.bridge_action','file.preflight')
          ORDER BY seq"
     ))?;
-    let mut rows = stmt.query((
-        stream_id,
-        clamp(bounds.after_seq),
-        clamp(bounds.after_gseq),
-        seq_cap,
-        gseq_cap,
-    ))?;
+    let mut rows = stmt.query((stream_id, clamp(bounds.after_seq), clamp(bounds.after_gseq), seq_cap, gseq_cap))?;
     let mut events = Vec::new();
     while let Some(row) = rows.next()? {
         let (event, meta) = read_event(row)?;

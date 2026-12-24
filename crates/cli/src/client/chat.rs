@@ -9,13 +9,7 @@ struct View {
     approvals: VecDeque<Value>,
 }
 impl View {
-    async fn event(
-        &mut self,
-        rpc: &mut Rpc,
-        sid: &str,
-        event: &Value,
-        baseline: bool,
-    ) -> Result<()> {
+    async fn event(&mut self, rpc: &mut Rpc, sid: &str, event: &Value, baseline: bool) -> Result<()> {
         let data = &event["data"];
         match event["type"].as_str().unwrap_or("") {
             "input.enqueued" => {
@@ -27,24 +21,15 @@ impl View {
             "run.started" => {
                 self.output.run = Some(string(data, "run_id"));
                 if !baseline {
-                    eprintln!(
-                        "[running: {}]",
-                        one_line(self.output.run.as_deref().unwrap_or(""))
-                    );
+                    eprintln!("[running: {}]", one_line(self.output.run.as_deref().unwrap_or("")));
                 }
             }
             "run.finished" => {
-                if self.output.run.as_deref()
-                    == event["run_id"].as_str().or_else(|| data["run_id"].as_str())
-                {
+                if self.output.run.as_deref() == event["run_id"].as_str().or_else(|| data["run_id"].as_str()) {
                     self.output.run = None;
                 }
                 if !baseline {
-                    eprintln!(
-                        "[run {}: {}]",
-                        one_line(&string(data, "status")),
-                        one_line(&string(data, "reason"))
-                    );
+                    eprintln!("[run {}: {}]", one_line(&string(data, "status")), one_line(&string(data, "reason")));
                 }
             }
             "input.cancelled" => {
@@ -57,8 +42,7 @@ impl View {
                 self.live_blocks.retire(&id);
                 if self.finalized.insert(id.clone()) {
                     self.thinking(&id, data);
-                    self.output
-                        .render(&id, &full_message(rpc, sid, data).await?)?;
+                    self.output.render(&id, &full_message(rpc, sid, data).await?)?;
                     println!();
                 }
             }
@@ -68,11 +52,7 @@ impl View {
                 }
             }
             "permission.requested" => {
-                if !self
-                    .approvals
-                    .iter()
-                    .any(|a| a["permission_id"] == data["permission_id"])
-                {
+                if !self.approvals.iter().any(|a| a["permission_id"] == data["permission_id"]) {
                     self.approvals.push_back(data.clone());
                     if !baseline && self.approvals.len() == 1 {
                         approval_prompt(data);
@@ -81,8 +61,7 @@ impl View {
             }
             "permission.resolved" => {
                 let before = self.approvals.len();
-                self.approvals
-                    .retain(|a| a["permission_id"] != data["permission_id"]);
+                self.approvals.retain(|a| a["permission_id"] != data["permission_id"]);
                 if !baseline && before != self.approvals.len() {
                     eprintln!(
                         "[approval resolved: {} ({})]",
@@ -99,8 +78,7 @@ impl View {
         Ok(())
     }
     fn thinking(&mut self, id: &str, data: &Value) {
-        if (data["reasoning"].as_str().is_some_and(|s| !s.is_empty())
-            || data["reasoning_deferred"] == true)
+        if (data["reasoning"].as_str().is_some_and(|s| !s.is_empty()) || data["reasoning_deferred"] == true)
             && self.output.thinking.insert(id.to_owned())
         {
             eprintln!("[thinking]");
@@ -121,11 +99,7 @@ impl View {
     }
 }
 pub(super) async fn chat(rpc: &mut Rpc, input: &mut Input, sid: &str) -> Result<i32> {
-    rpc.call(
-        "event.subscribe",
-        json!({"session_ids":[sid],"include_global":false,"mode":"baseline"}),
-    )
-    .await?;
+    rpc.call("event.subscribe", json!({"session_ids":[sid],"include_global":false,"mode":"baseline"})).await?;
     let mut view = View::default();
     let mut baseline = true;
     let mut interrupted = false;

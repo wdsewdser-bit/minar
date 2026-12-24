@@ -1,7 +1,7 @@
 //! 本地确定性行段定位契约；临时工作区、无网络、无模型调用。
 //! Local deterministic locate contracts; temp workspace, no network, no model call.
 use harness_runtime::prefetch_locate::{
-    locate_in_workspace, locate_file, terms, FALLBACK_HEAD_LINES, MAX_FILE_LINES, MAX_WINDOW_LINES,
+    locate_file, locate_in_workspace, terms, FALLBACK_HEAD_LINES, MAX_FILE_LINES, MAX_WINDOW_LINES,
 };
 use std::path::Path;
 use tempfile::TempDir;
@@ -47,12 +47,8 @@ fn target_line_past_200_is_prefetched_instead_of_leading_lines() {
 fn surrounding_lines_are_context_not_the_whole_file() {
     let dir = TempDir::new().unwrap();
     write(&dir, "anchors.rs", &numbered(400, &[(200, "struct LedgerAnchorIndex;")]));
-    let (slices, _) = locate_in_workspace(
-        Path::new(dir.path()),
-        &["anchors.rs".to_owned()],
-        "explain LedgerAnchorIndex",
-        "",
-    );
+    let (slices, _) =
+        locate_in_workspace(Path::new(dir.path()), &["anchors.rs".to_owned()], "explain LedgerAnchorIndex", "");
     assert_eq!(slices.len(), 1);
     assert_eq!(slices[0].start_line, 160);
     assert_eq!(slices[0].end_line, 240);
@@ -63,12 +59,7 @@ fn multiple_hits_merge_windows_and_stay_within_caps() {
     let dir = TempDir::new().unwrap();
     let content = numbered(
         2000,
-        &[
-            (100, "alpha_marker();"),
-            (110, "beta_marker();"),
-            (900, "delta_marker();"),
-            (1500, "epsilon_marker();"),
-        ],
+        &[(100, "alpha_marker();"), (110, "beta_marker();"), (900, "delta_marker();"), (1500, "epsilon_marker();")],
     );
     write(&dir, "multi.rs", &content);
     let (slices, _) = locate_in_workspace(
@@ -97,10 +88,7 @@ fn remaining_budget_truncates_a_later_window_around_its_match() {
     write(
         &dir,
         "budget.rs",
-        &numbered(
-            2000,
-            &[(100, "first_marker();"), (300, "second_marker();"), (700, "third_marker();")],
-        ),
+        &numbered(2000, &[(100, "first_marker();"), (300, "second_marker();"), (700, "third_marker();")]),
     );
     let (slices, _) = locate_in_workspace(
         Path::new(dir.path()),
@@ -121,12 +109,8 @@ fn dense_hit_cluster_splits_into_bounded_contiguous_windows() {
     let dir = TempDir::new().unwrap();
     let markers: Vec<(usize, &str)> = (200..=300).step_by(5).map(|l| (l, "dense_marker();")).collect();
     write(&dir, "dense.rs", &numbered(600, &markers));
-    let (slices, _) = locate_in_workspace(
-        Path::new(dir.path()),
-        &["dense.rs".to_owned()],
-        "dense_marker reports wrong totals",
-        "",
-    );
+    let (slices, _) =
+        locate_in_workspace(Path::new(dir.path()), &["dense.rs".to_owned()], "dense_marker reports wrong totals", "");
     assert!(slices.len() >= 2, "{slices:?}");
     for slice in &slices {
         assert!(slice.end_line - slice.start_line < MAX_WINDOW_LINES as u32, "{slice:?}");

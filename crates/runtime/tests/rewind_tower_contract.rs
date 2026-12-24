@@ -4,29 +4,25 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use futures_core::Stream;
-use harness_context::{
-    estimate_tokens, HandoffAction, HandoffReason, HotFileEntry, LedgerNoteEntry, SquashOutcome,
-};
+use harness_context::{estimate_tokens, HandoffAction, HandoffReason, HotFileEntry, LedgerNoteEntry, SquashOutcome};
 use harness_runtime::actor::{BoxFuture, ModelStream};
 use harness_runtime::{
     execute_store_pin_toggle, execute_store_revert_with_hook, execute_store_rewind_squash,
-    execute_store_skeletal_handoff, reconstruct_session_context_from_events, ActorCompactRequest,
-    ActorRevertRequest, ContextAssemblyConfig, ContextRevertMode, ManualClock, RestoreApplyHook,
-    RevertRequest, RevertTarget, RuntimeBackend, SessionActorConfig, SessionActorHandle,
-    StoreRewindSquashRequest, TierRouterConfig, ToolExecResult, ToolRunner, TowerEngine,
-    TurnRequest, WindowUsageSource,
+    execute_store_skeletal_handoff, reconstruct_session_context_from_events, ActorCompactRequest, ActorRevertRequest,
+    ContextAssemblyConfig, ContextRevertMode, ManualClock, RestoreApplyHook, RevertRequest, RevertTarget,
+    RuntimeBackend, SessionActorConfig, SessionActorHandle, StoreRewindSquashRequest, TierRouterConfig, ToolExecResult,
+    ToolRunner, TowerEngine, TurnRequest, WindowUsageSource,
 };
 use harness_store::{
-    CompletePreparedFileChangeRequest, CreateSessionRequest, RecordFileChangeRequest, Store,
-    StoreConfig, StoreError,
+    CompletePreparedFileChangeRequest, CreateSessionRequest, RecordFileChangeRequest, Store, StoreConfig, StoreError,
 };
 use harness_types::events::{Block, PinTargetKind, PreflightCompileStatus, RunStatus};
 use harness_types::features::ContextLimits;
 use harness_types::rpc::{CompactMode, RevertMode};
 use harness_types::{
-    CallId, ChangeId, EventId, HarnessFeatures, ModelEvent, ModelPoolItem,
-    PreparedRequest, ProviderError, ProviderId, RejectionCode, RequestCapabilities, SessionId,
-    ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget, TokenUsage, WorkspaceId,
+    CallId, ChangeId, EventId, HarnessFeatures, ModelEvent, ModelPoolItem, PreparedRequest, ProviderError, ProviderId,
+    RejectionCode, RequestCapabilities, SessionId, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget, TokenUsage,
+    WorkspaceId,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -38,28 +34,55 @@ mod rewind_squash_cost;
 // cpA -> cpB -> both(cpA) -> both(cpB) 必须在副作用前拒绝 / Reject an undone forward file branch before any side effects.
 #[tokio::test]
 async fn w17_r1_file_revert_then_old_future_checkpoint_is_rejected_atomically() {
-    let tmp=TempDir::new().unwrap(); let root=tmp.path().join("workspace"); fs::create_dir_all(&root).unwrap();
-    let sid=SessionId::new("r1-files");let wid=WorkspaceId::new("r1-files-ws");
-    let store=init_store_and_session(tmp.path(),&root,&sid,&wid);
-    let backend=Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000),vec![]));
-    let cfg=SessionActorConfig::new(sid.clone(),HarnessFeatures::default(),test_router_config(&sid))
-        .with_store(store.clone()).with_workspace(wid.clone(),root.clone()).with_context_config(test_context_config(200_000,ContextLimits::default()));
-    let handle=SessionActorHandle::spawn(cfg,backend,Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
-    fs::write(root.join("state.txt"),b"A").unwrap();
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    let sid = SessionId::new("r1-files");
+    let wid = WorkspaceId::new("r1-files-ws");
+    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![]));
+    let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
+        .with_store(store.clone())
+        .with_workspace(wid.clone(), root.clone())
+        .with_context_config(test_context_config(200_000, ContextLimits::default()));
+    let handle = SessionActorHandle::spawn(cfg, backend, Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+    fs::write(root.join("state.txt"), b"A").unwrap();
     handle.submit_turn(TurnRequest::new("state A")).await.unwrap();
-    let cp_a=handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
-    record_disk_and_store_write(&store,&wid,&sid,&root,"state.txt","replace",Some(b"A"),Some(b"B"),1,true);
+    let cp_a = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
+    record_disk_and_store_write(&store, &wid, &sid, &root, "state.txt", "replace", Some(b"A"), Some(b"B"), 1, true);
     handle.submit_turn(TurnRequest::new("state B")).await.unwrap();
-    let cp_b=handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
-    handle.revert(ActorRevertRequest {target:RevertTarget::Checkpoint(cp_a),mode:RevertMode::Both,context_revert_mode:ContextRevertMode::Truncate,expected_seq:None,operation_id:None}).await.unwrap();
-    assert_eq!(fs::read(root.join("state.txt")).unwrap(),b"A");
-    let before=handle.context_snapshot().await.unwrap(); let seq=reconstruct_session_context_from_events(&store,&sid).unwrap().last_seq;
-    for mode in [RevertMode::Both,RevertMode::FilesOnly] {
-        let error=handle.revert(ActorRevertRequest {target:RevertTarget::Checkpoint(cp_b.clone()),mode,context_revert_mode:ContextRevertMode::Truncate,expected_seq:None,operation_id:None}).await.unwrap_err();
-        assert!(error.to_string().contains("UNREACHABLE_FILE_CHECKPOINT"),"{error}");
-        assert_eq!(fs::read(root.join("state.txt")).unwrap(),b"A");
-        assert_eq!(serde_json::to_value(handle.context_snapshot().await.unwrap()).unwrap(),serde_json::to_value(&before).unwrap());
-        assert_eq!(reconstruct_session_context_from_events(&store,&sid).unwrap().last_seq,seq);
+    let cp_b = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
+    handle
+        .revert(ActorRevertRequest {
+            target: RevertTarget::Checkpoint(cp_a),
+            mode: RevertMode::Both,
+            context_revert_mode: ContextRevertMode::Truncate,
+            expected_seq: None,
+            operation_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(fs::read(root.join("state.txt")).unwrap(), b"A");
+    let before = handle.context_snapshot().await.unwrap();
+    let seq = reconstruct_session_context_from_events(&store, &sid).unwrap().last_seq;
+    for mode in [RevertMode::Both, RevertMode::FilesOnly] {
+        let error = handle
+            .revert(ActorRevertRequest {
+                target: RevertTarget::Checkpoint(cp_b.clone()),
+                mode,
+                context_revert_mode: ContextRevertMode::Truncate,
+                expected_seq: None,
+                operation_id: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("UNREACHABLE_FILE_CHECKPOINT"), "{error}");
+        assert_eq!(fs::read(root.join("state.txt")).unwrap(), b"A");
+        assert_eq!(
+            serde_json::to_value(handle.context_snapshot().await.unwrap()).unwrap(),
+            serde_json::to_value(&before).unwrap()
+        );
+        assert_eq!(reconstruct_session_context_from_events(&store, &sid).unwrap().last_seq, seq);
     }
     handle.shutdown().await.unwrap();
     store.shutdown().unwrap();
@@ -68,51 +91,109 @@ async fn w17_r1_file_revert_then_old_future_checkpoint_is_rejected_atomically() 
 // 连续省略目标的 Claude 挤压复用第一个已封口的原生基点。
 #[tokio::test]
 async fn w17_r1_consecutive_implicit_claude_squash_reuses_sealed_basis() {
-    let tmp=TempDir::new().unwrap();let root=tmp.path().join("workspace");fs::create_dir_all(&root).unwrap();
-    let sid=SessionId::new("r1-native");let wid=WorkspaceId::new("r1-native-ws");let store=init_store_and_session(tmp.path(),&root,&sid,&wid);
-    let mut caps=RequestCapabilities::claude_subscription();caps.rewind_available=true;
-    let backend=Arc::new(RecordingBackend::new(caps,vec![]));
-    let config=|| SessionActorConfig::new(sid.clone(),HarnessFeatures::default(),test_router_config(&sid))
-        .with_store(store.clone()).with_workspace(wid.clone(),root.clone()).with_context_config(test_context_config(200_000,ContextLimits::default()));
-    let key=format!("backend_anchor:{}:{}-run-1",sid.as_str(),sid.as_str());
-    store.write_with(move |tx,_| {tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2)",(key,json!({"anchor":"native-safe"}).to_string()))?;Ok(())}).unwrap();
-    let handle=SessionActorHandle::spawn(config(),backend.clone(),Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
-    handle.submit_turn(TurnRequest::new("native seed")).await.unwrap();handle.shutdown().await.unwrap();
-    let mut state=reconstruct_session_context_from_events(&store,&sid).unwrap();
-    let cp=state.active_checkpoint_id.clone().unwrap();state.tx_start_checkpoint_id=Some(cp.clone());
-    state.checkpoints.iter_mut().find(|c|c.checkpoint_id==cp).unwrap().is_tx_start=true;
-    let handle=SessionActorHandle::spawn(config().with_reconstructed_context(state),backend.clone(),Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    let sid = SessionId::new("r1-native");
+    let wid = WorkspaceId::new("r1-native-ws");
+    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    let mut caps = RequestCapabilities::claude_subscription();
+    caps.rewind_available = true;
+    let backend = Arc::new(RecordingBackend::new(caps, vec![]));
+    let config = || {
+        SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
+            .with_store(store.clone())
+            .with_workspace(wid.clone(), root.clone())
+            .with_context_config(test_context_config(200_000, ContextLimits::default()))
+    };
+    let key = format!("backend_anchor:{}:{}-run-1", sid.as_str(), sid.as_str());
+    store
+        .write_with(move |tx, _| {
+            tx.execute(
+                "INSERT INTO meta(key,value_json) VALUES (?1,?2)",
+                (key, json!({"anchor":"native-safe"}).to_string()),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let handle =
+        SessionActorHandle::spawn(config(), backend.clone(), Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+    handle.submit_turn(TurnRequest::new("native seed")).await.unwrap();
+    handle.shutdown().await.unwrap();
+    let mut state = reconstruct_session_context_from_events(&store, &sid).unwrap();
+    let cp = state.active_checkpoint_id.clone().unwrap();
+    state.tx_start_checkpoint_id = Some(cp.clone());
+    state.checkpoints.iter_mut().find(|c| c.checkpoint_id == cp).unwrap().is_tx_start = true;
+    let handle = SessionActorHandle::spawn(
+        config().with_reconstructed_context(state),
+        backend.clone(),
+        Arc::new(ScriptedToolRunner::new(vec![])),
+    )
+    .unwrap();
     let basis = harness_runtime::rewind::sealed_checkpoint_native_ref(&store, sid.as_str(), cp.as_str()).unwrap();
     assert_eq!(basis.0, "native-safe");
     let sealed = state_seal_seq(&store, &sid, cp.as_str());
     assert_eq!(basis.1, sealed);
     handle.submit_turn(TurnRequest::new("native delta")).await.unwrap();
-    let first=handle.compact(ActorCompactRequest{mode:CompactMode::RewindSquash,target_checkpoint_id:None,explicit_squash_requested:true}).await.unwrap();
-    assert!(matches!(first.squash_outcome,Some(SquashOutcome::Executed{..})));
+    let first = handle
+        .compact(ActorCompactRequest {
+            mode: CompactMode::RewindSquash,
+            target_checkpoint_id: None,
+            explicit_squash_requested: true,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(first.squash_outcome, Some(SquashOutcome::Executed { .. })));
     let first_cp = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
     assert!(first_cp.as_str().starts_with("ckpt-squash"));
     assert!(state_seal_seq(&store, &sid, first_cp.as_str()) > sealed);
-    assert_eq!(harness_runtime::rewind::sealed_checkpoint_native_ref(&store, sid.as_str(), first_cp.as_str()), Some(basis.clone()));
+    assert_eq!(
+        harness_runtime::rewind::sealed_checkpoint_native_ref(&store, sid.as_str(), first_cp.as_str()),
+        Some(basis.clone())
+    );
     assert!(harness_runtime::rewind::sealed_checkpoint_native_ref(&store, "other-session", first_cp.as_str()).is_none());
     let state = reconstruct_session_context_from_events(&store, &sid).unwrap();
-    assert!(state.window_messages.iter().any(|m| m.seq > sealed && m.blocks.iter().any(|b| matches!(b, Block::SystemSquash { .. }))));
-    let second=handle.compact(ActorCompactRequest{mode:CompactMode::RewindSquash,target_checkpoint_id:None,explicit_squash_requested:true}).await.unwrap();
-    assert!(matches!(second.squash_outcome,Some(SquashOutcome::Executed{..})));
+    assert!(state
+        .window_messages
+        .iter()
+        .any(|m| m.seq > sealed && m.blocks.iter().any(|b| matches!(b, Block::SystemSquash { .. }))));
+    let second = handle
+        .compact(ActorCompactRequest {
+            mode: CompactMode::RewindSquash,
+            target_checkpoint_id: None,
+            explicit_squash_requested: true,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(second.squash_outcome, Some(SquashOutcome::Executed { .. })));
     let second_cp = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
     assert_ne!(first_cp, second_cp);
-    assert_eq!(harness_runtime::rewind::sealed_checkpoint_native_ref(&store, sid.as_str(), second_cp.as_str()), Some(basis));
+    assert_eq!(
+        harness_runtime::rewind::sealed_checkpoint_native_ref(&store, sid.as_str(), second_cp.as_str()),
+        Some(basis)
+    );
     handle.shutdown().await.unwrap();
 
     let mut state = reconstruct_session_context_from_events(&store, &sid).unwrap();
     state.tx_start_checkpoint_id = Some(second_cp.clone());
     state.checkpoints.iter_mut().find(|c| c.checkpoint_id == second_cp).unwrap().is_tx_start = true;
-    let handle = SessionActorHandle::spawn(config().with_reconstructed_context(state), backend,
-        Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+    let handle = SessionActorHandle::spawn(
+        config().with_reconstructed_context(state),
+        backend,
+        Arc::new(ScriptedToolRunner::new(vec![])),
+    )
+    .unwrap();
     let auto = handle.submit_turn(TurnRequest::new("new exploration").with_explicit_squash(true)).await.unwrap();
     assert!(auto.squash_triggered);
     assert!(matches!(auto.squash_outcome, Some(SquashOutcome::Executed { .. })));
-    let handoff = handle.compact(ActorCompactRequest { mode: CompactMode::SkeletalHandoff,
-        target_checkpoint_id: None, explicit_squash_requested: false }).await.unwrap();
+    let handoff = handle
+        .compact(ActorCompactRequest {
+            mode: CompactMode::SkeletalHandoff,
+            target_checkpoint_id: None,
+            explicit_squash_requested: false,
+        })
+        .await
+        .unwrap();
     assert!(handoff.handoff_result.is_some());
     assert!(harness_runtime::rewind::sealed_checkpoint_native_ref(&store, sid.as_str(), second_cp.as_str()).is_none());
     handle.shutdown().await.unwrap();
@@ -126,8 +207,8 @@ async fn run_post_handoff_squash(fresh_anchor: bool) {
 }
 
 async fn run_post_handoff_squash_at_boundary(fresh_anchor: bool, explicit: bool) {
-    use harness_runtime::{FakeBackend, FakeStepScript};
     use harness_runtime::rewind::{sealed_checkpoint_native_ref, NativeHandoffCommit};
+    use harness_runtime::{FakeBackend, FakeStepScript};
     use tokio::sync::Notify;
 
     let tmp = TempDir::new().unwrap();
@@ -139,10 +220,12 @@ async fn run_post_handoff_squash_at_boundary(fresh_anchor: bool, explicit: bool)
     let record_anchor = |run: &str, anchor: &str| {
         let key = format!("backend_anchor:{sid}:{run}");
         let value = json!({ "anchor": anchor }).to_string();
-        store.write_with(move |db, _| {
-            db.execute("INSERT OR REPLACE INTO meta(key,value_json) VALUES (?1,?2)", (key, value))?;
-            Ok(())
-        }).unwrap();
+        store
+            .write_with(move |db, _| {
+                db.execute("INSERT OR REPLACE INTO meta(key,value_json) VALUES (?1,?2)", (key, value))?;
+                Ok(())
+            })
+            .unwrap();
     };
 
     let mut caps = RequestCapabilities::claude_subscription();
@@ -162,7 +245,8 @@ async fn run_post_handoff_squash_at_boundary(fresh_anchor: bool, explicit: bool)
         thinking(&heavy),
     ]);
     let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
-        .with_store(store.clone()).with_workspace(wid, root)
+        .with_store(store.clone())
+        .with_workspace(wid, root)
         .with_context_config(test_context_config(200_000, ContextLimits::default()));
     let handle = SessionActorHandle::spawn(cfg, backend, Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
 
@@ -184,16 +268,31 @@ async fn run_post_handoff_squash_at_boundary(fresh_anchor: bool, explicit: bool)
     record_anchor(run, "old-last-uuid");
     let preview = handle.bridge_handoff(run.into(), None, None).await.unwrap();
     let epoch = preview["epoch_id"].as_str().unwrap().to_owned();
-    handle.bridge_handoff(run.into(), Some(epoch), Some(NativeHandoffCommit {
-        backend_kind: "claude-bridge".into(), run_id: run.into(),
-        old_ref: "old-session".into(), new_ref: "new-session".into(), token: "proposal".into(),
-        input_tokens: 10_000, forced: false, system_prompt: None, first_sdk_request: None,
-    })).await.unwrap();
+    handle
+        .bridge_handoff(
+            run.into(),
+            Some(epoch),
+            Some(NativeHandoffCommit {
+                backend_kind: "claude-bridge".into(),
+                run_id: run.into(),
+                old_ref: "old-session".into(),
+                new_ref: "new-session".into(),
+                token: "proposal".into(),
+                input_tokens: 10_000,
+                forced: false,
+                system_prompt: None,
+                first_sdk_request: None,
+            }),
+        )
+        .await
+        .unwrap();
     let boundary = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
     assert!(boundary.as_str().starts_with("ckpt-handoff-"));
     assert!(sealed_checkpoint_native_ref(&store, sid.as_str(), old.as_str()).is_none());
     assert!(sealed_checkpoint_native_ref(&store, sid.as_str(), boundary.as_str()).is_none());
-    if fresh_anchor { record_anchor(run, "new-uuid"); }
+    if fresh_anchor {
+        record_anchor(run, "new-uuid");
+    }
     release.notify_one();
     let switched = turn.await.unwrap().unwrap();
     assert_eq!(switched.status, RunStatus::Succeeded);
@@ -203,30 +302,50 @@ async fn run_post_handoff_squash_at_boundary(fresh_anchor: bool, explicit: bool)
         assert!(!switched.events.iter().any(|e| matches!(e, harness_types::events::PersistentEvent::ProviderWarning {
             code, .. } if code == "REWIND_SQUASH_SKIPPED")));
     } else if !fresh_anchor {
-        assert!(switched.events.iter().any(|e| matches!(e, harness_types::events::PersistentEvent::ProviderWarning {
-            code, .. } if code == "REWIND_SQUASH_SKIPPED")), "no safe cut in the first post-switch turn");
+        assert!(
+            switched.events.iter().any(|e| matches!(e, harness_types::events::PersistentEvent::ProviderWarning {
+            code, .. } if code == "REWIND_SQUASH_SKIPPED")),
+            "no safe cut in the first post-switch turn"
+        );
     }
     let first_new = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
 
     let out = handle.submit_turn(TurnRequest::new("finish exploration").with_explicit_squash(true)).await.unwrap();
     assert!(out.squash_triggered);
     // Manual targeting is exact; the automatic narrower cut is not a substitute for this checkpoint.
-    let manual = handle.compact(ActorCompactRequest {
-        mode: CompactMode::RewindSquash, target_checkpoint_id: Some(boundary), explicit_squash_requested: true,
-    }).await.unwrap_err();
+    let manual = handle
+        .compact(ActorCompactRequest {
+            mode: CompactMode::RewindSquash,
+            target_checkpoint_id: Some(boundary),
+            explicit_squash_requested: true,
+        })
+        .await
+        .unwrap_err();
     assert!(manual.to_string().contains("UNSAFE_REWIND_ANCHOR"), "{manual}");
-    let activated = store.read_with(|db| Ok(db.query_row(
-        "SELECT COUNT(*) FROM event WHERE stream_id=?1 AND type='context.activated'
-         AND json_extract(payload_json,'$.reason')='rewind_squash'", [sid.as_str()], |r| r.get::<_,u64>(0),
-    )?)).unwrap();
+    let activated = store
+        .read_with(|db| {
+            Ok(db.query_row(
+                "SELECT COUNT(*) FROM event WHERE stream_id=?1 AND type='context.activated'
+         AND json_extract(payload_json,'$.reason')='rewind_squash'",
+                [sid.as_str()],
+                |r| r.get::<_, u64>(0),
+            )?)
+        })
+        .unwrap();
     if fresh_anchor {
-        assert!(matches!(&out.squash_outcome, Some(SquashOutcome::Executed {
+        assert!(
+            matches!(&out.squash_outcome, Some(SquashOutcome::Executed {
             command: harness_types::BackendCommand::RewindTo { checkpoint_id, backend_checkpoint_ref: Some(anchor), .. }, ..
-        }) if checkpoint_id == &first_new && anchor == "new-uuid"), "{:?}", out.squash_outcome);
+        }) if checkpoint_id == &first_new && anchor == "new-uuid"),
+            "{:?}",
+            out.squash_outcome
+        );
         assert_eq!(activated, 1);
     } else {
-        assert!(sealed_checkpoint_native_ref(&store, sid.as_str(), first_new.as_str()).is_none(),
-            "a turn sealed after handoff must not carry the old half's anchor");
+        assert!(
+            sealed_checkpoint_native_ref(&store, sid.as_str(), first_new.as_str()).is_none(),
+            "a turn sealed after handoff must not carry the old half's anchor"
+        );
         assert_eq!(activated, 0, "never substitute an old UUID when the new window has none");
     }
     handle.shutdown().await.unwrap();
@@ -250,14 +369,24 @@ async fn automatic_squash_after_native_handoff_without_fresh_anchor_keeps_histor
 
 #[test]
 fn tower_chapter_keeps_opening_and_final_conclusion() {
-    use harness_types::{Block, Message, MessageId, Role, events::Provenance};
+    use harness_types::{events::Provenance, Block, Message, MessageId, Role};
     let seqs = (1..=8).collect::<Vec<u64>>();
-    let messages = seqs.iter().map(|&seq| Message {
-        id: MessageId::new(format!("msg-{seq}")), seq, role: Role::Assistant,
-        blocks: vec![Block::Text { text: format!("part-{seq} {}", "字".repeat(100)) }],
-        extracted_notes: vec![], skeletal_summary: String::new(), canonical_bytes_ref: None,
-        source: Provenance::CoreSynthetic, is_pinned: false, complete: true, native_items: vec![],
-    }).collect::<Vec<_>>();
+    let messages = seqs
+        .iter()
+        .map(|&seq| Message {
+            id: MessageId::new(format!("msg-{seq}")),
+            seq,
+            role: Role::Assistant,
+            blocks: vec![Block::Text { text: format!("part-{seq} {}", "字".repeat(100)) }],
+            extracted_notes: vec![],
+            skeletal_summary: String::new(),
+            canonical_bytes_ref: None,
+            source: Provenance::CoreSynthetic,
+            is_pinned: false,
+            complete: true,
+            native_items: vec![],
+        })
+        .collect::<Vec<_>>();
     let card = harness_context::compress_messages_to_chapter_card("test", &messages, &seqs).unwrap();
     assert!(card.outcome_summary.contains("part-1") && card.outcome_summary.contains("part-8"));
 }
@@ -280,33 +409,56 @@ fn tower_prefix_and_catalog_are_locked_until_next_epoch() {
 }
 
 fn state_seal_seq(store: &Store, sid: &SessionId, checkpoint: &str) -> u64 {
-    store.read_with(|c| Ok(c.query_row(
-        "SELECT seq FROM event WHERE stream_id=?1 AND type='checkpoint.sealed'
-         AND json_extract(payload_json,'$.checkpoint_id')=?2", (sid.as_str(), checkpoint), |r| r.get(0),
-    )?)).unwrap()
+    store
+        .read_with(|c| {
+            Ok(c.query_row(
+                "SELECT seq FROM event WHERE stream_id=?1 AND type='checkpoint.sealed'
+         AND json_extract(payload_json,'$.checkpoint_id')=?2",
+                (sid.as_str(), checkpoint),
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap()
 }
 
 // A boundary with no deliverable native anchor must not activate a squash.
 #[tokio::test]
 async fn automatic_claude_squash_skips_a_boundary_without_native_anchor() {
-    let tmp=TempDir::new().unwrap();let root=tmp.path().join("workspace");fs::create_dir_all(&root).unwrap();
-    let sid=SessionId::new("auto-anchorless");let wid=WorkspaceId::new("auto-anchorless-ws");let store=init_store_and_session(tmp.path(),&root,&sid,&wid);
-    let mut caps=RequestCapabilities::claude_subscription();caps.rewind_available=true;
-    let backend=Arc::new(RecordingBackend::new(caps,vec![]));
-    let config=|| SessionActorConfig::new(sid.clone(),HarnessFeatures::default(),test_router_config(&sid))
-        .with_store(store.clone()).with_workspace(wid.clone(),root.clone()).with_context_config(test_context_config(200_000,ContextLimits::default()));
-    let handle=SessionActorHandle::spawn(config(),backend.clone(),Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
-    handle.submit_turn(TurnRequest::new("seed without native anchor")).await.unwrap();handle.shutdown().await.unwrap();
-    let mut state=reconstruct_session_context_from_events(&store,&sid).unwrap();
-    let cp=state.active_checkpoint_id.clone().unwrap();state.tx_start_checkpoint_id=Some(cp.clone());
-    state.checkpoints.iter_mut().find(|c|c.checkpoint_id==cp).unwrap().is_tx_start=true;
-    let handle=SessionActorHandle::spawn(config().with_reconstructed_context(state),backend.clone(),Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
-    let out=handle.submit_turn(TurnRequest::new("explore").with_explicit_squash(true)).await.unwrap();
-    assert!(out.squash_triggered,"the turn must reach the squash step");
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    let sid = SessionId::new("auto-anchorless");
+    let wid = WorkspaceId::new("auto-anchorless-ws");
+    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    let mut caps = RequestCapabilities::claude_subscription();
+    caps.rewind_available = true;
+    let backend = Arc::new(RecordingBackend::new(caps, vec![]));
+    let config = || {
+        SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
+            .with_store(store.clone())
+            .with_workspace(wid.clone(), root.clone())
+            .with_context_config(test_context_config(200_000, ContextLimits::default()))
+    };
+    let handle =
+        SessionActorHandle::spawn(config(), backend.clone(), Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+    handle.submit_turn(TurnRequest::new("seed without native anchor")).await.unwrap();
+    handle.shutdown().await.unwrap();
+    let mut state = reconstruct_session_context_from_events(&store, &sid).unwrap();
+    let cp = state.active_checkpoint_id.clone().unwrap();
+    state.tx_start_checkpoint_id = Some(cp.clone());
+    state.checkpoints.iter_mut().find(|c| c.checkpoint_id == cp).unwrap().is_tx_start = true;
+    let handle = SessionActorHandle::spawn(
+        config().with_reconstructed_context(state),
+        backend.clone(),
+        Arc::new(ScriptedToolRunner::new(vec![])),
+    )
+    .unwrap();
+    let out = handle.submit_turn(TurnRequest::new("explore").with_explicit_squash(true)).await.unwrap();
+    assert!(out.squash_triggered, "the turn must reach the squash step");
     assert!(out.events.iter().any(|event| matches!(event, harness_types::events::PersistentEvent::ProviderWarning { code, .. } if code == "REWIND_SQUASH_SKIPPED")));
-    assert!(matches!(out.squash_outcome,Some(SquashOutcome::NoActiveTransaction)),"{:?}",out.squash_outcome);
+    assert!(matches!(out.squash_outcome, Some(SquashOutcome::NoActiveTransaction)), "{:?}", out.squash_outcome);
     let activated=store.read_with(|c|Ok(c.query_row("SELECT COUNT(*) FROM event WHERE stream_id=?1 AND type='context.activated' AND json_extract(payload_json,'$.reason')='rewind_squash'",[sid.as_str()],|r|r.get::<_,u64>(0))?)).unwrap();
-    assert_eq!(activated,0);
+    assert_eq!(activated, 0);
     handle.shutdown().await.unwrap();
     store.shutdown().unwrap();
 }
@@ -324,9 +476,7 @@ fn single_chunk_stream(events: Vec<ModelEvent>) -> ModelStream {
             std::task::Poll::Ready(self.items.pop_front().map(Ok))
         }
     }
-    Box::pin(VecStream {
-        items: events.into(),
-    })
+    Box::pin(VecStream { items: events.into() })
 }
 
 fn test_router_config(session_id: &SessionId) -> TierRouterConfig {
@@ -441,11 +591,7 @@ struct RecordingBackend {
 
 impl RecordingBackend {
     fn new(caps: RequestCapabilities, steps: Vec<ScriptedStep>) -> Self {
-        Self {
-            caps,
-            steps: Mutex::new(steps.into()),
-            recorded_requests: Mutex::new(Vec::new()),
-        }
+        Self { caps, steps: Mutex::new(steps.into()), recorded_requests: Mutex::new(Vec::new()) }
     }
 
     fn requests(&self) -> Vec<PreparedRequest> {
@@ -466,9 +612,7 @@ impl RuntimeBackend for RecordingBackend {
         self.recorded_requests.lock().unwrap().push(request);
         let step = self.steps.lock().unwrap().pop_front().unwrap_or(ScriptedStep {
             events: vec![
-                ModelEvent::TextDelta {
-                    text: "default-ok".to_string(),
-                },
+                ModelEvent::TextDelta { text: "default-ok".to_string() },
                 ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None },
             ],
         });
@@ -482,9 +626,7 @@ struct ScriptedToolRunner {
 
 impl ScriptedToolRunner {
     fn new(results: Vec<ToolExecResult>) -> Self {
-        Self {
-            results: Mutex::new(results.into()),
-        }
+        Self { results: Mutex::new(results.into()) }
     }
 }
 
@@ -496,12 +638,7 @@ impl ToolRunner for ScriptedToolRunner {
         _input: Value,
         _cancel: CancellationToken,
     ) -> BoxFuture<ToolExecResult> {
-        let res = self
-            .results
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or_else(|| ToolExecResult::ok_readonly("ok"));
+        let res = self.results.lock().unwrap().pop_front().unwrap_or_else(|| ToolExecResult::ok_readonly("ok"));
         Box::pin(async move { res })
     }
 }
@@ -553,23 +690,27 @@ fn rebuild_preserves_failed_preflight_on_sealed_checkpoint() {
     fs::create_dir_all(&root).unwrap();
     let sid = SessionId::new("preflight-rebuild");
     let store = init_store_and_session(tmp.path(), &root, &sid, &WorkspaceId::new("preflight-ws"));
-    let online = persist_turn_commit(&store, &mut StoreTurnCommitRequest {
-        session_id: sid.clone(),
-        run_id: harness_types::RunId::new("pf-run"),
-        messages: vec![],
-        prior_window_messages: vec![],
-        extracted_notes: vec![],
-        checkpoint_id: harness_types::CheckpointId::new("pf-checkpoint"),
-        is_tx_start: true,
-        has_applied_writes: true,
-        preflight_status: Some(PreflightCompileStatus::Failed),
-        mark_tx_start_checkpoint_id: None,
-        last_cache_activity_ms: None,
-        last_canonical_input_usage: None,
-        tower_state: Default::default(),
-        context_hash: String::new(),
-        at_ms: 100,
-    }).unwrap();
+    let online = persist_turn_commit(
+        &store,
+        &mut StoreTurnCommitRequest {
+            session_id: sid.clone(),
+            run_id: harness_types::RunId::new("pf-run"),
+            messages: vec![],
+            prior_window_messages: vec![],
+            extracted_notes: vec![],
+            checkpoint_id: harness_types::CheckpointId::new("pf-checkpoint"),
+            is_tx_start: true,
+            has_applied_writes: true,
+            preflight_status: Some(PreflightCompileStatus::Failed),
+            mark_tx_start_checkpoint_id: None,
+            last_cache_activity_ms: None,
+            last_canonical_input_usage: None,
+            tower_state: Default::default(),
+            context_hash: String::new(),
+            at_ms: 100,
+        },
+    )
+    .unwrap();
     let rebuilt = reconstruct_session_context_from_events(&store, &sid).unwrap();
     let restored = rebuilt.checkpoints.iter().find(|cp| cp.checkpoint_id == online.checkpoint.checkpoint_id).unwrap();
     assert_eq!(online.checkpoint.preflight_status, Some(PreflightCompileStatus::Failed));
@@ -594,16 +735,18 @@ fn part_compaction_rewind_rebuild_matches_every_original_cut() {
         tx.execute("UPDATE stream SET last_seq=5 WHERE id='packed-rewind'",[])?;
         Ok(())
     }).unwrap();
-    let cuts:Vec<_> = (1..=5).map(|seq| {
-        let gseq=store.read_with(|c|gseq_at_seq(c,sid.as_str(),seq)).unwrap();
-        (seq,gseq,reconstruct_session_context_up_to(&store,&sid,Some(seq),None).unwrap())
-    }).collect();
-    assert_eq!(store.write_with(|tx,_|compact_run(tx,"packed-rewind","r")).unwrap(),2);
-    for (seq,gseq,before) in cuts {
-        assert_eq!(before.last_seq,seq);
-        assert_eq!(store.read_with(|c|gseq_at_seq(c,sid.as_str(),seq)).unwrap(),gseq);
-        assert_eq!(reconstruct_session_context_up_to(&store,&sid,Some(seq),None).unwrap(),before);
-        assert_eq!(reconstruct_session_context_up_to(&store,&sid,None,Some(gseq)).unwrap(),before);
+    let cuts: Vec<_> = (1..=5)
+        .map(|seq| {
+            let gseq = store.read_with(|c| gseq_at_seq(c, sid.as_str(), seq)).unwrap();
+            (seq, gseq, reconstruct_session_context_up_to(&store, &sid, Some(seq), None).unwrap())
+        })
+        .collect();
+    assert_eq!(store.write_with(|tx, _| compact_run(tx, "packed-rewind", "r")).unwrap(), 2);
+    for (seq, gseq, before) in cuts {
+        assert_eq!(before.last_seq, seq);
+        assert_eq!(store.read_with(|c| gseq_at_seq(c, sid.as_str(), seq)).unwrap(), gseq);
+        assert_eq!(reconstruct_session_context_up_to(&store, &sid, Some(seq), None).unwrap(), before);
+        assert_eq!(reconstruct_session_context_up_to(&store, &sid, None, Some(gseq)).unwrap(), before);
     }
 }
 
@@ -626,15 +769,36 @@ fn a_new_note_restores_its_packed_evidence_in_the_same_transaction() {
         tx.execute_batch("CREATE TRIGGER fail_note BEFORE INSERT ON ledger_note BEGIN SELECT RAISE(ABORT,'test note failure'); END;")?;
         Ok(())
     }).unwrap();
-    let note = LedgerNoteEntry { id:"ref".into(), kind:"progress".into(), task_key:None,
-        status:None, content:"retain evidence".into(), evidence_seq:Some(2), is_pinned:false };
-    let read = || store.read_with(|c| Ok(c.query_row("SELECT count(*) FROM ledger_note n JOIN event e ON e.stream_id=n.session_id AND e.seq=n.evidence_seq WHERE n.id='ref' AND e.event_id='evidence-a' AND json_extract(e.payload_json,'$.text')='中'",[],|r|r.get::<_,u64>(0))?)).unwrap();
+    let note = LedgerNoteEntry {
+        id: "ref".into(),
+        kind: "progress".into(),
+        task_key: None,
+        status: None,
+        content: "retain evidence".into(),
+        evidence_seq: Some(2),
+        is_pinned: false,
+    };
+    let read = || {
+        store.read_with(|c| Ok(c.query_row("SELECT count(*) FROM ledger_note n JOIN event e ON e.stream_id=n.session_id AND e.seq=n.evidence_seq WHERE n.id='ref' AND e.event_id='evidence-a' AND json_extract(e.payload_json,'$.text')='中'",[],|r|r.get::<_,u64>(0))?)).unwrap()
+    };
     assert!(execute_store_record_note(&store, &sid, &note).is_err());
-    assert_eq!(store.read_with(|c| Ok(c.query_row("SELECT count(*) FROM event WHERE event_id='evidence-a'",[],|r|r.get::<_,u64>(0))?)).unwrap(),0);
-    store.write_with(|tx,_| {tx.execute_batch("DROP TRIGGER fail_note")?; Ok(())}).unwrap();
+    assert_eq!(
+        store
+            .read_with(|c| Ok(
+                c.query_row("SELECT count(*) FROM event WHERE event_id='evidence-a'", [], |r| r.get::<_, u64>(0))?
+            ))
+            .unwrap(),
+        0
+    );
+    store
+        .write_with(|tx, _| {
+            tx.execute_batch("DROP TRIGGER fail_note")?;
+            Ok(())
+        })
+        .unwrap();
     execute_store_record_note(&store, &sid, &note).unwrap();
-    assert_eq!(read(),1);
-    assert_eq!(store.write_with(|tx,_|compact_run(tx,"evidence","r")).unwrap(),0);
+    assert_eq!(read(), 1);
+    assert_eq!(store.write_with(|tx, _| compact_run(tx, "evidence", "r")).unwrap(), 0);
 }
 
 fn record_disk_and_store_write(
@@ -734,25 +898,19 @@ async fn assert_three_way_revert(tmp: &TempDir) {
         vec![
             ScriptedStep {
                 events: vec![
-                    ModelEvent::TextDelta {
-                        text: "Turn 1 baseline understood.".to_string(),
-                    },
+                    ModelEvent::TextDelta { text: "Turn 1 baseline understood.".to_string() },
                     ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None },
                 ],
             },
             ScriptedStep {
                 events: vec![
-                    ModelEvent::TextDelta {
-                        text: "Turn 2 applied workspace modifications.".to_string(),
-                    },
+                    ModelEvent::TextDelta { text: "Turn 2 applied workspace modifications.".to_string() },
                     ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None },
                 ],
             },
             ScriptedStep {
                 events: vec![
-                    ModelEvent::TextDelta {
-                        text: "Turn 3 after ContextOnly revert.".to_string(),
-                    },
+                    ModelEvent::TextDelta { text: "Turn 3 after ContextOnly revert.".to_string() },
                     ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None },
                 ],
             },
@@ -769,17 +927,9 @@ async fn assert_three_way_revert(tmp: &TempDir) {
     let handle = SessionActorHandle::spawn(cfg, Arc::clone(&backend), tools).unwrap();
 
     // Turn 1 -> 产生 checkpoint 1
-    let t1 = handle
-        .submit_turn(TurnRequest::new("Establish checkpoint 1"))
-        .await
-        .unwrap();
+    let t1 = handle.submit_turn(TurnRequest::new("Establish checkpoint 1")).await.unwrap();
     assert_eq!(t1.status, RunStatus::Succeeded);
-    let cp1 = handle
-        .context_snapshot()
-        .await
-        .unwrap()
-        .active_checkpoint_id
-        .expect("cp1 should exist");
+    let cp1 = handle.context_snapshot().await.unwrap().active_checkpoint_id.expect("cp1 should exist");
 
     // Turn 2 期间记录多步 file_change：多次 edit alpha (v1 -> v2 -> v3)、删除 remove_me、创建 created_later、改写 40KB large.bin
     record_disk_and_store_write(
@@ -843,10 +993,7 @@ async fn assert_three_way_revert(tmp: &TempDir) {
         true,
     );
 
-    let t2 = handle
-        .submit_turn(TurnRequest::new("Turn 2 modifies files"))
-        .await
-        .unwrap();
+    let t2 = handle.submit_turn(TurnRequest::new("Turn 2 modifies files")).await.unwrap();
     assert_eq!(t2.status, RunStatus::Succeeded);
     let snap_t2 = handle.context_snapshot().await.unwrap();
     let cp2 = snap_t2.active_checkpoint_id.expect("cp2");
@@ -876,10 +1023,7 @@ async fn assert_three_way_revert(tmp: &TempDir) {
     assert_eq!(fs::read(&large_path).unwrap(), large_v2);
 
     // 发 Turn 3：验证模型收到的消息不含 Turn 2 废弃对话，且带 SystemSquash 摘要块
-    let t3 = handle
-        .submit_turn(TurnRequest::new("Continue cleanly from cp1"))
-        .await
-        .unwrap();
+    let t3 = handle.submit_turn(TurnRequest::new("Continue cleanly from cp1")).await.unwrap();
     assert_eq!(t3.status, RunStatus::Succeeded);
     let reqs = backend.requests();
     let last_req = reqs.last().unwrap();
@@ -898,12 +1042,7 @@ async fn assert_three_way_revert(tmp: &TempDir) {
     assert!(has_squash, "SystemSquash block should be present after FoldToSquash");
 
     // (b) FilesOnly：将工作区文件回退到 cp1（多 edit 聚合恢复 v1、重建 remove_me、删除 created_later、恢复 40KB 大文件），保留 Turn 3 对话！
-    let msg_count_before_files_revert = handle
-        .context_snapshot()
-        .await
-        .unwrap()
-        .window_messages
-        .len();
+    let msg_count_before_files_revert = handle.context_snapshot().await.unwrap().window_messages.len();
     let rev_files = handle
         .revert(ActorRevertRequest {
             target: RevertTarget::Checkpoint(cp1.clone()),
@@ -923,12 +1062,7 @@ async fn assert_three_way_revert(tmp: &TempDir) {
     assert!(!created_path.exists());
     assert_eq!(fs::read(&large_path).unwrap(), large_v1);
     assert_eq!(
-        handle
-            .context_snapshot()
-            .await
-            .unwrap()
-            .window_messages
-            .len(),
+        handle.context_snapshot().await.unwrap().window_messages.len(),
         msg_count_before_files_revert,
         "FilesOnly must preserve conversation history"
     );
@@ -946,10 +1080,7 @@ async fn assert_three_way_revert(tmp: &TempDir) {
         6,
         true,
     );
-    let _t4 = handle
-        .submit_turn(TurnRequest::new("Turn 4 before Both revert"))
-        .await
-        .unwrap();
+    let _t4 = handle.submit_turn(TurnRequest::new("Turn 4 before Both revert")).await.unwrap();
     let rev_both = handle
         .revert(ActorRevertRequest {
             target: RevertTarget::Checkpoint(cp1.clone()),
@@ -967,13 +1098,10 @@ async fn assert_three_way_revert(tmp: &TempDir) {
 
     let snap_after_both = handle.context_snapshot().await.unwrap();
     assert!(
-        !snap_after_both
-            .window_messages
-            .iter()
-            .any(|m| m.blocks.iter().any(|b| match b {
-                Block::Text { text } => text.contains("Turn 4 before Both revert"),
-                _ => false,
-            })),
+        !snap_after_both.window_messages.iter().any(|m| m.blocks.iter().any(|b| match b {
+            Block::Text { text } => text.contains("Turn 4 before Both revert"),
+            _ => false,
+        })),
         "Both revert must truncate Turn 4 context too"
     );
 
@@ -996,8 +1124,7 @@ async fn context_only_revert_checkpoint_keeps_the_files_it_left_on_disk() {
         .with_store(store.clone())
         .with_workspace(wid.clone(), root.clone())
         .with_context_config(test_context_config(200_000, ContextLimits::default()));
-    let handle =
-        SessionActorHandle::spawn(cfg, backend, Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+    let handle = SessionActorHandle::spawn(cfg, backend, Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
     let revert = |checkpoint, mode| ActorRevertRequest {
         target: RevertTarget::Checkpoint(checkpoint),
         mode,
@@ -1008,7 +1135,16 @@ async fn context_only_revert_checkpoint_keeps_the_files_it_left_on_disk() {
     let path = root.join("state.txt");
     let write = |before: &[u8], after: &[u8], n| {
         record_disk_and_store_write(
-            &store, &wid, &sid, &root, "state.txt", "replace", Some(before), Some(after), n, true,
+            &store,
+            &wid,
+            &sid,
+            &root,
+            "state.txt",
+            "replace",
+            Some(before),
+            Some(after),
+            n,
+            true,
         )
     };
     fs::write(&path, b"A").unwrap();
@@ -1069,10 +1205,7 @@ async fn external_modification_conflict_rejects_file_revert_without_overwriting(
     fs::write(&clean_path, b"clean-v1").unwrap();
     fs::write(&dirty_path, b"dirty-v1").unwrap();
 
-    let backend = Arc::new(RecordingBackend::new(
-        RequestCapabilities::native_api(200_000),
-        vec![],
-    ));
+    let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![]));
     let tools = Arc::new(ScriptedToolRunner::new(vec![]));
     let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
         .with_store(Arc::clone(&store))
@@ -1082,12 +1215,7 @@ async fn external_modification_conflict_rejects_file_revert_without_overwriting(
 
     // Checkpoint 1 before edits
     handle.submit_turn(TurnRequest::new("Baseline turn")).await.unwrap();
-    let cp1 = handle
-        .context_snapshot()
-        .await
-        .unwrap()
-        .active_checkpoint_id
-        .unwrap();
+    let cp1 = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
 
     record_disk_and_store_write(
         &store,
@@ -1154,32 +1282,39 @@ fn chapter_replay_deduplicates_ranges_not_labels() {
     let wid = WorkspaceId::new("chapter-replay-ws");
     let store = init_store_and_session(tmp.path(), &ws_root, &sid, &wid);
     let mut expected = Vec::new();
-    for (index, label, start) in [
-        (0, "chap-ep1-1", 1),
-        (1, "chap-ep1-1", 4),
-        (2, "chap-ep1-2", 4),
-    ] {
+    for (index, label, start) in [(0, "chap-ep1-1", 1), (1, "chap-ep1-1", 4), (2, "chap-ep1-2", 4)] {
         let card = harness_context::ChapterCard {
-            id: label.into(), start_seq: start, end_seq: start + 1,
-            title: "Chapter".into(), user_quotes: vec![], outcome_summary: "Summary".into(),
+            id: label.into(),
+            start_seq: start,
+            end_seq: start + 1,
+            title: "Chapter".into(),
+            user_quotes: vec![],
+            outcome_summary: "Summary".into(),
             token_count: 4,
         };
         let card_ref = store.put_blob(&serde_json::to_vec(&card).unwrap(), "application/json").unwrap();
         let event = serde_json::to_value(harness_types::PersistentEvent::ChapterSealed {
-            chapter_id: harness_types::ChapterId::new(label), session_id: sid.clone(),
-            start_seq: card.start_seq, end_seq: card.end_seq, title: card.title.clone(),
-            token_count: card.token_count, card_ref,
-        }).unwrap();
+            chapter_id: harness_types::ChapterId::new(label),
+            session_id: sid.clone(),
+            start_seq: card.start_seq,
+            end_seq: card.end_seq,
+            title: card.title.clone(),
+            token_count: card.token_count,
+            card_ref,
+        })
+        .unwrap();
         let stream = sid.clone();
-        store.write_with(move |tx, _| {
-            tx.execute(
-                "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
+        store
+            .write_with(move |tx, _| {
+                tx.execute(
+                    "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
                  SELECT ?1,id,last_seq+1,'chapter.sealed',1,0,?2 FROM stream WHERE id=?3",
-                (format!("chapter-replay-event-{index}"), event["data"].to_string(), stream.as_str()),
-            )?;
-            tx.execute("UPDATE stream SET last_seq=last_seq+1 WHERE id=?1", [stream.as_str()])?;
-            Ok(())
-        }).unwrap();
+                    (format!("chapter-replay-event-{index}"), event["data"].to_string(), stream.as_str()),
+                )?;
+                tx.execute("UPDATE stream SET last_seq=last_seq+1 WHERE id=?1", [stream.as_str()])?;
+                Ok(())
+            })
+            .unwrap();
         if index < 2 {
             expected.push(card);
         }
@@ -1224,26 +1359,26 @@ async fn event_sourced_reconstruction_recovers_window_pins_notes_and_chapters_ac
         .with_store(Arc::clone(&store))
         .with_workspace(workspace_id.clone(), ws_root.clone())
         .with_context_config(ctx_cfg.clone());
-    let h1 = SessionActorHandle::spawn(
-        cfg1,
-        backend1,
-        Arc::new(ScriptedToolRunner::new(vec![])),
-    )
-    .unwrap();
+    let h1 = SessionActorHandle::spawn(cfg1, backend1, Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
 
-    h1.submit_turn(TurnRequest::new(r#"Is <note kind="decision" task="example">DO_NOT_PERSIST_USER_EXAMPLE</note> valid?"#))
-        .await
-        .unwrap();
+    h1.submit_turn(TurnRequest::new(
+        r#"Is <note kind="decision" task="example">DO_NOT_PERSIST_USER_EXAMPLE</note> valid?"#,
+    ))
+    .await
+    .unwrap();
     let snap1 = h1.context_snapshot().await.unwrap();
-    assert!(snap1.tower_state.notes.iter().any(|n| n.content == "Lock Layer 3 prefix per epoch"), "assistant notes should be captured");
-    assert!(snap1.tower_state.notes.iter().all(|n| !n.content.contains("DO_NOT_PERSIST_USER_EXAMPLE")), "user examples are not ledger notes");
+    assert!(
+        snap1.tower_state.notes.iter().any(|n| n.content == "Lock Layer 3 prefix per epoch"),
+        "assistant notes should be captured"
+    );
+    assert!(
+        snap1.tower_state.notes.iter().all(|n| !n.content.contains("DO_NOT_PERSIST_USER_EXAMPLE")),
+        "user examples are not ledger notes"
+    );
     let first_user_msg_id = snap1.window_messages[0].id.0.clone();
 
     // 永久 Pin 第一条消息
-    let pin_out = h1
-        .toggle_pin(PinTargetKind::Message, &first_user_msg_id, true)
-        .await
-        .unwrap();
+    let pin_out = h1.toggle_pin(PinTargetKind::Message, &first_user_msg_id, true).await.unwrap();
     assert!(pin_out.pinned && pin_out.changed);
 
     h1.submit_turn(TurnRequest::new(format!(
@@ -1252,12 +1387,9 @@ async fn event_sourced_reconstruction_recovers_window_pins_notes_and_chapters_ac
     )))
     .await
     .unwrap();
-    h1.submit_turn(TurnRequest::new(format!(
-        "Turn 3 bulk history: {}",
-        "implementation plan analysis ".repeat(1_200)
-    )))
-    .await
-    .unwrap();
+    h1.submit_turn(TurnRequest::new(format!("Turn 3 bulk history: {}", "implementation plan analysis ".repeat(1_200))))
+        .await
+        .unwrap();
 
     // 显式抽骨换窗生成 ChapterCard 并推进纪元
     let compact_out = h1
@@ -1278,47 +1410,25 @@ async fn event_sourced_reconstruction_recovers_window_pins_notes_and_chapters_ac
     assert_eq!(reconstructed.tower_state.epoch_no, 2);
     assert_eq!(reconstructed.tower_state.chapter_cards.len(), 1);
     assert!(
-        reconstructed
-            .tower_state
-            .pinned_items
-            .iter()
-            .any(|p| p.kind == "message" && p.id == first_user_msg_id),
+        reconstructed.tower_state.pinned_items.iter().any(|p| p.kind == "message" && p.id == first_user_msg_id),
         "pinned message must reconstruct across restart"
     );
     assert!(
-        reconstructed
-            .tower_state
-            .notes
-            .iter()
-            .any(|n| n.content.contains("Lock Layer 3 prefix per epoch")),
+        reconstructed.tower_state.notes.iter().any(|n| n.content.contains("Lock Layer 3 prefix per epoch")),
         "inline note must reconstruct across restart"
     );
 
-    let backend2 = Arc::new(RecordingBackend::new(
-        RequestCapabilities::native_api(200_000),
-        vec![],
-    ));
+    let backend2 = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![]));
     let cfg2 = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
         .with_store(Arc::clone(&store))
         .with_workspace(workspace_id, ws_root)
         .with_context_config(ctx_cfg)
         .with_reconstructed_context(reconstructed);
-    let h2 = SessionActorHandle::spawn(
-        cfg2,
-        backend2,
-        Arc::new(ScriptedToolRunner::new(vec![])),
-    )
-    .unwrap();
+    let h2 = SessionActorHandle::spawn(cfg2, backend2, Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
     let snap_after_restart = h2.context_snapshot().await.unwrap();
     assert_eq!(snap_after_restart.epoch_no, snap_before_drop.epoch_no);
-    assert_eq!(
-        snap_after_restart.tower_state.chapter_cards,
-        snap_before_drop.tower_state.chapter_cards
-    );
-    assert_eq!(
-        snap_after_restart.tower_state.sealed_layer3_text,
-        snap_before_drop.tower_state.sealed_layer3_text
-    );
+    assert_eq!(snap_after_restart.tower_state.chapter_cards, snap_before_drop.tower_state.chapter_cards);
+    assert_eq!(snap_after_restart.tower_state.sealed_layer3_text, snap_before_drop.tower_state.sealed_layer3_text);
     h2.shutdown().await.unwrap();
 }
 
@@ -1368,10 +1478,7 @@ async fn skeletal_tower_15k_budget_byte_stability_and_permanent_pins() {
         })
         .await
         .unwrap();
-    handle
-        .toggle_pin(PinTargetKind::FileSlice, "crates/runtime/src/rewind.rs:1-40", true)
-        .await
-        .unwrap();
+    handle.toggle_pin(PinTargetKind::FileSlice, "crates/runtime/src/rewind.rs:1-40", true).await.unwrap();
     handle
         .record_note(LedgerNoteEntry {
             id: "note-perm-1".to_string(),
@@ -1384,34 +1491,16 @@ async fn skeletal_tower_15k_budget_byte_stability_and_permanent_pins() {
         })
         .await
         .unwrap();
-    handle
-        .toggle_pin(PinTargetKind::Note, "note-perm-1", true)
-        .await
-        .unwrap();
+    handle.toggle_pin(PinTargetKind::Note, "note-perm-1", true).await.unwrap();
 
     // Turn 1
-    let t1 = handle
-        .submit_turn(TurnRequest::new("First question with locked epoch prefix"))
-        .await
-        .unwrap();
-    let msg1_id = handle.context_snapshot().await.unwrap().window_messages[0]
-        .id
-        .0
-        .clone();
-    handle
-        .toggle_pin(PinTargetKind::Message, &msg1_id, true)
-        .await
-        .unwrap();
+    let t1 = handle.submit_turn(TurnRequest::new("First question with locked epoch prefix")).await.unwrap();
+    let msg1_id = handle.context_snapshot().await.unwrap().window_messages[0].id.0.clone();
+    handle.toggle_pin(PinTargetKind::Message, &msg1_id, true).await.unwrap();
 
     // 同输入多次 assemble_current_context：100% 字节确定性
-    let a1 = handle
-        .assemble_current_context(vec![], vec![])
-        .await
-        .unwrap();
-    let a2 = handle
-        .assemble_current_context(vec![], vec![])
-        .await
-        .unwrap();
+    let a1 = handle.assemble_current_context(vec![], vec![]).await.unwrap();
+    let a2 = handle.assemble_current_context(vec![], vec![]).await.unwrap();
     assert_eq!(a1.canonical_bytes, a2.canonical_bytes);
     assert_eq!(a1.prefix_blob.blake3, a2.prefix_blob.blake3);
     assert!(a1.budget.layer3_within_cap);
@@ -1422,15 +1511,9 @@ async fn skeletal_tower_15k_budget_byte_stability_and_permanent_pins() {
     );
 
     // Turn 2（同纪元）：前缀缓存 BLAKE3 必须与 Turn 1 完全一致！
-    let t2 = handle
-        .submit_turn(TurnRequest::new("Second question in same epoch"))
-        .await
-        .unwrap();
+    let t2 = handle.submit_turn(TurnRequest::new("Second question in same epoch")).await.unwrap();
     assert_eq!(t1.epoch_no, t2.epoch_no);
-    assert_eq!(
-        t1.prefix_blake3, t2.prefix_blake3,
-        "within an epoch, prefix_blake3 must remain byte-identical"
-    );
+    assert_eq!(t1.prefix_blake3, t2.prefix_blake3, "within an epoch, prefix_blake3 must remain byte-identical");
 
     // 再追加超过 Tier 3（10k tokens）窗口的增量消息，驱动抽骨换窗生成 ChapterCard 并保持 Layer 3 <= 15k
     handle
@@ -1458,27 +1541,12 @@ async fn skeletal_tower_15k_budget_byte_stability_and_permanent_pins() {
         .await
         .unwrap();
     assert_eq!(handoff.epoch_no, 2);
-    let post_handoff_assembled = handle
-        .assemble_current_context(vec![], vec![])
-        .await
-        .unwrap();
-    let layer3 = post_handoff_assembled
-        .system_layers
-        .get(2)
-        .expect("layer3 must exist");
+    let post_handoff_assembled = handle.assemble_current_context(vec![], vec![]).await.unwrap();
+    let layer3 = post_handoff_assembled.system_layers.get(2).expect("layer3 must exist");
     assert!(layer3.contains("First question with locked epoch prefix"));
     assert!(layer3.contains("crates/runtime/src/rewind.rs:1-40"));
     assert!(layer3.contains("Always check external BLAKE3 before restore"));
-    assert!(
-        handoff
-            .handoff_result
-            .as_ref()
-            .unwrap()
-            .new_chapter_card
-            .as_ref()
-            .map(|c| c.start_seq)
-            .unwrap_or(0) >= 1
-    );
+    assert!(handoff.handoff_result.as_ref().unwrap().new_chapter_card.as_ref().map(|c| c.start_seq).unwrap_or(0) >= 1);
 
     handle.shutdown().await.unwrap();
 }
@@ -1514,14 +1582,12 @@ async fn readonly_exploration_turn_does_not_auto_squash_and_preflight_failure_bl
                             quota_bucket_id: None,
                         },
                     },
-                    ModelEvent::Finished { finish_reason: "tool_calls".to_string() , native_finish_reason: None },
+                    ModelEvent::Finished { finish_reason: "tool_calls".to_string(), native_finish_reason: None },
                 ],
             },
             ScriptedStep {
                 events: vec![
-                    ModelEvent::TextDelta {
-                        text: "Found SessionActor definitions (readonly).".to_string(),
-                    },
+                    ModelEvent::TextDelta { text: "Found SessionActor definitions (readonly).".to_string() },
                     ModelEvent::Usage {
                         usage: TokenUsage {
                             input_tokens: 2_500,
@@ -1537,7 +1603,7 @@ async fn readonly_exploration_turn_does_not_auto_squash_and_preflight_failure_bl
                             quota_bucket_id: None,
                         },
                     },
-                    ModelEvent::Finished { finish_reason: "stop".to_string() , native_finish_reason: None },
+                    ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None },
                 ],
             },
             // Turn 2: write tool call with PreflightCompileStatus::Failed
@@ -1548,15 +1614,13 @@ async fn readonly_exploration_turn_does_not_auto_squash_and_preflight_failure_bl
                         name: "apply_patch".to_string(),
                         input: json!({"file": "src/lib.rs"}),
                     },
-                    ModelEvent::Finished { finish_reason: "tool_calls".to_string() , native_finish_reason: None },
+                    ModelEvent::Finished { finish_reason: "tool_calls".to_string(), native_finish_reason: None },
                 ],
             },
             ScriptedStep {
                 events: vec![
-                    ModelEvent::TextDelta {
-                        text: "Applied patch, compile failed preflight.".to_string(),
-                    },
-                    ModelEvent::Finished { finish_reason: "stop".to_string() , native_finish_reason: None },
+                    ModelEvent::TextDelta { text: "Applied patch, compile failed preflight.".to_string() },
+                    ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None },
                 ],
             },
         ],
@@ -1574,7 +1638,8 @@ async fn readonly_exploration_turn_does_not_auto_squash_and_preflight_failure_bl
             preflight_status: Some(PreflightCompileStatus::Failed),
             slump_signal: None,
             slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(), hot_files: Vec::new(),
+            harness_notes: Vec::new(),
+            hot_files: Vec::new(),
         },
     ]));
 
@@ -1587,44 +1652,26 @@ async fn readonly_exploration_turn_does_not_auto_squash_and_preflight_failure_bl
     .unwrap();
 
     // 1. 只读探查回合（无写入且无 squash_transaction=true）：严禁自动 Squash，保留热缓存与前缀！
-    let ro_out = handle
-        .submit_turn(TurnRequest::new("Explore SessionActor safely"))
-        .await
-        .unwrap();
+    let ro_out = handle.submit_turn(TurnRequest::new("Explore SessionActor safely")).await.unwrap();
     assert_eq!(ro_out.status, RunStatus::Succeeded);
     assert!(!ro_out.squash_triggered);
     assert!(ro_out.hot_cache_preserved);
     assert!(
-        ro_out
-            .rejections
-            .iter()
-            .any(|r| r.code == RejectionCode::ReadonlyTxNoAutoSquash),
+        ro_out.rejections.iter().any(|r| r.code == RejectionCode::ReadonlyTxNoAutoSquash),
         "readonly exploration turn should surface READONLY_TX_NO_AUTO_SQUASH"
     );
     // 用量达到 52.5% -> 应产出 Hint 提示，不强制换窗
-    assert_eq!(
-        ro_out.handoff_decision.as_ref().map(|d| d.action),
-        Some(HandoffAction::Hint)
-    );
+    assert_eq!(ro_out.handoff_decision.as_ref().map(|d| d.action), Some(HandoffAction::Hint));
 
     // 2. 有写入但批次预检失败：同样拒绝 Squash 并保留热缓存（PREFLIGHT_FAILED_NO_SQUASH）
-    let pf_out = handle
-        .submit_turn(TurnRequest::new("Edit code with compile error"))
-        .await
-        .unwrap();
+    let pf_out = handle.submit_turn(TurnRequest::new("Edit code with compile error")).await.unwrap();
     assert!(!pf_out.squash_triggered);
     assert!(pf_out.hot_cache_preserved);
     assert!(
-        pf_out
-            .rejections
-            .iter()
-            .any(|r| r.code == RejectionCode::PreflightFailedNoSquash),
+        pf_out.rejections.iter().any(|r| r.code == RejectionCode::PreflightFailedNoSquash),
         "preflight failure must emit PREFLIGHT_FAILED_NO_SQUASH"
     );
-    assert_eq!(
-        ro_out.prefix_blake3, pf_out.prefix_blake3,
-        "prefix_blake3 stays stable when squash is blocked"
-    );
+    assert_eq!(ro_out.prefix_blake3, pf_out.prefix_blake3, "prefix_blake3 stays stable when squash is blocked");
 
     handle.shutdown().await.unwrap();
 }
@@ -1647,10 +1694,7 @@ async fn revert_preflight_fails_with_zero_disk_changes_on_expired_seq_or_bad_blo
     fs::write(&a_path, b"a-v1").unwrap();
     fs::write(&b_path, b"b-v1").unwrap();
 
-    let backend = Arc::new(RecordingBackend::new(
-        RequestCapabilities::native_api(200_000),
-        vec![],
-    ));
+    let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![]));
     let tools = Arc::new(ScriptedToolRunner::new(vec![]));
     let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
         .with_store(Arc::clone(&store))
@@ -1662,10 +1706,28 @@ async fn revert_preflight_fails_with_zero_disk_changes_on_expired_seq_or_bad_blo
     let cp1 = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
 
     record_disk_and_store_write(
-        &store, &workspace_id, &session_id, &ws_root, "a.txt", "replace", Some(b"a-v1"), Some(b"a-v2"), 1, true,
+        &store,
+        &workspace_id,
+        &session_id,
+        &ws_root,
+        "a.txt",
+        "replace",
+        Some(b"a-v1"),
+        Some(b"a-v2"),
+        1,
+        true,
     );
     record_disk_and_store_write(
-        &store, &workspace_id, &session_id, &ws_root, "b.txt", "replace", Some(b"b-v1"), Some(b"b-v2"), 2, true,
+        &store,
+        &workspace_id,
+        &session_id,
+        &ws_root,
+        "b.txt",
+        "replace",
+        Some(b"b-v1"),
+        Some(b"b-v2"),
+        2,
+        true,
     );
     handle.submit_turn(TurnRequest::new("Turn 2 wrote a & b")).await.unwrap();
 
@@ -1688,11 +1750,10 @@ async fn revert_preflight_fails_with_zero_disk_changes_on_expired_seq_or_bad_blo
     let _ = ((), ());
     let b_blob: String = store
         .read_with(|conn| {
-            let h: String = conn.query_row(
-                "SELECT before_blob_hash FROM file_change WHERE path_key = 'b.txt' LIMIT 1",
-                (),
-                |r| r.get(0),
-            )?;
+            let h: String =
+                conn.query_row("SELECT before_blob_hash FROM file_change WHERE path_key = 'b.txt' LIMIT 1", (), |r| {
+                    r.get(0)
+                })?;
             Ok(h)
         })
         .unwrap();
@@ -1731,10 +1792,7 @@ async fn revert_multi_file_partial_io_error_stops_remaining_and_commits_restored
     impl RestoreApplyHook for FailSecondHook {
         fn before_apply(&self, abs_path: &Path) -> Result<(), std::io::Error> {
             if abs_path == self.target_fail {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "injected disk write failure",
-                ))
+                Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "injected disk write failure"))
             } else {
                 Ok(())
             }
@@ -1752,10 +1810,7 @@ async fn revert_multi_file_partial_io_error_stops_remaining_and_commits_restored
         fs::write(ws_root.join(name), format!("{name}-v1")).unwrap();
     }
 
-    let backend = Arc::new(RecordingBackend::new(
-        RequestCapabilities::native_api(200_000),
-        vec![],
-    ));
+    let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![]));
     let tools = Arc::new(ScriptedToolRunner::new(vec![]));
     let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
         .with_store(Arc::clone(&store))
@@ -1807,28 +1862,15 @@ async fn revert_multi_file_partial_io_error_stops_remaining_and_commits_restored
     let rep = outcome.file_report.unwrap();
     assert!(!rep.all_restored);
     assert_eq!(rep.restored_paths, vec!["a.txt".to_string()]);
-    assert_eq!(
-        rep.unrestored_paths,
-        vec!["b.txt".to_string(), "c.txt".to_string()]
-    );
+    assert_eq!(rep.unrestored_paths, vec!["b.txt".to_string(), "c.txt".to_string()]);
     assert!(rep.partial_io_error.is_some());
-    assert_eq!(
-        outcome.rejection.as_ref().map(|r| r.code),
-        Some(RejectionCode::OperationUncertain)
-    );
+    assert_eq!(outcome.rejection.as_ref().map(|r| r.code), Some(RejectionCode::OperationUncertain));
     assert_eq!(fs::read(ws_root.join("a.txt")).unwrap(), b"a.txt-v1");
     assert_eq!(fs::read(ws_root.join("b.txt")).unwrap(), b"b.txt-v2");
     assert_eq!(fs::read(ws_root.join("c.txt")).unwrap(), b"c.txt-v2");
 
     let reconstructed = reconstruct_session_context_from_events(&store, &session_id).unwrap();
-    let phase_of = |key: &str| {
-        reconstructed
-            .file_changes
-            .iter()
-            .find(|c| c.path_key == key)
-            .unwrap()
-            .phase
-    };
+    let phase_of = |key: &str| reconstructed.file_changes.iter().find(|c| c.path_key == key).unwrap().phase;
     assert_eq!(phase_of("a.txt"), harness_types::events::FileChangePhase::Restored);
     assert_eq!(phase_of("b.txt"), harness_types::events::FileChangePhase::Applied);
     assert_eq!(phase_of("c.txt"), harness_types::events::FileChangePhase::Applied);
@@ -1845,31 +1887,98 @@ fn revert_conflicts_on_interleaved_parent_and_child_journals() {
     let child = SessionId::new("chain-child");
     let other = SessionId::new("chain-other");
     for session in [&child, &other] {
-        store.create_session(CreateSessionRequest {
-            session_id: session.clone(), workspace_id: wid.clone(), title: "chain fixture".into(),
-            baseline_tier: Tier::Med, backend_id: "test-provider".into(), model_id: "test-model".into(),
-            features_json: json!({}), policy_json: json!({}), settings_json: json!({}),
-            created_at_ms: 100, event_id: EventId::new(format!("created-{session}")), command: None,
-        }).unwrap();
+        store
+            .create_session(CreateSessionRequest {
+                session_id: session.clone(),
+                workspace_id: wid.clone(),
+                title: "chain fixture".into(),
+                baseline_tier: Tier::Med,
+                backend_id: "test-provider".into(),
+                model_id: "test-model".into(),
+                features_json: json!({}),
+                policy_json: json!({}),
+                settings_json: json!({}),
+                created_at_ms: 100,
+                event_id: EventId::new(format!("created-{session}")),
+                command: None,
+            })
+            .unwrap();
     }
-    store.write_with(|tx,_| { tx.execute("UPDATE session SET parent_session_id='chain-parent' WHERE id='chain-child'", [])?; Ok(()) }).unwrap();
+    store
+        .write_with(|tx, _| {
+            tx.execute("UPDATE session SET parent_session_id='chain-parent' WHERE id='chain-child'", [])?;
+            Ok(())
+        })
+        .unwrap();
     for (index, (name, first)) in [("parent.txt", &sid), ("child.txt", &child)].into_iter().enumerate() {
         let i = 3 * index as u64;
-        record_disk_and_store_write(&store, &wid, first, &root, name, "replace", Some(b"base"), Some(b"ours-1"), i+1, true);
-        record_disk_and_store_write(&store, &wid, &other, &root, name, "replace", Some(b"ours-1"), Some(b"other"), i+2, true);
-        record_disk_and_store_write(&store, &wid, &sid, &root, name, "replace", Some(b"other"), Some(b"ours-2"), i+3, true);
+        record_disk_and_store_write(
+            &store,
+            &wid,
+            first,
+            &root,
+            name,
+            "replace",
+            Some(b"base"),
+            Some(b"ours-1"),
+            i + 1,
+            true,
+        );
+        record_disk_and_store_write(
+            &store,
+            &wid,
+            &other,
+            &root,
+            name,
+            "replace",
+            Some(b"ours-1"),
+            Some(b"other"),
+            i + 2,
+            true,
+        );
+        record_disk_and_store_write(
+            &store,
+            &wid,
+            &sid,
+            &root,
+            name,
+            "replace",
+            Some(b"other"),
+            Some(b"ours-2"),
+            i + 3,
+            true,
+        );
     }
     record_disk_and_store_write(&store, &wid, &child, &root, "clean.txt", "create", None, Some(b"clean"), 7, true);
-    let outcome = execute_store_revert_with_hook(&store, &RevertRequest {
-        session_id: sid, target: RevertTarget::Seq(1), mode: RevertMode::FilesOnly,
-        workspace_root: Some(root.clone()), context_revert_mode: ContextRevertMode::Truncate,
-        expected_seq: None, operation_id: None,
-    }, &test_context_config(200_000, ContextLimits::default()), &HarnessFeatures::default(), None).unwrap();
+    let outcome = execute_store_revert_with_hook(
+        &store,
+        &RevertRequest {
+            session_id: sid,
+            target: RevertTarget::Seq(1),
+            mode: RevertMode::FilesOnly,
+            workspace_root: Some(root.clone()),
+            context_revert_mode: ContextRevertMode::Truncate,
+            expected_seq: None,
+            operation_id: None,
+        },
+        &test_context_config(200_000, ContextLimits::default()),
+        &HarnessFeatures::default(),
+        None,
+    )
+    .unwrap();
     let report = outcome.file_report.unwrap();
     assert_eq!(report.restored_paths, vec!["clean.txt"]);
-    assert_eq!(report.conflicts.iter().map(|c| c.path_display.as_str()).collect::<Vec<_>>(), vec!["child.txt", "parent.txt"]);
-    assert!(report.conflicts.iter().all(|c| c.code == RejectionCode::RestoreExternalModified && c.reason.contains("discontinuous")));
-    for name in ["child.txt", "parent.txt"] { assert_eq!(fs::read(root.join(name)).unwrap(), b"ours-2"); }
+    assert_eq!(
+        report.conflicts.iter().map(|c| c.path_display.as_str()).collect::<Vec<_>>(),
+        vec!["child.txt", "parent.txt"]
+    );
+    assert!(report
+        .conflicts
+        .iter()
+        .all(|c| c.code == RejectionCode::RestoreExternalModified && c.reason.contains("discontinuous")));
+    for name in ["child.txt", "parent.txt"] {
+        assert_eq!(fs::read(root.join(name)).unwrap(), b"ours-2");
+    }
 }
 
 #[test]
@@ -1879,7 +1988,10 @@ fn revert_delete_waits_for_the_shared_path_writer_and_rechecks() {
 
     struct Ready(mpsc::Sender<()>);
     impl RestoreApplyHook for Ready {
-        fn before_apply(&self, _: &Path) -> std::io::Result<()> { self.0.send(()).unwrap(); Ok(()) }
+        fn before_apply(&self, _: &Path) -> std::io::Result<()> {
+            self.0.send(()).unwrap();
+            Ok(())
+        }
     }
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("workspace");
@@ -1894,11 +2006,21 @@ fn revert_delete_waits_for_the_shared_path_writer_and_rechecks() {
     let (ready, at_apply) = mpsc::channel();
     let (done, complete) = mpsc::channel();
     let restore = std::thread::spawn(move || {
-        let result = execute_store_revert_with_hook(&store, &RevertRequest {
-            session_id: sid, target: RevertTarget::Seq(1), mode: RevertMode::FilesOnly,
-            workspace_root: Some(root), context_revert_mode: ContextRevertMode::Truncate,
-            expected_seq: None, operation_id: None,
-        }, &test_context_config(200_000, ContextLimits::default()), &HarnessFeatures::default(), Some(Arc::new(Ready(ready))));
+        let result = execute_store_revert_with_hook(
+            &store,
+            &RevertRequest {
+                session_id: sid,
+                target: RevertTarget::Seq(1),
+                mode: RevertMode::FilesOnly,
+                workspace_root: Some(root),
+                context_revert_mode: ContextRevertMode::Truncate,
+                expected_seq: None,
+                operation_id: None,
+            },
+            &test_context_config(200_000, ContextLimits::default()),
+            &HarnessFeatures::default(),
+            Some(Arc::new(Ready(ready))),
+        );
         let _ = done.send(());
         result
     });
@@ -1941,10 +2063,7 @@ async fn revert_sync_barrier_cas_write_and_delete_recheck_catch_external_race() 
     fs::write(ws_root.join("modify.txt"), b"modify-v1").unwrap();
     fs::write(ws_root.join("ok.txt"), b"ok-v1").unwrap();
 
-    let backend = Arc::new(RecordingBackend::new(
-        RequestCapabilities::native_api(200_000),
-        vec![],
-    ));
+    let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![]));
     let tools = Arc::new(ScriptedToolRunner::new(vec![]));
     let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
         .with_store(Arc::clone(&store))
@@ -1956,13 +2075,40 @@ async fn revert_sync_barrier_cas_write_and_delete_recheck_catch_external_race() 
     let cp1 = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
 
     record_disk_and_store_write(
-        &store, &workspace_id, &session_id, &ws_root, "modify.txt", "replace", Some(b"modify-v1"), Some(b"modify-v2"), 1, true,
+        &store,
+        &workspace_id,
+        &session_id,
+        &ws_root,
+        "modify.txt",
+        "replace",
+        Some(b"modify-v1"),
+        Some(b"modify-v2"),
+        1,
+        true,
     );
     record_disk_and_store_write(
-        &store, &workspace_id, &session_id, &ws_root, "created.txt", "create", None, Some(b"created-v1"), 2, true,
+        &store,
+        &workspace_id,
+        &session_id,
+        &ws_root,
+        "created.txt",
+        "create",
+        None,
+        Some(b"created-v1"),
+        2,
+        true,
     );
     record_disk_and_store_write(
-        &store, &workspace_id, &session_id, &ws_root, "ok.txt", "replace", Some(b"ok-v1"), Some(b"ok-v2"), 3, true,
+        &store,
+        &workspace_id,
+        &session_id,
+        &ws_root,
+        "ok.txt",
+        "replace",
+        Some(b"ok-v1"),
+        Some(b"ok-v2"),
+        3,
+        true,
     );
     handle.submit_turn(TurnRequest::new("Turn 2 wrote 3 files")).await.unwrap();
     handle.shutdown().await.unwrap();
@@ -1992,10 +2138,7 @@ async fn revert_sync_barrier_cas_write_and_delete_recheck_catch_external_race() 
     assert!(!rep.all_restored);
     assert_eq!(rep.restored_paths, vec!["ok.txt".to_string()]);
     assert_eq!(rep.conflicts.len(), 2);
-    assert!(rep
-        .conflicts
-        .iter()
-        .all(|c| c.code == RejectionCode::RestoreExternalModified));
+    assert!(rep.conflicts.iter().all(|c| c.code == RejectionCode::RestoreExternalModified));
     assert_eq!(fs::read(ws_root.join("modify.txt")).unwrap(), b"RACE-WRITE-EDITED");
     assert_eq!(fs::read(ws_root.join("created.txt")).unwrap(), b"RACE-DELETE-EDITED");
     assert_eq!(fs::read(ws_root.join("ok.txt")).unwrap(), b"ok-v1");
@@ -2004,9 +2147,7 @@ async fn revert_sync_barrier_cas_write_and_delete_recheck_catch_external_race() 
 fn interrupted_attempt(text: &str, error: ProviderError) -> harness_runtime::FakeStepScript {
     harness_runtime::FakeStepScript::from_events(vec![
         Ok(ModelEvent::TextDelta { text: text.into() }),
-        Ok(ModelEvent::ToolCall {
-            call_id: CallId::new("unfinished"), name: "write".into(), input: json!({}),
-        }),
+        Ok(ModelEvent::ToolCall { call_id: CallId::new("unfinished"), name: "write".into(), input: json!({}) }),
         Err(error),
     ])
 }
@@ -2030,8 +2171,11 @@ async fn interrupted_api_turn_keeps_completed_tools_and_last_text_in_next_reques
         step.events.insert(0, Ok(ModelEvent::TextDelta { text: "before tool".into() }));
         backend.push_script(step);
         if status == RunStatus::Failed {
-            backend.push_scripts([interrupted_attempt("discard one", stream_reset()),
-                interrupted_attempt("discard two", stream_reset()), interrupted_attempt("visible tail", stream_reset())]);
+            backend.push_scripts([
+                interrupted_attempt("discard one", stream_reset()),
+                interrupted_attempt("discard two", stream_reset()),
+                interrupted_attempt("visible tail", stream_reset()),
+            ]);
         } else {
             backend.push_script(interrupted_attempt("visible tail", ProviderError::Cancelled));
         }
@@ -2040,11 +2184,14 @@ async fn interrupted_api_turn_keeps_completed_tools_and_last_text_in_next_reques
         tools.push_result(ToolExecResult::ok_readonly("stored result"));
         let spawn = |restored| {
             let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
-                .with_store(store.clone()).with_workspace(wid.clone(), root.clone())
+                .with_store(store.clone())
+                .with_workspace(wid.clone(), root.clone())
                 .with_context_config(test_context_config(200_000, ContextLimits::default()));
             let cfg = if let Some(snapshot) = restored {
                 cfg.with_reconstructed_context(snapshot).with_initial_run_seq(2)
-            } else { cfg };
+            } else {
+                cfg
+            };
             SessionActorHandle::spawn(cfg, backend.clone(), tools.clone()).unwrap()
         };
         let actor = spawn(None);
@@ -2059,17 +2206,32 @@ async fn interrupted_api_turn_keeps_completed_tools_and_last_text_in_next_reques
         let actor = if status == RunStatus::Failed {
             actor.shutdown().await.unwrap();
             spawn(Some(restored))
-        } else { actor };
+        } else {
+            actor
+        };
         let second = actor.submit_turn(TurnRequest::new("1")).await.unwrap();
         assert_eq!(second.assistant_text, "resumed");
         let request = backend.recorded_requests().pop().unwrap();
         let blocks: Vec<_> = request.messages.iter().flat_map(|m| &m.blocks).collect();
         for expected in ["original request", "before tool", "visible tail"] {
-            assert_eq!(blocks.iter().filter(|b| matches!(b, Block::Text { text } if text == expected)).count(), 1, "{status:?}: {expected}: {blocks:?}");
+            assert_eq!(
+                blocks.iter().filter(|b| matches!(b, Block::Text { text } if text == expected)).count(),
+                1,
+                "{status:?}: {expected}: {blocks:?}"
+            );
         }
-        assert_eq!(blocks.iter().filter(|b| matches!(b, Block::ToolUse { call_id, .. } if call_id.as_str() == "done")).count(), 1);
-        assert_eq!(blocks.iter().filter(|b| matches!(b, Block::ToolResult { call_id, content, is_error: false, .. }
-            if call_id.as_str() == "done" && content == "stored result")).count(), 1);
+        assert_eq!(
+            blocks.iter().filter(|b| matches!(b, Block::ToolUse { call_id, .. } if call_id.as_str() == "done")).count(),
+            1
+        );
+        assert_eq!(
+            blocks
+                .iter()
+                .filter(|b| matches!(b, Block::ToolResult { call_id, content, is_error: false, .. }
+            if call_id.as_str() == "done" && content == "stored result"))
+                .count(),
+            1
+        );
         let sent = serde_json::to_string(&request.messages).unwrap();
         assert!(!sent.contains("unfinished") && !sent.contains("discard "));
         actor.shutdown().await.unwrap();
@@ -2081,10 +2243,12 @@ async fn interrupted_api_step_retries_without_repeating_tools_or_replaying_bridg
     use harness_runtime::{FakeBackend, FakeStepScript, FakeToolRunner, InputBoundary};
     for boundary in [InputBoundary::Api, InputBoundary::ClaudeSdk, InputBoundary::NextTurn] {
         let sid = SessionId::new("stream-retry");
-        let backend = Arc::new(FakeBackend::new(RequestCapabilities::native_api(200_000)).with_input_boundary(boundary));
+        let backend =
+            Arc::new(FakeBackend::new(RequestCapabilities::native_api(200_000)).with_input_boundary(boundary));
         backend.push_scripts([
             FakeStepScript::tool_calls(vec![(CallId::new("done"), "read".into(), json!({}))]),
-            interrupted_attempt("discard this", stream_reset()), FakeStepScript::text("fresh answer"),
+            interrupted_attempt("discard this", stream_reset()),
+            FakeStepScript::text("fresh answer"),
         ]);
         let tools = Arc::new(FakeToolRunner::new());
         tools.push_result(ToolExecResult::ok_readonly("read once"));
@@ -2138,7 +2302,10 @@ async fn cancelled_turn_keeps_user_input_in_context_online_and_after_restart() {
     assert_eq!(first.status, RunStatus::Cancelled);
     let roles = |messages: &[harness_types::Message]| messages.iter().map(|m| m.role).collect::<Vec<_>>();
     let online = handle.context_snapshot().await.unwrap();
-    assert_eq!(roles(&online.window_messages[seed.window_messages.len()..]), vec![harness_types::Role::User, harness_types::Role::Assistant]);
+    assert_eq!(
+        roles(&online.window_messages[seed.window_messages.len()..]),
+        vec![harness_types::Role::User, harness_types::Role::Assistant]
+    );
     assert_eq!(online.last_canonical_input_usage, seed.last_canonical_input_usage);
     let restored = reconstruct_session_context_from_events(&store, &session_id).unwrap();
     assert_eq!(restored.window_messages, online.window_messages);
@@ -2149,7 +2316,8 @@ async fn cancelled_turn_keeps_user_input_in_context_online_and_after_restart() {
     let sent = serde_json::to_string(&request.messages).unwrap();
     assert_eq!(sent.matches("original task").count(), 1);
     // 取消的输入与新输入之间必须隔着助手消息 / An assistant message must separate the cancelled input from the new one.
-    let old = request.messages.iter().position(|m| serde_json::to_string(m).unwrap().contains("original task")).unwrap();
+    let old =
+        request.messages.iter().position(|m| serde_json::to_string(m).unwrap().contains("original task")).unwrap();
     assert_eq!(request.messages[old + 1].role, harness_types::Role::Assistant);
     handle.shutdown().await.unwrap();
 }
@@ -2165,15 +2333,13 @@ async fn store_close_and_reopen_repeats_ops_without_uid_collision_and_handoff_is
     {
         let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
 
-        let backend = Arc::new(RecordingBackend::new(
-            RequestCapabilities::native_api(200_000),
-            vec![],
-        ));
+        let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![]));
         let tools = Arc::new(ScriptedToolRunner::new(vec![]));
-        let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
-            .with_store(Arc::clone(&store))
-            .with_workspace(workspace_id.clone(), ws_root.clone())
-            .with_context_config(test_context_config(200_000, ContextLimits::default()));
+        let cfg =
+            SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
+                .with_store(Arc::clone(&store))
+                .with_workspace(workspace_id.clone(), ws_root.clone())
+                .with_context_config(test_context_config(200_000, ContextLimits::default()));
         let handle = SessionActorHandle::spawn(cfg, backend, tools).unwrap();
 
         handle.submit_turn(TurnRequest::new("First process turn")).await.unwrap();
@@ -2195,10 +2361,7 @@ async fn store_close_and_reopen_repeats_ops_without_uid_collision_and_handoff_is
     // 真实关闭 Store 后重开同一数据库文件，再执行回合、Pin、Handoff、Squash 不冲突！
     let store2 = Arc::new(Store::open(StoreConfig::new(tmp.path().join("store"))).unwrap());
     let reconstructed = reconstruct_session_context_from_events(&store2, &session_id).unwrap();
-    let backend2 = Arc::new(RecordingBackend::new(
-        RequestCapabilities::native_api(200_000),
-        vec![],
-    ));
+    let backend2 = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![]));
     let tools2 = Arc::new(ScriptedToolRunner::new(vec![]));
     let cfg2 = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
         .with_store(Arc::clone(&store2))
@@ -2274,10 +2437,7 @@ async fn context_revert_after_handoff_and_squash_restores_target_dialogue() {
     let workspace_id = WorkspaceId("ws-ctx-revert".to_string());
     let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
 
-    let backend = Arc::new(RecordingBackend::new(
-        RequestCapabilities::native_api(200_000),
-        vec![],
-    ));
+    let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![]));
     let tools = Arc::new(ScriptedToolRunner::new(vec![]));
     let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
         .with_store(Arc::clone(&store))
@@ -2286,10 +2446,7 @@ async fn context_revert_after_handoff_and_squash_restores_target_dialogue() {
     let handle = SessionActorHandle::spawn(cfg, backend, tools).unwrap();
 
     // Turn 1 -> cp1
-    handle
-        .submit_turn(TurnRequest::new("First turn dialogue marker"))
-        .await
-        .unwrap();
+    handle.submit_turn(TurnRequest::new("First turn dialogue marker")).await.unwrap();
     let cp1 = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
 
     // Post-cp1 note + Turn 2 + SkeletalHandoff
@@ -2330,20 +2487,22 @@ async fn context_revert_after_handoff_and_squash_restores_target_dialogue() {
     assert!(active_json1.contains("First turn dialogue marker"));
     assert!(!active_json1.contains("Second turn filler"));
     assert!(
-        !handle
-            .context_snapshot()
-            .await
-            .unwrap()
-            .tower_state
-            .notes
-            .iter()
-            .any(|n| n.id == "note-after-cp1"),
+        !handle.context_snapshot().await.unwrap().tower_state.notes.iter().any(|n| n.id == "note-after-cp1"),
         "post-target note must be excluded"
     );
 
     // 再执行 Squash 折叠后回退到回退前/目标检查点 cp1：同样恢复第一轮对话，去掉 SystemSquash！
     record_disk_and_store_write(
-        &store, &workspace_id, &session_id, &ws_root, "x.txt", "create", None, Some(b"v1"), 1, true,
+        &store,
+        &workspace_id,
+        &session_id,
+        &ws_root,
+        "x.txt",
+        "create",
+        None,
+        Some(b"v1"),
+        1,
+        true,
     );
     handle.submit_turn(TurnRequest::new("Third turn before squash")).await.unwrap();
     let cp_before_squash = cp1.clone();
@@ -2368,10 +2527,7 @@ async fn context_revert_after_handoff_and_squash_restores_target_dialogue() {
     let active_json2 = serde_json::to_string(&rev2.active_messages).unwrap();
     assert!(active_json2.contains("First turn dialogue marker"));
     assert!(!active_json2.contains("Third turn before squash"));
-    assert!(!rev2
-        .active_messages
-        .iter()
-        .any(|m| m.blocks.iter().any(|b| matches!(b, Block::SystemSquash { .. }))));
+    assert!(!rev2.active_messages.iter().any(|m| m.blocks.iter().any(|b| matches!(b, Block::SystemSquash { .. }))));
 
     handle.shutdown().await.unwrap();
 
@@ -2388,10 +2544,7 @@ async fn two_consecutive_skeletal_handoffs_retain_turn1_skeletal_history() {
     let workspace_id = WorkspaceId("ws-two-handoffs".to_string());
     let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
 
-    let backend = Arc::new(RecordingBackend::new(
-        RequestCapabilities::native_api(200_000),
-        vec![],
-    ));
+    let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![]));
     let tools = Arc::new(ScriptedToolRunner::new(vec![]));
     let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
         .with_store(Arc::clone(&store))
@@ -2399,10 +2552,7 @@ async fn two_consecutive_skeletal_handoffs_retain_turn1_skeletal_history() {
         .with_context_config(test_context_config(200_000, ContextLimits::default()));
     let handle = SessionActorHandle::spawn(cfg, backend, tools).unwrap();
 
-    handle
-        .submit_turn(TurnRequest::new("TURN1_RETAINED_ANCHOR"))
-        .await
-        .unwrap();
+    handle.submit_turn(TurnRequest::new("TURN1_RETAINED_ANCHOR")).await.unwrap();
     handle
         .compact(ActorCompactRequest {
             mode: CompactMode::SkeletalHandoff,
@@ -2412,10 +2562,7 @@ async fn two_consecutive_skeletal_handoffs_retain_turn1_skeletal_history() {
         .await
         .unwrap();
 
-    handle
-        .submit_turn(TurnRequest::new("TURN2_INCREMENTAL_MSG"))
-        .await
-        .unwrap();
+    handle.submit_turn(TurnRequest::new("TURN2_INCREMENTAL_MSG")).await.unwrap();
     handle
         .compact(ActorCompactRequest {
             mode: CompactMode::SkeletalHandoff,
@@ -2435,10 +2582,7 @@ async fn two_consecutive_skeletal_handoffs_retain_turn1_skeletal_history() {
     handle.shutdown().await.unwrap();
 
     let reconstructed = reconstruct_session_context_from_events(&store, &session_id).unwrap();
-    assert_eq!(
-        reconstructed.tower_state.recent_skeletal_history,
-        snap.tower_state.recent_skeletal_history
-    );
+    assert_eq!(reconstructed.tower_state.recent_skeletal_history, snap.tower_state.recent_skeletal_history);
 }
 
 #[tokio::test]
@@ -2448,9 +2592,7 @@ async fn actor_handoff_uses_uncached_plus_cache_read_excluding_output() {
         RequestCapabilities::native_api(100_000),
         vec![ScriptedStep {
             events: vec![
-                ModelEvent::TextDelta {
-                    text: "Cached turn answer".to_string(),
-                },
+                ModelEvent::TextDelta { text: "Cached turn answer".to_string() },
                 ModelEvent::Usage {
                     usage: TokenUsage {
                         input_tokens: 5_000,
@@ -2466,26 +2608,19 @@ async fn actor_handoff_uses_uncached_plus_cache_read_excluding_output() {
                         quota_bucket_id: None,
                     },
                 },
-                ModelEvent::Finished {
-                    finish_reason: "stop".to_string(),
-                    native_finish_reason: None,
-                },
+                ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None },
             ],
         }],
     ));
     let tools = Arc::new(ScriptedToolRunner::new(vec![]));
     let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
-        .with_context_config(
-            test_context_config(100_000, ContextLimits::default()).with_auto_handoff_on_force(true),
-        );
+        .with_context_config(test_context_config(100_000, ContextLimits::default()).with_auto_handoff_on_force(true));
     let handle = SessionActorHandle::spawn(cfg, backend, tools).unwrap();
 
     let out = handle.submit_turn(TurnRequest::new("Check cached window")).await.unwrap();
     assert_eq!(
         out.handoff_decision.as_ref().map(|d| d.action),
-        Some(HandoffAction::ForceHandoff {
-            reason: HandoffReason::ForceThreshold,
-        })
+        Some(HandoffAction::ForceHandoff { reason: HandoffReason::ForceThreshold })
     );
     assert_eq!(out.epoch_no, 2);
     assert_eq!(handle.context_snapshot().await.unwrap().epoch_no, 2);
@@ -2508,12 +2643,10 @@ async fn normal_turns_with_note_and_hot_file_are_prefix_identical_after_restart(
             events: vec![
                 ModelEvent::TextDelta {
                     text: r#"Implemented parser.
-<note kind="progress" task="t1" status="active">Parser done</note>"#.to_string(),
+<note kind="progress" task="t1" status="active">Parser done</note>"#
+                        .to_string(),
                 },
-                ModelEvent::Finished {
-                    finish_reason: "stop".to_string(),
-                    native_finish_reason: None,
-                },
+                ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None },
             ],
         }],
     ));
@@ -2550,10 +2683,7 @@ async fn normal_turns_with_note_and_hot_file_are_prefix_identical_after_restart(
     h1.shutdown().await.unwrap();
 
     let reconstructed = reconstruct_session_context_from_events(&store, &session_id).unwrap();
-    let backend2 = Arc::new(RecordingBackend::new(
-        RequestCapabilities::native_api(200_000),
-        vec![],
-    ));
+    let backend2 = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![]));
     let tools2 = Arc::new(ScriptedToolRunner::new(vec![]));
     let cfg2 = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
         .with_store(Arc::clone(&store))
@@ -2564,14 +2694,8 @@ async fn normal_turns_with_note_and_hot_file_are_prefix_identical_after_restart(
 
     let restarted_assembled = h2.assemble_current_context(vec![], vec![]).await.unwrap();
     let restarted_snap = h2.context_snapshot().await.unwrap();
-    assert_eq!(
-        restarted_assembled.prefix_blob.blake3,
-        online_assembled.prefix_blob.blake3
-    );
-    assert_eq!(
-        restarted_assembled.canonical_blob.blake3,
-        online_assembled.canonical_blob.blake3
-    );
+    assert_eq!(restarted_assembled.prefix_blob.blake3, online_assembled.prefix_blob.blake3);
+    assert_eq!(restarted_assembled.canonical_blob.blake3, online_assembled.canonical_blob.blake3);
     assert_eq!(restarted_snap.tower_state.notes, online_snap.tower_state.notes);
     assert_eq!(restarted_snap.tower_state.hot_files, online_snap.tower_state.hot_files);
     assert_eq!(restarted_snap.tower_state.sealed_layer3_text, online_snap.tower_state.sealed_layer3_text);
@@ -2588,10 +2712,7 @@ async fn revert_preserves_consistent_checkpoint_list_and_active_across_restart()
     let workspace_id = WorkspaceId("ws-cp-parity".to_string());
     let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
 
-    let backend = Arc::new(RecordingBackend::new(
-        RequestCapabilities::native_api(200_000),
-        vec![],
-    ));
+    let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![]));
     let tools = Arc::new(ScriptedToolRunner::new(vec![]));
     let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
         .with_store(Arc::clone(&store))
@@ -2615,10 +2736,7 @@ async fn revert_preserves_consistent_checkpoint_list_and_active_across_restart()
         .unwrap();
 
     let online_snap = handle.context_snapshot().await.unwrap();
-    assert_eq!(
-        online_snap.active_checkpoint_id,
-        rev.new_checkpoint.as_ref().map(|c| c.checkpoint_id.clone())
-    );
+    assert_eq!(online_snap.active_checkpoint_id, rev.new_checkpoint.as_ref().map(|c| c.checkpoint_id.clone()));
     handle.shutdown().await.unwrap();
 
     let reconstructed = reconstruct_session_context_from_events(&store, &session_id).unwrap();
@@ -2640,35 +2758,20 @@ async fn manual_compact_respects_real_writes_and_preflight_status() {
         vec![
             ScriptedStep {
                 events: vec![
-                    ModelEvent::TextDelta {
-                        text: "Turn 1 readonly".to_string(),
-                    },
-                    ModelEvent::Finished {
-                        finish_reason: "stop".to_string(),
-                        native_finish_reason: None,
-                    },
+                    ModelEvent::TextDelta { text: "Turn 1 readonly".to_string() },
+                    ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None },
                 ],
             },
             ScriptedStep {
                 events: vec![
-                    ModelEvent::TextDelta {
-                        text: "Turn 2 edited".to_string(),
-                    },
-                    ModelEvent::Finished {
-                        finish_reason: "stop".to_string(),
-                        native_finish_reason: None,
-                    },
+                    ModelEvent::TextDelta { text: "Turn 2 edited".to_string() },
+                    ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None },
                 ],
             },
             ScriptedStep {
                 events: vec![
-                    ModelEvent::TextDelta {
-                        text: "Turn 3 readonly follow-up".to_string(),
-                    },
-                    ModelEvent::Finished {
-                        finish_reason: "stop".to_string(),
-                        native_finish_reason: None,
-                    },
+                    ModelEvent::TextDelta { text: "Turn 3 readonly follow-up".to_string() },
+                    ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None },
                 ],
             },
             // Turn 4: preflight failed
@@ -2679,21 +2782,13 @@ async fn manual_compact_respects_real_writes_and_preflight_status() {
                         name: "apply_patch".to_string(),
                         input: json!({}),
                     },
-                    ModelEvent::Finished {
-                        finish_reason: "tool_calls".to_string(),
-                        native_finish_reason: None,
-                    },
+                    ModelEvent::Finished { finish_reason: "tool_calls".to_string(), native_finish_reason: None },
                 ],
             },
             ScriptedStep {
                 events: vec![
-                    ModelEvent::TextDelta {
-                        text: "Turn 4 compile failed".to_string(),
-                    },
-                    ModelEvent::Finished {
-                        finish_reason: "stop".to_string(),
-                        native_finish_reason: None,
-                    },
+                    ModelEvent::TextDelta { text: "Turn 4 compile failed".to_string() },
+                    ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None },
                 ],
             },
         ],
@@ -2708,7 +2803,8 @@ async fn manual_compact_respects_real_writes_and_preflight_status() {
         preflight_status: Some(PreflightCompileStatus::Failed),
         slump_signal: None,
         slump_outcomes: Vec::new(),
-        harness_notes: Vec::new(), hot_files: Vec::new(),
+        harness_notes: Vec::new(),
+        hot_files: Vec::new(),
     }]));
     let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
         .with_store(Arc::clone(&store))
@@ -2734,7 +2830,16 @@ async fn manual_compact_respects_real_writes_and_preflight_status() {
 
     // 2. 多回合微事务（Turn 2 真实 applied 写入 + Turn 3 只读）-> 手动 compact 允许执行！
     record_disk_and_store_write(
-        &store, &workspace_id, &session_id, &ws_root, "src.rs", "create", None, Some(b"fn ok() {}"), 1, true,
+        &store,
+        &workspace_id,
+        &session_id,
+        &ws_root,
+        "src.rs",
+        "create",
+        None,
+        Some(b"fn ok() {}"),
+        1,
+        true,
     );
     handle.submit_turn(TurnRequest::new("Write src.rs")).await.unwrap();
     handle.submit_turn(TurnRequest::new("Verify src.rs")).await.unwrap();
@@ -2776,10 +2881,7 @@ async fn manual_squash_preserves_layer3_and_prefix_within_epoch_and_matches_stor
     let workspace_id = WorkspaceId("ws-squash-epoch".to_string());
     let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
 
-    let backend = Arc::new(RecordingBackend::new(
-        RequestCapabilities::native_api(200_000),
-        vec![],
-    ));
+    let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![]));
     let tools = Arc::new(ScriptedToolRunner::new(vec![]));
     let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
         .with_store(Arc::clone(&store))
@@ -2790,16 +2892,22 @@ async fn manual_squash_preserves_layer3_and_prefix_within_epoch_and_matches_stor
     handle.submit_turn(TurnRequest::new("Pinned baseline")).await.unwrap();
     let snap1 = handle.context_snapshot().await.unwrap();
     let cp1 = snap1.active_checkpoint_id.clone().unwrap();
-    handle
-        .toggle_pin(PinTargetKind::Message, snap1.window_messages[0].id.0.clone(), true)
-        .await
-        .unwrap();
+    handle.toggle_pin(PinTargetKind::Message, snap1.window_messages[0].id.0.clone(), true).await.unwrap();
 
     let assembled_before = handle.assemble_current_context(vec![], vec![]).await.unwrap();
     let snap_before = handle.context_snapshot().await.unwrap();
 
     record_disk_and_store_write(
-        &store, &workspace_id, &session_id, &ws_root, "f.rs", "create", None, Some(b"pub fn f() {}"), 1, true,
+        &store,
+        &workspace_id,
+        &session_id,
+        &ws_root,
+        "f.rs",
+        "create",
+        None,
+        Some(b"pub fn f() {}"),
+        1,
+        true,
     );
     handle.submit_turn(TurnRequest::new("Modify f.rs")).await.unwrap();
 
@@ -2817,14 +2925,8 @@ async fn manual_squash_preserves_layer3_and_prefix_within_epoch_and_matches_stor
     let assembled_after = handle.assemble_current_context(vec![], vec![]).await.unwrap();
 
     assert_eq!(snap_after.epoch_no, snap_before.epoch_no);
-    assert_eq!(
-        snap_after.tower_state.sealed_layer3_text,
-        snap_before.tower_state.sealed_layer3_text
-    );
-    assert_eq!(
-        assembled_after.prefix_blob.blake3,
-        assembled_before.prefix_blob.blake3
-    );
+    assert_eq!(snap_after.tower_state.sealed_layer3_text, snap_before.tower_state.sealed_layer3_text);
+    assert_eq!(assembled_after.prefix_blob.blake3, assembled_before.prefix_blob.blake3);
 
     let reconstructed = reconstruct_session_context_from_events(&store, &session_id).unwrap();
     assert_eq!(reconstructed.tower_state, snap_after.tower_state);
@@ -2873,10 +2975,15 @@ async fn anchorless_cancellation_does_not_replace_tx_start_for_default_rewind_sq
     let wid = WorkspaceId::new("cancelled-native-anchor-ws");
     let store = init_store_and_session(tmp.path(), &ws_root, &sid, &wid);
     let anchor_key = format!("backend_anchor:{sid}:{sid}-run-1");
-    store.write_with(move |tx, _| {
-        tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2)", (anchor_key, json!({"anchor": "native-safe"}).to_string()))?;
-        Ok(())
-    }).unwrap();
+    store
+        .write_with(move |tx, _| {
+            tx.execute(
+                "INSERT INTO meta(key,value_json) VALUES (?1,?2)",
+                (anchor_key, json!({"anchor": "native-safe"}).to_string()),
+            )?;
+            Ok(())
+        })
+        .unwrap();
     let mut caps = RequestCapabilities::claude_subscription();
     caps.rewind_available = true;
     let backend = Arc::new(FakeBackend::new(caps));
@@ -2890,7 +2997,8 @@ async fn anchorless_cancellation_does_not_replace_tx_start_for_default_rewind_sq
         },
     ]);
     let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
-        .with_store(store.clone()).with_workspace(wid, ws_root)
+        .with_store(store.clone())
+        .with_workspace(wid, ws_root)
         .with_context_config(test_context_config(200_000, ContextLimits::default()));
     let handle = SessionActorHandle::spawn(cfg, backend, Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
     handle.submit_turn(TurnRequest::new("seed")).await.unwrap();
@@ -2906,12 +3014,18 @@ async fn anchorless_cancellation_does_not_replace_tx_start_for_default_rewind_sq
     assert_eq!(handle.submit_turn(TurnRequest::new("explore")).await.unwrap().status, RunStatus::Succeeded);
     let online = handle.context_snapshot().await.unwrap();
     assert_eq!(online.tx_start_checkpoint_id, seed.active_checkpoint_id);
-    assert_eq!(reconstruct_session_context_from_events(&store, &sid).unwrap().tx_start_checkpoint_id, online.tx_start_checkpoint_id);
-    let compact = handle.compact(ActorCompactRequest {
-        mode: CompactMode::RewindSquash,
-        target_checkpoint_id: None,
-        explicit_squash_requested: true,
-    }).await.unwrap();
+    assert_eq!(
+        reconstruct_session_context_from_events(&store, &sid).unwrap().tx_start_checkpoint_id,
+        online.tx_start_checkpoint_id
+    );
+    let compact = handle
+        .compact(ActorCompactRequest {
+            mode: CompactMode::RewindSquash,
+            target_checkpoint_id: None,
+            explicit_squash_requested: true,
+        })
+        .await
+        .unwrap();
     assert!(matches!(compact.squash_outcome, Some(SquashOutcome::Executed { .. })));
     handle.shutdown().await.unwrap();
 }
@@ -2935,7 +3049,8 @@ async fn api_squash_boundary_stays_at_cancelled_checkpoint_so_its_input_survives
         },
     ]);
     let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
-        .with_store(store.clone()).with_workspace(wid, ws_root)
+        .with_store(store.clone())
+        .with_workspace(wid, ws_root)
         .with_context_config(test_context_config(200_000, ContextLimits::default()));
     let handle = SessionActorHandle::spawn(cfg, backend, Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
     handle.submit_turn(TurnRequest::new("seed")).await.unwrap();
@@ -2963,13 +3078,8 @@ async fn exploration_crossing_threshold_binds_pre_exploration_checkpoint_as_tx_s
             // Turn 1: baseline (cp1)
             ScriptedStep {
                 events: vec![
-                    ModelEvent::TextDelta {
-                        text: "Baseline ready.".to_string(),
-                    },
-                    ModelEvent::Finished {
-                        finish_reason: "stop".to_string(),
-                        native_finish_reason: None,
-                    },
+                    ModelEvent::TextDelta { text: "Baseline ready.".to_string() },
+                    ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None },
                 ],
             },
             // Turn 2: heavy exploration > 2500 tokens (cp2)
@@ -2980,28 +3090,18 @@ async fn exploration_crossing_threshold_binds_pre_exploration_checkpoint_as_tx_s
                         name: "grep_search".to_string(),
                         input: json!({"pattern": "anchor"}),
                     },
-                    ModelEvent::Finished {
-                        finish_reason: "tool_calls".to_string(),
-                        native_finish_reason: None,
-                    },
+                    ModelEvent::Finished { finish_reason: "tool_calls".to_string(), native_finish_reason: None },
                 ],
             },
             ScriptedStep {
                 events: vec![
-                    ModelEvent::TextDelta {
-                        text: "Finished exploring.".to_string(),
-                    },
-                    ModelEvent::Finished {
-                        finish_reason: "stop".to_string(),
-                        native_finish_reason: None,
-                    },
+                    ModelEvent::TextDelta { text: "Finished exploring.".to_string() },
+                    ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None },
                 ],
             },
         ],
     ));
-    let tools = Arc::new(ScriptedToolRunner::new(vec![
-        ToolExecResult::ok_readonly(big_tool_output),
-    ]));
+    let tools = Arc::new(ScriptedToolRunner::new(vec![ToolExecResult::ok_readonly(big_tool_output)]));
     let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
         .with_store(Arc::clone(&store))
         .with_workspace(workspace_id, ws_root)
@@ -3035,9 +3135,7 @@ async fn pre_request_cache_ttl_expiration_triggers_skeletal_handoff() {
         vec![
             ScriptedStep {
                 events: vec![
-                    ModelEvent::TextDelta {
-                        text: "Turn 1 cached response".to_string(),
-                    },
+                    ModelEvent::TextDelta { text: "Turn 1 cached response".to_string() },
                     ModelEvent::Usage {
                         usage: TokenUsage {
                             input_tokens: 30_000, // 30% > 25% cache_expiry_handoff_ratio, < 50% hint
@@ -3053,30 +3151,20 @@ async fn pre_request_cache_ttl_expiration_triggers_skeletal_handoff() {
                             quota_bucket_id: None,
                         },
                     },
-                    ModelEvent::Finished {
-                        finish_reason: "stop".to_string(),
-                        native_finish_reason: None,
-                    },
+                    ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None },
                 ],
             },
             ScriptedStep {
                 events: vec![
-                    ModelEvent::TextDelta {
-                        text: "Turn 2 after cache ttl handoff".to_string(),
-                    },
-                    ModelEvent::Finished {
-                        finish_reason: "stop".to_string(),
-                        native_finish_reason: None,
-                    },
+                    ModelEvent::TextDelta { text: "Turn 2 after cache ttl handoff".to_string() },
+                    ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None },
                 ],
             },
         ],
     ));
     let tools = Arc::new(ScriptedToolRunner::new(vec![]));
     let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
-        .with_context_config(
-            test_context_config(100_000, ContextLimits::default()).with_auto_handoff_on_force(true),
-        )
+        .with_context_config(test_context_config(100_000, ContextLimits::default()).with_auto_handoff_on_force(true))
         .with_clock(Arc::clone(&clock) as Arc<dyn harness_runtime::Clock>);
     let handle = SessionActorHandle::spawn(cfg, backend.clone(), tools).unwrap();
 
@@ -3090,16 +3178,10 @@ async fn pre_request_cache_ttl_expiration_triggers_skeletal_handoff() {
     assert_eq!(t2.epoch_no, 2);
     assert_eq!(
         t2.handoff_decision.as_ref().map(|d| d.action),
-        Some(HandoffAction::ForceHandoff {
-            reason: HandoffReason::CacheExpired,
-        })
+        Some(HandoffAction::ForceHandoff { reason: HandoffReason::CacheExpired })
     );
     let snap2 = handle.context_snapshot().await.unwrap();
-    let layer3 = snap2
-        .tower_state
-        .sealed_layer3_text
-        .as_deref()
-        .expect("Turn 2 epoch must have sealed Layer 3");
+    let layer3 = snap2.tower_state.sealed_layer3_text.as_deref().expect("Turn 2 epoch must have sealed Layer 3");
     let reqs = backend.requests();
     assert!(
         reqs[1].system_layers.iter().any(|l| l.contains(layer3)),
@@ -3125,17 +3207,23 @@ async fn pre_request_cache_expiry_only_uses_known_positive_ttl() {
         let mut caps = RequestCapabilities::native_api(ttl_secs);
         caps.can_strip_thinking_in_window = false;
         caps.rewind_available = false;
-        let backend = Arc::new(RecordingBackend::new(caps, vec![ScriptedStep {
-            events: vec![
-                ModelEvent::TextDelta { text: "Cached reply".into() },
-                ModelEvent::Usage { usage: TokenUsage { input_tokens, ..Default::default() } },
-                ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None },
-            ],
-        }]));
+        let backend = Arc::new(RecordingBackend::new(
+            caps,
+            vec![ScriptedStep {
+                events: vec![
+                    ModelEvent::TextDelta { text: "Cached reply".into() },
+                    ModelEvent::Usage { usage: TokenUsage { input_tokens, ..Default::default() } },
+                    ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None },
+                ],
+            }],
+        ));
         let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
-            .with_context_config(test_context_config(500_000, ContextLimits::default()).with_auto_handoff_on_force(true))
+            .with_context_config(
+                test_context_config(500_000, ContextLimits::default()).with_auto_handoff_on_force(true),
+            )
             .with_clock(clock.clone());
-        let handle = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+        let handle =
+            SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
 
         let first = handle.submit_turn(TurnRequest::new("Before idle")).await.unwrap();
         let snap = handle.context_snapshot().await.unwrap();
@@ -3155,9 +3243,13 @@ async fn pre_request_cache_expiry_only_uses_known_positive_ttl() {
         let reqs = backend.requests();
         assert_eq!(reqs.len(), 2);
         if !expect_expiry {
-            assert!(reqs[1].messages.iter().any(|m| m.blocks.iter().any(
-                |b| matches!(b, Block::Text { text } if text == "Cached reply")
-            )), "ordinary continuation must retain the prior assistant message, case {case:?}");
+            assert!(
+                reqs[1]
+                    .messages
+                    .iter()
+                    .any(|m| m.blocks.iter().any(|b| matches!(b, Block::Text { text } if text == "Cached reply"))),
+                "ordinary continuation must retain the prior assistant message, case {case:?}"
+            );
         }
         handle.shutdown().await.unwrap();
     }
@@ -3191,10 +3283,7 @@ async fn both_revert_tx_commit_failure_compensates_disk_back_to_pre_revert_state
     fs::write(ws_root.join("a.txt"), b"v1-original").unwrap();
     fs::write(ws_root.join("c.txt"), b"c-original").unwrap();
 
-    let backend = Arc::new(RecordingBackend::new(
-        RequestCapabilities::native_api(300),
-        vec![],
-    ));
+    let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(300), vec![]));
     let tools = Arc::new(ScriptedToolRunner::new(vec![]));
     let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
         .with_store(Arc::clone(&store))
@@ -3207,16 +3296,40 @@ async fn both_revert_tx_commit_failure_compensates_disk_back_to_pre_revert_state
 
     // Turn 1 期间 agent：覆写 a.txt，新建 b.txt，删除 c.txt
     record_disk_and_store_write(
-        &store, &workspace_id, &session_id, &ws_root,
-        "a.txt", "replace", Some(b"v1-original"), Some(b"v2-agent-edit"), 1, true,
+        &store,
+        &workspace_id,
+        &session_id,
+        &ws_root,
+        "a.txt",
+        "replace",
+        Some(b"v1-original"),
+        Some(b"v2-agent-edit"),
+        1,
+        true,
     );
     record_disk_and_store_write(
-        &store, &workspace_id, &session_id, &ws_root,
-        "b.txt", "create", None, Some(b"agent-created-b"), 2, true,
+        &store,
+        &workspace_id,
+        &session_id,
+        &ws_root,
+        "b.txt",
+        "create",
+        None,
+        Some(b"agent-created-b"),
+        2,
+        true,
     );
     record_disk_and_store_write(
-        &store, &workspace_id, &session_id, &ws_root,
-        "c.txt", "delete", Some(b"c-original"), None, 3, true,
+        &store,
+        &workspace_id,
+        &session_id,
+        &ws_root,
+        "c.txt",
+        "delete",
+        Some(b"c-original"),
+        None,
+        3,
+        true,
     );
     handle.submit_turn(TurnRequest::new("Mutate files")).await.unwrap();
     let pre_revert_snap = handle.context_snapshot().await.unwrap();
@@ -3230,10 +3343,7 @@ async fn both_revert_tx_commit_failure_compensates_disk_back_to_pre_revert_state
     }
     impl RestoreApplyHook for FailOnCommitHook {
         fn before_apply(&self, abs_path: &Path) -> Result<(), std::io::Error> {
-            self.applied
-                .lock()
-                .unwrap()
-                .push(abs_path.file_name().unwrap().to_string_lossy().to_string());
+            self.applied.lock().unwrap().push(abs_path.file_name().unwrap().to_string_lossy().to_string());
             Ok(())
         }
         fn before_store_commit(&self) -> Result<(), StoreError> {
@@ -3288,10 +3398,7 @@ async fn both_revert_tx_commit_failure_compensates_disk_back_to_pre_revert_state
     // 4. 断言数据库未发生回退
     let post_fail_ctx = reconstruct_session_context_from_events(&store, &session_id).unwrap();
     assert_eq!(post_fail_ctx.window_messages.len(), pre_revert_snap.window_messages.len());
-    assert!(post_fail_ctx
-        .file_changes
-        .iter()
-        .all(|fc| fc.phase == harness_types::events::FileChangePhase::Applied));
+    assert!(post_fail_ctx.file_changes.iter().all(|fc| fc.phase == harness_types::events::FileChangePhase::Applied));
 
     // 5. 若某文件补偿失败，错误消息必须明确包含失败路径与失败原因
     let fail_comp_hook = Arc::new(FailOnCommitHook {
@@ -3333,10 +3440,7 @@ async fn revert_commit_failure_treats_created_then_deleted_file_as_compensated()
     let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
     fs::write(ws_root.join("a.txt"), b"v1-original").unwrap();
 
-    let backend = Arc::new(RecordingBackend::new(
-        RequestCapabilities::native_api(300),
-        vec![],
-    ));
+    let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(300), vec![]));
     let tools = Arc::new(ScriptedToolRunner::new(vec![]));
     let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
         .with_store(Arc::clone(&store))
@@ -3348,16 +3452,40 @@ async fn revert_commit_failure_treats_created_then_deleted_file_as_compensated()
 
     // a.txt 被改写；d.txt 由 agent 新建后又删除，回退前后磁盘上都不存在。
     record_disk_and_store_write(
-        &store, &workspace_id, &session_id, &ws_root,
-        "a.txt", "replace", Some(b"v1-original"), Some(b"v2-agent-edit"), 1, true,
+        &store,
+        &workspace_id,
+        &session_id,
+        &ws_root,
+        "a.txt",
+        "replace",
+        Some(b"v1-original"),
+        Some(b"v2-agent-edit"),
+        1,
+        true,
     );
     record_disk_and_store_write(
-        &store, &workspace_id, &session_id, &ws_root,
-        "d.txt", "create", None, Some(b"agent-created-d"), 2, true,
+        &store,
+        &workspace_id,
+        &session_id,
+        &ws_root,
+        "d.txt",
+        "create",
+        None,
+        Some(b"agent-created-d"),
+        2,
+        true,
     );
     record_disk_and_store_write(
-        &store, &workspace_id, &session_id, &ws_root,
-        "d.txt", "delete", Some(b"agent-created-d"), None, 3, true,
+        &store,
+        &workspace_id,
+        &session_id,
+        &ws_root,
+        "d.txt",
+        "delete",
+        Some(b"agent-created-d"),
+        None,
+        3,
+        true,
     );
     handle.submit_turn(TurnRequest::new("Mutate files")).await.unwrap();
     handle.shutdown().await.unwrap();
@@ -3381,15 +3509,10 @@ async fn revert_commit_failure_treats_created_then_deleted_file_as_compensated()
         operation_id: None,
     };
     let cfg = test_context_config(200_000, ContextLimits::default());
-    let err = execute_store_revert_with_hook(
-        &store,
-        &req,
-        &cfg,
-        &HarnessFeatures::default(),
-        Some(Arc::new(FailOnCommit)),
-    )
-    .unwrap_err()
-    .to_string();
+    let err =
+        execute_store_revert_with_hook(&store, &req, &cfg, &HarnessFeatures::default(), Some(Arc::new(FailOnCommit)))
+            .unwrap_err()
+            .to_string();
     assert!(err.contains("forced final tx commit failure"), "{err}");
     assert!(!err.contains("disk compensation failed"), "{err}");
     assert_eq!(fs::read(ws_root.join("a.txt")).unwrap(), b"v2-agent-edit");
@@ -3476,10 +3599,11 @@ async fn run_unfinished_notification_tool_turn(cancel_while_running: bool) {
     ));
     let started = Arc::new(tokio::sync::Notify::new());
     let tools = Arc::new(BlockingToolRunner { started: Arc::clone(&started) });
-    let mut cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
-        .with_store(Arc::clone(&store))
-        .with_workspace(workspace_id.clone(), ws_root.clone())
-        .with_context_config(test_context_config(200_000, ContextLimits::default()));
+    let mut cfg =
+        SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
+            .with_store(Arc::clone(&store))
+            .with_workspace(workspace_id.clone(), ws_root.clone())
+            .with_context_config(test_context_config(200_000, ContextLimits::default()));
     if !cancel_while_running {
         cfg.max_steps_per_turn = 1;
     }
@@ -3503,10 +3627,16 @@ async fn run_unfinished_notification_tool_turn(cancel_while_running: bool) {
     assert_tool_calls_paired(&window, "live window");
     if cancel_while_running {
         // 已执行的调用保留真实输出，未开始的调用标为取消。
-        let result_of = |id: &str| window.iter().flat_map(|m| m.blocks.iter()).find_map(|b| match b {
-            Block::ToolResult { call_id, content, .. } if call_id.0 == id => Some(content.clone()),
-            _ => None,
-        }).unwrap();
+        let result_of = |id: &str| {
+            window
+                .iter()
+                .flat_map(|m| m.blocks.iter())
+                .find_map(|b| match b {
+                    Block::ToolResult { call_id, content, .. } if call_id.0 == id => Some(content.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        };
         assert_eq!(result_of("c-wake-1"), "partial output before stop");
         assert!(result_of("c-wake-2").starts_with("CANCELLED:"));
     }
@@ -3533,11 +3663,19 @@ async fn notification_turn_over_step_limit_pairs_every_tool_call() {
 fn rewind_crash_recovery_respects_the_commit_boundary() {
     use harness_runtime::rewind::recover_interrupted_reverts;
 
-    struct CrashAtCommit { committed: bool }
+    struct CrashAtCommit {
+        committed: bool,
+    }
     impl RestoreApplyHook for CrashAtCommit {
-        fn before_apply(&self, _: &Path) -> Result<(), std::io::Error> { Ok(()) }
+        fn before_apply(&self, _: &Path) -> Result<(), std::io::Error> {
+            Ok(())
+        }
         fn before_store_commit(&self) -> Result<(), StoreError> {
-            if self.committed { Ok(()) } else { Err(StoreError::ChannelClosed) }
+            if self.committed {
+                Ok(())
+            } else {
+                Err(StoreError::ChannelClosed)
+            }
         }
         fn before_compensate(&self, _: &Path) -> Result<(), std::io::Error> {
             // Simulate losing the process (and its in-memory compensation bytes).
@@ -3561,16 +3699,29 @@ fn rewind_crash_recovery_respects_the_commit_boundary() {
         runtime.block_on(async {
             let handle = SessionActorHandle::spawn(
                 SessionActorConfig::new(sid.clone(), features.clone(), test_router_config(&sid))
-                    .with_store(store.clone()).with_workspace(wid.clone(), root.clone())
+                    .with_store(store.clone())
+                    .with_workspace(wid.clone(), root.clone())
                     .with_context_config(cfg.clone()),
                 Arc::new(RecordingBackend::new(RequestCapabilities::native_api(300), vec![])),
                 Arc::new(ScriptedToolRunner::new(vec![])),
-            ).unwrap();
+            )
+            .unwrap();
             handle.submit_turn(TurnRequest::new("before")).await.unwrap();
             let target = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
             // a: restore a changed file; b: delete an agent-created file; c: recreate an agent-deleted file.
             let large_after = vec![b'z'; 40 * 1024];
-            record_disk_and_store_write(&store, &wid, &sid, &root, "a.txt", "replace", Some(b"old"), Some(&large_after), 1, true);
+            record_disk_and_store_write(
+                &store,
+                &wid,
+                &sid,
+                &root,
+                "a.txt",
+                "replace",
+                Some(b"old"),
+                Some(&large_after),
+                1,
+                true,
+            );
             record_disk_and_store_write(&store, &wid, &sid, &root, "b.txt", "create", None, Some(b"new"), 2, true);
             record_disk_and_store_write(&store, &wid, &sid, &root, "c.txt", "delete", Some(b"deleted"), None, 3, true);
             handle.submit_turn(TurnRequest::new("after")).await.unwrap();
@@ -3578,17 +3729,32 @@ fn rewind_crash_recovery_respects_the_commit_boundary() {
             let before = reconstruct_session_context_from_events(&store, &sid).unwrap();
             // Force recovery to rely on a snapshot saved from the sampled disk bytes, not an existing after_blob_hash.
             let hash = blake3::hash(&large_after).to_hex().to_string();
-            store.write_with(move |tx, _| {
-                tx.execute("UPDATE blob SET storage='evicted',inline_data=NULL,relpath=NULL WHERE hash=?1", [&hash])?;
-                Ok(())
-            }).unwrap();
+            store
+                .write_with(move |tx, _| {
+                    tx.execute(
+                        "UPDATE blob SET storage='evicted',inline_data=NULL,relpath=NULL WHERE hash=?1",
+                        [&hash],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
             let req = RevertRequest {
-                session_id: sid.clone(), target: RevertTarget::Checkpoint(target), mode: RevertMode::Both,
-                workspace_root: Some(root.clone()), context_revert_mode: ContextRevertMode::Truncate,
-                expected_seq: Some(before.last_seq), operation_id: None,
+                session_id: sid.clone(),
+                target: RevertTarget::Checkpoint(target),
+                mode: RevertMode::Both,
+                workspace_root: Some(root.clone()),
+                context_revert_mode: ContextRevertMode::Truncate,
+                expected_seq: Some(before.last_seq),
+                operation_id: None,
             };
             let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                execute_store_revert_with_hook(&store, &req, &cfg, &features, Some(Arc::new(CrashAtCommit { committed })))
+                execute_store_revert_with_hook(
+                    &store,
+                    &req,
+                    &cfg,
+                    &features,
+                    Some(Arc::new(CrashAtCommit { committed })),
+                )
             }));
             if committed {
                 assert!(crash.is_err());
@@ -3598,18 +3764,26 @@ fn rewind_crash_recovery_respects_the_commit_boundary() {
             assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"old");
             assert!(!root.join("b.txt").exists());
             assert_eq!(fs::read(root.join("c.txt")).unwrap(), b"deleted");
-            if external_edit { fs::write(root.join("a.txt"), b"user edit").unwrap(); }
+            if external_edit {
+                fs::write(root.join("a.txt"), b"user edit").unwrap();
+            }
 
-            let db_state = |store: &Store| store.read_with(|c| {
-                let phases: String = c.query_row("SELECT group_concat(phase) FROM file_change", [], |r| r.get(0))?;
-                let records: (u64, u64, Option<String>) = c.query_row(
-                    "SELECT sum(type='rewind.intent.pending'), sum(type='rewind.intent.completed'),
+            let db_state = |store: &Store| {
+                store
+                    .read_with(|c| {
+                        let phases: String =
+                            c.query_row("SELECT group_concat(phase) FROM file_change", [], |r| r.get(0))?;
+                        let records: (u64, u64, Option<String>) = c.query_row(
+                            "SELECT sum(type='rewind.intent.pending'), sum(type='rewind.intent.completed'),
                      max(CASE WHEN type='rewind.intent.conflict' THEN m.value_json END)
-                     FROM event e LEFT JOIN meta m ON m.key='rewind_intent:'||e.event_id", [],
-                    |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
-                )?;
-                Ok((phases, records))
-            }).unwrap();
+                     FROM event e LEFT JOIN meta m ON m.key='rewind_intent:'||e.event_id",
+                            [],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )?;
+                        Ok((phases, records))
+                    })
+                    .unwrap()
+            };
             let expected_phases = if committed { "restored,restored,restored" } else { "applied,applied,applied" };
             assert_eq!(db_state(&store), (expected_phases.into(), (u64::from(!committed), u64::from(committed), None)));
             let root_dir = store.root_dir().to_owned();
@@ -3631,7 +3805,10 @@ fn rewind_crash_recovery_respects_the_commit_boundary() {
                     assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"user edit");
                 } else {
                     assert!(conflict.is_none());
-                    assert_eq!(fs::read(root.join("a.txt")).unwrap(), if committed { b"old".as_slice() } else { &large_after });
+                    assert_eq!(
+                        fs::read(root.join("a.txt")).unwrap(),
+                        if committed { b"old".as_slice() } else { &large_after }
+                    );
                 }
                 if committed {
                     assert!(!root.join("b.txt").exists());
@@ -3650,7 +3827,9 @@ fn rewind_crash_recovery_respects_the_commit_boundary() {
                     assert_eq!(context.tower_state.epoch_no, before.tower_state.epoch_no);
                 }
                 let state = (context.last_seq, conflict);
-                if let Some(first) = &first_state { assert_eq!(first, &state); }
+                if let Some(first) = &first_state {
+                    assert_eq!(first, &state);
+                }
                 first_state = Some(state);
             }
         });
@@ -3675,28 +3854,39 @@ fn context_retention_fixture(
     if delegation {
         cfg = cfg.with_in_turn_rollovers(12, None, json!({"mode":"classic_tools","tools":[]}));
     }
-    let handle = SessionActorHandle::spawn(cfg.clone(), backend, Arc::new(ScriptedToolRunner::new(vec![
-        ToolExecResult::ok_readonly("TOOL_EVIDENCE"),
-    ]))).unwrap();
+    let handle = SessionActorHandle::spawn(
+        cfg.clone(),
+        backend,
+        Arc::new(ScriptedToolRunner::new(vec![ToolExecResult::ok_readonly("TOOL_EVIDENCE")])),
+    )
+    .unwrap();
     (tmp, store, cfg, handle)
 }
 
 async fn skeletal_switch(handle: &SessionActorHandle) -> harness_runtime::SkeletalHandoffResult {
-    handle.compact(ActorCompactRequest {
-        mode: CompactMode::SkeletalHandoff,
-        target_checkpoint_id: None,
-        explicit_squash_requested: false,
-    }).await.unwrap().handoff_result.unwrap()
+    handle
+        .compact(ActorCompactRequest {
+            mode: CompactMode::SkeletalHandoff,
+            target_checkpoint_id: None,
+            explicit_squash_requested: false,
+        })
+        .await
+        .unwrap()
+        .handoff_result
+        .unwrap()
 }
 
 #[tokio::test]
 async fn handoff_keeps_real_user_input_alongside_later_job_notification() {
-    let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![
-        ScriptedStep { events: vec![
-            ModelEvent::TextDelta { text: "甲".repeat(10_500) },
-            ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None },
-        ] },
-    ]));
+    let backend = Arc::new(RecordingBackend::new(
+        RequestCapabilities::native_api(200_000),
+        vec![ScriptedStep {
+            events: vec![
+                ModelEvent::TextDelta { text: "甲".repeat(10_500) },
+                ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None },
+            ],
+        }],
+    ));
     let (_tmp, store, cfg, handle) = context_retention_fixture("notice-retention", backend.clone(), false);
     let instruction = format!("{} NEVER_DEPLOY", "查看现有数据即可。".repeat(16));
     handle.submit_turn(TurnRequest::new(&instruction)).await.unwrap();
@@ -3711,11 +3901,18 @@ async fn handoff_keeps_real_user_input_alongside_later_job_notification() {
 
     let rebuilt = reconstruct_session_context_from_events(&store, &SessionId::new("notice-retention")).unwrap();
     assert_eq!(rebuilt.tower_state.sealed_layer3_text.as_deref(), Some(switched.tower.rendered_text.as_str()));
-    let handle = SessionActorHandle::spawn(cfg.with_reconstructed_context(rebuilt).with_initial_run_seq(3),
-        backend.clone(), Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+    let handle = SessionActorHandle::spawn(
+        cfg.with_reconstructed_context(rebuilt).with_initial_run_seq(3),
+        backend.clone(),
+        Arc::new(ScriptedToolRunner::new(vec![])),
+    )
+    .unwrap();
     handle.submit_turn(TurnRequest::new("Continue.")).await.unwrap();
     let wire = backend.requests().pop().unwrap();
-    assert!(wire.system_layers.iter().any(|s| s.contains(&instruction) && s.contains("NOTICE] <task-notification>JOB_DONE")));
+    assert!(wire
+        .system_layers
+        .iter()
+        .any(|s| s.contains(&instruction) && s.contains("NOTICE] <task-notification>JOB_DONE")));
     handle.shutdown().await.unwrap();
     store.shutdown().unwrap();
 }
@@ -3724,13 +3921,20 @@ async fn handoff_keeps_real_user_input_alongside_later_job_notification() {
 /// Raw tool output has no skeleton, so nothing evicts it: every later snapshot stored it again.
 #[tokio::test]
 async fn handoff_drops_raw_tool_output_from_the_skeletal_history() {
-    let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![
-        ScriptedStep { events: vec![
-            ModelEvent::TextDelta { text: "LOOKING_AT_IT".into() },
-            ModelEvent::ToolCall { call_id: CallId::new("raw-output"), name: "read".into(), input: json!({"path":"a"}) },
-            ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None },
-        ] },
-    ]));
+    let backend = Arc::new(RecordingBackend::new(
+        RequestCapabilities::native_api(200_000),
+        vec![ScriptedStep {
+            events: vec![
+                ModelEvent::TextDelta { text: "LOOKING_AT_IT".into() },
+                ModelEvent::ToolCall {
+                    call_id: CallId::new("raw-output"),
+                    name: "read".into(),
+                    input: json!({"path":"a"}),
+                },
+                ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None },
+            ],
+        }],
+    ));
     let (_tmp, store, _, handle) = context_retention_fixture("raw-tool-output", backend, false);
     handle.submit_turn(TurnRequest::new("KEEP_THE_REQUEST")).await.unwrap();
     let window = handle.context_snapshot().await.unwrap().window_messages;
@@ -3779,21 +3983,33 @@ async fn message_pin_projects_once_before_budget_and_cannot_displace_latest_inpu
         handle.shutdown().await.unwrap();
         let rebuilt = reconstruct_session_context_from_events(&store, &SessionId::new("pin-retention")).unwrap();
         assert!(rebuilt.tower_state.pinned_items.iter().any(|pin| pin.id == first.id.0 && pin.content == original));
-        assert_eq!(rebuilt.tower_state.recent_skeletal_history.iter().find(|m| m.id == first.id).unwrap().blocks, first.blocks);
+        assert_eq!(
+            rebuilt.tower_state.recent_skeletal_history.iter().find(|m| m.id == first.id).unwrap().blocks,
+            first.blocks
+        );
         store.shutdown().unwrap();
     }
 }
 
 #[tokio::test]
 async fn api_delegation_rollover_sends_live_task_brief_once_with_recent_evidence() {
-    let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![
-        ScriptedStep { events: vec![
-            ModelEvent::TextDelta { text: "<note kind=\"progress\" task=\"check\" status=\"active\">NEXT_STEP_MARKER</note>".into() },
-            ModelEvent::ToolCall { call_id: CallId::new("inspect"), name: "read".into(), input: json!({"path":"fixture.txt"}) },
-            ModelEvent::ContextSnapshot { input_tokens: 175_000 },
-            ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None },
-        ] },
-    ]));
+    let backend = Arc::new(RecordingBackend::new(
+        RequestCapabilities::native_api(200_000),
+        vec![ScriptedStep {
+            events: vec![
+                ModelEvent::TextDelta {
+                    text: "<note kind=\"progress\" task=\"check\" status=\"active\">NEXT_STEP_MARKER</note>".into(),
+                },
+                ModelEvent::ToolCall {
+                    call_id: CallId::new("inspect"),
+                    name: "read".into(),
+                    input: json!({"path":"fixture.txt"}),
+                },
+                ModelEvent::ContextSnapshot { input_tokens: 175_000 },
+                ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None },
+            ],
+        }],
+    ));
     let (_tmp, store, cfg, handle) = context_retention_fixture("brief-retention", backend.clone(), true);
     let brief = format!("TASK_BRIEF_MARKER {}", "甲".repeat(1_050));
     handle.submit_turn(TurnRequest::new(&brief)).await.unwrap();
@@ -3803,26 +4019,36 @@ async fn api_delegation_rollover_sends_live_task_brief_once_with_recent_evidence
     let wire = &requests[1];
     assert_eq!(wire.system_layers.iter().map(|s| s.matches("TASK_BRIEF_MARKER").count()).sum::<usize>(), 0);
     assert!(wire.system_layers[2].split("[L3.3").next().unwrap().contains("NEXT_STEP_MARKER"));
-    assert_eq!(wire.messages.iter().filter(|m| m.is_pinned && m.is_real_user_input() && m.blocks.iter().any(|b| {
-        matches!(b, Block::Text { text } if text == &brief)
-    })).count(), 1);
+    assert_eq!(
+        wire.messages
+            .iter()
+            .filter(|m| m.is_pinned
+                && m.is_real_user_input()
+                && m.blocks.iter().any(|b| { matches!(b, Block::Text { text } if text == &brief) }))
+            .count(),
+        1
+    );
     assert!(wire.messages.iter().flat_map(|m| &m.blocks).any(|b| {
         matches!(b, Block::ToolResult { call_id, content, .. } if call_id.as_str() == "inspect" && content == "TOOL_EVIDENCE")
     }));
-    assert!(wire.messages.iter().flat_map(|m| &m.blocks).any(|b| {
-        matches!(b, Block::ToolUse { call_id, .. } if call_id.as_str() == "inspect")
-    }));
+    assert!(wire
+        .messages
+        .iter()
+        .flat_map(|m| &m.blocks)
+        .any(|b| { matches!(b, Block::ToolUse { call_id, .. } if call_id.as_str() == "inspect") }));
     handle.shutdown().await.unwrap();
     let rebuilt = reconstruct_session_context_from_events(&store, &SessionId::new("brief-retention")).unwrap();
-    assert!(rebuilt.window_messages.iter().any(|m| {
-        m.is_pinned && m.blocks.iter().any(|b| matches!(b, Block::Text { text } if text == &brief))
-    }));
+    assert!(rebuilt
+        .window_messages
+        .iter()
+        .any(|m| { m.is_pinned && m.blocks.iter().any(|b| matches!(b, Block::Text { text } if text == &brief)) }));
     assert!(rebuilt.tower_state.pinned_items.iter().any(|p| p.kind == "message" && p.content == brief));
     let handle = SessionActorHandle::spawn(
         cfg.with_reconstructed_context(rebuilt).with_initial_run_seq(2),
         backend.clone(),
         Arc::new(ScriptedToolRunner::new(vec![])),
-    ).unwrap();
+    )
+    .unwrap();
     handle.submit_turn(TurnRequest::new("Continue.")).await.unwrap();
     let wire = serde_json::to_string(&backend.requests().pop().unwrap()).unwrap();
     assert_eq!(wire.matches("TASK_BRIEF_MARKER").count(), 1);
@@ -3833,37 +4059,62 @@ async fn api_delegation_rollover_sends_live_task_brief_once_with_recent_evidence
 #[tokio::test]
 async fn api_delegation_rollover_marks_kept_request_as_already_handled() {
     const NOTE: &str = "[Harness 换窗说明]";
-    let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![
-        ScriptedStep { events: vec![
-            ModelEvent::ToolCall { call_id: CallId::new("first"), name: "read".into(), input: json!({"path":"a.txt"}) },
-            ModelEvent::ContextSnapshot { input_tokens: 20_000 },
-            ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None },
-        ] },
-        ScriptedStep { events: vec![
-            ModelEvent::ToolCall { call_id: CallId::new("second"), name: "read".into(), input: json!({"path":"b.txt"}) },
-            ModelEvent::ContextSnapshot { input_tokens: 175_000 },
-            ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None },
-        ] },
-    ]));
+    let backend = Arc::new(RecordingBackend::new(
+        RequestCapabilities::native_api(200_000),
+        vec![
+            ScriptedStep {
+                events: vec![
+                    ModelEvent::ToolCall {
+                        call_id: CallId::new("first"),
+                        name: "read".into(),
+                        input: json!({"path":"a.txt"}),
+                    },
+                    ModelEvent::ContextSnapshot { input_tokens: 20_000 },
+                    ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None },
+                ],
+            },
+            ScriptedStep {
+                events: vec![
+                    ModelEvent::ToolCall {
+                        call_id: CallId::new("second"),
+                        name: "read".into(),
+                        input: json!({"path":"b.txt"}),
+                    },
+                    ModelEvent::ContextSnapshot { input_tokens: 175_000 },
+                    ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None },
+                ],
+            },
+        ],
+    ));
     let (_tmp, store, _cfg, handle) = context_retention_fixture("resume-note", backend.clone(), true);
     handle.submit_turn(TurnRequest::new("REREAD_SKILL_REQUEST")).await.unwrap();
 
     let requests = backend.requests();
     assert_eq!(requests.len(), 3);
-    let has_note = |wire: &PreparedRequest| wire.messages.iter().any(|m| {
-        m.blocks.iter().any(|b| matches!(b, Block::Text { text } if text.starts_with(NOTE)))
-    });
+    let has_note = |wire: &PreparedRequest| {
+        wire.messages
+            .iter()
+            .any(|m| m.blocks.iter().any(|b| matches!(b, Block::Text { text } if text.starts_with(NOTE))))
+    };
     assert!(!has_note(&requests[1]), "no note before any rollover");
     let wire = &requests[2];
-    let has_call = |id: &str| wire.messages.iter().flat_map(|m| &m.blocks).any(|b| {
-        matches!(b, Block::ToolUse { call_id, .. } if call_id.as_str() == id)
-    });
+    let has_call = |id: &str| {
+        wire.messages
+            .iter()
+            .flat_map(|m| &m.blocks)
+            .any(|b| matches!(b, Block::ToolUse { call_id, .. } if call_id.as_str() == id))
+    };
     assert!(!has_call("first"), "earlier step is moved out of the live window");
     assert!(has_call("second"));
-    let trigger = wire.messages.iter().find(|m| m.blocks.iter().any(|b| {
-        matches!(b, Block::Text { text } if text == "REREAD_SKILL_REQUEST")
-    })).expect("trigger kept");
-    assert_eq!(trigger.blocks.iter().filter(|b| matches!(b, Block::Text { text } if text.starts_with(NOTE))).count(), 1);
+    let trigger = wire
+        .messages
+        .iter()
+        .find(|m| m.blocks.iter().any(|b| matches!(b, Block::Text { text } if text == "REREAD_SKILL_REQUEST")))
+        .expect("trigger kept");
+    assert_eq!(
+        trigger.blocks.iter().filter(|b| matches!(b, Block::Text { text } if text.starts_with(NOTE))).count(),
+        1
+    );
     handle.shutdown().await.unwrap();
     store.shutdown().unwrap();
 }
@@ -3878,7 +4129,9 @@ async fn native_handoff_preview_does_not_hide_task_brief_from_the_tower() {
     let release = Arc::new(Notify::new());
     backend.push_scripts([FakeStepScript::text("done").with_barriers(started.clone(), release.clone())]);
     let (_tmp, store, cfg, initial) = context_retention_fixture(
-        "native-brief-retention", Arc::new(RecordingBackend::new(RequestCapabilities::claude_subscription(), vec![])), true,
+        "native-brief-retention",
+        Arc::new(RecordingBackend::new(RequestCapabilities::claude_subscription(), vec![])),
+        true,
     );
     initial.shutdown().await.unwrap();
     let handle = SessionActorHandle::spawn(cfg, backend, Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
@@ -3902,10 +4155,7 @@ async fn pin_toggle_updates_skeletal_history_across_two_handoffs_and_post_handof
     let workspace_id = WorkspaceId("ws-pin-history".to_string());
     let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
 
-    let backend = Arc::new(RecordingBackend::new(
-        RequestCapabilities::native_api(300),
-        vec![],
-    ));
+    let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(300), vec![]));
     let tools = Arc::new(ScriptedToolRunner::new(vec![]));
     let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
         .with_store(Arc::clone(&store))
@@ -3929,11 +4179,7 @@ async fn pin_toggle_updates_skeletal_history_across_two_handoffs_and_post_handof
         .unwrap();
     let snap_after_h1 = handle.context_snapshot().await.unwrap();
     assert!(snap_after_h1.tower_state.pinned_items.iter().any(|p| p.id == m1_id));
-    assert!(snap_after_h1
-        .tower_state
-        .recent_skeletal_history
-        .iter()
-        .any(|m| m.id.0 == m1_id && m.is_pinned));
+    assert!(snap_after_h1.tower_state.recent_skeletal_history.iter().any(|m| m.id.0 == m1_id && m.is_pinned));
 
     // 取消 Pin m1（此时 m1 已在 recent_skeletal_history，不在 window_messages）
     let unpin_out = handle.toggle_pin(PinTargetKind::Message, &m1_id, false).await.unwrap();
@@ -3944,11 +4190,7 @@ async fn pin_toggle_updates_skeletal_history_across_two_handoffs_and_post_handof
         "m1 must be removed from pinned_items"
     );
     assert!(
-        snap_unpinned
-            .tower_state
-            .recent_skeletal_history
-            .iter()
-            .any(|m| m.id.0 == m1_id && !m.is_pinned),
+        snap_unpinned.tower_state.recent_skeletal_history.iter().any(|m| m.id.0 == m1_id && !m.is_pinned),
         "recent_skeletal_history must sync m1.is_pinned = false"
     );
 
@@ -3974,11 +4216,7 @@ async fn pin_toggle_updates_skeletal_history_across_two_handoffs_and_post_handof
     assert!(pin_hist.changed, "pinning message already in skeletal history must take effect");
     let snap_m2_pinned = handle.context_snapshot().await.unwrap();
     assert!(snap_m2_pinned.tower_state.pinned_items.iter().any(|p| p.id == m2_id));
-    assert!(snap_m2_pinned
-        .tower_state
-        .recent_skeletal_history
-        .iter()
-        .any(|m| m.id.0 == m2_id && m.is_pinned));
+    assert!(snap_m2_pinned.tower_state.recent_skeletal_history.iter().any(|m| m.id.0 == m2_id && m.is_pinned));
 
     // Turn 3 -> 第三次换窗 + 重启重放：m1 仍未 Pin，m2 依然永驻
     handle.submit_turn(TurnRequest::new("Turn 3")).await.unwrap();
@@ -4088,7 +4326,11 @@ async fn manual_compact_after_both_revert_and_readonly_probe_rejects_squash() {
             },
             ScriptedStep {
                 events: vec![
-                    ModelEvent::ToolCall { call_id: CallId("c-w".to_string()), name: "apply_patch".to_string(), input: json!({}) },
+                    ModelEvent::ToolCall {
+                        call_id: CallId("c-w".to_string()),
+                        name: "apply_patch".to_string(),
+                        input: json!({}),
+                    },
                     ModelEvent::Finished { finish_reason: "tool_calls".to_string(), native_finish_reason: None },
                 ],
             },
@@ -4116,7 +4358,8 @@ async fn manual_compact_after_both_revert_and_readonly_probe_rejects_squash() {
         preflight_status: Some(PreflightCompileStatus::Passed),
         slump_signal: None,
         slump_outcomes: Vec::new(),
-        harness_notes: Vec::new(), hot_files: Vec::new(),
+        harness_notes: Vec::new(),
+        hot_files: Vec::new(),
     }]));
     let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
         .with_store(Arc::clone(&store))
@@ -4130,8 +4373,16 @@ async fn manual_compact_after_both_revert_and_readonly_probe_rejects_squash() {
 
     // Turn 1: 真实文件写入（磁盘 + file_change applied + checkpoint.has_applied_writes=true）
     record_disk_and_store_write(
-        &store, &workspace_id, &session_id, &ws_root,
-        "target.rs", "replace", Some(b"fn orig() {}"), Some(b"fn changed() {}"), 1, true,
+        &store,
+        &workspace_id,
+        &session_id,
+        &ws_root,
+        "target.rs",
+        "replace",
+        Some(b"fn orig() {}"),
+        Some(b"fn changed() {}"),
+        1,
+        true,
     );
     handle.submit_turn(TurnRequest::new("Modify target.rs")).await.unwrap();
     assert_eq!(fs::read(ws_root.join("target.rs")).unwrap(), b"fn changed() {}");
@@ -4185,10 +4436,34 @@ async fn manual_compact_after_both_revert_and_readonly_probe_rejects_squash() {
     let mem_backend = Arc::new(RecordingBackend::new(
         RequestCapabilities::native_api(300),
         vec![
-            ScriptedStep { events: vec![ModelEvent::TextDelta { text: "T0".into() }, ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None }] },
-            ScriptedStep { events: vec![ModelEvent::ToolCall { call_id: CallId("c-m".into()), name: "apply_patch".into(), input: json!({}) }, ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None }] },
-            ScriptedStep { events: vec![ModelEvent::TextDelta { text: "T1".into() }, ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None }] },
-            ScriptedStep { events: vec![ModelEvent::TextDelta { text: "T2 ro".into() }, ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None }] },
+            ScriptedStep {
+                events: vec![
+                    ModelEvent::TextDelta { text: "T0".into() },
+                    ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None },
+                ],
+            },
+            ScriptedStep {
+                events: vec![
+                    ModelEvent::ToolCall {
+                        call_id: CallId("c-m".into()),
+                        name: "apply_patch".into(),
+                        input: json!({}),
+                    },
+                    ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None },
+                ],
+            },
+            ScriptedStep {
+                events: vec![
+                    ModelEvent::TextDelta { text: "T1".into() },
+                    ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None },
+                ],
+            },
+            ScriptedStep {
+                events: vec![
+                    ModelEvent::TextDelta { text: "T2 ro".into() },
+                    ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None },
+                ],
+            },
         ],
     ));
     let mem_tools = Arc::new(ScriptedToolRunner::new(vec![ToolExecResult {
@@ -4201,7 +4476,8 @@ async fn manual_compact_after_both_revert_and_readonly_probe_rejects_squash() {
         preflight_status: Some(PreflightCompileStatus::Passed),
         slump_signal: None,
         slump_outcomes: Vec::new(),
-        harness_notes: Vec::new(), hot_files: Vec::new(),
+        harness_notes: Vec::new(),
+        hot_files: Vec::new(),
     }]));
     let mem_sid = SessionId("sess-mem-revert-compact".to_string());
     let mem_cfg = SessionActorConfig::new(mem_sid.clone(), HarnessFeatures::default(), test_router_config(&mem_sid))
@@ -4257,8 +4533,10 @@ async fn prepared_input_estimate_counts_fork_prefix_and_extra_layers_but_real_us
             events.push(ModelEvent::ContextSnapshot { input_tokens });
         }
         events.push(ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None });
-        let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![ScriptedStep { events }]));
-        let handle = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+        let backend =
+            Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![ScriptedStep { events }]));
+        let handle =
+            SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
         let mut turn = TurnRequest::new("check");
         turn.system_layers.push("乙".repeat(1_500));
         handle.submit_turn(turn).await.unwrap();
@@ -4269,11 +4547,10 @@ async fn prepared_input_estimate_counts_fork_prefix_and_extra_layers_but_real_us
             + harness_context::sandwich::estimate_tool_schema_tokens(&wire.tools_schema);
         let context = handle.context_snapshot().await.unwrap();
         assert_eq!(context.effective_window_tokens, actual.unwrap_or(expected));
-        assert_eq!(context.window_usage_source, if actual.is_some() {
-            WindowUsageSource::ReportedCanonical
-        } else {
-            WindowUsageSource::LocalEstimated
-        });
+        assert_eq!(
+            context.window_usage_source,
+            if actual.is_some() { WindowUsageSource::ReportedCanonical } else { WindowUsageSource::LocalEstimated }
+        );
         handle.shutdown().await.unwrap();
         store.shutdown().unwrap();
     }
@@ -4292,12 +4569,13 @@ async fn cold_context_estimate_counts_restored_image_blocks_not_storage_refs() {
         .with_workspace(wid, root)
         .with_context_config(test_context_config(200_000, ContextLimits::default()));
     let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![]));
-    let handle = SessionActorHandle::spawn(cfg.clone(), backend.clone(), Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+    let handle =
+        SessionActorHandle::spawn(cfg.clone(), backend.clone(), Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
     let blob = store.put_blob(&vec![1; 150 * 1024], "image/png").unwrap();
     let mut turn = TurnRequest::new("check images");
-    turn.user_content = std::iter::once(Block::Text { text: "check images".into() }).chain(
-        (0..20).map(|i| Block::Image { blob: blob.clone(), alt_text: Some(format!("fixture {i}")) })
-    ).collect();
+    turn.user_content = std::iter::once(Block::Text { text: "check images".into() })
+        .chain((0..20).map(|i| Block::Image { blob: blob.clone(), alt_text: Some(format!("fixture {i}")) }))
+        .collect();
     handle.submit_turn(turn).await.unwrap();
     handle.shutdown().await.unwrap();
     let state = reconstruct_session_context_from_events(&store, &sid).unwrap();
@@ -4305,8 +4583,12 @@ async fn cold_context_estimate_counts_restored_image_blocks_not_storage_refs() {
     let expected = state.window_messages.iter().map(harness_context::estimate_message_tokens).sum::<u64>()
         + state.tower_state.sealed_layer3_text.as_deref().map_or(0, estimate_tokens);
     assert!(expected >= 23_000, "{expected}");
-    let handle = SessionActorHandle::spawn(cfg.with_reconstructed_context(state).with_initial_run_seq(2),
-        backend, Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+    let handle = SessionActorHandle::spawn(
+        cfg.with_reconstructed_context(state).with_initial_run_seq(2),
+        backend,
+        Arc::new(ScriptedToolRunner::new(vec![])),
+    )
+    .unwrap();
     let context = handle.context_snapshot().await.unwrap();
     assert_eq!(context.effective_window_tokens, expected);
     assert_eq!(context.window_usage_source, WindowUsageSource::LocalEstimated);
@@ -4365,10 +4647,7 @@ async fn canonical_input_usage_persists_across_restart_and_triggers_cache_ttl_ha
 
     // 2. 重启重建（不传 estimated_window_tokens，验证从事件恢复规范用量 30_000）
     let reconstructed = reconstruct_session_context_from_events(&store, &session_id).unwrap();
-    assert_eq!(
-        reconstructed.last_canonical_input_usage.map(|u| u.total_input_tokens),
-        Some(30_000)
-    );
+    assert_eq!(reconstructed.last_canonical_input_usage.map(|u| u.total_input_tokens), Some(30_000));
 
     let backend2 = Arc::new(RecordingBackend::new(
         RequestCapabilities::native_api(300),
@@ -4396,16 +4675,10 @@ async fn canonical_input_usage_persists_across_restart_and_triggers_cache_ttl_ha
     assert_eq!(t2.epoch_no, 2);
     assert_eq!(
         t2.handoff_decision.as_ref().map(|d| d.action),
-        Some(HandoffAction::ForceHandoff {
-            reason: HandoffReason::CacheExpired,
-        })
+        Some(HandoffAction::ForceHandoff { reason: HandoffReason::CacheExpired })
     );
     let snap2 = h2.context_snapshot().await.unwrap();
-    let layer3 = snap2
-        .tower_state
-        .sealed_layer3_text
-        .as_deref()
-        .expect("Turn 2 epoch must have sealed Layer 3");
+    let layer3 = snap2.tower_state.sealed_layer3_text.as_deref().expect("Turn 2 epoch must have sealed Layer 3");
     let reqs = backend2.requests();
     assert!(reqs[0].system_layers.iter().any(|l| l.contains(layer3)));
     // Turn 2 本身无 Usage 回报，因此明确回退标为 LocalEstimated
@@ -4428,10 +4701,7 @@ async fn hot_file_pin_after_context_revert_matches_replay_on_immediate_restart()
         .with_context_config(test_context_config(200_000, ContextLimits::default()));
     let handle = SessionActorHandle::spawn(
         cfg,
-        Arc::new(RecordingBackend::new(
-            RequestCapabilities::native_api(200_000),
-            vec![],
-        )),
+        Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![])),
         Arc::new(ScriptedToolRunner::new(vec![])),
     )
     .unwrap();
@@ -4448,30 +4718,16 @@ async fn hot_file_pin_after_context_revert_matches_replay_on_immediate_restart()
         .unwrap();
 
     // 2. 建 checkpoint（快照里该热文件仍未 Pin）
-    handle
-        .submit_turn(TurnRequest::new("Checkpoint before pin"))
-        .await
-        .unwrap();
-    let cp1 = handle
-        .context_snapshot()
-        .await
-        .unwrap()
-        .active_checkpoint_id
-        .unwrap();
+    handle.submit_turn(TurnRequest::new("Checkpoint before pin")).await.unwrap();
+    let cp1 = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
 
     // 3. Pin 该热文件（此时库内 file_workset.is_pinned = 1）
-    let pin = handle
-        .toggle_pin(PinTargetKind::FileSlice, "src/pinned.rs".to_string(), true)
-        .await
-        .unwrap();
+    let pin = handle.toggle_pin(PinTargetKind::FileSlice, "src/pinned.rs".to_string(), true).await.unwrap();
     assert!(pin.changed);
     assert!(handle.context_snapshot().await.unwrap().tower_state.hot_files[0].is_pinned);
 
     // 4. 再走一个回合，然后 ContextOnly 回退到该 checkpoint：在线 Pin 必须消失
-    handle
-        .submit_turn(TurnRequest::new("After pin"))
-        .await
-        .unwrap();
+    handle.submit_turn(TurnRequest::new("After pin")).await.unwrap();
     handle
         .revert(ActorRevertRequest {
             target: RevertTarget::Checkpoint(cp1),
@@ -4523,10 +4779,7 @@ async fn hot_file_pin_after_context_revert_matches_replay_on_immediate_restart()
         .with_reconstructed_context(reconstructed);
     let handle2 = SessionActorHandle::spawn(
         cfg2,
-        Arc::new(RecordingBackend::new(
-            RequestCapabilities::native_api(200_000),
-            vec![],
-        )),
+        Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![])),
         Arc::new(ScriptedToolRunner::new(vec![])),
     )
     .unwrap();
@@ -4538,9 +4791,7 @@ async fn hot_file_pin_after_context_revert_matches_replay_on_immediate_restart()
 fn usage_step(text: &str) -> ScriptedStep {
     ScriptedStep {
         events: vec![
-            ModelEvent::TextDelta {
-                text: text.to_string(),
-            },
+            ModelEvent::TextDelta { text: text.to_string() },
             ModelEvent::Usage {
                 usage: TokenUsage {
                     input_tokens: 10_000,
@@ -4556,10 +4807,7 @@ fn usage_step(text: &str) -> ScriptedStep {
                     quota_bucket_id: None,
                 },
             },
-            ModelEvent::Finished {
-                finish_reason: "stop".to_string(),
-                native_finish_reason: None,
-            },
+            ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None },
         ],
     }
 }
@@ -4576,10 +4824,7 @@ async fn manual_squash_clears_canonical_usage_and_matches_restart() {
     // 两个回合都回报规范输入用量 30_000（10k 未命中 + 15k cache_read + 5k cache_write），约 30%。
     let backend = Arc::new(RecordingBackend::new(
         RequestCapabilities::native_api(200_000),
-        vec![
-            usage_step("Turn 1 cached response"),
-            usage_step("Turn 2 cached response"),
-        ],
+        vec![usage_step("Turn 1 cached response"), usage_step("Turn 2 cached response")],
     ));
     let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
         .with_store(Arc::clone(&store))
@@ -4587,10 +4832,7 @@ async fn manual_squash_clears_canonical_usage_and_matches_restart() {
         .with_context_config(test_context_config(100_000, ContextLimits::default()));
     let handle = SessionActorHandle::spawn(cfg, backend, Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
 
-    handle
-        .submit_turn(TurnRequest::new("Turn 1 canonical usage"))
-        .await
-        .unwrap();
+    handle.submit_turn(TurnRequest::new("Turn 1 canonical usage")).await.unwrap();
     let snap_before = handle.context_snapshot().await.unwrap();
     assert_eq!(snap_before.window_usage_source, WindowUsageSource::ReportedCanonical);
     assert_eq!(snap_before.effective_window_tokens, 30_000);
@@ -4609,10 +4851,7 @@ async fn manual_squash_clears_canonical_usage_and_matches_restart() {
         1,
         true,
     );
-    handle
-        .submit_turn(TurnRequest::new("Turn 2 with applied write"))
-        .await
-        .unwrap();
+    handle.submit_turn(TurnRequest::new("Turn 2 with applied write")).await.unwrap();
     let snap_pre_squash = handle.context_snapshot().await.unwrap();
     assert_eq!(
         snap_pre_squash.window_usage_source,
@@ -4684,11 +4923,7 @@ async fn tool_exec_result_hot_files_persist_to_workset_preserve_pin_and_replay_o
                     input: json!({}),
                 }],
             },
-            ScriptedStep {
-                events: vec![ModelEvent::TextDelta {
-                    text: "turn1-done".to_string(),
-                }],
-            },
+            ScriptedStep { events: vec![ModelEvent::TextDelta { text: "turn1-done".to_string() }] },
             ScriptedStep {
                 events: vec![ModelEvent::ToolCall {
                     call_id: CallId::new("c2"),
@@ -4696,11 +4931,7 @@ async fn tool_exec_result_hot_files_persist_to_workset_preserve_pin_and_replay_o
                     input: json!({}),
                 }],
             },
-            ScriptedStep {
-                events: vec![ModelEvent::TextDelta {
-                    text: "turn2-done".to_string(),
-                }],
-            },
+            ScriptedStep { events: vec![ModelEvent::TextDelta { text: "turn2-done".to_string() }] },
         ],
     ));
     let tools = Arc::new(ScriptedToolRunner::new(vec![
@@ -4734,10 +4965,7 @@ async fn tool_exec_result_hot_files_persist_to_workset_preserve_pin_and_replay_o
     handle.submit_turn(TurnRequest::new("Read and edit")).await.unwrap();
 
     // Pin src/a.rs, then run turn 2 touching src/a.rs again: pin must be preserved.
-    let pin = handle
-        .toggle_pin(PinTargetKind::FileSlice, "src/a.rs".to_string(), true)
-        .await
-        .unwrap();
+    let pin = handle.toggle_pin(PinTargetKind::FileSlice, "src/a.rs".to_string(), true).await.unwrap();
     assert!(pin.changed);
 
     handle.submit_turn(TurnRequest::new("Edit a.rs again")).await.unwrap();
@@ -4757,17 +4985,16 @@ async fn tool_exec_result_hot_files_persist_to_workset_preserve_pin_and_replay_o
             Ok(mapped.collect::<Result<Vec<_>, _>>()?)
         })
         .unwrap();
-    assert_eq!(rows, vec![
-        ("src/a.rs".to_string(), "aaaa2222".to_string(), 1),
-        ("src/b.rs".to_string(), "bbbb1111".to_string(), 0),
-    ]);
+    assert_eq!(
+        rows,
+        vec![("src/a.rs".to_string(), "aaaa2222".to_string(), 1), ("src/b.rs".to_string(), "bbbb1111".to_string(), 0),]
+    );
 
     // Verify restart replay parity
     handle.shutdown().await.unwrap();
     let reconstructed = reconstruct_session_context_from_events(&store, &session_id).unwrap();
     assert_eq!(reconstructed.tower_state.hot_files, online.tower_state.hot_files);
 }
-
 
 #[tokio::test]
 async fn bridge_task_append_order_survives_sealed_checkpoint_and_replayed_tail() {
@@ -4780,14 +5007,20 @@ async fn bridge_task_append_order_survives_sealed_checkpoint_and_replayed_tail()
     let config = || test_context_config(200_000, ContextLimits::default());
     let actor = SessionActorHandle::spawn(
         SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
-            .with_store(store.clone()).with_workspace(wid, root).with_context_config(config()),
+            .with_store(store.clone())
+            .with_workspace(wid, root)
+            .with_context_config(config()),
         Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![])),
         Arc::new(ScriptedToolRunner::new(vec![])),
-    ).unwrap();
+    )
+    .unwrap();
 
     let note = |step: &str| LedgerNoteEntry {
-        id: format!("bridge-ledger-{step}"), kind: "progress".into(),
-        task_key: Some("task".into()), status: Some("active".into()), evidence_seq: None,
+        id: format!("bridge-ledger-{step}"),
+        kind: "progress".into(),
+        task_key: Some("task".into()),
+        status: Some("active".into()),
+        evidence_seq: None,
         content: json!({"text":"Progress", "status":"in_progress", "next_step":step}).to_string(),
         is_pinned: false,
     };
@@ -4806,8 +5039,9 @@ async fn bridge_task_append_order_survives_sealed_checkpoint_and_replayed_tail()
     assert_eq!(replayed.notes, [first, second, third]);
     assert_eq!(live.notes, replayed.notes);
 
-    let render = |state| TowerEngine::from_snapshot(config(), state)
-        .rebuild_sealed_layer3(&HarnessFeatures::default(), &[]).tier1_text;
+    let render = |state| {
+        TowerEngine::from_snapshot(config(), state).rebuild_sealed_layer3(&HarnessFeatures::default(), &[]).tier1_text
+    };
     let before = render(sealed.tower_state);
     assert!(before.contains("step-a") && !before.contains("step-z"));
     let after = render(replayed);
@@ -4824,30 +5058,42 @@ async fn hot_actor_refuses_fence_after_failed_meter_write_without_interrupting_t
     let sid = SessionId::new("meter-fence-fixture");
     let wid = WorkspaceId::new("meter-fence-workspace");
     let store = init_store_and_session(temp.path(), &root, &sid, &wid);
-    store.write_with(|tx, _| {
-        tx.execute_batch("CREATE TRIGGER fail_meter BEFORE INSERT ON event WHEN new.type='usage.recorded'
-                          BEGIN SELECT RAISE(ABORT,'synthetic usage persistence failure'); END;")?;
-        Ok(())
-    }).unwrap();
+    store
+        .write_with(|tx, _| {
+            tx.execute_batch(
+                "CREATE TRIGGER fail_meter BEFORE INSERT ON event WHEN new.type='usage.recorded'
+                          BEGIN SELECT RAISE(ABORT,'synthetic usage persistence failure'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
     let backend = Arc::new(FakeBackend::new(RequestCapabilities::claude_subscription()));
     backend.push_script(FakeStepScript::from_events(vec![
         Ok(ModelEvent::PartialUsage { usage: TokenUsage { input_tokens: 3, ..Default::default() } }),
-        Ok(ModelEvent::NativeItemCaptured { item: harness_types::NativeItem {
-            backend:"claude-bridge".into(), kind:"keeper_fence".into(), payload:json!({"deploy_id":1})
-        }}),
-        Ok(ModelEvent::TextDelta { text:"old brain still serves".into() }),
-        Ok(ModelEvent::Finished { finish_reason:"stop".into(), native_finish_reason:None }),
+        Ok(ModelEvent::NativeItemCaptured {
+            item: harness_types::NativeItem {
+                backend: "claude-bridge".into(),
+                kind: "keeper_fence".into(),
+                payload: json!({"deploy_id":1}),
+            },
+        }),
+        Ok(ModelEvent::TextDelta { text: "old brain still serves".into() }),
+        Ok(ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None }),
     ]));
     let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
-        .with_store(store.clone()).with_workspace(wid, root);
+        .with_store(store.clone())
+        .with_workspace(wid, root);
     let actor = SessionActorHandle::spawn(cfg, backend, Arc::new(FakeToolRunner::new())).unwrap();
-    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), actor.submit_turn(TurnRequest::new("fixture"))).await.unwrap().unwrap();
+    let outcome =
+        tokio::time::timeout(std::time::Duration::from_secs(5), actor.submit_turn(TurnRequest::new("fixture")))
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(outcome.assistant_text, "old brain still serves");
     assert!(actor.hot_snapshot(1).await.unwrap().is_none());
     actor.shutdown().await.unwrap();
     store.shutdown().unwrap();
 }
-
 
 fn safeguards_error() -> harness_runtime::FakeStepScript {
     harness_runtime::FakeStepScript::error(ProviderError::Transport {
@@ -4861,14 +5107,30 @@ async fn simulate_bridge_switch(handle: &SessionActorHandle, run: &str, old: &st
     use harness_runtime::rewind::NativeHandoffCommit;
     let preview = handle.bridge_handoff(run.into(), None, None).await.unwrap();
     let epoch = preview["epoch_id"].as_str().unwrap().to_owned();
-    handle.bridge_handoff(run.into(), Some(epoch), Some(NativeHandoffCommit {
-        backend_kind: "claude-bridge".into(), run_id: run.into(),
-        old_ref: old.into(), new_ref: new.into(), token: format!("tok-{new}"),
-        input_tokens: 10_000, forced: true, system_prompt: None, first_sdk_request: None,
-    })).await.unwrap();
+    handle
+        .bridge_handoff(
+            run.into(),
+            Some(epoch),
+            Some(NativeHandoffCommit {
+                backend_kind: "claude-bridge".into(),
+                run_id: run.into(),
+                old_ref: old.into(),
+                new_ref: new.into(),
+                token: format!("tok-{new}"),
+                input_tokens: 10_000,
+                forced: true,
+                system_prompt: None,
+                first_sdk_request: None,
+            }),
+        )
+        .await
+        .unwrap();
 }
 
-async fn safety_handoff_fixture(sid: &str, scripts: Vec<harness_runtime::FakeStepScript>) -> (TempDir, Arc<harness_runtime::FakeBackend>, Arc<harness_runtime::FakeToolRunner>, SessionActorHandle) {
+async fn safety_handoff_fixture(
+    sid: &str,
+    scripts: Vec<harness_runtime::FakeStepScript>,
+) -> (TempDir, Arc<harness_runtime::FakeBackend>, Arc<harness_runtime::FakeToolRunner>, SessionActorHandle) {
     use harness_runtime::FakeBackend;
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("workspace");
@@ -4881,7 +5143,8 @@ async fn safety_handoff_fixture(sid: &str, scripts: Vec<harness_runtime::FakeSte
     let backend = Arc::new(FakeBackend::new(caps));
     backend.push_scripts(scripts);
     let mut cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
-        .with_store(store).with_workspace(wid, root)
+        .with_store(store)
+        .with_workspace(wid, root)
         .with_context_config(test_context_config(200_000, ContextLimits::default()));
     cfg.auto_retry_safety_block = true;
     let tools = Arc::new(harness_runtime::FakeToolRunner::new());
@@ -4890,8 +5153,13 @@ async fn safety_handoff_fixture(sid: &str, scripts: Vec<harness_runtime::FakeSte
 }
 
 fn warning_codes_of(events: &[harness_types::events::PersistentEvent]) -> Vec<String> {
-    events.iter().filter_map(|e| match e {
-        harness_types::events::PersistentEvent::ProviderWarning { code, .. } => Some(code.clone()), _ => None }).collect()
+    events
+        .iter()
+        .filter_map(|e| match e {
+            harness_types::events::PersistentEvent::ProviderWarning { code, .. } => Some(code.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 #[tokio::test]
@@ -4900,11 +5168,15 @@ async fn bridge_safety_block_switches_to_a_new_window_then_retry_succeeds() {
     use tokio::sync::Notify;
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
-    let (_tmp, backend, tools, handle) = safety_handoff_fixture("safety-switch", vec![
-        FakeStepScript::tool_calls(vec![(CallId::new("first"), "read".into(), serde_json::json!({"path":"x"}))]),
-        safeguards_error(),
-        FakeStepScript::text("continued").with_barriers(started.clone(), release.clone()),
-    ]).await;
+    let (_tmp, backend, tools, handle) = safety_handoff_fixture(
+        "safety-switch",
+        vec![
+            FakeStepScript::tool_calls(vec![(CallId::new("first"), "read".into(), serde_json::json!({"path":"x"}))]),
+            safeguards_error(),
+            FakeStepScript::text("continued").with_barriers(started.clone(), release.clone()),
+        ],
+    )
+    .await;
     tools.push_results([ToolExecResult::ok_readonly("first result")]);
     let listener = started.notified();
     let turn = handle.submit_turn_channel(TurnRequest::new("do it")).await.unwrap();
@@ -4917,7 +5189,10 @@ async fn bridge_safety_block_switches_to_a_new_window_then_retry_succeeds() {
     assert_eq!(out.status, RunStatus::Succeeded);
     assert_eq!(out.assistant_text, "continued");
     assert_eq!(warning_codes_of(&out.events), vec!["SAFETY_BLOCK_RETRY"]);
-    assert!(out.events.iter().any(|e| matches!(e, harness_types::events::PersistentEvent::ProviderWarning { message, .. }
+    assert!(out
+        .events
+        .iter()
+        .any(|e| matches!(e, harness_types::events::PersistentEvent::ProviderWarning { message, .. }
         if message.contains("已切换新窗口后重试（第 1 次）"))));
     assert_eq!(backend.recorded_requests().len(), 3);
     assert_eq!(tools.executed_calls().len(), 1);
@@ -4928,9 +5203,7 @@ async fn bridge_safety_block_switches_to_a_new_window_then_retry_succeeds() {
 async fn bridge_safety_block_in_the_new_window_stops_without_switching_again() {
     assert_safety_retry_stops_in_new_window(safeguards_error()).await;
     let mut refusal = harness_runtime::FakeStepScript::text("");
-    refusal.events = vec![Ok(ModelEvent::Finished {
-        finish_reason: "refusal".into(), native_finish_reason: None,
-    })];
+    refusal.events = vec![Ok(ModelEvent::Finished { finish_reason: "refusal".into(), native_finish_reason: None })];
     assert_safety_retry_stops_in_new_window(refusal).await;
 }
 
@@ -4942,9 +5215,9 @@ async fn assert_safety_retry_stops_in_new_window(mut blocked: harness_runtime::F
     // Wait for the simulated bridge to commit before delivering the second block.
     blocked.on_start = Some(started.clone());
     blocked.wait_for_release = Some(release.clone());
-    let (_tmp, backend, _tools, handle) = safety_handoff_fixture("safety-twice", vec![
-        safeguards_error(), blocked, FakeStepScript::text("must not run"),
-    ]).await;
+    let (_tmp, backend, _tools, handle) =
+        safety_handoff_fixture("safety-twice", vec![safeguards_error(), blocked, FakeStepScript::text("must not run")])
+            .await;
     let listener = started.notified();
     let turn = handle.submit_turn_channel(TurnRequest::new("do it")).await.unwrap();
     listener.await;
@@ -4955,30 +5228,50 @@ async fn assert_safety_retry_stops_in_new_window(mut blocked: harness_runtime::F
     assert_eq!(backend.safety_window_arms(), 1, "only one window switch per user message");
     assert_eq!(backend.recorded_requests().len(), 2);
     assert_eq!(warning_codes_of(&out.events), vec!["SAFETY_BLOCK_RETRY", "SAFETY_BLOCK_RETRY_EXHAUSTED"]);
-    assert!(out.events.iter().any(|e| matches!(e, harness_types::events::PersistentEvent::ProviderWarning { message, .. }
+    assert!(out
+        .events
+        .iter()
+        .any(|e| matches!(e, harness_types::events::PersistentEvent::ProviderWarning { message, .. }
         if message.contains("新窗口仍被拦截，已停止"))));
 }
 
 /// Official ChatGPT subscription host: same in-turn window switch as the other native API kinds.
 struct ChatgptKindBackend(RecordingBackend);
 impl RuntimeBackend for ChatgptKindBackend {
-    fn capabilities(&self) -> RequestCapabilities { self.0.capabilities() }
-    fn tier_cache_provider_kind(&self, _: &ProviderId) -> String { "chatgpt".into() }
-    fn run_step(&self, request: PreparedRequest, cancel: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
+    fn capabilities(&self) -> RequestCapabilities {
+        self.0.capabilities()
+    }
+    fn tier_cache_provider_kind(&self, _: &ProviderId) -> String {
+        "chatgpt".into()
+    }
+    fn run_step(
+        &self,
+        request: PreparedRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<Result<ModelStream, ProviderError>> {
         self.0.run_step(request, cancel)
     }
 }
 
 #[tokio::test]
 async fn chatgpt_kind_switches_window_inside_the_turn_at_the_force_line() {
-    let inner = RecordingBackend::new(RequestCapabilities::native_api(100_000), vec![
-        ScriptedStep { events: vec![
-            ModelEvent::TextDelta { text: "<note kind=\"progress\" task=\"check\" status=\"active\">CHATGPT_NEXT</note>".into() },
-            ModelEvent::ToolCall { call_id: CallId::new("inspect"), name: "read".into(), input: json!({"path":"fixture.txt"}) },
-            ModelEvent::ContextSnapshot { input_tokens: 99_000 },
-            ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None },
-        ] },
-    ]);
+    let inner = RecordingBackend::new(
+        RequestCapabilities::native_api(100_000),
+        vec![ScriptedStep {
+            events: vec![
+                ModelEvent::TextDelta {
+                    text: "<note kind=\"progress\" task=\"check\" status=\"active\">CHATGPT_NEXT</note>".into(),
+                },
+                ModelEvent::ToolCall {
+                    call_id: CallId::new("inspect"),
+                    name: "read".into(),
+                    input: json!({"path":"fixture.txt"}),
+                },
+                ModelEvent::ContextSnapshot { input_tokens: 99_000 },
+                ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None },
+            ],
+        }],
+    );
     let backend = Arc::new(ChatgptKindBackend(inner));
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("workspace");
@@ -4987,11 +5280,15 @@ async fn chatgpt_kind_switches_window_inside_the_turn_at_the_force_line() {
     let wid = WorkspaceId::new("chatgpt-ws");
     let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
     let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
-        .with_store(store.clone()).with_workspace(wid, root)
+        .with_store(store.clone())
+        .with_workspace(wid, root)
         .with_context_config(test_context_config(100_000, ContextLimits::default()).with_auto_handoff_on_force(true));
-    let handle = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(ScriptedToolRunner::new(vec![
-        ToolExecResult::ok_readonly("TOOL_EVIDENCE"),
-    ]))).unwrap();
+    let handle = SessionActorHandle::spawn(
+        cfg,
+        backend.clone(),
+        Arc::new(ScriptedToolRunner::new(vec![ToolExecResult::ok_readonly("TOOL_EVIDENCE")])),
+    )
+    .unwrap();
     let out = handle.submit_turn(TurnRequest::new("long chatgpt task")).await.unwrap();
     assert_eq!(out.status, RunStatus::Succeeded);
     let requests = backend.0.requests();
@@ -5008,26 +5305,51 @@ async fn chatgpt_kind_switches_window_inside_the_turn_at_the_force_line() {
 /// Mid-turn window switch is gated by input_boundary (capability), not by provider kind.
 struct BoundaryKindBackend(RecordingBackend, &'static str, harness_runtime::InputBoundary);
 impl RuntimeBackend for BoundaryKindBackend {
-    fn capabilities(&self) -> RequestCapabilities { self.0.capabilities() }
-    fn tier_cache_provider_kind(&self, _: &ProviderId) -> String { self.1.into() }
-    fn input_boundary(&self, _: &SessionId, _: &ProviderId, _: &harness_types::RunId) -> harness_runtime::InputBoundary { self.2 }
-    fn run_step(&self, request: PreparedRequest, cancel: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
+    fn capabilities(&self) -> RequestCapabilities {
+        self.0.capabilities()
+    }
+    fn tier_cache_provider_kind(&self, _: &ProviderId) -> String {
+        self.1.into()
+    }
+    fn input_boundary(
+        &self,
+        _: &SessionId,
+        _: &ProviderId,
+        _: &harness_types::RunId,
+    ) -> harness_runtime::InputBoundary {
+        self.2
+    }
+    fn run_step(
+        &self,
+        request: PreparedRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<Result<ModelStream, ProviderError>> {
         self.0.run_step(request, cancel)
     }
 }
 
 async fn midturn_epoch_for(kind: &'static str, boundary: harness_runtime::InputBoundary) -> u64 {
     let steps = vec![
-        ScriptedStep { events: vec![
-            ModelEvent::TextDelta { text: "<note kind=\"progress\" task=\"check\" status=\"active\">GATE_NEXT</note>".into() },
-            ModelEvent::ToolCall { call_id: CallId::new("inspect"), name: "read".into(), input: json!({"path":"fixture.txt"}) },
-            ModelEvent::ContextSnapshot { input_tokens: 99_000 },
-            ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None },
-        ] },
-        ScriptedStep { events: vec![
-            ModelEvent::TextDelta { text: "done".into() },
-            ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None },
-        ] },
+        ScriptedStep {
+            events: vec![
+                ModelEvent::TextDelta {
+                    text: "<note kind=\"progress\" task=\"check\" status=\"active\">GATE_NEXT</note>".into(),
+                },
+                ModelEvent::ToolCall {
+                    call_id: CallId::new("inspect"),
+                    name: "read".into(),
+                    input: json!({"path":"fixture.txt"}),
+                },
+                ModelEvent::ContextSnapshot { input_tokens: 99_000 },
+                ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None },
+            ],
+        },
+        ScriptedStep {
+            events: vec![
+                ModelEvent::TextDelta { text: "done".into() },
+                ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None },
+            ],
+        },
     ];
     let inner = RecordingBackend::new(RequestCapabilities::native_api(100_000), steps);
     let backend = Arc::new(BoundaryKindBackend(inner, kind, boundary));
@@ -5038,11 +5360,15 @@ async fn midturn_epoch_for(kind: &'static str, boundary: harness_runtime::InputB
     let wid = WorkspaceId::new("gate-ws");
     let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
     let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
-        .with_store(store.clone()).with_workspace(wid, root)
+        .with_store(store.clone())
+        .with_workspace(wid, root)
         .with_context_config(test_context_config(100_000, ContextLimits::default()).with_auto_handoff_on_force(true));
-    let handle = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(ScriptedToolRunner::new(vec![
-        ToolExecResult::ok_readonly("TOOL_EVIDENCE"),
-    ]))).unwrap();
+    let handle = SessionActorHandle::spawn(
+        cfg,
+        backend.clone(),
+        Arc::new(ScriptedToolRunner::new(vec![ToolExecResult::ok_readonly("TOOL_EVIDENCE")])),
+    )
+    .unwrap();
     let _ = handle.submit_turn(TurnRequest::new("gate task")).await.unwrap();
     let epoch = handle.context_snapshot().await.unwrap().tower_state.epoch_no;
     handle.shutdown().await.unwrap();
@@ -5053,7 +5379,11 @@ async fn midturn_epoch_for(kind: &'static str, boundary: harness_runtime::InputB
 #[tokio::test]
 async fn midturn_window_switch_follows_input_boundary_not_kind() {
     assert_eq!(midturn_epoch_for("agy", harness_runtime::InputBoundary::Api).await, 2, "agy gateway (Api) switches");
-    assert_eq!(midturn_epoch_for("agy", harness_runtime::InputBoundary::NextTurn).await, 1, "agy native (NextTurn) does not");
+    assert_eq!(
+        midturn_epoch_for("agy", harness_runtime::InputBoundary::NextTurn).await,
+        1,
+        "agy native (NextTurn) does not"
+    );
 }
 
 // 回合首步强制换窗必须把触发原因写进 context.activated / Forced turn-start handoff records its trigger.
@@ -5092,15 +5422,24 @@ async fn effort_change_on_a_subscription_route_runs_on_the_main_line() {
     use harness_types::{ModelSelector, OverrideDuration, ThinkingLevel};
     for (kind, expected) in [("chatgpt", RoutingMode::InPlace), ("responses", RoutingMode::ShadowConsultAndInject)] {
         let backend = Arc::new(BoundaryKindBackend(
-            RecordingBackend::new(RequestCapabilities::native_api(100_000), vec![]), kind, harness_runtime::InputBoundary::Api,
+            RecordingBackend::new(RequestCapabilities::native_api(100_000), vec![]),
+            kind,
+            harness_runtime::InputBoundary::Api,
         ));
         let sid = SessionId::new("subscription-effort");
         let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
             .with_estimated_window_tokens(12_000);
-        let handle = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
-        let out = handle.submit_turn(TurnRequest::new("go").with_override(ModelSelector {
-            tier: None, explicit_model: None, thinking: Some(ThinkingLevel::Low), duration: OverrideDuration::Turn,
-        })).await.unwrap();
+        let handle =
+            SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+        let out = handle
+            .submit_turn(TurnRequest::new("go").with_override(ModelSelector {
+                tier: None,
+                explicit_model: None,
+                thinking: Some(ThinkingLevel::Low),
+                duration: OverrideDuration::Turn,
+            }))
+            .await
+            .unwrap();
         assert_eq!(out.override_outcomes[0].routing_mode, expected, "{kind}");
         if expected == RoutingMode::InPlace {
             let requests = backend.0.requests();

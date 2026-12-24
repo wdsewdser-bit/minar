@@ -116,11 +116,7 @@ const activeWriter = () => {
 fn stage(root: &Path, label: &str, commit: &str, node: &Path) -> PathBuf {
     let dir = root.join(label);
     fs::create_dir_all(&dir).unwrap();
-    let exe = dir.join(if cfg!(windows) {
-        "harness.exe"
-    } else {
-        "harness"
-    });
+    let exe = dir.join(if cfg!(windows) { "harness.exe" } else { "harness" });
     if fs::hard_link(node, &exe).is_err() {
         fs::copy(node, &exe).unwrap();
     }
@@ -140,10 +136,7 @@ fn stage(root: &Path, label: &str, commit: &str, node: &Path) -> PathBuf {
 fn fixture_node() -> PathBuf {
     static NODE: OnceLock<PathBuf> = OnceLock::new();
     NODE.get_or_init(|| {
-        let result = HostCommand::new("node")
-            .args(["-p", "process.execPath"])
-            .output()
-            .unwrap();
+        let result = HostCommand::new("node").args(["-p", "process.execPath"]).output().unwrap();
         assert!(result.status.success());
         let installed = PathBuf::from(std::str::from_utf8(&result.stdout).unwrap().trim());
         let size = fs::metadata(&installed).unwrap().len();
@@ -168,8 +161,15 @@ async fn hot_supervisor_restarts_exited_brain_outside_switch() {
     let tmp = tempfile::tempdir().unwrap();
     let old = stage(tmp.path(), "old", &"a".repeat(40), &fixture_node());
     fs::write(tmp.path().join("scenario"), "restart").unwrap();
-    let manager = Manager::start(Launch::new("fixture", &[]).unwrap(), &old,
-        Arc::new(StatusBook::default()), BridgeBroker::default(), ProcessBroker::default()).await.unwrap();
+    let manager = Manager::start(
+        Launch::new("fixture", &[]).unwrap(),
+        &old,
+        Arc::new(StatusBook::default()),
+        BridgeBroker::default(),
+        ProcessBroker::default(),
+    )
+    .await
+    .unwrap();
     let before = manager.status()["brain_pid"].clone();
     manager.supervise();
     manager.active.lock().await.as_mut().unwrap().reap().await.unwrap();
@@ -182,7 +182,9 @@ async fn hot_supervisor_restarts_exited_brain_outside_switch() {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     manager.active.lock().await.as_mut().unwrap().reap().await.unwrap();
 }
 
@@ -193,8 +195,15 @@ async fn hot_managed_late_arm_send_drains_and_disarms_once() {
     let new = stage(tmp.path(), "new", &"b".repeat(40), &fixture_node());
     fs::write(tmp.path().join("scenario"), "arm_timeout").unwrap();
     let book = Arc::new(StatusBook::default());
-    let mut manager = Manager::start(Launch::new("fixture", &[]).unwrap(), &old,
-        book.clone(), BridgeBroker::default(), ProcessBroker::default()).await.unwrap();
+    let mut manager = Manager::start(
+        Launch::new("fixture", &[]).unwrap(),
+        &old,
+        book.clone(),
+        BridgeBroker::default(),
+        ProcessBroker::default(),
+    )
+    .await
+    .unwrap();
     Arc::get_mut(&mut manager).unwrap().cutover_timeouts.arm = Duration::from_millis(50);
     let input = manager.active.lock().await.as_ref().unwrap().input.clone();
     let blocked = input.lock().await;
@@ -207,7 +216,9 @@ async fn hot_managed_late_arm_send_drains_and_disarms_once() {
         while manager.active.lock().await.as_ref().unwrap().control_uncertain {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let audit = fs::read_to_string(tmp.path().join("audit")).unwrap();
     assert_eq!(audit.lines().collect::<Vec<_>>(), ["old:boot", "old:arm", "old:abort"]);
     manager.queue(&new, None).await.unwrap();
@@ -219,8 +230,11 @@ async fn hot_managed_late_arm_send_drains_and_disarms_once() {
 #[tokio::test]
 async fn hot_managed_missing_abort_ack_triggers_cold_recovery() {
     let (status, phases, writes) = exercise("abort_timeout", None).await;
-    assert!(matches!(status, DeployStatus::RecoveryFailed { ref reason }
-        if reason.contains("old abort acknowledgement deadline")), "{status:?}");
+    assert!(
+        matches!(status, DeployStatus::RecoveryFailed { ref reason }
+        if reason.contains("old abort acknowledgement deadline")),
+        "{status:?}"
+    );
     assert_eq!(phases, ["old:boot", "new:prepared", "old:fence", "old:abort", "old:boot"]);
     assert!(writes.is_empty());
 }
@@ -232,8 +246,15 @@ async fn hot_late_confirmation_allows_next_deployment() {
     let new = stage(tmp.path(), "new", &"b".repeat(40), &fixture_node());
     fs::write(tmp.path().join("scenario"), "very_late").unwrap();
     let book = Arc::new(StatusBook::default());
-    let mut manager = Manager::start(Launch::new("fixture", &[]).unwrap(), &old,
-        book.clone(), BridgeBroker::default(), ProcessBroker::default()).await.unwrap();
+    let mut manager = Manager::start(
+        Launch::new("fixture", &[]).unwrap(),
+        &old,
+        book.clone(),
+        BridgeBroker::default(),
+        ProcessBroker::default(),
+    )
+    .await
+    .unwrap();
     let limits = &mut Arc::get_mut(&mut manager).unwrap().cutover_timeouts;
     limits.confirmation = Duration::from_millis(100);
     limits.grace = Duration::from_millis(100);
@@ -254,7 +275,9 @@ async fn hot_late_confirmation_allows_next_deployment() {
         let mut slot = manager.active.lock().await;
         assert_eq!(book.status(2), Some(DeployStatus::Switched));
         slot.as_mut().unwrap().reap().await.unwrap();
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 /// Nothing listens: connections are refused, like a brain that never bound its port.
@@ -273,9 +296,7 @@ async fn serve_healthz() -> u16 {
             tokio::spawn(async move {
                 let mut buf = [0u8; 1024];
                 let _ = conn.read(&mut buf).await;
-                let _ = conn
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-                    .await;
+                let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
             });
         }
     });
@@ -322,9 +343,8 @@ async fn exercise(requested: &str, deployer: Option<&str>) -> (DeployStatus, Vec
             output: ProcessOutput::Capture,
         })
         .unwrap();
-    let mut manager = Manager::start(launch, &old, book.clone(), BridgeBroker::default(), processes.clone())
-        .await
-        .unwrap();
+    let mut manager =
+        Manager::start(launch, &old, book.clone(), BridgeBroker::default(), processes.clone()).await.unwrap();
     let deadlines = &mut Arc::get_mut(&mut manager).unwrap().cutover_timeouts;
     match scenario {
         "abort_timeout" => deadlines.abort_grace = Duration::from_millis(100),
@@ -336,7 +356,11 @@ async fn exercise(requested: &str, deployer: Option<&str>) -> (DeployStatus, Vec
         }
         "late_serving" | "late_resume" | "missing_resume" | "late_refuse_resume" => {
             deadlines.confirmation = Duration::from_millis(150);
-            deadlines.grace = if scenario == "missing_resume" || scenario == "late_refuse_resume" { Duration::from_millis(500) } else { Duration::from_secs(5) };
+            deadlines.grace = if scenario == "missing_resume" || scenario == "late_refuse_resume" {
+                Duration::from_millis(500)
+            } else {
+                Duration::from_secs(5)
+            };
         }
         "validate_timeout" => deadlines.validate = Duration::from_secs(1),
         "detach_ack_timeout" | "detach_exit_timeout" => deadlines.detach = Duration::from_secs(1),
@@ -345,15 +369,11 @@ async fn exercise(requested: &str, deployer: Option<&str>) -> (DeployStatus, Vec
     assert_eq!(read_state(), cold, "cold boot is not a keeper state write");
     assert_eq!(manager.status()["keeper_writes_deploy_state"], true);
     let original_pid = manager.status()["brain_pid"].as_u64().unwrap();
-    let queued = manager
-        .queue(&new, deployer.map(str::to_owned))
-        .await
-        .unwrap();
+    let queued = manager.queue(&new, deployer.map(str::to_owned)).await.unwrap();
     assert_eq!(queued["status"], "queued");
     let id = queued["deploy_id"].as_u64().unwrap();
-    let mut slot = timeout(Duration::from_secs(12), manager.active.lock())
-        .await
-        .expect("managed deployment did not settle");
+    let mut slot =
+        timeout(Duration::from_secs(12), manager.active.lock()).await.expect("managed deployment did not settle");
     let terminal = book.status(id).unwrap();
     let saved = read_state();
     if scenario == "refuse_resume" {
@@ -366,7 +386,9 @@ async fn exercise(requested: &str, deployer: Option<&str>) -> (DeployStatus, Vec
             while manager.active.lock().await.as_ref().unwrap().control_uncertain {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        }).await.expect("consumed late refusal left the keeper locked");
+        })
+        .await
+        .expect("consumed late refusal left the keeper locked");
         slot = manager.active.lock().await;
     } else if scenario == "missing_resume" {
         assert!(slot.as_ref().is_some_and(|p| p.control_uncertain));
@@ -379,9 +401,17 @@ async fn exercise(requested: &str, deployer: Option<&str>) -> (DeployStatus, Vec
         assert_eq!(saved["current"]["release"], status["brain_release"]);
         assert_eq!(saved["current"]["working_dir"], status["brain_release"]);
         let release = Path::new(saved["current"]["release"].as_str().unwrap());
-        assert_eq!(Path::new(saved["current"]["exe"].as_str().unwrap()),
-            release.join(if cfg!(windows) { "harness.exe" } else { "harness" }));
-        assert_eq!(saved["current"]["arguments"], format!(r#"serve --port 18899 --data-dir "data with space" --web-dist "{}" --no-open --lan-address "none""#, release.join("web").join("dist").display()));
+        assert_eq!(
+            Path::new(saved["current"]["exe"].as_str().unwrap()),
+            release.join(if cfg!(windows) { "harness.exe" } else { "harness" })
+        );
+        assert_eq!(
+            saved["current"]["arguments"],
+            format!(
+                r#"serve --port 18899 --data-dir "data with space" --web-dist "{}" --no-open --lan-address "none""#,
+                release.join("web").join("dist").display()
+            )
+        );
         assert_eq!(saved["previous"]["commit"], status["previous_brain_commit"]);
         assert_eq!(saved["previous"]["release"], status["previous_brain_release"]);
         assert_eq!(saved["process_id"], status["brain_pid"]);
@@ -411,16 +441,19 @@ async fn exercise(requested: &str, deployer: Option<&str>) -> (DeployStatus, Vec
         p.reap().await.unwrap();
     }
     drop(slot);
-    let rows = HostCommand::new(&node).args(["-e", r#"
+    let rows = HostCommand::new(&node)
+        .args([
+            "-e",
+            r#"
 const db = new (require('node:sqlite').DatabaseSync)(process.argv[1],{readOnly:true});
 console.log(JSON.stringify(db.prepare('SELECT value FROM proof ORDER BY rowid').all().map(r=>r.value)));db.close();
-"#]).arg(tmp.path().join("proof.sqlite")).output().unwrap();
+"#,
+        ])
+        .arg(tmp.path().join("proof.sqlite"))
+        .output()
+        .unwrap();
     assert!(rows.status.success(), "{:?}", rows.stderr);
-    (
-        terminal,
-        phases,
-        serde_json::from_slice(&rows.stdout).unwrap(),
-    )
+    (terminal, phases, serde_json::from_slice(&rows.stdout).unwrap())
 }
 
 #[tokio::test]
@@ -451,10 +484,7 @@ async fn hot_managed_pre_go_fault_reaps_candidate_before_old_writer_reattaches_o
 #[tokio::test]
 async fn hot_managed_post_go_exit_restarts_old_cold_without_replaying_the_manifest() {
     let (status, phases, writes) = exercise("post_go", Some("synthetic-deployer")).await;
-    assert!(
-        matches!(status, DeployStatus::RecoveryFailed { .. }),
-        "{status:?}: {phases:?}"
-    );
+    assert!(matches!(status, DeployStatus::RecoveryFailed { .. }), "{status:?}: {phases:?}");
     assert_eq!(
         phases,
         [
@@ -479,34 +509,15 @@ async fn hot_managed_fence_refusal_unparks_armed_original_writer_once() {
         matches!(status,DeployStatus::NotSwitched{ref reason} if reason.contains("native turn")),
         "{status:?}: {phases:?}"
     );
-    assert_eq!(
-        phases,
-        [
-            "old:boot",
-            "old:arm",
-            "new:prepared",
-            "old:fence",
-            "old:abort"
-        ]
-    );
+    assert_eq!(phases, ["old:boot", "old:arm", "new:prepared", "old:fence", "old:abort"]);
     assert!(writes.is_empty());
 }
 
 #[tokio::test]
 async fn hot_managed_validate_timeout_resumes_the_same_old_brain() {
     let (status, phases, writes) = exercise("validate_timeout", Some("synthetic-deployer")).await;
-    assert_eq!(
-        status,
-        DeployStatus::NotSwitched {
-            reason: "candidate validate deadline".into(),
-        }
-    );
-    assert_eq!(
-        phases,
-        [
-            "old:boot", "old:arm", "new:prepared", "old:fence", "new:validate", "old:abort",
-        ]
-    );
+    assert_eq!(status, DeployStatus::NotSwitched { reason: "candidate validate deadline".into() });
+    assert_eq!(phases, ["old:boot", "old:arm", "new:prepared", "old:fence", "new:validate", "old:abort",]);
     assert!(writes.is_empty());
 }
 
@@ -542,7 +553,6 @@ async fn hot_managed_keeper_records_both_model_and_external_switches() {
     }
 }
 
-
 #[tokio::test]
 async fn hot_managed_missing_or_late_fence_still_waits_for_abort() {
     for scenario in ["fence_timeout", "late_fence", "late_fence_error"] {
@@ -574,14 +584,26 @@ async fn hot_managed_late_acknowledgements_preserve_the_committed_writer() {
 #[tokio::test]
 async fn hot_managed_unresponsive_new_brain_after_go_rolls_back_to_the_old_release() {
     let (status, phases, writes) = exercise("go_deadlock", Some("synthetic-deployer")).await;
-    assert!(matches!(&status, DeployStatus::RolledBack { reason } if reason.contains("healthz")), "{status:?}: {phases:?}");
+    assert!(
+        matches!(&status, DeployStatus::RolledBack { reason } if reason.contains("healthz")),
+        "{status:?}: {phases:?}"
+    );
     // exercise() already asserts: the old release is serving again under a new pid, the deploy
     // state still names the old release, and the dead new brain is gone (its writer lock too,
     // or the cold old:boot below could not have taken the database).
     assert_eq!(
         phases,
-        ["old:boot", "old:arm", "new:prepared", "old:fence", "new:validate", "old:detach",
-         "new:attached", "new:go", "old:boot"]
+        [
+            "old:boot",
+            "old:arm",
+            "new:prepared",
+            "old:fence",
+            "new:validate",
+            "old:detach",
+            "new:attached",
+            "new:go",
+            "old:boot"
+        ]
     );
     assert_eq!(writes, ["new"]);
 }
@@ -602,8 +624,15 @@ async fn hot_supervisor_abandons_a_release_that_keeps_failing_for_the_previous_o
     let new = stage(tmp.path(), "new", &"b".repeat(40), &fixture_node());
     fs::write(tmp.path().join("scenario"), "crash_loop").unwrap();
     let book = Arc::new(StatusBook::default());
-    let manager = Manager::start(Launch::new("fixture", &[]).unwrap(), &old,
-        book.clone(), BridgeBroker::default(), ProcessBroker::default()).await.unwrap();
+    let manager = Manager::start(
+        Launch::new("fixture", &[]).unwrap(),
+        &old,
+        book.clone(),
+        BridgeBroker::default(),
+        ProcessBroker::default(),
+    )
+    .await
+    .unwrap();
     manager.supervise();
     // A healthy hot switch to "new" (it only crashes when cold-started), so "old" becomes previous.
     manager.queue(&new, None).await.unwrap();
@@ -611,17 +640,23 @@ async fn hot_supervisor_abandons_a_release_that_keeps_failing_for_the_previous_o
         while book.status(1) != Some(DeployStatus::Switched) {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-    }).await.expect("hot switch did not settle");
+    })
+    .await
+    .expect("hot switch did not settle");
     assert_eq!(manager.status()["previous_brain_commit"], "a".repeat(40));
     // The new brain dies; every cold restart of it crashes before serving.
     manager.active.lock().await.as_mut().unwrap().reap().await.unwrap();
     timeout(Duration::from_secs(45), async {
         loop {
             let status = manager.status();
-            if status["brain_pid"].is_u64() && status["brain_commit"] == "a".repeat(40).as_str() { break; }
+            if status["brain_pid"].is_u64() && status["brain_commit"] == "a".repeat(40).as_str() {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-    }).await.expect("previous release was not started after repeated failures");
+    })
+    .await
+    .expect("previous release was not started after repeated failures");
     let audit = fs::read_to_string(tmp.path().join("audit")).unwrap();
     let crashes = audit.lines().filter(|l| *l == "new:crash").count();
     assert_eq!(crashes, RESTARTS_PER_RELEASE as usize, "{audit}");

@@ -9,10 +9,7 @@ use std::{
 
 pub fn executable() -> Result<PathBuf> {
     if cfg!(windows) {
-        for product in [
-            "Microsoft/Edge/Application/msedge.exe",
-            "Google/Chrome/Application/chrome.exe",
-        ] {
+        for product in ["Microsoft/Edge/Application/msedge.exe", "Google/Chrome/Application/chrome.exe"] {
             for root in ["PROGRAMFILES(X86)", "PROGRAMFILES", "LOCALAPPDATA"] {
                 if let Some(root) = std::env::var_os(root) {
                     let p = PathBuf::from(root).join(product);
@@ -70,10 +67,7 @@ fn find_on_path(path: &std::ffi::OsStr) -> Option<PathBuf> {
         "chromium-browser",
     ];
     NAMES.iter().find_map(|name| {
-        std::env::split_paths(path)
-            .filter(|dir| dir.is_absolute())
-            .map(|dir| dir.join(name))
-            .find(|p| is_launcher(p))
+        std::env::split_paths(path).filter(|dir| dir.is_absolute()).map(|dir| dir.join(name)).find(|p| is_launcher(p))
     })
 }
 
@@ -94,15 +88,11 @@ impl LocalProcess {
         cmd.args(args(profile, headed))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(
-                std::fs::File::create(profile.join("browser-stderr.log"))
-                    .map_err(|e| e.to_string())?,
-            );
+            .stderr(std::fs::File::create(profile.join("browser-stderr.log")).map_err(|e| e.to_string())?);
         #[cfg(windows)]
         {
             let job = crate::JobObject::new().map_err(|e| e.to_string())?;
-            let child =
-                crate::windows_process::spawn_in_job(&mut cmd, &job).map_err(|e| e.to_string())?;
+            let child = crate::windows_process::spawn_in_job(&mut cmd, &job).map_err(|e| e.to_string())?;
             Ok(Self { child, job })
         }
         #[cfg(not(windows))]
@@ -144,16 +134,15 @@ impl LocalProcess {
     pub async fn endpoint(&mut self, profile: &Path) -> Result<String> {
         for _ in 0..120 {
             if !self.alive() {
-                let log =
-                    std::fs::read_to_string(profile.join("browser-stderr.log")).unwrap_or_default();
-                return Err(format!("Browser exited before DevToolsActivePort was written (profile may be in use): {}",log.chars().take(2000).collect::<String>()));
+                let log = std::fs::read_to_string(profile.join("browser-stderr.log")).unwrap_or_default();
+                return Err(format!(
+                    "Browser exited before DevToolsActivePort was written (profile may be in use): {}",
+                    log.chars().take(2000).collect::<String>()
+                ));
             }
             if let Ok(text) = std::fs::read_to_string(profile.join("DevToolsActivePort")) {
                 let mut lines = text.lines();
-                if let (Some(port), Some(path)) = (
-                    lines.next().and_then(|s| s.parse::<u16>().ok()),
-                    lines.next(),
-                ) {
+                if let (Some(port), Some(path)) = (lines.next().and_then(|s| s.parse::<u16>().ok()), lines.next()) {
                     if path.starts_with("/devtools/browser/") {
                         return Ok(format!("ws://127.0.0.1:{port}{path}"));
                     }
@@ -201,35 +190,17 @@ fn args(profile: &Path, headed: bool) -> Vec<String> {
 /// Only Local owns a child. Dropping a Keeper handle disconnects the brain, not Chromium.
 pub(super) enum Process {
     Local(LocalProcess),
-    Keeper {
-        keeper: Arc<dyn KeeperProcesses>,
-        id: String,
-        pid: u32,
-        endpoint: String,
-        stopped: bool,
-    },
+    Keeper { keeper: Arc<dyn KeeperProcesses>, id: String, pid: u32, endpoint: String, stopped: bool },
 }
 impl Process {
     fn from_status(keeper: Arc<dyn KeeperProcesses>, id: String, s: ProcessStatus) -> Result<Self> {
         if !s.running {
             return Err("keeper browser process is not running".into());
         }
-        let endpoint = s
-            .endpoint
-            .ok_or("keeper browser has no DevTools endpoint")?;
-        Ok(Self::Keeper {
-            keeper,
-            id,
-            pid: s.pid,
-            endpoint,
-            stopped: false,
-        })
+        let endpoint = s.endpoint.ok_or("keeper browser has no DevTools endpoint")?;
+        Ok(Self::Keeper { keeper, id, pid: s.pid, endpoint, stopped: false })
     }
-    pub fn spawn(
-        profile: &Path,
-        headed: bool,
-        keeper: Option<Arc<dyn KeeperProcesses>>,
-    ) -> Result<Self> {
+    pub fn spawn(profile: &Path, headed: bool, keeper: Option<Arc<dyn KeeperProcesses>>) -> Result<Self> {
         let Some(keeper) = keeper else {
             return LocalProcess::spawn(profile, headed).map(Self::Local);
         };
@@ -242,9 +213,7 @@ impl Process {
                 args: args(profile, headed),
                 cwd: None,
                 env: vec![],
-                output: ProcessOutput::Browser {
-                    profile: profile.to_owned(),
-                },
+                output: ProcessOutput::Browser { profile: profile.to_owned() },
                 windows_raw_arg: None,
             })
             .map_err(|e| e.to_string())?;
@@ -281,20 +250,13 @@ impl Process {
     pub fn exited(&mut self) -> bool {
         match self {
             Self::Local(p) => !p.alive(),
-            Self::Keeper { keeper, id, .. } => {
-                keeper.status(id).is_ok_and(|s| !s.running) && keeper.forget(id).is_ok()
-            }
+            Self::Keeper { keeper, id, .. } => keeper.status(id).is_ok_and(|s| !s.running) && keeper.forget(id).is_ok(),
         }
     }
     pub fn terminate(&mut self) -> bool {
         match self {
             Self::Local(p) => p.terminate(),
-            Self::Keeper {
-                keeper,
-                id,
-                stopped,
-                ..
-            } => {
+            Self::Keeper { keeper, id, stopped, .. } => {
                 if *stopped {
                     return true;
                 }

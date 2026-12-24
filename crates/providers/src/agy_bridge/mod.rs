@@ -14,10 +14,10 @@ mod config;
 mod process;
 mod protocol;
 
+use bridge::AgySessionState;
 pub use bridge::*;
+use config::user_home_dir;
 pub use config::*;
 pub use process::*;
-pub use protocol::*;
-use config::user_home_dir;
-use bridge::AgySessionState;
 use protocol::is_rate_limit_text;
+pub use protocol::*;

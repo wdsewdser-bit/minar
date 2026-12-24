@@ -18,9 +18,18 @@ pub fn test(options: TokenStream, input: TokenStream) -> TokenStream {
         if let Expr::Lit(value) = &option.value {
             match (option.path.get_ident().map(ToString::to_string).as_deref(), &value.lit) {
                 (Some("flavor"), Lit::Str(v)) if v.value() == "current_thread" => continue,
-                (Some("flavor"), Lit::Str(v)) if v.value() == "multi_thread" => { multi = true; continue; }
-                (Some("worker_threads"), Lit::Int(v)) => { workers = Some(v.clone()); continue; }
-                (Some("start_paused"), Lit::Bool(v)) => { paused = v.value; continue; }
+                (Some("flavor"), Lit::Str(v)) if v.value() == "multi_thread" => {
+                    multi = true;
+                    continue;
+                }
+                (Some("worker_threads"), Lit::Int(v)) => {
+                    workers = Some(v.clone());
+                    continue;
+                }
+                (Some("start_paused"), Lit::Bool(v)) => {
+                    paused = v.value;
+                    continue;
+                }
                 _ => {}
             }
         }
@@ -40,5 +49,6 @@ pub fn test(options: TokenStream, input: TokenStream) -> TokenStream {
                 #multi, #workers, #paused, async #block
             )
         }
-    }.into()
+    }
+    .into()
 }

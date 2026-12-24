@@ -8,9 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harness_store::{AppendEventRequest, IdempotentCommand, Store};
 use harness_types::events::{JobNotificationPayload, PersistentEvent};
-use harness_types::{
-    BlobRef, CallId, CommandId, DeviceId, EventId, JobId, SessionId, StreamId,
-};
+use harness_types::{BlobRef, CallId, CommandId, DeviceId, EventId, JobId, SessionId, StreamId};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -58,12 +56,16 @@ struct Execution {
 
 pub struct SteerProtection(JobExecution);
 impl Drop for SteerProtection {
-    fn drop(&mut self) { self.0.0.lock().unwrap().protection -= 1; }
+    fn drop(&mut self) {
+        self.0 .0.lock().unwrap().protection -= 1;
+    }
 }
 
 pub struct ForegroundSlot(JobExecution);
 impl Drop for ForegroundSlot {
-    fn drop(&mut self) { self.0.0.lock().unwrap().slot.take(); }
+    fn drop(&mut self) {
+        self.0 .0.lock().unwrap().slot.take();
+    }
 }
 
 impl JobExecution {
@@ -79,15 +81,21 @@ impl JobExecution {
 
     pub fn hold_slot(&self, slot: tokio::sync::OwnedMutexGuard<()>) -> ForegroundSlot {
         let mut state = self.0.lock().unwrap();
-        if !state.promoted { state.slot = Some(slot); }
+        if !state.promoted {
+            state.slot = Some(slot);
+        }
         ForegroundSlot(self.clone())
     }
     pub fn protect_from_steer(&self) -> SteerProtection {
         self.0.lock().unwrap().protection += 1;
         SteerProtection(self.clone())
     }
-    pub fn block_steer(&self) { self.0.lock().unwrap().steer_blocked = true; }
-    pub fn was_steered(&self) -> bool { self.0.lock().unwrap().steered }
+    pub fn block_steer(&self) {
+        self.0.lock().unwrap().steer_blocked = true;
+    }
+    pub fn was_steered(&self) -> bool {
+        self.0.lock().unwrap().steered
+    }
 }
 
 #[derive(Default)]
@@ -102,7 +110,7 @@ pub struct JobExecutionGuard(JobExecution);
 
 impl Drop for JobExecutionGuard {
     fn drop(&mut self) {
-        self.0.0.lock().unwrap().phase = ExecutionPhase::Finished;
+        self.0 .0.lock().unwrap().phase = ExecutionPhase::Finished;
     }
 }
 
@@ -139,9 +147,7 @@ impl Default for CancelToken {
 
 impl std::fmt::Debug for CancelToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CancelToken")
-            .field("cancelled", &self.is_cancelled())
-            .finish()
+        f.debug_struct("CancelToken").field("cancelled", &self.is_cancelled()).finish()
     }
 }
 
@@ -298,10 +304,7 @@ impl JobState {
     }
 
     pub const fn is_terminal(self) -> bool {
-        matches!(
-            self,
-            Self::Succeeded | Self::Failed | Self::Cancelled | Self::TimedOut | Self::Uncertain
-        )
+        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled | Self::TimedOut | Self::Uncertain)
     }
 }
 
@@ -332,7 +335,11 @@ const ACTIVE_BRIDGE_SESSION_LIMIT: usize = 32;
 const ACTIVE_BRIDGE_WORKSPACE_LIMIT: usize = 128;
 
 #[derive(PartialEq)]
-enum RunCodeOwner { Worker, Frozen, Watchdog }
+enum RunCodeOwner {
+    Worker,
+    Frozen,
+    Watchdog,
+}
 
 struct JobEntry {
     record: JobRecord,
@@ -366,7 +373,9 @@ impl Drop for KeeperWaitRegistration {
     fn drop(&mut self) {
         let removed = self.0.keeper_waits.lock().unwrap().remove(&self.1);
         // A completion notice may have been deferred while this wait was active.
-        if removed.is_some() { self.0.wake_notifications(); }
+        if removed.is_some() {
+            self.0.wake_notifications();
+        }
     }
 }
 
@@ -420,7 +429,9 @@ impl JobRegistry {
     }
 
     /// 挂接服务级热部署排空信号（只能设置一次，重复调用忽略）。
-    pub fn attach_hot_drain(&self, signal: HotDrainSignal) { let _ = self.hot_drain.set(signal); }
+    pub fn attach_hot_drain(&self, signal: HotDrainSignal) {
+        let _ = self.hot_drain.set(signal);
+    }
 
     /// 热部署排空开始后返回；未挂接信号则永不返回。已在排空时立即返回。
     pub async fn hot_drain_started(&self) {
@@ -429,7 +440,9 @@ impl JobRegistry {
             let notified = signal.started.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if signal.flag.load(Ordering::Acquire) { return; }
+            if signal.flag.load(Ordering::Acquire) {
+                return;
+            }
             notified.await;
         }
     }
@@ -439,12 +452,20 @@ impl JobRegistry {
     }
 
     pub fn background_owner(&self) -> Option<crate::BackgroundOwner> {
-        if !cfg!(any(windows, target_os = "linux")) { return None; }
+        if !cfg!(any(windows, target_os = "linux")) {
+            return None;
+        }
         let (policy, breakaway) = *self.background_policy.lock().unwrap();
         Some(crate::BackgroundOwner {
             // The keeper and brain can have different working directories.
             root: std::path::absolute(self.store.as_ref()?.root_dir()).ok()?,
-            session: self.session_ctx.lock().unwrap().as_ref().map(|ctx| ctx.session_id.to_string()).unwrap_or_default(),
+            session: self
+                .session_ctx
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|ctx| ctx.session_id.to_string())
+                .unwrap_or_default(),
             policy,
             breakaway,
         })
@@ -453,11 +474,18 @@ impl JobRegistry {
     pub fn set_keeper_daemons(&self, source: crate::daemon::KeeperDaemonJobs) {
         assert!(self.keeper_daemons.set(source).is_ok(), "keeper daemons configured twice");
     }
-    pub fn supports_keeper_jobs(&self) -> bool { self.keeper_daemons.get().is_some() }
+    pub fn supports_keeper_jobs(&self) -> bool {
+        self.keeper_daemons.get().is_some()
+    }
     pub fn keeper_daemon(&self, id: &str) -> Option<DaemonChanges> {
         self.keeper_daemons.get()?.subscribe(id)
     }
-    pub fn track_keeper_wait(&self, call: &CallId, wait: KeeperJobWait, changes: &DaemonChanges) -> KeeperWaitRegistration {
+    pub fn track_keeper_wait(
+        &self,
+        call: &CallId,
+        wait: KeeperJobWait,
+        changes: &DaemonChanges,
+    ) -> KeeperWaitRegistration {
         self.keeper_waits.lock().unwrap().insert(call.clone(), (wait, Some(changes.clone())));
         KeeperWaitRegistration(self.clone(), call.clone())
     }
@@ -498,10 +526,7 @@ impl JobRegistry {
     /// 绑定会话上下文以启用 job.changed 事件落盘 / Attach session context for persistent job.changed events.
     pub fn attach_session(&self, session_id: SessionId, device_id: Option<DeviceId>) {
         let mut ctx = self.session_ctx.lock().unwrap_or_else(|e| e.into_inner());
-        *ctx = Some(JobSessionContext {
-            session_id,
-            device_id,
-        });
+        *ctx = Some(JobSessionContext { session_id, device_id });
     }
 
     /// 注册一个后台作业并分配唯一 JobId（完成时写入 job_notification 并唤醒会话）。
@@ -526,7 +551,7 @@ impl JobRegistry {
         call_id: Option<&CallId>,
     ) -> Option<JobId> {
         let seq = JOB_SEQ.fetch_add(1, Ordering::Relaxed);
-        let job_id = JobId::new(crate::journal::persistent_id(&format!("job-{}",kind.as_str()),seq));
+        let job_id = JobId::new(crate::journal::persistent_id(&format!("job-{}", kind.as_str()), seq));
         let now_ms = now_unix_ms();
         let record = JobRecord {
             job_id: job_id.clone(),
@@ -564,7 +589,7 @@ impl JobRegistry {
                     call_id: call_id.cloned(),
                     settled: false,
                     keeper_bash: None,
-                run_code_owner: RunCodeOwner::Worker,
+                    run_code_owner: RunCodeOwner::Worker,
                 },
             );
         }
@@ -600,7 +625,12 @@ impl JobRegistry {
     }
 
     pub fn admit_bridge_call(
-        &self, kind: JobKind, summary: String, cancel: CancelToken, run: &str, call: &CallId,
+        &self,
+        kind: JobKind,
+        summary: String,
+        cancel: CancelToken,
+        run: &str,
+        call: &CallId,
     ) -> Option<JobId> {
         self.register_job_with_mode(kind, summary, cancel, false, Some(run), Some(call))
     }
@@ -619,10 +649,18 @@ impl JobRegistry {
 
     pub fn promote_with_reason(&self, id: &JobId, reason: &str) -> Result<bool, harness_store::StoreError> {
         let mut jobs = self.jobs.lock().unwrap();
-        let Some(entry) = jobs.get_mut(id.as_str()) else { return Ok(false); };
-        if entry.background { return Ok(true); }
-        let Some(run) = entry.origin_run.as_ref() else { return Ok(false); };
-        if entry.record.state.is_terminal() || entry.cancel.is_cancelled() { return Ok(false); }
+        let Some(entry) = jobs.get_mut(id.as_str()) else {
+            return Ok(false);
+        };
+        if entry.background {
+            return Ok(true);
+        }
+        let Some(run) = entry.origin_run.as_ref() else {
+            return Ok(false);
+        };
+        if entry.record.state.is_terminal() || entry.cancel.is_cancelled() {
+            return Ok(false);
+        }
         let execution = entry.cancel.execution.clone();
         let mut execution = execution.as_ref().map(|e| e.0.lock().unwrap());
         if matches!(reason, "user_steer" | "hot_update")
@@ -643,8 +681,12 @@ impl JobRegistry {
         }
         // The user-steer / hot-update safety check shares a lock with nested permission and
         // file-transaction admission until ownership is durable.
-        if !matches!(reason, "user_steer" | "hot_update") { execution = None; }
-        let (Some(store), Some(ctx)) = (&self.store, self.session_ctx.lock().unwrap().clone()) else { return Ok(false); };
+        if !matches!(reason, "user_steer" | "hot_update") {
+            execution = None;
+        }
+        let (Some(store), Some(ctx)) = (&self.store, self.session_ctx.lock().unwrap().clone()) else {
+            return Ok(false);
+        };
         {
             let sid = ctx.session_id.to_string();
             let run = run.clone();
@@ -661,10 +703,14 @@ impl JobRegistry {
                     (r.job_id.as_str(), sid, run, r.kind.as_str(), json!({"bridge_background":true,"command":r.command,"detach_reason":reason,"call_id":call}).to_string(), r.created_at_ms, now_unix_ms(), ACTIVE_BRIDGE_WORKSPACE_LIMIT))?;
                 Ok(inserted != 0)
             })?;
-            if !persisted { return Ok(false); }
+            if !persisted {
+                return Ok(false);
+            }
         }
         if reason == "user_steer" {
-            if let Some(execution) = execution.as_mut() { execution.steered = true; }
+            if let Some(execution) = execution.as_mut() {
+                execution.steered = true;
+            }
         }
         drop(execution);
         if let Some(execution) = &entry.cancel.execution {
@@ -703,18 +749,11 @@ impl JobRegistry {
             .values()
             .filter(|e| {
                 let durable = (e.background && e.origin_run.is_some())
-                    || e.cancel
-                        .parent_execution
-                        .as_ref()
-                        .is_some_and(|parent| parent.0.lock().unwrap().promoted);
+                    || e.cancel.parent_execution.as_ref().is_some_and(|parent| parent.0.lock().unwrap().promoted);
                 !e.settled && (!durable || e.cancel.is_cancelled())
             })
             .map(|e| {
-                let suffix = if e.cancel.is_cancelled() {
-                    "cancelling"
-                } else {
-                    "foreground/non-durable"
-                };
+                let suffix = if e.cancel.is_cancelled() { "cancelling" } else { "foreground/non-durable" };
                 format!("{} ({suffix})", e.record.job_id.as_str())
             })
             .collect();
@@ -724,15 +763,8 @@ impl JobRegistry {
         blocking.sort();
         let total = blocking.len();
         blocking.truncate(3);
-        let more = if total > 3 {
-            format!(" (+{} more)", total - 3)
-        } else {
-            String::new()
-        };
-        Some(format!(
-            "unsettled job(s) still active: {}{more}",
-            blocking.join(", ")
-        ))
+        let more = if total > 3 { format!(" (+{} more)", total - 3) } else { String::new() };
+        Some(format!("unsettled job(s) still active: {}{more}", blocking.join(", ")))
     }
 
     pub fn is_bridge_background(&self, id: &JobId) -> bool {
@@ -740,11 +772,18 @@ impl JobRegistry {
     }
 
     pub fn bridge_jobs_after(&self, runs: Option<&std::collections::HashSet<String>>) -> Vec<JobId> {
-        self.jobs.lock().unwrap().values().filter(|entry| entry.background && !entry.settled
-            && entry.origin_run.as_ref().is_some_and(|run| runs.is_none_or(|set| set.contains(run))))
-            .map(|entry| entry.record.job_id.clone()).collect()
+        self.jobs
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|entry| {
+                entry.background
+                    && !entry.settled
+                    && entry.origin_run.as_ref().is_some_and(|run| runs.is_none_or(|set| set.contains(run)))
+            })
+            .map(|entry| entry.record.job_id.clone())
+            .collect()
     }
-
 
     pub fn finish_job_with_result(
         &self,
@@ -774,32 +813,50 @@ impl JobRegistry {
         let mut publish_terminal = true;
         let notify = if background && snapshot.state.is_terminal() {
             if let Some(run) = origin_run.as_deref() {
-                let result_ref = self.store.as_ref().zip(result.as_deref()).and_then(|(store, output)| {
-                    store.put_blob(output.as_bytes(), "text/plain; charset=utf-8").ok()
-                });
+                let result_ref =
+                    self.store.as_ref().zip(result.as_deref()).and_then(|(store, output)| {
+                        store.put_blob(output.as_bytes(), "text/plain; charset=utf-8").ok()
+                    });
                 if let Some(blob) = &result_ref {
                     output_refs.retain(|r| r.blake3 != blob.blake3);
-                    output_refs.insert(0,blob.clone());
+                    output_refs.insert(0, blob.clone());
                 }
                 if let Some(entry) = self.jobs.lock().unwrap().get_mut(job_id.as_str()) {
                     entry.result_ref = result_ref;
                     if entry.result_ref.is_none() {
                         entry.result = result.as_ref().map(|output| {
-                            if output.len() <= 2048 { output.clone() }
-                            else { format!("{}… [output truncated: blob unavailable]", &output[..output.floor_char_boundary(2048)]) }
+                            if output.len() <= 2048 {
+                                output.clone()
+                            } else {
+                                format!(
+                                    "{}… [output truncated: blob unavailable]",
+                                    &output[..output.floor_char_boundary(2048)]
+                                )
+                            }
                         });
                     }
                 }
-                let (persisted, notify) = self.finish_bridge_job(&snapshot, run, &output_refs, result.as_deref(), applied_file_changes);
+                let (persisted, notify) =
+                    self.finish_bridge_job(&snapshot, run, &output_refs, result.as_deref(), applied_file_changes);
                 publish_terminal = persisted;
                 notify
             } else {
                 self.enqueue_completion_notification(&snapshot, &output_refs, error.as_ref())
             }
-        } else { false };
+        } else {
+            false
+        };
         if publish_terminal {
             let call = self.jobs.lock().unwrap().get(job_id.as_str()).and_then(|entry| entry.call_id.clone());
-            self.emit_job_changed_inner(&snapshot, output_refs, error, origin_run.as_deref(), background && origin_run.is_some(), result.as_deref(), call.as_ref());
+            self.emit_job_changed_inner(
+                &snapshot,
+                output_refs,
+                error,
+                origin_run.as_deref(),
+                background && origin_run.is_some(),
+                result.as_deref(),
+                call.as_ref(),
+            );
         }
         {
             let mut jobs = self.jobs.lock().unwrap();
@@ -842,11 +899,15 @@ impl JobRegistry {
         let (record, reference, fallback) = {
             let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
             let entry = jobs.get(job_id.as_str())?;
-            if entry.settled { self.touch_terminal(job_id); }
-            (entry.record.clone(),entry.result_ref.clone(),entry.result.clone())
+            if entry.settled {
+                self.touch_terminal(job_id);
+            }
+            (entry.record.clone(), entry.result_ref.clone(), entry.result.clone())
         };
-        let output = reference.and_then(|r| self.store.as_ref()?.get_blob(&r.blake3).ok().flatten())
-            .map(|b| String::from_utf8_lossy(&b).into_owned()).or(fallback);
+        let output = reference
+            .and_then(|r| self.store.as_ref()?.get_blob(&r.blake3).ok().flatten())
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .or(fallback);
         Some((record, output))
     }
 
@@ -858,7 +919,9 @@ impl JobRegistry {
     pub fn get(&self, job_id: &JobId) -> Option<JobRecord> {
         let map = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let entry = map.get(job_id.as_str())?;
-        if entry.settled { self.touch_terminal(job_id); }
+        if entry.settled {
+            self.touch_terminal(job_id);
+        }
         Some(entry.record.clone())
     }
 
@@ -887,45 +950,41 @@ impl JobRegistry {
         true
     }
 
-
-
-
     pub fn wake_notifications(&self) {
-        if let Some(wake) = &*self.wake_notify.lock().unwrap() { wake.notify_one(); }
+        if let Some(wake) = &*self.wake_notify.lock().unwrap() {
+            wake.notify_one();
+        }
     }
 
     /// 取消全部尚未进入终态的作业 / Cancel all active non-terminal jobs.
     pub fn cancel_all(&self) {
         let tokens: Vec<CancelToken> = {
             let map = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-            map.values()
-                .filter(|e| !e.record.state.is_terminal())
-                .map(|e| e.cancel.clone())
-                .collect()
+            map.values().filter(|e| !e.record.state.is_terminal()).map(|e| e.cancel.clone()).collect()
         };
         for t in tokens {
             t.cancel();
         }
     }
 
-    fn emit_job_changed(
+    fn emit_job_changed(&self, record: &JobRecord, output_refs: Vec<BlobRef>, error: Option<Value>) {
+        self.emit_job_changed_inner(record, output_refs, error, None, false, None, None);
+    }
+
+    fn emit_job_changed_inner(
         &self,
         record: &JobRecord,
         output_refs: Vec<BlobRef>,
         error: Option<Value>,
+        origin_run: Option<&str>,
+        detached: bool,
+        output: Option<&str>,
+        call_id: Option<&CallId>,
     ) {
-        self.emit_job_changed_inner(record, output_refs, error, None, false, None, None);
-    }
-
-    fn emit_job_changed_inner(&self, record: &JobRecord, output_refs: Vec<BlobRef>, error: Option<Value>, origin_run: Option<&str>, detached: bool, output: Option<&str>, call_id: Option<&CallId>) {
         let Some(store) = &self.store else {
             return;
         };
-        let ctx = self
-            .session_ctx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let ctx = self.session_ctx.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let Some(ctx) = ctx else {
             return;
         };
@@ -952,10 +1011,7 @@ impl JobRegistry {
             error,
         };
         let mut payload_json = match serde_json::to_value(&ev) {
-            Ok(mut v) => v
-                .as_object_mut()
-                .and_then(|obj| obj.remove("data"))
-                .unwrap_or(Value::Null),
+            Ok(mut v) => v.as_object_mut().and_then(|obj| obj.remove("data")).unwrap_or(Value::Null),
             Err(_) => json!({
                 "job_id": record.job_id,
                 "kind": record.kind.as_str(),
@@ -969,20 +1025,28 @@ impl JobRegistry {
             payload_json["command_summary"] = json!(record.command);
             payload_json["started_at_ms"] = json!(record.created_at_ms);
             payload_json["exit_code"] = json!(record.exit_code);
-            if detached { payload_json["output_summary"] = json!(output.map(|text|text.chars().take(600).collect::<String>())); }
+            if detached {
+                payload_json["output_summary"] = json!(output.map(|text| text.chars().take(600).collect::<String>()));
+            }
         }
         let (params_hash, _) = compute_blake3(payload_json.to_string().as_bytes());
         let _ = store.append_event_idempotent(
             IdempotentCommand {
                 device_id,
-                command_id: CommandId::new(crate::journal::persistent_id(&format!("cmd-job-{}-{seq}", record.job_id.as_str()),seq)),
+                command_id: CommandId::new(crate::journal::persistent_id(
+                    &format!("cmd-job-{}-{seq}", record.job_id.as_str()),
+                    seq,
+                )),
                 method: "job.changed".to_owned(),
                 params_hash,
                 expected_seq: None,
                 created_at_ms: now_ms,
             },
             AppendEventRequest {
-                event_id: EventId::new(crate::journal::persistent_id(&format!("ev-job-{}-{seq}", record.job_id.as_str()),seq)),
+                event_id: EventId::new(crate::journal::persistent_id(
+                    &format!("ev-job-{}-{seq}", record.job_id.as_str()),
+                    seq,
+                )),
                 stream_id: StreamId::new(ctx.session_id.as_str()),
                 event_type: "job.changed".to_owned(),
                 event_version: 1,
@@ -995,8 +1059,17 @@ impl JobRegistry {
     }
 
     // Returns (terminal result committed, pending notification inserted).
-    fn finish_bridge_job(&self, record: &JobRecord, run: &str, refs: &[BlobRef], output: Option<&str>, changes: usize) -> (bool, bool) {
-        let (Some(store), Some(ctx)) = (&self.store, self.session_ctx.lock().unwrap().clone()) else { return (false, false); };
+    fn finish_bridge_job(
+        &self,
+        record: &JobRecord,
+        run: &str,
+        refs: &[BlobRef],
+        output: Option<&str>,
+        changes: usize,
+    ) -> (bool, bool) {
+        let (Some(store), Some(ctx)) = (&self.store, self.session_ctx.lock().unwrap().clone()) else {
+            return (false, false);
+        };
         let summary: String = output.unwrap_or_default().chars().take(600).collect();
         let payload = json!({"version":1,"job_id":record.job_id,"job_kind":record.kind.as_str(),"status":record.state.as_str(),
             "command":record.command,"exit_code":record.exit_code,"summary":summary,"output_refs":refs,
@@ -1026,31 +1099,22 @@ impl JobRegistry {
         output_refs: &[BlobRef],
         error: Option<&Value>,
     ) -> bool {
-        let Some(store) = &self.store else { return false; };
-        let ctx = self
-            .session_ctx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let Some(store) = &self.store else {
+            return false;
+        };
+        let ctx = self.session_ctx.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let Some(ctx) = ctx else {
             return false;
         };
         let notif_id = format!("notif-job-{}", record.job_id.as_str());
         let kind = format!("job.{}", record.kind.as_str());
-        let err_str = error.map(|v| {
-            v.as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| v.to_string())
-        });
+        let err_str = error.map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string()));
         let summary = format!(
             "后台作业 {} ({}) 已结束，状态：{}{}。",
             record.job_id.as_str(),
             record.kind.as_str(),
             record.state.as_str(),
-            record
-                .exit_code
-                .map(|c| format!("，退出码 {c}"))
-                .unwrap_or_default()
+            record.exit_code.map(|c| format!("，退出码 {c}")).unwrap_or_default()
         );
         let payload = JobNotificationPayload {
             version: 1,
@@ -1063,11 +1127,7 @@ impl JobRegistry {
             error: err_str,
             daemon_id: None,
             port: None,
-            output_refs: if output_refs.is_empty() {
-                None
-            } else {
-                Some(output_refs.to_vec())
-            },
+            output_refs: if output_refs.is_empty() { None } else { Some(output_refs.to_vec()) },
         };
         let mut payload = json!(payload);
         payload["origin_started_at_ms"] = json!(record.created_at_ms);
@@ -1108,8 +1168,8 @@ fn durable_job_releases_large_text_but_wait_can_reload_it() {
     let slot = Arc::new(tokio::sync::Mutex::new(()));
     let _foreground = execution.hold_slot(slot.clone().try_lock_owned().unwrap());
     let token = CancelToken::new().with_job_execution(execution);
-    let outer = registry.register_bridge_job(JobKind::RunCode,"script".into(),token.clone(),"test");
-    let inner = registry.register_foreground_job(JobKind::Exec,"nested",token.nested());
+    let outer = registry.register_bridge_job(JobKind::RunCode, "script".into(), token.clone(), "test");
+    let inner = registry.register_foreground_job(JobKind::Exec, "nested", token.nested());
     assert!(registry.blocks_handoff() && slot.try_lock().is_err());
     assert!(registry.handoff_block_reason().unwrap().contains(outer.as_str()));
     assert!(registry.promote(&outer).unwrap());
@@ -1122,17 +1182,17 @@ fn durable_job_releases_large_text_but_wait_can_reload_it() {
     registry.finish_job(&outer, JobState::Cancelled, None, vec![], None);
     assert!(!registry.blocks_handoff());
     assert!(registry.handoff_block_reason().is_none());
-    let id = registry.register_bridge_job(JobKind::RunCode,"large output".into(),CancelToken::new(),"test");
+    let id = registry.register_bridge_job(JobKind::RunCode, "large output".into(), CancelToken::new(), "test");
     assert!(registry.promote(&id).unwrap());
     let output = "中".repeat(60_000);
-    registry.finish_job_with_result(&id,JobState::Succeeded,None,vec![],None,Some(output.clone()),0);
+    registry.finish_job_with_result(&id, JobState::Succeeded, None, vec![], None, Some(output.clone()), 0);
     {
         let entries = registry.jobs.lock().unwrap();
         let entry = &entries[id.as_str()];
         assert!(entry.result.is_none());
         assert!(entry.result_ref.is_some());
     }
-    assert_eq!(registry.result(&id).unwrap().1.as_deref(),Some(output.as_str()));
+    assert_eq!(registry.result(&id).unwrap().1.as_deref(), Some(output.as_str()));
 
     // A hard deadline can win even while the worker has not yet reported a
     // terminal result (for example while a child process tree is cleaning up).
@@ -1194,8 +1254,5 @@ fn terminal_lru_evicts_all_finished_jobs_while_preserving_running_and_mru() {
 }
 
 pub(crate) fn now_unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }

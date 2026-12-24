@@ -15,14 +15,16 @@ pub fn read_new_thinking_from_transcript(
     collect_thinking(&mut IncrementalTranscriptReader::new(), brain_dir, conv_id, seen_steps)
 }
 
-fn collect_thinking(reader: &mut IncrementalTranscriptReader, brain_dir: &Path, conv_id: &str, seen_steps: &mut HashSet<u64>) -> Vec<String> {
+fn collect_thinking(
+    reader: &mut IncrementalTranscriptReader,
+    brain_dir: &Path,
+    conv_id: &str,
+    seen_steps: &mut HashSet<u64>,
+) -> Vec<String> {
     reader.refresh(brain_dir, conv_id);
     let mut out = Vec::new();
     for v in reader.steps.drain(..) {
-        let step_idx = v
-            .get("step_index")
-            .and_then(Value::as_u64)
-            .unwrap_or(u64::MAX);
+        let step_idx = v.get("step_index").and_then(Value::as_u64).unwrap_or(u64::MAX);
         if step_idx != u64::MAX && seen_steps.contains(&step_idx) {
             continue;
         }
@@ -40,18 +42,9 @@ fn collect_thinking(reader: &mut IncrementalTranscriptReader, brain_dir: &Path, 
 /// 将 `call_mcp_tool`（或直接内置名）还原为 harness 工具名与参数。
 pub fn restore_mcp_tool_call(raw_name: &str, params: &Value) -> (String, Value) {
     if raw_name == "call_mcp_tool" {
-        let server = params
-            .get("ServerName")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let tool = params
-            .get("ToolName")
-            .and_then(Value::as_str)
-            .unwrap_or("call_mcp_tool");
-        let args = params
-            .get("Arguments")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
+        let server = params.get("ServerName").and_then(Value::as_str).unwrap_or("");
+        let tool = params.get("ToolName").and_then(Value::as_str).unwrap_or("call_mcp_tool");
+        let args = params.get("Arguments").cloned().unwrap_or_else(|| json!({}));
         if server == HARNESS_MCP_SERVER_NAME || server.is_empty() {
             (harness_tools::mcp::restore_legacy_anode_tool_name(tool), args)
         } else {
@@ -129,11 +122,7 @@ pub struct AgyStreamParser {
 }
 
 impl AgyStreamParser {
-    pub fn new(
-        model_id: impl Into<String>,
-        agy_version: impl Into<String>,
-        brain_dir: Option<PathBuf>,
-    ) -> Self {
+    pub fn new(model_id: impl Into<String>, agy_version: impl Into<String>, brain_dir: Option<PathBuf>) -> Self {
         Self {
             model_id: model_id.into(),
             agy_version: agy_version.into(),
@@ -171,7 +160,7 @@ impl AgyStreamParser {
             .filter(|s| !s.is_empty())
     }
 
-    pub fn poll_thinking(&mut self) -> Vec<Result<BackendEvent,ProviderError>> {
+    pub fn poll_thinking(&mut self) -> Vec<Result<BackendEvent, ProviderError>> {
         match (self.thinking_reader.as_mut(), self.brain_dir.as_deref(), self.conversation_id.as_deref()) {
             (Some(reader), Some(root), Some(cid)) => collect_thinking(reader, root, cid, &mut self.seen_thinking_steps)
                 .into_iter()
@@ -185,7 +174,9 @@ impl AgyStreamParser {
     /// the 250ms AGY thinking poll never stalls async worker threads.
     pub(crate) fn spawn_thinking_poll(
         &mut self,
-    ) -> Option<tokio::task::JoinHandle<(IncrementalTranscriptReader, HashSet<u64>, Vec<Result<BackendEvent, ProviderError>>)>> {
+    ) -> Option<
+        tokio::task::JoinHandle<(IncrementalTranscriptReader, HashSet<u64>, Vec<Result<BackendEvent, ProviderError>>)>,
+    > {
         let root = self.brain_dir.clone()?;
         let cid = self.conversation_id.clone()?;
         let mut reader = self.thinking_reader.take()?;
@@ -199,11 +190,7 @@ impl AgyStreamParser {
         }))
     }
 
-    pub(crate) fn restore_thinking_poll(
-        &mut self,
-        reader: IncrementalTranscriptReader,
-        seen: HashSet<u64>,
-    ) {
+    pub(crate) fn restore_thinking_poll(&mut self, reader: IncrementalTranscriptReader, seen: HashSet<u64>) {
         self.thinking_reader = Some(reader);
         self.seen_thinking_steps.extend(seen);
     }
@@ -250,9 +237,7 @@ impl AgyStreamParser {
         }
         if !self.emitted_conv_checkpoint {
             self.emitted_conv_checkpoint = true;
-            out.push(Ok(BackendEvent::CheckpointCaptured {
-                backend_checkpoint_ref: c.to_owned(),
-            }));
+            out.push(Ok(BackendEvent::CheckpointCaptured { backend_checkpoint_ref: c.to_owned() }));
         }
     }
 
@@ -276,12 +261,7 @@ impl AgyStreamParser {
         }
     }
 
-    fn emit_reasoning_step(
-        &mut self,
-        step_index: u64,
-        text: &str,
-        out: &mut Vec<Result<BackendEvent, ProviderError>>,
-    ) {
+    fn emit_reasoning_step(&mut self, step_index: u64, text: &str, out: &mut Vec<Result<BackendEvent, ProviderError>>) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return;
@@ -289,23 +269,15 @@ impl AgyStreamParser {
         if step_index != u64::MAX && !self.seen_thinking_steps.insert(step_index) {
             return;
         }
-        out.push(Ok(BackendEvent::Model(ModelEvent::ReasoningDelta {
-            text: trimmed.to_owned(),
-        })));
+        out.push(Ok(BackendEvent::Model(ModelEvent::ReasoningDelta { text: trimmed.to_owned() })));
     }
 
-    fn emit_text_delta(
-        &mut self,
-        text: &str,
-        out: &mut Vec<Result<BackendEvent, ProviderError>>,
-    ) {
+    fn emit_text_delta(&mut self, text: &str, out: &mut Vec<Result<BackendEvent, ProviderError>>) {
         if text.is_empty() {
             return;
         }
         self.emitted_text_any = true;
-        out.push(Ok(BackendEvent::Model(ModelEvent::TextDelta {
-            text: text.to_owned(),
-        })));
+        out.push(Ok(BackendEvent::Model(ModelEvent::TextDelta { text: text.to_owned() })));
     }
 
     fn emit_tool_step(
@@ -388,19 +360,14 @@ impl AgyStreamParser {
             }
         };
         if self.scoped_usage {
-            out.push(Ok(BackendEvent::AgyUsage {
-                usage: step_u,
-                turn_total: false,
-            }));
+            out.push(Ok(BackendEvent::AgyUsage { usage: step_u, turn_total: false }));
             return;
         }
         // Per-request context snapshot must precede RequestCacheUsage and PartialUsage so
         // terminal cumulative `result.usage` never overwrites true window occupancy.
         let context_tokens = step_u.total_input_tokens();
         if context_tokens > 0 {
-            out.push(Ok(BackendEvent::Model(ModelEvent::ContextSnapshot {
-                input_tokens: context_tokens,
-            })));
+            out.push(Ok(BackendEvent::Model(ModelEvent::ContextSnapshot { input_tokens: context_tokens })));
         }
         if context_tokens > 0 || step_u.cache_read_tokens > 0 || step_u.cache_write_tokens > 0 {
             out.push(Ok(BackendEvent::Model(ModelEvent::RequestCacheUsage {
@@ -408,9 +375,7 @@ impl AgyStreamParser {
                 cache_write_tokens: step_u.cache_write_tokens,
             })));
         }
-        out.push(Ok(BackendEvent::Model(ModelEvent::PartialUsage {
-            usage: cumulative,
-        })));
+        out.push(Ok(BackendEvent::Model(ModelEvent::PartialUsage { usage: cumulative })));
     }
 
     fn emit_turn_success(
@@ -456,9 +421,7 @@ impl AgyStreamParser {
         } else if let Some(usage) = summary_usage {
             out.push(Ok(self.usage_event(usage, true)));
         }
-        out.push(Err(ProviderError::Protocol {
-            message: format!("agy turn failed (status={status}): {err_msg}"),
-        }));
+        out.push(Err(ProviderError::Protocol { message: format!("agy turn failed (status={status}): {err_msg}") }));
     }
 
     /// 喂入 `transcript_full.jsonl` 单步对象，复用 `stream-json` 同一套事件与工具还原逻辑。
@@ -500,14 +463,8 @@ impl AgyStreamParser {
         }
         if let Some(tool_calls) = step.get("tool_calls").and_then(Value::as_array) {
             for (idx, tc) in tool_calls.iter().enumerate() {
-                let raw_tool = tc
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool");
-                let params = tc
-                    .get("args")
-                    .or_else(|| tc.get("parameters"))
-                    .unwrap_or(&Value::Null);
+                let raw_tool = tc.get("name").and_then(Value::as_str).unwrap_or("tool");
+                let params = tc.get("args").or_else(|| tc.get("parameters")).unwrap_or(&Value::Null);
                 self.emit_tool_step(Some(idx), step_index, raw_tool, params, "ACTIVE", None, &mut out);
                 self.active_tool = None;
             }
@@ -594,10 +551,7 @@ impl AgyStreamParser {
                             .or_else(|| info.get("name").and_then(Value::as_str))
                             .unwrap_or("tool");
                         let params = info.get("parameters").unwrap_or(&Value::Null);
-                        let err_msg = info
-                            .get("error")
-                            .and_then(|e| e.get("message"))
-                            .and_then(Value::as_str);
+                        let err_msg = info.get("error").and_then(|e| e.get("message")).and_then(Value::as_str);
                         self.emit_tool_step(None, step_index, raw_tool, params, state, err_msg, &mut out);
                     }
                     _ => {}
@@ -609,33 +563,22 @@ impl AgyStreamParser {
                     return out;
                 };
                 self.maybe_capture_conv(res.get("conversation_id").and_then(Value::as_str), &mut out);
-                let summary_usage = res.get("usage")
-                    .filter(|u| !self.scoped_usage || u.is_object())
-                    .map(|u| self.map_usage(u));
+                let summary_usage =
+                    res.get("usage").filter(|u| !self.scoped_usage || u.is_object()).map(|u| self.map_usage(u));
 
-                let denied = res
-                    .get("denied_actions")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
+                let denied = res.get("denied_actions").and_then(Value::as_array).cloned().unwrap_or_default();
                 if !denied.is_empty() {
                     self.denied_actions = denied.clone();
                     let summary: Vec<String> = denied
                         .iter()
                         .map(|d| {
                             let act = d.get("action").and_then(Value::as_str).unwrap_or("unknown");
-                            let disp = d
-                                .get("display_name")
-                                .and_then(Value::as_str)
-                                .unwrap_or(act);
+                            let disp = d.get("display_name").and_then(Value::as_str).unwrap_or(act);
                             format!("{act}({disp})")
                         })
                         .collect();
-                    let cmd_hint = self
-                        .last_tool_command
-                        .as_deref()
-                        .map(|c| format!("; command={c}"))
-                        .unwrap_or_default();
+                    let cmd_hint =
+                        self.last_tool_command.as_deref().map(|c| format!("; command={c}")).unwrap_or_default();
                     out.push(Ok(BackendEvent::Warning {
                         message: format!("DENIED_ACTIONS: [{}]{cmd_hint}", summary.join(", ")),
                     }));
@@ -662,12 +605,7 @@ impl AgyStreamParser {
                     return out;
                 }
 
-                self.emit_turn_success(
-                    res.get("response").and_then(Value::as_str),
-                    summary_usage,
-                    true,
-                    &mut out,
-                );
+                self.emit_turn_success(res.get("response").and_then(Value::as_str), summary_usage, true, &mut out);
             }
             _ => {}
         }
@@ -685,9 +623,7 @@ impl AgyStreamParser {
         let has_init_or_conv = self.saw_init || self.conversation_id.is_some();
 
         if we_killed && !self.saw_result {
-            out.push(Ok(BackendEvent::StateChanged {
-                state: "interrupted".to_owned(),
-            }));
+            out.push(Ok(BackendEvent::StateChanged { state: "interrupted".to_owned() }));
             out.push(Err(ProviderError::Cancelled));
             return out;
         }
@@ -715,26 +651,17 @@ impl AgyStreamParser {
         if !self.saw_result {
             if is_signed_out(stderr) {
                 out.push(Err(ProviderError::AuthRequired {
-                    message: "AGY 未登录，请在设置里登录 AGY 账号 / AGY is signed out; sign in under Settings".to_owned(),
+                    message: "AGY 未登录，请在设置里登录 AGY 账号 / AGY is signed out; sign in under Settings"
+                        .to_owned(),
                 }));
                 return out;
             }
             if is_rate_limit_text(stderr) {
                 self.rate_limited_message = Some(stderr.to_owned());
             }
-            let tail: String = stderr
-                .chars()
-                .rev()
-                .take(400)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
+            let tail: String = stderr.chars().rev().take(400).collect::<Vec<_>>().into_iter().rev().collect();
             out.push(Err(ProviderError::Protocol {
-                message: format!(
-                    "agy exited ({exit_code:?}) without result (agy {}): {tail}",
-                    self.agy_version
-                ),
+                message: format!("agy exited ({exit_code:?}) without result (agy {}): {tail}", self.agy_version),
             }));
         }
         out

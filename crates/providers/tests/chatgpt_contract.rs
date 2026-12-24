@@ -3,8 +3,7 @@
 use harness_providers::{
     chatgpt::*,
     chatgpt::{auth::unix_now, oauth::pkce_challenge},
-    BoxFuture, HttpRequestSpec, HttpSseResponse, HttpStatusFailure, HttpTransport,
-    HttpTransportError, RequestProvider,
+    BoxFuture, HttpRequestSpec, HttpSseResponse, HttpStatusFailure, HttpTransport, HttpTransportError, RequestProvider,
 };
 use harness_types::{PreparedRequest, ProviderError, WireRequest};
 use std::sync::{
@@ -87,22 +86,10 @@ fn token(expires_at_secs: u64) -> TokenSet {
     }
 }
 fn memory(tokens: Option<TokenSet>) -> Arc<MemoryKeyring> {
-    Arc::new(MemoryKeyring {
-        tokens: Mutex::new(tokens),
-        ..Default::default()
-    })
+    Arc::new(MemoryKeyring { tokens: Mutex::new(tokens), ..Default::default() })
 }
 fn manager(enabled: bool, k: Arc<MemoryKeyring>, t: Arc<OAuthFake>) -> Arc<AuthManager> {
-    Arc::new(
-        AuthManager::new(
-            enabled,
-            "https://issuer.example".into(),
-            "alice".into(),
-            k,
-            t,
-        )
-        .unwrap(),
-    )
+    Arc::new(AuthManager::new(enabled, "https://issuer.example".into(), "alice".into(), k, t).unwrap())
 }
 fn config() -> OAuthConfig {
     OAuthConfig {
@@ -114,12 +101,7 @@ fn config() -> OAuthConfig {
 }
 fn callback(url: &str) -> String {
     let u = reqwest::Url::parse(url).unwrap();
-    let state = u
-        .query_pairs()
-        .find(|(k, _)| k == "state")
-        .unwrap()
-        .1
-        .into_owned();
+    let state = u.query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
     format!("http://127.0.0.1:8765/callback?code=code-value&state={state}")
 }
 #[test]
@@ -128,10 +110,7 @@ fn pkce_matches_rfc7636_vector_and_rejects_bad_verifiers() {
         pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk").unwrap(),
         "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
     );
-    assert_eq!(
-        pkce_challenge("short").unwrap_err(),
-        AuthError::InvalidVerifier
-    );
+    assert_eq!(pkce_challenge("short").unwrap_err(), AuthError::InvalidVerifier);
     assert!(pkce_challenge(&"!".repeat(43)).is_err());
     assert!(pkce_challenge(&"a".repeat(129)).is_err());
 }
@@ -147,23 +126,13 @@ fn authorization_uses_random_state_and_s256_and_keeps_verifier_private() {
     assert_eq!(pairs["state"].len(), 43);
     assert!(!pairs.contains_key("code_verifier"));
     let exchange = a.finish(&callback(&url)).unwrap();
-    assert_eq!(
-        pkce_challenge(&exchange.verifier).unwrap(),
-        pairs["code_challenge"]
-    );
+    assert_eq!(pkce_challenge(&exchange.verifier).unwrap(), pairs["code_challenge"]);
 }
 #[test]
 fn state_mismatch_missing_and_duplicates_are_rejected() {
-    for suffix in [
-        "code=x&state=wrong",
-        "code=x",
-        "code=x&state=wrong&state=also-wrong",
-    ] {
+    for suffix in ["code=x&state=wrong", "code=x", "code=x&state=wrong&state=also-wrong"] {
         let (a, _) = AuthorizationAttempt::begin(config()).unwrap();
-        assert!(matches!(
-            a.finish(&format!("http://127.0.0.1:8765/callback?{suffix}")),
-            Err(AuthError::StateMismatch)
-        ));
+        assert!(matches!(a.finish(&format!("http://127.0.0.1:8765/callback?{suffix}")), Err(AuthError::StateMismatch)));
     }
 }
 #[test]
@@ -171,10 +140,7 @@ fn duplicate_correct_state_cannot_bypass_validation() {
     let (a, url) = AuthorizationAttempt::begin(config()).unwrap();
     let c = callback(&url);
     let state = c.split("&state=").nth(1).unwrap();
-    assert!(matches!(
-        a.finish(&format!("{c}&state={state}")),
-        Err(AuthError::StateMismatch)
-    ));
+    assert!(matches!(a.finish(&format!("{c}&state={state}")), Err(AuthError::StateMismatch)));
 }
 #[test]
 fn callback_uri_code_and_error_validations() {
@@ -195,10 +161,7 @@ fn callback_uri_code_and_error_validations() {
 async fn expired_attempt_is_rejected() {
     let (a, url) = AuthorizationAttempt::begin(config()).unwrap();
     tokio::time::advance(std::time::Duration::from_secs(301)).await;
-    assert!(matches!(
-        a.finish(&callback(&url)),
-        Err(AuthError::ExpiredAttempt)
-    ));
+    assert!(matches!(a.finish(&callback(&url)), Err(AuthError::ExpiredAttempt)));
 }
 #[test]
 fn insecure_or_ambiguous_registration_is_rejected() {
@@ -219,39 +182,21 @@ async fn disabled_auth_never_reads_keyring_or_refreshes() {
     let k = memory(None);
     k.fail.store(true, Ordering::SeqCst);
     let t = Arc::new(OAuthFake::new(Err(AuthError::Permanent)));
-    assert_eq!(
-        manager(false, k, t.clone())
-            .access_token(100)
-            .await
-            .unwrap_err(),
-        AuthError::Disabled
-    );
+    assert_eq!(manager(false, k, t.clone()).access_token(100).await.unwrap_err(), AuthError::Disabled);
     assert_eq!(t.refreshes.load(Ordering::SeqCst), 0);
 }
 #[tokio::test]
 async fn valid_keyring_token_is_reused_without_refresh() {
     let k = memory(Some(token(1000)));
     let t = Arc::new(OAuthFake::new(Err(AuthError::Permanent)));
-    assert_eq!(
-        manager(true, k.clone(), t.clone())
-            .access_token(100)
-            .await
-            .unwrap(),
-        "access-old"
-    );
+    assert_eq!(manager(true, k.clone(), t.clone()).access_token(100).await.unwrap(), "access-old");
     assert_eq!(t.refreshes.load(Ordering::SeqCst), 0);
     assert_eq!(k.writes.load(Ordering::SeqCst), 0);
 }
 #[tokio::test]
 async fn missing_credentials_do_not_fallback_to_other_identity() {
     let t = Arc::new(OAuthFake::new(Err(AuthError::Permanent)));
-    assert_eq!(
-        manager(true, memory(None), t.clone())
-            .access_token(100)
-            .await
-            .unwrap_err(),
-        AuthError::LoginRequired
-    );
+    assert_eq!(manager(true, memory(None), t.clone()).access_token(100).await.unwrap_err(), AuthError::LoginRequired);
     assert_eq!(t.refreshes.load(Ordering::SeqCst), 0);
 }
 #[tokio::test]
@@ -272,10 +217,7 @@ async fn refresh_is_single_flight_and_rotation_is_persisted() {
     }
     assert_eq!(t.refreshes.load(Ordering::SeqCst), 1);
     assert_eq!(k.writes.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        k.tokens.lock().unwrap().as_ref().unwrap().refresh_token,
-        "refresh-new"
-    );
+    assert_eq!(k.tokens.lock().unwrap().as_ref().unwrap().refresh_token, "refresh-new");
 }
 #[tokio::test]
 async fn permanent_refresh_failure_is_sticky_and_explicit() {
@@ -297,11 +239,7 @@ async fn permanent_refresh_failure_is_sticky_and_explicit() {
 async fn concurrent_temporary_failure_is_coalesced() {
     let t = Arc::new(OAuthFake::new(Err(AuthError::Temporary)));
     let a = manager(true, memory(Some(token(99))), t.clone());
-    let (x, y, z) = tokio::join!(
-        a.access_token(100),
-        a.access_token(100),
-        a.access_token(100)
-    );
+    let (x, y, z) = tokio::join!(a.access_token(100), a.access_token(100), a.access_token(100));
     assert_eq!(x.unwrap_err(), AuthError::Temporary);
     assert_eq!(y.unwrap_err(), AuthError::Temporary);
     assert_eq!(z.unwrap_err(), AuthError::Temporary);
@@ -312,22 +250,12 @@ async fn loaded_or_refreshed_identity_mismatch_is_never_installed() {
     for mismatch_on_refresh in [false, true] {
         let mut wrong = token(1000);
         wrong.account_id = "bob".into();
-        let k = memory(Some(if mismatch_on_refresh {
-            token(99)
-        } else {
-            wrong.clone()
-        }));
+        let k = memory(Some(if mismatch_on_refresh { token(99) } else { wrong.clone() }));
         let t = Arc::new(OAuthFake::new(Ok(wrong)));
         let a = manager(true, k.clone(), t.clone());
-        assert_eq!(
-            a.access_token(100).await.unwrap_err(),
-            AuthError::IdentityMismatch
-        );
+        assert_eq!(a.access_token(100).await.unwrap_err(), AuthError::IdentityMismatch);
         assert_eq!(k.writes.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            t.refreshes.load(Ordering::SeqCst),
-            usize::from(mismatch_on_refresh)
-        );
+        assert_eq!(t.refreshes.load(Ordering::SeqCst), usize::from(mismatch_on_refresh));
     }
 }
 #[tokio::test]
@@ -335,10 +263,7 @@ async fn keyring_failure_has_no_file_or_environment_fallback() {
     let k = memory(Some(token(1000)));
     k.fail.store(true, Ordering::SeqCst);
     assert_eq!(
-        manager(true, k, Arc::new(OAuthFake::new(Err(AuthError::Permanent))))
-            .access_token(100)
-            .await
-            .unwrap_err(),
+        manager(true, k, Arc::new(OAuthFake::new(Err(AuthError::Permanent)))).access_token(100).await.unwrap_err(),
         AuthError::KeyringUnavailable
     );
 }
@@ -353,14 +278,8 @@ async fn rotated_credentials_are_not_returned_if_keyring_commit_fails() {
     };
     t.started.notified().await;
     k.fail.store(true, Ordering::SeqCst);
-    assert_eq!(
-        first.await.unwrap().unwrap_err(),
-        AuthError::KeyringUnavailable
-    );
-    assert_eq!(
-        a.access_token(100).await.unwrap_err(),
-        AuthError::KeyringUnavailable
-    );
+    assert_eq!(first.await.unwrap().unwrap_err(), AuthError::KeyringUnavailable);
+    assert_eq!(a.access_token(100).await.unwrap_err(), AuthError::KeyringUnavailable);
     assert_eq!(t.refreshes.load(Ordering::SeqCst), 1);
 }
 #[tokio::test(start_paused = true)]
@@ -369,14 +288,8 @@ async fn refresh_timeout_is_uncertain_not_replayed() {
     f.delay = std::time::Duration::from_secs(90);
     let t = Arc::new(f);
     let a = manager(true, memory(Some(token(99))), t.clone());
-    assert_eq!(
-        a.access_token(100).await.unwrap_err(),
-        AuthError::RefreshUncertain
-    );
-    assert_eq!(
-        a.access_token(100).await.unwrap_err(),
-        AuthError::RefreshUncertain
-    );
+    assert_eq!(a.access_token(100).await.unwrap_err(), AuthError::RefreshUncertain);
+    assert_eq!(a.access_token(100).await.unwrap_err(), AuthError::RefreshUncertain);
     assert_eq!(t.refreshes.load(Ordering::SeqCst), 1);
 }
 #[tokio::test]
@@ -385,15 +298,10 @@ async fn explicit_authorization_validates_before_exchange_and_saves_only_to_keyr
     let t = Arc::new(OAuthFake::new(Ok(token(unix_now() + 3600))));
     let a = manager(true, k.clone(), t.clone());
     let (attempt, _) = AuthorizationAttempt::begin(config()).unwrap();
-    assert!(a
-        .complete_authorization(attempt, "http://127.0.0.1:8765/callback?code=x&state=wrong")
-        .await
-        .is_err());
+    assert!(a.complete_authorization(attempt, "http://127.0.0.1:8765/callback?code=x&state=wrong").await.is_err());
     assert_eq!(t.exchanges.load(Ordering::SeqCst), 0);
     let (attempt, url) = AuthorizationAttempt::begin(config()).unwrap();
-    a.complete_authorization(attempt, &callback(&url))
-        .await
-        .unwrap();
+    a.complete_authorization(attempt, &callback(&url)).await.unwrap();
     assert_eq!(t.exchanges.load(Ordering::SeqCst), 1);
     assert_eq!(k.writes.load(Ordering::SeqCst), 1);
 }
@@ -438,10 +346,7 @@ async fn cancelled_refresh_is_not_replayed_with_old_rotating_credentials() {
     t.started.notified().await;
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
-    assert_eq!(
-        a.access_token(100).await.unwrap_err(),
-        AuthError::RefreshUncertain
-    );
+    assert_eq!(a.access_token(100).await.unwrap_err(), AuthError::RefreshUncertain);
     assert_eq!(t.refreshes.load(Ordering::SeqCst), 1);
 }
 #[tokio::test]
@@ -458,11 +363,7 @@ async fn invalid_refreshed_tokens_and_issuer_switch_are_rejected() {
         let a = manager(true, k.clone(), t.clone());
         assert_eq!(
             a.access_token(100).await.unwrap_err(),
-            if mode == 0 {
-                AuthError::IdentityMismatch
-            } else {
-                AuthError::InvalidTokens
-            }
+            if mode == 0 { AuthError::IdentityMismatch } else { AuthError::InvalidTokens }
         );
         assert_eq!(k.writes.load(Ordering::SeqCst), 0);
     }
@@ -475,10 +376,7 @@ async fn disabled_pre_cancelled_adapter_request_does_not_refresh_or_send() {
     let p = ChatGptProvider::with_transport(ChatGptConfig::default(), a, h.clone()).unwrap();
     let cancel = CancellationToken::new();
     cancel.cancel();
-    assert!(matches!(
-        p.start(wire(), cancel).await,
-        Err(ProviderError::AuthRequired { .. })
-    ));
+    assert!(matches!(p.start(wire(), cancel).await, Err(ProviderError::AuthRequired { .. })));
     assert_eq!(t.refreshes.load(Ordering::SeqCst), 0);
     assert_eq!(h.calls.load(Ordering::SeqCst), 0);
 }
@@ -512,10 +410,7 @@ impl HttpTransport for HttpFake {
     }
 }
 fn http() -> Arc<HttpFake> {
-    Arc::new(HttpFake {
-        calls: AtomicUsize::new(0),
-        seen: Mutex::new(vec![]),
-    })
+    Arc::new(HttpFake { calls: AtomicUsize::new(0), seen: Mutex::new(vec![]) })
 }
 fn prepared() -> PreparedRequest {
     PreparedRequest {
@@ -545,20 +440,10 @@ fn wire() -> WireRequest {
 #[tokio::test]
 async fn adapter_default_disabled_blocks_prepare_and_start_without_network() {
     let h = http();
-    let a = manager(
-        true,
-        memory(Some(token(unix_now() + 3600))),
-        Arc::new(OAuthFake::new(Err(AuthError::Permanent))),
-    );
+    let a = manager(true, memory(Some(token(unix_now() + 3600))), Arc::new(OAuthFake::new(Err(AuthError::Permanent))));
     let p = ChatGptProvider::with_transport(ChatGptConfig::default(), a, h.clone()).unwrap();
-    assert!(matches!(
-        p.prepare(prepared()),
-        Err(ProviderError::AuthRequired { .. })
-    ));
-    assert!(matches!(
-        p.start(wire(), CancellationToken::new()).await,
-        Err(ProviderError::AuthRequired { .. })
-    ));
+    assert!(matches!(p.prepare(prepared()), Err(ProviderError::AuthRequired { .. })));
+    assert!(matches!(p.start(wire(), CancellationToken::new()).await, Err(ProviderError::AuthRequired { .. })));
     assert_eq!(h.calls.load(Ordering::SeqCst), 0);
     assert!(p.capabilities().supports_vision);
     assert!(!p.capabilities().can_strip_thinking_in_window);
@@ -569,26 +454,16 @@ async fn adapter_default_disabled_blocks_prepare_and_start_without_network() {
 #[cfg(not(feature = "chatgpt-experimental"))]
 #[test]
 fn enabling_adapter_requires_compile_time_opt_in() {
-    let a = manager(
-        true,
-        memory(None),
-        Arc::new(OAuthFake::new(Err(AuthError::Permanent))),
-    );
+    let a = manager(true, memory(None), Arc::new(OAuthFake::new(Err(AuthError::Permanent))));
     assert!(matches!(
         ChatGptProvider::with_transport(
-            ChatGptConfig {
-                enabled: true,
-                responses_url: "https://approved.example/responses".into()
-            },
+            ChatGptConfig { enabled: true, responses_url: "https://approved.example/responses".into() },
             a,
             http()
         ),
         Err(AuthError::Disabled)
     ));
-    assert!(matches!(
-        OsTokenKeyring::new("test"),
-        Err(AuthError::Disabled)
-    ));
+    assert!(matches!(OsTokenKeyring::new("test"), Err(AuthError::Disabled)));
 }
 #[cfg(feature = "chatgpt-experimental")]
 #[tokio::test]
@@ -597,20 +472,14 @@ async fn enabled_pre_cancelled_request_never_refreshes_or_sends() {
     let t = Arc::new(OAuthFake::new(Err(AuthError::Permanent)));
     let a = manager(true, memory(Some(token(0))), t.clone());
     let p = ChatGptProvider::with_transport(
-        ChatGptConfig {
-            enabled: true,
-            responses_url: "https://approved.example/responses".into(),
-        },
+        ChatGptConfig { enabled: true, responses_url: "https://approved.example/responses".into() },
         a,
         h.clone(),
     )
     .unwrap();
     let cancel = CancellationToken::new();
     cancel.cancel();
-    assert!(matches!(
-        p.start(wire(), cancel).await,
-        Err(ProviderError::Cancelled)
-    ));
+    assert!(matches!(p.start(wire(), cancel).await, Err(ProviderError::Cancelled)));
     assert_eq!(t.refreshes.load(Ordering::SeqCst), 0);
     assert_eq!(h.calls.load(Ordering::SeqCst), 0);
 }
@@ -621,10 +490,7 @@ async fn experimental_adapter_reuses_responses_and_401_is_permanent_without_iden
     let t = Arc::new(OAuthFake::new(Err(AuthError::Permanent)));
     let a = manager(true, memory(Some(token(unix_now() + 3600))), t.clone());
     let p = ChatGptProvider::with_transport(
-        ChatGptConfig {
-            enabled: true,
-            responses_url: "https://approved.example/responses".into(),
-        },
+        ChatGptConfig { enabled: true, responses_url: "https://approved.example/responses".into() },
         a,
         h.clone(),
     )
@@ -647,9 +513,7 @@ async fn experimental_adapter_reuses_responses_and_401_is_permanent_without_iden
     assert_eq!(t.refreshes.load(Ordering::SeqCst), 1);
     let seen = h.seen.lock().unwrap();
     assert_eq!(seen[0].url, "https://approved.example/responses");
-    assert!(seen[0]
-        .headers
-        .contains(&("authorization".into(), "Bearer access-old".into())));
+    assert!(seen[0].headers.contains(&("authorization".into(), "Bearer access-old".into())));
     assert!(!format!("{:?}", seen[0]).contains("access-old"));
 }
 
@@ -679,11 +543,7 @@ mod status_and_generation {
     }
     impl ScriptedHttp {
         fn new(replies: Vec<Reply>) -> Arc<Self> {
-            Arc::new(Self {
-                replies: Mutex::new(replies.into()),
-                seen: Mutex::new(vec![]),
-                started: Notify::new(),
-            })
+            Arc::new(Self { replies: Mutex::new(replies.into()), seen: Mutex::new(vec![]), started: Notify::new() })
         }
     }
     struct CompletedStream(bool);
@@ -704,20 +564,12 @@ mod status_and_generation {
             _: CancellationToken,
         ) -> BoxFuture<Result<HttpSseResponse, HttpTransportError>> {
             self.seen.lock().unwrap().push(req);
-            let reply = self
-                .replies
-                .lock()
-                .unwrap()
-                .pop_front()
-                .expect("unexpected HTTP request");
+            let reply = self.replies.lock().unwrap().pop_front().expect("unexpected HTTP request");
             self.started.notify_one();
             Box::pin(async move {
                 let status = match reply {
                     Reply::Success => {
-                        return Ok(HttpSseResponse {
-                            status: 200,
-                            stream: Box::pin(CompletedStream(true)),
-                        })
+                        return Ok(HttpSseResponse { status: 200, stream: Box::pin(CompletedStream(true)) })
                     }
                     Reply::Status(code) => code,
                     Reply::Delayed401(release) => {
@@ -738,10 +590,7 @@ mod status_and_generation {
     fn provider(a: Arc<AuthManager>, h: Arc<ScriptedHttp>) -> Arc<ChatGptProvider> {
         Arc::new(
             ChatGptProvider::with_transport(
-                ChatGptConfig {
-                    enabled: true,
-                    responses_url: "https://approved.example/responses".into(),
-                },
+                ChatGptConfig { enabled: true, responses_url: "https://approved.example/responses".into() },
                 a,
                 h,
             )
@@ -769,11 +618,7 @@ mod status_and_generation {
         assert!(count > 0);
     }
     fn header(req: &HttpRequestSpec) -> &str {
-        &req.headers
-            .iter()
-            .find(|(name, _)| name == "authorization")
-            .unwrap()
-            .1
+        &req.headers.iter().find(|(name, _)| name == "authorization").unwrap().1
     }
     #[tokio::test]
     async fn model_a_403_does_not_prevent_model_b_with_same_credentials() {
@@ -781,20 +626,13 @@ mod status_and_generation {
         let t = Arc::new(OAuthFake::new(Err(AuthError::Permanent)));
         let a = manager(true, memory(Some(token(unix_now() + 3600))), t.clone());
         let p = provider(a.clone(), h.clone());
-        match p
-            .start(model_request(&p, "gpt-4.1"), CancellationToken::new())
-            .await
-        {
+        match p.start(model_request(&p, "gpt-4.1"), CancellationToken::new()).await {
             Err(ProviderError::CapabilityUnsupported { capability }) => {
                 assert!(capability.contains("HTTP 403"))
             }
             _ => panic!("expected model permission rejection"),
         }
-        assert_success(
-            p.start(model_request(&p, "gpt-5-mini"), CancellationToken::new())
-                .await,
-        )
-        .await;
+        assert_success(p.start(model_request(&p, "gpt-5-mini"), CancellationToken::new()).await).await;
         assert_eq!(a.access_token(unix_now()).await.unwrap(), "access-old");
         assert_eq!(t.refreshes.load(Ordering::SeqCst), 0);
         let seen = h.seen.lock().unwrap();
@@ -811,17 +649,10 @@ mod status_and_generation {
         let t = Arc::new(OAuthFake::new(Ok(next)));
         let a = manager(true, k.clone(), t.clone());
         let p = provider(a.clone(), h.clone());
-        assert_success(
-            p.start(model_request(&p, "gpt-4.1"), CancellationToken::new())
-                .await,
-        )
-        .await;
+        assert_success(p.start(model_request(&p, "gpt-4.1"), CancellationToken::new()).await).await;
         assert_eq!(t.refreshes.load(Ordering::SeqCst), 1);
         assert_eq!(k.writes.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            a.access_token(unix_now()).await.unwrap(),
-            "access-refreshed"
-        );
+        assert_eq!(a.access_token(unix_now()).await.unwrap(), "access-refreshed");
         let seen = h.seen.lock().unwrap();
         assert_eq!(seen.len(), 2);
         assert_eq!(header(&seen[0]), "Bearer access-old");
@@ -839,30 +670,18 @@ mod status_and_generation {
         let p = provider(a.clone(), h.clone());
         let old = {
             let p = p.clone();
-            tokio::spawn(async move {
-                p.start(model_request(&p, "gpt-4.1"), CancellationToken::new())
-                    .await
-            })
+            tokio::spawn(async move { p.start(model_request(&p, "gpt-4.1"), CancellationToken::new()).await })
         };
         h.started.notified().await;
         let (attempt, url) = AuthorizationAttempt::begin(config()).unwrap();
-        a.complete_authorization(attempt, &callback(&url))
-            .await
-            .unwrap();
+        a.complete_authorization(attempt, &callback(&url)).await.unwrap();
         *t.outcome.lock().unwrap() = Err(AuthError::Permanent);
         release.notify_one();
         assert!(
             matches!(old.await.unwrap(), Err(ProviderError::AuthRequired { message }) if message.contains("superseded"))
         );
-        assert_success(
-            p.start(model_request(&p, "gpt-5-mini"), CancellationToken::new())
-                .await,
-        )
-        .await;
-        assert_eq!(
-            a.access_token(unix_now()).await.unwrap(),
-            "access-new-login"
-        );
+        assert_success(p.start(model_request(&p, "gpt-5-mini"), CancellationToken::new()).await).await;
+        assert_eq!(a.access_token(unix_now()).await.unwrap(), "access-new-login");
         assert_eq!(t.refreshes.load(Ordering::SeqCst), 0);
         assert_eq!(t.exchanges.load(Ordering::SeqCst), 1);
         assert_eq!(k.writes.load(Ordering::SeqCst), 1);
@@ -886,23 +705,13 @@ mod status_and_generation {
         let p = provider(a.clone(), h.clone());
         let old = {
             let p = p.clone();
-            tokio::spawn(async move {
-                p.start(model_request(&p, "gpt-4.1"), CancellationToken::new())
-                    .await
-            })
+            tokio::spawn(async move { p.start(model_request(&p, "gpt-4.1"), CancellationToken::new()).await })
         };
         h.started.notified().await;
-        assert_success(
-            p.start(model_request(&p, "gpt-5-mini"), CancellationToken::new())
-                .await,
-        )
-        .await;
+        assert_success(p.start(model_request(&p, "gpt-5-mini"), CancellationToken::new()).await).await;
         release.notify_one();
         assert_success(old.await.unwrap()).await;
-        assert_eq!(
-            a.access_token(unix_now()).await.unwrap(),
-            "access-refreshed"
-        );
+        assert_eq!(a.access_token(unix_now()).await.unwrap(), "access-refreshed");
         assert_eq!(t.refreshes.load(Ordering::SeqCst), 1);
         let seen = h.seen.lock().unwrap();
         assert_eq!(seen.len(), 4);
@@ -923,16 +732,11 @@ mod status_and_generation {
         let p = provider(a.clone(), h.clone());
         let old = {
             let p = p.clone();
-            tokio::spawn(async move {
-                p.start(model_request(&p, "gpt-4.1"), CancellationToken::new())
-                    .await
-            })
+            tokio::spawn(async move { p.start(model_request(&p, "gpt-4.1"), CancellationToken::new()).await })
         };
         h.started.notified().await;
         let (attempt, url) = AuthorizationAttempt::begin(config()).unwrap();
-        a.complete_authorization(attempt, &callback(&url))
-            .await
-            .unwrap();
+        a.complete_authorization(attempt, &callback(&url)).await.unwrap();
         release.notify_one();
         assert!(
             matches!(old.await.unwrap(), Err(ProviderError::AuthRequired { message }) if message.contains("superseded"))
@@ -940,11 +744,7 @@ mod status_and_generation {
         assert_eq!(h.seen.lock().unwrap().len(), 1);
         assert_eq!(t.refreshes.load(Ordering::SeqCst), 0);
         assert_eq!(t.exchanges.load(Ordering::SeqCst), 1);
-        assert_success(
-            p.start(model_request(&p, "gpt-5-mini"), CancellationToken::new())
-                .await,
-        )
-        .await;
+        assert_success(p.start(model_request(&p, "gpt-5-mini"), CancellationToken::new()).await).await;
         assert_eq!(h.seen.lock().unwrap().len(), 2);
         assert_eq!(a.access_token(unix_now()).await.unwrap(), "access-old");
     }
@@ -964,18 +764,12 @@ mod status_and_generation {
         let p = provider(a.clone(), h.clone());
         let old = {
             let p = p.clone();
-            tokio::spawn(async move {
-                p.start(model_request(&p, "gpt-4.1"), CancellationToken::new())
-                    .await
-            })
+            tokio::spawn(async move { p.start(model_request(&p, "gpt-4.1"), CancellationToken::new()).await })
         };
         h.started.notified().await;
         let refreshing = {
             let p = p.clone();
-            tokio::spawn(async move {
-                p.start(model_request(&p, "gpt-5-mini"), CancellationToken::new())
-                    .await
-            })
+            tokio::spawn(async move { p.start(model_request(&p, "gpt-5-mini"), CancellationToken::new()).await })
         };
         // 在首个刷新持锁时释放旧 401，覆盖等待者复用结果的路径。
         // Release the old 401 while the first refresh holds the lock to exercise waiter reuse.
@@ -989,10 +783,7 @@ mod status_and_generation {
         let seen = h.seen.lock().unwrap();
         assert_eq!(seen.len(), 4);
         assert_eq!(header(&seen[3]), "Bearer access-refreshed");
-        assert_eq!(
-            a.access_token(unix_now()).await.unwrap(),
-            "access-refreshed"
-        );
+        assert_eq!(a.access_token(unix_now()).await.unwrap(), "access-refreshed");
     }
 }
 
@@ -1001,15 +792,13 @@ mod status_and_generation {
 fn stable_developer_prefix_hint_does_not_change_oauth_wire() {
     use harness_types::backend::StableDeveloperPrefix;
     let h = http();
-    let a = manager(
-        true,
-        memory(Some(token(unix_now() + 3600))),
-        Arc::new(OAuthFake::new(Err(AuthError::Permanent))),
-    );
+    let a = manager(true, memory(Some(token(unix_now() + 3600))), Arc::new(OAuthFake::new(Err(AuthError::Permanent))));
     let p = ChatGptProvider::with_transport(
         ChatGptConfig { enabled: true, responses_url: "https://chatgpt.com/backend-api/codex/responses".into() },
-        a, h.clone(),
-    ).unwrap();
+        a,
+        h.clone(),
+    )
+    .unwrap();
     let mut req = prepared();
     req.model_id = "gpt-6.3-astra".into();
     req.thinking = harness_types::ThinkingLevel::Max;

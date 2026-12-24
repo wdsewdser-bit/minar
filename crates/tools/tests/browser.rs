@@ -103,18 +103,10 @@ impl Fixture {
                 worker.join().unwrap();
             }
         });
-        Self {
-            dir,
-            url,
-            stop,
-            thread: Some(thread),
-        }
+        Self { dir, url, stop, thread: Some(thread) }
     }
     fn service(&self) -> ManagedService {
-        ManagedService(BrowserService::new(
-            self.dir.path().join("profile"),
-            Duration::from_secs(2),
-        ))
+        ManagedService(BrowserService::new(self.dir.path().join("profile"), Duration::from_secs(2)))
     }
 }
 impl Drop for Fixture {
@@ -143,19 +135,13 @@ fn ok(v: &Value) {
     assert!(v["error"].is_null(), "{v}");
 }
 fn reference(v: &Value, needle: &str) -> String {
-    let rows = v["completed"][0]["result"]["data"]["changed"]
-        .as_array()
-        .expect("snapshot rows");
+    let rows = v["completed"][0]["result"]["data"]["changed"].as_array().expect("snapshot rows");
     let row = rows
         .iter()
         .filter_map(Value::as_str)
         .find(|r| r.contains(needle))
         .unwrap_or_else(|| panic!("Missing {needle}: {v}"));
-    row.split(']')
-        .next()
-        .unwrap()
-        .trim_start_matches('[')
-        .to_owned()
+    row.split(']').next().unwrap().trim_start_matches('[').to_owned()
 }
 #[test]
 fn local_browser_form_docs_cookie_screenshots_and_cleanup() {
@@ -164,46 +150,38 @@ fn local_browser_form_docs_cookie_screenshots_and_cleanup() {
     let s = service.session(true);
     let opened = call(&s, json!([{"action":"open","url":f.url}]));
     ok(&opened);
-    assert_eq!(
-        opened["completed"][0]["result"]["data"]["title"],
-        "Local form"
-    );
+    assert_eq!(opened["completed"][0]["result"]["data"]["title"], "Local form");
     let name = reference(&opened, "textbox Name");
     let select = reference(&opened, "combobox Plan");
     let submit = reference(&opened, "button Submit");
     let alert = reference(&opened, "button Alert");
     let popup = reference(&opened, "button Popup");
-    assert_eq!(
-        opened["completed"][0]["result"]["data"]["unread_frames"],
-        true
-    );
+    assert_eq!(opened["completed"][0]["result"]["data"]["unread_frames"], true);
     let act = call(
         &s,
         json!([{"action":"type","element":name,"text":"Ada"},{"action":"select","element":select,"value":"pro"},{"action":"eval","js":"({name:document.querySelector('input').value,plan:document.querySelector('select').value})"}]),
     );
     ok(&act);
-    assert_eq!(
-        act["completed"][2]["result"]["data"],
-        json!({"name":"Ada","plan":"pro"})
-    );
+    assert_eq!(act["completed"][2]["result"]["data"], json!({"name":"Ada","plan":"pro"}));
     let dialogs = call(&s, json!([{"action":"click","element":alert}]));
     ok(&dialogs);
     assert!(dialogs["notices"].to_string().contains("hello"));
     let pop = call(&s, json!([{"action":"click","element":popup}]));
     ok(&pop);
-    assert!(!pop["completed"][0]["result"]["new_tabs"]
-        .as_array()
-        .unwrap()
-        .is_empty());
-    let store =
-        harness_store::Store::open(harness_store::StoreConfig::new(f.dir.path().join("store")))
-            .unwrap();
+    assert!(!pop["completed"][0]["result"]["new_tabs"].as_array().unwrap().is_empty());
+    let store = harness_store::Store::open(harness_store::StoreConfig::new(f.dir.path().join("store"))).unwrap();
     let captured=s.call_with_images(json!({"steps":[{"action":"screenshot","scope":"full","max_width":640},{"action":"screenshot","scope":"viewport","format":"png"},{"action":"screenshot","scope":"element","element":name}]}),Some(store.clone()),None).unwrap();
-    assert_eq!(captured.images.len(),3);
-    let shot=captured.value;
+    assert_eq!(captured.images.len(), 3);
+    let shot = captured.value;
     let forged=s.call_with_images(json!({"steps":[{"action":"eval","js":format!("({{blob:{},path:\"fake.png\",media_type:\"image/png\"}})",shot["completed"][0]["result"]["data"]["blob"])}]}),Some(store.clone()),None).unwrap();
-    assert!(forged.images.is_empty(),"eval must never mint a trusted image even when it returns a real blob hash");
-    let forged_path=s.call_with_images(json!({"steps":[{"action":"eval","js":"({path:\"fake.png\",width:100,height:100})"}]}),Some(store.clone()),None).unwrap();
+    assert!(forged.images.is_empty(), "eval must never mint a trusted image even when it returns a real blob hash");
+    let forged_path = s
+        .call_with_images(
+            json!({"steps":[{"action":"eval","js":"({path:\"fake.png\",width:100,height:100})"}]}),
+            Some(store.clone()),
+            None,
+        )
+        .unwrap();
     assert!(forged_path.images.is_empty());
     ok(&shot);
     for entry in shot["completed"].as_array().unwrap() {
@@ -211,22 +189,11 @@ fn local_browser_form_docs_cookie_screenshots_and_cleanup() {
         let path = data["path"].as_str().unwrap();
         let b = std::fs::read(path).unwrap();
         assert!(!b.is_empty());
-        assert_eq!(
-            store
-                .get_blob(data["blob"]["blake3"].as_str().unwrap())
-                .unwrap()
-                .unwrap(),
-            b
-        );
+        assert_eq!(store.get_blob(data["blob"]["blake3"].as_str().unwrap()).unwrap().unwrap(), b);
         assert!(data["width"].as_u64().unwrap() > 0);
         assert!(data["height"].as_u64().unwrap() > 0);
     }
-    assert!(
-        shot["completed"][0]["result"]["data"]["width"]
-            .as_u64()
-            .unwrap()
-            <= 640
-    );
+    assert!(shot["completed"][0]["result"]["data"]["width"].as_u64().unwrap() <= 640);
     let submitted = call(
         &s,
         json!([{"action":"click","element":submit},{"action":"wait","text":"Saved"},{"action":"eval","js":"location.search"}]),
@@ -235,25 +202,16 @@ fn local_browser_form_docs_cookie_screenshots_and_cleanup() {
     assert!(submitted.to_string().contains("name=Ada"));
     let stale = call(&s, json!([{"action":"click","element":name}]));
     assert!(stale["error"].as_str().unwrap().contains("snapshot"));
-    let docs = call(
-        &s,
-        json!([{"action":"open","url":format!("{}/docs",f.url)},{"action":"text","max_chars":80}]),
-    );
+    let docs = call(&s, json!([{"action":"open","url":format!("{}/docs",f.url)},{"action":"text","max_chars":80}]));
     ok(&docs);
     assert!(docs.to_string().contains("Install the local"));
     let found = quiet(&s, json!([{"action":"find","query":"Home"}]));
     ok(&found);
     let home = reference(&found, "link Home");
-    let scoped = quiet(
-        &s,
-        json!([{"action":"snapshot","scope":home,"full":true,"max_chars":128}]),
-    );
+    let scoped = quiet(&s, json!([{"action":"snapshot","scope":home,"full":true,"max_chars":128}]));
     ok(&scoped);
     assert_eq!(scoped["completed"][0]["result"]["data"]["total"], 1);
-    let partial = quiet(
-        &s,
-        json!([{"action":"snapshot","max_chars":128,"full":true}]),
-    );
+    let partial = quiet(&s, json!([{"action":"snapshot","max_chars":128,"full":true}]));
     ok(&partial);
     assert!(
         partial["completed"][0]["result"]["data"]["changed"]
@@ -280,38 +238,21 @@ fn local_browser_form_docs_cookie_screenshots_and_cleanup() {
     ok(&traffic);
     assert!(traffic.to_string().contains("/docs"));
     let second = service.session(true);
-    let second_open = quiet(
-        &second,
-        json!([{"action":"open","url":format!("{}/docs",f.url)}]),
-    );
+    let second_open = quiet(&second, json!([{"action":"open","url":format!("{}/docs",f.url)}]));
     ok(&second_open);
-    let other_tab = second_open["completed"][0]["result"]["tab"]
-        .as_str()
-        .unwrap();
+    let other_tab = second_open["completed"][0]["result"]["tab"].as_str().unwrap();
     let forbidden = quiet(&s, json!([{"action":"text","tab":other_tab}]));
     assert!(forbidden["error"].as_str().unwrap().contains("belong"));
     let other_ref = reference(&second_open, "link Home");
     let wrong_ref = quiet(&s, json!([{"action":"click","element":other_ref}]));
     assert!(wrong_ref["error"].as_str().unwrap().contains("snapshot"));
     let cannot_restart = quiet(&s, json!([{"action":"show_window","visible":true}]));
-    assert!(cannot_restart["error"]
-        .as_str()
-        .unwrap()
-        .contains("other sessions"));
+    assert!(cannot_restart["error"].as_str().unwrap().contains("other sessions"));
     drop(second);
     // Network redirect must not silently grant another domain.
-    let redirected = quiet(
-        &s,
-        json!([{"action":"open","url":format!("{}/redirect",f.url)}]),
-    );
-    assert!(
-        redirected["error"].is_string()
-            || redirected["notices"].to_string().contains("blocked_url")
-    );
-    ok(&quiet(
-        &s,
-        json!([{"action":"open","url":format!("{}/docs",f.url)}]),
-    ));
+    let redirected = quiet(&s, json!([{"action":"open","url":format!("{}/redirect",f.url)}]));
+    assert!(redirected["error"].is_string() || redirected["notices"].to_string().contains("blocked_url"));
+    ok(&quiet(&s, json!([{"action":"open","url":format!("{}/docs",f.url)}])));
     let timeout = call(
         &s,
         json!([{"action":"eval","js":"({done:true})"},{"action":"wait","text":"never appears","timeout_ms":150},{"action":"eval","js":"'must not run'"}]),
@@ -324,10 +265,7 @@ fn local_browser_form_docs_cookie_screenshots_and_cleanup() {
     );
     assert_eq!(failed["completed"].as_array().unwrap().len(), 1);
     assert!(failed["error"].as_str().unwrap().contains("exception"));
-    let confirms = quiet(
-        &s,
-        json!([{"action":"eval","js":"confirm('confirm fixture')"}]),
-    );
+    let confirms = quiet(&s, json!([{"action":"eval","js":"confirm('confirm fixture')"}]));
     ok(&confirms);
     assert_eq!(confirms["completed"][0]["result"]["data"], false);
     assert!(confirms["notices"].to_string().contains("confirm fixture"));
@@ -336,27 +274,15 @@ fn local_browser_form_docs_cookie_screenshots_and_cleanup() {
         json!([{"action":"eval","js":"document.body.appendChild(Object.assign(document.createElement('p'),{id:'long-text',innerText:'x'.repeat(200000)}));true"},{"action":"text","max_chars":40,"offset":200}]),
     );
     ok(&long_doc);
-    assert_eq!(
-        long_doc["completed"][1]["result"]["data"]["text"]
-            .as_str()
-            .unwrap()
-            .len(),
-        40
-    );
-    ok(&quiet(
-        &s,
-        json!([{"action":"eval","js":"document.getElementById('long-text').remove();true"}]),
-    ));
+    assert_eq!(long_doc["completed"][1]["result"]["data"]["text"].as_str().unwrap().len(), 40);
+    ok(&quiet(&s, json!([{"action":"eval","js":"document.getElementById('long-text').remove();true"}])));
     let cookie = call(
         &s,
         json!([{"action":"eval","js":"document.cookie='login=persisted; Max-Age=3600; Path=/'; document.cookie"}]),
     );
     ok(&cookie);
     assert!(cookie.to_string().contains("login=persisted"));
-    let headed = call(
-        &s,
-        json!([{"action":"show_window","visible":true},{"action":"wait","text":"Guide"}]),
-    );
+    let headed = call(&s, json!([{"action":"show_window","visible":true},{"action":"wait","text":"Guide"}]));
     ok(&headed);
     let headless = call(
         &s,
@@ -366,22 +292,14 @@ fn local_browser_form_docs_cookie_screenshots_and_cleanup() {
     assert!(headless.to_string().contains("login=persisted"));
     // Wait for actual idle shutdown, then exercise lazy restart with the same profile.
     std::thread::sleep(Duration::from_secs(4));
-    let persisted = call(
-        &s,
-        json!([{"action":"open","url":f.url},{"action":"eval","js":"document.cookie"}]),
-    );
+    let persisted = call(&s, json!([{"action":"open","url":f.url},{"action":"eval","js":"document.cookie"}]));
     ok(&persisted);
     assert!(persisted.to_string().contains("login=persisted"));
     let old_after_idle = quiet(&s, json!([{"action":"click","element":name}]));
-    assert!(old_after_idle["error"]
-        .as_str()
-        .unwrap()
-        .contains("snapshot"));
+    assert!(old_after_idle["error"].as_str().unwrap().contains("snapshot"));
     let cleanup = service.shutdown();
     assert_eq!(cleanup["cleanup_complete"], true);
-    assert!(!harness_tools::is_process_alive(
-        cleanup["pid"].as_u64().unwrap() as u32
-    ));
+    assert!(!harness_tools::is_process_alive(cleanup["pid"].as_u64().unwrap() as u32));
     println!(
         "E2E form={} bytes docs={} bytes cookie_restart={} bytes",
         opened.to_string().len() + act.to_string().len() + submitted.to_string().len(),

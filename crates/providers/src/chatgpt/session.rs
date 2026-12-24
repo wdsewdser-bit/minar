@@ -8,6 +8,7 @@ pub use images::{GeneratedImage, ImageRequest, MAX_REFERENCES};
 #[cfg(test)]
 #[path = "session_tests.rs"]
 mod tests;
+pub use super::keyring::FastMode;
 use super::{
     keyring::{AccountIndex, AccountRecord, AccountVault, Cooldown, OsAccountVault, CURRENT_SLOT},
     native::{self, NativeOAuth},
@@ -15,7 +16,6 @@ use super::{
     *,
 };
 use crate::{BoxFuture, ImageResolver, ModelStream, RequestProvider};
-pub use super::keyring::FastMode;
 use harness_types::{PreparedRequest, ProviderError, RequestCapabilities, WireRequest};
 use serde_json::{json, Value};
 use std::sync::{
@@ -30,8 +30,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 fn quota_now_ms() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default().as_millis() as i64
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64
 }
 
 #[derive(Clone)]
@@ -83,14 +82,18 @@ impl Account {
     }
     fn usage_pressure(&self, now: i64) -> Option<f64> {
         let quota = self.quota.lock().unwrap();
-        quota.windows.iter().filter(|w| w.limit_id == "codex" && matches!(w.window_minutes, 300 | 10080))
+        quota
+            .windows
+            .iter()
+            .filter(|w| w.limit_id == "codex" && matches!(w.window_minutes, 300 | 10080))
             .filter(|w| (0..=300_000).contains(&now.saturating_sub(w.observed_at_ms)))
             .filter(|w| w.reset_at_ms.is_none_or(|at| at > now))
             .map(|w| w.used_percent)
             .max_by(f64::total_cmp)
     }
     fn eligible(&self, now: i64) -> bool {
-        !self.needs_login.load(Ordering::Acquire) && self.cooldown(now).is_none()
+        !self.needs_login.load(Ordering::Acquire)
+            && self.cooldown(now).is_none()
             && self.usage_pressure(now).is_none_or(|used| used < 100.0)
     }
 
@@ -98,27 +101,45 @@ impl Account {
     fn credits_ok(&self, now: i64) -> bool {
         !self.needs_login.load(Ordering::Acquire)
             && now >= self.credits_denied_until.load(Ordering::Acquire)
-            && self.quota.lock().unwrap().credits.as_ref()
+            && self
+                .quota
+                .lock()
+                .unwrap()
+                .credits
+                .as_ref()
                 .is_some_and(|c| c.usable() && (0..=3_600_000).contains(&now.saturating_sub(c.observed_at_ms)))
     }
 
     fn quota_reset(&self, now: i64) -> Option<i64> {
         let quota = self.quota.lock().unwrap();
-        let windows = || quota.windows.iter().filter(|w| w.limit_id == "codex" && matches!(w.window_minutes, 300 | 10080))
-            .filter(|w| (0..=300_000).contains(&now.saturating_sub(w.observed_at_ms)))
-            .filter_map(|w| Some((w.used_percent, w.reset_at_ms.filter(|at| *at > now)?)));
-        windows().filter(|(used, _)| *used >= 100.0).map(|(_, at)| at).max()
-            .or_else(|| windows().max_by(|a,b| a.0.total_cmp(&b.0)).map(|(_, at)| at))
+        let windows = || {
+            quota
+                .windows
+                .iter()
+                .filter(|w| w.limit_id == "codex" && matches!(w.window_minutes, 300 | 10080))
+                .filter(|w| (0..=300_000).contains(&now.saturating_sub(w.observed_at_ms)))
+                .filter_map(|w| Some((w.used_percent, w.reset_at_ms.filter(|at| *at > now)?)))
+        };
+        windows()
+            .filter(|(used, _)| *used >= 100.0)
+            .map(|(_, at)| at)
+            .max()
+            .or_else(|| windows().max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, at)| at))
     }
 }
 
 impl Cooldown {
     fn from_reset(now: i64, reset: Option<i64>, previous: Option<Self>) -> Self {
-        let attempts = if reset.is_some() { 0 } else {
+        let attempts = if reset.is_some() {
+            0
+        } else {
             previous.filter(|c| c.estimated).map_or(1, |c| c.attempts.saturating_add(1))
         };
-        Self { until: reset.unwrap_or_else(|| now.saturating_add(crate::quota_backoff_ms(attempts))),
-            estimated: reset.is_none(), attempts }
+        Self {
+            until: reset.unwrap_or_else(|| now.saturating_add(crate::quota_backoff_ms(attempts))),
+            estimated: reset.is_none(),
+            attempts,
+        }
     }
 }
 
@@ -132,7 +153,13 @@ struct Accounts {
 }
 impl Default for Accounts {
     fn default() -> Self {
-        Self { entries: vec![], active: None, auto_rotate: true, fast_mode: FastMode::default(), credits_fallback: false }
+        Self {
+            entries: vec![],
+            active: None,
+            auto_rotate: true,
+            fast_mode: FastMode::default(),
+            credits_fallback: false,
+        }
     }
 }
 impl Accounts {
@@ -146,7 +173,9 @@ impl Accounts {
     }
     /// Only reachable when the switch is on: an account with explicit credits, in configured order.
     fn alternate_credits(&self, failed: &Account, now: i64) -> Option<&Account> {
-        if !self.credits_fallback { return None; }
+        if !self.credits_fallback {
+            return None;
+        }
         self.entries.iter().find(|a| a.record.key != failed.record.key && a.credits_ok(now))
     }
     /// Subscription quota or credits keep this account usable (credits only with the switch on).
@@ -154,7 +183,8 @@ impl Accounts {
         account.eligible(now) || (self.credits_fallback && account.credits_ok(now))
     }
     fn alternate_subscription(&self, failed: &Account, now: i64) -> Option<&Account> {
-        self.entries.iter()
+        self.entries
+            .iter()
             .filter(|candidate| candidate.record.key != failed.record.key && candidate.eligible(now))
             .map(|candidate| (candidate, candidate.usage_pressure(now).unwrap_or(f64::INFINITY)))
             .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -162,16 +192,29 @@ impl Accounts {
     }
 
     fn all_cooling(&self, now: i64) -> ProviderError {
-        let Some(recovery) = self.entries.iter().filter(|a| !a.needs_login.load(Ordering::Acquire))
-            .filter_map(|a| a.cooldown(now).or_else(|| {
-                a.usage_pressure(now).filter(|used| *used >= 100.0)?;
-                let reset = a.quota_reset(now);
-                Some(Cooldown::from_reset(now, reset, a.record.cooldown))
-            })).min_by_key(|c| c.until)
-        else { return provider_error(AuthError::LoginRequired); };
-        let at = chrono::DateTime::from_timestamp_millis(recovery.until).map(|t| t.to_rfc3339()).unwrap_or_else(|| recovery.until.to_string());
+        let Some(recovery) = self
+            .entries
+            .iter()
+            .filter(|a| !a.needs_login.load(Ordering::Acquire))
+            .filter_map(|a| {
+                a.cooldown(now).or_else(|| {
+                    a.usage_pressure(now).filter(|used| *used >= 100.0)?;
+                    let reset = a.quota_reset(now);
+                    Some(Cooldown::from_reset(now, reset, a.record.cooldown))
+                })
+            })
+            .min_by_key(|c| c.until)
+        else {
+            return provider_error(AuthError::LoginRequired);
+        };
+        let at = chrono::DateTime::from_timestamp_millis(recovery.until)
+            .map(|t| t.to_rfc3339())
+            .unwrap_or_else(|| recovery.until.to_string());
         ProviderError::RateLimited {
-            message: format!("All ChatGPT accounts are cooling down; earliest recovery {at}{}", if recovery.estimated { " (local estimate)" } else { "" }),
+            message: format!(
+                "All ChatGPT accounts are cooling down; earliest recovery {at}{}",
+                if recovery.estimated { " (local estimate)" } else { "" }
+            ),
             retry_after_ms: Some((recovery.until - now) as u64),
         }
     }
@@ -285,13 +328,8 @@ impl ChatGptSession {
             }
         }
         let account_id = record.key.clone();
-        let auth = AuthManager::new(
-            true,
-            native::ISSUER.into(),
-            account_id.clone(),
-            Arc::new(NoLogin),
-            self.oauth.clone(),
-        )?;
+        let auth =
+            AuthManager::new(true, native::ISSUER.into(), account_id.clone(), Arc::new(NoLogin), self.oauth.clone())?;
         Ok(Account {
             record,
             account_id,
@@ -311,15 +349,23 @@ impl ChatGptSession {
         let mut hash = blake3::Hasher::new();
         hash.update(t.account_id.as_bytes());
         hash.update(b"\0");
-        if let Some(user) = &t.chatgpt_account_user_id { hash.update(user.as_bytes()); }
+        if let Some(user) = &t.chatgpt_account_user_id {
+            hash.update(user.as_bytes());
+        }
         hash.finalize().to_hex().to_string()
     }
 
     fn record(t: &TokenSet, slot: String, added_at_ms: Option<i64>) -> AccountRecord {
         AccountRecord {
-            key: Self::key(t), slot, added_at_ms, cooldown: None,
-            email: t.email.clone(), display_name: t.display_name.clone(),
-            plan_type: t.plan_type.clone(), workspace_id: t.workspace_id.clone().or_else(|| Some(t.account_id.clone())), workspace_name: t.workspace_name.clone(),
+            key: Self::key(t),
+            slot,
+            added_at_ms,
+            cooldown: None,
+            email: t.email.clone(),
+            display_name: t.display_name.clone(),
+            plan_type: t.plan_type.clone(),
+            workspace_id: t.workspace_id.clone().or_else(|| Some(t.account_id.clone())),
+            workspace_name: t.workspace_name.clone(),
         }
     }
 
@@ -353,15 +399,7 @@ impl ChatGptSession {
 
     fn load_vault_blocking(
         storage: &dyn AccountVault,
-    ) -> Result<
-        Option<(
-            bool,
-            FastMode,
-            Option<String>,
-            Vec<(Option<TokenSet>, AccountRecord)>,
-        )>,
-        AuthError,
-    > {
+    ) -> Result<Option<(bool, FastMode, Option<String>, Vec<(Option<TokenSet>, AccountRecord)>)>, AuthError> {
         if let Some(index) = storage.load_index()? {
             let mut entries = Vec::with_capacity(index.accounts.len());
             for record in index.accounts {
@@ -382,12 +420,7 @@ impl ChatGptSession {
             native::recover_identity(&mut tokens);
             let record = Self::record(&tokens, CURRENT_SLOT.into(), None);
             let active = Some(record.key.clone());
-            Ok(Some((
-                false,
-                FastMode::default(),
-                active,
-                vec![(Some(tokens), record)],
-            )))
+            Ok(Some((false, FastMode::default(), active, vec![(Some(tokens), record)])))
         } else {
             Ok(None)
         }
@@ -395,12 +428,7 @@ impl ChatGptSession {
 
     fn commit_loaded_vault(
         &self,
-        loaded_from_vault: Option<(
-            bool,
-            FastMode,
-            Option<String>,
-            Vec<(Option<TokenSet>, AccountRecord)>,
-        )>,
+        loaded_from_vault: Option<(bool, FastMode, Option<String>, Vec<(Option<TokenSet>, AccountRecord)>)>,
     ) -> Result<(), AuthError> {
         let mut accounts = Accounts::default();
         if let Some((auto_rotate, fast_mode, active, entries)) = loaded_from_vault {
@@ -435,7 +463,9 @@ impl ChatGptSession {
 
     // Called with operation held. A pre-index installation stays in its original slot.
     async fn load(&self) -> Result<(), AuthError> {
-        if self.loaded.load(Ordering::Acquire) { return Ok(()); }
+        if self.loaded.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let storage = Arc::clone(&self.storage);
         let loaded_from_vault = tokio::task::spawn_blocking(move || Self::load_vault_blocking(&*storage))
             .await
@@ -474,9 +504,13 @@ impl ChatGptSession {
             return Some(account.quota.lock().unwrap().clone());
         }
         #[cfg(feature = "test-support")]
-        if self.test_account.lock().unwrap().as_deref().is_some_and(|id| {
-            blake3::hash(id.as_bytes()).to_hex().as_str() == key
-        }) {
+        if self
+            .test_account
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|id| blake3::hash(id.as_bytes()).to_hex().as_str() == key)
+        {
             return Some(self.test_quota.lock().unwrap().clone());
         }
         None
@@ -491,9 +525,9 @@ impl ChatGptSession {
         for account in &self.accounts.lock().unwrap().entries {
             let now = auth::unix_now();
             let last = account.usage_attempt.load(Ordering::Acquire);
-            if now.saturating_sub(last) >= 60 && account.usage_attempt.compare_exchange(
-                last, now, Ordering::AcqRel, Ordering::Acquire,
-            ).is_ok() {
+            if now.saturating_sub(last) >= 60
+                && account.usage_attempt.compare_exchange(last, now, Ordering::AcqRel, Ordering::Acquire).is_ok()
+            {
                 let guard = UsageRefreshGuard::enter(account);
                 let account = account.clone();
                 tokio::spawn(async move {
@@ -514,9 +548,9 @@ impl ChatGptSession {
         let before = account.quota.lock().unwrap().observed_at_ms;
         let now = auth::unix_now();
         let last = account.usage_attempt.load(Ordering::Acquire);
-        if now.saturating_sub(last) >= 60 && account.usage_attempt.compare_exchange(
-            last, now, Ordering::AcqRel, Ordering::Acquire,
-        ).is_ok() {
+        if now.saturating_sub(last) >= 60
+            && account.usage_attempt.compare_exchange(last, now, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        {
             let _guard = UsageRefreshGuard::enter(&account);
             let _ = Self::refresh_usage(&account).await;
             return;
@@ -558,14 +592,8 @@ impl ChatGptSession {
                 AuthError::Temporary
             });
         }
-        let value: Value = response
-            .json()
-            .await
-            .map_err(|_| AuthError::InvalidTokens)?;
-        account.quota
-            .lock()
-            .unwrap()
-            .observe_usage(&value, sampled_at);
+        let value: Value = response.json().await.map_err(|_| AuthError::InvalidTokens)?;
+        account.quota.lock().unwrap().observe_usage(&value, sampled_at);
         Ok(())
     }
     pub fn thinking_capabilities(&self) -> Value {
@@ -577,7 +605,10 @@ impl ChatGptSession {
     }
 
     fn persistent_policy_for(&self, account: &Account) -> Option<persistent::Policy> {
-        self.persistent_policy.lock().unwrap().as_ref()
+        self.persistent_policy
+            .lock()
+            .unwrap()
+            .as_ref()
             .filter(|(key, _)| key == &account.record.key)
             .map(|(_, policy)| policy.clone())
     }
@@ -586,7 +617,11 @@ impl ChatGptSession {
         self.persistent_runs.lock().unwrap().contains_key(run_id)
     }
 
-    fn persistent_deadline(&self, account: &Account, run: &str) -> Result<chrono::DateTime<chrono::Utc>, ProviderError> {
+    fn persistent_deadline(
+        &self,
+        account: &Account,
+        run: &str,
+    ) -> Result<chrono::DateTime<chrono::Utc>, ProviderError> {
         let policy = self.persistent_policy_for(account).ok_or_else(persistent::unavailable)?;
         let now = chrono::Utc::now();
         let mut runs = self.persistent_runs.lock().unwrap();
@@ -594,11 +629,15 @@ impl ChatGptSession {
         runs.retain(|id, (_, started)| id == run || (now - *started).num_seconds() <= 86_400);
         let (account_key, start) = runs.entry(run.to_owned()).or_insert_with(|| (account.record.key.clone(), now));
         if account_key != &account.record.key {
-            return Err(ProviderError::AuthRequired { message: "Persistent run's ChatGPT account changed; refusing to move the run".into() });
+            return Err(ProviderError::AuthRequired {
+                message: "Persistent run's ChatGPT account changed; refusing to move the run".into(),
+            });
         }
         let age = (now - *start).num_seconds();
         if age >= policy.budget_seconds {
-            return Err(ProviderError::CapabilityUnsupported { capability: "the Persistent run's deadline has elapsed".into() });
+            return Err(ProviderError::CapabilityUnsupported {
+                capability: "the Persistent run's deadline has elapsed".into(),
+            });
         }
         if policy.refresh_seconds.is_some_and(|seconds| age >= seconds) {
             *start = now;
@@ -615,7 +654,9 @@ impl ChatGptSession {
     /// Local account identity for scoping durable subscription work. Never sent to UI.
     pub fn current_account_id(&self) -> Option<String> {
         #[cfg(feature = "test-support")]
-        if let Some(id) = self.test_account.lock().unwrap().clone() { return Some(id); }
+        if let Some(id) = self.test_account.lock().unwrap().clone() {
+            return Some(id);
+        }
         self.active().ok().map(|account| account.user_id.unwrap_or(account.account_id))
     }
 
@@ -637,7 +678,9 @@ impl ChatGptSession {
 
     pub fn has_available_account(&self) -> bool {
         #[cfg(feature = "test-support")]
-        if self.test_account.lock().unwrap().is_some() { return true; }
+        if self.test_account.lock().unwrap().is_some() {
+            return true;
+        }
         let accounts = self.accounts.lock().unwrap();
         let now = quota_now_ms();
         if accounts.auto_rotate {
@@ -655,7 +698,9 @@ impl ChatGptSession {
     /// The active account is currently being used on credits (switch on, no subscription quota).
     pub fn active_on_credits(&self) -> bool {
         #[cfg(feature = "test-support")]
-        if self.test_account.lock().unwrap().is_some() { return self.test_on_credits(); }
+        if self.test_account.lock().unwrap().is_some() {
+            return self.test_on_credits();
+        }
         let accounts = self.accounts.lock().unwrap();
         let now = quota_now_ms();
         accounts.active().is_some_and(|a| Self::on_credits(&accounts, a, now))
@@ -669,7 +714,9 @@ impl ChatGptSession {
         }
         let accounts = self.accounts.lock().unwrap();
         let now = quota_now_ms();
-        accounts.active().is_some_and(|a| Self::on_credits(&accounts, a, now) && accounts.alternate_subscription(a, now).is_some())
+        accounts
+            .active()
+            .is_some_and(|a| Self::on_credits(&accounts, a, now) && accounts.alternate_subscription(a, now).is_some())
     }
 
     #[cfg(feature = "test-support")]
@@ -683,9 +730,16 @@ impl ChatGptSession {
     /// A quota rejection although credits were reported: stop trusting them until the estimated recovery.
     fn deny_credits(&self, failed: &Account, message: &str, retry_after_ms: Option<u64>) {
         let now = quota_now_ms();
-        if !self.accounts.lock().unwrap().credits_fallback || !failed.credits_ok(now) { return; }
+        if !self.accounts.lock().unwrap().credits_fallback || !failed.credits_ok(now) {
+            return;
+        }
         let until = crate::quota_reset_from_message(message, now)
-            .or_else(|| retry_after_ms.and_then(|ms| i64::try_from(ms).ok()).filter(|ms| *ms > 0).and_then(|ms| now.checked_add(ms)))
+            .or_else(|| {
+                retry_after_ms
+                    .and_then(|ms| i64::try_from(ms).ok())
+                    .filter(|ms| *ms > 0)
+                    .and_then(|ms| now.checked_add(ms))
+            })
             .or_else(|| failed.quota_reset(now))
             .unwrap_or_else(|| now.saturating_add(crate::quota_backoff_ms(1)));
         failed.credits_denied_until.store(until, Ordering::Release);
@@ -714,7 +768,9 @@ impl ChatGptSession {
     /// metadata round trip. The actual send still authenticates normally.
     pub async fn local_account_ready(&self) -> bool {
         let _op = self.operation.lock().await;
-        self.load().await.is_ok() && (self.active().is_ok_and(|a| !a.needs_login.load(Ordering::Acquire)) || self.can_rotate_to_another_account())
+        self.load().await.is_ok()
+            && (self.active().is_ok_and(|a| !a.needs_login.load(Ordering::Acquire))
+                || self.can_rotate_to_another_account())
     }
 
     pub async fn status(&self) -> Result<Value, AuthError> {
@@ -736,7 +792,9 @@ impl ChatGptSession {
             "cooldown_estimated": cooldown.is_some_and(|c| c.estimated),
             "using_credits": Self::on_credits(&accounts, a, now) && Some(&a.record.key) == accounts.active.as_ref(),
         })}).collect();
-        Ok(json!({"logged_in": accounts.active.is_some(), "login_state": *self.login_state.lock().unwrap(), "models": self.models(), "accounts": list, "auto_rotate": accounts.auto_rotate, "fast_mode": accounts.fast_mode}))
+        Ok(
+            json!({"logged_in": accounts.active.is_some(), "login_state": *self.login_state.lock().unwrap(), "models": self.models(), "accounts": list, "auto_rotate": accounts.auto_rotate, "fast_mode": accounts.fast_mode}),
+        )
     }
     pub fn subscribe_rotations(&self) -> tokio::sync::watch::Receiver<()> {
         self.rotations.subscribe()
@@ -747,9 +805,15 @@ impl ChatGptSession {
             let result = self.discover_with(Self::fetch_models).await;
             if let Err(ref error) = result {
                 let account = self.active()?;
-                if !account.needs_login.load(Ordering::Acquire) || !matches!(error, AuthError::LoginRequired | AuthError::RefreshUncertain)
-                    || !matches!(self.replacement_for(&account).await, Ok(Some(_))) { return result; }
-            } else { return result; }
+                if !account.needs_login.load(Ordering::Acquire)
+                    || !matches!(error, AuthError::LoginRequired | AuthError::RefreshUncertain)
+                    || !matches!(self.replacement_for(&account).await, Ok(Some(_)))
+                {
+                    return result;
+                }
+            } else {
+                return result;
+            }
         }
     }
 
@@ -823,28 +887,45 @@ impl ChatGptSession {
             return Err(AuthError::InvalidTokens);
         }
         account.needs_login.store(false, Ordering::Release);
-        *self.persistent_policy.lock().unwrap() = catalog
-            .iter().find_map(persistent::Policy::from_model)
-            .map(|policy| (account.record.key.clone(), policy));
-        let metadata=catalog.iter().filter_map(|model| {
-            let id=model["slug"].as_str()?;
-            let levels=model["supported_reasoning_levels"].as_array().into_iter().flatten().filter_map(|v|v["effort"].as_str()).filter(|s| *s != "persistent").map(|s|if s=="none" {"off"}else{s}).collect::<Vec<_>>();
-            let supports_vision = model["input_modalities"].as_array().map(|a| a.iter().any(|v| v.as_str() == Some("image")));
-            let display_name = model["display_name"].as_str().or_else(|| model["title"].as_str());
-            let context_window = model["context_window"].as_u64().or_else(|| model["max_context_tokens"].as_u64()).or_else(|| model["context_length"].as_u64());
-            let max_output_tokens = model["max_output_tokens"].as_u64();
-            let default_thinking = model["default_reasoning_level"].as_str().map(|s| if s == "none" { "off" } else { s });
-            Some((id.to_owned(),json!({
-                "supports_effort":!levels.is_empty(),
-                "effort_levels":levels,
-                "input_modalities":model["input_modalities"],
-                "supports_vision": supports_vision,
-                "display_name": display_name,
-                "context_window": context_window,
-                "max_output_tokens": max_output_tokens,
-                "default_thinking": default_thinking
-            })))
-        }).collect();
+        *self.persistent_policy.lock().unwrap() =
+            catalog.iter().find_map(persistent::Policy::from_model).map(|policy| (account.record.key.clone(), policy));
+        let metadata = catalog
+            .iter()
+            .filter_map(|model| {
+                let id = model["slug"].as_str()?;
+                let levels = model["supported_reasoning_levels"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v["effort"].as_str())
+                    .filter(|s| *s != "persistent")
+                    .map(|s| if s == "none" { "off" } else { s })
+                    .collect::<Vec<_>>();
+                let supports_vision =
+                    model["input_modalities"].as_array().map(|a| a.iter().any(|v| v.as_str() == Some("image")));
+                let display_name = model["display_name"].as_str().or_else(|| model["title"].as_str());
+                let context_window = model["context_window"]
+                    .as_u64()
+                    .or_else(|| model["max_context_tokens"].as_u64())
+                    .or_else(|| model["context_length"].as_u64());
+                let max_output_tokens = model["max_output_tokens"].as_u64();
+                let default_thinking =
+                    model["default_reasoning_level"].as_str().map(|s| if s == "none" { "off" } else { s });
+                Some((
+                    id.to_owned(),
+                    json!({
+                        "supports_effort":!levels.is_empty(),
+                        "effort_levels":levels,
+                        "input_modalities":model["input_modalities"],
+                        "supports_vision": supports_vision,
+                        "display_name": display_name,
+                        "context_window": context_window,
+                        "max_output_tokens": max_output_tokens,
+                        "default_thinking": default_thinking
+                    }),
+                ))
+            })
+            .collect();
         *self.model_capabilities.lock().unwrap() = metadata;
         *self.models.lock().unwrap() = models.clone();
         Ok(models)
@@ -878,22 +959,23 @@ impl ChatGptSession {
             let old = if add {
                 // Signing in again to an account that needs it replaces that login in place.
                 let key = Self::key(&tokens);
-                accounts
-                    .entries
-                    .iter()
-                    .find(|a| a.record.key == key && a.needs_login.load(Ordering::Acquire))
-                    .cloned()
+                accounts.entries.iter().find(|a| a.record.key == key && a.needs_login.load(Ordering::Acquire)).cloned()
             } else {
                 accounts.active().cloned()
             };
             let duplicate = accounts.entries.iter().any(|a| {
-                if old.as_ref().is_some_and(|old| old.record.key == a.record.key) { return false; }
-                a.account_id == tokens.account_id && match (&a.user_id, &tokens.chatgpt_account_user_id) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => true,
+                if old.as_ref().is_some_and(|old| old.record.key == a.record.key) {
+                    return false;
                 }
+                a.account_id == tokens.account_id
+                    && match (&a.user_id, &tokens.chatgpt_account_user_id) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => true,
+                    }
             });
-            if duplicate { return Err(AuthError::DuplicateAccount); }
+            if duplicate {
+                return Err(AuthError::DuplicateAccount);
+            }
             (accounts.index(), old)
         };
         let slot = if index.accounts.is_empty() {
@@ -910,29 +992,47 @@ impl ChatGptSession {
         let record = Self::record(&tokens, slot, Some(quota_now_ms()));
         let account = self.account(&tokens, record.clone())?;
         let position = old.as_ref().and_then(|old| index.accounts.iter().position(|a| a.key == old.record.key));
-        if let Some(i) = position { index.accounts[i] = record; } else { index.accounts.push(record); }
-        if !add || index.active.is_none() { index.active = Some(account.record.key.clone()); }
+        if let Some(i) = position {
+            index.accounts[i] = record;
+        } else {
+            index.accounts.push(record);
+        }
+        if !add || index.active.is_none() {
+            index.active = Some(account.record.key.clone());
+        }
         let slot_name = account.record.slot.clone();
         let replaces_slot = old.as_ref().is_some_and(|old| old.record.slot == account.record.slot);
         if replaces_slot {
-            if let Some(old) = &old { old.auth.invalidate().await; }
+            if let Some(old) = &old {
+                old.auth.invalidate().await;
+            }
         }
         self.slot_store_async(slot_name.clone(), tokens).await?;
         let index_len = index.accounts.len();
         let next_active = index.active.clone();
         if let Err(error) = self.store_index_async(index).await {
-            if !replaces_slot { let _ = self.slot_delete_async(slot_name).await; }
+            if !replaces_slot {
+                let _ = self.slot_delete_async(slot_name).await;
+            }
             return Err(error);
         }
         if !replaces_slot {
-            if let Some(old) = &old { old.auth.invalidate().await; }
+            if let Some(old) = &old {
+                old.auth.invalidate().await;
+            }
         }
         {
             let mut accounts = self.accounts.lock().unwrap();
-            if let Some(i) = position { accounts.entries[i] = account; } else { accounts.entries.push(account); }
+            if let Some(i) = position {
+                accounts.entries[i] = account;
+            } else {
+                accounts.entries.push(account);
+            }
             accounts.active = next_active;
         }
-        if !add || index_len == 1 { self.clear_models(); }
+        if !add || index_len == 1 {
+            self.clear_models();
+        }
         if let Some(old) = old.filter(|_| !replaces_slot) {
             self.slot_delete_async(old.record.slot.clone()).await?;
         }
@@ -952,20 +1052,10 @@ impl ChatGptSession {
         let Some(record) = record else {
             return Ok(());
         };
-        let mut tokens = self
-            .slot_load_async(record.slot.clone())
-            .await?
-            .ok_or(AuthError::LoginRequired)?;
+        let mut tokens = self.slot_load_async(record.slot.clone()).await?.ok_or(AuthError::LoginRequired)?;
         native::recover_identity(&mut tokens);
         let account = self.account(&tokens, record)?;
-        if let Some(entry) = self
-            .accounts
-            .lock()
-            .unwrap()
-            .entries
-            .iter_mut()
-            .find(|a| a.record.key == key)
-        {
+        if let Some(entry) = self.accounts.lock().unwrap().entries.iter_mut().find(|a| a.record.key == key) {
             *entry = account;
         }
         Ok(())
@@ -977,9 +1067,12 @@ impl ChatGptSession {
         self.reread(key).await?;
         let (position, changed, index) = {
             let accounts = self.accounts.lock().unwrap();
-            let position = accounts.entries.iter().position(|a| a.record.key == key).ok_or(AuthError::AccountNotFound)?;
+            let position =
+                accounts.entries.iter().position(|a| a.record.key == key).ok_or(AuthError::AccountNotFound)?;
             let changed = accounts.active.as_deref() != Some(key);
-            if !changed && accounts.entries[position].record.cooldown.is_none() { return Ok(()); }
+            if !changed && accounts.entries[position].record.cooldown.is_none() {
+                return Ok(());
+            }
             let mut index = accounts.index();
             index.active = Some(key.to_owned());
             index.accounts[position].cooldown = None;
@@ -992,7 +1085,9 @@ impl ChatGptSession {
             accounts.active = next_active;
             accounts.entries[position].record.cooldown = None;
         }
-        if changed { self.clear_models(); }
+        if changed {
+            self.clear_models();
+        }
         Ok(())
     }
 
@@ -1026,10 +1121,17 @@ impl ChatGptSession {
 
     fn apply_service_tier(&self, wire: &mut WireRequest, account: &Account) -> Result<(), ProviderError> {
         let mode = self.accounts.lock().unwrap().fast_mode;
-        let priority = match mode { FastMode::Off => false, FastMode::TeamOnly => account.is_team(), FastMode::All => true };
+        let priority = match mode {
+            FastMode::Off => false,
+            FastMode::TeamOnly => account.is_team(),
+            FastMode::All => true,
+        };
         let payload = wire.payload.as_object_mut().expect("Codex request object");
-        if priority { payload.insert("service_tier".into(), json!("priority")); }
-        else { payload.remove("service_tier"); }
+        if priority {
+            payload.insert("service_tier".into(), json!("priority"));
+        } else {
+            payload.remove("service_tier");
+        }
         wire.wire_hash = crate::compute_wire_hash(&wire.payload)?;
         Ok(())
     }
@@ -1040,20 +1142,33 @@ impl ChatGptSession {
         self.load().await?;
         let index = {
             let accounts = self.accounts.lock().unwrap();
-            if !accounts.auto_rotate { return Ok(()); }
+            if !accounts.auto_rotate {
+                return Ok(());
+            }
             let now = quota_now_ms();
-            let Some(active) = accounts.active() else { return Ok(()); };
+            let Some(active) = accounts.active() else {
+                return Ok(());
+            };
             // Running on credits: go back to a subscription account as soon as one has quota again.
-            let back = if Self::on_credits(&accounts, active, now) { accounts.alternate_subscription(active, now) } else { None };
+            let back = if Self::on_credits(&accounts, active, now) {
+                accounts.alternate_subscription(active, now)
+            } else {
+                None
+            };
             let used = active.usage_pressure(now).filter(|used| *used >= 90.0);
-            if used.is_none() && back.is_none() { return Ok(()); }
-            back.or_else(|| accounts.alternate(active, now)
-                .filter(|a| a.usage_pressure(now).is_some_and(|pressure| used.is_some_and(|used| pressure < used))))
-                .map(|next| {
-                    let mut index = accounts.index();
-                    index.active = Some(next.record.key.clone());
-                    index
-                })
+            if used.is_none() && back.is_none() {
+                return Ok(());
+            }
+            back.or_else(|| {
+                accounts
+                    .alternate(active, now)
+                    .filter(|a| a.usage_pressure(now).is_some_and(|pressure| used.is_some_and(|used| pressure < used)))
+            })
+            .map(|next| {
+                let mut index = accounts.index();
+                index.active = Some(next.record.key.clone());
+                index
+            })
         };
         if let Some(index) = index {
             let next_active = index.active.clone();
@@ -1069,13 +1184,20 @@ impl ChatGptSession {
         let (next, index) = {
             let accounts = self.accounts.lock().unwrap();
             let now = quota_now_ms();
-            if !accounts.auto_rotate { return Ok(None); }
+            if !accounts.auto_rotate {
+                return Ok(None);
+            }
             let Some(current) = accounts.entries.iter().find(|a| Arc::ptr_eq(&a.auth, &bound.auth)) else {
                 return Err(provider_error(AuthError::LoginRequired));
             };
-            if current.eligible(now) { return Ok(None); }
+            if current.eligible(now) {
+                return Ok(None);
+            }
             // Out of subscription quota: stay on credits unless a subscription account has recovered.
-            if accounts.credits_fallback && current.credits_ok(now) && accounts.alternate_subscription(current, now).is_none() {
+            if accounts.credits_fallback
+                && current.credits_ok(now)
+                && accounts.alternate_subscription(current, now).is_none()
+            {
                 return Ok(None);
             }
             let next = accounts.alternate(current, now).cloned().ok_or_else(|| accounts.all_cooling(now))?;
@@ -1098,26 +1220,49 @@ impl ChatGptSession {
         Ok(Some(next))
     }
 
-    async fn on_exhausted(&self, failed: &Account, error: &ProviderError, retry: bool) -> Result<Option<Account>, ProviderError> {
-        let ProviderError::RateLimited { message, retry_after_ms } = error else { return Ok(None); };
-        if !message.split_once('{').and_then(|(_, json)| serde_json::from_str::<Value>(&format!("{{{json}")).ok())
-            .is_some_and(|value| value["quota_exhausted"] == true) { return Ok(None); }
+    async fn on_exhausted(
+        &self,
+        failed: &Account,
+        error: &ProviderError,
+        retry: bool,
+    ) -> Result<Option<Account>, ProviderError> {
+        let ProviderError::RateLimited { message, retry_after_ms } = error else {
+            return Ok(None);
+        };
+        if !message
+            .split_once('{')
+            .and_then(|(_, json)| serde_json::from_str::<Value>(&format!("{{{json}")).ok())
+            .is_some_and(|value| value["quota_exhausted"] == true)
+        {
+            return Ok(None);
+        }
         self.deny_credits(failed, message, *retry_after_ms);
         let _op = self.operation.lock().await;
         let (position, now, cooldown, index, next) = {
             let accounts = self.accounts.lock().unwrap();
-            if !accounts.auto_rotate { return Ok(None); }
-            let Some(position) = accounts.entries.iter().position(|a| Arc::ptr_eq(&a.auth, &failed.auth)) else { return Ok(None); };
+            if !accounts.auto_rotate {
+                return Ok(None);
+            }
+            let Some(position) = accounts.entries.iter().position(|a| Arc::ptr_eq(&a.auth, &failed.auth)) else {
+                return Ok(None);
+            };
             let now = quota_now_ms();
             let reset = crate::quota_reset_from_message(message, now)
-                .or_else(|| retry_after_ms.and_then(|ms| i64::try_from(ms).ok()).filter(|ms| *ms > 0).and_then(|ms| now.checked_add(ms)))
+                .or_else(|| {
+                    retry_after_ms
+                        .and_then(|ms| i64::try_from(ms).ok())
+                        .filter(|ms| *ms > 0)
+                        .and_then(|ms| now.checked_add(ms))
+                })
                 .or_else(|| failed.quota_reset(now));
             let cooldown = Cooldown::from_reset(now, reset, accounts.entries[position].record.cooldown);
             let mut index = accounts.index();
             index.accounts[position].cooldown = Some(cooldown);
             let next = accounts.alternate(failed, now).cloned();
             if accounts.active.as_deref() == Some(failed.record.key.as_str()) {
-                if let Some(a) = &next { index.active = Some(a.record.key.clone()); }
+                if let Some(a) = &next {
+                    index.active = Some(a.record.key.clone());
+                }
             }
             (position, now, cooldown, index, next)
         };
@@ -1138,7 +1283,9 @@ impl ChatGptSession {
         if rotated {
             self.rotated();
         }
-        if let Some(err) = all_cooling { return Err(err); }
+        if let Some(err) = all_cooling {
+            return Err(err);
+        }
         Ok(next.filter(|_| retry))
     }
 
@@ -1151,12 +1298,15 @@ impl ChatGptSession {
     async fn delete_locked(&self, key: &str) -> Result<(), AuthError> {
         let (account, mut index) = {
             let accounts = self.accounts.lock().unwrap();
-            let account = accounts.entries.iter().find(|a| a.record.key == key).cloned().ok_or(AuthError::AccountNotFound)?;
+            let account =
+                accounts.entries.iter().find(|a| a.record.key == key).cloned().ok_or(AuthError::AccountNotFound)?;
             (account, accounts.index())
         };
         index.accounts.retain(|a| a.key != key);
         let was_active = index.active.as_deref() == Some(key);
-        if was_active { index.active = index.accounts.first().map(|a| a.key.clone()); }
+        if was_active {
+            index.active = index.accounts.first().map(|a| a.key.clone());
+        }
         let next_active = index.active.clone();
         self.store_index_async(index).await?;
         {
@@ -1165,24 +1315,21 @@ impl ChatGptSession {
             accounts.active = next_active;
         }
         account.auth.invalidate().await;
-        if was_active { self.clear_models(); }
+        if was_active {
+            self.clear_models();
+        }
         self.slot_delete_async(account.record.slot.clone()).await
     }
     pub async fn import_codex(&self) -> Result<(), AuthError> {
         let _op = self.operation.lock().await;
-        let home = std::env::var_os("USERPROFILE")
-            .or_else(|| std::env::var_os("HOME"))
-            .ok_or(AuthError::InvalidConfig)?;
+        let home =
+            std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).ok_or(AuthError::InvalidConfig)?;
         let path = std::path::PathBuf::from(home).join(".codex/auth.json");
-        let metadata = tokio::fs::metadata(&path)
-            .await
-            .map_err(|_| AuthError::LoginRequired)?;
+        let metadata = tokio::fs::metadata(&path).await.map_err(|_| AuthError::LoginRequired)?;
         if metadata.len() > 1024 * 1024 {
             return Err(AuthError::InvalidTokens);
         }
-        let text = tokio::fs::read_to_string(path)
-            .await
-            .map_err(|_| AuthError::LoginRequired)?;
+        let text = tokio::fs::read_to_string(path).await.map_err(|_| AuthError::LoginRequired)?;
         let tokens = native::parse_codex_auth(&text)?;
         self.cancel();
         self.install_locked(tokens).await?;
@@ -1195,7 +1342,9 @@ impl ChatGptSession {
         *self.login_state.lock().unwrap() = "idle".into();
         self.load().await?;
         let key = self.accounts.lock().unwrap().active.clone();
-        if let Some(key) = key { self.delete_locked(&key).await?; }
+        if let Some(key) = key {
+            self.delete_locked(&key).await?;
+        }
         Ok(())
     }
     async fn finish_login(&self, cancel: &CancellationToken, result: Result<TokenSet, AuthError>, add: bool) {
@@ -1217,14 +1366,11 @@ impl ChatGptSession {
         let _op = self.operation.lock().await;
         let listener = match TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 1455)).await {
             Ok(l) => l,
-            Err(_) => TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 1457))
-                .await
-                .map_err(|_| AuthError::InvalidConfig)?,
+            Err(_) => {
+                TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 1457)).await.map_err(|_| AuthError::InvalidConfig)?
+            }
         };
-        let port = listener
-            .local_addr()
-            .map_err(|_| AuthError::InvalidConfig)?
-            .port();
+        let port = listener.local_addr().map_err(|_| AuthError::InvalidConfig)?.port();
         let (attempt, url) = AuthorizationAttempt::begin(native::browser_config(port))?;
         let url = native::browser_url(&url)?;
         self.cancel();
@@ -1241,10 +1387,7 @@ impl ChatGptSession {
     pub async fn device_begin(self: &Arc<Self>, add: bool) -> Result<Value, AuthError> {
         let _op = self.operation.lock().await;
         let value = self.oauth.device_begin().await?;
-        let id = value["device_auth_id"]
-            .as_str()
-            .ok_or(AuthError::InvalidTokens)?
-            .to_owned();
+        let id = value["device_auth_id"].as_str().ok_or(AuthError::InvalidTokens)?.to_owned();
         let code = value["user_code"]
             .as_str()
             .or_else(|| value["usercode"].as_str())
@@ -1282,13 +1425,21 @@ impl ChatGptSession {
     pub async fn team_probe_provider(self: &Arc<Self>, mode: FastMode) -> Result<Arc<dyn RequestProvider>, AuthError> {
         struct ReadOnly(TokenSet);
         impl TokenKeyring for ReadOnly {
-            fn load(&self) -> Result<Option<TokenSet>, AuthError> { Ok(Some(self.0.clone())) }
-            fn store(&self, _: &TokenSet) -> Result<(), AuthError> { Err(AuthError::KeyringUnavailable) }
+            fn load(&self) -> Result<Option<TokenSet>, AuthError> {
+                Ok(Some(self.0.clone()))
+            }
+            fn store(&self, _: &TokenSet) -> Result<(), AuthError> {
+                Err(AuthError::KeyringUnavailable)
+            }
         }
         struct NoRefresh;
         impl OAuthTransport for NoRefresh {
-            fn exchange(&self, _: CodeExchange) -> BoxFuture<Result<TokenSet, AuthError>> { Box::pin(async { Err(AuthError::LoginRequired) }) }
-            fn refresh(&self, _: TokenSet) -> BoxFuture<Result<TokenSet, AuthError>> { Box::pin(async { Err(AuthError::LoginRequired) }) }
+            fn exchange(&self, _: CodeExchange) -> BoxFuture<Result<TokenSet, AuthError>> {
+                Box::pin(async { Err(AuthError::LoginRequired) })
+            }
+            fn refresh(&self, _: TokenSet) -> BoxFuture<Result<TokenSet, AuthError>> {
+                Box::pin(async { Err(AuthError::LoginRequired) })
+            }
         }
         let _op = self.operation.lock().await;
         self.load().await?;
@@ -1298,28 +1449,39 @@ impl ChatGptSession {
         };
         for mut account in team_accounts {
             let Some(tokens) = self.slot_load_async(account.record.slot.clone()).await? else { continue };
-            if tokens.expires_at_secs <= auth::unix_now() + 180 { continue; }
-            account.auth = Arc::new(AuthManager::new(true, native::ISSUER.into(), tokens.account_id.clone(), Arc::new(ReadOnly(tokens)), Arc::new(NoRefresh))?);
-            let isolated = Arc::new(Self { accounts: Mutex::new(Accounts {
-                active: Some(account.record.key.clone()), entries: vec![account], auto_rotate: false, fast_mode: mode, credits_fallback: false,
-            }), loaded: AtomicBool::new(true), ..Default::default() });
+            if tokens.expires_at_secs <= auth::unix_now() + 180 {
+                continue;
+            }
+            account.auth = Arc::new(AuthManager::new(
+                true,
+                native::ISSUER.into(),
+                tokens.account_id.clone(),
+                Arc::new(ReadOnly(tokens)),
+                Arc::new(NoRefresh),
+            )?);
+            let isolated = Arc::new(Self {
+                accounts: Mutex::new(Accounts {
+                    active: Some(account.record.key.clone()),
+                    entries: vec![account],
+                    auto_rotate: false,
+                    fast_mode: mode,
+                    credits_fallback: false,
+                }),
+                loaded: AtomicBool::new(true),
+                ..Default::default()
+            });
             return Ok(isolated.provider(None));
         }
         Err(AuthError::LoginRequired)
     }
 
-    pub fn provider(
-        self: &Arc<Self>,
-        resolver: Option<Arc<dyn ImageResolver>>,
-    ) -> Arc<dyn RequestProvider> {
-        Arc::new(SessionProvider {
-            session: self.clone(),
-            resolver,
-            prepared: self.prepared.clone(),
-        })
+    pub fn provider(self: &Arc<Self>, resolver: Option<Arc<dyn ImageResolver>>) -> Arc<dyn RequestProvider> {
+        Arc::new(SessionProvider { session: self.clone(), resolver, prepared: self.prepared.clone() })
     }
     fn stream_client(&self) -> Result<&reqwest::Client, AuthError> {
-        if let Some(client) = self.stream_client.get() { return Ok(client); }
+        if let Some(client) = self.stream_client.get() {
+            return Ok(client);
+        }
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
@@ -1327,23 +1489,24 @@ impl ChatGptSession {
             .map_err(|_| AuthError::Temporary)?;
         Ok(self.stream_client.get_or_init(|| client))
     }
-    fn adapter_for(&self, account: &Account, resolver: Option<Arc<dyn ImageResolver>>) -> Result<ChatGptProvider, AuthError> {
+    fn adapter_for(
+        &self,
+        account: &Account,
+        resolver: Option<Arc<dyn ImageResolver>>,
+    ) -> Result<ChatGptProvider, AuthError> {
         let quota = account.quota.clone();
         // Share sockets/TLS only. Observers, credentials and prepared replay
         // bindings stay scoped to the account that actually sent the request.
         let client = self.stream_client()?;
-        let transport = crate::ReqwestTransport::with_client(client.clone())
-            .with_header_observer(Arc::new(move |headers| {
+        let transport =
+            crate::ReqwestTransport::with_client(client.clone()).with_header_observer(Arc::new(move |headers| {
                 quota.lock().unwrap().observe(headers, quota_now_ms());
             }));
         let transport: Arc<dyn crate::HttpTransport> = Arc::new(transport);
         #[cfg(test)]
         let transport = self.transport.clone().unwrap_or(transport);
         let mut provider = ChatGptProvider::with_transport(
-            ChatGptConfig {
-                enabled: true,
-                responses_url: native::RESPONSES_URL.into(),
-            },
+            ChatGptConfig { enabled: true, responses_url: native::RESPONSES_URL.into() },
             account.auth.clone(),
             transport,
         )?;
@@ -1394,15 +1557,20 @@ impl RequestProvider for SessionProvider {
         let account = self.session.active().map_err(provider_error)?;
         // The handoff is a local checkpoint, not permission to forward an old
         // account's encrypted reasoning. Preserve public text and tool history.
-        if let Some(boundary) = r.messages.iter().rposition(|m| m.native_items.iter().any(|item|
-            item.backend == "harness" && item.kind == "job_notification"
-                && item.payload["kind"] == "quota.resume" && item.payload["persistent_handoff"].is_object()))
-        {
+        if let Some(boundary) = r.messages.iter().rposition(|m| {
+            m.native_items.iter().any(|item| {
+                item.backend == "harness"
+                    && item.kind == "job_notification"
+                    && item.payload["kind"] == "quota.resume"
+                    && item.payload["persistent_handoff"].is_object()
+            })
+        }) {
             if !self.session.is_persistent_run(r.run_id.as_str())
                 && r.messages[boundary + 1..].iter().all(|m| m.role != harness_types::Role::User)
             {
-                let target = r.messages[boundary].native_items.iter().find_map(|item|
-                    item.payload["persistent_handoff"]["to"].as_str().and_then(|to| to.strip_prefix("gpt:")));
+                let target = r.messages[boundary].native_items.iter().find_map(|item| {
+                    item.payload["persistent_handoff"]["to"].as_str().and_then(|to| to.strip_prefix("gpt:"))
+                });
                 if target != Some(account.record.key.as_str())
                     || r.thinking != harness_types::ThinkingLevel::Persistent
                     || !self.session.persistent_target_ready(&account.record.key)
@@ -1423,21 +1591,16 @@ impl RequestProvider for SessionProvider {
             // An intermediate conventional effort is never sent.
             r.thinking = harness_types::ThinkingLevel::Max;
             Some(deadline)
-        } else { None };
+        } else {
+            None
+        };
         let mut table = None;
-        if let Some(capability) = self
-            .session
-            .model_capabilities
-            .lock()
-            .unwrap()
-            .get(&r.model_id)
-        {
+        if let Some(capability) = self.session.model_capabilities.lock().unwrap().get(&r.model_id) {
             use crate::capabilities::{advertised_upper_effort, CapabilityTable, DynamicModelCapabilities};
             use harness_types::ThinkingLevel;
             if let Some(raw) = capability["effort_levels"].as_array() {
-                let mut levels: Vec<ThinkingLevel> = raw.iter()
-                    .filter_map(|level| serde_json::from_value(level.clone()).ok())
-                    .collect();
+                let mut levels: Vec<ThinkingLevel> =
+                    raw.iter().filter_map(|level| serde_json::from_value(level.clone()).ok()).collect();
                 if levels.is_empty() && r.thinking == ThinkingLevel::Max {
                     levels.push(ThinkingLevel::Off);
                 }
@@ -1450,21 +1613,20 @@ impl RequestProvider for SessionProvider {
                 }
                 if !levels.is_empty() {
                     let mut capabilities = CapabilityTable::default();
-                    let patch = DynamicModelCapabilities { supported_thinking_levels: Some(levels), ..Default::default() };
+                    let patch =
+                        DynamicModelCapabilities { supported_thinking_levels: Some(levels), ..Default::default() };
                     capabilities.register_or_fold_provider_models(
-                        "chatgpt", "chatgpt", std::slice::from_ref(&r.model_id),
-                        &[(r.model_id.clone(), patch)].into_iter().collect(), None,
+                        "chatgpt",
+                        "chatgpt",
+                        std::slice::from_ref(&r.model_id),
+                        &[(r.model_id.clone(), patch)].into_iter().collect(),
+                        None,
                     );
                     table = Some(capabilities);
                 }
             }
-            if capability["input_modalities"]
-                .as_array()
-                .is_some_and(|m| !m.iter().any(|v| v == "image"))
-                && r.messages
-                    .iter()
-                    .flat_map(|m| &m.blocks)
-                    .any(|b| matches!(b, harness_types::Block::Image { .. }))
+            if capability["input_modalities"].as_array().is_some_and(|m| !m.iter().any(|v| v == "image"))
+                && r.messages.iter().flat_map(|m| &m.blocks).any(|b| matches!(b, harness_types::Block::Image { .. }))
             {
                 return Err(ProviderError::CapabilityUnsupported {
                     capability: "ChatGPT model does not advertise image input".into(),
@@ -1490,20 +1652,10 @@ impl RequestProvider for SessionProvider {
                 prepared.remove(idx);
             }
         }
-        prepared.push_back(PreparedBinding {
-            key,
-            account,
-            provider,
-            replay: None,
-            in_flight: 0,
-        });
+        prepared.push_back(PreparedBinding { key, account, provider, replay: None, in_flight: 0 });
         Ok(wire)
     }
-    fn start(
-        &self,
-        mut r: WireRequest,
-        c: CancellationToken,
-    ) -> BoxFuture<Result<ModelStream, ProviderError>> {
+    fn start(&self, mut r: WireRequest, c: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
         let key = format!("{}:{}", r.request_key, r.wire_hash);
         let prepared = {
             let mut guard = self.prepared.lock().unwrap();
@@ -1519,16 +1671,15 @@ impl RequestProvider for SessionProvider {
         let bindings = self.prepared.clone();
         Box::pin(async move {
             let has_cached_binding = prepared.is_some();
-            let _in_flight_guard = PreparedInFlightGuard {
-                bindings: bindings.clone(),
-                key: has_cached_binding.then(|| key.clone()),
-            };
+            let _in_flight_guard =
+                PreparedInFlightGuard { bindings: bindings.clone(), key: has_cached_binding.then(|| key.clone()) };
             let (key, mut account, mut provider, replay) = match prepared {
                 Some(found) => found,
                 None => {
                     if r.payload.get("max_output_tokens").is_some() {
                         return Err(ProviderError::Protocol {
-                            message: "ChatGPT keepalive request binding is no longer cached; re-prepare required".into(),
+                            message: "ChatGPT keepalive request binding is no longer cached; re-prepare required"
+                                .into(),
                         });
                     }
                     session.load().await.map_err(provider_error)?;
@@ -1566,7 +1717,10 @@ impl RequestProvider for SessionProvider {
                 if (full || cooling.is_some()) && !on_credits {
                     let reset = account.quota_reset(now).or(cooling);
                     return Err(ProviderError::RateLimited {
-                        message: format!("HTTP 429 {}", json!({"type":"subscription_reset","quota_exhausted":true,"reset_at_ms":reset})),
+                        message: format!(
+                            "HTTP 429 {}",
+                            json!({"type":"subscription_reset","quota_exhausted":true,"reset_at_ms":reset})
+                        ),
                         retry_after_ms: reset.and_then(|at| u64::try_from(at.saturating_sub(now)).ok()),
                     });
                 }
@@ -1587,10 +1741,14 @@ impl RequestProvider for SessionProvider {
                     Err(error) => error,
                 };
                 let login = matches!(error, ProviderError::AuthRequired { .. });
-                if login { account.needs_login.store(true, Ordering::Release); }
+                if login {
+                    account.needs_login.store(true, Ordering::Release);
+                }
                 if persistent {
                     if let ProviderError::RateLimited { message, retry_after_ms } = &error {
-                        if message.contains("quota_exhausted") { session.deny_credits(&account, message, *retry_after_ms); }
+                        if message.contains("quota_exhausted") {
+                            session.deny_credits(&account, message, *retry_after_ms);
+                        }
                     }
                     return Err(error);
                 }
@@ -1616,8 +1774,13 @@ impl RequestProvider for SessionProvider {
                 let _op = session.operation.lock().await;
                 let candidate = {
                     let accounts = session.accounts.lock().unwrap();
-                    accounts.entries.iter().position(|a| Arc::ptr_eq(&a.auth, &account.auth)
-                        && a.record.cooldown.is_some_and(|c| c.estimated && c.until <= quota_now_ms()))
+                    accounts
+                        .entries
+                        .iter()
+                        .position(|a| {
+                            Arc::ptr_eq(&a.auth, &account.auth)
+                                && a.record.cooldown.is_some_and(|c| c.estimated && c.until <= quota_now_ms())
+                        })
                         .map(|i| {
                             let mut index = accounts.index();
                             index.accounts[i].cooldown = None;
@@ -1644,7 +1807,8 @@ impl RequestProvider for SessionProvider {
 
 fn metering_account_ref(local_key: &str) -> String {
     blake3::Hash::from_bytes(blake3::derive_key("Minar metering account reference v1", local_key.as_bytes()))
-        .to_hex().to_string()
+        .to_hex()
+        .to_string()
 }
 
 struct MeteredAccountStream {
@@ -1653,11 +1817,16 @@ struct MeteredAccountStream {
 }
 impl futures_core::Stream for MeteredAccountStream {
     type Item = Result<harness_types::ModelEvent, ProviderError>;
-    fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
         if let Some(account_ref) = self.account_ref.take() {
             return std::task::Poll::Ready(Some(Ok(harness_types::ModelEvent::NativeItemCaptured {
                 item: harness_types::NativeItem {
-                    backend: "chatgpt".into(), kind: "metering_account".into(), payload: json!({"account_ref": account_ref}),
+                    backend: "chatgpt".into(),
+                    kind: "metering_account".into(),
+                    payload: json!({"account_ref": account_ref}),
                 },
             })));
         }
@@ -1669,9 +1838,7 @@ fn provider_error(e: AuthError) -> ProviderError {
     if matches!(e, AuthError::Temporary | AuthError::KeyringUnavailable) {
         return ProviderError::Transport { message: e.to_string(), retryable: e == AuthError::Temporary };
     }
-    ProviderError::AuthRequired {
-        message: format!("{e}; sign in again or explicitly select CPA / API key"),
-    }
+    ProviderError::AuthRequired { message: format!("{e}; sign in again or explicitly select CPA / API key") }
 }
 async fn receive_callback(
     listener: TcpListener,
@@ -1704,17 +1871,9 @@ async fn receive_callback(
             continue;
         }
         let text = String::from_utf8_lossy(&bytes);
-        let path = text
-            .lines()
-            .next()
-            .and_then(|l| l.strip_prefix("GET "))
-            .and_then(|l| l.split_whitespace().next());
+        let path = text.lines().next().and_then(|l| l.strip_prefix("GET ")).and_then(|l| l.split_whitespace().next());
         let Some(path) = path.filter(|p| p.starts_with("/auth/callback?")) else {
-            let _ = socket
-                .write_all(
-                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .await;
+            let _ = socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
             continue;
         };
         let result = match attempt.finish(&format!("http://127.0.0.1:{port}{path}")) {

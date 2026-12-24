@@ -30,12 +30,7 @@ pub struct Events {
     pub network: HashMap<String, VecDeque<Value>>,
 }
 pub struct Cdp {
-    tx: mpsc::UnboundedSender<(
-        String,
-        Value,
-        Option<String>,
-        oneshot::Sender<Result<Value>>,
-    )>,
+    tx: mpsc::UnboundedSender<(String, Value, Option<String>, oneshot::Sender<Result<Value>>)>,
     task: tokio::task::JoinHandle<()>,
     pub events: Arc<Mutex<Events>>,
     pub notify: Arc<Notify>,
@@ -55,21 +50,9 @@ fn push(q: &mut VecDeque<Value>, v: Value) {
 fn proceed(request: &Value) -> (&'static str, Value) {
     ("Fetch.continueRequest", json!({"requestId":request}))
 }
-fn block(
-    e: &mut Events,
-    sid: &str,
-    url: &str,
-    request: &Value,
-    reason: &str,
-) -> (&'static str, Value) {
-    push(
-        &mut e.notices,
-        json!({"session":sid,"blocked_url":url,"reason":reason}),
-    );
-    (
-        "Fetch.failRequest",
-        json!({"requestId":request,"errorReason":"BlockedByClient"}),
-    )
+fn block(e: &mut Events, sid: &str, url: &str, request: &Value, reason: &str) -> (&'static str, Value) {
+    push(&mut e.notices, json!({"session":sid,"blocked_url":url,"reason":reason}));
+    ("Fetch.failRequest", json!({"requestId":request,"errorReason":"BlockedByClient"}))
 }
 /// The host of `url`, if it is a name whose address is not known yet.
 fn lookup_name(url: &str) -> Option<String> {
@@ -86,28 +69,18 @@ fn lookup_name(url: &str) -> Option<String> {
 /// through. No answer is no objection: the browser may use a proxy, and otherwise cannot
 /// connect either.
 async fn private_address(name: &str) -> Option<IpAddr> {
-    let found = tokio::time::timeout(Duration::from_secs(1), lookup(name))
-        .await
-        .ok()?
-        .ok()?;
+    let found = tokio::time::timeout(Duration::from_secs(1), lookup(name)).await.ok()?.ok()?;
     found.into_iter().find(|ip| is_ssrf_ip(*ip))
 }
 #[cfg(not(test))]
 async fn lookup(name: &str) -> std::io::Result<Vec<IpAddr>> {
-    Ok(tokio::net::lookup_host((name, 0))
-        .await?
-        .map(|a| a.ip())
-        .collect())
+    Ok(tokio::net::lookup_host((name, 0)).await?.map(|a| a.ip()).collect())
 }
 /// Unit tests stay off the network.
 #[cfg(test)]
 async fn lookup(name: &str) -> std::io::Result<Vec<IpAddr>> {
     let public = [93, 184, 215, 14].into();
-    Ok(if name == "private.test" {
-        vec![public, [10, 0, 0, 5].into()]
-    } else {
-        vec![public]
-    })
+    Ok(if name == "private.test" { vec![public, [10, 0, 0, 5].into()] } else { vec![public] })
 }
 impl Cdp {
     pub async fn connect(
@@ -115,9 +88,7 @@ impl Cdp {
         known_domains: HashMap<String, HashSet<String>>,
         known_roots: HashMap<String, PathBuf>,
     ) -> Result<Self> {
-        let (socket, _) = tokio_tungstenite::connect_async(endpoint)
-            .await
-            .map_err(|e| e.to_string())?;
+        let (socket, _) = tokio_tungstenite::connect_async(endpoint).await.map_err(|e| e.to_string())?;
         Ok(Self::with_socket(socket, known_domains, known_roots))
     }
     pub(super) fn with_socket<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
@@ -126,12 +97,7 @@ impl Cdp {
         mut known_roots: HashMap<String, PathBuf>,
     ) -> Self {
         let (mut sink, mut stream) = socket.split();
-        let (tx, mut rx) = mpsc::unbounded_channel::<(
-            String,
-            Value,
-            Option<String>,
-            oneshot::Sender<Result<Value>>,
-        )>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<(String, Value, Option<String>, oneshot::Sender<Result<Value>>)>();
         let events = Arc::new(Mutex::new(Events::default()));
         let notify = Arc::new(Notify::new());
         let shared = events.clone();
@@ -290,7 +256,10 @@ impl Cdp {
         self.tx
             .send((method.into(), params, session.map(str::to_owned), tx))
             .map_err(|_| "CDP worker closed".to_owned())?;
-        tokio::time::timeout(Duration::from_secs(7),rx).await.map_err(|_| format!("CDP timeout: {method}; execution may have happened, do not replay automatically"))?.map_err(|_| "CDP connection closed".to_owned())?
+        tokio::time::timeout(Duration::from_secs(7), rx)
+            .await
+            .map_err(|_| format!("CDP timeout: {method}; execution may have happened, do not replay automatically"))?
+            .map_err(|_| "CDP connection closed".to_owned())?
     }
     pub fn epoch(&self, sid: &str) -> u64 {
         *self.events.lock().unwrap().epochs.get(sid).unwrap_or(&0)
@@ -350,17 +319,13 @@ mod tests {
             Default::default(),
             Default::default(),
         );
-        cdp.events.lock().unwrap().allowed.insert(
-            "sid-1".into(),
-            ["allowed.test", "private.test", "localhost:5173"]
-                .map(str::to_owned)
-                .into(),
-        );
-
-        let decisions = tokio::time::timeout(Duration::from_secs(5), peer)
-            .await
+        cdp.events
+            .lock()
             .unwrap()
-            .unwrap();
+            .allowed
+            .insert("sid-1".into(), ["allowed.test", "private.test", "localhost:5173"].map(str::to_owned).into());
+
+        let decisions = tokio::time::timeout(Duration::from_secs(5), peer).await.unwrap().unwrap();
         assert_eq!(decisions["req-doc-ok"], "Fetch.continueRequest");
         assert_eq!(decisions["req-script-ok"], "Fetch.continueRequest");
         assert_eq!(decisions["req-img-evil"], "Fetch.failRequest");
@@ -372,10 +337,7 @@ mod tests {
         assert_eq!(decisions["req-dev-other-port"], "Fetch.failRequest");
         assert_eq!(decisions["req-name-private"], "Fetch.failRequest");
         let notices = json!(cdp.events.lock().unwrap().notices).to_string();
-        assert!(
-            notices.contains("private.test resolves to 10.0.0.5"),
-            "{notices}"
-        );
+        assert!(notices.contains("private.test resolves to 10.0.0.5"), "{notices}");
         drop(cdp);
     }
 
@@ -423,10 +385,7 @@ mod tests {
             wire.send(ev.to_string().into()).await.unwrap();
             let reply = wire.next().await.unwrap().unwrap();
             let v: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
-            out.push((
-                v["params"]["requestId"].as_str().unwrap().to_owned(),
-                v["method"].as_str().unwrap().to_owned(),
-            ));
+            out.push((v["params"]["requestId"].as_str().unwrap().to_owned(), v["method"].as_str().unwrap().to_owned()));
             out
         });
 
@@ -435,11 +394,7 @@ mod tests {
             Default::default(),
             Default::default(),
         );
-        cdp.events
-            .lock()
-            .unwrap()
-            .roots
-            .insert("sid-a".into(), std::fs::canonicalize(ws.path()).unwrap());
+        cdp.events.lock().unwrap().roots.insert("sid-a".into(), std::fs::canonicalize(ws.path()).unwrap());
 
         // Wait until both phase-1 requests were answered (sid-b blocked adds a notice).
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -454,10 +409,7 @@ mod tests {
         cdp.events.lock().unwrap().roots.remove("sid-a");
         let _ = phase2_tx.send(());
 
-        let out = tokio::time::timeout(Duration::from_secs(5), peer)
-            .await
-            .unwrap()
-            .unwrap();
+        let out = tokio::time::timeout(Duration::from_secs(5), peer).await.unwrap().unwrap();
         assert_eq!(out[0], ("r-a-active".into(), "Fetch.continueRequest".into()));
         assert_eq!(out[1], ("r-b-other".into(), "Fetch.failRequest".into()));
         assert_eq!(out[2], ("r-a-after-clear".into(), "Fetch.failRequest".into()));

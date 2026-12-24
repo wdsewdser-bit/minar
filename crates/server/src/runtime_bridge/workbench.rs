@@ -29,17 +29,11 @@ fn valid_id(s: &str) -> bool {
 }
 
 fn valid_note_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "decision" | "progress" | "constraint" | "reasoning" | "pinned_slice"
-    )
+    matches!(kind, "decision" | "progress" | "constraint" | "reasoning" | "pinned_slice")
 }
 
 fn valid_note_status(status: &str) -> bool {
-    matches!(
-        status,
-        "todo" | "active" | "done" | "blocked" | "revoked" | "unverified_evidence"
-    )
+    matches!(status, "todo" | "active" | "done" | "blocked" | "revoked" | "unverified_evidence")
 }
 
 fn parse_optional_u64_or_str(val: &Value) -> Result<Option<u64>> {
@@ -68,9 +62,7 @@ fn build_ledger_upsert_note(
     params: &Value,
     accept_tool_aliases: bool,
 ) -> Result<LedgerNoteEntry> {
-    let raw_note_id = params
-        .get("note_id")
-        .or_else(|| if accept_tool_aliases { params.get("id") } else { None });
+    let raw_note_id = params.get("note_id").or_else(|| if accept_tool_aliases { params.get("id") } else { None });
     let explicit_note_id = match raw_note_id {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if s.trim().is_empty() => None,
@@ -105,16 +97,10 @@ fn build_ledger_upsert_note(
         None
     };
 
-    let note_id = explicit_note_id.unwrap_or_else(|| {
-        format!(
-            "note_{}",
-            auth::random_secret().unwrap_or_else(|_| auth::now_ms().to_string())
-        )
-    });
+    let note_id = explicit_note_id
+        .unwrap_or_else(|| format!("note_{}", auth::random_secret().unwrap_or_else(|_| auth::now_ms().to_string())));
 
-    let raw_content = params
-        .get("content")
-        .or_else(|| if accept_tool_aliases { params.get("text") } else { None });
+    let raw_content = params.get("content").or_else(|| if accept_tool_aliases { params.get("text") } else { None });
     let content = match raw_content {
         Some(v) => v
             .as_str()
@@ -122,18 +108,13 @@ fn build_ledger_upsert_note(
             .filter(|s| !s.is_empty() && s.len() <= 32 * 1024)
             .ok_or_else(Error::invalid)?
             .to_owned(),
-        None => existing
-            .as_ref()
-            .map(|e| e.content.clone())
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(Error::invalid)?,
+        None => {
+            existing.as_ref().map(|e| e.content.clone()).filter(|s| !s.trim().is_empty()).ok_or_else(Error::invalid)?
+        }
     };
 
     let kind = match params.get("kind") {
-        Some(Value::Null) | None => existing
-            .as_ref()
-            .map(|e| e.kind.clone())
-            .unwrap_or_else(|| "progress".to_owned()),
+        Some(Value::Null) | None => existing.as_ref().map(|e| e.kind.clone()).unwrap_or_else(|| "progress".to_owned()),
         Some(v) => {
             let k = v.as_str().ok_or_else(Error::invalid)?;
             if !valid_note_kind(k) {
@@ -158,9 +139,8 @@ fn build_ledger_upsert_note(
         }
     };
 
-    let raw_task_key = params
-        .get("task_key")
-        .or_else(|| if accept_tool_aliases { params.get("task_id") } else { None });
+    let raw_task_key =
+        params.get("task_key").or_else(|| if accept_tool_aliases { params.get("task_id") } else { None });
     let task_key = match raw_task_key {
         None => existing.as_ref().and_then(|e| e.task_key.clone()),
         Some(Value::Null) => None,
@@ -181,30 +161,16 @@ fn build_ledger_upsert_note(
         Some(v) => parse_optional_u64_or_str(v)?,
     };
 
-    let raw_pinned = params
-        .get("is_pinned")
-        .or_else(|| if accept_tool_aliases { params.get("pinned") } else { None });
+    let raw_pinned = params.get("is_pinned").or_else(|| if accept_tool_aliases { params.get("pinned") } else { None });
     let is_pinned = match raw_pinned {
         None | Some(Value::Null) => existing.as_ref().map(|e| e.is_pinned).unwrap_or(false),
         Some(v) => v.as_bool().ok_or_else(Error::invalid)?,
     };
 
-    Ok(LedgerNoteEntry {
-        id: note_id,
-        kind,
-        task_key,
-        status,
-        content,
-        evidence_seq,
-        is_pinned,
-    })
+    Ok(LedgerNoteEntry { id: note_id, kind, task_key, status, content, evidence_seq, is_pinned })
 }
 
-fn daemon_status_to_json(
-    status: &DaemonStatus,
-    workspace_id: &str,
-    session_id: Option<&str>,
-) -> Value {
+fn daemon_status_to_json(status: &DaemonStatus, workspace_id: &str, session_id: Option<&str>) -> Value {
     let mut obj = json!({
         "daemon_id": status.daemon_id.as_str(),
         "workspace_id": workspace_id,
@@ -244,10 +210,7 @@ fn live_job_to_json(record: &JobRecord, session_id: &str) -> Value {
 }
 
 fn is_finished_job_state(state: &str) -> bool {
-    matches!(
-        state,
-        "succeeded" | "failed" | "cancelled" | "timed_out" | "uncertain"
-    )
+    matches!(state, "succeeded" | "failed" | "cancelled" | "timed_out" | "uncertain")
 }
 
 fn db_job_to_json(
@@ -262,10 +225,7 @@ fn db_job_to_json(
     updated_at_ms: i64,
 ) -> Value {
     let spec: Value = serde_json::from_str(&spec_json).unwrap_or(Value::Null);
-    let result: Value = result_json
-        .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or(Value::Null);
+    let result: Value = result_json.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(Value::Null);
     let mut obj = json!({
         "job_id": id,
         "kind": kind,
@@ -279,11 +239,8 @@ fn db_job_to_json(
     if let Some(cid) = call_id {
         obj["call_id"] = json!(cid);
     }
-    if let Some(cmd) = spec
-        .get("command")
-        .or_else(|| spec.get("cmd"))
-        .or_else(|| spec.get("command_summary"))
-        .and_then(Value::as_str)
+    if let Some(cmd) =
+        spec.get("command").or_else(|| spec.get("cmd")).or_else(|| spec.get("command_summary")).and_then(Value::as_str)
     {
         obj["command"] = json!(cmd);
     }
@@ -298,18 +255,10 @@ fn db_job_to_json(
     if let Some(code) = result.get("exit_code").and_then(Value::as_i64) {
         obj["exit_code"] = json!(code);
     }
-    if let Some(cp) = result
-        .get("checkpoint_id")
-        .or_else(|| spec.get("checkpoint_id"))
-        .and_then(Value::as_str)
-    {
+    if let Some(cp) = result.get("checkpoint_id").or_else(|| spec.get("checkpoint_id")).and_then(Value::as_str) {
         obj["checkpoint_id"] = json!(cp);
     }
-    if let Some(tail) = result
-        .get("output_tail")
-        .or_else(|| result.get("output"))
-        .and_then(Value::as_str)
-    {
+    if let Some(tail) = result.get("output_tail").or_else(|| result.get("output")).and_then(Value::as_str) {
         obj["output_tail"] = json!(tail);
     }
     obj
@@ -320,11 +269,7 @@ pub(super) fn ledger_get_from_store(store: &Store, sid: &str, params: &Value) ->
     if !valid_id(sid) || sid == "global" {
         return Err(Error::invalid());
     }
-    let kind_filter = params
-        .get("kind")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned);
+    let kind_filter = params.get("kind").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_owned);
     if let Some(ref k) = kind_filter {
         if !valid_note_kind(k) {
             return Err(Error::invalid());
@@ -336,30 +281,21 @@ pub(super) fn ledger_get_from_store(store: &Store, sid: &str, params: &Value) ->
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned);
-    let pinned_only = params
-        .get("pinned_only")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let limit = params
-        .get("limit")
-        .and_then(Value::as_u64)
-        .unwrap_or(200)
-        .clamp(1, 500) as i64;
+    let pinned_only = params.get("pinned_only").and_then(Value::as_bool).unwrap_or(false);
+    let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(200).clamp(1, 500) as i64;
     let sid_owned = sid.to_owned();
-    store.read_with(move |c| {
-        let exists: bool = c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND state<>'deleted')",
-            [&sid_owned],
-            |r| r.get(0),
-        )?;
-        if !exists {
-            return Err(harness_store::StoreError::NotFound {
-                entity: "session",
-                id: sid_owned,
-            });
-        }
-        let mut q = c.prepare(
-            "SELECT id, kind, task_key, status, content, evidence_seq, is_pinned, created_at_ms, updated_at_ms
+    store
+        .read_with(move |c| {
+            let exists: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND state<>'deleted')",
+                [&sid_owned],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                return Err(harness_store::StoreError::NotFound { entity: "session", id: sid_owned });
+            }
+            let mut q = c.prepare(
+                "SELECT id, kind, task_key, status, content, evidence_seq, is_pinned, created_at_ms, updated_at_ms
              FROM ledger_note
              WHERE session_id = ?1
                AND (?2 IS NULL OR kind = ?2)
@@ -367,70 +303,60 @@ pub(super) fn ledger_get_from_store(store: &Store, sid: &str, params: &Value) ->
                AND (?4 = 0 OR is_pinned = 1)
              ORDER BY is_pinned DESC, updated_at_ms DESC, id DESC
              LIMIT ?5",
-        )?;
-        let rows = q.query_map(
-            (
-                &sid_owned,
-                kind_filter.as_deref(),
-                task_filter.as_deref(),
-                i64::from(pinned_only),
-                limit,
-            ),
-            |r| {
-                let mut item = json!({
-                    "id": r.get::<_, String>(0)?,
-                    "kind": r.get::<_, String>(1)?,
-                    "content": r.get::<_, String>(4)?,
-                    "is_pinned": r.get::<_, i64>(6)? != 0,
-                    "created_at_ms": r.get::<_, i64>(7)?,
-                    "updated_at_ms": r.get::<_, i64>(8)?,
-                });
-                if let Some(tk) = r.get::<_, Option<String>>(2)? {
-                    item["task_key"] = json!(tk);
-                }
-                if let Some(st) = r.get::<_, Option<String>>(3)? {
-                    item["status"] = json!(st);
-                }
-                if let Some(ev) = r.get::<_, Option<i64>>(5)? {
-                    item["evidence_seq"] = json!(ev);
-                }
-                Ok(item)
-            },
-        )?;
-        let notes: Vec<Value> = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+            )?;
+            let rows = q.query_map(
+                (&sid_owned, kind_filter.as_deref(), task_filter.as_deref(), i64::from(pinned_only), limit),
+                |r| {
+                    let mut item = json!({
+                        "id": r.get::<_, String>(0)?,
+                        "kind": r.get::<_, String>(1)?,
+                        "content": r.get::<_, String>(4)?,
+                        "is_pinned": r.get::<_, i64>(6)? != 0,
+                        "created_at_ms": r.get::<_, i64>(7)?,
+                        "updated_at_ms": r.get::<_, i64>(8)?,
+                    });
+                    if let Some(tk) = r.get::<_, Option<String>>(2)? {
+                        item["task_key"] = json!(tk);
+                    }
+                    if let Some(st) = r.get::<_, Option<String>>(3)? {
+                        item["status"] = json!(st);
+                    }
+                    if let Some(ev) = r.get::<_, Option<i64>>(5)? {
+                        item["evidence_seq"] = json!(ev);
+                    }
+                    Ok(item)
+                },
+            )?;
+            let notes: Vec<Value> = rows.collect::<std::result::Result<Vec<_>, _>>()?;
 
-        let mut msg_q = c.prepare(
-            "SELECT id FROM message WHERE session_id=?1 AND is_pinned=1 ORDER BY finalized_seq ASC",
-        )?;
-        let pinned_messages: Vec<String> = msg_q
-            .query_map([&sid_owned], |r| r.get(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut msg_q =
+                c.prepare("SELECT id FROM message WHERE session_id=?1 AND is_pinned=1 ORDER BY finalized_seq ASC")?;
+            let pinned_messages: Vec<String> =
+                msg_q.query_map([&sid_owned], |r| r.get(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
 
-        let mut file_q = c.prepare(
+            let mut file_q = c.prepare(
             "SELECT path_display FROM file_workset WHERE session_id=?1 AND is_pinned=1 ORDER BY last_touched_seq DESC",
         )?;
-        let pinned_files: Vec<String> = file_q
-            .query_map([&sid_owned], |r| r.get(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            let pinned_files: Vec<String> =
+                file_q.query_map([&sid_owned], |r| r.get(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
 
-        let mut note_q = c.prepare(
-            "SELECT id FROM ledger_note WHERE session_id=?1 AND is_pinned=1 ORDER BY updated_at_ms DESC",
-        )?;
-        let pinned_notes: Vec<String> = note_q
-            .query_map([&sid_owned], |r| r.get(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut note_q = c.prepare(
+                "SELECT id FROM ledger_note WHERE session_id=?1 AND is_pinned=1 ORDER BY updated_at_ms DESC",
+            )?;
+            let pinned_notes: Vec<String> =
+                note_q.query_map([&sid_owned], |r| r.get(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
 
-        Ok(json!({
-            "session_id": sid_owned,
-            "notes": notes,
-            "pins": {
-                "messages": pinned_messages,
-                "files": pinned_files,
-                "notes": pinned_notes,
-            }
-        }))
-    })
-    .map_err(Error::from)
+            Ok(json!({
+                "session_id": sid_owned,
+                "notes": notes,
+                "pins": {
+                    "messages": pinned_messages,
+                    "files": pinned_files,
+                    "notes": pinned_notes,
+                }
+            }))
+        })
+        .map_err(Error::from)
 }
 
 /// Shared run_code `h.history` handler: safe transcript search or bounded seq read within `session_id`.
@@ -439,10 +365,13 @@ pub(super) fn history_tool_from_store(
     session_id: &str,
     args: &Value,
 ) -> std::result::Result<Value, ToolsError> {
-    let action = args
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or_else(|| if args.get("seq").is_some() { "read" } else { "search" });
+    let action = args.get("action").and_then(Value::as_str).unwrap_or_else(|| {
+        if args.get("seq").is_some() {
+            "read"
+        } else {
+            "search"
+        }
+    });
     match action {
         "search" => {
             let query = args
@@ -466,15 +395,8 @@ pub(super) fn history_tool_from_store(
                 return crate::rpc::history::search(store, search_params)
                     .map_err(|e| ToolsError::InvalidArgument(format!("h.history search failed: {}", e.message)));
             }
-            let before_seq = args
-                .get("before_seq")
-                .and_then(Value::as_u64)
-                .unwrap_or(u64::MAX);
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .unwrap_or(20)
-                .clamp(1, 50) as usize;
+            let before_seq = args.get("before_seq").and_then(Value::as_u64).unwrap_or(u64::MAX);
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20).clamp(1, 50) as usize;
             let needle = query.to_lowercase();
             let sid = session_id.to_owned();
             let hits = store
@@ -534,15 +456,8 @@ pub(super) fn history_tool_from_store(
                 .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
                 .filter(|&n| n > 0 && n <= i64::MAX as u64)
                 .ok_or_else(|| ToolsError::InvalidArgument("h.history read requires positive integer 'seq'".into()))?;
-            let offset = args
-                .get("offset_bytes")
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as usize;
-            let max_bytes = args
-                .get("max_bytes")
-                .and_then(Value::as_u64)
-                .unwrap_or(4096)
-                .clamp(4, 32 * 1024) as usize;
+            let offset = args.get("offset_bytes").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let max_bytes = args.get("max_bytes").and_then(Value::as_u64).unwrap_or(4096).clamp(4, 32 * 1024) as usize;
             let sid = session_id.to_owned();
             let record = store
                 .read_with(move |c| {
@@ -581,9 +496,7 @@ pub(super) fn history_tool_from_store(
                 })
                 .map_err(|e| ToolsError::InvalidArgument(format!("h.history read failed: {e}")))?;
             let Some((seq_val, kind, at_ms, text)) = record else {
-                return Err(ToolsError::InvalidArgument(format!(
-                    "history seq {seq} not found in session"
-                )));
+                return Err(ToolsError::InvalidArgument(format!("history seq {seq} not found in session")));
             };
             if offset > text.len() || !text.is_char_boundary(offset) {
                 return Err(ToolsError::InvalidArgument(format!(
@@ -617,10 +530,7 @@ pub(super) fn ledger_tool_from_store(
     args: &Value,
     readonly: bool,
 ) -> std::result::Result<Value, ToolsError> {
-    let action = args
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("get");
+    let action = args.get("action").and_then(Value::as_str).unwrap_or("get");
     match action {
         "get" | "read" | "list" => ledger_get_from_store(store, session_id, args)
             .map_err(|e| ToolsError::InvalidArgument(format!("h.ledger get failed: {}", e.message))),
@@ -633,12 +543,8 @@ pub(super) fn ledger_tool_from_store(
             let note = build_ledger_upsert_note(store, session_id, args, true).map_err(|e| {
                 ToolsError::InvalidArgument(format!("h.ledger upsert invalid arguments: {}", e.message))
             })?;
-            let events = harness_runtime::execute_store_record_note(
-                store,
-                &SessionId::new(session_id),
-                &note,
-            )
-            .map_err(|e| ToolsError::InvalidArgument(format!("h.ledger upsert failed: {e}")))?;
+            let events = harness_runtime::execute_store_record_note(store, &SessionId::new(session_id), &note)
+                .map_err(|e| ToolsError::InvalidArgument(format!("h.ledger upsert failed: {e}")))?;
             let seq = events.last().map(|(s, _)| *s).unwrap_or(0);
             let _ = dispatcher.commit(|_| Ok(()));
             let now = auth::now_ms();
@@ -683,26 +589,14 @@ pub(super) fn ledger_tool_from_store(
                             )
                             .ok();
                         let Some((kind, task_key, content)) = existing else {
-                            let cur: u64 = tx.query_row(
-                                "SELECT last_seq FROM stream WHERE id=?1",
-                                [&sid],
-                                |r| r.get(0),
-                            )?;
+                            let cur: u64 =
+                                tx.query_row("SELECT last_seq FROM stream WHERE id=?1", [&sid], |r| r.get(0))?;
                             return Ok((false, cur));
                         };
-                        tx.execute(
-                            "DELETE FROM ledger_note WHERE session_id=?1 AND id=?2",
-                            (&sid, &note_id),
-                        )?;
-                        let next_seq: i64 = tx.query_row(
-                            "SELECT last_seq + 1 FROM stream WHERE id=?1",
-                            [&sid],
-                            |r| r.get(0),
-                        )?;
-                        tx.execute(
-                            "UPDATE stream SET last_seq=?1 WHERE id=?2",
-                            (next_seq, &sid),
-                        )?;
+                        tx.execute("DELETE FROM ledger_note WHERE session_id=?1 AND id=?2", (&sid, &note_id))?;
+                        let next_seq: i64 =
+                            tx.query_row("SELECT last_seq + 1 FROM stream WHERE id=?1", [&sid], |r| r.get(0))?;
+                        tx.execute("UPDATE stream SET last_seq=?1 WHERE id=?2", (next_seq, &sid))?;
                         let evt_id = format!("evt_note_del_{}_{}", next_seq, now);
                         let payload = json!({
                             "note_id": note_id,
@@ -744,11 +638,7 @@ pub(super) fn ledger_tool_from_store(
                 .filter(|s| valid_id(s))
                 .ok_or_else(|| ToolsError::InvalidArgument("h.ledger pin requires 'note_id'".into()))?
                 .to_owned();
-            let pinned = args
-                .get("is_pinned")
-                .or_else(|| args.get("pinned"))
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
+            let pinned = args.get("is_pinned").or_else(|| args.get("pinned")).and_then(Value::as_bool).unwrap_or(true);
             let sid = session_id.to_owned();
             let now = auth::now_ms();
             let seq = dispatcher
@@ -759,20 +649,11 @@ pub(super) fn ledger_tool_from_store(
                             (i64::from(pinned), now, &sid, &note_id),
                         )?;
                         if changed == 0 {
-                            return Err(harness_store::StoreError::NotFound {
-                                entity: "ledger_note",
-                                id: note_id,
-                            });
+                            return Err(harness_store::StoreError::NotFound { entity: "ledger_note", id: note_id });
                         }
-                        let next_seq: i64 = tx.query_row(
-                            "SELECT last_seq + 1 FROM stream WHERE id=?1",
-                            [&sid],
-                            |r| r.get(0),
-                        )?;
-                        tx.execute(
-                            "UPDATE stream SET last_seq=?1 WHERE id=?2",
-                            (next_seq, &sid),
-                        )?;
+                        let next_seq: i64 =
+                            tx.query_row("SELECT last_seq + 1 FROM stream WHERE id=?1", [&sid], |r| r.get(0))?;
+                        tx.execute("UPDATE stream SET last_seq=?1 WHERE id=?2", (next_seq, &sid))?;
                         let evt_id = format!("evt_pin_{}_{}", next_seq, now);
                         let payload = json!({
                             "session_id": sid,
@@ -814,11 +695,7 @@ impl RuntimeService {
         if !valid_id(&req.session_id) || req.session_id == "global" || !valid_id(&req.target_id) {
             return Err(Error::invalid());
         }
-        let expected_seq = req
-            .expected_seq
-            .as_deref()
-            .map(decimal)
-            .transpose()?;
+        let expected_seq = req.expected_seq.as_deref().map(decimal).transpose()?;
 
         let _gate = self.lock_session_gate_undrained(&req.session_id).await?;
         if let Some(replayed) = lookup_dedupe_async(&self.store, &cmd).await? {
@@ -834,10 +711,8 @@ impl RuntimeService {
             }
         }
         let handle = self.ensure_session(&req.session_id)?;
-        let outcome = handle
-            .toggle_pin(req.target_kind, req.target_id.clone(), req.pinned)
-            .await
-            .map_err(runtime_rpc_error)?;
+        let outcome =
+            handle.toggle_pin(req.target_kind, req.target_id.clone(), req.pinned).await.map_err(runtime_rpc_error)?;
 
         let acceptance = json!({
             "session_id": outcome.session_id.as_str(),
@@ -869,20 +744,10 @@ impl RuntimeService {
 
     /// `job.list` — list live and persisted background jobs (optionally filtered by session).
     pub fn job_list(&self, params: Value) -> Result<Value> {
-        let session_filter = params
-            .get("session_id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned);
-        let include_finished = params
-            .get("include_finished")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        let limit = params
-            .get("limit")
-            .and_then(Value::as_u64)
-            .unwrap_or(100)
-            .clamp(1, 500) as usize;
+        let session_filter =
+            params.get("session_id").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_owned);
+        let include_finished = params.get("include_finished").and_then(Value::as_bool).unwrap_or(true);
+        let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(100).clamp(1, 500) as usize;
 
         let mut by_id: HashMap<String, Value> = HashMap::new();
         let sf = session_filter.clone();
@@ -942,18 +807,12 @@ impl RuntimeService {
 
         let mut jobs: Vec<Value> = by_id
             .into_values()
-            .filter(|j| {
-                include_finished
-                    || !j["state"]
-                        .as_str()
-                        .is_some_and(is_finished_job_state)
-            })
+            .filter(|j| include_finished || !j["state"].as_str().is_some_and(is_finished_job_state))
             .collect();
         jobs.sort_by(|a, b| {
             let bt = b["updated_at_ms"].as_i64().unwrap_or(0);
             let at = a["updated_at_ms"].as_i64().unwrap_or(0);
-            bt.cmp(&at)
-                .then_with(|| a["job_id"].as_str().cmp(&b["job_id"].as_str()))
+            bt.cmp(&at).then_with(|| a["job_id"].as_str().cmp(&b["job_id"].as_str()))
         });
         jobs.truncate(limit);
         Ok(json!({ "jobs": jobs }))
@@ -961,17 +820,10 @@ impl RuntimeService {
 
     /// `job.get` — fetch details for one job by id.
     pub fn job_get(&self, params: Value) -> Result<Value> {
-        let job_id = params
-            .get("job_id")
-            .and_then(Value::as_str)
-            .filter(|s| valid_id(s))
-            .ok_or_else(Error::invalid)?
-            .to_owned();
-        let session_filter = params
-            .get("session_id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned);
+        let job_id =
+            params.get("job_id").and_then(Value::as_str).filter(|s| valid_id(s)).ok_or_else(Error::invalid)?.to_owned();
+        let session_filter =
+            params.get("session_id").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_owned);
 
         let jid_db = job_id.clone();
         let sf = session_filter.clone();
@@ -1038,17 +890,10 @@ impl RuntimeService {
         } else {
             None
         };
-        let job_id = params
-            .get("job_id")
-            .and_then(Value::as_str)
-            .filter(|s| valid_id(s))
-            .ok_or_else(Error::invalid)?
-            .to_owned();
-        let session_filter = params
-            .get("session_id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned);
+        let job_id =
+            params.get("job_id").and_then(Value::as_str).filter(|s| valid_id(s)).ok_or_else(Error::invalid)?.to_owned();
+        let session_filter =
+            params.get("session_id").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_owned);
 
         let runners: Vec<harness_tools::JobRegistry> = {
             let map = self.sessions.lock().expect("sessions");
@@ -1062,8 +907,10 @@ impl RuntimeService {
         // and finds nothing to settle if this call has already rewritten the row.
         let target_id = JobId::new(&job_id);
         let registry = runners.iter().find(|registry| registry.get(&target_id).is_some());
-        let mut live = registry.filter(|registry| !registry.is_settled(&target_id)).map(|registry| registry.cancel(&target_id));
-        let mut live_state = registry.and_then(|registry| registry.get(&target_id)).map(|r| r.state.as_str().to_owned());
+        let mut live =
+            registry.filter(|registry| !registry.is_settled(&target_id)).map(|registry| registry.cancel(&target_id));
+        let mut live_state =
+            registry.and_then(|registry| registry.get(&target_id)).map(|r| r.state.as_str().to_owned());
         if registry.is_none() {
             let (jid, sf) = (job_id.clone(), session_filter.clone());
             let child: Option<(String, String)> = self.store.read_with(move |c| {
@@ -1142,7 +989,13 @@ impl RuntimeService {
         self.finish_job_cancel(cmd, job_id, db_cancelled, db_state.or(live_state))
     }
 
-    fn finish_job_cancel(&self, cmd: Option<IdempotentCommand>, job_id: String, cancelled: bool, state: Option<String>) -> Result<Value> {
+    fn finish_job_cancel(
+        &self,
+        cmd: Option<IdempotentCommand>,
+        job_id: String,
+        cancelled: bool,
+        state: Option<String>,
+    ) -> Result<Value> {
         let state = state.unwrap_or_else(|| if cancelled { "cancelled".into() } else { "unknown".into() });
         let acceptance = json!({
             "job_id": job_id,
@@ -1155,11 +1008,10 @@ impl RuntimeService {
                 if let Some(prev) = query_dedupe_in_tx!(tx, &cmd)? {
                     return Ok(prev);
                 }
-                let gseq: u64 = tx.query_row(
-                    "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)",
-                    [],
-                    |r| r.get(0),
-                )?;
+                let gseq: u64 =
+                    tx.query_row("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)", [], |r| {
+                        r.get(0)
+                    })?;
                 insert_dedupe_in_tx!(tx, &cmd, gseq, &acceptance_str)?;
                 Ok(acceptance)
             })?);
@@ -1169,33 +1021,19 @@ impl RuntimeService {
 
     /// `daemon.list` — list managed daemons across active sessions (optionally filtered by session/workspace).
     pub fn daemon_list(&self, params: Value) -> Result<Value> {
-        let session_filter = params
-            .get("session_id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned);
-        let workspace_filter = params
-            .get("workspace_id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned);
+        let session_filter =
+            params.get("session_id").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_owned);
+        let workspace_filter =
+            params.get("workspace_id").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_owned);
 
         let targets: Vec<(String, String, Arc<Mutex<ToolGateway>>)> = {
             let map = self.sessions.lock().expect("sessions");
             map.iter()
                 .filter(|(sid, st)| {
                     session_filter.as_deref().is_none_or(|f| f == sid.as_str())
-                        && workspace_filter
-                            .as_deref()
-                            .is_none_or(|w| w == st.workspace_id.as_str())
+                        && workspace_filter.as_deref().is_none_or(|w| w == st.workspace_id.as_str())
                 })
-                .map(|(sid, st)| {
-                    (
-                        sid.clone(),
-                        st.workspace_id.clone(),
-                        Arc::clone(&st.session_tool_runner.gateway),
-                    )
-                })
+                .map(|(sid, st)| (sid.clone(), st.workspace_id.clone(), Arc::clone(&st.session_tool_runner.gateway)))
                 .collect()
         };
 
@@ -1236,24 +1074,14 @@ impl RuntimeService {
             .filter(|s| valid_id(s))
             .ok_or_else(Error::invalid)?
             .to_owned();
-        let action = params
-            .get("action")
-            .and_then(Value::as_str)
-            .ok_or_else(Error::invalid)?
-            .to_owned();
+        let action = params.get("action").and_then(Value::as_str).ok_or_else(Error::invalid)?.to_owned();
         if !matches!(action.as_str(), "start" | "stop" | "restart" | "logs") {
             return Err(Error::invalid());
         }
-        let session_filter = params
-            .get("session_id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned);
-        let workspace_filter = params
-            .get("workspace_id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned);
+        let session_filter =
+            params.get("session_id").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_owned);
+        let workspace_filter =
+            params.get("workspace_id").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_owned);
 
         if let Some(ref sid) = session_filter {
             let _ = self.ensure_session(sid)?;
@@ -1262,45 +1090,25 @@ impl RuntimeService {
         let target: Option<(String, String, Arc<Mutex<ToolGateway>>)> = {
             let map = self.sessions.lock().expect("sessions");
             if let Some(ref sid) = session_filter {
-                map.get(sid).map(|st| {
-                    (
-                        sid.clone(),
-                        st.workspace_id.clone(),
-                        Arc::clone(&st.session_tool_runner.gateway),
-                    )
-                })
+                map.get(sid)
+                    .map(|st| (sid.clone(), st.workspace_id.clone(), Arc::clone(&st.session_tool_runner.gateway)))
             } else {
                 // First look for an active session already owning this daemon_id.
                 let mut owning = None;
                 let mut ws_fallback = None;
                 for (sid, st) in map.iter() {
-                    if workspace_filter
-                        .as_deref()
-                        .is_some_and(|w| w != st.workspace_id.as_str())
-                    {
+                    if workspace_filter.as_deref().is_some_and(|w| w != st.workspace_id.as_str()) {
                         continue;
                     }
                     if ws_fallback.is_none() {
-                        ws_fallback = Some((
-                            sid.clone(),
-                            st.workspace_id.clone(),
-                            Arc::clone(&st.session_tool_runner.gateway),
-                        ));
+                        ws_fallback =
+                            Some((sid.clone(), st.workspace_id.clone(), Arc::clone(&st.session_tool_runner.gateway)));
                     }
-                    let has = st
-                        .session_tool_runner
-                        .gateway
-                        .lock()
-                        .expect("gateway")
-                        .daemons()
-                        .status(&daemon_id)
-                        .is_ok();
+                    let has =
+                        st.session_tool_runner.gateway.lock().expect("gateway").daemons().status(&daemon_id).is_ok();
                     if has {
-                        owning = Some((
-                            sid.clone(),
-                            st.workspace_id.clone(),
-                            Arc::clone(&st.session_tool_runner.gateway),
-                        ));
+                        owning =
+                            Some((sid.clone(), st.workspace_id.clone(), Arc::clone(&st.session_tool_runner.gateway)));
                         break;
                     }
                 }
@@ -1354,14 +1162,7 @@ impl RuntimeService {
                     .lock()
                     .expect("gateway")
                     .daemons()
-                    .start(
-                        &daemon_id,
-                        cmd_str,
-                        DaemonStartOptions {
-                            cwd,
-                            ..Default::default()
-                        },
-                    )
+                    .start(&daemon_id, cmd_str, DaemonStartOptions { cwd, ..Default::default() })
                     .map_err(map_tools_err)?;
                 json!({
                     "daemon": daemon_status_to_json(&status, &ws_id, Some(&sid)),
@@ -1369,12 +1170,7 @@ impl RuntimeService {
                 })
             }
             "stop" => {
-                let status = gateway
-                    .lock()
-                    .expect("gateway")
-                    .daemons()
-                    .stop(&daemon_id)
-                    .map_err(map_tools_err)?;
+                let status = gateway.lock().expect("gateway").daemons().stop(&daemon_id).map_err(map_tools_err)?;
                 json!({
                     "daemon": daemon_status_to_json(&status, &ws_id, Some(&sid)),
                     "ok": true,
@@ -1402,14 +1198,7 @@ impl RuntimeService {
                 }
                 let status = gw
                     .daemons()
-                    .start(
-                        &daemon_id,
-                        &cmd_str,
-                        DaemonStartOptions {
-                            cwd,
-                            ..Default::default()
-                        },
-                    )
+                    .start(&daemon_id, &cmd_str, DaemonStartOptions { cwd, ..Default::default() })
                     .map_err(map_tools_err)?;
                 json!({
                     "daemon": daemon_status_to_json(&status, &ws_id, Some(&sid)),
@@ -1425,11 +1214,10 @@ impl RuntimeService {
                 if let Some(prev) = query_dedupe_in_tx!(tx, &cmd)? {
                     return Ok(prev);
                 }
-                let gseq: u64 = tx.query_row(
-                    "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)",
-                    [],
-                    |r| r.get(0),
-                )?;
+                let gseq: u64 =
+                    tx.query_row("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)", [], |r| {
+                        r.get(0)
+                    })?;
                 insert_dedupe_in_tx!(tx, &cmd, gseq, &result_str)?;
                 Ok(result)
             })?);
@@ -1439,10 +1227,7 @@ impl RuntimeService {
 
     /// `ledger.get` — read session ledger notes and pinned items.
     pub fn ledger_get(&self, params: Value) -> Result<Value> {
-        let sid = params
-            .get("session_id")
-            .and_then(Value::as_str)
-            .ok_or_else(Error::invalid)?;
+        let sid = params.get("session_id").and_then(Value::as_str).ok_or_else(Error::invalid)?;
         ledger_get_from_store(&self.store, sid, &params)
     }
 
@@ -1458,11 +1243,7 @@ impl RuntimeService {
             .filter(|s| valid_id(s) && *s != "global")
             .ok_or_else(Error::invalid)?
             .to_owned();
-        let action = params
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or("upsert")
-            .to_owned();
+        let action = params.get("action").and_then(Value::as_str).unwrap_or("upsert").to_owned();
         if !matches!(action.as_str(), "upsert" | "delete" | "pin") {
             return Err(Error::invalid());
         }
@@ -1480,10 +1261,7 @@ impl RuntimeService {
                     .filter(|s| valid_id(s))
                     .ok_or_else(Error::invalid)?
                     .to_owned();
-                let is_pinned = params
-                    .get("is_pinned")
-                    .and_then(Value::as_bool)
-                    .ok_or_else(Error::invalid)?;
+                let is_pinned = params.get("is_pinned").and_then(Value::as_bool).ok_or_else(Error::invalid)?;
                 let handle = self.ensure_session(&sid)?;
                 let outcome = handle
                     .toggle_pin(PinTargetKind::Note, note_id.clone(), is_pinned)
@@ -1519,26 +1297,14 @@ impl RuntimeService {
                                 )
                                 .ok();
                             let Some((kind, task_key, content)) = existing else {
-                                let cur: u64 = tx.query_row(
-                                    "SELECT last_seq FROM stream WHERE id=?1",
-                                    [&sid_tx],
-                                    |r| r.get(0),
-                                )?;
+                                let cur: u64 =
+                                    tx.query_row("SELECT last_seq FROM stream WHERE id=?1", [&sid_tx], |r| r.get(0))?;
                                 return Ok((false, cur));
                             };
-                            tx.execute(
-                                "DELETE FROM ledger_note WHERE session_id=?1 AND id=?2",
-                                (&sid_tx, &nid_tx),
-                            )?;
-                            let next_seq: i64 = tx.query_row(
-                                "SELECT last_seq + 1 FROM stream WHERE id=?1",
-                                [&sid_tx],
-                                |r| r.get(0),
-                            )?;
-                            tx.execute(
-                                "UPDATE stream SET last_seq=?1 WHERE id=?2",
-                                (next_seq, &sid_tx),
-                            )?;
+                            tx.execute("DELETE FROM ledger_note WHERE session_id=?1 AND id=?2", (&sid_tx, &nid_tx))?;
+                            let next_seq: i64 =
+                                tx.query_row("SELECT last_seq + 1 FROM stream WHERE id=?1", [&sid_tx], |r| r.get(0))?;
+                            tx.execute("UPDATE stream SET last_seq=?1 WHERE id=?2", (next_seq, &sid_tx))?;
                             let evt_id = format!("evt_note_del_{}_{}", next_seq, now);
                             let payload = json!({
                                 "note_id": nid_tx,
@@ -1580,11 +1346,7 @@ impl RuntimeService {
                 let sid_seq = sid.clone();
                 let nid_q = saved_id.clone();
                 let (seq, created_at_ms, updated_at_ms) = self.store.read_with(move |c| {
-                    let seq: u64 = c.query_row(
-                        "SELECT last_seq FROM stream WHERE id=?1",
-                        [&sid_seq],
-                        |r| r.get(0),
-                    )?;
+                    let seq: u64 = c.query_row("SELECT last_seq FROM stream WHERE id=?1", [&sid_seq], |r| r.get(0))?;
                     let (cr, up): (i64, i64) = c
                         .query_row(
                             "SELECT created_at_ms, updated_at_ms FROM ledger_note WHERE session_id=?1 AND id=?2",
@@ -1657,11 +1419,8 @@ impl RuntimeService {
             .filter(|s| valid_id(s) && *s != "global")
             .ok_or_else(Error::invalid)?
             .to_owned();
-        let from_checkpoint_id = params
-            .get("from_checkpoint_id")
-            .and_then(Value::as_str)
-            .filter(|s| valid_id(s))
-            .map(str::to_owned);
+        let from_checkpoint_id =
+            params.get("from_checkpoint_id").and_then(Value::as_str).filter(|s| valid_id(s)).map(str::to_owned);
         let from_seq_param = match params.get("from_seq") {
             None | Some(Value::Null) => None,
             Some(Value::Number(n)) => Some(n.as_u64().ok_or_else(Error::invalid)?),
@@ -1826,8 +1585,7 @@ impl RuntimeService {
         let new_title = requested_title.unwrap_or_else(|| format!("{orig_title} (Fork)"));
         let now = auth::now_ms();
 
-        let mut settings_val: Value =
-            serde_json::from_str(&settings_json).unwrap_or_else(|_| json!({}));
+        let mut settings_val: Value = serde_json::from_str(&settings_json).unwrap_or_else(|_| json!({}));
         if let Some(obj) = settings_val.as_object_mut() {
             obj.insert(
                 "forked_from".to_owned(),
@@ -1844,11 +1602,7 @@ impl RuntimeService {
         let settings_str = serde_json::to_string(&settings_val)?;
         let features_val: Value = serde_json::from_str(&features_json).unwrap_or_else(|_| json!({}));
         let policy_val: Value = serde_json::from_str(&policy_json).unwrap_or_else(|_| json!({}));
-        let policy_id = policy_val
-            .get("policy_id")
-            .and_then(Value::as_str)
-            .unwrap_or("default")
-            .to_owned();
+        let policy_id = policy_val.get("policy_id").and_then(Value::as_str).unwrap_or("default").to_owned();
 
         // Serialize active messages & context spec blobs outside the write transaction.
         let mut msg_blobs: Vec<(Message, harness_types::BlobRef)> = Vec::new();
@@ -1880,9 +1634,7 @@ impl RuntimeService {
             last_cache_activity_ms: None,
             last_canonical_input_usage: None,
         };
-        let spec_ref = self
-            .store
-            .put_blob(&serde_json::to_vec(&spec)?, "application/json")?;
+        let spec_ref = self.store.put_blob(&serde_json::to_vec(&spec)?, "application/json")?;
 
         let created_payload = serde_json::to_string(&json!({
             "session_id": new_sid,
@@ -1916,10 +1668,7 @@ impl RuntimeService {
                     if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
                         return Ok(prev);
                     }
-                    tx.execute(
-                        "INSERT INTO stream (id, kind, last_seq) VALUES (?1, 'session', 0)",
-                        [&new_sid_tx],
-                    )?;
+                    tx.execute("INSERT INTO stream (id, kind, last_seq) VALUES (?1, 'session', 0)", [&new_sid_tx])?;
                     tx.execute(
                         "INSERT INTO session (
                             id, workspace_id, parent_session_id, title,
@@ -2073,18 +1822,12 @@ impl RuntimeService {
                         )?;
                     }
 
-                    tx.execute(
-                        "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
-                        (seq, &new_sid_tx),
-                    )?;
+                    tx.execute("UPDATE stream SET last_seq = ?1 WHERE id = ?2", (seq, &new_sid_tx))?;
 
                     // Mirror session.listed to global stream so connected clients see the new branch.
                     tx.execute("UPDATE stream SET last_seq = last_seq + 1 WHERE id = 'global'", [])?;
-                    let global_seq: i64 = tx.query_row(
-                        "SELECT last_seq FROM stream WHERE id = 'global'",
-                        [],
-                        |r| r.get(0),
-                    )?;
+                    let global_seq: i64 =
+                        tx.query_row("SELECT last_seq FROM stream WHERE id = 'global'", [], |r| r.get(0))?;
                     let listed_payload = json!({
                         "session_id": new_sid_tx,
                         "title": title_tx,
@@ -2224,14 +1967,9 @@ mod tests {
         .unwrap();
         assert!(h_read["excerpt"].as_str().unwrap().contains("alpha-unique-needle"));
 
-        let h_led_get = ledger_tool_from_store(
-            &f.service.store,
-            &f.service.dispatcher,
-            &sid,
-            &json!({ "action": "get" }),
-            true,
-        )
-        .unwrap();
+        let h_led_get =
+            ledger_tool_from_store(&f.service.store, &f.service.dispatcher, &sid, &json!({ "action": "get" }), true)
+                .unwrap();
         assert_eq!(h_led_get["notes"].as_array().unwrap().len(), 1);
         let h_led_ro_err = ledger_tool_from_store(
             &f.service.store,
@@ -2360,17 +2098,10 @@ mod tests {
             .unwrap();
         }
 
-        let window = |id: &str| {
-            reconstruct_session_context_from_events(store, &SessionId::new(id))
-                .unwrap()
-                .window_messages
-        };
+        let window =
+            |id: &str| reconstruct_session_context_from_events(store, &SessionId::new(id)).unwrap().window_messages;
         let parent: Vec<_> = window(&sid).into_iter().map(|m| (m.role, m.blocks)).collect();
-        let fork = f
-            .service
-            .session_fork(&f.admin, cmd("fork-src", json!({ "session_id": sid })))
-            .await
-            .unwrap();
+        let fork = f.service.session_fork(&f.admin, cmd("fork-src", json!({ "session_id": sid }))).await.unwrap();
         let forked = fork["session_id"].as_str().unwrap().to_owned();
         assert!(parent.len() >= 3);
         assert_eq!(window(&forked).into_iter().map(|m| (m.role, m.blocks)).collect::<Vec<_>>(), parent);
@@ -2411,10 +2142,8 @@ mod tests {
         assert!(listed["jobs"].as_array().unwrap().iter().any(|j| j["job_id"] == "job_test_1"));
         let fetched = f.service.job_get(json!({ "job_id": "job_test_1" })).unwrap();
         assert_eq!(fetched["job"]["state"], "running");
-        let cancelled = f
-            .service
-            .job_cancel(&f.admin, cmd("wb-job-cancel", json!({ "job_id": "job_test_1" })))
-            .unwrap();
+        let cancelled =
+            f.service.job_cancel(&f.admin, cmd("wb-job-cancel", json!({ "job_id": "job_test_1" }))).unwrap();
         assert_eq!(cancelled["cancelled"], true);
         assert_eq!(cancelled["state"], "cancelled");
 
@@ -2441,11 +2170,9 @@ mod tests {
             .service
             .store
             .read_with(|c| {
-                Ok(c.query_row(
-                    "SELECT COUNT(*) FROM command_dedupe WHERE command_id='feat-atomic-bad'",
-                    [],
-                    |r| r.get(0),
-                )?)
+                Ok(c.query_row("SELECT COUNT(*) FROM command_dedupe WHERE command_id='feat-atomic-bad'", [], |r| {
+                    r.get(0)
+                })?)
             })
             .unwrap();
         assert_eq!(dedupe_n, 0, "failed features.set must not commit command_dedupe");
@@ -2466,10 +2193,7 @@ mod tests {
 
         let seq2 = f.seq(&sid);
         f.service
-            .session_delete(
-                &f.admin,
-                cmd("wb-del", json!({ "session_id": sid, "expected_seq": seq2 })),
-            )
+            .session_delete(&f.admin, cmd("wb-del", json!({ "session_id": sid, "expected_seq": seq2 })))
             .await
             .unwrap();
         assert!(!f.service.session_init_locks.lock().unwrap().contains_key(&sid));
@@ -2520,9 +2244,7 @@ mod tests {
             .unwrap()
             .to_owned();
         let _ = f.service.ensure_session(&sid).unwrap();
-        let runner = f.service.sessions.lock().unwrap()[&sid]
-            .session_tool_runner
-            .clone();
+        let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
         let res = runner
             .execute(
                 CallId::new("call-image-deny"),
@@ -2562,9 +2284,7 @@ mod tests {
             .unwrap()
             .to_owned();
         let _ = f.service.ensure_session(&sid).unwrap();
-        let runner = f.service.sessions.lock().unwrap()[&sid]
-            .session_tool_runner
-            .clone();
+        let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
         let res = runner
             .execute(
                 CallId::new("call-deliver-deny"),

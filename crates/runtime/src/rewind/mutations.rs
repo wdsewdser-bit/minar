@@ -15,13 +15,7 @@ pub fn execute_store_pin_toggle(
     // 写时复制：先在副本计算 Pin 变更与 Layer 3，Store 提交成功后再提交内存修改。
     let mut working_engine = tower_engine.clone();
     let mut working_msgs = window_messages.to_vec();
-    let changed = working_engine.toggle_pin(
-        features,
-        &mut working_msgs,
-        target_kind,
-        target_id,
-        pinned,
-    );
+    let changed = working_engine.toggle_pin(features, &mut working_msgs, target_kind, target_id, pinned);
     let now_ms = now_unix_ms();
 
     let state = working_engine.state().clone();
@@ -170,10 +164,7 @@ pub fn execute_store_record_note(
             let mut s_stmt = tx.prepare("SELECT last_seq FROM stream WHERE id = ?1")?;
             let mut s_rows = s_stmt.query((sid.as_str(),))?;
             let Some(s_row) = s_rows.next()? else {
-                return Err(StoreError::NotFound {
-                    entity: "stream",
-                    id: sid.0,
-                });
+                return Err(StoreError::NotFound { entity: "stream", id: sid.0 });
             };
             let mut next_seq = s_row.get::<_, i64>(0)? as u64;
             drop(s_rows);
@@ -225,14 +216,8 @@ pub fn execute_store_record_note(
                     now_ms,
                 ),
             )?;
-            tx.execute(
-                "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
-                (next_seq as i64, sid.as_str()),
-            )?;
-            tx.execute(
-                "UPDATE session SET updated_at_ms = ?1 WHERE id = ?2",
-                (now_ms, sid.as_str()),
-            )?;
+            tx.execute("UPDATE stream SET last_seq = ?1 WHERE id = ?2", (next_seq as i64, sid.as_str()))?;
+            tx.execute("UPDATE session SET updated_at_ms = ?1 WHERE id = ?2", (now_ms, sid.as_str()))?;
             Ok(vec![(next_seq, ev)])
         })
         .map_err(RuntimeError::from)
@@ -267,20 +252,14 @@ pub fn execute_store_upsert_hot_files(
             let mut s_stmt = tx.prepare("SELECT last_seq FROM stream WHERE id = ?1")?;
             let mut s_rows = s_stmt.query((sid.as_str(),))?;
             let Some(s_row) = s_rows.next()? else {
-                return Err(StoreError::NotFound {
-                    entity: "stream",
-                    id: sid.0,
-                });
+                return Err(StoreError::NotFound { entity: "stream", id: sid.0 });
             };
             let mut next_seq = s_row.get::<_, i64>(0)? as u64;
             drop(s_rows);
             drop(s_stmt);
 
-            let workspace_id: String = tx.query_row(
-                "SELECT workspace_id FROM session WHERE id = ?1",
-                (sid.as_str(),),
-                |r| r.get(0),
-            )?;
+            let workspace_id: String =
+                tx.query_row("SELECT workspace_id FROM session WHERE id = ?1", (sid.as_str(),), |r| r.get(0))?;
 
             let mut events = Vec::with_capacity(files.len());
             for file in files {
@@ -290,11 +269,7 @@ pub fn execute_store_upsert_hot_files(
                 // The live actor already performed the single merge: persist the payload verbatim so the
                 // table row, the event payload, and the online state can never disagree.
 
-                let blob_hash = if file.rev_short.is_empty() {
-                    "hotfile"
-                } else {
-                    file.rev_short.as_str()
-                };
+                let blob_hash = if file.rev_short.is_empty() { "hotfile" } else { file.rev_short.as_str() };
 
                 tx.execute(
                     "INSERT INTO file_workset (
@@ -341,14 +316,8 @@ pub fn execute_store_upsert_hot_files(
                 )?;
                 events.push((next_seq, ev));
             }
-            tx.execute(
-                "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
-                (next_seq as i64, sid.as_str()),
-            )?;
-            tx.execute(
-                "UPDATE session SET updated_at_ms = ?1 WHERE id = ?2",
-                (now_ms, sid.as_str()),
-            )?;
+            tx.execute("UPDATE stream SET last_seq = ?1 WHERE id = ?2", (next_seq as i64, sid.as_str()))?;
+            tx.execute("UPDATE session SET updated_at_ms = ?1 WHERE id = ?2", (now_ms, sid.as_str()))?;
             Ok(events)
         })
         .map_err(RuntimeError::from)
@@ -362,9 +331,7 @@ pub fn query_tx_writes_and_preflight(
     basis_checkpoint: Option<&CheckpointEntry>,
 ) -> Result<TxAuditStatus, RuntimeError> {
     let sid = session_id.0.clone();
-    let cut_gseq = basis_checkpoint
-        .map(|c| c.through_gseq as i64)
-        .unwrap_or(0);
+    let cut_gseq = basis_checkpoint.map(|c| c.through_gseq as i64).unwrap_or(0);
 
     store
         .read_with(move |conn| {
@@ -427,9 +394,7 @@ pub fn query_tx_writes_and_preflight(
                                 || (!tier1_syntax_passed && tier2_compile_status == PreflightCompileStatus::Passed)
                                 || tier2_compile_status == PreflightCompileStatus::Failed
                             {
-                                PreflightGateStatus::Failed {
-                                    diagnostics: Vec::new(),
-                                }
+                                PreflightGateStatus::Failed { diagnostics: Vec::new() }
                             } else if tier2_compile_status == PreflightCompileStatus::Skipped {
                                 PreflightGateStatus::SkippedTimeout
                             } else {
@@ -460,9 +425,7 @@ pub fn query_tx_writes_and_preflight(
                     if let Some(row) = fc_pf_rows.next()? {
                         let st: String = row.get(0)?;
                         preflight_status = match st.as_str() {
-                            "failed" => PreflightGateStatus::Failed {
-                                diagnostics: Vec::new(),
-                            },
+                            "failed" => PreflightGateStatus::Failed { diagnostics: Vec::new() },
                             "passed" => PreflightGateStatus::Passed,
                             "skipped" => PreflightGateStatus::SkippedTimeout,
                             _ => PreflightGateStatus::NotRun,
@@ -471,11 +434,7 @@ pub fn query_tx_writes_and_preflight(
                 }
             }
 
-            Ok(TxAuditStatus {
-                has_applied_file_writes,
-                preflight_status,
-            })
+            Ok(TxAuditStatus { has_applied_file_writes, preflight_status })
         })
         .map_err(RuntimeError::from)
 }
-

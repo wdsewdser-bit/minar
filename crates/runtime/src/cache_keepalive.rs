@@ -52,11 +52,7 @@ impl Settings {
             || self
                 .provider_max_idle_keepalives
                 .values()
-                .chain(
-                    self.model_max_idle_keepalives
-                        .values()
-                        .flat_map(|m| m.values()),
-                )
+                .chain(self.model_max_idle_keepalives.values().flat_map(|m| m.values()))
                 .any(|n| *n > 10000)
         {
             return Err("保活次数上限必须在 0~10000 之间 / max_idle_keepalives must be <= 10000");
@@ -91,7 +87,9 @@ impl Settings {
                 return Err("保活间隔必须小于最大 TTL (604800s) / Keepalive interval must be less than max TTL");
             }
             if self.providers.get(provider).is_some_and(|&ttl| ttl > 0 && iv >= ttl) {
-                return Err("供应商保活间隔必须小于对应缓存 TTL / Provider keepalive interval must be less than provider TTL");
+                return Err(
+                    "供应商保活间隔必须小于对应缓存 TTL / Provider keepalive interval must be less than provider TTL",
+                );
             }
         }
         for (provider, models) in &self.model_keepalive_intervals {
@@ -109,7 +107,9 @@ impl Settings {
                     .copied()
                     .or_else(|| self.providers.get(provider).copied());
                 if ttl.is_some_and(|t| t > 0 && iv >= t) {
-                    return Err("模型保活间隔必须小于对应缓存 TTL / Model keepalive interval must be less than model TTL");
+                    return Err(
+                        "模型保活间隔必须小于对应缓存 TTL / Model keepalive interval must be less than model TTL",
+                    );
                 }
             }
         }
@@ -118,13 +118,7 @@ impl Settings {
     pub fn valid(&self) -> bool {
         self.validate().is_ok()
     }
-    pub fn resolve(
-        &self,
-        provider: &str,
-        model: &str,
-        kind: &str,
-        explicit_ttl: Option<u64>,
-    ) -> Policy {
+    pub fn resolve(&self, provider: &str, model: &str, kind: &str, explicit_ttl: Option<u64>) -> Policy {
         let max_idle = self
             .model_max_idle_keepalives
             .get(provider)
@@ -139,10 +133,7 @@ impl Settings {
         } else {
             (
                 explicit_ttl.filter(|&t| t > 0).unwrap_or(
-                    if matches!(
-                        kind,
-                        "claude" | "claude-bridge" | "chatgpt" | "codex" | "codex-bridge"
-                    ) {
+                    if matches!(kind, "claude" | "claude-bridge" | "chatgpt" | "codex" | "codex-bridge") {
                         3600
                     } else {
                         300
@@ -157,12 +148,7 @@ impl Settings {
             .and_then(|m| m.get(model))
             .copied()
             .map(|iv| (iv, "model"))
-            .or_else(|| {
-                self.provider_keepalive_intervals
-                    .get(provider)
-                    .copied()
-                    .map(|iv| (iv, "provider"))
-            })
+            .or_else(|| self.provider_keepalive_intervals.get(provider).copied().map(|iv| (iv, "provider")))
             .or_else(|| self.keepalive_interval_secs.map(|iv| (iv, "global")))
         {
             // 运行时若继承组合导致间隔 >= TTL 或低于 30s，回退到自动阈值。
@@ -176,11 +162,7 @@ impl Settings {
             interval_source: interval_source.into(),
             enabled: self.enabled && ttl > 0,
             max_idle,
-            max_idle_source: if self
-                .model_max_idle_keepalives
-                .get(provider)
-                .is_some_and(|m| m.contains_key(model))
-            {
+            max_idle_source: if self.model_max_idle_keepalives.get(provider).is_some_and(|m| m.contains_key(model)) {
                 "model"
             } else if self.provider_max_idle_keepalives.contains_key(provider) {
                 "provider"
@@ -267,7 +249,9 @@ pub struct SavedKeeper {
 }
 
 impl SavedKeeper {
-    pub fn stop(&mut self, reason: &str) { self.paused = Some(reason.into()); }
+    pub fn stop(&mut self, reason: &str) {
+        self.paused = Some(reason.into());
+    }
 }
 
 impl Keeper {
@@ -276,11 +260,17 @@ impl Keeper {
         let wall = clock.now_ms();
         let at_ms = |at| wall.saturating_sub(now.saturating_duration_since(at).as_millis() as i64);
         let remaining = self.rate_limit_wait_ms(|t| now.saturating_duration_since(t));
-        let rate_limit_retry_at_ms = (remaining > 0)
-            .then(|| wall.saturating_add(i64::try_from(remaining).unwrap_or(i64::MAX)));
-        Some(SavedKeeper { started_ms: at_ms(self.started?), last_attempt_ms: self.last_attempt.map(at_ms),
+        let rate_limit_retry_at_ms =
+            (remaining > 0).then(|| wall.saturating_add(i64::try_from(remaining).unwrap_or(i64::MAX)));
+        Some(SavedKeeper {
+            started_ms: at_ms(self.started?),
+            last_attempt_ms: self.last_attempt.map(at_ms),
             rate_limit_retry_at_ms,
-            prefix: self.prefix, count: self.count, failures: self.failures, paused: self.paused.clone() })
+            prefix: self.prefix,
+            count: self.count,
+            failures: self.failures,
+            paused: self.paused.clone(),
+        })
     }
 
     pub fn restore(saved: SavedKeeper, clock: &dyn harness_types::Clock, ttl_secs: u64) -> Self {
@@ -289,17 +279,30 @@ impl Keeper {
         let age = wall.saturating_sub(saved.started_ms);
         let at = |ms| now.checked_sub(Duration::from_millis(wall.saturating_sub(ms).max(0) as u64));
         let started = at(saved.started_ms);
-        let paused = if age < 0 { Some("clock_changed".into()) }
-            else if age as u64 >= ttl_secs.saturating_mul(1000) || started.is_none() { Some("ttl_expired".into()) }
-            else { saved.paused };
-        let rate_limit_backoff = saved.rate_limit_retry_at_ms
-            .filter(|at| *at > wall)
-            .map(|at| (now, at.saturating_sub(wall) as u64));
-        Self { started, prefix: saved.prefix, count: saved.count, failures: saved.failures,
-            paused, last_attempt: saved.last_attempt_ms.and_then(at), rate_limit_backoff, ..Self::default() }
+        let paused = if age < 0 {
+            Some("clock_changed".into())
+        } else if age as u64 >= ttl_secs.saturating_mul(1000) || started.is_none() {
+            Some("ttl_expired".into())
+        } else {
+            saved.paused
+        };
+        let rate_limit_backoff =
+            saved.rate_limit_retry_at_ms.filter(|at| *at > wall).map(|at| (now, at.saturating_sub(wall) as u64));
+        Self {
+            started,
+            prefix: saved.prefix,
+            count: saved.count,
+            failures: saved.failures,
+            paused,
+            last_attempt: saved.last_attempt_ms.and_then(at),
+            rate_limit_backoff,
+            ..Self::default()
+        }
     }
 
-    pub fn stop(&mut self, reason: &str) { self.paused = Some(reason.into()); }
+    pub fn stop(&mut self, reason: &str) {
+        self.paused = Some(reason.into());
+    }
 
     pub fn apply_probe(
         &mut self,
@@ -308,10 +311,12 @@ impl Keeper {
         result: &Result<Probe, harness_types::ProviderError>,
         check_rewrite: bool,
     ) -> bool {
-        let cold = check_rewrite && result.as_ref().ok().and_then(|probe| probe.usage.as_ref()).is_some_and(|u| {
-            u.cache_read_tokens < self.prefix / 4 && u.cache_write_tokens >= self.prefix.saturating_mul(3) / 4
-                && u.cache_write_tokens > 500
-        });
+        let cold = check_rewrite
+            && result.as_ref().ok().and_then(|probe| probe.usage.as_ref()).is_some_and(|u| {
+                u.cache_read_tokens < self.prefix / 4
+                    && u.cache_write_tokens >= self.prefix.saturating_mul(3) / 4
+                    && u.cache_write_tokens > 500
+            });
         if let Err(harness_types::ProviderError::CapabilityUnsupported { capability }) = result {
             if let Some(reason) = match capability.as_str() {
                 "cache_prefix_changed" => Some("cache_prefix_changed"),
@@ -336,7 +341,9 @@ impl Keeper {
         } else {
             self.probe_finished(started, hit);
         }
-        if cold { self.paused = Some("cache_prefix_rewritten".into()); }
+        if cold {
+            self.paused = Some("cache_prefix_rewritten".into());
+        }
         hit
     }
 
@@ -418,11 +425,7 @@ impl Keeper {
     }
 
     /// Status forecast only. The due check still applies quota and cache policy.
-    pub fn next_probe_in_ms(
-        &self,
-        p: &Policy,
-        elapsed: impl Fn(Instant) -> Duration,
-    ) -> Option<u64> {
+    pub fn next_probe_in_ms(&self, p: &Policy, elapsed: impl Fn(Instant) -> Duration) -> Option<u64> {
         let age = u64::try_from(elapsed(self.started?).as_millis()).unwrap_or(u64::MAX);
         let interval = p.effective_interval_secs().saturating_mul(1000).saturating_sub(age);
         let backoff = self.rate_limit_wait_ms(elapsed);
@@ -444,18 +447,12 @@ impl Keeper {
     ) -> bool {
         self.reason_with(p, running, quota, &elapsed).is_none()
             && self.rate_limit_wait_ms(&elapsed) == 0
-            && self
-                .started
-                .is_some_and(|t| elapsed(t).as_secs() >= p.effective_interval_secs())
-            && (self.failures == 0
-                || self
-                    .last_attempt
-                    .is_some_and(|t| elapsed(t).as_secs() >= 5))
+            && self.started.is_some_and(|t| elapsed(t).as_secs() >= p.effective_interval_secs())
+            && (self.failures == 0 || self.last_attempt.is_some_and(|t| elapsed(t).as_secs() >= 5))
             && self.quota_wake_in_secs.is_none_or(|wake| {
                 // 唤醒请求本身会续期缓存：缓存能撑到唤醒（含余量）就不 ping。
                 self.started.is_some_and(|t| {
-                    elapsed(t).as_secs().saturating_add(wake).saturating_add(QUOTA_WAKE_SAFETY_SECS)
-                        >= p.ttl_secs
+                    elapsed(t).as_secs().saturating_add(wake).saturating_add(QUOTA_WAKE_SAFETY_SECS) >= p.ttl_secs
                 })
             })
     }
@@ -508,9 +505,7 @@ mod tests {
 
         let policy = Settings::default().resolve("p", "m", "claude", None);
         assert_eq!(policy.max_idle, 1);
-        let rejection = Err(ProviderError::RateLimited {
-            message: "HTTP 429".into(), retry_after_ms: Some(45_000),
-        });
+        let rejection = Err(ProviderError::RateLimited { message: "HTTP 429".into(), retry_after_ms: Some(45_000) });
         let baseline = Instant::now();
         let mut keeper = Keeper::default();
         keeper.baseline(baseline, 8000, 0);
@@ -556,10 +551,8 @@ mod tests {
         let start = now();
         assert!(keeper.due_with(&policy, false, None, elapsed));
         clock.advance_ms(18_000); // simulate a slow rejection, not an instant response
-        let rate_limit = |retry_after_ms| Err(ProviderError::RateLimited {
-            message: "HTTP 429".into(),
-            retry_after_ms,
-        });
+        let rate_limit =
+            |retry_after_ms| Err(ProviderError::RateLimited { message: "HTTP 429".into(), retry_after_ms });
         assert!(!keeper.apply_probe(start, now(), &rate_limit(Some(77_321)), false));
         assert_eq!(keeper.started, Some(baseline));
         assert_eq!(keeper.next_probe_in_ms(&policy, elapsed), Some(77_321));
@@ -615,17 +608,11 @@ mod tests {
         assert_eq!(s.resolve("g", "m", "chatgpt", None).ttl_secs, 3600);
         assert_eq!(s.resolve("g", "m", "chatgpt", Some(0)).ttl_secs, 3600);
         s.providers.insert("g".into(), 300);
-        s.models
-            .entry("g".into())
-            .or_default()
-            .insert("m".into(), 0);
+        s.models.entry("g".into()).or_default().insert("m".into(), 0);
         let p = s.resolve("g", "m", "chatgpt", None);
         assert_eq!(p.ttl_source, "model");
         assert!(!p.enabled);
-        assert_eq!(
-            s.resolve("api", "m", "anthropic", Some(3600)).ttl_secs,
-            3600
-        );
+        assert_eq!(s.resolve("api", "m", "anthropic", Some(3600)).ttl_secs, 3600);
     }
     #[tokio::test(start_paused = true)]
     async fn mock_timeline() {
@@ -667,10 +654,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(245)).await;
         assert!(!k.due(&p, false, None));
         s.provider_max_idle_keepalives.insert("a".into(), 1);
-        s.model_max_idle_keepalives
-            .entry("a".into())
-            .or_default()
-            .insert("m".into(), 2);
+        s.model_max_idle_keepalives.entry("a".into()).or_default().insert("m".into(), 2);
         let p = s.resolve("a", "m", "anthropic", None);
         assert_eq!(p.max_idle, 2);
         k.background(true);
@@ -765,9 +749,17 @@ mod tests {
         let now = crate::clock_util::now(&clock);
         let mut keeper = Keeper::default();
         keeper.baseline(now, 8000, 0);
-        let probe = |read, write| Ok(Probe { usage: Some(harness_types::TokenUsage {
-            cache_read_tokens: read, cache_write_tokens: write, ..Default::default()
-        }), hit: Some(read > 0), ..Default::default() });
+        let probe = |read, write| {
+            Ok(Probe {
+                usage: Some(harness_types::TokenUsage {
+                    cache_read_tokens: read,
+                    cache_write_tokens: write,
+                    ..Default::default()
+                }),
+                hit: Some(read > 0),
+                ..Default::default()
+            })
+        };
         assert!(keeper.apply_probe(now, now, &probe(7800, 374), true));
         assert!(!keeper.apply_probe(now, now, &probe(100, 7900), true));
         let restored = Keeper::restore(keeper.snapshot(&clock).unwrap(), &clock, 3600);

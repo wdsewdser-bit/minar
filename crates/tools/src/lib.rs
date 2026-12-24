@@ -2,22 +2,22 @@
 //! harness-tools: host file tool gateway, two-phase BLAKE3 snapshot journal, and batch silent preflight (W04).
 
 mod apply_patch;
+mod attachment_reads;
+mod background;
 pub mod browser;
 pub mod daemon;
 pub mod exec;
 pub mod files;
-mod text_codec;
-pub mod output_limit;
 mod image_reads;
-mod attachment_reads;
-mod background;
+pub mod output_limit;
+mod text_codec;
 pub use background::{reap_background, BackgroundOnSessionEnd, BackgroundOwner};
 pub mod gateway;
 pub mod jobs;
 pub mod journal;
 pub mod mcp;
-mod process_guard;
 mod model_view;
+mod process_guard;
 mod read_many;
 pub use read_many::read_many;
 pub mod output_summary;
@@ -35,88 +35,74 @@ use harness_types::{RejectionCode, RejectionError};
 use serde_json::Value;
 use thiserror::Error;
 
-pub use files::{
-    atomic_remove_file, atomic_write_bytes, compute_blake3, glob_workspace,
-    glob_workspace_with_cancel, grep_workspace, grep_workspace_with_cancel, read_file,
-    read_file_slice_without_hash, read_file_with_cancel, resolve_workspace_path, EditHunk,
-    GlobOptions, GlobResult, GrepContextLine, GrepMatch, GrepOptions, GrepResult, OutlineEntry,
-    ReadOptions, ReadResult, WorkspacePath, WriteOptions,
-};
-pub use run_code::{
-    encode_tools_error_info, NoopRunCodeHost, RunCodeConfig, RunCodeErrorInfo,
-    RunCodeExecOutcome, RunCodeHost, RunCodeRunner,
-};
-pub use gateway::{
-    BatchOptions, BatchOutcome, BatchReport, BatchSession, FileMutationResult, ToolGateway,
-};
-pub use harness_store::{
-    EvidenceAnchor, EvidenceHandleMeta, EvidenceSlice, EvidenceSliceRequest, HandleEvidenceSlice,
-    DEFAULT_MAX_HANDLE_READ_BYTES, DEFAULT_MAX_SESSION_EVIDENCE_READ_BYTES,
-    MAX_EVIDENCE_SLICE_BYTES,
-};
-pub use journal::{
-    ChangeJournal, ChangeOperation, ChangePhase, JournalEntry, RollbackConflict, RollbackReport,
-};
 pub use daemon::{
-    utf8_safe_split_index, DaemonLogs, DaemonLogsOptions, DaemonManager, DaemonStartOptions,
-    DaemonStatus, LogLine, LogRingBuffer, LogStream, DEFAULT_DAEMON_LOG_LINES,
-    DEFAULT_DAEMON_LOG_TAIL, DEFAULT_DAEMON_MAX_LINE_BYTES,
+    utf8_safe_split_index, DaemonLogs, DaemonLogsOptions, DaemonManager, DaemonStartOptions, DaemonStatus, LogLine,
+    LogRingBuffer, LogStream, DEFAULT_DAEMON_LOG_LINES, DEFAULT_DAEMON_LOG_TAIL, DEFAULT_DAEMON_MAX_LINE_BYTES,
 };
 pub use exec::{
-    execute_bash, extract_error_context, fold_exit_zero_output, BashCompressConfig, BashOptions,
-    BashResult, BashShell, ErrorExtract, ErrorSnippet, ExecStatus, DEFAULT_BASH_TIMEOUT,
-    DEFAULT_ERROR_CONTEXT_RADIUS,
+    execute_bash, extract_error_context, fold_exit_zero_output, BashCompressConfig, BashOptions, BashResult, BashShell,
+    ErrorExtract, ErrorSnippet, ExecStatus, DEFAULT_BASH_TIMEOUT, DEFAULT_ERROR_CONTEXT_RADIUS,
+};
+pub use files::{
+    atomic_remove_file, atomic_write_bytes, compute_blake3, glob_workspace, glob_workspace_with_cancel, grep_workspace,
+    grep_workspace_with_cancel, read_file, read_file_slice_without_hash, read_file_with_cancel, resolve_workspace_path,
+    EditHunk, GlobOptions, GlobResult, GrepContextLine, GrepMatch, GrepOptions, GrepResult, OutlineEntry, ReadOptions,
+    ReadResult, WorkspacePath, WriteOptions,
+};
+pub use gateway::{BatchOptions, BatchOutcome, BatchReport, BatchSession, FileMutationResult, ToolGateway};
+pub use harness_store::{
+    EvidenceAnchor, EvidenceHandleMeta, EvidenceSlice, EvidenceSliceRequest, HandleEvidenceSlice,
+    DEFAULT_MAX_HANDLE_READ_BYTES, DEFAULT_MAX_SESSION_EVIDENCE_READ_BYTES, MAX_EVIDENCE_SLICE_BYTES,
 };
 pub use jobs::{CancelToken, HotDrainSignal, JobKind, JobRecord, JobRegistry, JobState};
+pub use journal::{ChangeJournal, ChangeOperation, ChangePhase, JournalEntry, RollbackConflict, RollbackReport};
 pub use model_view::{
-    classic_read_preview, compact_file_mutation_ack,
-    logs_truncated_hint, object_object_log_hint, project_file_mutation_ack,
-    project_run_code_logs_for_model, project_tool_result,
-    project_tool_result_js_additive, project_tool_result_with_context,
-    project_tool_result_with_features, run_code_model_text,
-};
-pub use proof_carrying_patch::{
-    create_patch_proof, exact_pytest_fixtures, verification_receipt_is_current, verify_patch_proof, CreatePatchProofOptions, FileVersionStamp,
-    PatchProof, PatchProofCheckResult, PatchVerifyBinding, StaleFileInfo, VerifyPatchProofOptions,
-};
-pub use trace_bundling::{
-    build_trace_bundle, extract_trace_frames, project_trace_bundle, TraceBundle,
-    TraceBundleOptions, TraceFrameSnippet,
-};
-pub use targeted_verify::{
-    execute_verify_targets, BaselineChanges, VerifyTargetsOptions, VerifyTargetsResult,
-    DEFAULT_VERIFY_MAX_CAPTURE_BYTES, DEFAULT_VERIFY_TARGETS_TIMEOUT_MS,
-    MAX_VERIFY_TARGETS_TIMEOUT_MS, TARGETED_VERIFY_SCOPE, TARGETED_VERIFY_SCOPE_NOTE,
-};
-pub use receipt_facts::{
-    capture_workspace_snapshot, detect_selector_flags, is_generated_or_env_artifact,
-    project_receipt_facts_for_tool, rebuild_receipt_facts, rebuild_receipt_facts_from_tool_states,
-    sanitize_command, sanitize_env_map, AccessedRange, ChangeAttribution,
-    ExecutionEnvironmentFact, FactBackedReceipt, FactCertainty, FileChangeFact,
-    ModelVisibilityStatus, ModelVisibleRange, PtcHostCallRecord, ReceiptFacts, ReceiptJudgment,
-    ReceiptRebuildInput, ReceiptToolRecord, VerifiedCoverageFact, WorkspaceTreeSnapshot,
+    classic_read_preview, compact_file_mutation_ack, logs_truncated_hint, object_object_log_hint,
+    project_file_mutation_ack, project_run_code_logs_for_model, project_tool_result, project_tool_result_js_additive,
+    project_tool_result_with_context, project_tool_result_with_features, run_code_model_text,
 };
 pub use output_summary::{
-    clamp_snippet_chars, normalize_summary_path, FailureSnippet,
-    SummaryCounts, MAX_FAILURE_ITEMS, MAX_FAILURE_SNIPPET_CHARS,
+    clamp_snippet_chars, normalize_summary_path, FailureSnippet, SummaryCounts, MAX_FAILURE_ITEMS,
+    MAX_FAILURE_SNIPPET_CHARS,
 };
 pub use preflight::{
     broken_json_since, classify_node_output, classify_rustfmt_output, detect_rust_edition,
-    parse_cargo_short_diagnostics, parse_tsc_diagnostics, run_command_with_deadline,
-    run_command_with_deadline_cancel, run_command_with_timeout, run_command_with_timeout_clock,
-    run_preflight_gate, run_preflight_gate_arc, run_preflight_gate_arc_with_cancel,
-    run_preflight_gate_with_timeouts, run_tier2_compile_check, safe_cli_path_arg,
-    CommandExecOutcome, DefaultPreflightChecker, PreflightChecker, PreflightDiagnostic,
-    PreflightOutcome, PreflightStatus, SyntaxPreflightChecker, SyntaxToolOutcome, SyntaxToolRunner,
-    SystemSyntaxToolRunner, TierCheckResult, TouchedFile, UnavailableSyntaxToolRunner,
-    DEFAULT_SYNTAX_TOOL_TIMEOUT,
+    parse_cargo_short_diagnostics, parse_tsc_diagnostics, run_command_with_deadline, run_command_with_deadline_cancel,
+    run_command_with_timeout, run_command_with_timeout_clock, run_preflight_gate, run_preflight_gate_arc,
+    run_preflight_gate_arc_with_cancel, run_preflight_gate_with_timeouts, run_tier2_compile_check, safe_cli_path_arg,
+    CommandExecOutcome, DefaultPreflightChecker, PreflightChecker, PreflightDiagnostic, PreflightOutcome,
+    PreflightStatus, SyntaxPreflightChecker, SyntaxToolOutcome, SyntaxToolRunner, SystemSyntaxToolRunner,
+    TierCheckResult, TouchedFile, UnavailableSyntaxToolRunner, DEFAULT_SYNTAX_TOOL_TIMEOUT,
+};
+pub use proof_carrying_patch::{
+    create_patch_proof, exact_pytest_fixtures, verification_receipt_is_current, verify_patch_proof,
+    CreatePatchProofOptions, FileVersionStamp, PatchProof, PatchProofCheckResult, PatchVerifyBinding, StaleFileInfo,
+    VerifyPatchProofOptions,
+};
+pub use receipt_facts::{
+    capture_workspace_snapshot, detect_selector_flags, is_generated_or_env_artifact, project_receipt_facts_for_tool,
+    rebuild_receipt_facts, rebuild_receipt_facts_from_tool_states, sanitize_command, sanitize_env_map, AccessedRange,
+    ChangeAttribution, ExecutionEnvironmentFact, FactBackedReceipt, FactCertainty, FileChangeFact,
+    ModelVisibilityStatus, ModelVisibleRange, PtcHostCallRecord, ReceiptFacts, ReceiptJudgment, ReceiptRebuildInput,
+    ReceiptToolRecord, VerifiedCoverageFact, WorkspaceTreeSnapshot,
+};
+pub use run_code::{
+    encode_tools_error_info, NoopRunCodeHost, RunCodeConfig, RunCodeErrorInfo, RunCodeExecOutcome, RunCodeHost,
+    RunCodeRunner,
+};
+pub use targeted_verify::{
+    execute_verify_targets, BaselineChanges, VerifyTargetsOptions, VerifyTargetsResult,
+    DEFAULT_VERIFY_MAX_CAPTURE_BYTES, DEFAULT_VERIFY_TARGETS_TIMEOUT_MS, MAX_VERIFY_TARGETS_TIMEOUT_MS,
+    TARGETED_VERIFY_SCOPE, TARGETED_VERIFY_SCOPE_NOTE,
+};
+pub use trace_bundling::{
+    build_trace_bundle, extract_trace_frames, project_trace_bundle, TraceBundle, TraceBundleOptions, TraceFrameSnippet,
 };
 pub use windows_process::{
     decode_raw_output, is_process_alive, run_command_in_job, spawn_in_job, spawn_tree_with_hooks,
-    terminate_process_tree_toolhelp, DecodedOutput, JobAssigner, JobObject, ProcessControlHooks,
-    ProcessTreeOutcome, ProcessTreeRunConfig, ProcessTreeStatus, SpawnTreeOutcome,
-    SystemJobAssigner, SystemThreadResumer, ThreadResumer, DEFAULT_CLEANUP_TIMEOUT,
-    DEFAULT_MAX_CAPTURE_BYTES,
+    terminate_process_tree_toolhelp, DecodedOutput, JobAssigner, JobObject, ProcessControlHooks, ProcessTreeOutcome,
+    ProcessTreeRunConfig, ProcessTreeStatus, SpawnTreeOutcome, SystemJobAssigner, SystemThreadResumer, ThreadResumer,
+    DEFAULT_CLEANUP_TIMEOUT, DEFAULT_MAX_CAPTURE_BYTES,
 };
 
 /// PATH_ESCAPE 提示后缀（含工作区根与建议）/ Hint suffix for PATH_ESCAPE messages.

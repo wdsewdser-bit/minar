@@ -18,11 +18,7 @@ impl Progress {
             sid: model.session_id.clone(),
             id: format!(
                 "prefetch-{}",
-                if input.is_empty() {
-                    auth::random_secret().unwrap_or_default()
-                } else {
-                    input
-                }
+                if input.is_empty() { auth::random_secret().unwrap_or_default() } else { input }
             ),
             phase: "exact",
             timings: Arc::clone(&model.timings),
@@ -76,11 +72,7 @@ impl Progress {
             return;
         }
         self.done = true;
-        self.registry
-            .prefetch_controls
-            .lock()
-            .expect("prefetch controls")
-            .remove(&self.id);
+        self.registry.prefetch_controls.lock().expect("prefetch controls").remove(&self.id);
         self.emit(state, reason);
     }
 }
@@ -130,17 +122,22 @@ impl RuntimeService {
         let response = json!({"skipped":token.is_some()});
         let acceptance = response.clone();
         let encoded = serde_json::to_string(&response)?;
-        let saved=self.store.write_with(move |tx, _| {
-            if let Some(previous)=query_dedupe_in_tx!(tx,&cmd)? {return Ok(previous)}
-            let gseq: u64 = tx.query_row(
-                "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)",
-                [],
-                |r| r.get(0),
-            )?;
+        let saved = self.store.write_with(move |tx, _| {
+            if let Some(previous) = query_dedupe_in_tx!(tx, &cmd)? {
+                return Ok(previous);
+            }
+            let gseq: u64 =
+                tx.query_row("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)", [], |r| {
+                    r.get(0)
+                })?;
             insert_dedupe_in_tx!(tx, &cmd, gseq, &encoded)?;
             Ok(acceptance)
         })?;
-        if saved["skipped"]==true { if let Some(token) = token {token.cancel();} }
+        if saved["skipped"] == true {
+            if let Some(token) = token {
+                token.cancel();
+            }
+        }
         Ok(saved)
     }
 }

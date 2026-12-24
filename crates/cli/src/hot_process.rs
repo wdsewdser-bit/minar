@@ -35,26 +35,12 @@ impl ByteTail {
     fn read(&self, offset: u64) -> io::Result<OutputChunk> {
         let last = self.start + self.bytes.len() as u64;
         if offset > last {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "offset beyond process output",
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "offset beyond process output"));
         }
         let start = offset.max(self.start);
-        let data: Vec<u8> = self
-            .bytes
-            .iter()
-            .skip((start - self.start) as usize)
-            .take(READ_LIMIT)
-            .copied()
-            .collect();
+        let data: Vec<u8> = self.bytes.iter().skip((start - self.start) as usize).take(READ_LIMIT).copied().collect();
         let end = start + data.len() as u64;
-        Ok(OutputChunk {
-            start,
-            end,
-            data,
-            eof: self.eof && end == last,
-        })
+        Ok(OutputChunk { start, end, data, eof: self.eof && end == last })
     }
 }
 
@@ -73,9 +59,7 @@ fn drain(mut pipe: impl Read + Send + 'static, reliable: bool) -> Tail {
                     if reliable {
                         tail = writer
                             .1
-                            .wait_while(tail, |tail| {
-                                !tail.abandoned && tail.bytes.len() + n > LOG_LIMIT
-                            })
+                            .wait_while(tail, |tail| !tail.abandoned && tail.bytes.len() + n > LOG_LIMIT)
                             .unwrap();
                         if tail.abandoned {
                             return;
@@ -99,7 +83,9 @@ fn drain_background(mut read: impl FnMut(&mut [u8]) -> io::Result<Option<usize>>
     std::thread::spawn(move || {
         let mut buf = [0; 8192];
         loop {
-            if writer.0.lock().unwrap().abandoned { break; }
+            if writer.0.lock().unwrap().abandoned {
+                break;
+            }
             match read(&mut buf) {
                 Ok(Some(0)) | Err(_) => break,
                 Ok(Some(n)) => writer.0.lock().unwrap().append(&buf[..n]),
@@ -135,14 +121,21 @@ impl Tree {
         cmd: &mut Command,
         #[cfg_attr(not(windows), allow(unused_variables))] browser: bool,
         reliable_stdout: bool,
-        #[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))] background: Option<ShellBackground>,
+        #[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))] background: Option<
+            ShellBackground,
+        >,
     ) -> io::Result<Self> {
         #[cfg(windows)]
-        let job = if background.is_some() { harness_tools::JobObject::retention_candidate()? } else { harness_tools::JobObject::new()? };
+        let job = if background.is_some() {
+            harness_tools::JobObject::retention_candidate()?
+        } else {
+            harness_tools::JobObject::new()?
+        };
         #[cfg(windows)]
         let mut child = harness_tools::spawn_in_job(cmd, &job)?;
         #[cfg(target_os = "linux")]
-        let background_job = background.as_ref().map(|_| harness_tools::JobObject::retention_candidate()).transpose()?;
+        let background_job =
+            background.as_ref().map(|_| harness_tools::JobObject::retention_candidate()).transpose()?;
         #[cfg(not(windows))]
         let mut child = (|| {
             #[cfg(target_os = "linux")]
@@ -197,21 +190,13 @@ impl Tree {
         let exit = self.child.try_wait()?;
         // Chromium's launcher can exit while the browser is still in its job.
         #[cfg(windows)]
-        let running = if self.browser {
-            self.job.active_process_count()? > 0
-        } else {
-            exit.is_none()
-        };
+        let running = if self.browser { self.job.active_process_count()? > 0 } else { exit.is_none() };
         #[cfg(not(windows))]
         let running = exit.is_none();
         Ok(ProcessStatus {
             pid: self.child.id(),
             running,
-            exit_code: if running {
-                None
-            } else {
-                exit.and_then(|s| s.code())
-            },
+            exit_code: if running { None } else { exit.and_then(|s| s.code()) },
             endpoint: self.endpoint.clone(),
             timed_out: self.timed_out,
         })
@@ -219,15 +204,24 @@ impl Tree {
 
     fn keeps_background(&self) -> bool {
         #[cfg(any(windows, target_os = "linux"))]
-        { self.background.is_some() }
+        {
+            self.background.is_some()
+        }
         #[cfg(not(any(windows, target_os = "linux")))]
-        { false }
+        {
+            false
+        }
     }
 
     fn retain_background(&self) -> io::Result<()> {
         #[cfg(any(windows, target_os = "linux"))]
         if let Some(background) = self.background.as_ref().filter(|_| !self.stopped && !self.timed_out) {
-            let owner = harness_tools::BackgroundOwner { root: background.root.clone(), session: background.session.clone(), policy: Default::default(), breakaway: false };
+            let owner = harness_tools::BackgroundOwner {
+                root: background.root.clone(),
+                session: background.session.clone(),
+                policy: Default::default(),
+                breakaway: false,
+            };
             #[cfg(windows)]
             owner.retain_child(&self.job, &self.child)?;
             #[cfg(target_os = "linux")]
@@ -248,10 +242,7 @@ impl Tree {
                 self.job.terminate(1)?;
             }
             if !self.job.wait_until_empty(Duration::from_secs(2)) {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "keeper process tree did not stop",
-                ));
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "keeper process tree did not stop"));
             }
         }
         #[cfg(target_os = "linux")]
@@ -263,7 +254,9 @@ impl Tree {
             job.terminate(1)?;
         } else {
             // Spawned above in its own group; shutdown stops descendants holding the pipes.
-            unsafe { libc::kill(-(self.child.id() as i32), libc::SIGKILL); }
+            unsafe {
+                libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+            }
         }
         let _ = self.child.kill();
         self.child.wait()?;
@@ -292,27 +285,12 @@ pub(crate) struct ProcessBroker(Arc<Mutex<HashMap<String, Arc<Mutex<Tree>>>>>);
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(crate) enum CommandMessage {
-    ProcessSpawn {
-        spec: SpawnProcess,
-    },
-    ProcessStatus {
-        id: String,
-    },
-    ProcessRead {
-        id: String,
-        stream: OutputStream,
-        offset: u64,
-    },
-    ProcessWrite {
-        id: String,
-        bytes: Vec<u8>,
-    },
-    ProcessStop {
-        id: String,
-    },
-    ProcessForget {
-        id: String,
-    },
+    ProcessSpawn { spec: SpawnProcess },
+    ProcessStatus { id: String },
+    ProcessRead { id: String, stream: OutputStream, offset: u64 },
+    ProcessWrite { id: String, bytes: Vec<u8> },
+    ProcessStop { id: String },
+    ProcessForget { id: String },
 }
 
 impl ProcessBroker {
@@ -345,9 +323,7 @@ impl ProcessBroker {
         let result = match command {
             ProcessSpawn { spec } => serde_json::to_value(self.spawn(spec)?),
             ProcessStatus { id } => serde_json::to_value(self.status(&id)?),
-            ProcessRead { id, stream, offset } => {
-                serde_json::to_value(self.read(&id, stream, offset)?)
-            }
+            ProcessRead { id, stream, offset } => serde_json::to_value(self.read(&id, stream, offset)?),
             ProcessWrite { id, bytes } => serde_json::to_value(self.write(&id, &bytes)?),
             ProcessStop { id } => serde_json::to_value(self.stop(&id)?),
             ProcessForget { id } => serde_json::to_value(self.forget(&id)?),
@@ -360,26 +336,18 @@ impl ProcessBroker {
         let deadline = Instant::now() + Duration::from_secs(6);
         loop {
             if !tree.status()?.running {
-                return Err(io::Error::other(
-                    "browser exited before writing DevToolsActivePort",
-                ));
+                return Err(io::Error::other("browser exited before writing DevToolsActivePort"));
             }
             if let Ok(text) = std::fs::read_to_string(&path) {
                 let mut lines = text.lines();
-                if let (Some(port), Some(path)) = (
-                    lines.next().and_then(|s| s.parse::<u16>().ok()),
-                    lines.next(),
-                ) {
+                if let (Some(port), Some(path)) = (lines.next().and_then(|s| s.parse::<u16>().ok()), lines.next()) {
                     if port != 0 && path.starts_with("/devtools/browser/") {
                         return Ok(format!("ws://127.0.0.1:{port}{path}"));
                     }
                 }
             }
             if Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "browser did not write DevToolsActivePort",
-                ));
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "browser did not write DevToolsActivePort"));
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -409,10 +377,7 @@ impl KeeperProcesses for ProcessBroker {
             ProcessOutput::DuplexJob { timeout_ms } => {
                 duplex = true;
                 cmd.stdin(Stdio::piped());
-                (
-                    None,
-                    Some(Instant::now() + Duration::from_millis(timeout_ms)),
-                )
+                (None, Some(Instant::now() + Duration::from_millis(timeout_ms)))
             }
             ProcessOutput::Browser { profile } => (Some(profile), None),
         };
@@ -420,10 +385,7 @@ impl KeeperProcesses for ProcessBroker {
             let mut processes = self.0.lock().unwrap();
             if let Some(current) = processes.get(&spec.id) {
                 if current.lock().unwrap().status()?.running {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        "keeper process already running",
-                    ));
+                    return Err(io::Error::new(io::ErrorKind::AlreadyExists, "keeper process already running"));
                 }
             }
             match &browser_profile {
@@ -437,16 +399,11 @@ impl KeeperProcesses for ProcessBroker {
                         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
                         Err(e) => return Err(e),
                     }
-                    cmd.stdout(Stdio::null())
-                        .stderr(std::fs::File::create(profile.join("browser-stderr.log"))?);
+                    cmd.stdout(Stdio::null()).stderr(std::fs::File::create(profile.join("browser-stderr.log"))?);
                 }
             }
-            let handle = Arc::new(Mutex::new(Tree::spawn(
-                &mut cmd,
-                browser_profile.is_some(),
-                duplex,
-                retain_background,
-            )?));
+            let handle =
+                Arc::new(Mutex::new(Tree::spawn(&mut cmd, browser_profile.is_some(), duplex, retain_background)?));
             processes.insert(spec.id.clone(), handle.clone());
             handle
         };
@@ -461,7 +418,9 @@ impl KeeperProcesses for ProcessBroker {
                     let mut tree = handle.lock().unwrap();
                     let Ok(status) = tree.status() else { break };
                     if !status.running {
-                        if !tree.keeps_background() { let _ = tree.terminate(); }
+                        if !tree.keeps_background() {
+                            let _ = tree.terminate();
+                        }
                         break;
                     }
                     if Instant::now() >= deadline {
@@ -501,9 +460,7 @@ impl KeeperProcesses for ProcessBroker {
             OutputStream::Stdout => &tree.stdout,
             OutputStream::Stderr => &tree.stderr,
         };
-        let tail = tail
-            .clone()
-            .ok_or_else(|| io::Error::other("process has no captured output"))?;
+        let tail = tail.clone().ok_or_else(|| io::Error::other("process has no captured output"))?;
         let reliable = matches!(stream, OutputStream::Stdout) && tree.reliable_stdout;
         drop(tree);
         let mut bytes = tail.0.lock().unwrap();
@@ -520,12 +477,7 @@ impl KeeperProcesses for ProcessBroker {
 
     fn write(&self, id: &str, bytes: &[u8]) -> io::Result<()> {
         let tree = self.get(id)?;
-        let stdin = tree
-            .lock()
-            .unwrap()
-            .stdin
-            .clone()
-            .ok_or_else(|| io::Error::other("process has no stdin"))?;
+        let stdin = tree.lock().unwrap().stdin.clone().ok_or_else(|| io::Error::other("process has no stdin"))?;
         let out = stdin.lock().unwrap().write_all(bytes);
         out
     }
@@ -557,12 +509,7 @@ impl ProcessClient {
     fn call<T: serde::de::DeserializeOwned>(&self, request: CommandMessage) -> io::Result<T> {
         static IPC: OnceLock<io::Result<tokio::runtime::Runtime>> = OnceLock::new();
         let rt = IPC
-            .get_or_init(|| {
-                tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(1)
-                    .enable_all()
-                    .build()
-            })
+            .get_or_init(|| tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build())
             .as_ref()
             .map_err(|e| io::Error::other(e.to_string()))?;
         let endpoint = self.0.clone();
@@ -588,17 +535,10 @@ impl KeeperProcesses for ProcessClient {
         self.call(CommandMessage::ProcessStatus { id: id.into() })
     }
     fn read(&self, id: &str, stream: OutputStream, offset: u64) -> io::Result<OutputChunk> {
-        self.call(CommandMessage::ProcessRead {
-            id: id.into(),
-            stream,
-            offset,
-        })
+        self.call(CommandMessage::ProcessRead { id: id.into(), stream, offset })
     }
     fn write(&self, id: &str, bytes: &[u8]) -> io::Result<()> {
-        self.call(CommandMessage::ProcessWrite {
-            id: id.into(),
-            bytes: bytes.into(),
-        })
+        self.call(CommandMessage::ProcessWrite { id: id.into(), bytes: bytes.into() })
     }
     fn stop(&self, id: &str) -> io::Result<ProcessStatus> {
         self.call(CommandMessage::ProcessStop { id: id.into() })
@@ -617,17 +557,33 @@ mod tests {
     fn keeper_releases_completed_shell_but_not_its_registered_group() {
         let broker = ProcessBroker::default();
         let dir = tempfile::tempdir().unwrap();
-        let owner = harness_tools::BackgroundOwner { root: dir.path().into(), session: "keeper-shell".into(), policy: harness_tools::BackgroundOnSessionEnd::Stop, breakaway: false };
+        let owner = harness_tools::BackgroundOwner {
+            root: dir.path().into(),
+            session: "keeper-shell".into(),
+            policy: harness_tools::BackgroundOnSessionEnd::Stop,
+            breakaway: false,
+        };
         let id = "release-shell";
         #[cfg(windows)]
-        let (program, args, windows_raw_arg) = ("cmd.exe", vec![], Some("/d /c start /b ping.exe -n 60 127.0.0.1".into()));
+        let (program, args, windows_raw_arg) =
+            ("cmd.exe", vec![], Some("/d /c start /b ping.exe -n 60 127.0.0.1".into()));
         #[cfg(target_os = "linux")]
-        let (program, args, windows_raw_arg) = ("sh", vec!["-c".into(), "sleep 30 </dev/null >/dev/null 2>&1 & echo $! > background.pid".into()], None);
-        broker.spawn(SpawnProcess {
-            id: id.into(), program: program.into(), args, windows_raw_arg,
-            cwd: Some(dir.path().into()), env: vec![],
-            output: ProcessOutput::Job { timeout_ms: 5000, background: Some(ShellBackground { root: owner.root.clone(), session: owner.session.clone() }) },
-        }).unwrap();
+        let (program, args, windows_raw_arg) =
+            ("sh", vec!["-c".into(), "sleep 30 </dev/null >/dev/null 2>&1 & echo $! > background.pid".into()], None);
+        broker
+            .spawn(SpawnProcess {
+                id: id.into(),
+                program: program.into(),
+                args,
+                windows_raw_arg,
+                cwd: Some(dir.path().into()),
+                env: vec![],
+                output: ProcessOutput::Job {
+                    timeout_ms: 5000,
+                    background: Some(ShellBackground { root: owner.root.clone(), session: owner.session.clone() }),
+                },
+            })
+            .unwrap();
         let until = Instant::now() + Duration::from_secs(3);
         while broker.status(id).unwrap().running {
             assert!(Instant::now() < until, "root did not exit");
@@ -770,17 +726,12 @@ async function write(stream, data) {
 
         let deadline = Instant::now() + Duration::from_secs(20);
         while !dir.path().join("done").exists() {
-            assert!(
-                Instant::now() < deadline,
-                "process froze writing to a detached pipe"
-            );
+            assert!(Instant::now() < deadline, "process froze writing to a detached pipe");
             std::thread::sleep(Duration::from_millis(10));
         }
         let reattached = broker.clone();
         for (stream, prefix) in [(OutputStream::Stdout, 'o'), (OutputStream::Stderr, 'e')] {
-            let expected: String = (0..128)
-                .map(|i| format!("{prefix}{i}:{}\n", "x".repeat(8192)))
-                .collect();
+            let expected: String = (0..128).map(|i| format!("{prefix}{i}:{}\n", "x".repeat(8192))).collect();
             let mut actual = Vec::new();
             let mut offset = 0;
             while actual.len() < expected.len() {
@@ -813,27 +764,20 @@ fn hot_process_dense_concurrent_commands_all_keep_their_results() {
         "const line = 'x'.repeat(99) + '\\n';\nfor (let i = 0; i < 50; i++) require('node:fs').writeSync(1, line.repeat(200));\nconsole.log('last line');\n",
     )
     .unwrap();
-    let endpoint = format!(
-        r"\\.\pipe\minar-hot-dense-{}",
-        dir.path().file_name().unwrap().to_string_lossy()
-    );
+    let endpoint = format!(r"\\.\pipe\minar-hot-dense-{}", dir.path().file_name().unwrap().to_string_lossy());
     let (ready, waiting) = std::sync::mpsc::sync_channel(1);
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let service_endpoint = endpoint.clone();
     let broker = std::thread::spawn(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let listener = crate::hot_ipc::bind(&service_endpoint).unwrap();
-                ready.send(()).unwrap();
-                super::hot::serve(listener, Default::default(), Default::default(), async {
-                    let _ = stopped.await;
-                })
-                .await
-                .unwrap();
-            });
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let listener = crate::hot_ipc::bind(&service_endpoint).unwrap();
+            ready.send(()).unwrap();
+            super::hot::serve(listener, Default::default(), Default::default(), async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+        });
     });
     waiting.recv_timeout(Duration::from_secs(5)).unwrap();
     let commands: Vec<_> = (0..6)
@@ -841,10 +785,7 @@ fn hot_process_dense_concurrent_commands_all_keep_their_results() {
             let (endpoint, root) = (endpoint.clone(), dir.path().to_owned());
             std::thread::spawn(move || {
                 let (host, cancel) = (ProcessClient(endpoint), harness_tools::CancelToken::new());
-                let opts = harness_tools::BashOptions {
-                    max_capture_bytes: Some(64 * 1024),
-                    ..Default::default()
-                };
+                let opts = harness_tools::BashOptions { max_capture_bytes: Some(64 * 1024), ..Default::default() };
                 let id = harness_types::JobId::new(format!("dense-{i}"));
                 let mut bash = harness_tools::exec::keeper::KeeperBash::start_nested(
                     &root,
@@ -883,35 +824,24 @@ fn hot_process_windows_chromium_retains_tab_and_pid_over_named_pipe() {
     use std::sync::mpsc;
 
     let dir = tempfile::tempdir().unwrap();
-    let endpoint = format!(
-        r"\\.\pipe\minar-p1d-{}",
-        dir.path().file_name().unwrap().to_string_lossy()
-    );
+    let endpoint = format!(r"\\.\pipe\minar-p1d-{}", dir.path().file_name().unwrap().to_string_lossy());
     let (ready, waiting) = mpsc::sync_channel(1);
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let service_endpoint = endpoint.clone();
     let broker = std::thread::spawn(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let listener = crate::hot_ipc::bind(&service_endpoint).unwrap();
-                ready.send(()).unwrap();
-                super::hot::serve(listener, Default::default(), Default::default(), async {
-                    let _ = stopped.await;
-                })
-                .await
-                .unwrap();
-            });
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let listener = crate::hot_ipc::bind(&service_endpoint).unwrap();
+            ready.send(()).unwrap();
+            super::hot::serve(listener, Default::default(), Default::default(), async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+        });
     });
     waiting.recv_timeout(Duration::from_secs(5)).unwrap();
     let process = Arc::new(ProcessClient(endpoint));
-    let old = BrowserService::new_with_keeper(
-        dir.path().join("profile"),
-        Duration::from_secs(30),
-        process.clone(),
-    );
+    let old = BrowserService::new_with_keeper(dir.path().join("profile"), Duration::from_secs(30), process.clone());
     let session = old.session_for("fixture-session", true);
     let opened = session
         .call(
@@ -927,25 +857,13 @@ fn hot_process_windows_chromium_retains_tab_and_pid_over_named_pipe() {
     let tab = opened["completed"][0]["result"]["tab"].as_str().unwrap();
     let before = process.status("browser").unwrap();
     assert!(before.running);
-    let handoff =
-        serde_json::from_slice(&serde_json::to_vec(&old.detach_for_hot().unwrap()).unwrap())
-            .unwrap();
+    let handoff = serde_json::from_slice(&serde_json::to_vec(&old.detach_for_hot().unwrap()).unwrap()).unwrap();
     drop(session);
     drop(old);
-    let new = BrowserService::new_with_keeper(
-        dir.path().join("profile"),
-        Duration::from_secs(30),
-        process.clone(),
-    );
+    let new = BrowserService::new_with_keeper(dir.path().join("profile"), Duration::from_secs(30), process.clone());
     new.restore_hot(handoff).unwrap();
     let resumed = new.session_for("fixture-session", true);
-    let response = resumed
-        .call(
-            json!({"steps":[{"action":"eval","js":"window.__hotMarker"}]}),
-            None,
-            None,
-        )
-        .unwrap();
+    let response = resumed.call(json!({"steps":[{"action":"eval","js":"window.__hotMarker"}]}), None, None).unwrap();
     assert_eq!(response["error"], Value::Null, "{response}");
     assert_eq!(response["completed"][0]["result"]["tab"], tab);
     assert_eq!(response["completed"][0]["result"]["data"], 73, "{response}");

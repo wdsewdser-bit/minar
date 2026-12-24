@@ -30,8 +30,7 @@ pub(super) const SHUTDOWN_ABORT_TIMEOUT: Duration = Duration::from_secs(2);
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
 /// 无状态模型事件流（SPEC 3.2）/ Streaming model event stream (SPEC 3.2).
-pub type ModelStream =
-    Pin<Box<dyn Stream<Item = Result<ModelEvent, ProviderError>> + Send + 'static>>;
+pub type ModelStream = Pin<Box<dyn Stream<Item = Result<ModelEvent, ProviderError>> + Send + 'static>>;
 
 /// 运行时后端抽象（无 `'a` 生命周期）/ Runtime model backend trait (lifetime-free).
 pub trait RuntimeBackend: Send + Sync + 'static {
@@ -39,86 +38,197 @@ pub trait RuntimeBackend: Send + Sync + 'static {
     fn capabilities(&self) -> RequestCapabilities;
 
     /// 路由后按目标供应商查询能力 / Resolve capabilities for the routed provider.
-    fn capabilities_for(&self, _provider_id: &ProviderId) -> RequestCapabilities { self.capabilities() }
+    fn capabilities_for(&self, _provider_id: &ProviderId) -> RequestCapabilities {
+        self.capabilities()
+    }
 
     /// A host may publish new local catalog entries after actor construction.
     /// This is a local lookup, not an invitation to probe the provider.
-    fn discovered_models_for_explicit_lookup(&self) -> Option<Vec<harness_types::ModelPoolItem>> { None }
+    fn discovered_models_for_explicit_lookup(&self) -> Option<Vec<harness_types::ModelPoolItem>> {
+        None
+    }
 
     /// 提交前验证原生锚点；纯数组后端无需外部预检 / Validate native anchors before commit; array backends need none.
-    fn validate_rewind_target(&self, _session: &SessionId, _provider: &ProviderId, _anchor: &str) -> Result<(), RuntimeError> { Ok(()) }
+    fn validate_rewind_target(
+        &self,
+        _session: &SessionId,
+        _provider: &ProviderId,
+        _anchor: &str,
+    ) -> Result<(), RuntimeError> {
+        Ok(())
+    }
 
     /// 模型特定容量，None 保留原策略 / Model-specific capacity; None preserves the existing policy.
-    fn context_window_for(&self, _provider: &ProviderId, _model: &str) -> Option<u64> { None }
+    fn context_window_for(&self, _provider: &ProviderId, _model: &str) -> Option<u64> {
+        None
+    }
     /// 模型声明的最大输出，None 沿用请求值 / Model-declared max output; None keeps the request value.
-    fn max_output_for(&self, _provider: &ProviderId, _model: &str) -> Option<u64> { None }
+    fn max_output_for(&self, _provider: &ProviderId, _model: &str) -> Option<u64> {
+        None
+    }
     /// 后端本地会话文件量 / Backend-local conversation data size.
-    fn session_data_bytes(&self, _session: &SessionId) -> u64 { 0 }
+    fn session_data_bytes(&self, _session: &SessionId) -> u64 {
+        0
+    }
 
     /// Snapshot the public text already streamed for a run, including any unfinished step.
-    fn streamed_assistant_text(&self, _run: &RunId) -> Option<String> { None }
+    fn streamed_assistant_text(&self, _run: &RunId) -> Option<String> {
+        None
+    }
 
     /// Remove only the abandoned attempt from the live preview before replaying an API step.
     fn discard_step_output(&self, _run: &RunId, _text: &str, _reasoning: &str) {}
 
     /// Results already executed inside a CLI turn; consuming these must never execute them again.
-    fn take_completed_tools(&self, _session: &SessionId) -> Vec<(CallId, String, ToolExecResult)> { Vec::new() }
+    fn take_completed_tools(&self, _session: &SessionId) -> Vec<(CallId, String, ToolExecResult)> {
+        Vec::new()
+    }
 
     /// Persist routing changes before the next complete turn starts executing.
-    fn on_turn_start(&self, _session: &SessionId, _run: &RunId, _events: &[PersistentEvent], _user_turn: bool) -> Result<(), RuntimeError> { Ok(()) }
+    fn on_turn_start(
+        &self,
+        _session: &SessionId,
+        _run: &RunId,
+        _events: &[PersistentEvent],
+        _user_turn: bool,
+    ) -> Result<(), RuntimeError> {
+        Ok(())
+    }
 
     /// Confirm a host-issued wrap against its still-live route and recovery receipt.
-    fn quota_pause_confirmed(&self, _session: &SessionId, _run: &RunId, _target: &ResolvedModelTarget,
-        _wrap: Option<&Value>) -> bool { false }
+    fn quota_pause_confirmed(
+        &self,
+        _session: &SessionId,
+        _run: &RunId,
+        _target: &ResolvedModelTarget,
+        _wrap: Option<&Value>,
+    ) -> bool {
+        false
+    }
 
     /// Return true only after the host durably schedules recovery from a known quota reset.
-    fn schedule_quota_recovery(&self, _session: &SessionId, _run: &RunId, _error: &ProviderError) -> bool { false }
+    fn schedule_quota_recovery(&self, _session: &SessionId, _run: &RunId, _error: &ProviderError) -> bool {
+        false
+    }
 
     /// Disabled by default; semantic classification belongs to the shared host decision backend.
     /// Host supplies trusted backend kind; provider names and model IDs cannot imply subscription.
-    fn tier_cache_provider_kind(&self, _provider:&ProviderId)->String {"unknown".into()}
-    fn auto_thresholds(&self)->(f64,f64,u8) {(0.6,0.85,3)}
-    fn map_auto_effort(&self,_provider:&ProviderId,_model:&str,effort:ThinkingLevel)->Option<ThinkingLevel> {Some(effort)}
-    fn auto_selection_still_enabled(&self,_session:&SessionId,_mode:harness_types::auto_tier::AutoTierMode)->bool {true}
-    fn record_tier_decision(&self, _session:&SessionId, _run:&RunId, _message:Option<&MessageId>, _target:&ResolvedModelTarget, _decision:&harness_types::auto_tier::TierDecision) {}
+    fn tier_cache_provider_kind(&self, _provider: &ProviderId) -> String {
+        "unknown".into()
+    }
+    fn auto_thresholds(&self) -> (f64, f64, u8) {
+        (0.6, 0.85, 3)
+    }
+    fn map_auto_effort(&self, _provider: &ProviderId, _model: &str, effort: ThinkingLevel) -> Option<ThinkingLevel> {
+        Some(effort)
+    }
+    fn auto_selection_still_enabled(
+        &self,
+        _session: &SessionId,
+        _mode: harness_types::auto_tier::AutoTierMode,
+    ) -> bool {
+        true
+    }
+    fn record_tier_decision(
+        &self,
+        _session: &SessionId,
+        _run: &RunId,
+        _message: Option<&MessageId>,
+        _target: &ResolvedModelTarget,
+        _decision: &harness_types::auto_tier::TierDecision,
+    ) {
+    }
     /// Arm a one-shot switch to a fresh native window for the next request of this session (safety block).
     /// Returns false when the host cannot switch windows for this route.
-    fn arm_safety_window_switch(&self, _session: &SessionId) -> bool { false }
-    fn early_stop_enabled(&self) -> bool { false }
-    fn early_stop_threshold(&self) -> f64 { harness_types::early_stop::DEFAULT_THRESHOLD }
+    fn arm_safety_window_switch(&self, _session: &SessionId) -> bool {
+        false
+    }
+    fn early_stop_enabled(&self) -> bool {
+        false
+    }
+    fn early_stop_threshold(&self) -> f64 {
+        harness_types::early_stop::DEFAULT_THRESHOLD
+    }
     fn decide_early_stop(&self, _context: EarlyStopContext) -> BoxFuture<EarlyStopDecision> {
         Box::pin(async { EarlyStopDecision::unavailable("unconfigured") })
     }
     /// Host persists an event with run/step keys matching usage. Never changes routing.
-    fn record_early_stop(&self, _context: &EarlyStopContext, _decision: &EarlyStopDecision, _resumed: bool, _reason: &str) {}
-
-    fn at_cache_rebuild(&self, _provider: &ProviderId) -> BoxFuture<()> { Box::pin(async {}) }
-
-    fn cache_keepalive_policy(&self, _request:&PreparedRequest)->Option<crate::cache_keepalive::Policy> {None}
-    fn cache_keepalive_quota(&self, _request:&PreparedRequest)->Option<f64> {None}
-    /// Seconds until a pending subscription quota wake for this session (reset + resume delay).
-    fn cache_keepalive_quota_wake(&self, _request:&PreparedRequest)->Option<u64> {None}
-    fn cache_keepalive(&self, _request:PreparedRequest, _cancel:CancellationToken)->BoxFuture<Result<crate::cache_keepalive::Probe,ProviderError>> {
-        Box::pin(async {Err(ProviderError::Protocol{message:"cache keepalive unsupported".into()})})
+    fn record_early_stop(
+        &self,
+        _context: &EarlyStopContext,
+        _decision: &EarlyStopDecision,
+        _resumed: bool,
+        _reason: &str,
+    ) {
     }
-    fn cache_keepalive_status(&self, _session:&SessionId, _status:Value) {}
-    fn cache_keepalive_restore(&self, _session: &SessionId) -> Option<(PreparedRequest, crate::cache_keepalive::SavedKeeper)> { None }
-    fn cache_keepalive_save(&self, _request: &PreparedRequest, _keeper: crate::cache_keepalive::SavedKeeper, _fresh: bool) {}
+
+    fn at_cache_rebuild(&self, _provider: &ProviderId) -> BoxFuture<()> {
+        Box::pin(async {})
+    }
+
+    fn cache_keepalive_policy(&self, _request: &PreparedRequest) -> Option<crate::cache_keepalive::Policy> {
+        None
+    }
+    fn cache_keepalive_quota(&self, _request: &PreparedRequest) -> Option<f64> {
+        None
+    }
+    /// Seconds until a pending subscription quota wake for this session (reset + resume delay).
+    fn cache_keepalive_quota_wake(&self, _request: &PreparedRequest) -> Option<u64> {
+        None
+    }
+    fn cache_keepalive(
+        &self,
+        _request: PreparedRequest,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<Result<crate::cache_keepalive::Probe, ProviderError>> {
+        Box::pin(async { Err(ProviderError::Protocol { message: "cache keepalive unsupported".into() }) })
+    }
+    fn cache_keepalive_status(&self, _session: &SessionId, _status: Value) {}
+    fn cache_keepalive_restore(
+        &self,
+        _session: &SessionId,
+    ) -> Option<(PreparedRequest, crate::cache_keepalive::SavedKeeper)> {
+        None
+    }
+    fn cache_keepalive_save(
+        &self,
+        _request: &PreparedRequest,
+        _keeper: crate::cache_keepalive::SavedKeeper,
+        _fresh: bool,
+    ) {
+    }
     fn cache_keepalive_invalidate(&self, _session: &SessionId) {}
 
     /// Whether the actor or the native backend owns the tool loop for this route.
-    fn input_boundary(&self, _session: &SessionId, _provider: &ProviderId, _run: &RunId) -> InputBoundary { InputBoundary::Api }
+    fn input_boundary(&self, _session: &SessionId, _provider: &ProviderId, _run: &RunId) -> InputBoundary {
+        InputBoundary::Api
+    }
 
-    fn run_step_with_dispatch(&self, request: PreparedRequest, cancel: CancellationToken, dispatch: Option<Arc<crate::StepDispatch>>, _input_control: Arc<crate::TurnInputControl>, _stable_prefix: Option<StableDeveloperPrefix>) -> BoxFuture<Result<ModelStream, ProviderError>> {
+    fn run_step_with_dispatch(
+        &self,
+        request: PreparedRequest,
+        cancel: CancellationToken,
+        dispatch: Option<Arc<crate::StepDispatch>>,
+        _input_control: Arc<crate::TurnInputControl>,
+        _stable_prefix: Option<StableDeveloperPrefix>,
+    ) -> BoxFuture<Result<ModelStream, ProviderError>> {
         if let Some(dispatch) = dispatch {
-            if let Err(error) = dispatch.begin() { return Box::pin(async { Err(error) }); }
+            if let Err(error) = dispatch.begin() {
+                return Box::pin(async { Err(error) });
+            }
         }
         self.run_step(request, cancel)
     }
 
     /// Text-only consultation without touching the main live stream, tools or cache.
-    fn run_shadow_consult(&self, _request: PreparedRequest, _cancel: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
-        Box::pin(async { Err(ProviderError::CapabilityUnsupported { capability: "isolated shadow consultation".into() }) })
+    fn run_shadow_consult(
+        &self,
+        _request: PreparedRequest,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<Result<ModelStream, ProviderError>> {
+        Box::pin(async {
+            Err(ProviderError::CapabilityUnsupported { capability: "isolated shadow consultation".into() })
+        })
     }
 
     /// 启动单步模型请求流 / Start a single model inference step stream.
@@ -182,18 +292,26 @@ impl ToolExecResult {
 
     /// A successful report_blocker result carries the summary separately from its `ok` output.
     pub fn reported_blocker(&self) -> Option<&str> {
-        self.harness_notes.iter().find_map(|(source, text)| {
-            (!self.is_error && source == "report_blocker").then_some(text.as_str())
-        })
+        self.harness_notes
+            .iter()
+            .find_map(|(source, text)| (!self.is_error && source == "report_blocker").then_some(text.as_str()))
     }
 
     /// A successful report_blocker / report_safety_block result: (tool name, text, durable run.finished reason).
     pub fn reported_stop(&self) -> Option<(&'static str, String, String)> {
         self.harness_notes.iter().find_map(|(source, text)| {
-            if self.is_error { return None; }
+            if self.is_error {
+                return None;
+            }
             match source.as_str() {
-                "report_blocker" => Some(("report_blocker", text.clone(), format!("{RUN_FINISHED_REASON_BLOCKER_PREFIX}{text}"))),
-                "report_safety_block" => Some(("report_safety_block", text.clone(), format!("{RUN_FINISHED_REASON_SAFETY_BLOCK_PREFIX}{text}"))),
+                "report_blocker" => {
+                    Some(("report_blocker", text.clone(), format!("{RUN_FINISHED_REASON_BLOCKER_PREFIX}{text}")))
+                }
+                "report_safety_block" => Some((
+                    "report_safety_block",
+                    text.clone(),
+                    format!("{RUN_FINISHED_REASON_SAFETY_BLOCK_PREFIX}{text}"),
+                )),
                 _ => None,
             }
         })
@@ -210,15 +328,12 @@ impl ToolExecResult {
             "retry_hint": reject.retry_hint,
             "grant_id": reject.grant_id,
         });
-        Self::ok_readonly(payload.to_string())
-            .with_harness_note("behavior_gate_soft_reject", reject.code.clone())
+        Self::ok_readonly(payload.to_string()).with_harness_note("behavior_gate_soft_reject", reject.code.clone())
     }
 
     /// 判断是否为 D4 行为软拒绝结果。
     pub fn is_behavior_soft_reject(&self) -> bool {
-        self.harness_notes
-            .iter()
-            .any(|(src, _)| src == "behavior_gate_soft_reject")
+        self.harness_notes.iter().any(|(src, _)| src == "behavior_gate_soft_reject")
     }
 
     /// 标记本次调用（例如 `Compact2` 下的 `run_code`）内部执行了成功的 `h.edit`/`h.bash` 操作。
@@ -288,17 +403,20 @@ pub trait ToolRunner: Send + Sync + 'static {
         is_builtin_read_only_tool(name)
     }
     /// Called by the owner of a paused MCP execution future, while permission replies are fenced.
-    fn hot_wait_ref(&self, _call: &CallId) -> Option<Value> { None }
+    fn hot_wait_ref(&self, _call: &CallId) -> Option<Value> {
+        None
+    }
     fn restore_hot_wait(&self, _call: &CallId, _wait: &Value) -> Result<(), String> {
         Err("runner cannot restore this wait".into())
     }
-    fn has_background_work(&self)->bool {false}
+    fn has_background_work(&self) -> bool {
+        false
+    }
     fn blocks_window_handoff(&self) -> bool {
         self.has_background_work() || self.bridge_job_registry().is_some_and(|jobs| jobs.blocks_handoff())
     }
     fn window_handoff_block_reason(&self) -> Option<String> {
-        self.blocks_window_handoff()
-            .then(|| "background work is still active".to_owned())
+        self.blocks_window_handoff().then(|| "background work is still active".to_owned())
     }
     /// Asked after each complete tool batch on a route where the actor owns the loop.
     /// `None`: this runner has no window controller for the run.
@@ -309,20 +427,37 @@ pub trait ToolRunner: Send + Sync + 'static {
     fn window_switched(&self, _run: &RunId, _retained_calls: Vec<(String, Value)>) -> BoxFuture<Option<String>> {
         Box::pin(async { None })
     }
-    fn on_turn_context(&self, _user_input:String, _tier:Tier) {}
+    fn on_turn_context(&self, _user_input: String, _tier: Tier) {}
     /// 返回已连接 MCP 服务器的工具定义（已规范化）。
-    fn mcp_tools_schema(&self) -> Vec<Value> { Vec::new() }
+    fn mcp_tools_schema(&self) -> Vec<Value> {
+        Vec::new()
+    }
     /// Available only for a managed native deployment. Absent on the cold path.
-    fn hot_deploy_tool_schema(&self) -> Option<Value> { None }
+    fn hot_deploy_tool_schema(&self) -> Option<Value> {
+        None
+    }
     /// Some(allow_session_logs) denotes a readonly tool runner; None permits normal policy checks.
-    fn readonly_tool_access(&self) -> Option<bool> { None }
-    fn bridge_job_registry(&self) -> Option<harness_tools::JobRegistry> { None }
-    fn execute_in_turn_controlled(&self, run: &RunId, call: CallId, name: String, input: Value, cancel: CancellationToken,
-        _control: Arc<crate::TurnInputControl>) -> BoxFuture<ToolExecResult> {
+    fn readonly_tool_access(&self) -> Option<bool> {
+        None
+    }
+    fn bridge_job_registry(&self) -> Option<harness_tools::JobRegistry> {
+        None
+    }
+    fn execute_in_turn_controlled(
+        &self,
+        run: &RunId,
+        call: CallId,
+        name: String,
+        input: Value,
+        cancel: CancellationToken,
+        _control: Arc<crate::TurnInputControl>,
+    ) -> BoxFuture<ToolExecResult> {
         self.execute_in_turn(run, call, name, input, cancel)
     }
     /// 返回已连接 MCP 服务器的指令摘要（写入 Layer 2 静态锚点）。
-    fn mcp_skills_entries(&self) -> Vec<String> { Vec::new() }
+    fn mcp_skills_entries(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// 挂载（或卸载）Actor 持有的 D4 BehaviorGate 状态机。
     fn attach_behavior_gate(
         &self,
@@ -415,14 +550,9 @@ pub enum RuntimeError {
 impl From<StoreError> for RuntimeError {
     fn from(err: StoreError) -> Self {
         match err {
-            StoreError::RevisionConflict {
-                expected_seq,
-                actual_seq,
-                ..
-            } => Self::RevisionConflict {
-                expected_seq,
-                actual_seq,
-            },
+            StoreError::RevisionConflict { expected_seq, actual_seq, .. } => {
+                Self::RevisionConflict { expected_seq, actual_seq }
+            }
             StoreError::NotFound { entity, id } => Self::NotFound(format!("{entity}: {id}")),
             StoreError::InvalidArgument(msg) => Self::InvalidArgument(msg),
             other => Self::Store(other.to_string()),
@@ -489,11 +619,7 @@ impl std::fmt::Debug for SessionActorConfig {
 
 impl SessionActorConfig {
     /// 使用默认窗口估计（0）与最大步数（32）构建配置 / Construct config with sensible defaults.
-    pub fn new(
-        session_id: SessionId,
-        features: HarnessFeatures,
-        router_config: TierRouterConfig,
-    ) -> Self {
+    pub fn new(session_id: SessionId, features: HarnessFeatures, router_config: TierRouterConfig) -> Self {
         Self {
             session_id,
             features,
@@ -598,11 +724,7 @@ impl SessionActorConfig {
     }
 
     /// 绑定会话所属工作区 ID 与磁盘根目录（用于文件级回退）/ Attach workspace ID and root path.
-    pub fn with_workspace(
-        mut self,
-        workspace_id: WorkspaceId,
-        workspace_root: PathBuf,
-    ) -> Self {
+    pub fn with_workspace(mut self, workspace_id: WorkspaceId, workspace_root: PathBuf) -> Self {
         self.workspace_id = Some(workspace_id);
         self.workspace_root = Some(workspace_root);
         self
@@ -615,10 +737,7 @@ impl SessionActorConfig {
     }
 
     /// 注入从事件日志重建的会话上下文状态（用于重启恢复）/ Seed actor with event-reconstructed context.
-    pub fn with_reconstructed_context(
-        mut self,
-        reconstructed: ReconstructedSessionContext,
-    ) -> Self {
+    pub fn with_reconstructed_context(mut self, reconstructed: ReconstructedSessionContext) -> Self {
         self.reconstructed_context = Some(reconstructed);
         self
     }
@@ -859,13 +978,25 @@ pub struct ContextStateSnapshot {
 
 /// Policy for a user input already accepted by the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InputPolicy { NextTurn, Queue, Steer }
+pub enum InputPolicy {
+    NextTurn,
+    Queue,
+    Steer,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InputBoundary { Api, ClaudeSdk, NextTurn }
+pub enum InputBoundary {
+    Api,
+    ClaudeSdk,
+    NextTurn,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InputDisposition { Prepare, Injected, Uncertain }
+pub enum InputDisposition {
+    Prepare,
+    Injected,
+    Uncertain,
+}
 
 pub(super) type TurnReply = oneshot::Receiver<Result<TurnOutcome, RuntimeError>>;
 pub(super) type PendingInputFence = Box<dyn FnOnce(&MessageId) -> Result<bool, RuntimeError> + Send>;
@@ -986,4 +1117,3 @@ pub(super) enum ActorCommand {
         reply: oneshot::Sender<()>,
     },
 }
-

@@ -3,24 +3,22 @@
 
 use std::sync::Arc;
 
-use harness_runtime::behavior_gate::{
-    apply_hint_to_output, ActionSignature, BehaviorGate, GatePhase, PreExecDecision,
-    PrecheckContext, RuleId, BEHAVIOR_SOFT_REJECT_CODE, DEFAULT_GRACE_DURATION_MS,
-    MICRO_HINT_MAX_PER_SESSION,
-};
-use std::sync::Mutex;
 use harness_runtime::actor::{BoxFuture, ModelStream, RuntimeBackend};
+use harness_runtime::behavior_gate::{
+    apply_hint_to_output, ActionSignature, BehaviorGate, GatePhase, PreExecDecision, PrecheckContext, RuleId,
+    BEHAVIOR_SOFT_REJECT_CODE, DEFAULT_GRACE_DURATION_MS, MICRO_HINT_MAX_PER_SESSION,
+};
 use harness_runtime::{
-    FakeBackend, FakeStepScript, FakeToolRunner, SessionActorConfig, SessionActorHandle,
-    SlumpSignal, TierRouterConfig, ToolExecResult, TurnRequest,
+    FakeBackend, FakeStepScript, FakeToolRunner, SessionActorConfig, SessionActorHandle, SlumpSignal, TierRouterConfig,
+    ToolExecResult, TurnRequest,
 };
 use harness_types::{
-    features::tool_surface_for_features, CallId, FeaturePreset, HarnessFeatures, HarnessFeaturesPatch,
-    ProviderError, ProviderId, RequestCapabilities, PreparedRequest, SessionId, ThinkingLevel,
-    Tier, TierBindingInfo, TierBindingTarget,
+    features::tool_surface_for_features, CallId, FeaturePreset, HarnessFeatures, HarnessFeaturesPatch, PreparedRequest,
+    ProviderError, ProviderId, RequestCapabilities, SessionId, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget,
 };
-use tokio_util::sync::CancellationToken;
 use serde_json::Value;
+use std::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 fn soft_gate_on() -> HarnessFeatures {
     let mut f = HarnessFeatures::ultra_saver();
@@ -48,10 +46,7 @@ fn matrix_01_first_hit_warns_second_hit_soft_rejects_no_side_effect() {
         PrecheckContext::ok(1_000),
     );
     let hint = match d1 {
-        PreExecDecision::Allow {
-            consumed_retry_grant,
-            pending_hint,
-        } => {
+        PreExecDecision::Allow { consumed_retry_grant, pending_hint } => {
             assert!(!consumed_retry_grant);
             tool_side_effects += 1;
             pending_hint.expect("first hit should emit hint")
@@ -85,10 +80,7 @@ fn matrix_01_first_hit_warns_second_hit_soft_rejects_no_side_effect() {
         other => panic!("expected BehaviorSoftReject, got {other:?}"),
     }
     assert_eq!(tool_side_effects, 1);
-    assert_eq!(
-        gate.state("s1", &RuleId::NoStateChangeRepeat).unwrap().phase,
-        GatePhase::PendingRetry
-    );
+    assert_eq!(gate.state("s1", &RuleId::NoStateChangeRepeat).unwrap().phase, GatePhase::PendingRetry);
 }
 
 /// 2. 同类调用合理重试：正常安全/参数校验后一次性消费许可，执行并进入 30 分钟宽限。
@@ -133,13 +125,7 @@ fn matrix_02_retry_consumes_grant_atomically_and_enters_grace() {
         None,
         PrecheckContext::ok(12_000),
     );
-    assert_eq!(
-        d3,
-        PreExecDecision::Allow {
-            consumed_retry_grant: true,
-            pending_hint: None,
-        }
-    );
+    assert_eq!(d3, PreExecDecision::Allow { consumed_retry_grant: true, pending_hint: None });
     let st = gate.state("s2", &RuleId::HighContextStall).unwrap();
     assert_eq!(st.phase, GatePhase::Grace);
     assert!(st.pending_retry.is_none());
@@ -188,11 +174,7 @@ fn matrix_03_missing_rationale_does_not_consume_grant() {
         missing_rat,
     );
     assert_eq!(d_missing, PreExecDecision::BlockedByParamsOrRationale);
-    assert!(gate
-        .state("s3", &RuleId::NoStateChangeRepeat)
-        .unwrap()
-        .pending_retry
-        .is_some());
+    assert!(gate.state("s3", &RuleId::NoStateChangeRepeat).unwrap().pending_retry.is_some());
 
     // 补齐 rationale 后重试：一次性消费许可并进入 Grace
     let d_ok = gate.evaluate_pre_exec(
@@ -205,17 +187,8 @@ fn matrix_03_missing_rationale_does_not_consume_grant() {
         None,
         PrecheckContext::ok(4_000),
     );
-    assert_eq!(
-        d_ok,
-        PreExecDecision::Allow {
-            consumed_retry_grant: true,
-            pending_hint: None,
-        }
-    );
-    assert_eq!(
-        gate.state("s3", &RuleId::NoStateChangeRepeat).unwrap().phase,
-        GatePhase::Grace
-    );
+    assert_eq!(d_ok, PreExecDecision::Allow { consumed_retry_grant: true, pending_hint: None });
+    assert_eq!(gate.state("s3", &RuleId::NoStateChangeRepeat).unwrap().phase, GatePhase::Grace);
 }
 
 /// 4. PermissionDenied / CAS 冲突：无任何重试放行旁路，错误分类不被 BehaviorGate 替换。
@@ -249,22 +222,11 @@ fn matrix_04_permission_denied_and_cas_conflict_never_bypassed() {
 
     let mut perm_denied = PrecheckContext::ok(3_000);
     perm_denied.permission_ok = false;
-    let d_perm = gate.evaluate_pre_exec(
-        &features,
-        "s4",
-        RuleId::NoStateChangeRepeat,
-        sig,
-        true,
-        "hint",
-        None,
-        perm_denied,
-    );
+    let d_perm =
+        gate.evaluate_pre_exec(&features, "s4", RuleId::NoStateChangeRepeat, sig, true, "hint", None, perm_denied);
     assert_eq!(d_perm, PreExecDecision::BlockedBySafetyOrPermission);
     // 凭证未被旁路消耗，仍处于 PendingRetry
-    assert_eq!(
-        gate.state("s4", &RuleId::NoStateChangeRepeat).unwrap().phase,
-        GatePhase::PendingRetry
-    );
+    assert_eq!(gate.state("s4", &RuleId::NoStateChangeRepeat).unwrap().phase, GatePhase::PendingRetry);
 }
 
 /// 5. 同一轮多工具并发：放行凭证原子消费，无关调用不误过期，无重放或重复消费。
@@ -307,18 +269,8 @@ fn matrix_05_concurrent_multi_tool_calls_atomic_grant_no_replay() {
         None,
         PrecheckContext::ok(2_500),
     );
-    assert_eq!(
-        d_unrelated,
-        PreExecDecision::Allow {
-            consumed_retry_grant: false,
-            pending_hint: None,
-        }
-    );
-    assert!(gate
-        .state("s5", &RuleId::HighContextStall)
-        .unwrap()
-        .pending_retry
-        .is_some());
+    assert_eq!(d_unrelated, PreExecDecision::Allow { consumed_retry_grant: false, pending_hint: None });
+    assert!(gate.state("s5", &RuleId::HighContextStall).unwrap().pending_retry.is_some());
 
     // 并发中的首次重试消费凭证
     let d_retry1 = gate.evaluate_pre_exec(
@@ -331,13 +283,7 @@ fn matrix_05_concurrent_multi_tool_calls_atomic_grant_no_replay() {
         None,
         PrecheckContext::ok(3_000),
     );
-    assert_eq!(
-        d_retry1,
-        PreExecDecision::Allow {
-            consumed_retry_grant: true,
-            pending_hint: None,
-        }
-    );
+    assert_eq!(d_retry1, PreExecDecision::Allow { consumed_retry_grant: true, pending_hint: None });
 
     // 同一轮并发的第二个相同调用不能重放消费凭证
     let d_retry2 = gate.evaluate_pre_exec(
@@ -351,10 +297,9 @@ fn matrix_05_concurrent_multi_tool_calls_atomic_grant_no_replay() {
         PrecheckContext::ok(3_001),
     );
     match d_retry2 {
-        PreExecDecision::Allow {
-            consumed_retry_grant,
-            ..
-        } => assert!(!consumed_retry_grant, "grant must be consumed at most once"),
+        PreExecDecision::Allow { consumed_retry_grant, .. } => {
+            assert!(!consumed_retry_grant, "grant must be consumed at most once")
+        }
         other => panic!("unexpected decision: {other:?}"),
     }
 }
@@ -380,23 +325,9 @@ fn matrix_06_ptc_partial_writes_never_soft_rejected_mid_batch() {
     let mut ptc_inner = PrecheckContext::ok(2_000);
     ptc_inner.in_ptc_inner = true;
 
-    let d_inner = gate.evaluate_pre_exec(
-        &features,
-        "s6",
-        RuleId::NoStateChangeRepeat,
-        sig,
-        true,
-        "hint",
-        None,
-        ptc_inner,
-    );
-    assert_eq!(
-        d_inner,
-        PreExecDecision::Allow {
-            consumed_retry_grant: false,
-            pending_hint: None,
-        }
-    );
+    let d_inner =
+        gate.evaluate_pre_exec(&features, "s6", RuleId::NoStateChangeRepeat, sig, true, "hint", None, ptc_inner);
+    assert_eq!(d_inner, PreExecDecision::Allow { consumed_retry_grant: false, pending_hint: None });
 }
 
 /// 7. 后续 30 分钟：允许提示、绝不触发同规则再次软拒绝。
@@ -451,10 +382,7 @@ fn matrix_07_grace_30_min_allows_hints_never_soft_rejects() {
             PrecheckContext::ok(10_000 + dt),
         );
         match d {
-            PreExecDecision::Allow {
-                consumed_retry_grant,
-                pending_hint,
-            } => {
+            PreExecDecision::Allow { consumed_retry_grant, pending_hint } => {
                 assert!(!consumed_retry_grant);
                 assert_eq!(pending_hint.unwrap().phase, GatePhase::Grace);
             }
@@ -620,13 +548,7 @@ fn matrix_10_user_forbids_delegation_respected() {
             None,
             ctx,
         );
-        assert_eq!(
-            d,
-            PreExecDecision::Allow {
-                consumed_retry_grant: false,
-                pending_hint: None,
-            }
-        );
+        assert_eq!(d, PreExecDecision::Allow { consumed_retry_grant: false, pending_hint: None });
     }
 }
 
@@ -640,10 +562,12 @@ fn matrix_10b_readonly_intent_exempts_high_context_stall() {
     ctx.user_readonly_intent = true;
     for i in 0..5 {
         ctx.now_ms = 1_000 + i * 1_000;
-        let d = gate.evaluate_pre_exec(&features, "s10b", RuleId::HighContextStall, sig.clone(), true, "stall", None, ctx);
+        let d =
+            gate.evaluate_pre_exec(&features, "s10b", RuleId::HighContextStall, sig.clone(), true, "stall", None, ctx);
         assert_eq!(d, PreExecDecision::Allow { consumed_retry_grant: false, pending_hint: None });
     }
-    let d = gate.evaluate_pre_exec(&features, "s10b", RuleId::NoStateChangeRepeat, sig.clone(), true, "repeat", None, ctx);
+    let d =
+        gate.evaluate_pre_exec(&features, "s10b", RuleId::NoStateChangeRepeat, sig.clone(), true, "repeat", None, ctx);
     assert!(matches!(d, PreExecDecision::Allow { pending_hint: Some(_), .. }), "{d:?}");
 }
 
@@ -659,11 +583,7 @@ impl RuntimeBackend for MatrixBackend {
     fn take_completed_tools(&self, _: &SessionId) -> Vec<(CallId, String, ToolExecResult)> {
         std::mem::take(&mut *self.results.lock().unwrap())
     }
-    fn run_step(
-        &self,
-        r: PreparedRequest,
-        c: CancellationToken,
-    ) -> BoxFuture<Result<ModelStream, ProviderError>> {
+    fn run_step(&self, r: PreparedRequest, c: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
         self.fake.run_step(r, c)
     }
 }
@@ -713,13 +633,10 @@ async fn matrix_11_normal_tool_failure_vs_behavior_soft_reject_isolation() {
             (CallId::new("c2"), "bash".into(), ToolExecResult::behavior_soft_reject(&reject)),
         ]),
     });
-    backend.fake.push_scripts([
-        FakeStepScript::text("soft rejected twice"),
-        FakeStepScript::text("still low"),
-    ]);
+    backend.fake.push_scripts([FakeStepScript::text("soft rejected twice"), FakeStepScript::text("still low")]);
 
-    let actor = SessionActorHandle::spawn(cfg.clone(), backend.clone(), Arc::new(FakeToolRunner::new()))
-        .expect("spawn actor");
+    let actor =
+        SessionActorHandle::spawn(cfg.clone(), backend.clone(), Arc::new(FakeToolRunner::new())).expect("spawn actor");
     let t1 = actor.submit_turn(TurnRequest::new("turn 1")).await.expect("t1");
     assert!(t1.slump_escalations.is_empty(), "BehaviorSoftReject must never escalate");
     let t2 = actor.submit_turn(TurnRequest::new("turn 2")).await.expect("t2");
@@ -750,12 +667,9 @@ async fn matrix_11_normal_tool_failure_vs_behavior_soft_reject_isolation() {
             ),
         ]),
     });
-    backend_real.fake.push_scripts([
-        FakeStepScript::text("real fail twice"),
-        FakeStepScript::text("escalated to med"),
-    ]);
-    let actor_real = SessionActorHandle::spawn(cfg, backend_real, Arc::new(FakeToolRunner::new()))
-        .expect("spawn actor real");
+    backend_real.fake.push_scripts([FakeStepScript::text("real fail twice"), FakeStepScript::text("escalated to med")]);
+    let actor_real =
+        SessionActorHandle::spawn(cfg, backend_real, Arc::new(FakeToolRunner::new())).expect("spawn actor real");
     let r1 = actor_real.submit_turn(TurnRequest::new("real fail")).await.expect("r1");
     assert_eq!(r1.slump_escalations.len(), 1, "real failures must still trigger slump escalation");
     let r2 = actor_real.submit_turn(TurnRequest::new("next turn")).await.expect("r2");
@@ -811,17 +725,11 @@ fn matrix_13_default_off_byte_for_byte_and_cache_prefix_stable() {
 
     let on = HarnessFeatures::default();
     let mut off = on.clone();
-    off.apply_patch(&HarnessFeaturesPatch {
-        soft_gate: Some(false),
-        ..Default::default()
-    });
+    off.apply_patch(&HarnessFeaturesPatch { soft_gate: Some(false), ..Default::default() });
     assert!(!off.soft_gate);
 
     // 缓存前缀（工具面 Schema）完全一致
-    assert_eq!(
-        tool_surface_for_features(&off),
-        tool_surface_for_features(&on)
-    );
+    assert_eq!(tool_surface_for_features(&off), tool_surface_for_features(&on));
 
     // 默认关闭路径下，evaluate_pre_exec 返回 Disabled，apply_hint_to_output 逐字节不变
     let mut gate = BehaviorGate::new();
@@ -893,15 +801,9 @@ fn matrix_14_micro_behavior_is_hint_only_and_positive_adoption_resets_streak() {
         None,
         PrecheckContext::ok(10_000),
     );
-    assert_eq!(
-        gate.state("s14", &RuleId::NoStateChangeRepeat).unwrap().streak,
-        1
-    );
+    assert_eq!(gate.state("s14", &RuleId::NoStateChangeRepeat).unwrap().streak, 1);
     gate.record_positive_adoption("s14", &RuleId::NoStateChangeRepeat);
-    assert_eq!(
-        gate.state("s14", &RuleId::NoStateChangeRepeat).unwrap().streak,
-        0
-    );
+    assert_eq!(gate.state("s14", &RuleId::NoStateChangeRepeat).unwrap().streak, 0);
 }
 
 #[test]

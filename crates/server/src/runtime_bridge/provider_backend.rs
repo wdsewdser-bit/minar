@@ -74,16 +74,32 @@ fn machine_mistake_notes_enabled(store: &Store) -> bool {
         .unwrap_or(false)
 }
 
-pub(super) fn record_wire_system_prompt(store: &Store, dispatcher: &Dispatcher, session: &str, run: &str, step: &str, prompt: &str) -> Result<()> {
+pub(super) fn record_wire_system_prompt(
+    store: &Store,
+    dispatcher: &Dispatcher,
+    session: &str,
+    run: &str,
+    step: &str,
+    prompt: &str,
+) -> Result<()> {
     let hash = harness_types::BlobRef::from_bytes(prompt.as_bytes(), "text/plain").blake3;
     let previous: Option<String> = store.read_with(|db| {
         use rusqlite::OptionalExtension;
         Ok(db.query_row("SELECT json_extract(payload_json,'$.prompt_hash') FROM event WHERE stream_id=?1 AND type='system.prompt' ORDER BY seq DESC LIMIT 1", [session], |r| r.get(0)).optional()?)
     })?;
-    if previous.as_deref() == Some(hash.as_str()) { return Ok(()); }
+    if previous.as_deref() == Some(hash.as_str()) {
+        return Ok(());
+    }
     let blob = store.put_blob(prompt.as_bytes(), "text/plain")?;
-    append_internal_event(dispatcher, session, "system.prompt", Some(run),
-        json!({"prompt_hash":blob.blake3,"output_ref":blob,"step_id":step}), None, auth::now_ms())?;
+    append_internal_event(
+        dispatcher,
+        session,
+        "system.prompt",
+        Some(run),
+        json!({"prompt_hash":blob.blake3,"output_ref":blob,"step_id":step}),
+        None,
+        auth::now_ms(),
+    )?;
     Ok(())
 }
 
@@ -92,7 +108,8 @@ pub(super) fn record_wire_system_prompt(store: &Store, dispatcher: &Dispatcher, 
 /// The stable developer prefix is verified by content, so recapture it over the same layers.
 fn sync_native_tool_surface(request: &mut PreparedRequest, stable_prefix: &mut Option<StableDeveloperPrefix>) {
     let Some(tools) = request.tools_schema["tools"].as_array() else { return };
-    let standing = stable_prefix.as_ref()
+    let standing = stable_prefix
+        .as_ref()
         .and_then(|prefix| prefix.split_verified(&request.system_layers))
         .map(|(standing, _)| standing.len());
     harness_context::apply_bridge_tool_surface(&mut request.system_layers, tools);
@@ -106,10 +123,13 @@ fn prepare_native_tools(request: &mut PreparedRequest, jobs_available: bool) {
     if let Some(tools) = request.tools_schema["tools"].as_array_mut() {
         if classic {
             // Drop legacy stubs; the session window installs the executable history schema below.
-            tools.retain(|tool| tool["name"].as_str().is_some_and(|name| {
-                matches!(name, "effort" | "subagent" | "report" | "report_blocker" | "report_safety_block") || is_supported_gateway_tool(name)
-                    || harness_tools::mcp::is_mcp_tool_name(name)
-            }));
+            tools.retain(|tool| {
+                tool["name"].as_str().is_some_and(|name| {
+                    matches!(name, "effort" | "subagent" | "report" | "report_blocker" | "report_safety_block")
+                        || is_supported_gateway_tool(name)
+                        || harness_tools::mcp::is_mcp_tool_name(name)
+                })
+            });
         }
         crate::agy_mcp::advertise_subagent_rollover_budget(tools, "parameters");
         if jobs_available {
@@ -125,14 +145,11 @@ pub(super) fn append_ultra_rules(request: &mut PreparedRequest, store: Option<&S
     let suffix = ultra_system_suffix();
     for layer in &mut request.system_layers {
         if layer.contains(&suffix) {
-            *layer = layer
-                .replace(&format!("\n\n{suffix}"), "")
-                .replace(&suffix, "");
+            *layer = layer.replace(&format!("\n\n{suffix}"), "").replace(&suffix, "");
         }
         if layer.contains(ULTRA_ORCHESTRATION_RULES) {
-            *layer = layer
-                .replace(&format!("\n\n{ULTRA_ORCHESTRATION_RULES}"), "")
-                .replace(ULTRA_ORCHESTRATION_RULES, "");
+            *layer =
+                layer.replace(&format!("\n\n{ULTRA_ORCHESTRATION_RULES}"), "").replace(ULTRA_ORCHESTRATION_RULES, "");
         }
     }
     request.system_layers.retain(|layer| !layer.is_empty());
@@ -156,7 +173,9 @@ pub(super) fn append_ultra_rules(request: &mut PreparedRequest, store: Option<&S
 impl RuntimeBackend for SessionBackend {
     fn discard_step_output(&self, run: &RunId, text: &str, reasoning: &str) {
         let live = self.registry.run_live_states.lock().expect("run_live").get(run.as_str()).cloned();
-        let Some(live) = live else { return; };
+        let Some(live) = live else {
+            return;
+        };
         let mut st = live.lock().expect("live_state");
         if !text.is_empty() && st.text.ends_with(text) {
             // Strip only the separator inserted by LiveBridgeStream, not a prior step's text.
@@ -172,9 +191,13 @@ impl RuntimeBackend for SessionBackend {
         st.rev += 1;
         // append_live only accepts growing prefixes. A retry needs a replacement frame.
         let _ = self.registry.dispatcher.set_live(LiveBlock {
-            session_id: st.session_id.clone(), message_id: st.message_id.clone(), rev: st.rev.to_string(),
-            text: st.text.clone(), reasoning: st.reasoning.clone(),
-            thinking_tokens: None, updated_at_ms: Some(auth::now_ms()),
+            session_id: st.session_id.clone(),
+            message_id: st.message_id.clone(),
+            rev: st.rev.to_string(),
+            text: st.text.clone(),
+            reasoning: st.reasoning.clone(),
+            thinking_tokens: None,
+            updated_at_ms: Some(auth::now_ms()),
         });
     }
 
@@ -183,11 +206,11 @@ impl RuntimeBackend for SessionBackend {
         states.get(run.as_str()).map(|st| st.lock().expect("live_state").text.clone())
     }
 
-    fn cache_keepalive_policy(
-        &self,
-        r: &PreparedRequest,
-    ) -> Option<harness_runtime::cache_keepalive::Policy> {
-        (!self.registry.cache_keepalive.hot_probes.closed.load(Ordering::Acquire) && self.api_child.is_none() && r.thinking != ThinkingLevel::Persistent).then(|| self.registry.keeper_policy(r))
+    fn cache_keepalive_policy(&self, r: &PreparedRequest) -> Option<harness_runtime::cache_keepalive::Policy> {
+        (!self.registry.cache_keepalive.hot_probes.closed.load(Ordering::Acquire)
+            && self.api_child.is_none()
+            && r.thinking != ThinkingLevel::Persistent)
+            .then(|| self.registry.keeper_policy(r))
     }
     fn cache_keepalive_quota(&self, r: &PreparedRequest) -> Option<f64> {
         self.registry.keeper_quota(r)
@@ -199,25 +222,41 @@ impl RuntimeBackend for SessionBackend {
         &self,
         r: PreparedRequest,
         c: CancellationToken,
-    ) -> BoxFuture<std::result::Result<harness_runtime::cache_keepalive::Probe, ProviderError>>
-    {
+    ) -> BoxFuture<std::result::Result<harness_runtime::cache_keepalive::Probe, ProviderError>> {
         self.registry.keeper_probe(r, c)
     }
     fn cache_keepalive_status(&self, s: &SessionId, v: Value) {
         self.registry.keeper_status(s, v);
     }
-    fn cache_keepalive_restore(&self, session: &SessionId) -> Option<(PreparedRequest, harness_runtime::cache_keepalive::SavedKeeper)> {
-        (!self.registry.cache_keepalive.hot_probes.closed.load(Ordering::Acquire) && self.api_child.is_none()).then(|| self.registry.load_keeper(session.as_str())).flatten()
+    fn cache_keepalive_restore(
+        &self,
+        session: &SessionId,
+    ) -> Option<(PreparedRequest, harness_runtime::cache_keepalive::SavedKeeper)> {
+        (!self.registry.cache_keepalive.hot_probes.closed.load(Ordering::Acquire) && self.api_child.is_none())
+            .then(|| self.registry.load_keeper(session.as_str()))
+            .flatten()
     }
-    fn cache_keepalive_save(&self, request: &PreparedRequest, keeper: harness_runtime::cache_keepalive::SavedKeeper, fresh: bool) {
-        if self.api_child.is_none() { self.registry.save_keeper(request, keeper, fresh); }
+    fn cache_keepalive_save(
+        &self,
+        request: &PreparedRequest,
+        keeper: harness_runtime::cache_keepalive::SavedKeeper,
+        fresh: bool,
+    ) {
+        if self.api_child.is_none() {
+            self.registry.save_keeper(request, keeper, fresh);
+        }
     }
     fn cache_keepalive_invalidate(&self, session: &SessionId) {
-        if self.api_child.is_none() { self.registry.invalidate_keeper(session.as_str()); }
+        if self.api_child.is_none() {
+            self.registry.invalidate_keeper(session.as_str());
+        }
     }
     fn arm_safety_window_switch(&self, session: &SessionId) -> bool {
         if self.api_child.as_ref().is_some_and(|child| child.claude.is_none())
-            || self.registry.claude_bridge().is_none_or(|bridge| bridge.channel() == harness_providers::ClaudeChannel::InteractiveCli)
+            || self
+                .registry
+                .claude_bridge()
+                .is_none_or(|bridge| bridge.channel() == harness_providers::ClaudeChannel::InteractiveCli)
         {
             return false;
         }
@@ -236,15 +275,7 @@ impl RuntimeBackend for SessionBackend {
     ) -> BoxFuture<harness_runtime::early_stop::EarlyStopDecision> {
         let registry = Arc::clone(&self.registry);
         Box::pin(async move {
-            match registry
-                .decision
-                .early_stop(
-                    context.session_id.0,
-                    &context.user_input,
-                    &context.final_text,
-                )
-                .await
-            {
+            match registry.decision.early_stop(context.session_id.0, &context.user_input, &context.final_text).await {
                 harness_providers::decision::DecisionResult::Available(probability) => {
                     harness_runtime::early_stop::EarlyStopDecision {
                         probability: Some(probability),
@@ -274,11 +305,7 @@ impl RuntimeBackend for SessionBackend {
             .step_id
             .0
             .rsplit_once("-step-")
-            .and_then(|(prefix, n)| {
-                n.parse::<usize>()
-                    .ok()
-                    .map(|n| format!("{prefix}-step-{}", n + 1))
-            });
+            .and_then(|(prefix, n)| n.parse::<usize>().ok().map(|n| format!("{prefix}-step-{}", n + 1)));
         append_observed_event(
             &self.registry.dispatcher,
             context.session_id.as_str(),
@@ -296,18 +323,9 @@ impl RuntimeBackend for SessionBackend {
     }
     fn auto_thresholds(&self) -> (f64, f64, u8) {
         let c = self.registry.decision.config();
-        (
-            c.tier_upgrade_threshold,
-            c.tier_downgrade_threshold,
-            c.tier_slump_protection_turns,
-        )
+        (c.tier_upgrade_threshold, c.tier_downgrade_threshold, c.tier_slump_protection_turns)
     }
-    fn map_auto_effort(
-        &self,
-        provider: &ProviderId,
-        model: &str,
-        effort: ThinkingLevel,
-    ) -> Option<ThinkingLevel> {
+    fn map_auto_effort(&self, provider: &ProviderId, model: &str, effort: ThinkingLevel) -> Option<ThinkingLevel> {
         let kind = self.tier_cache_provider_kind(provider);
         if matches!(kind.as_str(), "claude" | "claude-bridge") {
             if let Some(capability) = self.registry.thinking_capability(provider.as_str(), model) {
@@ -326,19 +344,12 @@ impl RuntimeBackend for SessionBackend {
                     }
                 }
                 let raw = serde_json::to_value(effort).ok()?;
-                return capability["effort_levels"]
-                    .as_array()
-                    .is_some_and(|v| v.contains(&raw))
-                    .then_some(effort);
+                return capability["effort_levels"].as_array().is_some_and(|v| v.contains(&raw)).then_some(effort);
             }
         }
         harness_providers::auto_effort::map_effort(&kind, model, effort)
     }
-    fn auto_selection_still_enabled(
-        &self,
-        session: &SessionId,
-        mode: harness_types::auto_tier::AutoTierMode,
-    ) -> bool {
+    fn auto_selection_still_enabled(&self, session: &SessionId, mode: harness_types::auto_tier::AutoTierMode) -> bool {
         let config = self.registry.decision.config();
         config.auto_tier
             && config.auto_tier_mode == mode
@@ -352,15 +363,14 @@ impl RuntimeBackend for SessionBackend {
         let session = self.registry.chatgpt.clone();
         let is_chatgpt = self.tier_cache_provider_kind(provider) == "chatgpt";
         Box::pin(async move {
-            if is_chatgpt { let _ = session.rotate_at_cache_boundary().await; }
+            if is_chatgpt {
+                let _ = session.rotate_at_cache_boundary().await;
+            }
         })
     }
 
     fn tier_cache_provider_kind(&self, provider: &ProviderId) -> String {
-        self.registry
-            .get_provider(provider.as_str())
-            .map(|p| p.kind)
-            .unwrap_or_else(|| "unknown".into())
+        self.registry.get_provider(provider.as_str()).map(|p| p.kind).unwrap_or_else(|| "unknown".into())
     }
     fn record_tier_decision(
         &self,
@@ -405,7 +415,10 @@ impl RuntimeBackend for SessionBackend {
                     }
                     Err(error) => {
                         payload["baseline_write_error"] = json!(error.to_string());
-                        eprintln!("tier decision could not persist the baseline for session {}: {error}", session.as_str());
+                        eprintln!(
+                            "tier decision could not persist the baseline for session {}: {error}",
+                            session.as_str()
+                        );
                     }
                 }
             }
@@ -413,11 +426,7 @@ impl RuntimeBackend for SessionBackend {
         append_observed_event(
             &self.registry.dispatcher,
             session.as_str(),
-            if decision.advice.shadow {
-                "tier.shadow"
-            } else {
-                "tier.decision"
-            },
+            if decision.advice.shadow { "tier.shadow" } else { "tier.decision" },
             Some(run.as_str()),
             payload,
             None,
@@ -435,36 +444,40 @@ impl RuntimeBackend for SessionBackend {
             turn_quota::on_turn_start(&self.registry, session.as_str(), run.as_str(), events);
         }
         for event in events {
-            if matches!(event,PersistentEvent::EffortChanged{reason,..} if reason=="SLUMP_GUARD_ESCALATED")
-            {
-                commit_persistent_event(
-                    &self.registry.dispatcher,
-                    session.as_str(),
-                    Some(run.as_str()),
-                    event,
-                )
-                .map_err(|e| RuntimeError::Store(e.to_string()))?;
+            if matches!(event,PersistentEvent::EffortChanged{reason,..} if reason=="SLUMP_GUARD_ESCALATED") {
+                commit_persistent_event(&self.registry.dispatcher, session.as_str(), Some(run.as_str()), event)
+                    .map_err(|e| RuntimeError::Store(e.to_string()))?;
             }
         }
         Ok(())
     }
-    fn quota_pause_confirmed(&self, session: &SessionId, run: &RunId, target: &harness_runtime::ResolvedModelTarget,
-        wrap: Option<&Value>) -> bool {
-        self.api_child.is_none() && quota_automation::quota_pause_confirmed(
-            &self.registry, session.as_str(), run.as_str(), target, wrap,
-        ).unwrap_or(false)
+    fn quota_pause_confirmed(
+        &self,
+        session: &SessionId,
+        run: &RunId,
+        target: &harness_runtime::ResolvedModelTarget,
+        wrap: Option<&Value>,
+    ) -> bool {
+        self.api_child.is_none()
+            && quota_automation::quota_pause_confirmed(&self.registry, session.as_str(), run.as_str(), target, wrap)
+                .unwrap_or(false)
     }
 
     fn schedule_quota_recovery(&self, session: &SessionId, run: &RunId, error: &ProviderError) -> bool {
         if self.api_child.is_some()
-            && !self.registry.store().is_some_and(|store|
-                quota_automation::team::is_member(&store, session.as_str()).unwrap_or(false))
+            && !self
+                .registry
+                .store()
+                .is_some_and(|store| quota_automation::team::is_member(&store, session.as_str()).unwrap_or(false))
         {
             return false;
         }
-        match quota_automation::schedule_rejection(&self.registry,session.as_str(),run.as_str(),error) {
+        match quota_automation::schedule_rejection(&self.registry, session.as_str(), run.as_str(), error) {
             Ok(scheduled) => scheduled,
-            Err(error) => { eprintln!("could not schedule quota recovery for {session}: {error}"); false }
+            Err(error) => {
+                eprintln!("could not schedule quota recovery for {session}: {error}");
+                false
+            }
         }
     }
 
@@ -474,7 +487,8 @@ impl RuntimeBackend for SessionBackend {
         provider: &ProviderId,
         anchor: &str,
     ) -> std::result::Result<(), RuntimeError> {
-        let unavailable = || RuntimeError::InvalidArgument("UNSAFE_REWIND_ANCHOR: missing Claude provider or store".into());
+        let unavailable =
+            || RuntimeError::InvalidArgument("UNSAFE_REWIND_ANCHOR: missing Claude provider or store".into());
         let entry = self.registry.get_provider(provider.as_str()).ok_or_else(unavailable)?;
         let bridge = self.registry.claude_bridge().ok_or_else(unavailable)?;
         let store = self.registry.store.lock().expect("registry store").clone().ok_or_else(unavailable)?;
@@ -486,17 +500,16 @@ impl RuntimeBackend for SessionBackend {
     fn max_output_for(&self, provider: &ProviderId, model: &str) -> Option<u64> {
         let entry = self.registry.get_provider(provider.as_str())?;
         // Claude 通道由 SDK 自己管理输出上限 / The Claude bridge manages its own output limit.
-        if entry.kind.starts_with("claude") { return None; }
+        if entry.kind.starts_with("claude") {
+            return None;
+        }
         self.registry.capability_table().resolve(provider.as_str(), &entry.kind, model).map(|cap| cap.max_output_tokens)
     }
     fn take_completed_tools(&self, session: &SessionId) -> Vec<(CallId, String, ToolExecResult)> {
         self.registry.agy_mcp.take_completed(session.as_str())
     }
     fn session_data_bytes(&self, session: &SessionId) -> u64 {
-        self.registry
-            .agy_bridge()
-            .map(|b| b.session_data_bytes(session.as_str()))
-            .unwrap_or(0)
+        self.registry.agy_bridge().map(|b| b.session_data_bytes(session.as_str())).unwrap_or(0)
     }
     fn capabilities_for(&self, provider_id: &ProviderId) -> RequestCapabilities {
         match self.registry.get_provider(provider_id.as_str()) {
@@ -548,26 +561,49 @@ impl RuntimeBackend for SessionBackend {
         use harness_runtime::InputBoundary;
         match self.registry.get_provider(provider.as_str()) {
             Some(entry) if matches!(entry.kind.as_str(), "claude" | "claude-bridge") => {
-                if self.registry.claude_bridge().is_some_and(|c| c.channel() != harness_providers::ClaudeChannel::InteractiveCli) {
+                if self
+                    .registry
+                    .claude_bridge()
+                    .is_some_and(|c| c.channel() != harness_providers::ClaudeChannel::InteractiveCli)
+                {
                     InputBoundary::ClaudeSdk
-                } else { InputBoundary::NextTurn }
+                } else {
+                    InputBoundary::NextTurn
+                }
             }
             Some(entry) if entry.kind == "agy" => {
-                let pinned = self.registry.run_live_states.lock().expect("run_live").get(run.as_str())
+                let pinned = self
+                    .registry
+                    .run_live_states
+                    .lock()
+                    .expect("run_live")
+                    .get(run.as_str())
                     .and_then(|st| st.lock().expect("live_state").agy_gateway_route);
                 let gateway = pinned.unwrap_or_else(|| self.registry.session_agy_gateway_enabled(sid.as_str()));
-                if gateway { InputBoundary::Api } else { InputBoundary::NextTurn }
+                if gateway {
+                    InputBoundary::Api
+                } else {
+                    InputBoundary::NextTurn
+                }
             }
             Some(entry) if entry.provider.is_some() => InputBoundary::Api,
             _ => InputBoundary::NextTurn,
         }
     }
 
-    fn run_shadow_consult(&self, request: PreparedRequest, cancel: CancellationToken) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
+    fn run_shadow_consult(
+        &self,
+        request: PreparedRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
         self.registry.run_isolated_consult(request, cancel)
     }
 
-    fn run_step(&self, request: PreparedRequest, cancel: CancellationToken) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
+    fn run_step(
+        &self,
+        request: PreparedRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
         self.run_step_with_dispatch(request, cancel, None, Default::default(), None)
     }
 
@@ -580,7 +616,16 @@ impl RuntimeBackend for SessionBackend {
         stable_prefix: Option<StableDeveloperPrefix>,
     ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
         *self.provider.lock().expect("provider") = request.provider_id.as_str().to_owned();
-        let Some(child) = &self.api_child else { return self.registry.run_step_after_initial_check(request, cancel, None, dispatch, input_control, stable_prefix); };
+        let Some(child) = &self.api_child else {
+            return self.registry.run_step_after_initial_check(
+                request,
+                cancel,
+                None,
+                dispatch,
+                input_control,
+                stable_prefix,
+            );
+        };
         let child = Arc::clone(child);
         let registry = Arc::clone(&self.registry);
         let id = self.session_id.clone();
@@ -594,30 +639,34 @@ impl RuntimeBackend for SessionBackend {
             registry.child_cache_start(request.clone());
             None
         };
-        let stream = registry.run_step_after_initial_check(request, cancel, Some(Arc::clone(&child)), None, input_control, None);
+        let stream =
+            registry.run_step_after_initial_check(request, cancel, Some(Arc::clone(&child)), None, input_control, None);
         Box::pin(async move {
             let stream = stream.await?;
             if let Some((request, started)) = resident_baseline {
                 registry.child_cache_baseline(request, started);
             }
             Ok(Box::pin(stream.inspect(move |event| {
-                if let Ok(event) = event { child.observe(&id, &registry, event); }
+                if let Ok(event) = event {
+                    child.observe(&id, &registry, event);
+                }
             })) as ModelStream)
         })
     }
 }
 
 impl RuntimeBackend for ProviderRegistry {
-    fn run_shadow_consult(&self, request: PreparedRequest, cancel: CancellationToken) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
+    fn run_shadow_consult(
+        &self,
+        request: PreparedRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
         self.run_isolated_consult(request, cancel)
     }
 
     fn capabilities(&self) -> RequestCapabilities {
         let map = self.providers.lock().expect("providers");
-        if let Some(caps) = map
-            .values()
-            .find_map(|e| e.entry.provider.as_ref().map(|p| p.capabilities()))
-        {
+        if let Some(caps) = map.values().find_map(|e| e.entry.provider.as_ref().map(|p| p.capabilities())) {
             return caps;
         }
         for registered in map.values() {
@@ -677,15 +726,23 @@ impl ProviderRegistry {
         })
     }
 
-    fn run_isolated_consult(&self, mut request: PreparedRequest, cancel: CancellationToken) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
+    fn run_isolated_consult(
+        &self,
+        mut request: PreparedRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
         if request.thinking == ThinkingLevel::Persistent {
-            return Box::pin(async { Err(ProviderError::CapabilityUnsupported {
-                capability: "Persistent is not an isolated consultation effort".into(),
-            }) });
+            return Box::pin(async {
+                Err(ProviderError::CapabilityUnsupported {
+                    capability: "Persistent is not an isolated consultation effort".into(),
+                })
+            });
         }
         let provider = self.get_provider(request.provider_id.as_str()).and_then(|entry| {
             // These routes can resume a native transcript or execute tools.
-            if matches!(entry.kind.as_str(), "agy" | "claude" | "claude-bridge") { return None; }
+            if matches!(entry.kind.as_str(), "agy" | "claude" | "claude-bridge") {
+                return None;
+            }
             let table = self.capability_table();
             request.model_id = table.expand_model(&entry.id, &entry.kind, &request.model_id, request.thinking);
             entry.provider.map(|provider| (provider, table))
@@ -713,11 +770,16 @@ impl ProviderRegistry {
     ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
         let api_child = child.is_some();
         let persistent = request.thinking == ThinkingLevel::Persistent;
-        if persistent && (api_child || request.provider_id.as_str() != "chatgpt"
-            || request.model_id != harness_providers::chatgpt::persistent::MODEL) {
-            return Box::pin(async { Err(ProviderError::CapabilityUnsupported {
-                capability: "Persistent requires a root GPT-6.3 Astra ChatGPT subscription session".into(),
-            }) });
+        if persistent
+            && (api_child
+                || request.provider_id.as_str() != "chatgpt"
+                || request.model_id != harness_providers::chatgpt::persistent::MODEL)
+        {
+            return Box::pin(async {
+                Err(ProviderError::CapabilityUnsupported {
+                    capability: "Persistent requires a root GPT-6.3 Astra ChatGPT subscription session".into(),
+                })
+            });
         }
         if self.provider_deleted(request.provider_id.as_str()) {
             return Box::pin(async {
@@ -741,41 +803,82 @@ impl ProviderRegistry {
                         false
                     } else { true }
                 });
-                if let Some(text) = replacement { message.blocks = vec![Block::Text { text: text.to_owned() }]; }
+                if let Some(text) = replacement {
+                    message.blocks = vec![Block::Text { text: text.to_owned() }];
+                }
             }
         }
-        let quota_notice = request.messages.iter().rev().find(|message| message.role == Role::User)
-            .and_then(|message| message.native_items.iter().find(|item| item.kind == "job_notification"
-                && item.payload["kind"].as_str().is_some_and(|kind| kind.starts_with("quota."))))
+        let quota_notice = request
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::User)
+            .and_then(|message| {
+                message.native_items.iter().find(|item| {
+                    item.kind == "job_notification"
+                        && item.payload["kind"].as_str().is_some_and(|kind| kind.starts_with("quota."))
+                })
+            })
             .map(|item| &item.payload);
-        if quota_notice.is_some_and(|payload| !quota_automation::route_matches(self, payload)
-            || (payload["kind"] != "quota.resume" && payload["provider_id"] != request.provider_id.as_str())) {
-            return Box::pin(async { Err(ProviderError::AuthRequired {
-                message: "未投递额度通知：订阅账号或会话路由已变化".into(),
-            }) });
+        if quota_notice.is_some_and(|payload| {
+            !quota_automation::route_matches(self, payload)
+                || (payload["kind"] != "quota.resume" && payload["provider_id"] != request.provider_id.as_str())
+        }) {
+            return Box::pin(async {
+                Err(ProviderError::AuthRequired {
+                    message: "未投递额度通知：订阅账号或会话路由已变化".into()
+                })
+            });
         }
         use crate::agy_mcp::window::{AutoHandoff, AUTO_WAKE_KIND};
-        let auto_handoff = request.messages.iter().rev().find(|message| message.role == Role::User)
-            .and_then(|message| message.native_items.iter().find(|item|
-                item.kind == "job_notification" && item.payload["kind"] == AUTO_WAKE_KIND));
+        let auto_handoff =
+            request.messages.iter().rev().find(|message| message.role == Role::User).and_then(|message| {
+                message
+                    .native_items
+                    .iter()
+                    .find(|item| item.kind == "job_notification" && item.payload["kind"] == AUTO_WAKE_KIND)
+            });
         let auto_handoff = if let Some(item) = auto_handoff {
             match serde_json::from_value::<AutoHandoff>(item.payload.clone()) {
-                Ok(wake) if !api_child && wake.provider_id == request.provider_id.as_str()
-                    && wake.model_id == request.model_id => Some(wake),
-                _ => return Box::pin(async { Err(ProviderError::Protocol { message: "Automatic handoff route changed".into() }) }),
+                Ok(wake)
+                    if !api_child
+                        && wake.provider_id == request.provider_id.as_str()
+                        && wake.model_id == request.model_id =>
+                {
+                    Some(wake)
+                }
+                _ => {
+                    return Box::pin(async {
+                        Err(ProviderError::Protocol { message: "Automatic handoff route changed".into() })
+                    })
+                }
             }
-        } else { None };
+        } else {
+            None
+        };
         let mut fallback_reason = None;
-        if !persistent && !api_child && quota_notice.is_none() && auto_handoff.is_none() && self.catalog_definitely_unavailable(request.provider_id.as_str()) {
+        if !persistent
+            && !api_child
+            && quota_notice.is_none()
+            && auto_handoff.is_none()
+            && self.catalog_definitely_unavailable(request.provider_id.as_str())
+        {
             if let Some(store) = self.store() {
                 // A pinned model may coincide with a tier primary. Only tier routing
                 // consents to fallback; fail closed if the selection cannot be read.
-                let explicit = store.read_with(|c| Ok(c.query_row(
+                let explicit = store
+                    .read_with(|c| {
+                        Ok(c.query_row(
                     "SELECT json_extract(settings_json,'$.explicit_model') IS NOT NULL FROM session WHERE id=?1",
                     [request.session_id.as_str()], |r| r.get::<_, bool>(0),
-                )?)).unwrap_or(true);
+                )?)
+                    })
+                    .unwrap_or(true);
                 if explicit {
-                    let message = format!("显式指定的模型 {}/{} 不可用，请检查供应商状态或重新选择模型", request.provider_id, request.model_id);
+                    let message = format!(
+                        "显式指定的模型 {}/{} 不可用，请检查供应商状态或重新选择模型",
+                        request.provider_id, request.model_id
+                    );
                     return Box::pin(async move { Err(ProviderError::Transport { message, retryable: false }) });
                 }
                 let route:Option<(String,String,String,String,String)>=store.read_with(|c|{
@@ -801,17 +904,14 @@ impl ProviderRegistry {
         let provider = self.provider_registration(request.provider_id.as_str());
         let dispatcher = self.dispatcher.clone();
         let run_live_states = Arc::clone(&self.run_live_states);
-        let safety_switch = self.safety_window_switch.lock().expect("safety_window_switch").remove(request.session_id.as_str());
+        let safety_switch =
+            self.safety_window_switch.lock().expect("safety_window_switch").remove(request.session_id.as_str());
         let agy_bridge = self.agy_bridge();
         let registry_for_gw = self.agy_gateway.lock().expect("agy_gateway").clone();
         let gw_sidecar = self.agy_gateway_sidecar.clone();
         let keeper_http = self.keeper_http();
         let native_stream_tracker = Arc::clone(&self.native_stream_tracker);
-        let gw_cfg_snapshot = self
-            .agy_gateway_config
-            .lock()
-            .expect("agy_gateway_config")
-            .clone();
+        let gw_cfg_snapshot = self.agy_gateway_config.lock().expect("agy_gateway_config").clone();
         let claude_bridge = self.claude_bridge();
         let agy_mcp = Arc::clone(&self.agy_mcp);
         let resume_store = self.store();
@@ -821,21 +921,21 @@ impl ProviderRegistry {
         let cap_table = self.capability_table();
         let expanded_model = provider
             .as_ref()
-            .map(|(entry, _)| {
-                cap_table.expand_model(&entry.id, &entry.kind, &request.model_id, request.thinking)
-            })
+            .map(|(entry, _)| cap_table.expand_model(&entry.id, &entry.kind, &request.model_id, request.thinking))
             .unwrap_or_else(|| request.model_id.clone());
 
         let claude_supports_effort = provider.as_ref().is_some_and(|(entry, _)| {
             matches!(entry.kind.as_str(), "claude" | "claude-bridge")
-                && self.thinking_capability(&entry.id, &expanded_model).map_or_else(|| {
-                    harness_providers::auto_effort::map_effort(&entry.kind, &expanded_model, ThinkingLevel::High)
-                        .is_some_and(|level| level != ThinkingLevel::Off)
-                }, |capability| capability["supports_effort"] == true)
+                && self.thinking_capability(&entry.id, &expanded_model).map_or_else(
+                    || {
+                        harness_providers::auto_effort::map_effort(&entry.kind, &expanded_model, ThinkingLevel::High)
+                            .is_some_and(|level| level != ThinkingLevel::Off)
+                    },
+                    |capability| capability["supports_effort"] == true,
+                )
         });
-        let resolved_window = provider
-            .as_ref()
-            .map(|(entry, _)| self.resolve_context_window(&entry.id, &request.model_id));
+        let resolved_window =
+            provider.as_ref().map(|(entry, _)| self.resolve_context_window(&entry.id, &request.model_id));
         let context_window = resolved_window.map(|r| r.tokens);
         let context_window_source = resolved_window.map(|r| r.source.as_str().to_owned());
         let physical_window = resolved_window.and_then(|r| r.physical_window);
@@ -875,12 +975,9 @@ impl ProviderRegistry {
                 let mut st = live_state.lock().expect("live_state");
                 let pinned_gw = if entry.kind == "agy" {
                     *st.agy_gateway_route.get_or_insert_with(|| {
-                        resume_store.as_ref().is_some_and(|s| {
-                            provider_registry::session_agy_gateway_from_store(
-                                s,
-                                &session_id,
-                            )
-                        })
+                        resume_store
+                            .as_ref()
+                            .is_some_and(|s| provider_registry::session_agy_gateway_from_store(s, &session_id))
                     })
                 } else {
                     false
@@ -896,15 +993,11 @@ impl ProviderRegistry {
             let vision = if agy_gateway_enabled && resume_store.is_some() {
                 true
             } else {
-                tool_images::visible_with_table(
-                    &cap_table,
-                    &entry,
-                    &request.model_id,
-                    false,
-                )
+                tool_images::visible_with_table(&cap_table, &entry, &request.model_id, false)
             };
-            let vision = vision && (child.as_ref().is_none_or(|child| child.claude.is_none())
-                || claude_bridge.as_ref().is_none_or(|bridge| bridge.capabilities().supports_vision));
+            let vision = vision
+                && (child.as_ref().is_none_or(|child| child.claude.is_none())
+                    || claude_bridge.as_ref().is_none_or(|bridge| bridge.capabilities().supports_vision));
             if !vision {
                 tool_images::downgrade(&mut request);
             }
@@ -921,7 +1014,9 @@ impl ProviderRegistry {
             // Never change request preparation, validation or routing for accounting.
             let metering_bucket = if fallback_reason.is_some() {
                 harness_providers::resolve_quota_bucket(&request.provider_id, &expanded_model, None, None)
-            } else { request.quota_bucket_id.clone() };
+            } else {
+                request.quota_bucket_id.clone()
+            };
             let mut cache_identity = json!({"provider_id":entry.id,"kind":entry.kind,"ttl_secs":cache_ttl_secs,"model_id":request.model_id,"effective_model_id":expanded_model,"quota_bucket_id":metering_bucket,"context_window":context_window,"context_window_source":context_window_source,"physical_window":physical_window,"clamped":clamped,"thinking":request.thinking,"route":route,"billing_profile":billing_profile});
 
             if let Some(reason) = fallback_reason {
@@ -965,10 +1060,18 @@ impl ProviderRegistry {
                     }),
                     None,
                     auth::now_ms(),
-                ).map_err(|error| ProviderError::Protocol { message: format!("could not persist run start: {error}") })?;
+                )
+                .map_err(|error| ProviderError::Protocol {
+                    message: format!("could not persist run start: {error}"),
+                })?;
             }
-            if dispatch.is_some() && (matches!(entry.kind.as_str(), "claude-bridge" | "claude") || (entry.kind == "agy" && !agy_gateway_enabled)) {
-                if let Some(dispatch) = &dispatch { dispatch.remove_planned_messages(&mut request.messages); }
+            if dispatch.is_some()
+                && (matches!(entry.kind.as_str(), "claude-bridge" | "claude")
+                    || (entry.kind == "agy" && !agy_gateway_enabled))
+            {
+                if let Some(dispatch) = &dispatch {
+                    dispatch.remove_planned_messages(&mut request.messages);
+                }
             } else if dispatch.is_some() {
                 // A user reply selected at an API tool boundary skips normal turn preparation.
                 // Add the hint to this wire request only, not the durable user message.
@@ -976,10 +1079,16 @@ impl ProviderRegistry {
                     if let Ok(Some(text)) = ledger_nudge::reminder(store, &session_id, false) {
                         request.messages.push(Message {
                             id: harness_types::MessageId::new(format!("ledger-{run_id_ev}-{step_id}")),
-                            seq: request.messages.last().map_or(1, |m| m.seq + 1), role: Role::User,
+                            seq: request.messages.last().map_or(1, |m| m.seq + 1),
+                            role: Role::User,
                             blocks: vec![Block::HarnessNote { source: "ledger".into(), text }],
-                            source: Provenance::CoreSynthetic, extracted_notes: vec![], skeletal_summary: String::new(),
-                            canonical_bytes_ref: None, is_pinned: false, complete: true, native_items: vec![],
+                            source: Provenance::CoreSynthetic,
+                            extracted_notes: vec![],
+                            skeletal_summary: String::new(),
+                            canonical_bytes_ref: None,
+                            is_pinned: false,
+                            complete: true,
+                            native_items: vec![],
                         });
                     }
                 }
@@ -993,9 +1102,8 @@ impl ProviderRegistry {
             if entry.kind == "claude-bridge" || entry.kind == "claude" {
                 // A host tool can stop the native provider without cancelling the actor step that drains it.
                 let cancel = cancel.child_token();
-                let claude = claude_bridge.ok_or_else(|| ProviderError::CapabilityUnsupported {
-                    capability: "claude_bridge".to_owned(),
-                })?;
+                let claude = claude_bridge
+                    .ok_or_else(|| ProviderError::CapabilityUnsupported { capability: "claude_bridge".to_owned() })?;
                 let channel = claude.channel();
                 let interactive = channel == harness_providers::ClaudeChannel::InteractiveCli;
                 cache_identity["route"] = json!(format!("claude_{}", channel.as_str()));
@@ -1003,7 +1111,9 @@ impl ProviderRegistry {
                 // inherit the subscription assumptions or guess its invoice.
                 cache_identity["billing_profile"] = json!(if harness_providers::claude_bridge::claude_api_key_mode() {
                     Profile::Unknown
-                } else { Profile::ClaudeSubscription });
+                } else {
+                    Profile::ClaudeSubscription
+                });
                 let origin = request.messages.iter().rev().find(|message| {
                     matches!(message.source, Provenance::User { .. })
                         || message.native_items.iter().any(|item| item.kind == "job_notification")
@@ -1014,9 +1124,8 @@ impl ProviderRegistry {
                 if let Some(store) = resume_store.as_ref().filter(|_| user_turn) {
                     turn_quota::on_claude_route(&dispatcher, store, &session_id, &run_id_ev, &claude);
                 }
-                let (endpoint, token, ws_root) = agy_mcp
-                    .session_env(&session_id)
-                    .map_err(|message| ProviderError::Protocol { message })?;
+                let (endpoint, token, ws_root) =
+                    agy_mcp.session_env(&session_id).map_err(|message| ProviderError::Protocol { message })?;
                 let agy_mcp_cb = Arc::clone(&agy_mcp);
                 let sid_cb = session_id.clone();
                 let run_cb = run_id_ev.clone();
@@ -1025,11 +1134,17 @@ impl ProviderRegistry {
                 let fork_catalog = claude_child.and_then(|child| child.fork_catalog.as_ref());
                 let team_child = !interactive && claude_child.is_some_and(|child| child.team);
                 let team_lead = !interactive && child.as_ref().is_some_and(|child| child.team_lead);
-                let team_root = !interactive && child.is_none() && resume_store.as_ref()
-                    .is_some_and(|store| crate::agy_mcp::team::ultra_enabled(store, &session_id));
-                let team_updates_endpoint = (team_child || team_root).then(|| endpoint.replace("/mcp/tool", "/mcp/team-updates"));
+                let team_root = !interactive
+                    && child.is_none()
+                    && resume_store
+                        .as_ref()
+                        .is_some_and(|store| crate::agy_mcp::team::ultra_enabled(store, &session_id));
+                let team_updates_endpoint =
+                    (team_child || team_root).then(|| endpoint.replace("/mcp/tool", "/mcp/team-updates"));
                 agy_mcp.set_team_access(&session_id, team_root, team_child, team_lead);
-                if team_root || team_child { agy_mcp.set_team_dispatcher(&session_id, &dispatcher); }
+                if team_root || team_child {
+                    agy_mcp.set_team_dispatcher(&session_id, &dispatcher);
+                }
                 let catalog = if let Some(parent) = fork_catalog {
                     agy_mcp.adopt_catalog(&session_id, parent).map(|()| parent.clone())
                 } else if claude_child.is_some() {
@@ -1038,32 +1153,65 @@ impl ProviderRegistry {
                     agy_mcp.pin_claude_turn_tools(&session_id, &request.tools_schema, claude_supports_effort)
                 } else {
                     agy_mcp.pin_turn_tools(&session_id, &request.tools_schema, claude_supports_effort)
-                }.map_err(|message| ProviderError::Protocol { message })?;
-                let features = resume_store.as_ref().map(|store| -> std::result::Result<HarnessFeatures, ProviderError> {
-                    let serialized = store.read_with(|c| Ok(c.query_row("SELECT features_json FROM session WHERE id=?1", [&session_id], |r| r.get::<_, String>(0))?))
-                        .map_err(|e| ProviderError::Protocol { message: e.to_string() })?;
-                    serde_json::from_str(&serialized).map_err(|e| ProviderError::Protocol { message: e.to_string() })
-                }).transpose()?;
-                let global_mistake_notes = resume_store
+                }
+                .map_err(|message| ProviderError::Protocol { message })?;
+                let features = resume_store
                     .as_ref()
-                    .map(machine_mistake_notes_enabled)
-                    .unwrap_or(false);
+                    .map(|store| -> std::result::Result<HarnessFeatures, ProviderError> {
+                        let serialized = store
+                            .read_with(|c| {
+                                Ok(c.query_row("SELECT features_json FROM session WHERE id=?1", [&session_id], |r| {
+                                    r.get::<_, String>(0)
+                                })?)
+                            })
+                            .map_err(|e| ProviderError::Protocol { message: e.to_string() })?;
+                        serde_json::from_str(&serialized)
+                            .map_err(|e| ProviderError::Protocol { message: e.to_string() })
+                    })
+                    .transpose()?;
+                let global_mistake_notes = resume_store.as_ref().map(machine_mistake_notes_enabled).unwrap_or(false);
                 let mut window_catalog = None;
-                let window_features = features.as_ref().filter(|f| !interactive && f.enable_claude_in_turn_handoff && f.enable_skeletal_handoff && (agent_turn || auto_handoff.is_some()));
+                let window_features = features.as_ref().filter(|f| {
+                    !interactive
+                        && f.enable_claude_in_turn_handoff
+                        && f.enable_skeletal_handoff
+                        && (agent_turn || auto_handoff.is_some())
+                });
                 let window = if let Some(window_features) = window_features {
-                    agy_mcp.pin_claude_window(&session_id, &catalog, global_mistake_notes).map(|(id, mistake_trial)| {
-                        window_catalog = agy_mcp.pinned_catalog(&session_id, &id);
-                        crate::agy_mcp::window::WindowTurn::new(id, session_id.clone(), run_id_ev.clone(), entry.kind.clone(),
-                            resume_store.as_ref().expect("features require store").clone(), dispatcher.clone(), context_window)
-                            .and_then(|turn| turn.with_route(request.provider_id.0.clone(), request.model_id.clone(), auto_handoff.clone())
-                                .with_features(window_features).with_mistake_trial(mistake_trial)
-                                .with_rollover_budget(claude_child.map(|child| child.max_rollovers)))
+                    agy_mcp
+                        .pin_claude_window(&session_id, &catalog, global_mistake_notes)
+                        .map(|(id, mistake_trial)| {
+                            window_catalog = agy_mcp.pinned_catalog(&session_id, &id);
+                            crate::agy_mcp::window::WindowTurn::new(
+                                id,
+                                session_id.clone(),
+                                run_id_ev.clone(),
+                                entry.kind.clone(),
+                                resume_store.as_ref().expect("features require store").clone(),
+                                dispatcher.clone(),
+                                context_window,
+                            )
+                            .and_then(|turn| {
+                                turn.with_route(
+                                    request.provider_id.0.clone(),
+                                    request.model_id.clone(),
+                                    auto_handoff.clone(),
+                                )
+                                .with_features(window_features)
+                                .with_mistake_trial(mistake_trial)
+                                .with_rollover_budget(claude_child.map(|child| child.max_rollovers))
+                            })
                             .map(Arc::new)
-                            .map_err(|message| ProviderError::Protocol {message})
-                    }).transpose()?
-                } else { None };
+                            .map_err(|message| ProviderError::Protocol { message })
+                        })
+                        .transpose()?
+                } else {
+                    None
+                };
                 if auto_handoff.is_some() && window.is_none() {
-                    return Err(ProviderError::Protocol { message: "Automatic handoff requires an enabled Claude SDK window".into() });
+                    return Err(ProviderError::Protocol {
+                        message: "Automatic handoff requires an enabled Claude SDK window".into(),
+                    });
                 }
                 if fork_catalog.is_none() {
                     harness_context::apply_bridge_tool_surface(&mut request.system_layers, &catalog.tools);
@@ -1087,13 +1235,23 @@ impl ProviderRegistry {
                 // The managed Claude child needs the same ephemeral call identity as its
                 // parent so an Ultra lead waiting on a member can reattach. Keep child
                 // input-boundary and deploy permissions unchanged.
-                let managed_child = claude_child.is_some() && claude.supports_hot_attach()
-                    && agy_mcp.hot_managed_callbacks();
-                let scope = if interactive || (api_child && !managed_child) { None } else {
-                    Some((auth::random_secret().map_err(|_| ProviderError::Protocol {message:"could not create Claude run credential".into()})?, input_control.clone()))
+                let managed_child =
+                    claude_child.is_some() && claude.supports_hot_attach() && agy_mcp.hot_managed_callbacks();
+                let scope = if interactive || (api_child && !managed_child) {
+                    None
+                } else {
+                    Some((
+                        auth::random_secret().map_err(|_| ProviderError::Protocol {
+                            message: "could not create Claude run credential".into(),
+                        })?,
+                        input_control.clone(),
+                    ))
                 };
-                let input_boundary_endpoint = scope.as_ref().filter(|_| !api_child)
-                    .and_then(|_| endpoint.strip_suffix("/mcp/tool")).map(|base| format!("{base}/mcp/input-boundary"));
+                let input_boundary_endpoint = scope
+                    .as_ref()
+                    .filter(|_| !api_child)
+                    .and_then(|_| endpoint.strip_suffix("/mcp/tool"))
+                    .map(|base| format!("{base}/mcp/input-boundary"));
                 let token = scope.as_ref().map_or(token, |(token, _)| token.clone());
                 let window_cb = window.clone();
                 let readonly_child = claude_child.is_some_and(|child| child.readonly && fork_catalog.is_none());
@@ -1103,7 +1261,11 @@ impl ProviderRegistry {
                     disable_subagent: claude_child.is_some() && fork_catalog.is_none() && !team_lead,
                     disable_browser: claude_child.is_some_and(|child| !child.parent_browser_enabled || readonly_child),
                     catalog_id: Some(catalog.id),
-                    catalog_tools: catalog.tools.iter().filter_map(|tool| tool["name"].as_str().map(str::to_owned)).collect(),
+                    catalog_tools: catalog
+                        .tools
+                        .iter()
+                        .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+                        .collect(),
                     endpoint,
                     token,
                     tool_activity: agy_mcp.tool_activity(&session_id),
@@ -1115,9 +1277,8 @@ impl ProviderRegistry {
                 };
                 let mut user_prompt = native_user_text(&request.messages);
                 // 重启续接：从 store 读回该会话的 claude_session_id 并传入本回合初始化。
-                let resume_ref = resume_store
-                    .as_ref()
-                    .and_then(|store| load_backend_resume(store, &entry.kind, &session_id));
+                let resume_ref =
+                    resume_store.as_ref().and_then(|store| load_backend_resume(store, &entry.kind, &session_id));
                 let transition = resume_store
                     .as_ref()
                     .map(|s| pending_backend_context(s, &session_id, &entry.kind))
@@ -1135,20 +1296,24 @@ impl ProviderRegistry {
                     ) && claude.capabilities().rewind_available
                     {
                         let native = spec.rewound_to_checkpoint_id.as_ref().and_then(|cp| {
-                            resume_store
-                                .as_ref()
-                                .and_then(|s| checkpoint_native_ref(s, &session_id, cp.as_str()))
+                            resume_store.as_ref().and_then(|s| checkpoint_native_ref(s, &session_id, cp.as_str()))
                         });
                         let prepared = (|| {
-                            let (anchor, cut) = native.ok_or_else(|| "no deliverable sealed native checkpoint".to_owned())?;
-                            let native = resume_ref.as_deref().ok_or_else(|| "no persisted native Claude session".to_owned())?;
+                            let (anchor, cut) =
+                                native.ok_or_else(|| "no deliverable sealed native checkpoint".to_owned())?;
+                            let native =
+                                resume_ref.as_deref().ok_or_else(|| "no persisted native Claude session".to_owned())?;
                             if claude.claude_session_id(&session_id).as_deref().is_some_and(|live| live != native) {
                                 return Err("the live and persisted native Claude sessions differ".to_owned());
                             }
                             claude.validate_transcript_rewind(native, &ws_root, &anchor).map_err(|e| e.to_string())?;
-                            let delta = spec.active_messages.iter()
+                            let delta = spec
+                                .active_messages
+                                .iter()
                                 .filter(|m| m.role == Role::System || m.seq > cut)
-                                .map(message_text).collect::<Vec<_>>().join("\n");
+                                .map(message_text)
+                                .collect::<Vec<_>>()
+                                .join("\n");
                             Ok((anchor, delta))
                         })();
                         if let Err(reason) = prepared {
@@ -1193,8 +1358,7 @@ impl ProviderRegistry {
                     .and_then(|store| {
                         store
                             .read_with(|c| {
-                                let mut q =
-                                    c.prepare("SELECT value_json FROM meta WHERE key=?1")?;
+                                let mut q = c.prepare("SELECT value_json FROM meta WHERE key=?1")?;
                                 let mut rows = q.query([&model_key])?;
                                 Ok(if let Some(row) = rows.next()? {
                                     serde_json::from_str::<String>(&row.get::<_, String>(0)?).ok()
@@ -1207,17 +1371,13 @@ impl ProviderRegistry {
                     })
                     .or_else(|| {
                         request.messages.iter().rev().find_map(|m| match &m.source {
-                            Provenance::Model {
-                                provider_id,
-                                model_id,
-                                ..
-                            } if provider_id == &request.provider_id => Some(model_id.clone()),
+                            Provenance::Model { provider_id, model_id, .. } if provider_id == &request.provider_id => {
+                                Some(model_id.clone())
+                            }
                             _ => None,
                         })
                     });
-                let switched_model = previous_model
-                    .as_deref()
-                    .is_some_and(|old| old != request.model_id);
+                let switched_model = previous_model.as_deref().is_some_and(|old| old != request.model_id);
                 if switched_model {
                     claude.close_session(&session_id);
                     reset = true;
@@ -1229,8 +1389,13 @@ impl ProviderRegistry {
                 // The prior conversation travels as ordinary prompt text, not as a system layer: the system
                 // prefix stays stable and the history becomes normal, cacheable session history.
                 let continues = !reset && (resume_ref.is_some() || claude.claude_session_id(&session_id).is_some());
-                let (first_unseen, unseen) = unseen_history(&request.messages, transition.is_some().then_some(handed_over),
-                    continues, &entry.kind, context_window);
+                let (first_unseen, unseen) = unseen_history(
+                    &request.messages,
+                    transition.is_some().then_some(handed_over),
+                    continues,
+                    &entry.kind,
+                    context_window,
+                );
                 user_prompt = with_unseen_history(user_prompt, &unseen);
                 // An activation reports itself above; this notice is about other models.
                 if switched_model || (transition.is_none() && !unseen.is_empty()) {
@@ -1244,7 +1409,12 @@ impl ProviderRegistry {
                     if let (Some(store), Some(native_ref)) = (resume_store.as_ref(), resume_ref.as_deref()) {
                         let live_ref = claude.claude_session_id(&session_id);
                         if live_ref.as_deref().is_none_or(|id| id == native_ref) {
-                            if let Some(prefix) = checkpoints::load_claude_resume_system_prompt(store, &entry.kind, &session_id, native_ref) {
+                            if let Some(prefix) = checkpoints::load_claude_resume_system_prompt(
+                                store,
+                                &entry.kind,
+                                &session_id,
+                                native_ref,
+                            ) {
                                 request.system_layers = vec![prefix];
                                 if !api_child {
                                     append_ultra_rules(&mut request, Some(store));
@@ -1254,35 +1424,41 @@ impl ProviderRegistry {
                     }
                 }
                 let mut opts = ClaudeTurnOptions::with_thinking(request.thinking);
-                opts.poll_quota = resume_store.as_ref().is_some_and(|store| turn_quota::enabled(store, Some(&session_id)));
-                opts.effort_levels = cap_table.resolve(&entry.id, &entry.kind, &expanded_model)
+                opts.poll_quota =
+                    resume_store.as_ref().is_some_and(|store| turn_quota::enabled(store, Some(&session_id)));
+                opts.effort_levels = cap_table
+                    .resolve(&entry.id, &entry.kind, &expanded_model)
                     .map(|cap| cap.supported_thinking_levels.clone());
                 opts.capture_cache_baseline = keeper_policy.enabled && keeper_policy.blocked_reason.is_none();
-                opts.cache_ttl_secs = if matches!(keeper_policy.ttl_secs, 300 | 3600) {
-                    Some(keeper_policy.ttl_secs)
-                } else {
-                    None
-                };
+                opts.cache_ttl_secs =
+                    if matches!(keeper_policy.ttl_secs, 300 | 3600) { Some(keeper_policy.ttl_secs) } else { None };
                 opts.image_content = native_user_prompt(
                     resume_store.as_ref(),
                     &request.messages[first_unseen.unwrap_or(0)..],
                     first_unseen.is_some(),
                 )?;
                 // Idle transcript stripping must not rewrite a window owned by handoff or squash.
-                opts.enable_thinking_tail_strip = features.as_ref().map(|f| f.enable_thinking_tail_strip
-                    && !f.enable_skeletal_handoff && !f.enable_rewind_squash);
+                opts.enable_thinking_tail_strip = features
+                    .as_ref()
+                    .map(|f| f.enable_thinking_tail_strip && !f.enable_skeletal_handoff && !f.enable_rewind_squash);
                 let live_native = claude.claude_session_id(&session_id);
-                let native = (!reset && pending_rewind.is_none()).then(|| live_native.as_deref().or(resume_ref.as_deref())).flatten();
+                let native = (!reset && pending_rewind.is_none())
+                    .then(|| live_native.as_deref().or(resume_ref.as_deref()))
+                    .flatten();
                 // Never fall back to sending a safety retry in the blocked native window.
                 if safety_switch && (window.is_none() || native.is_none()) {
-                    return Err(ProviderError::Protocol { message: "安全拦截后无法切换新窗口，已停止重试 / Safety handoff unavailable; retry stopped".into() });
+                    return Err(ProviderError::Protocol {
+                        message: "安全拦截后无法切换新窗口，已停止重试 / Safety handoff unavailable; retry stopped"
+                            .into(),
+                    });
                 }
                 if let Some(window) = &window {
                     let mut handoff_options = window.bridge_options(&mcp_env.endpoint, native).await;
                     if safety_switch {
                         handoff_options["safety_switch"] = serde_json::json!(true);
                     }
-                    opts.context_handoff = Some(harness_providers::claude_bridge::ClaudeContextHandoff(handoff_options));
+                    opts.context_handoff =
+                        Some(harness_providers::claude_bridge::ClaudeContextHandoff(handoff_options));
                 }
                 opts.input_boundary_endpoint = input_boundary_endpoint;
                 opts.team_updates_endpoint = team_updates_endpoint;
@@ -1327,7 +1503,7 @@ impl ProviderRegistry {
                     checkpoint_sink,
                     persisted_ref: None,
                     warned_divergence: false,
-                    checkpoints_committed:true,
+                    checkpoints_committed: true,
                     pending_context_ack: transition.as_ref().map(|(seq, _)| *seq),
                 });
                 let wrapped: ModelStream = Box::pin(LiveBridgeStream {
@@ -1367,12 +1543,23 @@ impl ProviderRegistry {
                     prepare_native_tools(&mut request, agy_mcp.supports_native_jobs(&session_id));
                 }
                 if let Some(store) = &resume_store {
-                    let turn = crate::agy_mcp::window::WindowTurn::automatic(String::new(), session_id.clone(),
-                        run_id_ev.clone(), store.clone(), dispatcher.clone(), context_window)
-                        .with_mistake_trial(machine_mistake_notes_enabled(store));
-                    let features: Option<HarnessFeatures> = store.read_with(|c| Ok(c.query_row(
-                        "SELECT features_json FROM session WHERE id=?1", [&session_id], |r| r.get::<_, String>(0))?))
-                        .ok().and_then(|s| serde_json::from_str(&s).ok());
+                    let turn = crate::agy_mcp::window::WindowTurn::automatic(
+                        String::new(),
+                        session_id.clone(),
+                        run_id_ev.clone(),
+                        store.clone(),
+                        dispatcher.clone(),
+                        context_window,
+                    )
+                    .with_mistake_trial(machine_mistake_notes_enabled(store));
+                    let features: Option<HarnessFeatures> = store
+                        .read_with(|c| {
+                            Ok(c.query_row("SELECT features_json FROM session WHERE id=?1", [&session_id], |r| {
+                                r.get::<_, String>(0)
+                            })?)
+                        })
+                        .ok()
+                        .and_then(|s| serde_json::from_str(&s).ok());
                     agy_mcp.bind_api_window(&session_id, &mut request.tools_schema, turn, features.as_ref());
                 }
                 if !api_child {
@@ -1380,15 +1567,9 @@ impl ProviderRegistry {
                 }
             }
             if entry.kind == "agy" && agy_gateway_enabled {
-                let prev_route =
-                    load_agy_last_route(resume_store.as_ref(), &session_id, &request.messages);
-                let has_prior_assistant = request
-                    .messages
-                    .iter()
-                    .any(|m| m.role == Role::Assistant);
-                if prev_route == Some("agy_native")
-                    || (prev_route.is_none() && has_prior_assistant)
-                {
+                let prev_route = load_agy_last_route(resume_store.as_ref(), &session_id, &request.messages);
+                let has_prior_assistant = request.messages.iter().any(|m| m.role == Role::Assistant);
+                if prev_route == Some("agy_native") || (prev_route.is_none() && has_prior_assistant) {
                     eprintln!(
                         "warning: [agy] route_switch session={} run={} direction=off_to_on: converting pre-switch non-Gemini history to plain text parts",
                         session_id, run_id_ev
@@ -1416,9 +1597,7 @@ impl ProviderRegistry {
                             p = p.with_agy_gateway_sidecar(sidecar);
                         }
                         if let Some(ref st) = resume_store {
-                            p = p.with_image_resolver(Arc::new(
-                                crate::image_resolver::StoreImageResolver(st.clone()),
-                            ));
+                            p = p.with_image_resolver(Arc::new(crate::image_resolver::StoreImageResolver(st.clone())));
                         }
                         Arc::new(p)
                     }
@@ -1449,7 +1628,9 @@ impl ProviderRegistry {
                 let sent_prompt = wire_system_prompt(&wire.payload);
                 // AGY explicitly disallows cache keepalive, including on this gateway.
                 // 开关打开时网关失败必须直接报错，严禁静默回退到原生 AGY。
-                if let Some(dispatch) = &dispatch { dispatch.begin()?; }
+                if let Some(dispatch) = &dispatch {
+                    dispatch.begin()?;
+                }
                 let retry_observer = make_retry_observer(
                     dispatcher.clone(),
                     session_id.clone(),
@@ -1458,10 +1639,8 @@ impl ProviderRegistry {
                     "agy".to_owned(),
                     cache_identity["model_id"].as_str().unwrap_or("").to_owned(),
                 );
-                let gw_start = harness_providers::stream::with_retry_observer(
-                    retry_observer,
-                    provider.start(wire, cancel),
-                );
+                let gw_start =
+                    harness_providers::stream::with_retry_observer(retry_observer, provider.start(wire, cancel));
                 let inner = ready_deltas::model(match keeper_http.clone() {
                     Some(client) => {
                         let ctx = harness_providers::keeper_http::NativeStreamContext {
@@ -1471,14 +1650,14 @@ impl ProviderRegistry {
                             tracker: Arc::clone(&native_stream_tracker),
                             agy_gen_id: None,
                         };
-                        harness_providers::keeper_http::with_native_stream_context(ctx, gw_start)
-                            .await?
+                        harness_providers::keeper_http::with_native_stream_context(ctx, gw_start).await?
                     }
                     None => gw_start.await?,
                 });
                 if let (Some(store), Some(prompt)) = (resume_store.as_ref(), sent_prompt.as_deref()) {
-                    record_wire_system_prompt(store, &dispatcher, &session_id, &run_id_ev, &step_id, prompt)
-                        .map_err(|e| ProviderError::Protocol { message: format!("system prompt was sent but not saved: {e}") })?;
+                    record_wire_system_prompt(store, &dispatcher, &session_id, &run_id_ev, &step_id, prompt).map_err(
+                        |e| ProviderError::Protocol { message: format!("system prompt was sent but not saved: {e}") },
+                    )?;
                 }
                 let mut gw_identity = cache_identity;
                 gw_identity["route"] = json!("agy_gateway");
@@ -1491,9 +1670,7 @@ impl ProviderRegistry {
                     provider_id: gw_identity["provider_id"].as_str().unwrap_or("").into(),
                     model_id: gw_identity["model_id"].as_str().unwrap_or("").into(),
                     context_window: gw_identity["context_window"].as_u64(),
-                    context_window_source: gw_identity["context_window_source"]
-                        .as_str()
-                        .map(str::to_owned),
+                    context_window_source: gw_identity["context_window_source"].as_str().map(str::to_owned),
                     physical_window: gw_identity["physical_window"].as_u64(),
                     clamped: gw_identity["clamped"].as_bool().unwrap_or(false),
                     run_id: run_id_ev.clone(),
@@ -1509,12 +1686,7 @@ impl ProviderRegistry {
                 cache_identity["route"] = json!("agy_native");
                 let cancel = cancel.child_token();
                 request.model_id = expanded_model;
-                if request
-                    .messages
-                    .iter()
-                    .flat_map(|m| &m.blocks)
-                    .any(|b| matches!(b, Block::Image { .. }))
-                {
+                if request.messages.iter().flat_map(|m| &m.blocks).any(|b| matches!(b, Block::Image { .. })) {
                     append_observed_event(
                         &dispatcher,
                         &session_id,
@@ -1525,12 +1697,10 @@ impl ProviderRegistry {
                         auth::now_ms(),
                     );
                 }
-                let agy = agy_bridge.ok_or_else(|| ProviderError::CapabilityUnsupported {
-                    capability: "agy_bridge".to_owned(),
-                })?;
-                let (endpoint, token, ws_root) = agy_mcp
-                    .session_env(&session_id)
-                    .map_err(|message| ProviderError::Protocol { message })?;
+                let agy = agy_bridge
+                    .ok_or_else(|| ProviderError::CapabilityUnsupported { capability: "agy_bridge".to_owned() })?;
+                let (endpoint, token, ws_root) =
+                    agy_mcp.session_env(&session_id).map_err(|message| ProviderError::Protocol { message })?;
                 let agy_mcp_cb = Arc::clone(&agy_mcp);
                 let sid_cb = session_id.clone();
                 let run_cb = run_id_ev.clone();
@@ -1538,12 +1708,19 @@ impl ProviderRegistry {
                 let input_control_cb = input_control.clone();
                 // 每回合按思考档位展开模型 ID 传给 --model；实测续接 --conversation 时采用新档位，故可下发 effort。
                 // Each turn passes the level-expanded model ID; resumed conversations honor it (verified 2026-11-18).
-                let catalog = agy_mcp.pin_turn_tools(&session_id, &request.tools_schema, true)
+                let catalog = agy_mcp
+                    .pin_turn_tools(&session_id, &request.tools_schema, true)
                     .map_err(|message| ProviderError::Protocol { message })?;
                 let (catalog, window) = match &resume_store {
-                    Some(store) => agy_mcp.pin_agy_window(&session_id, catalog, run_id_ev.clone(),
-                        store.clone(), dispatcher.clone(), context_window,
-                        machine_mistake_notes_enabled(store)),
+                    Some(store) => agy_mcp.pin_agy_window(
+                        &session_id,
+                        catalog,
+                        run_id_ev.clone(),
+                        store.clone(),
+                        dispatcher.clone(),
+                        context_window,
+                        machine_mistake_notes_enabled(store),
+                    ),
                     None => (catalog, None),
                 };
                 harness_context::apply_bridge_tool_surface(&mut request.system_layers, &catalog.tools);
@@ -1566,14 +1743,12 @@ impl ProviderRegistry {
                     })),
                 };
                 let mut user_prompt = native_user_text(&request.messages);
-                let prev_route =
-                    load_agy_last_route(resume_store.as_ref(), &session_id, &request.messages);
+                let prev_route = load_agy_last_route(resume_store.as_ref(), &session_id, &request.messages);
                 let switched_from_gateway = prev_route == Some("agy_gateway");
                 // 重启续接：从 store 读回该会话的 AGY conversation_id 并注入会话状态；
                 // 若刚从 agy_gateway 切回原生 AGY（开→关），必须丢弃旧 CLI conversation 并附带网关阶段摘要新开会话。
-                let mut resume_ref = resume_store
-                    .as_ref()
-                    .and_then(|store| load_backend_resume(store, &entry.kind, &session_id));
+                let mut resume_ref =
+                    resume_store.as_ref().and_then(|store| load_backend_resume(store, &entry.kind, &session_id));
                 if switched_from_gateway {
                     agy.close_session(&session_id);
                     if let Some(store) = resume_store.as_ref() {
@@ -1582,9 +1757,7 @@ impl ProviderRegistry {
                     resume_ref = None;
                     let summary = summarize_gateway_history_for_native_switch(&request.messages);
                     if !summary.is_empty() {
-                        user_prompt = format!(
-                            "[AGY Gateway Route-Switch Summary]\n{summary}\n\n{user_prompt}"
-                        );
+                        user_prompt = format!("[AGY Gateway Route-Switch Summary]\n{summary}\n\n{user_prompt}");
                     }
                     eprintln!(
                         "warning: [agy] route_switch session={} run={} direction=on_to_off: opened new CLI conversation with bounded gateway summary ({} chars)",
@@ -1647,10 +1820,13 @@ impl ProviderRegistry {
                 if !switched_from_gateway {
                     let continues = transition.is_none()
                         && (resume_ref.is_some() || agy.session_conversation_id(&session_id).is_some());
-                    let (_, unseen) = unseen_history(&request.messages, handed_over, continues, &entry.kind, context_window);
+                    let (_, unseen) =
+                        unseen_history(&request.messages, handed_over, continues, &entry.kind, context_window);
                     if !unseen.is_empty() {
                         user_prompt = with_unseen_history(user_prompt, &unseen);
-                        if transition.is_none() { note_context_rebuilt(&dispatcher, &session_id, &run_id_ev, continues); }
+                        if transition.is_none() {
+                            note_context_rebuilt(&dispatcher, &session_id, &run_id_ev, continues);
+                        }
                     }
                 }
                 if let Some(ref persisted) = resume_ref.as_ref().filter(|_| transition.is_none()) {
@@ -1672,15 +1848,12 @@ impl ProviderRegistry {
                     }
                 }
 
-
                 let mut agy_resident = false;
                 if let Some(store) = resume_store.as_ref() {
                     if let Ok(serialized) = store.read_with(|c| {
-                        Ok(c.query_row(
-                            "SELECT features_json FROM session WHERE id=?1",
-                            [&session_id],
-                            |r| r.get::<_, String>(0),
-                        )?)
+                        Ok(c.query_row("SELECT features_json FROM session WHERE id=?1", [&session_id], |r| {
+                            r.get::<_, String>(0)
+                        })?)
                     }) {
                         if let Ok(features) = serde_json::from_str::<HarnessFeatures>(&serialized) {
                             agy_resident = features.agy_resident;
@@ -1710,10 +1883,7 @@ impl ProviderRegistry {
                         ws_root.to_string_lossy().into_owned(),
                         request.system_layers,
                         &user_prompt,
-                        harness_providers::AgyTurnOptions {
-                            mcp_env: Some(mcp_env),
-                            resident: agy_resident,
-                        },
+                        harness_providers::AgyTurnOptions { mcp_env: Some(mcp_env), resident: agy_resident },
                         cancel,
                     )
                     .await?;
@@ -1734,7 +1904,7 @@ impl ProviderRegistry {
                     checkpoint_sink,
                     persisted_ref: None,
                     warned_divergence: false,
-                    checkpoints_committed:true,
+                    checkpoints_committed: true,
                     pending_context_ack: transition.as_ref().map(|(seq, _)| *seq),
                 });
                 let wrapped: ModelStream = Box::pin(LiveBridgeStream {
@@ -1774,11 +1944,16 @@ impl ProviderRegistry {
             let pending_team = if team_root || team_child {
                 if let Some(store) = resume_store.as_ref() {
                     // This may be the only API send after a handoff. Do not leave item 9 behind.
-                    let offer = store.read_with(|db| harness_store::team::offer_window(db, &session_id))
+                    let offer = store
+                        .read_with(|db| harness_store::team::offer_window(db, &session_id))
                         .map_err(team_delivery_error)?;
                     append_team_offer(&mut request, offer)
-                } else { None }
-            } else { None };
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             keeper.parents.lock().expect("cache parents").insert(
                 session_id.clone(),
                 crate::cache_keepalive::ParentTurnSnapshot {
@@ -1797,14 +1972,14 @@ impl ProviderRegistry {
             );
             // Only the actual primary native API step can see the current confirmed rule.
             // The parent fork snapshot above, bridge transcripts and shadow consults do not.
-            let constraint = match resume_store.as_ref().filter(|_| {
-                !api_child && session_constraint::compatible_route(&entry.kind)
-            }) {
-                Some(store) => session_constraint::load(store, &session_id, None).map_err(|_| {
-                    ProviderError::Protocol { message: "Could not load confirmed session constraint".into() }
-                })?,
-                None => None,
-            };
+            let constraint =
+                match resume_store.as_ref().filter(|_| !api_child && session_constraint::compatible_route(&entry.kind))
+                {
+                    Some(store) => session_constraint::load(store, &session_id, None).map_err(|_| {
+                        ProviderError::Protocol { message: "Could not load confirmed session constraint".into() }
+                    })?,
+                    None => None,
+                };
             let mut cache_identity = cache_identity;
             let has_constraint = constraint.is_some();
             if let Some(constraint) = constraint {
@@ -1813,13 +1988,13 @@ impl ProviderRegistry {
             }
             request.model_id = expanded_model;
             let mut wire = match (entry.kind.as_str(), stable_prefix) {
-                ("responses", Some(prefix)) => provider.prepare_with_stable_developer_prefix(request, &cap_table, &prefix)?,
+                ("responses", Some(prefix)) => {
+                    provider.prepare_with_stable_developer_prefix(request, &cap_table, &prefix)?
+                }
                 _ => provider.prepare_with_capability_table(request, &cap_table)?,
             };
             let sent_prompt = wire_system_prompt(&wire.payload);
-            crate::cache_keepalive::set_wire_ttl(
-                &entry.kind, &mut wire.payload, keeper_policy.ttl_secs,
-            );
+            crate::cache_keepalive::set_wire_ttl(&entry.kind, &mut wire.payload, keeper_policy.ttl_secs);
             if wire.payload.get("max_output_tokens").is_some() {
                 wire.payload["store"] = json!(false);
             }
@@ -1840,7 +2015,9 @@ impl ProviderRegistry {
                 let id = entry.id.clone();
                 tokio::task::spawn_blocking(move || catalog.fingerprint(&id)).await.unwrap_or_default()
             };
-            if let Some(dispatch) = &dispatch { dispatch.begin()?; }
+            if let Some(dispatch) = &dispatch {
+                dispatch.begin()?;
+            }
             let retry_observer = make_retry_observer(
                 dispatcher.clone(),
                 session_id.clone(),
@@ -1849,10 +2026,8 @@ impl ProviderRegistry {
                 entry.id.clone(),
                 cache_identity["model_id"].as_str().unwrap_or("").to_owned(),
             );
-            let std_start = harness_providers::stream::with_retry_observer(
-                retry_observer,
-                provider.start(wire, cancel),
-            );
+            let std_start =
+                harness_providers::stream::with_retry_observer(retry_observer, provider.start(wire, cancel));
             let started = match keeper_http.filter(|_| !persistent) {
                 Some(client) => {
                     let ctx = harness_providers::keeper_http::NativeStreamContext {
@@ -1881,8 +2056,9 @@ impl ProviderRegistry {
                 }
             };
             if let (Some(store), Some(prompt)) = (resume_store.as_ref(), sent_prompt.as_deref()) {
-                record_wire_system_prompt(store, &dispatcher, &session_id, &run_id_ev, &step_id, prompt)
-                    .map_err(|e| ProviderError::Protocol { message: format!("system prompt was sent but not saved: {e}") })?;
+                record_wire_system_prompt(store, &dispatcher, &session_id, &run_id_ev, &step_id, prompt).map_err(
+                    |e| ProviderError::Protocol { message: format!("system prompt was sent but not saved: {e}") },
+                )?;
             }
             if let Some(exact_wire) = exact_wire {
                 keeper.remember_native(session_id.clone(), cache_registration, exact_wire);
@@ -1892,9 +2068,11 @@ impl ProviderRegistry {
             if let Some((through, note)) = pending_team {
                 input_control.record_sent_team_note(note);
                 let sid = session_id.clone();
-                if let Err(error) = resume_store.as_ref().expect("team delivery store").write_with(move |tx, _| {
-                    harness_store::team::advance(tx, &sid, through)
-                }) {
+                if let Err(error) = resume_store
+                    .as_ref()
+                    .expect("team delivery store")
+                    .write_with(move |tx, _| harness_store::team::advance(tx, &sid, through))
+                {
                     // The sent response is still valid. Keep it, as on the SDK path.
                     eprintln!("Ultra team delivery cursor was not saved: {error}");
                 }
@@ -1917,14 +2095,14 @@ impl ProviderRegistry {
                 provider_id: cache_identity["provider_id"].as_str().unwrap_or("").into(),
                 model_id: cache_identity["model_id"].as_str().unwrap_or("").into(),
                 context_window: cache_identity["context_window"].as_u64(),
-                    context_window_source: cache_identity["context_window_source"].as_str().map(str::to_owned),
-                    physical_window: cache_identity["physical_window"].as_u64(),
-                    clamped: cache_identity["clamped"].as_bool().unwrap_or(false),
+                context_window_source: cache_identity["context_window_source"].as_str().map(str::to_owned),
+                physical_window: cache_identity["physical_window"].as_u64(),
+                clamped: cache_identity["clamped"].as_bool().unwrap_or(false),
                 run_id: run_id_ev.clone(),
                 has_context_snapshot: false,
                 hot_durable: true,
-                    part_failure: None,
-                    pending_event: None,
+                part_failure: None,
+                pending_event: None,
                 stream_open: Arc::new(AtomicBool::new(true)),
             });
             Ok(with_request_backend(wrapped, cache_identity))
@@ -1936,7 +2114,10 @@ fn team_delivery_error(error: harness_store::StoreError) -> ProviderError {
     ProviderError::Protocol { message: format!("Ultra team delivery: {error}") }
 }
 
-pub(super) fn append_team_offer(request: &mut PreparedRequest, offer: Option<harness_store::team::TeamOffer>) -> Option<(i64, Message)> {
+pub(super) fn append_team_offer(
+    request: &mut PreparedRequest,
+    offer: Option<harness_store::team::TeamOffer>,
+) -> Option<(i64, Message)> {
     let offer = offer?;
     let note = Message {
         id: harness_types::MessageId::new(format!("team-{}-{}", request.session_id.as_str(), offer.through)),
@@ -1944,8 +2125,12 @@ pub(super) fn append_team_offer(request: &mut PreparedRequest, offer: Option<har
         role: Role::User,
         blocks: vec![Block::HarnessNote { source: "team".into(), text: offer.text }],
         source: Provenance::CoreSynthetic,
-        extracted_notes: vec![], skeletal_summary: String::new(), canonical_bytes_ref: None,
-        is_pinned: false, complete: true, native_items: vec![],
+        extracted_notes: vec![],
+        skeletal_summary: String::new(),
+        canonical_bytes_ref: None,
+        is_pinned: false,
+        complete: true,
+        native_items: vec![],
     };
     request.messages.push(note.clone());
     Some((offer.through, note))
@@ -1958,10 +2143,7 @@ fn with_request_backend(stream: ModelStream, identity: Value) -> ModelStream {
         kind: "request_backend".into(),
         payload: identity,
     };
-    Box::pin(
-        futures_util::stream::once(async move { Ok(ModelEvent::NativeItemCaptured { item }) })
-            .chain(stream),
-    )
+    Box::pin(futures_util::stream::once(async move { Ok(ModelEvent::NativeItemCaptured { item }) }).chain(stream))
 }
 
 fn native_user_prompt(
@@ -1973,31 +2155,42 @@ fn native_user_prompt(
 }
 
 fn native_user_text(messages: &[Message]) -> String {
-    let Some(last) = messages.iter().rposition(|m| {
-        m.role == Role::User
-            || (m.role == Role::System && message_text(m).starts_with("[ANTI-SLUMP:"))
-    }) else {
+    let Some(last) = messages
+        .iter()
+        .rposition(|m| m.role == Role::User || (m.role == Role::System && message_text(m).starts_with("[ANTI-SLUMP:")))
+    else {
         return String::new();
     };
     let mut first = last;
     while first > 0 && messages[first - 1].role == Role::User {
         first -= 1;
     }
-    messages[first..=last]
-        .iter()
-        .map(message_text)
-        .collect::<Vec<_>>()
-        .join("\n")
+    messages[first..=last].iter().map(message_text).collect::<Vec<_>>().join("\n")
 }
 
 pub(super) fn message_text(m: &Message) -> String {
-    m.blocks.iter().filter_map(|b| match b {
-        Block::Text { text } => Some(text.clone()),
-        Block::SystemSquash { summary, .. } => Some(summary.clone()),
-        Block::PrefetchedContext { slices } => Some(slices.iter().map(|s|format!("<prefetched_slice path=\"{}\" lines=\"{}-{}\" rev=\"{}\">\n{}\n</prefetched_slice>",s.path,s.start_line,s.end_line,s.rev_short,s.verbatim_lines)).collect::<Vec<_>>().join("\n")),
-        Block::HarnessNote { source, text } => Some(harness_types::format_harness_note(source, text)),
-        _ => None,
-    }).collect::<Vec<_>>().join("\n")
+    m.blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::Text { text } => Some(text.clone()),
+            Block::SystemSquash { summary, .. } => Some(summary.clone()),
+            Block::PrefetchedContext { slices } => Some(
+                slices
+                    .iter()
+                    .map(|s| {
+                        format!(
+                            "<prefetched_slice path=\"{}\" lines=\"{}-{}\" rev=\"{}\">\n{}\n</prefetched_slice>",
+                            s.path, s.start_line, s.end_line, s.rev_short, s.verbatim_lines
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            Block::HarnessNote { source, text } => Some(harness_types::format_harness_note(source, text)),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// 本回合用户消息的起点 / Where the current group of user messages starts.
@@ -2115,11 +2308,7 @@ fn tool_line(block: &Block) -> Option<String> {
     }
 }
 
-fn load_agy_last_route(
-    store: Option<&Store>,
-    session_id: &str,
-    messages: &[Message],
-) -> Option<&'static str> {
+fn load_agy_last_route(store: Option<&Store>, session_id: &str, messages: &[Message]) -> Option<&'static str> {
     if let Some(s) = store {
         let key = format!("agy_route:{session_id}");
         if let Ok(Some(val)) = s.read_with(move |c| {
@@ -2138,23 +2327,19 @@ fn load_agy_last_route(
             }
         }
     }
-    messages
-        .iter()
-        .rev()
-        .find(|m| m.role == Role::Assistant)
-        .and_then(|m| {
-            if m.native_items.iter().any(|i| {
-                i.backend == harness_providers::gemini_native::GEMINI_NATIVE_BACKEND
-                    || (i.kind == "request_backend"
-                        && i.payload.get("route").and_then(Value::as_str) == Some("agy_gateway"))
-            }) {
-                Some("agy_gateway")
-            } else if matches!(&m.source, Provenance::Model { provider_id, .. } if provider_id.as_str() == "agy") {
-                Some("agy_native")
-            } else {
-                None
-            }
-        })
+    messages.iter().rev().find(|m| m.role == Role::Assistant).and_then(|m| {
+        if m.native_items.iter().any(|i| {
+            i.backend == harness_providers::gemini_native::GEMINI_NATIVE_BACKEND
+                || (i.kind == "request_backend"
+                    && i.payload.get("route").and_then(Value::as_str) == Some("agy_gateway"))
+        }) {
+            Some("agy_gateway")
+        } else if matches!(&m.source, Provenance::Model { provider_id, .. } if provider_id.as_str() == "agy") {
+            Some("agy_native")
+        } else {
+            None
+        }
+    })
 }
 
 fn persist_agy_last_route(store: Option<&Store>, session_id: &str, route: &str) {
@@ -2184,10 +2369,10 @@ fn clip_summary_snippet(s: &str, max_chars: usize) -> String {
 }
 
 fn summarize_gateway_history_for_native_switch(messages: &[Message]) -> String {
-    let cutoff = match messages.iter().rposition(|m| {
-        m.role == Role::User
-            || (m.role == Role::System && message_text(m).starts_with("[ANTI-SLUMP:"))
-    }) {
+    let cutoff = match messages
+        .iter()
+        .rposition(|m| m.role == Role::User || (m.role == Role::System && message_text(m).starts_with("[ANTI-SLUMP:")))
+    {
         Some(mut first) => {
             while first > 0 && messages[first - 1].role == Role::User {
                 first -= 1;
@@ -2238,10 +2423,22 @@ mod wire_prompt_tests {
 
     #[test]
     fn makefun_wire_prompt_reads_native_api_system_fields() {
-        assert_eq!(wire_system_prompt(&json!({"messages":[{"role":"system","content":"primary"},{"role":"user","content":"not system"}]})).as_deref(), Some("primary"));
-        assert_eq!(wire_system_prompt(&json!({"system":[{"type":"text","text":"a"},{"type":"text","text":"b"}]})).as_deref(), Some("a\n\nb"));
+        assert_eq!(
+            wire_system_prompt(
+                &json!({"messages":[{"role":"system","content":"primary"},{"role":"user","content":"not system"}]})
+            )
+            .as_deref(),
+            Some("primary")
+        );
+        assert_eq!(
+            wire_system_prompt(&json!({"system":[{"type":"text","text":"a"},{"type":"text","text":"b"}]})).as_deref(),
+            Some("a\n\nb")
+        );
         assert_eq!(wire_system_prompt(&json!({"input":[{"role":"developer","content":[{"type":"input_text","text":"standing"}]}],"instructions":"run specific"})).as_deref(), Some("standing\n\nrun specific"));
-        assert_eq!(wire_system_prompt(&json!({"systemInstruction":{"parts":[{"text":"Gemini rules"}]}})).as_deref(), Some("Gemini rules"));
+        assert_eq!(
+            wire_system_prompt(&json!({"systemInstruction":{"parts":[{"text":"Gemini rules"}]}})).as_deref(),
+            Some("Gemini rules")
+        );
         assert_eq!(wire_system_prompt(&json!({"messages":[{"role":"user","content":"hi"}]})), None);
     }
 }

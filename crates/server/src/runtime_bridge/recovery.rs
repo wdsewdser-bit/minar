@@ -25,10 +25,12 @@ pub(super) const SESSION_OPEN_PERMISSIONS_SQL: &str = "WITH terminal AS MATERIAL
 ) SELECT e.stream_id, json_extract(e.payload_json,'$.permission_id'), e.event_id FROM event e
     WHERE e.stream_id=?1 AND e.type='permission.requested' AND json_extract(e.payload_json,'$.background_child_id') IS NULL
       AND (json_extract(e.payload_json,'$.permission_id') IS NULL OR json_extract(e.payload_json,'$.permission_id') NOT IN (SELECT id FROM terminal WHERE id IS NOT NULL))";
-const ALL_OPEN_RUNS_SQL: &str = "SELECT stream_id,run_id FROM event e WHERE type='run.started' AND run_id IS NOT NULL AND ?1 IS NULL
+const ALL_OPEN_RUNS_SQL: &str =
+    "SELECT stream_id,run_id FROM event e WHERE type='run.started' AND run_id IS NOT NULL AND ?1 IS NULL
     AND NOT EXISTS (SELECT 1 FROM event r WHERE r.stream_id=e.stream_id AND r.type='run.finished' AND r.run_id=e.run_id)
     UNION SELECT session_id,id FROM run WHERE state IN ('starting','running','gated','stopping')";
-pub(super) const SESSION_OPEN_RUNS_SQL: &str = "SELECT stream_id,run_id FROM event e WHERE stream_id=?1 AND type='run.started' AND run_id IS NOT NULL
+pub(super) const SESSION_OPEN_RUNS_SQL: &str =
+    "SELECT stream_id,run_id FROM event e WHERE stream_id=?1 AND type='run.started' AND run_id IS NOT NULL
     AND NOT EXISTS (SELECT 1 FROM event r WHERE r.stream_id=e.stream_id AND r.type='run.finished' AND r.run_id=e.run_id)
     UNION SELECT session_id,id FROM run WHERE state IN ('starting','running','gated','stopping') AND session_id=?1";
 pub(super) const ALL_OPEN_INPUTS_SQL: &str = "WITH terminal AS MATERIALIZED (
@@ -66,10 +68,11 @@ impl RuntimeService {
     pub(super) fn resume_cache_keepers(&self) -> Result<()> {
         // A hot adopter can already own live sessions. Their restored
         // actors, not idle timers, own the provider baseline.
-        let attached: std::collections::HashSet<_> = self.hot_sessions()
-            .into_iter().map(|(sid, _, _)| sid).collect();
+        let attached: std::collections::HashSet<_> = self.hot_sessions().into_iter().map(|(sid, _, _)| sid).collect();
         for (sid, parent) in self.registry.durable_keeper_ids()? {
-            if attached.contains(&sid) { continue; }
+            if attached.contains(&sid) {
+                continue;
+            }
             if let Some(parent) = parent {
                 self.registry.resume_child_keeper(&sid, parent);
             } else if let Err(error) = self.ensure_session(&sid) {
@@ -89,8 +92,8 @@ impl RuntimeService {
     pub(super) fn pending_inputs(&self, session: Option<&str>) -> Result<Vec<(String, String)>> {
         Ok(self.store.read_with(|db| {
             let mut q = db.prepare(PENDING_INPUTS_SQL)?;
-            let rows = q.query_map([session], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;
-            Ok(rows.collect::<std::result::Result<Vec<_>,_>>()?)
+            let rows = q.query_map([session], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
         })?)
     }
 
@@ -111,17 +114,32 @@ impl RuntimeService {
                 let hash = body["content_ref"]["blake3"].as_str().ok_or_else(Error::invalid)?;
                 let bytes = self.store.get_blob(hash)?.ok_or_else(Error::not_found)?;
                 let blocks: Vec<Block> = serde_json::from_slice(&bytes)?;
-                let mut request = TurnRequest::new(crate::attachments::plain_text(&blocks)).with_input_id(id).with_content(blocks);
-                request.accepted_message_id = Some(harness_types::MessageId::new(body["message_id"].as_str().ok_or_else(Error::invalid)?));
+                let mut request =
+                    TurnRequest::new(crate::attachments::plain_text(&blocks)).with_input_id(id).with_content(blocks);
+                request.accepted_message_id =
+                    Some(harness_types::MessageId::new(body["message_id"].as_str().ok_or_else(Error::invalid)?));
                 request.override_selector = serde_json::from_value(body["override_selector"].clone())?;
                 let device = DeviceId::new(body["device_id"].as_str().ok_or_else(Error::invalid)?);
                 let handle = self.ensure_session(&sid)?;
-                self.schedule_accepted_input(&sid, handle, request, harness_runtime::InputPolicy::NextTurn,
-                    device, body["skip_prefetch"].as_bool() == Some(true))
+                self.schedule_accepted_input(
+                    &sid,
+                    handle,
+                    request,
+                    harness_runtime::InputPolicy::NextTurn,
+                    device,
+                    body["skip_prefetch"].as_bool() == Some(true),
+                )
             };
             if let Err(error) = restore() {
-                append_observed_event(&self.dispatcher, &sid, "input.cancelled", None,
-                    json!({"input_id":id,"reason":format!("restart admission: {error}")}), None, auth::now_ms());
+                append_observed_event(
+                    &self.dispatcher,
+                    &sid,
+                    "input.cancelled",
+                    None,
+                    json!({"input_id":id,"reason":format!("restart admission: {error}")}),
+                    None,
+                    auth::now_ms(),
+                );
             }
         }
     }
@@ -186,8 +204,10 @@ impl RuntimeService {
             }
         }
         for entry in self.permissions.entries.lock().expect("permissions").values_mut() {
-            if memory_session.as_ref().is_none_or(|sid| sid == &entry.session_id) && entry.resolved_decision.is_none()
-                && (memory_session.is_none() || entry.background_child.is_none()) {
+            if memory_session.as_ref().is_none_or(|sid| sid == &entry.session_id)
+                && entry.resolved_decision.is_none()
+                && (memory_session.is_none() || entry.background_child.is_none())
+            {
                 entry.resolved_decision = Some(PermissionDecisionKind::Reject);
                 entry.waiter.take();
             }

@@ -15,22 +15,13 @@ fn png_read_uses_typed_result_and_workspace_boundary() {
     std::fs::write(root.join("picture.png"), &png).unwrap();
     std::fs::write(root.join("fake.png"), br#"{"blob":{"blake3":"fake"}}"#).unwrap();
     let mut gateway = ToolGateway::new(&root, store.clone(), HarnessFeatures::ultra_saver());
-    let (value, images) = gateway
-        .call_tool_with_images("read", json!({"path":"picture.png"}), None)
-        .unwrap();
+    let (value, images) = gateway.call_tool_with_images("read", json!({"path":"picture.png"}), None).unwrap();
     assert_eq!(images.len(), 1);
     assert_eq!((images[0].width, images[0].height), (10, 20));
-    assert_eq!(
-        store.get_blob(&images[0].blob.blake3).unwrap().unwrap(),
-        png
-    );
+    assert_eq!(store.get_blob(&images[0].blob.blake3).unwrap().unwrap(), png);
     assert!(!value.to_string().contains("base64"));
-    let (_, fake) = gateway
-        .call_tool_with_images("read", json!({"path":"fake.png"}), None)
-        .unwrap();
+    let (_, fake) = gateway.call_tool_with_images("read", json!({"path":"fake.png"}), None).unwrap();
     assert!(fake.is_empty());
     std::fs::write(d.path().join("outside.png"), &png).unwrap();
-    assert!(gateway
-        .call_tool_with_images("read", json!({"path":"../outside.png"}), None)
-        .is_err());
+    assert!(gateway.call_tool_with_images("read", json!({"path":"../outside.png"}), None).is_err());
 }

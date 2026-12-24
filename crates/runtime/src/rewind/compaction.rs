@@ -6,21 +6,27 @@ pub fn execute_store_rewind_squash(
     store: &Store,
     req: &StoreRewindSquashRequest,
 ) -> Result<StoreRewindSquashOutcome, RuntimeError> {
-    execute_store_rewind_squash_inner(store,req,None)
+    execute_store_rewind_squash_inner(store, req, None)
 }
 
 pub(crate) fn execute_store_rewind_squash_with_job_withdrawal(
-    store: &Store, req: &StoreRewindSquashRequest, cutoff: u64,
+    store: &Store,
+    req: &StoreRewindSquashRequest,
+    cutoff: u64,
 ) -> Result<StoreRewindSquashOutcome, RuntimeError> {
-    execute_store_rewind_squash_inner(store,req,Some(cutoff))
+    execute_store_rewind_squash_inner(store, req, Some(cutoff))
 }
 
 // Count only hunk bodies: the two file headers are not edits.
 fn squash_line_counts(diff: &str) -> (u32, u32) {
     let mut counts = (0, 0);
     for line in diff.lines().skip_while(|line| !line.starts_with("@@ ")) {
-        if line.starts_with('+') { counts.0 += 1; }
-        if line.starts_with('-') { counts.1 += 1; }
+        if line.starts_with('+') {
+            counts.0 += 1;
+        }
+        if line.starts_with('-') {
+            counts.1 += 1;
+        }
     }
     counts
 }
@@ -32,34 +38,38 @@ fn squash_counts_changed_lines_only() {
 }
 
 fn execute_store_rewind_squash_inner(
-    store: &Store, req: &StoreRewindSquashRequest, withdraw_after: Option<u64>,
+    store: &Store,
+    req: &StoreRewindSquashRequest,
+    withdraw_after: Option<u64>,
 ) -> Result<StoreRewindSquashOutcome, RuntimeError> {
     let mut input = req.squash_input.clone();
     if input.file_diffs.is_empty() {
         let (workspace,cut): (String,u64) = store.read_with(|c| Ok(c.query_row("SELECT workspace_id,COALESCE((SELECT file_change_cut FROM checkpoint WHERE id=?2 AND session_id=?1),0) FROM session WHERE id=?1",(req.session_id.as_str(),input.tx_start_checkpoint_id.as_ref().map(|c|c.as_str())),|r|Ok((r.get(0)?,r.get(1)?)))?))?;
-        for change in query_file_changes_after_cut(store,&WorkspaceId::new(workspace),&req.session_id,cut)?.into_iter().filter(|c|c.phase == "applied") {
-            let before=change.before_blob_hash.as_ref().map(|h|store.get_blob(h)).transpose()?.flatten().unwrap_or_default();
-            let after=change.after_blob_hash.as_ref().map(|h|store.get_blob(h)).transpose()?.flatten().unwrap_or_default();
-            let before=String::from_utf8_lossy(&before); let after=String::from_utf8_lossy(&after);
+        for change in query_file_changes_after_cut(store, &WorkspaceId::new(workspace), &req.session_id, cut)?
+            .into_iter()
+            .filter(|c| c.phase == "applied")
+        {
+            let before =
+                change.before_blob_hash.as_ref().map(|h| store.get_blob(h)).transpose()?.flatten().unwrap_or_default();
+            let after =
+                change.after_blob_hash.as_ref().map(|h| store.get_blob(h)).transpose()?.flatten().unwrap_or_default();
+            let before = String::from_utf8_lossy(&before);
+            let after = String::from_utf8_lossy(&after);
             let diff = harness_tools::files::build_unified_diff(&change.path_display, &before, &after);
             let (lines_added, lines_removed) = squash_line_counts(&diff);
             input.file_diffs.push(harness_context::SquashedFileDiff {
-                path: change.path_display, operation: change.operation,
-                pre_rev_short: change.before_blake3.unwrap_or_else(||"absent".into()).chars().take(12).collect(),
-                post_rev_short: change.after_blake3.unwrap_or_else(||"absent".into()).chars().take(12).collect(),
-                lines_added, lines_removed,
+                path: change.path_display,
+                operation: change.operation,
+                pre_rev_short: change.before_blake3.unwrap_or_else(|| "absent".into()).chars().take(12).collect(),
+                post_rev_short: change.after_blake3.unwrap_or_else(|| "absent".into()).chars().take(12).collect(),
+                lines_added,
+                lines_removed,
                 unified_diff_excerpt: diff.chars().take(2 * harness_context::SQUASH_EXCERPT_SIDE_CHARS).collect(),
             });
         }
     }
     let mut outcome = assemble_rewind_squash(&input);
-    let SquashOutcome::Executed {
-        ref summary,
-        ref mut rewound_messages,
-        ref system_squash_block,
-        ..
-    } = outcome
-    else {
+    let SquashOutcome::Executed { ref summary, ref mut rewound_messages, ref system_squash_block, .. } = outcome else {
         return Ok(StoreRewindSquashOutcome {
             outcome,
             sealed_checkpoint_id: None,
@@ -71,18 +81,13 @@ fn execute_store_rewind_squash_inner(
 
     let now_ms = now_unix_ms();
     let squashed_through_seq = match system_squash_block {
-        Block::SystemSquash {
-            squashed_through_seq,
-            ..
-        } => *squashed_through_seq,
+        Block::SystemSquash { squashed_through_seq, .. } => *squashed_through_seq,
         _ => req.squash_input.through_seq,
     };
 
     // Assign a collision-free unique MessageId to the synthetic SystemSquash message before persisting.
     let squash_msg_idx = rewound_messages.iter().position(|m| {
-        m.blocks.iter().any(
-            |b| matches!(b, Block::SystemSquash { summary: candidate, .. } if candidate == summary),
-        )
+        m.blocks.iter().any(|b| matches!(b, Block::SystemSquash { summary: candidate, .. } if candidate == summary))
     });
     if let Some(idx) = squash_msg_idx {
         rewound_messages[idx].id = MessageId(next_uid("msg-squash"));
@@ -94,8 +99,7 @@ fn execute_store_rewind_squash_inner(
     if req.rebuild_layer3 {
         working_state.epoch_no += 1;
         working_state.epoch_id = EpochId(format!("epoch-{}", working_state.epoch_no));
-        let mut working_engine =
-            TowerEngine::from_snapshot(ContextAssemblyConfig::default(), working_state);
+        let mut working_engine = TowerEngine::from_snapshot(ContextAssemblyConfig::default(), working_state);
         working_engine.rebuild_sealed_layer3(&req.features, rewound_messages);
         working_state = working_engine.state().clone();
         epoch_advanced = true;
@@ -113,9 +117,7 @@ fn execute_store_rewind_squash_inner(
         .iter()
         .map(|(_, seq)| *seq)
         .min()
-        .map_or(req.squash_input.from_seq, |min_s| {
-            min_s.min(req.squash_input.from_seq)
-        });
+        .map_or(req.squash_input.from_seq, |min_s| min_s.min(req.squash_input.from_seq));
     let effective_through_seq = squashed_through_seq.min(req.squash_input.through_seq);
     let dropped_window_ids: Vec<String> = dropped_window_msgs.into_iter().map(|(id, _)| id).collect();
 
@@ -135,10 +137,8 @@ fn execute_store_rewind_squash_inner(
         .iter()
         .map(|m| (serde_json::to_string(m).unwrap_or_default().len() as u64).div_ceil(4))
         .sum();
-    let tokens_after: u64 = rewound_messages
-        .iter()
-        .map(|m| (serde_json::to_string(m).unwrap_or_default().len() as u64).div_ceil(4))
-        .sum();
+    let tokens_after: u64 =
+        rewound_messages.iter().map(|m| (serde_json::to_string(m).unwrap_or_default().len() as u64).div_ceil(4)).sum();
     let tokens_saved = tokens_before.saturating_sub(tokens_after);
 
     let cp_id = CheckpointId(next_uid("ckpt-squash"));
@@ -379,7 +379,16 @@ pub fn execute_store_skeletal_handoff(
     reason: HandoffReason,
     file_change_cut: u64,
 ) -> Result<StoreHandoffOutcome, RuntimeError> {
-    execute_store_skeletal_handoff_with_trigger(store, session_id, tower_engine, features, window_messages, reason, file_change_cut, None)
+    execute_store_skeletal_handoff_with_trigger(
+        store,
+        session_id,
+        tower_engine,
+        features,
+        window_messages,
+        reason,
+        file_change_cut,
+        None,
+    )
 }
 
 /// Same as `execute_store_skeletal_handoff`, recording the trigger on `context.activated`.
@@ -393,7 +402,18 @@ pub fn execute_store_skeletal_handoff_with_trigger(
     file_change_cut: u64,
     trigger: Option<harness_types::HandoffTrigger>,
 ) -> Result<StoreHandoffOutcome, RuntimeError> {
-    execute_store_handoff_inner(store, session_id, tower_engine, features, window_messages, reason, file_change_cut, None, false, trigger)
+    execute_store_handoff_inner(
+        store,
+        session_id,
+        tower_engine,
+        features,
+        window_messages,
+        reason,
+        file_change_cut,
+        None,
+        false,
+        trigger,
+    )
 }
 
 pub(crate) fn execute_store_api_delegation_handoff(
@@ -406,7 +426,16 @@ pub(crate) fn execute_store_api_delegation_handoff(
     file_change_cut: u64,
 ) -> Result<StoreHandoffOutcome, RuntimeError> {
     execute_store_handoff_inner(
-        store, session_id, tower_engine, features, window_messages, reason, file_change_cut, None, true, None,
+        store,
+        session_id,
+        tower_engine,
+        features,
+        window_messages,
+        reason,
+        file_change_cut,
+        None,
+        true,
+        None,
     )
 }
 
@@ -452,7 +481,18 @@ pub fn execute_store_bridge_handoff(
     migration: NativeHandoffCommit,
 ) -> Result<StoreHandoffOutcome, RuntimeError> {
     let reason = if migration.forced { HandoffReason::ForceThreshold } else { HandoffReason::UrgeThreshold };
-    execute_store_handoff_inner(store, session_id, tower_engine, features, window_messages, reason, file_change_cut, Some(migration), false, None)
+    execute_store_handoff_inner(
+        store,
+        session_id,
+        tower_engine,
+        features,
+        window_messages,
+        reason,
+        file_change_cut,
+        Some(migration),
+        false,
+        None,
+    )
 }
 
 fn execute_store_handoff_inner(
@@ -693,11 +733,5 @@ fn execute_store_handoff_inner(
     // 事务已持久化成功后，再原子替换在线 TowerEngine 状态。
     *tower_engine = working_engine;
 
-    Ok(StoreHandoffOutcome {
-        handoff,
-        sealed_checkpoint_id: cp_id_ret,
-        sealed_checkpoint,
-        persisted_events,
-    })
+    Ok(StoreHandoffOutcome { handoff, sealed_checkpoint_id: cp_id_ret, sealed_checkpoint, persisted_events })
 }
-

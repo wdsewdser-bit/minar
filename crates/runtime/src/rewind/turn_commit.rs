@@ -2,10 +2,7 @@ use super::*;
 
 /// 在单写事务中提交回合产出的消息、内联笔记与封口检查点（供重启后事件重建）。
 /// Commit turn messages, extracted notes, and a sealed checkpoint in one single-write transaction.
-pub fn persist_turn_commit(
-    store: &Store,
-    req: &mut StoreTurnCommitRequest,
-) -> Result<TurnCommitOutcome, RuntimeError> {
+pub fn persist_turn_commit(store: &Store, req: &mut StoreTurnCommitRequest) -> Result<TurnCommitOutcome, RuntimeError> {
     persist_turn_commit_with_notifications(store, req, None, None)
 }
 
@@ -108,25 +105,22 @@ pub(crate) fn persist_input_dispatch(
 ) -> Result<(Vec<Message>, Vec<PersistentEvent>, u64, Vec<harness_types::NoteTag>), StoreError> {
     store.write_with(move |tx, tx_root_dir| {
         let now_ms = crate::actor::now_unix_ms_actor();
-        let mut next_seq: u64 = tx.query_row("SELECT last_seq FROM stream WHERE id=?1", [sid.as_str()], |r| r.get(0))?;
+        let mut next_seq: u64 =
+            tx.query_row("SELECT last_seq FROM stream WHERE id=?1", [sid.as_str()], |r| r.get(0))?;
         let mut max_gseq = 0;
         let mut events_out = Vec::new();
         let segment_ref = if phase == crate::input_dispatch::DispatchPhase::Claim {
             Some(insert_blob_in_tx!(tx, tx_root_dir, &serde_json::to_vec(&messages)?, "application/json", now_ms)?)
-        } else { None };
+        } else {
+            None
+        };
         if phase == crate::input_dispatch::DispatchPhase::Commit {
             // Remap tentative message seqs -> SQLite-assigned stream seqs inside message extracted_notes & notes,
             // never hijacking seqs that already exist in persisted session events or messages.
             let mut seq_remap: BTreeMap<u64, u64> = BTreeMap::new();
             let mut existing_seqs: BTreeSet<u64> = BTreeSet::new();
-            if !extracted_notes.is_empty()
-                || messages.iter().any(|m| !m.extracted_notes.is_empty())
-            {
-                existing_seqs.extend(harness_store::part_compaction::session_seqs(
-                    tx,
-                    sid.as_str(),
-                    u64::MAX,
-                )?);
+            if !extracted_notes.is_empty() || messages.iter().any(|m| !m.extracted_notes.is_empty()) {
+                existing_seqs.extend(harness_store::part_compaction::session_seqs(tx, sid.as_str(), u64::MAX)?);
                 let mut q = tx.prepare("SELECT finalized_seq FROM message WHERE session_id = ?1")?;
                 let rows = q.query_map([sid.as_str()], |r| r.get::<_, i64>(0))?;
                 for seq in rows {
@@ -218,21 +212,36 @@ pub(crate) fn persist_input_dispatch(
         for (input_id, message_id) in records {
             let event = match &phase {
                 crate::input_dispatch::DispatchPhase::Claim => PersistentEvent::InputDispatching {
-                    input_id, run_id: run_id.clone(), message_id, step_id: step_id.clone(),
+                    input_id,
+                    run_id: run_id.clone(),
+                    message_id,
+                    step_id: step_id.clone(),
                     segment_ref: segment_ref.clone().expect("claim has segment"),
                 },
                 crate::input_dispatch::DispatchPhase::Commit => PersistentEvent::InputDelivered {
-                    input_id, run_id: run_id.clone(), effective_at: harness_types::events::EffectiveAt::NextStep,
-                    message_id: Some(message_id), step_id: Some(step_id.clone()), backend_ack_ref: None,
+                    input_id,
+                    run_id: run_id.clone(),
+                    effective_at: harness_types::events::EffectiveAt::NextStep,
+                    message_id: Some(message_id),
+                    step_id: Some(step_id.clone()),
+                    backend_ack_ref: None,
                 },
-                crate::input_dispatch::DispatchPhase::Uncertain => PersistentEvent::InputUncertain {
-                    input_id, run_id: run_id.clone(), step_id: step_id.clone(),
-                },
+                crate::input_dispatch::DispatchPhase::Uncertain => {
+                    PersistentEvent::InputUncertain { input_id, run_id: run_id.clone(), step_id: step_id.clone() }
+                }
             };
             next_seq += 1;
             let ev_id = next_uid("ev-input");
-            append_persistent_event_in_tx!(tx, sid.as_str(), next_seq, ev_id.as_str(), now_ms,
-                None::<&str>, Some(run_id.as_str()), event)?;
+            append_persistent_event_in_tx!(
+                tx,
+                sid.as_str(),
+                next_seq,
+                ev_id.as_str(),
+                now_ms,
+                None::<&str>,
+                Some(run_id.as_str()),
+                event
+            )?;
             events_out.push((next_seq, event));
         }
         tx.execute("UPDATE stream SET last_seq=?2 WHERE id=?1", (sid.as_str(), next_seq))?;
@@ -645,12 +654,7 @@ pub(crate) fn persist_turn_commit_with_notifications(
 
     req.messages = updated_messages;
     req.extracted_notes = updated_notes;
-    Ok(TurnCommitOutcome {
-        job_wakes_resumed,
-        final_seq,
-        checkpoint: sealed_cp,
-        persisted_events,
-    })
+    Ok(TurnCommitOutcome { job_wakes_resumed, final_seq, checkpoint: sealed_cp, persisted_events })
 }
 
 #[test]
@@ -669,40 +673,67 @@ fn a_finished_job_claims_its_files_without_reading_the_whole_change_log() {
         Ok(())
     }).unwrap();
     let write = |job: &str, path: &str| {
-        store.record_file_change_with_origin(harness_store::RecordFileChangeRequest {
-            change_id: ChangeId::new(path), workspace_id: WorkspaceId::new("w"), session_id: SessionId::new("s"),
-            call_id: None, source_checkpoint_id: None, path_display: path.into(), path_key: path.into(),
-            operation: "create".into(), before_bytes: None, after_bytes: Some(b"x".to_vec()), unified_diff: String::new(),
-            phase: "applied".into(), event_id: harness_types::EventId::new(format!("ev-{path}")), at_ms: 1,
-        }, Some((harness_types::JobId::new(job), RunId::new("origin")))).unwrap();
+        store
+            .record_file_change_with_origin(
+                harness_store::RecordFileChangeRequest {
+                    change_id: ChangeId::new(path),
+                    workspace_id: WorkspaceId::new("w"),
+                    session_id: SessionId::new("s"),
+                    call_id: None,
+                    source_checkpoint_id: None,
+                    path_display: path.into(),
+                    path_key: path.into(),
+                    operation: "create".into(),
+                    before_bytes: None,
+                    after_bytes: Some(b"x".to_vec()),
+                    unified_diff: String::new(),
+                    phase: "applied".into(),
+                    event_id: harness_types::EventId::new(format!("ev-{path}")),
+                    at_ms: 1,
+                },
+                Some((harness_types::JobId::new(job), RunId::new("origin"))),
+            )
+            .unwrap();
     };
     write("no-origin", "before.txt");
-    store.write_with(|tx, _| {
-        tx.execute_batch("UPDATE stream SET last_seq=last_seq+1 WHERE id='s';
+    store
+        .write_with(|tx, _| {
+            tx.execute_batch(
+                "UPDATE stream SET last_seq=last_seq+1 WHERE id='s';
             INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json)
-                SELECT 'started','s',last_seq,'run.started',1,1,'origin','{}' FROM stream WHERE id='s';")?;
-        Ok(())
-    }).unwrap();
+                SELECT 'started','s',last_seq,'run.started',1,1,'origin','{}' FROM stream WHERE id='s';",
+            )?;
+            Ok(())
+        })
+        .unwrap();
     write("known", "own.txt");
     write("no-origin", "after.txt");
 
-    let plan: String = store.read_with(|c| {
-        let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {ATTRIBUTE_JOB_CHANGES}"))?;
-        let rows = q.query_map(("known", "s", 1), |r| r.get::<_, String>(3))?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?.join("\n"))
-    }).unwrap();
+    let plan: String = store
+        .read_with(|c| {
+            let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {ATTRIBUTE_JOB_CHANGES}"))?;
+            let rows = q.query_map(("known", "s", 1), |r| r.get::<_, String>(3))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?.join("\n"))
+        })
+        .unwrap();
     assert!(plan.contains("part_ref_file_prepared") && !plan.contains("SCAN"), "{plan}");
 
-    store.write_with(|tx, _| {
-        tx.execute(ATTRIBUTE_JOB_CHANGES, ("known", "s", 100))?;
-        tx.execute(ATTRIBUTE_JOB_CHANGES, ("no-origin", "s", 200))?;
-        Ok(())
-    }).unwrap();
-    let claimed: Vec<(String, Option<i64>)> = store.read_with(|c| {
-        let mut q = c.prepare("SELECT path_key,attributed_gseq FROM file_change ORDER BY prepared_gseq")?;
-        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
-    }).unwrap();
-    assert_eq!(claimed, [("before.txt".into(), Some(200)), ("own.txt".into(), Some(100)), ("after.txt".into(), Some(200))]);
+    store
+        .write_with(|tx, _| {
+            tx.execute(ATTRIBUTE_JOB_CHANGES, ("known", "s", 100))?;
+            tx.execute(ATTRIBUTE_JOB_CHANGES, ("no-origin", "s", 200))?;
+            Ok(())
+        })
+        .unwrap();
+    let claimed: Vec<(String, Option<i64>)> = store
+        .read_with(|c| {
+            let mut q = c.prepare("SELECT path_key,attributed_gseq FROM file_change ORDER BY prepared_gseq")?;
+            let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .unwrap();
+    assert_eq!(
+        claimed,
+        [("before.txt".into(), Some(200)), ("own.txt".into(), Some(100)), ("after.txt".into(), Some(200))]
+    );
 }
-

@@ -10,7 +10,9 @@ use serde_json::{json, Value};
 fn scoped_state(mut state: Value, manage: bool) -> Value {
     if !manage {
         for key in state["keys"].as_array_mut().into_iter().flatten() {
-            if let Some(key) = key.as_object_mut() { key.remove("suffix"); }
+            if let Some(key) = key.as_object_mut() {
+                key.remove("suffix");
+            }
         }
         state["saved_keys"] = json!([]);
         state["environment_keys"] = json!([]);

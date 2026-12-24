@@ -73,7 +73,10 @@ pub(super) fn apply_epoch_into_tower_state(epoch_id: EpochId, tower_state: &mut 
     tower_state.epoch_id = epoch_id;
 }
 
-pub(super) fn apply_spec_into_tower_state(spec: ContextSpecPayload, tower_state: &mut TowerStateSnapshot) -> Vec<Message> {
+pub(super) fn apply_spec_into_tower_state(
+    spec: ContextSpecPayload,
+    tower_state: &mut TowerStateSnapshot,
+) -> Vec<Message> {
     apply_epoch_into_tower_state(spec.epoch_id, tower_state);
     tower_state.epoch_no = spec.epoch_no;
     tower_state.sealed_layer3_text = spec.sealed_layer3_text;
@@ -116,16 +119,12 @@ pub fn reconstruct_session_context_up_to(
     };
     let (cp_meta_map, mut last_seq, events) = store.read_with(|conn| {
         let snapshot = conn.unchecked_transaction()?;
-        let mut stmt = snapshot.prepare(
-            "SELECT id, has_applied_writes, epoch_no FROM checkpoint WHERE session_id = ?1",
-        )?;
+        let mut stmt =
+            snapshot.prepare("SELECT id, has_applied_writes, epoch_no FROM checkpoint WHERE session_id = ?1")?;
         let mut rows = stmt.query([session_id.as_str()])?;
         let mut meta = BTreeMap::<String, (bool, u64)>::new();
         while let Some(row) = rows.next()? {
-            meta.insert(
-                row.get(0)?,
-                (row.get::<_, i64>(1)? != 0, row.get::<_, i64>(2)?.max(0) as u64),
-            );
+            meta.insert(row.get(0)?, (row.get::<_, i64>(1)? != 0, row.get::<_, i64>(2)?.max(0) as u64));
         }
         let (last_seq, events) =
             harness_store::queries::list_context_events_up_to(&snapshot, session_id.as_str(), bounds)?;
@@ -160,14 +159,12 @@ pub fn reconstruct_session_context_up_to(
                 }
             }
         } else if rec.event_type == "context.activated" {
-            if let Ok(PersistentEvent::ContextActivated {
-                reason,
-                context_spec_ref,
-                ..
-            }) = serde_json::from_value::<PersistentEvent>(json!({
-                "type": rec.event_type,
-                "data": rec.payload_json,
-            })) {
+            if let Ok(PersistentEvent::ContextActivated { reason, context_spec_ref, .. }) =
+                serde_json::from_value::<PersistentEvent>(json!({
+                    "type": rec.event_type,
+                    "data": rec.payload_json,
+                }))
+            {
                 if matches!(
                     reason,
                     ContextActivationReason::SkeletalHandoff
@@ -237,14 +234,12 @@ pub fn reconstruct_session_context_up_to(
                         }
                     }
                 } else if rec.event_type == "context.activated" {
-                    if let Ok(PersistentEvent::ContextActivated {
-                        reason,
-                        context_spec_ref,
-                        ..
-                    }) = serde_json::from_value::<PersistentEvent>(json!({
-                        "type": rec.event_type,
-                        "data": rec.payload_json,
-                    })) {
+                    if let Ok(PersistentEvent::ContextActivated { reason, context_spec_ref, .. }) =
+                        serde_json::from_value::<PersistentEvent>(json!({
+                            "type": rec.event_type,
+                            "data": rec.payload_json,
+                        }))
+                    {
                         if let Some(bytes) = store.get_blob(&context_spec_ref.blake3)? {
                             if let Ok(prev_spec) = serde_json::from_slice::<ContextSpecPayload>(&bytes) {
                                 let resets = matches!(
@@ -305,11 +300,7 @@ pub fn reconstruct_session_context_up_to(
             PersistentEvent::RunFinished { .. } => {
                 completed_turns += 1;
             }
-            PersistentEvent::SessionChanged {
-                patch,
-                revision_reason,
-                ..
-            } => {
+            PersistentEvent::SessionChanged { patch, revision_reason, .. } => {
                 if revision_reason == "hot_file_upsert" {
                     if !before_baseline {
                         if let Some(hf_val) = patch.get("hot_file") {
@@ -320,14 +311,9 @@ pub fn reconstruct_session_context_up_to(
                         }
                     }
                 } else if revision_reason == "tx_start_marked" {
-                    if let Some(cp_id_str) =
-                        patch.get("tx_start_checkpoint_id").and_then(Value::as_str)
-                    {
+                    if let Some(cp_id_str) = patch.get("tx_start_checkpoint_id").and_then(Value::as_str) {
                         let target_cp = CheckpointId(cp_id_str.to_string());
-                        if let Some(cp) = checkpoints
-                            .iter_mut()
-                            .find(|c| c.checkpoint_id == target_cp)
-                        {
+                        if let Some(cp) = checkpoints.iter_mut().find(|c| c.checkpoint_id == target_cp) {
                             cp.is_tx_start = true;
                             tx_start_checkpoint = Some(cp.clone());
                         }
@@ -340,27 +326,18 @@ pub fn reconstruct_session_context_up_to(
                 tier2_compile_status,
                 ..
             } => {
-                pending_preflight_status = Some(if tier1_syntax_failed || (!tier1_syntax_passed && tier2_compile_status == PreflightCompileStatus::Passed) {
-                    PreflightCompileStatus::Failed
-                } else {
-                    tier2_compile_status
-                });
+                pending_preflight_status = Some(
+                    if tier1_syntax_failed
+                        || (!tier1_syntax_passed && tier2_compile_status == PreflightCompileStatus::Passed)
+                    {
+                        PreflightCompileStatus::Failed
+                    } else {
+                        tier2_compile_status
+                    },
+                );
             }
-            PersistentEvent::MessageFinalized {
-                message_id,
-                role,
-                content_ref,
-                complete,
-                ..
-            } => {
-                let msg = decode_message_from_blob(
-                    store,
-                    &message_id,
-                    role,
-                    rec.seq,
-                    &content_ref,
-                    complete,
-                )?;
+            PersistentEvent::MessageFinalized { message_id, role, content_ref, complete, .. } => {
+                let msg = decode_message_from_blob(store, &message_id, role, rec.seq, &content_ref, complete)?;
                 if let Some(existing) = window_messages.iter_mut().find(|m| m.id == msg.id) {
                     *existing = msg;
                 } else {
@@ -368,45 +345,18 @@ pub fn reconstruct_session_context_up_to(
                 }
             }
             PersistentEvent::NoteRecorded {
-                note_id,
-                kind,
-                task_key,
-                status,
-                content,
-                evidence_seq,
-                is_pinned,
-                ..
+                note_id, kind, task_key, status, content, evidence_seq, is_pinned, ..
             } => {
-                let entry = LedgerNoteEntry {
-                    id: note_id.0,
-                    kind,
-                    task_key,
-                    status,
-                    content,
-                    evidence_seq,
-                    is_pinned,
-                };
+                let entry = LedgerNoteEntry { id: note_id.0, kind, task_key, status, content, evidence_seq, is_pinned };
                 if let Some(existing) = tower_state.notes.iter_mut().find(|n| n.id == entry.id) {
                     *existing = entry;
                 } else {
                     tower_state.notes.push(entry);
                 }
             }
-            PersistentEvent::PinChanged {
-                target_kind,
-                target_id,
-                pinned,
-                ..
-            } => {
-                let mut engine =
-                    TowerEngine::from_snapshot(ContextAssemblyConfig::default(), tower_state);
-                engine.toggle_pin(
-                    &current_features,
-                    &mut window_messages,
-                    target_kind,
-                    &target_id,
-                    pinned,
-                );
+            PersistentEvent::PinChanged { target_kind, target_id, pinned, .. } => {
+                let mut engine = TowerEngine::from_snapshot(ContextAssemblyConfig::default(), tower_state);
+                engine.toggle_pin(&current_features, &mut window_messages, target_kind, &target_id, pinned);
                 tower_state = engine.state().clone();
             }
             PersistentEvent::ContextHandoffAdvised { epoch_id, level, .. } => {
@@ -418,20 +368,17 @@ pub fn reconstruct_session_context_up_to(
             PersistentEvent::ChapterSealed { card_ref, .. } => {
                 if let Some(bytes) = store.get_blob(&card_ref.blake3)? {
                     if let Ok(card) = serde_json::from_slice::<ChapterCard>(&bytes) {
-                        if !tower_state.chapter_cards.iter().any(|c| {
-                            c.start_seq == card.start_seq && c.end_seq == card.end_seq
-                        }) {
+                        if !tower_state
+                            .chapter_cards
+                            .iter()
+                            .any(|c| c.start_seq == card.start_seq && c.end_seq == card.end_seq)
+                        {
                             tower_state.chapter_cards.push(card);
                         }
                     }
                 }
             }
-            PersistentEvent::ContextActivated {
-                epoch_id,
-                reason,
-                context_spec_ref,
-                ..
-            } => {
+            PersistentEvent::ContextActivated { epoch_id, reason, context_spec_ref, .. } => {
                 if before_baseline {
                     apply_epoch_into_tower_state(epoch_id, &mut tower_state);
                     if matches!(
@@ -512,10 +459,7 @@ pub fn reconstruct_session_context_up_to(
                             window_messages = msgs;
                         }
                         if let Some(ref tx_id) = spec_tx_start {
-                            if let Some(cp) = checkpoints
-                                .iter_mut()
-                                .find(|c| &c.checkpoint_id == tx_id)
-                            {
+                            if let Some(cp) = checkpoints.iter_mut().find(|c| &c.checkpoint_id == tx_id) {
                                 cp.is_tx_start = true;
                                 tx_start_checkpoint = Some(cp.clone());
                             }
@@ -523,15 +467,9 @@ pub fn reconstruct_session_context_up_to(
                     }
                 }
                 let cut = file_change_cut.parse::<u64>().unwrap_or(0);
-                let (has_applied_writes, db_epoch_no) = cp_meta_map
-                    .get(&checkpoint_id.0)
-                    .copied()
-                    .unwrap_or((false, tower_state.epoch_no));
-                let entry_epoch_no = if before_baseline {
-                    db_epoch_no
-                } else {
-                    tower_state.epoch_no
-                };
+                let (has_applied_writes, db_epoch_no) =
+                    cp_meta_map.get(&checkpoint_id.0).copied().unwrap_or((false, tower_state.epoch_no));
+                let entry_epoch_no = if before_baseline { db_epoch_no } else { tower_state.epoch_no };
                 let entry = CheckpointEntry {
                     checkpoint_id,
                     through_seq,
@@ -544,12 +482,7 @@ pub fn reconstruct_session_context_up_to(
                     has_applied_writes,
                     preflight_status: pending_preflight_status.take(),
                 };
-                apply_checkpoint_sealed(
-                    &mut checkpoints,
-                    &mut active_checkpoint,
-                    &mut tx_start_checkpoint,
-                    entry,
-                );
+                apply_checkpoint_sealed(&mut checkpoints, &mut active_checkpoint, &mut tx_start_checkpoint, entry);
             }
             PersistentEvent::FileChange {
                 change_id,
@@ -580,13 +513,15 @@ pub fn reconstruct_session_context_up_to(
     // Context blobs stay immutable; normalize repaired IDs after replaying snapshots.
     let aliases: BTreeMap<String, String> = store.read_with(|c| {
         let mut q = c.prepare("SELECT duplicate_id,canonical_id FROM message_alias WHERE session_id=?1")?;
-        let rows = q.query_map([session_id.as_str()], |r| Ok((r.get(0)?,r.get(1)?)))?;
-        Ok(rows.collect::<Result<_,_>>()?)
+        let rows = q.query_map([session_id.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     })?;
     for messages in [&mut window_messages, &mut tower_state.recent_skeletal_history] {
         let mut seen = BTreeSet::new();
         for message in messages.iter_mut() {
-            if let Some(id) = aliases.get(message.id.as_str()) { message.id = MessageId::new(id); }
+            if let Some(id) = aliases.get(message.id.as_str()) {
+                message.id = MessageId::new(id);
+            }
         }
         messages.retain(|message| seen.insert(message.id.clone()));
     }

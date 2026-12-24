@@ -49,41 +49,28 @@ fn stage(root: &Path, repo: &Path, label: &str, link_only: bool) -> PathBuf {
     fs::write(release.join("web/dist/index.html"), "synthetic").unwrap();
     fs::write(
         release.join("deploy-release.json"),
-        json!({"commit":label,"hot_protocol":harness_server::runtime_bridge::HOT_HANDOFF_VERSION})
-            .to_string(),
+        json!({"commit":label,"hot_protocol":harness_server::runtime_bridge::HOT_HANDOFF_VERSION}).to_string(),
     )
     .unwrap();
-    let exe = release.join(if cfg!(windows) {
-        "harness.exe"
-    } else {
-        "harness"
-    });
+    let exe = release.join(if cfg!(windows) { "harness.exe" } else { "harness" });
     match fs::hard_link(HARNESS, &exe) {
         Ok(()) => (),
         Err(error) if link_only => panic!("expected a same-volume harness link: {error}"),
-        Err(_) => { fs::copy(HARNESS, &exe).unwrap(); }
+        Err(_) => {
+            fs::copy(HARNESS, &exe).unwrap();
+        }
     }
     for part in ["claude", "mcp"] {
-        copy_tree(
-            &repo.join("bridge").join(part),
-            &release.join("bridge").join(part),
-        );
+        copy_tree(&repo.join("bridge").join(part), &release.join("bridge").join(part));
     }
-    copy_tree(
-        &repo.join("runners/run-code"),
-        &release.join("runners/run-code"),
-    );
+    copy_tree(&repo.join("runners/run-code"), &release.join("runners/run-code"));
     release
 }
 
 async fn rpc(ws: &mut Ws, id: &str, method: &str, params: Value) -> Value {
-    ws.send(Message::Text(
-        json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
-            .to_string()
-            .into(),
-    ))
-    .await
-    .unwrap();
+    ws.send(Message::Text(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string().into()))
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if let Message::Text(raw) = ws.next().await.unwrap().unwrap() {
@@ -104,26 +91,15 @@ fn cmd(id: &str) -> Value {
 }
 
 fn keeper_status(endpoint: &str) -> Value {
-    let output = Command::new(HARNESS)
-        .args(["keeper", "status", endpoint])
-        .output()
-        .unwrap();
+    let output = Command::new(HARNESS).args(["keeper", "status", endpoint]).output().unwrap();
     serde_json::from_slice(&output.stdout).unwrap_or(Value::Null)
 }
 
 async fn connect(port: u16, http: &str, cookie: &str, instance: &str) -> Ws {
-    let mut request = format!("ws://127.0.0.1:{port}/rpc")
-        .into_client_request()
-        .unwrap();
-    request
-        .headers_mut()
-        .insert("Origin", http.parse().unwrap());
-    request
-        .headers_mut()
-        .insert("Cookie", cookie.parse().unwrap());
-    request
-        .headers_mut()
-        .insert("sec-websocket-protocol", "harness.rpc.v1".parse().unwrap());
+    let mut request = format!("ws://127.0.0.1:{port}/rpc").into_client_request().unwrap();
+    request.headers_mut().insert("Origin", http.parse().unwrap());
+    request.headers_mut().insert("Cookie", cookie.parse().unwrap());
+    request.headers_mut().insert("sec-websocket-protocol", "harness.rpc.v1".parse().unwrap());
     let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
     rpc(
         &mut ws,
@@ -139,9 +115,8 @@ async fn connect(port: u16, http: &str, cookie: &str, instance: &str) -> Ws {
 fn turn_records(store: &Store, sid: &str) -> Vec<(String, Option<String>, String)> {
     store
         .read_with(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT type,run_id,payload_json FROM event WHERE stream_id=?1 ORDER BY seq",
-            )?;
+            let mut stmt =
+                conn.prepare("SELECT type,run_id,payload_json FROM event WHERE stream_id=?1 ORDER BY seq")?;
             let rows = stmt
                 .query_map([sid], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -175,12 +150,7 @@ async fn fixture_report(report: &Path, expected_requests: u64, gate: &str) -> Va
         }
     })
     .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "missing {gate} fixture gate: {:?}",
-            fs::read_to_string(report)
-        )
-    })
+    .unwrap_or_else(|_| panic!("missing {gate} fixture gate: {:?}", fs::read_to_string(report)))
 }
 
 async fn chromium_pid(profile: &Path) -> u64 {
@@ -188,16 +158,8 @@ async fn chromium_pid(profile: &Path) -> u64 {
     let mut lines = active.lines();
     let port = lines.next().unwrap().parse::<u16>().unwrap();
     let path = lines.next().unwrap();
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}{path}"))
-        .await
-        .unwrap();
-    ws.send(Message::Text(
-        json!({"id": 1, "method": "SystemInfo.getProcessInfo"})
-            .to_string()
-            .into(),
-    ))
-    .await
-    .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}{path}")).await.unwrap();
+    ws.send(Message::Text(json!({"id": 1, "method": "SystemInfo.getProcessInfo"}).to_string().into())).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(message) = ws.next().await {
             if let Message::Text(raw) = message.unwrap() {
@@ -289,8 +251,8 @@ async fn hot_deploy_adopts_a_claude_child_stalled_inside_one_model_message() {
 }
 
 async fn external_hot(new: &Path, endpoint: &str) {
-    let output = Command::new(HARNESS).args(["deploy", "--hot"]).arg(new)
-        .args(["--keeper-ipc", endpoint]).output().unwrap();
+    let output =
+        Command::new(HARNESS).args(["deploy", "--hot"]).arg(new).args(["--keeper-ipc", endpoint]).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let queued: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(queued["status"], "queued", "{queued}");
@@ -336,15 +298,10 @@ async fn run_hot_deploy(mode: FixtureMode) {
     let timer = mode == FixtureMode::TimerKeeperRunCode;
     let with_keeper_run_code = mode == FixtureMode::KeeperRunCode || cancel_run_code || timer;
     let with_keeper_bash = mode == FixtureMode::KeeperBash || with_keeper_run_code;
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .unwrap();
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
     let bridge = repo.join("bridge/claude");
     assert!(
-        bridge
-            .join("node_modules/@anthropic-ai/claude-agent-sdk")
-            .is_dir(),
+        bridge.join("node_modules/@anthropic-ai/claude-agent-sdk").is_dir(),
         "Run npm ci --include=optional in bridge/claude"
     );
     // Stage beside the built binary for this test so release executables can
@@ -372,7 +329,9 @@ async fn run_hot_deploy(mode: FixtureMode) {
                 // The protocol-6 bridge currently deployed has no readiness bit.
                 body.replace("await sendResponse(id, session.getStatus());",
                     "const status = session.getStatus(); delete status.hot_replace_ready; await sendResponse(id, status);")
-            } else { body };
+            } else {
+                body
+            };
             // The staged JS was hard-linked; only the local fixture copy is patched.
             fs::remove_file(&path).unwrap();
             fs::write(path, "import { appendFileSync } from 'node:fs';\n".to_owned() + &body).unwrap();
@@ -392,15 +351,13 @@ async fn run_hot_deploy(mode: FixtureMode) {
     fs::write(work.join("fixture.txt"), "after-go fixture").unwrap();
 
     if with_processes || with_keeper_wait {
-        fs::write(
-            work.join("synthetic-hot-dev-server.cjs"),
-            include_str!("fixtures/hot-dev-server.cjs"),
-        )
-        .unwrap();
+        fs::write(work.join("synthetic-hot-dev-server.cjs"), include_str!("fixtures/hot-dev-server.cjs")).unwrap();
     }
     if with_keeper_bash {
         fs::write(work.join("synthetic-hot-bash.cjs"), include_str!("fixtures/hot-bash.cjs")).unwrap();
-        if cancel_run_code { fs::write(work.join("track-hot-child"), "").unwrap(); }
+        if cancel_run_code {
+            fs::write(work.join("track-hot-child"), "").unwrap();
+        }
         if timer {
             // Complete the side effect before the timer. Replaying JS would append a second PID.
             fs::write(work.join("finish-hot-bash"), "").unwrap();
@@ -409,9 +366,7 @@ async fn run_hot_deploy(mode: FixtureMode) {
     }
     let mut upstream_cmd = Command::new("node");
     upstream_cmd
-        .arg(
-            harness_process::path_for_node(&bridge.join("hot-deploy-e2e-upstream.mjs")).as_os_str(),
-        )
+        .arg(harness_process::path_for_node(&bridge.join("hot-deploy-e2e-upstream.mjs")).as_os_str())
         .arg(harness_process::path_for_node(&report).as_os_str())
         .arg(harness_process::path_for_node(&new).as_os_str());
     if with_processes {
@@ -420,7 +375,15 @@ async fn run_hot_deploy(mode: FixtureMode) {
         }
     }
     if with_child {
-        upstream_cmd.arg(if thinking { "--thinking-child" } else if background { "--background-child" } else { "--child" }).arg(harness_process::path_for_node(&after_gate).as_os_str());
+        upstream_cmd
+            .arg(if thinking {
+                "--thinking-child"
+            } else if background {
+                "--background-child"
+            } else {
+                "--child"
+            })
+            .arg(harness_process::path_for_node(&after_gate).as_os_str());
     }
     if with_refresh {
         upstream_cmd.arg("--bridge-refresh");
@@ -432,15 +395,19 @@ async fn run_hot_deploy(mode: FixtureMode) {
         upstream_cmd.arg("--keeper-wait");
     }
     if with_keeper_bash {
-        upstream_cmd.arg(if cancel_run_code { "--cancel-keeper-runcode" }
-            else if timer { "--timer-keeper-runcode" }
-            else if with_keeper_run_code { "--keeper-runcode" } else { "--keeper-bash" });
+        upstream_cmd.arg(if cancel_run_code {
+            "--cancel-keeper-runcode"
+        } else if timer {
+            "--timer-keeper-runcode"
+        } else if with_keeper_run_code {
+            "--keeper-runcode"
+        } else {
+            "--keeper-bash"
+        });
     }
     let mut upstream = ChildGuard(upstream_cmd.stdout(Stdio::piped()).spawn().unwrap());
     let mut origin = String::new();
-    BufReader::new(upstream.0.stdout.take().unwrap())
-        .read_line(&mut origin)
-        .unwrap();
+    BufReader::new(upstream.0.stdout.take().unwrap()).read_line(&mut origin).unwrap();
     let origin = origin.trim();
     assert!(origin.starts_with("http://127.0.0.1:"));
 
@@ -461,14 +428,10 @@ async fn run_hot_deploy(mode: FixtureMode) {
         kind: "claude-bridge".into(),
         base_url: "cli://claude-bridge".into(),
         api_key_env: String::new(),
-        models: vec!["claude-haiku-5-5".into()], ..Default::default()
+        models: vec!["claude-haiku-5-5".into()],
+        ..Default::default()
     }];
-    for tier in [
-        &mut config.tiers.low,
-        &mut config.tiers.med,
-        &mut config.tiers.high,
-        &mut config.tiers.xhigh,
-    ] {
+    for tier in [&mut config.tiers.low, &mut config.tiers.med, &mut config.tiers.high, &mut config.tiers.xhigh] {
         tier.primary.provider_id = "claude-bridge".into();
         tier.primary.model_id = "claude-haiku-5-5".into();
     }
@@ -477,17 +440,10 @@ async fn run_hot_deploy(mode: FixtureMode) {
     let cfg = auth.join("config.json");
     fs::write(&cfg, config.to_string()).unwrap();
 
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let http = format!("http://127.0.0.1:{port}");
     #[cfg(windows)]
-    let endpoint = format!(
-        r"\\.\pipe\minar-hot-e2e-{}",
-        root.file_name().unwrap().to_string_lossy()
-    );
+    let endpoint = format!(r"\\.\pipe\minar-hot-e2e-{}", root.file_name().unwrap().to_string_lossy());
     #[cfg(unix)]
     let pipe_dir = tempfile::tempdir().unwrap(); // Unix socket names have a short OS limit.
     #[cfg(unix)]
@@ -520,14 +476,8 @@ async fn run_hot_deploy(mode: FixtureMode) {
             .env("HOME", harness_process::path_for_node(&home).as_os_str())
             // 空的用户目录里 AGY 是没登录的，别去碰真的那个 / Under an empty home AGY is signed out: keep the real one out of this.
             .env("HARNESS_AGY_BIN", home.join("no-agy.exe"))
-            .env(
-                "USERPROFILE",
-                harness_process::path_for_node(&home).as_os_str(),
-            )
-            .env(
-                "CLAUDE_CONFIG_DIR",
-                harness_process::path_for_node(&home.join("claude")).as_os_str(),
-            )
+            .env("USERPROFILE", harness_process::path_for_node(&home).as_os_str())
+            .env("CLAUDE_CONFIG_DIR", harness_process::path_for_node(&home.join("claude")).as_os_str())
             .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
             .env("DISABLE_TELEMETRY", "1")
             .env("DISABLE_ERROR_REPORTING", "1")
@@ -539,19 +489,10 @@ async fn run_hot_deploy(mode: FixtureMode) {
             .spawn()
             .unwrap(),
     );
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .unwrap();
+    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3)).build().unwrap();
     let start = Instant::now() + Duration::from_secs(40);
     let old_pid = loop {
-        if client
-            .get(format!("{http}/healthz"))
-            .send()
-            .await
-            .is_ok_and(|r| r.status().is_success())
-        {
+        if client.get(format!("{http}/healthz")).send().await.is_ok_and(|r| r.status().is_success()) {
             let state = keeper_status(&endpoint);
             if state["brain_commit"] == OLD {
                 if let Some(pid) = state["brain_pid"].as_u64() {
@@ -559,10 +500,7 @@ async fn run_hot_deploy(mode: FixtureMode) {
                 }
             }
         }
-        assert!(
-            keeper.0.try_wait().unwrap().is_none(),
-            "keeper exited before opening the isolated test listener"
-        );
+        assert!(keeper.0.try_wait().unwrap().is_none(), "keeper exited before opening the isolated test listener");
         assert!(Instant::now() < start, "old brain did not come up");
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
@@ -571,27 +509,16 @@ async fn run_hot_deploy(mode: FixtureMode) {
         .post(format!("{http}/auth/pair/consume"))
         .header("origin", &http)
         .header("content-type", "application/json")
-        .body(
-            json!({"code_or_token":key.trim(),"label":"synthetic hot deploy","client_kind":"web"})
-                .to_string(),
-        )
+        .body(json!({"code_or_token":key.trim(),"label":"synthetic hot deploy","client_kind":"web"}).to_string())
         .send()
         .await
         .unwrap()
         .error_for_status()
         .unwrap();
-    let cookie = resp.headers()["set-cookie"]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap();
+    let cookie = resp.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap();
     let mut ws = connect(port, &http, cookie, "hot-deploy-synthetic-old").await;
-    let policy_id = if with_processes || with_keeper_wait || with_child || with_keeper_bash {
-        "auto_approve"
-    } else {
-        "default"
-    };
+    let policy_id =
+        if with_processes || with_keeper_wait || with_child || with_keeper_bash { "auto_approve" } else { "default" };
     let session = rpc(&mut ws, "session", "session.create",
         json!({"workspace_path":work,"title":"Synthetic hot deploy","baseline_tier":"low","policy_id":policy_id,
             "features_override":{"tool_surface_mode":"classic_tools","enable_browser":with_processes,"enable_rationale":false},
@@ -628,10 +555,7 @@ async fn run_hot_deploy(mode: FixtureMode) {
                 if let Message::Text(raw) = watch.next().await.unwrap().unwrap() {
                     let msg: Value = serde_json::from_str(&raw).unwrap();
                     if msg["method"] == "event" && msg["params"]["type"] == "permission.requested" {
-                        break msg["params"]["data"]["permission_id"]
-                            .as_str()
-                            .unwrap()
-                            .to_owned();
+                        break msg["params"]["data"]["permission_id"].as_str().unwrap().to_owned();
                     }
                 }
             }
@@ -641,10 +565,7 @@ async fn run_hot_deploy(mode: FixtureMode) {
         drop(watch);
         external_hot(&new, &endpoint).await;
         assert_eq!(keeper_status(&endpoint)["brain_commit"], NEW);
-        assert!(
-            !work.join("approval-witness.txt").exists(),
-            "write ran without approval"
-        );
+        assert!(!work.join("approval-witness.txt").exists(), "write ran without approval");
         ws = connect(port, &http, cookie, "hot-deploy-approval-new").await;
         let approved = rpc(
             &mut ws,
@@ -666,27 +587,9 @@ async fn run_hot_deploy(mode: FixtureMode) {
         assert!(browser_before > 0);
         let port = fs::read_to_string(work.join("hot-dev-port.txt")).unwrap();
         let server = format!("http://127.0.0.1:{}", port.trim());
-        assert_eq!(
-            client
-                .get(&server)
-                .send()
-                .await
-                .unwrap()
-                .text()
-                .await
-                .unwrap(),
-            "synthetic dev server"
-        );
-        let node_pid = client
-            .get(format!("{server}/pid"))
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap()
-            .parse::<u64>()
-            .unwrap();
+        assert_eq!(client.get(&server).send().await.unwrap().text().await.unwrap(), "synthetic dev server");
+        let node_pid =
+            client.get(format!("{server}/pid")).send().await.unwrap().text().await.unwrap().parse::<u64>().unwrap();
         assert!(node_pid > 0);
         fs::write(&before_gate, "").unwrap();
 
@@ -696,16 +599,7 @@ async fn run_hot_deploy(mode: FixtureMode) {
         assert_eq!(after["same_tab"], true, "{after}");
         assert_eq!(chromium_pid(&profile).await, browser_before);
         assert_eq!(
-            client
-                .get(format!("{server}/pid"))
-                .send()
-                .await
-                .unwrap()
-                .text()
-                .await
-                .unwrap()
-                .parse::<u64>()
-                .unwrap(),
+            client.get(format!("{server}/pid")).send().await.unwrap().text().await.unwrap().parse::<u64>().unwrap(),
             node_pid
         );
         let count = client
@@ -720,10 +614,7 @@ async fn run_hot_deploy(mode: FixtureMode) {
             .unwrap()
             .parse::<u64>()
             .unwrap();
-        assert!(
-            count >= 2,
-            "daemon never emitted traffic before and after GO"
-        );
+        assert!(count >= 2, "daemon never emitted traffic before and after GO");
         let gate_tmp = after_gate.with_extension("tmp");
         fs::write(&gate_tmp, count.to_string()).unwrap();
         fs::rename(&gate_tmp, &after_gate).unwrap();
@@ -735,15 +626,25 @@ async fn run_hot_deploy(mode: FixtureMode) {
         let port = fs::read_to_string(work.join("hot-dev-port.txt")).unwrap();
         let server = format!("http://127.0.0.1:{}", port.trim());
         let pid = async || {
-            client.get(format!("{server}/pid")).send().await.unwrap()
-                .error_for_status().unwrap().text().await.unwrap()
+            client.get(format!("{server}/pid")).send().await.unwrap().error_for_status().unwrap().text().await.unwrap()
         };
         let expected_pid = pid().await;
         external_hot(&new, &endpoint).await;
         assert_eq!(keeper_status(&endpoint)["brain_commit"], NEW);
         assert_eq!(pid().await, expected_pid, "the keeper daemon was restarted");
-        assert_eq!(client.post(format!("{server}/finish")).send().await.unwrap()
-            .error_for_status().unwrap().text().await.unwrap(), "finishing original daemon");
+        assert_eq!(
+            client
+                .post(format!("{server}/finish"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            "finishing original daemon"
+        );
     }
 
     let mut bash_pid = None;
@@ -752,28 +653,43 @@ async fn run_hot_deploy(mode: FixtureMode) {
         let started = fixture_report(&report, 2, "bash_started").await;
         assert!(started["bash_job_id"].is_string());
         let witness = work.join("hot-bash-pid.txt");
-        bash_pid = Some(tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                let view = rpc(&mut ws, "idle-bash-owner", "session.get",
-                    json!({"session_id":sid,"include":"timeline"})).await;
-                if view["summary"]["state"] == "idle" && view["messages"].to_string().contains("original bash turn done")
-                    && (!timer || work.join("timer-started.txt").exists()) {
+        bash_pid = Some(
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let view =
+                        rpc(&mut ws, "idle-bash-owner", "session.get", json!({"session_id":sid,"include":"timeline"}))
+                            .await;
+                    if view["summary"]["state"] == "idle"
+                        && view["messages"].to_string().contains("original bash turn done")
+                        && (!timer || work.join("timer-started.txt").exists())
+                    {
                         if let Ok(pid) = fs::read_to_string(&witness) {
-                            if let Ok(pid) = pid.trim().parse::<u32>() { break pid; }
+                            if let Ok(pid) = pid.trim().parse::<u32>() {
+                                break pid;
+                            }
                         }
                     }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        }).await.expect("bash did not start before the original turn ended"));
-        if cancel_run_code {
-            shell_child = Some(tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    if let Ok(pid) = fs::read_to_string(work.join("hot-bash-child-pid.txt")) {
-                        if let Ok(pid) = pid.parse::<u32>() { break pid; }
-                    }
-                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-            }).await.expect("shell descendant did not start"));
+            })
+            .await
+            .expect("bash did not start before the original turn ended"),
+        );
+        if cancel_run_code {
+            shell_child = Some(
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        if let Ok(pid) = fs::read_to_string(work.join("hot-bash-child-pid.txt")) {
+                            if let Ok(pid) = pid.parse::<u32>() {
+                                break pid;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                })
+                .await
+                .expect("shell descendant did not start"),
+            );
         }
         external_hot(&new, &endpoint).await;
         assert_eq!(keeper_status(&endpoint)["brain_commit"], NEW);
@@ -781,9 +697,15 @@ async fn run_hot_deploy(mode: FixtureMode) {
             assert!(process_running(bash_pid.unwrap()));
             assert!(process_running(shell_child.unwrap()));
             ws = connect(port, &http, cookie, "hot-deploy-cancel-new").await;
-            rpc(&mut ws, "cancel-turn", "turn.send", json!({"session_id":sid,
+            rpc(
+                &mut ws,
+                "cancel-turn",
+                "turn.send",
+                json!({"session_id":sid,
                 "content":[{"type":"text","text":"Cancel the detached run_code job."}],"delivery":"queue",
-                "skip_prefetch":true,"command":cmd("cancel-run-code")})).await;
+                "skip_prefetch":true,"command":cmd("cancel-run-code")}),
+            )
+            .await;
         } else if timer {
             fs::write(work.join("timer-gate.txt"), "released").unwrap();
         } else {
@@ -796,11 +718,19 @@ async fn run_hot_deploy(mode: FixtureMode) {
         if background {
             tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
-                    let view = rpc(&mut ws, "idle-parent", "session.get", json!({"session_id":sid,"include":"timeline"})).await;
-                    if view["summary"]["state"] == "idle" && view["messages"].to_string().contains("waiting for synthetic background child") { break; }
+                    let view =
+                        rpc(&mut ws, "idle-parent", "session.get", json!({"session_id":sid,"include":"timeline"}))
+                            .await;
+                    if view["summary"]["state"] == "idle"
+                        && view["messages"].to_string().contains("waiting for synthetic background child")
+                    {
+                        break;
+                    }
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-            }).await.expect("owner did not go idle before the background child was transferred");
+            })
+            .await
+            .expect("owner did not go idle before the background child was transferred");
         }
         external_hot(&new, &endpoint).await;
         assert_eq!(keeper_status(&endpoint)["brain_commit"], NEW);
@@ -822,12 +752,10 @@ async fn run_hot_deploy(mode: FixtureMode) {
     let (wire, serving) = loop {
         if let Ok(raw) = fs::read(&report) {
             if let Ok(wire) = serde_json::from_slice::<Value>(&raw) {
-                assert!(
-                    wire["error"].is_null(),
-                    "provider script encountered an unexpected request: {wire}"
-                );
+                assert!(wire["error"].is_null(), "provider script encountered an unexpected request: {wire}");
                 if (with_child && wire["child_pair_finished"] == true)
-                    || (!with_child && wire["requests"] == request_count) {
+                    || (!with_child && wire["requests"] == request_count)
+                {
                     let serving = keeper_status(&endpoint);
                     if serving["brain_commit"] == NEW {
                         break (wire, serving);
@@ -843,13 +771,12 @@ async fn run_hot_deploy(mode: FixtureMode) {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    assert!(serving["brain_pid"]
-        .as_u64()
-        .is_some_and(|pid| pid != old_pid));
+    assert!(serving["brain_pid"].as_u64().is_some_and(|pid| pid != old_pid));
     assert_eq!(serving["last_brain_commit"], NEW);
     assert_eq!(serving["previous_brain_commit"], OLD);
-    for (reported, expected) in [(serving["brain_release"].as_str(), &new),
-                                 (serving["previous_brain_release"].as_str(), &old)] {
+    for (reported, expected) in
+        [(serving["brain_release"].as_str(), &new), (serving["previous_brain_release"].as_str(), &old)]
+    {
         assert_eq!(
             fs::canonicalize(reported.expect("status must publish staged release paths")).unwrap(),
             fs::canonicalize(expected).unwrap()
@@ -868,10 +795,7 @@ async fn run_hot_deploy(mode: FixtureMode) {
         None // arbitrary number of real batch boundaries before the keeper reports switched
     } else if with_approval {
         assert_eq!(wire["one_approved_result"], true, "{wire}");
-        assert_eq!(
-            fs::read_to_string(work.join("approval-witness.txt")).unwrap(),
-            "approved after GO"
-        );
+        assert_eq!(fs::read_to_string(work.join("approval-witness.txt")).unwrap(), "approved after GO");
         Some(json!(["mcp__harness__write", null]))
     } else if cancel_run_code {
         Some(json!(["mcp__harness__run_code", null, "mcp__harness__job", null, null]))
@@ -884,13 +808,9 @@ async fn run_hot_deploy(mode: FixtureMode) {
         assert_eq!(wire["one_keeper_wait_result"], true, "{wire}");
         Some(json!(["mcp__harness__run_code", "mcp__harness__job", "mcp__harness__job", null]))
     } else if with_processes {
-        for flag in [
-            "same_tab",
-            "same_daemon_pid",
-            "complete_daemon_logs",
-            "catalog_has_run_code",
-            "catalog_has_browser",
-        ] {
+        for flag in
+            ["same_tab", "same_daemon_pid", "complete_daemon_logs", "catalog_has_run_code", "catalog_has_browser"]
+        {
             assert_eq!(wire[flag], true, "{wire}");
         }
         Some(json!([
@@ -905,18 +825,18 @@ async fn run_hot_deploy(mode: FixtureMode) {
     } else {
         Some(json!(["mcp__harness__deploy_hot", "mcp__harness__read", null]))
     };
-    if let Some(expected) = expected_tools { assert_eq!(wire["tools"], expected); }
-    if !with_keeper_bash { assert_eq!(wire["same_prefix"], true, "{wire}"); }
+    if let Some(expected) = expected_tools {
+        assert_eq!(wire["tools"], expected);
+    }
+    if !with_keeper_bash {
+        assert_eq!(wire["same_prefix"], true, "{wire}");
+    }
     for flag in ["catalog_has_deploy", "catalog_has_read"] {
         assert_eq!(wire[flag], true, "{wire}");
     }
 
     if !with_approval && !with_keeper_wait && !with_child && !with_keeper_bash {
-        for flag in [
-            "second_has_queued",
-            "second_has_verdict",
-            "third_has_read_result",
-        ] {
+        for flag in ["second_has_queued", "second_has_verdict", "third_has_read_result"] {
             assert_eq!(wire[flag], true, "{wire}");
         }
     }
@@ -938,29 +858,21 @@ async fn run_hot_deploy(mode: FixtureMode) {
     }
     let deadline = Instant::now() + Duration::from_secs(12);
     loop {
-        let session = rpc(
-            &mut ws,
-            "settled",
-            "session.get",
-            json!({"session_id":sid,"include":"timeline"}),
-        )
-        .await;
-        if session["summary"]["state"] == "idle"
-            && session["messages"]
-                .to_string()
-                .contains("hot deploy verified")
-        {
+        let session = rpc(&mut ws, "settled", "session.get", json!({"session_id":sid,"include":"timeline"})).await;
+        if session["summary"]["state"] == "idle" && session["messages"].to_string().contains("hot deploy verified") {
             break;
         }
-        assert!(
-            Instant::now() < deadline,
-            "successor did not durably finish the original turn: {session}"
-        );
+        assert!(Instant::now() < deadline, "successor did not durably finish the original turn: {session}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     if with_refresh {
-        let turns = || fs::read_to_string(&bridge_turns).unwrap().lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap()).collect::<Vec<_>>();
+        let turns = || {
+            fs::read_to_string(&bridge_turns)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .collect::<Vec<_>>()
+        };
         let before = turns();
         assert_eq!(before.len(), 1, "adoption must not send a second turn: {before:?}");
         assert_eq!(before[0]["version"], OLD);
@@ -968,17 +880,29 @@ async fn run_hot_deploy(mode: FixtureMode) {
         assert!(process_running(old_bridge_pid), "the adopted bridge must still be alive");
         // Give the adopted query's bounded quota tail time to drain before sending a new turn.
         tokio::time::sleep(Duration::from_millis(1600)).await;
-        rpc(&mut ws, "after-go", "turn.send", json!({"session_id":sid,
+        rpc(
+            &mut ws,
+            "after-go",
+            "turn.send",
+            json!({"session_id":sid,
             "content":[{"type":"text","text":"Ask for the synthetic codeword again"}],
-            "delivery":"queue","skip_prefetch":true,"command":cmd("hot-after-go")})).await;
+            "delivery":"queue","skip_prefetch":true,"command":cmd("hot-after-go")}),
+        )
+        .await;
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            let session = rpc(&mut ws, "refreshed", "session.get",
-                json!({"session_id":sid,"include":"timeline"})).await;
-            if session["summary"]["state"] == "idle" && session["messages"].to_string().contains("resumed codeword: SAPPHIRE") {
+            let session =
+                rpc(&mut ws, "refreshed", "session.get", json!({"session_id":sid,"include":"timeline"})).await;
+            if session["summary"]["state"] == "idle"
+                && session["messages"].to_string().contains("resumed codeword: SAPPHIRE")
+            {
                 break;
             }
-            assert!(Instant::now() < deadline, "fresh bridge did not resume: {session}; report={:?}", fs::read_to_string(&report));
+            assert!(
+                Instant::now() < deadline,
+                "fresh bridge did not resume: {session}; report={:?}",
+                fs::read_to_string(&report)
+            );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let after = turns();
@@ -1014,21 +938,27 @@ async fn run_hot_deploy(mode: FixtureMode) {
                     AND n.session_id=?1 AND n.kind='job.subagent' AND n.delivered_at IS NOT NULL", (sid,child_id), |r| r.get(0))?;
                 Ok((jobs, receipts))
             }).unwrap();
-            assert_eq!(counts, (1,1), "must settle and deliver the original parent job exactly once");
+            assert_eq!(counts, (1, 1), "must settle and deliver the original parent job exactly once");
         }
         let runs: Vec<_> = child.iter().filter(|(kind, _, _)| kind == "run.started").collect();
-        let terminals: Vec<_> = child.iter().filter(|(kind, _, _)|
-            matches!(kind.as_str(), "run.finished" | "run.failed" | "run.cancelled")).collect();
+        let terminals: Vec<_> = child
+            .iter()
+            .filter(|(kind, _, _)| matches!(kind.as_str(), "run.finished" | "run.failed" | "run.cancelled"))
+            .collect();
         assert_eq!((runs.len(), terminals.len()), (1, 1), "{child:?}");
         assert_eq!(terminals[0].0, "run.finished");
         assert_eq!(runs[0].1, terminals[0].1);
         if thinking {
             // No streamed delta lost or repeated across the cut, and the post-cut tool ran once.
-            let texts: Vec<String> = child.iter().filter(|(kind, _, _)| kind == "message.finalized")
+            let texts: Vec<String> = child
+                .iter()
+                .filter(|(kind, _, _)| kind == "message.finalized")
                 .filter_map(|(_, _, payload)| {
-                    let hash = serde_json::from_str::<Value>(payload).ok()?["content_ref"]["blake3"].as_str()?.to_owned();
+                    let hash =
+                        serde_json::from_str::<Value>(payload).ok()?["content_ref"]["blake3"].as_str()?.to_owned();
                     String::from_utf8(store.get_blob(&hash).ok()??).ok()
-                }).collect();
+                })
+                .collect();
             let joined = texts.join("\n");
             assert_eq!(joined.matches("thinking-part-one thinking-part-two").count(), 1, "{texts:?}");
         }
@@ -1038,39 +968,36 @@ async fn run_hot_deploy(mode: FixtureMode) {
             events
                 .iter()
                 .enumerate()
-                .filter(|&(idx, (kind, _, raw))| (kind == name)).map(|(idx, (kind, _, raw))| (idx, serde_json::from_str::<Value>(raw).unwrap()))
+                .filter(|&(idx, (kind, _, raw))| (kind == name))
+                .map(|(idx, (kind, _, raw))| (idx, serde_json::from_str::<Value>(raw).unwrap()))
                 .collect::<Vec<_>>()
         };
         let asked = events_of("permission.requested");
         let resolved = events_of("permission.resolved");
-        let applied: Vec<_> = events_of("file.change")
-            .into_iter()
-            .filter(|(_, p)| p["phase"] == "applied")
-            .collect();
-        assert_eq!(
-            (asked.len(), resolved.len(), applied.len()),
-            (1, 1, 1),
-            "{events:?}"
-        );
+        let applied: Vec<_> = events_of("file.change").into_iter().filter(|(_, p)| p["phase"] == "applied").collect();
+        assert_eq!((asked.len(), resolved.len(), applied.len()), (1, 1, 1), "{events:?}");
         assert_eq!(asked[0].1["permission_id"], permission_id.as_str());
         assert_eq!(resolved[0].1["permission_id"], permission_id.as_str());
         assert_eq!(resolved[0].1["decision"], "once");
-        assert!(
-            asked[0].0 < resolved[0].0 && resolved[0].0 < applied[0].0,
-            "{events:?}"
-        );
+        assert!(asked[0].0 < resolved[0].0 && resolved[0].0 < applied[0].0, "{events:?}");
     }
     if let Some(pid) = bash_pid {
         let id = wire["bash_job_id"].as_str().unwrap();
-        let result_ref: String = store.read_with(|db| {
-            let receipt_count: u32 = db.query_row(
+        let result_ref: String =
+            store
+                .read_with(|db| {
+                    let receipt_count: u32 = db.query_row(
                 "SELECT COUNT(*) FROM job_notification WHERE id=?1 AND session_id=?2 AND delivered_at IS NOT NULL",
                 (format!("notif-job-{id}"), sid), |r| r.get(0))?;
-            assert_eq!(receipt_count, 1);
-            Ok(db.query_row("SELECT json_extract(result_json,'$.output_refs[0].blake3')
+                    assert_eq!(receipt_count, 1);
+                    Ok(db.query_row(
+                        "SELECT json_extract(result_json,'$.output_refs[0].blake3')
                 FROM job WHERE id=?1 AND session_id=?2 AND state=?3",
-                (id, sid, if cancel_run_code {"cancelled"} else {"succeeded"}), |r| r.get(0))?)
-        }).unwrap();
+                        (id, sid, if cancel_run_code { "cancelled" } else { "succeeded" }),
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap();
         let result: Value = serde_json::from_slice(&store.get_blob(&result_ref).unwrap().unwrap()).unwrap();
         if !cancel_run_code {
             let output = if with_keeper_run_code {
@@ -1087,22 +1014,20 @@ async fn run_hot_deploy(mode: FixtureMode) {
         }
         assert_eq!(fs::read_to_string(work.join("hot-bash-pid.txt")).unwrap(), format!("{pid}\n"));
     }
-    let started: Vec<_> = events
-        .iter()
-        .filter(|(kind, _, _)| kind == "run.started")
-        .collect();
-    let finished: Vec<_> = events
-        .iter()
-        .filter(|(kind, _, _)| kind == "run.finished")
-        .collect();
-    let expected_runs = if cancel_run_code { 3 } else if background || with_keeper_bash || with_refresh { 2 } else { 1 }; // dispatch turn + exactly one owner notification
+    let started: Vec<_> = events.iter().filter(|(kind, _, _)| kind == "run.started").collect();
+    let finished: Vec<_> = events.iter().filter(|(kind, _, _)| kind == "run.finished").collect();
+    let expected_runs = if cancel_run_code {
+        3
+    } else if background || with_keeper_bash || with_refresh {
+        2
+    } else {
+        1
+    }; // dispatch turn + exactly one owner notification
     assert_eq!(started.len(), expected_runs, "{events:?}");
     assert_eq!(finished.len(), expected_runs, "{events:?}");
-    for (begin, end) in started.iter().zip(&finished) { assert_eq!(begin.1, end.1); }
-    assert!(events
-        .iter()
-        .any(|(_, _, payload)| payload.contains("hot deploy verified")));
-    assert!(!events
-        .iter()
-        .any(|(kind, _, _)| kind == "run.failed" || kind == "run.cancelled"));
+    for (begin, end) in started.iter().zip(&finished) {
+        assert_eq!(begin.1, end.1);
+    }
+    assert!(events.iter().any(|(_, _, payload)| payload.contains("hot deploy verified")));
+    assert!(!events.iter().any(|(kind, _, _)| kind == "run.failed" || kind == "run.cancelled"));
 }

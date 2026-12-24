@@ -3,8 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use harness_types::{
-    QuotaBucketId, RequestCapabilities, SquashStrategy, ThinkingLevel, ThinkingTextAvailability,
-    TokenUsage,
+    QuotaBucketId, RequestCapabilities, SquashStrategy, ThinkingLevel, ThinkingTextAvailability, TokenUsage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -122,7 +121,9 @@ impl std::fmt::Debug for ClaudeMcpSessionEnv {
 #[derive(Clone)]
 pub struct ClaudeContextHandoff(pub Value);
 impl std::fmt::Debug for ClaudeContextHandoff {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("ClaudeContextHandoff(<private>)") }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ClaudeContextHandoff(<private>)")
+    }
 }
 
 /// 单回合执行选项 / Options for `ClaudeBridge::run_turn_with_options`.
@@ -143,7 +144,7 @@ pub struct ClaudeTurnOptions {
     pub poll_quota: bool,
     /// 本会话的思考尾部开关，None 沿用桥接配置。/ Session tail-strip toggle; None inherits bridge configuration.
     pub enable_thinking_tail_strip: Option<bool>,
-    pub cache_ttl_secs:Option<u64>,
+    pub cache_ttl_secs: Option<u64>,
     pub capture_cache_baseline: bool,
     pub context_handoff: Option<ClaudeContextHandoff>,
     pub input_boundary_endpoint: Option<String>,
@@ -166,9 +167,9 @@ impl Default for ClaudeTurnOptions {
             streaming_input: true,
             poll_quota: false,
             enable_thinking_tail_strip: None,
-            cache_ttl_secs:None,
+            cache_ttl_secs: None,
             capture_cache_baseline: false,
-            context_handoff:None,
+            context_handoff: None,
             input_boundary_endpoint: None,
             team_updates_endpoint: None,
             team_resume: false,
@@ -179,11 +180,7 @@ impl Default for ClaudeTurnOptions {
 
 impl ClaudeTurnOptions {
     pub fn with_thinking(thinking: ThinkingLevel) -> Self {
-        Self {
-            thinking,
-            streaming_input: true,
-            ..Self::default()
-        }
+        Self { thinking, streaming_input: true, ..Self::default() }
     }
 }
 
@@ -265,8 +262,7 @@ pub fn resolve_node_bin(configured: Option<&Path>) -> PathBuf {
     PathBuf::from("node")
 }
 
-pub const CLAUDE_BRIDGE_DEPS_MISSING_HINT: &str =
-    "Claude 桥依赖未安装：在 bridge/claude 下运行 npm ci";
+pub const CLAUDE_BRIDGE_DEPS_MISSING_HINT: &str = "Claude 桥依赖未安装：在 bridge/claude 下运行 npm ci";
 
 /// 检查 Claude 桥依赖目录（`bridge/claude/node_modules`）是否存在。
 /// Check whether the Claude bridge dependency directory (`bridge/claude/node_modules`) exists.
@@ -294,9 +290,7 @@ pub fn default_claude_bridge_script() -> Option<PathBuf> {
 }
 
 pub(super) fn user_home_dir() -> Option<PathBuf> {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
+    std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from)
 }
 
 /// 解析 Claude 配置目录（默认 `~/.claude`）/ Resolve Claude config directory.
@@ -317,11 +311,7 @@ pub fn resolve_claude_config_dir(configured: Option<&Path>) -> Option<PathBuf> {
 pub fn compute_claude_project_slug(cwd: &Path) -> String {
     let resolved = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let cleaned = harness_process::path_for_node(&resolved);
-    cleaned
-        .to_string_lossy()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect()
+    cleaned.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 
 /// 推导 Claude 会话转写 `.jsonl` 默认路径 / Resolve default Claude session transcript path.
@@ -345,12 +335,11 @@ pub fn normalize_claude_model(model_id: &str) -> String {
 }
 
 /// 将 `ThinkingLevel` 映射为 Claude `effort` 与 `max_thinking_tokens`（查统一能力表）。
-pub fn thinking_level_to_bridge_params(
-    model_id: &str,
-    thinking: ThinkingLevel,
-) -> (Option<&'static str>, Option<u64>) {
+pub fn thinking_level_to_bridge_params(model_id: &str, thinking: ThinkingLevel) -> (Option<&'static str>, Option<u64>) {
     let table = crate::capabilities::CapabilityTable::default();
-    use crate::capabilities::{anthropic_upper_effort, AnthropicMaxEffort, AnthropicThinkingMode, ProviderThinkingMode};
+    use crate::capabilities::{
+        anthropic_upper_effort, AnthropicMaxEffort, AnthropicThinkingMode, ProviderThinkingMode,
+    };
     let thinking = match thinking {
         ThinkingLevel::XHigh | ThinkingLevel::Max => {
             let limit = match table.resolve("claude-bridge", "claude-bridge", model_id).map(|e| e.thinking_mode) {
@@ -379,9 +368,7 @@ pub(super) fn bridge_effort_params(thinking: ThinkingLevel) -> (Option<&'static 
 
 /// 剥离 `mcp__harness__` 前缀还原经典工具名 / Restore canonical tool name from MCP prefix.
 pub fn restore_mcp_tool_name(raw_name: &str) -> String {
-    harness_tools::mcp::restore_legacy_anode_tool_name(
-        raw_name.strip_prefix("mcp__harness__").unwrap_or(raw_name),
-    )
+    harness_tools::mcp::restore_legacy_anode_tool_name(raw_name.strip_prefix("mcp__harness__").unwrap_or(raw_name))
 }
 
 pub(super) fn is_rate_limit_text(text: &str) -> bool {
@@ -409,16 +396,8 @@ pub(super) fn is_auth_error_text(text: &str) -> bool {
 }
 
 pub(super) fn sanitize_path_token(raw: &str) -> String {
-    let s: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
+    let s: String =
+        raw.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' }).collect();
     if s.is_empty() {
         "session".to_owned()
     } else {
@@ -427,35 +406,19 @@ pub(super) fn sanitize_path_token(raw: &str) -> String {
 }
 
 /// 从 `initialize` 响应解析自检报告与能力声明 / Parse selfcheck report from bridge `initialize` result.
-pub fn parse_selfcheck_from_init_result(
-    result: &Value,
-    enable_thinking_tail_strip: bool,
-) -> ClaudeSelfCheckReport {
+pub fn parse_selfcheck_from_init_result(result: &Value, enable_thinking_tail_strip: bool) -> ClaudeSelfCheckReport {
     let sc = result.get("selfcheck").unwrap_or(result);
     let sdk = sc.get("sdk");
     let cli = sc.get("cli");
 
-    let sdk_available = sdk
-        .and_then(|s| s.get("available"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let sdk_rewind_supported = sdk
-        .and_then(|s| s.get("resume_session_at_supported"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let sdk_available = sdk.and_then(|s| s.get("available")).and_then(Value::as_bool).unwrap_or(false);
+    let sdk_rewind_supported =
+        sdk.and_then(|s| s.get("resume_session_at_supported")).and_then(Value::as_bool).unwrap_or(false);
 
-    let cli_available = cli
-        .and_then(|c| c.get("available"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let cli_version = cli
-        .and_then(|c| c.get("version"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let cli_rewind_supported = cli
-        .and_then(|c| c.get("resume_session_at_supported"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let cli_available = cli.and_then(|c| c.get("available")).and_then(Value::as_bool).unwrap_or(false);
+    let cli_version = cli.and_then(|c| c.get("version")).and_then(Value::as_str).map(str::to_owned);
+    let cli_rewind_supported =
+        cli.and_then(|c| c.get("resume_session_at_supported")).and_then(Value::as_bool).unwrap_or(false);
 
     let preferred_transport = result
         .get("preferred_transport")
@@ -471,10 +434,7 @@ pub fn parse_selfcheck_from_init_result(
         .and_then(Value::as_bool)
         .unwrap_or(sdk_rewind_supported || cli_rewind_supported);
 
-    let raw_tail_strip = sc
-        .get("can_tail_strip_thinking")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let raw_tail_strip = sc.get("can_tail_strip_thinking").and_then(Value::as_bool).unwrap_or(false);
     let cap_tail_strip = result
         .get("capabilities")
         .and_then(|c| c.get("can_tail_strip_thinking"))
@@ -490,11 +450,7 @@ pub fn parse_selfcheck_from_init_result(
                     let code = w.get("code").and_then(Value::as_str)?.to_owned();
                     let message = w.get("message").and_then(Value::as_str).unwrap_or("").to_owned();
                     let details = w.get("details").cloned().unwrap_or(Value::Null);
-                    Some(ClaudeSelfCheckWarning {
-                        code,
-                        message,
-                        details,
-                    })
+                    Some(ClaudeSelfCheckWarning { code, message, details })
                 })
                 .collect()
         })
@@ -502,14 +458,8 @@ pub fn parse_selfcheck_from_init_result(
 
     let available = preferred_transport != "none" && (sdk_available || cli_available);
     let error = if !available {
-        let sdk_err = sdk
-            .and_then(|s| s.get("error"))
-            .and_then(Value::as_str)
-            .unwrap_or("SDK unavailable");
-        let cli_err = cli
-            .and_then(|c| c.get("error"))
-            .and_then(Value::as_str)
-            .unwrap_or("CLI unavailable");
+        let sdk_err = sdk.and_then(|s| s.get("error")).and_then(Value::as_str).unwrap_or("SDK unavailable");
+        let cli_err = cli.and_then(|c| c.get("error")).and_then(Value::as_str).unwrap_or("CLI unavailable");
         let msg = format!("No Claude transport available (sdk: {sdk_err}; cli: {cli_err})");
         if !warnings.iter().any(|w| w.code == "NO_TRANSPORT_AVAILABLE") {
             warnings.push(ClaudeSelfCheckWarning {
@@ -525,17 +475,22 @@ pub fn parse_selfcheck_from_init_result(
             .find(|w| w.code == "REWIND_UNAVAILABLE_DEGRADED")
             .map(|w| w.message.clone())
             .unwrap_or_else(|| {
-                "resumeSessionAt / --resume-session-at self-check failed; rewind degraded to window-handoff only".to_owned()
+                "resumeSessionAt / --resume-session-at self-check failed; rewind degraded to window-handoff only"
+                    .to_owned()
             });
         Some(msg)
     } else {
         None
     };
 
-    if available && !rewind_available && !warnings.iter().any(|w|w.code=="REWIND_UNAVAILABLE_DEGRADED") {
+    if available && !rewind_available && !warnings.iter().any(|w| w.code == "REWIND_UNAVAILABLE_DEGRADED") {
         warnings.push(ClaudeSelfCheckWarning { code:"REWIND_UNAVAILABLE_DEGRADED".into(), message:"Claude 闪回自检未通过：自动闪回折叠不可用，已降级为仅换窗；仍可正常对话 / Rewind self-check failed; handoff only, chat remains available".into(), details:json!({"rewind_available":false}) });
     }
-    if available && enable_thinking_tail_strip && !cap_tail_strip && !warnings.iter().any(|w|w.code=="TAIL_STRIP_UNAVAILABLE_DEGRADED") {
+    if available
+        && enable_thinking_tail_strip
+        && !cap_tail_strip
+        && !warnings.iter().any(|w| w.code == "TAIL_STRIP_UNAVAILABLE_DEGRADED")
+    {
         warnings.push(ClaudeSelfCheckWarning { code:"TAIL_STRIP_UNAVAILABLE_DEGRADED".into(), message:"Claude 思考尾部剥离自检未通过：已保留原转写，不会声称剥离成功 / Tail-strip self-check failed; transcript retained".into(), details:json!({"can_tail_strip_thinking":false}) });
     }
     let mut caps = RequestCapabilities::claude_subscription();
@@ -548,10 +503,8 @@ pub fn parse_selfcheck_from_init_result(
     caps.thinking_counts_in_later_input = !cap_tail_strip;
     caps.thinking_text_available = ThinkingTextAvailability::BestEffort;
     caps.cache_ttl_secs = CLAUDE_CACHE_TTL_SECS;
-    if let Some(min_prefix) = result
-        .get("capabilities")
-        .and_then(|c| c.get("min_cacheable_prefix_tokens"))
-        .and_then(Value::as_u64)
+    if let Some(min_prefix) =
+        result.get("capabilities").and_then(|c| c.get("min_cacheable_prefix_tokens")).and_then(Value::as_u64)
     {
         caps.min_cacheable_prefix_tokens = Some(min_prefix as u32);
     }
@@ -573,21 +526,10 @@ pub fn parse_selfcheck_from_init_result(
 }
 
 pub(super) fn parse_claude_usage(usage: &Value, quota_bucket_id: &QuotaBucketId) -> TokenUsage {
-    let input_tokens = usage
-        .get("input_tokens")
-        .or_else(|| usage.get("input"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let output_tokens = usage
-        .get("output_tokens")
-        .or_else(|| usage.get("output"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cache_read_tokens = usage
-        .get("cache_read_input_tokens")
-        .or_else(|| usage.get("cache_read"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let input_tokens = usage.get("input_tokens").or_else(|| usage.get("input")).and_then(Value::as_u64).unwrap_or(0);
+    let output_tokens = usage.get("output_tokens").or_else(|| usage.get("output")).and_then(Value::as_u64).unwrap_or(0);
+    let cache_read_tokens =
+        usage.get("cache_read_input_tokens").or_else(|| usage.get("cache_read")).and_then(Value::as_u64).unwrap_or(0);
     let mut cache_write_tokens = usage
         .get("cache_creation_input_tokens")
         .or_else(|| usage.get("cache_write"))
@@ -644,12 +586,10 @@ impl TailStripGuard {
 
     pub(super) fn from_value(value: Option<&Value>) -> Option<Self> {
         let guard: Self = serde_json::from_value(value?.clone()).ok()?;
-        matches!((guard.strikes, guard.cooldown_turns_remaining), (1, 0..=3) | (2, 0))
-            .then_some(guard)
+        matches!((guard.strikes, guard.cooldown_turns_remaining), (1, 0..=3) | (2, 0)).then_some(guard)
     }
 
     pub(super) fn is_degraded(self) -> bool {
         self.strikes >= 2 || self.cooldown_turns_remaining > 0
     }
 }
-

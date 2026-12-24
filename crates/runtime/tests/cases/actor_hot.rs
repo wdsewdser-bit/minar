@@ -22,10 +22,7 @@ fn text(t: &str) -> ModelEvent {
     ModelEvent::TextDelta { text: t.into() }
 }
 fn end() -> ModelEvent {
-    ModelEvent::Finished {
-        finish_reason: "stop".into(),
-        native_finish_reason: None,
-    }
+    ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None }
 }
 fn fence(id: u64) -> ModelEvent {
     ModelEvent::NativeItemCaptured {
@@ -54,66 +51,33 @@ async fn hot_actor_attaches_same_step_without_resubmitting_or_repeating_tools() 
     let old_backend = Arc::new(FakeBackend::new(RequestCapabilities::claude_subscription()));
     let runner = Arc::new(FakeToolRunner::new());
     old_backend.push_scripts([
-        FakeStepScript::tool_calls(vec![(
-            CallId("once".into()),
-            "write".into(),
-            json!({"synthetic":true}),
-        )]),
+        FakeStepScript::tool_calls(vec![(CallId("once".into()), "write".into(), json!({"synthetic":true}))]),
         FakeStepScript::from_events(vec![
             Ok(text("before/")),
-            Ok(ModelEvent::Usage {
-                usage: TokenUsage {
-                    input_tokens: 40,
-                    output_tokens: 3,
-                    ..Default::default()
-                },
-            }),
+            Ok(ModelEvent::Usage { usage: TokenUsage { input_tokens: 40, output_tokens: 3, ..Default::default() } }),
             Ok(fence(42)),
             Ok(text("must-not-read")),
             Ok(end()),
         ]),
     ]);
-    let actor = spawn_actor(
-        Tier::High,
-        HarnessFeatures::default(),
-        old_backend.clone(),
-        runner.clone(),
-    );
-    let old_reply = actor
-        .submit_turn_channel(TurnRequest::new("synthetic"))
-        .await
-        .unwrap();
+    let actor = spawn_actor(Tier::High, HarnessFeatures::default(), old_backend.clone(), runner.clone());
+    let old_reply = actor.submit_turn_channel(TurnRequest::new("synthetic")).await.unwrap();
     let state = checkpoint(&actor, 42).await;
     let run = state.run_id().clone();
     assert_eq!(state.step_id(), &old_backend.recorded_requests()[1].step_id);
-    assert!(matches!(
-        actor.hot_snapshot(43).await,
-        Err(RuntimeError::SessionBusy)
-    ));
+    assert!(matches!(actor.hot_snapshot(43).await, Err(RuntimeError::SessionBusy)));
     let bytes = serde_json::to_vec(&state).unwrap();
     actor.hot_detach(42).await.unwrap();
     assert!(old_reply.await.is_err());
     actor.shutdown().await.unwrap();
 
     let backend = Arc::new(FakeBackend::new(RequestCapabilities::claude_subscription()));
-    let fresh = spawn_actor(
-        Tier::High,
-        HarnessFeatures::default(),
-        backend.clone(),
-        runner.clone(),
-    );
+    let fresh = spawn_actor(Tier::High, HarnessFeatures::default(), backend.clone(), runner.clone());
     let saved: ActorHandoff = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(saved.backend["native_id"], "fixture-native");
     let control = saved.new_input_control();
-    let rx = fresh
-        .hot_attach(
-            saved,
-            suffix(vec![text("after"), end()]),
-            CancellationToken::new(),
-            control,
-        )
-        .await
-        .unwrap();
+    let rx =
+        fresh.hot_attach(saved, suffix(vec![text("after"), end()]), CancellationToken::new(), control).await.unwrap();
     let out = rx.await.unwrap().unwrap();
     assert_eq!(out.run_id, run);
     assert_eq!(out.steps_executed, 2);
@@ -130,33 +94,16 @@ async fn hot_actor_cancelled_rendezvous_releases_early_and_late_fences() {
     let started = Arc::new(Notify::new());
     let resume = Arc::new(Notify::new());
     backend.push_script(
-        FakeStepScript::from_events(vec![
-            Ok(fence(10)),
-            Ok(text("one")),
-            Ok(fence(11)),
-            Ok(text("two")),
-            Ok(end()),
-        ])
-        .with_barriers(started.clone(), resume.clone()),
+        FakeStepScript::from_events(vec![Ok(fence(10)), Ok(text("one")), Ok(fence(11)), Ok(text("two")), Ok(end())])
+            .with_barriers(started.clone(), resume.clone()),
     );
-    let actor = spawn_actor(
-        Tier::High,
-        HarnessFeatures::default(),
-        backend,
-        Arc::new(FakeToolRunner::new()),
-    );
+    let actor = spawn_actor(Tier::High, HarnessFeatures::default(), backend, Arc::new(FakeToolRunner::new()));
     let step_started = started.notified();
     tokio::pin!(step_started);
     step_started.as_mut().enable();
-    let rx = actor
-        .submit_turn_channel(TurnRequest::new("fixture"))
-        .await
-        .unwrap();
+    let rx = actor.submit_turn_channel(TurnRequest::new("fixture")).await.unwrap();
     step_started.await;
-    assert!(matches!(
-        actor.hot_snapshot(10).await,
-        Err(RuntimeError::SessionBusy)
-    ));
+    assert!(matches!(actor.hot_snapshot(10).await, Err(RuntimeError::SessionBusy)));
     actor.hot_release(10).await.unwrap(); // abort arrived before the stdout marker
     resume.notify_one();
     checkpoint(&actor, 11).await;
@@ -171,10 +118,7 @@ async fn hot_actor_pending_once_applies_only_to_the_real_next_step() {
     old.push_script(FakeStepScript::from_events(vec![Ok(fence(8)), Ok(end())]));
     let runner = Arc::new(FakeToolRunner::new());
     let actor = spawn_actor(Tier::High, HarnessFeatures::default(), old, runner.clone());
-    let _on_old_process = actor
-        .submit_turn_channel(TurnRequest::new("fixture"))
-        .await
-        .unwrap();
+    let _on_old_process = actor.submit_turn_channel(TurnRequest::new("fixture")).await.unwrap();
     checkpoint(&actor, 8).await;
     actor
         .set_effort(ModelSelector {
@@ -190,26 +134,14 @@ async fn hot_actor_pending_once_applies_only_to_the_real_next_step() {
     actor.shutdown().await.unwrap();
     let new = Arc::new(FakeBackend::new(RequestCapabilities::claude_subscription()));
     new.push_script(FakeStepScript::text("ok"));
-    let fresh = spawn_actor(
-        Tier::High,
-        HarnessFeatures::default(),
-        new.clone(),
-        runner.clone(),
-    );
+    let fresh = spawn_actor(Tier::High, HarnessFeatures::default(), new.clone(), runner.clone());
     let input = saved.new_input_control();
     let result = fresh
         .hot_attach(
             saved,
             suffix(vec![
-                ModelEvent::ToolCall {
-                    call_id: CallId("read-once".into()),
-                    name: "read".into(),
-                    input: json!({}),
-                },
-                ModelEvent::Finished {
-                    finish_reason: "tool_calls".into(),
-                    native_finish_reason: None,
-                },
+                ModelEvent::ToolCall { call_id: CallId("read-once".into()), name: "read".into(), input: json!({}) },
+                ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None },
             ]),
             CancellationToken::new(),
             input,
@@ -220,11 +152,7 @@ async fn hot_actor_pending_once_applies_only_to_the_real_next_step() {
         .unwrap()
         .unwrap();
     assert_eq!(result.steps_executed, 2);
-    assert_eq!(
-        new.recorded_requests().len(),
-        1,
-        "the resumed step uses only the old stream"
-    );
+    assert_eq!(new.recorded_requests().len(), 1, "the resumed step uses only the old stream");
     assert_eq!(new.recorded_requests()[0].tier, Tier::XHigh);
     assert_eq!(result.post_turn_target.tier, Tier::High);
     assert_eq!(runner.executed_calls().len(), 1);
@@ -289,21 +217,14 @@ async fn native_at_batch() -> (
     let stream_open = Arc::new(Notify::new());
     let allow_finish = Arc::new(Notify::new());
     backend.0.push_script(
-        FakeStepScript::tool_calls(vec![(
-            CallId("one-write".into()),
-            "write".into(),
-            json!({"path":"synthetic.txt"}),
-        )])
-        .with_barriers(stream_open.clone(), allow_finish.clone()),
+        FakeStepScript::tool_calls(vec![(CallId("one-write".into()), "write".into(), json!({"path":"synthetic.txt"}))])
+            .with_barriers(stream_open.clone(), allow_finish.clone()),
     );
     let actor = native_actor(backend.clone(), tools.clone());
     let open = stream_open.notified();
     tokio::pin!(open);
     open.as_mut().enable();
-    let caller = actor
-        .submit_turn_channel(TurnRequest::new("synthetic user"))
-        .await
-        .unwrap();
+    let caller = actor.submit_turn_channel(TurnRequest::new("synthetic user")).await.unwrap();
     open.await;
     assert!(!actor.hot_native_parked(7).await.unwrap());
     let run = actor.hot_arm_native(7).await.unwrap().unwrap();
@@ -337,25 +258,15 @@ async fn hot_native_boundary_same_turn_after_go_keeps_next_once_and_never_replay
     old.hot_detach(7).await.unwrap();
     old.shutdown().await.unwrap();
     let new = Arc::new(NativeBackend(FakeBackend::default()));
-    new.0
-        .push_script(FakeStepScript::text("verified on replacement"));
+    new.0.push_script(FakeStepScript::text("verified on replacement"));
     let fresh = native_actor(new.clone(), tools.clone());
     let saved: ActorHandoff = serde_json::from_slice(&wire).unwrap();
     let id = saved.run_id().clone();
     let control = saved.new_input_control();
-    let result = fresh
-        .hot_attach_native(7, saved, CancellationToken::new(), control)
-        .await
-        .unwrap();
+    let result = fresh.hot_attach_native(7, saved, CancellationToken::new(), control).await.unwrap();
     assert!(fresh.hot_native_parked(7).await.unwrap());
-    assert!(
-        new.0.recorded_requests().is_empty(),
-        "standby attaches without sending"
-    );
-    fresh
-        .hot_release_with_verdict(7, Some("GO test-release".into()))
-        .await
-        .unwrap();
+    assert!(new.0.recorded_requests().is_empty(), "standby attaches without sending");
+    fresh.hot_release_with_verdict(7, Some("GO test-release".into())).await.unwrap();
     let outcome = result.await.unwrap().unwrap();
     assert_eq!(outcome.run_id, id);
     assert_eq!(outcome.steps_executed, 2);
@@ -366,10 +277,7 @@ async fn hot_native_boundary_same_turn_after_go_keeps_next_once_and_never_replay
     assert_eq!(requests[0].run_id, id);
     assert_eq!(requests[0].tier, Tier::XHigh);
     assert_eq!(requests[0].step_id.0, format!("{}-step-2", id.0));
-    assert_eq!(
-        requests[0].tools_schema,
-        old_backend.0.recorded_requests()[0].tools_schema
-    );
+    assert_eq!(requests[0].tools_schema, old_backend.0.recorded_requests()[0].tools_schema);
     let msgs = serde_json::to_string(&requests[0].messages).unwrap();
     assert!(msgs.contains("one-write") && msgs.contains("synthetic user"));
     assert_eq!(msgs.matches("GO test-release").count(), 1);
@@ -381,23 +289,14 @@ async fn hot_native_boundary_same_turn_after_go_keeps_next_once_and_never_replay
 async fn hot_native_boundary_abort_releases_original_once_without_reexecuting_tool() {
     let (actor, backend, tools, caller) = native_at_batch().await;
     backend.0.push_script(FakeStepScript::text("original"));
-    actor
-        .hot_release_with_verdict(7, Some("not switched".into()))
-        .await
-        .unwrap();
+    actor.hot_release_with_verdict(7, Some("not switched".into())).await.unwrap();
     let outcome = caller.await.unwrap().unwrap();
     assert_eq!(outcome.assistant_text, "original");
     assert_eq!(outcome.steps_executed, 2);
     let requests = backend.0.recorded_requests();
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].run_id, requests[1].run_id);
-    assert_eq!(
-        serde_json::to_string(&requests[1].messages)
-            .unwrap()
-            .matches("not switched")
-            .count(),
-        1
-    );
+    assert_eq!(serde_json::to_string(&requests[1].messages).unwrap().matches("not switched").count(), 1);
     assert_eq!(tools.0.executed_calls().len(), 1);
     actor.shutdown().await.unwrap();
 }

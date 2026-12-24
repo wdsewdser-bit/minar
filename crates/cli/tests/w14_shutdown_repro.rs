@@ -27,17 +27,12 @@ use tokio_tungstenite::{
 type WsConn = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 fn http_raw(port: u16, method: &str, path: &str, origin: Option<&str>, body: Option<&str>) -> String {
     let mut stream = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let origin_hdr = origin.map(|o| format!("Origin: {o}\r\n")).unwrap_or_default();
     let req = match body {
         Some(b) => format!(
@@ -81,12 +76,10 @@ async fn connect_ws(port: u16, cookie: &str) -> WsConn {
     let origin = format!("http://127.0.0.1:{port}");
     let url = format!("ws://127.0.0.1:{port}/rpc");
     let mut req = url.into_client_request().unwrap();
-    req.headers_mut()
-        .insert("host", format!("127.0.0.1:{port}").parse().unwrap());
+    req.headers_mut().insert("host", format!("127.0.0.1:{port}").parse().unwrap());
     req.headers_mut().insert("origin", origin.parse().unwrap());
     req.headers_mut().insert("cookie", cookie.parse().unwrap());
-    req.headers_mut()
-        .insert("sec-websocket-protocol", "harness.rpc.v1".parse().unwrap());
+    req.headers_mut().insert("sec-websocket-protocol", "harness.rpc.v1".parse().unwrap());
     let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
     ws
 }
@@ -96,8 +89,7 @@ fn cmd_env(id: &str) -> Value {
 }
 
 async fn rpc_call(ws: &mut WsConn, id: &str, method: &str, params: Value) -> Value {
-    let frame =
-        json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string();
+    let frame = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string();
     ws.send(Message::Text(frame.into())).await.unwrap();
     loop {
         let msg = tokio::time::timeout(Duration::from_secs(20), ws.next())
@@ -150,9 +142,7 @@ fn descendants(root: u32, procs: &BTreeMap<u32, (u32, String)>) -> Vec<(u32, Str
 }
 
 fn is_alive(pid: u32) -> bool {
-    let script = format!(
-        "if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 0 }} else {{ exit 1 }}"
-    );
+    let script = format!("if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 0 }} else {{ exit 1 }}");
     harness_process::command("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .status()
@@ -183,25 +173,17 @@ async fn serve_shutdown_leaves_no_orphan_bridge_processes() {
         kind: kind.to_owned(),
         base_url: base_url.to_owned(),
         api_key_env: String::new(),
-        models: vec![model.to_owned()], ..Default::default()
+        models: vec![model.to_owned()],
+        ..Default::default()
     }];
-    for tier in [
-        &mut cfg.tiers.low,
-        &mut cfg.tiers.med,
-        &mut cfg.tiers.high,
-        &mut cfg.tiers.xhigh,
-    ] {
+    for tier in [&mut cfg.tiers.low, &mut cfg.tiers.med, &mut cfg.tiers.high, &mut cfg.tiers.xhigh] {
         tier.primary.provider_id = provider_id.to_owned();
         tier.primary.model_id = model.to_owned();
         tier.primary.default_thinking = ThinkingLevel::Low;
     }
     std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
 
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let log_path = root.join("serve.log");
     let log = std::fs::File::create(&log_path).unwrap();
     let mut serve = harness_process::command(env!("CARGO_BIN_EXE_harness"))
@@ -224,11 +206,7 @@ async fn serve_shutdown_leaves_no_orphan_bridge_processes() {
     let log_text = || std::fs::read_to_string(&log_path).unwrap_or_default();
     let deadline = Instant::now() + Duration::from_secs(30);
     while TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).is_err() {
-        assert!(
-            Instant::now() < deadline,
-            "serve did not start; log:\n{}",
-            log_text()
-        );
+        assert!(Instant::now() < deadline, "serve did not start; log:\n{}", log_text());
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let auth_file = auth_dir.join("auth.key");
@@ -299,9 +277,7 @@ async fn serve_shutdown_leaves_no_orphan_bridge_processes() {
     let deadline = Instant::now() + Duration::from_secs(120);
     let mut last_len = 0usize;
     while Instant::now() < deadline {
-        if let Ok(Some(Ok(Message::Text(txt)))) =
-            tokio::time::timeout(Duration::from_millis(200), ws.next()).await
-        {
+        if let Ok(Some(Ok(Message::Text(txt)))) = tokio::time::timeout(Duration::from_millis(200), ws.next()).await {
             let v: Value = serde_json::from_str(&txt).unwrap();
             if v.get("method").and_then(Value::as_str) == Some("event") {
                 let params = v.get("params").cloned().unwrap_or(Value::Null);
@@ -344,32 +320,22 @@ async fn serve_shutdown_leaves_no_orphan_bridge_processes() {
             break;
         }
     }
-    assert!(
-        !tracked.is_empty(),
-        "no bridge child process observed before shutdown; serve log:\n{}",
-        log_text()
-    );
+    assert!(!tracked.is_empty(), "no bridge child process observed before shutdown; serve log:\n{}", log_text());
     println!("[REPRO] tracking {} bridge descendant(s):", tracked.len());
     for (pid, cmd) in &tracked {
         println!("[REPRO]   pid={pid} cmd={cmd}");
     }
 
     // 只强杀 serve 本身（不带 /T）：桥接子进程必须由 Job Object 兜底清理，而不是靠 taskkill /T。
-    let killed = harness_process::command("taskkill")
-        .args(["/PID", &serve_pid.to_string(), "/F"])
-        .status()
-        .expect("taskkill");
+    let killed =
+        harness_process::command("taskkill").args(["/PID", &serve_pid.to_string(), "/F"]).status().expect("taskkill");
     println!("[REPRO] taskkill /F serve pid={serve_pid} status={killed}");
     let _ = serve.wait();
     println!("[REPRO] serve exited");
 
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        let alive: Vec<u32> = tracked
-            .iter()
-            .map(|(pid, _)| *pid)
-            .filter(|pid| is_alive(*pid))
-            .collect();
+        let alive: Vec<u32> = tracked.iter().map(|(pid, _)| *pid).filter(|pid| is_alive(*pid)).collect();
         if alive.is_empty() {
             break;
         }
@@ -380,8 +346,5 @@ async fn serve_shutdown_leaves_no_orphan_bridge_processes() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    println!(
-        "[REPRO] PASS: all {} tracked descendant process(es) are gone after serve exit",
-        tracked.len()
-    );
+    println!("[REPRO] PASS: all {} tracked descendant process(es) are gone after serve exit", tracked.len());
 }

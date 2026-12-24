@@ -1,7 +1,7 @@
 //! 未知模型默认输出上限写进请求体 / The unknown-model default output cap lands in the request body.
 use harness_providers::{
-    AnthropicConfig, AnthropicProvider, CapabilityTable, ChatCompletionsConfig,
-    ChatCompletionsProvider, ModelCapabilityOverride, ResponsesConfig, ResponsesProvider,
+    AnthropicConfig, AnthropicProvider, CapabilityTable, ChatCompletionsConfig, ChatCompletionsProvider,
+    ModelCapabilityOverride, ResponsesConfig, ResponsesProvider,
 };
 use harness_types::*;
 use serde_json::json;
@@ -31,9 +31,12 @@ fn table(global: Option<u64>, per_model: Option<u64>) -> CapabilityTable {
     }
     t.register_or_fold_provider_models("firework", "chat_completions", &["@preset/dsk".into()], &BTreeMap::new(), None);
     if let Some(n) = per_model {
-        t.apply_override("firework", "chat_completions", "@preset/dsk", &ModelCapabilityOverride {
-            max_output_tokens: Some(n), ..Default::default()
-        });
+        t.apply_override(
+            "firework",
+            "chat_completions",
+            "@preset/dsk",
+            &ModelCapabilityOverride { max_output_tokens: Some(n), ..Default::default() },
+        );
     }
     t
 }

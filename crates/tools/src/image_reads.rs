@@ -19,16 +19,11 @@ impl ToolGateway {
                 }
             }
         }
-        self.call_tool_with_cancel(name, args, cancel)
-            .map(|value| (value, vec![]))
+        self.call_tool_with_cancel(name, args, cancel).map(|value| (value, vec![]))
     }
     pub(crate) fn read_image(&self, path: &str) -> Result<Option<ToolImage>, ToolsError> {
         if !matches!(
-            std::path::Path::new(path)
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.to_ascii_lowercase())
-                .as_deref(),
+            std::path::Path::new(path).extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
             Some("png" | "jpg" | "jpeg")
         ) {
             return Ok(None);
@@ -37,20 +32,13 @@ impl ToolGateway {
             Ok(path) => path.abs,
             Err(original) => {
                 let mut owned = None;
-                for session in [
-                    self.attachment_session.as_deref(),
-                    self.fallback_attachment_session.as_deref(),
-                ]
-                .into_iter()
-                .flatten()
+                for session in [self.attachment_session.as_deref(), self.fallback_attachment_session.as_deref()]
+                    .into_iter()
+                    .flatten()
                 {
                     let ids = self.store.read_with(|c| {
-                        let mut q = c.prepare(
-                            "SELECT id FROM attachment WHERE session_id=?1 AND claimed=1",
-                        )?;
-                        let rows = q
-                            .query_map([session], |r| r.get::<_, String>(0))?
-                            .collect::<Result<Vec<_>, _>>()?;
+                        let mut q = c.prepare("SELECT id FROM attachment WHERE session_id=?1 AND claimed=1")?;
+                        let rows = q.query_map([session], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
                         Ok(rows)
                     })?;
                     for id in ids {
@@ -77,9 +65,7 @@ impl ToolGateway {
             }
         };
         if std::fs::metadata(&resolved)?.len() > 5 * 1024 * 1024 {
-            return Err(ToolsError::InvalidArgument(
-                "image read exceeds 5 MiB".into(),
-            ));
+            return Err(ToolsError::InvalidArgument("image read exceeds 5 MiB".into()));
         }
         let bytes = std::fs::read(&resolved)?;
         let mime = if bytes.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
@@ -93,11 +79,6 @@ impl ToolGateway {
             return Err(ToolsError::InvalidArgument("invalid image".into()));
         };
         let blob = self.store.put_blob(&bytes, mime)?;
-        Ok(Some(ToolImage {
-            blob,
-            path: resolved.to_string_lossy().into_owned(),
-            width,
-            height,
-        }))
+        Ok(Some(ToolImage { blob, path: resolved.to_string_lossy().into_owned(), width, height }))
     }
 }

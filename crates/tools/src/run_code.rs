@@ -16,9 +16,8 @@ use serde_json::{json, Value};
 
 use crate::jobs::CancelToken;
 use crate::windows_process::{
-    bounded_wait_child, spawn_reaper_thread, spawn_tree_with_hooks,
-    terminate_process_tree_toolhelp, JobObject, ProcessControlHooks, SpawnTreeOutcome,
-    DEFAULT_CLEANUP_TIMEOUT,
+    bounded_wait_child, spawn_reaper_thread, spawn_tree_with_hooks, terminate_process_tree_toolhelp, JobObject,
+    ProcessControlHooks, SpawnTreeOutcome, DEFAULT_CLEANUP_TIMEOUT,
 };
 use crate::{ToolGateway, ToolsError};
 
@@ -97,21 +96,11 @@ pub struct RunCodeExecOutcome {
 
 /// `globalThis.h.*` 回调 Rust 宿主接口 / Host callback interface for `globalThis.h.*` IPC calls.
 pub trait RunCodeHost: Send {
-    fn call_tool(
-        &mut self,
-        tool: &str,
-        args: Value,
-        cancel: Option<CancelToken>,
-    ) -> Result<Value, ToolsError>;
+    fn call_tool(&mut self, tool: &str, args: Value, cancel: Option<CancelToken>) -> Result<Value, ToolsError>;
 }
 
 impl RunCodeHost for ToolGateway {
-    fn call_tool(
-        &mut self,
-        tool: &str,
-        args: Value,
-        cancel: Option<CancelToken>,
-    ) -> Result<Value, ToolsError> {
+    fn call_tool(&mut self, tool: &str, args: Value, cancel: Option<CancelToken>) -> Result<Value, ToolsError> {
         if tool == "h.read_many" {
             return crate::read_many(self.workspace_root(), &args, cancel.as_ref());
         }
@@ -122,15 +111,7 @@ impl RunCodeHost for ToolGateway {
         } else if (feat.trace_bundling || feat.receipt_facts)
             && matches!(tool, "bash" | "h.bash" | "verify_targets" | "h.verify_targets")
         {
-            Ok(
-                crate::project_tool_result_js_additive(
-                    tool,
-                    &val,
-                    &feat,
-                    Some(self.workspace_root()),
-                )
-                .into_owned(),
-            )
+            Ok(crate::project_tool_result_js_additive(tool, &val, &feat, Some(self.workspace_root())).into_owned())
         } else {
             Ok(val)
         }
@@ -143,15 +124,8 @@ impl RunCodeHost for ToolGateway {
 pub struct NoopRunCodeHost;
 
 impl RunCodeHost for NoopRunCodeHost {
-    fn call_tool(
-        &mut self,
-        tool: &str,
-        _args: Value,
-        _cancel: Option<CancelToken>,
-    ) -> Result<Value, ToolsError> {
-        Err(ToolsError::CapabilityUnsupported(format!(
-            "tool '{tool}' is not enabled on NoopRunCodeHost"
-        )))
+    fn call_tool(&mut self, tool: &str, _args: Value, _cancel: Option<CancelToken>) -> Result<Value, ToolsError> {
+        Err(ToolsError::CapabilityUnsupported(format!("tool '{tool}' is not enabled on NoopRunCodeHost")))
     }
 }
 
@@ -325,12 +299,7 @@ impl RunCodeRunner {
     /// 创建懒启动执行器（不立即拉起 Node 子进程）。
     /// Create a lazy-start runner (does not spawn Node until first `exec` or `warm_up`).
     pub fn new(config: RunCodeConfig) -> Self {
-        Self {
-            config,
-            process: None,
-            spawn_count: 0,
-            exec_count: 0,
-        }
+        Self { config, process: None, spawn_count: 0, exec_count: 0 }
     }
 
     /// 获取累计拉起的 Runner 进程次数 / Total number of spawned runner processes.
@@ -388,9 +357,7 @@ impl RunCodeRunner {
             }
             match proc.event_rx.recv_timeout(rem) {
                 Ok(RunnerEvent::Message(val)) => {
-                    if val["type"].as_str() == Some("pong")
-                        && val["id"].as_str() == Some(ping_id.as_str())
-                    {
+                    if val["type"].as_str() == Some("pong") && val["id"].as_str() == Some(ping_id.as_str()) {
                         return Ok(start.elapsed().as_micros());
                     }
                 }
@@ -427,18 +394,14 @@ impl RunCodeRunner {
         host: &mut dyn RunCodeHost,
     ) -> Result<RunCodeExecOutcome, ToolsError> {
         if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
-            return Err(ToolsError::Cancelled(
-                "CANCELLED: run_code cancelled before start".to_owned(),
-            ));
+            return Err(ToolsError::Cancelled("CANCELLED: run_code cancelled before start".to_owned()));
         }
 
         let was_alive = self.is_running();
         self.ensure_started()?;
         self.exec_count += 1;
 
-        let js_timeout_ms = timeout_ms
-            .filter(|&v| v > 0)
-            .unwrap_or(self.config.default_timeout.as_millis() as u64);
+        let js_timeout_ms = timeout_ms.filter(|&v| v > 0).unwrap_or(self.config.default_timeout.as_millis() as u64);
         let exec_msg = json!({
             "type": "exec",
             "call_id": call_id,
@@ -448,20 +411,12 @@ impl RunCodeRunner {
         });
 
         let mut reused_warm_process = was_alive;
-        if let Err(_err) = self
-            .process
-            .as_mut()
-            .expect("runner started")
-            .write_json_line(&exec_msg)
-        {
+        if let Err(_err) = self.process.as_mut().expect("runner started").write_json_line(&exec_msg) {
             // Pipe broke before child processed the message -> transparent crash recovery respawn once.
             self.force_kill_process();
             self.ensure_started()?;
             reused_warm_process = false;
-            self.process
-                .as_mut()
-                .expect("runner started")
-                .write_json_line(&exec_msg)?;
+            self.process.as_mut().expect("runner started").write_json_line(&exec_msg)?;
         }
 
         let proc = self.process.as_mut().expect("runner started");
@@ -477,10 +432,7 @@ impl RunCodeRunner {
                 kh.kill_tree();
             })
         });
-        let _cancel_guard = CancelHookGuard {
-            cancel: cancel.clone(),
-            hook_id,
-        };
+        let _cancel_guard = CancelHookGuard { cancel: cancel.clone(), hook_id };
 
         let call_start = Instant::now();
         let js_deadline = call_start + Duration::from_millis(js_timeout_ms);
@@ -494,48 +446,39 @@ impl RunCodeRunner {
             let kh = Arc::clone(&kill_handle);
             let caller_cancel = cancel.clone();
             let to_flag = Arc::clone(&timed_out_by_watchdog);
-            std::thread::Builder::new()
-                .name("harness-runcode-watchdog".to_owned())
-                .spawn(move || {
-                    let (lock, cvar) = &*done_pair;
-                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    while !*guard {
-                        let rem = js_deadline.saturating_duration_since(Instant::now());
-                        if rem.is_zero() {
-                            break;
-                        }
-                        let (g, _) = cvar
-                            .wait_timeout(guard, rem)
-                            .unwrap_or_else(|e| e.into_inner());
-                        guard = g;
+            std::thread::Builder::new().name("harness-runcode-watchdog".to_owned()).spawn(move || {
+                let (lock, cvar) = &*done_pair;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*guard {
+                    let rem = js_deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
                     }
-                    if *guard {
-                        return;
-                    }
-                    if !caller_cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
-                        to_flag.store(true, Ordering::Release);
-                    }
-                    ec.cancel();
+                    let (g, _) = cvar.wait_timeout(guard, rem).unwrap_or_else(|e| e.into_inner());
+                    guard = g;
+                }
+                if *guard {
+                    return;
+                }
+                if !caller_cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+                    to_flag.store(true, Ordering::Release);
+                }
+                ec.cancel();
 
-                    while !*guard {
-                        let rem = outer_deadline.saturating_duration_since(Instant::now());
-                        if rem.is_zero() {
-                            break;
-                        }
-                        let (g, _) = cvar
-                            .wait_timeout(guard, rem)
-                            .unwrap_or_else(|e| e.into_inner());
-                        guard = g;
+                while !*guard {
+                    let rem = outer_deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
                     }
-                    if !*guard {
-                        kh.kill_tree();
-                    }
-                })?
+                    let (g, _) = cvar.wait_timeout(guard, rem).unwrap_or_else(|e| e.into_inner());
+                    guard = g;
+                }
+                if !*guard {
+                    kh.kill_tree();
+                }
+            })?
         };
-        let _watchdog_guard = WatchdogGuard {
-            done: watchdog_done,
-            handle: Some(watchdog_handle),
-        };
+        let _watchdog_guard = WatchdogGuard { done: watchdog_done, handle: Some(watchdog_handle) };
 
         loop {
             if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
@@ -563,7 +506,9 @@ impl RunCodeRunner {
             match event {
                 Ok(RunnerEvent::Message(msg)) => match msg["type"].as_str() {
                     Some("exec_log") if msg["call_id"].as_str() == Some(call_id) => {
-                        if let (Some(tail), Some(text)) = (cancel.as_ref().and_then(|token| token.job_output.as_ref()), msg["text"].as_str()) {
+                        if let (Some(tail), Some(text)) =
+                            (cancel.as_ref().and_then(|token| token.job_output.as_ref()), msg["text"].as_str())
+                        {
                             tail.push(text.as_bytes());
                             tail.push(b"\n");
                         }
@@ -593,8 +538,7 @@ impl RunCodeRunner {
                         if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
                             self.force_kill_process();
                             return Err(ToolsError::Cancelled(
-                                "CANCELLED: run_code cancelled during host tool callback"
-                                    .to_owned(),
+                                "CANCELLED: run_code cancelled during host tool callback".to_owned(),
                             ));
                         }
                         if timed_out_by_watchdog.load(Ordering::Acquire) {
@@ -639,9 +583,7 @@ impl RunCodeRunner {
                                 self.force_kill_process();
                                 return Err(ToolsError::RunCode {
                                     code: "RUNNER_CRASHED".to_owned(),
-                                    message: format!(
-                                        "failed writing rpc_result to runner: {io_err} ({tail})"
-                                    ),
+                                    message: format!("failed writing rpc_result to runner: {io_err} ({tail})"),
                                 });
                             }
                         }
@@ -661,8 +603,12 @@ impl RunCodeRunner {
                         if msg["call_id"].as_str() != Some(call_id) {
                             continue;
                         }
-                        return Ok(decode_exec_result(&msg, call_start.elapsed().as_millis() as u64,
-                            reused_warm_process, runner_pid));
+                        return Ok(decode_exec_result(
+                            &msg,
+                            call_start.elapsed().as_millis() as u64,
+                            reused_warm_process,
+                            runner_pid,
+                        ));
                     }
                     _ => {}
                 },
@@ -688,11 +634,7 @@ impl RunCodeRunner {
                         code: "RUNNER_CRASHED".to_owned(),
                         message: format!(
                             "run_code runner exited unexpectedly{}",
-                            if tail.is_empty() {
-                                String::new()
-                            } else {
-                                format!(": {}", tail.join(" | "))
-                            }
+                            if tail.is_empty() { String::new() } else { format!(": {}", tail.join(" | ")) }
                         ),
                     });
                 }
@@ -743,26 +685,16 @@ impl RunCodeRunner {
 
         let script_path = resolve_runner_script(self.config.runner_script.as_deref())?;
         let mut cmd = harness_process::command(&self.config.node_binary);
-        cmd.arg(&script_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.arg(&script_path).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let (mut child, job_opt) = spawn_runner_process(&mut cmd)?;
         let root_pid = child.id();
 
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| ToolsError::Io(std::io::Error::other("missing runner stdin")))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| ToolsError::Io(std::io::Error::other("missing runner stdout")))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| ToolsError::Io(std::io::Error::other("missing runner stderr")))?;
+        let stdin = child.stdin.take().ok_or_else(|| ToolsError::Io(std::io::Error::other("missing runner stdin")))?;
+        let stdout =
+            child.stdout.take().ok_or_else(|| ToolsError::Io(std::io::Error::other("missing runner stdout")))?;
+        let stderr =
+            child.stderr.take().ok_or_else(|| ToolsError::Io(std::io::Error::other("missing runner stderr")))?;
 
         let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_TAIL)));
         let stderr_tail_clone = Arc::clone(&stderr_tail);
@@ -819,24 +751,18 @@ impl RunCodeRunner {
                     active.terminate_and_reap();
                     return Err(ToolsError::RunCode {
                         code: "STARTUP_FAILED".to_owned(),
-                        message: format!(
-                            "node run_code runner exited before ready: {}",
-                            tail.join(" | ")
-                        ),
+                        message: format!("node run_code runner exited before ready: {}", tail.join(" | ")),
                     });
                 }
                 Ok(RunnerEvent::Cancelled) => {
                     active.terminate_and_reap();
-                    return Err(ToolsError::Cancelled(
-                        "runner startup cancelled".to_owned(),
-                    ));
+                    return Err(ToolsError::Cancelled("runner startup cancelled".to_owned()));
                 }
                 Err(_) => {
                     active.terminate_and_reap();
                     return Err(ToolsError::RunCode {
                         code: "STARTUP_TIMEOUT".to_owned(),
-                        message: "timed out waiting for node run_code runner ready handshake"
-                            .to_owned(),
+                        message: "timed out waiting for node run_code runner ready handshake".to_owned(),
                     });
                 }
             }
@@ -850,20 +776,14 @@ impl Drop for RunCodeRunner {
     }
 }
 
-fn spawn_runner_process(
-    cmd: &mut Command,
-) -> Result<(Child, Option<Arc<JobObject>>), ToolsError> {
+fn spawn_runner_process(cmd: &mut Command) -> Result<(Child, Option<Arc<JobObject>>), ToolsError> {
     match spawn_tree_with_hooks(cmd, &ProcessControlHooks::default())? {
         SpawnTreeOutcome::InJob { child, job } => Ok((child, Some(job))),
         SpawnTreeOutcome::DegradedToolHelp { child, .. } => Ok((child, None)),
     }
 }
 
-fn read_stdout_ndjson<R: Read>(
-    stdout: R,
-    tx: mpsc::Sender<RunnerEvent>,
-    stderr_tail: Arc<Mutex<VecDeque<String>>>,
-) {
+fn read_stdout_ndjson<R: Read>(stdout: R, tx: mpsc::Sender<RunnerEvent>, stderr_tail: Arc<Mutex<VecDeque<String>>>) {
     let reader = BufReader::new(stdout);
     for line_res in reader.lines() {
         let Ok(line) = line_res else {
@@ -885,12 +805,7 @@ fn read_stdout_ndjson<R: Read>(
             return;
         }
     }
-    let tail = stderr_tail
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .cloned()
-        .collect();
+    let tail = stderr_tail.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
     let _ = tx.send(RunnerEvent::Eof(tail));
 }
 
@@ -916,34 +831,19 @@ pub fn decode_exec_result(msg: &Value, wall_ms: u64, reused_warm_process: bool, 
     } else {
         let err_obj = &msg["error"];
         Some(RunCodeErrorInfo {
-            code: err_obj["code"]
-                .as_str()
-                .unwrap_or("EXEC_ERROR")
-                .to_owned(),
-            message: err_obj["message"]
-                .as_str()
-                .unwrap_or("run_code failed")
-                .to_owned(),
+            code: err_obj["code"].as_str().unwrap_or("EXEC_ERROR").to_owned(),
+            message: err_obj["message"].as_str().unwrap_or("run_code failed").to_owned(),
             stack: err_obj["stack"].as_str().map(str::to_owned),
             detail: err_obj.get("detail").cloned().filter(|v| !v.is_null()),
         })
     };
     let mut logs: Vec<String> = msg["logs"]
         .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect()
-        })
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
         .unwrap_or_default();
     // Calls the script never awaited. Logs are the only part of the result every surface shows the model.
     logs.extend(
-        msg["warnings"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(|w| format!("[warning] {w}")),
+        msg["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|w| format!("[warning] {w}")),
     );
     let logs_truncated = msg.get("logs_truncated").and_then(Value::as_bool);
     let dropped_log_calls = msg.get("dropped_log_calls").and_then(Value::as_u64);
@@ -970,58 +870,25 @@ pub fn decode_exec_result(msg: &Value, wall_ms: u64, reused_warm_process: bool, 
 /// Encode ToolsError into structured RunCodeErrorInfo preserving code, message, and detail.
 pub fn encode_tools_error_info(err: &ToolsError) -> RunCodeErrorInfo {
     let (code, message, detail) = encode_tools_error(err);
-    RunCodeErrorInfo {
-        code,
-        message,
-        stack: None,
-        detail: if detail.is_null() { None } else { Some(detail) },
-    }
+    RunCodeErrorInfo { code, message, stack: None, detail: if detail.is_null() { None } else { Some(detail) } }
 }
 
 fn encode_tools_error(err: &ToolsError) -> (String, String, Value) {
     if let Some(code) = err.rejection_code() {
-        return (
-            code.code_name().to_owned(),
-            err.to_string(),
-            err.rejection_detail().cloned().unwrap_or(Value::Null),
-        );
+        return (code.code_name().to_owned(), err.to_string(), err.rejection_detail().cloned().unwrap_or(Value::Null));
     }
     match err {
-        ToolsError::PermissionDenied(msg) => {
-            ("PERMISSION_DENIED".to_owned(), msg.clone(), Value::Null)
-        }
+        ToolsError::PermissionDenied(msg) => ("PERMISSION_DENIED".to_owned(), msg.clone(), Value::Null),
         ToolsError::Cancelled(msg) => ("CANCELLED".to_owned(), msg.clone(), Value::Null),
-        ToolsError::CapabilityUnsupported(msg) => (
-            "CAPABILITY_UNSUPPORTED".to_owned(),
-            msg.clone(),
-            Value::Null,
-        ),
-        ToolsError::PathEscape { path, .. } => (
-            "PATH_ESCAPE".to_owned(),
-            err.to_string(),
-            json!({ "path": path }),
-        ),
-        ToolsError::NotFound { path } => (
-            "NOT_FOUND".to_owned(),
-            err.to_string(),
-            json!({ "path": path }),
-        ),
-        ToolsError::InvalidArgument(msg) => {
-            ("INVALID_ARGUMENT".to_owned(), msg.clone(), Value::Null)
+        ToolsError::CapabilityUnsupported(msg) => ("CAPABILITY_UNSUPPORTED".to_owned(), msg.clone(), Value::Null),
+        ToolsError::PathEscape { path, .. } => ("PATH_ESCAPE".to_owned(), err.to_string(), json!({ "path": path })),
+        ToolsError::NotFound { path } => ("NOT_FOUND".to_owned(), err.to_string(), json!({ "path": path })),
+        ToolsError::InvalidArgument(msg) => ("INVALID_ARGUMENT".to_owned(), msg.clone(), Value::Null),
+        ToolsError::DaemonNotFound { id } => ("DAEMON_NOT_FOUND".to_owned(), err.to_string(), json!({ "id": id })),
+        ToolsError::DaemonAlreadyRunning { id } => {
+            ("DAEMON_ALREADY_RUNNING".to_owned(), err.to_string(), json!({ "id": id }))
         }
-        ToolsError::DaemonNotFound { id } => (
-            "DAEMON_NOT_FOUND".to_owned(),
-            err.to_string(),
-            json!({ "id": id }),
-        ),
-        ToolsError::DaemonAlreadyRunning { id } => (
-            "DAEMON_ALREADY_RUNNING".to_owned(),
-            err.to_string(),
-            json!({ "id": id }),
-        ),
-        ToolsError::RunCode { code, message } => {
-            (code.clone(), message.clone(), Value::Null)
-        }
+        ToolsError::RunCode { code, message } => (code.clone(), message.clone(), Value::Null),
         _ => ("TOOL_ERROR".to_owned(), err.to_string(), Value::Null),
     }
 }
@@ -1032,18 +899,14 @@ pub fn resolve_runner_script(explicit: Option<&Path>) -> Result<PathBuf, ToolsEr
         if p.is_file() {
             return Ok(p.to_path_buf());
         }
-        return Err(ToolsError::NotFound {
-            path: p.display().to_string(),
-        });
+        return Err(ToolsError::NotFound { path: p.display().to_string() });
     }
     if let Some(env_path) = std::env::var_os("HARNESS_RUN_CODE_RUNNER").filter(|v| !v.is_empty()) {
         let p = PathBuf::from(env_path);
         if p.is_file() {
             return Ok(p);
         }
-        return Err(ToolsError::NotFound {
-            path: p.display().to_string(),
-        });
+        return Err(ToolsError::NotFound { path: p.display().to_string() });
     }
 
     let rel = Path::new("runners").join("run-code").join("runner.mjs");
@@ -1063,15 +926,10 @@ pub fn resolve_runner_script(explicit: Option<&Path>) -> Result<PathBuf, ToolsEr
             }
         }
     }
-    let manifest_fallback = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join(&rel);
+    let manifest_fallback = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join(&rel);
     if manifest_fallback.is_file() {
         return Ok(manifest_fallback);
     }
 
-    Err(ToolsError::NotFound {
-        path: rel.display().to_string(),
-    })
+    Err(ToolsError::NotFound { path: rel.display().to_string() })
 }

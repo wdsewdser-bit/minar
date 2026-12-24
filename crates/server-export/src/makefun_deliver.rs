@@ -35,9 +35,8 @@ const CLAUDE_BACKEND_KINDS: [&str; 2] = ["claude-bridge", "claude"];
 pub fn family_ids(db: &rusqlite::Connection, session_id: &str) -> rusqlite::Result<Vec<String>> {
     let mut root = session_id.to_owned();
     for _ in 0..64 {
-        let parent: Option<String> = db
-            .query_row("SELECT parent_session_id FROM session WHERE id=?1", [&root], |r| r.get(0))
-            .unwrap_or(None);
+        let parent: Option<String> =
+            db.query_row("SELECT parent_session_id FROM session WHERE id=?1", [&root], |r| r.get(0)).unwrap_or(None);
         match parent {
             Some(p) if !p.is_empty() => root = p,
             _ => break,
@@ -54,10 +53,18 @@ pub fn family_ids(db: &rusqlite::Connection, session_id: &str) -> rusqlite::Resu
 pub fn claude_uuid(db: &rusqlite::Connection, session_id: &str) -> Option<String> {
     for kind in CLAUDE_BACKEND_KINDS {
         let raw: Option<String> = db
-            .query_row("SELECT value_json FROM meta WHERE key=?1", [format!("provider_resume:{kind}:{session_id}")], |r| r.get(0))
+            .query_row(
+                "SELECT value_json FROM meta WHERE key=?1",
+                [format!("provider_resume:{kind}:{session_id}")],
+                |r| r.get(0),
+            )
             .ok();
         let v: Value = serde_json::from_str(raw.as_deref()?).ok()?;
-        if let Some(u) = v["native_ref"].as_str().map(str::trim).filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')) {
+        if let Some(u) = v["native_ref"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
+        {
             return Some(u.to_owned());
         }
     }
@@ -73,7 +80,9 @@ pub fn claude_uuids(db: &rusqlite::Connection, session_id: &str) -> Vec<String> 
             "SELECT json_extract(payload_json,'$.old_native_session'), json_extract(payload_json,'$.native'), json_extract(payload_json,'$.new_native_session')
              FROM event WHERE stream_id=?1 AND type IN ('context.bridge_handoff','context.bridge_handoff_cancelled','context.bridge_ledger','context.handoff_advised') ORDER BY seq",
         )?;
-        let rows = q.query_map([session_id], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?]))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let rows = q
+            .query_map([session_id], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?]))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows.into_iter().flatten().collect())
     };
     let mut out: Vec<String> = Vec::new();
@@ -106,7 +115,9 @@ fn files_by_sealed_anchor(db: &rusqlite::Connection, session_id: &str, known: &[
         let text = std::fs::read_to_string(file).unwrap_or_default();
         let before = missing.len();
         missing.retain(|a| {
-            !text.lines().any(|l| l.contains(a.as_str()) && serde_json::from_str::<Value>(l).is_ok_and(|v| v["uuid"] == a.as_str()))
+            !text.lines().any(|l| {
+                l.contains(a.as_str()) && serde_json::from_str::<Value>(l).is_ok_and(|v| v["uuid"] == a.as_str())
+            })
         });
         (before != missing.len(), missing.is_empty())
     };
@@ -153,11 +164,10 @@ pub fn repo_authors(db: &rusqlite::Connection, repo: &Path) -> rusqlite::Result<
         [],
         |r| r.get(0),
     )?;
-    let has_workspace: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace')",
-        [],
-        |r| r.get(0),
-    )?;
+    let has_workspace: bool =
+        db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace')", [], |r| {
+            r.get(0)
+        })?;
     let rows: Vec<(String, String, String)> = if has_file_change {
         let sql = if has_workspace {
             "SELECT e.stream_id, COALESCE(w.path_display, fc.workspace_id), fc.path_key
@@ -174,9 +184,7 @@ pub fn repo_authors(db: &rusqlite::Connection, repo: &Path) -> rusqlite::Result<
              ORDER BY COALESCE(fc.completed_gseq, fc.prepared_gseq)"
         };
         let mut q = db.prepare(sql)?;
-        let collected = q
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
+        let collected = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<Vec<_>, _>>()?;
         collected
     } else {
         let mut q = db.prepare("SELECT stream_id, payload_json FROM event WHERE type='file.change' ORDER BY gseq")?;
@@ -184,7 +192,9 @@ pub fn repo_authors(db: &rusqlite::Connection, repo: &Path) -> rusqlite::Result<
         for item in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
             let (sid, raw) = item?;
             let Ok(p) = serde_json::from_str::<Value>(&raw) else { continue };
-            if p["phase"].as_str() != Some("applied") { continue; }
+            if p["phase"].as_str() != Some("applied") {
+                continue;
+            }
             let Some(key) = p["path_key"].as_str() else { continue };
             let ws = p["workspace_id"].as_str().unwrap_or("");
             out.push((sid, ws.to_owned(), key.to_owned()));
@@ -214,7 +224,11 @@ pub fn repo_authors(db: &rusqlite::Connection, repo: &Path) -> rusqlite::Result<
 }
 
 /// 调用者的家族，加上所有真实写过 repo 的会话所在的家族（按根会话去重）。
-pub fn families_to_include(db: &rusqlite::Connection, session_id: &str, repo: Option<&Path>) -> (Vec<String>, Vec<String>) {
+pub fn families_to_include(
+    db: &rusqlite::Connection,
+    session_id: &str,
+    repo: Option<&Path>,
+) -> (Vec<String>, Vec<String>) {
     let mut ids = family_ids(db, session_id).unwrap_or_else(|_| vec![session_id.to_owned()]);
     let caller_ids = ids.clone();
     let mut notes = vec![format!("家族 {session_id}：调用者所在的会话家族（{} 个会话）", ids.len())];
@@ -246,7 +260,13 @@ fn effort_declarable(level: &str) -> bool {
     !level.is_empty() && !["auto", "custom", "default", "unknown", "null", "n/a"].contains(&level)
 }
 
-pub fn plan_sessions(db: &rusqlite::Connection, root_dir: &Path, session_id: &str, claude_dir: Option<&Path>, repo: Option<&Path>) -> SessionPlan {
+pub fn plan_sessions(
+    db: &rusqlite::Connection,
+    root_dir: &Path,
+    session_id: &str,
+    claude_dir: Option<&Path>,
+    repo: Option<&Path>,
+) -> SessionPlan {
     let mut plan = SessionPlan::default();
     plan.effort = db
         .query_row("SELECT current_thinking FROM session WHERE id=?1", [session_id], |r| r.get::<_, Option<String>>(0))
@@ -288,9 +308,22 @@ pub fn plan_sessions(db: &rusqlite::Connection, root_dir: &Path, session_id: &st
                 let mut seen = std::collections::HashSet::new();
                 let (mut assistant, mut user, mut derived, mut exported) = (0, 0, 0, 0);
                 for (n, file) in files.iter().enumerate() {
-                    let Some((doc, stats)) = crate::makefun_claude::build_claude_atif(file, &id, parent.as_deref(), &cwd, &changes, &mut seen) else { continue };
+                    let Some((doc, stats)) = crate::makefun_claude::build_claude_atif(
+                        file,
+                        &id,
+                        parent.as_deref(),
+                        &cwd,
+                        &changes,
+                        &mut seen,
+                    ) else {
+                        continue;
+                    };
                     // 最新窗口沿用原文件名，更早的窗口按先后编号。
-                    let name = if n + 1 == files.len() { format!("minar-{id}.claude.atif.json") } else { format!("minar-{id}.w{}.claude.atif.json", n + 1) };
+                    let name = if n + 1 == files.len() {
+                        format!("minar-{id}.claude.atif.json")
+                    } else {
+                        format!("minar-{id}.w{}.claude.atif.json", n + 1)
+                    };
                     plan.atif.push((name, doc.to_string()));
                     assistant += stats.assistant;
                     user += stats.user;
@@ -308,7 +341,10 @@ pub fn plan_sessions(db: &rusqlite::Connection, root_dir: &Path, session_id: &st
         let atif = crate::makefun_atif::fetch_input(db, root_dir, &id).ok().flatten().and_then(|mut i| {
             // 只保留作品仓库里的文件改动，仓库外的临时文件不进记录。
             if let Some(repo) = repo {
-                let prefix = format!("{}/", repo.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase());
+                let prefix = format!(
+                    "{}/",
+                    repo.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase()
+                );
                 i.changes.retain(|c| c.path.replace('\\', "/").to_ascii_lowercase().starts_with(&prefix));
             }
             crate::makefun_atif::build_atif(&i)
@@ -329,8 +365,10 @@ pub fn plan_sessions(db: &rusqlite::Connection, root_dir: &Path, session_id: &st
 const SYSTEM_PROMPT_GAP: &str = "the Minar harness does not record the assembled system prompt in its session log";
 
 pub fn carries_system_prompt(doc: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(doc).ok().and_then(|v| v["steps"].as_array().map(|steps|
-        steps.iter().any(|s| s["source"] == "system"))).unwrap_or(false)
+    serde_json::from_slice::<Value>(doc)
+        .ok()
+        .and_then(|v| v["steps"].as_array().map(|steps| steps.iter().any(|s| s["source"] == "system")))
+        .unwrap_or(false)
 }
 
 pub fn instruction_args(workspace: &Path) -> Vec<String> {
@@ -403,8 +441,7 @@ fn find_auto_dir(repo: &Path) -> PathBuf {
 
 pub fn repo_arg(args: &Value) -> Result<PathBuf, ToolsError> {
     let repo = args["repo"].as_str().filter(|s| !s.trim().is_empty());
-    repo.map(PathBuf::from)
-        .ok_or_else(|| ToolsError::InvalidArgument("makefun_deliver: 'repo' is required".into()))
+    repo.map(PathBuf::from).ok_or_else(|| ToolsError::InvalidArgument("makefun_deliver: 'repo' is required".into()))
 }
 
 fn bad(msg: &str) -> ToolsError {
@@ -478,10 +515,7 @@ impl Drop for TempDir {
 }
 
 fn unique_temp_dir() -> std::io::Result<TempDir> {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let dir = std::env::temp_dir().join(format!("minar-makefun-deliver-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     Ok(TempDir(dir))
@@ -559,9 +593,15 @@ fn git_env(repo: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String, S
 /// The root commit of rev's history if it is a beacon root (tree holds only .makefun/freshness.json).
 fn beacon_root_of(repo: &Path, rev: &str) -> Option<String> {
     let roots = git(repo, &["rev-list", "--max-parents=0", rev]).ok()?;
-    roots.lines().map(str::trim).filter(|l| !l.is_empty()).find(|root| {
-        git(repo, &["ls-tree", "-r", "--name-only", root]).is_ok_and(|t| t.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>() == [BEACON_FILE])
-    }).map(str::to_owned)
+    roots
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .find(|root| {
+            git(repo, &["ls-tree", "-r", "--name-only", root])
+                .is_ok_and(|t| t.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>() == [BEACON_FILE])
+        })
+        .map(str::to_owned)
 }
 
 /// 保证交付的提交建在 beacon 根上；没有就用 kit 的 init 造一个，把 HEAD 历史按树原样重放到 makefun/delivery 分支（只加 .makefun/freshness.json）。
@@ -596,7 +636,8 @@ fn ensure_beacon_delivery(
                 "--keypair".into(),
                 cfg.keypair.to_string_lossy().into_owned(),
             ];
-            let out = run_step(&cfg.node, &argv, &tmp.0, deadline, cancelled).map_err(|e| format!("无法启动 node：{e}"))?;
+            let out =
+                run_step(&cfg.node, &argv, &tmp.0, deadline, cancelled).map_err(|e| format!("无法启动 node：{e}"))?;
             if out.timed_out {
                 return Err(format!("init 超时（合计上限 {} 秒），已终止", cfg.timeout.as_secs()));
             }
@@ -608,7 +649,8 @@ fn ensure_beacon_delivery(
             }
             // init 先提交 beacon 根，再在其上提交 LICENSE：只取第一个根提交当 beacon，LICENSE 提交丢弃（作品历史自带 LICENSE）。
             git(repo, &["fetch", "-q", &tmp.0.to_string_lossy(), "HEAD"])?;
-            let sha = git(&tmp.0, &["rev-list", "--max-parents=0", "HEAD"])?.lines().next().unwrap_or("").trim().to_owned();
+            let sha =
+                git(&tmp.0, &["rev-list", "--max-parents=0", "HEAD"])?.lines().next().unwrap_or("").trim().to_owned();
             if beacon_root_of(repo, &sha).as_deref() != Some(sha.as_str()) {
                 return Err("kit init 产生的提交不是 beacon 根".to_owned());
             }
@@ -617,7 +659,8 @@ fn ensure_beacon_delivery(
     };
     let beacon_blob = git(repo, &["rev-parse", &format!("{beacon}:{BEACON_FILE}")])?.trim().to_owned();
     let beacon_time: i64 = git(repo, &["log", "-1", "--format=%ct", &beacon])?.trim().parse().unwrap_or(0);
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let now =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let commit_time = format!("{} +0000", now.max(beacon_time + 1));
     let prefix = &beacon[..beacon.len().min(12)];
     let map_ref = |orig: &str| format!("refs/makefun/map/{prefix}/{orig}");
@@ -635,11 +678,21 @@ fn ensure_beacon_delivery(
         let meta = git(repo, &["log", "-1", "--format=%P%n%an%n%ae%n%aI%n%cn%n%ce", orig])?;
         let mut ml = meta.lines();
         let parents: Vec<String> = ml.next().unwrap_or("").split_whitespace().map(str::to_owned).collect();
-        let (an, ae, ad, cn, ce) = (ml.next().unwrap_or(""), ml.next().unwrap_or(""), ml.next().unwrap_or(""), ml.next().unwrap_or(""), ml.next().unwrap_or(""));
+        let (an, ae, ad, cn, ce) = (
+            ml.next().unwrap_or(""),
+            ml.next().unwrap_or(""),
+            ml.next().unwrap_or(""),
+            ml.next().unwrap_or(""),
+            ml.next().unwrap_or(""),
+        );
         let msg = git(repo, &["log", "-1", "--format=%B", orig])?;
         let envs = [("GIT_INDEX_FILE", index_s.as_str())];
         git_env(repo, &["read-tree", orig], &envs)?;
-        git_env(repo, &["update-index", "--add", "--cacheinfo", &format!("100644,{beacon_blob},{BEACON_FILE}")], &envs)?;
+        git_env(
+            repo,
+            &["update-index", "--add", "--cacheinfo", &format!("100644,{beacon_blob},{BEACON_FILE}")],
+            &envs,
+        )?;
         let tree = git_env(repo, &["write-tree"], &envs)?.trim().to_owned();
         let mut args: Vec<String> = vec!["commit-tree".into(), tree];
         if parents.is_empty() {
@@ -737,9 +790,7 @@ fn extract_entrypoint_path<'a>(reason: &'a str, suffix: &str) -> Option<&'a str>
             let safe = !path.is_empty()
                 && path.len() <= 200
                 && !path.contains("..")
-                && path
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'));
+                && path.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'));
             if safe {
                 return Some(path);
             }
@@ -907,10 +958,8 @@ fn find_id(v: &Value) -> Option<String> {
 }
 
 fn stamp() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let secs =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
     // civil-from-days (Howard Hinnant)
     let z = days + 719_468;
@@ -969,7 +1018,11 @@ pub fn deliver(args: &Value, cfg: &DeliverConfig, cancelled: &dyn Fn() -> bool) 
 }
 
 fn deliver_inner(args: &Value, cfg: &DeliverConfig, cancelled: &dyn Fn() -> bool) -> Result<Value, ToolsError> {
-    let slug = args["competition"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| bad("'competition' is required"))?;
+    let slug = args["competition"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| bad("'competition' is required"))?;
     if !slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return Err(bad("'competition' must be a slug"));
     }
@@ -1017,7 +1070,14 @@ fn deliver_inner(args: &Value, cfg: &DeliverConfig, cancelled: &dyn Fn() -> bool
         Some(k) => PathBuf::from(k),
         None => match discover_kit(&repo) {
             Some(k) => k,
-            None => return Ok(fail(&mut log, Some(&commit), mode, "找不到 kit（repo 附近没有 *-kit/cli/makefun.mjs），请传 kit 参数")),
+            None => {
+                return Ok(fail(
+                    &mut log,
+                    Some(&commit),
+                    mode,
+                    "找不到 kit（repo 附近没有 *-kit/cli/makefun.mjs），请传 kit 参数",
+                ))
+            }
         },
     };
     let cli = kit.join("cli/makefun.mjs");
@@ -1055,14 +1115,22 @@ fn deliver_inner(args: &Value, cfg: &DeliverConfig, cancelled: &dyn Fn() -> bool
     }
     log.secrets.extend(lines);
     let bundle = tmp.0.join("bundle.tar.gz");
-    let (s, k, b, r) = (secret_file.to_string_lossy().into_owned(), kit.to_string_lossy().into_owned(), bundle.to_string_lossy().into_owned(), repo.to_string_lossy().into_owned());
+    let (s, k, b, r) = (
+        secret_file.to_string_lossy().into_owned(),
+        kit.to_string_lossy().into_owned(),
+        bundle.to_string_lossy().into_owned(),
+        repo.to_string_lossy().into_owned(),
+    );
     let cli_s = cli.to_string_lossy().into_owned();
 
     let step = |name: &str, rest: Vec<String>, log: &mut Log| -> Result<StepOut, String> {
         let mut argv = vec![cli_s.clone()];
         argv.extend(rest);
         let out = run_step(&cfg.node, &argv, &kit, deadline, cancelled).map_err(|e| format!("无法启动 node：{e}"))?;
-        log.add(&format!("{name} exit={:?} timed_out={} cancelled={}", out.code, out.timed_out, out.cancelled), &format!("--- stdout\n{}\n--- stderr\n{}", out.stdout, out.stderr));
+        log.add(
+            &format!("{name} exit={:?} timed_out={} cancelled={}", out.code, out.timed_out, out.cancelled),
+            &format!("--- stdout\n{}\n--- stderr\n{}", out.stdout, out.stderr),
+        );
         if out.timed_out {
             return Err(format!("{name} 超时（合计上限 {} 秒），已终止", cfg.timeout.as_secs()));
         }
@@ -1073,7 +1141,16 @@ fn deliver_inner(args: &Value, cfg: &DeliverConfig, cancelled: &dyn Fn() -> bool
     };
 
     // 3. bundle：会话由后端显式给出，不让 kit 自动发现。
-    let mut bundle_args: Vec<String> = vec!["bundle".into(), "--repo".into(), r.clone(), "--out".into(), b.clone(), "--redact-secret-file".into(), s.clone(), "--json".into()];
+    let mut bundle_args: Vec<String> = vec![
+        "bundle".into(),
+        "--repo".into(),
+        r.clone(),
+        "--out".into(),
+        b.clone(),
+        "--redact-secret-file".into(),
+        s.clone(),
+        "--json".into(),
+    ];
     if let Some(plan) = &cfg.sessions {
         if plan.atif.is_empty() {
             let mut v = fail(&mut log, Some(&commit), mode, SESSION_MSG);
@@ -1121,7 +1198,22 @@ fn deliver_inner(args: &Value, cfg: &DeliverConfig, cancelled: &dyn Fn() -> bool
     }
 
     // check
-    let o = match step("check", vec!["check".into(), "--kit".into(), k.clone(), "--repo".into(), r.clone(), "--commit".into(), commit.clone(), "--transcripts".into(), b.clone(), "--json".into()], &mut log) {
+    let o = match step(
+        "check",
+        vec![
+            "check".into(),
+            "--kit".into(),
+            k.clone(),
+            "--repo".into(),
+            r.clone(),
+            "--commit".into(),
+            commit.clone(),
+            "--transcripts".into(),
+            b.clone(),
+            "--json".into(),
+        ],
+        &mut log,
+    ) {
         Ok(o) => o,
         Err(e) => return Ok(fail(&mut log, Some(&commit), mode, &e)),
     };
@@ -1131,7 +1223,8 @@ fn deliver_inner(args: &Value, cfg: &DeliverConfig, cancelled: &dyn Fn() -> bool
     let cls = classify_checks(&report);
     let passed = report["ok"].as_bool().unwrap_or(false) && cls.work.is_empty() && !cls.session_failed;
     if !passed {
-        let mut v = json!({ "ok": false, "mode": mode, "commit": commit, "failed_checks": cls.work, "log": log.path() });
+        let mut v =
+            json!({ "ok": false, "mode": mode, "commit": commit, "failed_checks": cls.work, "log": log.path() });
         if cls.session_failed {
             v["session_notice"] = json!(SESSION_MSG);
             eprintln!("make.fun deliver: transcript checks failed for {slug}; full output in {}", log.path());
@@ -1150,7 +1243,22 @@ fn deliver_inner(args: &Value, cfg: &DeliverConfig, cancelled: &dyn Fn() -> bool
     }
 
     // submit
-    let mut sub = vec!["submit".into(), "--competition".into(), slug.to_owned(), "--source".into(), r.clone(), "--commit".into(), commit.clone(), "--bundle".into(), b.clone(), "--keypair".into(), cfg.keypair.to_string_lossy().into_owned(), "--kit".into(), k.clone(), "--json".into()];
+    let mut sub = vec![
+        "submit".into(),
+        "--competition".into(),
+        slug.to_owned(),
+        "--source".into(),
+        r.clone(),
+        "--commit".into(),
+        commit.clone(),
+        "--bundle".into(),
+        b.clone(),
+        "--keypair".into(),
+        cfg.keypair.to_string_lossy().into_owned(),
+        "--kit".into(),
+        k.clone(),
+        "--json".into(),
+    ];
     // The bundle was redacted when made; kit refuses --redact-secret(-file) next to --bundle.
     if let Some(t) = title {
         sub.extend(["--title".into(), t.to_owned()]);
@@ -1184,14 +1292,20 @@ mod tests {
 
     #[test]
     fn session_thinking_level_is_declared_as_effort_unless_placeholder() {
-        for level in ["persistent", "max", "high", "none", "minimal"] { assert!(effort_declarable(level), "{level}"); }
-        for level in ["", "auto", "default", "unknown", "custom", "null", "n/a"] { assert!(!effort_declarable(level), "{level}"); }
+        for level in ["persistent", "max", "high", "none", "minimal"] {
+            assert!(effort_declarable(level), "{level}");
+        }
+        for level in ["", "auto", "default", "unknown", "custom", "null", "n/a"] {
+            assert!(!effort_declarable(level), "{level}");
+        }
     }
 
     /// 最小的合法 Claude jsonl：一条用户输入加一条 assistant 消息。
     const VALID_JSONL: &str = concat!(
-        r#"{"type":"user","uuid":"u","sessionId":"s","timestamp":"2026-12-15T05:00:01.000Z","message":{"role":"user","content":"hi"}}"#, "\n",
-        r#"{"type":"assistant","uuid":"a","sessionId":"s","timestamp":"2026-12-15T05:00:02.000Z","message":{"id":"m","model":"claude-x","usage":{"input_tokens":1,"output_tokens":1},"content":[{"type":"text","text":"ok"}]}}"#, "\n",
+        r#"{"type":"user","uuid":"u","sessionId":"s","timestamp":"2026-12-15T05:00:01.000Z","message":{"role":"user","content":"hi"}}"#,
+        "\n",
+        r#"{"type":"assistant","uuid":"a","sessionId":"s","timestamp":"2026-12-15T05:00:02.000Z","message":{"id":"m","model":"claude-x","usage":{"input_tokens":1,"output_tokens":1},"content":[{"type":"text","text":"ok"}]}}"#,
+        "\n",
     );
 
     const FAKE_CLI: &str = r#"
@@ -1249,7 +1363,10 @@ if (a[0] === 'init') {
         std::fs::write(repo.join("main.ts"), "console.log(1)\n").unwrap();
         sh(&repo, &["init", "-q"]);
         sh(&repo, &["add", "-A"]);
-        sh(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"]);
+        sh(
+            &repo,
+            &["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"],
+        );
         extra(&kit);
         let cfg = DeliverConfig {
             sessions: None,
@@ -1283,14 +1400,28 @@ if (a[0] === 'init') {
     #[test]
     fn explicit_sessions_are_passed_with_no_discover_and_counted() {
         let mut fx = fixture(ok_report(), |_| {});
-        fx.cfg.sessions = Some(SessionPlan { atif: vec![("minar-x.claude.atif.json".into(), "{}".into()), ("minar-y.atif.json".into(), "{}".into())], skipped: vec!["c: 非 Claude 通道，未包含".into()], effort: Some("high".into()), family_notes: vec!["家族 x：测试".into()], mcp_server: Some("harness=stdio:node /x/harness-tools.mjs".into()) });
+        fx.cfg.sessions = Some(SessionPlan {
+            atif: vec![("minar-x.claude.atif.json".into(), "{}".into()), ("minar-y.atif.json".into(), "{}".into())],
+            skipped: vec!["c: 非 Claude 通道，未包含".into()],
+            effort: Some("high".into()),
+            family_notes: vec!["家族 x：测试".into()],
+            mcp_server: Some("harness=stdio:node /x/harness-tools.mjs".into()),
+        });
         let v = call(&fx, "check");
         assert_eq!(v["ok"], true);
         assert_eq!(v["sessions_included"], 2);
         assert_eq!(v["sessions_skipped"], 1);
         let calls = std::fs::read_to_string(fx.kit.join("calls.log")).unwrap();
         let bundle = calls.lines().find(|l| l.starts_with("bundle ")).unwrap();
-        assert!(bundle.contains("--no-discover") && bundle.contains("--session") && bundle.contains("--effort high") && bundle.contains("minar-x.claude.atif.json") && bundle.contains("minar-y.atif.json") && !bundle.contains(".jsonl") && bundle.contains("--mcp harness=stdio:node /x/harness-tools.mjs"));
+        assert!(
+            bundle.contains("--no-discover")
+                && bundle.contains("--session")
+                && bundle.contains("--effort high")
+                && bundle.contains("minar-x.claude.atif.json")
+                && bundle.contains("minar-y.atif.json")
+                && !bundle.contains(".jsonl")
+                && bundle.contains("--mcp harness=stdio:node /x/harness-tools.mjs")
+        );
         // 导出文件在临时目录，用完删除，且不进日志。
         let log0 = std::fs::read_to_string(v["log"].as_str().unwrap()).unwrap();
         assert!(!log0.contains("\"{}\""));
@@ -1305,12 +1436,17 @@ if (a[0] === 'init') {
     #[test]
     fn makefun_system_step_omits_missing_prompt_gap() {
         let mut fx = fixture(ok_report(), |_| {});
-        let prompt = json!({"steps":[{"step_id":1,"source":"system","message":"real prompt","extra":{"system_prompt":true}}]});
-        fx.cfg.sessions = Some(SessionPlan { atif: vec![("minar-s.atif.json".into(), prompt.to_string())], ..Default::default() });
+        let prompt =
+            json!({"steps":[{"step_id":1,"source":"system","message":"real prompt","extra":{"system_prompt":true}}]});
+        fx.cfg.sessions =
+            Some(SessionPlan { atif: vec![("minar-s.atif.json".into(), prompt.to_string())], ..Default::default() });
         assert_eq!(call(&fx, "check")["ok"], true);
         let calls = std::fs::read_to_string(fx.kit.join("calls.log")).unwrap();
         assert!(!calls.lines().find(|l| l.starts_with("bundle ")).unwrap().contains("--gap system-prompt="));
-        fx.cfg.sessions = Some(SessionPlan { atif: vec![("minar-s.atif.json".into(), json!({"steps":[]}).to_string())], ..Default::default() });
+        fx.cfg.sessions = Some(SessionPlan {
+            atif: vec![("minar-s.atif.json".into(), json!({"steps":[]}).to_string())],
+            ..Default::default()
+        });
         assert_eq!(call(&fx, "check")["ok"], true);
         let calls = std::fs::read_to_string(fx.kit.join("calls.log")).unwrap();
         assert!(calls.lines().rev().find(|l| l.starts_with("bundle ")).unwrap().contains("--gap system-prompt="));
@@ -1412,17 +1548,32 @@ if (a[0] === 'init') {
         let dir = tempfile::tempdir().unwrap();
         let proj = dir.path().join("projects/p");
         std::fs::create_dir_all(&proj).unwrap();
-        let turn = |n: &str, min: u32| VALID_JSONL.replace(r#""uuid":"a""#, &format!(r#""uuid":"line-{n}""#)).replace(r#""id":"m""#, &format!(r#""id":"m{n}""#)).replace("T05:00", &format!("T05:{min:02}"));
+        let turn = |n: &str, min: u32| {
+            VALID_JSONL
+                .replace(r#""uuid":"a""#, &format!(r#""uuid":"line-{n}""#))
+                .replace(r#""id":"m""#, &format!(r#""id":"m{n}""#))
+                .replace("T05:00", &format!("T05:{min:02}"))
+        };
         std::fs::write(proj.join("eeee-0.jsonl"), turn("0", 0)).unwrap(); // 只有封存锚点记录过它
         std::fs::write(proj.join("aaaa-1.jsonl"), turn("1", 1)).unwrap();
         std::fs::write(proj.join("bbbb-2.jsonl"), turn("2", 2)).unwrap();
         std::fs::write(proj.join("cccc-3.jsonl"), turn("2", 2) + &turn("3", 3)).unwrap(); // 分叉：抄了上一窗口的历史
         std::fs::write(proj.join("dddd-4.jsonl"), turn("4", 4).replace("hi", "quotes line-0")).unwrap(); // 别的会话，正文提到锚点
         let plan = plan_sessions(&db, dir.path(), "s", Some(dir.path()), None);
-        let ids: Vec<Vec<String>> = plan.atif.iter().map(|(_, d)| {
-            let v: Value = serde_json::from_str(d).unwrap();
-            v["steps"].as_array().unwrap().iter().filter(|s| s["source"] == "agent").map(|s| s["extra"]["message_id"].as_str().unwrap().to_owned()).collect()
-        }).collect();
+        let ids: Vec<Vec<String>> = plan
+            .atif
+            .iter()
+            .map(|(_, d)| {
+                let v: Value = serde_json::from_str(d).unwrap();
+                v["steps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|s| s["source"] == "agent")
+                    .map(|s| s["extra"]["message_id"].as_str().unwrap().to_owned())
+                    .collect()
+            })
+            .collect();
         assert_eq!(ids, vec![vec!["m0"], vec!["m1"], vec!["m2"], vec!["m3"]]);
         let names: std::collections::HashSet<&String> = plan.atif.iter().map(|(n, _)| n).collect();
         assert_eq!(names.len(), 4);
@@ -1529,7 +1680,10 @@ if (a[0] === 'init') {
         assert_eq!(c.work.len(), 1);
         assert_eq!(c.work[0]["check"], "vendored_library_not_minified");
         let fix = c.work[0]["fix"].as_str().unwrap();
-        assert!(fix.contains("game/vendor/three/three.core.js") && fix.contains("three.module.js") && fix.contains("40543"), "{fix}");
+        assert!(
+            fix.contains("game/vendor/three/three.core.js") && fix.contains("three.module.js") && fix.contains("40543"),
+            "{fix}"
+        );
         assert!(!fix.contains("LilitaOne") && !fix.contains("INTERNAL"), "{fix}");
 
         // 去掉库行数后仍不达标：两种提示都要给。
@@ -1539,7 +1693,11 @@ if (a[0] === 'init') {
 
         // 压缩版、自己的代码、不安全路径都不算未压缩的库。
         for path in ["game/vendor/three/three.core.min.js", "game/src/three.core.js", "game/vendor/../x.js"] {
-            let c = classify_checks(&report(&real.replace("game/vendor/three/three.core.js", path).replace("game/vendor/three/three.module.js", "game/a.js")));
+            let c = classify_checks(&report(
+                &real
+                    .replace("game/vendor/three/three.core.js", path)
+                    .replace("game/vendor/three/three.module.js", "game/a.js"),
+            ));
             assert!(c.session_failed && c.work.is_empty(), "{path}");
         }
     }
@@ -1574,14 +1732,16 @@ if (a[0] === 'init') {
 
     #[test]
     fn secret_lines_cover_keypair_and_known_keys() {
-        let lines = assemble_secret_lines(Some(r#"{"secret":"abcdefghijkl","pub":"short"}"#), &["sk-provider-secret-value".into(), "tiny".into(), "abcdefghijkl".into()]);
+        let lines = assemble_secret_lines(
+            Some(r#"{"secret":"abcdefghijkl","pub":"short"}"#),
+            &["sk-provider-secret-value".into(), "tiny".into(), "abcdefghijkl".into()],
+        );
         assert!(lines.contains(&"abcdefghijkl".to_owned()));
         assert!(lines.contains(&"sk-provider-secret-value".to_owned()));
         assert!(lines.iter().any(|l| l.starts_with('{') && l.contains("secret")));
         assert!(!lines.iter().any(|l| l == "tiny" || l == "short"));
         assert_eq!(lines.iter().filter(|l| *l == "abcdefghijkl").count(), 1);
     }
-
 
     fn gitout(dir: &Path, args: &[&str]) -> String {
         let out = harness_process::command("git").arg("-C").arg(dir).args(args).output().unwrap();
@@ -1592,7 +1752,21 @@ if (a[0] === 'init') {
     fn commit_file(repo: &Path, name: &str, body: &str) {
         std::fs::write(repo.join(name), body).unwrap();
         sh(repo, &["add", "-A"]);
-        sh(repo, &["-c", "user.name=agent", "-c", "user.email=a@a", "-c", "commit.gpgsign=false", "commit", "-q", "-m", name]);
+        sh(
+            repo,
+            &[
+                "-c",
+                "user.name=agent",
+                "-c",
+                "user.email=a@a",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                name,
+            ],
+        );
     }
 
     #[test]
@@ -1616,7 +1790,9 @@ if (a[0] === 'init') {
         assert_eq!(gitout(&fx.repo, &["log", "-1", "--format=%an", &d1]), "agent");
         let calls = std::fs::read_to_string(fx.kit.join("calls.log")).unwrap();
         assert!(calls.contains(&format!("--commit {d1}")));
-        assert!(std::fs::read_to_string(fx.cfg.log_dir.read_dir().unwrap().next().unwrap().unwrap().path()).unwrap().contains("created"));
+        assert!(std::fs::read_to_string(fx.cfg.log_dir.read_dir().unwrap().next().unwrap().unwrap().path())
+            .unwrap()
+            .contains("created"));
         let beacon1 = beacon_root_of(&fx.repo, &d1).unwrap();
         // 新提交：沿用同一个 beacon，只重放新提交。
         commit_file(&fx.repo, "b.txt", "b\n");
@@ -1638,7 +1814,21 @@ if (a[0] === 'init') {
         std::fs::create_dir_all(fx.repo.join(".makefun")).unwrap();
         std::fs::write(fx.repo.join(".makefun/freshness.json"), "{}\n").unwrap();
         sh(&fx.repo, &["add", "-A"]);
-        sh(&fx.repo, &["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "beacon"]);
+        sh(
+            &fx.repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "beacon",
+            ],
+        );
         commit_file(&fx.repo, "a.txt", "a\n");
         let head = gitout(&fx.repo, &["rev-parse", "HEAD"]);
         let v = call(&fx, "check");
@@ -1653,9 +1843,24 @@ if (a[0] === 'init') {
         let e = |k: &str| std::env::var(k).unwrap();
         let repo = PathBuf::from(e("MAKEFUN_REAL_REPO"));
         let kit = PathBuf::from(e("MAKEFUN_REAL_KIT"));
-        let cfg = DeliverConfig { sessions: None, keypair: PathBuf::from(e("MAKEFUN_REAL_KEYPAIR")), log_dir: std::env::temp_dir(), secrets: vec![], timeout: Duration::from_secs(120), node: "node".to_owned() };
+        let cfg = DeliverConfig {
+            sessions: None,
+            keypair: PathBuf::from(e("MAKEFUN_REAL_KEYPAIR")),
+            log_dir: std::env::temp_dir(),
+            secrets: vec![],
+            timeout: Duration::from_secs(120),
+            node: "node".to_owned(),
+        };
         let head = git(&repo, &["rev-parse", "HEAD"]).unwrap().trim().to_owned();
-        let r = ensure_beacon_delivery(&repo, &head, &kit.join("cli/makefun.mjs"), &e("MAKEFUN_REAL_SLUG"), &cfg, Instant::now() + cfg.timeout, &|| false);
+        let r = ensure_beacon_delivery(
+            &repo,
+            &head,
+            &kit.join("cli/makefun.mjs"),
+            &e("MAKEFUN_REAL_SLUG"),
+            &cfg,
+            Instant::now() + cfg.timeout,
+            &|| false,
+        );
         println!("RESULT {r:?}");
         assert!(r.is_ok());
     }
@@ -1716,7 +1921,9 @@ if (a[0] === 'init') {
 
     #[test]
     fn strict_competition_is_handed_to_a_human() {
-        let fx = fixture(ok_report(), |kit| std::fs::write(kit.join("competition.yaml"), "rules:\n  strict_transcripts: true\n").unwrap());
+        let fx = fixture(ok_report(), |kit| {
+            std::fs::write(kit.join("competition.yaml"), "rules:\n  strict_transcripts: true\n").unwrap()
+        });
         let v = call(&fx, "submit");
         assert_eq!(v["ok"], false);
         assert_eq!(v["error"], STRICT_MSG);
@@ -1744,7 +1951,11 @@ if (a[0] === 'init') {
             println!("CHK {}:{}", c["check"].as_str().unwrap(), c["status"].as_str().unwrap());
         }
         let c = classify_checks(&v);
-        println!("CLS work={:?} session_failed={}", c.work.iter().map(|w| w["check"].as_str().unwrap().to_owned()).collect::<Vec<_>>(), c.session_failed);
+        println!(
+            "CLS work={:?} session_failed={}",
+            c.work.iter().map(|w| w["check"].as_str().unwrap().to_owned()).collect::<Vec<_>>(),
+            c.session_failed
+        );
     }
 
     /// 手动跑：MAKEFUN_REAL_REPO=<repo> cargo test real_kit_check -- --ignored --nocapture（只 check，绝不提交）。
@@ -1766,15 +1977,33 @@ if (a[0] === 'init') {
             let sid = std::env::var("MAKEFUN_REAL_SESSION").unwrap();
             let dir = harness_providers::claude_bridge::resolve_claude_config_dir(None);
             let root = PathBuf::from(std::env::var("MAKEFUN_REAL_DATA").unwrap());
-            let mut plan = plan_sessions(&conn, &root, &sid, dir.as_deref(), Some(Path::new(&std::env::var("MAKEFUN_REAL_PLAN_REPO").unwrap_or_else(|_| repo.clone()))));
-            for n in plan.family_notes.iter().chain(&plan.skipped) { println!("NOTE {n}"); }
+            let mut plan = plan_sessions(
+                &conn,
+                &root,
+                &sid,
+                dir.as_deref(),
+                Some(Path::new(&std::env::var("MAKEFUN_REAL_PLAN_REPO").unwrap_or_else(|_| repo.clone()))),
+            );
+            for n in plan.family_notes.iter().chain(&plan.skipped) {
+                println!("NOTE {n}");
+            }
             plan.mcp_server = harness_providers::agy_bridge::default_mcp_server_script().map(|s| {
                 let node_bin = harness_providers::claude_bridge::resolve_node_bin(None);
                 let node = harness_process::path_for_node(&node_bin);
-                format!("harness=stdio:{} {}", node.to_string_lossy(), harness_process::path_for_node(&s).to_string_lossy())
+                format!(
+                    "harness=stdio:{} {}",
+                    node.to_string_lossy(),
+                    harness_process::path_for_node(&s).to_string_lossy()
+                )
             });
             println!("MCP {:?}", plan.mcp_server);
-            println!("PLAN jsonl={} atif={} skipped={} effort={:?}", 0, plan.atif.len(), plan.skipped.len(), plan.effort);
+            println!(
+                "PLAN jsonl={} atif={} skipped={} effort={:?}",
+                0,
+                plan.atif.len(),
+                plan.skipped.len(),
+                plan.effort
+            );
             if let Ok(dump) = std::env::var("MAKEFUN_REAL_DUMP") {
                 for (name, doc) in &plan.atif {
                     std::fs::write(Path::new(&dump).join(name), doc).unwrap();

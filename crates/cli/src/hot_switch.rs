@@ -68,12 +68,7 @@ impl StatusBook {
     }
 
     pub(crate) fn finish(&self, id: u64, status: DeployStatus) {
-        *self
-            .0
-            .lock()
-            .unwrap()
-            .get_mut(&id)
-            .expect("queued deployment") = status;
+        *self.0.lock().unwrap().get_mut(&id).expect("queued deployment") = status;
     }
 }
 
@@ -107,8 +102,7 @@ pub(crate) trait Participants: Send {
         async { Ok(()) }
     }
     /// Release restored native actors only after the new listener is published.
-    fn release_native_after_go(&mut self, _reason: Option<&str>)
-        -> impl Future<Output = Phase> + Send {
+    fn release_native_after_go(&mut self, _reason: Option<&str>) -> impl Future<Output = Phase> + Send {
         async { Ok(()) }
     }
     fn abort_grace(&self) -> Duration {
@@ -132,14 +126,8 @@ pub(crate) trait Participants: Send {
     fn terminate_bridges(&mut self) -> impl Future<Output = ()> + Send;
 }
 
-async fn until<T>(
-    seconds: u64,
-    phase: &'static str,
-    op: impl Future<Output = Phase<T>>,
-) -> Phase<T> {
-    tokio::time::timeout(Duration::from_secs(seconds), op)
-        .await
-        .map_err(|_| format!("{phase} deadline"))?
+async fn until<T>(seconds: u64, phase: &'static str, op: impl Future<Output = Phase<T>>) -> Phase<T> {
+    tokio::time::timeout(Duration::from_secs(seconds), op).await.map_err(|_| format!("{phase} deadline"))?
 }
 
 pub(crate) async fn switch(book: &StatusBook, id: u64, p: &mut impl Participants) -> DeployStatus {
@@ -166,7 +154,8 @@ async fn confirm_go(p: &mut impl Participants, refusal: Option<&str>) -> DeployS
                 // Keep polling the SAME operation. Never resend GO/resume_native
                 // or mistake a late response for the next control message.
                 eprintln!("Late acknowledgement after GO; retaining committed writer");
-                tokio::time::timeout(grace, confirm).await
+                tokio::time::timeout(grace, confirm)
+                    .await
                     .unwrap_or_else(|_| Err("confirmation deadline after GO".into()))
             }
         }
@@ -182,7 +171,9 @@ async fn confirm_go(p: &mut impl Participants, refusal: Option<&str>) -> DeployS
             Health::Responsive | Health::Unprobed => DeployStatus::CommittedUnconfirmed { reason },
             Health::Unresponsive => match p.abandon_unresponsive().await {
                 Ok(()) => DeployStatus::RolledBack {
-                    reason: format!("{reason}; new brain never answered healthz, killed; previous release restart follows"),
+                    reason: format!(
+                        "{reason}; new brain never answered healthz, killed; previous release restart follows"
+                    ),
                 },
                 // Exit unconfirmed: the caller will not start a second writer.
                 Err(e) => DeployStatus::RecoveryFailed {
@@ -218,16 +209,15 @@ async fn handoff(p: &mut impl Participants) -> DeployStatus {
                     Ok(result) => result,
                     Err(_) => {
                         eprintln!("Waiting for slow abort on the original writer");
-                        tokio::time::timeout(grace, resume).await
+                        tokio::time::timeout(grace, resume)
+                            .await
                             .unwrap_or_else(|_| Err("old abort acknowledgement deadline".into()))
                     }
                 }
             };
             return match resumed {
                 Ok(()) => NotSwitched { reason },
-                Err(e) => RecoveryFailed {
-                    reason: format!("{reason}; {e}"),
-                },
+                Err(e) => RecoveryFailed { reason: format!("{reason}; {e}") },
             };
         }
     };
@@ -239,27 +229,18 @@ async fn handoff(p: &mut impl Participants) -> DeployStatus {
     };
     // A failed-ready candidate may already hold the writer/ports.
     if let Err(err) = p.reap(Candidate).await {
-        return RecoveryFailed {
-            reason: format!("{failed}; candidate not reaped: {err}"),
-        };
+        return RecoveryFailed { reason: format!("{failed}; candidate not reaped: {err}") };
     }
     match attach_and_go(p, Previous, &manifest, "old ready").await {
         Ok(()) => confirm_go(p, Some(&failed)).await,
         Err(err) => {
             let _ = p.reap(Previous).await;
-            RecoveryFailed {
-                reason: format!("{failed}; previous release: {err}"),
-            }
+            RecoveryFailed { reason: format!("{failed}; previous release: {err}") }
         }
     }
 }
 
-async fn attach_and_go(
-    p: &mut impl Participants,
-    who: Brain,
-    manifest: &[u8],
-    phase: &'static str,
-) -> Phase {
+async fn attach_and_go(p: &mut impl Participants, who: Brain, manifest: &[u8], phase: &'static str) -> Phase {
     until(30, phase, p.attach(who, manifest)).await?;
     p.go(who).await
 }
@@ -332,15 +313,8 @@ const path = process.argv[1];
         }
 
         async fn request(&mut self, line: &str) -> Phase<String> {
-            self.input
-                .write_all(format!("{line}\n").as_bytes())
-                .await
-                .map_err(|e| e.to_string())?;
-            self.output
-                .next_line()
-                .await
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "synthetic brain exited".to_owned())
+            self.input.write_all(format!("{line}\n").as_bytes()).await.map_err(|e| e.to_string())?;
+            self.output.next_line().await.map_err(|e| e.to_string())?.ok_or_else(|| "synthetic brain exited".to_owned())
         }
     }
 
@@ -366,35 +340,26 @@ const path = process.argv[1];
 
     impl Participants for Fixture {
         async fn prepare(&mut self) -> Phase {
-            let peer = self
-                .candidate
-                .insert(Peer::spawn(&self.dir.path().join("fixture.db")));
+            let peer = self.candidate.insert(Peer::spawn(&self.dir.path().join("fixture.db")));
             peer.request("prepare").await.map(|_| ())
         }
 
         async fn release(&mut self) -> Phase<Vec<u8>> {
             let hex = self.old.request("release").await?;
             self.old.process.wait().await.unwrap();
-            Ok((0..hex.len())
-                .step_by(2)
-                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-                .collect())
+            Ok((0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect())
         }
 
         async fn attach(&mut self, who: Brain, manifest: &[u8]) -> Phase {
             self.attached.push(who);
             let peer = match who {
                 Brain::Candidate => self.candidate.as_mut().unwrap(),
-                Brain::Previous => self
-                    .previous
-                    .insert(Peer::spawn(&self.dir.path().join("fixture.db"))),
+                Brain::Previous => self.previous.insert(Peer::spawn(&self.dir.path().join("fixture.db"))),
             };
             let hex: String = manifest.iter().map(|b| format!("{b:02x}")).collect();
             peer.request(&format!("attach {hex}")).await?;
             // Fail after acquiring the actual DB writer, not before.
-            if self.fault == Fault::Both
-                || (who == Brain::Candidate && self.fault == Fault::Candidate)
-            {
+            if self.fault == Fault::Both || (who == Brain::Candidate && self.fault == Fault::Candidate) {
                 Err("injected ready failure".into())
             } else {
                 Ok(())
@@ -410,10 +375,7 @@ const path = process.argv[1];
             if self.fault == Fault::GoNotSent && who == Brain::Candidate {
                 return Err("injected pre-GO disconnect".into());
             }
-            peer.input
-                .write_all(b"go\n")
-                .await
-                .map_err(|e| e.to_string())
+            peer.input.write_all(b"go\n").await.map_err(|e| e.to_string())
         }
 
         async fn reap(&mut self, who: Brain) -> Phase {
@@ -429,10 +391,7 @@ const path = process.argv[1];
 
         async fn terminate_bridges(&mut self) {
             self.stopped = true;
-            assert!(matches!(
-                self.book.status(self.id),
-                Some(DeployStatus::RecoveryFailed { .. })
-            ));
+            assert!(matches!(self.book.status(self.id), Some(DeployStatus::RecoveryFailed { .. })));
         }
     }
 
@@ -487,21 +446,8 @@ const path = process.argv[1];
             if fault != Fault::Both {
                 // This is intentionally read *after* switch() returns: GO must not wait for a
                 // post-GO response and convert its absence into a rollback of committed work.
-                let peer = if fault == Fault::None {
-                    &mut fixture.candidate
-                } else {
-                    &mut fixture.previous
-                };
-                assert_eq!(
-                    peer.as_mut()
-                        .unwrap()
-                        .output
-                        .next_line()
-                        .await
-                        .unwrap()
-                        .as_deref(),
-                    Some("ok")
-                );
+                let peer = if fault == Fault::None { &mut fixture.candidate } else { &mut fixture.previous };
+                assert_eq!(peer.as_mut().unwrap().output.next_line().await.unwrap().as_deref(), Some("ok"));
                 assert!(!fixture.stopped);
             }
             fixture.reap(Candidate).await.unwrap();

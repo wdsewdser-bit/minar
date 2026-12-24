@@ -1,8 +1,8 @@
 //! Explicitly requested, time-limited foreground development services on Linux.
 //! Nothing is installed or replayed: a receipt names an existing isolated process group.
 use super::{
-    group_members, kill_background_group, now_unix_ms, BackgroundOwner, Member, Record, Registry,
-    MAX_GROUPS, REGISTRY, TTL_MS,
+    group_members, kill_background_group, now_unix_ms, BackgroundOwner, Member, Record, Registry, MAX_GROUPS, REGISTRY,
+    TTL_MS,
 };
 use crate::{spawn_in_job, DaemonStartOptions, DaemonStatus, JobObject, ToolsError};
 use harness_types::events::DaemonState;
@@ -45,10 +45,7 @@ fn supervised(shell: Command, seconds: u64) -> Result<Command, ToolsError> {
         ));
     }
     let mut cmd = harness_process::command(bin);
-    cmd.args(["--signal=KILL", "--"])
-        .arg(format!("{seconds}s"))
-        .arg(shell.get_program())
-        .args(shell.get_args());
+    cmd.args(["--signal=KILL", "--"]).arg(format!("{seconds}s")).arg(shell.get_program()).args(shell.get_args());
     if let Some(cwd) = shell.get_current_dir() {
         cmd.current_dir(cwd);
     }
@@ -65,10 +62,7 @@ fn supervised(shell: Command, seconds: u64) -> Result<Command, ToolsError> {
 impl Registry {
     fn daemon_index(&self, owner: &BackgroundOwner, id: &str) -> Option<usize> {
         self.records.iter().position(|r| {
-            r.session == owner.session
-                && r.daemon
-                    .as_ref()
-                    .is_some_and(|d| d.status.daemon_id.as_str() == id)
+            r.session == owner.session && r.daemon.as_ref().is_some_and(|d| d.status.daemon_id.as_str() == id)
         })
     }
 
@@ -89,12 +83,7 @@ impl Registry {
 impl BackgroundOwner {
     fn existing_registry(&self) -> io::Result<Option<Registry>> {
         // Ordinary session daemons don't create a registry or invoke a supervisor.
-        if !self
-            .root
-            .join("background-jobs")
-            .join(REGISTRY)
-            .try_exists()?
-        {
+        if !self.root.join("background-jobs").join(REGISTRY).try_exists()? {
             return Ok(None);
         }
         Registry::open(&self.root).map(Some)
@@ -171,27 +160,18 @@ impl BackgroundOwner {
             },
         };
         let log_path = receipt.log_path(&registry.dir);
-        let log = OpenOptions::new()
-            .append(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&log_path)?;
+        let log = OpenOptions::new().append(true).create_new(true).mode(0o600).open(&log_path)?;
         let result = (|| {
-            command
-                .stdin(Stdio::null())
-                .stdout(log.try_clone()?)
-                .stderr(log);
+            command.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
             let job = JobObject::retention_candidate()?;
             // Allocate a waiter before launching: on registration failure the original
             // Child still pins the PID until the entire group is torn down.
             let (send, recv) = std::sync::mpsc::channel::<Child>();
-            thread::Builder::new()
-                .name("daemon-wait".into())
-                .spawn(move || {
-                    if let Ok(mut child) = recv.recv() {
-                        let _ = child.wait();
-                    }
-                })?;
+            thread::Builder::new().name("daemon-wait".into()).spawn(move || {
+                if let Ok(mut child) = recv.recv() {
+                    let _ = child.wait();
+                }
+            })?;
             let mut child = spawn_in_job(&mut command, &job)?;
             let pid = child.id();
             receipt.status.pid = Some(pid);
@@ -206,9 +186,7 @@ impl BackgroundOwner {
                     daemon: Some(receipt),
                 };
                 if !record.is_live(&registry.boot_id)? {
-                    return Err(io::Error::other(
-                        "persistent service exited before registration",
-                    ));
+                    return Err(io::Error::other("persistent service exited before registration"));
                 }
                 registry.records.push(record);
                 registry.save()
@@ -226,11 +204,7 @@ impl BackgroundOwner {
         result
     }
 
-    pub(crate) fn daemon(
-        &self,
-        id: &str,
-        stop: bool,
-    ) -> io::Result<Option<(DaemonStatus, PathBuf)>> {
+    pub(crate) fn daemon(&self, id: &str, stop: bool) -> io::Result<Option<(DaemonStatus, PathBuf)>> {
         let Some(mut registry) = self.existing_registry()? else {
             return Ok(None);
         };
@@ -245,10 +219,7 @@ impl BackgroundOwner {
             let deadline = Instant::now() + Duration::from_secs(2);
             while !group_members(pgid, true)?.is_empty() {
                 if Instant::now() >= deadline {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "service group has not stopped",
-                    ));
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "service group has not stopped"));
                 }
                 thread::sleep(Duration::from_millis(10));
             }
@@ -272,11 +243,7 @@ impl BackgroundOwner {
             return Ok(vec![]);
         };
         let mut out = Vec::new();
-        for record in registry
-            .records
-            .iter()
-            .filter(|r| r.session == self.session)
-        {
+        for record in registry.records.iter().filter(|r| r.session == self.session) {
             if let Some(receipt) = &record.daemon {
                 let mut status = receipt.status.clone();
                 if !record.is_live(&registry.boot_id)? {
@@ -307,10 +274,7 @@ mod tests {
     }
 
     fn options() -> DaemonStartOptions {
-        DaemonStartOptions {
-            persist: true,
-            ..Default::default()
-        }
+        DaemonStartOptions { persist: true, ..Default::default() }
     }
 
     fn wait_for(mut check: impl FnMut() -> bool) {
@@ -329,28 +293,13 @@ mod tests {
         let manager = || DaemonManager::new(root.path(), Some(store.clone()));
         let first = manager();
         let name = "local-web";
-        assert!(matches!(
-            first.start(name, "exit 1", options()),
-            Err(ToolsError::CapabilityUnsupported(_))
-        ));
-        first.attach_session(
-            WorkspaceId::new("ws"),
-            SessionId::new("linux-service"),
-            None,
-        );
-        let status = first
-            .start(
-                name,
-                "echo x >> starts; echo ready; echo message >&2; exec sleep 30",
-                options(),
-            )
-            .unwrap();
+        assert!(matches!(first.start(name, "exit 1", options()), Err(ToolsError::CapabilityUnsupported(_))));
+        first.attach_session(WorkspaceId::new("ws"), SessionId::new("linux-service"), None);
+        let status =
+            first.start(name, "echo x >> starts; echo ready; echo message >&2; exec sleep 30", options()).unwrap();
         let pid = status.pid.unwrap();
         assert!(status.warnings[0].contains("expires_at_ms="));
-        assert!(matches!(
-            first.start(name, "exit 1", options()),
-            Err(ToolsError::DaemonAlreadyRunning { .. })
-        ));
+        assert!(matches!(first.start(name, "exit 1", options()), Err(ToolsError::DaemonAlreadyRunning { .. })));
         assert!(matches!(
             first.start(name, "exit 1", Default::default()),
             Err(ToolsError::DaemonAlreadyRunning { .. })
@@ -364,24 +313,11 @@ mod tests {
         other.attach_session(WorkspaceId::new("ws"), SessionId::new("unrelated"), None);
         assert!(other.list().is_empty() && other.stop(name).is_err());
         let next = manager();
-        next.attach_session(
-            WorkspaceId::new("ws"),
-            SessionId::new("linux-service"),
-            None,
-        );
+        next.attach_session(WorkspaceId::new("ws"), SessionId::new("linux-service"), None);
         next.attach_after_go(handoff).unwrap();
         assert_eq!(next.list(), vec![status]);
-        wait_for(|| {
-            next.logs(name, Default::default())
-                .unwrap()
-                .text
-                .contains("message")
-        });
-        assert!(next
-            .logs(name, Default::default())
-            .unwrap()
-            .text
-            .contains("ready"));
+        wait_for(|| next.logs(name, Default::default()).unwrap().text.contains("message"));
+        assert!(next.logs(name, Default::default()).unwrap().text.contains("ready"));
         let path = owner(&data).daemon(name, false).unwrap().unwrap().1;
         for file in [&path, &data.join("background-jobs").join(REGISTRY)] {
             assert_eq!(fs::metadata(file).unwrap().permissions().mode() & 0o077, 0);
@@ -391,15 +327,8 @@ mod tests {
         assert_eq!(stopped.state, DaemonState::Stopped);
         assert_eq!(next.status(name).unwrap(), stopped);
         assert!(group_members(pid, true).unwrap().is_empty());
-        assert_eq!(
-            fs::read_to_string(root.path().join("starts")).unwrap(),
-            "x\n"
-        );
-        assert!(next
-            .logs(name, Default::default())
-            .unwrap()
-            .text
-            .contains("ready"));
+        assert_eq!(fs::read_to_string(root.path().join("starts")).unwrap(), "x\n");
+        assert!(next.logs(name, Default::default()).unwrap().text.contains("ready"));
         // An ordinary session-owned replacement doesn't inherit lifetime or log path.
         let replacement = next.start(name, "sleep 30", Default::default()).unwrap();
         assert!(!path.exists());
@@ -414,11 +343,7 @@ mod tests {
         let data = root.path().join("data");
         let store = Store::open(StoreConfig::new(&data)).unwrap();
         let manager = DaemonManager::new(root.path(), Some(store));
-        manager.attach_session(
-            WorkspaceId::new("ws"),
-            SessionId::new("linux-service"),
-            None,
-        );
+        manager.attach_session(WorkspaceId::new("ws"), SessionId::new("linux-service"), None);
         let gate = std::sync::Barrier::new(2);
         let start = |opts| {
             gate.wait();
@@ -432,10 +357,7 @@ mod tests {
         let (ok, error) = if a.is_ok() { (a, b) } else { (b, a) };
         let pid = ok.unwrap().pid.unwrap();
         let stopped = manager.stop("single").unwrap();
-        assert!(matches!(
-            error,
-            Err(ToolsError::DaemonAlreadyRunning { .. })
-        ));
+        assert!(matches!(error, Err(ToolsError::DaemonAlreadyRunning { .. })));
         assert_eq!(stopped.state, DaemonState::Stopped);
         assert!(!is_process_alive(pid));
         let next = manager.start("single", "sleep 30", options()).unwrap();
@@ -449,19 +371,14 @@ mod tests {
         let owner = owner(root.path());
         let mut command = Command::new("sleep");
         command.arg("30");
-        let status = owner
-            .start_for("fixture", "sleep 30", &options(), command, 10)
-            .unwrap();
+        let status = owner.start_for("fixture", "sleep 30", &options(), command, 10).unwrap();
         let pid = status.pid.unwrap();
         {
             let mut registry = Registry::open(root.path()).unwrap();
             registry.records[0].group.start += 1;
             registry.save().unwrap();
         }
-        assert_eq!(
-            owner.daemon("fixture", true).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
+        assert_eq!(owner.daemon("fixture", true).unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert!(owner.discard_stopped_daemon("fixture").is_err());
         assert!(is_process_alive(pid));
         {
@@ -479,12 +396,8 @@ mod tests {
         const KEY: &str = "MINAR_TEST_LINUX_DAEMON_ROOT";
         if let Some(dir) = std::env::var_os(KEY) {
             let mut command = Command::new("/bin/sh");
-            command
-                .args(["-c", "echo $$ > pid; exec sleep 30"])
-                .current_dir(&dir);
-            owner(Path::new(&dir))
-                .start_for("ttl", "sleep 30", &options(), command, 2)
-                .unwrap();
+            command.args(["-c", "echo $$ > pid; exec sleep 30"]).current_dir(&dir);
+            owner(Path::new(&dir)).start_for("ttl", "sleep 30", &options(), command, 2).unwrap();
             return;
         }
         let root = tempfile::tempdir().unwrap();
@@ -503,17 +416,10 @@ mod tests {
         let (pid, log) = {
             let registry = Registry::open(root.path()).unwrap();
             let record = &registry.records[0];
-            (
-                record.group.pid,
-                record.daemon.as_ref().unwrap().log_path(&registry.dir),
-            )
+            (record.group.pid, record.daemon.as_ref().unwrap().log_path(&registry.dir))
         };
         wait_for(|| fs::metadata(root.path().join("pid")).is_ok_and(|m| m.len() > 0));
-        let service: u32 = fs::read_to_string(root.path().join("pid"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
+        let service: u32 = fs::read_to_string(root.path().join("pid")).unwrap().trim().parse().unwrap();
         assert!(service != pid && is_process_alive(pid) && is_process_alive(service));
         // No Minar calls intervening: both processes die under the external deadline.
         wait_for(|| !is_process_alive(service) && !is_process_alive(pid));

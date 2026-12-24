@@ -9,25 +9,23 @@ use std::sync::{
 use std::time::Duration;
 
 use harness_context::{
-    assemble_rewind_squash, assemble_sandwich, estimate_block_tokens, fold_expired_images,
-    HandoffAction, HandoffReason, HotFileEntry, LedgerNoteEntry, PreflightGateStatus,
-    RewindSquashInput, SandwichInput, SquashOutcome, SquashedFileDiff,
+    assemble_rewind_squash, assemble_sandwich, estimate_block_tokens, fold_expired_images, HandoffAction,
+    HandoffReason, HotFileEntry, LedgerNoteEntry, PreflightGateStatus, RewindSquashInput, SandwichInput, SquashOutcome,
+    SquashedFileDiff,
 };
 use harness_runtime::actor::{BoxFuture, ModelStream};
 use harness_runtime::behavior_gate::ActionSignature;
 use harness_runtime::cache_keepalive::{Policy, Probe, SavedKeeper, Settings};
 use harness_runtime::prefetch_locate::{locate_file, LocateTerm};
 use harness_runtime::{
-    ActorRevertRequest, CapabilityDowngradeStore, ContextAssemblyConfig, ContextRevertMode,
-    DowngradeRecord, FakeBackend, FakeStepScript, FakeToolRunner, FileCapabilityDowngradeStore,
-    InputDisposition, InputPolicy, ManualClock, RevertTarget, RoutingMode, RuntimeBackend,
-    SessionActorConfig, SessionActorHandle, SlumpSignal, TierRouter, TierRouterConfig,
-    ToolExecResult, ToolRunner, TowerEngine, TurnRequest,
+    ActorRevertRequest, CapabilityDowngradeStore, ContextAssemblyConfig, ContextRevertMode, DowngradeRecord,
+    FakeBackend, FakeStepScript, FakeToolRunner, FileCapabilityDowngradeStore, InputDisposition, InputPolicy,
+    ManualClock, RevertTarget, RoutingMode, RuntimeBackend, SessionActorConfig, SessionActorHandle, SlumpSignal,
+    TierRouter, TierRouterConfig, ToolExecResult, ToolRunner, TowerEngine, TurnRequest,
     CAPABILITY_NAME_LOSSLESS_THINKING_SWITCH,
 };
 use harness_store::{
-    CompletePreparedFileChangeRequest, CreateSessionRequest, RecordFileChangeRequest, Store,
-    StoreConfig,
+    CompletePreparedFileChangeRequest, CreateSessionRequest, RecordFileChangeRequest, Store, StoreConfig,
 };
 use harness_types::events::{FileChangePhase, PinTargetKind, RunStatus};
 use harness_types::features::{AntiSlumpMode, ContextThresholds};
@@ -37,12 +35,7 @@ use serde_json::{json, Value};
 use tokio::sync::{Barrier, Notify};
 use tokio_util::sync::CancellationToken;
 
-fn init_test_store(
-    root: &std::path::Path,
-    ws: &std::path::Path,
-    sid: &SessionId,
-    wid: &WorkspaceId,
-) -> Arc<Store> {
+fn init_test_store(root: &std::path::Path, ws: &std::path::Path, sid: &SessionId, wid: &WorkspaceId) -> Arc<Store> {
     let store = Arc::new(Store::open(StoreConfig::new(root.join("store"))).unwrap());
     let wid_w = wid.clone();
     let ws_s = ws.to_string_lossy().to_string();
@@ -195,25 +188,13 @@ fn mk_real_user(id: &str, seq: u64, text: &str) -> Message {
         id,
         seq,
         Role::User,
-        Provenance::User {
-            device_id: DeviceId::new("dev"),
-        },
-        vec![Block::Text {
-            text: text.to_string(),
-        }],
+        Provenance::User { device_id: DeviceId::new("dev") },
+        vec![Block::Text { text: text.to_string() }],
     )
 }
 
 fn mk_job_notification(id: &str, seq: u64, text: &str) -> Message {
-    let mut m = mk_msg(
-        id,
-        seq,
-        Role::User,
-        Provenance::CoreSynthetic,
-        vec![Block::Text {
-            text: text.to_string(),
-        }],
-    );
+    let mut m = mk_msg(id, seq, Role::User, Provenance::CoreSynthetic, vec![Block::Text { text: text.to_string() }]);
     m.native_items.push(NativeItem {
         backend: "harness".into(),
         kind: "job_notification".into(),
@@ -243,34 +224,19 @@ fn update_model_context_preserves_spec_thresholds_custom_limits_and_effective_li
     assert_eq!(d_urge.action, HandoffAction::Urge);
     // 170k / 219.6k = 77.4% -> ForceHandoff (>= 0.75)
     let d_force = engine.evaluate_handoff(170_000, &features, &caps, None);
-    assert_eq!(
-        d_force.action,
-        HandoffAction::ForceHandoff {
-            reason: HandoffReason::ForceThreshold
-        }
-    );
+    assert_eq!(d_force.action, HandoffAction::ForceHandoff { reason: HandoffReason::ForceThreshold });
 
     // Custom ContextLimits (limit_tokens & thresholds) must be respected even when window is Some.
     let custom_limits = ContextLimits {
         limit_tokens: 120_000,
-        thresholds: ContextThresholds {
-            hint: 0.40,
-            urge: 0.70,
-            force: 0.85,
-        },
+        thresholds: ContextThresholds { hint: 0.40, urge: 0.70, force: 0.85 },
         ..ContextLimits::default()
     };
-    let mut custom_engine =
-        TowerEngine::new(ContextAssemblyConfig::default().with_limits(custom_limits));
+    let mut custom_engine = TowerEngine::new(ContextAssemblyConfig::default().with_limits(custom_limits));
     custom_engine.update_model_context(Some(500_000), 0);
     let custom_decision = custom_engine.evaluate_handoff(105_000, &features, &caps, None);
     assert_eq!(custom_decision.effective_limit, 120_000);
-    assert_eq!(
-        custom_decision.action,
-        HandoffAction::ForceHandoff {
-            reason: HandoffReason::ForceThreshold
-        }
-    );
+    assert_eq!(custom_decision.action, HandoffAction::ForceHandoff { reason: HandoffReason::ForceThreshold });
 }
 
 #[tokio::test]
@@ -297,9 +263,7 @@ async fn handoff_retains_active_job_notification_and_closes_parallel_tool_pairs_
         }
     }
 
-    let backend = Arc::new(RolloverBackend {
-        fake: FakeBackend::new(RequestCapabilities::native_api(300)),
-    });
+    let backend = Arc::new(RolloverBackend { fake: FakeBackend::new(RequestCapabilities::native_api(300)) });
     // Turn 1 (normal user turn): completes cleanly.
     // Turn 2 (job_notification turn): emits two parallel tool calls + high ContextSnapshot to force rollover,
     // then finishes in the new window.
@@ -316,13 +280,8 @@ async fn handoff_retains_active_job_notification_and_closes_parallel_tool_pairs_
                 name: "read".into(),
                 input: json!({"path": "b.rs"}),
             }),
-            Ok(ModelEvent::ContextSnapshot {
-                input_tokens: 185_000,
-            }),
-            Ok(ModelEvent::Finished {
-                finish_reason: "tool_calls".into(),
-                native_finish_reason: None,
-            }),
+            Ok(ModelEvent::ContextSnapshot { input_tokens: 185_000 }),
+            Ok(ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None }),
         ]),
         FakeStepScript::text("Job notification handled after handoff."),
     ]);
@@ -339,33 +298,20 @@ async fn handoff_retains_active_job_notification_and_closes_parallel_tool_pairs_
     .with_context_config(ContextAssemblyConfig::default().with_auto_handoff_on_force(true));
 
     let actor = SessionActorHandle::spawn(cfg, backend.clone(), tools).unwrap();
-    actor
-        .submit_turn(TurnRequest::new("ANCIENT_ALREADY_ANSWERED_QUESTION"))
-        .await
-        .unwrap();
+    actor.submit_turn(TurnRequest::new("ANCIENT_ALREADY_ANSWERED_QUESTION")).await.unwrap();
 
     // Submit a job_notification turn (CoreSynthetic).
     let mut job_req = TurnRequest::new("ACTIVE_JOB_NOTIFICATION_TRIGGER");
     job_req.job_notification_meta = Some(json!({"kind": "job.subagent", "job_id": "sub-1"}));
     let outcome = actor.submit_turn(job_req).await.unwrap();
     assert_eq!(outcome.status, RunStatus::Succeeded);
-    assert_eq!(
-        outcome.assistant_text,
-        "Job notification handled after handoff."
-    );
+    assert_eq!(outcome.assistant_text, "Job notification handled after handoff.");
 
     let requests = backend.fake.recorded_requests();
     assert_eq!(requests.len(), 3, "turn1 + turn2 step1 + turn2 post-rollover step2");
     let post_handoff_msgs = &requests[2].messages;
-    assert!(
-        !post_handoff_msgs.is_empty(),
-        "post-handoff window must retain active turn context"
-    );
-    assert_eq!(
-        post_handoff_msgs[0].role,
-        Role::User,
-        "post-handoff window must NEVER start with Assistant or Tool"
-    );
+    assert!(!post_handoff_msgs.is_empty(), "post-handoff window must retain active turn context");
+    assert_eq!(post_handoff_msgs[0].role, Role::User, "post-handoff window must NEVER start with Assistant or Tool");
     let wire_json = serde_json::to_string(post_handoff_msgs).unwrap();
     assert!(
         wire_json.contains("ACTIVE_JOB_NOTIFICATION_TRIGGER"),
@@ -438,10 +384,7 @@ async fn epoch_prefix_invalidates_on_update_features_pin_layer3_rebuild_restore_
     let mut features = HarnessFeatures::default();
     features.enable_inline_notes = true;
     let backend = Arc::new(FakeBackend::new(RequestCapabilities::native_api(300)));
-    backend.push_scripts([
-        FakeStepScript::text("step 1"),
-        FakeStepScript::text("step 2"),
-    ]);
+    backend.push_scripts([FakeStepScript::text("step 1"), FakeStepScript::text("step 2")]);
     let cfg = SessionActorConfig::new(sid.clone(), features.clone(), router_config("sess-prefix-inv", Tier::Med))
         .with_store(store.clone())
         .with_workspace(wid, ws)
@@ -457,10 +400,7 @@ async fn epoch_prefix_invalidates_on_update_features_pin_layer3_rebuild_restore_
     updated.enable_inline_notes = false;
     actor.update_features(updated.clone()).await.unwrap();
     let a2 = actor.assemble_current_context(vec![], vec![]).await.unwrap();
-    assert!(
-        !a2.system_layers[0].contains("[INLINE_NOTES_SPEC]"),
-        "UpdateFeatures must invalidate cached epoch_prefix"
-    );
+    assert!(!a2.system_layers[0].contains("[INLINE_NOTES_SPEC]"), "UpdateFeatures must invalidate cached epoch_prefix");
     assert_ne!(a1.prefix_blob.blake3, a2.prefix_blob.blake3);
 
     // (b) toggle_pin when Layer 3 was not yet sealed (even if epoch_prefix was already cached)
@@ -483,16 +423,9 @@ async fn epoch_prefix_invalidates_on_update_features_pin_layer3_rebuild_restore_
 
     // On an actor whose epoch-1 Layer 3 is already sealed, toggle_pin records the pin
     // (and preserves intra-epoch Layer 3 stability until next handoff).
-    actor
-        .toggle_pin(PinTargetKind::FileSlice, "src/lib.rs", true)
-        .await
-        .unwrap();
+    actor.toggle_pin(PinTargetKind::FileSlice, "src/lib.rs", true).await.unwrap();
     let snap_after_pin = actor.context_snapshot().await.unwrap();
-    assert!(snap_after_pin
-        .tower_state
-        .pinned_items
-        .iter()
-        .any(|p| p.kind == "file_slice" && p.id == "src/lib.rs"));
+    assert!(snap_after_pin.tower_state.pinned_items.iter().any(|p| p.kind == "file_slice" && p.id == "src/lib.rs"));
 
     // (c) Direct TowerEngine::rebuild_sealed_layer3 invalidates epoch_prefix.
     let mut direct = TowerEngine::new(ContextAssemblyConfig::default());
@@ -559,11 +492,7 @@ impl RuntimeBackend for KeepaliveMock {
     fn capabilities(&self) -> RequestCapabilities {
         self.fake.capabilities()
     }
-    fn run_step(
-        &self,
-        r: PreparedRequest,
-        c: CancellationToken,
-    ) -> BoxFuture<Result<ModelStream, ProviderError>> {
+    fn run_step(&self, r: PreparedRequest, c: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
         self.fake.run_step(r, c)
     }
     fn cache_keepalive_policy(&self, _: &PreparedRequest) -> Option<Policy> {
@@ -586,18 +515,9 @@ impl RuntimeBackend for KeepaliveMock {
         *self.status.lock().unwrap() = status;
         self.status_updates.fetch_add(1, Ordering::SeqCst);
     }
-    fn cache_keepalive(
-        &self,
-        _: PreparedRequest,
-        _: CancellationToken,
-    ) -> BoxFuture<Result<Probe, ProviderError>> {
+    fn cache_keepalive(&self, _: PreparedRequest, _: CancellationToken) -> BoxFuture<Result<Probe, ProviderError>> {
         self.probes.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async {
-            Ok(Probe {
-                hit: Some(true),
-                ..Default::default()
-            })
-        })
+        Box::pin(async { Ok(Probe { hit: Some(true), ..Default::default() }) })
     }
 }
 
@@ -610,9 +530,7 @@ async fn idle_cache_deadline_does_not_spin_after_terminal_reasons() {
     ] {
         let clock = Arc::new(ManualClock::new(100_000));
         let backend = Arc::new(KeepaliveMock::new(max_idle, enabled, min_prefix));
-        backend
-            .fake
-            .push_scripts([FakeStepScript::text_with_cache_read("ok", cache_read)]);
+        backend.fake.push_scripts([FakeStepScript::text_with_cache_read("ok", cache_read)]);
         let actor = SessionActorHandle::spawn(
             SessionActorConfig::new(
                 SessionId::new(format!("spin-{label}")),
@@ -670,18 +588,12 @@ async fn failed_provider_step_preserves_existing_live_cache_baseline() {
 
     let t1 = actor.submit_turn(TurnRequest::new("turn 1")).await.unwrap();
     assert_eq!(t1.status, RunStatus::Succeeded);
-    assert!(
-        backend.persisted.lock().unwrap().is_some(),
-        "turn 1 should establish persisted cache baseline"
-    );
+    assert!(backend.persisted.lock().unwrap().is_some(), "turn 1 should establish persisted cache baseline");
 
     // Turn 2 fails with 429: MUST NOT wipe persisted cache or live cache_keeper.started!
     let t2 = actor.submit_turn(TurnRequest::new("turn 2")).await.unwrap();
     assert_eq!(t2.status, RunStatus::Failed);
-    assert!(
-        backend.persisted.lock().unwrap().is_some(),
-        "429 failure must NOT destroy live persisted cache baseline"
-    );
+    assert!(backend.persisted.lock().unwrap().is_some(), "429 failure must NOT destroy live persisted cache baseline");
     // Advance clock to keepalive threshold: live baseline from Turn 1 still triggers a probe!
     actor.snapshot().await.unwrap();
     clock.advance_ms(245_000);
@@ -708,13 +620,7 @@ impl ToolRunner for SeqBarrierTools {
     fn is_read_only_tool(&self, _: &str, _: &Value) -> bool {
         false
     }
-    fn execute(
-        &self,
-        _: CallId,
-        _: String,
-        _: Value,
-        _: CancellationToken,
-    ) -> BoxFuture<ToolExecResult> {
+    fn execute(&self, _: CallId, _: String, _: Value, _: CancellationToken) -> BoxFuture<ToolExecResult> {
         let started = self.started.clone();
         let release = self.release.clone();
         Box::pin(async move {
@@ -733,9 +639,7 @@ async fn can_join_next_step_ends_run_for_image_or_oversized_queued_input() {
             Box::new(|| {
                 let mut req = TurnRequest::new("look at this image");
                 req.user_content = vec![
-                    Block::Text {
-                        text: "look at this image".into(),
-                    },
+                    Block::Text { text: "look at this image".into() },
                     Block::Image {
                         blob: BlobRef::from_bytes(b"img-bytes", "image/png"),
                         alt_text: Some("shot".into()),
@@ -744,10 +648,7 @@ async fn can_join_next_step_ends_run_for_image_or_oversized_queued_input() {
                 req
             }) as Box<dyn Fn() -> TurnRequest>,
         ),
-        (
-            "exceeds_byte_budget",
-            Box::new(|| TurnRequest::new("x".repeat(20 * 1024))),
-        ),
+        ("exceeds_byte_budget", Box::new(|| TurnRequest::new("x".repeat(20 * 1024)))),
     ] {
         let started = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
@@ -756,10 +657,7 @@ async fn can_join_next_step_ends_run_for_image_or_oversized_queued_input() {
             FakeStepScript::tool_calls(vec![(CallId::new("c1"), "bash".into(), json!({}))]),
             FakeStepScript::text("second run handled queued input"),
         ]);
-        let tools = Arc::new(SeqBarrierTools {
-            started: started.clone(),
-            release: release.clone(),
-        });
+        let tools = Arc::new(SeqBarrierTools { started: started.clone(), release: release.clone() });
         let cfg = SessionActorConfig::new(
             SessionId::new(format!("join-{case_name}")),
             HarnessFeatures::default(),
@@ -769,16 +667,10 @@ async fn can_join_next_step_ends_run_for_image_or_oversized_queued_input() {
         let actor = SessionActorHandle::spawn(cfg, backend.clone(), tools).unwrap();
 
         let hit = started.notified();
-        let run1 = actor
-            .submit_turn_channel(TurnRequest::new("first run"))
-            .await
-            .unwrap();
+        let run1 = actor.submit_turn_channel(TurnRequest::new("first run")).await.unwrap();
         hit.await;
 
-        let (disp, _tx, run2) = actor
-            .admit_turn(make_req().with_input_id("q1"), InputPolicy::Queue)
-            .await
-            .unwrap();
+        let (disp, _tx, run2) = actor.admit_turn(make_req().with_input_id("q1"), InputPolicy::Queue).await.unwrap();
         release.notify_one();
 
         let out1 = run1.await.unwrap().unwrap();
@@ -817,10 +709,7 @@ fn active_window_keeps_expired_images_immutable_and_transition_fold_saves_tokens
         images: vec![tool_img],
     };
     let mut pinned_user = mk_real_user("u-pin", 2, "");
-    pinned_user.blocks = vec![Block::Image {
-        blob: img_blob.clone(),
-        alt_text: Some("pinned diagram".into()),
-    }];
+    pinned_user.blocks = vec![Block::Image { blob: img_blob.clone(), alt_text: Some("pinned diagram".into()) }];
     pinned_user.is_pinned = true;
 
     let mut input = SandwichInput {
@@ -842,13 +731,8 @@ fn active_window_keeps_expired_images_immutable_and_transition_fold_saves_tokens
                 "u1",
                 1,
                 Role::User,
-                Provenance::User {
-                    device_id: DeviceId::new("d"),
-                },
-                vec![Block::Image {
-                    blob: img_blob,
-                    alt_text: Some("old screenshot".into()),
-                }],
+                Provenance::User { device_id: DeviceId::new("d") },
+                vec![Block::Image { blob: img_blob, alt_text: Some("old screenshot".into()) }],
             ),
             pinned_user,
             mk_msg("t1", 3, Role::Tool, Provenance::CoreSynthetic, vec![tool_block]),
@@ -858,30 +742,21 @@ fn active_window_keeps_expired_images_immutable_and_transition_fold_saves_tokens
                 4,
                 Role::User,
                 Provenance::CoreSynthetic,
-                vec![Block::HarnessNote {
-                    source: "runtime".into(),
-                    text: "note 1".into(),
-                }],
+                vec![Block::HarnessNote { source: "runtime".into(), text: "note 1".into() }],
             ),
             mk_msg(
                 "hn2",
                 5,
                 Role::User,
                 Provenance::CoreSynthetic,
-                vec![Block::HarnessNote {
-                    source: "runtime".into(),
-                    text: "note 2".into(),
-                }],
+                vec![Block::HarnessNote { source: "runtime".into(), text: "note 2".into() }],
             ),
             mk_msg(
                 "hn3",
                 6,
                 Role::User,
                 Provenance::CoreSynthetic,
-                vec![Block::HarnessNote {
-                    source: "runtime".into(),
-                    text: "note 3".into(),
-                }],
+                vec![Block::HarnessNote { source: "runtime".into(), text: "note 3".into() }],
             ),
         ],
         prefetched_slices: vec![],
@@ -892,16 +767,10 @@ fn active_window_keeps_expired_images_immutable_and_transition_fold_saves_tokens
     };
 
     let within = assemble_sandwich(&input);
-    let prefix_before: Vec<Vec<u8>> = within
-        .messages
-        .iter()
-        .map(|m| serde_json::to_vec(m).unwrap())
-        .collect();
+    let prefix_before: Vec<Vec<u8>> = within.messages.iter().map(|m| serde_json::to_vec(m).unwrap()).collect();
     // Only 2 real user turns (u1, u-pin); HarnessNote messages do not age images past TTL=3.
     assert!(matches!(within.messages[0].blocks[0], Block::Image { .. }));
-    assert!(
-        matches!(&within.messages[2].blocks[0], Block::ToolResult { images, .. } if images.len() == 1)
-    );
+    assert!(matches!(&within.messages[2].blocks[0], Block::ToolResult { images, .. } if images.len() == 1));
     assert_eq!(
         fold_expired_images(&input.window_messages, 3),
         input.window_messages,
@@ -924,9 +793,7 @@ fn active_window_keeps_expired_images_immutable_and_transition_fold_saves_tokens
         );
     }
     assert!(matches!(active_after.messages[0].blocks[0], Block::Image { .. }));
-    assert!(
-        matches!(&active_after.messages[2].blocks[0], Block::ToolResult { images, .. } if images.len() == 1)
-    );
+    assert!(matches!(&active_after.messages[2].blocks[0], Block::ToolResult { images, .. } if images.len() == 1));
 
     // At window transition / compaction boundaries, fold_expired_images folds expired unpinned images.
     let mut transition_input = input.clone();
@@ -936,18 +803,12 @@ fn active_window_keeps_expired_images_immutable_and_transition_fold_saves_tokens
         matches!(&folded.messages[0].blocks[0], Block::Text { text } if text.contains("图片附件") && text.contains("old screenshot")),
         "expired Block::Image must fold at window transition"
     );
-    assert!(
-        matches!(folded.messages[1].blocks[0], Block::Image { .. }),
-        "pinned Block::Image must never fold"
-    );
+    assert!(matches!(folded.messages[1].blocks[0], Block::Image { .. }), "pinned Block::Image must never fold");
     assert!(
         matches!(&folded.messages[2].blocks[0], Block::ToolResult { images, content, .. } if images.is_empty() && content.contains("截图已归档")),
         "expired ToolResult images must fold at window transition"
     );
-    assert!(
-        estimate_block_tokens(&folded.messages[2].blocks[0]) < 200,
-        "folded tool result must shrink dramatically"
-    );
+    assert!(estimate_block_tokens(&folded.messages[2].blocks[0]) < 200, "folded tool result must shrink dramatically");
     assert!(
         folded.budget.layer4_tokens + 1_500 < tokens_before,
         "folding 2 expired images at transition must save >1,500 Layer 4 tokens (before={tokens_before}, after={})",
@@ -969,13 +830,7 @@ struct ParallelBatchProbeTools {
 }
 
 impl ToolRunner for ParallelBatchProbeTools {
-    fn execute(
-        &self,
-        call_id: CallId,
-        name: String,
-        _: Value,
-        _: CancellationToken,
-    ) -> BoxFuture<ToolExecResult> {
+    fn execute(&self, call_id: CallId, name: String, _: Value, _: CancellationToken) -> BoxFuture<ToolExecResult> {
         let first_barrier = self.first_barrier.clone();
         let second_barrier = self.second_barrier.clone();
         let write_started = self.write_started.clone();
@@ -1057,21 +912,15 @@ async fn parallel_readonly_tool_batch_runs_concurrently_preserves_order_and_resp
     );
     let actor = SessionActorHandle::spawn(cfg, backend, probe.clone()).unwrap();
 
-    let outcome = tokio::time::timeout(
-        Duration::from_secs(5),
-        actor.submit_turn(TurnRequest::new("run parallel reads")),
-    )
-    .await
-    .expect("parallel read barriers must NOT deadlock")
-    .unwrap();
+    let outcome =
+        tokio::time::timeout(Duration::from_secs(5), actor.submit_turn(TurnRequest::new("run parallel reads")))
+            .await
+            .expect("parallel read barriers must NOT deadlock")
+            .unwrap();
 
     assert_eq!(outcome.status, RunStatus::Succeeded);
     assert!(probe.post_write_saw_write_done.load(Ordering::SeqCst));
-    let ordered_ids: Vec<&str> = outcome
-        .tool_outputs
-        .iter()
-        .map(|o| o.call_id.as_str())
-        .collect();
+    let ordered_ids: Vec<&str> = outcome.tool_outputs.iter().map(|o| o.call_id.as_str()).collect();
     assert_eq!(
         ordered_ids,
         vec!["r1", "r2", "r3", "w1", "r4", "r5"],
@@ -1098,9 +947,7 @@ fn rewind_squash_parses_unified_diff_and_preserves_frozen_prefix_reasoning_and_r
                 text: "frozen prefix thinking MUST stay intact".into(),
                 signature: Some("sig-prefix".into()),
             },
-            Block::Text {
-                text: "prefix answer".into(),
-            },
+            Block::Text { text: "prefix answer".into() },
         ],
     );
     let interval_msg = mk_msg(
@@ -1109,13 +956,8 @@ fn rewind_squash_parses_unified_diff_and_preserves_frozen_prefix_reasoning_and_r
         Role::Assistant,
         Provenance::CoreSynthetic,
         vec![
-            Block::Reasoning {
-                text: "interval thinking".into(),
-                signature: None,
-            },
-            Block::Text {
-                text: "interval answer".into(),
-            },
+            Block::Reasoning { text: "interval thinking".into(), signature: None },
+            Block::Text { text: "interval answer".into() },
         ],
     );
     let mut pinned_interval = interval_msg.clone();
@@ -1157,19 +999,13 @@ fn rewind_squash_parses_unified_diff_and_preserves_frozen_prefix_reasoning_and_r
     };
 
     match assemble_rewind_squash(&input) {
-        SquashOutcome::Executed {
-            summary,
-            rewound_messages,
-            ..
-        } => {
+        SquashOutcome::Executed { summary, rewound_messages, .. } => {
             assert!(
                 summary.contains("before: old_v1 | after: final_v3"),
                 "split_excerpt must parse standard unified diff across chained edits: {summary}"
             );
-            let kept_prefix = rewound_messages
-                .iter()
-                .find(|m| m.id == MessageId::new("m-prefix"))
-                .expect("prefix kept");
+            let kept_prefix =
+                rewound_messages.iter().find(|m| m.id == MessageId::new("m-prefix")).expect("prefix kept");
             assert!(
                 kept_prefix
                     .blocks
@@ -1177,15 +1013,10 @@ fn rewind_squash_parses_unified_diff_and_preserves_frozen_prefix_reasoning_and_r
                     .any(|b| matches!(b, Block::Reasoning { text, .. } if text.contains("frozen prefix thinking"))),
                 "frozen is_in_prefix message must NOT have Block::Reasoning stripped"
             );
-            let kept_pinned = rewound_messages
-                .iter()
-                .find(|m| m.id == MessageId::new("m-interval"))
-                .expect("pinned interval kept");
+            let kept_pinned =
+                rewound_messages.iter().find(|m| m.id == MessageId::new("m-interval")).expect("pinned interval kept");
             assert!(
-                !kept_pinned
-                    .blocks
-                    .iter()
-                    .any(|b| matches!(b, Block::Reasoning { .. })),
+                !kept_pinned.blocks.iter().any(|b| matches!(b, Block::Reasoning { .. })),
                 "in-interval message may still have Block::Reasoning stripped"
             );
         }
@@ -1195,10 +1026,7 @@ fn rewind_squash_parses_unified_diff_and_preserves_frozen_prefix_reasoning_and_r
     // through_seq == 0 edge case must NOT emit squash_seq = 0.
     let mut zero_input = input;
     zero_input.through_seq = 0;
-    assert_eq!(
-        assemble_rewind_squash(&zero_input),
-        SquashOutcome::NoActiveTransaction
-    );
+    assert_eq!(assemble_rewind_squash(&zero_input), SquashOutcome::NoActiveTransaction);
 }
 
 #[test]
@@ -1265,10 +1093,7 @@ fn tier_router_arms_reverse_thinking_switch_check_on_revert_and_compares_against
 
     // If cache drops >50% on the return leg back at baseline thinking, downgrade triggers!
     let alert = router.observe_usage(&claude, "opus", 2_000);
-    assert!(
-        alert.is_some(),
-        "reverse thinking-switch cache drop must trigger dynamic capability downgrade"
-    );
+    assert!(alert.is_some(), "reverse thinking-switch cache drop must trigger dynamic capability downgrade");
 }
 
 #[tokio::test]
@@ -1312,9 +1137,7 @@ async fn slump_guard_preserves_shadow_consult_on_large_window_and_surfaces_subag
     let mut borrow_features = HarnessFeatures::ultra_saver();
     borrow_features.enable_anti_slump = true;
     borrow_features.anti_slump_mode = AntiSlumpMode::Borrow;
-    let backend2 = Arc::new(ShadowConsultFakeBackend(FakeBackend::new(
-        RequestCapabilities::native_api(300),
-    )));
+    let backend2 = Arc::new(ShadowConsultFakeBackend(FakeBackend::new(RequestCapabilities::native_api(300))));
     backend2.0.push_scripts([
         FakeStepScript::tool_calls(vec![(CallId::new("b1"), "bash".into(), json!({}))]),
         FakeStepScript::tool_calls(vec![(CallId::new("b2"), "bash".into(), json!({}))]),
@@ -1340,9 +1163,7 @@ async fn slump_guard_preserves_shadow_consult_on_large_window_and_surfaces_subag
     actor2.submit_turn(TurnRequest::new("turn 1")).await.unwrap();
     let t2 = actor2.submit_turn(TurnRequest::new("turn 2")).await.unwrap();
     assert!(
-        t2.override_outcomes
-            .iter()
-            .any(|o| o.routing_mode == RoutingMode::ShadowConsultAndInject),
+        t2.override_outcomes.iter().any(|o| o.routing_mode == RoutingMode::ShadowConsultAndInject),
         "slump borrow on large window must preserve ShadowConsultAndInject"
     );
     let reqs = backend2.0.recorded_requests();
@@ -1357,10 +1178,7 @@ async fn slump_guard_preserves_shadow_consult_on_large_window_and_surfaces_subag
 fn prefetch_locate_matches_utf8_lines_case_insensitively_and_behavior_gate_checks_separators() {
     // Chinese/UTF-8 line with mixed-case ASCII symbol must match case-insensitively!
     let content = "// 中文注释: 初始化 SessionActor 配置\nfn init_sessionactor() {}\n";
-    let terms = vec![LocateTerm {
-        text: "sessionactor".into(),
-        anchor: false,
-    }];
+    let terms = vec![LocateTerm { text: "sessionactor".into(), anchor: false }];
     let slices = locate_file("src/cn.rs", content, &terms);
     assert!(
         !slices.is_empty() && slices[0].start_line == 1 && slices[0].reason.contains("sessionactor"),
@@ -1368,20 +1186,19 @@ fn prefetch_locate_matches_utf8_lines_case_insensitively_and_behavior_gate_check
     );
 
     // BehaviorGate ActionSignature separator boundary checks.
-    assert!(ActionSignature::new("bash_exec", "cargo test")
-        .matches(&ActionSignature::new("bash_exec", "cargo test --lib")));
-    assert!(ActionSignature::new("grep_search", "src/")
-        .matches(&ActionSignature::new("grep_search", "src/lib.rs")));
-    assert!(ActionSignature::new("read_file", "src/lib.rs")
-        .matches(&ActionSignature::new("read_file", "src/lib.rs:10-20")));
     assert!(
-        !ActionSignature::new("read_file", "src/app")
-            .matches(&ActionSignature::new("read_file", "src/app_v2.rs")),
+        ActionSignature::new("bash_exec", "cargo test").matches(&ActionSignature::new("bash_exec", "cargo test --lib"))
+    );
+    assert!(ActionSignature::new("grep_search", "src/").matches(&ActionSignature::new("grep_search", "src/lib.rs")));
+    assert!(
+        ActionSignature::new("read_file", "src/lib.rs").matches(&ActionSignature::new("read_file", "src/lib.rs:10-20"))
+    );
+    assert!(
+        !ActionSignature::new("read_file", "src/app").matches(&ActionSignature::new("read_file", "src/app_v2.rs")),
         "prefix without separator must NOT match sibling path"
     );
     assert!(
-        !ActionSignature::new("read_file", "")
-            .matches(&ActionSignature::new("read_file", "src/a.rs")),
+        !ActionSignature::new("read_file", "").matches(&ActionSignature::new("read_file", "src/a.rs")),
         "empty key must NOT wildcard-match non-empty path"
     );
 }
@@ -1397,10 +1214,7 @@ async fn inline_notes_are_stripped_from_visible_text_and_evidence_seq_is_remappe
     let sid_w = sid.clone();
     store
         .write_with(move |tx, _| {
-            tx.execute(
-                "UPDATE stream SET last_seq = 10 WHERE id = ?1",
-                [sid_w.as_str()],
-            )?;
+            tx.execute("UPDATE stream SET last_seq = 10 WHERE id = ?1", [sid_w.as_str()])?;
             Ok(())
         })
         .unwrap();
@@ -1411,10 +1225,14 @@ async fn inline_notes_are_stripped_from_visible_text_and_evidence_seq_is_remappe
     backend.push_scripts([FakeStepScript::text(
         "Visible answer.\n<note kind=\"decision\" task=\"t1\" status=\"active\" evidence=\"2\">Important decision</note><note kind=\"progress\" task=\"t2\" status=\"active\" evidence=\"1\">Existing event ref</note>",
     )]);
-    let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::ultra_saver(), router_config("sess-note-strip", Tier::Med))
-        .with_store(store.clone())
-        .with_workspace(wid, ws)
-        .with_context_config(ContextAssemblyConfig::default());
+    let cfg = SessionActorConfig::new(
+        sid.clone(),
+        HarnessFeatures::ultra_saver(),
+        router_config("sess-note-strip", Tier::Med),
+    )
+    .with_store(store.clone())
+    .with_workspace(wid, ws)
+    .with_context_config(ContextAssemblyConfig::default());
     let actor = SessionActorHandle::spawn(cfg, backend, Arc::new(FakeToolRunner::new())).unwrap();
 
     let out = actor.submit_turn(TurnRequest::new("question")).await.unwrap();
@@ -1436,12 +1254,8 @@ async fn inline_notes_are_stripped_from_visible_text_and_evidence_seq_is_remappe
         2,
         "extracted_notes must record both inline notes while preserving canonical message blocks for replay/cache"
     );
-    let remapped = snap
-        .tower_state
-        .notes
-        .iter()
-        .find(|n| n.content == "Important decision")
-        .expect("remapped note recorded");
+    let remapped =
+        snap.tower_state.notes.iter().find(|n| n.content == "Important decision").expect("remapped note recorded");
     assert_eq!(
         remapped.evidence_seq,
         Some(asst_seq),
@@ -1453,11 +1267,7 @@ async fn inline_notes_are_stripped_from_visible_text_and_evidence_seq_is_remappe
         .iter()
         .find(|n| n.content == "Existing event ref")
         .expect("existing event ref note recorded");
-    assert_eq!(
-        preserved.evidence_seq,
-        Some(1),
-        "persisted event seq 1 must not be hijacked by tentative seq remap"
-    );
+    assert_eq!(preserved.evidence_seq, Some(1), "persisted event seq 1 must not be hijacked by tentative seq remap");
     actor.shutdown().await.unwrap();
 }
 
@@ -1480,17 +1290,11 @@ async fn revert_emits_file_change_restored_for_every_change_id() {
         .with_context_config(ContextAssemblyConfig::default());
     let actor = SessionActorHandle::spawn(cfg, backend, Arc::new(FakeToolRunner::new())).unwrap();
     actor.submit_turn(TurnRequest::new("seed checkpoint")).await.unwrap();
-    let cp0 = actor
-        .context_snapshot()
-        .await
-        .unwrap()
-        .active_checkpoint_id
-        .expect("seeded checkpoint");
+    let cp0 = actor.context_snapshot().await.unwrap().active_checkpoint_id.expect("seeded checkpoint");
     actor.shutdown().await.unwrap();
 
-    for (idx, (before, after)) in [(b"v0".as_slice(), b"v1".as_slice()), (b"v1".as_slice(), b"v2".as_slice())]
-        .into_iter()
-        .enumerate()
+    for (idx, (before, after)) in
+        [(b"v0".as_slice(), b"v1".as_slice()), (b"v1".as_slice(), b"v2".as_slice())].into_iter().enumerate()
     {
         let seq = idx + 1;
         let change_id = ChangeId::new(format!("chg-{seq}"));
@@ -1546,11 +1350,9 @@ async fn revert_emits_file_change_restored_for_every_change_id() {
         .persisted_events
         .iter()
         .filter_map(|(_, ev)| match ev {
-            PersistentEvent::FileChange {
-                change_id,
-                phase: FileChangePhase::Restored,
-                ..
-            } => Some(change_id.0.clone()),
+            PersistentEvent::FileChange { change_id, phase: FileChangePhase::Restored, .. } => {
+                Some(change_id.0.clone())
+            }
             _ => None,
         })
         .collect();
@@ -1593,10 +1395,7 @@ async fn in_memory_revert_and_manual_squash_invalidate_cache_keeper() {
         })
         .await
         .unwrap();
-    assert!(
-        backend.persisted.lock().unwrap().is_none(),
-        "in-memory revert must invalidate persisted cache"
-    );
+    assert!(backend.persisted.lock().unwrap().is_none(), "in-memory revert must invalidate persisted cache");
     assert_eq!(
         backend.status.lock().unwrap()["reason"],
         "context_changed",
@@ -1616,13 +1415,7 @@ struct ImageProducingTools {
 }
 
 impl ToolRunner for ImageProducingTools {
-    fn execute(
-        &self,
-        _call_id: CallId,
-        name: String,
-        _: Value,
-        _: CancellationToken,
-    ) -> BoxFuture<ToolExecResult> {
+    fn execute(&self, _call_id: CallId, name: String, _: Value, _: CancellationToken) -> BoxFuture<ToolExecResult> {
         let entered = self.tool_entered.clone();
         let release = self.tool_release.clone();
         Box::pin(async move {
@@ -1650,27 +1443,17 @@ async fn active_window_kv_cache_prefix_immutable_across_tools_images_midrun_inpu
     let backend = Arc::new(FakeBackend::default());
     let tool_entered = Arc::new(Notify::new());
     let tool_release = Arc::new(Notify::new());
-    let tools = Arc::new(ImageProducingTools {
-        tool_entered: tool_entered.clone(),
-        tool_release: tool_release.clone(),
-    });
+    let tools =
+        Arc::new(ImageProducingTools { tool_entered: tool_entered.clone(), tool_release: tool_release.clone() });
 
     // Turn 1 (with historical user image): step 1 calls capture_ui (produces tool image), step 2 finishes.
     backend.push_scripts([
-        FakeStepScript::tool_calls(vec![(
-            CallId::new("c-img"),
-            "capture_ui".into(),
-            json!({}),
-        )]),
+        FakeStepScript::tool_calls(vec![(CallId::new("c-img"), "capture_ui".into(), json!({}))]),
         FakeStepScript::text("turn 1 done"),
         // Turn 2: regular turn
         FakeStepScript::text("turn 2 done"),
         // Turn 3: multi-step tool turn where user injects a mid-run queued message while slow_check runs!
-        FakeStepScript::tool_calls(vec![(
-            CallId::new("c-slow"),
-            "slow_check".into(),
-            json!({}),
-        )]),
+        FakeStepScript::tool_calls(vec![(CallId::new("c-slow"), "slow_check".into(), json!({}))]),
         FakeStepScript::text("turn 3 done after midrun input"),
         // Turn 4: pushes user_turns well past image_ttl_turns = 2
         FakeStepScript::text("turn 4 done"),
@@ -1691,9 +1474,7 @@ async fn active_window_kv_cache_prefix_immutable_across_tools_images_midrun_inpu
     // Turn 1 includes a historical user image attachment.
     let mut turn1 = TurnRequest::new("inspect this screenshot");
     turn1.user_content = vec![
-        Block::Text {
-            text: "inspect this screenshot".into(),
-        },
+        Block::Text { text: "inspect this screenshot".into() },
         Block::Image {
             blob: BlobRef::from_bytes(b"user-screenshot-bytes", "image/png"),
             alt_text: Some("first user screenshot".into()),
@@ -1729,16 +1510,12 @@ async fn active_window_kv_cache_prefix_immutable_across_tools_images_midrun_inpu
 
     // Turn 3 starts slow_check; while running, inject a mid-run user message with StepDispatch
     // AND upsert another hot file.
-    let run3 = actor
-        .submit_turn_channel(TurnRequest::new("third turn starts tool"))
-        .await
-        .unwrap();
+    let run3 = actor.submit_turn_channel(TurnRequest::new("third turn starts tool")).await.unwrap();
     tool_entered.notified().await;
 
     let (midrun_disp_rx, _midrun_tx, midrun_done_rx) = actor
         .admit_turn(
-            TurnRequest::new("mid-run queued user message that bumps user_turns")
-                .with_input_id("midrun-q1"),
+            TurnRequest::new("mid-run queued user message that bumps user_turns").with_input_id("midrun-q1"),
             InputPolicy::Queue,
         )
         .await
@@ -1803,17 +1580,14 @@ async fn active_window_kv_cache_prefix_immutable_across_tools_images_midrun_inpu
 
     // Confirm both the historical user image and tool image are STILL intact in step 5 (active window).
     assert!(
-        reqs[5]
-            .messages
-            .iter()
-            .any(|m| m.blocks.iter().any(|b| matches!(b, Block::Image { .. }))),
+        reqs[5].messages.iter().any(|m| m.blocks.iter().any(|b| matches!(b, Block::Image { .. }))),
         "historical user image must stay intact inside the active window"
     );
     assert!(
-        reqs[5].messages.iter().any(|m| m
-            .blocks
+        reqs[5]
+            .messages
             .iter()
-            .any(|b| matches!(b, Block::ToolResult { images, .. } if !images.is_empty()))),
+            .any(|m| m.blocks.iter().any(|b| matches!(b, Block::ToolResult { images, .. } if !images.is_empty()))),
         "historical tool image must stay intact inside the active window"
     );
 
@@ -1829,17 +1603,14 @@ async fn active_window_kv_cache_prefix_immutable_across_tools_images_midrun_inpu
     assert_eq!(compact.epoch_no, 2);
     let after_handoff = actor.assemble_current_context(vec![], vec![]).await.unwrap();
     assert!(
-        !after_handoff
-            .messages
-            .iter()
-            .any(|m| m.blocks.iter().any(|b| matches!(b, Block::Image { .. }))),
+        !after_handoff.messages.iter().any(|m| m.blocks.iter().any(|b| matches!(b, Block::Image { .. }))),
         "expired unpinned user image must fold at SkeletalHandoff window transition"
     );
     assert!(
-        !after_handoff.messages.iter().any(|m| m
-            .blocks
+        !after_handoff
+            .messages
             .iter()
-            .any(|b| matches!(b, Block::ToolResult { images, .. } if !images.is_empty()))),
+            .any(|m| m.blocks.iter().any(|b| matches!(b, Block::ToolResult { images, .. } if !images.is_empty()))),
         "expired unpinned tool image must fold at SkeletalHandoff window transition"
     );
     actor.shutdown().await.unwrap();
@@ -1885,19 +1656,12 @@ async fn configurable_handoff_thresholds_override_model_context_and_reset_withou
     custom_features.handoff_soft_remind_percent = Some(60);
     custom_features.handoff_force_percent = Some(80);
     // Probe at 77% of effective_limit: under custom force=80% -> Urge; under reset auto force=75% -> ForceHandoff!
-    let effective_limit = engine
-        .evaluate_handoff(0, &HarnessFeatures::ultra_saver(), &caps, None)
-        .effective_limit;
+    let effective_limit = engine.evaluate_handoff(0, &HarnessFeatures::ultra_saver(), &caps, None).effective_limit;
     let tokens_77pct = (effective_limit * 77) / 100;
     let custom_decision = engine.evaluate_handoff(tokens_77pct, &custom_features, &caps, None);
     assert_eq!(custom_decision.action, HandoffAction::Urge);
     let auto_decision = engine.evaluate_handoff(tokens_77pct, &HarnessFeatures::ultra_saver(), &caps, None);
-    assert_eq!(
-        auto_decision.action,
-        HandoffAction::ForceHandoff {
-            reason: HandoffReason::ForceThreshold
-        }
-    );
+    assert_eq!(auto_decision.action, HandoffAction::ForceHandoff { reason: HandoffReason::ForceThreshold });
 
     // Live actor feature updates for handoff thresholds / image_ttl_turns / enable_tier2_preflight
     // must NOT invalidate the frozen epoch prefix_blake3!
@@ -1916,22 +1680,14 @@ async fn configurable_handoff_thresholds_override_model_context_and_reset_withou
     .unwrap();
 
     actor.submit_turn(TurnRequest::new("turn 1")).await.unwrap();
-    let prefix_before = actor
-        .assemble_current_context(vec![], vec![])
-        .await
-        .unwrap()
-        .prefix_blob;
+    let prefix_before = actor.assemble_current_context(vec![], vec![]).await.unwrap().prefix_blob;
     let mut updated = HarnessFeatures::ultra_saver();
     updated.handoff_soft_remind_percent = Some(70);
     updated.handoff_force_percent = Some(85);
     updated.image_ttl_turns = 5;
     updated.enable_tier2_preflight = true;
     actor.update_features(updated).await.unwrap();
-    let prefix_after = actor
-        .assemble_current_context(vec![], vec![])
-        .await
-        .unwrap()
-        .prefix_blob;
+    let prefix_after = actor.assemble_current_context(vec![], vec![]).await.unwrap().prefix_blob;
     actor.submit_turn(TurnRequest::new("turn 2")).await.unwrap();
 
     let reqs = backend.recorded_requests();

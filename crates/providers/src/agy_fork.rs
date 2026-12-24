@@ -6,9 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 fn error(e: impl ToString) -> ProviderError {
-    ProviderError::Protocol {
-        message: format!("AGY fork: {}", e.to_string()),
-    }
+    ProviderError::Protocol { message: format!("AGY fork: {}", e.to_string()) }
 }
 fn uuid() -> Result<String, ProviderError> {
     let mut b = [0u8; 16];
@@ -16,14 +14,7 @@ fn uuid() -> Result<String, ProviderError> {
     b[6] = (b[6] & 15) | 64;
     b[8] = (b[8] & 63) | 128;
     let h = b.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    Ok(format!(
-        "{}-{}-{}-{}-{}",
-        &h[..8],
-        &h[8..12],
-        &h[12..16],
-        &h[16..20],
-        &h[20..]
-    ))
+    Ok(format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]))
 }
 fn digest(p: &Path) -> Result<Option<blake3::Hash>, ProviderError> {
     match fs::read(p) {
@@ -66,13 +57,7 @@ impl Fork {
         let new = uuid()?;
         let src = root.join(format!("{id}.db"));
         let dst = root.join(format!("{new}.db"));
-        let mut fork = Self {
-            id: new.clone(),
-            source: vec![],
-            files: vec![],
-            dirs: vec![],
-            original_brain: None,
-        };
+        let mut fork = Self { id: new.clone(), source: vec![], files: vec![], dirs: vec![], original_brain: None };
         for suffix in ["", "-wal", "-shm"] {
             let p = PathBuf::from(format!("{}{suffix}", src.display()));
             fork.source.push((p.clone(), digest(&p)?));
@@ -103,54 +88,39 @@ impl Fork {
             fork.original_brain = Some((brain, files));
         }
         fork.verify()?;
-        let mut db = Connection::open_with_flags(&dst, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-            .map_err(error)?;
+        let mut db = Connection::open_with_flags(&dst, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(error)?;
         let tx = db.transaction().map_err(error)?;
         let old_trajectory: String = tx
-            .query_row(
-                "SELECT trajectory_id FROM trajectory_meta WHERE cascade_id=?1",
-                [id],
-                |r| r.get(0),
-            )
+            .query_row("SELECT trajectory_id FROM trajectory_meta WHERE cascade_id=?1", [id], |r| r.get(0))
             .map_err(error)?;
         if old_trajectory.len() != 36 {
             return Err(error("unsupported trajectory identity length"));
         }
         let new_trajectory = uuid()?;
-        let replacements = [
-            (id.as_bytes(), new.as_bytes()),
-            (old_trajectory.as_bytes(), new_trajectory.as_bytes()),
-        ];
+        let replacements = [(id.as_bytes(), new.as_bytes()), (old_trajectory.as_bytes(), new_trajectory.as_bytes())];
         let tables = {
-            let mut q=tx.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").map_err(error)?;
+            let mut q = tx
+                .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+                .map_err(error)?;
             let rows = q.query_map([], |r| r.get::<_, String>(0)).map_err(error)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(error)?
         };
         for table in tables {
-            if !table
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            {
+            if !table.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                 return Err(error("unsupported schema"));
             }
             let columns = {
-                let mut q = tx
-                    .prepare(&format!("PRAGMA table_info({table})"))
-                    .map_err(error)?;
+                let mut q = tx.prepare(&format!("PRAGMA table_info({table})")).map_err(error)?;
                 let rows = q.query_map([], |r| r.get::<_, String>(1)).map_err(error)?;
                 rows.collect::<Result<Vec<_>, _>>().map_err(error)?
             };
             let rows = {
-                let mut q = tx
-                    .prepare(&format!("SELECT rowid,* FROM {table}"))
-                    .map_err(error)?;
+                let mut q = tx.prepare(&format!("SELECT rowid,* FROM {table}")).map_err(error)?;
                 let n = columns.len();
                 let rows = q
                     .query_map([], |r| {
                         let id = r.get::<_, i64>(0)?;
-                        let values = (1..=n)
-                            .map(|i| r.get::<_, Value>(i))
-                            .collect::<Result<Vec<_>, _>>()?;
+                        let values = (1..=n).map(|i| r.get::<_, Value>(i)).collect::<Result<Vec<_>, _>>()?;
                         Ok((id, values))
                     })
                     .map_err(error)?;
@@ -191,8 +161,7 @@ impl Fork {
             }
         }
         tx.commit().map_err(error)?;
-        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
-            .map_err(error)?;
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").map_err(error)?;
         drop(db);
         fork.verify()?;
         Ok(fork)
@@ -248,23 +217,13 @@ mod tests {
         let p = root.join(format!("{id}.db"));
         let db = Connection::open(&p).unwrap();
         db.execute_batch("CREATE TABLE trajectory_meta(trajectory_id TEXT,cascade_id TEXT);CREATE TABLE steps(idx INTEGER PRIMARY KEY, data BLOB)").unwrap();
-        db.execute(
-            "INSERT INTO trajectory_meta VALUES (?1,?2)",
-            [uuid().unwrap(), id.clone()],
-        )
-        .unwrap();
-        db.execute("INSERT INTO steps VALUES (1,?1)", [id.as_bytes()])
-            .unwrap();
+        db.execute("INSERT INTO trajectory_meta VALUES (?1,?2)", [uuid().unwrap(), id.clone()]).unwrap();
+        db.execute("INSERT INTO steps VALUES (1,?1)", [id.as_bytes()]).unwrap();
         drop(db);
         let f = Fork::create(&root, &id).unwrap();
         f.verify().unwrap();
         let c = Connection::open(root.join(format!("{}.db", f.id))).unwrap();
-        assert_eq!(
-            c.query_row("SELECT cascade_id FROM trajectory_meta", [], |r| r
-                .get::<_, String>(0))
-                .unwrap(),
-            f.id
-        );
+        assert_eq!(c.query_row("SELECT cascade_id FROM trajectory_meta", [], |r| r.get::<_, String>(0)).unwrap(), f.id);
         drop(c);
         drop(f);
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);

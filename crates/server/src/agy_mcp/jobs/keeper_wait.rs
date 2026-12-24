@@ -14,22 +14,20 @@ fn result(status: &DaemonStatus) -> Value {
         DaemonState::Stopped if status.exit_code == Some(0) => "succeeded",
         DaemonState::Stopped => "stopped",
     };
-    model_result(
-        status.job_id.as_deref().expect("keeper launch"),
-        status.daemon_id.as_str(),
-        state,
-        status.exit_code,
-    )
+    model_result(status.job_id.as_deref().expect("keeper launch"), status.daemon_id.as_str(), state, status.exit_code)
 }
 
 // A same-named daemon may already have been relaunched. Natural exit notifications are
 // keyed by the original keeper launch ID, not the name; never follow the replacement.
 fn prior_exit(store: Option<&harness_store::Store>, sid: &str, id: &str) -> Option<Value> {
-    let payload = store?.read_with(|db| {
-        let mut query = db.prepare("SELECT payload FROM job_notification WHERE id=?1 AND session_id=?2 AND kind='daemon'")?;
-        let mut rows = query.query((id, sid))?;
-        Ok(rows.next()?.map(|r| r.get::<_, String>(0)).transpose()?)
-    }).ok()??;
+    let payload = store?
+        .read_with(|db| {
+            let mut query =
+                db.prepare("SELECT payload FROM job_notification WHERE id=?1 AND session_id=?2 AND kind='daemon'")?;
+            let mut rows = query.query((id, sid))?;
+            Ok(rows.next()?.map(|r| r.get::<_, String>(0)).transpose()?)
+        })
+        .ok()??;
     let p: Value = serde_json::from_str(&payload).ok()?;
     Some(model_result(
         id,
@@ -56,9 +54,7 @@ pub(super) async fn control(
         return failure("Use h.daemon_stop with the daemon name to stop its process");
     }
     let terminal_read = || mark_result_read(store, sid, id, "daemon");
-    let (saved, _restored) = call
-        .and_then(|c| jobs.claim_restored_keeper_wait(c))
-        .unzip();
+    let (saved, _restored) = call.and_then(|c| jobs.claim_restored_keeper_wait(c)).unzip();
     if let Some(s) = saved.as_ref().and_then(|w| w.finished.as_ref()) {
         terminal_read();
         return ToolExecResult::ok_readonly(result(s).to_string());
@@ -77,17 +73,7 @@ pub(super) async fn control(
         deadline_ms: Some(auth::now_ms() + args["wait_ms"].as_i64().unwrap_or(DEFAULT_JOB_WAIT_MS as i64)),
         finished: None,
     });
-    observe(
-        jobs,
-        changes,
-        wait,
-        args["action"] == "status",
-        cancel,
-        input,
-        call,
-        terminal_read,
-    )
-    .await
+    observe(jobs, changes, wait, args["action"] == "status", cancel, input, call, terminal_read).await
 }
 
 async fn observe(
@@ -109,9 +95,7 @@ async fn observe(
     if status_only || changes.borrow().state != DaemonState::Running {
         return reply(&changes.borrow());
     }
-    let at = wait
-        .deadline_ms
-        .map(|at| Duration::from_millis((at - auth::now_ms()).max(0) as u64));
+    let at = wait.deadline_ms.map(|at| Duration::from_millis((at - auth::now_ms()).max(0) as u64));
     // A top-level callback becomes transferable only *after* the original session-owned
     // launch has been located and its watch subscribed. Dropping this wait never stops it.
     let _watch = call.map(|call| jobs.track_keeper_wait(call, wait, &changes));
@@ -181,61 +165,32 @@ mod tests {
         let jobs = JobRegistry::default();
         let call = CallId::new("adapter-call");
         // While the waiter was detached its original deadline elapsed.
-        let wait = KeeperJobWait {
-            job_id: id.into(),
-            deadline_ms: Some(1),
-            finished: None,
-        };
+        let wait = KeeperJobWait { job_id: id.into(), deadline_ms: Some(1), finished: None };
         let original = jobs.track_keeper_wait(&call, wait, &rx);
         let before = jobs.hot_keeper_wait(&call).unwrap();
         assert_eq!(before.deadline_ms, Some(1));
         drop(original);
         jobs.restore_keeper_wait(&call, before);
         let (saved, _restored) = jobs.claim_restored_keeper_wait(&call).unwrap();
-        let timeout = observe(
-            &jobs,
-            rx.clone(),
-            saved.clone(),
-            false,
-            CancellationToken::new(),
-            None,
-            Some(&call),
-            || {},
-        )
-        .await;
+        let timeout =
+            observe(&jobs, rx.clone(), saved.clone(), false, CancellationToken::new(), None, Some(&call), || {}).await;
         let timed: Value = serde_json::from_str(&timeout.output).unwrap();
         assert_eq!(timed["wait_timed_out"], true);
         assert_eq!(timed["job"]["state"], "running");
         assert!(jobs.hot_keeper_wait(&call).is_none());
         // Terminal results already available on reattachment beat a timed out wait.
         tx.send_replace(status(id, DaemonState::Failed, Some(9)));
-        let done = observe(
-            &jobs,
-            rx,
-            saved,
-            false,
-            CancellationToken::new(),
-            None,
-            None,
-            || {},
-        )
-        .await;
-        assert_eq!(
-            serde_json::from_str::<Value>(&done.output).unwrap(),
-            model_result(id, "build", "failed", Some(9))
-        );
+        let done = observe(&jobs, rx, saved, false, CancellationToken::new(), None, None, || {}).await;
+        assert_eq!(serde_json::from_str::<Value>(&done.output).unwrap(), model_result(id, "build", "failed", Some(9)));
     }
 
     #[tokio::test]
     async fn hot_keeper_job_restart_looks_up_original_launch_and_session_only() {
         let temp = tempfile::tempdir().unwrap();
-        let store =
-            harness_store::Store::open(harness_store::StoreConfig::new(temp.path())).unwrap();
+        let store = harness_store::Store::open(harness_store::StoreConfig::new(temp.path())).unwrap();
         let ws = temp.path().join("ws");
         std::fs::create_dir(&ws).unwrap();
-        let (_, sid) = harness_tools::ChangeJournal::new(store.clone())
-            .bootstrap_default_session(&ws)
-            .unwrap();
+        let (_, sid) = harness_tools::ChangeJournal::new(store.clone()).bootstrap_default_session(&ws).unwrap();
         for (id, code) in [("notif-daemon-first", 3), ("notif-daemon-second", 8)] {
             store
                 .enqueue_job_notification(
@@ -248,21 +203,22 @@ mod tests {
                 .unwrap();
         }
         let id = "notif-daemon-first";
-        assert_eq!(
-            prior_exit(Some(&store), sid.as_str(), id),
-            Some(result(&status(id, DaemonState::Failed, Some(3))))
-        );
+        assert_eq!(prior_exit(Some(&store), sid.as_str(), id), Some(result(&status(id, DaemonState::Failed, Some(3)))));
         assert_eq!(prior_exit(Some(&store), "another-session", id), None);
         let jobs = JobRegistry::default();
         jobs.attach_session(sid.clone(), None);
         let call = CallId::new("retry");
-        jobs.restore_keeper_wait(&call, KeeperJobWait {
-            job_id: id.into(), deadline_ms: Some(1), finished: None,
-        });
+        jobs.restore_keeper_wait(&call, KeeperJobWait { job_id: id.into(), deadline_ms: Some(1), finished: None });
         let done = control(
-            Some(&store), sid.as_str(), &jobs, &json!({"job_id":id,"action":"wait","wait_ms":1}),
-            CancellationToken::new(), None, Some(&call),
-        ).await;
+            Some(&store),
+            sid.as_str(),
+            &jobs,
+            &json!({"job_id":id,"action":"wait","wait_ms":1}),
+            CancellationToken::new(),
+            None,
+            Some(&call),
+        )
+        .await;
         assert_eq!(serde_json::from_str::<Value>(&done.output).unwrap()["job"]["exit_code"], 3);
         let was_read = |id| {
             let row = store.get_job_notification(id).unwrap().unwrap();

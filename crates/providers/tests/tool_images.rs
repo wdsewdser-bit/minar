@@ -1,6 +1,6 @@
 use harness_providers::{
-    AnthropicConfig, AnthropicProvider, ChatCompletionsConfig, ChatCompletionsProvider,
-    ImageResolver, ResponsesConfig, ResponsesProvider,
+    AnthropicConfig, AnthropicProvider, ChatCompletionsConfig, ChatCompletionsProvider, ImageResolver, ResponsesConfig,
+    ResponsesProvider,
 };
 use harness_types::*;
 use serde_json::json;
@@ -64,9 +64,7 @@ fn anthropic_tool_result_contains_image_not_encoded_text() {
     assert_eq!(c["content"][0]["text"], "captured");
     assert_eq!(c["content"][1]["type"], "image");
     assert_eq!(c["content"][1]["source"]["data"], "cGl4ZWxz");
-    assert!(!serde_json::to_string(&req.messages)
-        .unwrap()
-        .contains("cGl4ZWxz"));
+    assert!(!serde_json::to_string(&req.messages).unwrap().contains("cGl4ZWxz"));
 }
 #[test]
 fn responses_function_output_contains_typed_input_image() {
@@ -79,19 +77,14 @@ fn responses_function_output_contains_typed_input_image() {
     assert_eq!(item["type"], "function_call_output");
     assert_eq!(item["call_id"], "call");
     assert_eq!(item["output"][1]["type"], "input_image");
-    assert_eq!(
-        item["output"][1]["image_url"],
-        "data:image/png;base64,cGl4ZWxz"
-    );
+    assert_eq!(item["output"][1]["image_url"], "data:image/png;base64,cGl4ZWxz");
 }
 #[test]
 fn missing_resolver_is_explicit_not_silent() {
     assert!(AnthropicProvider::new(AnthropicConfig::default())
         .build_payload(&request("anthropic", "claude-haiku-5-5"))
         .is_err());
-    assert!(ResponsesProvider::new(ResponsesConfig::default())
-        .build_payload(&request("openai", "gpt-5"))
-        .is_err());
+    assert!(ResponsesProvider::new(ResponsesConfig::default()).build_payload(&request("openai", "gpt-5")).is_err());
 }
 #[test]
 fn text_only_chat_downgrades_to_saved_path_and_dimensions() {

@@ -11,7 +11,11 @@ fn router() -> TierRouterConfig {
         baseline_tier: Tier::Med,
         tier_bindings: vec![TierBindingInfo {
             tier: Tier::Med,
-            primary: TierBindingTarget { provider_id: provider.clone(), model_id: "sonnet".to_string(), default_thinking: ThinkingLevel::High },
+            primary: TierBindingTarget {
+                provider_id: provider.clone(),
+                model_id: "sonnet".to_string(),
+                default_thinking: ThinkingLevel::High,
+            },
             fallback: None,
         }],
         enabled_pool: vec![ModelPoolItem {
@@ -42,7 +46,8 @@ async fn occupancy(events: Vec<Result<ModelEvent, ProviderError>>) -> u64 {
         .with_context_config(context);
     let actor = SessionActorHandle::spawn(config, backend, Arc::new(FakeToolRunner::new())).unwrap();
     let _ = actor.submit_turn(TurnRequest::new("work")).await;
-    let used = actor.context_snapshot().await.unwrap().last_canonical_input_usage.expect("reported usage").total_input_tokens;
+    let used =
+        actor.context_snapshot().await.unwrap().last_canonical_input_usage.expect("reported usage").total_input_tokens;
     actor.shutdown().await.unwrap();
     used
 }

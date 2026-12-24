@@ -4,7 +4,10 @@ use harness_tools::browser::BrowserSession;
 
 pub(super) fn validate_feature_change(before: bool, after: &HarnessFeatures) -> Result<()> {
     if before != after.enable_browser {
-        return Err(Error::rpc(-32602,"Browser tool availability is fixed at session creation; create a new session to change it"));
+        return Err(Error::rpc(
+            -32602,
+            "Browser tool availability is fixed at session creation; create a new session to change it",
+        ));
     }
     Ok(())
 }
@@ -32,47 +35,41 @@ async fn approve_with_keeper(
     keeper: Option<(&keeper_run_code::KeeperCallback<'_>, &SessionRunCodeHost)>,
 ) -> std::result::Result<(), ToolsError> {
     if !browser.enabled() {
-        return Err(ToolsError::CapabilityUnsupported(
-            "browser disabled for this session".into(),
-        ));
+        return Err(ToolsError::CapabilityUnsupported("browser disabled for this session".into()));
     }
-    let domains = browser
-        .unapproved(args)
-        .map_err(ToolsError::InvalidArgument)?;
+    let domains = browser.unapproved(args).map_err(ToolsError::InvalidArgument)?;
     for domain in domains {
         if cancel.is_cancelled() {
             return Err(ToolsError::Cancelled("browser cancelled".into()));
         }
         let action = format!("browser:{domain}");
         let resuming = keeper.is_some_and(|(k, _)| k.resuming_approval(&action));
-        if (policy != "auto_approve" || resuming)
-            && (resuming || !permissions.has_always_rule(session, &action)) {
-                if !resuming && policy == "deny_unapproved" {
-                    return Err(ToolsError::PermissionDenied(format!(
-                        "Browser domain not approved: {domain}"
-                    )));
-                }
-                let decision = if let Some((k, host)) = keeper {
-                    k.permission(host, &action, json!([domain]), json!({"domain":domain,"tool":"browser"}), cancel, None).await?
-                } else {
-                    let (id, rx, deadline) = permissions
-                        .request_permission_details(
-                            session,
-                            call,
-                            &action,
-                            json!([domain]),
-                            json!({"domain":domain,"tool":"browser"}),
-                        )
-                        .map_err(|e| ToolsError::PermissionDenied(e.to_string()))?;
-                    permissions.await_decision(&id, rx, deadline, cancel, None).await
-                        .map_err(|_| ToolsError::Cancelled("browser permission cancelled".into()))?
-                };
-                if decision == PermissionDecisionKind::Reject {
-                    return Err(ToolsError::PermissionDenied(format!(
-                        "Browser domain rejected: {domain}"
-                    )));
-                }
+        if (policy != "auto_approve" || resuming) && (resuming || !permissions.has_always_rule(session, &action)) {
+            if !resuming && policy == "deny_unapproved" {
+                return Err(ToolsError::PermissionDenied(format!("Browser domain not approved: {domain}")));
             }
+            let decision = if let Some((k, host)) = keeper {
+                k.permission(host, &action, json!([domain]), json!({"domain":domain,"tool":"browser"}), cancel, None)
+                    .await?
+            } else {
+                let (id, rx, deadline) = permissions
+                    .request_permission_details(
+                        session,
+                        call,
+                        &action,
+                        json!([domain]),
+                        json!({"domain":domain,"tool":"browser"}),
+                    )
+                    .map_err(|e| ToolsError::PermissionDenied(e.to_string()))?;
+                permissions
+                    .await_decision(&id, rx, deadline, cancel, None)
+                    .await
+                    .map_err(|_| ToolsError::Cancelled("browser permission cancelled".into()))?
+            };
+            if decision == PermissionDecisionKind::Reject {
+                return Err(ToolsError::PermissionDenied(format!("Browser domain rejected: {domain}")));
+            }
+        }
         browser.approve(&[domain]);
     }
     Ok(())
@@ -88,10 +85,7 @@ pub(super) fn call_sync(
     let c = cancel.unwrap_or_default();
     let cancel_async = ac.clone();
     let hook = c.register_abort_hook(move || cancel_async.cancel());
-    let _guard = RpcCancelHookGuard {
-        cancel: Some(c.clone()),
-        hook_id: hook,
-    };
+    let _guard = RpcCancelHookGuard { cancel: Some(c.clone()), hook_id: hook };
     let policy = host.policy.lock().expect("policy").clone();
     host.tokio_handle.block_on(approve_with_keeper(
         &host.browser,
@@ -112,7 +106,10 @@ pub(super) fn call_sync(
     });
     let result = host.browser.call_with_images(args, Some(host.store.clone()), Some(c));
     watcher.abort();
-    result.map(|result|{host.images.extend(result.images);result.value})
+    result.map(|result| {
+        host.images.extend(result.images);
+        result.value
+    })
 }
 
 pub(super) async fn execute(
@@ -155,7 +152,7 @@ pub(super) async fn execute(
     let result = match result {
         Ok(Ok(v)) => {
             let mut out = ToolExecResult::ok_readonly(v.value.to_string());
-            out.images=v.images;
+            out.images = v.images;
             out.is_error = !v.value["error"].is_null();
             out
         }
@@ -168,12 +165,7 @@ pub(super) async fn execute(
     }
     out
 }
-fn record(
-    runner: &SessionToolRunner,
-    call: &CallId,
-    name: &str,
-    result: ToolExecResult,
-) -> ToolExecResult {
+fn record(runner: &SessionToolRunner, call: &CallId, name: &str, result: ToolExecResult) -> ToolExecResult {
     let display = if result.is_error {
         tool_display::build_tool_error_display(name, &result.output)
     } else {
@@ -224,10 +216,7 @@ mod tests {
         let f = Fixture::new();
         let sid = f.create();
         let dir = tempfile::tempdir().unwrap();
-        let service = harness_tools::browser::BrowserService::new(
-            dir.path().join("profile"),
-            Duration::from_secs(1),
-        );
+        let service = harness_tools::browser::BrowserService::new(dir.path().join("profile"), Duration::from_secs(1));
         let browser = service.session(true);
         let b = browser.clone();
         let p = f.service.permissions.clone();
@@ -255,14 +244,20 @@ mod tests {
         assert!(event.to_string().contains("example.test"));
         f.service
             .permissions
-            .reply(
-                &f.admin,
-                event["permission_id"].as_str().unwrap(),
-                PermissionDecisionKind::Once,
-            )
+            .reply(&f.admin, event["permission_id"].as_str().unwrap(), PermissionDecisionKind::Once)
             .unwrap();
         task.await.unwrap().unwrap();
-        approve(&browser,&f.service.permissions,&sid,"second","default",&json!({"steps":[{"action":"open","url":"https://example.test/two"},{"action":"click","element":"e1"}]}),&CancellationToken::new()).await.unwrap();
+        approve(
+            &browser,
+            &f.service.permissions,
+            &sid,
+            "second",
+            "default",
+            &json!({"steps":[{"action":"open","url":"https://example.test/two"},{"action":"click","element":"e1"}]}),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(f.events(&sid, "permission.requested").len(), 1);
         let denied = approve(
             &browser,
@@ -295,10 +290,7 @@ mod tests {
         let f = Fixture::new();
         let sid = f.create();
         let dir = tempfile::tempdir().unwrap();
-        let service = harness_tools::browser::BrowserService::new(
-            dir.path().join("profile"),
-            Duration::from_secs(60),
-        );
+        let service = harness_tools::browser::BrowserService::new(dir.path().join("profile"), Duration::from_secs(60));
         let mut runner = SessionToolRunner::new(
             sid.clone(),
             "isolated".into(),
@@ -338,11 +330,7 @@ mod tests {
         let task = tokio::task::spawn_blocking(move || {
             host.call_tool("h.browser",json!({"steps":[{"action":"open","url":"about:blank"},{"action":"eval","js":"({host:true})"},{"action":"wait","text":"never present","timeout_ms":100}]}),None)
         });
-        let result = tokio::time::timeout(Duration::from_secs(15), task)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(15), task).await.unwrap().unwrap().unwrap();
         drop(gateway_guard);
         assert_eq!(result["completed"].as_array().unwrap().len(), 2, "{result}");
         assert!(result["error"].as_str().unwrap().contains("timeout"));

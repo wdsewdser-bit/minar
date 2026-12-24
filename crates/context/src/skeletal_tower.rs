@@ -8,10 +8,7 @@ use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use crate::{
-    count_token_chars, estimate_tokens, normalize_message, normalize_newlines,
-    truncate_to_token_budget,
-};
+use crate::{count_token_chars, estimate_tokens, normalize_message, normalize_newlines, truncate_to_token_budget};
 
 /// 默认图片活跃窗口保留轮数（DESIGN 5.x：保留 3 轮后自动折叠）。
 /// Default active-window retention turns for images before TTL folding.
@@ -81,11 +78,7 @@ pub struct HandoffInputUsage {
 /// 按规格口径计算换窗评估输入用量：未缓存输入 + 缓存读 + 已知缓存写，绝不混入输出；未知缓存写保持未知标记。
 /// Compute handoff input usage from normalized TokenUsage without output tokens or fabricating unknown cache writes.
 pub fn compute_handoff_input_usage(usage: &TokenUsage) -> HandoffInputUsage {
-    let known_cache_write_tokens = if usage.cache_write_known {
-        Some(usage.cache_write_tokens)
-    } else {
-        None
-    };
+    let known_cache_write_tokens = if usage.cache_write_known { Some(usage.cache_write_tokens) } else { None };
     HandoffInputUsage {
         total_input_tokens: usage.total_input_tokens(),
         cache_write_known: usage.cache_write_known,
@@ -96,19 +89,13 @@ pub fn compute_handoff_input_usage(usage: &TokenUsage) -> HandoffInputUsage {
 /// 计算模型有效上下文上限：优先复用 `ContextLimits::effective_limit`；
 /// 若小窗口模型扣减 20k 换窗预留后归零但 `model_window > max_output_reserve`，则按可用空间的 75% 保底，避免死循环换窗。
 /// Compute effective context limit with safe small-window fallback when `model_window <= max_output_reserve + 20_000`.
-pub fn effective_context_limit(
-    limits: &ContextLimits,
-    model_window: u64,
-    max_output_reserve: u64,
-) -> u64 {
+pub fn effective_context_limit(limits: &ContextLimits, model_window: u64, max_output_reserve: u64) -> u64 {
     let available = model_window.saturating_sub(max_output_reserve);
     if available == 0 {
         return 0;
     }
     let standard = limits.effective_limit(model_window, max_output_reserve);
-    let proportional_floor = (available.saturating_mul(3) / 4)
-        .max(1)
-        .min(limits.limit_tokens);
+    let proportional_floor = (available.saturating_mul(3) / 4).max(1).min(limits.limit_tokens);
     standard.max(proportional_floor)
 }
 
@@ -148,37 +135,28 @@ pub fn evaluate_handoff_at_limit(
     idle_secs: u64,
 ) -> HandoffDecision {
     let usage_ratio = if effective_limit == 0 {
-        if current_usage_tokens > 0 { 1.0 } else { 0.0 }
+        if current_usage_tokens > 0 {
+            1.0
+        } else {
+            0.0
+        }
     } else {
         current_usage_tokens as f64 / effective_limit as f64
     };
 
     if !features.enable_skeletal_handoff {
-        return HandoffDecision {
-            effective_limit,
-            current_usage_tokens,
-            usage_ratio,
-            action: HandoffAction::Disabled,
-        };
+        return HandoffDecision { effective_limit, current_usage_tokens, usage_ratio, action: HandoffAction::Disabled };
     }
 
     let action = if effective_limit == 0 {
         HandoffAction::None
     } else if meets_ratio_threshold(current_usage_tokens, effective_limit, limits.thresholds.force) {
-        HandoffAction::ForceHandoff {
-            reason: HandoffReason::ForceThreshold,
-        }
+        HandoffAction::ForceHandoff { reason: HandoffReason::ForceThreshold }
     } else if capabilities.cache_ttl_secs > 0
         && idle_secs > capabilities.cache_ttl_secs
-        && meets_ratio_threshold(
-            current_usage_tokens,
-            effective_limit,
-            limits.cache_expiry_handoff_ratio,
-        )
+        && meets_ratio_threshold(current_usage_tokens, effective_limit, limits.cache_expiry_handoff_ratio)
     {
-        HandoffAction::ForceHandoff {
-            reason: HandoffReason::CacheExpired,
-        }
+        HandoffAction::ForceHandoff { reason: HandoffReason::CacheExpired }
     } else if capabilities.squash_strategy == SquashStrategy::MicroWindowRebuild
         && limits
             .agy_micro_window_ratio
@@ -194,12 +172,7 @@ pub fn evaluate_handoff_at_limit(
         HandoffAction::None
     };
 
-    HandoffDecision {
-        effective_limit,
-        current_usage_tokens,
-        usage_ratio,
-        action,
-    }
+    HandoffDecision { effective_limit, current_usage_tokens, usage_ratio, action }
 }
 
 /// 三级抽骨记忆塔容量预算 / Token budget for the 3-level skeletal memory tower.
@@ -213,12 +186,7 @@ pub struct TowerBudget {
 
 impl Default for TowerBudget {
     fn default() -> Self {
-        Self {
-            total_tokens: 15_000,
-            tier1_tokens: 2_000,
-            tier2_tokens: 3_000,
-            tier3_tokens: 10_000,
-        }
+        Self { total_tokens: 15_000, tier1_tokens: 2_000, tier2_tokens: 3_000, tier3_tokens: 10_000 }
     }
 }
 
@@ -238,12 +206,7 @@ impl TowerBudget {
         let tier1 = total.saturating_mul(2) / 15;
         let tier2 = total.saturating_mul(3) / 15;
         let tier3 = total.saturating_sub(tier1).saturating_sub(tier2);
-        Self {
-            total_tokens: total,
-            tier1_tokens: tier1,
-            tier2_tokens: tier2,
-            tier3_tokens: tier3,
-        }
+        Self { total_tokens: total, tier1_tokens: tier1, tier2_tokens: tier2, tier3_tokens: tier3 }
     }
 }
 
@@ -367,12 +330,7 @@ pub fn fold_expired_images(messages: &[Message], image_ttl_turns: u64) -> Vec<Me
     for msg in messages {
         // HarnessNote-only / PrefetchedContext-only synthetic user messages do not represent a new user turn.
         let counts_as_user_turn = msg.role == Role::User
-            && msg.blocks.iter().any(|b| {
-                !matches!(
-                    b,
-                    Block::HarnessNote { .. } | Block::PrefetchedContext { .. }
-                )
-            });
+            && msg.blocks.iter().any(|b| !matches!(b, Block::HarnessNote { .. } | Block::PrefetchedContext { .. }));
         if counts_as_user_turn {
             user_turns += 1;
         }
@@ -399,22 +357,22 @@ pub fn fold_expired_images(messages: &[Message], image_ttl_turns: u64) -> Vec<Me
                 .map(|b| match b {
                     Block::Image { blob, alt_text } => {
                         folded_any = true;
-                        let summary = alt_text
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("已归档图像");
+                        let summary =
+                            alt_text.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("已归档图像");
                         Block::Text {
-                            text: format!(
-                                "[图片附件 #{}: 已在第 #{} 轮识别 -> {}]",
-                                blob.rev_short, msg.seq, summary
-                            ),
+                            text: format!("[图片附件 #{}: 已在第 #{} 轮识别 -> {}]", blob.rev_short, msg.seq, summary),
                         }
                     }
-                    Block::ToolResult{call_id,content,is_error,artifact_ref,images} if !images.is_empty()=>{
-                        folded_any=true;
-                        Block::ToolResult{call_id,content:crate::tool_images::folded(content,images),is_error,artifact_ref,images:Vec::new()}
-                    },
+                    Block::ToolResult { call_id, content, is_error, artifact_ref, images } if !images.is_empty() => {
+                        folded_any = true;
+                        Block::ToolResult {
+                            call_id,
+                            content: crate::tool_images::folded(content, images),
+                            is_error,
+                            artifact_ref,
+                            images: Vec::new(),
+                        }
+                    }
                     other => other,
                 })
                 .collect();
@@ -547,10 +505,7 @@ const TIER3_HEADER: &str = "[L3.3 近期抽骨对话流]";
 
 /// 构建 15k 三级抽骨记忆塔（纯函数，字节确定性输出）。
 /// Build the 3-level skeletal memory tower (pure & byte-deterministic).
-pub fn build_skeletal_tower(
-    input: &SkeletalTowerInput,
-    features: &HarnessFeatures,
-) -> SkeletalTower {
+pub fn build_skeletal_tower(input: &SkeletalTowerInput, features: &HarnessFeatures) -> SkeletalTower {
     build_skeletal_tower_with_live_pins(input, features, &BTreeSet::new())
 }
 
@@ -572,13 +527,9 @@ pub fn build_skeletal_tower_with_live_pins(
     let recent: Vec<_> = messages
         .iter()
         .filter(|msg| !msg.is_pinned && !live_pins.contains(&msg.id))
-        .filter_map(|message| {
-            skeletonize_message(message).map(|line| RenderedTier3Msg { message, line })
-        })
+        .filter_map(|message| skeletonize_message(message).map(|line| RenderedTier3Msg { message, line }))
         .collect();
-    let latest_user_idx = latest_user.and_then(|user| {
-        recent.iter().rposition(|entry| entry.message.id == user.id)
-    });
+    let latest_user_idx = latest_user.and_then(|user| recent.iter().rposition(|entry| entry.message.id == user.id));
     let user_reserve = latest_user_idx.map_or(0, |idx| {
         let line = &recent[idx].line;
         estimate_tokens(TIER3_HEADER)
@@ -588,17 +539,9 @@ pub fn build_skeletal_tower_with_live_pins(
             .min(input.budget.total_tokens.saturating_sub(estimate_tokens(TIER1_HEADER) + 2))
     });
     let old_history_budget = input.budget.total_tokens.saturating_sub(user_reserve + 2);
-    let (tier1_text, tier1_tokens, pinned_overflow) = build_tier1(
-        input,
-        &messages,
-        live_pins,
-        latest_user.map(|m| &m.id),
-        old_history_budget,
-    );
-    let effective_t2_budget = input
-        .budget
-        .tier2_tokens
-        .min(old_history_budget.saturating_sub(tier1_tokens));
+    let (tier1_text, tier1_tokens, pinned_overflow) =
+        build_tier1(input, &messages, live_pins, latest_user.map(|m| &m.id), old_history_budget);
+    let effective_t2_budget = input.budget.tier2_tokens.min(old_history_budget.saturating_sub(tier1_tokens));
 
     // -------------------------------------------------------------------------
     // Tier 2: 远古历史章节卡目录（连续后缀，保留 user_quotes 与 [start_seq..end_seq]）
@@ -617,11 +560,8 @@ pub fn build_skeletal_tower_with_live_pins(
     // cap. Even then do not silently drop the latest user's input.
     let effective_t3_budget = input.budget.tier3_tokens.min(remaining_after_t2.max(user_reserve));
 
-    let (tier3_text, tier3_tokens, chapter_compression_candidate_seqs) = build_tier3(
-        &recent,
-        effective_t3_budget,
-        latest_user_idx,
-    );
+    let (tier3_text, tier3_tokens, chapter_compression_candidate_seqs) =
+        build_tier3(&recent, effective_t3_budget, latest_user_idx);
 
     let mut sections = Vec::new();
     if !tier1_text.is_empty() {
@@ -689,23 +629,15 @@ fn build_tier1(
             .then_with(|| a.content.cmp(&b.content))
     });
     for pin in sorted_pins {
-        let source = (pin.kind == "message")
-            .then(|| by_id.get(pin.id.as_str()).copied())
-            .flatten();
+        let source = (pin.kind == "message").then(|| by_id.get(pin.id.as_str()).copied()).flatten();
         let source_seq = source.map(|m| m.seq).or(pin.source_seq);
         let seq_hint = source_seq.map(|s| format!(" @#{s}")).unwrap_or_default();
-        let prefix = format!(
-            "- 📌 [PIN:{}{}] {}: ",
-            normalize_newlines(&pin.kind),
-            seq_hint,
-            normalize_newlines(&pin.title),
-        );
+        let prefix =
+            format!("- 📌 [PIN:{}{}] {}: ", normalize_newlines(&pin.kind), seq_hint, normalize_newlines(&pin.title),);
         if pin.kind != "message" {
             fixed.push((source_seq.unwrap_or_default(), format!("{prefix}{}", normalize_newlines(&pin.content)), None));
         } else if seen_messages.insert(pin.id.as_str()) && !live_ids.contains(pin.id.as_str()) {
-            let body = source
-                .and_then(render_pinned_message)
-                .unwrap_or_else(|| normalize_newlines(&pin.content));
+            let body = source.and_then(render_pinned_message).unwrap_or_else(|| normalize_newlines(&pin.content));
             message_pins.push(MessagePin { id: &pin.id, prefix, body, source_seq });
         }
     }
@@ -731,23 +663,17 @@ fn build_tier1(
             heads.insert(task, n.id.as_str());
         }
     }
-    let historical = |n: &LedgerNoteEntry| {
-        bridge_task(n).and_then(|task| heads.get(task)).is_some_and(|&id| id != n.id)
-    };
+    let historical =
+        |n: &LedgerNoteEntry| bridge_task(n).and_then(|task| heads.get(task)).is_some_and(|&id| id != n.id);
 
     let reserve_bridge_notes = input.notes.iter().any(historical)
         && input.notes.iter().any(|n| {
-            bridge_task(n).is_some() && !n.is_pinned && n.kind != "progress"
-                && n.status.as_deref() != Some("revoked")
+            bridge_task(n).is_some() && !n.is_pinned && n.kind != "progress" && n.status.as_deref() != Some("revoked")
         });
     let mut original_pins = Vec::new();
-    let mut pinned_notes: Vec<&LedgerNoteEntry> =
-        input.notes.iter().filter(|n| n.is_pinned).collect();
+    let mut pinned_notes: Vec<&LedgerNoteEntry> = input.notes.iter().filter(|n| n.is_pinned).collect();
     pinned_notes.sort_by(|a, b| {
-        b.evidence_seq
-            .cmp(&a.evidence_seq)
-            .then_with(|| a.id.cmp(&b.id))
-            .then_with(|| a.content.cmp(&b.content))
+        b.evidence_seq.cmp(&a.evidence_seq).then_with(|| a.id.cmp(&b.id)).then_with(|| a.content.cmp(&b.content))
     });
     for n in pinned_notes {
         let old = historical(n);
@@ -755,8 +681,7 @@ fn build_tier1(
         fixed.push((n.evidence_seq.unwrap_or_default(), format_note_line(n, old), original));
     }
 
-    let mut pinned_files: Vec<&HotFileEntry> =
-        input.hot_files.iter().filter(|f| f.is_pinned).collect();
+    let mut pinned_files: Vec<&HotFileEntry> = input.hot_files.iter().filter(|f| f.is_pinned).collect();
     pinned_files.sort_by(|a, b| {
         a.path_display
             .cmp(&b.path_display)
@@ -764,12 +689,16 @@ fn build_tier1(
             .then_with(|| a.last_touched_seq.cmp(&b.last_touched_seq))
     });
     for f in pinned_files {
-        fixed.push((f.last_touched_seq, format!(
-            "- 📌 [FILE] {} (rev: {}, seq: #{})",
-            normalize_newlines(&f.path_display),
-            f.rev_short,
-            f.last_touched_seq
-        ), None));
+        fixed.push((
+            f.last_touched_seq,
+            format!(
+                "- 📌 [FILE] {} (rev: {}, seq: #{})",
+                normalize_newlines(&f.path_display),
+                f.rev_short,
+                f.last_touched_seq
+            ),
+            None,
+        ));
     }
 
     // Only the rendered projection is evicted. Retain the durable records for
@@ -792,8 +721,12 @@ fn build_tier1(
         }
     }
     for (_, line, original) in fixed {
-        if line.is_empty() { continue; }
-        if let Some(old) = original { original_pins.push((tracker.lines.len(), old)); }
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(old) = original {
+            original_pins.push((tracker.lines.len(), old));
+        }
         tracker.push(line);
     }
 
@@ -820,7 +753,9 @@ fn build_tier1(
     push_tier1_summary(&mut tracker, &input.core_ledger_summary, limit);
 
     // Preserve the old relative order; admission is decided independently under contention.
-    let mut notes: Vec<_> = input.notes.iter()
+    let mut notes: Vec<_> = input
+        .notes
+        .iter()
         .filter(|n| !n.is_pinned && n.status.as_deref() != Some("revoked"))
         .map(|n| (n, historical(n)))
         .filter(|(n, old)| legacy.is_some() || !*old || n.kind != "progress")
@@ -833,14 +768,15 @@ fn build_tier1(
             .then_with(|| a.content.cmp(&b.content))
     });
     // Label the notes only when one carries standing rules and both still fit.
-    let labelled = notes.iter()
-        .find(|(n, _)| n.id.starts_with("bridge-ledger-") && has_standing_rules(&n.content))
-        .is_some_and(|(n, old)| {
-            tracker.tokens_if_push(&format!("{STANDING_LABEL}\n{}", format_note_line(n, *old))) <= limit
-        });
+    let labelled =
+        notes.iter().find(|(n, _)| n.id.starts_with("bridge-ledger-") && has_standing_rules(&n.content)).is_some_and(
+            |(n, old)| tracker.tokens_if_push(&format!("{STANDING_LABEL}\n{}", format_note_line(n, *old))) <= limit,
+        );
     if labelled {
         tracker.push(STANDING_LABEL.to_owned());
-        if let Some(legacy) = legacy.as_mut() { legacy.push(STANDING_LABEL.to_owned()); }
+        if let Some(legacy) = legacy.as_mut() {
+            legacy.push(STANDING_LABEL.to_owned());
+        }
     }
     if let Some(legacy) = legacy.as_mut() {
         push_budgeted_bridge_notes(&mut tracker, legacy, notes, limit);
@@ -854,11 +790,7 @@ fn build_tier1(
     }
 
     // 4. 非 Pin 热文件工作集（按最近访问 seq 降序，全序兜底）
-    let mut hot_files: Vec<&HotFileEntry> = input
-        .hot_files
-        .iter()
-        .filter(|f| !f.is_pinned)
-        .collect();
+    let mut hot_files: Vec<&HotFileEntry> = input.hot_files.iter().filter(|f| !f.is_pinned).collect();
     hot_files.sort_by(|a, b| {
         b.last_touched_seq
             .cmp(&a.last_touched_seq)
@@ -881,25 +813,21 @@ fn build_tier1(
     (text, tokens, pinned_overflow)
 }
 
-fn push_message_pins(
-    tracker: &mut LineTokenTracker,
-    pins: Vec<MessagePin<'_>>,
-    limit: u64,
-) -> bool {
-    let pins: Vec<_> = pins.into_iter().map(|pin| {
-        let hint = pin.source_seq.map_or_else(
-            || "[原文见消息记录]".to_owned(),
-            |seq| format!("[原文见 #{seq}]"),
-        );
-        let full = format!("{}{}", pin.prefix, pin.body);
-        let reference = format!("{}{hint}", pin.prefix);
-        let reserve = if pin.body.is_empty() {
-            estimate_tokens(&reference)
-        } else {
-            estimate_tokens(&full).min(estimate_tokens(&reference))
-        } + 1;
-        (pin, hint, full, reference, reserve)
-    }).collect();
+fn push_message_pins(tracker: &mut LineTokenTracker, pins: Vec<MessagePin<'_>>, limit: u64) -> bool {
+    let pins: Vec<_> = pins
+        .into_iter()
+        .map(|pin| {
+            let hint = pin.source_seq.map_or_else(|| "[原文见消息记录]".to_owned(), |seq| format!("[原文见 #{seq}]"));
+            let full = format!("{}{}", pin.prefix, pin.body);
+            let reference = format!("{}{hint}", pin.prefix);
+            let reserve = if pin.body.is_empty() {
+                estimate_tokens(&reference)
+            } else {
+                estimate_tokens(&full).min(estimate_tokens(&reference))
+            } + 1;
+            (pin, hint, full, reference, reserve)
+        })
+        .collect();
     let mut pins = pins;
     let mut remaining = pins.iter().map(|(_, _, _, _, reserve)| *reserve).sum::<u64>();
     let mut shortened = false;
@@ -931,11 +859,7 @@ fn push_message_pins(
         shortened |= !pin.body.is_empty();
         let room = available.saturating_sub(tracker.tokens_if_push(&reference) + 1);
         let excerpt = truncate_to_token_budget(&pin.body, room);
-        tracker.push(if excerpt.is_empty() {
-            reference
-        } else {
-            format!("{}{excerpt} {hint}", pin.prefix)
-        });
+        tracker.push(if excerpt.is_empty() { reference } else { format!("{}{excerpt} {hint}", pin.prefix) });
     }
     shortened
 }
@@ -947,9 +871,7 @@ fn push_tier1_summary(tracker: &mut LineTokenTracker, summary: &str, limit: u64)
         if tracker.tokens_if_push(&full_line) <= limit {
             tracker.push(full_line);
         } else {
-            let remaining = limit
-                .saturating_sub(tracker.current_tokens())
-                .saturating_sub(1); // 换行分隔余量
+            let remaining = limit.saturating_sub(tracker.current_tokens()).saturating_sub(1); // 换行分隔余量
             let prefix_cost = estimate_tokens("摘要: ");
             if remaining > prefix_cost {
                 let truncated = truncate_to_token_budget(&summary, remaining - prefix_cost);
@@ -1004,12 +926,12 @@ fn push_budgeted_bridge_notes(
         let current = bridge && !old && note_task_priority(note) == 0;
         let protected = bridge && note.kind != "progress" && legacy_kept;
         let full = if old { format_note_line(note, true) } else { original };
-        candidates.push((note, Candidate {
-            full, compact: None, current, protected, legacy_kept, chosen: false,
-        }));
+        candidates.push((note, Candidate { full, compact: None, current, protected, legacy_kept, chosen: false }));
     }
 
-    let mut total = candidates.iter().filter(|(_, c)| c.current || c.protected)
+    let mut total = candidates
+        .iter()
+        .filter(|(_, c)| c.current || c.protected)
         .fold(prefix, |total, (_, c)| add(total, cost(&c.full)));
     // Shorten only as many progress bodies as needed, starting with lower-ranked progress.
     // Keep the state, next step, evidence and anchors in the note; omit only free-form text.
@@ -1067,9 +989,7 @@ fn compact_bridge_progress(note: &LedgerNoteEntry) -> Option<String> {
     if entry.get("next_step")?.as_str()?.trim().is_empty() || !entry.contains_key("text") {
         return None;
     }
-    entry.insert("text".into(), serde_json::Value::String(
-        "[Progress details omitted; see task ledger.]".into(),
-    ));
+    entry.insert("text".into(), serde_json::Value::String("[Progress details omitted; see task ledger.]".into()));
     Some(format_note_line_with_content(note, false, &serde_json::to_string(entry).ok()?))
 }
 
@@ -1095,10 +1015,7 @@ fn render_pinned_message(msg: &Message) -> Option<String> {
                 parts.push(format!("[📌 保留图像 #{}: {}]", blob.rev_short, alt));
             }
             Block::ToolUse { name, rationale, .. } => {
-                let rat = rationale
-                    .as_deref()
-                    .map(|r| format!(" ({})", r.trim()))
-                    .unwrap_or_default();
+                let rat = rationale.as_deref().map(|r| format!(" ({})", r.trim())).unwrap_or_default();
                 parts.push(format!("[工具 {}#{}{}]", name, msg.seq, rat));
             }
             Block::SystemSquash { summary, .. } => {
@@ -1131,7 +1048,8 @@ pub fn note_display_kind(kind: &str) -> &str {
 }
 
 fn has_standing_rules(content: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(content).ok()
+    serde_json::from_str::<serde_json::Value>(content)
+        .ok()
         .and_then(|entry| entry.get("standing")?.as_str().map(|text| !text.trim().is_empty()))
         .unwrap_or(false)
 }
@@ -1150,7 +1068,9 @@ fn format_note_line(n: &LedgerNoteEntry, historical: bool) -> String {
             if is_bridge {
                 entry.retain(|k, v| match v {
                     serde_json::Value::Array(arr) => !arr.is_empty(),
-                    serde_json::Value::String(s) if matches!(k.as_str(), "standing" | "work_style") => !s.trim().is_empty(),
+                    serde_json::Value::String(s) if matches!(k.as_str(), "standing" | "work_style") => {
+                        !s.trim().is_empty()
+                    }
                     serde_json::Value::Null => false,
                     _ => true,
                 });
@@ -1163,18 +1083,11 @@ fn format_note_line(n: &LedgerNoteEntry, historical: bool) -> String {
 
 fn format_note_line_with_content(n: &LedgerNoteEntry, historical: bool, content: &str) -> String {
     let pin_prefix = if n.is_pinned { "📌 " } else { "" };
-    let task = n
-        .task_key
-        .as_deref()
-        .map(|t| format!(" task={}", normalize_newlines(t)))
-        .unwrap_or_default();
+    let task = n.task_key.as_deref().map(|t| format!(" task={}", normalize_newlines(t))).unwrap_or_default();
     let status = (if historical { Some("historical") } else { n.status.as_deref() })
         .map(|s| format!(" status={}", normalize_newlines(s)))
         .unwrap_or_default();
-    let ev = n
-        .evidence_seq
-        .map(|e| format!(" evidence=#{}", e))
-        .unwrap_or_default();
+    let ev = n.evidence_seq.map(|e| format!(" evidence=#{}", e)).unwrap_or_default();
     format!(
         "- {}[note:{}{}{}{}] {}",
         pin_prefix,
@@ -1187,20 +1100,9 @@ fn format_note_line_with_content(n: &LedgerNoteEntry, historical: bool, content:
 }
 
 fn format_extracted_note(n: &NoteTag) -> String {
-    let task = n
-        .task_key
-        .as_deref()
-        .map(|t| format!(" task={}", t))
-        .unwrap_or_default();
-    let status = n
-        .status
-        .as_deref()
-        .map(|s| format!(" status={}", s))
-        .unwrap_or_default();
-    let ev = n
-        .evidence_seq
-        .map(|e| format!(" evidence=#{}", e))
-        .unwrap_or_default();
+    let task = n.task_key.as_deref().map(|t| format!(" task={}", t)).unwrap_or_default();
+    let status = n.status.as_deref().map(|s| format!(" status={}", s)).unwrap_or_default();
+    let ev = n.evidence_seq.map(|e| format!(" evidence=#{}", e)).unwrap_or_default();
     format!("[note:{}{}{}{}] {}", note_display_kind(&n.kind), task, status, ev, n.content)
 }
 
@@ -1230,8 +1132,7 @@ fn build_tier2(cards: &[ChapterCard], budget_tokens: u64) -> (String, u64) {
         let quotes = if card.user_quotes.is_empty() {
             String::new()
         } else {
-            let norm_quotes: Vec<String> =
-                card.user_quotes.iter().map(|q| normalize_newlines(q)).collect();
+            let norm_quotes: Vec<String> = card.user_quotes.iter().map(|q| normalize_newlines(q)).collect();
             format!(" | 用户原话: {}", norm_quotes.join(" / "))
         };
         let line = format!(
@@ -1243,8 +1144,7 @@ fn build_tier2(cards: &[ChapterCard], budget_tokens: u64) -> (String, u64) {
             quotes
         );
         let (la, lna) = count_token_chars(&line);
-        let next_tokens =
-            (ascii_acc + 1 + la).div_ceil(4) + (non_ascii_acc + lna);
+        let next_tokens = (ascii_acc + 1 + la).div_ceil(4) + (non_ascii_acc + lna);
         let declared_tokens = (ascii_acc.div_ceil(4) + non_ascii_acc).saturating_add(card.token_count);
         if next_tokens.max(declared_tokens) <= budget_tokens {
             ascii_acc += 1 + la;
@@ -1313,7 +1213,9 @@ fn build_tier3(
     }
 
     let (anchor_idx, anchor) = user_anchor.unzip();
-    let candidates = rendered[..start].iter().enumerate()
+    let candidates = rendered[..start]
+        .iter()
+        .enumerate()
         .filter(|(idx, _)| Some(*idx) != anchor_idx)
         .map(|(_, m)| m.message.seq)
         .collect();
@@ -1323,7 +1225,8 @@ fn build_tier3(
     let text = std::iter::once(TIER3_HEADER)
         .chain(anchor.as_deref())
         .chain(rendered[start..].iter().map(|m| m.line.as_str()))
-        .collect::<Vec<_>>().join("\n");
+        .collect::<Vec<_>>()
+        .join("\n");
     let tokens = estimate_tokens(&text);
     (text, tokens, candidates)
 }
@@ -1331,9 +1234,7 @@ fn build_tier3(
 fn is_job_notice(msg: &Message) -> bool {
     msg.role == Role::User
         && !msg.is_real_user_input()
-        && msg.native_items.iter().any(|item| {
-            item.backend == "harness" && item.kind == "job_notification"
-        })
+        && msg.native_items.iter().any(|item| item.backend == "harness" && item.kind == "job_notification")
 }
 
 fn split_tier3_user_prefix(line: &str) -> (&str, &str) {
@@ -1388,21 +1289,12 @@ fn skeletonize_message(msg: &Message) -> Option<String> {
                     .filter(|s| !s.is_empty())
                     .map(|s| format!(" ({})", normalize_newlines(s)))
                     .unwrap_or_default();
-                parts.push(format!(
-                    "[已执行 #{}: {}{} -> 查详情调 h.history({{seq:{}}})]",
-                    msg.seq, name, rat, msg.seq
-                ));
+                parts
+                    .push(format!("[已执行 #{}: {}{} -> 查详情调 h.history({{seq:{}}})]", msg.seq, name, rat, msg.seq));
             }
             Block::Image { blob, alt_text } => {
-                let summary = alt_text
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("已归档图像");
-                parts.push(format!(
-                    "[图片附件 #{}: 已在第 #{} 轮识别 -> {}]",
-                    blob.rev_short, msg.seq, summary
-                ));
+                let summary = alt_text.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("已归档图像");
+                parts.push(format!("[图片附件 #{}: 已在第 #{} 轮识别 -> {}]", blob.rev_short, msg.seq, summary));
             }
             Block::SystemSquash { summary, .. } => {
                 let s = normalize_newlines(summary.trim());
@@ -1448,10 +1340,8 @@ pub fn compress_messages_to_chapter_card(
     seqs.sort_unstable();
     seqs.dedup();
 
-    let selected: Vec<&Message> = messages
-        .iter()
-        .filter(|m| seqs.binary_search(&m.seq).is_ok() && !m.is_pinned)
-        .collect();
+    let selected: Vec<&Message> =
+        messages.iter().filter(|m| seqs.binary_search(&m.seq).is_ok() && !m.is_pinned).collect();
     if selected.is_empty() {
         return None;
     }
@@ -1463,7 +1353,9 @@ pub fn compress_messages_to_chapter_card(
     let mut summary_parts: Vec<String> = Vec::new();
     // Keep the opening pair and a rolling closing pair, including late conclusions.
     let mut remember = |part: String| {
-        if summary_parts.len() == 4 { summary_parts.remove(2); }
+        if summary_parts.len() == 4 {
+            summary_parts.remove(2);
+        }
         summary_parts.push(part);
     };
     let mut first_user_title: Option<String> = None;
@@ -1502,7 +1394,12 @@ pub fn compress_messages_to_chapter_card(
                     if rat.is_empty() {
                         remember(format!("#{} {}", msg.seq, name));
                     } else {
-                        remember(format!("#{} {}: {}", msg.seq, name, truncate_to_token_budget(&normalize_newlines(rat), 32)));
+                        remember(format!(
+                            "#{} {}: {}",
+                            msg.seq,
+                            name,
+                            truncate_to_token_budget(&normalize_newlines(rat), 32)
+                        ));
                     }
                 }
                 _ => {}
@@ -1510,9 +1407,8 @@ pub fn compress_messages_to_chapter_card(
         }
     }
 
-    let title = first_user_title
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("章节 #{}-#{}", start_seq, end_seq));
+    let title =
+        first_user_title.filter(|s| !s.is_empty()).unwrap_or_else(|| format!("章节 #{}-#{}", start_seq, end_seq));
     let raw_summary = if summary_parts.is_empty() {
         format!("压缩历史轮次 #{}..#{}（{} 条消息）", start_seq, end_seq, selected.len())
     } else {

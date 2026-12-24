@@ -3,14 +3,13 @@ use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
 use harness_store::{
-    apply_migrations_with, AppendEventRequest, BlobStorageKind, CreateCheckpointRequest,
-    CreateSessionRequest, IdempotentCommand, MessageSearchEntry, Migration,
-    RecordFileChangeRequest, RecordMessageRequest, SearchMessagesQuery, Store, StoreConfig,
-    StoreError, INLINE_BLOB_THRESHOLD, MIGRATIONS,
+    apply_migrations_with, AppendEventRequest, BlobStorageKind, CreateCheckpointRequest, CreateSessionRequest,
+    IdempotentCommand, MessageSearchEntry, Migration, RecordFileChangeRequest, RecordMessageRequest,
+    SearchMessagesQuery, Store, StoreConfig, StoreError, INLINE_BLOB_THRESHOLD, MIGRATIONS,
 };
 use harness_types::{
-    BlobRef, ChangeId, CheckpointId, CommandId, DeviceId, DeviceScope, EventId, MessageId,
-    RevertMode, SessionId, StreamId, Tier, WorkspaceId,
+    BlobRef, ChangeId, CheckpointId, CommandId, DeviceId, DeviceScope, EventId, MessageId, RevertMode, SessionId,
+    StreamId, Tier, WorkspaceId,
 };
 use rusqlite::{params, Connection};
 use serde_json::json;
@@ -31,9 +30,7 @@ fn setup_base(store: &Store) -> (DeviceId, WorkspaceId, SessionId) {
             1_000,
         )
         .expect("register device");
-    store
-        .create_workspace(workspace_id.clone(), "D:/Harness", "d:/harness", 1_000)
-        .expect("create workspace");
+    store.create_workspace(workspace_id.clone(), "D:/Harness", "d:/harness", 1_000).expect("create workspace");
     store
         .create_session(CreateSessionRequest {
             session_id: session_id.clone(),
@@ -123,9 +120,7 @@ fn high1_disk_fail_closed_protects_all_record_entries_and_post_write_space() {
     assert!(matches!(cp_err, StoreError::StorageFull { .. }));
 
     // Ensure no blob files or temp files were created.
-    let blobs_entries: Vec<_> = fs::read_dir(tmp.path().join("blobs"))
-        .expect("read blobs")
-        .collect();
+    let blobs_entries: Vec<_> = fs::read_dir(tmp.path().join("blobs")).expect("read blobs").collect();
     assert!(blobs_entries.is_empty(), "no blobs or tmp files should remain");
 
     // 2. Post-write remaining space check: 1 GiB + 16 KiB available, writing 64 KiB drops below 1 GiB.
@@ -139,10 +134,7 @@ fn high1_disk_fail_closed_protects_all_record_entries_and_post_write_space() {
         .put_blob(&vec![0x77u8; 64 * 1024], "application/octet-stream")
         .expect_err("post-write remaining space < 1 GiB must reject before creating tmp file");
     assert!(matches!(err_post, StoreError::StorageFull { .. }));
-    assert_eq!(
-        fs::read_dir(tmp2.path().join("blobs")).expect("dir").count(),
-        0
-    );
+    assert_eq!(fs::read_dir(tmp2.path().join("blobs")).expect("dir").count(), 0);
 
     // 3. Combined before + after blobs in record_file_change exceeding post-write margin.
     let tmp3 = TempDir::new().expect("tempdir 3");
@@ -184,9 +176,7 @@ fn high2_record_file_change_completed_gseq_workspace_ownership_and_operation_rul
     let (_dev, ws1, sess1) = setup_base(&store);
 
     let ws2 = WorkspaceId::new("ws-2");
-    store
-        .create_workspace(ws2.clone(), "D:/Other", "d:/other", 1_000)
-        .expect("create ws2");
+    store.create_workspace(ws2.clone(), "D:/Other", "d:/other", 1_000).expect("create ws2");
 
     // 1. prepared & uncertain must have completed_gseq = NULL; applied & restored must have Some(gseq).
     let g_prep = store
@@ -267,9 +257,8 @@ fn high2_record_file_change_completed_gseq_workspace_ownership_and_operation_rul
 
     let phases: Vec<(String, i64, Option<i64>)> = store
         .read_with(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, prepared_gseq, completed_gseq FROM file_change ORDER BY prepared_gseq ASC",
-            )?;
+            let mut stmt =
+                conn.prepare("SELECT id, prepared_gseq, completed_gseq FROM file_change ORDER BY prepared_gseq ASC")?;
             let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             Ok(rows.collect::<Result<Vec<_>, _>>()?)
         })
@@ -412,9 +401,7 @@ fn high3_concurrent_shutdown_drains_writes_and_propagates_errors_and_panics() {
 
         // Verify in database.sqlite directly that ALL Ok writes are durable.
         let raw = Connection::open(tmp.path().join("database.sqlite")).expect("raw");
-        let count: i64 = raw
-            .query_row("SELECT COUNT(*) FROM message", [], |r| r.get(0))
-            .expect("count");
+        let count: i64 = raw.query_row("SELECT COUNT(*) FROM message", [], |r| r.get(0)).expect("count");
         assert_eq!(count as usize, expected_ids.len());
     }
 
@@ -425,8 +412,7 @@ fn high3_concurrent_shutdown_drains_writes_and_propagates_errors_and_panics() {
         let (_d, _w, sess) = setup_base(&store);
 
         let ext = Connection::open(tmp.path().join("database.sqlite")).expect("ext open");
-        ext.execute_batch("BEGIN; SELECT COUNT(*) FROM stream;")
-            .expect("hold read snapshot");
+        ext.execute_batch("BEGIN; SELECT COUNT(*) FROM stream;").expect("hold read snapshot");
 
         // Perform a write so WAL has frames that cannot be truncated while ext holds snapshot.
         store
@@ -446,9 +432,7 @@ fn high3_concurrent_shutdown_drains_writes_and_propagates_errors_and_panics() {
             })
             .expect("record message");
 
-        let shut_err = store
-            .shutdown()
-            .expect_err("blocked wal_checkpoint(TRUNCATE) must propagate error");
+        let shut_err = store.shutdown().expect_err("blocked wal_checkpoint(TRUNCATE) must propagate error");
         assert!(matches!(shut_err, StoreError::Sqlite(_)));
     }
 
@@ -649,9 +633,7 @@ fn medium5_revert_plan_excludes_restored_and_includes_crossing_cut_in_single_sna
         .expect("cp1");
 
     // Simulate fc-cross completing AFTER checkpoint cut (prepared_gseq <= cut, completed_gseq > cut).
-    let b_ref = store
-        .put_blob(b"cross", "application/octet-stream")
-        .expect("put cross blob");
+    let b_ref = store.put_blob(b"cross", "application/octet-stream").expect("put cross blob");
     store
         .write_with({
             let sess = sess.clone();
@@ -713,9 +695,7 @@ fn medium5_revert_plan_excludes_restored_and_includes_crossing_cut_in_single_sna
         })
         .expect("restored after");
 
-    let plan = store
-        .query_revert_plan(&sess, &cp1, RevertMode::FilesOnly)
-        .expect("revert plan");
+    let plan = store.query_revert_plan(&sess, &cp1, RevertMode::FilesOnly).expect("revert plan");
     let ids: Vec<&str> = plan.file_changes_after.iter().map(|c| c.id.as_str()).collect();
     assert_eq!(ids, vec!["fc-applied-after", "fc-cross"]);
 }
@@ -756,23 +736,17 @@ fn medium6_orphan_blob_cleanup_corrupted_file_repair_and_tmp_gc() {
         })
         .expect_err("duplicate event_id must fail and roll back");
     assert!(matches!(err, StoreError::Sqlite(_)));
-    assert!(
-        !blobs_dir.join(&expected_hash).exists(),
-        "rolled-back tx must not leave orphan blob file on disk"
-    );
+    assert!(!blobs_dir.join(&expected_hash).exists(), "rolled-back tx must not leave orphan blob file on disk");
 
     // Put valid large blob, then corrupt disk file to 0 bytes, then put again -> must repair.
     let big_data = vec![0xCDu8; INLINE_BLOB_THRESHOLD + 512];
-    let r1 = store
-        .put_blob(&big_data, "application/octet-stream")
-        .expect("put valid");
+    let r1 = store.put_blob(&big_data, "application/octet-stream").expect("put valid");
     let blob_path = blobs_dir.join(&r1.blake3);
     assert_eq!(fs::read(&blob_path).expect("read").len(), big_data.len());
 
     fs::write(&blob_path, b"").expect("corrupt to 0 bytes");
-    let r2 = store
-        .put_blob(&big_data, "application/octet-stream")
-        .expect("re-put must detect 0-byte corruption and repair");
+    let r2 =
+        store.put_blob(&big_data, "application/octet-stream").expect("re-put must detect 0-byte corruption and repair");
     assert_eq!(r2, r1);
     assert_eq!(fs::read(&blob_path).expect("repaired"), big_data);
     let meta = store.get_blob_meta(&r1.blake3).expect("meta").expect("some");
@@ -786,33 +760,15 @@ fn medium7_device_workspace_session_checkpoint_contracts() {
 
     // 1. register_device updates token_hash, client_kind, and increments auth_revision.
     let dev = DeviceId::new("dev-rot");
+    store.register_device(dev.clone(), "first", "native", "tok-1", &[DeviceScope::Read], 1_000).expect("reg 1");
     store
-        .register_device(
-            dev.clone(),
-            "first",
-            "native",
-            "tok-1",
-            &[DeviceScope::Read],
-            1_000,
-        )
-        .expect("reg 1");
-    store
-        .register_device(
-            dev.clone(),
-            "rotated",
-            "web",
-            "tok-2",
-            &[DeviceScope::Read, DeviceScope::Send],
-            2_000,
-        )
+        .register_device(dev.clone(), "rotated", "web", "tok-2", &[DeviceScope::Read, DeviceScope::Send], 2_000)
         .expect("reg 2");
     let (kind, tok, rev): (String, String, i64) = store
         .read_with(|conn| {
-            conn.query_row(
-                "SELECT client_kind, token_hash, auth_revision FROM device WHERE id = 'dev-rot'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
+            conn.query_row("SELECT client_kind, token_hash, auth_revision FROM device WHERE id = 'dev-rot'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
             .map_err(StoreError::from)
         })
         .expect("read device");
@@ -820,18 +776,10 @@ fn medium7_device_workspace_session_checkpoint_contracts() {
 
     // 2. create_workspace normalizes path_key and rejects conflicting rebind.
     let ws1 = WorkspaceId::new("ws-norm");
-    store
-        .create_workspace(ws1.clone(), r"D:\MyProj\", r"D:\MyProj\", 1_000)
-        .expect("create ws");
+    store.create_workspace(ws1.clone(), r"D:\MyProj\", r"D:\MyProj\", 1_000).expect("create ws");
     // Re-calling with equivalent path_key is idempotent.
-    let equiv = if cfg!(windows) {
-        "d:/myproj"
-    } else {
-        "D:/MyProj"
-    };
-    store
-        .create_workspace(ws1.clone(), "D:/MyProj", equiv, 1_001)
-        .expect("idempotent normalized ws");
+    let equiv = if cfg!(windows) { "d:/myproj" } else { "D:/MyProj" };
+    store.create_workspace(ws1.clone(), "D:/MyProj", equiv, 1_001).expect("idempotent normalized ws");
     // Re-calling same id with different path_key must fail.
     let rebind_err = store
         .create_workspace(ws1.clone(), "D:/Other", "d:/other", 1_002)
@@ -863,14 +811,7 @@ fn medium7_device_workspace_session_checkpoint_contracts() {
             }),
         })
         .expect_err("expected_seq=5 on new session must return RevisionConflict");
-    assert!(matches!(
-        seq_err,
-        StoreError::RevisionConflict {
-            expected_seq: 5,
-            actual_seq: 0,
-            ..
-        }
-    ));
+    assert!(matches!(seq_err, StoreError::RevisionConflict { expected_seq: 5, actual_seq: 0, .. }));
 
     let created = store
         .create_session(CreateSessionRequest {
@@ -960,10 +901,7 @@ fn low8_read_pool_panic_recovery_immediate_tx_and_migration_downgrade_guard() {
         assert!(res.is_err());
     }
     let val = store
-        .read_with(|conn| {
-            conn.query_row("SELECT 42", [], |r| r.get::<_, i64>(0))
-                .map_err(StoreError::from)
-        })
+        .read_with(|conn| conn.query_row("SELECT 42", [], |r| r.get::<_, i64>(0)).map_err(StoreError::from))
         .expect("read pool must still serve after panics");
     assert_eq!(val, 42);
 
@@ -973,8 +911,7 @@ fn low8_read_pool_panic_recovery_immediate_tx_and_migration_downgrade_guard() {
     let b1_ext = Arc::clone(&b1);
     let ext_handle = std::thread::spawn(move || {
         let ext = Connection::open(&db_path).expect("open ext");
-        ext.execute_batch("PRAGMA busy_timeout = 5000;")
-            .expect("busy timeout");
+        ext.execute_batch("PRAGMA busy_timeout = 5000;").expect("busy timeout");
         ext.execute_batch("BEGIN IMMEDIATE;").expect("ext begin immediate");
         ext.execute(
             "INSERT INTO workspace (id, path_display, path_key, created_at_ms)
@@ -1006,17 +943,11 @@ fn low8_read_pool_panic_recovery_immediate_tx_and_migration_downgrade_guard() {
     let tmp2 = TempDir::new().expect("tempdir 2");
     let mut conn = Connection::open(tmp2.path().join("mig.sqlite")).expect("open");
     let v1 = MIGRATIONS[0];
-    let v2 = Migration {
-        version: 2,
-        sql: "CREATE TABLE future_table (id TEXT PRIMARY KEY);",
-    };
+    let v2 = Migration { version: 2, sql: "CREATE TABLE future_table (id TEXT PRIMARY KEY);" };
     apply_migrations_with(&mut conn, &[v1, v2]).expect("apply v1+v2");
-    let downgrade_err = apply_migrations_with(&mut conn, &[v1])
-        .expect_err("opening DB with unknown newer migration version must fail");
-    assert!(matches!(
-        downgrade_err,
-        StoreError::UnsupportedMigrationVersion { version: 2 }
-    ));
+    let downgrade_err =
+        apply_migrations_with(&mut conn, &[v1]).expect_err("opening DB with unknown newer migration version must fail");
+    assert!(matches!(downgrade_err, StoreError::UnsupportedMigrationVersion { version: 2 }));
 }
 
 #[test]
@@ -1025,35 +956,18 @@ fn boundary_empty_inputs_rejected_deterministically() {
     let store = Store::open(StoreConfig::new(tmp.path())).expect("open");
 
     assert!(matches!(
-        store.register_device(
-            DeviceId::new(""),
-            "lbl",
-            "native",
-            "tok",
-            &[DeviceScope::Read],
-            1
-        ),
+        store.register_device(DeviceId::new(""), "lbl", "native", "tok", &[DeviceScope::Read], 1),
         Err(StoreError::InvalidArgument(_))
     ));
     assert!(matches!(
-        store.register_device(
-            DeviceId::new("d1"),
-            "lbl",
-            "native",
-            "   ",
-            &[DeviceScope::Read],
-            1
-        ),
+        store.register_device(DeviceId::new("d1"), "lbl", "native", "   ", &[DeviceScope::Read], 1),
         Err(StoreError::InvalidArgument(_))
     ));
     assert!(matches!(
         store.create_workspace(WorkspaceId::new("w1"), "D:/a", "   ", 1),
         Err(StoreError::InvalidArgument(_))
     ));
-    assert!(matches!(
-        store.index_message_search_batch(vec![]),
-        Ok(0)
-    ));
+    assert!(matches!(store.index_message_search_batch(vec![]), Ok(0)));
     assert!(matches!(
         store.index_message_search_batch(vec![MessageSearchEntry {
             message_id: MessageId::new(""),
@@ -1094,9 +1008,7 @@ fn round2_workspace_case_variant_rebind_idempotent_and_file_change_path_key_norm
     let tmp = TempDir::new().expect("tempdir");
     let store = Store::open(StoreConfig::new(tmp.path())).expect("open");
     let dev = DeviceId::new("dev-r2");
-    store
-        .register_device(dev, "d", "native", "tok-r2", &[DeviceScope::Read], 1_000)
-        .expect("reg");
+    store.register_device(dev, "d", "native", "tok-r2", &[DeviceScope::Read], 1_000).expect("reg");
 
     // Seed an unnormalized legacy workspace row directly via SQL.
     store
@@ -1111,11 +1023,7 @@ fn round2_workspace_case_variant_rebind_idempotent_and_file_change_path_key_norm
         .expect("seed legacy workspace");
 
     let ws_legacy = WorkspaceId::new("ws-legacy");
-    let variant_key = if cfg!(windows) {
-        r"d:\legacyproj\"
-    } else {
-        "D:/LegacyProj/"
-    };
+    let variant_key = if cfg!(windows) { r"d:\legacyproj\" } else { "D:/LegacyProj/" };
     store
         .create_workspace(ws_legacy.clone(), "D:/LegacyProj", variant_key, 200)
         .expect("rebind same workspace with normalized variant must be idempotent");
@@ -1166,19 +1074,11 @@ fn round2_workspace_case_variant_rebind_idempotent_and_file_change_path_key_norm
 
     let stored_key: String = store
         .read_with(|conn| {
-            conn.query_row(
-                "SELECT path_key FROM file_change WHERE id = 'fc-norm-key'",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(StoreError::from)
+            conn.query_row("SELECT path_key FROM file_change WHERE id = 'fc-norm-key'", [], |r| r.get(0))
+                .map_err(StoreError::from)
         })
         .expect("query path_key");
-    let expected_key = if cfg!(windows) {
-        "src/sub/file.rs"
-    } else {
-        "Src/Sub/File.rs"
-    };
+    let expected_key = if cfg!(windows) { "src/sub/file.rs" } else { "Src/Sub/File.rs" };
     assert_eq!(stored_key, expected_key);
 }
 
@@ -1189,9 +1089,7 @@ fn round2_same_length_tampered_blob_repaired_and_rollback_cleans_rewritten_inval
     let (_d, ws, sess) = setup_base(&store);
 
     let data = vec![0x42u8; INLINE_BLOB_THRESHOLD + 256];
-    let r1 = store
-        .put_blob(&data, "application/octet-stream")
-        .expect("put valid blob");
+    let r1 = store.put_blob(&data, "application/octet-stream").expect("put valid blob");
     let blob_path = tmp.path().join("blobs").join(&r1.blake3);
 
     // 1. Tamper disk file keeping exact same length.
@@ -1201,9 +1099,7 @@ fn round2_same_length_tampered_blob_repaired_and_rollback_cleans_rewritten_inval
     fs::write(&blob_path, &tampered).expect("tamper same-length");
 
     // Re-putting must verify blake3 (not just length) and repair disk file.
-    let r2 = store
-        .put_blob(&data, "application/octet-stream")
-        .expect("put must repair same-length tampered blob");
+    let r2 = store.put_blob(&data, "application/octet-stream").expect("put must repair same-length tampered blob");
     assert_eq!(r2, r1);
     assert_eq!(fs::read(&blob_path).expect("read repaired"), data);
 
@@ -1233,10 +1129,7 @@ fn round2_same_length_tampered_blob_repaired_and_rollback_cleans_rewritten_inval
         })
         .expect_err("colliding event_id must fail and roll back");
     assert!(matches!(err, StoreError::Sqlite(_)));
-    assert!(
-        !orphan_path.exists(),
-        "rewritten invalid disk file must be cleaned up on tx rollback"
-    );
+    assert!(!orphan_path.exists(), "rewritten invalid disk file must be cleaned up on tx rollback");
 }
 
 #[test]
@@ -1264,12 +1157,8 @@ fn round2_index_message_search_batch_dedups_preexisting_multi_duplicates() {
 
     let pre_count: i64 = store
         .read_with(|conn| {
-            conn.query_row(
-                "SELECT COUNT(*) FROM message_search WHERE message_id = 'msg-multi-dup'",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(StoreError::from)
+            conn.query_row("SELECT COUNT(*) FROM message_search WHERE message_id = 'msg-multi-dup'", [], |r| r.get(0))
+                .map_err(StoreError::from)
         })
         .expect("pre count");
     assert_eq!(pre_count, 2);
@@ -1286,12 +1175,8 @@ fn round2_index_message_search_batch_dedups_preexisting_multi_duplicates() {
 
     let post_count: i64 = store
         .read_with(|conn| {
-            conn.query_row(
-                "SELECT COUNT(*) FROM message_search WHERE message_id = 'msg-multi-dup'",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(StoreError::from)
+            conn.query_row("SELECT COUNT(*) FROM message_search WHERE message_id = 'msg-multi-dup'", [], |r| r.get(0))
+                .map_err(StoreError::from)
         })
         .expect("post count");
     assert_eq!(post_count, 1);

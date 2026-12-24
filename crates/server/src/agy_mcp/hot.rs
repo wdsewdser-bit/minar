@@ -64,11 +64,7 @@ fn keyed_tool_session(inner: &AgyMcpInner, request: &Request) -> Option<String> 
     inner.token_index.lock().expect("token_index").get(&token).cloned()
 }
 
-pub(super) async fn admit_request(
-    State(inner): State<Arc<AgyMcpInner>>,
-    request: Request,
-    next: Next,
-) -> Response {
+pub(super) async fn admit_request(State(inner): State<Arc<AgyMcpInner>>, request: Request, next: Next) -> Response {
     let tool_session = keyed_tool_session(&inner, &request);
     let Some(_admitted) = Admitted::try_enter(inner.clone(), tool_session) else {
         // Legacy calls and other callback routes keep the existing 503 behavior. An adapter
@@ -82,15 +78,18 @@ pub(super) async fn admit_request(
                 return reply.into_response();
             }
         }
-        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({
-            "ok": false, "is_error": true, "output": "NOT_STARTED: hot deploy admission is closed"
-        }))).into_response();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false, "is_error": true, "output": "NOT_STARTED: hot deploy admission is closed"
+            })),
+        )
+            .into_response();
     };
     next.run(request).await
 }
 
-pub(crate) type Deployer =
-    Arc<dyn Fn(String, PathBuf) -> BoxFuture<Result<Value, String>> + Send + Sync>;
+pub(crate) type Deployer = Arc<dyn Fn(String, PathBuf) -> BoxFuture<Result<Value, String>> + Send + Sync>;
 
 pub(super) fn deploy_tool_definition() -> Value {
     json!({
@@ -127,14 +126,8 @@ pub(super) fn deployer_for(
 }
 
 pub(crate) async fn enqueue_deploy(deploy: Deployer, sid: &str, args: &Value) -> ToolExecResult {
-    let Some(release) = args["release_dir"]
-        .as_str()
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-    else {
-        return jobs::failure(
-            "deploy_hot requires the absolute path to a staged release directory",
-        );
+    let Some(release) = args["release_dir"].as_str().map(PathBuf::from).filter(|p| p.is_absolute()) else {
+        return jobs::failure("deploy_hot requires the absolute path to a staged release directory");
     };
     // The authenticated scope, never a caller-supplied ID, selects the deployer's hook.
     match deploy(sid.to_owned(), release).await {
@@ -150,24 +143,14 @@ type Freeze = tokio::sync::oneshot::Sender<()>;
 type WaitReply = tokio::sync::watch::Receiver<Option<McpHttpReply>>;
 pub(super) type Calls = HashMap<String, HotCall>;
 pub(super) enum HotCall {
-    Running {
-        freeze: tokio::sync::mpsc::UnboundedSender<Freeze>,
-        reply: WaitReply,
-    },
+    Running { freeze: tokio::sync::mpsc::UnboundedSender<Freeze>, reply: WaitReply },
     Saved(Receipt),
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) enum Receipt {
-    Waiting {
-        sdk_id: String,
-        request: McpToolRequest,
-        wait: Value,
-    },
-    Done {
-        status: u16,
-        body: Value,
-    },
+    Waiting { sdk_id: String, request: McpToolRequest, wait: Value },
+    Done { status: u16, body: Value },
 }
 
 pub(super) fn retire_finished(calls: &Mutex<Calls>) {
@@ -196,12 +179,7 @@ impl Drop for RunningCallGuard {
 }
 
 pub(super) fn managed(inner: &AgyMcpInner) -> bool {
-    inner
-        .hot_admission
-        .lock()
-        .expect("MCP admission")
-        .keeper
-        .is_some()
+    inner.hot_admission.lock().expect("MCP admission").keeper.is_some()
 }
 
 fn resend(inner: &AgyMcpInner, disposition: &str) -> Option<McpHttpReply> {
@@ -229,10 +207,7 @@ pub(super) async fn run_keyed_call(
     id: CallId,
     mut req: McpToolRequest,
 ) -> McpHttpReply {
-    let sdk_id = headers
-        .get("x-harness-sdk-tool-use-id")
-        .and_then(|s| s.to_str().ok())
-        .map(str::to_owned);
+    let sdk_id = headers.get("x-harness-sdk-tool-use-id").and_then(|s| s.to_str().ok()).map(str::to_owned);
     let (tx, mut freezes) = tokio::sync::mpsc::unbounded_channel();
     let (finished, shared_reply) = tokio::sync::watch::channel(None);
     let join = {
@@ -240,10 +215,7 @@ pub(super) async fn run_keyed_call(
         calls.retain(|_, c| !matches!(c, HotCall::Running { freeze, .. } if freeze.is_closed()));
         let existing = match calls.get(id.as_str()) {
             Some(HotCall::Saved(Receipt::Done { status, body })) => {
-                return (
-                    StatusCode::from_u16(*status).expect("stored HTTP status"),
-                    Json(body.clone()),
-                )
+                return (StatusCode::from_u16(*status).expect("stored HTTP status"), Json(body.clone()))
             }
             Some(HotCall::Saved(Receipt::Waiting { request, .. })) => {
                 if let Some(reply) = resend(inner, "reattach") {
@@ -257,38 +229,17 @@ pub(super) async fn run_keyed_call(
             None => None,
         };
         if existing.is_none() {
-            calls.insert(
-                id.as_str().to_owned(),
-                HotCall::Running {
-                    freeze: tx,
-                    reply: shared_reply,
-                },
-            );
+            calls.insert(id.as_str().to_owned(), HotCall::Running { freeze: tx, reply: shared_reply });
         }
         existing
     };
     if let Some(mut joined) = join {
         // Listen to the same execution, never start a second one. A dropped owner with
         // neither a reply nor a transferable wait is explicitly uncertain.
-        return joined
-            .wait_for(Option::is_some)
-            .await
-            .ok()
-            .and_then(|v| v.clone())
-            .unwrap_or_else(uncertain);
+        return joined.wait_for(Option::is_some).await.ok().and_then(|v| v.clone()).unwrap_or_else(uncertain);
     }
-    let mut guard = RunningCallGuard {
-        calls: Arc::clone(&reg.hot_calls),
-        key: id.as_str().to_owned(),
-        active: true,
-    };
-    let mut exec = Box::pin(execute_mcp_tool(
-        inner,
-        reg,
-        headers,
-        req.clone(),
-        Some(id.clone()),
-    ));
+    let mut guard = RunningCallGuard { calls: Arc::clone(&reg.hot_calls), key: id.as_str().to_owned(), active: true };
+    let mut exec = Box::pin(execute_mcp_tool(inner, reg, headers, req.clone(), Some(id.clone())));
     loop {
         tokio::select! {
             result = &mut exec => {
@@ -349,12 +300,15 @@ pub(crate) struct HotMcpSession {
 impl HotMcpSession {
     /// Ephemeral callback receipts naming a child need that exact supervisor in this cut.
     pub(crate) fn hot_child_wait_ids(&self) -> Result<Vec<&str>, String> {
-        self.replies.values().filter_map(|receipt| match receipt {
-            Receipt::Waiting { wait, .. } if wait["kind"] == "child" => {
-                Some(wait["child_id"].as_str().ok_or_else(|| "missing child wait identity".into()))
-            }
-            _ => None,
-        }).collect()
+        self.replies
+            .values()
+            .filter_map(|receipt| match receipt {
+                Receipt::Waiting { wait, .. } if wait["kind"] == "child" => {
+                    Some(wait["child_id"].as_str().ok_or_else(|| "missing child wait identity".into()))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     pub(crate) fn scoped_token(&self) -> Option<&str> {
@@ -381,28 +335,15 @@ impl AgyMcpServer {
     }
 
     pub fn set_hot_keeper_endpoint(&self, endpoint: String) {
-        self.inner
-            .hot_admission
-            .lock()
-            .expect("MCP admission")
-            .keeper = Some(endpoint);
+        self.inner.hot_admission.lock().expect("MCP admission").keeper = Some(endpoint);
     }
 
     pub(crate) fn hot_begin_handoff(&self, id: u64) {
-        self.inner
-            .hot_admission
-            .lock()
-            .expect("MCP admission")
-            .deploy = Some(id);
+        self.inner.hot_admission.lock().expect("MCP admission").deploy = Some(id);
     }
 
     fn hot_calls(&self, sid: &str) -> Option<Arc<Mutex<Calls>>> {
-        self.inner
-            .sessions
-            .lock()
-            .expect("mcp_sessions")
-            .get(sid)
-            .map(|r| r.hot_calls.clone())
+        self.inner.sessions.lock().expect("mcp_sessions").get(sid).map(|r| r.hot_calls.clone())
     }
 
     pub(crate) async fn freeze_hot_waits(&self, sid: &str) -> usize {
@@ -455,10 +396,7 @@ impl AgyMcpServer {
         let endpoint = self.inner.endpoint.lock().expect("endpoint");
         endpoint
             .as_deref()
-            .and_then(|ep| {
-                ep.strip_prefix("http://127.0.0.1:")?
-                    .strip_suffix("/mcp/tool")
-            })
+            .and_then(|ep| ep.strip_prefix("http://127.0.0.1:")?.strip_suffix("/mcp/tool"))
             .and_then(|port| port.parse().ok())
     }
 
@@ -484,11 +422,7 @@ impl AgyMcpServer {
     }
 
     pub(crate) fn hot_requests_pending(&self) -> usize {
-        self.inner
-            .hot_admission
-            .lock()
-            .expect("MCP admission")
-            .pending
+        self.inner.hot_admission.lock().expect("MCP admission").pending
     }
 
     pub(crate) fn bind_hot_listener(&self, port: u16) -> Result<(), String> {
@@ -530,13 +464,8 @@ impl AgyMcpServer {
             Some(window) => Some(window.snapshot_hot().await?),
             None => None,
         };
-        let catalogs = reg
-            .catalogs
-            .lock()
-            .expect("mcp catalogs")
-            .iter()
-            .map(|(id, tools)| (id.clone(), tools.to_vec()))
-            .collect();
+        let catalogs =
+            reg.catalogs.lock().expect("mcp catalogs").iter().map(|(id, tools)| (id.clone(), tools.to_vec())).collect();
         let completed = reg.completed.lock().expect("completed tools").clone();
         let replies = reg
             .hot_calls
@@ -545,9 +474,7 @@ impl AgyMcpServer {
             .iter()
             .map(|(id, call)| match call {
                 HotCall::Saved(receipt) => Ok((id.clone(), receipt.clone())),
-                HotCall::Running { .. } => {
-                    Err("MCP callback has no transferable wait or completed reply".to_owned())
-                }
+                HotCall::Running { .. } => Err("MCP callback has no transferable wait or completed reply".to_owned()),
             })
             .collect::<Result<_, _>>()?;
         Ok(HotMcpSession {
@@ -577,20 +504,14 @@ impl AgyMcpServer {
         dispatcher: crate::Dispatcher,
     ) -> Result<(), String> {
         let mut sessions = self.inner.sessions.lock().expect("mcp_sessions");
-        let reg = sessions
-            .get_mut(sid)
-            .ok_or_else(|| "Claude session has no registered tools".to_owned())?;
+        let reg = sessions.get_mut(sid).ok_or_else(|| "Claude session has no registered tools".to_owned())?;
         for (id, receipt) in &saved.replies {
             if let Receipt::Waiting { wait, .. } = receipt {
-                reg.tool_runner
-                    .restore_hot_wait(&CallId::new(id.clone()), wait)?;
+                reg.tool_runner.restore_hot_wait(&CallId::new(id.clone()), wait)?;
             }
         }
-        *reg.hot_calls.lock().expect("hot callbacks") = saved
-            .replies
-            .into_iter()
-            .map(|(id, receipt)| (id, HotCall::Saved(receipt)))
-            .collect();
+        *reg.hot_calls.lock().expect("hot callbacks") =
+            saved.replies.into_iter().map(|(id, receipt)| (id, HotCall::Saved(receipt))).collect();
         let mut index = self.inner.token_index.lock().expect("token_index");
         index.remove(&reg.token);
         if let Some(old) = reg.scoped_token.take() {
@@ -602,12 +523,10 @@ impl AgyMcpServer {
         if let Some(scoped) = &reg.scoped_token {
             index.insert(scoped.clone(), sid.to_owned());
         }
-        reg.catalogs.lock().expect("mcp catalogs").replace_all(
-            saved
-                .catalogs
-                .into_iter()
-                .map(|(id, tools)| (id, tools.into())),
-        );
+        reg.catalogs
+            .lock()
+            .expect("mcp catalogs")
+            .replace_all(saved.catalogs.into_iter().map(|(id, tools)| (id, tools.into())));
         *reg.completed.lock().expect("completed tools") = saved.completed;
         (reg.team_root, reg.team_child, reg.team_lead) = saved.team;
         reg.team_job = saved.team_job;
@@ -617,9 +536,7 @@ impl AgyMcpServer {
         reg.browser_enabled = saved.browser_enabled;
         reg.disable_subagent = saved.disable_subagent;
         reg.is_subagent = saved.is_subagent;
-        reg.window = saved
-            .window
-            .map(|state| Arc::new(window::WindowTurn::restore_hot(state, store, dispatcher)));
+        reg.window = saved.window.map(|state| Arc::new(window::WindowTurn::restore_hot(state, store, dispatcher)));
         Ok(())
     }
 }
@@ -638,31 +555,21 @@ mod tests {
     }
     impl ToolRunner for ApprovalFixture {
         fn hot_wait_ref(&self, _: &CallId) -> Option<Value> {
-            self.waiting
-                .load(Ordering::Acquire)
-                .then(|| json!({"kind":"synthetic_approval","id":"same"}))
+            self.waiting.load(Ordering::Acquire).then(|| json!({"kind":"synthetic_approval","id":"same"}))
         }
         fn restore_hot_wait(&self, _: &CallId, wait: &Value) -> Result<(), String> {
             assert_eq!(wait["id"], "same");
             self.rebound.store(true, Ordering::Release);
             Ok(())
         }
-        fn execute(
-            &self,
-            id: CallId,
-            _: String,
-            args: Value,
-            _: CancellationToken,
-        ) -> BoxFuture<ToolExecResult> {
+        fn execute(&self, id: CallId, _: String, args: Value, _: CancellationToken) -> BoxFuture<ToolExecResult> {
             if !self.rebound.load(Ordering::Acquire) {
                 self.waiting.store(true, Ordering::Release);
                 self.entered.notify_one();
                 return Box::pin(std::future::pending());
             }
             self.effects.fetch_add(1, Ordering::AcqRel);
-            Box::pin(async move {
-                ToolExecResult::ok_readonly(format!("{}:{}", id.as_str(), args["fixture"]))
-            })
+            Box::pin(async move { ToolExecResult::ok_readonly(format!("{}:{}", id.as_str(), args["fixture"])) })
         }
     }
     fn start_fixture(server: &AgyMcpServer, runner: Arc<ApprovalFixture>, dir: &std::path::Path) {
@@ -674,10 +581,7 @@ mod tests {
             "run".into(),
             &cancel,
             cancel.clone(),
-            Some((
-                "scoped".into(),
-                Arc::new(harness_runtime::TurnInputControl::default()),
-            )),
+            Some(("scoped".into(), Arc::new(harness_runtime::TurnInputControl::default()))),
         );
     }
     fn invoke(
@@ -693,19 +597,15 @@ mod tests {
         if was_started {
             headers.insert("x-harness-mcp-reattach", "1".parse().unwrap());
         }
-        let req = McpToolRequest {
-            tool: "edit".into(),
-            arguments: json!({"fixture":value}),
-            call_id: Some("1".into()),
-        };
+        let req =
+            McpToolRequest { tool: "edit".into(), arguments: json!({"fixture":value}), call_id: Some("1".into()) };
         handle_mcp_tool(State(server.inner.clone()), headers, Json(req))
     }
 
     #[tokio::test]
     async fn hot_mcp_handoff_reattaches_original_and_returns_exact_finished_reply() {
         let dir = tempfile::tempdir().unwrap();
-        let store =
-            Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
+        let store = Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
         let dispatcher = crate::Dispatcher::new(store.clone()).unwrap();
         let old = AgyMcpServer::new();
         let first = Arc::new(ApprovalFixture::default());
@@ -724,13 +624,7 @@ mod tests {
         let new = AgyMcpServer::new();
         let second = Arc::new(ApprovalFixture::default());
         start_fixture(&new, second.clone(), dir.path());
-        new.restore_hot_session(
-            "s",
-            serde_json::from_slice(&bytes).unwrap(),
-            store,
-            dispatcher,
-        )
-        .unwrap();
+        new.restore_hot_session("s", serde_json::from_slice(&bytes).unwrap(), store, dispatcher).unwrap();
         new.hot_set_admission(true);
         let first_reply = invoke(&new, "fixture-key", true, "resender text").await;
         assert_eq!(first_reply.0, StatusCode::OK);

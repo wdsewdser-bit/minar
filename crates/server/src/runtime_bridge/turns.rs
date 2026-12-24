@@ -1,7 +1,7 @@
 //! Turn submission, prefetch orchestration, execution, and interruption.
 
-use super::*;
 use super::persistence::lookup_dedupe_async;
+use super::*;
 use crate::prefetch_outcome::{ObservedRead, TurnObservations};
 use serde::{Deserialize, Serialize};
 
@@ -37,7 +37,7 @@ pub(super) struct TrackedUserTurn {
 
 const ACTOR_REPLY: &str = "actor_reply";
 
-struct UserSupervisorGuard<'a>(&'a RuntimeService, (String,String));
+struct UserSupervisorGuard<'a>(&'a RuntimeService, (String, String));
 impl UserSupervisorGuard<'_> {
     fn waiting_for(&self, stage: &'static str) {
         if let Some(turn) = self.0.hot_user_turns.lock().expect("hot supervisors").get_mut(&self.1) {
@@ -59,11 +59,7 @@ pub(super) struct PendingSubmission {
 }
 impl PendingSubmission {
     pub(super) fn new(counts: Arc<Mutex<HashMap<String, usize>>>, sid: String) -> Self {
-        *counts
-            .lock()
-            .expect("pending")
-            .entry(sid.clone())
-            .or_default() += 1;
+        *counts.lock().expect("pending").entry(sid.clone()).or_default() += 1;
         Self { counts, sid }
     }
 }
@@ -115,7 +111,9 @@ impl RuntimeService {
                 let notified = self.hot_drain_notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if !self.hot_drain.load(Ordering::Acquire) { return; }
+                if !self.hot_drain.load(Ordering::Acquire) {
+                    return;
+                }
                 notified.await;
             }
         };
@@ -124,13 +122,7 @@ impl RuntimeService {
 
     /// Return the per-session serialization mutex.
     pub(crate) fn session_gate(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        Arc::clone(
-            self.session_gates
-                .lock()
-                .expect("session_gates")
-                .entry(session_id.to_owned())
-                .or_default(),
-        )
+        Arc::clone(self.session_gates.lock().expect("session_gates").entry(session_id.to_owned()).or_default())
     }
 
     /// Take the per-session gate only when no hot drain is active; waits outside the lock and re-checks after.
@@ -155,7 +147,9 @@ impl RuntimeService {
         loop {
             self.wait_hot_drain().await?;
             let guard = self.update_gate.clone().lock_owned().await;
-            if !self.hot_drain.load(Ordering::Acquire) { return Ok(guard); }
+            if !self.hot_drain.load(Ordering::Acquire) {
+                return Ok(guard);
+            }
             drop(guard);
         }
     }
@@ -164,16 +158,22 @@ impl RuntimeService {
         self.wait_hot_drain().await?;
         let cmd = parse_idempotent_command(device, "turn.send", &params)?;
 
-        let session_id = params
-            .get("session_id")
-            .and_then(Value::as_str)
-            .ok_or_else(Error::invalid)?
-            .to_owned();
+        let session_id = params.get("session_id").and_then(Value::as_str).ok_or_else(Error::invalid)?.to_owned();
         self.reject_while_rewinding(&session_id)?;
         let service = self.clone();
         let sid = session_id.clone();
-        let (blocks, attachments, handle, display_blocks, user_text, skip_prefetch,
-             delivery, tier_ov, model_ov, thinking_ov) = crate::blocking(move || {
+        let (
+            blocks,
+            attachments,
+            handle,
+            display_blocks,
+            user_text,
+            skip_prefetch,
+            delivery,
+            tier_ov,
+            model_ov,
+            thinking_ov,
+        ) = crate::blocking(move || {
             // 已归档会话不接收新输入，也不为它启动执行体；取消归档由用户显式操作。
             // An archived session takes no new input and gets no actor; unarchiving stays an explicit user action.
             if sessions::is_archived(&service.store, &sid)? {
@@ -182,55 +182,44 @@ impl RuntimeService {
             let (blocks, attachments) = crate::attachments::resolve(&service.store, &sid, &params, auth::now_ms())?;
             let display_blocks: Vec<Block> = serde_json::from_value(params["content"].clone())?;
             let user_text = crate::attachments::plain_text(&display_blocks);
-            let skip_prefetch = params
-                .get("skip_prefetch")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let delivery = params
-                .get("delivery")
-                .and_then(Value::as_str)
-                .unwrap_or("queue")
-                .to_owned();
-            if !matches!(delivery.as_str(), "queue" | "steer") { return Err(Error::invalid()); }
+            let skip_prefetch = params.get("skip_prefetch").and_then(Value::as_bool).unwrap_or(false);
+            let delivery = params.get("delivery").and_then(Value::as_str).unwrap_or("queue").to_owned();
+            if !matches!(delivery.as_str(), "queue" | "steer") {
+                return Err(Error::invalid());
+            }
 
-            let tier_ov = params
-                .get("tier_override")
-                .and_then(Value::as_str)
-                .map(parse_tier)
-                .transpose()?;
-            let model_ov = params
-                .get("model_override")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let thinking_ov = params
-                .get("thinking_override")
-                .and_then(Value::as_str)
-                .map(parse_thinking)
-                .transpose()?;
+            let tier_ov = params.get("tier_override").and_then(Value::as_str).map(parse_tier).transpose()?;
+            let model_ov = params.get("model_override").and_then(Value::as_str).map(str::to_owned);
+            let thinking_ov =
+                params.get("thinking_override").and_then(Value::as_str).map(parse_thinking).transpose()?;
             if sessions::is_api_child(&service.store, &sid)? {
                 return Err(Error::rpc(-32602, "PRIVATE_SUBAGENT_SESSION"));
             }
             let handle = service.ensure_session(&sid)?;
-            Ok((blocks, attachments, handle, display_blocks, user_text, skip_prefetch,
-                delivery, tier_ov, model_ov, thinking_ov))
-        }).await?;
+            Ok((
+                blocks,
+                attachments,
+                handle,
+                display_blocks,
+                user_text,
+                skip_prefetch,
+                delivery,
+                tier_ov,
+                model_ov,
+                thinking_ov,
+            ))
+        })
+        .await?;
         // Validate provider and attachment compatibility BEFORE acquiring the per-session
         // admission gate so async provider probes never hold any gate lock or stall other sessions.
         if let Some(replayed) = lookup_dedupe_async(&self.store, &cmd).await? {
             return Ok(replayed);
         }
         self.reject_while_rewinding(&session_id)?;
-        self.validate_selected_provider(&handle, &session_id, tier_ov, model_ov.as_deref())
-            .await?;
-        let attachment_delivery = crate::attachments::validate_model(
-            self,
-            &handle,
-            &session_id,
-            tier_ov,
-            model_ov.as_deref(),
-            &blocks,
-        )
-        .await?;
+        self.validate_selected_provider(&handle, &session_id, tier_ov, model_ov.as_deref()).await?;
+        let attachment_delivery =
+            crate::attachments::validate_model(self, &handle, &session_id, tier_ov, model_ov.as_deref(), &blocks)
+                .await?;
         let update_guard = self.lock_session_gate_undrained(&session_id).await?;
         if let Some(replayed) = lookup_dedupe_async(&self.store, &cmd).await? {
             return Ok(replayed);
@@ -244,12 +233,9 @@ impl RuntimeService {
             let _update_guard = update_guard;
             let input_id = format!("inp_{}", auth::random_secret()?);
             let now = auth::now_ms();
-            let content_ref = service
-                .store
-                .put_blob(&serde_json::to_vec(&blocks)?, "application/json")?;
-            let display_content_ref = service
-                .store
-                .put_blob(&serde_json::to_vec(&display_blocks)?, "application/json")?;
+            let content_ref = service.store.put_blob(&serde_json::to_vec(&blocks)?, "application/json")?;
+            let display_content_ref =
+                service.store.put_blob(&serde_json::to_vec(&display_blocks)?, "application/json")?;
             let attachment_ids: Vec<String> = attachments.iter().map(|a| a.id.clone()).collect();
             let evt_id = format!("evt_{}", auth::random_secret()?);
             let user_msg_id = format!("umsg_{}", auth::random_secret()?);
@@ -271,8 +257,11 @@ impl RuntimeService {
             } else {
                 None
             };
-            let cancelable_before_dispatch = delivery == "queue" && override_sel.is_none() && attachments.is_empty()
-                && !user_text.trim().is_empty() && display_blocks.iter().all(|block| matches!(block, Block::Text { .. }));
+            let cancelable_before_dispatch = delivery == "queue"
+                && override_sel.is_none()
+                && attachments.is_empty()
+                && !user_text.trim().is_empty()
+                && display_blocks.iter().all(|block| matches!(block, Block::Text { .. }));
             let payload_str = serde_json::to_string(&json!({
                 "input_id": inp_tx,
                 "message_id": user_msg_id,
@@ -304,16 +293,10 @@ impl RuntimeService {
                             return Ok((prev, true));
                         }
                         harness_store::attachments::claim_in_tx(tx, &sid_tx, &attachment_ids)?;
-                        let current_seq: i64 = tx.query_row(
-                            "SELECT last_seq FROM stream WHERE id = ?1",
-                            [&sid_tx],
-                            |r| r.get(0),
-                        )?;
+                        let current_seq: i64 =
+                            tx.query_row("SELECT last_seq FROM stream WHERE id = ?1", [&sid_tx], |r| r.get(0))?;
                         let next_seq = current_seq + 1;
-                        tx.execute(
-                            "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
-                            (next_seq, &sid_tx),
-                        )?;
+                        tx.execute("UPDATE stream SET last_seq = ?1 WHERE id = ?2", (next_seq, &sid_tx))?;
                         tx.execute(
                             "INSERT INTO event (
                                 event_id, stream_id, seq, type, event_version, at_ms, payload_json
@@ -331,21 +314,12 @@ impl RuntimeService {
                                 id, session_id, run_id, role, finalized_seq, body_hash,
                                 skeletal_summary, is_pinned, complete, source_event_id
                              ) VALUES (?1, ?2, NULL, 'user', ?3, ?4, ?5, 0, 1, ?6)",
-                            (
-                                &user_msg_id,
-                                &sid_tx,
-                                next_seq,
-                                &body_hash,
-                                &u_summary,
-                                &evt_id,
-                            ),
+                            (&user_msg_id, &sid_tx, next_seq, &body_hash, &u_summary, &evt_id),
                         )?;
                         // 首条用户消息把占位标题固化为规范标题；标题只由服务端决定。
                         // The first user message replaces a placeholder title; only the server decides titles.
                         let prev_title: String =
-                            tx.query_row("SELECT title FROM session WHERE id=?1", [&sid_tx], |r| {
-                                r.get(0)
-                            })?;
+                            tx.query_row("SELECT title FROM session WHERE id=?1", [&sid_tx], |r| r.get(0))?;
                         let auto_title = if is_placeholder_session_title(&prev_title) {
                             derive_session_title(&auto_title_text)
                         } else {
@@ -358,10 +332,7 @@ impl RuntimeService {
                                 "UPDATE session SET title=?1, updated_at_ms=?2 WHERE id=?3",
                                 (&title, now, &sid_tx),
                             )?;
-                            tx.execute(
-                                "UPDATE stream SET last_seq=?1 WHERE id=?2",
-                                (final_seq, &sid_tx),
-                            )?;
+                            tx.execute("UPDATE stream SET last_seq=?1 WHERE id=?2", (final_seq, &sid_tx))?;
                             let payload = serde_json::to_string(&json!({
                                 "session_id": sid_tx,
                                 "patch": { "title": title },
@@ -389,30 +360,62 @@ impl RuntimeService {
 
             if !was_replayed {
                 let mut request = TurnRequest::new(crate::attachments::plain_text(&blocks))
-                    .with_input_id(input_id.clone()).with_content(blocks);
+                    .with_input_id(input_id.clone())
+                    .with_content(blocks);
                 request.accepted_message_id = Some(accepted_message_id);
                 request.override_selector = override_sel;
-                let policy = if delivery == "steer" { harness_runtime::InputPolicy::Steer }
-                    else if request.override_selector.is_none() && attachments.is_empty() { harness_runtime::InputPolicy::Queue }
-                    else { harness_runtime::InputPolicy::NextTurn };
-                if let Err(error) = service.schedule_accepted_input(&session_id, handle, request, policy, DeviceId::new(&device.id), skip_prefetch) {
-                    append_observed_event(&service.dispatcher, &session_id, "input.cancelled", None,
-                        json!({"input_id":input_id,"reason":error.to_string()}), None, auth::now_ms());
+                let policy = if delivery == "steer" {
+                    harness_runtime::InputPolicy::Steer
+                } else if request.override_selector.is_none() && attachments.is_empty() {
+                    harness_runtime::InputPolicy::Queue
+                } else {
+                    harness_runtime::InputPolicy::NextTurn
+                };
+                if let Err(error) = service.schedule_accepted_input(
+                    &session_id,
+                    handle,
+                    request,
+                    policy,
+                    DeviceId::new(&device.id),
+                    skip_prefetch,
+                ) {
+                    append_observed_event(
+                        &service.dispatcher,
+                        &session_id,
+                        "input.cancelled",
+                        None,
+                        json!({"input_id":input_id,"reason":error.to_string()}),
+                        None,
+                        auth::now_ms(),
+                    );
                 }
             }
 
             service.registry.agy_mcp.wake_jobs(&session_id);
             Ok(acceptance)
-        }).await
+        })
+        .await
     }
 
-    pub(super) fn schedule_accepted_input(&self, session_id: &str, handle: SessionActorHandle, request: TurnRequest,
-        policy: harness_runtime::InputPolicy, device_id: DeviceId, skip_prefetch: bool) -> Result<()> {
+    pub(super) fn schedule_accepted_input(
+        &self,
+        session_id: &str,
+        handle: SessionActorHandle,
+        request: TurnRequest,
+        policy: harness_runtime::InputPolicy,
+        device_id: DeviceId,
+        skip_prefetch: bool,
+    ) -> Result<()> {
         use harness_runtime::InputDisposition;
         let (workspace_id, workspace_root, prefetch_observations, session_tool_runner) = {
             let map = self.sessions.lock().expect("sessions");
             let st = map.get(session_id).ok_or_else(Error::not_found)?;
-            (st.workspace_id.clone(), st.workspace_root.clone(), st.observations.clone(), Arc::clone(&st.session_tool_runner))
+            (
+                st.workspace_id.clone(),
+                st.workspace_root.clone(),
+                st.observations.clone(),
+                Arc::clone(&st.session_tool_runner),
+            )
         };
         let inp_id = request.input_id.clone().ok_or_else(Error::invalid)?;
         let accepted_message_id = request.accepted_message_id.clone().ok_or_else(Error::invalid)?;
@@ -423,8 +426,11 @@ impl RuntimeService {
         let store = self.store.clone();
         let registry = Arc::clone(&self.registry);
         let tier_cfg = self.load_tier_config(session_id, Tier::Med, Some(&workspace_id))?;
-        let price_tier_config = override_sel.as_ref().and_then(|sel| sel.tier)
-            .map(|tier| self.load_tier_config(session_id, tier, Some(&workspace_id))).transpose()?;
+        let price_tier_config = override_sel
+            .as_ref()
+            .and_then(|sel| sel.tier)
+            .map(|tier| self.load_tier_config(session_id, tier, Some(&workspace_id)))
+            .transpose()?;
         let sid = session_id.to_owned();
         let features = self.load_features("session", session_id)?;
         let prefetch_slots = Arc::clone(&self.prefetch_slots);
@@ -436,8 +442,15 @@ impl RuntimeService {
             let (disposition, prepared, reply_rx) = match channels {
                 Ok(channels) => channels,
                 Err(error) => {
-                    append_observed_event(&dispatcher, &sid, "input.cancelled", None,
-                        json!({"input_id":inp_id,"reason":error.to_string()}), None, auth::now_ms());
+                    append_observed_event(
+                        &dispatcher,
+                        &sid,
+                        "input.cancelled",
+                        None,
+                        json!({"input_id":inp_id,"reason":error.to_string()}),
+                        None,
+                        auth::now_ms(),
+                    );
                     return;
                 }
             };
@@ -450,8 +463,15 @@ impl RuntimeService {
                         Ok(Err(error)) => error.to_string(),
                         Ok(Ok(_)) => return,
                     };
-                    append_observed_event(&dispatcher, &sid, "input.cancelled", None,
-                        json!({"input_id":inp_id,"reason":reason}), None, auth::now_ms());
+                    append_observed_event(
+                        &dispatcher,
+                        &sid,
+                        "input.cancelled",
+                        None,
+                        json!({"input_id":inp_id,"reason":reason}),
+                        None,
+                        auth::now_ms(),
+                    );
                     return;
                 }
             }
@@ -461,23 +481,25 @@ impl RuntimeService {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
                     drop(prepared);
-                    append_observed_event(&dispatcher, &sid, "input.cancelled", None,
-                        json!({"input_id":inp_id,"reason":error.to_string()}), None, auth::now_ms());
+                    append_observed_event(
+                        &dispatcher,
+                        &sid,
+                        "input.cancelled",
+                        None,
+                        json!({"input_id":inp_id,"reason":error.to_string()}),
+                        None,
+                        auth::now_ms(),
+                    );
                     return;
                 }
             };
             let mut main_price_key = format!("{}/{}", snapshot.active.provider_id, snapshot.active.model_id);
             if let Some(sel) = &override_sel {
                 if let Some(model) = &sel.explicit_model {
-                    main_price_key = if model.contains('/') {
-                        model.clone()
-                    } else {
-                        String::new()
-                    };
+                    main_price_key = if model.contains('/') { model.clone() } else { String::new() };
                 } else if sel.tier.is_some() {
                     if let Ok(r) = TierRouter::new(price_tier_config.unwrap_or_else(|| tier_cfg.clone())) {
-                        main_price_key =
-                            format!("{}/{}", r.active().provider_id, r.active().model_id);
+                        main_price_key = format!("{}/{}", r.active().provider_id, r.active().model_id);
                     }
                 }
             }
@@ -501,9 +523,8 @@ impl RuntimeService {
                 timings: Arc::clone(&timings),
                 tool_runner: Some(Arc::clone(&session_tool_runner)),
             });
-            let prefetcher =
-                SmartSlicePrefetcher::new(decision_model.clone(), Arc::new(NoopPrefetchEvents))
-                    .with_clock(Arc::clone(&registry.clock));
+            let prefetcher = SmartSlicePrefetcher::new(decision_model.clone(), Arc::new(NoopPrefetchEvents))
+                .with_clock(Arc::clone(&registry.clock));
             let touched_snapshot = session_tool_runner.touched_files_snapshot();
             let collect_start = std::time::Instant::now();
             let store_bg = store.clone();
@@ -520,19 +541,10 @@ impl RuntimeService {
                 Vec::new()
             };
             let tail = if need_tail { auto_selection::assistant_tail(&window) } else { String::new() };
-            let recent_turns = if collect_history { prefetch_context::prefetch_recent_turns(&window) } else { Vec::new() };
+            let recent_turns =
+                if collect_history { prefetch_context::prefetch_recent_turns(&window) } else { Vec::new() };
             drop(window);
-            let (
-                (
-                    hot_files,
-                    ledger_text,
-                    recent_turns,
-                    recent_tool_outputs,
-                    collect_fs_ms,
-                    collect_db_ms,
-                ),
-                prep_res,
-            ) = tokio::join!(
+            let ((hot_files, ledger_text, recent_turns, recent_tool_outputs, collect_fs_ms, collect_db_ms), prep_res) = tokio::join!(
                 collect_prefetch_bounded(
                     &features,
                     skip_prefetch,
@@ -556,17 +568,13 @@ impl RuntimeService {
             );
             let (loaded_sel, auto_off, ledger_reminder) = prep_res.unwrap_or_default();
             let selection = loaded_sel.unwrap_or_else(|| {
-                harness_types::auto_tier::AutoSelection::manual(
-                    snapshot.active.tier,
-                    snapshot.active.thinking,
-                )
+                harness_types::auto_tier::AutoSelection::manual(snapshot.active.tier, snapshot.active.thinking)
             });
             let selection_enabled = decision_config.auto_tier
                 && selection.enabled(decision_config.auto_tier_mode)
                 && override_sel.is_none();
             let shadow = decision_config.auto_tier_shadow && !selection_enabled;
-            let auto_mode =
-                (selection_enabled || shadow).then_some(decision_config.auto_tier_mode);
+            let auto_mode = (selection_enabled || shadow).then_some(decision_config.auto_tier_mode);
             let collect_total_ms = collect_start.elapsed().as_millis() as u64;
             {
                 let mut t = timings.lock().expect("timings");
@@ -639,36 +647,19 @@ impl RuntimeService {
                 if let Some(mut pre_out) = pre_out {
                     let run_ms = run_start.elapsed().as_millis() as u64;
                     prefetch_next::annotate_completion(&timings, &mut pre_out.event);
-                    if let Err(e) =
-                        commit_persistent_event(&dispatcher, &sid, None, &pre_out.event)
-                    {
-                        record_runtime_error(
-                            &dispatcher,
-                            &sid,
-                            None,
-                            "prefetch.event",
-                            &e.to_string(),
-                        );
+                    if let Err(e) = commit_persistent_event(&dispatcher, &sid, None, &pre_out.event) {
+                        record_runtime_error(&dispatcher, &sid, None, "prefetch.event", &e.to_string());
                     }
                     if features.enable_prefetch && !skip_prefetch {
                         let mut t = timings.lock().expect("timings").clone();
                         t.prefetch_run_ms = run_ms;
                         t.materialize_ms = run_ms.saturating_sub(
-                            t.rules_ms
-                                + t.decision_api_ms
-                                + t.low_locate_ms
-                                + t.locate_ms
-                                + t.subagent_duration_ms,
+                            t.rules_ms + t.decision_api_ms + t.low_locate_ms + t.locate_ms + t.subagent_duration_ms,
                         );
                         t.total_ms = pre_turn_elapsed().as_millis() as u64;
                         t.action = format!("{:?}", pre_out.action).to_lowercase();
                         if t.resolved_path.is_empty() {
-                            t.resolved_path = if t.action == "skipped" {
-                                "skipped"
-                            } else {
-                                "fallback"
-                            }
-                            .into();
+                            t.resolved_path = if t.action == "skipped" { "skipped" } else { "fallback" }.into();
                         }
                         append_observed_event(
                             &dispatcher,
@@ -710,9 +701,7 @@ impl RuntimeService {
                         };
                         (d.direction, d.confidence, reason.to_owned())
                     }
-                    Some(harness_providers::decision::DecisionResult::Unavailable(r)) => {
-                        (None, None, r)
-                    }
+                    Some(harness_providers::decision::DecisionResult::Unavailable(r)) => (None, None, r),
                     None => (None, None, "decision_not_run".into()),
                 };
                 req.tier_advice = Some(harness_types::auto_tier::TierAdvice {
@@ -772,10 +761,10 @@ impl RuntimeService {
 
     fn track_user_epilogue(&self, sid: &str, user: &Arc<UserEpilogue>) {
         if self.tracks_hot_user_turns() {
-            self.hot_user_turns.lock().expect("hot supervisors")
-                .insert((sid.to_owned(), user.input_id.clone()), TrackedUserTurn {
-                    user: Arc::clone(user), waiting_for: ACTOR_REPLY,
-                });
+            self.hot_user_turns.lock().expect("hot supervisors").insert(
+                (sid.to_owned(), user.input_id.clone()),
+                TrackedUserTurn { user: Arc::clone(user), waiting_for: ACTOR_REPLY },
+            );
         }
     }
 
@@ -785,14 +774,19 @@ impl RuntimeService {
     pub(super) fn hot_user_blockers(&self, live: &[(String, String)]) -> Vec<String> {
         let users = self.hot_user_turns.lock().expect("hot supervisors");
         let mut counts = HashMap::new();
-        for (sid, _) in users.keys() { *counts.entry(sid).or_insert(0usize) += 1; }
+        for (sid, _) in users.keys() {
+            *counts.entry(sid).or_insert(0usize) += 1;
+        }
         let mut blockers = Vec::new();
         for ((sid, input), turn) in users.iter() {
             let supervisors = counts[sid];
             if supervisors == 1 && turn.waiting_for == ACTOR_REPLY && live.iter().any(|(s, _)| s == sid) {
                 continue;
             }
-            blockers.push(format!("session_id={sid} input_id={input} supervisors={supervisors} waiting_for={}", turn.waiting_for));
+            blockers.push(format!(
+                "session_id={sid} input_id={input} supervisors={supervisors} waiting_for={}",
+                turn.waiting_for
+            ));
         }
         blockers.sort();
         blockers
@@ -807,41 +801,70 @@ impl RuntimeService {
         self.sessions.lock().expect("sessions").get(sid).map(|s| s.observations.clone())
     }
 
-    pub(super) fn hot_user_epilogue(&self, sid: &str, input_id: Option<&str>)
-        -> std::result::Result<HotUserEpilogue,String>
-    {
+    pub(super) fn hot_user_epilogue(
+        &self,
+        sid: &str,
+        input_id: Option<&str>,
+    ) -> std::result::Result<HotUserEpilogue, String> {
         let unsupported = "active turn has no transferable user supervisor";
         let input = input_id.ok_or(unsupported)?;
-        let tracked = self.hot_user_turns.lock().expect("hot supervisors")
-            .get(&(sid.to_owned(), input.to_owned())).map(|turn| Arc::clone(&turn.user));
-        let user = if let Some(user) = tracked { user } else {
+        let tracked = self
+            .hot_user_turns
+            .lock()
+            .expect("hot supervisors")
+            .get(&(sid.to_owned(), input.to_owned()))
+            .map(|turn| Arc::clone(&turn.user));
+        let user = if let Some(user) = tracked {
+            user
+        } else {
             // Any wake from this session's own notification queue (job results, quota, deploy)
             // finishes through the same notification epilogue, so the next brain can adopt it.
             // Long-running sessions wake on background jobs constantly; refusing those turns
             // kept hot deploys from ever switching.
             let notification = input.strip_prefix("jinp_").ok_or(unsupported)?;
-            let supported = self.store.read_with(|db| Ok(db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM job_notification WHERE id=?1 AND session_id=?2)",
-                (notification,sid), |r| r.get::<_,bool>(0),
-            )?)).map_err(|e| e.to_string())?;
-            if !supported { return Err(unsupported.into()); }
-            let features = self.sessions.lock().unwrap().get(sid)
-                .map(|session| session.features.lock().unwrap().clone()).ok_or(unsupported)?;
-            Arc::new(UserEpilogue { input_id:input.to_owned(), features,
-                prefetch_mode:"off".into(), slices:vec![], agent:None })
+            let supported = self
+                .store
+                .read_with(|db| {
+                    Ok(db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM job_notification WHERE id=?1 AND session_id=?2)",
+                        (notification, sid),
+                        |r| r.get::<_, bool>(0),
+                    )?)
+                })
+                .map_err(|e| e.to_string())?;
+            if !supported {
+                return Err(unsupported.into());
+            }
+            let features = self
+                .sessions
+                .lock()
+                .unwrap()
+                .get(sid)
+                .map(|session| session.features.lock().unwrap().clone())
+                .ok_or(unsupported)?;
+            Arc::new(UserEpilogue {
+                input_id: input.to_owned(),
+                features,
+                prefetch_mode: "off".into(),
+                slices: vec![],
+                agent: None,
+            })
         };
         let (reads, tool_inputs) = if user.tracks_observations() {
             self.turn_observations(sid).ok_or("missing parked session")?.at_fence()
-        } else { (vec![], vec![]) };
+        } else {
+            (vec![], vec![])
+        };
         Ok(HotUserEpilogue { user: (*user).clone(), reads, tool_inputs })
     }
 
-    pub(super) fn restore_user_epilogue(&self, sid: &str, saved: HotUserEpilogue)
-        -> std::result::Result<Arc<UserEpilogue>,String>
-    {
+    pub(super) fn restore_user_epilogue(
+        &self,
+        sid: &str,
+        saved: HotUserEpilogue,
+    ) -> std::result::Result<Arc<UserEpilogue>, String> {
         if saved.user.tracks_observations() {
-            self.turn_observations(sid).ok_or("missing adopted session")?
-                .adopt(saved.reads, saved.tool_inputs);
+            self.turn_observations(sid).ok_or("missing adopted session")?.adopt(saved.reads, saved.tool_inputs);
         }
         let user = Arc::new(saved.user);
         self.track_user_epilogue(sid, &user);
@@ -850,15 +873,25 @@ impl RuntimeService {
 
     /// Both normal admission and AttachRunningStep feed this same terminal supervisor.
     /// It does not re-run preparation, register a second request, or deliver two receipts.
-    pub(super) async fn finish_user_reply(&self, sid: String, handle: SessionActorHandle,
-        user: Arc<UserEpilogue>, pending: PendingSubmission,
+    pub(super) async fn finish_user_reply(
+        &self,
+        sid: String,
+        handle: SessionActorHandle,
+        user: Arc<UserEpilogue>,
+        pending: PendingSubmission,
         reply_rx: oneshot::Receiver<std::result::Result<harness_runtime::TurnOutcome, RuntimeError>>,
     ) {
         let key = (sid.clone(), user.input_id.clone());
-        let guard = self.hot_user_turns.lock().expect("hot supervisors").contains_key(&key)
+        let guard = self
+            .hot_user_turns
+            .lock()
+            .expect("hot supervisors")
+            .contains_key(&key)
             .then(|| UserSupervisorGuard(self, key));
         let waiting_for = |stage| {
-            if let Some(guard) = &guard { guard.waiting_for(stage); }
+            if let Some(guard) = &guard {
+                guard.waiting_for(stage);
+            }
         };
         let (dispatcher, store, registry) = (self.dispatcher.clone(), self.store.clone(), self.registry.clone());
         let inp_id = user.input_id.clone();
@@ -881,9 +914,7 @@ impl RuntimeService {
 
         waiting_for("context_snapshot");
         let quota = turn_quota::request_end_sample(&registry, &store, &sid, outcome.run_id.as_str());
-        if let (Ok(ctx), Ok(snap)) =
-            (handle.context_snapshot().await, handle.snapshot().await)
-        {
+        if let (Ok(ctx), Ok(snap)) = (handle.context_snapshot().await, handle.snapshot().await) {
             let source = serde_json::to_value(ctx.window_usage_source)
                 .ok()
                 .and_then(|v| v.as_str().map(str::to_owned))
@@ -913,9 +944,7 @@ impl RuntimeService {
                 auth::now_ms(),
             );
         }
-        if let Some(harness_context::SquashOutcome::DegradeToHandoffOnly { warning }) =
-            &outcome.squash_outcome
-        {
+        if let Some(harness_context::SquashOutcome::DegradeToHandoffOnly { warning }) = &outcome.squash_outcome {
             append_observed_event(
                 &dispatcher,
                 &sid,
@@ -959,19 +988,13 @@ impl RuntimeService {
                 &status_str,
                 &user.slices,
                 &reads,
-                crate::prefetch_outcome::TurnSignals {
-                    final_text: &outcome.assistant_text,
-                    tool_inputs: &tool_inputs,
-                },
+                crate::prefetch_outcome::TurnSignals { final_text: &outcome.assistant_text, tool_inputs: &tool_inputs },
                 Some(&meta),
             );
             let reg_ao = Arc::clone(&registry);
             let sid_ao = sid.clone();
             let inp_ao = inp_id.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                reg_ao.check_prefetch_auto_off(&sid_ao, Some(&inp_ao))
-            })
-            .await;
+            let _ = tokio::task::spawn_blocking(move || reg_ao.check_prefetch_auto_off(&sid_ao, Some(&inp_ao))).await;
         }
         waiting_for("terminal_commit");
         let finalized = {
@@ -980,23 +1003,33 @@ impl RuntimeService {
                 (dispatcher.clone(), store.clone(), registry.clone(), sid.clone(), run_id_str.clone());
             tokio::task::spawn_blocking(move || {
                 if let Err(error) = finalize_turn_outcome(
-                    &dispatcher, &store, &registry, &sid, &run_id, &user.features,
-                    &mut outcome, pending, user.input_id.starts_with("jinp_"), None,
+                    &dispatcher,
+                    &store,
+                    &registry,
+                    &sid,
+                    &run_id,
+                    &user.features,
+                    &mut outcome,
+                    pending,
+                    user.input_id.starts_with("jinp_"),
+                    None,
                 ) {
                     record_runtime_error(&dispatcher, &sid, Some(&run_id), "run.terminal", &error.to_string());
                     None
                 } else {
                     Some(outcome)
                 }
-            }).await
+            })
+            .await
         };
         if let Ok(Some(outcome)) = finalized {
             automation::TurnLifecycleHook::on_turn_finished(&registry.makefun, &store, &sid, &outcome);
             // A hot continuation is admitted only after the durable terminal event.
             // The actor can become idle before its server supervisor writes that event.
-            if outcome.events.iter().any(|e| matches!(e,
-                PersistentEvent::RunFinished { reason, .. } if reason == "hot_deploy_continued"))
-            {
+            if outcome.events.iter().any(|e| {
+                matches!(e,
+                PersistentEvent::RunFinished { reason, .. } if reason == "hot_deploy_continued")
+            }) {
                 if let Some(s) = self.sessions.lock().unwrap().get(&sid) {
                     s.session_tool_runner.jobs.wake_notifications();
                 }
@@ -1004,8 +1037,18 @@ impl RuntimeService {
             waiting_for("auto_handoff");
             let quota_write = quota.map(|q| q.persist(store.clone(), sid.clone(), run_id_str.clone()));
             let session_gate = self.session_gate(&sid);
-            consider_auto_handoff(&registry, &store, &dispatcher, &session_gate, &self.rewinding,
-                &sid, &run_id_str, &inp_id, &outcome).await;
+            consider_auto_handoff(
+                &registry,
+                &store,
+                &dispatcher,
+                &session_gate,
+                &self.rewinding,
+                &sid,
+                &run_id_str,
+                &inp_id,
+                &outcome,
+            )
+            .await;
             if guard.is_some() {
                 // Keep the managed drain barrier until the optional asynchronous write is done.
                 if let Some(write) = quota_write {
@@ -1022,14 +1065,28 @@ impl RuntimeService {
 /// Tell clients that wait for a continuation (the CLI) that none was scheduled.
 /// Only runs that wrote a ledger entry can be continued, so only they get the event.
 fn note_handoff_skipped(store: &Store, dispatcher: &Dispatcher, sid: &str, run: &str, message: Option<&str>) {
-    let had_ledger = store.read_with(|c| Ok(c.query_row(
+    let had_ledger =
+        store
+            .read_with(|c| {
+                Ok(c.query_row(
         "SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND run_id=?2 AND type='context.bridge_ledger')",
-        [sid, run], |r| r.get::<_, bool>(0))?)).unwrap_or(false);
+        [sid, run], |r| r.get::<_, bool>(0))?)
+            })
+            .unwrap_or(false);
     if had_ledger {
         let mut payload = json!({"source":"claude_sdk"});
-        if let Some(message) = message { payload["message"] = json!(message); }
-        append_observed_event(dispatcher, sid, "context.bridge_auto_handoff_skipped",
-            Some(run), payload, None, auth::now_ms());
+        if let Some(message) = message {
+            payload["message"] = json!(message);
+        }
+        append_observed_event(
+            dispatcher,
+            sid,
+            "context.bridge_auto_handoff_skipped",
+            Some(run),
+            payload,
+            None,
+            auth::now_ms(),
+        );
     }
 }
 
@@ -1049,7 +1106,11 @@ pub(super) async fn consider_auto_handoff(
     let wake = match window.plan_auto_handoff(run, input, outcome.status, &outcome.assistant_text).await {
         Ok(Some(wake)) => wake,
         Ok(None) => {
-            let message = if outcome.status == RunStatus::Succeeded { window.skipped_continuation(&outcome.assistant_text).await } else { None };
+            let message = if outcome.status == RunStatus::Succeeded {
+                window.skipped_continuation(&outcome.assistant_text).await
+            } else {
+                None
+            };
             note_handoff_skipped(store, dispatcher, sid, run, message);
             return;
         }
@@ -1071,8 +1132,15 @@ pub(super) async fn consider_auto_handoff(
     if queued {
         registry.agy_mcp.wake_jobs(sid);
     } else {
-        append_observed_event(dispatcher, sid, "context.bridge_auto_handoff_cancelled",
-            Some(run), json!({"source":"claude_sdk"}), None, auth::now_ms());
+        append_observed_event(
+            dispatcher,
+            sid,
+            "context.bridge_auto_handoff_cancelled",
+            Some(run),
+            json!({"source":"claude_sdk"}),
+            None,
+            auth::now_ms(),
+        );
     }
 }
 
@@ -1088,9 +1156,8 @@ pub(super) fn finalize_turn_outcome(
     terminal_committed: bool,
     delegation_partial: Option<&str>,
 ) -> Result<()> {
-    let (msg_id, already_started, partial_text) = registry
-        .take_message_id(run_id_str)
-        .unwrap_or_else(|| (format!("msg_{run_id_str}"), false, String::new()));
+    let (msg_id, already_started, partial_text) =
+        registry.take_message_id(run_id_str).unwrap_or_else(|| (format!("msg_{run_id_str}"), false, String::new()));
     if outcome.status != RunStatus::Succeeded {
         if let Some(text) = delegation_partial {
             outcome.assistant_text = text.to_owned();
@@ -1100,8 +1167,7 @@ pub(super) fn finalize_turn_outcome(
     }
 
     for ev in &outcome.events {
-        if matches!(ev,PersistentEvent::EffortChanged{reason,..} if reason=="SLUMP_GUARD_ESCALATED")
-        {
+        if matches!(ev,PersistentEvent::EffortChanged{reason,..} if reason=="SLUMP_GUARD_ESCALATED") {
             continue;
         }
         if matches!(
@@ -1126,13 +1192,7 @@ pub(super) fn finalize_turn_outcome(
             continue;
         }
         if let Err(e) = commit_persistent_event(dispatcher, sid, Some(run_id_str), ev) {
-            record_runtime_error(
-                dispatcher,
-                sid,
-                Some(run_id_str),
-                "run.event",
-                &e.to_string(),
-            );
+            record_runtime_error(dispatcher, sid, Some(run_id_str), "run.event", &e.to_string());
         }
     }
 
@@ -1141,7 +1201,15 @@ pub(super) fn finalize_turn_outcome(
     for warning in &outcome.warnings {
         if let harness_types::events::EphemeralNotification::ServerWarning { code, message } = warning {
             if code == "TURN_PERSIST_SKIPPED" {
-                append_observed_event(dispatcher, sid, "provider.warning", Some(run_id_str), json!({"code":code,"message":message}), None, auth::now_ms());
+                append_observed_event(
+                    dispatcher,
+                    sid,
+                    "provider.warning",
+                    Some(run_id_str),
+                    json!({"code":code,"message":message}),
+                    None,
+                    auth::now_ms(),
+                );
             }
         }
     }
@@ -1158,9 +1226,11 @@ pub(super) fn finalize_turn_outcome(
     });
     // Actor message events are returned only after their transaction commits.
     let interrupted_assistant_committed = matches!(outcome.status, RunStatus::Cancelled | RunStatus::Failed)
-        && outcome.events.iter().any(|e| matches!(e,
+        && outcome.events.iter().any(|e| {
+            matches!(e,
             PersistentEvent::MessageFinalized { role: Role::Assistant, message_id, .. }
-                if message_id.as_str() == msg_id));
+                if message_id.as_str() == msg_id)
+        });
     if interrupted_assistant_committed
         || ((terminal_committed || outcome.status == RunStatus::Succeeded) && has_final_assistant)
         || (outcome.status != RunStatus::Succeeded && delegation_partial == Some(""))
@@ -1173,10 +1243,7 @@ pub(super) fn finalize_turn_outcome(
     let mut note_res = extract_notes_with_seqs(&outcome.assistant_text, features, &valid_seqs);
     let mut attribute_diagnostics = Vec::new();
     for note in &mut note_res.notes {
-        if !matches!(
-            note.kind.as_str(),
-            "decision" | "progress" | "constraint" | "reasoning" | "pinned_slice"
-        ) {
+        if !matches!(note.kind.as_str(), "decision" | "progress" | "constraint" | "reasoning" | "pinned_slice") {
             attribute_diagnostics.push(format!("INVALID_NOTE_KIND: {} -> progress", note.kind));
             note.kind = "progress".to_owned();
         }
@@ -1184,10 +1251,7 @@ pub(super) fn finalize_turn_outcome(
             if status == "completed" {
                 attribute_diagnostics.push("NORMALIZED_NOTE_STATUS: completed -> done".to_owned());
                 note.status = Some("done".to_owned());
-            } else if !matches!(
-                status,
-                "todo" | "active" | "done" | "blocked" | "revoked" | "unverified_evidence"
-            ) {
+            } else if !matches!(status, "todo" | "active" | "done" | "blocked" | "revoked" | "unverified_evidence") {
                 attribute_diagnostics.push(format!("INVALID_NOTE_STATUS: {status} discarded"));
                 note.status = None;
             }
@@ -1197,30 +1261,18 @@ pub(super) fn finalize_turn_outcome(
     let body_ref = match store.put_blob(finalized_text.as_bytes(), "text/plain") {
         Ok(blob) => Some(blob),
         Err(e) => {
-            record_runtime_error(
-                dispatcher,
-                sid,
-                Some(run_id_str),
-                "message.blob",
-                &e.to_string(),
-            );
+            record_runtime_error(dispatcher, sid, Some(run_id_str), "message.blob", &e.to_string());
             None
         }
     };
-    let fin_evt_id = format!(
-        "evt_{}",
-        auth::random_secret().unwrap_or_else(|_| run_id_str.to_owned())
-    );
+    let fin_evt_id = format!("evt_{}", auth::random_secret().unwrap_or_else(|_| run_id_str.to_owned()));
     let now_fin = auth::now_ms();
     let complete = outcome.status == RunStatus::Succeeded && body_ref.is_some();
 
     let mut note_ids = Vec::new();
     let mut note_records = Vec::new();
     for n in &note_res.notes {
-        let nid = format!(
-            "note_{}",
-            auth::random_secret().unwrap_or_else(|_| format!("{now_fin}"))
-        );
+        let nid = format!("note_{}", auth::random_secret().unwrap_or_else(|_| format!("{now_fin}")));
         note_ids.push(nid.clone());
         note_records.push((nid, n.clone()));
     }
@@ -1245,21 +1297,14 @@ pub(super) fn finalize_turn_outcome(
     let msg_owned = msg_id.clone();
     let finalized_commit = dispatcher.commit(move |s| {
         s.write_with(move |tx, _| {
-            let cur: i64 = tx.query_row(
-                "SELECT last_seq FROM stream WHERE id = ?1",
-                [&sid_owned],
-                |r| r.get(0),
-            )?;
+            let cur: i64 = tx.query_row("SELECT last_seq FROM stream WHERE id = ?1", [&sid_owned], |r| r.get(0))?;
             let mut next_seq = cur;
             for (nid, note) in &note_records {
                 if let Some(seq) = note.evidence_seq {
                     harness_store::part_compaction::materialize_seq(tx, &sid_owned, seq)?;
                 }
                 next_seq += 1;
-                let n_evt_id = format!(
-                    "evt_{}",
-                    auth::random_secret().unwrap_or_else(|_| nid.clone())
-                );
+                let n_evt_id = format!("evt_{}", auth::random_secret().unwrap_or_else(|_| nid.clone()));
                 let n_payload = serde_json::to_string(&json!({
                     "note_id": nid,
                     "session_id": sid_owned,
@@ -1323,22 +1368,16 @@ pub(super) fn finalize_turn_outcome(
                     ),
                 )?;
             }
-            tx.execute(
-                "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
-                (next_seq, &sid_owned),
-            )?;
+            tx.execute("UPDATE stream SET last_seq = ?1 WHERE id = ?2", (next_seq, &sid_owned))?;
             Ok(())
         })
-        .map_err(|e| { eprintln!("message finalization transaction failed: {e}"); Error::from(e) })
+        .map_err(|e| {
+            eprintln!("message finalization transaction failed: {e}");
+            Error::from(e)
+        })
     });
     if let Err(e) = finalized_commit {
-        record_runtime_error(
-            dispatcher,
-            sid,
-            Some(run_id_str),
-            "message.finalize",
-            &e.to_string(),
-        );
+        record_runtime_error(dispatcher, sid, Some(run_id_str), "message.finalize", &e.to_string());
         if let Err(fallback) = append_internal_event(
             dispatcher,
             sid,
@@ -1380,11 +1419,7 @@ impl RuntimeService {
             return Ok(replayed);
         }
 
-        let session_id = params
-            .get("session_id")
-            .and_then(Value::as_str)
-            .ok_or_else(Error::invalid)?
-            .to_owned();
+        let session_id = params.get("session_id").and_then(Value::as_str).ok_or_else(Error::invalid)?.to_owned();
         let run_id = params
             .get("run_id")
             .and_then(Value::as_str)
@@ -1399,19 +1434,32 @@ impl RuntimeService {
         // live resident can receive its first stop before waiting for that gate.
         let signalled_early = if let Some(agy) = agy.clone() {
             let (sid, rid, store) = (session_id.clone(), run_id.clone(), self.store.clone());
-            crate::blocking(move || Ok(agy.cancel_resident_run_now_with(&sid, &rid, || {
-                let (session, run) = (sid.clone(), rid.clone());
-                if let Err(error) = store.write_with(move |tx, _| {
-                    harness_store::job_notifications::fence_stopped_job_wakes_in_tx(tx, &session, &run, auth::now_ms())
-                }) { eprintln!("could not fence receipts for stopped session {sid}: {error}"); }
-            }))).await?
-        } else { false };
+            crate::blocking(move || {
+                Ok(agy.cancel_resident_run_now_with(&sid, &rid, || {
+                    let (session, run) = (sid.clone(), rid.clone());
+                    if let Err(error) = store.write_with(move |tx, _| {
+                        harness_store::job_notifications::fence_stopped_job_wakes_in_tx(
+                            tx,
+                            &session,
+                            &run,
+                            auth::now_ms(),
+                        )
+                    }) {
+                        eprintln!("could not fence receipts for stopped session {sid}: {error}");
+                    }
+                }))
+            })
+            .await?
+        } else {
+            false
+        };
         // Stopping a historical run must not instantiate its backend/model: that
         // configuration may no longer exist, and its process-local actor is gone.
         // A matched resident uses the actor's own cancellation token. Do not
         // hold its acknowledgement behind settings or an actor round trip.
         let resident_fast_stop = signalled_early && !was_cancelling;
-        let mut update_guard = if resident_fast_stop { None } else { Some(self.session_gate(&session_id).lock_owned().await) };
+        let mut update_guard =
+            if resident_fast_stop { None } else { Some(self.session_gate(&session_id).lock_owned().await) };
         // An HTTP retry can queue behind the first execution before its reply
         // is stored. Never treat the same command as a second (force) stop.
         if update_guard.is_some() {
@@ -1423,33 +1471,25 @@ impl RuntimeService {
         let sid = session_id.clone();
         let live = crate::blocking(move || {
             let exists: bool = service.store.read_with(|c| {
-                Ok(c.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND state<>'deleted')",
-                    [&sid],
-                    |r| r.get(0),
-                )?)
+                Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND state<>'deleted')", [&sid], |r| {
+                    r.get(0)
+                })?)
             })?;
-            if !exists { return Err(Error::not_found()); }
+            if !exists {
+                return Err(Error::not_found());
+            }
             Ok(service.live_handle(&sid))
-        }).await?;
+        })
+        .await?;
         let (actor_cancelled, provider_signalled) = if resident_fast_stop {
             (false, false)
         } else {
-            cancel_with_agy_fallback(
-                agy.as_deref(),
-                &session_id,
-                Some(&run_id),
-                was_cancelling,
-                async {
-                    match &live {
-                        Some(handle) => handle
-                            .cancel_run(RunId::new(&run_id))
-                            .await
-                            .map_err(|_| Error::internal()),
-                        None => Ok(false),
-                    }
-                },
-            )
+            cancel_with_agy_fallback(agy.as_deref(), &session_id, Some(&run_id), was_cancelling, async {
+                match &live {
+                    Some(handle) => handle.cancel_run(RunId::new(&run_id)).await.map_err(|_| Error::internal()),
+                    None => Ok(false),
+                }
+            })
             .await?
         };
         let cancelled = signalled_early || actor_cancelled || provider_signalled;
@@ -1458,7 +1498,8 @@ impl RuntimeService {
         {
             let origins = std::collections::HashSet::from([run_id.clone()]);
             let mcp = self.registry.agy_mcp();
-            let _ = tokio::time::timeout(Duration::from_secs(10), mcp.cancel_background(&session_id, Some(&origins))).await;
+            let _ =
+                tokio::time::timeout(Duration::from_secs(10), mcp.cancel_background(&session_id, Some(&origins))).await;
         }
         if cancelled {
             if !actor_cancelled && !signalled_early {
@@ -1469,7 +1510,8 @@ impl RuntimeService {
                         harness_store::job_notifications::fence_stopped_job_wakes_in_tx(tx, &sid, &rid, auth::now_ms())
                     })?;
                     Ok(())
-                }).await?;
+                })
+                .await?;
             }
             let permissions = self.permissions.clone();
             let sid = session_id.clone();
@@ -1479,14 +1521,17 @@ impl RuntimeService {
                     .lock()
                     .expect("permissions")
                     .iter()
-                    .filter(|(_, p)| p.session_id == sid && p.background_child.is_none() && p.resolved_decision.is_none())
+                    .filter(|(_, p)| {
+                        p.session_id == sid && p.background_child.is_none() && p.resolved_decision.is_none()
+                    })
                     .map(|(id, _)| id.clone())
                     .collect();
                 for id in ids {
                     permissions.resolve_cancelled(&id);
                 }
                 Ok(())
-            }).await?;
+            })
+            .await?;
         }
         if !cancelled {
             if let Some(claude) = self.registry.claude_bridge() {
@@ -1497,36 +1542,23 @@ impl RuntimeService {
             let idle = match &live {
                 None => true,
                 Some(handle) => matches!(
-                    handle
-                        .snapshot()
-                        .await
-                        .map_err(|_| Error::internal())?
-                        .state,
+                    handle.snapshot().await.map_err(|_| Error::internal())?.state,
                     harness_runtime::actor::SessionActorState::Idle
                 ),
             };
-            let pending = self
-                .pending_submissions
-                .lock()
-                .expect("pending")
-                .get(&session_id)
-                .copied()
-                .unwrap_or(0);
+            let pending = self.pending_submissions.lock().expect("pending").get(&session_id).copied().unwrap_or(0);
             if idle && pending == 0 {
                 let service = self.clone();
                 let guard = update_guard.take();
                 update_guard = crate::blocking(move || {
                     service.recover_interrupted(Some(&session_id), "用户停止")?;
                     Ok(guard)
-                }).await?;
+                })
+                .await?;
             }
         }
         let op_id = format!("op_{}", auth::random_secret()?);
-        let status = if cancelled {
-            "requested"
-        } else {
-            "already_terminal"
-        };
+        let status = if cancelled { "requested" } else { "already_terminal" };
         let acceptance = json!({
             "operation_id": op_id,
             "status": status,
@@ -1537,18 +1569,18 @@ impl RuntimeService {
         crate::blocking(move || {
             let _update_guard = update_guard;
             Ok(store.write_with(move |tx, _| {
-                    if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
-                        return Ok(prev);
-                    }
-                    let gseq: u64 = tx.query_row(
-                        "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)",
-                        [],
-                        |r| r.get(0),
-                    )?;
-                    insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
-                    Ok(acceptance)
+                if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+                    return Ok(prev);
+                }
+                let gseq: u64 =
+                    tx.query_row("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)", [], |r| {
+                        r.get(0)
+                    })?;
+                insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+                Ok(acceptance)
             })?)
-        }).await
+        })
+        .await
     }
 }
 
@@ -1578,18 +1610,13 @@ pub(super) async fn cancel_with_agy_fallback<E>(
 async fn signal_claude_run_cancel(claude: &ClaudeBridge, run_id: &str) {
     use harness_providers::BackendControl;
     let _ = claude
-        .command(harness_types::BackendCommand::CancelStep {
-            run_id: RunId::new(run_id),
-            step_id: StepId::new(""),
-        })
+        .command(harness_types::BackendCommand::CancelStep { run_id: RunId::new(run_id), step_id: StepId::new("") })
         .await;
 }
 
 fn load_session_seqs(store: &Store, session_id: &str) -> BTreeSet<u64> {
     let sid = session_id.to_owned();
-    store
-        .read_with(|c| harness_store::part_compaction::session_seqs(c,&sid,u64::MAX))
-        .unwrap_or_default()
+    store.read_with(|c| harness_store::part_compaction::session_seqs(c, &sid, u64::MAX)).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1597,7 +1624,7 @@ mod hot_epilogue_tests {
     use super::*;
     use crate::runtime_bridge::w11_review_tests::Fixture;
 
-    #[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hot_epilogue_reports_active_api_actor_before_finalization() {
         let f = Fixture::new();
         let sid = f.create();
@@ -1605,36 +1632,63 @@ mod hot_epilogue_tests {
         let gate = Arc::new(tokio::sync::Notify::new());
         *f.model.pause_after_first.lock().unwrap() = Some(gate.clone());
         f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "running".into() }]);
-        f.service.turn_send(&f.admin, w11_review_tests::command("hot-running", json!({
-            "session_id":sid, "skip_prefetch":true, "content":[{"type":"text","text":"hold this step"}]
-        }))).await.unwrap();
+        f.service
+            .turn_send(
+                &f.admin,
+                w11_review_tests::command(
+                    "hot-running",
+                    json!({
+                        "session_id":sid, "skip_prefetch":true, "content":[{"type":"text","text":"hold this step"}]
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
-            while f.model.started_requests.lock().unwrap().is_empty() { tokio::task::yield_now().await; }
-        }).await.unwrap();
+            while f.model.started_requests.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         assert!(f.service.hot_user_epilogue_unsettled(&[]));
         let text = f.service.transient_hot_blocker(&[]).await.unwrap().unwrap();
         gate.notify_one();
-        assert!(text.contains(&format!("session_id={sid}")) && text.contains("state=Running")
-            && text.contains("provider_id=test") && text.contains("waiting_for=turn completion"), "{text}");
+        assert!(
+            text.contains(&format!("session_id={sid}"))
+                && text.contains("state=Running")
+                && text.contains("provider_id=test")
+                && text.contains("waiting_for=turn completion"),
+            "{text}"
+        );
         f.finalized(&sid).await;
         tokio::time::timeout(Duration::from_secs(10), async {
-            while f.service.hot_user_epilogue_unsettled(&[]) { tokio::task::yield_now().await; }
-        }).await.unwrap();
+            while f.service.hot_user_epilogue_unsettled(&[]) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
-    #[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hot_epilogue_retains_admission_features_and_blocks_until_finished() {
         let f = Fixture::new();
         let sid = f.create();
         let input = "synthetic-input".to_owned();
         let key = (sid.clone(), input.clone());
         let recipe = Arc::new(UserEpilogue {
-            input_id: input.clone(), features: HarnessFeatures::ultra_saver(),
-            prefetch_mode: "off".into(), slices: vec![], agent: None,
+            input_id: input.clone(),
+            features: HarnessFeatures::ultra_saver(),
+            prefetch_mode: "off".into(),
+            slices: vec![],
+            agent: None,
         });
-        f.service.hot_user_turns.lock().unwrap().insert(key.clone(), TrackedUserTurn {
-            user: recipe.clone(), waiting_for: ACTOR_REPLY,
-        });
+        f.service
+            .hot_user_turns
+            .lock()
+            .unwrap()
+            .insert(key.clone(), TrackedUserTurn { user: recipe.clone(), waiting_for: ACTOR_REPLY });
         let guard = UserSupervisorGuard(&f.service, key);
         let live = vec![(sid.clone(), "synthetic-run".to_owned())];
         assert!(!f.service.hot_user_epilogue_unsettled(&live));

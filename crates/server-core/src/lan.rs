@@ -7,21 +7,38 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 /// 私网地址判定（10/8、172.16/12、192.168/16）/ RFC1918 predicate.
 pub fn is_private_lan_host(host: &str) -> bool {
-    host.parse::<Ipv4Addr>()
-        .map(|ip| ip.is_private() && !ip.is_loopback())
-        .unwrap_or(false)
+    host.parse::<Ipv4Addr>().map(|ip| ip.is_private() && !ip.is_loopback()).unwrap_or(false)
 }
 
 /// 网卡未就绪不影响回环入口，重试可随服务停止取消 / Retry unavailable interfaces without blocking loopback; cancellation follows shutdown.
-pub async fn bind_when_available(addr: SocketAddr, stop: &mut tokio::sync::watch::Receiver<bool>) -> Option<tokio::net::TcpListener> {
-    retry_bind(stop, std::time::Duration::from_secs(10), || tokio::net::TcpListener::bind(addr), || {
-        eprintln!("LAN pending / 等待网卡: {addr}; retry in 10s / 10 秒后重试");
-    }).await
+pub async fn bind_when_available(
+    addr: SocketAddr,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+) -> Option<tokio::net::TcpListener> {
+    retry_bind(
+        stop,
+        std::time::Duration::from_secs(10),
+        || tokio::net::TcpListener::bind(addr),
+        || {
+            eprintln!("LAN pending / 等待网卡: {addr}; retry in 10s / 10 秒后重试");
+        },
+    )
+    .await
 }
-async fn retry_bind<F, Fut>(stop: &mut tokio::sync::watch::Receiver<bool>, interval: std::time::Duration, mut bind: F, mut pending: impl FnMut()) -> Option<tokio::net::TcpListener>
-where F: FnMut() -> Fut, Fut: std::future::Future<Output = std::io::Result<tokio::net::TcpListener>> {
+async fn retry_bind<F, Fut>(
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+    interval: std::time::Duration,
+    mut bind: F,
+    mut pending: impl FnMut(),
+) -> Option<tokio::net::TcpListener>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<tokio::net::TcpListener>>,
+{
     loop {
-        if *stop.borrow() { return None; }
+        if *stop.borrow() {
+            return None;
+        }
         match bind().await {
             Ok(listener) => return Some(listener),
             Err(_) => pending(),
@@ -82,8 +99,8 @@ pub fn socket_for(ip: Ipv4Addr, port: u16) -> SocketAddr {
 #[cfg(windows)]
 fn platform_addresses() -> Vec<Ipv4Addr> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
-        GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+        IP_ADAPTER_ADDRESSES_LH,
     };
     use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_UNSPEC, SOCKADDR_IN};
 
@@ -149,14 +166,24 @@ mod tests {
     async fn unavailable_address_retries_then_binds_and_can_be_cancelled() {
         let (_stop, mut rx) = tokio::sync::watch::channel(false);
         let mut attempts = 0;
-        let listener = retry_bind(&mut rx, std::time::Duration::from_millis(1), || {
-            attempts += 1;
-            let first = attempts == 1;
-            async move {
-                if first { Err(std::io::Error::from(std::io::ErrorKind::AddrNotAvailable)) }
-                else { tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await }
-            }
-        }, || {}).await.unwrap();
+        let listener = retry_bind(
+            &mut rx,
+            std::time::Duration::from_millis(1),
+            || {
+                attempts += 1;
+                let first = attempts == 1;
+                async move {
+                    if first {
+                        Err(std::io::Error::from(std::io::ErrorKind::AddrNotAvailable))
+                    } else {
+                        tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await
+                    }
+                }
+            },
+            || {},
+        )
+        .await
+        .unwrap();
         assert_eq!(attempts, 2);
         assert!(listener.local_addr().unwrap().ip().is_loopback());
         let (stop, mut rx) = tokio::sync::watch::channel(false);

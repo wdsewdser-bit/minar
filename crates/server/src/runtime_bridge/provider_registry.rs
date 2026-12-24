@@ -1,19 +1,12 @@
 //! Provider registration, discovery, and catalog synchronization.
 
 use super::*;
-use harness_providers::{
-    fold_model_id, CapabilityTable, DynamicModelCapabilities,
-    ModelCapabilityOverride,
-};
+use harness_providers::{fold_model_id, CapabilityTable, DynamicModelCapabilities, ModelCapabilityOverride};
 
 pub(crate) fn session_agy_gateway_from_store(store: &Store, session_id: &str) -> bool {
     let session_enabled = store
         .read_with(|c| {
-            Ok(c.query_row(
-                "SELECT features_json FROM session WHERE id=?1",
-                [session_id],
-                |r| r.get::<_, String>(0),
-            )?)
+            Ok(c.query_row("SELECT features_json FROM session WHERE id=?1", [session_id], |r| r.get::<_, String>(0))?)
         })
         .ok()
         .and_then(|raw| serde_json::from_str::<HarnessFeatures>(&raw).ok())
@@ -50,7 +43,9 @@ impl ProviderRegistry {
                 static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
                 let n = NEXT.fetch_add(1, Ordering::Relaxed);
                 Arc::new(harness_providers::agy_accounts::AgyAccountSession::with_root(
-                    std::env::temp_dir().join(format!("harness-test-agy-accounts-{}-{n}", std::process::id())), None))
+                    std::env::temp_dir().join(format!("harness-test-agy-accounts-{}-{n}", std::process::id())),
+                    None,
+                ))
             },
             catalog,
             decision,
@@ -60,15 +55,11 @@ impl ProviderRegistry {
             run_live_states: Arc::new(Mutex::new(HashMap::new())),
             safety_window_switch: Arc::new(Mutex::new(std::collections::HashSet::new())),
             agy_bridge: Mutex::new(None),
-            agy_gateway_config: Mutex::new(
-                harness_providers::GeminiNativeConfig::agy_gateway_from_env(),
-            ),
+            agy_gateway_config: Mutex::new(harness_providers::GeminiNativeConfig::agy_gateway_from_env()),
             agy_gateway: Mutex::new(None),
             agy_gateway_sidecar: None,
             keeper_http: Mutex::new(None),
-            native_stream_tracker: Arc::new(
-                harness_providers::keeper_http::NativeStreamTracker::new(),
-            ),
+            native_stream_tracker: Arc::new(harness_providers::keeper_http::NativeStreamTracker::new()),
             claude_bridge: Mutex::new(None),
             claude_channel_write: Mutex::new(()),
             agy_mcp: Arc::new(crate::agy_mcp::AgyMcpServer::new()),
@@ -93,23 +84,15 @@ impl ProviderRegistry {
         self
     }
 
-    pub fn set_keeper_http(
-        &self,
-        client: Arc<dyn harness_providers::keeper_http::KeeperHttpClient>,
-    ) {
+    pub fn set_keeper_http(&self, client: Arc<dyn harness_providers::keeper_http::KeeperHttpClient>) {
         *self.keeper_http.lock().expect("keeper_http") = Some(client);
     }
 
-    pub fn keeper_http(
-        &self,
-    ) -> Option<Arc<dyn harness_providers::keeper_http::KeeperHttpClient>> {
+    pub fn keeper_http(&self) -> Option<Arc<dyn harness_providers::keeper_http::KeeperHttpClient>> {
         self.keeper_http.lock().expect("keeper_http").clone()
     }
 
-    pub fn set_keeper_agy_gateway(
-        &self,
-        client: Arc<dyn harness_providers::keeper_http::KeeperAgyGatewayClient>,
-    ) {
+    pub fn set_keeper_agy_gateway(&self, client: Arc<dyn harness_providers::keeper_http::KeeperAgyGatewayClient>) {
         if let Some(sidecar) = &self.agy_gateway_sidecar {
             sidecar.set_keeper_client(client);
         }
@@ -120,14 +103,8 @@ impl ProviderRegistry {
         self
     }
 
-    pub fn set_config_model_overrides(
-        &self,
-        overrides: BTreeMap<String, BTreeMap<String, ModelCapabilityOverride>>,
-    ) {
-        *self
-            .config_model_overrides
-            .lock()
-            .expect("config_model_overrides") = overrides;
+    pub fn set_config_model_overrides(&self, overrides: BTreeMap<String, BTreeMap<String, ModelCapabilityOverride>>) {
+        *self.config_model_overrides.lock().expect("config_model_overrides") = overrides;
     }
 
     pub fn set_agy_bridge(&self, bridge: Arc<AgyBridge>) {
@@ -145,8 +122,7 @@ impl ProviderRegistry {
     /// be read, never the quota of the default login instead.
     pub(crate) fn agy_usage(&self, refresh: bool) -> Option<harness_providers::agy_usage::UsageSnapshot> {
         let bridge = self.agy_bridge()?;
-        let dir = self.agy_accounts.current_account().ok()?
-            .map(|account| self.agy_accounts.account_dir(&account.slot));
+        let dir = self.agy_accounts.current_account().ok()?.map(|account| self.agy_accounts.account_dir(&account.slot));
         Some(if refresh { bridge.refresh_usage_for(dir.as_deref()) } else { bridge.cached_usage_for(dir.as_deref()) })
     }
 
@@ -156,10 +132,7 @@ impl ProviderRegistry {
     }
 
     pub fn set_agy_gateway_url(&self, base_url: impl Into<String>) {
-        self.agy_gateway_config
-            .lock()
-            .expect("agy_gateway_config")
-            .base_url = base_url.into();
+        self.agy_gateway_config.lock().expect("agy_gateway_config").base_url = base_url.into();
         *self.agy_gateway.lock().expect("agy_gateway") = None;
     }
 
@@ -167,19 +140,14 @@ impl ProviderRegistry {
         if let Some(existing) = self.agy_gateway.lock().expect("agy_gateway").clone() {
             return existing;
         }
-        let cfg = self
-            .agy_gateway_config
-            .lock()
-            .expect("agy_gateway_config")
-            .clone();
-        let mut provider = harness_providers::GeminiNativeProvider::new(cfg)
-            .with_agy_accounts(Arc::clone(&self.agy_accounts));
+        let cfg = self.agy_gateway_config.lock().expect("agy_gateway_config").clone();
+        let mut provider =
+            harness_providers::GeminiNativeProvider::new(cfg).with_agy_accounts(Arc::clone(&self.agy_accounts));
         if let Some(sidecar) = &self.agy_gateway_sidecar {
             provider = provider.with_agy_gateway_sidecar(Arc::clone(sidecar));
         }
         if let Some(store) = self.store() {
-            provider = provider
-                .with_image_resolver(Arc::new(crate::image_resolver::StoreImageResolver(store)));
+            provider = provider.with_image_resolver(Arc::new(crate::image_resolver::StoreImageResolver(store)));
         }
         let arc = Arc::new(provider);
         let mut slot = self.agy_gateway.lock().expect("agy_gateway");
@@ -218,7 +186,8 @@ impl ProviderRegistry {
 
     pub fn claude_channel_set(&self, device: &Device, params: Value) -> Result<Value> {
         device.require(harness_types::DeviceScope::Manage)?;
-        let channel: harness_providers::ClaudeChannel = serde_json::from_value(params["channel"].clone()).map_err(|_| Error::invalid())?;
+        let channel: harness_providers::ClaudeChannel =
+            serde_json::from_value(params["channel"].clone()).map_err(|_| Error::invalid())?;
         let _write = self.claude_channel_write.lock().expect("Claude channel settings");
         let bridge = self.claude_bridge().ok_or_else(|| Error::rpc(-32007, "CAPABILITY_UNSUPPORTED"))?;
         let raw = serde_json::to_string(&channel)?;
@@ -239,23 +208,22 @@ impl ProviderRegistry {
     pub fn set_store(&self, store: Store) {
         let _channel_write = self.claude_channel_write.lock().expect("Claude channel settings");
         if let Some(bridge) = self.claude_bridge() {
-            let channel = store.read_with(|c| {
-                let raw = c.query_row("SELECT value_json FROM meta WHERE key='claude_channel'", [], |r| r.get::<_, String>(0));
-                Ok(raw.ok().and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default())
-            }).unwrap_or_default();
+            let channel = store
+                .read_with(|c| {
+                    let raw = c.query_row("SELECT value_json FROM meta WHERE key='claude_channel'", [], |r| {
+                        r.get::<_, String>(0)
+                    });
+                    Ok(raw.ok().and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default())
+                })
+                .unwrap_or_default();
             bridge.set_channel(channel);
         }
         let states = store
             .read_with(|c| {
-                let raw = c.query_row(
-                    "SELECT value_json FROM meta WHERE key='decision_key_state'",
-                    [],
-                    |r| r.get::<_, String>(0),
-                );
-                Ok(raw
-                    .ok()
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or_default())
+                let raw = c.query_row("SELECT value_json FROM meta WHERE key='decision_key_state'", [], |r| {
+                    r.get::<_, String>(0)
+                });
+                Ok(raw.ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default())
             })
             .unwrap_or_default();
         let state_store = store.clone();
@@ -265,25 +233,17 @@ impl ProviderRegistry {
         }));
         let keeper = store
             .read_with(|c| {
-                Ok(c.query_row(
-                    "SELECT value_json FROM meta WHERE key='cache_keepalive_settings'",
-                    [],
-                    |r| r.get::<_, String>(0),
-                )
+                Ok(c.query_row("SELECT value_json FROM meta WHERE key='cache_keepalive_settings'", [], |r| {
+                    r.get::<_, String>(0)
+                })
                 .ok())
             })
             .ok()
             .flatten()
-            .and_then(|s| {
-                serde_json::from_str::<harness_runtime::cache_keepalive::Settings>(&s).ok()
-            })
+            .and_then(|s| serde_json::from_str::<harness_runtime::cache_keepalive::Settings>(&s).ok())
             .filter(|s| s.valid())
             .unwrap_or_default();
-        *self
-            .cache_keepalive
-            .settings
-            .lock()
-            .expect("cache settings") = keeper;
+        *self.cache_keepalive.settings.lock().expect("cache settings") = keeper;
         let _write = self.mcp_settings_write.lock().expect("MCP settings write");
         let mcp_cfg = crate::mcp_settings::load_mcp_config_from_store(&store);
         *self.store.lock().expect("registry_store") = Some(store);
@@ -337,8 +297,7 @@ impl ProviderRegistry {
         if self.provider_deleted(id) {
             return None;
         }
-        self.providers.lock().expect("providers").get(id)
-            .map(|p| (p.entry.clone(), Arc::clone(&p.keeper)))
+        self.providers.lock().expect("providers").get(id).map(|p| (p.entry.clone(), Arc::clone(&p.keeper)))
     }
 
     pub fn get_provider(&self, id: &str) -> Option<ProviderEntry> {
@@ -395,8 +354,7 @@ impl ProviderRegistry {
                 if let Some(vis) = val.get("supports_vision").and_then(Value::as_bool) {
                     entry.supports_vision = Some(vis);
                 } else if let Some(mods) = val.get("input_modalities").and_then(Value::as_array) {
-                    entry.supports_vision =
-                        Some(mods.iter().any(|m| m.as_str() == Some("image")));
+                    entry.supports_vision = Some(mods.iter().any(|m| m.as_str() == Some("image")));
                 }
                 if let Some(name) = val.get("display_name").and_then(Value::as_str) {
                     if !name.trim().is_empty() {
@@ -406,11 +364,7 @@ impl ProviderRegistry {
                 if let Some(cw) = val.get("context_window").and_then(Value::as_u64).filter(|&n| n > 0) {
                     entry.context_window = Some(cw);
                 }
-                if let Some(mot) = val
-                    .get("max_output_tokens")
-                    .and_then(Value::as_u64)
-                    .filter(|&n| n > 0)
-                {
+                if let Some(mot) = val.get("max_output_tokens").and_then(Value::as_u64).filter(|&n| n > 0) {
                     entry.max_output_tokens = Some(mot);
                 }
                 if let Some(dt) = val
@@ -425,18 +379,15 @@ impl ProviderRegistry {
         out
     }
 
-    pub(crate) fn meta_model_overrides(
-        &self,
-    ) -> BTreeMap<String, BTreeMap<String, ModelCapabilityOverride>> {
+    pub(crate) fn meta_model_overrides(&self) -> BTreeMap<String, BTreeMap<String, ModelCapabilityOverride>> {
         let mut out: BTreeMap<String, BTreeMap<String, ModelCapabilityOverride>> = BTreeMap::new();
         let Some(store) = self.store() else {
             return out;
         };
         let rows: Vec<(String, String)> = store
             .read_with(|c| {
-                let mut q = c.prepare(
-                    "SELECT key, value_json FROM meta WHERE key LIKE 'model_capability_override:%'",
-                )?;
+                let mut q =
+                    c.prepare("SELECT key, value_json FROM meta WHERE key LIKE 'model_capability_override:%'")?;
                 let mut rows = q.query([])?;
                 let mut vec = Vec::new();
                 while let Some(r) = rows.next()? {
@@ -453,9 +404,7 @@ impl ProviderRegistry {
                 continue;
             };
             if let Ok(patch) = serde_json::from_str::<ModelCapabilityOverride>(&value_json) {
-                out.entry(provider.to_owned())
-                    .or_default()
-                    .insert(model.to_owned(), patch);
+                out.entry(provider.to_owned()).or_default().insert(model.to_owned(), patch);
             }
         }
         out
@@ -466,22 +415,16 @@ impl ProviderRegistry {
         let mut table = CapabilityTable::default();
         table.set_default_max_output_tokens(self.global_default_max_output_tokens());
         let entries = self.list_entries();
-        let keepalive_providers = self
-            .cache_keepalive
-            .settings
-            .lock()
-            .expect("cache settings")
-            .providers
-            .clone();
+        let keepalive_providers = self.cache_keepalive.settings.lock().expect("cache settings").providers.clone();
 
         for entry in &entries {
             let mut dyn_caps = self.dynamic_provider_capabilities(&entry.id);
-            let runtime_models =
-                self.runtime_model_ids(&entry.id, &entry.kind, &entry.models, &entry.models);
+            let runtime_models = self.runtime_model_ids(&entry.id, &entry.kind, &entry.models, &entry.models);
             let mut all_raw: BTreeSet<String> = runtime_models.into_iter().collect();
             if let Some(state) = self.catalog.state_of(&entry.id) {
-                all_raw.extend(state["models"].as_array().into_iter().flatten()
-                    .filter_map(Value::as_str).map(str::to_owned));
+                all_raw.extend(
+                    state["models"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned),
+                );
             }
 
             if let Some(provider) = entry.provider.as_ref() {
@@ -500,13 +443,7 @@ impl ProviderRegistry {
             }
             let raw_vec: Vec<String> = all_raw.into_iter().collect();
             let ttl_override = keepalive_providers.get(&entry.id).copied().filter(|&ttl| ttl > 0);
-            table.register_or_fold_provider_models(
-                &entry.id,
-                &entry.kind,
-                &raw_vec,
-                &dyn_caps,
-                ttl_override,
-            );
+            table.register_or_fold_provider_models(&entry.id, &entry.kind, &raw_vec, &dyn_caps, ttl_override);
         }
 
         table
@@ -522,12 +459,17 @@ impl ProviderRegistry {
         // Legacy decision prices are user settings too. Ignore generated builtin
         // values so that they don't mask newer dynamic metadata.
         for (key, price) in self.decision.stored_config().prefetch_prices {
-            if builtin_prices.get(&key) == Some(&price) { continue; }
+            if builtin_prices.get(&key) == Some(&price) {
+                continue;
+            }
             if let Some((provider, model)) = key.split_once('/') {
                 let kind = entries.iter().find(|e| e.id == provider).map_or("", |e| e.kind.as_str());
-                table.apply_override(provider, kind, model, &ModelCapabilityOverride {
-                    prices: Some(price), ..Default::default()
-                });
+                table.apply_override(
+                    provider,
+                    kind,
+                    model,
+                    &ModelCapabilityOverride { prices: Some(price), ..Default::default() },
+                );
             }
         }
 
@@ -537,29 +479,26 @@ impl ProviderRegistry {
             // Base rows first, then explicit wire IDs so variant-specific config wins.
             for wire in [false, true] {
                 for (model, &window) in windows {
-                    if (fold_model_id(model) != model) != wire || window == 0 { continue; }
+                    if (fold_model_id(model) != model) != wire || window == 0 {
+                        continue;
+                    }
                     if wire {
                         table.apply_wire_context_window("agy", model, window);
                     } else {
-                        table.apply_override("agy", "agy", model, &ModelCapabilityOverride {
-                            context_window: Some(window), ..Default::default()
-                        });
+                        table.apply_override(
+                            "agy",
+                            "agy",
+                            model,
+                            &ModelCapabilityOverride { context_window: Some(window), ..Default::default() },
+                        );
                     }
                 }
             }
         }
 
-        let cfg_overrides = self
-            .config_model_overrides
-            .lock()
-            .expect("config_model_overrides")
-            .clone();
+        let cfg_overrides = self.config_model_overrides.lock().expect("config_model_overrides").clone();
         for (provider_id, models) in cfg_overrides {
-            let kind = entries
-                .iter()
-                .find(|e| e.id == provider_id)
-                .map(|e| e.kind.as_str())
-                .unwrap_or("");
+            let kind = entries.iter().find(|e| e.id == provider_id).map(|e| e.kind.as_str()).unwrap_or("");
             for (model_id, patch) in models {
                 table.apply_override(&provider_id, kind, &model_id, &patch);
             }
@@ -568,11 +507,7 @@ impl ProviderRegistry {
         // Layer 3b: Meta table overrides (highest priority)
         let meta_overrides = self.meta_model_overrides();
         for (provider_id, models) in meta_overrides {
-            let kind = entries
-                .iter()
-                .find(|e| e.id == provider_id)
-                .map(|e| e.kind.as_str())
-                .unwrap_or("");
+            let kind = entries.iter().find(|e| e.id == provider_id).map(|e| e.kind.as_str()).unwrap_or("");
             for (model_id, patch) in models {
                 table.apply_override(&provider_id, kind, &model_id, &patch);
             }
@@ -588,8 +523,7 @@ impl ProviderRegistry {
         model_id: &str,
         thinking: ThinkingLevel,
     ) -> String {
-        self.capability_table()
-            .expand_model(provider_id, provider_kind, model_id, thinking)
+        self.capability_table().expand_model(provider_id, provider_kind, model_id, thinking)
     }
 
     pub(crate) fn all_available_models(&self) -> Vec<ModelPoolItem> {
@@ -601,12 +535,12 @@ impl ProviderRegistry {
         for entry in self.list_entries() {
             let mut raw = self.runtime_model_ids(&entry.id, &entry.kind, &entry.models, &entry.models);
             if let Some(state) = self.catalog.state_of(&entry.id) {
-                raw.extend(state["models"].as_array().into_iter().flatten()
-                    .filter_map(Value::as_str).map(str::to_owned));
+                raw.extend(
+                    state["models"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned),
+                );
             }
-            let caps: BTreeMap<_, _> = raw.iter()
-                .filter_map(|m| table.get(&entry.id, m).map(|cap| (&cap.model_id, cap)))
-                .collect();
+            let caps: BTreeMap<_, _> =
+                raw.iter().filter_map(|m| table.get(&entry.id, m).map(|cap| (&cap.model_id, cap))).collect();
             items.extend(caps.into_values().map(|cap| ModelPoolItem {
                 provider_id: cap.provider_id.clone(),
                 model_id: cap.model_id.clone(),
@@ -622,21 +556,15 @@ impl ProviderRegistry {
 
     pub(crate) fn model_pool_item_json(&self, item: &ModelPoolItem, table: &CapabilityTable) -> Value {
         let mut v = serde_json::to_value(item).unwrap_or(Value::Null);
-        let kind = self
-            .get_provider(item.provider_id.as_str())
-            .map(|e| e.kind)
-            .unwrap_or_default();
+        let kind = self.get_provider(item.provider_id.as_str()).map(|e| e.kind).unwrap_or_default();
         if let Some(cap) = table.resolve(item.provider_id.as_str(), &kind, &item.model_id) {
             v["display_name"] = json!(cap.display_name);
             v["supported_thinking_levels"] = json!(cap.supported_thinking_levels);
             v["default_cache_ttl_secs"] = json!(cap.default_cache_ttl_secs());
             v["source"] = json!(cap.source);
             // 输出上限：按模型覆盖 > 已知能力 > 全局默认 / Output cap: per-model override > known capability > global default.
-            let ovr = self.model_max_output_override_for_canonical(
-                item.provider_id.as_str(),
-                &item.model_id,
-                &cap.model_id,
-            );
+            let ovr =
+                self.model_max_output_override_for_canonical(item.provider_id.as_str(), &item.model_id, &cap.model_id);
             v["max_output_tokens"] = json!(cap.max_output_tokens);
             if let Some(ovr) = ovr {
                 v["max_output_override"] = json!(ovr);
@@ -668,14 +596,10 @@ impl ProviderRegistry {
     }
 
     pub fn take_message_id(&self, run_id: &str) -> Option<(String, bool, String)> {
-        self.run_live_states
-            .lock()
-            .expect("run_live")
-            .remove(run_id)
-            .map(|st| {
-                let g = st.lock().expect("live_state");
-                (g.message_id.clone(), g.run_started_emitted, g.text.clone())
-            })
+        self.run_live_states.lock().expect("run_live").remove(run_id).map(|st| {
+            let g = st.lock().expect("live_state");
+            (g.message_id.clone(), g.run_started_emitted, g.text.clone())
+        })
     }
 }
 
@@ -686,11 +610,7 @@ impl RuntimeService {
             let pid = item["provider_id"].as_str().unwrap_or("").to_owned();
             let kind = item["kind"].as_str().unwrap_or("").to_owned();
             item["provider_class"] = json!(crate::usage::provider_class(&kind));
-            let mut tc = item
-                .get("thinking_capabilities")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
+            let mut tc = item.get("thinking_capabilities").and_then(Value::as_object).cloned().unwrap_or_default();
             let mut resolved = serde_json::Map::new();
             let mut folded = BTreeSet::new();
             for m in item["models"].as_array().into_iter().flatten().filter_map(Value::as_str) {
@@ -736,10 +656,7 @@ impl RuntimeService {
             }
         };
 
-        if !self.registry.catalog_list()["items"]
-            .as_array()
-            .is_none_or(|v| v.is_empty())
-        {
+        if !self.registry.catalog_list()["items"].as_array().is_none_or(|v| v.is_empty()) {
             let mut v = self.registry.catalog_list();
             for p in v["items"].as_array_mut().into_iter().flatten() {
                 enrich(p);
@@ -779,10 +696,7 @@ impl RuntimeService {
             let Ok(snap) = handle.snapshot().await else { continue };
             let mut cfg = self.load_tier_config(&sid, snap.baseline.tier, Some(&ws))?;
             self.keep_selected_model(&self.session_selector(&sid, snap.baseline.tier, None)?, &mut cfg.enabled_pool);
-            handle
-                .refresh_tier_bindings(cfg.tier_bindings, cfg.enabled_pool)
-                .await
-                .map_err(|_| Error::internal())?;
+            handle.refresh_tier_bindings(cfg.tier_bindings, cfg.enabled_pool).await.map_err(|_| Error::internal())?;
         }
         Ok(())
     }
@@ -793,10 +707,7 @@ impl RuntimeService {
     }
     pub async fn provider_check(&self, device: &Device, params: Value) -> Result<Value> {
         device.require(harness_types::DeviceScope::Manage)?;
-        let result = self
-            .registry
-            .recheck_provider(params["provider_id"].as_str().ok_or_else(Error::invalid)?)
-            .await?;
+        let result = self.registry.recheck_provider(params["provider_id"].as_str().ok_or_else(Error::invalid)?).await?;
         self.refresh_catalog_sessions().await?;
         Ok(result)
     }
@@ -811,15 +722,11 @@ impl RuntimeService {
             .filter(|m| !self.registry.provider_deleted(m.provider_id.as_str()))
             .filter(|m| {
                 params["include_disabled"].as_bool() == Some(true)
-                    || self
-                        .registry
-                        .model_enabled(m.provider_id.as_str(), &m.model_id)
+                    || self.registry.model_enabled(m.provider_id.as_str(), &m.model_id)
             })
             .filter(|m| filter_provider.is_none_or(|p| m.provider_id.as_str() == p))
             .map(|m| {
-                let enabled = self
-                    .registry
-                    .model_enabled(m.provider_id.as_str(), &m.model_id);
+                let enabled = self.registry.model_enabled(m.provider_id.as_str(), &m.model_id);
                 let mut v = self.registry.model_pool_item_json(&m, &table);
                 v["enabled"] = json!(enabled);
                 v

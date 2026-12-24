@@ -3,7 +3,10 @@
 // A store-backed shell can leave descendants running after its own normal exit.
 #[test]
 fn redirected_background_outlives_the_shell() {
-    use std::{fs, thread, time::{Duration, Instant}};
+    use std::{
+        fs, thread,
+        time::{Duration, Instant},
+    };
     let root = tempfile::tempdir().unwrap();
     let store = harness_store::Store::open(harness_store::StoreConfig::new(root.path().join("data"))).unwrap();
     let mut gateway = harness_tools::ToolGateway::new(root.path(), store, harness_types::HarnessFeatures::default());
@@ -22,11 +25,24 @@ fn redirected_background_outlives_the_shell() {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use harness_tools::{BackgroundOnSessionEnd, BackgroundOwner, CancelToken, ProcessTreeRunConfig, ProcessTreeStatus};
-    use std::{fs, path::Path, process::Command, thread, time::{Duration, Instant}};
+    use harness_tools::{
+        BackgroundOnSessionEnd, BackgroundOwner, CancelToken, ProcessTreeRunConfig, ProcessTreeStatus,
+    };
+    use std::{
+        fs,
+        path::Path,
+        process::Command,
+        thread,
+        time::{Duration, Instant},
+    };
 
     fn owner(root: &Path) -> BackgroundOwner {
-        BackgroundOwner { root: root.to_owned(), session: "test-session".into(), policy: BackgroundOnSessionEnd::Stop, breakaway: false }
+        BackgroundOwner {
+            root: root.to_owned(),
+            session: "test-session".into(),
+            policy: BackgroundOnSessionEnd::Stop,
+            breakaway: false,
+        }
     }
 
     fn shell(root: &Path, script: &str) -> Command {
@@ -52,8 +68,11 @@ mod linux {
         let dir = tempfile::tempdir().unwrap();
         let outcome = harness_tools::run_command_in_job(
             shell(dir.path(), "sleep 15 </dev/null >/dev/null 2>&1 & echo $! > pid"),
-            ProcessTreeRunConfig::default(), &CancelToken::new(), None,
-        ).unwrap();
+            ProcessTreeRunConfig::default(),
+            &CancelToken::new(),
+            None,
+        )
+        .unwrap();
         assert_eq!(outcome.status, ProcessTreeStatus::Completed);
         assert_stopped(read_pid(dir.path()));
     }
@@ -65,8 +84,10 @@ mod linux {
         let outcome = harness_tools::run_command_in_job(
             shell(dir.path(), "sleep 15 & echo $! > pid; echo ready"),
             ProcessTreeRunConfig { background: Some(owner.clone()), ..Default::default() },
-            &CancelToken::new(), None,
-        ).unwrap();
+            &CancelToken::new(),
+            None,
+        )
+        .unwrap();
         let pid = read_pid(dir.path());
         let was_alive = harness_tools::is_process_alive(pid);
         owner.close().unwrap();
@@ -97,12 +118,20 @@ mod linux {
                 shell(dir.path(), "sleep 15 </dev/null >/dev/null 2>&1 & echo $! > pid; wait"),
                 ProcessTreeRunConfig {
                     timeout: Duration::from_secs(if cancel_explicitly { 3 } else { 1 }),
-                    background: Some(owner(dir.path())), ..Default::default()
+                    background: Some(owner(dir.path())),
+                    ..Default::default()
                 },
-                &cancel, None,
-            ).unwrap();
-            if let Some(worker) = worker { worker.join().unwrap(); }
-            assert_eq!(outcome.status, if cancel_explicitly { ProcessTreeStatus::Cancelled } else { ProcessTreeStatus::TimedOut });
+                &cancel,
+                None,
+            )
+            .unwrap();
+            if let Some(worker) = worker {
+                worker.join().unwrap();
+            }
+            assert_eq!(
+                outcome.status,
+                if cancel_explicitly { ProcessTreeStatus::Cancelled } else { ProcessTreeStatus::TimedOut }
+            );
             assert_stopped(read_pid(dir.path()));
             assert!(!dir.path().join("background-jobs").exists());
         }

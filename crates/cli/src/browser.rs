@@ -24,7 +24,12 @@ pub fn launcher(url: &str) -> (&'static str, Vec<String>) {
 pub fn open_local(port: u16, token: &str) -> io::Result<()> {
     let url = local_url(port, token)?;
     let (program, args) = launcher(&url);
-    harness_process::command(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    harness_process::command(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
     Ok(())
 }
 #[cfg(test)]

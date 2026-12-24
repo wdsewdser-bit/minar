@@ -2,13 +2,13 @@
 //! Bounded readonly slice prefetch; never mutates the main router (SPEC 4.2).
 
 use crate::{clock_util, ResolvedModelTarget, TierRouter};
-use harness_types::{Clock, SystemClock};
 use harness_tools::files::{read_file, resolve_workspace_path, ReadOptions};
 use harness_types::{
     events::{PrefetchAction, PrefetchSliceRef},
-    BlobRef, Block, HarnessFeatures, InputId, ModelSelector, OverrideDuration, PersistentEvent,
-    PrefetchedSlice, RequestCapabilities, ThinkingLevel, Tier, TokenUsage,
+    BlobRef, Block, HarnessFeatures, InputId, ModelSelector, OverrideDuration, PersistentEvent, PrefetchedSlice,
+    RequestCapabilities, ThinkingLevel, Tier, TokenUsage,
 };
+use harness_types::{Clock, SystemClock};
 use serde::{Deserialize, Serialize};
 use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
 
@@ -85,9 +85,13 @@ pub struct PrefetchAgentMeta {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PrefetchDecision {
-    Skipped { reason: String },
+    Skipped {
+        reason: String,
+    },
     Pass,
-    Prefetch { slices: Vec<SliceCoordinate> },
+    Prefetch {
+        slices: Vec<SliceCoordinate>,
+    },
     LocalNote {
         slices: Vec<SliceCoordinate>,
         // Observed by the local path resolver, never accepted from model output.
@@ -102,10 +106,14 @@ pub enum PrefetchDecision {
 pub trait PrefetchModel: Send + Sync + 'static {
     fn decide(&self, prompt: PrefetchPrompt) -> PrefetchFuture<Result<PrefetchDecision, String>>;
     /// CLI startup shares the bounded total budget; in-process classifiers retain the fast path.
-    fn decision_budget(&self, _target: &ResolvedModelTarget) -> Duration { FAST_PASS_BUDGET }
+    fn decision_budget(&self, _target: &ResolvedModelTarget) -> Duration {
+        FAST_PASS_BUDGET
+    }
     /// 总时间上限：local/low 模式为 10 秒，agent 模式使用配置的子代理上限（默认 30 秒）加余量。
     /// Total prefetch budget: 10s for local/low, configurable subagent timeout + slack for agent mode.
-    fn total_budget(&self) -> Duration { HARD_TIMEOUT }
+    fn total_budget(&self) -> Duration {
+        HARD_TIMEOUT
+    }
     /// 明确要求预取后才生成坐标；默认兼容已在判定中提供坐标的模型。
     /// Generate coordinates only after opting in; default supports coordinates supplied with the decision.
     fn generate_slices(
@@ -150,14 +158,10 @@ impl PrefetchOutcome {
     /// 只追加本轮增量，不重写历史。/ Append this turn's delta without rewriting history.
     pub fn append_to(&self, blocks: &mut Vec<Block>) {
         if !self.slices.is_empty() {
-            blocks.push(Block::PrefetchedContext {
-                slices: self.slices.clone(),
-            });
+            blocks.push(Block::PrefetchedContext { slices: self.slices.clone() });
         }
         if let Some(text) = &self.vision_text {
-            blocks.push(Block::Text {
-                text: format!("<screenshot_context>\n{text}\n</screenshot_context>"),
-            });
+            blocks.push(Block::Text { text: format!("<screenshot_context>\n{text}\n</screenshot_context>") });
         }
     }
 }
@@ -174,12 +178,7 @@ impl SmartSlicePrefetcher {
         self.clock = clock;
         self
     }
-    pub async fn run(
-        &self,
-        features: &HarnessFeatures,
-        router: &TierRouter,
-        input: PrefetchInput,
-    ) -> PrefetchOutcome {
+    pub async fn run(&self, features: &HarnessFeatures, router: &TierRouter, input: PrefetchInput) -> PrefetchOutcome {
         let start = clock_util::now(self.clock.as_ref());
         if !features.enable_prefetch || input.skip_prefetch {
             return self.complete(
@@ -226,11 +225,7 @@ impl SmartSlicePrefetcher {
                 .iter()
                 .take(64)
                 .filter_map(|f| {
-                    let cost = f
-                        .path
-                        .len()
-                        .saturating_add(f.current_blob_hash.len())
-                        .saturating_add(32);
+                    let cost = f.path.len().saturating_add(f.current_blob_hash.len()).saturating_add(32);
                     if f.path.len() > 512 || f.current_blob_hash.len() != 64 || cost > hot_budget {
                         return None;
                     }
@@ -270,9 +265,7 @@ impl SmartSlicePrefetcher {
             .await
             {
                 Ok(decision) => decision,
-                Err(_) => {
-                    return Err("prefetch decision deadline exceeded; continuing turn".into())
-                }
+                Err(_) => return Err("prefetch decision deadline exceeded; continuing turn".into()),
             };
             let mut diagnostics = vec![];
             let mut agent_result: Option<PrefetchAgentResult> = None;
@@ -288,7 +281,7 @@ impl SmartSlicePrefetcher {
                 Ok(PrefetchDecision::LocalNote { slices, explicit_files }) => {
                     local_note = Some(explicit_files);
                     slices
-                },
+                }
                 Ok(PrefetchDecision::AgentNote(res)) => {
                     agent_result = Some(res);
                     vec![]
@@ -299,11 +292,7 @@ impl SmartSlicePrefetcher {
             if !input.main_supports_vision && !input.screenshots.is_empty() {
                 match route(router, Tier::Med, None) {
                     Ok(t) if self.model.supports_vision(&t) => {
-                        match self
-                            .model
-                            .extract_vision(t, input.screenshots.iter().take(4).cloned().collect())
-                            .await
-                        {
+                        match self.model.extract_vision(t, input.screenshots.iter().take(4).cloned().collect()).await {
                             Ok(s) => {
                                 let mut budget = MAX_CONTEXT_BYTES;
                                 vision = Some(bounded(&s, &mut budget));
@@ -311,8 +300,7 @@ impl SmartSlicePrefetcher {
                             Err(_) => diagnostics.push("med vision extraction failed".into()),
                         }
                     }
-                    _ => diagnostics
-                        .push("no vision-capable med binding; screenshots not extracted".into()),
+                    _ => diagnostics.push("no vision-capable med binding; screenshots not extracted".into()),
                 }
             }
             if let Some(agent) = agent_result {
@@ -329,9 +317,10 @@ impl SmartSlicePrefetcher {
                 let notes = if outcome_slices.is_empty() {
                     Vec::new()
                 } else {
-                    vec![("harness_runtime".to_owned(), windows::format_note(
-                        &agent.conclusion, agent.timed_out, &outcome_slices, invalid_citation,
-                    ))]
+                    vec![(
+                        "harness_runtime".to_owned(),
+                        windows::format_note(&agent.conclusion, agent.timed_out, &outcome_slices, invalid_citation),
+                    )]
                 };
                 let meta = PrefetchAgentMeta {
                     duration_ms: agent.duration_ms,
@@ -345,17 +334,19 @@ impl SmartSlicePrefetcher {
                 return Ok((vec![], vec![], vec![], None, vision, diagnostics));
             }
             let root = input.workspace_root;
-            let hot = local_note.as_ref().into_iter().flatten().cloned()
-                .chain(input.hot_files).collect();
-            let (slices, rejected) =
-                tokio::task::spawn_blocking(move || materialize(root, hot, coords))
-                    .await
-                    .map_err(|_| "source reader failed".to_owned())?;
+            let hot = local_note.as_ref().into_iter().flatten().cloned().chain(input.hot_files).collect();
+            let (slices, rejected) = tokio::task::spawn_blocking(move || materialize(root, hot, coords))
+                .await
+                .map_err(|_| "source reader failed".to_owned())?;
             diagnostics.extend(rejected);
             let outcome_slices = slices.clone();
             if local_note.is_some() {
-                let notes=if slices.is_empty(){vec![]}else{vec![("harness_runtime".into(),windows::format_local_note(&slices))]};
-                return Ok((vec![],outcome_slices,notes,None,vision,diagnostics));
+                let notes = if slices.is_empty() {
+                    vec![]
+                } else {
+                    vec![("harness_runtime".into(), windows::format_local_note(&slices))]
+                };
+                return Ok((vec![], outcome_slices, notes, None, vision, diagnostics));
             }
             Ok::<_, String>((slices, outcome_slices, vec![], None, vision, diagnostics))
         };
@@ -427,31 +418,13 @@ impl SmartSlicePrefetcher {
             model_id,
         };
         self.events.emit(event.clone());
-        PrefetchOutcome {
-            action,
-            slices,
-            outcome_slices,
-            harness_notes,
-            agent_meta,
-            vision_text,
-            diagnostics,
-            event,
-        }
+        PrefetchOutcome { action, slices, outcome_slices, harness_notes, agent_meta, vision_text, diagnostics, event }
     }
 }
-fn route(
-    router: &TierRouter,
-    tier: Tier,
-    thinking: Option<ThinkingLevel>,
-) -> Result<ResolvedModelTarget, String> {
+fn route(router: &TierRouter, tier: Tier, thinking: Option<ThinkingLevel>) -> Result<ResolvedModelTarget, String> {
     router
         .preview_override(
-            &ModelSelector {
-                tier: Some(tier),
-                explicit_model: None,
-                thinking,
-                duration: OverrideDuration::Once,
-            },
+            &ModelSelector { tier: Some(tier), explicit_model: None, thinking, duration: OverrideDuration::Once },
             &RequestCapabilities::native_api(300),
             0,
         )
@@ -466,11 +439,7 @@ fn bounded(s: &str, remaining: &mut usize) -> String {
     *remaining -= n;
     s[..n].to_owned()
 }
-fn materialize(
-    root: PathBuf,
-    hot: Vec<HotFile>,
-    coords: Vec<SliceCoordinate>,
-) -> (Vec<PrefetchedSlice>, Vec<String>) {
+fn materialize(root: PathBuf, hot: Vec<HotFile>, coords: Vec<SliceCoordinate>) -> (Vec<PrefetchedSlice>, Vec<String>) {
     let mut slices = vec![];
     let mut diagnostics = vec![];
     let mut output_bytes = MAX_OUTPUT_BYTES;
@@ -482,24 +451,16 @@ fn materialize(
             // 只接受工作集中的已知修订，且复用 W04 路径约束。
             // Accept only known workset revisions and reuse W04 confinement.
             let wp = resolve_workspace_path(&root, &c.path).ok()?;
-            let expected = hot.iter().find(|h| {
-                resolve_workspace_path(&root, &h.path)
-                    .ok()
-                    .is_some_and(|p| p.key == wp.key)
-            })?;
+            let expected =
+                hot.iter().find(|h| resolve_workspace_path(&root, &h.path).ok().is_some_and(|p| p.key == wp.key))?;
             if std::fs::metadata(&wp.abs).ok()?.len() > MAX_FILE_BYTES {
                 return None;
             }
-            let end =
-                (c.end_line as usize).min((c.start_line as usize).saturating_add(MAX_LINES - 1));
+            let end = (c.end_line as usize).min((c.start_line as usize).saturating_add(MAX_LINES - 1));
             let read = read_file(
                 &root,
                 &c.path,
-                ReadOptions {
-                    start: Some(c.start_line as usize),
-                    end: Some(end),
-                    outline_only: false,
-                },
+                ReadOptions { start: Some(c.start_line as usize), end: Some(end), outline_only: false },
             )
             .ok()?;
             if read.blake3 != expected.current_blob_hash
@@ -521,8 +482,7 @@ fn materialize(
         })();
         match result {
             Some(s) => slices.push(s),
-            None => diagnostics
-                .push("slice rejected: invalid coordinates, path, revision or budget".into()),
+            None => diagnostics.push("slice rejected: invalid coordinates, path, revision or budget".into()),
         }
     }
     (slices, diagnostics)

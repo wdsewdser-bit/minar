@@ -36,8 +36,11 @@ fn run() -> Result<(), &'static str> {
         } else if arg == "--captured-packets" && captures.is_none() {
             captures = Some(PathBuf::from(args.next().ok_or("missing captured packets argument")?));
         } else if arg == "--effective-window" {
-            effective_window = args.next().and_then(|v| v.to_str()?.parse().ok())
-                .filter(|v| *v > 0).ok_or("invalid effective window")?;
+            effective_window = args
+                .next()
+                .and_then(|v| v.to_str()?.parse().ok())
+                .filter(|v| *v > 0)
+                .ok_or("invalid effective window")?;
         } else if arg == "--worker" && !worker {
             worker = true;
         } else {
@@ -58,16 +61,23 @@ fn run() -> Result<(), &'static str> {
     if !offline_handoff_replay::compatible_wire_template() {
         return Err("this build changed the Claude window prompt format; update the replay adapter");
     }
-    let rows = scan(&db, &key, effective_window)
-        .map_err(|_| "could not open or scan the checkpointed Minar database")?;
+    let rows =
+        scan(&db, &key, effective_window).map_err(|_| "could not open or scan the checkpointed Minar database")?;
     if worker {
         return serde_json::to_writer(io::stdout().lock(), &rows).map_err(|_| "replay worker write failed");
     }
     let other = if let Some(binary) = candidate {
-        let mut child = Command::new(binary).arg("--worker").arg("--db").arg(&db)
-            .arg("--effective-window").arg(effective_window.to_string())
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
-            .spawn().map_err(|_| "could not start the alternate replay build")?;
+        let mut child = Command::new(binary)
+            .arg("--worker")
+            .arg("--db")
+            .arg(&db)
+            .arg("--effective-window")
+            .arg(effective_window.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| "could not start the alternate replay build")?;
         let wrote = child.stdin.take().is_some_and(|mut pipe| pipe.write_all(&key).is_ok());
         if !wrote {
             let _ = child.kill();
@@ -75,8 +85,13 @@ fn run() -> Result<(), &'static str> {
             return Err("alternate replay handshake failed");
         }
         let result = child.wait_with_output().map_err(|_| "alternate replay did not finish")?;
-        if !result.status.success() { return Err("alternate replay failed"); }
-        Some(serde_json::from_slice::<Vec<Sample>>(&result.stdout).map_err(|_| "incompatible alternate replay output")?)
+        if !result.status.success() {
+            return Err("alternate replay failed");
+        }
+        Some(
+            serde_json::from_slice::<Vec<Sample>>(&result.stdout)
+                .map_err(|_| "incompatible alternate replay output")?,
+        )
     } else {
         None
     };
@@ -85,8 +100,7 @@ fn run() -> Result<(), &'static str> {
         result["captured_first_packets"] = captured_report(&db, &path)?;
     }
     let mut stdout = io::stdout().lock();
-    serde_json::to_writer_pretty(&mut stdout, &result)
-        .map_err(|_| "could not write aggregate report")?;
+    serde_json::to_writer_pretty(&mut stdout, &result).map_err(|_| "could not write aggregate report")?;
     writeln!(stdout).map_err(|_| "could not finish aggregate report")
 }
 

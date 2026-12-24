@@ -29,8 +29,12 @@ pub enum FeaturePreset {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all="snake_case")]
-pub enum AntiSlumpMode { #[default] Subagent, Borrow }
+#[serde(rename_all = "snake_case")]
+pub enum AntiSlumpMode {
+    #[default]
+    Subagent,
+    Borrow,
+}
 
 /// 全功能模块化开关（支持预设一键切换或独立开关）/ Modular feature flags.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,8 +264,12 @@ impl HarnessFeatures {
 
     /// 应用部分开关补丁 / Apply a partial feature patch.
     pub fn apply_patch(&mut self, patch: &HarnessFeaturesPatch) {
-        if let Some(v) = patch.enable_browser { self.enable_browser = v; }
-        if let Some(v) = patch.enable_chat_image_preview { self.enable_chat_image_preview = v; }
+        if let Some(v) = patch.enable_browser {
+            self.enable_browser = v;
+        }
+        if let Some(v) = patch.enable_chat_image_preview {
+            self.enable_chat_image_preview = v;
+        }
         if let Some(v) = patch.enable_turn_quota {
             self.enable_turn_quota = v;
         }
@@ -271,7 +279,9 @@ impl HarnessFeatures {
         if let Some(v) = patch.enable_subagents {
             self.enable_subagents = v;
         }
-        if let Some(v) = patch.enable_mistake_notes { self.enable_mistake_notes = v; }
+        if let Some(v) = patch.enable_mistake_notes {
+            self.enable_mistake_notes = v;
+        }
         if let Some(v) = patch.enable_rationale {
             self.enable_rationale = v;
         }
@@ -296,7 +306,9 @@ impl HarnessFeatures {
         if let Some(v) = patch.enable_anti_slump {
             self.enable_anti_slump = v;
         }
-        if let Some(v) = patch.anti_slump_mode { self.anti_slump_mode=v; }
+        if let Some(v) = patch.anti_slump_mode {
+            self.anti_slump_mode = v;
+        }
         if let Some(v) = patch.enable_bash_compress {
             self.enable_bash_compress = v;
         }
@@ -380,10 +392,10 @@ impl HarnessFeatures {
         if !self.has_custom_handoff_thresholds() {
             return base;
         }
-        let base_urge = ((base.urge * 100.0).round() as u8)
-            .clamp(MIN_HANDOFF_SOFT_REMIND_PERCENT, MAX_HANDOFF_SOFT_REMIND_PERCENT);
-        let base_force = ((base.force * 100.0).round() as u8)
-            .clamp(MIN_HANDOFF_FORCE_PERCENT, MAX_HANDOFF_FORCE_PERCENT);
+        let base_urge =
+            ((base.urge * 100.0).round() as u8).clamp(MIN_HANDOFF_SOFT_REMIND_PERCENT, MAX_HANDOFF_SOFT_REMIND_PERCENT);
+        let base_force =
+            ((base.force * 100.0).round() as u8).clamp(MIN_HANDOFF_FORCE_PERCENT, MAX_HANDOFF_FORCE_PERCENT);
         let mut urge_pct = self
             .handoff_soft_remind_percent
             .unwrap_or(base_urge)
@@ -395,17 +407,13 @@ impl HarnessFeatures {
         if urge_pct >= force_pct {
             match (self.handoff_soft_remind_percent, self.handoff_force_percent) {
                 (Some(_), None) => {
-                    force_pct = urge_pct
-                        .saturating_add(10)
-                        .min(MAX_HANDOFF_FORCE_PERCENT);
+                    force_pct = urge_pct.saturating_add(10).min(MAX_HANDOFF_FORCE_PERCENT);
                     if urge_pct >= force_pct {
                         urge_pct = force_pct.saturating_sub(1).max(MIN_HANDOFF_SOFT_REMIND_PERCENT);
                     }
                 }
                 (None, Some(_)) => {
-                    urge_pct = force_pct
-                        .saturating_sub(10)
-                        .max(MIN_HANDOFF_SOFT_REMIND_PERCENT);
+                    urge_pct = force_pct.saturating_sub(10).max(MIN_HANDOFF_SOFT_REMIND_PERCENT);
                     if urge_pct >= force_pct {
                         urge_pct = force_pct.saturating_sub(1).max(MIN_HANDOFF_SOFT_REMIND_PERCENT);
                     }
@@ -469,7 +477,7 @@ pub struct HarnessFeaturesPatch {
     pub enable_inline_notes: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_anti_slump: Option<bool>,
-    #[serde(default, skip_serializing_if="Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anti_slump_mode: Option<AntiSlumpMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_bash_compress: Option<bool>,
@@ -497,17 +505,9 @@ pub struct HarnessFeaturesPatch {
     pub enable_tier2_preflight: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_ttl_turns: Option<u64>,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_nullable_u8",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, deserialize_with = "deserialize_nullable_u8", skip_serializing_if = "Option::is_none")]
     pub handoff_soft_remind_percent: Option<Option<u8>>,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_nullable_u8",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, deserialize_with = "deserialize_nullable_u8", skip_serializing_if = "Option::is_none")]
     pub handoff_force_percent: Option<Option<u8>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_surface_mode: Option<ToolSurfaceMode>,
@@ -549,11 +549,7 @@ pub struct ContextThresholds {
 
 impl Default for ContextThresholds {
     fn default() -> Self {
-        Self {
-            hint: 0.50,
-            urge: 0.75,
-            force: 0.90,
-        }
+        Self { hint: 0.50, urge: 0.75, force: 0.90 }
     }
 }
 
@@ -593,35 +589,25 @@ impl ContextLimits {
     /// Validate thresholds (0 < hint < urge < force < 1) and ratios in (0, 1).
     pub fn validate(&self) -> Result<(), ContextLimitsError> {
         if self.limit_tokens == 0 {
-            return Err(ContextLimitsError {
-                reason: "limit_tokens must be greater than 0".into(),
-            });
+            return Err(ContextLimitsError { reason: "limit_tokens must be greater than 0".into() });
         }
 
         let ContextThresholds { hint, urge, force } = self.thresholds;
         if !(hint.is_finite() && urge.is_finite() && force.is_finite()) {
-            return Err(ContextLimitsError {
-                reason: "thresholds must be finite floats".into(),
-            });
+            return Err(ContextLimitsError { reason: "thresholds must be finite floats".into() });
         }
         if !(0.0 < hint && hint < urge && urge < force && force < 1.0) {
-            return Err(ContextLimitsError {
-                reason: "thresholds must satisfy 0 < hint < urge < force < 1".into(),
-            });
+            return Err(ContextLimitsError { reason: "thresholds must satisfy 0 < hint < urge < force < 1".into() });
         }
 
         let r1 = self.cache_expiry_handoff_ratio;
         if !r1.is_finite() || !(0.0 < r1 && r1 < 1.0) {
-            return Err(ContextLimitsError {
-                reason: "cache_expiry_handoff_ratio must be in (0, 1)".into(),
-            });
+            return Err(ContextLimitsError { reason: "cache_expiry_handoff_ratio must be in (0, 1)".into() });
         }
 
         if let Some(r2) = self.agy_micro_window_ratio {
             if !r2.is_finite() || !(0.0 < r2 && r2 < 1.0) {
-                return Err(ContextLimitsError {
-                    reason: "agy_micro_window_ratio must be in (0, 1)".into(),
-                });
+                return Err(ContextLimitsError { reason: "agy_micro_window_ratio must be in (0, 1)".into() });
             }
         }
 
@@ -631,9 +617,7 @@ impl ContextLimits {
     /// 计算模型有效上下文上限：min(limit_tokens, model_window - max_output_reserve - 20_000)。
     /// Compute effective limit using saturating subtraction to prevent underflow.
     pub fn effective_limit(&self, model_window: u64, max_output_reserve: u64) -> u64 {
-        let window_budget = model_window
-            .saturating_sub(max_output_reserve)
-            .saturating_sub(HANDOFF_RESERVE_TOKENS);
+        let window_budget = model_window.saturating_sub(max_output_reserve).saturating_sub(HANDOFF_RESERVE_TOKENS);
         self.limit_tokens.min(window_budget)
     }
 }
@@ -688,9 +672,8 @@ pub fn tool_surface_for_features(features: &HarnessFeatures) -> Value {
     surface["tools"].as_array_mut().unwrap().push(report_tool_schema());
     let notes = run_code_feature_notes(features);
     if !notes.is_empty() {
-        if let Some(rc) = surface["tools"]
-            .as_array_mut()
-            .and_then(|arr| arr.iter_mut().find(|t| t["name"] == "run_code"))
+        if let Some(rc) =
+            surface["tools"].as_array_mut().and_then(|arr| arr.iter_mut().find(|t| t["name"] == "run_code"))
         {
             let base = rc["description"].as_str().unwrap_or_default().to_owned();
             rc["description"] = json!(format!("{base}{notes}"));
@@ -729,7 +712,9 @@ pub fn run_code_feature_notes(features: &HarnessFeatures) -> String {
 }
 
 pub fn apply_rationale_schema(tool: &mut Value) {
-    if matches!(tool["name"].as_str(), Some("effort" | "report" | "report_blocker" | "report_safety_block")) { return; }
+    if matches!(tool["name"].as_str(), Some("effort" | "report" | "report_blocker" | "report_safety_block")) {
+        return;
+    }
     let params = &mut tool["parameters"];
     params["properties"]["rationale"] = json!({
         "type": "string",
@@ -743,8 +728,7 @@ pub fn apply_rationale_schema(tool: &mut Value) {
 /// Allowed host helpers (and direct tools) for a readonly session. This does not
 /// authorize the outer run_code call; each helper is checked independently.
 pub fn readonly_tool_allowed(name: &str, allow_session_logs: bool) -> bool {
-    matches!(name, "read" | "grep" | "glob" | "evidence_slice")
-        || (allow_session_logs && name == "session_logs")
+    matches!(name, "read" | "grep" | "glob" | "evidence_slice") || (allow_session_logs && name == "session_logs")
 }
 
 /// Bridge surface is always classic + run_code, without actor-only effort/history.
@@ -1212,8 +1196,7 @@ mod patch_completeness_tests {
             let before = serde_json::to_value(&base).unwrap();
             for name in &names {
                 let cur = before.get(*name).and_then(|v| v.as_bool()).unwrap_or(false);
-                let patch: HarnessFeaturesPatch =
-                    serde_json::from_value(serde_json::json!({ *name: !cur })).unwrap();
+                let patch: HarnessFeaturesPatch = serde_json::from_value(serde_json::json!({ *name: !cur })).unwrap();
                 let mut f = base.clone();
                 f.apply_patch(&patch);
                 let after = serde_json::to_value(&f).unwrap();
@@ -1224,12 +1207,23 @@ mod patch_completeness_tests {
     }
     #[test]
     fn run_code_feature_notes_off_is_byte_identical_and_on_documents_fields() {
-        for f in [HarnessFeatures::default(), HarnessFeatures::ultra_saver(), HarnessFeatures::balanced(), HarnessFeatures::vanilla_classic()] {
+        for f in [
+            HarnessFeatures::default(),
+            HarnessFeatures::ultra_saver(),
+            HarnessFeatures::balanced(),
+            HarnessFeatures::vanilla_classic(),
+        ] {
             assert_eq!(run_code_feature_notes(&f), "");
         }
         let base = HarnessFeatures::ultra_saver();
-        let desc = |f: &HarnessFeatures| tool_surface_for_features(f)["tools"].as_array().unwrap().iter()
-            .find(|t| t["name"] == "run_code").map(|t| t["description"].as_str().unwrap().to_owned());
+        let desc = |f: &HarnessFeatures| {
+            tool_surface_for_features(f)["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == "run_code")
+                .map(|t| t["description"].as_str().unwrap().to_owned())
+        };
         let off = desc(&base).expect("run_code present");
         assert_eq!(off, RUN_CODE_DESCRIPTION.trim_end());
         assert_eq!(off.contains("cmd.exe"), cfg!(windows));
@@ -1237,7 +1231,9 @@ mod patch_completeness_tests {
         assert_eq!(off.contains("GNU /usr/bin/timeout"), cfg!(target_os = "linux"));
         assert_eq!(off.contains("pipefail:true"), !cfg!(windows));
         assert!(off.contains("30% of the remaining context"));
-        assert!(RUN_CODE_DESCRIPTION.contains("accept only workspace paths") && RUN_CODE_DESCRIPTION.contains("./.tmp/"));
+        assert!(
+            RUN_CODE_DESCRIPTION.contains("accept only workspace paths") && RUN_CODE_DESCRIPTION.contains("./.tmp/")
+        );
         let cases: [(fn(&mut HarnessFeatures), &str); 5] = [
             (|f| f.edit_by_string = true, "h.edit(path, [{old, new}])"),
             (|f| f.trace_bundling = true, "trace_bundle"),
@@ -1271,9 +1267,12 @@ mod patch_completeness_tests {
         let mut patch = obsolete;
         patch["enable_prefetch"] = json!(!baseline.enable_prefetch);
         let loaded: HarnessFeaturesPatch = serde_json::from_value(patch).unwrap();
-        assert_eq!(serde_json::to_value(loaded).unwrap(), json!({
-            "enable_prefetch": !baseline.enable_prefetch,
-        }));
+        assert_eq!(
+            serde_json::to_value(loaded).unwrap(),
+            json!({
+                "enable_prefetch": !baseline.enable_prefetch,
+            })
+        );
     }
 
     #[test]
@@ -1286,10 +1285,14 @@ mod patch_completeness_tests {
         assert!(!features.compact_edit_ack && !features.object_object_hint);
         let patch: HarnessFeaturesPatch = serde_json::from_value(json!({
             "enable_compact_edit_ack": true, "enable_object_object_hint": true,
-        })).unwrap();
+        }))
+        .unwrap();
         features.apply_patch(&patch);
         assert!(features.compact_edit_ack && features.object_object_hint);
-        assert_eq!(serde_json::from_value::<HarnessFeatures>(serde_json::to_value(&features).unwrap()).unwrap(), features);
+        assert_eq!(
+            serde_json::from_value::<HarnessFeatures>(serde_json::to_value(&features).unwrap()).unwrap(),
+            features
+        );
         let vanilla = HarnessFeatures::vanilla_classic();
         assert!(!vanilla.compact_edit_ack && !vanilla.object_object_hint);
     }
@@ -1307,7 +1310,8 @@ mod patch_completeness_tests {
         // 显式关闭必须能序列化并读回为关闭 / An explicit off must round-trip.
         let back: HarnessFeatures = serde_json::from_value(serde_json::to_value(&f).unwrap()).unwrap();
         assert!(!back.agy_resident);
-        let alias: HarnessFeaturesPatch = serde_json::from_value(serde_json::json!({"enable_agy_resident": true})).unwrap();
+        let alias: HarnessFeaturesPatch =
+            serde_json::from_value(serde_json::json!({"enable_agy_resident": true})).unwrap();
         assert_eq!(alias.agy_resident, Some(true));
     }
 
@@ -1337,7 +1341,8 @@ mod patch_completeness_tests {
         let serialized_true = serde_json::to_value(&f).unwrap();
         assert_eq!(serialized_true.get("agy_gateway"), Some(&serde_json::json!(true)));
 
-        let alias_patch: HarnessFeaturesPatch = serde_json::from_value(serde_json::json!({"enable_agy_gateway": true})).unwrap();
+        let alias_patch: HarnessFeaturesPatch =
+            serde_json::from_value(serde_json::json!({"enable_agy_gateway": true})).unwrap();
         assert_eq!(alias_patch.agy_gateway, Some(true));
     }
 }
@@ -1356,7 +1361,12 @@ mod report_surface_tests {
             let mut f = HarnessFeatures::ultra_saver();
             f.tool_surface_mode = mode;
             let surface = tool_surface_for_features(&f);
-            let report = surface["tools"].as_array().unwrap().iter().find(|t| t["name"] == "report").expect("main surface has report");
+            let report = surface["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == "report")
+                .expect("main surface has report");
             assert_eq!(report["parameters"]["properties"]["images"]["type"], "array");
             assert_eq!(report["parameters"]["required"], json!(["text"]));
             let desc = report["description"].as_str().unwrap();
@@ -1374,8 +1384,12 @@ mod enable_subagents_tests {
     use super::*;
 
     fn names(f: &HarnessFeatures) -> Vec<String> {
-        tool_surface_for_features(f)["tools"].as_array().unwrap().iter()
-            .map(|t| t["name"].as_str().unwrap().to_owned()).collect()
+        tool_surface_for_features(f)["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect()
     }
 
     #[test]
@@ -1409,12 +1423,8 @@ mod enable_subagents_tests {
 
         // Legacy JSON missing all 4 fields deserializes with exact defaults.
         let mut legacy = serde_json::to_value(&base).unwrap();
-        for key in [
-            "enable_tier2_preflight",
-            "image_ttl_turns",
-            "handoff_soft_remind_percent",
-            "handoff_force_percent",
-        ] {
+        for key in ["enable_tier2_preflight", "image_ttl_turns", "handoff_soft_remind_percent", "handoff_force_percent"]
+        {
             legacy.as_object_mut().unwrap().remove(key);
         }
         let restored: HarnessFeatures = serde_json::from_value(legacy).unwrap();

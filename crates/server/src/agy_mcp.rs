@@ -10,7 +10,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::get;
 use axum::{Json, Router};
-use harness_runtime::actor::{BoxFuture, SessionActorHandle, ToolRunner, ToolExecResult};
+use harness_runtime::actor::{BoxFuture, SessionActorHandle, ToolExecResult, ToolRunner};
 use harness_types::features::{bridge_tool_definitions, effort_tool_schema, readonly_tool_allowed};
 use harness_types::CallId;
 use serde::Deserialize;
@@ -18,15 +18,29 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::auth;
-pub(crate) mod jobs;
 pub(crate) mod hot;
+pub(crate) mod jobs;
 pub(crate) use hot::HotMcpSession;
 pub(crate) mod team;
 use harness_providers::tool_activity::ToolActivity;
 
 const ALLOWED_MCP_TOOLS: &[&str] = &[
-    "read", "write", "edit", "glob", "grep", "bash", "subagent", "session_logs", "browser", "run_code", "report",
-    "evidence_slice", "verify_targets", "patch_proof", "report_blocker", "report_safety_block",
+    "read",
+    "write",
+    "edit",
+    "glob",
+    "grep",
+    "bash",
+    "subagent",
+    "session_logs",
+    "browser",
+    "run_code",
+    "report",
+    "evidence_slice",
+    "verify_targets",
+    "patch_proof",
+    "report_blocker",
+    "report_safety_block",
 ];
 
 pub(crate) mod window;
@@ -144,17 +158,24 @@ impl SessionMcpRegistration {
 
     fn mistake_trial_allowed(&self, opted_in: bool) -> bool {
         // Allowing dispatch does not turn the main executor into a child or team participant.
-        opted_in && !self.is_subagent
-            && !self.team_child && !self.team_lead
+        opted_in
+            && !self.is_subagent
+            && !self.team_child
+            && !self.team_lead
             && self.tool_runner.readonly_tool_access().is_none()
     }
 
     fn builtins(&self) -> Vec<Value> {
         let readonly = self.tool_runner.readonly_tool_access();
         bridge_tool_definitions(
-            readonly.is_some(), self.browser_enabled, self.disable_subagent || self.subagents_off,
+            readonly.is_some(),
+            self.browser_enabled,
+            self.disable_subagent || self.subagents_off,
             readonly == Some(true),
-        ).iter().map(mcp_definition).collect()
+        )
+        .iter()
+        .map(mcp_definition)
+        .collect()
     }
 }
 
@@ -193,12 +214,10 @@ pub struct AgyMcpServer {
 // Fetch's bad-port table (https://fetch.spec.whatwg.org/#port-blocking).
 // On systems with a low dynamic port range, port 0 can allocate one of these.
 const FETCH_BAD_PORTS: &[u16] = &[
-    0, 1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42,
-    43, 53, 69, 77, 79, 87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115,
-    117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515,
-    526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995,
-    1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669,
-    6679, 6697, 10080,
+    0, 1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102, 103, 104, 109,
+    110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531,
+    532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060,
+    5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
 ];
 
 fn bind_fetch_listener<L>(
@@ -265,10 +284,9 @@ impl AgyMcpServer {
             let listener = std::net::TcpListener::bind(("127.0.0.1", pinned_port.unwrap_or(0)))?;
             let addr = listener.local_addr()?;
             Ok((listener, addr))
-        }).map_err(|e| format!("bind agy mcp loopback failed: {e}"))?;
-        std_listener
-            .set_nonblocking(true)
-            .map_err(|e| format!("set_nonblocking failed: {e}"))?;
+        })
+        .map_err(|e| format!("bind agy mcp loopback failed: {e}"))?;
+        std_listener.set_nonblocking(true).map_err(|e| format!("set_nonblocking failed: {e}"))?;
         let ep = format!("http://{addr}/mcp/tool");
 
         let inner = Arc::clone(&self.inner);
@@ -303,13 +321,10 @@ impl AgyMcpServer {
             existing.tool_runner = tool_runner;
             return existing.token.clone();
         }
-        let token = auth::random_secret()
-            .unwrap_or_else(|_| format!("mcp_tok_{}_{}", session_id, self.inner.call_seq.fetch_add(1, Ordering::Relaxed)));
-        self.inner
-            .token_index
-            .lock()
-            .expect("token_index")
-            .insert(token.clone(), session_id.to_owned());
+        let token = auth::random_secret().unwrap_or_else(|_| {
+            format!("mcp_tok_{}_{}", session_id, self.inner.call_seq.fetch_add(1, Ordering::Relaxed))
+        });
+        self.inner.token_index.lock().expect("token_index").insert(token.clone(), session_id.to_owned());
         sessions.insert(
             session_id.to_owned(),
             SessionMcpRegistration {
@@ -355,11 +370,18 @@ impl AgyMcpServer {
         self.inner.token_index.lock().expect("token_index").clear();
         for (_, reg) in drained {
             reg.turn_cancel.lock().expect("turn_cancel").cancel();
-            if let Some(jobs) = reg.tool_runner.bridge_job_registry() { jobs.cancel_all(); }
+            if let Some(jobs) = reg.tool_runner.bridge_job_registry() {
+                jobs.cancel_all();
+            }
         }
     }
 
-    pub fn set_image_delivery(&self,session:&str,store:Option<harness_store::Store>,vision:bool){if let Some(reg)=self.inner.sessions.lock().expect("sessions").get_mut(session){reg.image_store=store;reg.vision=vision;}}
+    pub fn set_image_delivery(&self, session: &str, store: Option<harness_store::Store>, vision: bool) {
+        if let Some(reg) = self.inner.sessions.lock().expect("sessions").get_mut(session) {
+            reg.image_store = store;
+            reg.vision = vision;
+        }
+    }
     pub(crate) fn set_team_access(&self, sid: &str, root: bool, child: bool, lead: bool) {
         if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(sid) {
             (reg.team_root, reg.team_child, reg.team_lead) = (root, child, lead);
@@ -379,7 +401,9 @@ impl AgyMcpServer {
         self.inner.sessions.lock().expect("mcp_sessions").get(sid).is_some_and(|reg| reg.team_root)
     }
     pub fn set_browser_enabled(&self, session_id: &str, enabled: bool) {
-        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) { reg.browser_enabled = enabled; }
+        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) {
+            reg.browser_enabled = enabled;
+        }
     }
     #[cfg(test)]
     pub(crate) async fn input_waiting(&self, token: &str) -> bool {
@@ -429,8 +453,7 @@ impl AgyMcpServer {
     /// A fork child adopts the parent catalog verbatim; restrictions are enforced at execution time only.
     pub(crate) fn adopt_catalog(&self, session_id: &str, catalog: &PinnedBridgeCatalog) -> Result<(), String> {
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");
-        let reg = sessions.get(session_id)
-            .ok_or_else(|| format!("MCP session not registered: {session_id}"))?;
+        let reg = sessions.get(session_id).ok_or_else(|| format!("MCP session not registered: {session_id}"))?;
         reg.catalogs.lock().expect("mcp catalogs").insert(catalog.id.clone(), Arc::clone(&catalog.tools));
         Ok(())
     }
@@ -443,18 +466,17 @@ impl AgyMcpServer {
 
     /// 会话关闭或归档时注销凭证，阻止旧 token 继续调用工具。
     pub fn unregister_session(&self, session_id: &str) {
-        let removed = self
-            .inner
-            .sessions
-            .lock()
-            .expect("mcp_sessions")
-            .remove(session_id);
+        let removed = self.inner.sessions.lock().expect("mcp_sessions").remove(session_id);
         if let Some(reg) = removed {
             reg.turn_cancel.lock().expect("turn_cancel").cancel();
-            if let Some(jobs) = reg.tool_runner.bridge_job_registry() { jobs.cancel_all(); }
+            if let Some(jobs) = reg.tool_runner.bridge_job_registry() {
+                jobs.cancel_all();
+            }
             let mut index = self.inner.token_index.lock().expect("token_index");
             index.remove(&reg.token);
-            if let Some(token) = reg.scoped_token { index.remove(&token); }
+            if let Some(token) = reg.scoped_token {
+                index.remove(&token);
+            }
         }
     }
 
@@ -462,9 +484,7 @@ impl AgyMcpServer {
     pub fn session_env(&self, session_id: &str) -> Result<(String, String, PathBuf), String> {
         let endpoint = self.ensure_started()?;
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");
-        let reg = sessions
-            .get(session_id)
-            .ok_or_else(|| format!("MCP session not registered: {session_id}"))?;
+        let reg = sessions.get(session_id).ok_or_else(|| format!("MCP session not registered: {session_id}"))?;
         Ok((endpoint, reg.token.clone(), reg.workspace_root.clone()))
     }
 
@@ -474,34 +494,62 @@ impl AgyMcpServer {
         self.pin_tools_for_backend(session_id, schema, false)
     }
 
-    pub(crate) fn pin_tools_for_backend(&self, session_id: &str, schema: &Value, supports_effort: bool) -> Result<PinnedBridgeCatalog, String> {
+    pub(crate) fn pin_tools_for_backend(
+        &self,
+        session_id: &str,
+        schema: &Value,
+        supports_effort: bool,
+    ) -> Result<PinnedBridgeCatalog, String> {
         self.pin_catalog(session_id, schema, supports_effort, false, false)
     }
 
-    pub(crate) fn pin_turn_tools(&self, session_id: &str, schema: &Value, supports_effort: bool) -> Result<PinnedBridgeCatalog, String> {
+    pub(crate) fn pin_turn_tools(
+        &self,
+        session_id: &str,
+        schema: &Value,
+        supports_effort: bool,
+    ) -> Result<PinnedBridgeCatalog, String> {
         self.pin_catalog(session_id, schema, supports_effort, true, false)
     }
 
-    pub(crate) fn pin_claude_turn_tools(&self, session_id: &str, schema: &Value, supports_effort: bool) -> Result<PinnedBridgeCatalog, String> {
+    pub(crate) fn pin_claude_turn_tools(
+        &self,
+        session_id: &str,
+        schema: &Value,
+        supports_effort: bool,
+    ) -> Result<PinnedBridgeCatalog, String> {
         self.pin_catalog(session_id, schema, supports_effort, true, true)
     }
 
-    fn pin_catalog(&self, session_id: &str, schema: &Value, supports_effort: bool, background: bool, rollover_budget: bool) -> Result<PinnedBridgeCatalog, String> {
+    fn pin_catalog(
+        &self,
+        session_id: &str,
+        schema: &Value,
+        supports_effort: bool,
+        background: bool,
+        rollover_budget: bool,
+    ) -> Result<PinnedBridgeCatalog, String> {
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");
-        let reg = sessions.get(session_id)
-            .ok_or_else(|| format!("MCP session not registered: {session_id}"))?;
+        let reg = sessions.get(session_id).ok_or_else(|| format!("MCP session not registered: {session_id}"))?;
         let defs = schema["tools"].as_array().into_iter().flatten();
-        let builtin_defs: Vec<_> = defs.clone().filter(|tool| {
-            tool["name"].as_str().is_some_and(|name| name != "effort" && !harness_tools::mcp::is_mcp_tool_name(name))
-        }).collect();
+        let builtin_defs: Vec<_> = defs
+            .clone()
+            .filter(|tool| {
+                tool["name"]
+                    .as_str()
+                    .is_some_and(|name| name != "effort" && !harness_tools::mcp::is_mcp_tool_name(name))
+            })
+            .collect();
         let mut tools = reg.builtins();
         // Honour the session surface instead of advertising classic workspace tools in compact mode.
         if !builtin_defs.is_empty() {
-            let wanted: std::collections::HashSet<&str> = builtin_defs.iter().filter_map(|t| t["name"].as_str()).collect();
+            let wanted: std::collections::HashSet<&str> =
+                builtin_defs.iter().filter_map(|t| t["name"].as_str()).collect();
             tools.retain(|t| t["name"].as_str().is_some_and(|n| n == "run_code" || wanted.contains(n)));
             if reg.tool_runner.readonly_tool_access().is_none() {
                 for def in &builtin_defs {
-                    if let Some(name) = def["name"].as_str().filter(|n| matches!(*n, "verify_targets" | "patch_proof")) {
+                    if let Some(name) = def["name"].as_str().filter(|n| matches!(*n, "verify_targets" | "patch_proof"))
+                    {
                         if !tools.iter().any(|t| t["name"] == name) {
                             tools.push(mcp_definition(def));
                         }
@@ -512,7 +560,10 @@ impl AgyMcpServer {
         // 会话工具面里的 run_code 说明（v2 范式、按开关追加的字段说明）要原样带进桥目录；
         // 否则固定内置定义会把它静默换回 v1。只读会话保留自己的说明。
         // Carry the session's run_code description (v2 text, feature notes) into the bridge catalog (readonly keeps its own text).
-        let session_desc = schema["tools"].as_array().into_iter().flatten()
+        let session_desc = schema["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
             .find(|t| t["name"] == "run_code")
             .and_then(|t| t["description"].as_str());
         if let Some(desc) = session_desc {
@@ -531,37 +582,50 @@ impl AgyMcpServer {
                 effort["parameters"]["properties"]["duration"]["default"] = json!("once");
                 tools.push(mcp_definition(&effort));
             }
-            tools.extend(defs.filter(|tool| tool["name"].as_str()
-                .is_some_and(harness_tools::mcp::is_mcp_tool_name)).map(mcp_definition));
+            tools.extend(
+                defs.filter(|tool| tool["name"].as_str().is_some_and(harness_tools::mcp::is_mcp_tool_name))
+                    .map(mcp_definition),
+            );
         }
         if background && reg.tool_runner.bridge_job_registry().is_some_and(|jobs| jobs.has_durable_owner()) {
             jobs::extend_catalog(&mut tools, "inputSchema");
         }
         if rollover_budget {
             advertise_subagent_rollover_budget(&mut tools, "inputSchema");
-            if !reg.is_subagent && !reg.disable_subagent && reg.tool_runner.readonly_tool_access().is_none()
+            if !reg.is_subagent
+                && !reg.disable_subagent
+                && reg.tool_runner.readonly_tool_access().is_none()
                 && self.inner.hot_deployer.lock().expect("hot deployer").is_some()
             {
                 tools.push(hot::deploy_tool_definition());
             }
         }
-        if reg.team_root || reg.team_lead { team::extend_catalog(&mut tools, reg.team_lead, reg.team_child); }
-        if reg.team_root || reg.team_child { tools.push(team::tool_definition(reg.team_child, reg.team_child && reg.team_lead)); }
-        let id = blake3::hash(&serde_json::to_vec(&tools).expect("serialize MCP catalog"))
-            .to_hex().to_string();
-        let tools = reg.catalogs.lock().expect("mcp catalogs")
-            .get_or_insert_with(id.clone(), || tools.into());
+        if reg.team_root || reg.team_lead {
+            team::extend_catalog(&mut tools, reg.team_lead, reg.team_child);
+        }
+        if reg.team_root || reg.team_child {
+            tools.push(team::tool_definition(reg.team_child, reg.team_child && reg.team_lead));
+        }
+        let id = blake3::hash(&serde_json::to_vec(&tools).expect("serialize MCP catalog")).to_hex().to_string();
+        let tools = reg.catalogs.lock().expect("mcp catalogs").get_or_insert_with(id.clone(), || tools.into());
         Ok(PinnedBridgeCatalog { id, tools })
     }
 
     /// The native codecs consume parameters; AGY pins the same tools as MCP inputSchema.
-    pub(crate) fn bind_api_window(&self, sid: &str, schema: &mut Value, turn: window::WindowTurn,
-        features: Option<&harness_types::HarnessFeatures>) {
+    pub(crate) fn bind_api_window(
+        &self,
+        sid: &str,
+        schema: &mut Value,
+        turn: window::WindowTurn,
+        features: Option<&harness_types::HarnessFeatures>,
+    ) {
         let mut sessions = self.inner.sessions.lock().expect("mcp_sessions");
         let Some(reg) = sessions.get_mut(sid) else { return };
         reg.window = None;
         let previous = reg.api_window.take();
-        if !reg.automatic_window_access() || reg.actor.is_none() { return; }
+        if !reg.automatic_window_access() || reg.actor.is_none() {
+            return;
+        }
         let mistake_trial = reg.mistake_trial_allowed(turn.mistake_trial());
         let turn = turn.with_mistake_trial(mistake_trial).with_in_turn(features, reg.is_subagent);
         if let Some(tools) = schema["tools"].as_array_mut() {
@@ -581,8 +645,12 @@ impl AgyMcpServer {
         Some((reg.clone(), Arc::clone(turn)))
     }
 
-    pub(crate) fn api_boundary(&self, sid: &str, run: &str, boundary: harness_runtime::WindowBoundary)
-        -> BoxFuture<Option<harness_runtime::WindowVerdict>> {
+    pub(crate) fn api_boundary(
+        &self,
+        sid: &str,
+        run: &str,
+        boundary: harness_runtime::WindowBoundary,
+    ) -> BoxFuture<Option<harness_runtime::WindowVerdict>> {
         let active = self.api_window_of(sid, run);
         Box::pin(async move {
             let (reg, turn) = active?;
@@ -590,7 +658,12 @@ impl AgyMcpServer {
         })
     }
 
-    pub(crate) fn api_switched(&self, sid: &str, run: &str, retained: Vec<(String, Value)>) -> BoxFuture<Option<String>> {
+    pub(crate) fn api_switched(
+        &self,
+        sid: &str,
+        run: &str,
+        retained: Vec<(String, Value)>,
+    ) -> BoxFuture<Option<String>> {
         let active = self.api_window_of(sid, run);
         Box::pin(async move {
             let (reg, turn) = active?;
@@ -598,8 +671,15 @@ impl AgyMcpServer {
         })
     }
 
-    pub(crate) fn api_tool(&self, sid: &str, run: &str, name: String, input: Value,
-        cancel: CancellationToken, ordinary: Option<BoxFuture<ToolExecResult>>) -> BoxFuture<ToolExecResult> {
+    pub(crate) fn api_tool(
+        &self,
+        sid: &str,
+        run: &str,
+        name: String,
+        input: Value,
+        cancel: CancellationToken,
+        ordinary: Option<BoxFuture<ToolExecResult>>,
+    ) -> BoxFuture<ToolExecResult> {
         let active = self.inner.sessions.lock().expect("mcp_sessions").get(sid).and_then(|reg| {
             let turn = reg.api_window.as_ref().filter(|w| w.api_run(run))?;
             Some((reg.clone(), Arc::clone(turn)))
@@ -615,18 +695,29 @@ impl AgyMcpServer {
             };
             // Keep receipts out of the JSON result and before actionable notes such as anti-slump advice.
             let receipts = turn.finish_tool(&name, input, &result, false).await;
-            result.harness_notes.splice(..0, receipts.into_iter().map(|line| ("history".into(), format!("{name} {line}"))));
+            result
+                .harness_notes
+                .splice(..0, receipts.into_iter().map(|line| ("history".into(), format!("{name} {line}"))));
             result
         })
     }
 
-    pub(crate) fn pin_agy_window(&self, sid: &str, base: PinnedBridgeCatalog, run: String,
-        store: harness_store::Store, dispatcher: crate::Dispatcher, limit: Option<u64>,
-        enable_mistake_notes: bool)
-        -> (PinnedBridgeCatalog, Option<Arc<window::WindowTurn>>) {
+    pub(crate) fn pin_agy_window(
+        &self,
+        sid: &str,
+        base: PinnedBridgeCatalog,
+        run: String,
+        store: harness_store::Store,
+        dispatcher: crate::Dispatcher,
+        limit: Option<u64>,
+        enable_mistake_notes: bool,
+    ) -> (PinnedBridgeCatalog, Option<Arc<window::WindowTurn>>) {
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");
-        let Some(reg) = sessions.get(sid).filter(|reg| reg.automatic_window_access() && (reg.actor.is_some() || reg.is_subagent))
-            else { return (base, None) };
+        let Some(reg) =
+            sessions.get(sid).filter(|reg| reg.automatic_window_access() && (reg.actor.is_some() || reg.is_subagent))
+        else {
+            return (base, None);
+        };
         let mistake_trial = reg.mistake_trial_allowed(enable_mistake_notes);
         let mut tools = base.tools.to_vec();
         window::extend_automatic(&mut tools, "inputSchema", mistake_trial, false);
@@ -637,7 +728,12 @@ impl AgyMcpServer {
         (PinnedBridgeCatalog { id, tools }, Some(Arc::new(turn)))
     }
 
-    pub(crate) fn pin_claude_window(&self, session: &str, base: &PinnedBridgeCatalog, enable_mistake_notes: bool) -> Option<(String, bool)> {
+    pub(crate) fn pin_claude_window(
+        &self,
+        session: &str,
+        base: &PinnedBridgeCatalog,
+        enable_mistake_notes: bool,
+    ) -> Option<(String, bool)> {
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");
         let reg = sessions.get(session).filter(|r| r.actor.is_some() && r.window_access())?;
         let has_window = base.tools.iter().any(|t| t["name"] == "ledger_append");
@@ -646,10 +742,13 @@ impl AgyMcpServer {
         if has_window && has_mistake_trial == mistake_trial {
             return Some((base.id.clone(), mistake_trial)); // Fork already has the exact SDK directory.
         }
-        let mut tools: Vec<_> = base.tools.iter()
-            .filter(|t| t["name"] != window::MISTAKE_TOOL).cloned().collect();
-        if !has_window { tools.extend(window::definitions()); }
-        if mistake_trial { tools.push(window::mistake_definition()); }
+        let mut tools: Vec<_> = base.tools.iter().filter(|t| t["name"] != window::MISTAKE_TOOL).cloned().collect();
+        if !has_window {
+            tools.extend(window::definitions());
+        }
+        if mistake_trial {
+            tools.push(window::mistake_definition());
+        }
         let id = blake3::hash(&serde_json::to_vec(&tools).expect("serialize SDK catalog")).to_hex().to_string();
         reg.catalogs.lock().expect("mcp catalogs").get_or_insert_with(id.clone(), || tools.into());
         Some((id, mistake_trial))
@@ -665,16 +764,22 @@ impl AgyMcpServer {
     }
 
     pub(crate) fn set_bridge_window(&self, session: &str, window: Option<Arc<window::WindowTurn>>) {
-        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session) { reg.window = window; }
+        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session) {
+            reg.window = window;
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn record_completed_for_test(&self, sid: &str, id: CallId, name: String, result: ToolExecResult) {
-        self.inner.sessions.lock().unwrap().get(sid).unwrap().completed.lock().unwrap().push((id,name,result));
+        self.inner.sessions.lock().unwrap().get(sid).unwrap().completed.lock().unwrap().push((id, name, result));
     }
 
     pub fn take_completed(&self, session_id: &str) -> Vec<(CallId, String, ToolExecResult)> {
-        self.inner.sessions.lock().expect("mcp_sessions").get(session_id)
+        self.inner
+            .sessions
+            .lock()
+            .expect("mcp_sessions")
+            .get(session_id)
             .map(|r| {
                 // The SDK step has retired: its adapter can no longer need a finished wire reply.
                 hot::retire_finished(&r.hot_calls);
@@ -690,12 +795,23 @@ impl AgyMcpServer {
     }
 
     pub(crate) fn tool_activity(&self, session: &str) -> ToolActivity {
-        self.inner.sessions.lock().expect("mcp_sessions").get(session)
-            .map(|reg| reg.activity.clone()).unwrap_or_default()
+        self.inner
+            .sessions
+            .lock()
+            .expect("mcp_sessions")
+            .get(session)
+            .map(|reg| reg.activity.clone())
+            .unwrap_or_default()
     }
 
     #[allow(dead_code)]
-    pub(crate) fn set_bridge_turn(&self, session: &str, run: String, parent: &CancellationToken, native: CancellationToken) {
+    pub(crate) fn set_bridge_turn(
+        &self,
+        session: &str,
+        run: String,
+        parent: &CancellationToken,
+        native: CancellationToken,
+    ) {
         self.set_bridge_turn_with_control(session, run, parent, native, None);
     }
 
@@ -710,7 +826,9 @@ impl AgyMcpServer {
         let mut sessions = self.inner.sessions.lock().expect("mcp_sessions");
         if let Some(reg) = sessions.get_mut(session) {
             let mut index = self.inner.token_index.lock().expect("token_index");
-            if let Some(old) = reg.scoped_token.take() { index.remove(&old); }
+            if let Some(old) = reg.scoped_token.take() {
+                index.remove(&old);
+            }
             reg.completed = Default::default();
             reg.hot_calls = Default::default();
             reg.turn_cancel = Arc::new(Mutex::new(native));
@@ -724,12 +842,20 @@ impl AgyMcpServer {
         }
     }
 
-    pub(crate) fn bind_bridge_turn(&self, session: &str, run: String, parent: &CancellationToken, native: CancellationToken,
-        scope: Option<(String, Arc<harness_runtime::TurnInputControl>)>) {
+    pub(crate) fn bind_bridge_turn(
+        &self,
+        session: &str,
+        run: String,
+        parent: &CancellationToken,
+        native: CancellationToken,
+        scope: Option<(String, Arc<harness_runtime::TurnInputControl>)>,
+    ) {
         let mut sessions = self.inner.sessions.lock().expect("mcp_sessions");
         if let Some(reg) = sessions.get_mut(session) {
             let mut index = self.inner.token_index.lock().expect("token_index");
-            if let Some(old) = reg.scoped_token.take() { index.remove(&old); }
+            if let Some(old) = reg.scoped_token.take() {
+                index.remove(&old);
+            }
             if let Some((token, _)) = &scope {
                 index.insert(token.clone(), session.to_owned());
                 reg.scoped_token = Some(token.clone());
@@ -749,21 +875,42 @@ impl AgyMcpServer {
 
     pub(crate) fn supports_native_jobs(&self, session: &str) -> bool {
         // Subagent registrations do not own native actor turns or their job notifications.
-        self.inner.sessions.lock().expect("mcp_sessions").get(session)
-            .is_some_and(|reg| !reg.disable_subagent && reg.tool_runner.bridge_job_registry().is_some_and(|jobs| jobs.has_durable_owner()))
+        self.inner.sessions.lock().expect("mcp_sessions").get(session).is_some_and(|reg| {
+            !reg.disable_subagent && reg.tool_runner.bridge_job_registry().is_some_and(|jobs| jobs.has_durable_owner())
+        })
     }
 
     pub(crate) fn wake_jobs(&self, session: &str) {
-        if let Some(jobs) = self.inner.sessions.lock().expect("mcp_sessions").get(session).and_then(|reg| reg.tool_runner.bridge_job_registry()) { jobs.wake_notifications(); }
+        if let Some(jobs) = self
+            .inner
+            .sessions
+            .lock()
+            .expect("mcp_sessions")
+            .get(session)
+            .and_then(|reg| reg.tool_runner.bridge_job_registry())
+        {
+            jobs.wake_notifications();
+        }
     }
 
-    pub(crate) async fn cancel_background(&self, session: &str, origins: Option<&std::collections::HashSet<String>>) -> bool {
-        let jobs = self.inner.sessions.lock().expect("mcp_sessions").get(session)
+    pub(crate) async fn cancel_background(
+        &self,
+        session: &str,
+        origins: Option<&std::collections::HashSet<String>>,
+    ) -> bool {
+        let jobs = self
+            .inner
+            .sessions
+            .lock()
+            .expect("mcp_sessions")
+            .get(session)
             .and_then(|reg| reg.tool_runner.bridge_job_registry());
         if let Some(jobs) = jobs {
             let ids = jobs.bridge_jobs_after(origins);
             let mut updates = jobs.subscribe();
-            for id in &ids { jobs.cancel(id); }
+            for id in &ids {
+                jobs.cancel(id);
+            }
             while ids.iter().any(|id| !jobs.is_settled(id)) {
                 let _ = updates.changed().await;
             }
@@ -791,7 +938,9 @@ impl AgyMcpServer {
             reg.completed = Default::default();
             reg.hot_calls = Default::default();
             reg.turn_jobs = None;
-            if let Some(token) = reg.scoped_token.take() { self.inner.token_index.lock().expect("token_index").remove(&token); }
+            if let Some(token) = reg.scoped_token.take() {
+                self.inner.token_index.lock().expect("token_index").remove(&token);
+            }
             reg.window = None;
             reg.api_window = None;
             reg.turn_cancel = Arc::new(Mutex::new(cancel));
@@ -812,25 +961,38 @@ struct McpToolRequest {
 type McpHttpReply = (StatusCode, Json<Value>);
 
 fn authorized_session(inner: &AgyMcpInner, headers: &HeaderMap) -> Result<SessionMcpRegistration, McpHttpReply> {
-    let unauthorized = |output| (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "is_error": true, "output": output})));
+    let unauthorized =
+        |output| (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "is_error": true, "output": output})));
     let token = headers
         .get("x-harness-mcp-token")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .ok_or_else(|| unauthorized("MCP_UNAUTHORIZED: missing X-Harness-Mcp-Token"))?;
-    let sid = inner.token_index.lock().expect("token_index").get(token).cloned()
+    let sid = inner
+        .token_index
+        .lock()
+        .expect("token_index")
+        .get(token)
+        .cloned()
         .ok_or_else(|| unauthorized("MCP_UNAUTHORIZED: invalid or expired session token"))?;
     let sessions = inner.sessions.lock().expect("mcp_sessions");
-    sessions.get(&sid).filter(|r| r.scoped_token.as_deref().unwrap_or(&r.token) == token).cloned()
+    sessions
+        .get(&sid)
+        .filter(|r| r.scoped_token.as_deref().unwrap_or(&r.token) == token)
+        .cloned()
         .ok_or_else(|| unauthorized("MCP_UNAUTHORIZED: session closed"))
 }
 
-async fn handle_input_boundary(State(inner): State<Arc<AgyMcpInner>>, headers: HeaderMap) -> Result<Json<Value>, McpHttpReply> {
+async fn handle_input_boundary(
+    State(inner): State<Arc<AgyMcpInner>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, McpHttpReply> {
     let reg = authorized_session(&inner, &headers)?;
     let control = reg.turn_jobs.as_ref().and_then(|turn| turn.input_control.as_ref());
     // A reported blocker also waits here without a queued input; pruning must not clear it.
-    let blocked = reg.completed.lock().expect("completed tools").iter().any(|(_, _, result)| result.reported_stop().is_some());
+    let blocked =
+        reg.completed.lock().expect("completed tools").iter().any(|(_, _, result)| result.reported_stop().is_some());
     if !blocked && control.is_some_and(|control| control.state().waiting) {
         if let Some(actor) = reg.actor.as_ref().and_then(|actor| actor.upgrade()) {
             // The bridge gives up after a second; without an answer the waiting flag stands.
@@ -848,10 +1010,13 @@ async fn handle_mcp_catalog(
     let reg = authorized_session(&inner, &headers)?;
     let id = headers.get("x-harness-mcp-catalog").and_then(|v| v.to_str().ok());
     let tools = match id {
-        Some(id) => reg.catalogs.lock().expect("mcp catalogs").get(id).cloned().ok_or_else(|| (
-            StatusCode::NOT_FOUND,
-            Json(json!({"output": "MCP_CATALOG_NOT_FOUND"})),
-        ))?,
+        Some(id) => reg
+            .catalogs
+            .lock()
+            .expect("mcp catalogs")
+            .get(id)
+            .cloned()
+            .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"output": "MCP_CATALOG_NOT_FOUND"}))))?,
         None => reg.builtins().into(),
     };
     Ok(Json(json!({"tools": tools.as_ref()})))
@@ -902,31 +1067,62 @@ async fn execute_mcp_tool(
             }
             match control.open_tool_call() {
                 Some(open) => Some(open),
-                None => return (StatusCode::OK, Json(json!({"ok":false,"is_error":true,"output":"NOT_STARTED: original run is no longer admitting tools"}))),
+                None => {
+                    return (
+                        StatusCode::OK,
+                        Json(
+                            json!({"ok":false,"is_error":true,"output":"NOT_STARTED: original run is no longer admitting tools"}),
+                        ),
+                    )
+                }
             }
         }
         None => None,
     };
     let readonly = reg.tool_runner.readonly_tool_access();
-    let external_tool = readonly.is_none() && harness_tools::mcp::is_mcp_tool_name(&req.tool)
+    let external_tool = readonly.is_none()
+        && harness_tools::mcp::is_mcp_tool_name(&req.tool)
         && reg.tool_runner.mcp_tools_schema().iter().any(|tool| tool["name"] == req.tool);
-    let effort = reg.effort_handler.as_ref().filter(|_| req.tool == "effort" && !reg.is_subagent && readonly.is_none()
-        && headers.get("x-harness-mcp-catalog").and_then(|id| id.to_str().ok()).is_some_and(|id| {
-            reg.catalogs.lock().expect("mcp catalogs").get(id)
-                .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "effort"))
-        }));
+    let effort = reg.effort_handler.as_ref().filter(|_| {
+        req.tool == "effort"
+            && !reg.is_subagent
+            && readonly.is_none()
+            && headers.get("x-harness-mcp-catalog").and_then(|id| id.to_str().ok()).is_some_and(|id| {
+                reg.catalogs
+                    .lock()
+                    .expect("mcp catalogs")
+                    .get(id)
+                    .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "effort"))
+            })
+    });
     let job_control = req.tool == "job" && readonly.is_none() && reg.turn_jobs.is_some();
-    let window = reg.window.as_ref().filter(|w| headers.get("x-harness-mcp-catalog").and_then(|v|v.to_str().ok()) == Some(w.catalog.as_str()));
-    let window_tool = window.filter(|turn| window::tool(&req.tool)
-        && (req.tool != window::MISTAKE_TOOL || reg.mistake_trial_allowed(turn.mistake_trial())));
+    let window = reg
+        .window
+        .as_ref()
+        .filter(|w| headers.get("x-harness-mcp-catalog").and_then(|v| v.to_str().ok()) == Some(w.catalog.as_str()));
+    let window_tool = window.filter(|turn| {
+        window::tool(&req.tool) && (req.tool != window::MISTAKE_TOOL || reg.mistake_trial_allowed(turn.mistake_trial()))
+    });
     let team_tool = req.tool == "team" && (reg.team_root || reg.team_child);
     let deploy = hot::deployer_for(inner, reg, &req.tool, headers);
-    if !(ALLOWED_MCP_TOOLS.contains(&req.tool.as_str()) || external_tool || effort.is_some() || job_control || window_tool.is_some() || team_tool || deploy.is_some())
+    if !(ALLOWED_MCP_TOOLS.contains(&req.tool.as_str())
+        || external_tool
+        || effort.is_some()
+        || job_control
+        || window_tool.is_some()
+        || team_tool
+        || deploy.is_some())
         || (req.tool == "browser" && !reg.browser_enabled)
         || (req.tool == "session_logs" && readonly != Some(true))
-        || (!team_tool && !(reg.team_lead && req.tool == "subagent") && window_tool.is_none() && readonly.is_some_and(|logs| !matches!(req.tool.as_str(), "run_code" | "report_blocker" | "report_safety_block") && !readonly_tool_allowed(&req.tool, logs)))
+        || (!team_tool
+            && !(reg.team_lead && req.tool == "subagent")
+            && window_tool.is_none()
+            && readonly.is_some_and(|logs| {
+                !matches!(req.tool.as_str(), "run_code" | "report_blocker" | "report_safety_block")
+                    && !readonly_tool_allowed(&req.tool, logs)
+            }))
         || ((reg.disable_subagent || reg.subagents_off) && req.tool == "subagent")
-        // 子代理也可调用 report / Subagents may call report as well.
+    // 子代理也可调用 report / Subagents may call report as well.
     {
         return (
             StatusCode::BAD_REQUEST,
@@ -938,27 +1134,33 @@ async fn execute_mcp_tool(
         );
     }
 
-    let call_id = if let Some(id) = stable_id { id } else {
+    let call_id = if let Some(id) = stable_id {
+        id
+    } else {
         // Legacy/ordinary adapters use short-lived JSON-RPC ids, which are not call identities.
         let seq = inner.call_seq.fetch_add(1, Ordering::Relaxed);
         let nonce = match auth::random_secret() {
             Ok(nonce) => nonce,
-            Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok":false,"is_error":true,"output":"Could not allocate unique tool call identity"}))),
+            Err(_) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"ok":false,"is_error":true,"output":"Could not allocate unique tool call identity"})),
+                )
+            }
         };
         CallId::new(format!("mcp_{nonce}_{}", req.call_id.unwrap_or_else(|| seq.to_string())))
     };
-    let mut args = if req.arguments.is_null() {
-        json!({})
-    } else {
-        req.arguments
-    };
+    let mut args = if req.arguments.is_null() { json!({}) } else { req.arguments };
     let cancel = reg.turn_cancel.lock().expect("turn_cancel").clone();
     let active = (req.tool != "job" || args["action"] == "wait").then(|| reg.activity.start());
     if reg.is_subagent && cancel.is_cancelled() {
         return (StatusCode::OK, Json(json!({"ok":false,"is_error":true,"output":"Subagent cancelled"})));
     }
     let history_input = window.map(|_| args.clone());
-    let hint_batch = match window { Some(w) => w.hint_batch().await, None => None };
+    let hint_batch = match window {
+        Some(w) => w.hint_batch().await,
+        None => None,
+    };
     if let Some(batch) = &hint_batch {
         reg.tool_runner.on_behavior_gate_sdk_batch(batch);
     }
@@ -970,14 +1172,32 @@ async fn execute_mcp_tool(
         Some((window.execute(reg, &req.tool, args.clone()).await, true))
     } else if req.tool == "job" {
         let result = match reg.tool_runner.bridge_job_registry() {
-            Some(registry) => jobs::control_keyed_in_turn(reg.image_store.as_ref(), &reg.session_id, &registry, &args, cancel.clone(),
-                reg.turn_jobs.as_ref().and_then(|turn| turn.input_control.as_deref()), Some(&call_id)).await,
+            Some(registry) => {
+                jobs::control_keyed_in_turn(
+                    reg.image_store.as_ref(),
+                    &reg.session_id,
+                    &registry,
+                    &args,
+                    cancel.clone(),
+                    reg.turn_jobs.as_ref().and_then(|turn| turn.input_control.as_deref()),
+                    Some(&call_id),
+                )
+                .await
+            }
             None => jobs::failure("Background jobs are unavailable"),
         };
         Some((result, true))
     } else {
-        jobs::dispatch(reg.tool_runner.clone(), reg.turn_jobs.as_deref(), &call_id,
-            &req.tool, &mut args, cancel.clone(), inner.auto_after).await
+        jobs::dispatch(
+            reg.tool_runner.clone(),
+            reg.turn_jobs.as_deref(),
+            &call_id,
+            &req.tool,
+            &mut args,
+            cancel.clone(),
+            inner.auto_after,
+        )
+        .await
     };
     let was_special = special.as_ref().is_some_and(|(_, detached)| *detached);
     let mut exec_res = if let Some((result, _)) = special {
@@ -990,31 +1210,42 @@ async fn execute_mcp_tool(
         }
     } else {
         match reg.turn_jobs.as_deref().filter(|_| req.tool == "subagent") {
-            Some(turn) => reg.tool_runner.execute_in_turn(&turn.run_id(), call_id.clone(), req.tool.clone(), args, cancel).await,
+            Some(turn) => {
+                reg.tool_runner.execute_in_turn(&turn.run_id(), call_id.clone(), req.tool.clone(), args, cancel).await
+            }
             None => reg.tool_runner.execute(call_id.clone(), req.tool.clone(), args, cancel).await,
         }
     };
     drop(active);
     if !was_special && req.tool == "run_code" && exec_res.is_error && exec_res.output.contains("TIMEOUT") {
-        let can_background = reg.turn_jobs.is_some() && reg.tool_runner.bridge_job_registry().is_some_and(|jobs| jobs.has_durable_owner());
+        let can_background = reg.turn_jobs.is_some()
+            && reg.tool_runner.bridge_job_registry().is_some_and(|jobs| jobs.has_durable_owner());
         exec_res.output.push_str(if can_background {
             "\nThis is the hard timeout. For a shorter foreground wait without stopping execution, use foreground_wait_ms."
         } else {
             "\nThis is the hard timeout. Split longer work into shorter foreground calls."
         });
     }
-    let mut content=match crate::runtime_bridge::tool_images::mcp_content(reg.image_store.as_ref(),&exec_res,reg.vision){Ok(content)=>content,Err(error)=>vec![json!({"type":"text","text":format!("TOOL_IMAGE_DELIVERY_FAILED: {error}")})]};
+    let mut content =
+        match crate::runtime_bridge::tool_images::mcp_content(reg.image_store.as_ref(), &exec_res, reg.vision) {
+            Ok(content) => content,
+            Err(error) => vec![json!({"type":"text","text":format!("TOOL_IMAGE_DELIVERY_FAILED: {error}")})],
+        };
     if let (Some(window), Some(batch)) = (window, hint_batch.as_ref()) {
         window.dedup_high_context_hint(batch, &exec_res, &mut content).await;
     }
     // Only the model's copy changes; `output`, history and replay keep the JSON.
     if req.tool == "run_code" {
-        if let Some(text) = content.first().and_then(|block| block["text"].as_str()).and_then(harness_tools::run_code_model_text) {
+        if let Some(text) =
+            content.first().and_then(|block| block["text"].as_str()).and_then(harness_tools::run_code_model_text)
+        {
             content[0]["text"] = json!(text);
         }
     }
-    if let (Some(window),Some(input))=(window,history_input) {
-        for line in window.finish_tool(&req.tool,input,&exec_res,was_special && window_tool.is_none() && !team_tool).await {
+    if let (Some(window), Some(input)) = (window, history_input) {
+        for line in
+            window.finish_tool(&req.tool, input, &exec_res, was_special && window_tool.is_none() && !team_tool).await
+        {
             content.push(json!({"type":"text","text":line}));
         }
     }
@@ -1027,7 +1258,9 @@ async fn execute_mcp_tool(
         reg.completed.lock().expect("completed tools").push((call_id, req.tool, exec_res.clone()));
         if exec_res.reported_stop().is_some() {
             if let Some(turn) = &reg.turn_jobs {
-                if let Some(control) = turn.input_control.as_ref().filter(|_| !reg.is_subagent && reg.scoped_token.is_some()) {
+                if let Some(control) =
+                    turn.input_control.as_ref().filter(|_| !reg.is_subagent && reg.scoped_token.is_some())
+                {
                     // The Claude SDK reads this after receiving the tool results and yields at the batch boundary.
                     control.enqueue(false);
                 } else {
@@ -1082,7 +1315,9 @@ pub(crate) fn command_summary(name: &str, args: &Value) -> Option<String> {
     let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
     let mut chars = line.chars().filter(|c| !c.is_control());
     let mut summary: String = chars.by_ref().take(120).collect();
-    if chars.next().is_some() || text.lines().count() > 1 { summary.push('…'); }
+    if chars.next().is_some() || text.lines().count() > 1 {
+        summary.push('…');
+    }
     Some(summary)
 }
 
@@ -1095,12 +1330,12 @@ mod tests {
         let (chosen, addr) = bind_fetch_listener(|| {
             let port = candidates.next().expect("expected an allowed candidate");
             Ok((port, SocketAddr::from((Ipv4Addr::LOCALHOST, port))))
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(chosen, 5062);
         assert_eq!(addr.port(), 5062);
         assert_eq!(candidates.next(), Some(30000));
     }
-
 
     use super::*;
     use harness_runtime::actor::{BoxFuture, ToolExecResult};
@@ -1109,7 +1344,9 @@ mod tests {
     struct EchoToolRunner(Option<bool>);
 
     impl ToolRunner for EchoToolRunner {
-        fn readonly_tool_access(&self) -> Option<bool> { self.0 }
+        fn readonly_tool_access(&self) -> Option<bool> {
+            self.0
+        }
 
         fn execute(
             &self,
@@ -1120,10 +1357,12 @@ mod tests {
         ) -> BoxFuture<ToolExecResult> {
             Box::pin(async move {
                 if name == "report_blocker" {
-                    return ToolExecResult::ok_readonly("ok").with_harness_note("report_blocker", input["summary"].as_str().unwrap());
+                    return ToolExecResult::ok_readonly("ok")
+                        .with_harness_note("report_blocker", input["summary"].as_str().unwrap());
                 }
                 if name == "report_safety_block" {
-                    return ToolExecResult::ok_readonly("ok").with_harness_note("report_safety_block", input["reason"].as_str().unwrap());
+                    return ToolExecResult::ok_readonly("ok")
+                        .with_harness_note("report_safety_block", input["reason"].as_str().unwrap());
                 }
                 ToolExecResult {
                     images: Vec::new(),
@@ -1135,7 +1374,8 @@ mod tests {
                     preflight_status: None,
                     slump_signal: None,
                     slump_outcomes: Vec::new(),
-                    harness_notes: Vec::new(), hot_files: Vec::new(),
+                    harness_notes: Vec::new(),
+                    hot_files: Vec::new(),
                 }
             })
         }
@@ -1151,7 +1391,10 @@ mod tests {
         let scope = "fixture-hot-token";
         let cancel = CancellationToken::new();
         first.bind_bridge_turn(
-            "fixture", "run".into(), &cancel, cancel.clone(),
+            "fixture",
+            "run".into(),
+            &cancel,
+            cancel.clone(),
             Some((scope.into(), Arc::new(harness_runtime::TurnInputControl::default()))),
         );
         let features = harness_types::HarnessFeatures {
@@ -1163,8 +1406,12 @@ mod tests {
         assert!(catalog.tools.iter().any(|tool| tool["name"] == "read"));
         // Preserved even if the native batch already got its reply, since the host
         // still aggregates this result to close the same step.
-        first.record_completed_for_test("fixture", CallId::new("once"), "read".into(),
-            ToolExecResult::ok_readonly("one result"));
+        first.record_completed_for_test(
+            "fixture",
+            CallId::new("once"),
+            "read".into(),
+            ToolExecResult::ok_readonly("one result"),
+        );
         let base = first.inner.sessions.lock().unwrap().get("fixture").unwrap().token.clone();
         let address = first.ensure_started().unwrap();
         let port = first.hot_port().unwrap();
@@ -1180,10 +1427,13 @@ mod tests {
         first.hot_set_admission(false);
         let request = format!("POST /mcp/tool HTTP/1.1\r\nHost: {target}\r\nX-Harness-Mcp-Token: {scope}\r\nX-Harness-Mcp-Call-Key: never-admitted\r\nContent-Length: 2\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{{}}");
         let (status, body) = raw_http(&target, &request).await;
-        assert_eq!(status,200);
-        assert_eq!(serde_json::from_str::<Value>(body.trim()).unwrap(),json!({
-            "handoff":{"resend":"not_started","keeper":"fixture-keeper","deploy_id":42}
-        }));
+        assert_eq!(status, 200);
+        assert_eq!(
+            serde_json::from_str::<Value>(body.trim()).unwrap(),
+            json!({
+                "handoff":{"resend":"not_started","keeper":"fixture-keeper","deploy_id":42}
+            })
+        );
         let saved = first.snapshot_hot_session("fixture").await.unwrap();
         let saved = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
         first.release_hot_listener().await.unwrap();
@@ -1191,8 +1441,13 @@ mod tests {
         let next = AgyMcpServer::new();
         let throwaway = next.register_session("fixture", dir.path().into(), Arc::new(EchoToolRunner::default()));
         assert_ne!(base, throwaway);
-        next.bind_bridge_turn("fixture", "run".into(), &cancel, cancel.clone(),
-            Some(("temporary-scope".into(), Arc::new(harness_runtime::TurnInputControl::default()))));
+        next.bind_bridge_turn(
+            "fixture",
+            "run".into(),
+            &cancel,
+            cancel.clone(),
+            Some(("temporary-scope".into(), Arc::new(harness_runtime::TurnInputControl::default()))),
+        );
         next.bind_hot_listener(port).unwrap();
         assert_eq!(next.ensure_started().unwrap(), address);
         next.restore_hot_session("fixture", saved, store, dispatcher).unwrap();
@@ -1225,15 +1480,22 @@ mod tests {
         });
         let cancel = CancellationToken::new();
         server.register_session("owner", dir.path().into(), Arc::new(EchoToolRunner::default()));
-        server.bind_bridge_turn("owner", "run".into(), &cancel, cancel.clone(),
-            Some(("owner-scope".into(), Arc::new(harness_runtime::TurnInputControl::default()))));
+        server.bind_bridge_turn(
+            "owner",
+            "run".into(),
+            &cancel,
+            cancel.clone(),
+            Some(("owner-scope".into(), Arc::new(harness_runtime::TurnInputControl::default()))),
+        );
         let catalog = server.pin_claude_turn_tools("owner", &json!({}), false).unwrap();
         assert!(catalog.tools.iter().any(|t| t["name"] == "deploy_hot"));
-        let request = || Json(McpToolRequest {
-            tool: "deploy_hot".into(),
-            arguments: json!({"release_dir":dir.path(),"session":"not-the-owner"}),
-            call_id: None,
-        });
+        let request = || {
+            Json(McpToolRequest {
+                tool: "deploy_hot".into(),
+                arguments: json!({"release_dir":dir.path(),"session":"not-the-owner"}),
+                call_id: None,
+            })
+        };
         let mut headers = HeaderMap::new();
         headers.insert("x-harness-mcp-catalog", catalog.id.parse().unwrap());
         headers.insert("x-harness-mcp-token", "owner-scope".parse().unwrap());
@@ -1242,8 +1504,13 @@ mod tests {
         assert!(response["output"].as_str().unwrap().contains("queued"));
         server.register_session("fork", dir.path().into(), Arc::new(EchoToolRunner::default()));
         server.set_is_subagent("fork", true);
-        server.bind_bridge_turn("fork", "child-run".into(), &cancel, cancel.clone(),
-            Some(("fork-scope".into(), Arc::new(harness_runtime::TurnInputControl::default()))));
+        server.bind_bridge_turn(
+            "fork",
+            "child-run".into(),
+            &cancel,
+            cancel.clone(),
+            Some(("fork-scope".into(), Arc::new(harness_runtime::TurnInputControl::default()))),
+        );
         server.adopt_catalog("fork", &catalog).unwrap();
         headers.insert("x-harness-mcp-token", "fork-scope".parse().unwrap());
         assert_eq!(handle_mcp_tool(State(server.inner.clone()), headers, request()).await.0, StatusCode::BAD_REQUEST);
@@ -1283,8 +1550,16 @@ mod tests {
             finish: Arc<tokio::sync::Notify>,
         }
         impl ToolRunner for LongTool {
-            fn bridge_job_registry(&self) -> Option<harness_tools::JobRegistry> { Some(self.jobs.clone()) }
-            fn execute(&self, _: CallId, name: String, args: Value, cancel: CancellationToken) -> BoxFuture<ToolExecResult> {
+            fn bridge_job_registry(&self) -> Option<harness_tools::JobRegistry> {
+                Some(self.jobs.clone())
+            }
+            fn execute(
+                &self,
+                _: CallId,
+                name: String,
+                args: Value,
+                cancel: CancellationToken,
+            ) -> BoxFuture<ToolExecResult> {
                 let launches = self.launches.clone();
                 let finish = self.finish.clone();
                 Box::pin(async move {
@@ -1321,13 +1596,21 @@ mod tests {
         let catalog = srv.pin_turn_tools("jobs", &schema, false).unwrap();
         let run_code = catalog.tools.iter().find(|tool| tool["name"] == "run_code").unwrap();
         assert_eq!(run_code["inputSchema"]["properties"]["foreground_wait_ms"]["maximum"], 600_000);
-        assert!(catalog.tools.iter().any(|tool| tool["name"] == "job" && tool["inputSchema"]["properties"]["wait_ms"]["type"] == "integer"));
+        assert!(catalog
+            .tools
+            .iter()
+            .any(|tool| tool["name"] == "job" && tool["inputSchema"]["properties"]["wait_ms"]["type"] == "integer"));
         let (url, _, _) = srv.session_env("jobs").unwrap();
         let addr = url.trim_start_matches("http://").trim_end_matches("/mcp/tool");
         let post = |request: Value| {
             let token = &token;
             async move {
-                let (http, body) = tokio::time::timeout(std::time::Duration::from_secs(10), raw_post(addr, token, &request.to_string())).await.unwrap();
+                let (http, body) = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    raw_post(addr, token, &request.to_string()),
+                )
+                .await
+                .unwrap();
                 assert_eq!(http, 200, "{body}");
                 serde_json::from_str::<Value>(&body).unwrap()
             }
@@ -1342,16 +1625,20 @@ mod tests {
         };
         // Keep the omitted-field cases. A strict-schema caller also sends false alongside
         // a soft wait: that must use the supplied wait, not strict foreground or the default.
-        for (name, wait, strict_schema) in [
-            ("bash", None, false), ("run_code", Some(60), false), ("run_code", Some(180), true),
-        ] {
+        for (name, wait, strict_schema) in
+            [("bash", None, false), ("run_code", Some(60), false), ("run_code", Some(180), true)]
+        {
             let parent = CancellationToken::new();
             let native = CancellationToken::new();
             srv.set_bridge_turn("jobs", format!("origin-{name}"), &parent, native.clone());
             let mut args = json!({"cmd":"build","code":"console.log('build')"});
             let should_cancel = name == "run_code";
-            if let Some(ms) = wait { args["foreground_wait_ms"] = json!(ms); }
-            if strict_schema { args["background"] = json!(false); }
+            if let Some(ms) = wait {
+                args["foreground_wait_ms"] = json!(ms);
+            }
+            if strict_schema {
+                args["background"] = json!(false);
+            }
             let result = invoke(json!({"tool":name,"arguments":args})).await;
             assert_eq!(result["background"], true);
             assert_eq!(result["foreground_timed_out"], true);
@@ -1376,15 +1663,21 @@ mod tests {
                 assert_eq!(requested["cancellation_requested"], true);
             }
             let request = invoke(json!({"tool":"job","arguments":{"job_id":id,"action":"wait"}}));
-            let result = if should_cancel { request.await } else {
+            let result = if should_cancel {
+                request.await
+            } else {
                 let activity = srv.tool_activity("jobs");
                 let observe = async {
                     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                        while !activity.is_active() { tokio::time::sleep(std::time::Duration::from_millis(5)).await; }
-                    }).await.unwrap();
+                        while !activity.is_active() {
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .unwrap();
                     runner.finish.notify_one();
                 };
-                let (result, ()) = tokio::join!(request,observe);
+                let (result, ()) = tokio::join!(request, observe);
                 assert!(!activity.is_active());
                 result
             };
@@ -1396,13 +1689,25 @@ mod tests {
         let parent = CancellationToken::new();
         srv.set_bridge_turn("jobs", "origin-run_code".into(), &parent, CancellationToken::new());
         // A wait budget next to background:true is the auto-promoting foreground wait, not an error.
-        assert!(jobs::dispatch(runner.clone(), None, &CallId::new("combo"), "run_code",
+        assert!(jobs::dispatch(
+            runner.clone(),
+            None,
+            &CallId::new("combo"),
+            "run_code",
             &mut json!({"code":"return 'held'","background":true,"foreground_wait_ms":180}),
-            CancellationToken::new(), std::time::Duration::from_millis(1)).await
-            .is_some_and(|(r, _)| !format!("{r:?}").contains("cannot be combined")));
+            CancellationToken::new(),
+            std::time::Duration::from_millis(1)
+        )
+        .await
+        .is_some_and(|(r, _)| !format!("{r:?}").contains("cannot be combined")));
         assert_eq!(runner.launches.load(Ordering::SeqCst), 3);
-        let explicit = tokio::time::timeout(std::time::Duration::from_secs(5), invoke(json!({"tool":"run_code",
-            "arguments":{"code":"return 'held'","background":true}}))).await.unwrap();
+        let explicit = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            invoke(json!({"tool":"run_code",
+            "arguments":{"code":"return 'held'","background":true}})),
+        )
+        .await
+        .unwrap();
         assert_eq!(explicit["detach_reason"], "explicit");
         assert_eq!(explicit["timed_out"], false);
         assert_eq!(explicit["promoted"], false);
@@ -1411,29 +1716,69 @@ mod tests {
         let query = json!({"job_id":id,"action":"wait"});
         let pending = jobs::control(Some(&store), "jobs", &runner.jobs, &query, wait_cancel.clone());
         tokio::pin!(pending);
-        assert!(std::future::poll_fn(|cx| std::task::Poll::Ready(std::future::Future::poll(pending.as_mut(), cx).is_pending())).await);
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(
+                std::future::Future::poll(pending.as_mut(), cx).is_pending()
+            ))
+            .await
+        );
         wait_cancel.cancel();
         assert!(pending.await.is_error);
-        assert_eq!(invoke(json!({"tool":"job","arguments":{"job_id":id,"action":"status"}})).await["job"]["state"], "running");
-        assert_eq!(invoke(json!({"tool":"job","arguments":{"job_id":id,"action":"cancel"}})).await["cancellation_requested"], true);
+        assert_eq!(
+            invoke(json!({"tool":"job","arguments":{"job_id":id,"action":"status"}})).await["job"]["state"],
+            "running"
+        );
+        assert_eq!(
+            invoke(json!({"tool":"job","arguments":{"job_id":id,"action":"cancel"}})).await["cancellation_requested"],
+            true
+        );
         assert_eq!(invoke(json!({"tool":"job","arguments":query})).await["job"]["state"], "cancelled");
         assert_eq!(runner.launches.load(Ordering::SeqCst), 4);
 
-        let unavailable = Arc::new(LongTool { jobs: Default::default(), launches: Default::default(), finish: Default::default() });
+        let unavailable =
+            Arc::new(LongTool { jobs: Default::default(), launches: Default::default(), finish: Default::default() });
         let turn = jobs::TurnJobs::new("origin-run_code".into(), &parent);
-        for mut args in [json!({"background":true}), json!({"background":false,"foreground_wait_ms":1}),
-            json!({"background":true,"foreground_wait_ms":1}), json!({"foreground_wait_ms":0})] {
-            let (error, _) = jobs::dispatch(unavailable.clone(), Some(&turn), &CallId::new("invalid"), "run_code", &mut args,
-                CancellationToken::new(), std::time::Duration::from_secs(300)).await.unwrap();
+        for mut args in [
+            json!({"background":true}),
+            json!({"background":false,"foreground_wait_ms":1}),
+            json!({"background":true,"foreground_wait_ms":1}),
+            json!({"foreground_wait_ms":0}),
+        ] {
+            let (error, _) = jobs::dispatch(
+                unavailable.clone(),
+                Some(&turn),
+                &CallId::new("invalid"),
+                "run_code",
+                &mut args,
+                CancellationToken::new(),
+                std::time::Duration::from_secs(300),
+            )
+            .await
+            .unwrap();
             assert!(error.is_error, "{}", error.output);
         }
-        for (runner, scope, available) in [(runner.clone(), None, false), (unavailable.clone(), Some(&turn), false), (runner.clone(), Some(&turn), true)] {
+        for (runner, scope, available) in [
+            (runner.clone(), None, false),
+            (unavailable.clone(), Some(&turn), false),
+            (runner.clone(), Some(&turn), true),
+        ] {
             let mut args = json!({"background":false,"timeout_ms":600001});
-            let (error, _) = jobs::dispatch(runner, scope, &CallId::new("over-limit"), "run_code", &mut args,
-                CancellationToken::new(), std::time::Duration::from_secs(300)).await.unwrap();
+            let (error, _) = jobs::dispatch(
+                runner,
+                scope,
+                &CallId::new("over-limit"),
+                "run_code",
+                &mut args,
+                CancellationToken::new(),
+                std::time::Duration::from_secs(300),
+            )
+            .await
+            .unwrap();
             assert!(error.is_error);
             assert_eq!(error.output.contains("background:true"), available, "{}", error.output);
-            if !available { assert!(error.output.contains("split the work"), "{}", error.output); }
+            if !available {
+                assert!(error.output.contains("split the work"), "{}", error.output);
+            }
         }
         assert_eq!(unavailable.launches.load(Ordering::SeqCst), 0);
         srv.shutdown();
@@ -1442,7 +1787,11 @@ mod tests {
     fn bg_store(origins: &[&str]) -> (tempfile::TempDir, harness_store::Store) {
         let temp = tempfile::tempdir().unwrap();
         let store = harness_store::Store::open(harness_store::StoreConfig::new(temp.path())).unwrap();
-        let runs = origins.iter().map(|o| format!("('{o}','jobs',1,'med','test','m','medium','succeeded','{{}}','{{}}',0)")).collect::<Vec<_>>().join(",");
+        let runs = origins
+            .iter()
+            .map(|o| format!("('{o}','jobs',1,'med','test','m','medium','succeeded','{{}}','{{}}',0)"))
+            .collect::<Vec<_>>()
+            .join(",");
         store.write_with(move |tx, _| {
             tx.execute_batch(&format!("INSERT INTO workspace(id,path_display,path_key,created_at_ms) VALUES('work','.','.',0);
                 INSERT INTO stream(id,kind) VALUES('jobs','session');
@@ -1455,13 +1804,23 @@ mod tests {
         (temp, store)
     }
 
-    struct HangingTool { jobs: harness_tools::JobRegistry, honor_cancel: bool }
+    struct HangingTool {
+        jobs: harness_tools::JobRegistry,
+        honor_cancel: bool,
+    }
     impl ToolRunner for HangingTool {
-        fn bridge_job_registry(&self) -> Option<harness_tools::JobRegistry> { Some(self.jobs.clone()) }
+        fn bridge_job_registry(&self) -> Option<harness_tools::JobRegistry> {
+            Some(self.jobs.clone())
+        }
         fn execute(&self, _: CallId, _: String, _: Value, cancel: CancellationToken) -> BoxFuture<ToolExecResult> {
             let honor = self.honor_cancel;
             Box::pin(async move {
-                if honor { cancel.cancelled().await; jobs::failure("cancelled") } else { std::future::pending().await }
+                if honor {
+                    cancel.cancelled().await;
+                    jobs::failure("cancelled")
+                } else {
+                    std::future::pending().await
+                }
             })
         }
     }
@@ -1475,12 +1834,26 @@ mod tests {
         let parent = CancellationToken::new();
         let turn = jobs::TurnJobs::new("origin-hang".into(), &parent);
         let mut args = json!({"code":"await h.bash('sleep 999')","background":true,"timeout_ms":100});
-        let (receipt, detached) = jobs::dispatch(runner.clone(), Some(&turn), &CallId::new("hang"), "run_code", &mut args,
-            CancellationToken::new(), std::time::Duration::from_secs(300)).await.unwrap();
+        let (receipt, detached) = jobs::dispatch(
+            runner.clone(),
+            Some(&turn),
+            &CallId::new("hang"),
+            "run_code",
+            &mut args,
+            CancellationToken::new(),
+            std::time::Duration::from_secs(300),
+        )
+        .await
+        .unwrap();
         assert!(detached && !receipt.is_error, "{}", receipt.output);
         let id = serde_json::from_str::<Value>(&receipt.output).unwrap()["job_id"].as_str().unwrap().to_owned();
         let query = json!({"job_id":id,"action":"wait"});
-        let result = tokio::time::timeout(std::time::Duration::from_secs(15), jobs::control(Some(&store), "jobs", &runner.jobs, &query, CancellationToken::new())).await.unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            jobs::control(Some(&store), "jobs", &runner.jobs, &query, CancellationToken::new()),
+        )
+        .await
+        .unwrap();
         let result: Value = serde_json::from_str(&result.output).unwrap();
         assert_eq!(result["job"]["state"], "timed_out", "{result}");
         assert!(result.to_string().contains("lifetime limit"), "{result}");
@@ -1501,15 +1874,30 @@ mod tests {
         for origin in ["origin-a", "origin-b"] {
             let turn = jobs::TurnJobs::new(origin.into(), &parent);
             let mut args = json!({"code":"await h.bash('sleep 999')","background":true});
-            let (receipt, _) = jobs::dispatch(runner.clone(), Some(&turn), &CallId::new(format!("call-{origin}")), "run_code", &mut args,
-                CancellationToken::new(), std::time::Duration::from_secs(300)).await.unwrap();
-            ids.push(harness_types::JobId::new(serde_json::from_str::<Value>(&receipt.output).unwrap()["job_id"].as_str().unwrap()));
+            let (receipt, _) = jobs::dispatch(
+                runner.clone(),
+                Some(&turn),
+                &CallId::new(format!("call-{origin}")),
+                "run_code",
+                &mut args,
+                CancellationToken::new(),
+                std::time::Duration::from_secs(300),
+            )
+            .await
+            .unwrap();
+            ids.push(harness_types::JobId::new(
+                serde_json::from_str::<Value>(&receipt.output).unwrap()["job_id"].as_str().unwrap(),
+            ));
         }
         let only_a = std::collections::HashSet::from(["origin-a".to_owned()]);
-        assert!(tokio::time::timeout(std::time::Duration::from_secs(10), srv.cancel_background("jobs", Some(&only_a))).await.unwrap());
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(10), srv.cancel_background("jobs", Some(&only_a)))
+            .await
+            .unwrap());
         assert_eq!(runner.jobs.get(&ids[0]).unwrap().state, harness_tools::JobState::Cancelled);
         assert_eq!(runner.jobs.get(&ids[1]).unwrap().state, harness_tools::JobState::Running);
-        assert!(tokio::time::timeout(std::time::Duration::from_secs(10), srv.cancel_background("jobs", None)).await.unwrap());
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(10), srv.cancel_background("jobs", None))
+            .await
+            .unwrap());
         assert_eq!(runner.jobs.get(&ids[1]).unwrap().state, harness_tools::JobState::Cancelled);
     }
 
@@ -1518,7 +1906,8 @@ mod tests {
         let srv = AgyMcpServer::new();
         srv.register_session("extras", PathBuf::from("."), Arc::new(EchoToolRunner::default()));
         let desc = |features: &harness_types::HarnessFeatures| {
-            let pinned = srv.pin_tools("extras", &harness_types::features::tool_surface_for_features(features)).unwrap();
+            let pinned =
+                srv.pin_tools("extras", &harness_types::features::tool_surface_for_features(features)).unwrap();
             pinned.tools.iter().find(|t| t["name"] == "run_code").unwrap()["description"].as_str().unwrap().to_owned()
         };
         let base = harness_types::HarnessFeatures::ultra_saver();
@@ -1539,12 +1928,15 @@ mod tests {
         let token = srv.register_session("fork", PathBuf::from("."), Arc::new(EchoToolRunner::default()));
         srv.set_disable_subagent("fork", true);
         srv.set_is_subagent("fork", true);
-        let surface = harness_types::features::tool_surface_for_features(&harness_types::HarnessFeatures::ultra_saver());
+        let surface =
+            harness_types::features::tool_surface_for_features(&harness_types::HarnessFeatures::ultra_saver());
         srv.set_team_access("root", true, false, false);
         let team = srv.pin_claude_turn_tools("root", &surface, false).unwrap();
         assert!(team.tools.iter().any(|tool| tool["name"] == "team"));
-        assert!(team.tools.iter().any(|tool| tool["name"] == "subagent"
-            && tool["inputSchema"]["properties"]["team_card"].is_object()));
+        assert!(team
+            .tools
+            .iter()
+            .any(|tool| tool["name"] == "subagent" && tool["inputSchema"]["properties"]["team_card"].is_object()));
 
         srv.adopt_catalog("fork", &team).unwrap();
         let fork = srv.pinned_catalog("fork", &team.id).unwrap();
@@ -1560,9 +1952,12 @@ mod tests {
             ("team", json!({"action":"read"})),
             ("subagent", json!({"context":"fresh","task":"synthetic nested dispatch","team_card":{}})),
         ] {
-            let (status, Json(result)) = handle_mcp_tool(State(srv.inner.clone()), headers.clone(), Json(McpToolRequest {
-                tool: tool.into(), arguments, call_id: None,
-            })).await;
+            let (status, Json(result)) = handle_mcp_tool(
+                State(srv.inner.clone()),
+                headers.clone(),
+                Json(McpToolRequest { tool: tool.into(), arguments, call_id: None }),
+            )
+            .await;
             assert_eq!(status, StatusCode::BAD_REQUEST);
             assert!(result["output"].as_str().unwrap().contains("CAPABILITY_UNSUPPORTED"));
         }
@@ -1577,13 +1972,25 @@ mod tests {
             let provider_cancel = actor_cancel.child_token();
             let control = Arc::new(harness_runtime::TurnInputControl::default());
             let token = if sdk { "scoped-blocker" } else { &base_token };
-            srv.bind_bridge_turn("blocked", "run".into(), &provider_cancel, CancellationToken::new(),
-                sdk.then(|| (token.to_owned(), control.clone())));
+            srv.bind_bridge_turn(
+                "blocked",
+                "run".into(),
+                &provider_cancel,
+                CancellationToken::new(),
+                sdk.then(|| (token.to_owned(), control.clone())),
+            );
             let mut headers = HeaderMap::new();
             headers.insert("x-harness-mcp-token", token.parse().unwrap());
-            let (status, Json(result)) = handle_mcp_tool(State(srv.inner.clone()), headers.clone(), Json(McpToolRequest {
-                tool: "report_blocker".into(), arguments: json!({"summary": "No input"}), call_id: None,
-            })).await;
+            let (status, Json(result)) = handle_mcp_tool(
+                State(srv.inner.clone()),
+                headers.clone(),
+                Json(McpToolRequest {
+                    tool: "report_blocker".into(),
+                    arguments: json!({"summary": "No input"}),
+                    call_id: None,
+                }),
+            )
+            .await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(result["ok"], true);
             assert_eq!(result["output"], "ok");
@@ -1604,7 +2011,9 @@ mod tests {
         classic.tool_surface_mode = harness_types::features::ToolSurfaceMode::ClassicTools;
         let srv = AgyMcpServer::new();
         let token = srv.register_session("s", PathBuf::from("."), Arc::new(EchoToolRunner::default()));
-        let names = |pinned: &PinnedBridgeCatalog| pinned.tools.iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        let names = |pinned: &PinnedBridgeCatalog| {
+            pinned.tools.iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+        };
         let on = srv.pin_tools("s", &harness_types::features::tool_surface_for_features(&classic)).unwrap();
         assert!(names(&on).contains(&"subagent".to_owned()));
         srv.set_subagents_enabled("s", false);
@@ -1614,9 +2023,16 @@ mod tests {
         assert!(names(&off).contains(&"run_code".to_owned()));
         let mut headers = HeaderMap::new();
         headers.insert("x-harness-mcp-token", token.parse().unwrap());
-        let (status, _) = handle_mcp_tool(State(srv.inner.clone()), headers, Json(McpToolRequest {
-            tool: "subagent".into(), arguments: json!({"task":"x","context":"fresh"}), call_id: None,
-        })).await;
+        let (status, _) = handle_mcp_tool(
+            State(srv.inner.clone()),
+            headers,
+            Json(McpToolRequest {
+                tool: "subagent".into(),
+                arguments: json!({"task":"x","context":"fresh"}),
+                call_id: None,
+            }),
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
@@ -1632,29 +2048,54 @@ mod tests {
         let Json(unpinned) = handle_mcp_catalog(State(srv.inner.clone()), auth(&token)).await.unwrap();
         let fixture: Value = serde_json::from_str(
             &include_str!("../../../bridge/mcp/fixtures/tools-list-no-catalog.json")
-                .replace("<<HOST_COMMANDS>>", harness_types::features::RUN_CODE_HOST_NOTE)
-        ).unwrap();
+                .replace("<<HOST_COMMANDS>>", harness_types::features::RUN_CODE_HOST_NOTE),
+        )
+        .unwrap();
         assert_eq!(unpinned, fixture["result"]);
 
         srv.set_browser_enabled("writable", false);
         srv.set_disable_subagent("writable", true);
-        let required = harness_types::features::tool_surface_for_features(&harness_types::HarnessFeatures::ultra_saver());
+        let required =
+            harness_types::features::tool_surface_for_features(&harness_types::HarnessFeatures::ultra_saver());
         let pinned = srv.pin_tools("writable", &required).unwrap();
         let mut headers = auth(&token);
         headers.insert("x-harness-mcp-catalog", pinned.id.parse().unwrap());
         let Json(filtered) = handle_mcp_catalog(State(srv.inner.clone()), headers.clone()).await.unwrap();
         let tools = filtered["tools"].as_array().unwrap();
         // Compact mode does not expose legacy workspace tools.
-        assert_eq!(tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(), ["report_blocker", "report_safety_block", "run_code", "report"]);
+        assert_eq!(
+            tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["report_blocker", "report_safety_block", "run_code", "report"]
+        );
         let mut classic_features = harness_types::HarnessFeatures::ultra_saver();
         classic_features.tool_surface_mode = harness_types::features::ToolSurfaceMode::ClassicTools;
-        let classic = srv.pin_tools("writable", &harness_types::features::tool_surface_for_features(&classic_features)).unwrap();
-        assert_eq!(classic.tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(),
-            ["read", "edit", "write", "grep", "bash", "glob", "report_blocker", "report_safety_block", "run_code", "report"]);
-        for tool in tools.iter().chain(classic.tools.iter()).filter(|t| !matches!(t["name"].as_str(), Some("report" | "report_blocker" | "report_safety_block"))) {
+        let classic =
+            srv.pin_tools("writable", &harness_types::features::tool_surface_for_features(&classic_features)).unwrap();
+        assert_eq!(
+            classic.tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(),
+            [
+                "read",
+                "edit",
+                "write",
+                "grep",
+                "bash",
+                "glob",
+                "report_blocker",
+                "report_safety_block",
+                "run_code",
+                "report"
+            ]
+        );
+        for tool in tools
+            .iter()
+            .chain(classic.tools.iter())
+            .filter(|t| !matches!(t["name"].as_str(), Some("report" | "report_blocker" | "report_safety_block")))
+        {
             assert!(tool["inputSchema"]["properties"]["rationale"]["minLength"].is_null());
             assert_eq!(tool["inputSchema"]["properties"]["rationale"]["type"], "string");
-            assert!(!tool["inputSchema"]["required"].as_array().is_some_and(|fields| fields.contains(&json!("rationale"))));
+            assert!(!tool["inputSchema"]["required"]
+                .as_array()
+                .is_some_and(|fields| fields.contains(&json!("rationale"))));
         }
         let report_tool = tools.iter().find(|t| t["name"] == "report").unwrap();
         assert!(report_tool["inputSchema"]["properties"].get("rationale").is_none());
@@ -1667,8 +2108,10 @@ mod tests {
         assert_eq!(handle_mcp_catalog(State(srv.inner.clone()), headers).await.unwrap_err().0, StatusCode::NOT_FOUND);
         let Json(catalog) = handle_mcp_catalog(State(srv.inner.clone()), auth(&readonly)).await.unwrap();
         let tools = catalog["tools"].as_array().unwrap();
-        assert_eq!(tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(),
-            ["read", "grep", "glob", "report_blocker", "report_safety_block", "run_code"]);
+        assert_eq!(
+            tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["read", "grep", "glob", "report_blocker", "report_safety_block", "run_code"]
+        );
         assert!(!tools.last().unwrap()["description"].as_str().unwrap().contains("h.session_logs"));
     }
 
@@ -1687,12 +2130,18 @@ mod tests {
         assert!(before.turn_cancel.lock().unwrap().is_cancelled());
         let Json(list) = handle_mcp_catalog(State(srv.inner.clone()), headers.clone()).await.unwrap();
         assert_eq!(list["tools"], json!(catalog.tools.as_ref()));
-        let (_, Json(denied)) = handle_mcp_tool(State(srv.inner.clone()), headers.clone(), Json(McpToolRequest {
-            tool: "read".into(), arguments: json!({"path":"not-needed"}), call_id: None,
-        })).await;
+        let (_, Json(denied)) = handle_mcp_tool(
+            State(srv.inner.clone()),
+            headers.clone(),
+            Json(McpToolRequest { tool: "read".into(), arguments: json!({"path":"not-needed"}), call_id: None }),
+        )
+        .await;
         assert_eq!(denied["output"], "Subagent cancelled");
         srv.unregister_session(sid);
-        assert_eq!(handle_mcp_catalog(State(srv.inner.clone()), headers).await.unwrap_err().0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            handle_mcp_catalog(State(srv.inner.clone()), headers).await.unwrap_err().0,
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[tokio::test]
@@ -1711,9 +2160,12 @@ mod tests {
         let body: Value = serde_json::from_str(body2.trim()).unwrap();
         assert_eq!(body["ok"], true);
         assert!(body["output"].as_str().unwrap().contains("Cargo.toml"));
-        let (_, a)=raw_post(addr,&tok,r#"{"tool":"read","call_id":"2","arguments":{"path":"a"}}"#).await;
-        let (_, b)=raw_post(addr,&tok,r#"{"tool":"read","call_id":"2","arguments":{"path":"b"}}"#).await;
-        let parse=|s:&str| {let v:Value=serde_json::from_str(s.trim()).unwrap();serde_json::from_str::<Value>(v["output"].as_str().unwrap()).unwrap()["call_id"].clone()};
-        assert_ne!(parse(&a),parse(&b),"MCP-local request ids must not merge persistent cards across turns");
+        let (_, a) = raw_post(addr, &tok, r#"{"tool":"read","call_id":"2","arguments":{"path":"a"}}"#).await;
+        let (_, b) = raw_post(addr, &tok, r#"{"tool":"read","call_id":"2","arguments":{"path":"b"}}"#).await;
+        let parse = |s: &str| {
+            let v: Value = serde_json::from_str(s.trim()).unwrap();
+            serde_json::from_str::<Value>(v["output"].as_str().unwrap()).unwrap()["call_id"].clone()
+        };
+        assert_ne!(parse(&a), parse(&b), "MCP-local request ids must not merge persistent cards across turns");
     }
 }

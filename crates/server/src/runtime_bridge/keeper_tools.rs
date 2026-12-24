@@ -27,13 +27,8 @@ impl ProviderRegistry {
     pub fn set_keeper_processes(&self, process: Arc<dyn KeeperProcesses>) -> std::io::Result<()> {
         let profile = harness_tools::browser::default_profile()
             .ok_or_else(|| std::io::Error::other("no browser profile directory"))?;
-        let browser = BrowserService::new_with_keeper(
-            profile,
-            Duration::from_secs(300),
-            Arc::clone(&process),
-        );
-        *self.keeper_tools.lock().expect("keeper tools") =
-            Some(KeeperToolServices { process, browser });
+        let browser = BrowserService::new_with_keeper(profile, Duration::from_secs(300), Arc::clone(&process));
+        *self.keeper_tools.lock().expect("keeper tools") = Some(KeeperToolServices { process, browser });
         Ok(())
     }
 
@@ -47,7 +42,8 @@ impl ProviderRegistry {
 
     pub(super) fn configure_keeper_tool_runner(&self, runner: &mut SessionToolRunner) {
         runner.gateway.lock().expect("gateway").configure_background(
-            *self.background_on_session_end.lock().unwrap(), self.background_breakaway.load(Ordering::Acquire),
+            *self.background_on_session_end.lock().unwrap(),
+            self.background_breakaway.load(Ordering::Acquire),
         );
         let Some(keeper) = self.keeper_tools.lock().expect("keeper tools").clone() else {
             return;
@@ -68,12 +64,7 @@ impl ProviderRegistry {
         }
     }
 
-    pub(super) fn browser_tool_session(
-        &self,
-        sid: &str,
-        enabled: bool,
-        root: PathBuf,
-    ) -> BrowserSession {
+    pub(super) fn browser_tool_session(&self, sid: &str, enabled: bool, root: PathBuf) -> BrowserSession {
         let keeper = self.keeper_tools.lock().expect("keeper tools").clone();
         let session = match keeper {
             Some(keeper) => keeper.browser.session_for(sid, enabled),
@@ -86,13 +77,7 @@ impl ProviderRegistry {
 impl RuntimeService {
     /// Run only after admission closes and in-flight browser/daemon operations settle.
     pub fn detach_keeper_tools(&self) -> std::result::Result<Option<KeeperToolHandoff>, String> {
-        let Some(keeper) = self
-            .registry
-            .keeper_tools
-            .lock()
-            .expect("keeper tools")
-            .clone()
-        else {
+        let Some(keeper) = self.registry.keeper_tools.lock().expect("keeper tools").clone() else {
             return Ok(None);
         };
         let runners = self.hot_sessions();
@@ -104,10 +89,7 @@ impl RuntimeService {
         for (sid, _, runner) in runners {
             let gateway = runner.gateway.lock().expect("gateway");
             if !gateway.daemons().list().is_empty() {
-                let state = gateway
-                    .daemons()
-                    .detach_for_handoff()
-                    .map_err(|e| e.to_string())?;
+                let state = gateway.daemons().detach_for_handoff().map_err(|e| e.to_string())?;
                 daemons.push((sid.clone(), state));
             }
             let jobs = runner.jobs.pause_keeper_bash();
@@ -118,19 +100,11 @@ impl RuntimeService {
                 run_code.push((sid.clone(), saved));
             }
         }
-        Ok(Some(KeeperToolHandoff {
-            browser,
-            daemons,
-            bash,
-            run_code,
-        }))
+        Ok(Some(KeeperToolHandoff { browser, daemons, bash, run_code }))
     }
 
     /// Before staging actors, bind their stable browser owner IDs without connecting to CDP.
-    pub fn prepare_keeper_tools_before_go(
-        &self,
-        handoff: &KeeperToolHandoff,
-    ) -> std::result::Result<(), String> {
+    pub fn prepare_keeper_tools_before_go(&self, handoff: &KeeperToolHandoff) -> std::result::Result<(), String> {
         let keeper = self
             .registry
             .keeper_tools
@@ -139,14 +113,11 @@ impl RuntimeService {
             .clone()
             .ok_or_else(|| "keeper tools were not configured".to_owned())?;
         for (_, daemon) in &handoff.daemons {
-            daemon
-                .prepare(keeper.process.as_ref())
-                .map_err(|e| e.to_string())?;
+            daemon.prepare(keeper.process.as_ref()).map_err(|e| e.to_string())?;
         }
         for (_, jobs) in &handoff.bash {
             for job in jobs {
-                job.prepare(keeper.process.as_ref())
-                    .map_err(|e| e.to_string())?;
+                job.prepare(keeper.process.as_ref()).map_err(|e| e.to_string())?;
             }
         }
         for (_, program) in &handoff.run_code {
@@ -170,27 +141,19 @@ impl RuntimeService {
             .clone()
             .ok_or_else(|| "keeper tools were not configured".to_owned())?;
         keeper.browser.restore_hot(handoff.browser)?;
-        let runners: HashMap<_, _> = self
-            .hot_sessions()
-            .into_iter()
-            .map(|(sid, _, runner)| (sid, runner))
-            .collect();
+        let runners: HashMap<_, _> = self.hot_sessions().into_iter().map(|(sid, _, runner)| (sid, runner)).collect();
         for (sid, state) in handoff.daemons {
             let runner = self.keeper_handoff_runner(&runners, &sid)?;
-            runner
-                .gateway
-                .lock()
-                .expect("gateway")
-                .daemons()
-                .attach_after_go(state)
-                .map_err(|e| e.to_string())?;
+            runner.gateway.lock().expect("gateway").daemons().attach_after_go(state).map_err(|e| e.to_string())?;
         }
         if adopt_bash {
             // Re-establish verification leases before another script can mutate the workspace.
             let mut programs = handoff.run_code;
             programs.sort_by_key(|(_, program)| !program.holds_write_lease());
             for (sid, program) in programs {
-                self.keeper_handoff_runner(&runners, &sid)?.adopt_keeper_run_code(keeper.process.clone(), program).await?;
+                self.keeper_handoff_runner(&runners, &sid)?
+                    .adopt_keeper_run_code(keeper.process.clone(), program)
+                    .await?;
             }
             for (sid, jobs) in handoff.bash {
                 let runner = self.keeper_handoff_runner(&runners, &sid)?;
@@ -211,9 +174,7 @@ impl RuntimeService {
             return Ok(runner.clone()); // includes the original child dispatch actor
         }
         self.ensure_session(sid).map_err(|e| e.to_string())?;
-        Ok(self.sessions.lock().expect("sessions")[sid]
-            .session_tool_runner
-            .clone())
+        Ok(self.sessions.lock().expect("sessions")[sid].session_tool_runner.clone())
     }
 }
 
@@ -230,11 +191,7 @@ impl SessionToolRunner {
             let _execution = execution;
             let (state, exit, output, payload) = match job.collect(&runner.jobs, &runner.store) {
                 Ok(mut result) => {
-                    runner
-                        .gateway
-                        .lock()
-                        .expect("gateway")
-                        .finish_bash(&mut result);
+                    runner.gateway.lock().expect("gateway").finish_bash(&mut result);
                     let state = match result.status {
                         harness_tools::ExecStatus::Succeeded => harness_tools::JobState::Succeeded,
                         harness_tools::ExecStatus::Failed => harness_tools::JobState::Failed,
@@ -270,9 +227,7 @@ impl SessionToolRunner {
                     auth::now_ms(),
                 );
             }
-            runner
-                .jobs
-                .finish_job_with_result(&job.id, state, exit, vec![], None, Some(output), 0);
+            runner.jobs.finish_job_with_result(&job.id, state, exit, vec![], None, Some(output), 0);
         });
         Ok(())
     }

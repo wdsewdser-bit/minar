@@ -31,11 +31,7 @@ impl SessionActorHandle {
     }
 
     /// 启动新的会话 Actor 任务并返回句柄 / Spawn a new `SessionActor` task and return its handle.
-    pub fn spawn<B, T>(
-        config: SessionActorConfig,
-        backend: Arc<B>,
-        tools: Arc<T>,
-    ) -> Result<Self, RuntimeError>
+    pub fn spawn<B, T>(config: SessionActorConfig, backend: Arc<B>, tools: Arc<T>) -> Result<Self, RuntimeError>
     where
         B: RuntimeBackend,
         T: ToolRunner,
@@ -43,9 +39,7 @@ impl SessionActorHandle {
         // Initialization completes synchronously before a handle is exposed.
         // The tiny downgrade file uses path-scoped in-process and OS file locks.
         let guard = match config.downgrade_store {
-            Some((store, version, clock)) => {
-                CacheInvalidationGuard::with_store(version, clock, store)
-            }
+            Some((store, version, clock)) => CacheInvalidationGuard::with_store(version, clock, store),
             None => CacheInvalidationGuard::new(),
         };
         let mut router = TierRouter::new_with_guard(config.router_config.clone(), guard)?;
@@ -68,48 +62,24 @@ impl SessionActorHandle {
             estimated_window_tokens,
             window_usage_source,
         ) = if let Some(reconstructed) = config.reconstructed_context {
-            let max_msg_seq = reconstructed
-                .window_messages
-                .iter()
-                .map(|m| m.seq)
-                .max()
-                .unwrap_or(0)
-                + 1;
+            let max_msg_seq = reconstructed.window_messages.iter().map(|m| m.seq).max().unwrap_or(0) + 1;
             let active_cp = reconstructed
                 .active_checkpoint_id
                 .as_ref()
-                .and_then(|id| {
-                    reconstructed
-                        .checkpoints
-                        .iter()
-                        .find(|c| &c.checkpoint_id == id)
-                        .cloned()
-                });
+                .and_then(|id| reconstructed.checkpoints.iter().find(|c| &c.checkpoint_id == id).cloned());
             let tx_cp = reconstructed
                 .tx_start_checkpoint_id
                 .as_ref()
-                .and_then(|id| {
-                    reconstructed
-                        .checkpoints
-                        .iter()
-                        .find(|c| &c.checkpoint_id == id)
-                        .cloned()
-                });
+                .and_then(|id| reconstructed.checkpoints.iter().find(|c| &c.checkpoint_id == id).cloned());
             let file_cut = active_cp
                 .as_ref()
                 .map(|c| c.file_change_cut)
                 .or_else(|| reconstructed.checkpoints.last().map(|c| c.file_change_cut))
                 .unwrap_or(0);
-            let engine = config
-                .context_config
-                .map(|cfg| TowerEngine::from_snapshot(cfg, reconstructed.tower_state));
+            let engine = config.context_config.map(|cfg| TowerEngine::from_snapshot(cfg, reconstructed.tower_state));
             let (reported, win_tokens, source) =
                 if let Some(u) = reconstructed.last_canonical_input_usage.filter(|u| u.total_input_tokens > 0) {
-                    (
-                        Some(u),
-                        u.total_input_tokens,
-                        WindowUsageSource::ReportedCanonical,
-                    )
+                    (Some(u), u.total_input_tokens, WindowUsageSource::ReportedCanonical)
                 } else {
                     let est = if config.estimated_window_tokens > 0 {
                         config.estimated_window_tokens
@@ -149,12 +119,39 @@ impl SessionActorHandle {
             )
         };
 
-        let pending_slump: bool = config.store.as_ref().map(|store| store.read_with(|c| Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key=?1)", [format!("pending_slump:{}", config.session_id.as_str())], |r|r.get(0))?))).transpose()?.unwrap_or(false);
-        let auto_slump_protection=config.store.as_ref().and_then(|s|s.read_with(|c|Ok(c.query_row("SELECT value_json FROM meta WHERE key=?1",[format!("auto_slump_protection:{}",config.session_id.as_str())],|r|r.get::<_,String>(0)).ok())).ok().flatten()).and_then(|s|s.parse().ok()).unwrap_or(0);
+        let pending_slump: bool = config
+            .store
+            .as_ref()
+            .map(|store| {
+                store.read_with(|c| {
+                    Ok(c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM meta WHERE key=?1)",
+                        [format!("pending_slump:{}", config.session_id.as_str())],
+                        |r| r.get(0),
+                    )?)
+                })
+            })
+            .transpose()?
+            .unwrap_or(false);
+        let auto_slump_protection = config
+            .store
+            .as_ref()
+            .and_then(|s| {
+                s.read_with(|c| {
+                    Ok(c.query_row(
+                        "SELECT value_json FROM meta WHERE key=?1",
+                        [format!("auto_slump_protection:{}", config.session_id.as_str())],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok())
+                })
+                .ok()
+                .flatten()
+            })
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
         let behavior_gate = if config.features.soft_gate {
-            let gate = Arc::new(std::sync::Mutex::new(
-                crate::behavior_gate::BehaviorGate::new(),
-            ));
+            let gate = Arc::new(std::sync::Mutex::new(crate::behavior_gate::BehaviorGate::new()));
             tools.attach_behavior_gate(Some(Arc::clone(&gate)), Some(Arc::clone(&config.clock)));
             Some(gate)
         } else {
@@ -170,9 +167,7 @@ impl SessionActorHandle {
         if let (Some(engine), Some(schema)) = (&mut tower_engine, config.delegation_tools_schema) {
             engine.configure_delegation(schema);
         }
-        if let (Some(engine), Some((layers, schema))) =
-            (&mut tower_engine, config.initial_prompt_prefix)
-        {
+        if let (Some(engine), Some((layers, schema))) = (&mut tower_engine, config.initial_prompt_prefix) {
             let state = engine.state_mut();
             state.legacy_prompt_prefix = Some((state.epoch_no, layers, schema));
         }
@@ -226,7 +221,10 @@ impl SessionActorHandle {
             tier_history: Default::default(),
             auto_slump_protection,
             pending_slump,
-            cache_keeper:Default::default(), cache_request:None, pending_cache_request:None, cache_policy:None,
+            cache_keeper: Default::default(),
+            cache_request: None,
+            pending_cache_request: None,
+            cache_policy: None,
             cache_probe: None,
             job_wake: config.job_wake,
             idle_wake_tx: config.idle_wake_tx,
@@ -237,8 +235,11 @@ impl SessionActorHandle {
             if let Some(policy) = actor.backend.cache_keepalive_policy(&request) {
                 let now = crate::clock_util::now(actor.clock.as_ref());
                 let started_ms = saved.started_ms;
-                actor.cache_keeper = crate::cache_keepalive::Keeper::restore(saved, actor.clock.as_ref(), policy.ttl_secs);
-                if actor.cache_keeper.paused.is_none() { actor.last_cache_activity_ms = Some(started_ms); }
+                actor.cache_keeper =
+                    crate::cache_keepalive::Keeper::restore(saved, actor.clock.as_ref(), policy.ttl_secs);
+                if actor.cache_keeper.paused.is_none() {
+                    actor.last_cache_activity_ms = Some(started_ms);
+                }
                 actor.cache_keeper.set_quota_wake(actor.backend.cache_keepalive_quota_wake(&request));
                 actor.cache_policy = Some(policy);
                 actor.cache_request = Some((request, now));
@@ -246,10 +247,7 @@ impl SessionActorHandle {
             }
         }
         tokio::spawn(actor.run_loop(rx));
-        Ok(Self {
-            tx,
-            shutdown_status,
-        })
+        Ok(Self { tx, shutdown_status })
     }
 
     /// 提交回合请求并返回结果接收端（不借用 `&self` 跨越等待，便于在释放全部句柄后等待收敛）。
@@ -260,24 +258,29 @@ impl SessionActorHandle {
     ) -> Result<oneshot::Receiver<Result<TurnOutcome, RuntimeError>>, RuntimeError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
-            .send(ActorCommand::SubmitTurn {
-                request,
-                deferred: None,
-                reply: reply_tx,
-            })
+            .send(ActorCommand::SubmitTurn { request, deferred: None, reply: reply_tx })
             .await
             .map_err(|_| RuntimeError::ActorClosed)?;
         Ok(reply_rx)
     }
 
     /// Reserve a FIFO position before any independent preparation.
-    pub async fn admit_turn(&self, request: TurnRequest, policy: InputPolicy) -> Result<AcceptedInputChannels, RuntimeError> {
+    pub async fn admit_turn(
+        &self,
+        request: TurnRequest,
+        policy: InputPolicy,
+    ) -> Result<AcceptedInputChannels, RuntimeError> {
         let (command, channels) = Self::accepted_command(request, policy, DeviceId::new("local-device"));
         self.tx.send(command).await.map_err(|_| RuntimeError::ActorClosed)?;
         Ok(channels)
     }
 
-    pub fn try_admit_turn(&self, request: TurnRequest, policy: InputPolicy, device_id: DeviceId) -> Result<AcceptedInputChannels, RuntimeError> {
+    pub fn try_admit_turn(
+        &self,
+        request: TurnRequest,
+        policy: InputPolicy,
+        device_id: DeviceId,
+    ) -> Result<AcceptedInputChannels, RuntimeError> {
         let (command, channels) = Self::accepted_command(request, policy, device_id);
         self.tx.try_send(command).map_err(|error| match error {
             mpsc::error::TrySendError::Closed(_) => RuntimeError::ActorClosed,
@@ -295,12 +298,18 @@ impl SessionActorHandle {
         commit: impl FnOnce(&MessageId) -> Result<bool, RuntimeError> + Send + 'static,
     ) -> Result<bool, RuntimeError> {
         let (reply, received) = oneshot::channel();
-        self.tx.send(ActorCommand::WithdrawQueuedInput { input_id, commit: Box::new(commit), reply })
-            .await.map_err(|_| RuntimeError::ActorClosed)?;
+        self.tx
+            .send(ActorCommand::WithdrawQueuedInput { input_id, commit: Box::new(commit), reply })
+            .await
+            .map_err(|_| RuntimeError::ActorClosed)?;
         received.await.map_err(|_| RuntimeError::ActorClosed)?
     }
 
-    fn accepted_command(request: TurnRequest, policy: InputPolicy, device_id: DeviceId) -> (ActorCommand, AcceptedInputChannels) {
+    fn accepted_command(
+        request: TurnRequest,
+        policy: InputPolicy,
+        device_id: DeviceId,
+    ) -> (ActorCommand, AcceptedInputChannels) {
         let (disposition, rx) = oneshot::channel();
         let (prepare, prepared) = oneshot::channel();
         let (reply, outcome) = oneshot::channel();
@@ -317,16 +326,10 @@ impl SessionActorHandle {
 
     /// 对应 `session.update` 更新会话基准档位，不打断运行中的 `Turn`/`Once` 越级或熔断提档。
     /// Update session baseline without interrupting an active temporary override or slump escalation.
-    pub async fn update_baseline(
-        &self,
-        selector: ModelSelector,
-    ) -> Result<OverrideOutcome, RuntimeError> {
+    pub async fn update_baseline(&self, selector: ModelSelector) -> Result<OverrideOutcome, RuntimeError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
-            .send(ActorCommand::UpdateBaseline {
-                selector,
-                reply: reply_tx,
-            })
+            .send(ActorCommand::UpdateBaseline { selector, reply: reply_tx })
             .await
             .map_err(|_| RuntimeError::ActorClosed)?;
         reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
@@ -344,10 +347,7 @@ impl SessionActorHandle {
     }
 
     /// 显式设置模型/思考越级（`Once` / `Turn` / `Pinned`）/ Apply an explicit effort override.
-    pub async fn set_effort(
-        &self,
-        selector: ModelSelector,
-    ) -> Result<OverrideOutcome, RuntimeError> {
+    pub async fn set_effort(&self, selector: ModelSelector) -> Result<OverrideOutcome, RuntimeError> {
         Self::send_effort(&self.tx, selector).await
     }
 
@@ -356,12 +356,7 @@ impl SessionActorHandle {
         selector: ModelSelector,
     ) -> Result<OverrideOutcome, RuntimeError> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        tx.send(ActorCommand::SetEffort {
-                selector,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| RuntimeError::ActorClosed)?;
+        tx.send(ActorCommand::SetEffort { selector, reply: reply_tx }).await.map_err(|_| RuntimeError::ActorClosed)?;
         reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
     }
 
@@ -384,12 +379,15 @@ impl SessionActorHandle {
                     (Err(err), _) => Err(err),
                 };
                 match result {
-                    Ok(outcome) => ToolExecResult::ok_readonly(json!({
-                        "ok": true, "active_tier": outcome.active.tier,
-                        "active_model": outcome.active.alias.as_deref().unwrap_or(&outcome.active.model_id),
-                        "active_thinking": outcome.active.thinking, "duration": outcome.duration,
-                        "routing_mode": outcome.routing_mode,
-                    }).to_string()),
+                    Ok(outcome) => ToolExecResult::ok_readonly(
+                        json!({
+                            "ok": true, "active_tier": outcome.active.tier,
+                            "active_model": outcome.active.alias.as_deref().unwrap_or(&outcome.active.model_id),
+                            "active_thinking": outcome.active.thinking, "duration": outcome.duration,
+                            "routing_mode": outcome.routing_mode,
+                        })
+                        .to_string(),
+                    ),
                     Err(err) => ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly(err) },
                 }
             })
@@ -400,10 +398,7 @@ impl SessionActorHandle {
     pub async fn update_features(&self, features: HarnessFeatures) -> Result<(), RuntimeError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
-            .send(ActorCommand::UpdateFeatures {
-                features,
-                reply: reply_tx,
-            })
+            .send(ActorCommand::UpdateFeatures { features, reply: reply_tx })
             .await
             .map_err(|_| RuntimeError::ActorClosed)?;
         reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
@@ -425,10 +420,7 @@ impl SessionActorHandle {
     pub async fn cancel_run(&self, expected_run_id: RunId) -> Result<bool, RuntimeError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
-            .send(ActorCommand::CancelRun {
-                expected_run_id,
-                reply: reply_tx,
-            })
+            .send(ActorCommand::CancelRun { expected_run_id, reply: reply_tx })
             .await
             .map_err(|_| RuntimeError::ActorClosed)?;
         reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
@@ -442,11 +434,7 @@ impl SessionActorHandle {
     ) -> Result<(), RuntimeError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
-            .send(ActorCommand::RefreshTierBindings {
-                tier_bindings,
-                enabled_pool,
-                reply: reply_tx,
-            })
+            .send(ActorCommand::RefreshTierBindings { tier_bindings, enabled_pool, reply: reply_tx })
             .await
             .map_err(|_| RuntimeError::ActorClosed)?;
         reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
@@ -460,11 +448,7 @@ impl SessionActorHandle {
     ) -> Result<(), RuntimeError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
-            .send(ActorCommand::ClearCapabilityDowngrade {
-                provider_id,
-                model_id: model_id.into(),
-                reply: reply_tx,
-            })
+            .send(ActorCommand::ClearCapabilityDowngrade { provider_id, model_id: model_id.into(), reply: reply_tx })
             .await
             .map_err(|_| RuntimeError::ActorClosed)?;
         reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
@@ -498,51 +482,45 @@ impl SessionActorHandle {
     /// 获取当前 Actor 状态快照 / Fetch a point-in-time snapshot of the actor state.
     pub async fn snapshot(&self) -> Result<SessionActorSnapshot, RuntimeError> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(ActorCommand::Snapshot { reply: reply_tx })
-            .await
-            .map_err(|_| RuntimeError::ActorClosed)?;
+        self.tx.send(ActorCommand::Snapshot { reply: reply_tx }).await.map_err(|_| RuntimeError::ActorClosed)?;
         reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
     }
 
     /// 执行三向回退（仅对话 / 仅文件 / 同步回退）/ Execute three-way revert (ContextOnly / FilesOnly / Both).
     pub async fn revert(&self, request: ActorRevertRequest) -> Result<RevertOutcome, RuntimeError> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(ActorCommand::Revert {
-                request,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| RuntimeError::ActorClosed)?;
+        self.tx.send(ActorCommand::Revert { request, reply: reply_tx }).await.map_err(|_| RuntimeError::ActorClosed)?;
         reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
     }
 
     /// 显式执行上下文压缩或抽骨换窗（对应 session.compact）/ Explicitly execute Rewind-Squash or Skeletal Handoff.
-    pub async fn compact(
-        &self,
-        request: ActorCompactRequest,
-    ) -> Result<CompactOutcome, RuntimeError> {
+    pub async fn compact(&self, request: ActorCompactRequest) -> Result<CompactOutcome, RuntimeError> {
         self.compact_checked(request, None).await
     }
 
     /// Read-only preview: a cutoff exists only if explicit squash would rewind.
-    pub async fn compact_rewind_cutoff(&self, request: ActorCompactRequest, expected_seq: u64) -> Result<Option<u64>, RuntimeError> {
+    pub async fn compact_rewind_cutoff(
+        &self,
+        request: ActorCompactRequest,
+        expected_seq: u64,
+    ) -> Result<Option<u64>, RuntimeError> {
         let (reply, response) = oneshot::channel();
-        self.tx.send(ActorCommand::CompactRewindCutoff { request, expected_seq, reply })
-            .await.map_err(|_| RuntimeError::ActorClosed)?;
+        self.tx
+            .send(ActorCommand::CompactRewindCutoff { request, expected_seq, reply })
+            .await
+            .map_err(|_| RuntimeError::ActorClosed)?;
         response.await.map_err(|_| RuntimeError::ActorClosed)?
     }
 
     /// Actor 串行门内检查版本 / Check the revision inside the actor serialization boundary.
-    pub async fn compact_checked(&self, request: ActorCompactRequest, expected_seq: Option<u64>) -> Result<CompactOutcome, RuntimeError> {
+    pub async fn compact_checked(
+        &self,
+        request: ActorCompactRequest,
+        expected_seq: Option<u64>,
+    ) -> Result<CompactOutcome, RuntimeError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
-            .send(ActorCommand::Compact {
-                request,
-                expected_seq,
-                reply: reply_tx,
-            })
+            .send(ActorCommand::Compact { request, expected_seq, reply: reply_tx })
             .await
             .map_err(|_| RuntimeError::ActorClosed)?;
         reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
@@ -557,31 +535,31 @@ impl SessionActorHandle {
     ) -> Result<PinToggleOutcome, RuntimeError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
-            .send(ActorCommand::TogglePin {
-                target_kind,
-                target_id: target_id.into(),
-                pinned,
-                reply: reply_tx,
-            })
+            .send(ActorCommand::TogglePin { target_kind, target_id: target_id.into(), pinned, reply: reply_tx })
             .await
             .map_err(|_| RuntimeError::ActorClosed)?;
         reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
     }
 
     /// 写入或更新工作记忆账本笔记 / Upsert a ledger note entry into the skeletal tower.
-    pub async fn bridge_handoff(&self, run_id: String, preview_epoch: Option<String>, migration: Option<crate::rewind::NativeHandoffCommit>) -> Result<Value, RuntimeError> {
+    pub async fn bridge_handoff(
+        &self,
+        run_id: String,
+        preview_epoch: Option<String>,
+        migration: Option<crate::rewind::NativeHandoffCommit>,
+    ) -> Result<Value, RuntimeError> {
         let (reply, rx) = oneshot::channel();
-        self.tx.send(ActorCommand::BridgeHandoff { run_id, preview_epoch, migration, reply }).await.map_err(|_| RuntimeError::ActorClosed)?;
+        self.tx
+            .send(ActorCommand::BridgeHandoff { run_id, preview_epoch, migration, reply })
+            .await
+            .map_err(|_| RuntimeError::ActorClosed)?;
         rx.await.map_err(|_| RuntimeError::ActorClosed)?
     }
 
     pub async fn record_note(&self, note: LedgerNoteEntry) -> Result<(), RuntimeError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
-            .send(ActorCommand::RecordNote {
-                note,
-                reply: reply_tx,
-            })
+            .send(ActorCommand::RecordNote { note, reply: reply_tx })
             .await
             .map_err(|_| RuntimeError::ActorClosed)?;
         reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
@@ -591,10 +569,7 @@ impl SessionActorHandle {
     pub async fn upsert_hot_file(&self, file: HotFileEntry) -> Result<(), RuntimeError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
-            .send(ActorCommand::UpsertHotFile {
-                file,
-                reply: reply_tx,
-            })
+            .send(ActorCommand::UpsertHotFile { file, reply: reply_tx })
             .await
             .map_err(|_| RuntimeError::ActorClosed)?;
         reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
@@ -603,10 +578,7 @@ impl SessionActorHandle {
     /// 读取当前上下文窗口、记忆塔与检查点的只读快照 / Read point-in-time context & tower snapshot.
     pub async fn context_snapshot(&self) -> Result<ContextStateSnapshot, RuntimeError> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(ActorCommand::ContextSnapshot { reply: reply_tx })
-            .await
-            .map_err(|_| RuntimeError::ActorClosed)?;
+        self.tx.send(ActorCommand::ContextSnapshot { reply: reply_tx }).await.map_err(|_| RuntimeError::ActorClosed)?;
         reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
     }
 
@@ -618,11 +590,7 @@ impl SessionActorHandle {
     ) -> Result<AssembledContext, RuntimeError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
-            .send(ActorCommand::AssembleCurrentContext {
-                prefetched_slices,
-                user_steer_notes,
-                reply: reply_tx,
-            })
+            .send(ActorCommand::AssembleCurrentContext { prefetched_slices, user_steer_notes, reply: reply_tx })
             .await
             .map_err(|_| RuntimeError::ActorClosed)?;
         reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
@@ -649,11 +617,7 @@ impl SessionActorHandle {
             if let Some(result) = status.borrow().clone() {
                 return result;
             }
-            status
-                .changed()
-                .await
-                .map_err(|_| RuntimeError::ActorClosed)?;
+            status.changed().await.map_err(|_| RuntimeError::ActorClosed)?;
         }
     }
 }
-

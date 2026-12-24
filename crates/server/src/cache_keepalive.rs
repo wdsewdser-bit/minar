@@ -1,14 +1,15 @@
 //! Shared server-owned cache protection settings and isolated provider requests.
 use crate::{auth::Device, runtime_bridge::ProviderRegistry, Error, Result};
 use futures_util::StreamExt;
+use harness_providers::claude_bridge::{ClaudeCacheBaseline, CACHE_PREFIX_CHANGED};
 use harness_providers::{BoxFuture, ModelStream, RequestProvider};
 use harness_runtime::cache_keepalive::{Keeper, Policy, Probe, SavedKeeper, Settings};
-use harness_providers::claude_bridge::{ClaudeCacheBaseline, CACHE_PREFIX_CHANGED};
-use harness_store::{queries::{cache_keeper_session, CacheKeeperSession}, Store};
-use serde::{Deserialize, Serialize};
-use harness_types::{
-    ModelEvent, PreparedRequest, ProviderError, SessionId, TokenUsage, WireRequest,
+use harness_store::{
+    queries::{cache_keeper_session, CacheKeeperSession},
+    Store,
 };
+use harness_types::{ModelEvent, PreparedRequest, ProviderError, SessionId, TokenUsage, WireRequest};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
@@ -103,12 +104,7 @@ pub(crate) struct State {
     pub claude_verified: std::sync::atomic::AtomicBool,
 }
 impl State {
-    pub(crate) fn remember_native(
-        &self,
-        sid: String,
-        registration: Arc<ProviderRegistration>,
-        wire: WireRequest,
-    ) {
+    pub(crate) fn remember_native(&self, sid: String, registration: Arc<ProviderRegistration>, wire: WireRequest) {
         // Insertion happens under the same lock as eviction. A late real
         // response from a revoked adapter cannot recreate its baseline.
         let mut native = self.native.lock().expect("cache native");
@@ -118,8 +114,7 @@ impl State {
     }
 
     pub(crate) fn evict_native_provider(&self, id: &str) {
-        self.native.lock().expect("cache native")
-            .retain(|_, baseline| baseline.wire.provider_id.as_str() != id);
+        self.native.lock().expect("cache native").retain(|_, baseline| baseline.wire.provider_id.as_str() != id);
     }
 }
 
@@ -178,11 +173,7 @@ pub(crate) fn set_wire_ttl(kind: &str, payload: &mut Value, ttl: u64) {
 }
 pub(crate) fn minimum_output(payload: &Value) -> u64 {
     // Anthropic budgeted thinking requires max_tokens strictly greater than the unchanged budget.
-    payload
-        .pointer("/thinking/budget_tokens")
-        .and_then(Value::as_u64)
-        .map(|n| n.saturating_add(1))
-        .unwrap_or(1)
+    payload.pointer("/thinking/budget_tokens").and_then(Value::as_u64).map(|n| n.saturating_add(1)).unwrap_or(1)
 }
 /// Observation, not the scheduler's legacy positive-read flag. A valid probe
 /// can read some cache and still pay to write most of its input. Without
@@ -215,11 +206,7 @@ impl CacheProbeOutcome {
 }
 
 fn limit_output(payload: &mut Value) {
-    let n = if payload.get("max_output_tokens").is_some() {
-        16
-    } else {
-        minimum_output(payload)
-    };
+    let n = if payload.get("max_output_tokens").is_some() { 16 } else { minimum_output(payload) };
     if payload.get("max_output_tokens").is_some() {
         payload["max_output_tokens"] = json!(n);
         payload["store"] = json!(false);
@@ -240,16 +227,7 @@ mod tests {
         ] {
             let mut after = body.clone();
             limit_output(&mut after);
-            for key in [
-                "model",
-                "system",
-                "tools",
-                "thinking",
-                "messages",
-                "reasoning",
-                "input",
-                "instructions",
-            ] {
+            for key in ["model", "system", "tools", "thinking", "messages", "reasoning", "input", "instructions"] {
                 assert_eq!(body.get(key), after.get(key), "{key}");
             }
             if after.get("max_tokens").is_some() {
@@ -282,8 +260,12 @@ mod tests {
             set_wire_ttl("anthropic", &mut wire, ttl);
             let long = json!("1h");
             let expected = (ttl == 3600).then_some(&long);
-            for marker in ["/cache_control", "/tools/0/cache_control", "/system/0/cache_control",
-                "/messages/0/content/0/cache_control"] {
+            for marker in [
+                "/cache_control",
+                "/tools/0/cache_control",
+                "/system/0/cache_control",
+                "/messages/0/content/0/cache_control",
+            ] {
                 assert_eq!(wire.pointer(marker).unwrap().get("ttl"), expected);
             }
             assert_eq!(wire["tools"][0]["input_schema"]["examples"][0], application_data);
@@ -330,50 +312,92 @@ struct DurableBaseline {
 
 impl DurableBaseline {
     fn request(&self, sid: &str) -> PreparedRequest {
-        PreparedRequest { session_id: SessionId::new(sid), run_id: harness_types::RunId::new(sid),
-            step_id: harness_types::StepId::new(format!("{sid}:restored-claude")), provider_id: harness_types::ProviderId::new(&self.provider),
-            model_id: self.model.clone(), tier: self.tier, thinking: self.thinking,
+        PreparedRequest {
+            session_id: SessionId::new(sid),
+            run_id: harness_types::RunId::new(sid),
+            step_id: harness_types::StepId::new(format!("{sid}:restored-claude")),
+            provider_id: harness_types::ProviderId::new(&self.provider),
+            model_id: self.model.clone(),
+            tier: self.tier,
+            thinking: self.thinking,
             quota_bucket_id: harness_types::QuotaBucketId::new("claude:weekly"),
-            system_layers: Vec::new(), messages: Vec::new(), tools_schema: Value::Null, max_output_tokens: 0 }
+            system_layers: Vec::new(),
+            messages: Vec::new(),
+            tools_schema: Value::Null,
+            max_output_tokens: 0,
+        }
     }
 }
 
-
 fn load_durable(store: &Store, sid: &str) -> Option<(DurableBaseline, Option<CacheKeeperSession>)> {
-    store.read_with(|db| {
-        let mut query = db.prepare("SELECT value_json FROM meta WHERE key=?1")?;
-        let mut rows = query.query([format!("{BASELINE_KEY}{sid}")])?;
-        let raw: Option<String> = rows.next()?.map(|r| r.get(0)).transpose()?;
-        let Some(record) = raw.and_then(|v| serde_json::from_str::<DurableBaseline>(&v).ok()) else { return Ok(None); };
-        let session = cache_keeper_session(db, sid, &record.backend)?;
-        Ok(Some((record, session)))
-    }).ok().flatten()
+    store
+        .read_with(|db| {
+            let mut query = db.prepare("SELECT value_json FROM meta WHERE key=?1")?;
+            let mut rows = query.query([format!("{BASELINE_KEY}{sid}")])?;
+            let raw: Option<String> = rows.next()?.map(|r| r.get(0)).transpose()?;
+            let Some(record) = raw.and_then(|v| serde_json::from_str::<DurableBaseline>(&v).ok()) else {
+                return Ok(None);
+            };
+            let session = cache_keeper_session(db, sid, &record.backend)?;
+            Ok(Some((record, session)))
+        })
+        .ok()
+        .flatten()
 }
 
 impl ProviderRegistry {
     pub(crate) fn invalidate_keeper(&self, sid: &str) {
-        let Some(store) = self.store() else { return; };
+        let Some(store) = self.store() else {
+            return;
+        };
         let key = format!("{BASELINE_KEY}{sid}");
-        if let Err(error) = store.write_with(move |tx,_| { tx.execute("DELETE FROM meta WHERE key=?1",[key])?; Ok(()) }) {
+        if let Err(error) = store.write_with(move |tx, _| {
+            tx.execute("DELETE FROM meta WHERE key=?1", [key])?;
+            Ok(())
+        }) {
             eprintln!("cache baseline invalidation {sid}: {error}");
         }
     }
 
     pub(crate) fn save_keeper(&self, request: &PreparedRequest, keeper: SavedKeeper, fresh: bool) {
-        let Some(store) = self.store() else { return; };
+        let Some(store) = self.store() else {
+            return;
+        };
         let sid = request.session_id.as_str();
-        let Some(entry) = self.get_provider(request.provider_id.as_str()).filter(|e| e.kind.starts_with("claude")) else { return; };
+        let Some(entry) = self.get_provider(request.provider_id.as_str()).filter(|e| e.kind.starts_with("claude"))
+        else {
+            return;
+        };
         let key = format!("{BASELINE_KEY}{sid}");
         let record = if fresh {
-            let Some(native) = self.claude_bridge().and_then(|b| b.cache_baseline(sid)) else { return; };
+            let Some(native) = self.claude_bridge().and_then(|b| b.cache_baseline(sid)) else {
+                return;
+            };
             let p = self.keeper_policy(request);
-            if !p.enabled || p.blocked_reason.is_some() { return; }
-            let Ok(Some(session)) = store.read_with(|db| cache_keeper_session(db, sid, &entry.kind)) else { return; };
-            if session.native_id.as_deref() != Some(&native.native_id) { return; }
-            DurableBaseline { backend: entry.kind, provider: request.provider_id.to_string(), model: request.model_id.clone(),
-                tier: request.tier, thinking: request.thinking, native, ttl_secs: p.ttl_secs, guard: session.guard, keeper }
+            if !p.enabled || p.blocked_reason.is_some() {
+                return;
+            }
+            let Ok(Some(session)) = store.read_with(|db| cache_keeper_session(db, sid, &entry.kind)) else {
+                return;
+            };
+            if session.native_id.as_deref() != Some(&native.native_id) {
+                return;
+            }
+            DurableBaseline {
+                backend: entry.kind,
+                provider: request.provider_id.to_string(),
+                model: request.model_id.clone(),
+                tier: request.tier,
+                thinking: request.thinking,
+                native,
+                ttl_secs: p.ttl_secs,
+                guard: session.guard,
+                keeper,
+            }
         } else {
-            let Some((mut old, _)) = load_durable(&store, sid) else { return; };
+            let Some((mut old, _)) = load_durable(&store, sid) else {
+                return;
+            };
             old.keeper = keeper;
             old
         };
@@ -395,9 +419,12 @@ impl ProviderRegistry {
         let session = session?;
         let request = record.request(sid);
         let policy = self.keeper_policy(&request);
-        if !session.idle || session.guard != record.guard || session.native_id.as_deref() != Some(&record.native.native_id)
+        if !session.idle
+            || session.guard != record.guard
+            || session.native_id.as_deref() != Some(&record.native.native_id)
             || self.get_provider(&record.provider).is_none_or(|p| p.kind != record.backend)
-            || self.claude_bridge().is_none_or(|b| b.channel() != record.native.channel) {
+            || self.claude_bridge().is_none_or(|b| b.channel() != record.native.channel)
+        {
             record.keeper.stop(CACHE_PREFIX_CHANGED);
         } else if policy.ttl_secs != record.ttl_secs {
             record.keeper.stop("ttl_configuration_changed");
@@ -406,40 +433,34 @@ impl ProviderRegistry {
     }
 
     pub(crate) fn durable_keeper_ids(&self) -> Result<Vec<(String, Option<String>)>> {
-        let Some(store) = self.store() else { return Ok(Vec::new()); };
+        let Some(store) = self.store() else {
+            return Ok(Vec::new());
+        };
         Ok(store.read_with(|db| {
-            let mut q = db.prepare("SELECT s.id,s.parent_session_id FROM meta m JOIN session s ON s.id=substr(m.key,?1)
-              WHERE m.key >= ?2 AND m.key < ?3 AND s.state NOT IN ('deleted','archived')")?;
-            let rows = q.query_map((BASELINE_KEY.len()+1, BASELINE_KEY, "cache_keepalive_baseline_v1;"), |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let mut q = db.prepare(
+                "SELECT s.id,s.parent_session_id FROM meta m JOIN session s ON s.id=substr(m.key,?1)
+              WHERE m.key >= ?2 AND m.key < ?3 AND s.state NOT IN ('deleted','archived')",
+            )?;
+            let rows = q.query_map((BASELINE_KEY.len() + 1, BASELINE_KEY, "cache_keepalive_baseline_v1;"), |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
         })?)
     }
 
     pub(crate) fn stop_child_keepers(&self) {
-        for (_, h) in self
-            .cache_keepalive
-            .child_tasks
-            .lock()
-            .expect("child tasks")
-            .drain()
-        {
+        for (_, h) in self.cache_keepalive.child_tasks.lock().expect("child tasks").drain() {
             h.abort();
         }
-        self.cache_keepalive
-            .child_task_gens
-            .lock()
-            .expect("child task gens")
-            .clear();
-        self.cache_keepalive
-            .children
-            .lock()
-            .expect("children")
-            .clear();
+        self.cache_keepalive.child_task_gens.lock().expect("child task gens").clear();
+        self.cache_keepalive.children.lock().expect("children").clear();
     }
     pub(crate) fn clear_child_cache(&self, id: &str) {
         self.invalidate_keeper(id);
         let state = &self.cache_keepalive;
-        if let Some(task) = state.child_tasks.lock().expect("child tasks").remove(id) { task.abort(); }
+        if let Some(task) = state.child_tasks.lock().expect("child tasks").remove(id) {
+            task.abort();
+        }
         state.child_task_gens.lock().expect("child task gens").remove(id);
         state.children.lock().expect("children").remove(id);
         state.child_parents.lock().expect("child parents").remove(id);
@@ -466,29 +487,16 @@ impl ProviderRegistry {
     }
 
     pub(crate) fn child_cache_baseline(&self, request: PreparedRequest, started: tokio::time::Instant) {
-        self.cache_keepalive
-            .children
-            .lock()
-            .expect("child baselines")
-            .insert(
-                request.session_id.as_str().into(),
-                ChildBaseline {
-                    request,
-                    started,
-                    usage: None,
-                    request_usage: false,
-                },
-            );
+        self.cache_keepalive.children.lock().expect("child baselines").insert(
+            request.session_id.as_str().into(),
+            ChildBaseline { request, started, usage: None, request_usage: false },
+        );
     }
     pub(crate) fn child_cache_usage(&self, id: &str, usage: &TokenUsage) {
-        if let Some(b) = self
-            .cache_keepalive
-            .children
-            .lock()
-            .expect("child baselines")
-            .get_mut(id)
-        {
-            if !b.request_usage { b.usage = Some(usage.clone()); }
+        if let Some(b) = self.cache_keepalive.children.lock().expect("child baselines").get_mut(id) {
+            if !b.request_usage {
+                b.usage = Some(usage.clone());
+            }
         }
     }
 
@@ -509,18 +517,17 @@ impl ProviderRegistry {
         }
     }
     pub(crate) fn child_has_reusable_cache(&self, id: &str) -> bool {
-        self.cache_keepalive.children.lock().expect("child baselines").get(id)
-            .and_then(|baseline| baseline.usage.as_ref()).is_some_and(|usage|
-                usage.cache_read_tokens > 0 || usage.cache_write_tokens > 0)
-    }
-
-    pub(crate) fn finish_child_cache(self: &Arc<Self>, id: &str) -> bool {
-        let baseline = self
-            .cache_keepalive
+        self.cache_keepalive
             .children
             .lock()
             .expect("child baselines")
-            .remove(id);
+            .get(id)
+            .and_then(|baseline| baseline.usage.as_ref())
+            .is_some_and(|usage| usage.cache_read_tokens > 0 || usage.cache_write_tokens > 0)
+    }
+
+    pub(crate) fn finish_child_cache(self: &Arc<Self>, id: &str) -> bool {
+        let baseline = self.cache_keepalive.children.lock().expect("child baselines").remove(id);
         let Some(b) = baseline else {
             return false;
         };
@@ -528,32 +535,42 @@ impl ProviderRegistry {
             return false;
         };
         let baseline_policy = self.keeper_policy(&b.request);
-        let estimate_prefix = self
-            .get_provider(b.request.provider_id.as_str())
-            .is_some_and(|p| p.kind == "agy");
+        let estimate_prefix = self.get_provider(b.request.provider_id.as_str()).is_some_and(|p| p.kind == "agy");
         if !baseline_policy.enabled {
             return false;
         }
         let mut keeper = Keeper::default();
-        keeper.baseline(b.started, u.cache_read_tokens, u.cache_write_tokens.max(if estimate_prefix { u.input_tokens } else { 0 }));
-        if let Some(saved) = keeper.snapshot(self.clock.as_ref()) { self.save_keeper(&b.request, saved, true); }
+        keeper.baseline(
+            b.started,
+            u.cache_read_tokens,
+            u.cache_write_tokens.max(if estimate_prefix { u.input_tokens } else { 0 }),
+        );
+        if let Some(saved) = keeper.snapshot(self.clock.as_ref()) {
+            self.save_keeper(&b.request, saved, true);
+        }
         self.spawn_child_keeper(b.request, keeper);
         true
     }
 
     pub(crate) fn resume_child_keeper(self: &Arc<Self>, id: &str, parent: String) {
-        let Some((request, saved)) = self.load_keeper(id) else { return; };
+        let Some((request, saved)) = self.load_keeper(id) else {
+            return;
+        };
         let p = self.keeper_policy(&request);
         let keeper = Keeper::restore(saved, self.clock.as_ref(), p.ttl_secs);
         self.cache_keepalive.child_parents.lock().expect("child parents").insert(id.into(), parent);
-        let kind = self.store().and_then(|store| store.read_with(|db|
-            harness_store::team::kind_for_card(db, id)).ok().flatten());
+        let kind = self
+            .store()
+            .and_then(|store| store.read_with(|db| harness_store::team::kind_for_card(db, id)).ok().flatten());
         let not_eligible = match kind {
             Some(harness_store::team::TeamKind::OneShot | harness_store::team::TeamKind::Review) => true,
             Some(harness_store::team::TeamKind::Resident) => self.keeper_quota_wake(&request).is_none(),
             _ => false,
         };
-        if not_eligible { self.clear_child_cache(id); return; }
+        if not_eligible {
+            self.clear_child_cache(id);
+            return;
+        }
         self.spawn_child_keeper(request, keeper);
     }
 
@@ -594,8 +611,11 @@ impl ProviderRegistry {
     fn child_keeper_policy(&self, request: &PreparedRequest) -> Policy {
         let mut p = self.keeper_policy(request);
         let settings = self.cache_keepalive.settings.lock().expect("cache settings");
-        p.max_idle = settings.model_max_idle_keepalives.get(request.provider_id.as_str())
-            .and_then(|m| m.get(&request.model_id)).copied()
+        p.max_idle = settings
+            .model_max_idle_keepalives
+            .get(request.provider_id.as_str())
+            .and_then(|m| m.get(&request.model_id))
+            .copied()
             .or_else(|| settings.provider_max_idle_keepalives.get(request.provider_id.as_str()).copied())
             .unwrap_or(settings.subagent_max_idle_keepalives);
         p
@@ -604,9 +624,10 @@ impl ProviderRegistry {
     fn spawn_child_keeper(self: &Arc<Self>, request: PreparedRequest, mut keeper: Keeper) {
         static CHILD_KEEPER_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let gen = CHILD_KEEPER_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let quota_only = self.store().is_some_and(|store| store.read_with(|db|
-            harness_store::team::kind_for_card(db, request.session_id.as_str()))
-            .ok().flatten() == Some(harness_store::team::TeamKind::Resident));
+        let quota_only = self.store().is_some_and(|store| {
+            store.read_with(|db| harness_store::team::kind_for_card(db, request.session_id.as_str())).ok().flatten()
+                == Some(harness_store::team::TeamKind::Resident)
+        });
         let baseline_policy = self.child_keeper_policy(&request);
         self.publish_child_keeper(&request, &mut keeper, &baseline_policy);
         let weak = Arc::downgrade(self);
@@ -614,7 +635,9 @@ impl ProviderRegistry {
         let task_id = id.clone();
         let (go, ready) = tokio::sync::oneshot::channel();
         let h = tokio::spawn(async move {
-            if ready.await.is_err() { return; }
+            if ready.await.is_err() {
+                return;
+            }
             while let Some(registry) = weak.upgrade() {
                 let Ok(permit) = registry.cache_keepalive.hot_probes.enter().await else {
                     let clock = registry.clock.clone();
@@ -645,7 +668,9 @@ impl ProviderRegistry {
                     let elapsed = |t| harness_runtime::clock_util::elapsed(tick_reg.clock.as_ref(), t);
                     let due = keeper.due_with(&p, false, tick_reg.keeper_quota(&tick_req), elapsed);
                     (keeper, true, due)
-                }).await else {
+                })
+                .await
+                else {
                     break;
                 };
                 keeper = returned_keeper;
@@ -655,7 +680,9 @@ impl ProviderRegistry {
                 let clock = Arc::clone(&registry.clock);
                 if due_probe {
                     let started = harness_runtime::clock_util::now(clock.as_ref());
-                    let claude = registry.get_provider(request.provider_id.as_str()).is_some_and(|e| e.kind.starts_with("claude"));
+                    let claude = registry
+                        .get_provider(request.provider_id.as_str())
+                        .is_some_and(|e| e.kind.starts_with("claude"));
                     let result = registry.keeper_probe(request.clone(), CancellationToken::new()).await;
                     let finished = harness_runtime::clock_util::now(clock.as_ref());
                     keeper.apply_probe(started, finished, &result, claude);
@@ -664,7 +691,8 @@ impl ProviderRegistry {
                         let save_req = request.clone();
                         let _ = tokio::task::spawn_blocking(move || {
                             save_reg.save_keeper(&save_req, saved, false);
-                        }).await;
+                        })
+                        .await;
                     }
                 }
                 drop(permit);
@@ -688,8 +716,12 @@ impl ProviderRegistry {
                     // A real resumed run owns its newly registered bridge; never close it here.
                     if !r.cache_keepalive.active_subagents.lock().expect("active subagents").contains(&id) {
                         r.agy_mcp().unregister_session(&id);
-                        if let Some(b) = r.claude_bridge() { b.close_session(&id); }
-                        if let Some(b) = r.agy_bridge() { b.close_session(&id); }
+                        if let Some(b) = r.claude_bridge() {
+                            b.close_session(&id);
+                        }
+                        if let Some(b) = r.agy_bridge() {
+                            b.close_session(&id);
+                        }
                     }
                     r.cache_keepalive.native.lock().expect("native").remove(&id);
                     r.cache_keepalive.parents.lock().expect("cache parents").remove(&id);
@@ -721,11 +753,7 @@ impl ProviderRegistry {
     }
     pub fn cache_keepalive_set(&self, device: &Device, params: Value) -> Result<Value> {
         device.require(harness_types::DeviceScope::Manage)?;
-        let mut guard = self
-            .cache_keepalive
-            .settings
-            .lock()
-            .expect("cache settings");
+        let mut guard = self.cache_keepalive.settings.lock().expect("cache settings");
         let mut value = serde_json::to_value(&*guard)?;
         for (k, v) in params["config"].as_object().ok_or_else(Error::invalid)? {
             if value.get(k).is_none() {
@@ -748,10 +776,8 @@ impl ProviderRegistry {
         let entry = self.get_provider(provider_id);
         let kind = entry.as_ref().map(|e| e.kind.as_str()).unwrap_or("unknown");
         let table = self.capability_table();
-        let table_ttl = table
-            .resolve(provider_id, kind, model_id)
-            .map(|e| e.default_cache_ttl_secs())
-            .filter(|&t| t > 0);
+        let table_ttl =
+            table.resolve(provider_id, kind, model_id).map(|e| e.default_cache_ttl_secs()).filter(|&t| t > 0);
         let explicit = entry
             .as_ref()
             .and_then(|e| e.provider.as_ref())
@@ -759,40 +785,28 @@ impl ProviderRegistry {
             .map(|p| p.capabilities().cache_ttl_secs)
             .filter(|t| *t == 3600)
             .or_else(|| table_ttl.filter(|t| *t == 3600));
-        let mut p = self
-            .cache_keepalive
-            .settings
-            .lock()
-            .expect("cache settings")
-            .resolve(provider_id, model_id, kind, table_ttl.or(explicit));
-        if matches!(kind, "claude" | "claude-bridge")
-            && harness_providers::claude_bridge::claude_api_key_mode()
-        {
+        let mut p = self.cache_keepalive.settings.lock().expect("cache settings").resolve(
+            provider_id,
+            model_id,
+            kind,
+            table_ttl.or(explicit),
+        );
+        if matches!(kind, "claude" | "claude-bridge") && harness_providers::claude_bridge::claude_api_key_mode() {
             p.ttl_secs = 300;
         }
         let explicit_protocol = entry
             .as_ref()
             .and_then(|e| e.provider.as_ref())
             .is_some_and(|v| v.capabilities().supports_explicit_cache_breakpoints);
-        if p.ttl_secs == 0
-            || ((kind.starts_with("claude") || explicit_protocol)
-                && !matches!(p.ttl_secs, 300 | 3600))
-        {
+        if p.ttl_secs == 0 || ((kind.starts_with("claude") || explicit_protocol) && !matches!(p.ttl_secs, 300 | 3600)) {
             table_ttl
-                .filter(|t| {
-                    !kind.starts_with("claude") && !explicit_protocol || matches!(t, 300 | 3600)
-                })
+                .filter(|t| !kind.starts_with("claude") && !explicit_protocol || matches!(t, 300 | 3600))
                 .or(explicit)
-                .unwrap_or(
-                    if matches!(
-                        kind,
-                        "claude" | "claude-bridge" | "chatgpt" | "codex" | "codex-bridge"
-                    ) {
-                        3600
-                    } else {
-                        300
-                    },
-                )
+                .unwrap_or(if matches!(kind, "claude" | "claude-bridge" | "chatgpt" | "codex" | "codex-bridge") {
+                    3600
+                } else {
+                    300
+                })
         } else {
             p.ttl_secs
         }
@@ -813,68 +827,65 @@ impl ProviderRegistry {
             .map(|p| p.capabilities().cache_ttl_secs)
             .filter(|t| *t == 3600)
             .or_else(|| table_ttl.filter(|t| *t == 3600));
-        let mut p = self
-            .cache_keepalive
-            .settings
-            .lock()
-            .expect("cache settings")
-            .resolve(req.provider_id.as_str(), &req.model_id, kind, table_ttl.or(explicit));
+        let mut p = self.cache_keepalive.settings.lock().expect("cache settings").resolve(
+            req.provider_id.as_str(),
+            &req.model_id,
+            kind,
+            table_ttl.or(explicit),
+        );
         if matches!(kind, "claude" | "claude-bridge") && harness_providers::claude_bridge::claude_api_key_mode() {
             p.ttl_secs = 300;
             p.ttl_source = "api_key".into();
         }
         if kind == "chatgpt" {
-            p.cache_metrics_note=Some("cache_read 仅在上游返回 cached_tokens 时可验证，未返回则无法验证命中；cache_write 未提供，费用未知".into());
+            p.cache_metrics_note = Some(
+                "cache_read 仅在上游返回 cached_tokens 时可验证，未返回则无法验证命中；cache_write 未提供，费用未知"
+                    .into(),
+            );
         }
         if kind == "agy" {
             p.enabled = false;
-            p.blocked_reason =
-                Some("AGY 不支持已验证的无历史续期，已停用保活；禁止向原会话追加保活问答".into());
+            p.blocked_reason = Some("AGY 不支持已验证的无历史续期，已停用保活；禁止向原会话追加保活问答".into());
         }
         if kind.starts_with("claude") && !matches!(p.ttl_secs, 0 | 300 | 3600) {
             p.blocked_reason = Some("Claude SDK 仅支持 5m/1h 请求 TTL".into());
         }
         if kind.starts_with("claude")
-            && !self
-                .cache_keepalive
-                .claude_verified
-                .load(std::sync::atomic::Ordering::Acquire)
+            && !self.cache_keepalive.claude_verified.load(std::sync::atomic::Ordering::Acquire)
         {
             p.blocked_reason = Some("Claude 分叉保活尚未通过三项真实验收".into());
         }
-        if kind.starts_with("claude") && self.claude_bridge().is_some_and(|bridge| bridge.channel() == harness_providers::ClaudeChannel::InteractiveCli) {
+        if kind.starts_with("claude")
+            && self
+                .claude_bridge()
+                .is_some_and(|bridge| bridge.channel() == harness_providers::ClaudeChannel::InteractiveCli)
+        {
             p.enabled = false;
             p.blocked_reason = Some("交互式 Claude CLI 无可验证的分叉保活，已停用".into());
         }
         if entry
-                .as_ref()
-                .and_then(|e| e.provider.as_ref())
-                .is_some_and(|p| p.capabilities().supports_explicit_cache_breakpoints)
-            && !matches!(p.ttl_secs, 0 | 300 | 3600) {
-                p.blocked_reason = Some("Anthropic cache_control 仅支持 5m/1h TTL".into());
-            }
+            .as_ref()
+            .and_then(|e| e.provider.as_ref())
+            .is_some_and(|p| p.capabilities().supports_explicit_cache_breakpoints)
+            && !matches!(p.ttl_secs, 0 | 300 | 3600)
+        {
+            p.blocked_reason = Some("Anthropic cache_control 仅支持 5m/1h TTL".into());
+        }
         // Off disables protection, not the provider's normal prompt cache. Unsupported
         // wire TTLs also retain the real provider default while the keeper stays blocked.
         let explicit_protocol = entry
             .as_ref()
             .and_then(|e| e.provider.as_ref())
             .is_some_and(|v| v.capabilities().supports_explicit_cache_breakpoints);
-        if p.ttl_secs == 0
-            || ((kind.starts_with("claude") || explicit_protocol)
-                && !matches!(p.ttl_secs, 300 | 3600))
-        {
-            p.ttl_secs = table_ttl.filter(|t| {
-                !kind.starts_with("claude") && !explicit_protocol || matches!(t, 300 | 3600)
-            }).or(explicit).unwrap_or(
-                if matches!(
-                    kind,
-                    "claude" | "claude-bridge" | "chatgpt" | "codex" | "codex-bridge"
-                ) {
+        if p.ttl_secs == 0 || ((kind.starts_with("claude") || explicit_protocol) && !matches!(p.ttl_secs, 300 | 3600)) {
+            p.ttl_secs = table_ttl
+                .filter(|t| !kind.starts_with("claude") && !explicit_protocol || matches!(t, 300 | 3600))
+                .or(explicit)
+                .unwrap_or(if matches!(kind, "claude" | "claude-bridge" | "chatgpt" | "codex" | "codex-bridge") {
                     3600
                 } else {
                     300
-                },
-            );
+                });
             p.ttl_source = "default".into();
             if p.interval_secs < 30 || p.interval_secs >= p.ttl_secs {
                 p.interval_secs = harness_runtime::cache_keepalive::threshold_secs(p.ttl_secs);
@@ -884,11 +895,7 @@ impl ProviderRegistry {
         p
     }
     pub(crate) fn keeper_status(&self, session: &SessionId, status: Value) {
-        self.cache_keepalive
-            .status
-            .lock()
-            .expect("cache status")
-            .insert(session.as_str().into(), status);
+        self.cache_keepalive.status.lock().expect("cache status").insert(session.as_str().into(), status);
     }
     /// 订阅通道且会话有待唤醒 quota_wait 时，返回距唤醒（重置+90s）的秒数；按量通道恒为 None。
     /// Seconds until the session's pending subscription quota wake; always None for metered API providers.
@@ -921,7 +928,9 @@ impl ProviderRegistry {
         let wake = wake?;
         let now = self.clock.now_ms();
         // An overdue wait that was never released (account switch, paused wakes) must not exempt forever.
-        if now > wake.saturating_add(grace_ms) { return None; }
+        if now > wake.saturating_add(grace_ms) {
+            return None;
+        }
         Some((wake.saturating_sub(self.clock.now_ms()).max(0) as u64).div_ceil(1000))
     }
     pub(crate) fn keeper_probe(
@@ -932,20 +941,9 @@ impl ProviderRegistry {
         let p = self.keeper_policy(&req);
         let registered = self.provider_registration(req.provider_id.as_str());
         let kind = registered.as_ref().map(|(entry, _)| entry.kind.clone()).unwrap_or_default();
-        let native = self
-            .cache_keepalive
-            .native
-            .lock()
-            .expect("cache native")
-            .get(req.session_id.as_str())
-            .cloned();
-        let parent = self
-            .cache_keepalive
-            .child_parents
-            .lock()
-            .expect("child parents")
-            .get(req.session_id.as_str())
-            .cloned();
+        let native = self.cache_keepalive.native.lock().expect("cache native").get(req.session_id.as_str()).cloned();
+        let parent =
+            self.cache_keepalive.child_parents.lock().expect("child parents").get(req.session_id.as_str()).cloned();
         let claude = self.claude_bridge();
         let store_for_durable = kind.starts_with("claude").then(|| self.store()).flatten();
         let clock = self.clock.clone();
@@ -953,19 +951,25 @@ impl ProviderRegistry {
         // The retained SDK baseline must match the current bridge channel.
         // An OAuth request may have pinned an account different from the globally active one;
         // on that route trust only the error from this probe itself.
-        let known_reset = kind.starts_with("claude").then(|| self.keeper_reported_reset_at_ms(
-            req.session_id.as_str(), parent.as_deref(), req.provider_id.as_str(), &req.model_id, wall_now,
-        )).flatten();
+        let known_reset = kind
+            .starts_with("claude")
+            .then(|| {
+                self.keeper_reported_reset_at_ms(
+                    req.session_id.as_str(),
+                    parent.as_deref(),
+                    req.provider_id.as_str(),
+                    &req.model_id,
+                    wall_now,
+                )
+            })
+            .flatten();
 
         let dispatcher = self.dispatcher.clone();
         Box::pin(async move {
             let durable = match store_for_durable {
                 Some(store) => {
                     let sid = req.session_id.as_str().to_owned();
-                    tokio::task::spawn_blocking(move || load_durable(&store, &sid))
-                        .await
-                        .ok()
-                        .flatten()
+                    tokio::task::spawn_blocking(move || load_durable(&store, &sid)).await.ok().flatten()
                 }
                 None => None,
             };
@@ -981,10 +985,7 @@ impl ProviderRegistry {
                 }
                 if !p.enabled || p.blocked_reason.is_some() {
                     return Err(ProviderError::Protocol {
-                        message: p
-                            .blocked_reason
-                            .clone()
-                            .unwrap_or_else(|| "disabled".into()),
+                        message: p.blocked_reason.clone().unwrap_or_else(|| "disabled".into()),
                     });
                 }
                 if kind == "agy" {
@@ -994,20 +995,37 @@ impl ProviderRegistry {
                 }
                 if kind.starts_with("claude") {
                     output_limit = Some(4);
-                    let claude = claude.ok_or_else(|| ProviderError::Protocol { message: "Claude bridge unavailable".into() })?;
+                    let claude = claude
+                        .ok_or_else(|| ProviderError::Protocol { message: "Claude bridge unavailable".into() })?;
                     let (u, c, cap) = if let Some((record, session)) = durable {
-                        let mismatch = || ProviderError::CapabilityUnsupported { capability: CACHE_PREFIX_CHANGED.into() };
+                        let mismatch =
+                            || ProviderError::CapabilityUnsupported { capability: CACHE_PREFIX_CHANGED.into() };
                         let session = session.ok_or_else(mismatch)?;
                         let age = wall_now.saturating_sub(record.keeper.started_ms);
-                        if !session.idle || session.guard != record.guard || session.native_id.as_deref() != Some(record.native.native_id.as_str())
+                        if !session.idle
+                            || session.guard != record.guard
+                            || session.native_id.as_deref() != Some(record.native.native_id.as_str())
                             || record.backend != kind
-                            || record.provider != req.provider_id.as_str() || record.model != req.model_id
-                            || p.ttl_secs != record.ttl_secs || age < 0 || age as u64 >= p.ttl_secs.saturating_mul(1000) {
+                            || record.provider != req.provider_id.as_str()
+                            || record.model != req.model_id
+                            || p.ttl_secs != record.ttl_secs
+                            || age < 0
+                            || age as u64 >= p.ttl_secs.saturating_mul(1000)
+                        {
                             return Err(mismatch());
                         }
                         let cwd = tokio::fs::canonicalize(&session.cwd).await.unwrap_or(session.cwd);
-                        let remaining = Duration::from_millis(p.ttl_secs.saturating_mul(1000).saturating_sub(age as u64));
-                        claude.restored_cache_keepalive(req.session_id.as_str(), cwd, record.native, remaining, cancel.clone()).await?
+                        let remaining =
+                            Duration::from_millis(p.ttl_secs.saturating_mul(1000).saturating_sub(age as u64));
+                        claude
+                            .restored_cache_keepalive(
+                                req.session_id.as_str(),
+                                cwd,
+                                record.native,
+                                remaining,
+                                cancel.clone(),
+                            )
+                            .await?
                     } else if req.step_id.as_str().ends_with(":restored-claude") {
                         return Err(ProviderError::CapabilityUnsupported { capability: CACHE_PREFIX_CHANGED.into() });
                     } else {
@@ -1064,9 +1082,7 @@ impl ProviderRegistry {
                 Ok(r) => r,
                 Err(_) => {
                     cancel.cancel();
-                    Err(ProviderError::Protocol {
-                        message: "keepalive deadline exceeded".into(),
-                    })
+                    Err(ProviderError::Protocol { message: "keepalive deadline exceeded".into() })
                 }
             };
             // Keep the public legacy flag and scheduler behavior unchanged.
@@ -1087,11 +1103,9 @@ impl ProviderRegistry {
                 );
             })
             .await;
-            result.map(|_| Probe {
-                usage,
-                cost_usd: cost,
-                hit,
-            }).map_err(|error| keeper_retry_hint(error, known_reset, clock.now_ms()))
+            result
+                .map(|_| Probe { usage, cost_usd: cost, hit })
+                .map_err(|error| keeper_retry_hint(error, known_reset, clock.now_ms()))
         })
     }
 }
@@ -1103,7 +1117,9 @@ fn keeper_retry_hint(mut error: ProviderError, known_reset: Option<i64>, now: i6
         *retry_after_ms = (*retry_after_ms)
             .into_iter()
             .chain(
-                harness_providers::quota_reset_from_message(message, now).into_iter().chain(known_reset)
+                harness_providers::quota_reset_from_message(message, now)
+                    .into_iter()
+                    .chain(known_reset)
                     .filter(|at| *at > now)
                     .map(|at| at.saturating_sub(now) as u64),
             )

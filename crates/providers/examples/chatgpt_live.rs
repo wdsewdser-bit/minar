@@ -41,9 +41,7 @@ async fn main() {
 fn safe_error(e: ProviderError) -> String {
     let (kind, message) = match e {
         ProviderError::AuthRequired { message } => ("auth_required", message),
-        ProviderError::CapabilityUnsupported { capability } => {
-            ("capability_unsupported", capability)
-        }
+        ProviderError::CapabilityUnsupported { capability } => ("capability_unsupported", capability),
         ProviderError::RateLimited { message, .. } => ("rate_limited", message),
         ProviderError::Protocol { message } => ("protocol", message),
         _ => return "transport_or_stream_error (detail redacted)".into(),
@@ -59,28 +57,63 @@ fn safe_error(e: ProviderError) -> String {
 async fn team_fast_probe() -> Result<(), String> {
     use harness_providers::chatgpt::session::{ChatGptSession, FastMode};
     let session = Arc::new(ChatGptSession::default());
-    let a = session.team_probe_provider(FastMode::Off).await.map_err(|_| "no readable Team credential with at least 3 minutes remaining; no refresh attempted")?;
+    let a = session
+        .team_probe_provider(FastMode::Off)
+        .await
+        .map_err(|_| "no readable Team credential with at least 3 minutes remaining; no refresh attempted")?;
     let b = session.team_probe_provider(FastMode::TeamOnly).await.map_err(|_| "Team credential unavailable")?;
     for n in 1..=3 {
         for (group, provider) in [("A", &a), ("B", &b)] {
-            let message = Message { id: "probe".into(), seq: 1, role: Role::User,
-                blocks: vec![Block::Text { text: "写 400 字关于海的短文。".into() }], extracted_notes: vec![], skeletal_summary: String::new(),
-                canonical_bytes_ref: None, source: Provenance::User { device_id: "probe".into() }, is_pinned: false, complete: true, native_items: vec![] };
-            let wire = provider.prepare(PreparedRequest { session_id: "probe".into(), run_id: format!("{group}-{n}").into(), step_id: "step".into(),
-                provider_id: "chatgpt".into(), model_id: "gpt-6.2-sol".into(), tier: Tier::Low, thinking: ThinkingLevel::Low,
-                quota_bucket_id: native::QUOTA_BUCKET.into(), system_layers: vec![], messages: vec![message], tools_schema: serde_json::json!([]), max_output_tokens: 512 }).map_err(safe_error)?;
+            let message = Message {
+                id: "probe".into(),
+                seq: 1,
+                role: Role::User,
+                blocks: vec![Block::Text { text: "写 400 字关于海的短文。".into() }],
+                extracted_notes: vec![],
+                skeletal_summary: String::new(),
+                canonical_bytes_ref: None,
+                source: Provenance::User { device_id: "probe".into() },
+                is_pinned: false,
+                complete: true,
+                native_items: vec![],
+            };
+            let wire = provider
+                .prepare(PreparedRequest {
+                    session_id: "probe".into(),
+                    run_id: format!("{group}-{n}").into(),
+                    step_id: "step".into(),
+                    provider_id: "chatgpt".into(),
+                    model_id: "gpt-6.2-sol".into(),
+                    tier: Tier::Low,
+                    thinking: ThinkingLevel::Low,
+                    quota_bucket_id: native::QUOTA_BUCKET.into(),
+                    system_layers: vec![],
+                    messages: vec![message],
+                    tools_schema: serde_json::json!([]),
+                    max_output_tokens: 512,
+                })
+                .map_err(safe_error)?;
             println!("{group}{n} payload_keys={:?}", wire.payload.as_object().unwrap().keys().collect::<Vec<_>>());
             let mut stream = provider.start(wire, CancellationToken::new()).await.map_err(safe_error)?;
             let (mut first, mut output, mut created, mut completed, mut done) = (None, None, None, None, false);
             while let Some(event) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
                 match event.map_err(safe_error)? {
-                    ModelEvent::TextDelta { .. } | ModelEvent::ReasoningDelta { .. } => { first.get_or_insert_with(std::time::Instant::now); }
+                    ModelEvent::TextDelta { .. } | ModelEvent::ReasoningDelta { .. } => {
+                        first.get_or_insert_with(std::time::Instant::now);
+                    }
                     ModelEvent::Usage { usage } => output = Some(usage.output_tokens),
                     ModelEvent::NativeItemCaptured { item } if item.kind == "service_tier" => {
                         let value = item.payload["service_tier"].as_str().map(str::to_owned);
-                        if item.payload["event"] == "response.created" { created = value; } else { completed = value; }
+                        if item.payload["event"] == "response.created" {
+                            created = value;
+                        } else {
+                            completed = value;
+                        }
                     }
-                    ModelEvent::Finished { .. } => { done = true; break; }
+                    ModelEvent::Finished { .. } => {
+                        done = true;
+                        break;
+                    }
                     _ => {}
                 }
             }
@@ -94,23 +127,20 @@ async fn team_fast_probe() -> Result<(), String> {
 
 async fn run() -> Result<(), String> {
     let args = std::env::args().collect::<Vec<_>>();
-    if args.iter().any(|a| a == "--team-fast-probe") { return team_fast_probe().await; }
+    if args.iter().any(|a| a == "--team-fast-probe") {
+        return team_fast_probe().await;
+    }
     let plus = args.iter().any(|a| a == "--plus-check");
     let path = if plus {
-        std::path::PathBuf::from(
-            std::env::var_os("CHATGPT_TEST_AUTH_FILE").ok_or("CHATGPT_TEST_AUTH_FILE required")?,
-        )
+        std::path::PathBuf::from(std::env::var_os("CHATGPT_TEST_AUTH_FILE").ok_or("CHATGPT_TEST_AUTH_FILE required")?)
     } else {
-        let home = std::env::var_os("USERPROFILE")
-            .or_else(|| std::env::var_os("HOME"))
-            .ok_or("home unavailable")?;
+        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).ok_or("home unavailable")?;
         std::path::PathBuf::from(home).join(".codex/auth.json")
     };
     let text = std::fs::read_to_string(&path).map_err(|_| "credential file unavailable")?;
     let original_hash = Sha256::digest(text.as_bytes());
     let mut tokens = if plus {
-        let value: serde_json::Value =
-            serde_json::from_str(&text).map_err(|_| "CPA credential JSON invalid")?;
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| "CPA credential JSON invalid")?;
         native::parse_codex_auth(&serde_json::json!({"tokens":value}).to_string())
             .map_err(|_| "CPA credential fields invalid")?
     } else {
@@ -120,9 +150,7 @@ async fn run() -> Result<(), String> {
         let access = native::claims(&tokens.access_token).ok_or("invalid access claims")?;
         println!(
             "access_claim_plan_type={}",
-            access["https://api.openai.com/auth"]["chatgpt_plan_type"]
-                .as_str()
-                .unwrap_or("unknown")
+            access["https://api.openai.com/auth"]["chatgpt_plan_type"].as_str().unwrap_or("unknown")
         );
         println!(
             "stored_account_matches_access_claim={}",
@@ -130,17 +158,12 @@ async fn run() -> Result<(), String> {
                 .as_str()
                 .is_none_or(|id| id == tokens.account_id)
         );
-        println!(
-            "access_expired={}",
-            tokens.expires_at_secs <= auth::unix_now()
-        );
+        println!("access_expired={}", tokens.expires_at_secs <= auth::unix_now());
         return Ok(());
     }
     if tokens.expires_at_secs <= auth::unix_now() + 60 {
         if !plus {
-            return Err(
-                "access token expired; no refresh attempted for read-only Codex credentials".into(),
-            );
+            return Err("access token expired; no refresh attempted for read-only Codex credentials".into());
         }
         tokens = native::NativeOAuth::default()
             .refresh(tokens)
@@ -165,14 +188,8 @@ async fn run() -> Result<(), String> {
             return Err("usage rejected (body redacted); no unchanged retry".into());
         }
         let value: serde_json::Value = response.json().await.map_err(|_| "usage JSON invalid")?;
-        quota
-            .lock()
-            .unwrap()
-            .observe_usage(&value, (auth::unix_now() * 1000) as i64);
-        println!(
-            "plan_type={}",
-            value["plan_type"].as_str().unwrap_or("unknown")
-        );
+        quota.lock().unwrap().observe_usage(&value, (auth::unix_now() * 1000) as i64);
+        println!("plan_type={}", value["plan_type"].as_str().unwrap_or("unknown"));
         if !plus {
             print_quota(&quota)?;
             return Ok(());
@@ -211,11 +228,8 @@ async fn run() -> Result<(), String> {
     if !eligible.contains(&model.as_str()) {
         return Err("model not advertised for this subscription".into());
     }
-    let transport: Arc<dyn OAuthTransport> = if plus {
-        Arc::new(native::NativeOAuth::default())
-    } else {
-        Arc::new(NoRefresh)
-    };
+    let transport: Arc<dyn OAuthTransport> =
+        if plus { Arc::new(native::NativeOAuth::default()) } else { Arc::new(NoRefresh) };
     let auth = Arc::new(
         AuthManager::new(
             true,
@@ -234,17 +248,9 @@ async fn run() -> Result<(), String> {
             .build()
             .map_err(|_| "HTTP client")?,
     )
-    .with_header_observer(Arc::new(move |h| {
-        cache
-            .lock()
-            .unwrap()
-            .observe(h, (auth::unix_now() * 1000) as i64)
-    }));
+    .with_header_observer(Arc::new(move |h| cache.lock().unwrap().observe(h, (auth::unix_now() * 1000) as i64)));
     let provider = ChatGptProvider::with_transport(
-        ChatGptConfig {
-            enabled: true,
-            responses_url: native::RESPONSES_URL.into(),
-        },
+        ChatGptConfig { enabled: true, responses_url: native::RESPONSES_URL.into() },
         auth,
         Arc::new(http),
     )
@@ -265,9 +271,7 @@ async fn run() -> Result<(), String> {
             extracted_notes: vec![],
             skeletal_summary: String::new(),
             canonical_bytes_ref: None,
-            source: Provenance::User {
-                device_id: "live-device".into(),
-            },
+            source: Provenance::User { device_id: "live-device".into() },
             is_pinned: false,
             complete: true,
             native_items: vec![],
@@ -294,18 +298,13 @@ async fn run() -> Result<(), String> {
         if tool {
             wire.payload["tool_choice"] = serde_json::json!({"type":"function","name":"report_ok"});
         }
-        let mut stream = provider
-            .start(wire, CancellationToken::new())
-            .await
-            .map_err(safe_error)?;
+        let mut stream = provider.start(wire, CancellationToken::new()).await.map_err(safe_error)?;
         let (mut text, mut calls, mut finished) = (String::new(), 0, false);
         loop {
-            let event = tokio::time::timeout(
-                Duration::from_secs(90),
-                std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)),
-            )
-            .await
-            .map_err(|_| "stream timeout")?;
+            let event =
+                tokio::time::timeout(Duration::from_secs(90), std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)))
+                    .await
+                    .map_err(|_| "stream timeout")?;
             let Some(event) = event else {
                 break;
             };
@@ -324,13 +323,7 @@ async fn run() -> Result<(), String> {
             text.chars().take(80).collect::<String>(),
             calls
         );
-        if !finished
-            || if tool {
-                calls != 1
-            } else {
-                !text.to_lowercase().contains("ok")
-            }
-        {
+        if !finished || if tool { calls != 1 } else { !text.to_lowercase().contains("ok") } {
             return Err("stream assertion failed".into());
         }
     }
@@ -344,19 +337,12 @@ async fn run() -> Result<(), String> {
     if q.windows.is_empty() {
         return Err("quota remains unknown".into());
     }
-    if plus
-        && (!q.windows.iter().any(|w| w.id == "5h") || !q.windows.iter().any(|w| w.id == "weekly"))
-    {
-        return Err(
-            "Plus usage did not provide 5h and weekly windows; other windows preserved".into(),
-        );
+    if plus && (!q.windows.iter().any(|w| w.id == "5h") || !q.windows.iter().any(|w| w.id == "weekly")) {
+        return Err("Plus usage did not provide 5h and weekly windows; other windows preserved".into());
     }
     Ok(())
 }
 fn print_quota(q: &Mutex<QuotaSnapshot>) -> Result<(), String> {
-    println!(
-        "quota={}",
-        serde_json::to_string(&*q.lock().unwrap()).map_err(|_| "quota serialization")?
-    );
+    println!("quota={}", serde_json::to_string(&*q.lock().unwrap()).map_err(|_| "quota serialization")?);
     Ok(())
 }

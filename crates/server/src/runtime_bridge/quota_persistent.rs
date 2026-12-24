@@ -16,17 +16,11 @@ pub(super) struct Boundary {
 }
 
 fn wake_id(b: &Boundary) -> String {
-    format!(
-        "{PREFIX}{}",
-        blake3::hash(json!([b.sid, b.from, b.reset]).to_string().as_bytes()).to_hex()
-    )
+    format!("{PREFIX}{}", blake3::hash(json!([b.sid, b.from, b.reset]).to_string().as_bytes()).to_hex())
 }
 
 pub(super) fn run_account(registry: &ProviderRegistry, run: &str) -> Option<String> {
-    registry
-        .chatgpt
-        .persistent_account_key(run)
-        .map(|key| format!("gpt:{key}"))
+    registry.chatgpt.persistent_account_key(run).map(|key| format!("gpt:{key}"))
 }
 
 pub(super) fn target_ready(registry: &ProviderRegistry, payload: &Value) -> bool {
@@ -113,12 +107,16 @@ const READY: &str = "
 #[harness_fixture_test::test]
 async fn persistent_quota_boundary_does_not_scan_event_history() {
     let f = w11_review_tests::Fixture::new();
-    let plan = f.service.store.read_with(|db| {
-        let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {READY}"))?;
-        let rows = stmt.query_map(("gpt:test", MODEL, 0_i64, None::<&str>, None::<&str>),
-            |row| row.get::<_, String>(3))?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-    }).unwrap();
+    let plan = f
+        .service
+        .store
+        .read_with(|db| {
+            let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {READY}"))?;
+            let rows =
+                stmt.query_map(("gpt:test", MODEL, 0_i64, None::<&str>, None::<&str>), |row| row.get::<_, String>(3))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .unwrap();
     for alias in ["e", "first"] {
         assert!(plan.iter().any(|step| step.starts_with(&format!("SEARCH {alias} "))), "{plan:#?}");
     }
@@ -136,24 +134,9 @@ fn boundary(
         return Ok(None);
     }
     Ok(db
-        .query_row(
-            READY,
-            (
-                from,
-                MODEL,
-                now,
-                admission.map(|a| a.0),
-                admission.map(|a| a.1),
-            ),
-            |r| {
-                Ok(Boundary {
-                    sid: r.get(0)?,
-                    run: r.get(1)?,
-                    from: from.to_owned(),
-                    reset: r.get(2)?,
-                })
-            },
-        )
+        .query_row(READY, (from, MODEL, now, admission.map(|a| a.0), admission.map(|a| a.1)), |r| {
+            Ok(Boundary { sid: r.get(0)?, run: r.get(1)?, from: from.to_owned(), reset: r.get(2)? })
+        })
         .optional()?)
 }
 
@@ -195,35 +178,46 @@ impl RuntimeService {
         if !config.enabled || !self.registry.chatgpt.can_rotate_to_another_account() {
             return Ok(None);
         }
-        let Some(from) = gpt_account(&self.registry) else { return Ok(None); };
-        let Some(source) = from.strip_prefix("gpt:") else { return Ok(None); };
+        let Some(from) = gpt_account(&self.registry) else {
+            return Ok(None);
+        };
+        let Some(source) = from.strip_prefix("gpt:") else {
+            return Ok(None);
+        };
         let credits_back = config.credits_fallback && self.registry.chatgpt.credits_switch_back_ready();
-        if !credits_back && !cached_windows(&self.registry, &from, now).iter().any(|window|
-            window.period == Period::FiveHour && window.used >= f64::from(config.threshold_percent)) {
+        if !credits_back
+            && !cached_windows(&self.registry, &from, now)
+                .iter()
+                .any(|window| window.period == Period::FiveHour && window.used >= f64::from(config.threshold_percent))
+        {
             return Ok(None);
         }
         let pending = self.store.read_with(|db| {
-            let mut q = db.prepare("SELECT r.id FROM run r JOIN session s ON s.id=r.session_id
+            let mut q = db.prepare(
+                "SELECT r.id FROM run r JOIN session s ON s.id=r.session_id
                 WHERE s.parent_session_id IS NULL AND r.backend_id='chatgpt' AND r.model_id=?1
                   AND r.thinking_level='persistent' AND r.state IN ('starting','running','gated','stopping')
                   AND NOT EXISTS (SELECT 1 FROM quota_notice n WHERE n.session_id=s.id
-                    AND n.account=?2 AND n.window='five_hour' AND n.reset_at_ms>?3)")?;
-            let rows = q.query_map((MODEL, &from, now), |r| r.get::<_,String>(0))?;
-            Ok(rows.collect::<std::result::Result<Vec<_>,_>>()?)
+                    AND n.account=?2 AND n.window='five_hour' AND n.reset_at_ms>?3)",
+            )?;
+            let rows = q.query_map((MODEL, &from, now), |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
         })?;
         if !pending.iter().any(|run| run_account(&self.registry, run).as_deref() == Some(&from)) {
             return Ok(None);
         }
         let blocked = self.store.read_with(|db| blocked_targets(db, now))?;
-        let ready = self.registry.chatgpt.reserve_persistent_handoff(source, config.threshold_percent, &blocked)
-            .await.is_some();
+        let ready = self
+            .registry
+            .chatgpt
+            .reserve_persistent_handoff(source, config.threshold_percent, &blocked)
+            .await
+            .is_some();
         Ok(ready.then_some(from))
     }
 
     pub(super) async fn try_persistent_handoff(&self, b: Boundary) -> Result<()> {
-        let config: String = self
-            .store
-            .read_with(|c| Ok(c.query_row(SETTINGS, [], |r| r.get(0))?))?;
+        let config: String = self.store.read_with(|c| Ok(c.query_row(SETTINGS, [], |r| r.get(0))?))?;
         let config: Settings = serde_json::from_str(&config)?;
         if !config.enabled || !self.registry.chatgpt.can_rotate_to_another_account() {
             return Ok(());
@@ -231,25 +225,17 @@ impl RuntimeService {
         let Some(source) = b.from.strip_prefix("gpt:") else {
             return Ok(());
         };
-        let blocked = self
-            .store
-            .read_with(|db| blocked_targets(db, auth::now_ms()))?;
+        let blocked = self.store.read_with(|db| blocked_targets(db, auth::now_ms()))?;
         // Account quota and catalog metadata only; never a model probe.
-        let Some(reservation) = self
-            .registry
-            .chatgpt
-            .reserve_persistent_handoff(source, config.threshold_percent, &blocked)
-            .await
+        let Some(reservation) =
+            self.registry.chatgpt.reserve_persistent_handoff(source, config.threshold_percent, &blocked).await
         else {
             return Ok(());
         };
         let target = reservation.target_key().to_owned();
         let registry = self.registry.clone();
         self.commit_persistent_handoff(b, target, move || {
-            registry
-                .chatgpt
-                .activate_persistent_handoff(reservation)
-                .unwrap_or(false)
+            registry.chatgpt.activate_persistent_handoff(reservation).unwrap_or(false)
         })?;
         Ok(())
     }
@@ -265,11 +251,7 @@ impl RuntimeService {
         };
         if self.hot_drain.load(Ordering::Acquire)
             || self.rewinding.lock().unwrap().contains(&b.sid)
-            || self
-                .pending_submissions
-                .lock()
-                .unwrap()
-                .contains_key(&b.sid)
+            || self.pending_submissions.lock().unwrap().contains_key(&b.sid)
             || self.persistent_boundary(auth::now_ms())?.as_ref() != Some(&b)
         {
             return Ok(false);
@@ -277,26 +259,16 @@ impl RuntimeService {
         let now = auth::now_ms();
         let id = wake_id(&b);
         let to = format!("gpt:{target}");
-        let payload =
-            json!({"job_id":id, "job_kind":"quota.resume", "status":"ready","summary":CUE,
+        let payload = json!({"job_id":id, "job_kind":"quota.resume", "status":"ready","summary":CUE,
             "quota_account":to, "provider_id":"chatgpt", "model_id":MODEL, "reset_at_ms":b.reset,
             "persistent_handoff":{"from":b.from,"to":to,"source_run":b.run}})
-            .to_string();
+        .to_string();
         let receipt = id.clone();
         let reserved = self.store.write_with(move |tx, _| {
-            if boundary(tx, &b.from, now, None)?.as_ref() != Some(&b)
-                || blocked_targets(tx, now)?.contains(&target)
-            {
+            if boundary(tx, &b.from, now, None)?.as_ref() != Some(&b) || blocked_targets(tx, now)?.contains(&target) {
                 return Ok(false);
             }
-            harness_store::enqueue_job_notification_in_tx(
-                tx,
-                &id,
-                &b.sid,
-                "quota.resume",
-                &payload,
-                now,
-            )
+            harness_store::enqueue_job_notification_in_tx(tx, &id, &b.sid, "quota.resume", &payload, now)
         })?;
         if !reserved {
             return Ok(false);
@@ -347,34 +319,27 @@ pub(in crate::runtime_bridge) fn admit(
         (sid, format!("evt_jnotif_{id}")),
         |r| r.get::<_, Option<i64>>(0),
     )? {
-        return Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND state='idle'
+        return Ok(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND state='idle'
             AND parent_session_id IS NULL AND backend_id='chatgpt' AND model_id=?2 AND current_thinking='persistent'
             AND NOT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND seq>?3
-                AND type IN ('input.enqueued','run.started','input.uncertain')))", (sid,MODEL,seq), |r| r.get(0))?);
+                AND type IN ('input.enqueued','run.started','input.uncertain')))",
+            (sid, MODEL, seq),
+            |r| r.get(0),
+        )?);
     }
     if !boundary(tx, from, auth::now_ms(), Some((id, sid)))?
         .is_some_and(|b| b.run == run && b.reset == reset && wake_id(&b) == id)
     {
         return Ok(false);
     }
-    Ok(tx.execute(
-        "DELETE FROM quota_wait WHERE session_id=?1 AND account=?2 AND reset_at_ms=?3",
-        (sid, from, reset),
-    )? == 1)
+    Ok(tx
+        .execute("DELETE FROM quota_wait WHERE session_id=?1 AND account=?2 AND reset_at_ms=?3", (sid, from, reset))?
+        == 1)
 }
 
-pub(super) fn expire_reservation(
-    store: &Store,
-    target: &Target,
-    reset: i64,
-    now: i64,
-) -> Result<()> {
-    let id = wake_id(&Boundary {
-        sid: target.sid.clone(),
-        run: String::new(),
-        from: target.account.clone(),
-        reset,
-    });
+pub(super) fn expire_reservation(store: &Store, target: &Target, reset: i64, now: i64) -> Result<()> {
+    let id = wake_id(&Boundary { sid: target.sid.clone(), run: String::new(), from: target.account.clone(), reset });
     store.write_with(move |tx, _| {
         tx.execute(
             "UPDATE job_notification SET delivered_at=?2 WHERE id=?1 AND delivered_at IS NULL

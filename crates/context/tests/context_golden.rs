@@ -6,19 +6,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use harness_context::{
     assemble_rewind_squash, assemble_sandwich, build_skeletal_tower, dehydrate_long_code_blocks,
     effective_context_limit, evaluate_handoff, extract_notes_with_seqs, fold_expired_images, should_mark_tx_start,
-    strip_historical_thinking, ChapterCard, HandoffAction, HandoffReason,
-    HotFileEntry, LedgerNoteEntry, PinnedItem, PreflightGateStatus, RewindSquashInput,
-    SandwichInput, SkeletalTowerInput, SquashOutcome, SquashedFileDiff, TowerBudget,
-    SQUASH_EXCERPT_SIDE_CHARS, SQUASH_MAX_FILE_ENTRIES, SQUASH_SUMMARY_MAX_CHARS,
-    DEFAULT_IMAGE_TTL_TURNS,
+    strip_historical_thinking, ChapterCard, HandoffAction, HandoffReason, HotFileEntry, LedgerNoteEntry, PinnedItem,
+    PreflightGateStatus, RewindSquashInput, SandwichInput, SkeletalTowerInput, SquashOutcome, SquashedFileDiff,
+    TowerBudget, DEFAULT_IMAGE_TTL_TURNS, SQUASH_EXCERPT_SIDE_CHARS, SQUASH_MAX_FILE_ENTRIES, SQUASH_SUMMARY_MAX_CHARS,
 };
 use harness_types::backend::{BackendCommand, RequestCapabilities};
-use harness_types::events::{
-    BlobRef, Block, Message, NoteTag, PrefetchedSlice, Provenance, Role,
-};
-use harness_types::features::{
-    ContextLimits, FeaturePreset, HarnessFeatures, HarnessFeaturesPatch,
-};
+use harness_types::events::{BlobRef, Block, Message, NoteTag, PrefetchedSlice, Provenance, Role};
+use harness_types::features::{ContextLimits, FeaturePreset, HarnessFeatures, HarnessFeaturesPatch};
 use harness_types::ids::{CallId, CheckpointId, DeviceId, MessageId};
 use harness_types::tiers::Tier;
 use serde::Deserialize;
@@ -123,9 +117,7 @@ fn make_user_msg(seq: u64, blocks: Vec<Block>) -> Message {
         extracted_notes: Vec::new(),
         skeletal_summary: String::new(),
         canonical_bytes_ref: None,
-        source: Provenance::User {
-            device_id: DeviceId("dev_1".to_string()),
-        },
+        source: Provenance::User { device_id: DeviceId("dev_1".to_string()) },
         is_pinned: false,
         complete: true,
         native_items: Vec::new(),
@@ -152,18 +144,12 @@ fn make_assistant_msg(seq: u64, blocks: Vec<Block>, complete: bool) -> Message {
 fn golden_note_parser_cases() {
     let fixture: NoteFixtureFile = serde_json::from_str(FIXTURE_NOTES).expect("parse note fixture");
     for case in fixture.cases {
-        let features = HarnessFeatures {
-            enable_inline_notes: case.enable_inline_notes,
-            ..HarnessFeatures::ultra_saver()
-        };
+        let features =
+            HarnessFeatures { enable_inline_notes: case.enable_inline_notes, ..HarnessFeatures::ultra_saver() };
         let valid_seqs: BTreeSet<u64> = case.valid_session_seqs.iter().copied().collect();
         let res = extract_notes_with_seqs(&case.input, &features, &valid_seqs);
         assert_eq!(res.notes, case.expected_notes, "case={}", case.name);
-        let diag_codes: Vec<String> = res
-            .diagnostics
-            .iter()
-            .map(|d| d.code.code_name().to_string())
-            .collect();
+        let diag_codes: Vec<String> = res.diagnostics.iter().map(|d| d.code.code_name().to_string()).collect();
         assert_eq!(diag_codes, case.expected_rejection_codes, "case={}", case.name);
 
         if !case.enable_inline_notes {
@@ -174,14 +160,8 @@ fn golden_note_parser_cases() {
 
 #[test]
 fn golden_optional_rationale_schema_and_thinking_stripping() {
-    let on = HarnessFeatures {
-        enable_rationale: true,
-        ..HarnessFeatures::ultra_saver()
-    };
-    let off = HarnessFeatures {
-        enable_rationale: false,
-        ..HarnessFeatures::ultra_saver()
-    };
+    let on = HarnessFeatures { enable_rationale: true, ..HarnessFeatures::ultra_saver() };
+    let off = HarnessFeatures { enable_rationale: false, ..HarnessFeatures::ultra_saver() };
 
     for features in [&on, &off] {
         let schema = harness_types::features::tool_surface_for_features(features);
@@ -194,13 +174,8 @@ fn golden_optional_rationale_schema_and_thinking_stripping() {
     let mut msgs = vec![make_assistant_msg(
         2,
         vec![
-            Block::Reasoning {
-                text: "deep thinking".to_string(),
-                signature: Some("sig_1".to_string()),
-            },
-            Block::Text {
-                text: "final answer".to_string(),
-            },
+            Block::Reasoning { text: "deep thinking".to_string(), signature: Some("sig_1".to_string()) },
+            Block::Text { text: "final answer".to_string() },
         ],
         true,
     )];
@@ -210,46 +185,48 @@ fn golden_optional_rationale_schema_and_thinking_stripping() {
     assert_eq!(strip_historical_thinking(&msgs, &on, &native), msgs);
     msgs.push(make_user_msg(3, vec![Block::Text { text: "next turn".into() }]));
     let stripped = strip_historical_thinking(&msgs, &on, &native);
-    assert!(!stripped[0]
-        .blocks
-        .iter()
-        .any(|b| matches!(b, Block::Reasoning { .. })));
+    assert!(!stripped[0].blocks.iter().any(|b| matches!(b, Block::Reasoning { .. })));
 
     // enable_rationale=false -> 完整保留 thinking
     let preserved_off = strip_historical_thinking(&msgs, &off, &native);
-    assert!(preserved_off[0]
-        .blocks
-        .iter()
-        .any(|b| matches!(b, Block::Reasoning { .. })));
+    assert!(preserved_off[0].blocks.iter().any(|b| matches!(b, Block::Reasoning { .. })));
 
     // 订阅桥接 can_strip_thinking_in_window=false -> 窗口内保留 thinking
     let claude = RequestCapabilities::claude_subscription();
     let preserved_bridge = strip_historical_thinking(&msgs, &on, &claude);
-    assert!(preserved_bridge[0]
-        .blocks
-        .iter()
-        .any(|b| matches!(b, Block::Reasoning { .. })));
+    assert!(preserved_bridge[0].blocks.iter().any(|b| matches!(b, Block::Reasoning { .. })));
 }
 
 #[test]
 fn thinking_strip_preserves_two_completed_tool_steps_in_the_active_turn() {
     let user = |seq| make_user_msg(seq, vec![Block::Text { text: format!("user {seq}") }]);
-    let assistant = |seq| make_assistant_msg(seq, vec![
-        Block::Reasoning { text: format!("thinking {seq}"), signature: Some(format!("sig {seq}")) },
-        Block::ToolUse {
-            call_id: CallId::new(format!("call-{seq}")),
-            name: "run_code".into(),
-            input: json!({}),
-            rationale: Some(format!("tool rationale {seq}")),
-        },
-    ], true);
-    let result = |seq| make_user_msg(seq, vec![Block::ToolResult {
-        call_id: CallId::new(format!("call-{}", seq - 1)),
-        content: "ok".into(),
-        is_error: false,
-        images: Vec::new(),
-        artifact_ref: None,
-    }]);
+    let assistant = |seq| {
+        make_assistant_msg(
+            seq,
+            vec![
+                Block::Reasoning { text: format!("thinking {seq}"), signature: Some(format!("sig {seq}")) },
+                Block::ToolUse {
+                    call_id: CallId::new(format!("call-{seq}")),
+                    name: "run_code".into(),
+                    input: json!({}),
+                    rationale: Some(format!("tool rationale {seq}")),
+                },
+            ],
+            true,
+        )
+    };
+    let result = |seq| {
+        make_user_msg(
+            seq,
+            vec![Block::ToolResult {
+                call_id: CallId::new(format!("call-{}", seq - 1)),
+                content: "ok".into(),
+                is_error: false,
+                images: Vec::new(),
+                artifact_ref: None,
+            }],
+        )
+    };
     let mut msgs = vec![user(1), assistant(2), result(3), user(4), assistant(5), result(6), assistant(7), result(8)];
     for idx in [1, 4, 6] {
         msgs[idx].canonical_bytes_ref = Some(BlobRef::from_bytes(b"signed assistant bytes", "application/json"));
@@ -273,8 +250,7 @@ fn thinking_strip_preserves_two_completed_tool_steps_in_the_active_turn() {
 
 #[test]
 fn golden_sandwich_features_and_byte_determinism() {
-    let fixture: SandwichFixtureFile =
-        serde_json::from_str(FIXTURE_SANDWICH).expect("parse sandwich fixture");
+    let fixture: SandwichFixtureFile = serde_json::from_str(FIXTURE_SANDWICH).expect("parse sandwich fixture");
 
     let mut tier_models = BTreeMap::new();
     tier_models.insert(Tier::Low, vec!["ds4.1-flash".to_string()]);
@@ -283,26 +259,13 @@ fn golden_sandwich_features_and_byte_determinism() {
     tier_models.insert(Tier::XHigh, vec!["claude/fable".to_string()]);
 
     let base_messages = vec![
-        make_user_msg(
-            1,
-            vec![Block::Text {
-                text: "请定位上下文拼装 bug".to_string(),
-            }],
-        ),
+        make_user_msg(1, vec![Block::Text { text: "请定位上下文拼装 bug".to_string() }]),
         make_assistant_msg(
             2,
             vec![
-                Block::Reasoning {
-                    text: "内部长思考...".to_string(),
-                    signature: Some("sig".to_string()),
-                },
-                Block::SystemSquash {
-                    summary: "已完成微事务 [#1~#2]".to_string(),
-                    squashed_through_seq: 2,
-                },
-                Block::Text {
-                    text: "已修复并验证。".to_string(),
-                },
+                Block::Reasoning { text: "内部长思考...".to_string(), signature: Some("sig".to_string()) },
+                Block::SystemSquash { summary: "已完成微事务 [#1~#2]".to_string(), squashed_through_seq: 2 },
+                Block::Text { text: "已修复并验证。".to_string() },
             ],
             true,
         ),
@@ -357,7 +320,16 @@ fn golden_sandwich_features_and_byte_determinism() {
         assert_eq!(out1.canonical_bytes, out2.canonical_bytes, "case={}", case.name);
         assert_eq!(out1.canonical_blob, out2.canonical_blob, "case={}", case.name);
         assert_eq!(out1.prefix_blob, out2.prefix_blob, "case={}", case.name);
-        for clause in ["PREFETCH_CONTRACT", "不是上一轮", "Harness 从磁盘读取", "无需再 read/grep 重读核对", "未完成 / 无法判断", "只是线索", "不是事实", "与 (a) 的原文矛盾时，须自行调查"] {
+        for clause in [
+            "PREFETCH_CONTRACT",
+            "不是上一轮",
+            "Harness 从磁盘读取",
+            "无需再 read/grep 重读核对",
+            "未完成 / 无法判断",
+            "只是线索",
+            "不是事实",
+            "与 (a) 的原文矛盾时，须自行调查",
+        ] {
             assert!(out1.system_layers[0].contains(clause), "missing static prefetch contract: {clause}");
         }
         // Counterexample: a cited but invented child diagnosis is not disk evidence.
@@ -374,7 +346,11 @@ fn golden_sandwich_features_and_byte_determinism() {
         next.features.enable_prefetch = !next.features.enable_prefetch;
         next.prefetched_slices.clear();
         next.window_messages.clear();
-        assert_eq!(out1.system_layers[0], assemble_sandwich(&next).system_layers[0], "prefetch state must not churn stable system prefix");
+        assert_eq!(
+            out1.system_layers[0],
+            assemble_sandwich(&next).system_layers[0],
+            "prefetch state must not churn stable system prefix"
+        );
 
         assert_eq!(out1.system_layers.len(), case.expected_system_layer_count, "case={}", case.name);
         for needle in &case.expected_layer1_contains {
@@ -384,30 +360,23 @@ fn golden_sandwich_features_and_byte_determinism() {
             assert!(!out1.system_layers[0].contains(needle), "case={} unexpected {}", case.name, needle);
         }
 
-        let has_thinking = out1.messages.iter().any(|m| {
-            m.blocks.iter().any(|b| matches!(b, Block::Reasoning { .. }))
-        });
+        let has_thinking = out1.messages.iter().any(|m| m.blocks.iter().any(|b| matches!(b, Block::Reasoning { .. })));
         assert_eq!(has_thinking, case.expect_thinking_present, "case={}", case.name);
 
-        let has_prefetch = out1.messages.iter().any(|m| {
-            m.blocks.iter().any(|b| matches!(b, Block::PrefetchedContext { .. }))
-        });
+        let has_prefetch =
+            out1.messages.iter().any(|m| m.blocks.iter().any(|b| matches!(b, Block::PrefetchedContext { .. })));
         assert_eq!(has_prefetch, case.expect_prefetch_present, "case={}", case.name);
 
-        let has_squash = out1.messages.iter().any(|m| {
-            m.blocks.iter().any(|b| matches!(b, Block::SystemSquash { .. }))
-        });
+        let has_squash = out1.messages.iter().any(|m| m.blocks.iter().any(|b| matches!(b, Block::SystemSquash { .. })));
         assert_eq!(has_squash, case.expect_squash_present, "case={}", case.name);
 
         assert_eq!(
-            out1.budget.bridge_overhead.counted_overhead_tokens,
-            case.expect_claude_overhead,
+            out1.budget.bridge_overhead.counted_overhead_tokens, case.expect_claude_overhead,
             "case={}",
             case.name
         );
         assert_eq!(
-            out1.budget.bridge_overhead.meets_min_cacheable_prefix,
-            case.expect_meets_min_cache,
+            out1.budget.bridge_overhead.meets_min_cacheable_prefix, case.expect_meets_min_cache,
             "case={}",
             case.name
         );
@@ -463,10 +432,7 @@ fn golden_image_ttl_folding_active_window() {
     let folded = fold_expired_images(&msgs_4_turns, DEFAULT_IMAGE_TTL_TURNS);
     match &folded[0].blocks[0] {
         Block::Text { text } => {
-            assert_eq!(
-                text,
-                &format!("[图片附件 #{}: 已在第 #1 轮识别 -> 登录页报错弹窗]", rev)
-            );
+            assert_eq!(text, &format!("[图片附件 #{}: 已在第 #1 轮识别 -> 登录页报错弹窗]", rev));
         }
         other => panic!("expected folded Block::Text, got {:?}", other),
     }
@@ -485,10 +451,8 @@ fn golden_skeletal_tower_handoff_and_budget_scaling() {
     }
 
     for case in fixture.handoff_cases {
-        let features = HarnessFeatures {
-            enable_skeletal_handoff: case.enable_skeletal_handoff,
-            ..HarnessFeatures::ultra_saver()
-        };
+        let features =
+            HarnessFeatures { enable_skeletal_handoff: case.enable_skeletal_handoff, ..HarnessFeatures::ultra_saver() };
         let caps = match case.backend.as_str() {
             "native_300" => RequestCapabilities::native_api(300),
             "claude_3600" => RequestCapabilities::claude_subscription(),
@@ -535,7 +499,8 @@ fn retained_prefix_refreshes_the_budget_for_final_system_and_selected_tools() {
         "model_window": 200_000, "max_output_reserve": 4096,
         "core_discipline": "keep evidence", "project_instructions": "", "directory_tree": "",
         "window_messages": [make_user_msg(1, vec![Block::Text { text: "ask".into() }])],
-    })).unwrap();
+    }))
+    .unwrap();
     let mut assembled = assemble_sandwich(&input);
     let layer4 = assembled.budget.layer4_tokens;
     let layers = vec!["字".repeat(9_000), "rules".into(), "tower".into(), "extra".into()];
@@ -562,18 +527,9 @@ fn retained_prefix_refreshes_the_budget_for_final_system_and_selected_tools() {
 
 #[test]
 fn golden_skeletal_tower_pins_dehydration_and_determinism() {
-    let long_code = (1..=18)
-        .map(|i| format!("let x{} = {};", i, i))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let short_code = (1..=5)
-        .map(|i| format!("let y{} = {};", i, i))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let assistant_body = format!(
-        "长代码块：\n```rust\n{}\n```\n短代码块：\n```rust\n{}\n```",
-        long_code, short_code
-    );
+    let long_code = (1..=18).map(|i| format!("let x{} = {};", i, i)).collect::<Vec<_>>().join("\n");
+    let short_code = (1..=5).map(|i| format!("let y{} = {};", i, i)).collect::<Vec<_>>().join("\n");
+    let assistant_body = format!("长代码块：\n```rust\n{}\n```\n短代码块：\n```rust\n{}\n```", long_code, short_code);
     let dehydrated = dehydrate_long_code_blocks(&assistant_body, 18);
     assert!(dehydrated.contains("[代码片段已归档 -> #18]"));
     assert!(dehydrated.contains("let y5 = 5;"));
@@ -581,20 +537,27 @@ fn golden_skeletal_tower_pins_dehydration_and_determinism() {
 
     let img_blob = BlobRef::from_bytes(b"img-data", "image/png");
     let messages = vec![
-        make_user_msg(1, vec![
-            Block::Text { text: "请看截图".to_string() },
-            Block::Image { blob: img_blob.clone(), alt_text: Some("panic 堆栈截图".to_string()) },
-        ]),
-        make_assistant_msg(2, vec![
-            Block::Reasoning { text: "should be stripped".to_string(), signature: None },
-            Block::ToolUse {
-                call_id: CallId("c1".to_string()),
-                name: "edit".to_string(),
-                input: json!({"path": "src/main.rs"}),
-                rationale: Some("修复边界条件".to_string()),
-            },
-            Block::Text { text: assistant_body },
-        ], true),
+        make_user_msg(
+            1,
+            vec![
+                Block::Text { text: "请看截图".to_string() },
+                Block::Image { blob: img_blob.clone(), alt_text: Some("panic 堆栈截图".to_string()) },
+            ],
+        ),
+        make_assistant_msg(
+            2,
+            vec![
+                Block::Reasoning { text: "should be stripped".to_string(), signature: None },
+                Block::ToolUse {
+                    call_id: CallId("c1".to_string()),
+                    name: "edit".to_string(),
+                    input: json!({"path": "src/main.rs"}),
+                    rationale: Some("修复边界条件".to_string()),
+                },
+                Block::Text { text: assistant_body },
+            ],
+            true,
+        ),
         Message {
             id: MessageId("tool_res_3".to_string()),
             seq: 3,
@@ -604,7 +567,7 @@ fn golden_skeletal_tower_pins_dehydration_and_determinism() {
                 content: "HUGE_RAW_TOOL_OUTPUT".to_string(),
                 is_error: false,
                 images: Vec::new(),
-            artifact_ref: None,
+                artifact_ref: None,
             }],
             extracted_notes: vec![],
             skeletal_summary: String::new(),
@@ -621,12 +584,7 @@ fn golden_skeletal_tower_pins_dehydration_and_determinism() {
 
     // 故意收紧 Tier 1 预算测试 📌 Pin 永驻不淘汰
     let tower_input = SkeletalTowerInput {
-        budget: TowerBudget {
-            total_tokens: 15_000,
-            tier1_tokens: 40,
-            tier2_tokens: 3_000,
-            tier3_tokens: 10_000,
-        },
+        budget: TowerBudget { total_tokens: 15_000, tier1_tokens: 40, tier2_tokens: 3_000, tier3_tokens: 10_000 },
         core_ledger_summary: "核心任务：完成 W03".to_string(),
         pinned_items: vec![PinnedItem {
             id: "pin_1".to_string(),
@@ -690,10 +648,7 @@ fn golden_skeletal_tower_pins_dehydration_and_determinism() {
     assert!(!t1.tier3_text.contains("should be stripped"));
     assert!(!t1.tier3_text.contains("HUGE_RAW_TOOL_OUTPUT"));
 
-    let disabled = HarnessFeatures {
-        enable_skeletal_handoff: false,
-        ..HarnessFeatures::ultra_saver()
-    };
+    let disabled = HarnessFeatures { enable_skeletal_handoff: false, ..HarnessFeatures::ultra_saver() };
     let t_off = build_skeletal_tower(&tower_input, &disabled);
     assert!(!t_off.enabled);
     assert!(t_off.rendered_text.is_empty());
@@ -723,7 +678,11 @@ fn rewind_squash_prefers_transaction_tool_rationales_over_assistant_prose() {
         file_diffs: vec![],
         window_messages: vec![
             make_assistant_msg(2, vec![tool(2, Some("before transaction"), "")], true),
-            make_assistant_msg(3, vec![prose("intermediate prose"), tool(3, Some("field rationale"), "ignored argument")], true),
+            make_assistant_msg(
+                3,
+                vec![prose("intermediate prose"), tool(3, Some("field rationale"), "ignored argument")],
+                true,
+            ),
             make_assistant_msg(4, vec![tool(4, None, "argument rationale")], true),
             make_assistant_msg(5, vec![prose("assistant fallback")], true),
             make_assistant_msg(6, vec![tool(6, Some("after transaction"), "")], true),
@@ -735,7 +694,9 @@ fn rewind_squash_prefers_transaction_tool_rationales_over_assistant_prose() {
     };
     let summary = summarize(&input);
     assert!(summary.contains("(Rationale): field rationale；argument rationale；caller final response\n"));
-    for excluded in ["before transaction", "after transaction", "ignored argument", "intermediate prose", "assistant fallback"] {
+    for excluded in
+        ["before transaction", "after transaction", "ignored argument", "intermediate prose", "assistant fallback"]
+    {
         assert!(!summary.contains(excluded), "unexpected content: {excluded}");
     }
 
@@ -755,7 +716,14 @@ fn golden_rewind_squash_cases_and_tx_start() {
     let fixture: RewindFixtureFile = serde_json::from_str(FIXTURE_REWIND).expect("parse rewind fixture");
     let window_messages = vec![
         make_user_msg(10, vec![Block::Text { text: "old msg".to_string() }]),
-        make_assistant_msg(12, vec![Block::Reasoning { text: "old think".to_string(), signature: None }, Block::Text { text: "ckpt msg".to_string() }], true),
+        make_assistant_msg(
+            12,
+            vec![
+                Block::Reasoning { text: "old think".to_string(), signature: None },
+                Block::Text { text: "ckpt msg".to_string() },
+            ],
+            true,
+        ),
         make_user_msg(14, vec![Block::Text { text: "explore 14".to_string() }]),
         make_assistant_msg(15, vec![Block::Text { text: "edit 15".to_string() }], true),
     ];
@@ -769,19 +737,16 @@ fn golden_rewind_squash_cases_and_tx_start() {
         let capabilities = match case.backend.as_str() {
             "native_api" => RequestCapabilities::native_api(300),
             "claude_available" => RequestCapabilities::claude_subscription(),
-            "claude_unavailable" => RequestCapabilities {
-                rewind_available: false,
-                ..RequestCapabilities::claude_subscription()
-            },
+            "claude_unavailable" => {
+                RequestCapabilities { rewind_available: false, ..RequestCapabilities::claude_subscription() }
+            }
             "agy" => RequestCapabilities::agy_cli(),
             other => panic!("unknown backend: {}", other),
         };
         let preflight_status = match case.preflight.as_str() {
             "not_run" => PreflightGateStatus::NotRun,
             "passed" => PreflightGateStatus::Passed,
-            "failed" => PreflightGateStatus::Failed {
-                diagnostics: vec!["error[E0308]: mismatched types".to_string()],
-            },
+            "failed" => PreflightGateStatus::Failed { diagnostics: vec!["error[E0308]: mismatched types".to_string()] },
             "skipped_timeout" => PreflightGateStatus::SkippedTimeout,
             other => panic!("unknown preflight: {}", other),
         };
@@ -830,12 +795,7 @@ fn golden_rewind_squash_cases_and_tx_start() {
         match (case.expected_outcome.as_str(), out1) {
             ("skipped_disabled", SquashOutcome::SkippedDisabled) => {}
             ("rejected", SquashOutcome::Rejected(err)) => {
-                assert_eq!(
-                    Some(err.code.code_name().to_string()),
-                    case.expected_rejection_code,
-                    "case={}",
-                    case.name
-                );
+                assert_eq!(Some(err.code.code_name().to_string()), case.expected_rejection_code, "case={}", case.name);
             }
             ("degraded", SquashOutcome::DegradeToHandoffOnly { warning }) => {
                 assert!(!warning.is_empty(), "case={}", case.name);
@@ -849,14 +809,12 @@ fn golden_rewind_squash_cases_and_tx_start() {
                 assert!(preflight_skipped_timeout);
                 assert!(summary.contains("preflight_status = skipped"));
             }
-            ("executed_with_native_ref", SquashOutcome::Executed { command, .. }) => {
-                match command {
-                    BackendCommand::RewindTo { backend_checkpoint_ref, .. } => {
-                        assert_eq!(backend_checkpoint_ref.as_deref(), Some("native-uuid-12"));
-                    }
-                    other => panic!("unexpected command: {:?}", other),
+            ("executed_with_native_ref", SquashOutcome::Executed { command, .. }) => match command {
+                BackendCommand::RewindTo { backend_checkpoint_ref, .. } => {
+                    assert_eq!(backend_checkpoint_ref.as_deref(), Some("native-uuid-12"));
                 }
-            }
+                other => panic!("unexpected command: {:?}", other),
+            },
             (expected, actual) => {
                 panic!("case={}: expected {}, got {:?}", case.name, expected, actual);
             }
@@ -869,21 +827,10 @@ fn regression_rewind_squash_preserves_pins_last_user_notes_suffix_and_tool_pairs
     let ckpt = CheckpointId("ckpt_12".to_string());
 
     // 审查示例 A：区间 (12, 15] 保留 Pin 消息与最后一轮用户输入，汇入 extracted_notes，并保留 seq > 15 的消息
-    let mut pinned_user_14 = make_user_msg(
-        14,
-        vec![Block::Text {
-            text: "按方案 A 修改并保留接口".to_string(),
-        }],
-    );
+    let mut pinned_user_14 = make_user_msg(14, vec![Block::Text { text: "按方案 A 修改并保留接口".to_string() }]);
     pinned_user_14.is_pinned = true;
 
-    let mut assistant_15 = make_assistant_msg(
-        15,
-        vec![Block::Text {
-            text: "已完成修改".to_string(),
-        }],
-        true,
-    );
+    let mut assistant_15 = make_assistant_msg(15, vec![Block::Text { text: "已完成修改".to_string() }], true);
     assistant_15.extracted_notes.push(NoteTag {
         kind: "progress".to_string(),
         task_key: Some("fix-api".to_string()),
@@ -893,12 +840,7 @@ fn regression_rewind_squash_preserves_pins_last_user_notes_suffix_and_tool_pairs
         content: "接口已对齐，待补测试".to_string(),
     });
 
-    let msg_16_after = make_user_msg(
-        16,
-        vec![Block::Text {
-            text: "顺便跑一下单元测试".to_string(),
-        }],
-    );
+    let msg_16_after = make_user_msg(16, vec![Block::Text { text: "顺便跑一下单元测试".to_string() }]);
 
     let input_a = RewindSquashInput {
         features: HarnessFeatures::ultra_saver(),
@@ -1001,8 +943,12 @@ fn regression_rewind_squash_preserves_pins_last_user_notes_suffix_and_tool_pairs
             for m in &rewound_messages {
                 for b in &m.blocks {
                     match b {
-                        Block::ToolUse { call_id, .. } => { uses.insert(call_id.0.clone()); }
-                        Block::ToolResult { call_id, .. } => { results.insert(call_id.0.clone()); }
+                        Block::ToolUse { call_id, .. } => {
+                            uses.insert(call_id.0.clone());
+                        }
+                        Block::ToolResult { call_id, .. } => {
+                            results.insert(call_id.0.clone());
+                        }
                         _ => {}
                     }
                 }
@@ -1027,12 +973,7 @@ fn regression_skeletal_tower_contiguous_suffix_last_user_pin_notes_and_budget_ga
         make_assistant_msg(81, vec![Block::Text { text: "收到，正在处理。".to_string() }], true),
     ];
     let input_a = SkeletalTowerInput {
-        budget: TowerBudget {
-            total_tokens: 500,
-            tier1_tokens: 60,
-            tier2_tokens: 60,
-            tier3_tokens: 120,
-        },
+        budget: TowerBudget { total_tokens: 500, tier1_tokens: 60, tier2_tokens: 60, tier3_tokens: 120 },
         core_ledger_summary: String::new(),
         pinned_items: vec![],
         notes: vec![],
@@ -1077,12 +1018,7 @@ fn regression_skeletal_tower_contiguous_suffix_last_user_pin_notes_and_budget_ga
         make_user_msg(9, vec![Block::Text { text: "第5轮".to_string() }]),
     ];
     let input_b = SkeletalTowerInput {
-        budget: TowerBudget {
-            total_tokens: 15_000,
-            tier1_tokens: 2_000,
-            tier2_tokens: 3_000,
-            tier3_tokens: 45,
-        },
+        budget: TowerBudget { total_tokens: 15_000, tier1_tokens: 2_000, tier2_tokens: 3_000, tier3_tokens: 45 },
         core_ledger_summary: String::new(),
         pinned_items: vec![],
         notes: vec![],
@@ -1122,12 +1058,7 @@ fn regression_skeletal_tower_contiguous_suffix_last_user_pin_notes_and_budget_ga
     });
     let huge_summary = "长摘要".repeat(2000);
     let input_c = SkeletalTowerInput {
-        budget: TowerBudget {
-            total_tokens: 1_200,
-            tier1_tokens: 400,
-            tier2_tokens: 400,
-            tier3_tokens: 400,
-        },
+        budget: TowerBudget { total_tokens: 1_200, tier1_tokens: 400, tier2_tokens: 400, tier3_tokens: 400 },
         core_ledger_summary: huge_summary,
         pinned_items: vec![],
         notes: notes_c,
@@ -1151,12 +1082,8 @@ fn regression_skeletal_tower_contiguous_suffix_last_user_pin_notes_and_budget_ga
 
 #[test]
 fn regression_dehydrate_8_space_pseudo_closing_fence() {
-    let mut lines = vec![
-        "代码示例如下：".to_string(),
-        "```rust".to_string(),
-        "fn demo() {".to_string(),
-        "        ```".to_string(),
-    ];
+    let mut lines =
+        vec!["代码示例如下：".to_string(), "```rust".to_string(), "fn demo() {".to_string(), "        ```".to_string()];
     for i in 1..=15 {
         lines.push(format!("    let line_{} = {};", i, i));
     }
@@ -1200,11 +1127,8 @@ fn regression_dehydrate_container_fences_count_body_lines_only() {
 #[test]
 fn regression_handoff_float_precision_and_small_window() {
     // 示例 A：40_000 / 100_000 精确等于 0.40_f32 不得因 f32->f64 精度漂移漏判
-    let limits_a = ContextLimits {
-        limit_tokens: 100_000,
-        agy_micro_window_ratio: Some(0.40_f32),
-        ..ContextLimits::default()
-    };
+    let limits_a =
+        ContextLimits { limit_tokens: 100_000, agy_micro_window_ratio: Some(0.40_f32), ..ContextLimits::default() };
     let dec_a = evaluate_handoff(
         &limits_a,
         &RequestCapabilities::agy_cli(),
@@ -1218,10 +1142,7 @@ fn regression_handoff_float_precision_and_small_window() {
     assert_eq!(dec_a.action, HandoffAction::MicroWindowRebuild);
 
     // 示例 B：89_999_998 / 100_000_000 未达 90%，不得因 0.90_f32 < 0.90 提前强制换窗
-    let limits_b = ContextLimits {
-        limit_tokens: 100_000_000,
-        ..ContextLimits::default()
-    };
+    let limits_b = ContextLimits { limit_tokens: 100_000_000, ..ContextLimits::default() };
     let dec_b_below = evaluate_handoff(
         &limits_b,
         &RequestCapabilities::native_api(300),
@@ -1241,10 +1162,7 @@ fn regression_handoff_float_precision_and_small_window() {
         90_000_000,
         0,
     );
-    assert_eq!(
-        dec_b_exact.action,
-        HandoffAction::ForceHandoff { reason: HandoffReason::ForceThreshold }
-    );
+    assert_eq!(dec_b_exact.action, HandoffAction::ForceHandoff { reason: HandoffReason::ForceThreshold });
 
     // 示例 C：小窗口 model_window=24_000, max_output_reserve=4_000 不得归零死循环换窗
     let dec_c = evaluate_handoff(
@@ -1280,10 +1198,7 @@ fn regression_crlf_normalization_and_layer4_safety() {
         available_tier_models: tier_models.clone(),
         sealed_layer3_text: Some(format!("l3_a{}l3_b", nl)),
         skeletal_tower: None,
-        window_messages: vec![make_user_msg(
-            1,
-            vec![Block::Text { text: format!("hello{}world", nl) }],
-        )],
+        window_messages: vec![make_user_msg(1, vec![Block::Text { text: format!("hello{}world", nl) }])],
         prefetched_slices: vec![PrefetchedSlice {
             path: "a.rs".to_string(),
             start_line: 1,
@@ -1339,10 +1254,7 @@ fn regression_crlf_normalization_and_layer4_safety() {
         complete: true,
         native_items: vec![],
     };
-    let features_no_squash = HarnessFeatures {
-        enable_rewind_squash: false,
-        ..HarnessFeatures::ultra_saver()
-    };
+    let features_no_squash = HarnessFeatures { enable_rewind_squash: false, ..HarnessFeatures::ultra_saver() };
     let out_layer4 = assemble_sandwich(&SandwichInput {
         epoch_no: 1,
         features: features_no_squash,
@@ -1390,7 +1302,11 @@ fn regression_tier3_last_user_budget_prefix_and_no_hole() {
     let t_1 = build_skeletal_tower(&input_1, &HarnessFeatures::ultra_saver());
     assert!(t_1.tier3_tokens <= 100, "Tier3 不得超出 budget_tokens(100): {}", t_1.tier3_tokens);
     assert!(t_1.total_tokens <= 500, "总用量不得超出 total_tokens(500): {}", t_1.total_tokens);
-    assert!(t_1.tier3_text.contains("[#80 USER] 请修复"), "必须保留完整 [#80 USER] 前缀及至少一部分正文: {}", t_1.tier3_text);
+    assert!(
+        t_1.tier3_text.contains("[#80 USER] 请修复"),
+        "必须保留完整 [#80 USER] 前缀及至少一部分正文: {}",
+        t_1.tier3_text
+    );
     assert!(!t_1.tier3_text.contains("[#81 ASSISTANT]"), "预算不够时应先驱逐 lu_idx 之后的 #81");
     assert!(t_1.chapter_compression_candidate_seqs.contains(&81));
 
@@ -1413,7 +1329,11 @@ fn regression_tier3_last_user_budget_prefix_and_no_hole() {
     let t_2 = build_skeletal_tower(&input_2, &HarnessFeatures::ultra_saver());
     assert!(t_2.tier3_tokens <= 100, "Tier3 不得超预算: {}", t_2.tier3_tokens);
     assert!(t_2.tier3_text.contains("[#80 USER] 最后一轮用户问题"));
-    assert!(!t_2.tier3_text.contains("[#82 ASSISTANT]"), "不得跳过被淘汰的 #81 而保留更后面的 #82 造成二次跳孔: {}", t_2.tier3_text);
+    assert!(
+        !t_2.tier3_text.contains("[#82 ASSISTANT]"),
+        "不得跳过被淘汰的 #81 而保留更后面的 #82 造成二次跳孔: {}",
+        t_2.tier3_text
+    );
     assert!(!t_2.tier3_text.contains("[#81 ASSISTANT]"));
     assert_eq!(t_2.chapter_compression_candidate_seqs, vec![81, 82]);
 }
@@ -1458,7 +1378,7 @@ fn regression_rewind_squash_post_boundary_tool_pairing() {
                     content: "检查通过".to_string(),
                     is_error: false,
                     images: Vec::new(),
-            artifact_ref: None,
+                    artifact_ref: None,
                 }],
                 extracted_notes: vec![],
                 skeletal_summary: String::new(),
@@ -1599,7 +1519,10 @@ fn regression_skeletal_and_rewind_edge_cases_zero_single_all_pinned() {
     assert!(zero_out.tier3_text.is_empty());
 
     // 2. 只有一条消息：SkeletalTower 保留该唯一用户消息；RewindSquash 保留不报错
-    let single_msg = make_user_msg(1, vec![Block::Text { text: "只有这一条用户输入消息内容较长用于检查单条边界".to_string() }]);
+    let single_msg = make_user_msg(
+        1,
+        vec![Block::Text { text: "只有这一条用户输入消息内容较长用于检查单条边界".to_string() }],
+    );
     let single_tower = build_skeletal_tower(
         &SkeletalTowerInput {
             budget: TowerBudget { total_tokens: 200, tier1_tokens: 50, tier2_tokens: 50, tier3_tokens: 18 },
@@ -1635,7 +1558,9 @@ fn regression_skeletal_and_rewind_edge_cases_zero_single_all_pinned() {
             assert_eq!(
                 rewound_messages
                     .iter()
-                    .filter(|m| m.seq == 1 && m.role == Role::User && !m.blocks.iter().any(|b| matches!(b, Block::SystemSquash { .. })))
+                    .filter(|m| m.seq == 1
+                        && m.role == Role::User
+                        && !m.blocks.iter().any(|b| matches!(b, Block::SystemSquash { .. })))
                     .count(),
                 1
             );
@@ -1664,7 +1589,10 @@ fn regression_skeletal_and_rewind_edge_cases_zero_single_all_pinned() {
     assert!(all_pinned_tower.pinned_overflow);
     assert!(all_pinned_tower.chapter_compression_candidate_seqs.is_empty());
     assert!(all_pinned_tower.tier1_text.contains("[MSG #1]") && all_pinned_tower.tier1_text.contains("[MSG #2]"));
-    assert!(all_pinned_tower.rendered_text.contains("第一条核心约束不可丢弃") && all_pinned_tower.rendered_text.contains("第二条核心结论不可丢弃"));
+    assert!(
+        all_pinned_tower.rendered_text.contains("第一条核心约束不可丢弃")
+            && all_pinned_tower.rendered_text.contains("第二条核心结论不可丢弃")
+    );
     let all_pinned_rewind = assemble_rewind_squash(&RewindSquashInput {
         features,
         capabilities: RequestCapabilities::native_api(300),
@@ -1697,9 +1625,7 @@ fn chapter_card_compression_is_deterministic_capped_and_preserves_quotes() {
         id: MessageId(format!("cc-{seq}")),
         seq,
         role,
-        blocks: vec![Block::Text {
-            text: text.to_string(),
-        }],
+        blocks: vec![Block::Text { text: text.to_string() }],
         extracted_notes: vec![],
         skeletal_summary: String::new(),
         canonical_bytes_ref: None,
@@ -1727,10 +1653,10 @@ fn chapter_card_compression_is_deterministic_capped_and_preserves_quotes() {
         make_msg(3, Role::User, "这条是 Pin 核心要求不能进 ChapterCard", true),
     ];
 
-    let card_crlf = compress_messages_to_chapter_card("chap-1", &msgs_crlf, &[1, 2, 3])
-        .expect("chapter card should be produced");
-    let card_lf = compress_messages_to_chapter_card("chap-1", &msgs_lf, &[1, 2, 3])
-        .expect("chapter card should be produced");
+    let card_crlf =
+        compress_messages_to_chapter_card("chap-1", &msgs_crlf, &[1, 2, 3]).expect("chapter card should be produced");
+    let card_lf =
+        compress_messages_to_chapter_card("chap-1", &msgs_lf, &[1, 2, 3]).expect("chapter card should be produced");
 
     assert_eq!(card_crlf, card_lf);
     assert_eq!((card_crlf.start_seq, card_crlf.end_seq), (1, 2));
@@ -1786,12 +1712,7 @@ fn handoff_input_usage_includes_cache_read_and_known_write_excludes_output() {
     assert_eq!(h1.total_input_tokens, 95_000);
     assert!(!h1.cache_write_known);
     let d1 = evaluate_handoff(&limits, &caps, &features, 100_000, 0, h1.total_input_tokens, 0);
-    assert_eq!(
-        d1.action,
-        HandoffAction::ForceHandoff {
-            reason: HandoffReason::ForceThreshold,
-        }
-    );
+    assert_eq!(d1.action, HandoffAction::ForceHandoff { reason: HandoffReason::ForceThreshold });
 
     // known cache write 3k added; large output excluded -> 5k + 10k + 3k = 18k -> None
     let u2 = TokenUsage {
@@ -1819,8 +1740,13 @@ fn rewind_squash_summary_merges_rewrites_and_caps_size() {
     let long = |tag: &str| format!("# {tag} heading\n{}", "x = 1  # comment line\n".repeat(300));
     let excerpt = |b: &str, a: &str| format!("--- snapshot before\n{}\n+++ snapshot after\n{}", b, a);
     let diff = |path: &str, op: &str, pre: &str, post: &str, add: u32, rm: u32, ex: String| SquashedFileDiff {
-        path: path.into(), operation: op.into(), pre_rev_short: pre.into(), post_rev_short: post.into(),
-        lines_added: add, lines_removed: rm, unified_diff_excerpt: ex,
+        path: path.into(),
+        operation: op.into(),
+        pre_rev_short: pre.into(),
+        post_rev_short: post.into(),
+        lines_added: add,
+        lines_removed: rm,
+        unified_diff_excerpt: ex,
     };
     let mut diffs = vec![
         // a.py: create -> replace -> replace (3 versions)
@@ -1832,7 +1758,15 @@ fn rewind_squash_summary_merges_rewrites_and_caps_size() {
         diff("b.py", "replace", "bB", "bA", 1, 2, excerpt("mid", "orig")),
     ];
     for i in 0..40 {
-        diffs.push(diff(&format!("many/f{i:02}.rs"), "replace", &format!("p{i}"), &format!("q{i}"), 1, 1, excerpt(&long("old"), &long("new"))));
+        diffs.push(diff(
+            &format!("many/f{i:02}.rs"),
+            "replace",
+            &format!("p{i}"),
+            &format!("q{i}"),
+            1,
+            1,
+            excerpt(&long("old"), &long("new")),
+        ));
     }
     let mut input = RewindSquashInput {
         features: HarnessFeatures { enable_rewind_squash: true, ..HarnessFeatures::default() },
@@ -1858,14 +1792,19 @@ fn rewind_squash_summary_merges_rewrites_and_caps_size() {
     input.file_diffs = diffs;
     assert_eq!(s1, summarize(&input), "summary must not depend on input order");
 
-    let entry = |p: &str| s1.lines().filter(|l| l.contains("(Snapshot Diff)") && l.contains(&format!(" {p} "))).collect::<Vec<_>>();
+    let entry = |p: &str| {
+        s1.lines().filter(|l| l.contains("(Snapshot Diff)") && l.contains(&format!(" {p} "))).collect::<Vec<_>>()
+    };
     let a = entry("a.py");
     assert_eq!(a.len(), 1, "{s1}");
     assert!(a[0].contains("create a.py (+36/-22, pre_rev: absent -> post_rev: a3, 3 次变更"), "{}", a[0]);
     let b = entry("b.py");
     assert_eq!(b.len(), 1);
     assert!(b[0].contains("(+3/-3, pre_rev: bA -> post_rev: bA, 2 次变更"), "{}", b[0]);
-    assert!(s1.contains("LAST_AFTER v3") && !s1.contains("FIRST_BEFORE"), "excerpt must span first before .. last after");
+    assert!(
+        s1.contains("LAST_AFTER v3") && !s1.contains("FIRST_BEFORE"),
+        "excerpt must span first before .. last after"
+    );
 
     let listed = s1.lines().filter(|l| l.starts_with("- 快照变更摘要")).count();
     assert_eq!(listed, SQUASH_MAX_FILE_ENTRIES);
@@ -1927,16 +1866,24 @@ fn bridge_tier1_projects_only_current_progress_but_preserves_independent_notes()
         content: json!({
             "text": format!("body:{id}"), "status": if status == "active" { "in_progress" } else { status },
             "next_step": format!("next:{id}"), "evidence": [8]
-        }).to_string(),
+        })
+        .to_string(),
     };
     let render = |notes: &[LedgerNoteEntry]| {
-        build_skeletal_tower(&SkeletalTowerInput {
-            notes: notes.to_vec(),
-            budget: TowerBudget::default(),
-            core_ledger_summary: String::new(),
-            pinned_items: vec![], hot_files: vec![], chapter_cards: vec![], messages: vec![],
-            image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
-        }, &HarnessFeatures::default()).tier1_text
+        build_skeletal_tower(
+            &SkeletalTowerInput {
+                notes: notes.to_vec(),
+                budget: TowerBudget::default(),
+                core_ledger_summary: String::new(),
+                pinned_items: vec![],
+                hot_files: vec![],
+                chapter_cards: vec![],
+                messages: vec![],
+                image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
+            },
+            &HarnessFeatures::default(),
+        )
+        .tier1_text
     };
 
     // Neither the random-looking IDs nor evidence numbers express append order.
@@ -1993,26 +1940,30 @@ fn closed_bridge_task_keeps_unpinned_decision_under_tier1_budget_pressure() {
         content: json!({
             "text": body,
             "status": if status == "active" { "in_progress" } else { status },
-        }).to_string(),
+        })
+        .to_string(),
     };
     let decision = format!("Decision: 保留决策{}", "约".repeat(285));
     let active_body = "进".repeat(570);
-    let tower = build_skeletal_tower(&SkeletalTowerInput {
-        notes: vec![
-            note("a", "closed", "decision", "active", &decision),
-            note("e", "closed", "progress", "done", "finished"),
-            note("b", "one", "progress", "active", &active_body),
-            note("c", "two", "progress", "active", &active_body),
-            note("d", "three", "progress", "active", &active_body),
-        ],
-        budget: TowerBudget::default(),
-        core_ledger_summary: String::new(),
-        pinned_items: vec![],
-        hot_files: vec![],
-        chapter_cards: vec![],
-        messages: vec![],
-        image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
-    }, &HarnessFeatures::default());
+    let tower = build_skeletal_tower(
+        &SkeletalTowerInput {
+            notes: vec![
+                note("a", "closed", "decision", "active", &decision),
+                note("e", "closed", "progress", "done", "finished"),
+                note("b", "one", "progress", "active", &active_body),
+                note("c", "two", "progress", "active", &active_body),
+                note("d", "three", "progress", "active", &active_body),
+            ],
+            budget: TowerBudget::default(),
+            core_ledger_summary: String::new(),
+            pinned_items: vec![],
+            hot_files: vec![],
+            chapter_cards: vec![],
+            messages: vec![],
+            image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
+        },
+        &HarnessFeatures::default(),
+    );
 
     assert!(tower.tier1_text.contains(&decision), "closing a task must not demote its decision out of Tier 1");
 }
@@ -2029,7 +1980,8 @@ fn shorter_historical_decision_does_not_evict_current_bridge_step() {
         content: json!({
             "text": body, "next_step": step,
             "status": if status == "active" { "in_progress" } else { status },
-        }).to_string(),
+        })
+        .to_string(),
     };
     let active_body = "进".repeat(570);
     let historical_body = format!("Decision: 旧决定{}", "约".repeat(480));
@@ -2052,7 +2004,10 @@ fn shorter_historical_decision_does_not_evict_current_bridge_step() {
     };
     let tower = build_skeletal_tower(&input, &HarnessFeatures::default());
 
-    assert!(tower.tier1_text.contains("CURRENT_STEP"), "a newly affordable historical decision must not evict a current step");
+    assert!(
+        tower.tier1_text.contains("CURRENT_STEP"),
+        "a newly affordable historical decision must not evict a current step"
+    );
     assert!(tower.tier1_tokens <= 2_000);
 
     // Now the same independent decision was admitted by the legacy pass. The three
@@ -2078,27 +2033,34 @@ fn shorter_historical_decision_does_not_evict_current_bridge_step() {
     assert!(tower.tier1_text.contains(&historical_body));
     assert!(!tower.tier1_text.contains("CURRENT_STEP"));
     assert!(tower.tier1_tokens <= 650);
-
 }
 
 #[test]
 fn standing_rules_in_a_ledger_note_are_labelled_as_replaceable() {
-    let render = |content: &str, tier1_tokens: u64| build_skeletal_tower(
-        &SkeletalTowerInput {
-            budget: TowerBudget { total_tokens: 4000, tier1_tokens, tier2_tokens: 500, tier3_tokens: 500 },
-            core_ledger_summary: String::new(),
-            pinned_items: vec![],
-            notes: vec![LedgerNoteEntry {
-                id: "bridge-ledger-one".into(), kind: "progress".into(), task_key: Some("queue".into()),
-                status: Some("active".into()), content: content.into(), evidence_seq: Some(1), is_pinned: false,
-            }],
-            hot_files: vec![],
-            chapter_cards: vec![],
-            messages: vec![make_user_msg(1, vec![Block::Text { text: "处理工单".into() }])],
-            image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
-        },
-        &HarnessFeatures::ultra_saver(),
-    ).tier1_text;
+    let render = |content: &str, tier1_tokens: u64| {
+        build_skeletal_tower(
+            &SkeletalTowerInput {
+                budget: TowerBudget { total_tokens: 4000, tier1_tokens, tier2_tokens: 500, tier3_tokens: 500 },
+                core_ledger_summary: String::new(),
+                pinned_items: vec![],
+                notes: vec![LedgerNoteEntry {
+                    id: "bridge-ledger-one".into(),
+                    kind: "progress".into(),
+                    task_key: Some("queue".into()),
+                    status: Some("active".into()),
+                    content: content.into(),
+                    evidence_seq: Some(1),
+                    is_pinned: false,
+                }],
+                hot_files: vec![],
+                chapter_cards: vec![],
+                messages: vec![make_user_msg(1, vec![Block::Text { text: "处理工单".into() }])],
+                image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
+            },
+            &HarnessFeatures::ultra_saver(),
+        )
+        .tier1_text
+    };
     let rules = r#"{"task_id":"queue","standing":"User's 8 rules apply"}"#;
     let text = render(rules, 2000);
     let label = text.find(harness_context::STANDING_LABEL).expect("label");

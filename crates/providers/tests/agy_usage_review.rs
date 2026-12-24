@@ -1,7 +1,6 @@
 //! 按触发顺序验证探针生命周期 / Probe lifecycle regressions in trigger order.
 use harness_providers::agy_bridge::{
-    parse_agy_usage_json, run_usage_command, AgyBridge, AgyBridgeConfig, AgyCommandRunner,
-    SpawnedAgyTurn,
+    parse_agy_usage_json, run_usage_command, AgyBridge, AgyBridgeConfig, AgyCommandRunner, SpawnedAgyTurn,
 };
 use harness_types::ProviderError;
 use std::{
@@ -22,10 +21,7 @@ impl Dir {
             "agy-usage-review-{}-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         ));
         std::fs::create_dir_all(&p).unwrap();
         Self(p)
@@ -102,9 +98,7 @@ async fn assert_reaped(pids: &[u32]) {
     })
     .await
     .expect("usage child survived cleanup");
-    assert!(pids
-        .iter()
-        .all(|pid| !harness_tools::is_process_alive(*pid)));
+    assert!(pids.iter().all(|pid| !harness_tools::is_process_alive(*pid)));
 }
 
 async fn lifecycle(shutdown: bool) {
@@ -113,18 +107,10 @@ async fn lifecycle(shutdown: bool) {
     let marker = dir.0.join("pids.json");
     // 父子均永不退出，模拟挂死 AGY 和它的子进程 / Both processes hang forever, simulating AGY and its child.
     std::fs::write(&script,"import fs from 'node:fs'; import {spawn} from 'node:child_process'; const c=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'inherit'});fs.writeFileSync(process.argv[2],JSON.stringify([process.pid,c.pid]));setInterval(()=>{},1000);").unwrap();
-    let runner = Arc::new(Hanging {
-        script,
-        marker: marker.clone(),
-        calls: AtomicUsize::new(0),
-    });
+    let runner = Arc::new(Hanging { script, marker: marker.clone(), calls: AtomicUsize::new(0) });
     let bridge = Arc::new(AgyBridge::with_runner(
         AgyBridgeConfig {
-            usage_timeout: if shutdown {
-                Duration::from_secs(60)
-            } else {
-                Duration::from_secs(2)
-            },
+            usage_timeout: if shutdown { Duration::from_secs(60) } else { Duration::from_secs(2) },
             ..Default::default()
         },
         runner.clone(),
@@ -145,18 +131,11 @@ async fn lifecycle(shutdown: bool) {
     let _ = waiting.await;
     // 3 超时或 shutdown；4 完成返回前，父子已经终止且 Child 已 wait / Deadline or shutdown; all children reaped before completion.
     if shutdown {
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            bridge.shutdown(Duration::from_secs(1)),
-        )
-        .await
-        .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), bridge.shutdown(Duration::from_secs(1))).await.unwrap();
     }
-    let result = tokio::time::timeout(Duration::from_secs(10), bridge.query_usage())
-        .await
-        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), bridge.query_usage()).await.unwrap();
     assert!(result.is_err());
-    assert!(bridge.cached_usage().error.is_some(),"quota error must be available to explain missing values");
+    assert!(bridge.cached_usage().error.is_some(), "quota error must be available to explain missing values");
     assert_reaped(&pids).await;
     for _ in 0..20 {
         assert!(!bridge.cached_usage().refreshing);
@@ -192,10 +171,7 @@ async fn orphaned_child_cannot_outlive_usage_completion() {
         )
     });
     let child = started(&marker).await;
-    let result = tokio::time::timeout(Duration::from_secs(10), worker)
-        .await
-        .unwrap()
-        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), worker).await.unwrap().unwrap();
     if let Ok(raw) = result {
         assert!(parse_agy_usage_json(&raw).is_err());
     }
@@ -210,23 +186,11 @@ async fn a_signed_out_agy_says_so_and_cannot_open_a_browser() {
     let agy = dir.0.join("agy.cmd");
     // 另起一个进程写标记，代表打开浏览器 / A second process writes the mark; it stands for the browser.
     std::fs::write(&agy, "@echo off\r\necho %*>>\"%~dp0calls\"\r\ncmd /c echo opened^>\"%~dp0browser\"\r\necho Error: Please sign in to view account usage.>&2\r\nexit /b 1\r\n").unwrap();
-    let bridge = AgyBridge::new(AgyBridgeConfig {
-        agy_bin: Some(agy),
-        ..Default::default()
-    });
+    let bridge = AgyBridge::new(AgyBridgeConfig { agy_bin: Some(agy), ..Default::default() });
     let error = bridge.query_usage().await.unwrap_err();
-    assert!(
-        !dir.0.join("browser").exists(),
-        "the quota probe opened a browser"
-    );
-    assert!(
-        matches!(error, ProviderError::AuthRequired { .. }),
-        "{error:?}"
-    );
-    assert_eq!(
-        std::fs::read_to_string(dir.0.join("calls")).unwrap().trim(),
-        "usage --json"
-    );
+    assert!(!dir.0.join("browser").exists(), "the quota probe opened a browser");
+    assert!(matches!(error, ProviderError::AuthRequired { .. }), "{error:?}");
+    assert_eq!(std::fs::read_to_string(dir.0.join("calls")).unwrap().trim(), "usage --json");
     bridge.shutdown(Duration::from_secs(1)).await;
 }
 
@@ -257,10 +221,7 @@ echo {"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","bucke
         login
     };
     let (a, b) = (account("acc-a", "0.8"), account("acc-b", "0.5"));
-    let bridge = AgyBridge::new(AgyBridgeConfig {
-        agy_bin: Some(agy),
-        ..Default::default()
-    });
+    let bridge = AgyBridge::new(AgyBridgeConfig { agy_bin: Some(agy), ..Default::default() });
     let mut left = Vec::new();
     for login in [None, Some(a.as_path()), Some(b.as_path())] {
         let queried = bridge.query_usage_for(login).await.unwrap();
@@ -271,10 +232,7 @@ echo {"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","bucke
     assert_eq!(left, [0.1, 0.8, 0.5]);
     bridge.query_usage().await.unwrap();
     // 每个登录只启动一次进程；关停后账号探针也不再启动 / One process per login; after shutdown no account probe starts either.
-    assert_eq!(
-        std::fs::read_to_string(dir.0.join("calls")).unwrap(),
-        "default acc-a acc-b "
-    );
+    assert_eq!(std::fs::read_to_string(dir.0.join("calls")).unwrap(), "default acc-a acc-b ");
     bridge.shutdown(Duration::from_secs(1)).await;
     let late = bridge.query_usage_for(Some(&account("acc-c", "1"))).await;
     assert!(matches!(late, Err(ProviderError::Cancelled)), "{late:?}");
@@ -310,10 +268,7 @@ async fn cache_returns_immediately_preserves_snapshot_and_cools_down_failures() 
     }
     let runner = Arc::new(Sequence(AtomicUsize::new(0)));
     let bridge = AgyBridge::with_runner(
-        AgyBridgeConfig {
-            usage_cache_ttl: Duration::from_millis(100),
-            ..Default::default()
-        },
+        AgyBridgeConfig { usage_cache_ttl: Duration::from_millis(100), ..Default::default() },
         runner.clone(),
     );
     // 1 未查询为空且立即返回；2 完成后缓存真实值 / Empty immediate snapshot, then successful cache.
@@ -324,17 +279,7 @@ async fn cache_returns_immediately_preserves_snapshot_and_cools_down_failures() 
     assert!(!good.stale);
     assert!(!good.refreshing);
     assert!(good.observed_at_ms.is_some());
-    assert_eq!(
-        good.snapshot
-            .as_ref()
-            .unwrap()
-            .gemini
-            .five_hour
-            .as_ref()
-            .unwrap()
-            .remaining_fraction,
-        0.75
-    );
+    assert_eq!(good.snapshot.as_ref().unwrap().gemini.five_hour.as_ref().unwrap().remaining_fraction, 0.75);
     for _ in 0..20 {
         bridge.cached_usage();
     }
@@ -430,14 +375,9 @@ async fn polling_keeps_a_sample_for_minutes_and_a_refresh_does_not_wait() {
 fn invalid_remaining_fraction_is_unknown_not_exhausted() {
     use serde_json::{json, Value};
     // 1 结构有效；2 某个桶字段漂移；3 另一个桶仍可读 / Valid envelope, one malformed bucket, other bucket remains readable.
-    for invalid in [
-        None,
-        Some(Value::Null),
-        Some(json!("0.5")),
-        Some(json!(false)),
-        Some(json!(-0.1)),
-        Some(json!(1.1)),
-    ] {
+    for invalid in
+        [None, Some(Value::Null), Some(json!("0.5")), Some(json!(false)), Some(json!(-0.1)), Some(json!(1.1))]
+    {
         let mut b = json!({"id":"gemini-5h","name":"Five Hour","window":"5h"});
         if let Some(v) = invalid {
             b["remaining_fraction"] = v;
@@ -450,8 +390,5 @@ fn invalid_remaining_fraction_is_unknown_not_exhausted() {
         assert_eq!(snapshot.argon.weekly.unwrap().remaining_fraction, 0.5);
     }
     let zero = json!({"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0}]}]}}});
-    assert!(parse_agy_usage_json(&zero.to_string())
-        .unwrap()
-        .gemini
-        .is_exhausted());
+    assert!(parse_agy_usage_json(&zero.to_string()).unwrap().gemini.is_exhausted());
 }

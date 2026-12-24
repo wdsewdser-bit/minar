@@ -46,10 +46,7 @@ pub async fn sleep_until(clock: &dyn Clock, deadline: Instant) {
     }
     let notify = Arc::new(tokio::sync::Notify::new());
     let wake = Arc::clone(&notify);
-    let _registration = WakeRegistration {
-        clock,
-        id: clock.register_waker(Arc::new(move || wake.notify_one())),
-    };
+    let _registration = WakeRegistration { clock, id: clock.register_waker(Arc::new(move || wake.notify_one())) };
     while now(clock) < deadline {
         notify.notified().await;
     }

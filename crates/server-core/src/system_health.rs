@@ -52,10 +52,7 @@ fn volume_key_and_label(path: &Path) -> (String, String) {
     {
         if let Some(Component::Prefix(prefix)) = path.components().next() {
             let raw = prefix.as_os_str().to_string_lossy();
-            let trimmed = raw
-                .strip_prefix(r"\\?\")
-                .unwrap_or(raw.as_ref())
-                .trim_end_matches('\\');
+            let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(raw.as_ref()).trim_end_matches('\\');
             let upper = trimmed.to_ascii_uppercase();
             return (upper.clone(), upper);
         }
@@ -74,14 +71,7 @@ fn query_volume_space(path: &Path) -> Option<(u64, u64)> {
     let mut free_to_caller: u64 = 0;
     let mut total_bytes: u64 = 0;
     let mut total_free: u64 = 0;
-    let ok = unsafe {
-        GetDiskFreeSpaceExW(
-            wide.as_ptr(),
-            &mut free_to_caller,
-            &mut total_bytes,
-            &mut total_free,
-        )
-    };
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free_to_caller, &mut total_bytes, &mut total_free) };
     if ok != 0 {
         Some((free_to_caller, total_bytes))
     } else {
@@ -119,17 +109,12 @@ fn compute_used_percent(used_bytes: u64, total_bytes: u64) -> f64 {
 }
 
 /// Collect disk volume telemetry for the data directory, release binary, and default workspace.
-pub fn collect_disk_volumes(
-    store: &Store,
-    workspace_dir: Option<&Path>,
-    release_dir: Option<&Path>,
-) -> Value {
+pub fn collect_disk_volumes(store: &Store, workspace_dir: Option<&Path>, release_dir: Option<&Path>) -> Value {
     let warn_threshold = WARN_FREE_BYTES_DEFAULT;
     let fail_closed_threshold = FAIL_CLOSED_FREE_BYTES_DEFAULT;
     let data_status = store.disk_space_status().ok();
 
-    let mut candidates: Vec<(&'static str, PathBuf)> =
-        vec![("data", store.root_dir().to_path_buf())];
+    let mut candidates: Vec<(&'static str, PathBuf)> = vec![("data", store.root_dir().to_path_buf())];
     if let Some(rel) = release_dir {
         candidates.push(("release", rel.to_path_buf()));
     } else if let Ok(exe) = std::env::current_exe() {
@@ -162,13 +147,7 @@ pub fn collect_disk_volumes(
                 existing.is_data = true;
             }
         } else {
-            grouped.push(Acc {
-                key,
-                label,
-                roles: vec![role],
-                path: canonical,
-                is_data: role == "data",
-            });
+            grouped.push(Acc { key, label, roles: vec![role], path: canonical, is_data: role == "data" });
         }
     }
 
@@ -187,12 +166,8 @@ pub fn collect_disk_volumes(
         let used_bytes = total_bytes.saturating_sub(free_bytes);
         let force_warn = entry.is_data && data_status.is_some_and(|s| s.warning_below_threshold);
         let force_critical = entry.is_data && data_status.is_some_and(|s| s.fail_closed);
-        let display_path = entry
-            .path
-            .to_string_lossy()
-            .strip_prefix(r"\\?\")
-            .unwrap_or(&entry.path.to_string_lossy())
-            .to_owned();
+        let display_path =
+            entry.path.to_string_lossy().strip_prefix(r"\\?\").unwrap_or(&entry.path.to_string_lossy()).to_owned();
         volumes.push(VolumeDiskInfo {
             label: entry.label,
             role: entry.roles.join("+"),
@@ -201,20 +176,13 @@ pub fn collect_disk_volumes(
             total_bytes,
             used_bytes,
             used_percent: compute_used_percent(used_bytes, total_bytes),
-            status: volume_status(
-                free_bytes,
-                warn_threshold,
-                fail_closed_threshold,
-                force_warn,
-                force_critical,
-            ),
+            status: volume_status(free_bytes, warn_threshold, fail_closed_threshold, force_warn, force_critical),
         });
     }
 
-    let warning_below_threshold = data_status.is_some_and(|s| s.warning_below_threshold)
-        || volumes.iter().any(|v| v.status != "ok");
-    let fail_closed = data_status.is_some_and(|s| s.fail_closed)
-        || volumes.iter().any(|v| v.status == "critical");
+    let warning_below_threshold =
+        data_status.is_some_and(|s| s.warning_below_threshold) || volumes.iter().any(|v| v.status != "ok");
+    let fail_closed = data_status.is_some_and(|s| s.fail_closed) || volumes.iter().any(|v| v.status == "critical");
 
     json!({
         "warn_threshold_bytes": warn_threshold,
@@ -236,11 +204,7 @@ pub fn collect_database_health(store: &Store, rpc_read_slots_available: usize) -
     let schema_version: i64 = store
         .read_with(|db| {
             let ver: i64 = db
-                .query_row(
-                    "SELECT COALESCE(MAX(version), 0) FROM schema_migration",
-                    [],
-                    |r| r.get(0),
-                )
+                .query_row("SELECT COALESCE(MAX(version), 0) FROM schema_migration", [], |r| r.get(0))
                 .unwrap_or(fallback_version);
             Ok(ver)
         })
@@ -327,14 +291,8 @@ mod tests {
         assert_eq!(health["database"]["read_pool_size"], 8);
         assert_eq!(health["database"]["rpc_read_slots_available"], 7);
         assert!(health["database"]["db_bytes"].as_u64().unwrap() > 0);
-        assert_eq!(
-            health["disks"]["warn_threshold_bytes"],
-            WARN_FREE_BYTES_DEFAULT
-        );
-        assert_eq!(
-            health["disks"]["fail_closed_threshold_bytes"],
-            FAIL_CLOSED_FREE_BYTES_DEFAULT
-        );
+        assert_eq!(health["disks"]["warn_threshold_bytes"], WARN_FREE_BYTES_DEFAULT);
+        assert_eq!(health["disks"]["fail_closed_threshold_bytes"], FAIL_CLOSED_FREE_BYTES_DEFAULT);
         let volumes = health["disks"]["volumes"].as_array().unwrap();
         assert!(!volumes.is_empty(), "expected at least data volume");
         assert!(volumes[0]["role"].as_str().unwrap().contains("data"));
@@ -347,25 +305,10 @@ mod tests {
 
     #[test]
     fn volume_status_respects_warn_and_fail_closed_thresholds() {
-        assert_eq!(
-            volume_status(500, 2000, 1000, false, false),
-            "critical"
-        );
-        assert_eq!(
-            volume_status(1500, 2000, 1000, false, false),
-            "warning"
-        );
-        assert_eq!(
-            volume_status(5000, 2000, 1000, false, false),
-            "ok"
-        );
-        assert_eq!(
-            volume_status(5000, 2000, 1000, true, false),
-            "warning"
-        );
-        assert_eq!(
-            volume_status(5000, 2000, 1000, false, true),
-            "critical"
-        );
+        assert_eq!(volume_status(500, 2000, 1000, false, false), "critical");
+        assert_eq!(volume_status(1500, 2000, 1000, false, false), "warning");
+        assert_eq!(volume_status(5000, 2000, 1000, false, false), "ok");
+        assert_eq!(volume_status(5000, 2000, 1000, true, false), "warning");
+        assert_eq!(volume_status(5000, 2000, 1000, false, true), "critical");
     }
 }

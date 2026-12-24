@@ -1,14 +1,18 @@
 use super::w11_review_tests::{command, Fixture};
 use super::*;
-use harness_runtime::{
-    FakeBackend, FakeStepScript, ManualClock, SessionActorConfig, SessionActorHandle,
-    TurnRequest,
-};
+use harness_runtime::{FakeBackend, FakeStepScript, ManualClock, SessionActorConfig, SessionActorHandle, TurnRequest};
 use harness_types::features::AntiSlumpMode;
 use harness_types::tiers::TierBindingTarget;
 use tokio_util::sync::CancellationToken;
 
-fn create_isolated_session(f: &Fixture, cmd_id: &str, soft_gate: bool, policy_id: &str, enable_rationale: bool, classic_tools: bool) -> String {
+fn create_isolated_session(
+    f: &Fixture,
+    cmd_id: &str,
+    soft_gate: bool,
+    policy_id: &str,
+    enable_rationale: bool,
+    classic_tools: bool,
+) -> String {
     let mut patch = json!({
         "soft_gate": soft_gate,
         "enable_rationale": enable_rationale,
@@ -51,10 +55,14 @@ fn find_tool_result_content(req: &PreparedRequest, call_id: &str) -> String {
 async fn d4_soft_gate_off_is_byte_for_byte_identical_and_never_constructs_gate() {
     let f = Fixture::new();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
-    std::fs::write(root.join("alpha.txt"), "needle line 1
+    std::fs::write(
+        root.join("alpha.txt"),
+        "needle line 1
 line 2
 line 3
-").unwrap();
+",
+    )
+    .unwrap();
 
     // Baseline sessions with soft_gate=false vs soft_gate=false + other defaults, plus default (soft_gate=true)
     let sid_off = create_isolated_session(&f, "d4-off-1", false, "auto_approve", false, false);
@@ -110,11 +118,7 @@ line 3
         return { matches: g.matches.length };
     "#;
 
-    for (sid, cid) in [
-        (&sid_off, "rc-off"),
-        (&sid_off_defaults, "rc-off-2"),
-        (&sid_default, "rc-def"),
-    ] {
+    for (sid, cid) in [(&sid_off, "rc-off"), (&sid_off_defaults, "rc-off-2"), (&sid_default, "rc-def")] {
         f.model.scripts.lock().unwrap().extend([
             vec![ModelEvent::ToolCall {
                 call_id: CallId::new(cid),
@@ -166,11 +170,15 @@ line 3
 async fn d4_soft_gate_on_consecutive_micro_hint_only_run_code_attaches_hint_only_to_model_view() {
     let f = Fixture::new();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
-    std::fs::write(root.join("micro.txt"), "alpha
+    std::fs::write(
+        root.join("micro.txt"),
+        "alpha
 beta
 gamma
 delta
-").unwrap();
+",
+    )
+    .unwrap();
 
     let sid = create_isolated_session(&f, "d4-micro", true, "auto_approve", false, false);
 
@@ -213,15 +221,7 @@ delta
         .unwrap();
     assert_eq!(f.finalized(&sid).await["text"], "micro-done");
 
-    let req = f
-        .model
-        .requests
-        .lock()
-        .unwrap()
-        .iter()
-        .rfind(|r| r.session_id.as_str() == sid)
-        .unwrap()
-        .clone();
+    let req = f.model.requests.lock().unwrap().iter().rfind(|r| r.session_id.as_str() == sid).unwrap().clone();
 
     let tool_states = f.events(&sid, "tool.state");
     for cid in ["mc-1", "mc-2", "mc-3"] {
@@ -232,10 +232,7 @@ delta
         assert!(model_out.contains("\n[harness_hint: "), "missing hint on {cid}: {model_out}");
 
         // 2. tool.state raw output must NOT contain _harness_hint
-        let completed = tool_states
-            .iter()
-            .find(|e| e["call_id"] == cid && e["state"] == "completed")
-            .unwrap();
+        let completed = tool_states.iter().find(|e| e["call_id"] == cid && e["state"] == "completed").unwrap();
         let raw_out = completed["output"].as_str().unwrap();
         assert!(!raw_out.contains("_harness_hint"), "tool.state raw output must stay clean: {raw_out}");
     }
@@ -261,8 +258,12 @@ delta
 async fn d4_high_context_stall_executes_without_retry_and_isolates_slump() {
     let f = Fixture::new();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
-    std::fs::write(root.join("target.txt"), "hello world
-").unwrap();
+    std::fs::write(
+        root.join("target.txt"),
+        "hello world
+",
+    )
+    .unwrap();
 
     let sid = create_isolated_session(&f, "d4-stall-session", true, "auto_approve", false, false);
     let mut features = HarnessFeatures::ultra_saver();
@@ -352,8 +353,12 @@ async fn d4_high_context_stall_executes_without_retry_and_isolates_slump() {
 async fn d4_permission_denied_path_escape_and_invalid_arguments_precede_gate_but_invalid_argsionale_does_not() {
     let f = Fixture::new();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
-    std::fs::write(root.join("ok.txt"), "ok
-").unwrap();
+    std::fs::write(
+        root.join("ok.txt"),
+        "ok
+",
+    )
+    .unwrap();
 
     let sid = create_isolated_session(&f, "d4-perm", true, "deny_unapproved", true, true);
     let runner = {
@@ -395,12 +400,7 @@ async fn d4_permission_denied_path_escape_and_invalid_arguments_precede_gate_but
 
     // 1. Invalid arguments still fail before execution.
     let invalid_args = runner
-        .execute(
-            CallId::new("p-invalid-args"),
-            "run_code".into(),
-            json!({ "code": 9 }),
-            CancellationToken::new(),
-        )
+        .execute(CallId::new("p-invalid-args"), "run_code".into(), json!({ "code": 9 }), CancellationToken::new())
         .await;
     assert!(invalid_args.is_error);
     assert!(invalid_args.output.contains("INVALID_ARGUMENT"));
@@ -462,9 +462,13 @@ async fn d4_permission_denied_path_escape_and_invalid_arguments_precede_gate_but
 async fn d4_mcp_bridge_path_run_code_shares_behavior_gate_and_isolates_slump() {
     let f = Fixture::new();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
-    std::fs::write(root.join("bridge.txt"), "bridge line 1
+    std::fs::write(
+        root.join("bridge.txt"),
+        "bridge line 1
 bridge line 2
-").unwrap();
+",
+    )
+    .unwrap();
 
     let sid = create_isolated_session(&f, "d4-mcp-bridge", true, "auto_approve", false, false);
     let (endpoint, token, _ws) = f.service.registry.agy_mcp().session_env(&sid).unwrap();
@@ -474,10 +478,7 @@ bridge line 2
     };
     runner.on_behavior_gate_context(95_000, false);
 
-    let addr = endpoint
-        .trim_start_matches("http://")
-        .trim_end_matches("/mcp/tool")
-        .to_owned();
+    let addr = endpoint.trim_start_matches("http://").trim_end_matches("/mcp/tool").to_owned();
     let call_mcp = |cid: &str, code: &str| {
         let addr = addr.clone();
         let token = token.clone();
@@ -530,20 +531,14 @@ bridge line 2
     }
 
     // 7: HighContextStall Warned over MCP bridge
-    let warn_body = call_mcp(
-        "mcp-7-warn",
-        r#"const r = await h.read("bridge.txt", { start: 1, end: 1 }); return { step: 7 };"#,
-    )
-    .await;
+    let warn_body =
+        call_mcp("mcp-7-warn", r#"const r = await h.read("bridge.txt", { start: 1, end: 1 }); return { step: 7 };"#)
+            .await;
     let warn_json: Value = serde_json::from_str(warn_body["output"].as_str().unwrap()).unwrap();
     assert_eq!(warn_json["_harness_hint"]["rule"], "high_context_stall");
 
     // The same write runs on its first call through MCP and returns the advisory.
-    let body = call_mcp(
-        "mcp-8-execute",
-        r#"await h.write("mcp_advised.txt", "ran"); return { step: 8 };"#,
-    )
-    .await;
+    let body = call_mcp("mcp-8-execute", r#"await h.write("mcp_advised.txt", "ran"); return { step: 8 };"#).await;
     assert_eq!(body["is_error"], false);
     let out: Value = serde_json::from_str(body["output"].as_str().unwrap()).unwrap();
     assert_eq!(out["value"]["step"], 8);
@@ -553,8 +548,12 @@ bridge line 2
 
     let completed = f.service.registry.agy_mcp().take_completed(&sid);
     assert!(completed.iter().any(|(_, name, res)| {
-        if name != "run_code" || res.is_error || res.is_behavior_soft_reject() { return false; }
-        let Ok(result) = serde_json::from_str::<Value>(&res.output) else { return false; };
+        if name != "run_code" || res.is_error || res.is_behavior_soft_reject() {
+            return false;
+        }
+        let Ok(result) = serde_json::from_str::<Value>(&res.output) else {
+            return false;
+        };
         result["value"]["step"] == 8 && result["_harness_hint"]["rule"] == "high_context_stall"
     }));
 }
@@ -563,10 +562,14 @@ bridge line 2
 async fn d4_micro_hint_only_capped_at_three_per_session_and_stall_unaffected() {
     let f = Fixture::new();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
-    std::fs::write(root.join("cap.txt"), "line1
+    std::fs::write(
+        root.join("cap.txt"),
+        "line1
 line2
 line3
-").unwrap();
+",
+    )
+    .unwrap();
 
     let sid = create_isolated_session(&f, "d4-micro-cap", true, "auto_approve", false, false);
 
@@ -601,15 +604,7 @@ line3
         .unwrap();
     assert_eq!(f.finalized(&sid).await["text"], "phase1-done");
 
-    let req1 = f
-        .model
-        .requests
-        .lock()
-        .unwrap()
-        .iter()
-        .rfind(|r| r.session_id.as_str() == sid)
-        .unwrap()
-        .clone();
+    let req1 = f.model.requests.lock().unwrap().iter().rfind(|r| r.session_id.as_str() == sid).unwrap().clone();
 
     for i in 1..=10 {
         let cid = format!("cap-{i}");
@@ -662,13 +657,23 @@ line3
 async fn d4_soft_gate_whole_file_read_only_hints_for_large_files() {
     let f = Fixture::new();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
-    std::fs::write(root.join("small.txt"), "line 1
+    std::fs::write(
+        root.join("small.txt"),
+        "line 1
 line 2
 line 3
 line 4
-").unwrap();
-    let large_content: String = (1..=210).map(|i| format!("line {i} payload
-")).collect();
+",
+    )
+    .unwrap();
+    let large_content: String = (1..=210)
+        .map(|i| {
+            format!(
+                "line {i} payload
+"
+            )
+        })
+        .collect();
     std::fs::write(root.join("large.txt"), large_content).unwrap();
 
     // 1) Classic read: small file should NOT hint, large file (>200 lines) SHOULD hint
@@ -698,12 +703,7 @@ line 4
     };
 
     let small_res = classic_runner
-        .execute(
-            CallId::new("cr-small"),
-            "read".into(),
-            json!({ "path": "small.txt" }),
-            CancellationToken::new(),
-        )
+        .execute(CallId::new("cr-small"), "read".into(), json!({ "path": "small.txt" }), CancellationToken::new())
         .await;
     assert!(!small_res.is_error);
     let small_val: Value = serde_json::from_str(&small_res.output).unwrap();
@@ -714,18 +714,12 @@ line 4
     );
 
     let large_res = classic_runner
-        .execute(
-            CallId::new("cr-large"),
-            "read".into(),
-            json!({ "path": "large.txt" }),
-            CancellationToken::new(),
-        )
+        .execute(CallId::new("cr-large"), "read".into(), json!({ "path": "large.txt" }), CancellationToken::new())
         .await;
     assert!(!large_res.is_error);
     let large_val: Value = serde_json::from_str(&large_res.output).unwrap();
     assert_eq!(
-        large_val["_harness_hint"]["rule"],
-        "micro_hint_only",
+        large_val["_harness_hint"]["rule"], "micro_hint_only",
         "large whole-file read must emit micro_hint_only: {}",
         large_res.output
     );
@@ -776,8 +770,7 @@ line 4
     assert!(!rc_large.is_error);
     let rc_large_val: Value = serde_json::from_str(&rc_large.output).unwrap();
     assert_eq!(
-        rc_large_val["_harness_hint"]["rule"],
-        "micro_hint_only",
+        rc_large_val["_harness_hint"]["rule"], "micro_hint_only",
         "run_code large whole-file h.read must emit micro_hint_only: {}",
         rc_large.output
     );
@@ -819,22 +812,12 @@ async fn d4_report_exempts_rationale_ignores_behavior_gate_and_persists_text() {
     drop(runner);
 
     // Durable tool.state events (both running and completed) carry arguments.text
-    let states: Vec<_> = f
-        .events(&sid, "tool.state")
-        .into_iter()
-        .filter(|e| e["call_id"] == "call-report-1")
-        .collect();
+    let states: Vec<_> = f.events(&sid, "tool.state").into_iter().filter(|e| e["call_id"] == "call-report-1").collect();
     assert_eq!(states.len(), 2);
     assert_eq!(states[0]["state"], "running");
-    assert_eq!(
-        states[0]["arguments"]["text"],
-        "已完成接口排查，接下来修改前端分组。"
-    );
+    assert_eq!(states[0]["arguments"]["text"], "已完成接口排查，接下来修改前端分组。");
     assert_eq!(states[1]["state"], "completed");
-    assert_eq!(
-        states[1]["arguments"]["text"],
-        "已完成接口排查，接下来修改前端分组。"
-    );
+    assert_eq!(states[1]["arguments"]["text"], "已完成接口排查，接下来修改前端分组。");
     f.shutdown().await;
 }
 
@@ -900,11 +883,7 @@ async fn d4_single_write_patch_and_error_calls_never_emit_micro_hint_only() {
         .await;
     assert!(!w_res.is_error);
     let v_w: Value = serde_json::from_str(&w_res.output).unwrap();
-    assert!(
-        v_w.get("_harness_hint").is_none(),
-        "single h.write must not emit micro_hint_only: {}",
-        w_res.output
-    );
+    assert!(v_w.get("_harness_hint").is_none(), "single h.write must not emit micro_hint_only: {}", w_res.output);
 
     drop(runner);
     f.shutdown().await;

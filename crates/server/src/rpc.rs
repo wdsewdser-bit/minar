@@ -13,14 +13,14 @@ use axum::{
     response::Response,
     Extension, Json,
 };
-use harness_types::rpc::{MAX_WS_FRAME_BYTES, RPC_SUBPROTOCOL};
-use harness_types::{events::LIVE_BLOCK_DELTA_V1, InitializeParams};
-use serde_json::{json, Value};
 use futures_util::{
     future::BoxFuture,
     stream::{FuturesUnordered, SplitSink, SplitStream},
     SinkExt, StreamExt,
 };
+use harness_types::rpc::{MAX_WS_FRAME_BYTES, RPC_SUBPROTOCOL};
+use harness_types::{events::LIVE_BLOCK_DELTA_V1, InitializeParams};
+use serde_json::{json, Value};
 use std::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::{Duration, Instant},
@@ -86,10 +86,8 @@ pub async fn upgrade(
     let origin = server.allowlist.check(&headers)?;
     let auth = server.auth.clone();
     let auth_headers = headers.clone();
-    let device = crate::blocking(move || {
-        auth.authenticate(&auth_headers, origin.as_deref(), ingress, auth::now_ms())
-    })
-    .await?;
+    let device =
+        crate::blocking(move || auth.authenticate(&auth_headers, origin.as_deref(), ingress, auth::now_ms())).await?;
     let protocols = auth::single(&headers, "sec-websocket-protocol")?.ok_or_else(Error::invalid)?;
     if !protocols.split(',').any(|s| s.trim() == RPC_SUBPROTOCOL) {
         return Err(Error::invalid());
@@ -119,7 +117,8 @@ pub(crate) async fn interrupt_http(
             return Err(Error::forbidden());
         }
         Ok(device)
-    }).await?;
+    })
+    .await?;
     Ok(Json(dispatch(&server, &device, "turn.interrupt", params).await?))
 }
 
@@ -147,7 +146,10 @@ enum CloseReason {
     SendTimeout,
     SendError,
     InitTimeout,
-    SubscriptionPollError { error: Error, through: u64 },
+    SubscriptionPollError {
+        error: Error,
+        through: u64,
+    },
     Unauthenticated,
     /// The device could not be looked up; that says nothing about whether it is still paired.
     AuthLookupFailed,
@@ -184,11 +186,7 @@ struct Connection<'a> {
 }
 impl Connection<'_> {
     fn is_revoked(&self) -> bool {
-        *self.revoked.borrow()
-            || self
-                .device
-                .expires_at_ms
-                .is_some_and(|e| auth::now_ms() >= e)
+        *self.revoked.borrow() || self.device.expires_at_ms.is_some_and(|e| auth::now_ms() >= e)
     }
 
     async fn send_reply(&mut self, reply: Value) -> std::result::Result<bool, CloseReason> {
@@ -241,9 +239,8 @@ impl Connection<'_> {
             Message::Close(_) => 0,
         } as u64;
         let expires = self.device.expires_at_ms;
-        let delay = expires
-            .map(|e| Duration::from_millis(e.saturating_sub(auth::now_ms()).max(0) as u64))
-            .unwrap_or_default();
+        let delay =
+            expires.map(|e| Duration::from_millis(e.saturating_sub(auth::now_ms()).max(0) as u64)).unwrap_or_default();
         tokio::select! {biased;
             _ = self.revoked.changed() => Err(CloseReason::Unauthenticated),
             _ = tokio::time::sleep(delay), if expires.is_some() => Err(CloseReason::Unauthenticated),
@@ -262,11 +259,7 @@ impl Connection<'_> {
                 self.device.id, error.code, error.message,
             );
         }
-        let reason = if self.is_revoked() {
-            CloseReason::Unauthenticated
-        } else {
-            reason
-        };
+        let reason = if self.is_revoked() { CloseReason::Unauthenticated } else { reason };
         if matches!(reason, CloseReason::InitTimeout) {
             eprintln!("WebSocket init timeout: device_id={:?} frames_received={frames_received}", self.device.id);
         }
@@ -303,10 +296,7 @@ fn parse(text: &str) -> Result<(String, String, Value)> {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty() && s.len() <= 256)
         .ok_or_else(|| Error::rpc(-32600, "INVALID_REQUEST"))?;
-    let method = v
-        .get("method")
-        .and_then(Value::as_str)
-        .ok_or_else(|| Error::rpc(-32600, "INVALID_REQUEST"))?;
+    let method = v.get("method").and_then(Value::as_str).ok_or_else(|| Error::rpc(-32600, "INVALID_REQUEST"))?;
     let params = v.get("params").cloned().unwrap_or_else(|| json!({}));
     if !params.is_object() {
         return Err(Error::invalid());
@@ -319,7 +309,11 @@ fn log_slow_request(method: &str, id: &str, device: &Device, received_at: Instan
     if queued + run >= SLOW_REQUEST_THRESHOLD {
         eprintln!(
             "RPC slow: method={} id={} queued_ms={} run_ms={} device_id={:?}",
-            method.escape_debug(), id.escape_debug(), queued.as_millis(), run.as_millis(), device.id,
+            method.escape_debug(),
+            id.escape_debug(),
+            queued.as_millis(),
+            run.as_millis(),
+            device.id,
         );
     }
 }
@@ -329,15 +323,34 @@ fn log_slow_request(method: &str, id: &str, device: &Device, received_at: Instan
 fn is_parallel_read(method: &str) -> bool {
     matches!(
         method,
-        "session.list" | "session.subagents" | "usage.get" | "usage.receipt" | "session.events" | "history.search"
-        | "ledger.evidence" | "ledger.get" | "job.list" | "job.get" | "daemon.list" | "automation.list"
-        | "system.health" | "tool.content" | "message.content" | "provider.list" | "tier.list" | "permission.inbox"
+        "session.list"
+            | "session.subagents"
+            | "usage.get"
+            | "usage.receipt"
+            | "session.events"
+            | "history.search"
+            | "ledger.evidence"
+            | "ledger.get"
+            | "job.list"
+            | "job.get"
+            | "daemon.list"
+            | "automation.list"
+            | "system.health"
+            | "tool.content"
+            | "message.content"
+            | "provider.list"
+            | "tier.list"
+            | "permission.inbox"
     )
 }
 
 /// Only a definite "not authenticated" may log the page out: 4401 also stops it from reconnecting.
 fn auth_close(error: Error) -> CloseReason {
-    if error.code == Error::unauthenticated().code { CloseReason::Unauthenticated } else { CloseReason::AuthLookupFailed }
+    if error.code == Error::unauthenticated().code {
+        CloseReason::Unauthenticated
+    } else {
+        CloseReason::AuthLookupFailed
+    }
 }
 
 async fn check_current(server: &Server, device: &Device) -> std::result::Result<(), CloseReason> {
@@ -346,9 +359,12 @@ async fn check_current(server: &Server, device: &Device) -> std::result::Result<
     crate::blocking(move || auth.current(&device, auth::now_ms())).await.map_err(auth_close)
 }
 
-async fn check_initial_auth(server: &Server, device: &Device, deadline: tokio::time::Instant) -> std::result::Result<(), CloseReason> {
-    tokio::time::timeout_at(deadline, check_current(server, device)).await
-        .map_err(|_| CloseReason::InitTimeout)?
+async fn check_initial_auth(
+    server: &Server,
+    device: &Device,
+    deadline: tokio::time::Instant,
+) -> std::result::Result<(), CloseReason> {
+    tokio::time::timeout_at(deadline, check_current(server, device)).await.map_err(|_| CloseReason::InitTimeout)?
 }
 
 async fn dispatch_parallel_read(
@@ -371,19 +387,15 @@ async fn dispatch_parallel_read(
         let result = registry::dispatch_blocking(&server, &device, &method, params);
         log_slow_request(&method, &request_id, &device, received_at, started_at);
         Ok(response(json!(request_id), result))
-    }).await;
+    })
+    .await;
     result.unwrap_or_else(|_| Ok(response(json!(id), Err(Error::internal()))))
 }
 
 async fn run(socket: WebSocket, server: Server, device: Device) {
     let (sink, source) = socket.split();
-    let mut conn = Connection {
-        socket: sink,
-        device: &device,
-        revoked: server.auth.watch(&device),
-        sent_bytes: 0,
-        gzip: false,
-    };
+    let mut conn =
+        Connection { socket: sink, device: &device, revoked: server.auth.watch(&device), sent_bytes: 0, gzip: false };
     let initialized = AtomicBool::new(false);
     let frames_received = AtomicU64::new(0);
     let (incoming, mut requests) = mpsc::channel(64);
@@ -470,7 +482,9 @@ async fn serve(
     let device = conn.device;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     check_initial_auth(server, device, deadline).await?;
-    if conn.is_revoked() { return Err(CloseReason::Unauthenticated); }
+    if conn.is_revoked() {
+        return Err(CloseReason::Unauthenticated);
+    }
     let mut initialized = false;
     let mut live_deltas = false;
     let mut timeline_v1 = false;
@@ -575,76 +589,114 @@ async fn serve(
             }
         };
         if !initialized {
-                    check_initial_auth(server, device, deadline).await?;
-                } else {
-                    check_current(server, device).await?;
+            check_initial_auth(server, device, deadline).await?;
+        } else {
+            check_current(server, device).await?;
+        }
+        if conn.is_revoked() {
+            return Err(CloseReason::Unauthenticated);
+        }
+        let started_at = Instant::now();
+        let result = if !initialized {
+            if method != "initialize" {
+                Err(Error::rpc(-32600, "INVALID_REQUEST"))
+            } else if params.as_object().is_some_and(|p| {
+                p.keys().any(|k| !matches!(k.as_str(), "client" | "protocol" | "features" | "client_instance_id"))
+            }) {
+                Err(Error::invalid())
+            } else {
+                match serde_json::from_value::<InitializeParams>(params.clone()) {
+                    Ok(p)
+                        if p.protocol.major == 1
+                            && p.protocol.min_minor == 0
+                            && p.protocol.max_minor >= p.protocol.min_minor =>
+                    {
+                        initialized = true;
+                        live_deltas = p.features.iter().any(|f| f == LIVE_BLOCK_DELTA_V1);
+                        timeline_v1 = p.features.iter().any(|f| f == crate::replay::TIMELINE_WINDOW_V1);
+                        compact_baseline = p.features.iter().any(|f| f == crate::replay::BASELINE_COMPACT_V1);
+                        baseline_resumable = p.features.iter().any(|f| f == crate::replay::BASELINE_RESUME_V1);
+                        let gzip_frames = p.features.iter().any(|f| f == BASELINE_GZIP_V1);
+                        let methods = registry::advertised_methods(server.runtime.is_some());
+                        conn.gzip = gzip_frames;
+                        Ok(
+                            json!({"server_instance_id":server.rpc.instance_id,"protocol":{"major":1,"minor":0},"device":{"id":device.id,"scopes":device.scopes},"limits":{"max_frame_bytes":MAX_WS_FRAME_BYTES},"capabilities":{"methods":methods,"ephemeral_blocks_v1":true,"live_block_delta_v1":true,"timeline_window_v1":true,"baseline_resume_v1":true,"baseline_compact_v1":true,"baseline_gzip_v1":true},"log_epoch":server.dispatcher.log_epoch}),
+                        )
+                    }
+                    Ok(_) => Err(Error::rpc(-32003, "VERSION_UNSUPPORTED")),
+                    Err(_) => Err(Error::invalid()),
                 }
-                if conn.is_revoked() { return Err(CloseReason::Unauthenticated); }
-                let started_at = Instant::now();
-                let result=if !initialized {
-                    if method!="initialize" {Err(Error::rpc(-32600,"INVALID_REQUEST"))}else if params.as_object().is_some_and(|p|p.keys().any(|k|!matches!(k.as_str(),"client"|"protocol"|"features"|"client_instance_id"))) {Err(Error::invalid())}else{
-                        match serde_json::from_value::<InitializeParams>(params.clone()) {
-                            Ok(p) if p.protocol.major==1 && p.protocol.min_minor==0 && p.protocol.max_minor>=p.protocol.min_minor=>{
-                                initialized=true;
-                                live_deltas = p.features.iter().any(|f| f == LIVE_BLOCK_DELTA_V1);
-                                timeline_v1 = p.features.iter().any(|f| f == crate::replay::TIMELINE_WINDOW_V1);
-                                compact_baseline = p.features.iter().any(|f| f == crate::replay::BASELINE_COMPACT_V1);
-                                baseline_resumable = p.features.iter().any(|f| f == crate::replay::BASELINE_RESUME_V1);
-                                let gzip_frames = p.features.iter().any(|f| f == BASELINE_GZIP_V1);
-                                let methods = registry::advertised_methods(server.runtime.is_some());
-                                conn.gzip = gzip_frames;
-                                Ok(json!({"server_instance_id":server.rpc.instance_id,"protocol":{"major":1,"minor":0},"device":{"id":device.id,"scopes":device.scopes},"limits":{"max_frame_bytes":MAX_WS_FRAME_BYTES},"capabilities":{"methods":methods,"ephemeral_blocks_v1":true,"live_block_delta_v1":true,"timeline_window_v1":true,"baseline_resume_v1":true,"baseline_compact_v1":true,"baseline_gzip_v1":true},"log_epoch":server.dispatcher.log_epoch}))
-                            },Ok(_)=>Err(Error::rpc(-32003,"VERSION_UNSUPPORTED")),Err(_)=>Err(Error::invalid())
-                        }
-                    }
-                } else if method == "initialize" { Err(Error::rpc(-32600, "INVALID_REQUEST")) }
-                else if method == "event.subscribe" {
-                    // Subscribing to a timeline opens the session: warm the decision pool.
-                    if let Some(rt) = &server.runtime {
-                        if params.get("session_ids").and_then(Value::as_array).is_some_and(|ids|ids.iter().filter_map(Value::as_str).any(|id|id!="global")) {
-                            rt.registry.decision.warm();
-                        }
-                    }
-                    let dispatcher = server.dispatcher.clone();
-                    let replay_device = device.clone();
-                    let replay = crate::blocking(move || {
-                        let resume = if baseline_resumable {
-                            let checkpoint = params.as_object_mut().and_then(|params| params.remove("baseline_checkpoint")).map(|value| {
-                                let token = value.as_str().filter(|s| s.len() <= 512).ok_or_else(Error::invalid)?;
-                                serde_json::from_str::<crate::replay::BaselineCheckpoint>(token).map_err(|_| Error::invalid())
-                            }).transpose()?;
-                            Some(crate::replay::BaselineResume { checkpoint })
-                        } else { None };
-                        let request = serde_json::from_value::<Subscribe>(params)?;
-                        dispatcher.begin_with_timeline(&replay_device, request, live_deltas, timeline_v1, compact_baseline, resume)
-                    }).await;
-                    match replay {
-                        Ok(replay) => {
-                            log_slow_request(&method, &id, device, received_at, started_at);
-                            if !conn.send_reply(response(json!(id), Ok(replay.acceptance))).await? {
-                                continue;
-                            }
-                            drain = !replay.notifications.is_empty() && replay.subscription.replay_pending();
-                            for message in replay.notifications {
-                                conn.send(message).await?;
-                            }
-                            last_replay = None;
-                            subscription = Some(replay.subscription);
-                            continue;
-                        }
-                        Err(e) => Err(e),
-                    }
+            }
+        } else if method == "initialize" {
+            Err(Error::rpc(-32600, "INVALID_REQUEST"))
+        } else if method == "event.subscribe" {
+            // Subscribing to a timeline opens the session: warm the decision pool.
+            if let Some(rt) = &server.runtime {
+                if params
+                    .get("session_ids")
+                    .and_then(Value::as_array)
+                    .is_some_and(|ids| ids.iter().filter_map(Value::as_str).any(|id| id != "global"))
+                {
+                    rt.registry.decision.warm();
+                }
+            }
+            let dispatcher = server.dispatcher.clone();
+            let replay_device = device.clone();
+            let replay = crate::blocking(move || {
+                let resume = if baseline_resumable {
+                    let checkpoint = params
+                        .as_object_mut()
+                        .and_then(|params| params.remove("baseline_checkpoint"))
+                        .map(|value| {
+                            let token = value.as_str().filter(|s| s.len() <= 512).ok_or_else(Error::invalid)?;
+                            serde_json::from_str::<crate::replay::BaselineCheckpoint>(token)
+                                .map_err(|_| Error::invalid())
+                        })
+                        .transpose()?;
+                    Some(crate::replay::BaselineResume { checkpoint })
                 } else {
-                    normal = Some(Box::pin(async move {
-                        let started_at = Instant::now();
-                        let result = dispatch(server, device, &method, params).await;
-                        log_slow_request(&method, &id, device, received_at, started_at);
-                        response(json!(id), result)
-                    }));
-                    continue;
+                    None
                 };
+                let request = serde_json::from_value::<Subscribe>(params)?;
+                dispatcher.begin_with_timeline(
+                    &replay_device,
+                    request,
+                    live_deltas,
+                    timeline_v1,
+                    compact_baseline,
+                    resume,
+                )
+            })
+            .await;
+            match replay {
+                Ok(replay) => {
+                    log_slow_request(&method, &id, device, received_at, started_at);
+                    if !conn.send_reply(response(json!(id), Ok(replay.acceptance))).await? {
+                        continue;
+                    }
+                    drain = !replay.notifications.is_empty() && replay.subscription.replay_pending();
+                    for message in replay.notifications {
+                        conn.send(message).await?;
+                    }
+                    last_replay = None;
+                    subscription = Some(replay.subscription);
+                    continue;
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            normal = Some(Box::pin(async move {
+                let started_at = Instant::now();
+                let result = dispatch(server, device, &method, params).await;
+                log_slow_request(&method, &id, device, received_at, started_at);
+                response(json!(id), result)
+            }));
+            continue;
+        };
         log_slow_request(&method, &id, device, received_at, started_at);
-        if initialized { ready.store(true, Ordering::Release); }
+        if initialized {
+            ready.store(true, Ordering::Release);
+        }
         conn.send_reply(response(json!(id), result)).await?;
     }
 }

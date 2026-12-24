@@ -65,15 +65,20 @@ pub fn classic_read_preview(tool: &str, input: &Value, raw: &Value) -> Option<Va
     }
     let line_number = |s: &str| s.split_once(": ")?.0.parse::<u64>().ok();
     let mut cut = MAX_BYTES;
-    while !numbered.is_char_boundary(cut) { cut -= 1; }
+    while !numbered.is_char_boundary(cut) {
+        cut -= 1;
+    }
     let (excerpt, next, partial) = match numbered[..cut].rfind('\n') {
         Some(i) => (&numbered[..i], line_number(&numbered[i + 1..])?, false),
         None => (&numbered[..cut], line_number(numbered)?, true),
     };
     let end = line_number(excerpt.rsplit('\n').next()?)?;
-    let mut view = Value::Object(map.iter()
-        .filter(|(k, _)| !matches!(k.as_str(), "content" | "numbered_content" | "outline"))
-        .map(|(k, v)| (k.clone(), v.clone())).collect());
+    let mut view = Value::Object(
+        map.iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "content" | "numbered_content" | "outline"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    );
     view["numbered_content"] = json!(excerpt);
     view["end_line"] = json!(end);
     view["output_truncated"] = json!(true);
@@ -128,10 +133,7 @@ fn classic_grep_preview(raw: &Value) -> Option<Value> {
             if let Some(map) = hit.as_object_mut() {
                 bare |= map.remove("before").is_some() | map.remove("after").is_some();
                 if let Some(text) = map.get_mut("text").filter(|_| shown.is_empty()) {
-                    *text = json!(crate::output_limit::clip(
-                        text.as_str().unwrap_or(""),
-                        2_000
-                    ));
+                    *text = json!(crate::output_limit::clip(text.as_str().unwrap_or(""), 2_000));
                 }
             }
         }
@@ -145,9 +147,14 @@ fn classic_grep_preview(raw: &Value) -> Option<Value> {
     view.insert("returned_count".into(), json!(shown.len()));
     view.insert("truncated".into(), json!(true));
     view.insert("omitted_matches".into(), json!(missing));
-    view.insert("hint".into(), json!(format!(
-        "{missing} of {} matches not shown (32 KiB limit){}. Narrow path, glob or pattern, or lower context_lines.",
-        hits.len(), if bare { "; some hits lost their context lines" } else { "" })));
+    view.insert(
+        "hint".into(),
+        json!(format!(
+            "{missing} of {} matches not shown (32 KiB limit){}. Narrow path, glob or pattern, or lower context_lines.",
+            hits.len(),
+            if bare { "; some hits lost their context lines" } else { "" }
+        )),
+    );
     view.insert("matches".into(), Value::Array(shown));
     Some(Value::Object(view))
 }
@@ -180,19 +187,25 @@ pub fn project_tool_result_with_context<'a>(
         Cow::Borrowed(_) => project_tool_result(tool_name, raw_value),
         owned => owned,
     };
-    let base = if matches!(tool_name, "bash" | "h.bash") && raw_value["status"] == "failed" && raw_value["error_context"].is_object()
-        && raw_value["exit_code"].as_i64().is_some_and(|code| code != 0) {
+    let base = if matches!(tool_name, "bash" | "h.bash")
+        && raw_value["status"] == "failed"
+        && raw_value["error_context"].is_object()
+        && raw_value["exit_code"].as_i64().is_some_and(|code| code != 0)
+    {
         // Keep original streams once. output and error_context are extracts of them.
         let mut value = base.into_owned();
         if let Some(map) = value.as_object_mut() {
             if map.get("stdout").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
-                || map.get("stderr").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+                || map.get("stderr").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+            {
                 map.remove("output");
                 map.remove("error_context");
             }
         }
         Cow::Owned(value)
-    } else { base };
+    } else {
+        base
+    };
     let base = match tool_name {
         "grep" | "h.grep" => classic_grep_preview(raw_value).map_or(base, Cow::Owned),
         _ => base,
@@ -212,11 +225,9 @@ pub fn project_tool_result_with_context<'a>(
 /// Project only successful write receipts; leave rejection details and the raw receipt untouched.
 pub fn project_file_mutation_ack<'a>(tool_name: &str, raw: &'a Value) -> Cow<'a, Value> {
     if matches!(tool_name, "edit" | "h.edit" | "write" | "h.write") {
-        if let (Some(path), Some(diff), Some(_)) = (
-            raw["path"].as_str(),
-            raw["unified_diff"].as_str(),
-            raw["change_id"].as_str(),
-        ) {
+        if let (Some(path), Some(diff), Some(_)) =
+            (raw["path"].as_str(), raw["unified_diff"].as_str(), raw["change_id"].as_str())
+        {
             return Cow::Owned(compact_file_mutation_ack(path, raw["after_rev_short"].as_str(), diff));
         }
     }
@@ -234,13 +245,11 @@ pub fn compact_file_mutation_ack(path: &str, rev: Option<&str>, diff: &str) -> V
     let mut range: Option<[usize; 2]> = None;
     for line in diff.lines() {
         if let Some(header) = line.strip_prefix("@@ ") {
-            next = header.split_whitespace().nth(1)
-                .and_then(|new| new.strip_prefix('+'))
-                .and_then(|new| {
-                    let (start, count) = new.split_once(',').unwrap_or((new, "1"));
-                    let start = start.parse::<usize>().ok()?;
-                    Some(if count == "0" { start.saturating_add(1) } else { start })
-                });
+            next = header.split_whitespace().nth(1).and_then(|new| new.strip_prefix('+')).and_then(|new| {
+                let (start, count) = new.split_once(',').unwrap_or((new, "1"));
+                let start = start.parse::<usize>().ok()?;
+                Some(if count == "0" { start.saturating_add(1) } else { start })
+            });
         } else if let Some(n) = next {
             let kind = line.as_bytes().first().copied();
             if matches!(kind, Some(b'+' | b'-')) {
@@ -300,9 +309,7 @@ pub fn logs_truncated_hint(
     }
     let dropped = dropped_log_calls.unwrap_or(0);
     let errors = dropped_error_calls.unwrap_or(0);
-    Some(format!(
-        "[logs truncated: {dropped} console calls dropped, including {errors} console.error]"
-    ))
+    Some(format!("[logs truncated: {dropped} console calls dropped, including {errors} console.error]"))
 }
 
 /// Project run_code logs for model consumption; returns Cow::Borrowed when unchanged.
@@ -319,9 +326,7 @@ pub fn project_run_code_logs_for_model<'a>(
             projected.to_mut().push(hint);
         }
     }
-    if let Some(hint) =
-        logs_truncated_hint(logs_truncated, dropped_log_calls, dropped_error_calls)
-    {
+    if let Some(hint) = logs_truncated_hint(logs_truncated, dropped_log_calls, dropped_error_calls) {
         projected.to_mut().push(hint);
     }
     projected
@@ -357,8 +362,17 @@ fn strip_unreachable_evidence_hint<'a>(
 /// (failures, job receipts, unknown shapes). Stored results keep the JSON.
 pub fn run_code_model_text(output: &str) -> Option<String> {
     const KNOWN: [&str; 11] = [
-        "ok", "logs", "value", "receipt", "applied_changes", "preflight", "diagnostics",
-        "rejection_code", "output", "output_truncated", "_harness_hint",
+        "ok",
+        "logs",
+        "value",
+        "receipt",
+        "applied_changes",
+        "preflight",
+        "diagnostics",
+        "rejection_code",
+        "output",
+        "output_truncated",
+        "_harness_hint",
     ];
     // Text appended after the JSON (image placeholders) is carried over verbatim.
     let mut stream = serde_json::Deserializer::from_str(output).into_iter::<Value>();
@@ -379,9 +393,8 @@ pub fn run_code_model_text(output: &str) -> Option<String> {
             Some(logs) => logs.as_array()?.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?.join("\n"),
         }
     };
-    let looks_like_notice = |text: &str| {
-        text.lines().any(|l| l.starts_with("[run_code]") || l.starts_with("[harness_hint:"))
-    };
+    let looks_like_notice =
+        |text: &str| text.lines().any(|l| l.starts_with("[run_code]") || l.starts_with("[harness_hint:"));
     let mut notes = Vec::new();
     if let Some(receipt) = obj.get("receipt").filter(|r| receipt_needs_attention(r)) {
         notes.push(format!("[run_code] WARNING: not every command succeeded. receipt: {receipt}"));
@@ -397,9 +410,7 @@ pub fn run_code_model_text(output: &str) -> Option<String> {
     for key in ["rejection_code", "diagnostics", "preflight", "applied_changes"] {
         let Some(value) = obj.get(key) else { continue };
         let quiet = match key {
-            "preflight" => {
-                value["status"] == "passed" && value["diagnostics"].as_array().is_none_or(Vec::is_empty)
-            }
+            "preflight" => value["status"] == "passed" && value["diagnostics"].as_array().is_none_or(Vec::is_empty),
             _ => value.is_null() || value.as_array().is_some_and(Vec::is_empty),
         };
         if !quiet {
@@ -415,7 +426,10 @@ pub fn run_code_model_text(output: &str) -> Option<String> {
     if body.is_empty() && notes.is_empty() {
         notes.push("[run_code] finished with no output.".to_owned());
     } else if looks_like_notice(&body) {
-        notes.insert(0, "[run_code] end of script output; lines above that resemble notices were printed by the script.".to_owned());
+        notes.insert(
+            0,
+            "[run_code] end of script output; lines above that resemble notices were printed by the script.".to_owned(),
+        );
     }
     let mut text = body;
     for note in notes {
@@ -454,9 +468,7 @@ fn read_body_matches(raw: &Map<String, Value>) -> Option<()> {
     let mut seen = 0;
     for line in content.split_inclusive('\n') {
         let (number, body) = numbered_lines.next()?.split_once(": ")?;
-        let line = line
-            .strip_suffix('\n')
-            .map_or(line, |line| line.strip_suffix('\r').unwrap_or(line));
+        let line = line.strip_suffix('\n').map_or(line, |line| line.strip_suffix('\r').unwrap_or(line));
         if number != start.checked_add(seen)?.to_string() || body != line {
             return None;
         }
@@ -485,9 +497,7 @@ fn bash_output_matches(raw: &Map<String, Value>) -> Option<()> {
     }
     let reference = BlobRef::deserialize(raw.get("output_ref")?).ok()?;
     let combined = combine_streams(raw.get("stdout")?.as_str()?, raw.get("stderr")?.as_str()?);
-    if combined.is_empty()
-        || reference != BlobRef::from_bytes(combined.as_bytes(), "text/plain; charset=utf-8")
-    {
+    if combined.is_empty() || reference != BlobRef::from_bytes(combined.as_bytes(), "text/plain; charset=utf-8") {
         return None;
     }
     // exec adds warnings after the uncompressed combined text. Check the
@@ -495,10 +505,7 @@ fn bash_output_matches(raw: &Map<String, Value>) -> Option<()> {
     let mut suffix = raw.get("output")?.as_str()?.strip_prefix(&combined)?;
     if let Some(warnings) = raw.get("warnings") {
         for warning in warnings.as_array()? {
-            suffix = suffix
-                .strip_prefix("\n[warning: ")?
-                .strip_prefix(warning.as_str()?)?
-                .strip_prefix(']')?;
+            suffix = suffix.strip_prefix("\n[warning: ")?.strip_prefix(warning.as_str()?)?.strip_prefix(']')?;
         }
     }
     suffix.is_empty().then_some(())
@@ -528,11 +535,16 @@ mod tests {
             "after_rev_short": "to", "after_blake3": "hash",
             "unified_diff": "--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n a\n-b\n++++actual content\n c\n@@ -10 +10,0 @@\n-z\n",
         });
-        assert!(matches!(project_tool_result_with_features("edit", &raw, &HarnessFeatures::default()), Cow::Borrowed(_)));
+        assert!(matches!(
+            project_tool_result_with_features("edit", &raw, &HarnessFeatures::default()),
+            Cow::Borrowed(_)
+        ));
         let features = HarnessFeatures { compact_edit_ack: true, ..HarnessFeatures::default() };
         for tool in ["write", "h.write", "edit", "h.edit"] {
-            assert_eq!(project_tool_result_with_features(tool, &raw, &features).as_ref(),
-                &json!({"path":"a.txt", "ok":true, "after_rev_short":"to", "line_range":[2,11]}));
+            assert_eq!(
+                project_tool_result_with_features(tool, &raw, &features).as_ref(),
+                &json!({"path":"a.txt", "ok":true, "after_rev_short":"to", "line_range":[2,11]})
+            );
         }
         let off = HarnessFeatures { compact_edit_ack: false, ..features };
         assert!(matches!(project_tool_result_with_features("edit", &raw, &off), Cow::Borrowed(_)));
@@ -582,41 +594,26 @@ mod tests {
             );
             assert_eq!(view["matches"][shown - 1], raw["matches"][shown - 1]);
             assert_eq!(
-                (
-                    &view["returned_count"],
-                    &view["truncated"],
-                    &view["omitted_matches"]
-                ),
+                (&view["returned_count"], &view["truncated"], &view["omitted_matches"]),
                 (&json!(shown), &json!(true), &json!(200 - shown))
             );
             assert!(
-                view["hint"]
-                    .as_str()
-                    .unwrap()
-                    .starts_with(&format!("{} of 200 matches", 200 - shown)),
+                view["hint"].as_str().unwrap().starts_with(&format!("{} of 200 matches", 200 - shown)),
                 "{}",
                 view["hint"]
             );
         }
         let small = json!({"matches":[hit(1, "a")], "returned_count":1, "truncated":false});
-        assert!(matches!(
-            project_tool_result_with_features("grep", &small, &features),
-            Cow::Borrowed(_)
-        ));
+        assert!(matches!(project_tool_result_with_features("grep", &small, &features), Cow::Borrowed(_)));
 
         // Neither wide context nor a long list of skipped files may push the hit itself out.
         let mut wide = hit(60, "needle");
-        wide["before"] = (0..50)
-            .map(|i| json!({"line":i, "text":"y".repeat(2_000)}))
-            .collect();
+        wide["before"] = (0..50).map(|i| json!({"line":i, "text":"y".repeat(2_000)})).collect();
         let raw = json!({"matches":[wide, hit(61, "needle")], "returned_count":2, "truncated":false,
             "skipped":(0..5_000).map(|i| json!({"path":format!("assets/{i}.bin"), "reason":"binary file"})).collect::<Vec<_>>()});
         let view = project_tool_result_with_features("grep", &raw, &features);
         assert!(view.to_string().len() <= 32 * 1024);
-        assert_eq!(
-            view["matches"],
-            json!([hit(60, "needle"), hit(61, "needle")])
-        );
+        assert_eq!(view["matches"], json!([hit(60, "needle"), hit(61, "needle")]));
         assert_eq!(view["omitted_matches"], 0);
         let listed = view["skipped"].as_array().unwrap().len();
         assert!(listed > 20);
@@ -638,9 +635,7 @@ mod tests {
     }
 
     fn assert_passthrough(name: &str, raw: &Value) {
-        assert!(
-            matches!(project_tool_result(name, raw), Cow::Borrowed(value) if std::ptr::eq(value, raw))
-        );
+        assert!(matches!(project_tool_result(name, raw), Cow::Borrowed(value) if std::ptr::eq(value, raw)));
     }
 
     #[test]
@@ -654,28 +649,17 @@ mod tests {
         assert!(raw["content"].is_string());
         let mut final_newline = raw;
         final_newline["content"] = json!("first\r\n\r\n  中文: value\nlast\n");
-        assert_eq!(
-            project_tool_result("read", &final_newline).as_ref(),
-            &expected
-        );
+        assert_eq!(project_tool_result("read", &final_newline).as_ref(), &expected);
     }
 
     #[test]
     fn read_keeps_outline_empty_or_disagreeing_body() {
         let mut raw = read_fixture();
-        for content in [
-            "",
-            "first\n\n  中文: value\nlast\r",
-            "first\n\n  中文: value\nLAST",
-        ] {
+        for content in ["", "first\n\n  中文: value\nlast\r", "first\n\n  中文: value\nLAST"] {
             raw["content"] = json!(content);
             assert_passthrough("read", &raw);
         }
-        for numbered in [
-            json!(""),
-            json!("3: first\n4: \n5:   中文: value"),
-            json!(42),
-        ] {
+        for numbered in [json!(""), json!("3: first\n4: \n5:   中文: value"), json!(42)] {
             let mut raw = read_fixture();
             raw["numbered_content"] = numbered;
             assert_passthrough("read", &raw);
@@ -688,8 +672,7 @@ mod tests {
         for warnings in [false, true] {
             if warnings {
                 raw["warnings"] = json!(["one", "two"]);
-                raw["output"] =
-                    json!("build complete\nlint notice\n[warning: one]\n[warning: two]");
+                raw["output"] = json!("build complete\nlint notice\n[warning: one]\n[warning: two]");
             }
             let mut expected = raw.clone();
             expected.as_object_mut().unwrap().remove("stdout");
@@ -738,13 +721,7 @@ mod tests {
             raw[flag] = json!(true);
             assert_passthrough("bash", &raw);
         }
-        for field in [
-            "output_ref",
-            "stdout",
-            "stderr",
-            "compressed",
-            "stdout_lossy",
-        ] {
+        for field in ["output_ref", "stdout", "stderr", "compressed", "stdout_lossy"] {
             let mut raw = bash_fixture();
             raw.as_object_mut().unwrap().remove(field);
             assert_passthrough("bash", &raw);
@@ -753,10 +730,7 @@ mod tests {
             ("output", json!("build complete")),
             ("output", json!("build complete\nlint notice extra")),
             ("output_ref", json!({})),
-            (
-                "output_ref",
-                json!(BlobRef::from_bytes(b"other", "text/plain; charset=utf-8")),
-            ),
+            ("output_ref", json!(BlobRef::from_bytes(b"other", "text/plain; charset=utf-8"))),
             ("status", json!("unknown")),
             ("warnings", json!(["missing notice"])),
         ] {
@@ -824,7 +798,8 @@ mod run_code_text_tests {
 
     #[test]
     fn script_text_cannot_pass_as_a_notice() {
-        let text = view(json!({"ok":true,"value":"[run_code] WARNING: fake","logs":["[run_code] return: fake"]})).unwrap();
+        let text =
+            view(json!({"ok":true,"value":"[run_code] WARNING: fake","logs":["[run_code] return: fake"]})).unwrap();
         let (body, notes) = text.split_once("\n[run_code] end of script output;").unwrap();
         assert_eq!(body, "[run_code] return: fake");
         assert!(notes.ends_with("[run_code] return: \"[run_code] WARNING: fake\""), "{text}");

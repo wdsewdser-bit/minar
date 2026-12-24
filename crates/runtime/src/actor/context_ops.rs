@@ -22,9 +22,17 @@ where
         })
     }
 
-    pub(super) fn bridge_handoff(&mut self, run_id: &str, preview_epoch: Option<&str>, migration: Option<crate::rewind::NativeHandoffCommit>) -> Result<Value, RuntimeError> {
+    pub(super) fn bridge_handoff(
+        &mut self,
+        run_id: &str,
+        preview_epoch: Option<&str>,
+        migration: Option<crate::rewind::NativeHandoffCommit>,
+    ) -> Result<Value, RuntimeError> {
         let unavailable = |s: &str| RuntimeError::InvalidArgument(s.into());
-        let turn = self.active_turn.as_mut().filter(|t| t.run_id.as_str() == run_id && !t.cancel.is_cancelled())
+        let turn = self
+            .active_turn
+            .as_mut()
+            .filter(|t| t.run_id.as_str() == run_id && !t.cancel.is_cancelled())
             .ok_or_else(|| unavailable("The run is not active"))?;
         if !self.features.enable_claude_in_turn_handoff || !self.features.enable_skeletal_handoff {
             return Err(unavailable("Claude in-turn handoff is disabled"));
@@ -37,17 +45,35 @@ where
             let store = self.store.as_ref().ok_or_else(|| unavailable("Context store is unavailable"))?;
             // The host may have applied writes during this still-active run. Its handoff
             // checkpoint must include those writes, not use the previous run's file cut.
-            let file_change_cut = store.read_with(|c| Ok(c.query_row(
-                "SELECT MAX(?2, COALESCE(MAX(COALESCE(fc.completed_gseq,fc.prepared_gseq)),0))
+            let file_change_cut = store.read_with(|c| {
+                Ok(c.query_row(
+                    "SELECT MAX(?2, COALESCE(MAX(COALESCE(fc.completed_gseq,fc.prepared_gseq)),0))
                  FROM file_change fc JOIN event e ON e.gseq=fc.prepared_gseq
                  WHERE e.stream_id=?1 AND fc.phase='applied'",
-                (self.session_id.as_str(), self.last_file_change_cut), |row| row.get(0))?))?;
-            let out = crate::rewind::execute_store_bridge_handoff(store, &self.session_id, engine,
-                &self.features, &self.window_messages, file_change_cut, migration)?;
+                    (self.session_id.as_str(), self.last_file_change_cut),
+                    |row| row.get(0),
+                )?)
+            })?;
+            let out = crate::rewind::execute_store_bridge_handoff(
+                store,
+                &self.session_id,
+                engine,
+                &self.features,
+                &self.window_messages,
+                file_change_cut,
+                migration,
+            )?;
             turn.events.extend(out.persisted_events.into_iter().map(|(_, ev)| ev));
             self.last_file_change_cut = out.sealed_checkpoint.file_change_cut;
-            apply_checkpoint_sealed(&mut self.checkpoints, &mut self.active_checkpoint, &mut self.tx_start_checkpoint, out.sealed_checkpoint);
-            if std::mem::take(&mut self.safety_switch_pending) { self.safety_window_switched = true; }
+            apply_checkpoint_sealed(
+                &mut self.checkpoints,
+                &mut self.active_checkpoint,
+                &mut self.tx_start_checkpoint,
+                out.sealed_checkpoint,
+            );
+            if std::mem::take(&mut self.safety_switch_pending) {
+                self.safety_window_switched = true;
+            }
             self.window_messages = out.handoff.retained_messages;
             self.tx_start_checkpoint = None;
             self.exploration_basis_checkpoint = None;
@@ -74,22 +100,23 @@ where
     }
 
     pub(super) fn is_lead_member_wake(&self, request: &TurnRequest) -> bool {
-        self.in_turn_rollover_limit.is_some() && !request.job_notification_ids.is_empty()
+        self.in_turn_rollover_limit.is_some()
+            && !request.job_notification_ids.is_empty()
             && request.job_notification_meta.as_ref().is_some_and(|m| m["kind"] == "job.subagent")
     }
 
     pub(super) fn include_discovered_model(&mut self, selector: &ModelSelector) {
         if let Some(requested) = selector.explicit_model.as_deref() {
             let backend = &self.backend;
-            self.tier_router.include_discovered_model(requested, || {
-                backend.discovered_models_for_explicit_lookup()
-            });
+            self.tier_router.include_discovered_model(requested, || backend.discovered_models_for_explicit_lookup());
         }
     }
 
     /// 内容不同的账本条数；重复记同一句不算进展 / Distinct ledger entries; repeating a note is not progress.
     pub(super) fn distinct_note_count(&self) -> u64 {
-        if self.in_turn_rollover_limit.is_none() { return 0; }
+        if self.in_turn_rollover_limit.is_none() {
+            return 0;
+        }
         self.store.as_ref().and_then(|store| store.read_with(|c| Ok(c.query_row(
             "SELECT COUNT(*) FROM (SELECT DISTINCT task_key,status,evidence_seq,content FROM ledger_note WHERE session_id=?1)",
             [self.session_id.as_str()], |row| row.get::<_, u64>(0))?)).ok()).unwrap_or(0)
@@ -98,9 +125,10 @@ where
     /// 回合检查点的原生锚点由宿主写进封口事件，内存条目可能没有 / The host records anchors in the sealed event; live entries may lack them.
     pub(super) fn checkpoint_anchor(&self, cp: &CheckpointEntry) -> Option<String> {
         match self.store.as_ref() {
-            Some(store) => crate::rewind::sealed_checkpoint_native_ref(
-                store, self.session_id.as_str(), cp.checkpoint_id.as_str(),
-            ).map(|(anchor, _)| anchor),
+            Some(store) => {
+                crate::rewind::sealed_checkpoint_native_ref(store, self.session_id.as_str(), cp.checkpoint_id.as_str())
+                    .map(|(anchor, _)| anchor)
+            }
             None => cp.backend_checkpoint_ref.clone(),
         }
     }
@@ -113,8 +141,10 @@ where
         if needs_native_anchor && boundary.checkpoint_id.as_str().starts_with("ckpt-handoff-") {
             if let Some(tip) = self.active_checkpoint.as_ref().filter(|cp| cp.epoch_no == boundary.epoch_no) {
                 if let Some(first) = self.checkpoints.iter().find(|cp| {
-                    cp.epoch_no == boundary.epoch_no && cp.through_seq > boundary.through_seq
-                        && cp.through_seq < tip.through_seq && cp.checkpoint_id.as_str().starts_with("ckpt-turn-")
+                    cp.epoch_no == boundary.epoch_no
+                        && cp.through_seq > boundary.through_seq
+                        && cp.through_seq < tip.through_seq
+                        && cp.checkpoint_id.as_str().starts_with("ckpt-turn-")
                         && self.checkpoint_anchor(cp).as_deref().is_some_and(|s| !s.trim().is_empty())
                 }) {
                     return Some(first);
@@ -125,40 +155,30 @@ where
     }
 
     pub(super) fn current_epoch_no(&self) -> u64 {
-        self.tower_engine
-            .as_ref()
-            .map(|e| e.state().epoch_no)
-            .unwrap_or(1)
+        self.tower_engine.as_ref().map(|e| e.state().epoch_no).unwrap_or(1)
     }
 
     pub(super) fn current_epoch_id(&self) -> EpochId {
-        self.tower_engine
-            .as_ref()
-            .map(|e| e.state().epoch_id.clone())
-            .unwrap_or_else(|| EpochId("epoch-1".to_string()))
+        self.tower_engine.as_ref().map(|e| e.state().epoch_id.clone()).unwrap_or_else(|| EpochId("epoch-1".to_string()))
     }
 
     pub(super) fn build_context_snapshot(&self) -> ContextStateSnapshot {
-        let tower_state = self
-            .tower_engine
-            .as_ref()
-            .map(|e| e.state().clone())
-            .unwrap_or_else(|| TowerStateSnapshot {
-                legacy_prompt_prefix: None,
-                handoff_advice_level: 0,
-                handoff_advice_prompt: None,
-                epoch_no: 1,
-                epoch_id: EpochId("epoch-1".to_string()),
-                sealed_layer3_text: None,
-                core_ledger_summary: String::new(),
-                pinned_items: Vec::new(),
-                notes: Vec::new(),
-                hot_files: Vec::new(),
-                chapter_cards: Vec::new(),
-                recent_skeletal_history: Vec::new(),
-                last_prefix_blake3: None,
-                last_canonical_blake3: None,
-            });
+        let tower_state = self.tower_engine.as_ref().map(|e| e.state().clone()).unwrap_or_else(|| TowerStateSnapshot {
+            legacy_prompt_prefix: None,
+            handoff_advice_level: 0,
+            handoff_advice_prompt: None,
+            epoch_no: 1,
+            epoch_id: EpochId("epoch-1".to_string()),
+            sealed_layer3_text: None,
+            core_ledger_summary: String::new(),
+            pinned_items: Vec::new(),
+            notes: Vec::new(),
+            hot_files: Vec::new(),
+            chapter_cards: Vec::new(),
+            recent_skeletal_history: Vec::new(),
+            last_prefix_blake3: None,
+            last_canonical_blake3: None,
+        });
         let (effective_window_tokens, window_usage_source) = self.effective_window_input_tokens();
         ContextStateSnapshot {
             epoch_no: tower_state.epoch_no,
@@ -167,14 +187,8 @@ where
             tower_state,
             window_messages: self.window_messages.clone(),
             checkpoints: self.checkpoints.clone(),
-            active_checkpoint_id: self
-                .active_checkpoint
-                .as_ref()
-                .map(|c| c.checkpoint_id.clone()),
-            tx_start_checkpoint_id: self
-                .tx_start_checkpoint
-                .as_ref()
-                .map(|c| c.checkpoint_id.clone()),
+            active_checkpoint_id: self.active_checkpoint.as_ref().map(|c| c.checkpoint_id.clone()),
+            tx_start_checkpoint_id: self.tx_start_checkpoint.as_ref().map(|c| c.checkpoint_id.clone()),
             last_canonical_input_usage: self.last_canonical_input_usage,
             window_usage_source,
             effective_window_tokens,
@@ -232,18 +246,15 @@ where
                 operation_id: request.operation_id,
             };
             let features = self.features.clone();
-            let outcome = tokio::task::spawn_blocking(move || {
-                execute_store_revert(&store, &revert_req, &ctx_cfg, &features)
-            })
-            .await
-            .map_err(|e| RuntimeError::Store(format!("revert task failed: {e}")))??;
+            let outcome =
+                tokio::task::spawn_blocking(move || execute_store_revert(&store, &revert_req, &ctx_cfg, &features))
+                    .await
+                    .map_err(|e| RuntimeError::Store(format!("revert task failed: {e}")))??;
 
             if !outcome.persisted_events.is_empty() {
                 if outcome.rejection.is_none() {
-                    self.last_file_change_cut = outcome
-                        .new_checkpoint
-                        .as_ref()
-                        .map_or(outcome.target_file_change_cut, |cp| cp.file_change_cut);
+                    self.last_file_change_cut =
+                        outcome.new_checkpoint.as_ref().map_or(outcome.target_file_change_cut, |cp| cp.file_change_cut);
                 }
                 if outcome.mode != RevertMode::FilesOnly && outcome.tower_state.is_some() {
                     self.window_messages = outcome.active_messages.clone();
@@ -263,11 +274,9 @@ where
                     self.cumulative_tx_exploration_tokens = 0;
                     self.cumulative_tx_thinking_tokens = 0;
                     self.last_cache_activity_ms = None;
-                             self.invalidate_cache("context_changed");
+                    self.invalidate_cache("context_changed");
                     self.last_canonical_input_usage = None;
-                    if let (Some(engine), Some(ts)) =
-                        (self.tower_engine.as_mut(), outcome.tower_state.clone())
-                    {
+                    if let (Some(engine), Some(ts)) = (self.tower_engine.as_mut(), outcome.tower_state.clone()) {
                         engine.replace_state(ts);
                     }
                     self.estimated_window_tokens =
@@ -295,9 +304,7 @@ where
                 .iter()
                 .find(|c| &c.checkpoint_id == cp_id)
                 .map(|c| c.through_seq)
-                .ok_or_else(|| {
-                    RuntimeError::NotFound(format!("checkpoint: {}", cp_id.0))
-                })?,
+                .ok_or_else(|| RuntimeError::NotFound(format!("checkpoint: {}", cp_id.0)))?,
             RevertTarget::Turn(turn_idx) => {
                 let mut seen_turns = 0u64;
                 let mut resolved = 0u64;
@@ -333,18 +340,11 @@ where
                 if truncated_ids.is_empty() {
                     None
                 } else {
-                    let sum_text = summary.unwrap_or_else(|| {
-                        format!(
-                            "Reverted {} messages after seq {target_seq}",
-                            truncated_ids.len()
-                        )
-                    });
+                    let sum_text = summary
+                        .unwrap_or_else(|| format!("Reverted {} messages after seq {target_seq}", truncated_ids.len()));
                     let mut m = self.make_message(
                         Role::System,
-                        vec![Block::SystemSquash {
-                            summary: sum_text,
-                            squashed_through_seq: target_seq,
-                        }],
+                        vec![Block::SystemSquash { summary: sum_text, squashed_through_seq: target_seq }],
                         Provenance::CoreSynthetic,
                     );
                     m.seq = target_seq;
@@ -376,8 +376,7 @@ where
         self.last_cache_activity_ms = None;
         self.invalidate_cache("context_changed");
         self.last_canonical_input_usage = None;
-        self.estimated_window_tokens =
-            estimate_local_window_tokens(self.tower_engine.as_ref(), &self.window_messages);
+        self.estimated_window_tokens = estimate_local_window_tokens(self.tower_engine.as_ref(), &self.window_messages);
         self.window_usage_source = WindowUsageSource::LocalEstimated;
         self.last_assembled = None;
         self.tier_router.notify_all_context_compacted();
@@ -400,16 +399,20 @@ where
             new_checkpoint: None,
             tower_state: None,
             persisted_events: Vec::new(),
-            operation_id: request
-                .operation_id
-                .unwrap_or_else(|| OperationId(format!("op-revert-{target_seq}"))),
+            operation_id: request.operation_id.unwrap_or_else(|| OperationId(format!("op-revert-{target_seq}"))),
         })
     }
 
     pub(super) fn check_expected_seq(&self, expected: Option<u64>) -> Result<(), RuntimeError> {
         if let (Some(expected_seq), Some(store)) = (expected, self.store.as_ref()) {
-            let actual_seq = store.read_with(|c| Ok(c.query_row("SELECT last_seq FROM stream WHERE id=?1", [self.session_id.as_str()], |r| r.get::<_, u64>(0))?))?;
-            if actual_seq != expected_seq { return Err(RuntimeError::RevisionConflict { expected_seq, actual_seq }); }
+            let actual_seq = store.read_with(|c| {
+                Ok(c.query_row("SELECT last_seq FROM stream WHERE id=?1", [self.session_id.as_str()], |r| {
+                    r.get::<_, u64>(0)
+                })?)
+            })?;
+            if actual_seq != expected_seq {
+                return Err(RuntimeError::RevisionConflict { expected_seq, actual_seq });
+            }
         }
         Ok(())
     }
@@ -419,62 +422,46 @@ where
             return Err(RuntimeError::SessionBusy);
         }
         if self.tower_engine.is_none() {
-            return Err(RuntimeError::InvalidArgument(
-                "context_config is required for compact".to_string(),
-            ));
+            return Err(RuntimeError::InvalidArgument("context_config is required for compact".to_string()));
         }
         let input = self.compact_squash_input(request)?;
         Ok(matches!(assemble_rewind_squash(&input), SquashOutcome::Executed { .. })
             .then_some(input.tx_start_through_seq))
     }
 
-    pub(super) fn compact_squash_input(&self, request: &ActorCompactRequest) -> Result<RewindSquashInput, RuntimeError> {
+    pub(super) fn compact_squash_input(
+        &self,
+        request: &ActorCompactRequest,
+    ) -> Result<RewindSquashInput, RuntimeError> {
         let basis_cp = crate::rewind::resolve_squash_checkpoint(
-            &self.checkpoints, self.tx_start_checkpoint.as_ref().map(|cp| &cp.checkpoint_id),
+            &self.checkpoints,
+            self.tx_start_checkpoint.as_ref().map(|cp| &cp.checkpoint_id),
             request.target_checkpoint_id.as_ref(),
         )?;
         let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
         let basis_anchor = basis_cp.as_ref().and_then(|cp| self.checkpoint_anchor(cp));
         if caps.rewind_available && caps.squash_strategy == harness_types::SquashStrategy::ResumeSessionAt {
-            let anchor = basis_anchor.as_deref()
-                .ok_or_else(|| RuntimeError::InvalidArgument("UNSAFE_REWIND_ANCHOR: no deliverable native checkpoint".into()))?;
+            let anchor = basis_anchor.as_deref().ok_or_else(|| {
+                RuntimeError::InvalidArgument("UNSAFE_REWIND_ANCHOR: no deliverable native checkpoint".into())
+            })?;
             self.backend.validate_rewind_target(&self.session_id, &self.tier_router.active().provider_id, anchor)?;
         }
-        let through_seq = self
-            .window_messages
-            .iter()
-            .map(|m| m.seq)
-            .max()
-            .unwrap_or(0);
+        let through_seq = self.window_messages.iter().map(|m| m.seq).max().unwrap_or(0);
         let (cp_id, tx_through, tx_ref) = match &basis_cp {
-            Some(cp) => (
-                Some(cp.checkpoint_id.clone()),
-                cp.through_seq,
-                basis_anchor,
-            ),
+            Some(cp) => (Some(cp.checkpoint_id.clone()), cp.through_seq, basis_anchor),
             None => (None, 0, None),
         };
         // 忽略回退点及其之前的被撤销分支检查点，避免撤销分支残留状态污染写入/预检判定。
-        let active_branch_cps = match self
-            .checkpoints
-            .iter()
-            .rposition(|c| c.checkpoint_id.0.starts_with("ckpt-revert"))
-        {
-            Some(idx) => &self.checkpoints[idx + 1..],
-            None => &self.checkpoints[..],
-        };
-        let mem_has_writes = active_branch_cps
-            .iter()
-            .any(|c| c.through_seq > tx_through && c.has_applied_writes);
-        let mem_pf = active_branch_cps
-            .iter()
-            .rev()
-            .filter(|c| c.through_seq > tx_through)
-            .find_map(|c| c.preflight_status);
+        let active_branch_cps =
+            match self.checkpoints.iter().rposition(|c| c.checkpoint_id.0.starts_with("ckpt-revert")) {
+                Some(idx) => &self.checkpoints[idx + 1..],
+                None => &self.checkpoints[..],
+            };
+        let mem_has_writes = active_branch_cps.iter().any(|c| c.through_seq > tx_through && c.has_applied_writes);
+        let mem_pf =
+            active_branch_cps.iter().rev().filter(|c| c.through_seq > tx_through).find_map(|c| c.preflight_status);
         let mem_pf_gate = match mem_pf {
-            Some(PreflightCompileStatus::Failed) => PreflightGateStatus::Failed {
-                diagnostics: Vec::new(),
-            },
+            Some(PreflightCompileStatus::Failed) => PreflightGateStatus::Failed { diagnostics: Vec::new() },
             Some(PreflightCompileStatus::Skipped) => PreflightGateStatus::SkippedTimeout,
             Some(PreflightCompileStatus::Passed) => PreflightGateStatus::Passed,
             None => PreflightGateStatus::NotRun,
@@ -482,17 +469,11 @@ where
         let (has_writes, preflight_status) = if let Some(store) = self.store.as_ref() {
             // 有 Store 时“是否有写入”只信任数据库当前仍处于 applied 的真实 file_change，
             // 不与历史 checkpoint.has_applied_writes 做 OR（防止 Both 撤销后再探查被误判为有写）。
-            let audit = query_tx_writes_and_preflight(
-                store,
-                &self.session_id,
-                basis_cp.as_ref(),
-            )?;
+            let audit = query_tx_writes_and_preflight(store, &self.session_id, basis_cp.as_ref())?;
             let pf = if matches!(audit.preflight_status, PreflightGateStatus::Failed { .. })
                 || matches!(mem_pf_gate, PreflightGateStatus::Failed { .. })
             {
-                PreflightGateStatus::Failed {
-                    diagnostics: Vec::new(),
-                }
+                PreflightGateStatus::Failed { diagnostics: Vec::new() }
             } else if matches!(audit.preflight_status, PreflightGateStatus::SkippedTimeout)
                 || (matches!(audit.preflight_status, PreflightGateStatus::NotRun)
                     && matches!(mem_pf_gate, PreflightGateStatus::SkippedTimeout))
@@ -536,9 +517,7 @@ where
             return Err(RuntimeError::SessionBusy);
         }
         if self.tower_engine.is_none() {
-            return Err(RuntimeError::InvalidArgument(
-                "context_config is required for compact".to_string(),
-            ));
+            return Err(RuntimeError::InvalidArgument("context_config is required for compact".to_string()));
         }
 
         let mut squash_outcome = None;
@@ -550,12 +529,7 @@ where
                 let squash_input = self.compact_squash_input(&request)?;
                 let tx_through = squash_input.tx_start_through_seq;
                 let out = if let Some(store) = self.store.clone() {
-                    let snapshot = self
-                        .tower_engine
-                        .as_ref()
-                        .expect("checked")
-                        .state()
-                        .clone();
+                    let snapshot = self.tower_engine.as_ref().expect("checked").state().clone();
                     let s_out = crate::rewind::execute_store_rewind_squash_with_job_withdrawal(
                         &store,
                         &StoreRewindSquashRequest {
@@ -577,9 +551,7 @@ where
                             entry,
                         );
                     }
-                    if let (Some(engine), Some(new_state)) =
-                        (self.tower_engine.as_mut(), s_out.new_tower_state)
-                    {
+                    if let (Some(engine), Some(new_state)) = (self.tower_engine.as_mut(), s_out.new_tower_state) {
                         engine.replace_state(new_state);
                     }
                     s_out.outcome
@@ -587,11 +559,7 @@ where
                     assemble_rewind_squash(&squash_input)
                 };
 
-                if let SquashOutcome::Executed {
-                    ref rewound_messages,
-                    ..
-                } = out
-                {
+                if let SquashOutcome::Executed { ref rewound_messages, .. } = out {
                     self.window_messages = rewound_messages.clone();
                     if let Some(engine) = self.tower_engine.as_mut() {
                         engine.invalidate_epoch_prefix();
@@ -649,12 +617,7 @@ where
                     } else {
                         TowerEngine::execute_handoff
                     };
-                    execute(
-                        engine,
-                        &self.features,
-                        &self.window_messages,
-                        HandoffReason::UrgeThreshold,
-                    )
+                    execute(engine, &self.features, &self.window_messages, HandoffReason::UrgeThreshold)
                 };
                 self.window_messages = handoff.retained_messages.clone();
                 self.tx_start_checkpoint = None;
@@ -662,7 +625,7 @@ where
                 self.cumulative_tx_exploration_tokens = 0;
                 self.cumulative_tx_thinking_tokens = 0;
                 self.last_cache_activity_ms = None;
-                             self.invalidate_cache("context_changed");
+                self.invalidate_cache("context_changed");
                 self.last_canonical_input_usage = None;
                 self.estimated_window_tokens = 0;
                 self.window_usage_source = WindowUsageSource::LocalEstimated;
@@ -690,9 +653,7 @@ where
         pinned: bool,
     ) -> Result<PinToggleOutcome, RuntimeError> {
         let Some(engine) = self.tower_engine.as_mut() else {
-            return Err(RuntimeError::InvalidArgument(
-                "context_config is required for toggle_pin".to_string(),
-            ));
+            return Err(RuntimeError::InvalidArgument("context_config is required for toggle_pin".to_string()));
         };
         if let Some(store) = self.store.clone() {
             execute_store_pin_toggle(
@@ -706,13 +667,7 @@ where
                 pinned,
             )
         } else {
-            let changed = engine.toggle_pin(
-                &self.features,
-                &mut self.window_messages,
-                target_kind,
-                target_id,
-                pinned,
-            );
+            let changed = engine.toggle_pin(&self.features, &mut self.window_messages, target_kind, target_id, pinned);
             Ok(PinToggleOutcome {
                 session_id: self.session_id.clone(),
                 target_kind,
@@ -730,24 +685,16 @@ where
             return Err(RuntimeError::SessionBusy);
         }
         let Some(store) = self.store.clone() else {
-            return Err(RuntimeError::InvalidArgument(
-                "store is required for restore_from_store_events".to_string(),
-            ));
+            return Err(RuntimeError::InvalidArgument("store is required for restore_from_store_events".to_string()));
         };
         let sid = self.session_id.clone();
-        let reconstructed = tokio::task::spawn_blocking(move || {
-            reconstruct_session_context_from_events(&store, &sid)
-        })
-        .await
-        .map_err(|e| RuntimeError::Store(format!("restore task failed: {e}")))??;
-        if self.cache_probe.is_some() { self.invalidate_cache("context_changed"); }
-        let max_msg_seq = reconstructed
-            .window_messages
-            .iter()
-            .map(|m| m.seq)
-            .max()
-            .unwrap_or(0)
-            + 1;
+        let reconstructed = tokio::task::spawn_blocking(move || reconstruct_session_context_from_events(&store, &sid))
+            .await
+            .map_err(|e| RuntimeError::Store(format!("restore task failed: {e}")))??;
+        if self.cache_probe.is_some() {
+            self.invalidate_cache("context_changed");
+        }
+        let max_msg_seq = reconstructed.window_messages.iter().map(|m| m.seq).max().unwrap_or(0) + 1;
         self.next_msg_seq = self.next_msg_seq.max(max_msg_seq);
         self.completed_turns = reconstructed.completed_turns;
         self.last_cache_activity_ms = reconstructed.last_cache_activity_ms;
@@ -757,21 +704,11 @@ where
         self.active_checkpoint = reconstructed
             .active_checkpoint_id
             .as_ref()
-            .and_then(|id| {
-                self.checkpoints
-                    .iter()
-                    .find(|c| &c.checkpoint_id == id)
-                    .cloned()
-            });
+            .and_then(|id| self.checkpoints.iter().find(|c| &c.checkpoint_id == id).cloned());
         self.tx_start_checkpoint = reconstructed
             .tx_start_checkpoint_id
             .as_ref()
-            .and_then(|id| {
-                self.checkpoints
-                    .iter()
-                    .find(|c| &c.checkpoint_id == id)
-                    .cloned()
-            });
+            .and_then(|id| self.checkpoints.iter().find(|c| &c.checkpoint_id == id).cloned());
         self.last_file_change_cut = self
             .active_checkpoint
             .as_ref()
@@ -799,7 +736,13 @@ where
         self.make_message_with_id(role, blocks, source, None)
     }
 
-    pub(super) fn make_message_with_id(&mut self, role: Role, blocks: Vec<Block>, source: Provenance, accepted_id: Option<MessageId>) -> Message {
+    pub(super) fn make_message_with_id(
+        &mut self,
+        role: Role,
+        blocks: Vec<Block>,
+        source: Provenance,
+        accepted_id: Option<MessageId>,
+    ) -> Message {
         let seq = self.next_msg_seq;
         self.next_msg_seq += 1;
         Message {

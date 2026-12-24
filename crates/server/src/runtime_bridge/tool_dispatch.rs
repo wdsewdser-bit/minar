@@ -7,8 +7,16 @@ tokio::task_local! { static SUBAGENT_ORIGIN: RunId; }
 
 fn cancelled_queued_tool(dispatcher: &Dispatcher, sid: &str, call: &CallId, name: &str) -> ToolExecResult {
     let output = "CANCELLED: tool cancelled while waiting for the execution slot";
-    append_observed_event(dispatcher,sid,"tool.state",None,json!({"call_id":call,"name":name,"state":"cancelled","error":output}),None,auth::now_ms());
-    ToolExecResult {is_error:true,..ToolExecResult::ok_readonly(output)}
+    append_observed_event(
+        dispatcher,
+        sid,
+        "tool.state",
+        None,
+        json!({"call_id":call,"name":name,"state":"cancelled","error":output}),
+        None,
+        auth::now_ms(),
+    );
+    ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly(output) }
 }
 
 #[derive(Clone, Default)]
@@ -18,7 +26,11 @@ pub(super) struct ToolLane {
 }
 
 impl ToolLane {
-    pub(super) async fn lock(&self, owner: &str, queue: Option<&crate::agy_mcp::jobs::QueueWait>) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(super) async fn lock(
+        &self,
+        owner: &str,
+        queue: Option<&crate::agy_mcp::jobs::QueueWait>,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
         let guard = match self.gate.clone().try_lock_owned() {
             Ok(guard) => guard,
             Err(_) => {
@@ -42,7 +54,6 @@ fn lane_owner(job: Option<&crate::agy_mcp::jobs::RunningJob>, call: &CallId) -> 
 }
 
 impl SessionToolRunner {
-
     pub fn new(
         session_id: String,
         workspace_id: String,
@@ -102,10 +113,7 @@ impl SessionToolRunner {
     }
 
     pub(crate) fn set_job_wake_notify(&self, notify: Arc<tokio::sync::Notify>) {
-        self.gateway
-            .lock()
-            .expect("gateway")
-            .set_job_wake_notify(notify);
+        self.gateway.lock().expect("gateway").set_job_wake_notify(notify);
     }
 
     /// 挂接共享的观察缓冲；测试构造的运行器默认持有一份独立缓冲。
@@ -114,10 +122,7 @@ impl SessionToolRunner {
         self.mcp_host = Some(host);
     }
 
-    pub(crate) fn attach_observations(
-        &mut self,
-        observations: crate::prefetch_outcome::TurnObservations,
-    ) {
+    pub(crate) fn attach_observations(&mut self, observations: crate::prefetch_outcome::TurnObservations) {
         self.observations = observations;
     }
 
@@ -217,9 +222,9 @@ pub(super) fn is_file_write_tool(name: &str) -> bool {
 
 fn tool_effect_class(name: &str) -> &'static str {
     match name {
-        "read" | "h.read" | "grep" | "h.grep" | "glob" | "h.glob" | "daemon_logs"
-        | "h.daemon_logs" | "session_logs" | "h.session_logs" | "evidence_slice"
-        | "h.evidence_slice" | "patch_proof" | "h.patch_proof" => "read",
+        "read" | "h.read" | "grep" | "h.grep" | "glob" | "h.glob" | "daemon_logs" | "h.daemon_logs"
+        | "session_logs" | "h.session_logs" | "evidence_slice" | "h.evidence_slice" | "patch_proof"
+        | "h.patch_proof" => "read",
         "edit" | "h.edit" | "write" | "h.write" | "h.apply_patch" => "mutate",
         _ => "exec",
     }
@@ -241,14 +246,19 @@ pub(super) fn tool_permission_preview(workspace: &Path, tool: &str, input: &Valu
         "edit" => edit_preview(workspace, &path, input),
         "write" => text("content").and_then(|content| {
             let opts = harness_tools::files::WriteOptions { expected_rev: None, force: true };
-            harness_tools::files::prepare_write(workspace, &path, &content, opts).ok()
-                .filter(|plan| plan.before_bytes.is_some()).map(|plan| plan.unified_diff)
+            harness_tools::files::prepare_write(workspace, &path, &content, opts)
+                .ok()
+                .filter(|plan| plan.before_bytes.is_some())
+                .map(|plan| plan.unified_diff)
         }),
         _ => None,
     };
-    let shown = change.filter(|diff| !diff.is_empty())
+    let shown = change
+        .filter(|diff| !diff.is_empty())
         .or_else(|| ["content", "patch", "new_string", "cmd", "command"].into_iter().find_map(text))
-        .or_else(|| input.as_object().filter(|args| !args.is_empty()).and_then(|_| serde_json::to_string_pretty(input).ok()))
+        .or_else(|| {
+            input.as_object().filter(|args| !args.is_empty()).and_then(|_| serde_json::to_string_pretty(input).ok())
+        })
         .unwrap_or_default();
     let total = shown.chars().count();
     if total <= PERMISSION_PREVIEW_CHARS {
@@ -272,10 +282,24 @@ fn edit_preview(workspace: &Path, path: &str, input: &Value) -> Option<String> {
     let lines = |sign: char, text: Option<&Value>| -> String {
         text.and_then(Value::as_str).unwrap_or_default().lines().map(|line| format!("{sign}{line}\n")).collect()
     };
-    Some(edits.as_array().map_or(one, Vec::as_slice).iter().map(|hunk| {
-        let at = hunk.get("start").map(|start| format!("@@ {start}-{} @@\n", hunk.get("end").unwrap_or(start))).unwrap_or_default();
-        format!("{at}{}{}", lines('-', hunk.get("old_anchor").or_else(|| hunk.get("old"))), lines('+', hunk.get("new_text").or_else(|| hunk.get("new"))))
-    }).collect())
+    Some(
+        edits
+            .as_array()
+            .map_or(one, Vec::as_slice)
+            .iter()
+            .map(|hunk| {
+                let at = hunk
+                    .get("start")
+                    .map(|start| format!("@@ {start}-{} @@\n", hunk.get("end").unwrap_or(start)))
+                    .unwrap_or_default();
+                format!(
+                    "{at}{}{}",
+                    lines('-', hunk.get("old_anchor").or_else(|| hunk.get("old"))),
+                    lines('+', hunk.get("new_text").or_else(|| hunk.get("new")))
+                )
+            })
+            .collect(),
+    )
 }
 
 /// 只采集已定义的修订/锚点拒绝与真实 Bash 非零退出，不把权限拒绝计作滑坡。/ Track defined revision/anchor rejections and real nonzero exits, never permission denial.
@@ -284,11 +308,8 @@ pub(super) fn gateway_slump_signal(
     result: std::result::Result<&Value, &ToolsError>,
 ) -> Option<harness_runtime::SlumpSignal> {
     match result {
-        Err(err) => err
-            .rejection_code()
-            .and_then(harness_runtime::SlumpSignal::from_rejection_code),
-        Ok(value) if matches!(tool, "bash" | "h.bash") && value["status"] == "failed" => value
-            ["exit_code"]
+        Err(err) => err.rejection_code().and_then(harness_runtime::SlumpSignal::from_rejection_code),
+        Ok(value) if matches!(tool, "bash" | "h.bash") && value["status"] == "failed" => value["exit_code"]
             .as_i64()
             .filter(|c| *c != 0)
             .and_then(|c| i32::try_from(c).ok())
@@ -326,22 +347,12 @@ impl ToolRunner for SessionToolRunner {
     fn has_background_work(&self) -> bool {
         self.jobs.list().iter().any(|j| !j.state.is_terminal())
             || self.blocks_window_handoff()
-            || self.gateway.try_lock().map_or(true, |gw| gw.daemon_list().iter()
-                .any(|d| d.state == harness_types::events::DaemonState::Running))
-            || self
-                .subagent_registry
-                .as_ref()
-                .and_then(|r| r.upgrade())
-                .is_some_and(|r| {
-                    r.cache_keepalive
-                        .subagents
-                        .lock()
-                        .expect("subagents")
-                        .get(&self.session_id)
-                        .copied()
-                        .unwrap_or(0)
-                        > 0
-                })
+            || self.gateway.try_lock().map_or(true, |gw| {
+                gw.daemon_list().iter().any(|d| d.state == harness_types::events::DaemonState::Running)
+            })
+            || self.subagent_registry.as_ref().and_then(|r| r.upgrade()).is_some_and(|r| {
+                r.cache_keepalive.subagents.lock().expect("subagents").get(&self.session_id).copied().unwrap_or(0) > 0
+            })
     }
     fn blocks_window_handoff(&self) -> bool {
         // Session daemons (owned by ToolGateway/Keeper) and detached background subagents
@@ -358,14 +369,8 @@ impl ToolRunner for SessionToolRunner {
     }
     fn on_turn_context(&self, user_input: String, tier: Tier) {
         if self.features.lock().expect("features").soft_gate {
-            self.behavior_gate_forbids_delegation.store(
-                text_forbids_delegation(&user_input),
-                Ordering::Relaxed,
-            );
-            self.behavior_gate_readonly_intent.store(
-                text_is_readonly_intent(&user_input),
-                Ordering::Relaxed,
-            );
+            self.behavior_gate_forbids_delegation.store(text_forbids_delegation(&user_input), Ordering::Relaxed);
+            self.behavior_gate_readonly_intent.store(text_is_readonly_intent(&user_input), Ordering::Relaxed);
         }
         let mut context = self.slump_context.lock().expect("slump context");
         context.user_input = user_input;
@@ -383,10 +388,8 @@ impl ToolRunner for SessionToolRunner {
         *self.behavior_gate_clock.lock().expect("behavior_gate_clock") = clock;
     }
     fn on_behavior_gate_context(&self, context_tokens: u64, subagent_exposed: bool) {
-        self.behavior_gate_context_tokens
-            .store(context_tokens, Ordering::Relaxed);
-        self.behavior_gate_subagent_exposed
-            .store(subagent_exposed, Ordering::Relaxed);
+        self.behavior_gate_context_tokens.store(context_tokens, Ordering::Relaxed);
+        self.behavior_gate_subagent_exposed.store(subagent_exposed, Ordering::Relaxed);
     }
     fn on_behavior_gate_sdk_batch(&self, batch: &(String, String)) {
         if let Some(gate) = self.behavior_gate.lock().expect("behavior_gate").as_ref() {
@@ -396,10 +399,13 @@ impl ToolRunner for SessionToolRunner {
     fn behavior_gate_context_sink(&self) -> Option<Arc<std::sync::atomic::AtomicU64>> {
         Some(Arc::clone(&self.behavior_gate_context_tokens))
     }
-    fn readonly_tool_access(&self) -> Option<bool> { self.readonly_tool_access }
+    fn readonly_tool_access(&self) -> Option<bool> {
+        self.readonly_tool_access
+    }
 
     fn bridge_job_registry(&self) -> Option<harness_tools::JobRegistry> {
-        (self.readonly_tool_access.is_none() && !self.is_subagent && self.api_child.is_none()).then(|| self.jobs.clone())
+        (self.readonly_tool_access.is_none() && !self.is_subagent && self.api_child.is_none())
+            .then(|| self.jobs.clone())
     }
 
     fn hot_deploy_tool_schema(&self) -> Option<Value> {
@@ -412,16 +418,10 @@ impl ToolRunner for SessionToolRunner {
         }))
     }
     fn mcp_tools_schema(&self) -> Vec<Value> {
-        self.mcp_host
-            .as_ref()
-            .map(|h| h.tools_schema_values())
-            .unwrap_or_default()
+        self.mcp_host.as_ref().map(|h| h.tools_schema_values()).unwrap_or_default()
     }
     fn mcp_skills_entries(&self) -> Vec<String> {
-        self.mcp_host
-            .as_ref()
-            .map(|h| h.skills_entries())
-            .unwrap_or_default()
+        self.mcp_host.as_ref().map(|h| h.skills_entries()).unwrap_or_default()
     }
     fn execute_in_turn(
         &self,
@@ -434,7 +434,11 @@ impl ToolRunner for SessionToolRunner {
         self.execute_owned_turn(run, call_id, name, input, cancel, None)
     }
 
-    fn window_boundary(&self, run: &RunId, boundary: harness_runtime::WindowBoundary) -> BoxFuture<Option<harness_runtime::WindowVerdict>> {
+    fn window_boundary(
+        &self,
+        run: &RunId,
+        boundary: harness_runtime::WindowBoundary,
+    ) -> BoxFuture<Option<harness_runtime::WindowVerdict>> {
         match self.window_server.upgrade() {
             Some(server) => server.api_boundary(&self.session_id, run.as_str(), boundary),
             None => Box::pin(async { None }),
@@ -448,13 +452,20 @@ impl ToolRunner for SessionToolRunner {
         }
     }
 
-    fn execute_in_turn_controlled(&self, run: &RunId, call_id: CallId, name: String, input: Value,
-        cancel: CancellationToken, control: Arc<harness_runtime::TurnInputControl>) -> BoxFuture<ToolExecResult> {
+    fn execute_in_turn_controlled(
+        &self,
+        run: &RunId,
+        call_id: CallId,
+        name: String,
+        input: Value,
+        cancel: CancellationToken,
+        control: Arc<harness_runtime::TurnInputControl>,
+    ) -> BoxFuture<ToolExecResult> {
         let Some(server) = self.window_server.upgrade() else {
             return self.execute_owned_turn(run, call_id, name, input, cancel, Some(control));
         };
-        let ordinary = (!crate::agy_mcp::window::tool(&name)).then(||
-            self.execute_owned_turn(run, call_id, name.clone(), input.clone(), cancel.clone(), Some(control)));
+        let ordinary = (!crate::agy_mcp::window::tool(&name))
+            .then(|| self.execute_owned_turn(run, call_id, name.clone(), input.clone(), cancel.clone(), Some(control)));
         server.api_tool(&self.session_id, run.as_str(), name, input, cancel, ordinary)
     }
 
@@ -473,10 +484,15 @@ impl ToolRunner for SessionToolRunner {
             let result = report_safety_block(&input);
             return Box::pin(async move { result });
         }
-        let evidence = self.api_child.as_ref().filter(|child| child.claude.is_some() && name != "report")
+        let evidence = self
+            .api_child
+            .as_ref()
+            .filter(|child| child.claude.is_some() && name != "report")
             .map(|child| (Arc::clone(child), name.clone(), input.clone()));
         let execution = self.execute_checked(call_id, name, input, cancel);
-        let Some(notes) = self.quota_notes.clone() else { return execution; };
+        let Some(notes) = self.quota_notes.clone() else {
+            return execution;
+        };
         let child = self.child_event_session_id.clone().unwrap_or_else(|| self.session_id.clone());
         Box::pin(async move {
             let mut result = execution.await;
@@ -500,8 +516,15 @@ impl SessionToolRunner {
         self.subagent_registry.as_ref()?.upgrade()?.agy_mcp().hot_native_deployer()
     }
 
-    fn execute_owned_turn(&self, run: &RunId, call_id: CallId, name: String, mut input: Value,
-        cancel: CancellationToken, control: Option<Arc<harness_runtime::TurnInputControl>>) -> BoxFuture<ToolExecResult> {
+    fn execute_owned_turn(
+        &self,
+        run: &RunId,
+        call_id: CallId,
+        name: String,
+        mut input: Value,
+        cancel: CancellationToken,
+        control: Option<Arc<harness_runtime::TurnInputControl>>,
+    ) -> BoxFuture<ToolExecResult> {
         use crate::agy_mcp::jobs;
         if matches!(name.as_str(), "report_blocker" | "report_safety_block") {
             return self.execute(call_id, name, input, cancel);
@@ -527,13 +550,23 @@ impl SessionToolRunner {
                 crate::agy_mcp::team::ultra_enabled(&self.store, &self.session_id)
             };
             let result = if allowed {
-                crate::agy_mcp::team::execute_for_actor(&self.store, &self.dispatcher, &self.session_id, run.as_str(), input)
-            } else { jobs::failure("Team tools require an Ultra root or a child with a team card") };
+                crate::agy_mcp::team::execute_for_actor(
+                    &self.store,
+                    &self.dispatcher,
+                    &self.session_id,
+                    run.as_str(),
+                    input,
+                )
+            } else {
+                jobs::failure("Team tools require an Ultra root or a child with a team card")
+            };
             return Box::pin(async move { result });
         }
         if name == "subagent" {
             if self.is_subagent && !self.api_child.as_ref().is_some_and(|child| child.team_lead) {
-                return Box::pin(async { jobs::failure("Only an active Ultra lead can dispatch from a child session") });
+                return Box::pin(async {
+                    jobs::failure("Only an active Ultra lead can dispatch from a child session")
+                });
             }
             let execution = self.execute(call_id, name, input, cancel);
             return Box::pin(SUBAGENT_ORIGIN.scope(run.clone(), execution));
@@ -543,12 +576,15 @@ impl SessionToolRunner {
                 && (is_supported_gateway_tool(&name)
                     || name == "run_code"
                     || name == "report"
-                    || (self.readonly_tool_access.is_none()
-                        && harness_tools::mcp::is_mcp_tool_name(&name)))
-                && (self.readonly_tool_access.is_none() || name == "run_code" || name == "report"
+                    || (self.readonly_tool_access.is_none() && harness_tools::mcp::is_mcp_tool_name(&name)))
+                && (self.readonly_tool_access.is_none()
+                    || name == "run_code"
+                    || name == "report"
                     || harness_types::features::readonly_tool_allowed(name.strip_prefix("h.").unwrap_or(&name), true));
             if !allowed {
-                return Box::pin(async { ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly("subagent tool not allowed") } });
+                return Box::pin(async {
+                    ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly("subagent tool not allowed") }
+                });
             }
             let artifact = (name == "read" && child.claude.is_none()).then(|| self.receipt_job()).flatten();
             let original_call = call_id.clone();
@@ -557,7 +593,12 @@ impl SessionToolRunner {
                 let _active = child.activity.start();
                 let mut result = future.await;
                 if let Some(job) = artifact.filter(|_| !result.is_error) {
-                    if let Some(handle) = crate::agy_mcp::team::evidence_for_actor(&job.store, &job.child, &job.job, original_call.as_str()) {
+                    if let Some(handle) = crate::agy_mcp::team::evidence_for_actor(
+                        &job.store,
+                        &job.child,
+                        &job.job,
+                        original_call.as_str(),
+                    ) {
                         result.output.push('\n');
                         result.output.push_str(&handle);
                     }
@@ -571,7 +612,18 @@ impl SessionToolRunner {
         if name == "job" && self.bridge_job_registry().is_some() {
             // Same as the checked path, but a wait can see this turn's steer.
             let (store, sid, jobs_registry) = (self.store.clone(), self.session_id.clone(), self.jobs.clone());
-            return Box::pin(async move { jobs::control_keyed_in_turn(Some(&store), &sid, &jobs_registry, &input, cancel, control.as_deref(), Some(&call_id)).await });
+            return Box::pin(async move {
+                jobs::control_keyed_in_turn(
+                    Some(&store),
+                    &sid,
+                    &jobs_registry,
+                    &input,
+                    cancel,
+                    control.as_deref(),
+                    Some(&call_id),
+                )
+                .await
+            });
         }
         if !matches!(name.as_str(), "bash" | "run_code") || self.readonly_tool_access.is_some() {
             return self.execute(call_id, name, input, cancel);
@@ -581,8 +633,17 @@ impl SessionToolRunner {
             .with_input_control(control)
             .with_keeper_bash(self.keeper_bash_enabled.load(Ordering::Acquire));
         Box::pin(async move {
-            match jobs::dispatch(runner.clone(), Some(&turn), &call_id, &name, &mut input,
-                cancel.clone(), jobs::auto_background_after()).await {
+            match jobs::dispatch(
+                runner.clone(),
+                Some(&turn),
+                &call_id,
+                &name,
+                &mut input,
+                cancel.clone(),
+                jobs::auto_background_after(),
+            )
+            .await
+            {
                 Some((result, _)) => result,
                 None => runner.execute(call_id, name, input, cancel).await,
             }
@@ -599,14 +660,29 @@ impl SessionToolRunner {
         if matches!(name.as_str(), "run_code" | "bash" | "h.bash")
             && (input.get("foreground_wait_ms").is_some() || input.get("background").is_some_and(|v| v != false))
         {
-            return Box::pin(async { crate::agy_mcp::jobs::failure("Background jobs are unavailable on this execution path") });
+            return Box::pin(async {
+                crate::agy_mcp::jobs::failure("Background jobs are unavailable on this execution path")
+            });
         }
         if name == "job" {
             if self.bridge_job_registry().is_none() {
-                return Box::pin(async { crate::agy_mcp::jobs::failure("Background jobs are unavailable on this execution path") });
+                return Box::pin(async {
+                    crate::agy_mcp::jobs::failure("Background jobs are unavailable on this execution path")
+                });
             }
             let (store, sid, jobs) = (self.store.clone(), self.session_id.clone(), self.jobs.clone());
-            return Box::pin(async move { crate::agy_mcp::jobs::control_keyed_in_turn(Some(&store), &sid, &jobs, &input, cancel, None, Some(&call_id)).await });
+            return Box::pin(async move {
+                crate::agy_mcp::jobs::control_keyed_in_turn(
+                    Some(&store),
+                    &sid,
+                    &jobs,
+                    &input,
+                    cancel,
+                    None,
+                    Some(&call_id),
+                )
+                .await
+            });
         }
         self.execute_observed(call_id, name, input, cancel)
     }
@@ -642,11 +718,7 @@ impl SessionToolRunner {
             let features = features_lock.lock().expect("features").clone();
             let policy = policy_lock.lock().expect("policy").clone();
             let is_mcp = harness_tools::mcp::is_mcp_tool_name(&name);
-            let mcp_info = if is_mcp {
-                mcp_host.as_ref().and_then(|h| h.tool_info(&name))
-            } else {
-                None
-            };
+            let mcp_info = if is_mcp { mcp_host.as_ref().and_then(|h| h.tool_info(&name)) } else { None };
             let effect_class = if is_mcp {
                 if mcp_info.as_ref().and_then(|t| t.read_only_hint) == Some(true)
                     && mcp_info.as_ref().map(|t| t.name.as_str()) != Some("host_real_input")
@@ -663,13 +735,15 @@ impl SessionToolRunner {
             // 工具入参在本回合留档，供“预取已够用”的标识符命中判定。
             // Keep this turn's tool arguments for the coverage identifier check.
             let old_approval = permissions.take_hot_wait(&permission_session, &call_id, &name);
-            if old_approval.is_none() { observations.record_tool_input(&input); }
-            let rationale_opt = input
-                .get("rationale")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+            if old_approval.is_none() {
+                observations.record_tool_input(&input);
+            }
+            let rationale_opt = input.get("rationale").and_then(Value::as_str).map(str::to_owned);
 
-            if self_subagent.is_subagent && name == "subagent" && !self_subagent.api_child.as_ref().is_some_and(|child| child.team_lead) {
+            if self_subagent.is_subagent
+                && name == "subagent"
+                && !self_subagent.api_child.as_ref().is_some_and(|child| child.team_lead)
+            {
                 return ToolExecResult {
                     images: Vec::new(),
                     output: format!("subagent tool '{name}' suppressed"),
@@ -681,19 +755,22 @@ impl SessionToolRunner {
                     slump_signal: None,
                     slump_outcomes: Vec::new(),
                     harness_notes: Vec::new(),
-                hot_files: Vec::new(),
+                    hot_files: Vec::new(),
                 };
             }
             // report 附图先校验并复制进 blob；失败时不出汇报行，错误交还模型重试。
             // Validate and copy report images first; on failure no report row is shown and the model gets the error.
             let report_images: Vec<Value> = if name == "report" {
                 let published = harness_tools::report_images::parse_report_image_paths(input.get("images"))
-                    .and_then(|paths| harness_tools::report_images::load_report_images(&report_workspace, &report_store, &paths))
+                    .and_then(|paths| {
+                        harness_tools::report_images::load_report_images(&report_workspace, &report_store, &paths)
+                    })
                     .and_then(|images| tool_images::publish_report_images(&report_store, &tool_event_session, &images));
                 match published {
                     Ok(previews) => previews,
                     Err(error) => {
-                        let msg = format!("{error}\nThe report was not shown. Fix or drop images and call report again.");
+                        let msg =
+                            format!("{error}\nThe report was not shown. Fix or drop images and call report again.");
                         return ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly(msg.as_str()) };
                     }
                 }
@@ -726,12 +803,7 @@ impl SessionToolRunner {
             }
 
             if name == "report" {
-                let text = input
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_owned();
+                let text = input.get("text").and_then(Value::as_str).unwrap_or("").trim().to_owned();
                 append_observed_event(
                     &dispatcher,
                     &tool_event_session,
@@ -760,7 +832,7 @@ impl SessionToolRunner {
                     slump_signal: None,
                     slump_outcomes: Vec::new(),
                     harness_notes: Vec::new(),
-                hot_files: Vec::new(),
+                    hot_files: Vec::new(),
                 };
             }
 
@@ -768,19 +840,18 @@ impl SessionToolRunner {
                 if features.soft_gate && input.get("action").is_none() {
                     self_subagent.behavior_gate_record_subagent_adoption();
                 }
-                return Box::pin(self_subagent.dispatch_subagent(call_id, input, cancel, SUBAGENT_ORIGIN.try_with(Clone::clone).ok())).await;
+                return Box::pin(self_subagent.dispatch_subagent(
+                    call_id,
+                    input,
+                    cancel,
+                    SUBAGENT_ORIGIN.try_with(Clone::clone).ok(),
+                ))
+                .await;
             }
 
             if matches!(name.as_str(), "session_logs" | "h.session_logs") {
                 let bg_hint = if features.soft_gate {
-                    match self_subagent.behavior_gate_precheck(
-                        &features,
-                        &call_id,
-                        &name,
-                        &input,
-                        effect_class,
-                        true,
-                    ) {
+                    match self_subagent.behavior_gate_precheck(&features, &call_id, &name, &input, effect_class, true) {
                         Ok(hint) => hint,
                         Err(soft_reject) => return soft_reject,
                     }
@@ -788,8 +859,7 @@ impl SessionToolRunner {
                     None
                 };
                 let out_val = run_code_host::session_logs_result(&self_subagent.store, &session_id, &input);
-                let out_str = serde_json::to_string_pretty(&out_val)
-                    .unwrap_or_else(|_| "{}".to_owned());
+                let out_str = serde_json::to_string_pretty(&out_val).unwrap_or_else(|_| "{}".to_owned());
                 let display = tool_display::build_tool_display(&name, &out_val);
                 append_observed_event(
                     &dispatcher,
@@ -809,13 +879,7 @@ impl SessionToolRunner {
                     auth::now_ms(),
                 );
                 let model_output = if features.soft_gate {
-                    self_subagent.behavior_gate_postprocess_classic(
-                        &features,
-                        0,
-                        bg_hint.as_ref(),
-                        None,
-                        out_str,
-                    )
+                    self_subagent.behavior_gate_postprocess_classic(&features, 0, bg_hint.as_ref(), None, out_str)
                 } else {
                     out_str
                 };
@@ -830,14 +894,13 @@ impl SessionToolRunner {
                     slump_signal: None,
                     slump_outcomes: Vec::new(),
                     harness_notes: Vec::new(),
-                hot_files: Vec::new(),
+                    hot_files: Vec::new(),
                 };
             }
 
             // 2. W12 常驻 Node run_code 执行器（独立 vm.createContext + h.* 回调网关与权限门禁）
             if name == "run_code" {
-                let Some(code) = input.get("code").and_then(Value::as_str).map(str::to_owned)
-                else {
+                let Some(code) = input.get("code").and_then(Value::as_str).map(str::to_owned) else {
                     let msg = "INVALID_ARGUMENT: run_code requires a 'code' string".to_owned();
                     let display = tool_display::build_tool_error_display(&name, &msg);
                     append_observed_event(
@@ -867,18 +930,11 @@ impl SessionToolRunner {
                         slump_signal: None,
                         slump_outcomes: Vec::new(),
                         harness_notes: Vec::new(),
-                    hot_files: Vec::new(),
+                        hot_files: Vec::new(),
                     };
                 };
                 let run_code_macro_hint = if features.soft_gate {
-                    match self_subagent.behavior_gate_precheck(
-                        &features,
-                        &call_id,
-                        &name,
-                        &input,
-                        effect_class,
-                        true,
-                    ) {
+                    match self_subagent.behavior_gate_precheck(&features, &call_id, &name, &input, effect_class, true) {
                         Ok(hint) => hint,
                         Err(soft_reject) => return soft_reject,
                     }
@@ -886,24 +942,37 @@ impl SessionToolRunner {
                     None
                 };
                 let readonly_tool_access = self_subagent.readonly_tool_access;
-                let squash_transaction = readonly_tool_access.is_none()
-                    && input["squash_transaction"].as_bool().unwrap_or(false);
+                let squash_transaction =
+                    readonly_tool_access.is_none() && input["squash_transaction"].as_bool().unwrap_or(false);
                 let timeout_ms = input.get("timeout_ms").and_then(Value::as_u64);
                 let output_cap = run_code_host::output_cap(&input);
 
                 if let Some(job) = running_job.as_ref() {
                     if let Some(keeper) = self_subagent.jobs.keeper_for_run_code(&job.id) {
-                        return self_subagent.start_keeper_run_code(
-                            keeper, job, call_id, code, timeout_ms, cancel,
-                            features, policy, output_cap, squash_transaction, run_code_macro_hint,
-                        ).await;
+                        return self_subagent
+                            .start_keeper_run_code(
+                                keeper,
+                                job,
+                                call_id,
+                                code,
+                                timeout_ms,
+                                cancel,
+                                features,
+                                policy,
+                                output_cap,
+                                squash_transaction,
+                                run_code_macro_hint,
+                            )
+                            .await;
                     }
                 }
                 // Only the resident Node runner shares the session's active batch.
                 // Both waits consume one budget; never take the write slot first.
                 let owner = lane_owner(running_job.as_ref(), &call_id);
                 let queue = running_job.as_ref().map(|job| job.queue.clone()).unwrap_or_default();
-                let budget = timeout_ms.filter(|ms| *ms > 0).map(Duration::from_millis)
+                let budget = timeout_ms
+                    .filter(|ms| *ms > 0)
+                    .map(Duration::from_millis)
                     .unwrap_or_else(|| RunCodeConfig::default().default_timeout);
                 let acquire = async {
                     let script = self_subagent.script_lane.lock(&owner, Some(&queue)).await;
@@ -917,12 +986,20 @@ impl SessionToolRunner {
                 };
                 let Some((_script, slot)) = guards else {
                     let blocker = queue.blocker().unwrap_or_else(|| "unknown owner".to_owned());
-                    let output = format!("TIMEOUT: run_code waiting for script lane or execution slot; blocked by {blocker}");
+                    let output =
+                        format!("TIMEOUT: run_code waiting for script lane or execution slot; blocked by {blocker}");
                     if let Some(job) = &running_job {
                         *job.exec_status.lock().unwrap() = Some((harness_tools::ExecStatus::TimedOut, None));
                     }
-                    append_observed_event(&dispatcher, &tool_event_session, "tool.state", None,
-                        json!({"call_id":call_id,"name":name,"state":"failed","error":output}), None, auth::now_ms());
+                    append_observed_event(
+                        &dispatcher,
+                        &tool_event_session,
+                        "tool.state",
+                        None,
+                        json!({"call_id":call_id,"name":name,"state":"failed","error":output}),
+                        None,
+                        auth::now_ms(),
+                    );
                     return ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly(output) };
                 };
                 let mut slot = Some(slot);
@@ -932,14 +1009,27 @@ impl SessionToolRunner {
                         // Keep the foreground slot until promotion or completion. This
                         // VM has its own batch and never needs the resident script lane.
                         drop(_script);
-                        return self_subagent.start_keeper_run_code(
-                            keeper, job, call_id, code, timeout_ms, cancel,
-                            features, policy, output_cap, squash_transaction, run_code_macro_hint,
-                        ).await;
+                        return self_subagent
+                            .start_keeper_run_code(
+                                keeper,
+                                job,
+                                call_id,
+                                code,
+                                timeout_ms,
+                                cancel,
+                                features,
+                                policy,
+                                output_cap,
+                                squash_transaction,
+                                run_code_macro_hint,
+                            )
+                            .await;
                     }
                 }
                 let tool_cancel = match &running_job {
-                    Some(job) => CancelToken::new().with_job_output(job.progress.clone(), None).with_job_execution(job.execution.clone()),
+                    Some(job) => CancelToken::new()
+                        .with_job_output(job.progress.clone(), None)
+                        .with_job_execution(job.execution.clone()),
                     None => CancelToken::new(),
                 };
                 if cancel.is_cancelled() {
@@ -1000,20 +1090,16 @@ impl SessionToolRunner {
                         observations: observations_clone,
                         h_summary: run_code_host::HSummaryTracker::with_team_job(receipt_job),
                     };
-                    let exec_res = runner.exec(
-                        &call_id_str,
-                        &code,
-                        timeout_ms,
-                        Some(worker_cancel),
-                        &mut host,
-                    );
+                    let exec_res = runner.exec(&call_id_str, &code, timeout_ms, Some(worker_cancel), &mut host);
                     if let Some(terminal) = terminal {
                         let timed_out = match &exec_res {
                             Ok(outcome) => outcome.error.as_ref().is_some_and(|err| err.code == "TIMEOUT"),
                             Err(ToolsError::RunCode { code, .. }) => code == "TIMEOUT",
                             _ => false,
                         };
-                        if timed_out { *terminal.lock().unwrap() = Some((harness_tools::ExecStatus::TimedOut, None)); }
+                        if timed_out {
+                            *terminal.lock().unwrap() = Some((harness_tools::ExecStatus::TimedOut, None));
+                        }
                     }
                     let batch_res = {
                         let mut gw = gateway_clone.lock().expect("gateway");
@@ -1057,11 +1143,15 @@ impl SessionToolRunner {
                         worker.await
                     }
                 };
-                let joined_res = joined
-                    .unwrap_or_else(|e| Err(ToolsError::Io(std::io::Error::other(e.to_string()))));
+                let joined_res = joined.unwrap_or_else(|e| Err(ToolsError::Io(std::io::Error::other(e.to_string()))));
 
                 return self_subagent.finish_run_code_tool(
-                    call_id, output_cap, squash_transaction, features, run_code_macro_hint, joined_res,
+                    call_id,
+                    output_cap,
+                    squash_transaction,
+                    features,
+                    run_code_macro_hint,
+                    joined_res,
                 );
             }
 
@@ -1112,7 +1202,7 @@ impl SessionToolRunner {
                     slump_signal: None,
                     slump_outcomes: Vec::new(),
                     harness_notes: Vec::new(),
-                hot_files: Vec::new(),
+                    hot_files: Vec::new(),
                 };
             }
 
@@ -1120,9 +1210,7 @@ impl SessionToolRunner {
                 return browser::execute(&self_subagent, &call_id, &name, input, cancel).await;
             }
 
-            if matches!(name.as_str(), "patch_proof" | "h.patch_proof")
-                && !features.proof_carrying_patch
-            {
+            if matches!(name.as_str(), "patch_proof" | "h.patch_proof") && !features.proof_carrying_patch {
                 let msg = "CAPABILITY_UNSUPPORTED: tool 'patch_proof' is disabled (HarnessFeatures::proof_carrying_patch = false)".to_owned();
                 let display = tool_display::build_tool_error_display(&name, &msg);
                 append_observed_event(
@@ -1152,13 +1240,11 @@ impl SessionToolRunner {
                     slump_signal: None,
                     slump_outcomes: Vec::new(),
                     harness_notes: Vec::new(),
-                hot_files: Vec::new(),
+                    hot_files: Vec::new(),
                 };
             }
 
-            if matches!(name.as_str(), "verify_targets" | "h.verify_targets")
-                && !features.targeted_verify
-            {
+            if matches!(name.as_str(), "verify_targets" | "h.verify_targets") && !features.targeted_verify {
                 let msg = "CAPABILITY_UNSUPPORTED: tool 'verify_targets' is disabled (HarnessFeatures::targeted_verify = false)".to_owned();
                 let display = tool_display::build_tool_error_display(&name, &msg);
                 append_observed_event(
@@ -1188,21 +1274,21 @@ impl SessionToolRunner {
                     slump_signal: None,
                     slump_outcomes: Vec::new(),
                     harness_notes: Vec::new(),
-                hot_files: Vec::new(),
+                    hot_files: Vec::new(),
                 };
             }
 
             // 3. 写入/执行工具经权限门禁审批（除非 auto_approve 或已授 always 规则）
             // 3. Mutating/exec tools go through permission gate unless auto_approve or always-rule exists.
             let approval_res = permissions::approval_resources_in_workspace(&input, Some(&workspace_root));
-            if old_approval.is_some() || (is_mutating_tool(&name)
-                && policy != "auto_approve"
-                && !(policy == "auto_edits" && is_file_write_tool(&name))
-                && !permissions.always_allows(&permission_session, &[&name], &approval_res))
+            if old_approval.is_some()
+                || (is_mutating_tool(&name)
+                    && policy != "auto_approve"
+                    && !(policy == "auto_edits" && is_file_write_tool(&name))
+                    && !permissions.always_allows(&permission_session, &[&name], &approval_res))
             {
                 if old_approval.is_none() && policy == "deny_unapproved" {
-                    let msg =
-                        format!("PERMISSION_DENIED: policy '{policy}' forbids unapproved '{name}'");
+                    let msg = format!("PERMISSION_DENIED: policy '{policy}' forbids unapproved '{name}'");
                     let display = tool_display::build_tool_error_display(&name, &msg);
                     append_observed_event(
                         &dispatcher,
@@ -1231,18 +1317,20 @@ impl SessionToolRunner {
                         slump_signal: None,
                         slump_outcomes: Vec::new(),
                         harness_notes: Vec::new(),
-                    hot_files: Vec::new(),
+                        hot_files: Vec::new(),
                     };
                 }
 
                 let resources = approval_res;
-                let Ok((perm_id, rx, deadline)) = old_approval.map(Ok).unwrap_or_else(|| permissions.request_permission_details(
-                    &permission_session,
-                    call_id.as_str(),
-                    &name,
-                    resources,
-                    tool_permission_preview(&workspace_root, &name, &input),
-                )) else {
+                let Ok((perm_id, rx, deadline)) = old_approval.map(Ok).unwrap_or_else(|| {
+                    permissions.request_permission_details(
+                        &permission_session,
+                        call_id.as_str(),
+                        &name,
+                        resources,
+                        tool_permission_preview(&workspace_root, &name, &input),
+                    )
+                }) else {
                     return ToolExecResult {
                         images: Vec::new(),
                         output: "PERMISSION_DENIED: failed to open permission request".to_owned(),
@@ -1254,7 +1342,7 @@ impl SessionToolRunner {
                         slump_signal: None,
                         slump_outcomes: Vec::new(),
                         harness_notes: Vec::new(),
-                    hot_files: Vec::new(),
+                        hot_files: Vec::new(),
                     };
                 };
 
@@ -1272,7 +1360,7 @@ impl SessionToolRunner {
                             slump_signal: None,
                             slump_outcomes: Vec::new(),
                             harness_notes: Vec::new(),
-                        hot_files: Vec::new(),
+                            hot_files: Vec::new(),
                         };
                     }
                 };
@@ -1307,38 +1395,23 @@ impl SessionToolRunner {
                         slump_signal: None,
                         slump_outcomes: Vec::new(),
                         harness_notes: Vec::new(),
-                    hot_files: Vec::new(),
+                        hot_files: Vec::new(),
                     };
                 }
             }
 
             // 3.5 D4 BehaviorGate（严格位于权限/路径校验及参数/rationale 校验之后、真实执行之前）
             let classic_bg_hint = if features.soft_gate {
-                let path_safe = if matches!(
-                    canonical_permission_action(&name),
-                    "read" | "write" | "edit" | "grep" | "glob"
-                ) {
-                    input
-                        .get("path")
-                        .and_then(Value::as_str)
-                        .is_none_or(|p| {
-                            harness_tools::files::resolve_workspace_path(
-                                &self_subagent.workspace_root,
-                                p,
-                            )
-                            .is_ok()
+                let path_safe =
+                    if matches!(canonical_permission_action(&name), "read" | "write" | "edit" | "grep" | "glob") {
+                        input.get("path").and_then(Value::as_str).is_none_or(|p| {
+                            harness_tools::files::resolve_workspace_path(&self_subagent.workspace_root, p).is_ok()
                         })
-                } else {
-                    true
-                };
-                match self_subagent.behavior_gate_precheck(
-                    &features,
-                    &call_id,
-                    &name,
-                    &input,
-                    effect_class,
-                    path_safe,
-                ) {
+                    } else {
+                        true
+                    };
+                match self_subagent.behavior_gate_precheck(&features, &call_id, &name, &input, effect_class, path_safe)
+                {
                     Ok(hint) => hint,
                     Err(soft_reject) => return soft_reject,
                 }
@@ -1351,7 +1424,9 @@ impl SessionToolRunner {
             let exec_name = name.clone();
             let exec_input = input.clone();
             let tool_cancel = match &running_job {
-                Some(job) => CancelToken::new().with_job_output(job.progress.clone(), Some(job.id.clone())).with_job_execution(job.execution.clone()),
+                Some(job) => CancelToken::new()
+                    .with_job_output(job.progress.clone(), Some(job.id.clone()))
+                    .with_job_execution(job.execution.clone()),
                 None => CancelToken::new(),
             };
             if cancel.is_cancelled() {
@@ -1367,16 +1442,24 @@ impl SessionToolRunner {
                     _ = cancel.cancelled() => return cancelled_queued_tool(&dispatcher, &tool_event_session, &call_id, &name),
                     guard = self_subagent.background_shell.clone().lock_owned() => guard,
                 })
-            } else { None };
-            let mut slot = if detached { None } else if is_file_write_tool(&name) || matches!(name.as_str(), "bash" | "h.bash") {
+            } else {
+                None
+            };
+            let mut slot = if detached {
+                None
+            } else if is_file_write_tool(&name) || matches!(name.as_str(), "bash" | "h.bash") {
                 let owner = lane_owner(running_job.as_ref(), &call_id);
                 tokio::select! { biased;
                     _ = cancel.cancelled() => return cancelled_queued_tool(&dispatcher, &tool_event_session, &call_id, &name),
                     slot = self_subagent.execution_slot.lock(&owner, None) => Some(slot),
                 }
-            } else { None };
+            } else {
+                None
+            };
             let _foreground = running_job.as_ref().and_then(|job| slot.take().map(|s| job.execution.hold_slot(s)));
-            if cancel.is_cancelled() { tool_cancel.cancel(); }
+            if cancel.is_cancelled() {
+                tool_cancel.cancel();
+            }
             let terminal = running_job.as_ref().map(|job| job.exec_status.clone());
             let receipt_job = self_subagent.receipt_job();
             let mut worker = tokio::task::spawn_blocking(move || {
@@ -1387,7 +1470,9 @@ impl SessionToolRunner {
                         (gw.workspace_root().to_owned(), gw.prepare_bash_call(exec_input.clone(), Some(worker_cancel))?)
                     };
                     let mut result = team_receipts::bash(receipt_job.as_ref(), &root, &exec_input, execute)?;
-                    if let Some(terminal) = terminal { *terminal.lock().unwrap() = Some((result.status, result.exit_code)); }
+                    if let Some(terminal) = terminal {
+                        *terminal.lock().unwrap() = Some((result.status, result.exit_code));
+                    }
                     gateway.lock().expect("gateway").finish_bash(&mut result);
                     return Ok((serde_json::to_value(result)?, (0usize, 0usize), None, Vec::new(), Vec::new()));
                 }
@@ -1403,8 +1488,12 @@ impl SessionToolRunner {
                     })?;
                     return Ok((value, (0, 0), None, Vec::new(), Vec::new()));
                 }
-                if matches!(canonical_permission_action(&exec_name), "grep" | "glob" | "daemon_start" | "daemon_stop" | "daemon_logs") {
-                    let execute = gateway.lock().expect("gateway").independent_call(&exec_name, exec_input, Some(worker_cancel));
+                if matches!(
+                    canonical_permission_action(&exec_name),
+                    "grep" | "glob" | "daemon_start" | "daemon_stop" | "daemon_logs"
+                ) {
+                    let execute =
+                        gateway.lock().expect("gateway").independent_call(&exec_name, exec_input, Some(worker_cancel));
                     return Ok((execute()?, (0, 0), None, Vec::new(), Vec::new()));
                 }
                 let is_write = is_file_write_tool(&exec_name);
@@ -1412,39 +1501,38 @@ impl SessionToolRunner {
                 gw.set_features(worker_features);
                 if is_write {
                     gw.standalone(|gw| {
-                    gw.begin_batch(BatchOptions::with_two_tier())?;
-                    match gw.call_tool(&exec_name, exec_input) {
-                        Ok(val) => {
-                            let report = gw.commit_batch()?;
-                            if let Some(job) = &receipt_job {
-                                if report.changes.iter().any(|c| !c.is_unchanged()) { job.record_write()?; }
-                            }
-                            let mut hot_files = Vec::new();
-                            for change in &report.changes {
-                                if !change.is_unchanged() {
-                                    run_code_host::upsert_hot_file_in_batch(
-                                        &mut hot_files,
-                                        &change.path,
-                                        &change.after_rev_short,
-                                    );
+                        gw.begin_batch(BatchOptions::with_two_tier())?;
+                        match gw.call_tool(&exec_name, exec_input) {
+                            Ok(val) => {
+                                let report = gw.commit_batch()?;
+                                if let Some(job) = &receipt_job {
+                                    if report.changes.iter().any(|c| !c.is_unchanged()) {
+                                        job.record_write()?;
+                                    }
                                 }
+                                let mut hot_files = Vec::new();
+                                for change in &report.changes {
+                                    if !change.is_unchanged() {
+                                        run_code_host::upsert_hot_file_in_batch(
+                                            &mut hot_files,
+                                            &change.path,
+                                            &change.after_rev_short,
+                                        );
+                                    }
+                                }
+                                Ok((
+                                    val,
+                                    (report.changes.len(), report.changes.iter().filter(|c| !c.is_unchanged()).count()),
+                                    report.preflight,
+                                    Vec::new(),
+                                    hot_files,
+                                ))
                             }
-                            Ok((
-                                val,
-                                (
-                                    report.changes.len(),
-                                    report.changes.iter().filter(|c| !c.is_unchanged()).count(),
-                                ),
-                                report.preflight,
-                                Vec::new(),
-                                hot_files,
-                            ))
+                            Err(e) => {
+                                let _ = gw.rollback_batch();
+                                Err(e)
+                            }
                         }
-                        Err(e) => {
-                            let _ = gw.rollback_batch();
-                            Err(e)
-                        }
-                    }
                     })
                 } else {
                     let (val, images) = gw.call_tool_with_images(&exec_name, exec_input, Some(worker_cancel))?;
@@ -1465,24 +1553,13 @@ impl SessionToolRunner {
                     worker.await
                 }
             };
-            let exec_res = joined.unwrap_or_else(|e| {
-                Err(ToolsError::Io(std::io::Error::other(
-                    e.to_string(),
-                )))
-            });
+            let exec_res = joined.unwrap_or_else(|e| Err(ToolsError::Io(std::io::Error::other(e.to_string()))));
 
             match exec_res {
                 Ok((val, (applied_changes, effective_changes), preflight, images, batch_hot_files)) => {
-                    let hot_files = if self_subagent.is_subagent {
-                        Vec::new()
-                    } else {
-                        batch_hot_files
-                    };
+                    let hot_files = if self_subagent.is_subagent { Vec::new() } else { batch_hot_files };
                     observations.record_read_tool_call(&name, &input);
-                    if matches!(
-                        name.as_str(),
-                        "read" | "h.read" | "write" | "h.write" | "edit" | "h.edit"
-                    ) {
+                    if matches!(name.as_str(), "read" | "h.read" | "write" | "h.write" | "edit" | "h.edit") {
                         if let Some(p) = input.get("path").and_then(Value::as_str) {
                             self_subagent.record_touched_file(p);
                         }
@@ -1503,7 +1580,7 @@ impl SessionToolRunner {
                                 "call_id": call_id.as_str(),
                                 "workspace_id": workspace_id,
                                 "tier1_syntax_passed": pf.tier1_status == PreflightStatus::Passed,
-"tier1_syntax_failed": pf.tier1_status == PreflightStatus::Failed,
+                            "tier1_syntax_failed": pf.tier1_status == PreflightStatus::Failed,
                                 "tier2_compile_status": t2,
                                 "diagnostics_summary": pf.diagnostics.first().map(|d| d.message.clone()),
                                 "duration_ms": pf.elapsed_ms,
@@ -1538,21 +1615,28 @@ impl SessionToolRunner {
                     let slump_signal = gateway_slump_signal(&name, Ok(&val));
                     // The raw value/string above feeds display and audit. New model text is
                     // stored in the tool message as sent, so replay never reprojects history.
-                    if let Some(job) = &running_job { *job.full_output.lock().unwrap() = Some(out_str.clone()); }
+                    if let Some(job) = &running_job {
+                        *job.full_output.lock().unwrap() = Some(out_str.clone());
+                    }
                     let projected_val = harness_tools::classic_read_preview(&name, &input, &val)
                         .map(std::borrow::Cow::Owned)
-                        .unwrap_or_else(|| harness_tools::project_tool_result_with_context(
-                            &name, &val, &features, Some(&self_subagent.workspace_root),
-                        ));
+                        .unwrap_or_else(|| {
+                            harness_tools::project_tool_result_with_context(
+                                &name,
+                                &val,
+                                &features,
+                                Some(&self_subagent.workspace_root),
+                            )
+                        });
                     let output = match projected_val {
                         std::borrow::Cow::Borrowed(_) => out_str,
-                        std::borrow::Cow::Owned(projected) => {
-                            serde_json::to_string(&projected).unwrap_or(out_str)
-                        }
+                        std::borrow::Cow::Owned(projected) => serde_json::to_string(&projected).unwrap_or(out_str),
                     };
                     let output = if matches!(name.as_str(), "bash" | "h.bash") {
                         harness_tools::output_limit::bash_model_output(&output)
-                    } else { output };
+                    } else {
+                        output
+                    };
                     let output = if features.soft_gate {
                         self_subagent.behavior_gate_postprocess_classic(
                             &features,
@@ -1572,8 +1656,7 @@ impl SessionToolRunner {
                         squash_requested: false,
                         tracked_op_succeeded: is_mutating_tool(&name)
                             && slump_signal.is_none()
-                            && (!matches!(name.as_str(), "bash" | "h.bash")
-                                || val["status"] == "succeeded"),
+                            && (!matches!(name.as_str(), "bash" | "h.bash") || val["status"] == "succeeded"),
                         preflight_status: pf_status,
                         slump_signal,
                         slump_outcomes: Vec::new(),
@@ -1582,10 +1665,7 @@ impl SessionToolRunner {
                     }
                 }
                 Err(err) => {
-                    let code_prefix = err
-                        .rejection_code()
-                        .map(|c| format!("{}: ", c.code_name()))
-                        .unwrap_or_default();
+                    let code_prefix = err.rejection_code().map(|c| format!("{}: ", c.code_name())).unwrap_or_default();
                     let msg = if matches!(err, ToolsError::Store(_)) {
                         eprintln!("tool storage diagnostic: {err:?}");
                         // 文案按原因区分（磁盘不足不再让模型重试）/ The text names a full disk instead of asking for a retry.
@@ -1615,10 +1695,7 @@ impl SessionToolRunner {
                         auth::now_ms(),
                     );
                     if features.soft_gate
-                        && !matches!(
-                            err,
-                            ToolsError::PermissionDenied(_) | ToolsError::PathEscape { .. }
-                        )
+                        && !matches!(err, ToolsError::PermissionDenied(_) | ToolsError::PathEscape { .. })
                     {
                         self_subagent.behavior_gate_record_no_write();
                     }
@@ -1630,12 +1707,10 @@ impl SessionToolRunner {
                         squash_requested: false,
                         tracked_op_succeeded: false,
                         preflight_status: None,
-                        slump_signal: err
-                            .rejection_code()
-                            .and_then(harness_runtime::SlumpSignal::from_rejection_code),
+                        slump_signal: err.rejection_code().and_then(harness_runtime::SlumpSignal::from_rejection_code),
                         slump_outcomes: Vec::new(),
                         harness_notes: Vec::new(),
-                    hot_files: Vec::new(),
+                        hot_files: Vec::new(),
                     }
                 }
             }
@@ -1681,7 +1756,7 @@ async fn execute_mcp_tool(
             slump_signal: None,
             slump_outcomes: Vec::new(),
             harness_notes: Vec::new(),
-        hot_files: Vec::new(),
+            hot_files: Vec::new(),
         }
     };
 
@@ -1702,22 +1777,16 @@ async fn execute_mcp_tool(
     };
 
     let always_confirm = remote_tool == "host_real_input";
-    let read_only = !always_confirm
-        && info.and_then(|t| t.read_only_hint) == Some(true);
+    let read_only = !always_confirm && info.and_then(|t| t.read_only_hint) == Some(true);
 
     // 与内置工具同一口径：API 子代理的审批挂在父会话上，用户才看得到，“始终允许”也才生效 / Same as built-in tools: an API child's approval belongs to the parent session the user is watching.
     let permission_session = runner.api_parent_id.as_ref().unwrap_or(&runner.session_id);
     if !read_only {
         let need_prompt = always_confirm
-            || (policy != "auto_approve"
-                && !runner
-                    .permissions
-                    .has_always_rule(permission_session, qualified_name));
+            || (policy != "auto_approve" && !runner.permissions.has_always_rule(permission_session, qualified_name));
         if need_prompt {
             if policy == "deny_unapproved" {
-                return fail(format!(
-                    "PERMISSION_DENIED: policy '{policy}' forbids unapproved '{qualified_name}'"
-                ));
+                return fail(format!("PERMISSION_DENIED: policy '{policy}' forbids unapproved '{qualified_name}'"));
             }
             let Ok((perm_id, rx, deadline)) = runner.permissions.request_permission_details(
                 permission_session,
@@ -1740,14 +1809,7 @@ async fn execute_mcp_tool(
 
     let features = runner.features.lock().expect("features").clone();
     let mcp_bg_hint = if features.soft_gate {
-        match runner.behavior_gate_precheck(
-            &features,
-            call_id,
-            qualified_name,
-            &input,
-            effect_class,
-            true,
-        ) {
+        match runner.behavior_gate_precheck(&features, call_id, qualified_name, &input, effect_class, true) {
             Ok(hint) => hint,
             Err(soft_reject) => return soft_reject,
         }
@@ -1757,13 +1819,7 @@ async fn execute_mcp_tool(
 
     let mcp_cancel = CancelToken::new();
     let mcp_cancel_trigger = mcp_cancel.clone();
-    let call_fut = host.call_tool(
-        server_name,
-        remote_tool,
-        input,
-        Some(&runner.store),
-        mcp_cancel,
-    );
+    let call_fut = host.call_tool(server_name, remote_tool, input, Some(&runner.store), mcp_cancel);
     let call_res = tokio::select! {
         _ = cancel.cancelled() => {
             mcp_cancel_trigger.cancel();
@@ -1791,13 +1847,7 @@ async fn execute_mcp_tool(
                 auth::now_ms(),
             );
             let model_output = if features.soft_gate {
-                runner.behavior_gate_postprocess_classic(
-                    &features,
-                    0,
-                    mcp_bg_hint.as_ref(),
-                    None,
-                    out.output,
-                )
+                runner.behavior_gate_postprocess_classic(&features, 0, mcp_bg_hint.as_ref(), None, out.output)
             } else {
                 out.output
             };
@@ -1812,7 +1862,7 @@ async fn execute_mcp_tool(
                 slump_signal: None,
                 slump_outcomes: Vec::new(),
                 harness_notes: Vec::new(),
-            hot_files: Vec::new(),
+                hot_files: Vec::new(),
             }
         }
         Err(err) => fail(err),
@@ -1841,7 +1891,10 @@ fn report_blocker(input: &Value) -> ToolExecResult {
     let Some(summary) = input["summary"].as_str().map(str::trim).filter(|text| !text.is_empty()) else {
         return invalid("report_blocker requires a non-empty summary");
     };
-    if input.get("kind").is_some_and(|kind| !matches!(kind.as_str(), Some("missing_input" | "broken_tool" | "environment" | "other"))) {
+    if input
+        .get("kind")
+        .is_some_and(|kind| !matches!(kind.as_str(), Some("missing_input" | "broken_tool" | "environment" | "other")))
+    {
         return invalid("kind must be missing_input, broken_tool, environment, or other");
     }
     if input.as_object().is_some_and(|fields| fields.keys().any(|key| key != "summary" && key != "kind")) {
@@ -1853,8 +1906,12 @@ fn report_blocker(input: &Value) -> ToolExecResult {
 #[cfg(test)]
 #[test]
 fn report_blocker_validates_summary_and_kind() {
-    for input in [json!({}), json!({"summary": 42}), json!({"summary": "  "}),
-        json!({"summary": "Blocked", "kind": "unexpected"})] {
+    for input in [
+        json!({}),
+        json!({"summary": 42}),
+        json!({"summary": "  "}),
+        json!({"summary": "Blocked", "kind": "unexpected"}),
+    ] {
         let result = report_blocker(&input);
         assert!(result.is_error && result.output.starts_with("INVALID_ARGUMENT:"));
         assert!(result.reported_blocker().is_none());
@@ -1879,7 +1936,10 @@ fn report_safety_block_validates_reason() {
     assert!(!result.is_error);
     assert_eq!(result.output, "ok");
     let (source, text, reason) = result.reported_stop().unwrap();
-    assert_eq!((source, text.as_str(), reason.as_str()), ("report_safety_block", "Credential theft", "safety_block: Credential theft"));
+    assert_eq!(
+        (source, text.as_str(), reason.as_str()),
+        ("report_safety_block", "Credential theft", "safety_block: Credential theft")
+    );
     assert!(result.reported_blocker().is_none());
 }
 
@@ -1905,25 +1965,32 @@ fn edit_new_text_chars(input: &Value) -> usize {
         .get("edits")
         .and_then(Value::as_array)
         .map(|arr| {
-            arr.iter()
-                .filter_map(|e| e.get("new_text").and_then(Value::as_str))
-                .map(|s| s.chars().count())
-                .sum()
+            arr.iter().filter_map(|e| e.get("new_text").and_then(Value::as_str)).map(|s| s.chars().count()).sum()
         })
         .unwrap_or(0)
 }
 
-pub(super) type RunCodeWorkerResult = std::result::Result<(
-    std::result::Result<harness_tools::run_code::RunCodeExecOutcome, ToolsError>,
-    BatchReport, bool, Vec<Option<harness_runtime::SlumpSignal>>,
-    Vec<harness_types::ToolImage>, run_code_host::HSummaryTracker,
-    Vec<harness_context::HotFileEntry>,
-), ToolsError>;
+pub(super) type RunCodeWorkerResult = std::result::Result<
+    (
+        std::result::Result<harness_tools::run_code::RunCodeExecOutcome, ToolsError>,
+        BatchReport,
+        bool,
+        Vec<Option<harness_runtime::SlumpSignal>>,
+        Vec<harness_types::ToolImage>,
+        run_code_host::HSummaryTracker,
+        Vec<harness_context::HotFileEntry>,
+    ),
+    ToolsError,
+>;
 
 impl SessionToolRunner {
     pub(super) fn finish_run_code_tool(
-        &self, call_id: CallId, output_cap: usize, squash_transaction: bool,
-        features: HarnessFeatures, run_code_macro_hint: Option<harness_runtime::SoftGateHint>,
+        &self,
+        call_id: CallId,
+        output_cap: usize,
+        squash_transaction: bool,
+        features: HarnessFeatures,
+        run_code_macro_hint: Option<harness_runtime::SoftGateHint>,
         joined_res: RunCodeWorkerResult,
     ) -> ToolExecResult {
         let self_subagent = self;
@@ -1936,15 +2003,8 @@ impl SessionToolRunner {
             Ok((exec_res, report, tracked_op_succeeded, slump_outcomes, images, mut h_summary, batch_hot_files)) => {
                 h_summary.record_batch(&report);
                 let applied_file_changes = report.changes.len() + h_summary.child_changes;
-                let hot_files = if self_subagent.is_subagent {
-                    Vec::new()
-                } else {
-                    batch_hot_files
-                };
-                let pf_status = report
-                    .preflight
-                    .as_ref()
-                    .map(|pf| map_preflight_status(pf.status));
+                let hot_files = if self_subagent.is_subagent { Vec::new() } else { batch_hot_files };
+                let pf_status = report.preflight.as_ref().map(|pf| map_preflight_status(pf.status));
                 if let Some(pf) = &report.preflight {
                     let t2 = match pf.tier2_status {
                         PreflightStatus::Passed => "passed",
@@ -1960,7 +2020,7 @@ impl SessionToolRunner {
                             "call_id": call_id.as_str(),
                             "workspace_id": self.workspace_id,
                             "tier1_syntax_passed": pf.tier1_status == PreflightStatus::Passed,
-"tier1_syntax_failed": pf.tier1_status == PreflightStatus::Failed,
+                        "tier1_syntax_failed": pf.tier1_status == PreflightStatus::Failed,
                             "tier2_compile_status": t2,
                             "diagnostics_summary": pf.diagnostics.first().map(|d| d.message.clone()),
                             "duration_ms": pf.elapsed_ms,
@@ -1980,32 +2040,21 @@ impl SessionToolRunner {
                             out_obj.insert("logs".to_owned(), json!(outcome.logs));
                         }
                         if !report.changes.is_empty() {
-                            out_obj.insert(
-                                "applied_changes".to_owned(),
-                                json!(report.changes),
-                            );
+                            out_obj.insert("applied_changes".to_owned(), json!(report.changes));
                         }
                         if let Some(pf) = &report.preflight {
                             out_obj.insert("preflight".to_owned(), json!(pf));
                         }
                         if !report.diagnostics.is_empty() {
-                            out_obj.insert(
-                                "diagnostics".to_owned(),
-                                json!(report.diagnostics),
-                            );
+                            out_obj.insert("diagnostics".to_owned(), json!(report.diagnostics));
                         }
                         if let Some(rej) = report.rejection_code {
-                            if rej == harness_types::RejectionCode::PreflightFailedNoSquash
-                            {
-                                out_obj.insert(
-                                    "rejection_code".to_owned(),
-                                    json!(rej.code_name()),
-                                );
+                            if rej == harness_types::RejectionCode::PreflightFailedNoSquash {
+                                out_obj.insert("rejection_code".to_owned(), json!(rej.code_name()));
                             }
                         }
                         let out_val = Value::Object(out_obj);
-                        let out_str = serde_json::to_string(&out_val)
-                            .unwrap_or_else(|_| "{}".to_owned());
+                        let out_str = serde_json::to_string(&out_val).unwrap_or_else(|_| "{}".to_owned());
                         let display = tool_display::build_tool_display(name, &out_val);
                         let mut state_payload = json!({
                             "call_id": call_id.as_str(),
@@ -2051,20 +2100,18 @@ impl SessionToolRunner {
                                 run_code_host::dedup_preflight_diagnostics(obj);
                             }
                             if !report.changes.is_empty() {
-                                model_val["applied_changes"] =
-                                    run_code_host::model_view_applied_changes(&report.changes, features.compact_edit_ack);
+                                model_val["applied_changes"] = run_code_host::model_view_applied_changes(
+                                    &report.changes,
+                                    features.compact_edit_ack,
+                                );
                             }
                             if let std::borrow::Cow::Owned(logs) = model_logs {
                                 model_val["logs"] = json!(logs);
                             }
                             serde_json::to_string(&model_val).unwrap_or(out_str)
                         };
-                        let out_str = run_code_host::cap_model_output(
-                            &self_subagent.store,
-                            &session_id,
-                            out_str,
-                            output_cap,
-                        );
+                        let out_str =
+                            run_code_host::cap_model_output(&self_subagent.store, &session_id, out_str, output_cap);
                         let model_output = if features.soft_gate {
                             self_subagent.behavior_gate_postprocess_run_code(
                                 &features,
@@ -2137,12 +2184,8 @@ impl SessionToolRunner {
                             None,
                             auth::now_ms(),
                         );
-                        let out_str = run_code_host::cap_model_output(
-                            &self_subagent.store,
-                            &session_id,
-                            out_str,
-                            output_cap,
-                        );
+                        let out_str =
+                            run_code_host::cap_model_output(&self_subagent.store, &session_id, out_str, output_cap);
                         let model_output = if features.soft_gate {
                             self_subagent.behavior_gate_postprocess_run_code(
                                 &features,
@@ -2171,10 +2214,13 @@ impl SessionToolRunner {
                     Err(err) => {
                         let summary = h_summary.finish(&[], None);
                         let err_info = encode_tools_error_info(&err);
-                        let err_summary =
-                            format!("{}: {}", err_info.code, err_info.message);
-                        let out_str =
-                            format_run_code_failure_json(&err_info, &[], Some((&report, &summary)), features.compact_edit_ack);
+                        let err_summary = format!("{}: {}", err_info.code, err_info.message);
+                        let out_str = format_run_code_failure_json(
+                            &err_info,
+                            &[],
+                            Some((&report, &summary)),
+                            features.compact_edit_ack,
+                        );
                         append_observed_event(
                             dispatcher,
                             tool_event_session,
@@ -2238,13 +2284,7 @@ impl SessionToolRunner {
                     auth::now_ms(),
                 );
                 let model_output = if features.soft_gate {
-                    self_subagent.behavior_gate_postprocess_run_code(
-                        &features,
-                        0,
-                        None,
-                        run_code_macro_hint,
-                        out_str,
-                    )
+                    self_subagent.behavior_gate_postprocess_run_code(&features, 0, None, run_code_macro_hint, out_str)
                 } else {
                     out_str
                 };
@@ -2259,25 +2299,19 @@ impl SessionToolRunner {
                     slump_signal: None,
                     slump_outcomes: Vec::new(),
                     harness_notes: Vec::new(),
-                hot_files: Vec::new(),
+                    hot_files: Vec::new(),
                 }
             }
         }
     }
 }
 
-fn build_tool_state_meta(
-    name: &str,
-    input: &Value,
-    result: std::result::Result<&Value, &ToolsError>,
-) -> Option<Value> {
+fn build_tool_state_meta(name: &str, input: &Value, result: std::result::Result<&Value, &ToolsError>) -> Option<Value> {
     match name {
         "read" | "h.read" => match result {
             Ok(val) => {
-                let path = val
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .or_else(|| input.get("path").and_then(Value::as_str))?;
+                let path =
+                    val.get("path").and_then(Value::as_str).or_else(|| input.get("path").and_then(Value::as_str))?;
                 let returned_bytes = val
                     .get("numbered_content")
                     .and_then(Value::as_str)
@@ -2341,12 +2375,7 @@ fn build_tool_state_meta(
 
 impl SessionToolRunner {
     fn behavior_gate_now_ms(&self) -> u64 {
-        if let Some(clock) = self
-            .behavior_gate_clock
-            .lock()
-            .expect("behavior_gate_clock")
-            .as_ref()
-        {
+        if let Some(clock) = self.behavior_gate_clock.lock().expect("behavior_gate_clock").as_ref() {
             clock.now_ms().max(0) as u64
         } else {
             auth::now_ms().max(0) as u64
@@ -2366,10 +2395,7 @@ impl SessionToolRunner {
     pub(super) fn behavior_gate_record_subagent_adoption(&self) {
         let gate_arc = self.ensure_behavior_gate();
         let mut gate = gate_arc.lock().expect("behavior_gate lock");
-        gate.record_positive_adoption(
-            &self.session_id,
-            &harness_runtime::RuleId::SubagentDelegation,
-        );
+        gate.record_positive_adoption(&self.session_id, &harness_runtime::RuleId::SubagentDelegation);
     }
 
     fn behavior_gate_record_no_write(&self) {
@@ -2393,28 +2419,24 @@ impl SessionToolRunner {
         let gate_arc = self.ensure_behavior_gate();
         let now_ms = self.behavior_gate_now_ms();
         let signature = build_action_signature(name, input);
-        let repeat_key = if effect_class == "read" || matches!(canonical_permission_action(name), "daemon_list" | "daemon_status")
-            || (name == "job" && matches!(input["action"].as_str(), Some("status" | "wait"))) {
+        let repeat_key = if effect_class == "read"
+            || matches!(canonical_permission_action(name), "daemon_list" | "daemon_status")
+            || (name == "job" && matches!(input["action"].as_str(), Some("status" | "wait")))
+        {
             None
-        } else { build_repeat_key(name, input) };
-        let context_tokens = self
-            .behavior_gate_context_tokens
-            .load(Ordering::Relaxed);
-        let subagent_exposed = self
-            .behavior_gate_subagent_exposed
-            .load(Ordering::Relaxed);
-        let forbids_delegation = self
-            .behavior_gate_forbids_delegation
-            .load(Ordering::Relaxed);
+        } else {
+            build_repeat_key(name, input)
+        };
+        let context_tokens = self.behavior_gate_context_tokens.load(Ordering::Relaxed);
+        let subagent_exposed = self.behavior_gate_subagent_exposed.load(Ordering::Relaxed);
+        let forbids_delegation = self.behavior_gate_forbids_delegation.load(Ordering::Relaxed);
 
         let ctx = harness_runtime::PrecheckContext {
             permission_ok,
             params_and_rationale_ok: true,
             in_ptc_inner: false,
             user_forbids_delegation: forbids_delegation,
-            user_readonly_intent: self
-                .behavior_gate_readonly_intent
-                .load(Ordering::Relaxed),
+            user_readonly_intent: self.behavior_gate_readonly_intent.load(Ordering::Relaxed),
             now_ms,
         };
         if !permission_ok {
@@ -2422,19 +2444,8 @@ impl SessionToolRunner {
         }
 
         let mut gate = gate_arc.lock().expect("behavior_gate lock");
-        if let Some(matching_rule) =
-            gate.has_matching_pending_retry(&self.session_id, &signature, now_ms)
-        {
-            let _ = gate.evaluate_pre_exec(
-                features,
-                &self.session_id,
-                matching_rule,
-                signature,
-                true,
-                "",
-                None,
-                ctx,
-            );
+        if let Some(matching_rule) = gate.has_matching_pending_retry(&self.session_id, &signature, now_ms) {
+            let _ = gate.evaluate_pre_exec(features, &self.session_id, matching_rule, signature, true, "", None, ctx);
             if let Some(k) = repeat_key {
                 gate.record_executed_key(&self.session_id, k);
             }
@@ -2459,19 +2470,28 @@ impl SessionToolRunner {
                     ctx,
                 ) {
                     harness_runtime::PreExecDecision::BehaviorSoftReject(rej) => {
-                        return self.resolve_behavior_gate_hit(features, call_id, name, effect_class, &mut gate, rej, repeat_key, ctx);
+                        return self.resolve_behavior_gate_hit(
+                            features,
+                            call_id,
+                            name,
+                            effect_class,
+                            &mut gate,
+                            rej,
+                            repeat_key,
+                            ctx,
+                        );
                     }
-                    harness_runtime::PreExecDecision::Allow { pending_hint, .. }
-                        if hint.is_none() => {
-                            hint = pending_hint;
-                        }
+                    harness_runtime::PreExecDecision::Allow { pending_hint, .. } if hint.is_none() => {
+                        hint = pending_hint;
+                    }
                     _ => {}
                 }
             }
         }
 
         // 2) HighContextStall
-        if !ctx.user_readonly_intent && hint.is_none()
+        if !ctx.user_readonly_intent
+            && hint.is_none()
             && gate.stalled(&self.session_id, context_tokens, &harness_runtime::RuleId::HighContextStall)
             && gate.claim_advisory(&self.session_id, &harness_runtime::RuleId::HighContextStall, now_ms)
         {
@@ -2488,12 +2508,20 @@ impl SessionToolRunner {
                 ctx,
             ) {
                 harness_runtime::PreExecDecision::BehaviorSoftReject(rej) => {
-                    return self.resolve_behavior_gate_hit(features, call_id, name, effect_class, &mut gate, rej, repeat_key, ctx);
+                    return self.resolve_behavior_gate_hit(
+                        features,
+                        call_id,
+                        name,
+                        effect_class,
+                        &mut gate,
+                        rej,
+                        repeat_key,
+                        ctx,
+                    );
                 }
-                harness_runtime::PreExecDecision::Allow { pending_hint, .. }
-                    if hint.is_none() => {
-                        hint = pending_hint;
-                    }
+                harness_runtime::PreExecDecision::Allow { pending_hint, .. } if hint.is_none() => {
+                    hint = pending_hint;
+                }
                 _ => {}
             }
         }
@@ -2518,12 +2546,20 @@ impl SessionToolRunner {
                 ctx,
             ) {
                 harness_runtime::PreExecDecision::BehaviorSoftReject(rej) => {
-                    return self.resolve_behavior_gate_hit(features, call_id, name, effect_class, &mut gate, rej, repeat_key, ctx);
+                    return self.resolve_behavior_gate_hit(
+                        features,
+                        call_id,
+                        name,
+                        effect_class,
+                        &mut gate,
+                        rej,
+                        repeat_key,
+                        ctx,
+                    );
                 }
-                harness_runtime::PreExecDecision::Allow { pending_hint, .. }
-                    if hint.is_none() => {
-                        hint = pending_hint;
-                    }
+                harness_runtime::PreExecDecision::Allow { pending_hint, .. } if hint.is_none() => {
+                    hint = pending_hint;
+                }
                 _ => {}
             }
         }
@@ -2532,18 +2568,16 @@ impl SessionToolRunner {
         if name != "run_code" && hint.is_none() {
             let micro = classic_micro_hint_spec(name, input);
             if let Some((msg, api)) = micro {
-                if let harness_runtime::PreExecDecision::Allow { pending_hint, .. } = gate
-                    .evaluate_pre_exec(
-                        features,
-                        &self.session_id,
-                        harness_runtime::RuleId::MicroHintOnly,
-                        signature,
-                        true,
-                        msg,
-                        Some(api.to_owned()),
-                        ctx,
-                    )
-                {
+                if let harness_runtime::PreExecDecision::Allow { pending_hint, .. } = gate.evaluate_pre_exec(
+                    features,
+                    &self.session_id,
+                    harness_runtime::RuleId::MicroHintOnly,
+                    signature,
+                    true,
+                    msg,
+                    Some(api.to_owned()),
+                    ctx,
+                ) {
                     hint = pending_hint;
                 }
             }
@@ -2573,8 +2607,14 @@ impl SessionToolRunner {
         // Consume the matching grant here: preserve the rule's grace period without
         // forcing the model to spend a request replaying a call we already validated.
         let _ = gate.evaluate_pre_exec(
-            features, &self.session_id, reject.rule_id.clone(), reject.signature,
-            true, "", None, ctx,
+            features,
+            &self.session_id,
+            reject.rule_id.clone(),
+            reject.signature,
+            true,
+            "",
+            None,
+            ctx,
         );
         if let Some(key) = repeat_key {
             gate.record_executed_key(&self.session_id, key);
@@ -2582,7 +2622,11 @@ impl SessionToolRunner {
         Ok(Some(harness_runtime::SoftGateHint {
             suggested_api: match reject.rule_id {
                 harness_runtime::RuleId::SubagentDelegation => Some("subagent".into()),
-                harness_runtime::RuleId::HighContextStall if self.behavior_gate_subagent_exposed.load(Ordering::Relaxed) => Some("subagent".into()),
+                harness_runtime::RuleId::HighContextStall
+                    if self.behavior_gate_subagent_exposed.load(Ordering::Relaxed) =>
+                {
+                    Some("subagent".into())
+                }
                 harness_runtime::RuleId::NoStateChangeRepeat => Some(canonical_permission_action(name).to_owned()),
                 _ => None,
             },
@@ -2605,17 +2649,13 @@ impl SessionToolRunner {
         }
         let gate_arc = self.ensure_behavior_gate();
         let now_ms = self.behavior_gate_now_ms();
-        let forbids_delegation = self
-            .behavior_gate_forbids_delegation
-            .load(Ordering::Relaxed);
+        let forbids_delegation = self.behavior_gate_forbids_delegation.load(Ordering::Relaxed);
         let ctx = harness_runtime::PrecheckContext {
             permission_ok: true,
             params_and_rationale_ok: true,
             in_ptc_inner: false,
             user_forbids_delegation: forbids_delegation,
-            user_readonly_intent: self
-                .behavior_gate_readonly_intent
-                .load(Ordering::Relaxed),
+            user_readonly_intent: self.behavior_gate_readonly_intent.load(Ordering::Relaxed),
             now_ms,
         };
         let mut gate = gate_arc.lock().expect("behavior_gate lock");
@@ -2673,17 +2713,13 @@ impl SessionToolRunner {
         }
         let gate_arc = self.ensure_behavior_gate();
         let now_ms = self.behavior_gate_now_ms();
-        let forbids_delegation = self
-            .behavior_gate_forbids_delegation
-            .load(Ordering::Relaxed);
+        let forbids_delegation = self.behavior_gate_forbids_delegation.load(Ordering::Relaxed);
         let ctx = harness_runtime::PrecheckContext {
             permission_ok: true,
             params_and_rationale_ok: true,
             in_ptc_inner: false,
             user_forbids_delegation: forbids_delegation,
-            user_readonly_intent: self
-                .behavior_gate_readonly_intent
-                .load(Ordering::Relaxed),
+            user_readonly_intent: self.behavior_gate_readonly_intent.load(Ordering::Relaxed),
             now_ms,
         };
         let post_hint = {
@@ -2693,10 +2729,10 @@ impl SessionToolRunner {
             } else {
                 if let Some((name, args, result)) = read_check {
                     let action = canonical_permission_action(name);
-                    let observed = run_code_host::read_fingerprint(action, result).or_else(||
+                    let observed = run_code_host::read_fingerprint(action, result).or_else(|| {
                         (action == "bash" && result["status"] == "succeeded")
                             .then(|| run_code_host::command_fingerprint(args))
-                    );
+                    });
                     if let Some(key) = observed {
                         gate.record_read_progress(&self.session_id, &key);
                     }
@@ -2759,12 +2795,36 @@ fn emit_behavior_soft_reject_state(
 /// 用户明确要求本会话只读（只分析/只审查/不改文件）。只认明确说法，避免“不要改动已有测试”这类局部限制误判。
 fn text_is_readonly_intent(user_input: &str) -> bool {
     let lower = user_input.to_ascii_lowercase();
-    ["只读", "不改文件", "不要改文件", "不要修改文件", "不修改文件", "不要修改任何", "不改任何", "仅分析", "只分析", "只做分析", "仅审查", "只审查", "只做审查"]
+    [
+        "只读",
+        "不改文件",
+        "不要改文件",
+        "不要修改文件",
+        "不修改文件",
+        "不要修改任何",
+        "不改任何",
+        "仅分析",
+        "只分析",
+        "只做分析",
+        "仅审查",
+        "只审查",
+        "只做审查",
+    ]
+    .iter()
+    .any(|k| user_input.contains(k))
+        || [
+            "read-only",
+            "readonly",
+            "analysis only",
+            "review only",
+            "do not modify any",
+            "don't modify any",
+            "no file changes",
+            "do not edit any",
+            "don't edit any",
+        ]
         .iter()
-        .any(|k| user_input.contains(k))
-        || ["read-only", "readonly", "analysis only", "review only", "do not modify any", "don't modify any", "no file changes", "do not edit any", "don't edit any"]
-            .iter()
-            .any(|k| lower.contains(k))
+        .any(|k| lower.contains(k))
 }
 
 fn text_forbids_delegation(user_input: &str) -> bool {
@@ -2784,17 +2844,12 @@ fn build_action_signature(name: &str, input: &Value) -> harness_runtime::ActionS
     let canonical = canonical_permission_action(name);
     match canonical {
         "run_code" => harness_runtime::ActionSignature::new("run_code", "main"),
-        "read" => harness_runtime::ActionSignature::new(
-            "read_file",
-            input.get("path").and_then(Value::as_str).unwrap_or(""),
-        ),
+        "read" => {
+            harness_runtime::ActionSignature::new("read_file", input.get("path").and_then(Value::as_str).unwrap_or(""))
+        }
         "grep" => harness_runtime::ActionSignature::new(
             "grep_search",
-            input
-                .get("path")
-                .or_else(|| input.get("pattern"))
-                .and_then(Value::as_str)
-                .unwrap_or(""),
+            input.get("path").or_else(|| input.get("pattern")).and_then(Value::as_str).unwrap_or(""),
         ),
         "glob" => harness_runtime::ActionSignature::new(
             "glob_search",
@@ -2811,10 +2866,9 @@ fn build_action_signature(name: &str, input: &Value) -> harness_runtime::ActionS
                 .next()
                 .unwrap_or(""),
         ),
-        "edit" | "write" => harness_runtime::ActionSignature::new(
-            "file_write",
-            input.get("path").and_then(Value::as_str).unwrap_or(""),
-        ),
+        "edit" | "write" => {
+            harness_runtime::ActionSignature::new("file_write", input.get("path").and_then(Value::as_str).unwrap_or(""))
+        }
         other => harness_runtime::ActionSignature::new(other, ""),
     }
 }
@@ -2826,10 +2880,7 @@ fn build_repeat_key(name: &str, input: &Value) -> Option<String> {
         if code.is_empty() {
             return None;
         }
-        return Some(format!(
-            "run_code:{}",
-            blake3::hash(code.as_bytes()).to_hex()
-        ));
+        return Some(format!("run_code:{}", blake3::hash(code.as_bytes()).to_hex()));
     }
     let mut normalized = input.clone();
     if let Some(obj) = normalized.as_object_mut() {
@@ -2849,45 +2900,28 @@ pub(super) const WHOLE_FILE_READ_HINT_MIN_BYTES: u64 = 8000;
 fn is_whole_file_read_input(input: &Value) -> bool {
     let has_range = input.get("start").is_some_and(|v| !v.is_null())
         || input.get("end").is_some_and(|v| !v.is_null())
-        || input
-            .get("outline_only")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        || input.get("outline_only").and_then(Value::as_bool).unwrap_or(false);
     !has_range
 }
 
-fn classic_read_micro_hint_spec(
-    name: &str,
-    input: &Value,
-    result: &Value,
-) -> Option<(&'static str, &'static str)> {
+fn classic_read_micro_hint_spec(name: &str, input: &Value, result: &Value) -> Option<(&'static str, &'static str)> {
     if canonical_permission_action(name) != "read" || !is_whole_file_read_input(input) {
         return None;
     }
     let total_lines = result.get("total_lines").and_then(Value::as_u64).unwrap_or(0);
     let bytes = result.get("bytes").and_then(Value::as_u64).unwrap_or(0);
-    (total_lines > WHOLE_FILE_READ_HINT_MIN_LINES || bytes > WHOLE_FILE_READ_HINT_MIN_BYTES)
-        .then_some((
-            "整文件读取消耗较多上下文；已知目标区间时可传 start/end 分段或 outline_only: true。",
-            "read({ path, start, end })",
-        ))
+    (total_lines > WHOLE_FILE_READ_HINT_MIN_LINES || bytes > WHOLE_FILE_READ_HINT_MIN_BYTES).then_some((
+        "整文件读取消耗较多上下文；已知目标区间时可传 start/end 分段或 outline_only: true。",
+        "read({ path, start, end })",
+    ))
 }
 
 fn classic_micro_hint_spec(name: &str, input: &Value) -> Option<(&'static str, &'static str)> {
     match canonical_permission_action(name) {
         "grep" => {
-            let has_ctx = input
-                .get("context_lines")
-                .and_then(Value::as_u64)
-                .is_some_and(|n| n > 0)
-                || input
-                    .get("before")
-                    .and_then(Value::as_u64)
-                    .is_some_and(|n| n > 0)
-                || input
-                    .get("after")
-                    .and_then(Value::as_u64)
-                    .is_some_and(|n| n > 0);
+            let has_ctx = input.get("context_lines").and_then(Value::as_u64).is_some_and(|n| n > 0)
+                || input.get("before").and_then(Value::as_u64).is_some_and(|n| n > 0)
+                || input.get("after").and_then(Value::as_u64).is_some_and(|n| n > 0);
             (!has_ctx).then_some((
                 "grep 未传 context_lines；传 context_lines: 3 可直接获得命中上下文与 rev_short。",
                 "grep({ pattern, path, context_lines: 3 })",
@@ -2897,9 +2931,7 @@ fn classic_micro_hint_spec(name: &str, input: &Value) -> Option<(&'static str, &
     }
 }
 
-fn run_code_micro_hint_spec(
-    summary: &run_code_host::HSummary,
-) -> Option<(&'static str, &'static str)> {
+fn run_code_micro_hint_spec(summary: &run_code_host::HSummary) -> Option<(&'static str, &'static str)> {
     if summary.grep.calls > 0
         && summary.grep.context_lines_calls == 0
         && summary.grep.before_calls == 0
@@ -2924,11 +2956,7 @@ fn run_code_micro_hint_spec(
     }
     if summary.total_calls == 1 && summary.error_count == 0 {
         let is_single_simple_probe = summary.by_tool.len() == 1
-            && summary
-                .by_tool
-                .keys()
-                .next()
-                .is_some_and(|k| matches!(k.as_str(), "read" | "grep" | "glob"));
+            && summary.by_tool.keys().next().is_some_and(|k| matches!(k.as_str(), "read" | "grep" | "glob"));
         if is_single_simple_probe {
             return Some((
                 "本次 run_code 仅执行了 1 次 h.* 调用；可在同一段脚本内组合搜索、读取与校验以减少往返轮次。",
@@ -2951,4 +2979,3 @@ mod readonly_intent_tests {
         assert!(!text_is_readonly_intent("修复这个 bug 并跑测试"));
     }
 }
-

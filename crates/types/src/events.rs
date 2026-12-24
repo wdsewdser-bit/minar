@@ -7,10 +7,9 @@ use serde_json::Value;
 use crate::backend::ControlLevel;
 use crate::features::HarnessFeatures;
 use crate::ids::{
-    ArtifactId, CallId, ChangeId, ChapterId, CheckpointId, DaemonId, DeviceId, EpochId, EventId,
-    GateId, InputId, JobId, MessageId, NoteId, OperationId, PermissionId, PolicyId, ProviderId,
-    QuotaBucketId, RuleId, RunId, ServerInstanceId, SessionId, StepId, StreamId, UsageId,
-    WorkspaceId,
+    ArtifactId, CallId, ChangeId, ChapterId, CheckpointId, DaemonId, DeviceId, EpochId, EventId, GateId, InputId,
+    JobId, MessageId, NoteId, OperationId, PermissionId, PolicyId, ProviderId, QuotaBucketId, RuleId, RunId,
+    ServerInstanceId, SessionId, StepId, StreamId, UsageId, WorkspaceId,
 };
 use crate::tiers::{OverrideDuration, ThinkingLevel, Tier};
 
@@ -32,12 +31,7 @@ impl BlobRef {
     pub fn from_bytes(bytes: &[u8], media_type: impl Into<String>) -> Self {
         let hash = blake3::hash(bytes).to_hex().to_string();
         let rev_short = hash[..8].to_owned();
-        Self {
-            blake3: hash,
-            rev_short,
-            bytes: bytes.len() as u64,
-            media_type: media_type.into(),
-        }
+        Self { blake3: hash, rev_short, bytes: bytes.len() as u64, media_type: media_type.into() }
     }
 }
 
@@ -134,18 +128,10 @@ pub fn format_harness_note(source: &str, text: &str) -> String {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Provenance {
-    User {
-        device_id: DeviceId,
-    },
-    Model {
-        provider_id: ProviderId,
-        model_id: String,
-        tier: Tier,
-    },
+    User { device_id: DeviceId },
+    Model { provider_id: ProviderId, model_id: String, tier: Tier },
     CoreSynthetic,
-    Subagent {
-        job_id: JobId,
-    },
+    Subagent { job_id: JobId },
 }
 
 /// 后端原生不透明记录项（用于订阅桥接断点恢复）/ Opaque backend-native item.
@@ -178,14 +164,13 @@ impl Message {
     pub fn is_real_user_input(&self) -> bool {
         self.role == Role::User
             && matches!(self.source, Provenance::User { .. })
-            && self.blocks.iter().any(|block| {
-                !matches!(block, Block::ToolResult { .. } | Block::HarnessNote { .. })
-            })
+            && self.blocks.iter().any(|block| !matches!(block, Block::ToolResult { .. } | Block::HarnessNote { .. }))
     }
 
     /// A step injection is a real user message, but not a new cache/turn anchor.
     pub fn starts_user_turn(&self) -> bool {
-        self.is_real_user_input() && !self.native_items.iter().any(|item| item.backend == "harness" && item.kind == "step_input")
+        self.is_real_user_input()
+            && !self.native_items.iter().any(|item| item.backend == "harness" && item.kind == "step_input")
     }
 
     /// Start of the active user turn; preserve all thinking if no user input is visible.
@@ -435,9 +420,8 @@ impl TurnUsageSummary {
         cache_read_tokens: u64,
         cache_write_tokens: Option<u64>,
     ) -> Self {
-        let input_tokens = uncached_input_tokens
-            .saturating_add(cache_read_tokens)
-            .saturating_add(cache_write_tokens.unwrap_or(0));
+        let input_tokens =
+            uncached_input_tokens.saturating_add(cache_read_tokens).saturating_add(cache_write_tokens.unwrap_or(0));
         let cache_hit_rate = if input_tokens > 0 {
             let raw = (cache_read_tokens as f64 / input_tokens as f64).clamp(0.0, 1.0);
             (raw * 10_000.0).round() / 10_000.0
@@ -475,11 +459,7 @@ pub enum PersistentEvent {
         policy_id: PolicyId,
     },
     #[serde(rename = "session.changed")]
-    SessionChanged {
-        session_id: SessionId,
-        patch: Value,
-        revision_reason: String,
-    },
+    SessionChanged { session_id: SessionId, patch: Value, revision_reason: String },
     #[serde(rename = "effort.changed")]
     EffortChanged {
         session_id: SessionId,
@@ -537,13 +517,7 @@ pub enum PersistentEvent {
         model_id: Option<String>,
     },
     #[serde(rename = "input.dispatching")]
-    InputDispatching {
-        input_id: InputId,
-        run_id: RunId,
-        message_id: MessageId,
-        step_id: StepId,
-        segment_ref: BlobRef,
-    },
+    InputDispatching { input_id: InputId, run_id: RunId, message_id: MessageId, step_id: StepId, segment_ref: BlobRef },
     #[serde(rename = "input.uncertain")]
     InputUncertain { input_id: InputId, run_id: RunId, step_id: StepId },
     #[serde(rename = "input.delivered")]
@@ -559,10 +533,7 @@ pub enum PersistentEvent {
         backend_ack_ref: Option<String>,
     },
     #[serde(rename = "input.cancelled")]
-    InputCancelled {
-        input_id: InputId,
-        reason: String,
-    },
+    InputCancelled { input_id: InputId, reason: String },
     #[serde(rename = "run.started")]
     RunStarted {
         run_id: RunId,
@@ -590,12 +561,7 @@ pub enum PersistentEvent {
         truncation: Option<String>,
     },
     #[serde(rename = "step.started")]
-    StepStarted {
-        run_id: RunId,
-        step_id: StepId,
-        settings: Value,
-        control_level: ControlLevel,
-    },
+    StepStarted { run_id: RunId, step_id: StepId, settings: Value, control_level: ControlLevel },
     #[serde(rename = "step.finished")]
     StepFinished {
         run_id: RunId,
@@ -624,11 +590,7 @@ pub enum PersistentEvent {
         complete: bool,
     },
     #[serde(rename = "message.checkpoint")]
-    MessageCheckpoint {
-        message_id: MessageId,
-        rev: u64,
-        unfinished_ref: BlobRef,
-    },
+    MessageCheckpoint { message_id: MessageId, rev: u64, unfinished_ref: BlobRef },
     #[serde(rename = "note.recorded")]
     NoteRecorded {
         note_id: NoteId,
@@ -647,12 +609,7 @@ pub enum PersistentEvent {
         source: NoteSource,
     },
     #[serde(rename = "pin.changed")]
-    PinChanged {
-        session_id: SessionId,
-        target_kind: PinTargetKind,
-        target_id: String,
-        pinned: bool,
-    },
+    PinChanged { session_id: SessionId, target_kind: PinTargetKind, target_id: String, pinned: bool },
     #[serde(rename = "chapter.sealed")]
     ChapterSealed {
         chapter_id: ChapterId,
@@ -830,10 +787,7 @@ pub enum PersistentEvent {
         scopes: Option<Vec<String>>,
     },
     #[serde(rename = "catalog.changed")]
-    CatalogChanged {
-        session_id: SessionId,
-        summary_patch: Value,
-    },
+    CatalogChanged { session_id: SessionId, summary_patch: Value },
     #[serde(rename = "server.recovered")]
     ServerRecovered {
         server_instance_id: ServerInstanceId,
@@ -957,10 +911,8 @@ impl LiveBlock {
             rev: self.rev.clone(),
             text: LiveFieldChange::between(&base.text, &self.text),
             reasoning: LiveFieldChange::between(&base.reasoning, &self.reasoning),
-            thinking_tokens: (self.thinking_tokens != base.thinking_tokens)
-                .then(|| self.thinking_tokens.unwrap_or(0)),
-            updated_at_ms: (self.updated_at_ms != base.updated_at_ms)
-                .then(|| self.updated_at_ms.unwrap_or(0)),
+            thinking_tokens: (self.thinking_tokens != base.thinking_tokens).then(|| self.thinking_tokens.unwrap_or(0)),
+            updated_at_ms: (self.updated_at_ms != base.updated_at_ms).then(|| self.updated_at_ms.unwrap_or(0)),
         })
     }
 
@@ -1004,39 +956,17 @@ pub enum EphemeralNotification {
         delta: String,
     },
     #[serde(rename = "stream.snapshot")]
-    StreamSnapshot {
-        session_id: SessionId,
-        message_id: MessageId,
-        rev: u64,
-        blocks: Vec<Block>,
-    },
+    StreamSnapshot { session_id: SessionId, message_id: MessageId, rev: u64, blocks: Vec<Block> },
     #[serde(rename = "job.progress")]
-    JobProgress {
-        job_id: JobId,
-        percent: Option<u8>,
-        tail: String,
-    },
+    JobProgress { job_id: JobId, percent: Option<u8>, tail: String },
     #[serde(rename = "subscription.snapshot")]
-    SubscriptionSnapshot {
-        subscription_key: String,
-        cut_gseq: String,
-        sessions: Vec<Value>,
-    },
+    SubscriptionSnapshot { subscription_key: String, cut_gseq: String, sessions: Vec<Value> },
     #[serde(rename = "subscription.synced")]
-    SubscriptionSynced {
-        subscription_key: String,
-        cut_gseq: String,
-    },
+    SubscriptionSynced { subscription_key: String, cut_gseq: String },
     #[serde(rename = "subscription.watermark")]
-    SubscriptionWatermark {
-        subscription_key: String,
-        gseq: String,
-    },
+    SubscriptionWatermark { subscription_key: String, gseq: String },
     #[serde(rename = "server.warning")]
-    ServerWarning {
-        code: String,
-        message: String,
-    },
+    ServerWarning { code: String, message: String },
 }
 
 /// 后台作业完成通知载荷（兼容缺省旧字段）/ Background job completion notification payload (tolerant of legacy missing fields).

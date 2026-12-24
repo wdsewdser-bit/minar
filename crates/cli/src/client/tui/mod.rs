@@ -4,8 +4,7 @@ pub mod render;
 use super::*;
 use crossterm::{
     event::{
-        DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyCode, KeyEvent,
-        KeyEventKind, KeyModifiers,
+        DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -24,15 +23,7 @@ const DIRECTORY_LIMIT: u64 = 100;
 const DIRECTORY_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const HYDRATION_CONCURRENCY: usize = 8;
 
-pub const THINKING_LEVELS: &[&str] = &[
-    "off",
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-    "max",
-    "persistent",
-];
+pub const THINKING_LEVELS: &[&str] = &["off", "low", "medium", "high", "xhigh", "max", "persistent"];
 
 struct HydrationUpdate {
     generation: u64,
@@ -138,11 +129,7 @@ impl Driver {
         let mut driver = Self {
             rpc,
             live_blocks: LiveBlocks::default(),
-            state: State {
-                selected,
-                connected: true,
-                ..Default::default()
-            },
+            state: State { selected, connected: true, ..Default::default() },
             subscribed_session: None,
             subscription_active: false,
             subscription_key: None,
@@ -175,10 +162,7 @@ impl Driver {
     }
 
     async fn refresh_directory(&mut self) -> Result<()> {
-        let list = self
-            .rpc
-            .call("session.list", json!({"limit": DIRECTORY_LIMIT}))
-            .await?;
+        let list = self.rpc.call("session.list", json!({"limit": DIRECTORY_LIMIT})).await?;
         self.state.directory(&list);
         self.directory_dirty = false;
         self.last_directory_refresh = Instant::now();
@@ -205,10 +189,7 @@ impl Driver {
                 }),
             )
             .await?;
-        self.subscription_key = accepted["subscription_key"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        self.subscription_key = accepted["subscription_key"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
         self.live_blocks = LiveBlocks::default();
         self.subscribed_session = target;
         self.subscription_active = true;
@@ -233,13 +214,7 @@ impl Driver {
 
     pub async fn new_session(&mut self) -> Result<String> {
         let path = std::fs::canonicalize(&self.cwd)?;
-        let result = self
-            .rpc
-            .mutate(
-                "session.create",
-                json!({"workspace_path":path,"title":"TUI"}),
-            )
-            .await?;
+        let result = self.rpc.mutate("session.create", json!({"workspace_path":path,"title":"TUI"})).await?;
         let id = string(&result, "session_id");
         self.state.switch_selected(Some(id.clone()));
         self.exit_armed = None;
@@ -256,11 +231,7 @@ impl Driver {
             self.new_session().await?;
         }
         let id = self.state.selected.clone().unwrap();
-        let summary = match self
-            .rpc
-            .call("session.get", json!({"session_id":id}))
-            .await
-        {
+        let summary = match self.rpc.call("session.get", json!({"session_id":id})).await {
             Ok(summary) => summary,
             Err(err) => {
                 if auto_created {
@@ -295,22 +266,12 @@ impl Driver {
     }
 
     pub async fn change(&mut self, field: &str, value: &str) -> Result<()> {
-        let id = self
-            .state
-            .selected
-            .clone()
-            .ok_or_else(|| Error::client("Create/select a session first"))?;
-        let summary = self
-            .rpc
-            .call("session.get", json!({"session_id":id}))
-            .await?;
+        let id = self.state.selected.clone().ok_or_else(|| Error::client("Create/select a session first"))?;
+        let summary = self.rpc.call("session.get", json!({"session_id":id})).await?;
         let mut patch = json!({});
         patch[field] = json!(value);
         self.rpc
-            .mutate(
-                "session.update",
-                json!({"session_id":id,"expected_seq":summary["view_revision"],"patch":patch}),
-            )
+            .mutate("session.update", json!({"session_id":id,"expected_seq":summary["view_revision"],"patch":patch}))
             .await?;
         self.state.notice = format!("{field}: {value} (applied by server)");
         self.directory_dirty = true;
@@ -336,9 +297,7 @@ impl Driver {
 
     async fn interrupt_at(&mut self, now: Instant) -> Result<bool> {
         if let Some((armed_session, at)) = self.exit_armed.as_ref() {
-            if armed_session == &self.state.selected
-                && now.duration_since(*at) <= EXIT_CONFIRM_WINDOW
-            {
+            if armed_session == &self.state.selected && now.duration_since(*at) <= EXIT_CONFIRM_WINDOW {
                 self.exiting_by_interrupt = true;
                 return Ok(true);
             }
@@ -347,9 +306,7 @@ impl Driver {
         if let Some(run) = self.state.current().and_then(|s| s.run.clone()) {
             let id = self.state.selected.clone().unwrap();
             self.pending_stop.forget(&id); // Interrupt the current run, not later queued prompts.
-            self.rpc
-                .mutate("turn.interrupt", json!({"session_id":id,"run_id":run}))
-                .await?;
+            self.rpc.mutate("turn.interrupt", json!({"session_id":id,"run_id":run})).await?;
             self.state.notice = "Stopping; Ctrl+C again exits".into();
         } else if self.pending_stop.arm(self.state.selected.as_deref()) {
             self.state.notice = "Ctrl+C again exits; queued input will stop when it starts".into();
@@ -370,8 +327,7 @@ impl Driver {
             match full_message(&self.rpc, &sid, &event["data"]).await {
                 Ok(text) => event["data"]["text"] = json!(text),
                 Err(error) => {
-                    self.state.notice =
-                        format!("Showing a preview; the full message could not be read: {error}")
+                    self.state.notice = format!("Showing a preview; the full message could not be read: {error}")
                 }
             }
         }
@@ -382,8 +338,7 @@ impl Driver {
                     event["data"]["reasoning_deferred"] = json!(false);
                 }
                 Err(error) => {
-                    self.state.notice =
-                        format!("Showing a preview; the full thinking could not be read: {error}")
+                    self.state.notice = format!("Showing a preview; the full thinking could not be read: {error}")
                 }
             }
         }
@@ -410,11 +365,7 @@ impl Driver {
         }
         let role = data["role"]
             .as_str()
-            .unwrap_or(if event["type"] == "input.enqueued" {
-                "user"
-            } else {
-                "assistant"
-            })
+            .unwrap_or(if event["type"] == "input.enqueued" { "user" } else { "assistant" })
             .to_owned();
 
         let client = self.rpc.client();
@@ -432,21 +383,11 @@ impl Driver {
                 None
             };
             let reasoning = if need_reasoning {
-                Some(
-                    read_message_field_with_client(&client, &sid, &message_id, Some("reasoning"))
-                        .await,
-                )
+                Some(read_message_field_with_client(&client, &sid, &message_id, Some("reasoning")).await)
             } else {
                 None
             };
-            let _ = tx.send(HydrationUpdate {
-                generation,
-                session_id: sid,
-                message_id,
-                role,
-                content,
-                reasoning,
-            });
+            let _ = tx.send(HydrationUpdate { generation, session_id: sid, message_id, role, content, reasoning });
         });
         self.hydration_tasks.push(handle.abort_handle());
     }
@@ -457,28 +398,21 @@ impl Driver {
         }
         if let Some(res) = update.content {
             match res {
-                Ok(text) => self.state.apply_hydrated_content(
-                    &update.session_id,
-                    &update.message_id,
-                    &update.role,
-                    &text,
-                ),
+                Ok(text) => {
+                    self.state.apply_hydrated_content(&update.session_id, &update.message_id, &update.role, &text)
+                }
                 Err(error) => {
-                    self.state.notice =
-                        format!("Showing a preview; the full message could not be read: {error}")
+                    self.state.notice = format!("Showing a preview; the full message could not be read: {error}")
                 }
             }
         }
         if let Some(res) = update.reasoning {
             match res {
-                Ok(reasoning) => self.state.apply_hydrated_reasoning(
-                    &update.session_id,
-                    &update.message_id,
-                    &reasoning,
-                ),
+                Ok(reasoning) => {
+                    self.state.apply_hydrated_reasoning(&update.session_id, &update.message_id, &reasoning)
+                }
                 Err(error) => {
-                    self.state.notice =
-                        format!("Showing a preview; the full thinking could not be read: {error}")
+                    self.state.notice = format!("Showing a preview; the full thinking could not be read: {error}")
                 }
             }
         }
@@ -511,9 +445,7 @@ impl Driver {
         let replacement = self
             .rpc
             .endpoint()
-            .reconnect(async |rpc| {
-                Self::new(rpc, self.state.selected.clone(), Some(self.cwd.clone())).await
-            })
+            .reconnect(async |rpc| Self::new(rpc, self.state.selected.clone(), Some(self.cwd.clone())).await)
             .await?;
         self.rpc = replacement.rpc;
         self.subscribed_session = replacement.subscribed_session;
@@ -523,11 +455,7 @@ impl Driver {
         self.last_directory_refresh = replacement.last_directory_refresh;
         self.live_blocks = replacement.live_blocks;
         // Rebuild the projection from the baseline while keeping drafts and local UI state.
-        self.state.apply_reconnect(
-            replacement.state.sessions,
-            replacement.state.order,
-            replacement.state.selected,
-        );
+        self.state.apply_reconnect(replacement.state.sessions, replacement.state.order, replacement.state.selected);
         Ok(())
     }
 
@@ -549,9 +477,7 @@ impl Driver {
                 }
             }
             "subscription.synced" => {
-                let incoming_key = params["subscription_key"]
-                    .as_str()
-                    .filter(|s| !s.is_empty());
+                let incoming_key = params["subscription_key"].as_str().filter(|s| !s.is_empty());
                 if self.subscription_key.is_none()
                     || incoming_key.is_none()
                     || self.subscription_key.as_deref() == incoming_key
@@ -577,9 +503,7 @@ impl Driver {
                     self.sync_subscription().await?;
                 }
                 if let Some((session, run)) = self.pending_stop.on_event(params) {
-                    self.rpc
-                        .mutate("turn.interrupt", json!({"session_id":session,"run_id":run}))
-                        .await?;
+                    self.rpc.mutate("turn.interrupt", json!({"session_id":session,"run_id":run})).await?;
                 }
             }
             "stream.snapshot" => {
@@ -589,16 +513,8 @@ impl Driver {
             "stream.delta" => {
                 if let Some(applied) = self.live_blocks.delta_applied(params) {
                     if !applied.text_replaced && !applied.reasoning_replaced {
-                        let text_delta = applied
-                            .block
-                            .text
-                            .get(applied.prev_text_len..)
-                            .unwrap_or("");
-                        let reasoning_delta = applied
-                            .block
-                            .reasoning
-                            .get(applied.prev_reasoning_len..)
-                            .unwrap_or("");
+                        let text_delta = applied.block.text.get(applied.prev_text_len..).unwrap_or("");
+                        let reasoning_delta = applied.block.reasoning.get(applied.prev_reasoning_len..).unwrap_or("");
                         self.state.live_delta(
                             &applied.block.session_id,
                             &applied.block.message_id,
@@ -637,28 +553,19 @@ impl Driver {
                         .into_iter()
                         .flatten()
                         .map(|m| {
-                            let id =
-                                format!("{}/{}", string(m, "provider_id"), string(m, "model_id"));
+                            let id = format!("{}/{}", string(m, "provider_id"), string(m, "model_id"));
                             (id.clone(), id)
                         })
                         .collect(),
                 )
             }
-            KeyCode::F(4) => (
-                "thinking",
-                "Thinking",
-                THINKING_LEVELS
-                    .iter()
-                    .map(|s| ((*s).to_owned(), (*s).to_owned()))
-                    .collect(),
-            ),
+            KeyCode::F(4) => {
+                ("thinking", "Thinking", THINKING_LEVELS.iter().map(|s| ((*s).to_owned(), (*s).to_owned())).collect())
+            }
             _ => (
                 "baseline_tier",
                 "Tier",
-                ["low", "med", "high", "xhigh"]
-                    .iter()
-                    .map(|s| ((*s).to_owned(), (*s).to_owned()))
-                    .collect(),
+                ["low", "med", "high", "xhigh"].iter().map(|s| ((*s).to_owned(), (*s).to_owned())).collect(),
             ),
         };
         let selected = self
@@ -675,18 +582,11 @@ impl Driver {
                     return None;
                 }
                 items.iter().position(|(_, v)| {
-                    v == cur
-                        || (field == "explicit_model"
-                            && v.rsplit_once('/').is_some_and(|(_, m)| m == cur))
+                    v == cur || (field == "explicit_model" && v.rsplit_once('/').is_some_and(|(_, m)| m == cur))
                 })
             })
             .unwrap_or(0);
-        self.state.chooser = Some(Choice {
-            title: title.into(),
-            field: field.into(),
-            items,
-            selected,
-        });
+        self.state.chooser = Some(Choice { title: title.into(), field: field.into(), items, selected });
         Ok(())
     }
 
@@ -708,10 +608,7 @@ impl Driver {
             match key.code {
                 KeyCode::Esc => self.state.chooser = None,
                 KeyCode::Up => choice.selected = choice.selected.saturating_sub(1),
-                KeyCode::Down => {
-                    choice.selected =
-                        (choice.selected + 1).min(choice.items.len().saturating_sub(1))
-                }
+                KeyCode::Down => choice.selected = (choice.selected + 1).min(choice.items.len().saturating_sub(1)),
                 KeyCode::F(4) if choice.field == "thinking" && !choice.items.is_empty() => {
                     choice.selected = (choice.selected + 1) % choice.items.len();
                 }
@@ -778,19 +675,12 @@ impl Driver {
             KeyCode::F(3) | KeyCode::F(4) | KeyCode::F(5) => self.chooser(key.code).await?,
             KeyCode::F(6) => {
                 self.state.help_open = false;
-                let snapshot =
-                    settings::fetch(&self.rpc, settings::SettingsSection::All).await;
-                self.state.settings = Some(model::SettingsOverlay {
-                    section_idx: 0,
-                    scroll: 0,
-                    snapshot,
-                });
+                let snapshot = settings::fetch(&self.rpc, settings::SettingsSection::All).await;
+                self.state.settings = Some(model::SettingsOverlay { section_idx: 0, scroll: 0, snapshot });
             }
             KeyCode::PageUp => self.state.scroll_up(5),
             KeyCode::PageDown => self.state.scroll_down(5),
-            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                self.state.insert_input("\n")
-            }
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => self.state.insert_input("\n"),
             KeyCode::Enter => {
                 let text = self.state.input.clone();
                 self.send(&text).await?;
@@ -799,9 +689,7 @@ impl Driver {
             KeyCode::Left => self.state.move_input_left(),
             KeyCode::Right => self.state.move_input_right(),
             KeyCode::Home => {
-                self.state.input_cursor = self.state.input[..self.state.input_cursor]
-                    .rfind('\n')
-                    .map_or(0, |i| i + 1);
+                self.state.input_cursor = self.state.input[..self.state.input_cursor].rfind('\n').map_or(0, |i| i + 1);
             }
             KeyCode::End => {
                 let tail = &self.state.input[self.state.input_cursor..];
@@ -809,11 +697,7 @@ impl Driver {
             }
             KeyCode::Delete => self.state.delete_input(),
             KeyCode::Backspace => self.state.backspace_input(),
-            KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
+            KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
                 self.state.insert_input(c.encode_utf8(&mut [0; 4]))
             }
             _ => {}
@@ -826,26 +710,14 @@ struct Screen;
 impl Drop for Screen {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
-        let _ = execute!(
-            std::io::stdout(),
-            LeaveAlternateScreen,
-            DisableBracketedPaste,
-            crossterm::cursor::Show
-        );
+        let _ = execute!(std::io::stdout(), LeaveAlternateScreen, DisableBracketedPaste, crossterm::cursor::Show);
     }
 }
 
-pub(super) async fn terminal(
-    rpc: Rpc,
-    selected: Option<String>,
-    new: bool,
-    cwd: Option<PathBuf>,
-) -> Result<i32> {
+pub(super) async fn terminal(rpc: Rpc, selected: Option<String>, new: bool, cwd: Option<PathBuf>) -> Result<i32> {
     use std::io::IsTerminal;
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        return Err(Error::usage(
-            "TUI requires an interactive terminal; use harness chat/run for pipes",
-        ));
+        return Err(Error::usage("TUI requires an interactive terminal; use harness chat/run for pipes"));
     }
     let mut driver = Driver::new(rpc, selected, cwd).await?;
     if new || driver.state.selected.is_none() {
@@ -853,12 +725,7 @@ pub(super) async fn terminal(
     }
     enable_raw_mode()?;
     let _screen = Screen;
-    execute!(
-        std::io::stdout(),
-        EnterAlternateScreen,
-        EnableBracketedPaste,
-        crossterm::cursor::Hide
-    )?;
+    execute!(std::io::stdout(), EnterAlternateScreen, EnableBracketedPaste, crossterm::cursor::Hide)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));

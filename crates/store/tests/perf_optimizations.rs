@@ -4,15 +4,13 @@ use std::thread;
 use harness_store::metering::RequestMeter;
 use harness_store::writer::READ_POOL_SIZE;
 use harness_store::{
-    apply_migrations, apply_migrations_with, AppendEventRequest, BlobStorageKind,
-    CreateSessionRequest, EvidenceAnchor, EvidenceHandleMeta, EvidenceSliceRequest,
-    IdempotentCommand, Store, StoreConfig, INLINE_BLOB_THRESHOLD, MIGRATIONS,
+    apply_migrations, apply_migrations_with, AppendEventRequest, BlobStorageKind, CreateSessionRequest, EvidenceAnchor,
+    EvidenceHandleMeta, EvidenceSliceRequest, IdempotentCommand, Store, StoreConfig, INLINE_BLOB_THRESHOLD, MIGRATIONS,
     RUN_CODE_OUTPUT_SOURCE, SUBAGENT_REPORT_SOURCE,
 };
 use harness_types::{
-    BlobRef, CommandId, DeviceId, DeviceScope, EventId, PreparedRequest, ProviderId,
-    QuotaBucketId, RunId, SessionId, StepId, StreamId, ThinkingLevel, Tier, TokenUsage,
-    WorkspaceId,
+    BlobRef, CommandId, DeviceId, DeviceScope, EventId, PreparedRequest, ProviderId, QuotaBucketId, RunId, SessionId,
+    StepId, StreamId, ThinkingLevel, Tier, TokenUsage, WorkspaceId,
 };
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -21,11 +19,7 @@ use tempfile::TempDir;
 #[test]
 fn migration_0035_perf_indexes_apply_and_are_used_by_query_planner() {
     let mut conn = Connection::open_in_memory().expect("open in-memory db");
-    let through_34: Vec<_> = MIGRATIONS
-        .iter()
-        .copied()
-        .filter(|m| m.version <= 34)
-        .collect();
+    let through_34: Vec<_> = MIGRATIONS.iter().copied().filter(|m| m.version <= 34).collect();
     apply_migrations_with(&mut conn, &through_34).expect("apply through v34");
     apply_migrations(&mut conn).expect("apply v35");
     // Re-applying must be idempotent.
@@ -45,69 +39,35 @@ fn migration_0035_perf_indexes_apply_and_are_used_by_query_planner() {
     ];
     for idx in expected_indexes {
         let exists: i64 = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
-                [idx],
-                |r| r.get(0),
-            )
+            .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)", [idx], |r| {
+                r.get(0)
+            })
             .expect("check sqlite_master");
         assert_eq!(exists, 1, "expected index {idx} to exist after migration 0035");
     }
 
     let plan = |sql: &str, args: &[&str]| -> String {
-        let mut stmt = conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-            .expect("prepare EQP");
-        stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
-            r.get::<_, String>(3)
-        })
-        .expect("query EQP")
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .expect("collect EQP")
-        .join("\n")
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).expect("prepare EQP");
+        stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| r.get::<_, String>(3))
+            .expect("query EQP")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("collect EQP")
+            .join("\n")
     };
 
     let cases: &[(&str, &[&str], &str)] = &[
-        (
-            "SELECT id FROM session WHERE parent_session_id = ?1",
-            &["parent-1"],
-            "idx_session_parent_session_id",
-        ),
-        (
-            "SELECT id FROM run WHERE session_id = ?1",
-            &["sess-1"],
-            "idx_run_session_id",
-        ),
-        (
-            "SELECT id FROM file_change WHERE call_id = ?1",
-            &["call-1"],
-            "idx_file_change_call_id",
-        ),
+        ("SELECT id FROM session WHERE parent_session_id = ?1", &["parent-1"], "idx_session_parent_session_id"),
+        ("SELECT id FROM run WHERE session_id = ?1", &["sess-1"], "idx_run_session_id"),
+        ("SELECT id FROM file_change WHERE call_id = ?1", &["call-1"], "idx_file_change_call_id"),
         (
             "SELECT id FROM file_change WHERE source_checkpoint_id = ?1",
             &["cp-1"],
             "idx_file_change_source_checkpoint_id",
         ),
-        (
-            "SELECT id FROM job WHERE parent_run_id = ?1",
-            &["run-1"],
-            "idx_job_parent_run_id",
-        ),
-        (
-            "SELECT id FROM job WHERE call_id = ?1",
-            &["call-1"],
-            "idx_job_call_id",
-        ),
-        (
-            "SELECT id FROM permission WHERE call_id = ?1",
-            &["call-1"],
-            "idx_permission_call_id",
-        ),
-        (
-            "SELECT gseq FROM event WHERE type = ?1 ORDER BY gseq",
-            &["run.started"],
-            "idx_event_type_gseq",
-        ),
+        ("SELECT id FROM job WHERE parent_run_id = ?1", &["run-1"], "idx_job_parent_run_id"),
+        ("SELECT id FROM job WHERE call_id = ?1", &["call-1"], "idx_job_call_id"),
+        ("SELECT id FROM permission WHERE call_id = ?1", &["call-1"], "idx_permission_call_id"),
+        ("SELECT gseq FROM event WHERE type = ?1 ORDER BY gseq", &["run.started"], "idx_event_type_gseq"),
         (
             "SELECT COALESCE(SUM(bytes_read), 0) FROM evidence_read_log WHERE session_id = ?1
              AND handle NOT IN (SELECT handle FROM evidence_handle WHERE session_id = ?1 AND source_tool IN (?2, ?3))",
@@ -190,8 +150,7 @@ fn wal_pragmas_read_pool_size_and_offline_snapshot_pragmas() {
     store.shutdown().expect("shutdown cleanly");
 
     // Offline immutable snapshot must also open cleanly with read-only pragmas.
-    let offline = Store::open_offline_snapshot(&tmp.path().join("database.sqlite"))
-        .expect("open offline snapshot");
+    let offline = Store::open_offline_snapshot(&tmp.path().join("database.sqlite")).expect("open offline snapshot");
     let (o_cache, o_temp): (i64, i64) = offline
         .read_with(|conn| {
             Ok((
@@ -222,32 +181,19 @@ fn staged_blob_writes_dedup_concurrent_and_evidence_lookup_without_session_scan(
         let shared = Arc::clone(&shared_payload);
         workers.push(thread::spawn(move || {
             b.wait();
-            let r_shared = s
-                .put_blob(&shared, "application/octet-stream")
-                .expect("put shared");
+            let r_shared = s.put_blob(&shared, "application/octet-stream").expect("put shared");
             let unique_data = vec![(0x10 + i) as u8; INLINE_BLOB_THRESHOLD + 2048];
-            let r_unique = s
-                .put_blob(&unique_data, "application/octet-stream")
-                .expect("put unique");
+            let r_unique = s.put_blob(&unique_data, "application/octet-stream").expect("put unique");
             (r_shared, r_unique, unique_data)
         }));
     }
     for w in workers {
         let (r_shared, r_unique, unique_data) = w.join().expect("join writer");
         assert_eq!(r_shared, expected_ref);
-        assert_eq!(
-            store.get_blob(&r_unique.blake3).expect("get unique").expect("some"),
-            unique_data
-        );
+        assert_eq!(store.get_blob(&r_unique.blake3).expect("get unique").expect("some"), unique_data);
     }
-    assert_eq!(
-        store.get_blob(&expected_ref.blake3).expect("get shared").expect("some"),
-        *shared_payload
-    );
-    let meta = store
-        .get_blob_meta(&expected_ref.blake3)
-        .expect("meta")
-        .expect("exists");
+    assert_eq!(store.get_blob(&expected_ref.blake3).expect("get shared").expect("some"), *shared_payload);
+    let meta = store.get_blob_meta(&expected_ref.blake3).expect("meta").expect("exists");
     assert_eq!(meta.storage, BlobStorageKind::File);
 
     let leftover_tmp: Vec<String> = std::fs::read_dir(tmp.path().join("blobs"))
@@ -264,18 +210,9 @@ fn staged_blob_writes_dedup_concurrent_and_evidence_lookup_without_session_scan(
     let ws = WorkspaceId::new("ws-perf");
     let sess = SessionId::new("sess-perf");
     store
-        .register_device(
-            dev.clone(),
-            "dev",
-            "cli",
-            "tok-perf",
-            &[DeviceScope::Read, DeviceScope::Send],
-            1,
-        )
+        .register_device(dev.clone(), "dev", "cli", "tok-perf", &[DeviceScope::Read, DeviceScope::Send], 1)
         .expect("reg device");
-    store
-        .create_workspace(ws.clone(), "/tmp/perf", "/tmp/perf", 1)
-        .expect("create ws");
+    store.create_workspace(ws.clone(), "/tmp/perf", "/tmp/perf", 1).expect("create ws");
     store
         .create_session(CreateSessionRequest {
             session_id: sess.clone(),
@@ -297,14 +234,8 @@ fn staged_blob_writes_dedup_concurrent_and_evidence_lookup_without_session_scan(
     // linked to an unrelated event (proving read_evidence_slice does not scan unrelated session blobs).
     for i in 0..40 {
         let noise_bytes = format!("unrelated-blob-{i}-{}", "X".repeat(128));
-        let noise_ref = store
-            .put_blob(noise_bytes.as_bytes(), "text/plain")
-            .expect("put noise");
-        let source = if i % 2 == 0 {
-            RUN_CODE_OUTPUT_SOURCE
-        } else {
-            "bash"
-        };
+        let noise_ref = store.put_blob(noise_bytes.as_bytes(), "text/plain").expect("put noise");
+        let source = if i % 2 == 0 { RUN_CODE_OUTPUT_SOURCE } else { "bash" };
         store
             .issue_evidence_handle(
                 sess.as_str(),
@@ -325,9 +256,7 @@ fn staged_blob_writes_dedup_concurrent_and_evidence_lookup_without_session_scan(
     // Add a target blob linked via an event WITHOUT a sibling output_meta JSON blob,
     // whose truncation flag is recorded in evidence_handle (resolved via idx_evidence_handle_session_blob).
     let target_body = "hello-evidence-perf-body";
-    let target_ref = store
-        .put_blob(target_body.as_bytes(), "text/plain; charset=utf-8")
-        .expect("put target");
+    let target_ref = store.put_blob(target_body.as_bytes(), "text/plain; charset=utf-8").expect("put target");
     let target_handle = store
         .issue_evidence_handle(
             sess.as_str(),
@@ -366,14 +295,10 @@ fn staged_blob_writes_dedup_concurrent_and_evidence_lookup_without_session_scan(
         )
         .expect("append target event");
 
-    let ref_slice = store
-        .read_evidence_slice(sess.as_str(), &target_ref.blake3, 0, Some(64))
-        .expect("read_evidence_slice");
+    let ref_slice =
+        store.read_evidence_slice(sess.as_str(), &target_ref.blake3, 0, Some(64)).expect("read_evidence_slice");
     assert_eq!(ref_slice.text, target_body);
-    assert!(
-        ref_slice.truncated,
-        "truncation flag must resolve via indexed evidence_handle lookup"
-    );
+    assert!(ref_slice.truncated, "truncation flag must resolve via indexed evidence_handle lookup");
 
     let handle_slice = store
         .read_evidence_slice_by_handle(EvidenceSliceRequest {
@@ -401,9 +326,7 @@ fn request_meter_persist_coalesces_usage_updates_and_preserves_metadata() {
     let parent_sess = SessionId::new("sess-meter");
     let child_sess = SessionId::new("sess-meter-subagent-1");
 
-    store
-        .create_workspace(ws.clone(), "/tmp/meter", "/tmp/meter", 1)
-        .expect("create ws");
+    store.create_workspace(ws.clone(), "/tmp/meter", "/tmp/meter", 1).expect("create ws");
     store
         .create_session(CreateSessionRequest {
             session_id: parent_sess.clone(),

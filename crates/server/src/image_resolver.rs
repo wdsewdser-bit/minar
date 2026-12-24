@@ -10,18 +10,10 @@ impl ImageResolver for StoreImageResolver {
         let bytes = self
             .0
             .get_blob(&blob.blake3)
-            .map_err(|e| ProviderError::Protocol {
-                message: e.to_string(),
-            })?
-            .ok_or_else(|| ProviderError::Protocol {
-                message: format!("Missing image blob {}", blob.blake3),
-            })?;
-        if BlobRef::from_bytes(&bytes, &blob.media_type).blake3 != blob.blake3
-            || bytes.len() as u64 != blob.bytes
-        {
-            return Err(ProviderError::Protocol {
-                message: "Image blob integrity mismatch".into(),
-            });
+            .map_err(|e| ProviderError::Protocol { message: e.to_string() })?
+            .ok_or_else(|| ProviderError::Protocol { message: format!("Missing image blob {}", blob.blake3) })?;
+        if BlobRef::from_bytes(&bytes, &blob.media_type).blake3 != blob.blake3 || bytes.len() as u64 != blob.bytes {
+            return Err(ProviderError::Protocol { message: "Image blob integrity mismatch".into() });
         }
         Ok(bytes)
     }
@@ -42,10 +34,7 @@ pub fn native_images(
     if restore_history {
         first = 0;
     }
-    let current = messages[..=last]
-        .iter()
-        .rposition(|m| m.role != Role::User)
-        .map_or(0, |i| i + 1);
+    let current = messages[..=last].iter().rposition(|m| m.role != Role::User).map_or(0, |i| i + 1);
     for (index, m) in messages.iter().enumerate().take(last + 1).skip(first) {
         for b in &m.blocks {
             // 恢复的历史图片会落在新的用户消息里，必须写明来源，否则模型当成用户本次发送
@@ -61,12 +50,9 @@ pub fn native_images(
                 _ => vec![],
             };
             for (blob, origin) in refs {
-                let store = store.ok_or_else(|| ProviderError::Protocol {
-                    message: "image store unavailable".into(),
-                })?;
-                let data = harness_providers::encode_base64(
-                    &StoreImageResolver(store.clone()).resolve(blob)?,
-                );
+                let store =
+                    store.ok_or_else(|| ProviderError::Protocol { message: "image store unavailable".into() })?;
+                let data = harness_providers::encode_base64(&StoreImageResolver(store.clone()).resolve(blob)?);
                 if let Some(text) = origin {
                     out.push(json!({"type":"text","text":text}));
                 }

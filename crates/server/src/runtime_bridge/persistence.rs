@@ -6,18 +6,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 macro_rules! query_dedupe_in_tx {
     ($tx:expr, $cmd:expr) => {{
         let cmd: &IdempotentCommand = $cmd;
-        let mut q = $tx.prepare(
-            "SELECT accepted_result_json FROM command_dedupe WHERE device_id=?1 AND command_id=?2",
-        )?;
+        let mut q =
+            $tx.prepare("SELECT accepted_result_json FROM command_dedupe WHERE device_id=?1 AND command_id=?2")?;
         let mut rows = q.query((cmd.device_id.as_str(), cmd.command_id.as_str()))?;
-        let out: std::result::Result<Option<Value>, harness_store::StoreError> =
-            if let Some(r) = rows.next()? {
-                let s: String = r.get(0)?;
-                let val: Value = serde_json::from_str(&s)?;
-                Ok(Some(val))
-            } else {
-                Ok(None)
-            };
+        let out: std::result::Result<Option<Value>, harness_store::StoreError> = if let Some(r) = rows.next()? {
+            let s: String = r.get(0)?;
+            let val: Value = serde_json::from_str(&s)?;
+            Ok(Some(val))
+        } else {
+            Ok(None)
+        };
         out
     }};
 }
@@ -77,9 +75,7 @@ pub(super) fn runtime_rpc_error(e: RuntimeError) -> Error {
         RuntimeError::InvalidArgument(message) if message.starts_with("UNSAFE_REWIND_ANCHOR") => {
             Error::rpc(-32019, "UNSAFE_REWIND_ANCHOR")
         }
-        RuntimeError::InvalidArgument(message)
-            if message.starts_with("UNREACHABLE_FILE_CHECKPOINT") =>
-        {
+        RuntimeError::InvalidArgument(message) if message.starts_with("UNREACHABLE_FILE_CHECKPOINT") => {
             Error::rpc(-32019, "UNREACHABLE_FILE_CHECKPOINT")
         }
         RuntimeError::InvalidArgument(_) => Error::invalid(),
@@ -91,16 +87,12 @@ pub(super) fn runtime_rpc_error(e: RuntimeError) -> Error {
 pub(super) fn lookup_dedupe(store: &Store, cmd: &IdempotentCommand) -> Result<Option<Value>> {
     let dev = cmd.device_id.as_str().to_owned();
     let cid = cmd.command_id.as_str().to_owned();
-    let found: Option<(String,String,String)> = store.read_with(move |c| {
+    let found: Option<(String, String, String)> = store.read_with(move |c| {
         let mut q = c.prepare(
             "SELECT accepted_result_json,params_hash,method FROM command_dedupe WHERE device_id=?1 AND command_id=?2",
         )?;
         let mut rows = q.query((&dev, &cid))?;
-        Ok(if let Some(r) = rows.next()? {
-            Some((r.get(0)?,r.get(1)?,r.get(2)?))
-        } else {
-            None
-        })
+        Ok(if let Some(r) = rows.next()? { Some((r.get(0)?, r.get(1)?, r.get(2)?)) } else { None })
     })?;
     if let Some((accepted, hash, method)) = found {
         if hash != cmd.params_hash || method != cmd.method {
@@ -128,9 +120,7 @@ pub(crate) fn append_observed_event(
     event_id: Option<String>,
     at_ms: i64,
 ) {
-    if let Err(e) = append_internal_event(
-        dispatcher, stream_id, event_type, run_id, payload, event_id, at_ms,
-    ) {
+    if let Err(e) = append_internal_event(dispatcher, stream_id, event_type, run_id, payload, event_id, at_ms) {
         record_runtime_error(dispatcher, stream_id, run_id, event_type, &e.to_string());
     }
 }
@@ -150,7 +140,12 @@ pub(crate) fn append_internal_event(
 // The stream can be dropped while the blocking job is queued. Check inside the
 // writer transaction so a cancelled job cannot append past later terminal writes.
 pub(super) fn append_stream_event(
-    dispatcher: &Dispatcher, sid: &str, kind: &str, run: &str, payload: Value, at_ms: i64,
+    dispatcher: &Dispatcher,
+    sid: &str,
+    kind: &str,
+    run: &str,
+    payload: Value,
+    at_ms: i64,
     stream_open: &Arc<AtomicBool>,
 ) -> bool {
     match append_event(dispatcher, sid, kind, Some(run), payload, None, at_ms, Some(stream_open)) {
@@ -174,8 +169,14 @@ struct PreparedEvent {
 }
 
 impl PreparedEvent {
-    fn new(stream_id: &str, event_type: &str, run_id: Option<&str>, payload: Value,
-           event_id: Option<String>, at_ms: i64) -> Result<Self> {
+    fn new(
+        stream_id: &str,
+        event_type: &str,
+        run_id: Option<&str>,
+        payload: Value,
+        event_id: Option<String>,
+        at_ms: i64,
+    ) -> Result<Self> {
         let evt_id = match event_id {
             Some(id) => id,
             None => format!("evt_{}", auth::random_secret()?),
@@ -193,16 +194,9 @@ impl PreparedEvent {
 
     fn insert(&self, tx: &rusqlite::Transaction<'_>) -> std::result::Result<i64, harness_store::StoreError> {
         let Self { evt_id, sid, etype, rid, payload, payload_str, at_ms } = self;
-        let current_seq: i64 = tx.query_row(
-            "SELECT last_seq FROM stream WHERE id = ?1",
-            [sid],
-            |r| r.get(0),
-        )?;
+        let current_seq: i64 = tx.query_row("SELECT last_seq FROM stream WHERE id = ?1", [sid], |r| r.get(0))?;
         let next_seq = current_seq + 1;
-        tx.execute(
-            "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
-            (next_seq, sid),
-        )?;
+        tx.execute("UPDATE stream SET last_seq = ?1 WHERE id = ?2", (next_seq, sid))?;
         tx.execute(
             "INSERT INTO event (
                 event_id, stream_id, seq, type, event_version, at_ms,
@@ -214,7 +208,7 @@ impl PreparedEvent {
         harness_store::link_event_blobs_in_tx(tx, evt_id, payload)?;
         if etype == "message.part" {
             if let Some(run) = rid.as_deref() {
-                harness_store::part_compaction::mark_pending(tx,sid,run)?;
+                harness_store::part_compaction::mark_pending(tx, sid, run)?;
             }
         }
         if let Err(e) = harness_store::metering::project_event_in_tx(tx, sid, etype, rid.as_deref(), payload, *at_ms) {
@@ -228,20 +222,32 @@ impl PreparedEvent {
 // Keep the original rows, timestamps, seq/gseq and pending-compaction marks.
 // Only the SQLite commit is shared. No stream ownership is held by the writer.
 pub(super) fn queue_message_part(
-    dispatcher: &Dispatcher, sid: &str, run: &str, payload: Value,
+    dispatcher: &Dispatcher,
+    sid: &str,
+    run: &str,
+    payload: Value,
     failure: Arc<Mutex<Option<String>>>,
 ) -> Result<()> {
     let event = PreparedEvent::new(sid, "message.part", Some(run), payload, None, auth::now_ms())?;
-    dispatcher.enqueue_stream_part(move |tx| event.insert(tx).map(|_| ()), move |result| {
-        if let Err(error) = result {
-            failure.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| error.to_string());
-        }
-    })
+    dispatcher.enqueue_stream_part(
+        move |tx| event.insert(tx).map(|_| ()),
+        move |result| {
+            if let Err(error) = result {
+                failure.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| error.to_string());
+            }
+        },
+    )
 }
 
 fn append_event(
-    dispatcher: &Dispatcher, stream_id: &str, event_type: &str, run_id: Option<&str>,
-    payload: Value, event_id: Option<String>, at_ms: i64, stream_open: Option<&Arc<AtomicBool>>,
+    dispatcher: &Dispatcher,
+    stream_id: &str,
+    event_type: &str,
+    run_id: Option<&str>,
+    payload: Value,
+    event_id: Option<String>,
+    at_ms: i64,
+    stream_open: Option<&Arc<AtomicBool>>,
 ) -> Result<u64> {
     let event = PreparedEvent::new(stream_id, event_type, run_id, payload, event_id, at_ms)?;
     let stream_open = stream_open.cloned();
@@ -269,7 +275,8 @@ pub(super) fn compact_turn_parts(dispatcher: &Dispatcher, sid: &str, run: &str) 
         let mut after = Some(0);
         while let Some(from) = after {
             let (sid, run) = (sid.to_owned(), run.to_owned());
-            after = store.write_with(move |tx, _| harness_store::part_compaction::compact_pending(tx, &sid, &run, from))?;
+            after =
+                store.write_with(move |tx, _| harness_store::part_compaction::compact_pending(tx, &sid, &run, from))?;
         }
         Ok(())
     })
@@ -318,38 +325,25 @@ pub(super) fn commit_persistent_event(
     Ok(())
 }
 
-pub(super) fn parse_idempotent_command(
-    device: &Device,
-    method: &str,
-    params: &Value,
-) -> Result<IdempotentCommand> {
+pub(super) fn parse_idempotent_command(device: &Device, method: &str, params: &Value) -> Result<IdempotentCommand> {
     let command = params.get("command").ok_or_else(Error::invalid)?;
     let id = command
         .get("id")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty() && s.len() <= 256)
         .ok_or_else(Error::invalid)?;
-    let at = command
-        .get("created_at_ms")
-        .and_then(Value::as_i64)
-        .ok_or_else(Error::invalid)?;
+    let at = command.get("created_at_ms").and_then(Value::as_i64).ok_or_else(Error::invalid)?;
     let now = auth::now_ms();
     if at > now + 60_000 || at < now - 24 * 3600 * 1000 {
         return Err(Error::rpc(-32010, "COMMAND_EXPIRED"));
     }
-    let expected_seq = params
-        .get("expected_seq")
-        .and_then(Value::as_str)
-        .map(decimal)
-        .transpose()?;
+    let expected_seq = params.get("expected_seq").and_then(Value::as_str).map(decimal).transpose()?;
     // command 的时间戳是重试元数据，不属于业务参数 / Retry timestamps are not business parameters.
     let mut business_params = params.clone();
     if let Some(object) = business_params.as_object_mut() {
         object.remove("command");
     }
-    let hash = blake3::hash(serde_json::to_string(&business_params)?.as_bytes())
-        .to_hex()
-        .to_string();
+    let hash = blake3::hash(serde_json::to_string(&business_params)?.as_bytes()).to_hex().to_string();
     Ok(IdempotentCommand {
         device_id: DeviceId::new(&device.id),
         command_id: CommandId::new(id),

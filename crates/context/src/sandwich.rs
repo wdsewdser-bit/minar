@@ -14,8 +14,7 @@ use serde_json::Value;
 
 use crate::note_parser::strip_historical_thinking;
 use crate::skeletal_tower::{
-    build_skeletal_tower, effective_context_limit, SkeletalTowerInput,
-    TowerBudget, DEFAULT_IMAGE_TTL_TURNS,
+    build_skeletal_tower, effective_context_limit, SkeletalTowerInput, TowerBudget, DEFAULT_IMAGE_TTL_TURNS,
 };
 use crate::{estimate_message_tokens, estimate_tokens, normalize_message, normalize_newlines};
 
@@ -93,17 +92,21 @@ pub const ULTRA_REVIEW_PERSPECTIVES: [UltraReviewPerspective; 8] = [
 /// 按 id 或中文名称查找结构化审查视角。
 pub fn find_ultra_review_perspective(key: &str) -> Option<&'static UltraReviewPerspective> {
     let trimmed = key.trim();
-    ULTRA_REVIEW_PERSPECTIVES
-        .iter()
-        .find(|p| p.id.eq_ignore_ascii_case(trimmed) || p.name == trimmed)
+    ULTRA_REVIEW_PERSPECTIVES.iter().find(|p| p.id.eq_ignore_ascii_case(trimmed) || p.name == trimmed)
 }
 
 /// 渲染确定性审查视角库文本（固定顺序，不含时间等动态值）。
 pub fn render_ultra_review_perspectives() -> String {
     let mut out = String::from("Ultra 模式 · 审查视角库");
     for (idx, p) in ULTRA_REVIEW_PERSPECTIVES.iter().enumerate() {
-        out.push_str(&format!("
-{}. {}（{}）：{}", idx + 1, p.name, p.id, p.task));
+        out.push_str(&format!(
+            "
+{}. {}（{}）：{}",
+            idx + 1,
+            p.name,
+            p.id,
+            p.task
+        ));
     }
     out
 }
@@ -211,7 +214,8 @@ pub struct LayerBudgetUsage {
 
 /// Estimate the selected JSON declarations, not the internal catalog wrapper.
 pub fn estimate_tool_schema_tokens(schema: &Value) -> u64 {
-    schema.as_array()
+    schema
+        .as_array()
         .or_else(|| schema.get("tools").and_then(Value::as_array))
         .map_or(0, |tools| tools.iter().map(|tool| estimate_tokens(&tool.to_string())).sum())
 }
@@ -229,8 +233,8 @@ impl LayerBudgetUsage {
         self.layer3_within_cap = self.layer3_tokens <= self.layer3_cap_tokens;
         let system = self.layer1_tokens + self.layer2_tokens + self.layer3_tokens + self.additional_system_tokens;
         // This pre-existing hint is a system-prefix approximation, not a cache guarantee.
-        self.bridge_overhead.meets_min_cacheable_prefix = self.bridge_overhead
-            .min_cacheable_prefix_tokens.is_none_or(|min| system >= u64::from(min));
+        self.bridge_overhead.meets_min_cacheable_prefix =
+            self.bridge_overhead.min_cacheable_prefix_tokens.is_none_or(|min| system >= u64::from(min));
         self.total_tokens = system + self.tool_schema_tokens + self.layer4_tokens;
     }
 }
@@ -331,9 +335,7 @@ pub fn append_sorted_extra_tools(tools_schema: &mut Value, extra_tools: &[Value]
     sorted.sort_by(|a, b| {
         let an = a.get("name").and_then(Value::as_str).unwrap_or("");
         let bn = b.get("name").and_then(Value::as_str).unwrap_or("");
-        split_mcp_sort_key(an)
-            .cmp(&split_mcp_sort_key(bn))
-            .then_with(|| an.cmp(bn))
+        split_mcp_sort_key(an).cmp(&split_mcp_sort_key(bn)).then_with(|| an.cmp(bn))
     });
     if let Some(arr) = tools_schema.get_mut("tools").and_then(Value::as_array_mut) {
         arr.extend(sorted);
@@ -359,11 +361,7 @@ pub fn assemble_sandwich_with_prefix_and_patch<F>(
 where
     F: FnOnce(&mut Value),
 {
-    let effective_limit = effective_context_limit(
-        &input.limits,
-        input.model_window,
-        input.max_output_reserve,
-    );
+    let effective_limit = effective_context_limit(&input.limits, input.model_window, input.max_output_reserve);
     let tower_budget = TowerBudget::for_effective_limit(effective_limit);
 
     let base_tools_schema = if system_layers_override.is_none() || tools_schema_override.is_none() {
@@ -379,9 +377,7 @@ where
         None => {
             let layer1 = build_layer1(
                 input,
-                base_tools_schema
-                    .as_ref()
-                    .expect("base_tools_schema computed when building layer1"),
+                base_tools_schema.as_ref().expect("base_tools_schema computed when building layer1"),
             );
             let layer2 = build_layer2(input);
             let layer3 = build_layer3(input, tower_budget);
@@ -466,18 +462,11 @@ fn build_layer1(input: &SandwichInput, tools_schema: &Value) -> String {
     }
 
     // 附带工具面摘要（按 tool_surface_mode 切换）/ Include active tool surface mode & tool names.
-    let mode_name = tools_schema
-        .get("mode")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
+    let mode_name = tools_schema.get("mode").and_then(|v| v.as_str()).unwrap_or("unknown");
     let tool_names: Vec<&str> = tools_schema
         .get("tools")
         .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
-                .collect()
-        })
+        .map(|arr| arr.iter().filter_map(|t| t.get("name").and_then(|n| n.as_str())).collect())
         .unwrap_or_default();
     sections.push(tool_surface_mode_line(mode_name, &tool_names));
     if tool_names.contains(&"report") {
@@ -501,12 +490,18 @@ fn tool_surface_mode_line(mode: &str, names: &[&str]) -> String {
 /// Overwrite only the wire prompt summary, after the bridge has pinned its actual tools.
 pub fn apply_bridge_tool_surface(system_layers: &mut [String], tools: &[Value]) {
     let Some(layer) = system_layers.first_mut() else { return };
-    let Some((start, line)) = layer.rmatch_indices("工具面模式: ")
-        .find(|(i, _)| *i == 0 || layer.as_bytes()[i - 1] == b'\n') else { return };
-    let end = layer[start + line.len()..].find('\n')
-        .map_or(layer.len(), |end| start + line.len() + end);
+    let Some((start, line)) =
+        layer.rmatch_indices("工具面模式: ").find(|(i, _)| *i == 0 || layer.as_bytes()[i - 1] == b'\n')
+    else {
+        return;
+    };
+    let end = layer[start + line.len()..].find('\n').map_or(layer.len(), |end| start + line.len() + end);
     let names: Vec<_> = tools.iter().filter_map(|tool| tool["name"].as_str()).collect();
-    let mode = if names.iter().any(|n| matches!(*n, "read" | "bash" | "edit" | "write")) { "classic_tools" } else { "compact_2" };
+    let mode = if names.iter().any(|n| matches!(*n, "read" | "bash" | "edit" | "write")) {
+        "classic_tools"
+    } else {
+        "compact_2"
+    };
     layer.replace_range(start..end, &tool_surface_mode_line(mode, &names));
 }
 
@@ -516,10 +511,14 @@ mod bridge_surface_tests {
 
     #[test]
     fn bridge_tool_surface_reports_only_pinned_tools() {
-        let mut layers = vec!["[Layer 1]\n\n工具面模式: compact_2 [run_code, effort]\n\n[INLINE_NOTES_SPEC]".to_owned()];
+        let mut layers =
+            vec!["[Layer 1]\n\n工具面模式: compact_2 [run_code, effort]\n\n[INLINE_NOTES_SPEC]".to_owned()];
         let tools = serde_json::json!([{"name":"read"}, {"name":"run_code"}, {"name":"mcp__fixture__inspect"}]);
         apply_bridge_tool_surface(&mut layers, tools.as_array().unwrap());
-        assert_eq!(layers[0], "[Layer 1]\n\n工具面模式: classic_tools [read, run_code, mcp__fixture__inspect]\n\n[INLINE_NOTES_SPEC]");
+        assert_eq!(
+            layers[0],
+            "[Layer 1]\n\n工具面模式: classic_tools [read, run_code, mcp__fixture__inspect]\n\n[INLINE_NOTES_SPEC]"
+        );
     }
 
     #[test]
@@ -528,8 +527,18 @@ mod bridge_surface_tests {
             "epoch_no": 0, "features": HarnessFeatures::ultra_saver(), "capabilities": RequestCapabilities::native_api(0),
             "model_window": 200000, "max_output_reserve": 8000, "core_discipline": "", "project_instructions": "", "directory_tree": ""
         })).unwrap();
-        let with = build_layer1(&input, &serde_json::json!({"mode":"compact_2","tools":[{"name":"run_code"}, {"name":"report"}]}));
-        assert!(with.contains("[REPORT_SPEC]") && with.contains("每隔几步调用一次 report") && with.contains("并发调用") && with.contains("images") && with.contains("简体中文"), "{with}");
+        let with = build_layer1(
+            &input,
+            &serde_json::json!({"mode":"compact_2","tools":[{"name":"run_code"}, {"name":"report"}]}),
+        );
+        assert!(
+            with.contains("[REPORT_SPEC]")
+                && with.contains("每隔几步调用一次 report")
+                && with.contains("并发调用")
+                && with.contains("images")
+                && with.contains("简体中文"),
+            "{with}"
+        );
         let without = build_layer1(&input, &serde_json::json!({"mode":"compact_2","tools":[{"name":"run_code"}]}));
         assert!(!without.contains("[REPORT_SPEC]"));
     }
@@ -543,7 +552,11 @@ mod ultra_perspective_tests {
     fn subagent_schema_advertises_every_review_perspective() {
         let schema = harness_types::features::subagent_tool_schema();
         let listed: Vec<&str> = schema["parameters"]["properties"]["perspective"]["enum"]
-            .as_array().expect("perspective enum").iter().filter_map(|v| v.as_str()).collect();
+            .as_array()
+            .expect("perspective enum")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
         let ids: Vec<&str> = ULTRA_REVIEW_PERSPECTIVES.iter().map(|p| p.id).collect();
         assert_eq!(listed, ids);
     }
@@ -554,22 +567,17 @@ mod ultra_perspective_tests {
         let names: Vec<&str> = ULTRA_REVIEW_PERSPECTIVES.iter().map(|p| p.name).collect();
         assert_eq!(
             names,
-            vec![
-                "正确性",
-                "边界与并发",
-                "安全",
-                "回归",
-                "用户真实流程",
-                "简化",
-                "文档一致性",
-                "对抗式找茬",
-            ]
+            vec!["正确性", "边界与并发", "安全", "回归", "用户真实流程", "简化", "文档一致性", "对抗式找茬",]
         );
         for p in ULTRA_REVIEW_PERSPECTIVES {
             assert!(!p.id.trim().is_empty());
             assert!(!p.task.trim().is_empty());
             assert!(p.task.contains("有效意见标准"), "perspective {} must define validity bar", p.name);
-            assert!(p.task.contains("触发场景") || p.task.contains("反例"), "perspective {} must require concrete trigger", p.name);
+            assert!(
+                p.task.contains("触发场景") || p.task.contains("反例"),
+                "perspective {} must require concrete trigger",
+                p.name
+            );
             assert_eq!(find_ultra_review_perspective(p.id), Some(&p));
             assert_eq!(find_ultra_review_perspective(p.name), Some(&p));
         }
@@ -611,11 +619,7 @@ fn build_layer2(input: &SandwichInput) -> String {
         sections.push(format!("目录树:\n{}", tree));
     }
     if !input.mcp_skills_index.is_empty() {
-        let mut sorted: Vec<String> = input
-            .mcp_skills_index
-            .iter()
-            .map(|s| normalize_newlines(s))
-            .collect();
+        let mut sorted: Vec<String> = input.mcp_skills_index.iter().map(|s| normalize_newlines(s)).collect();
         sorted.sort();
         sorted.dedup();
         sections.push(format!("已挂载 MCP/Skills:\n{}", sorted.join("\n")));
@@ -629,8 +633,7 @@ fn build_layer2(input: &SandwichInput) -> String {
                 Tier::High => "high",
                 Tier::XHigh => "xhigh",
             };
-            let mut sorted_models: Vec<String> =
-                models.iter().map(|m| normalize_newlines(m)).collect();
+            let mut sorted_models: Vec<String> = models.iter().map(|m| normalize_newlines(m)).collect();
             sorted_models.sort();
             sorted_models.dedup();
             tier_lines.push(format!("- {}: {}", tier_name, sorted_models.join(", ")));
@@ -671,8 +674,7 @@ fn build_layer4(input: &SandwichInput) -> Vec<Message> {
 
     // 2. 按 enable_rationale 与 can_strip_thinking_in_window 决定是否剥离历史 thinking
     // 2. Strip historical thinking only when enabled AND backend supports in-window stripping.
-    let after_thinking =
-        strip_historical_thinking(&after_images, &input.features, &input.capabilities);
+    let after_thinking = strip_historical_thinking(&after_images, &input.features, &input.capabilities);
 
     // 3. 按开关裁剪 PrefetchedContext 与 SystemSquash 块，清理失效 canonical_bytes_ref 并移除空消息
     // 3. Crop blocks per feature toggles, invalidate stale canonical_bytes_ref, drop empty messages.
@@ -710,9 +712,7 @@ fn build_layer4(input: &SandwichInput) -> Vec<Message> {
     // 4. 严禁原地修改已封口或非末尾的用户消息：仅当末尾为未封口 Role::User 时追加，否则追加新末尾用户消息
     // 4. Never mutate sealed/earlier messages: attach only to trailing incomplete User message, else append.
     if input.features.enable_prefetch && !normalized_slices.is_empty() {
-        let slice_block = Block::PrefetchedContext {
-            slices: normalized_slices,
-        };
+        let slice_block = Block::PrefetchedContext { slices: normalized_slices };
         append_to_active_tail_user(&mut out, slice_block);
     }
 
@@ -730,10 +730,7 @@ fn build_layer4(input: &SandwichInput) -> Vec<Message> {
 }
 
 fn append_to_active_tail_user(out: &mut Vec<Message>, block: Block) {
-    let can_append_in_place = out
-        .last()
-        .map(|m| m.role == Role::User && !m.complete)
-        .unwrap_or(false);
+    let can_append_in_place = out.last().map(|m| m.role == Role::User && !m.complete).unwrap_or(false);
     if can_append_in_place {
         if let Some(last) = out.last_mut() {
             last.blocks.push(block);
@@ -761,23 +758,15 @@ fn synthetic_user_message(seq: u64, blocks: Vec<Block>) -> Message {
     }
 }
 
-fn compute_bridge_overhead(
-    capabilities: &RequestCapabilities,
-    is_first_turn_in_session: bool,
-) -> BridgeOverheadReport {
+fn compute_bridge_overhead(capabilities: &RequestCapabilities, is_first_turn_in_session: bool) -> BridgeOverheadReport {
     let (first_turn_fixed_tokens, continuation_tail_delta_tokens, counted_overhead_tokens) =
         if capabilities.squash_strategy == SquashStrategy::ResumeSessionAt {
             let counted = if is_first_turn_in_session {
                 CLAUDE_BRIDGE_FIRST_TURN_OVERHEAD_TOKENS
             } else {
-                CLAUDE_BRIDGE_FIRST_TURN_OVERHEAD_TOKENS
-                    .saturating_sub(CLAUDE_BRIDGE_CONTINUATION_DELTA_TOKENS)
+                CLAUDE_BRIDGE_FIRST_TURN_OVERHEAD_TOKENS.saturating_sub(CLAUDE_BRIDGE_CONTINUATION_DELTA_TOKENS)
             };
-            (
-                CLAUDE_BRIDGE_FIRST_TURN_OVERHEAD_TOKENS,
-                CLAUDE_BRIDGE_CONTINUATION_DELTA_TOKENS,
-                counted,
-            )
+            (CLAUDE_BRIDGE_FIRST_TURN_OVERHEAD_TOKENS, CLAUDE_BRIDGE_CONTINUATION_DELTA_TOKENS, counted)
         } else {
             (0, 0, 0)
         };

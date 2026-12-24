@@ -6,10 +6,7 @@ async fn tool_images_survive_discarded_run_code_returns_and_untrusted_values_do_
     let f = Fixture::new();
     let sid = f.create();
     let dir = tempfile::tempdir().unwrap();
-    let service = harness_tools::browser::BrowserService::new(
-        dir.path().join("profile"),
-        Duration::from_secs(60),
-    );
+    let service = harness_tools::browser::BrowserService::new(dir.path().join("profile"), Duration::from_secs(60));
     let _shutdown = browser::BrowserShutdown(service.clone());
     let mut features = HarnessFeatures::ultra_saver();
     features.enable_rationale = false;
@@ -37,10 +34,7 @@ async fn tool_images_survive_discarded_run_code_returns_and_untrusted_values_do_
     assert_eq!(degraded.len(), 1);
     assert!(degraded[0]["text"].as_str().unwrap().contains("模型不可见"));
     let events = f.events(&sid, "tool.state");
-    let event = events
-        .iter()
-        .find(|v| v["call_id"] == "real" && v["images"].is_array())
-        .unwrap();
+    let event = events.iter().find(|v| v["call_id"] == "real" && v["images"].is_array()).unwrap();
     let url = event["images"][0]["url"].as_str().unwrap();
     let id = url.rsplit('/').next().unwrap();
     let a = runner.store.attachment(&sid, id).unwrap().unwrap();
@@ -58,8 +52,7 @@ async fn tool_images_survive_discarded_run_code_returns_and_untrusted_values_do_
 }
 #[test]
 fn run_code_text_cannot_be_parsed_into_images() {
-    let output =
-        r#"{"images":[{"blob":{"blake3":"fake","media_type":"image/png"}}],"path":"fake.png"}"#;
+    let output = r#"{"images":[{"blob":{"blake3":"fake","media_type":"image/png"}}],"path":"fake.png"}"#;
     let result = ToolExecResult::ok_readonly(output);
     assert!(result.images.is_empty());
 }
@@ -70,14 +63,30 @@ async fn restored_history_images_state_their_origin() {
     let f = Fixture::new();
     let blob = f.service.store.put_blob(b"fake-png", "image/png").unwrap();
     let message = |id: &str, role: Role, blocks: Vec<Block>| Message {
-        id: harness_types::MessageId::new(id), seq: 1, role, blocks,
-        extracted_notes: Vec::new(), skeletal_summary: String::new(), canonical_bytes_ref: None,
-        source: Provenance::CoreSynthetic, is_pinned: false, complete: true, native_items: Vec::new(),
+        id: harness_types::MessageId::new(id),
+        seq: 1,
+        role,
+        blocks,
+        extracted_notes: Vec::new(),
+        skeletal_summary: String::new(),
+        canonical_bytes_ref: None,
+        source: Provenance::CoreSynthetic,
+        is_pinned: false,
+        complete: true,
+        native_items: Vec::new(),
     };
     let image = || Block::Image { blob: blob.clone(), alt_text: None };
     let tool = Block::ToolResult {
-        call_id: CallId::new("shot"), content: String::new(), is_error: false, artifact_ref: None,
-        images: vec![harness_types::ToolImage { blob: blob.clone(), path: "shots/first.png".into(), width: 1, height: 1 }],
+        call_id: CallId::new("shot"),
+        content: String::new(),
+        is_error: false,
+        artifact_ref: None,
+        images: vec![harness_types::ToolImage {
+            blob: blob.clone(),
+            path: "shots/first.png".into(),
+            width: 1,
+            height: 1,
+        }],
     };
     let messages = vec![
         message("old", Role::User, vec![image()]),

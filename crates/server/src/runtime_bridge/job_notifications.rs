@@ -3,18 +3,23 @@
 use super::*;
 use crate::agy_mcp::window::{AutoHandoff, AUTO_WAKE_KIND, AUTO_WAKE_PROMPT, AUTO_WAKE_VALID};
 use harness_store::JobNotificationRecord;
+use harness_types::{
+    tiers::{ModelSelector, OverrideDuration},
+    JobNotificationPayload, MessageId,
+};
 use rusqlite::OptionalExtension;
-use harness_types::{tiers::{ModelSelector, OverrideDuration}, JobNotificationPayload, MessageId};
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicU32;
 use tokio::sync::mpsc;
 
 impl RuntimeService {
     pub(super) fn resume_pending_job_notifications(&self) -> Result<()> {
-        let sessions: BTreeSet<_> = self.store.list_undelivered_job_notifications(None)?
-            .into_iter().map(|row| row.session_id).collect();
+        let sessions: BTreeSet<_> =
+            self.store.list_undelivered_job_notifications(None)?.into_iter().map(|row| row.session_id).collect();
         for sid in sessions {
-            if sessions::is_api_child(&self.store, &sid)? { continue; }
+            if sessions::is_api_child(&self.store, &sid)? {
+                continue;
+            }
             if let Err(error) = self.ensure_session(&sid) {
                 // Leave the rows pending. Opening the session later also wakes its worker.
                 eprintln!("could not resume job notifications for {sid}: {error}");
@@ -56,12 +61,16 @@ pub(super) struct CarriedNotices {
 impl CarriedNotices {
     /// Release the notices once the adopted run has replied.
     pub(super) fn until(self, reply: Reply) -> Reply {
-        if self.ids.is_empty() { return reply; }
+        if self.ids.is_empty() {
+            return reply;
+        }
         let (tx, settled) = oneshot::channel();
         tokio::spawn(async move {
             let outcome = reply.await;
             drop(self);
-            if let Ok(outcome) = outcome { let _ = tx.send(outcome); }
+            if let Ok(outcome) = outcome {
+                let _ = tx.send(outcome);
+            }
         });
         settled
     }
@@ -70,7 +79,9 @@ impl CarriedNotices {
 impl Drop for CarriedNotices {
     fn drop(&mut self) {
         let mut inflight = self.inflight.lock().unwrap();
-        for id in &self.ids { inflight.remove(id); }
+        for id in &self.ids {
+            inflight.remove(id);
+        }
     }
 }
 
@@ -103,24 +114,35 @@ pub(super) fn backoff(attempt: u32, base_ms: u64, cap_ms: u64) -> Duration {
 
 /// 1s, 2s, 4s ... capped at 30s (shortened under test).
 fn retry_delay(attempt: u32) -> Duration {
-    if cfg!(test) { backoff(attempt, 20, 100) } else { backoff(attempt, 1_000, 30_000) }
+    if cfg!(test) {
+        backoff(attempt, 20, 100)
+    } else {
+        backoff(attempt, 1_000, 30_000)
+    }
 }
 
 /// Best-effort diagnosis of why admission declined a resume cue, for the server log.
 fn admission_skip_reason(store: &Store, sid: &str, row: &JobNotificationRecord) -> String {
     let diag = || -> Result<String> {
-        if store.read_with(|c| harness_store::job_notifications::job_wakes_paused(c, sid))? { return Ok("job_wake_paused".into()); }
+        if store.read_with(|c| harness_store::job_notifications::job_wakes_paused(c, sid))? {
+            return Ok("job_wake_paused".into());
+        }
         if row.kind == "deploy.continue" {
-            let source = serde_json::from_str::<Value>(&row.payload)?["source_run"].as_str().unwrap_or_default().to_owned();
+            let source =
+                serde_json::from_str::<Value>(&row.payload)?["source_run"].as_str().unwrap_or_default().to_owned();
             let (terminal, state, later): (Option<i64>, Option<String>, i64) = store.read_with(|c| Ok((
                 c.query_row("SELECT MAX(seq) FROM event WHERE stream_id=?1 AND run_id=?2 AND type='run.finished'", (sid, &source), |r| r.get(0))?,
                 c.query_row("SELECT state FROM session WHERE id=?1", [sid], |r| r.get(0)).ok(),
                 c.query_row("SELECT COUNT(*) FROM event WHERE stream_id=?1 AND type IN ('run.started','input.uncertain')
                     AND seq>COALESCE((SELECT MAX(seq) FROM event WHERE stream_id=?1 AND run_id=?2 AND type='run.finished'),1<<60)", (sid, &source), |r| r.get(0))?,
             )))?;
-            if terminal.is_none() { return Ok("terminal_missing".into()); }
+            if terminal.is_none() {
+                return Ok("terminal_missing".into());
+            }
             let state = state.unwrap_or_default();
-            if state != "idle" || later > 0 { return Ok(format!("not_fresh(state={state})")); }
+            if state != "idle" || later > 0 {
+                return Ok(format!("not_fresh(state={state})"));
+            }
         }
         Ok("route_or_quota_blocked".into())
     };
@@ -138,7 +160,8 @@ enum Scope {
     Running,
 }
 
-const MID_WORK_NOTICE_HINT: &str = "If this arrived while other work was in progress, take it into account and continue that work.\n";
+const MID_WORK_NOTICE_HINT: &str =
+    "If this arrived while other work was in progress, take it into account and continue that work.\n";
 
 /// Completions, including child results, may follow the current tool batch.
 pub(super) fn delivers_at_tool_boundary(kind: &str) -> bool {
@@ -161,14 +184,26 @@ impl Drain {
         // A notice that does not state its file changes (a job lost to a restart) is still delivered.
         let seen: Vec<String> = {
             let inflight = self.inflight.lock().unwrap();
-            rows.iter().filter(|row| matches!(row.kind.as_str(), "job.bridge" | "daemon") && !inflight.contains(&row.id)
-                && serde_json::from_str::<Value>(&row.payload).is_ok_and(|payload|
-                    payload["result_read"] == true && (row.kind == "daemon" || payload["applied_file_changes"].as_u64() == Some(0))))
-                .map(|row| row.id.clone()).collect()
+            rows.iter()
+                .filter(|row| {
+                    matches!(row.kind.as_str(), "job.bridge" | "daemon")
+                        && !inflight.contains(&row.id)
+                        && serde_json::from_str::<Value>(&row.payload).is_ok_and(|payload| {
+                            payload["result_read"] == true
+                                && (row.kind == "daemon" || payload["applied_file_changes"].as_u64() == Some(0))
+                        })
+                })
+                .map(|row| row.id.clone())
+                .collect()
         };
         if !seen.is_empty() {
             let (ids, now) = (seen.clone(), auth::now_ms());
-            store.write_with(move |tx, _| { for id in &ids { harness_store::mark_job_notification_delivered_in_tx(tx, id, now)?; } Ok(()) })?;
+            store.write_with(move |tx, _| {
+                for id in &ids {
+                    harness_store::mark_job_notification_delivered_in_tx(tx, id, now)?;
+                }
+                Ok(())
+            })?;
             rows.retain(|row| !seen.contains(&row.id));
         }
         rows.retain(|row| match scope {
@@ -190,7 +225,9 @@ impl Drain {
 
     async fn round(&self, scope: Scope) -> Result<()> {
         let (store, sid) = (&self.store, &self.sid);
-        if store.read_with(|conn| harness_store::job_notifications::job_wakes_paused_for_quota(conn, sid))? { return Ok(()); }
+        if store.read_with(|conn| harness_store::job_notifications::job_wakes_paused_for_quota(conn, sid))? {
+            return Ok(());
+        }
         // Coalesce bursts and give an active wait first use of its child report.
         let mut rows = self.pending(scope)?;
         if rows.iter().any(|row| row.kind == "job.bridge" || (scope == Scope::Running && row.kind == "job.subagent")) {
@@ -207,13 +244,18 @@ impl Drain {
                 kind if kind != "job.subagent" && delivers_at_tool_boundary(kind) => finished.push(row),
                 // Keep the position of the first subagent result, but rescan all
                 // subagent results when that batch is ready to be admitted.
-                "job.subagent" if saw_subagent => {},
-                "job.subagent" => { saw_subagent = true; groups.push(vec![row]); }
+                "job.subagent" if saw_subagent => {}
+                "job.subagent" => {
+                    saw_subagent = true;
+                    groups.push(vec![row]);
+                }
                 "quota.resume" | "deploy.continue" => groups.insert(0, vec![row]),
                 _ => groups.push(vec![row]),
             }
         }
-        if !finished.is_empty() { groups.push(finished); }
+        if !finished.is_empty() {
+            groups.push(finished);
+        }
         // A hot-deploy or quota resume cue can be woken before its actor is idle or its source terminal is durable.
         // Nothing else is guaranteed to wake the worker again, so retry such a cue for a bounded time.
         let mut retry = false;
@@ -221,8 +263,10 @@ impl Drain {
             let cue = matches!(rows[0].kind.as_str(), "quota.resume" | "deploy.continue");
             let resumable = cue && auth::now_ms() - rows[0].created_at < RETRY_WINDOW_MS;
             let (cue_id, cue_kind) = (rows[0].id.clone(), rows[0].kind.clone());
-            let skipped = |reason: &str| if cue {
-                eprintln!("job wake skipped: session={sid} notification={cue_id} kind={cue_kind} reason={reason}");
+            let skipped = |reason: &str| {
+                if cue {
+                    eprintln!("job wake skipped: session={sid} notification={cue_id} kind={cue_kind} reason={reason}");
+                }
             };
             let gate = self.update_gate.lock().await;
             if self.hot_drain.load(Ordering::Acquire) || self.rewinding.lock().unwrap().contains(sid) {
@@ -230,25 +274,50 @@ impl Drain {
                 break;
             }
             let rows: Vec<_> = if rows[0].kind == "quota.resume" {
-                if !self.handle.ready_for_job_wake().await.map_err(runtime_rpc_error)? { skipped("not_ready"); retry |= resumable; continue; }
-                let children: BTreeSet<_> = store.pending_subagent_notifications(sid, auth::now_ms())?
-                    .into_iter().map(|child| child.id).collect();
+                if !self.handle.ready_for_job_wake().await.map_err(runtime_rpc_error)? {
+                    skipped("not_ready");
+                    retry |= resumable;
+                    continue;
+                }
+                let children: BTreeSet<_> = store
+                    .pending_subagent_notifications(sid, auth::now_ms())?
+                    .into_iter()
+                    .map(|child| child.id)
+                    .collect();
                 let inflight = self.inflight.lock().unwrap().clone();
                 let pending = self.pending(Scope::All)?;
-                let Some(resume) = pending.iter().find(|row| row.id == rows[0].id && !inflight.contains(&row.id)).cloned()
-                    else { skipped("inflight_or_gone"); continue; };
-                std::iter::once(resume).chain(pending.into_iter().filter(|row| !inflight.contains(&row.id)
-                    && ((row.kind != "job.subagent" && delivers_at_tool_boundary(&row.kind)) || children.contains(&row.id)))).collect()
+                let Some(resume) =
+                    pending.iter().find(|row| row.id == rows[0].id && !inflight.contains(&row.id)).cloned()
+                else {
+                    skipped("inflight_or_gone");
+                    continue;
+                };
+                std::iter::once(resume)
+                    .chain(pending.into_iter().filter(|row| {
+                        !inflight.contains(&row.id)
+                            && ((row.kind != "job.subagent" && delivers_at_tool_boundary(&row.kind))
+                                || children.contains(&row.id))
+                    }))
+                    .collect()
             } else if rows[0].kind == "deploy.continue" {
-                if !self.handle.ready_for_job_wake().await.map_err(runtime_rpc_error)? { skipped("not_ready"); retry |= resumable; continue; }
+                if !self.handle.ready_for_job_wake().await.map_err(runtime_rpc_error)? {
+                    skipped("not_ready");
+                    retry |= resumable;
+                    continue;
+                }
                 let payload: Value = serde_json::from_str(&rows[0].payload)?;
                 if self.registry.chatgpt.current_account_key().as_deref() != payload["account"].as_str() {
                     let id = rows[0].id.clone();
-                    store.write_with(move |tx, _| harness_store::mark_job_notification_delivered_in_tx(tx, &id, auth::now_ms()).map(|_| ()))?;
+                    store.write_with(move |tx, _| {
+                        harness_store::mark_job_notification_delivered_in_tx(tx, &id, auth::now_ms()).map(|_| ())
+                    })?;
                     skipped("account_mismatch");
                     continue;
                 }
-                if self.inflight.lock().unwrap().contains(&rows[0].id) { skipped("inflight"); continue; }
+                if self.inflight.lock().unwrap().contains(&rows[0].id) {
+                    skipped("inflight");
+                    continue;
+                }
                 rows
             } else if rows[0].kind == "job.subagent" {
                 let children = store.pending_subagent_notifications(sid, auth::now_ms())?;
@@ -257,44 +326,74 @@ impl Drain {
             } else if delivers_at_tool_boundary(&rows[0].kind) {
                 // Take the batch now: notices that arrived while earlier groups were delivered join it.
                 let inflight = self.inflight.lock().unwrap().clone();
-                self.pending(scope)?.into_iter().filter(|row| row.kind != "job.subagent" && delivers_at_tool_boundary(&row.kind) && !inflight.contains(&row.id)).collect()
+                self.pending(scope)?
+                    .into_iter()
+                    .filter(|row| {
+                        row.kind != "job.subagent"
+                            && delivers_at_tool_boundary(&row.kind)
+                            && !inflight.contains(&row.id)
+                    })
+                    .collect()
             } else {
-                let pending_ids: BTreeSet<_> = store.list_undelivered_job_notifications(Some(sid))?.into_iter().map(|row| row.id).collect();
+                let pending_ids: BTreeSet<_> =
+                    store.list_undelivered_job_notifications(Some(sid))?.into_iter().map(|row| row.id).collect();
                 let inflight = self.inflight.lock().unwrap();
                 rows.into_iter().filter(|row| pending_ids.contains(&row.id) && !inflight.contains(&row.id)).collect()
             };
-            if rows.is_empty() { continue; }
+            if rows.is_empty() {
+                continue;
+            }
             let route = if rows[0].kind.starts_with("quota.") {
                 let payload: Value = serde_json::from_str(&rows[0].payload)?;
                 if quota_automation::stale_chatgpt_wrap(&self.registry, &payload) {
                     dismiss_rotated_quota_wrap(&self.dispatcher, sid, &rows[0].id, auth::now_ms())?;
                     continue;
                 }
-                if !quota_automation::route_matches(&self.registry, &payload) { continue; }
+                if !quota_automation::route_matches(&self.registry, &payload) {
+                    continue;
+                }
                 let text = |key: &str| payload[key].as_str().map(str::to_owned);
                 if rows[0].kind == "quota.resume" {
                     // Keep the depleted account for trigger validation, but guard
                     // admission on the receiving actor's own configured route.
-                    quota_automation::notification_session_route(store, sid)?.and_then(|(provider,model)|
+                    quota_automation::notification_session_route(store, sid)?.and_then(|(provider, model)| {
                         quota_automation::current_account(&self.registry, &provider, &model)
-                            .map(|account| (account,provider,model)))
+                            .map(|account| (account, provider, model))
+                    })
                 } else {
-                    text("quota_account").map(|account| (account, text("provider_id").unwrap_or_default(), text("model_id").unwrap_or_default()))
+                    text("quota_account").map(|account| {
+                        (account, text("provider_id").unwrap_or_default(), text("model_id").unwrap_or_default())
+                    })
                 }
             } else {
-                let route = quota_automation::notification_session_route(store, sid)?.and_then(|(provider, model)|
-                    quota_automation::current_account(&self.registry, &provider, &model).map(|account| (account, provider, model)));
+                let route = quota_automation::notification_session_route(store, sid)?.and_then(|(provider, model)| {
+                    quota_automation::current_account(&self.registry, &provider, &model)
+                        .map(|account| (account, provider, model))
+                });
                 if let Some((account, provider, model)) = &route {
                     if delivers_at_tool_boundary(&rows[0].kind)
-                        && quota_automation::hold_shared_job_wake(store, sid, account, provider, model)? { continue; }
+                        && quota_automation::hold_shared_job_wake(store, sid, account, provider, model)?
+                    {
+                        continue;
+                    }
                 }
                 route
             };
-            let available = store.read_with(|c| Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND state NOT IN ('archived','deleted'))",[sid],|r| r.get::<_,bool>(0))?))?;
-            if !available { break; }
+            let available = store.read_with(|c| {
+                Ok(c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND state NOT IN ('archived','deleted'))",
+                    [sid],
+                    |r| r.get::<_, bool>(0),
+                )?)
+            })?;
+            if !available {
+                break;
+            }
             let pending = turns::PendingSubmission::new(Arc::clone(&self.submissions), sid.clone());
             let Some(request) = accept_notifications(store, &self.dispatcher, &rows, route)? else {
-                if cue { skipped(&admission_skip_reason(store, sid, &rows[0])); }
+                if cue {
+                    skipped(&admission_skip_reason(store, sid, &rows[0]));
+                }
                 retry |= resumable;
                 continue;
             };
@@ -318,18 +417,44 @@ impl Drain {
                 let run_id = outcome.run_id.as_str().to_owned();
                 let features = self.features.lock().expect("features").clone();
                 turns::finalize_turn_outcome(
-                    &self.dispatcher, store, &self.registry, sid, &run_id, &features,
-                    &mut outcome, pending, true, None,
+                    &self.dispatcher,
+                    store,
+                    &self.registry,
+                    sid,
+                    &run_id,
+                    &features,
+                    &mut outcome,
+                    pending,
+                    true,
+                    None,
                 )?;
                 if let Some(input) = continuation {
-                    turns::consider_auto_handoff(&self.registry, store, &self.dispatcher, &self.update_gate,
-                        &self.rewinding, sid, &run_id, &input, &outcome).await;
+                    turns::consider_auto_handoff(
+                        &self.registry,
+                        store,
+                        &self.dispatcher,
+                        &self.update_gate,
+                        &self.rewinding,
+                        sid,
+                        &run_id,
+                        &input,
+                        &outcome,
+                    )
+                    .await;
                 }
                 Ok::<_, Error>(())
-            }.await;
-            { let mut inflight = self.inflight.lock().unwrap(); for id in &ids { inflight.remove(id); } }
+            }
+            .await;
+            {
+                let mut inflight = self.inflight.lock().unwrap();
+                for id in &ids {
+                    inflight.remove(id);
+                }
+            }
             settled?;
-            if store.read_with(|conn| harness_store::job_notifications::job_wakes_paused_for_quota(conn, sid))? { break; }
+            if store.read_with(|conn| harness_store::job_notifications::job_wakes_paused_for_quota(conn, sid))? {
+                break;
+            }
         }
         if !retry {
             self.retry_attempt.store(0, Ordering::Release);
@@ -444,7 +569,15 @@ impl NotificationWorker {
                 }
             }
         });
-        Self { task, busy_task, urgent_task, urgent, inflight, #[cfg(test)] rounds }
+        Self {
+            task,
+            busy_task,
+            urgent_task,
+            urgent,
+            inflight,
+            #[cfg(test)]
+            rounds,
+        }
     }
 }
 
@@ -475,11 +608,9 @@ pub(super) fn recover_bridge_jobs(store: &Store, dispatcher: &Dispatcher) -> Res
     let interrupted_set: std::collections::HashSet<String> = interrupted_ids.into_iter().collect();
     let (missing, max_seen_ms) = store.read_with(move |conn| {
         let watermark: i64 = conn
-            .query_row(
-                "SELECT CAST(value_json AS INTEGER) FROM meta WHERE key=?1",
-                [RECONCILE_WATERMARK_KEY],
-                |r| r.get(0),
-            )
+            .query_row("SELECT CAST(value_json AS INTEGER) FROM meta WHERE key=?1", [RECONCILE_WATERMARK_KEY], |r| {
+                r.get(0)
+            })
             .unwrap_or(i64::MIN);
         let mut query = conn.prepare(
             "SELECT j.id,j.session_id,j.parent_run_id,j.kind,j.result_json,j.updated_at_ms
@@ -525,12 +656,9 @@ pub(super) fn recover_bridge_jobs(store: &Store, dispatcher: &Dispatcher) -> Res
             }
             for idx in indices {
                 let item = &candidates[idx];
-                let status = serde_json::from_str::<Value>(&item.4)
-                    .ok()
-                    .and_then(|v| v["status"].as_str().map(str::to_owned));
-                let already_present = status
-                    .as_ref()
-                    .is_some_and(|st| present.contains(&(item.0.clone(), st.clone())));
+                let status =
+                    serde_json::from_str::<Value>(&item.4).ok().and_then(|v| v["status"].as_str().map(str::to_owned));
+                let already_present = status.as_ref().is_some_and(|st| present.contains(&(item.0.clone(), st.clone())));
                 if !already_present || interrupted_set.contains(&item.0) && !already_present {
                     missing.push(item.clone());
                 }
@@ -540,11 +668,19 @@ pub(super) fn recover_bridge_jobs(store: &Store, dispatcher: &Dispatcher) -> Res
     })?;
     for (id, sid, run, kind, data, at_ms) in missing {
         let result: Value = serde_json::from_str(&data)?;
-        append_observed_event(dispatcher, &sid, "job.changed", Some(&run), json!({
-            "job_id":id,"kind":kind,"state":result["status"],"background":true,"origin_run_id":run,
-            "command_summary":result["command"],"output_summary":result["summary"],"exit_code":result["exit_code"],
-            "output_refs":result.get("output_refs").cloned().unwrap_or_else(|| json!([])),
-        }), Some(format!("ev-job-recovered-{id}")), at_ms);
+        append_observed_event(
+            dispatcher,
+            &sid,
+            "job.changed",
+            Some(&run),
+            json!({
+                "job_id":id,"kind":kind,"state":result["status"],"background":true,"origin_run_id":run,
+                "command_summary":result["command"],"output_summary":result["summary"],"exit_code":result["exit_code"],
+                "output_refs":result.get("output_refs").cloned().unwrap_or_else(|| json!([])),
+            }),
+            Some(format!("ev-job-recovered-{id}")),
+            at_ms,
+        );
     }
     if max_seen_ms > i64::MIN {
         let next_watermark = max_seen_ms.saturating_add(1);
@@ -574,8 +710,12 @@ pub(super) enum SubmitOutcome {
     Deferred,
 }
 
-pub(super) async fn submit_notification<G>(handle: &SessionActorHandle, request: TurnRequest, kind: &str, gate: G)
-    -> Result<SubmitOutcome> {
+pub(super) async fn submit_notification<G>(
+    handle: &SessionActorHandle,
+    request: TurnRequest,
+    kind: &str,
+    gate: G,
+) -> Result<SubmitOutcome> {
     use harness_runtime::InputDisposition;
     let Some(policy) = notification_policy(kind) else {
         let reply = handle.submit_turn_channel(request).await.map_err(runtime_rpc_error)?;
@@ -586,14 +726,20 @@ pub(super) async fn submit_notification<G>(handle: &SessionActorHandle, request:
     let (disposition, prepare, reply) = handle.admit_turn(request, policy).await.map_err(runtime_rpc_error)?;
     drop(gate);
     match disposition.await {
-        Ok(InputDisposition::Prepare) => { if prepare.send(prepared).is_err() { return Err(Error::internal()); } }
+        Ok(InputDisposition::Prepare) => {
+            if prepare.send(prepared).is_err() {
+                return Err(Error::internal());
+            }
+        }
         Ok(InputDisposition::Injected | InputDisposition::Uncertain) => return Ok(SubmitOutcome::Settled),
         Err(_) => {}
     }
     notification_outcome(reply.await.map_err(|_| Error::internal())?)
 }
 
-fn notification_outcome(outcome: std::result::Result<harness_runtime::TurnOutcome, RuntimeError>) -> Result<SubmitOutcome> {
+fn notification_outcome(
+    outcome: std::result::Result<harness_runtime::TurnOutcome, RuntimeError>,
+) -> Result<SubmitOutcome> {
     match outcome {
         Err(RuntimeError::JobWakeDeferred) => Ok(SubmitOutcome::Deferred),
         other => Ok(SubmitOutcome::Turn(other.map_err(runtime_rpc_error)?)),
@@ -615,7 +761,8 @@ pub(super) fn dismiss_read_subagent_notification(
         "input_id": input_id,
         "message_id": format!("jmsg_{lead_id}"),
         "reason": "subagent_already_read",
-    }).to_string();
+    })
+    .to_string();
     let (sid, lead_id, ids) = (sid.to_owned(), lead_id.to_owned(), ids.to_vec());
     dispatcher.commit(move |s| s.write_with(move |tx, _| {
         if !harness_store::job_notifications::pending_receipt_indices(tx, &sid, &ids)?.is_empty() {
@@ -643,7 +790,8 @@ pub(super) fn dismiss_read_subagent_notification(
 pub(super) fn dismiss_rotated_quota_wrap(dispatcher: &Dispatcher, sid: &str, id: &str, now: i64) -> Result<()> {
     let input_id = format!("jinp_{id}");
     let payload = json!({"input_id": input_id, "message_id": format!("jmsg_{id}"),
-        "reason": "quota_account_switched"}).to_string();
+        "reason": "quota_account_switched"})
+    .to_string();
     let (sid, id) = (sid.to_owned(), id.to_owned());
     dispatcher.commit(move |s| s.write_with(move |tx, _| {
         if !harness_store::mark_job_notification_delivered_in_tx(tx, &id, now)? { return Ok(()); }
@@ -668,68 +816,111 @@ fn borrow_route(route: &Option<(String, String, String)>) -> Option<(&str, &str,
 }
 
 #[cfg(test)]
-pub(super) fn accept_notification(store: &Store, dispatcher: &Dispatcher, row: &JobNotificationRecord) -> Result<Option<TurnRequest>> {
+pub(super) fn accept_notification(
+    store: &Store,
+    dispatcher: &Dispatcher,
+    row: &JobNotificationRecord,
+) -> Result<Option<TurnRequest>> {
     accept_notifications(store, dispatcher, std::slice::from_ref(row), None)
 }
 
 /// A live Ultra lead has its own actor and no root wake worker. Turn its direct
 /// member receipts into the same ordinary notification input, without rerouting it.
 pub(super) fn accept_lead_notifications(
-    store: &Store, dispatcher: &Dispatcher, registry: &ProviderRegistry, sid: &str,
-    provider: &str, model: &str, rows: &[JobNotificationRecord],
+    store: &Store,
+    dispatcher: &Dispatcher,
+    registry: &ProviderRegistry,
+    sid: &str,
+    provider: &str,
+    model: &str,
+    rows: &[JobNotificationRecord],
 ) -> Result<Option<TurnRequest>> {
     let route = quota_automation::current_account(registry, provider, model)
         .map(|account| (account, provider.to_owned(), model.to_owned()));
     if let Some((account, provider, model)) = &route {
-        if quota_automation::hold_shared_job_wake(store, sid, account, provider, model)? { return Ok(None); }
+        if quota_automation::hold_shared_job_wake(store, sid, account, provider, model)? {
+            return Ok(None);
+        }
     }
     accept_notifications(store, dispatcher, rows, route)
 }
 
-fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotificationRecord], route: Option<(String, String, String)>) -> Result<Option<TurnRequest>> {
+fn accept_notifications(
+    store: &Store,
+    dispatcher: &Dispatcher,
+    rows: &[JobNotificationRecord],
+    route: Option<(String, String, String)>,
+) -> Result<Option<TurnRequest>> {
     let row = &rows[0];
     let ids: Vec<_> = rows.iter().map(|row| row.id.clone()).collect();
-    if route.is_some() && !store.read_with(|c| harness_store::job_notifications::job_wake_allowed(
-        c, &row.session_id, &ids, borrow_route(&route), row.kind == "quota.resume", auth::now_ms(),
-    ))? { return Ok(None); }
+    if route.is_some()
+        && !store.read_with(|c| {
+            harness_store::job_notifications::job_wake_allowed(
+                c,
+                &row.session_id,
+                &ids,
+                borrow_route(&route),
+                row.kind == "quota.resume",
+                auth::now_ms(),
+            )
+        })?
+    {
+        return Ok(None);
+    }
     let mut prompt = String::new();
     let mut notifications = Vec::new();
     let mut summaries = Vec::new();
     let mut changes = 0u64;
     for completion in rows {
-    let payload: JobNotificationPayload = serde_json::from_str(&completion.payload)?;
-    let raw: Value = serde_json::from_str(&completion.payload)?;
-    changes = changes.saturating_add(raw["applied_file_changes"].as_u64().unwrap_or(0));
-    let summary = payload.summary.clone().unwrap_or_else(|| {
-        format!("后台作业 {} 已结束，状态：{}。", payload.job_id, payload.status)
-    });
-    prompt.push_str("<task-notification>\n");
-    let mut field = |tag: &str, value: &str| {
-        let value = value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-        prompt.push_str(&format!("<{tag}>{value}</{tag}>\n"));
-    };
-    field("task-id", &payload.job_id);
-    field("task-type", &payload.job_kind);
-    field("status", &payload.status);
-    if let Some(command) = &payload.command { field("command", command); }
-    if let Some(code) = payload.exit_code { field("exit-code", &code.to_string()); }
-    if let Some(port) = payload.port { field("port", &port.to_string()); }
-    if let Some(error) = &payload.error { field("error", error); }
-    field("summary", &summary);
-    if completion.kind == "job.subagent" {
-        if let Some(result) = raw["output"].as_str() { field("result", result); }
-    }
-    if completion.kind == "job.bridge" && payload.output_refs.as_ref().is_some_and(|refs| !refs.is_empty()) {
-        field("output-access", &format!("job(action: wait, job_id: {}) returns full output", payload.job_id));
-    }
-    prompt.push_str("</task-notification>\n");
-    summaries.push(summary);
-    notifications.push(raw);
+        let payload: JobNotificationPayload = serde_json::from_str(&completion.payload)?;
+        let raw: Value = serde_json::from_str(&completion.payload)?;
+        changes = changes.saturating_add(raw["applied_file_changes"].as_u64().unwrap_or(0));
+        let summary = payload
+            .summary
+            .clone()
+            .unwrap_or_else(|| format!("后台作业 {} 已结束，状态：{}。", payload.job_id, payload.status));
+        prompt.push_str("<task-notification>\n");
+        let mut field = |tag: &str, value: &str| {
+            let value = value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+            prompt.push_str(&format!("<{tag}>{value}</{tag}>\n"));
+        };
+        field("task-id", &payload.job_id);
+        field("task-type", &payload.job_kind);
+        field("status", &payload.status);
+        if let Some(command) = &payload.command {
+            field("command", command);
+        }
+        if let Some(code) = payload.exit_code {
+            field("exit-code", &code.to_string());
+        }
+        if let Some(port) = payload.port {
+            field("port", &port.to_string());
+        }
+        if let Some(error) = &payload.error {
+            field("error", error);
+        }
+        field("summary", &summary);
+        if completion.kind == "job.subagent" {
+            if let Some(result) = raw["output"].as_str() {
+                field("result", result);
+            }
+        }
+        if completion.kind == "job.bridge" && payload.output_refs.as_ref().is_some_and(|refs| !refs.is_empty()) {
+            field("output-access", &format!("job(action: wait, job_id: {}) returns full output", payload.job_id));
+        }
+        prompt.push_str("</task-notification>\n");
+        summaries.push(summary);
+        notifications.push(raw);
     }
     // Such a notice may arrive at a tool boundary of unfinished work rather than after it.
-    if delivers_at_tool_boundary(&row.kind) { prompt.push_str(MID_WORK_NOTICE_HINT); }
-    let auto_handoff = (row.kind == AUTO_WAKE_KIND).then(|| serde_json::from_str::<AutoHandoff>(&row.payload)).transpose()?;
-    if auto_handoff.is_some() { prompt = AUTO_WAKE_PROMPT.to_owned(); }
+    if delivers_at_tool_boundary(&row.kind) {
+        prompt.push_str(MID_WORK_NOTICE_HINT);
+    }
+    let auto_handoff =
+        (row.kind == AUTO_WAKE_KIND).then(|| serde_json::from_str::<AutoHandoff>(&row.payload)).transpose()?;
+    if auto_handoff.is_some() {
+        prompt = AUTO_WAKE_PROMPT.to_owned();
+    }
     let summary = summaries.join(" · ");
     let blocks = vec![Block::Text { text: prompt.clone() }];
     let content_ref = store.put_blob(&serde_json::to_vec(&blocks)?, "application/json")?;
@@ -738,7 +929,9 @@ fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotif
     let event_id = format!("evt_jnotif_{}", row.id);
     let mut notification = notifications[0].clone();
     notification["applied_file_changes"] = json!(changes);
-    if notifications.len() > 1 { notification["jobs"] = json!(notifications); }
+    if notifications.len() > 1 {
+        notification["jobs"] = json!(notifications);
+    }
     notification["id"] = json!(row.id);
     notification["kind"] = json!(row.kind);
     notification["created_at"] = json!(row.created_at);
@@ -762,7 +955,8 @@ fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotif
     let expires = (quota && !is_resume).then(|| notification["reset_at_ms"].as_i64()).flatten();
     let admission_route = route.clone();
     let auto_check = auto_handoff.clone();
-    let deploy_resume = (row.kind == "deploy.continue").then(|| notification["source_run"].as_str().unwrap_or_default().to_owned());
+    let deploy_resume =
+        (row.kind == "deploy.continue").then(|| notification["source_run"].as_str().unwrap_or_default().to_owned());
     let deploy_resume_check = deploy_resume.clone();
     let handoff = (is_resume && notification["persistent_handoff"].is_object()).then(|| notification.clone());
     let accepted = dispatcher.commit(move |s| s.write_with(move |tx, _| {
@@ -824,7 +1018,9 @@ fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotif
         }
         Ok(true)
     }).map_err(Error::from))?;
-    if !accepted { return Ok(None); }
+    if !accepted {
+        return Ok(None);
+    }
     let mut request = TurnRequest::new(prompt).with_input_id(input_id).with_content(blocks);
     if deploy_resume.is_some() || (is_resume && notification["persistent_handoff"].is_object()) {
         request.override_selector = Some(ModelSelector {
@@ -835,13 +1031,21 @@ fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotif
         });
     }
     if quota && !is_resume {
-        if let (Some(provider),Some(model)) = (notification["provider_id"].as_str(),notification["model_id"].as_str()) {
-            let native = provider == "chatgpt" && model == harness_providers::chatgpt::persistent::MODEL
-                && store.read_with(|db| Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM session
+        if let (Some(provider), Some(model)) = (notification["provider_id"].as_str(), notification["model_id"].as_str())
+        {
+            let native = provider == "chatgpt"
+                && model == harness_providers::chatgpt::persistent::MODEL
+                && store.read_with(|db| {
+                    Ok(db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM session
                     WHERE id=?1 AND backend_id=?2 AND model_id=?3 AND current_thinking='persistent')",
-                    (&row.session_id, provider, model), |r| r.get::<_, bool>(0))?))?;
+                        (&row.session_id, provider, model),
+                        |r| r.get::<_, bool>(0),
+                    )?)
+                })?;
             request.override_selector = Some(ModelSelector {
-                tier: None, explicit_model: Some(format!("{provider}/{model}")),
+                tier: None,
+                explicit_model: Some(format!("{provider}/{model}")),
                 thinking: native.then_some(ThinkingLevel::Persistent),
                 duration: OverrideDuration::Turn,
             });
@@ -849,8 +1053,10 @@ fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotif
     }
     if let Some(wake) = auto_handoff {
         request.override_selector = Some(ModelSelector {
-            tier:None, explicit_model:Some(format!("{}/{}", wake.provider_id, wake.model_id)), thinking:None,
-            duration:OverrideDuration::Turn,
+            tier: None,
+            explicit_model: Some(format!("{}/{}", wake.provider_id, wake.model_id)),
+            thinking: None,
+            duration: OverrideDuration::Turn,
         });
     }
     request.accepted_message_id = Some(message_id);
@@ -877,11 +1083,12 @@ mod tests {
         let sid = f.create();
         let payload = json!({"job_id":"foreign-resume","job_kind":"quota.resume","status":"ready",
             "quota_account":"gpt:member-account","provider_id":"chatgpt","model_id":"member-model"});
-        f.service.store.enqueue_job_notification("foreign-resume", &sid, "quota.resume",
-            &payload.to_string(), auth::now_ms()).unwrap();
+        f.service
+            .store
+            .enqueue_job_notification("foreign-resume", &sid, "quota.resume", &payload.to_string(), auth::now_ms())
+            .unwrap();
         let pending = f.service.store.list_undelivered_job_notifications(Some(&sid)).unwrap();
-        let req = accept_notification(&f.service.store, &f.service.dispatcher, &pending[0])
-            .unwrap().unwrap();
+        let req = accept_notification(&f.service.store, &f.service.dispatcher, &pending[0]).unwrap().unwrap();
         assert!(req.override_selector.is_none(), "recovery must let the receiver route its own turn");
         f.shutdown().await;
     }
@@ -895,48 +1102,78 @@ mod tests {
 
     async fn wait_round(rounds: &mut watch::Receiver<u64>, round: u64) {
         tokio::time::timeout(Duration::from_secs(10), rounds.wait_for(|n| *n >= round))
-            .await.expect("job wake did not drain the queue").unwrap();
+            .await
+            .expect("job wake did not drain the queue")
+            .unwrap();
     }
 
     fn script_reply(f: &Fixture) {
-        f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta {
-            text: "The background job completed.".into(),
-        }]);
+        f.model
+            .scripts
+            .lock()
+            .unwrap()
+            .push_back(vec![ModelEvent::TextDelta { text: "The background job completed.".into() }]);
     }
 
     fn script_metered_reply(f: &Fixture) {
         f.model.scripts.lock().unwrap().push_back(vec![
             ModelEvent::TextDelta { text: "The background job completed.".into() },
             ModelEvent::Usage {
-                usage: TokenUsage {
-                    input_tokens: 96,
-                    output_tokens: 17,
-                    cache_read_tokens: 32,
-                    ..Default::default()
-                },
+                usage: TokenUsage { input_tokens: 96, output_tokens: 17, cache_read_tokens: 32, ..Default::default() },
             },
         ]);
     }
 
     fn seed_origin(f: &Fixture, sid: &str, run: &str) {
-        append_internal_event(&f.service.dispatcher, sid, "run.started", Some(run), json!({"tier":"med"}), None, auth::now_ms()).unwrap();
-        append_internal_event(&f.service.dispatcher, sid, "run.finished", Some(run), json!({"status":"succeeded"}), None, auth::now_ms()).unwrap();
+        append_internal_event(
+            &f.service.dispatcher,
+            sid,
+            "run.started",
+            Some(run),
+            json!({"tier":"med"}),
+            None,
+            auth::now_ms(),
+        )
+        .unwrap();
+        append_internal_event(
+            &f.service.dispatcher,
+            sid,
+            "run.finished",
+            Some(run),
+            json!({"status":"succeeded"}),
+            None,
+            auth::now_ms(),
+        )
+        .unwrap();
     }
 
     fn insert_subagent_job(f: &Fixture, sid: &str, id: &str, child: &str, at: i64) {
         let job = harness_store::job_notifications::BackgroundSubagentJob {
             team: None,
-            id: id.into(), parent: sid.into(), child: child.into(),
-            origin_run: "origin".into(), call: id.into(),
+            id: id.into(),
+            parent: sid.into(),
+            child: child.into(),
+            origin_run: "origin".into(),
+            call: id.into(),
         };
-        f.service.store.write_with(move |tx, _| { job.insert(tx, at)?; Ok(()) }).unwrap();
+        f.service
+            .store
+            .write_with(move |tx, _| {
+                job.insert(tx, at)?;
+                Ok(())
+            })
+            .unwrap();
     }
 
     fn enqueue_subagent_result(f: &Fixture, sid: &str, job: &str, child: &str, output: &str, deferred: bool, at: i64) {
         let payload = json!({"job_id":child,"job_kind":"subagent","child_id":child,
             "status":if deferred || job == "old" { "failed" } else { "succeeded" },
             "summary":output,"output":output,"deferred_until_user":deferred});
-        assert!(f.service.store.enqueue_job_notification(&format!("notif-subagent-{job}"),sid,"job.subagent",&payload.to_string(),at).unwrap());
+        assert!(f
+            .service
+            .store
+            .enqueue_job_notification(&format!("notif-subagent-{job}"), sid, "job.subagent", &payload.to_string(), at)
+            .unwrap());
     }
 
     #[harness_fixture_test::test]
@@ -948,21 +1185,31 @@ mod tests {
         let release = Arc::new(tokio::sync::Notify::new());
         *f.model.pause_after_first.lock().unwrap() = Some(release.clone());
         f.model.scripts.lock().unwrap().extend([
-            vec![ModelEvent::ToolCall { call_id: CallId::new("notice-read"), name: "read".into(), input: json!({"path":"missing"}) }],
+            vec![ModelEvent::ToolCall {
+                call_id: CallId::new("notice-read"),
+                name: "read".into(),
+                input: json!({"path":"missing"}),
+            }],
             vec![ModelEvent::TextDelta { text: "second result handled".into() }],
         ]);
         enqueue_subagent_result(&f, &sid, "one", "one", "FIRST_NOTICE", false, 1);
         jobs.wake_notifications();
         tokio::time::timeout(Duration::from_secs(10), async {
-            while f.model.requests.lock().unwrap().is_empty() { tokio::time::sleep(Duration::from_millis(10)).await; }
+            while f.model.requests.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             enqueue_subagent_result(&f, &sid, "two", "two", "SECOND_NOTICE", false, 2);
             jobs.wake_notifications();
-            while handle.snapshot().await.unwrap().pending_turns != 1 { tokio::time::sleep(Duration::from_millis(10)).await; }
+            while handle.snapshot().await.unwrap().pending_turns != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             release.notify_one();
             while !f.service.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let requests = f.model.requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
         let text = serde_json::to_string(&requests[1].messages).unwrap();
@@ -987,18 +1234,30 @@ mod tests {
         enqueue_subagent_result(&f, &sid, "read", "child-read", "READ_REPORT", false, 1);
         jobs.wake_notifications();
         tokio::time::timeout(Duration::from_secs(10), async {
-            while handle.snapshot().await.unwrap().pending_turns != 1 { tokio::time::sleep(Duration::from_millis(10)).await; }
-        }).await.expect("child report was not queued behind the running turn");
+            while handle.snapshot().await.unwrap().pending_turns != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("child report was not queued behind the running turn");
 
         let mcp = f.service.registry.agy_mcp();
         let control = Arc::new(harness_runtime::TurnInputControl::default());
         control.enqueue(false);
-        mcp.bind_bridge_turn(&sid, "native-run".into(), &CancellationToken::new(), CancellationToken::new(),
-            Some(("boundary-token".into(), control)));
+        mcp.bind_bridge_turn(
+            &sid,
+            "native-run".into(),
+            &CancellationToken::new(),
+            CancellationToken::new(),
+            Some(("boundary-token".into(), control)),
+        );
         mcp.input_waiting("boundary-token").await;
         assert_eq!(handle.snapshot().await.unwrap().pending_turns, 1, "an unread report still ends the run");
 
-        f.service.store.write_with(|tx, _| harness_store::mark_job_notification_delivered_in_tx(tx, "notif-subagent-read", 2)).unwrap();
+        f.service
+            .store
+            .write_with(|tx, _| harness_store::mark_job_notification_delivered_in_tx(tx, "notif-subagent-read", 2))
+            .unwrap();
         mcp.input_waiting("boundary-token").await;
         let snapshot = handle.snapshot().await.unwrap();
         assert_eq!(snapshot.pending_turns, 0, "a read report must not end the run");
@@ -1019,32 +1278,32 @@ mod tests {
         script_reply(&f);
         script_reply(&f);
         let busy = handle.submit_turn_channel(TurnRequest::new("long turn")).await.unwrap();
-        insert_subagent_job(&f,&sid,"old","child-a",1);
-        enqueue_subagent_result(&f,&sid,"old","child-a","STALE_403",false,2);
+        insert_subagent_job(&f, &sid, "old", "child-a", 1);
+        enqueue_subagent_result(&f, &sid, "old", "child-a", "STALE_403", false, 2);
         jobs.wake_notifications();
         // A continuation may be running even though it has not emitted a result.
-        insert_subagent_job(&f,&sid,"new","child-a",3);
-        for (id, child, result) in [("fresh-b","child-b","FRESH_B"),("fresh-c","child-c","FRESH_C")] {
-            insert_subagent_job(&f,&sid,id,child,3);
-            enqueue_subagent_result(&f,&sid,id,child,result,false,4);
+        insert_subagent_job(&f, &sid, "new", "child-a", 3);
+        for (id, child, result) in [("fresh-b", "child-b", "FRESH_B"), ("fresh-c", "child-c", "FRESH_C")] {
+            insert_subagent_job(&f, &sid, id, child, 3);
+            enqueue_subagent_result(&f, &sid, id, child, result, false, 4);
             jobs.wake_notifications();
         }
-        assert!(f.events(&sid,"input.enqueued").is_empty());
+        assert!(f.events(&sid, "input.enqueued").is_empty());
         release.notify_one();
-        assert_eq!(busy.await.unwrap().unwrap().status,RunStatus::Succeeded);
-        wait_round(&mut rounds,1).await;
-        let inputs = f.events(&sid,"input.enqueued");
-        assert_eq!(inputs.len(),1);
-        assert_eq!(inputs[0]["notification"]["jobs"].as_array().unwrap().len(),2);
+        assert_eq!(busy.await.unwrap().unwrap().status, RunStatus::Succeeded);
+        wait_round(&mut rounds, 1).await;
+        let inputs = f.events(&sid, "input.enqueued");
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0]["notification"]["jobs"].as_array().unwrap().len(), 2);
         let requests = f.model.requests.lock().unwrap();
-        assert_eq!(requests.len(),2);
+        assert_eq!(requests.len(), 2);
         let blocks = serde_json::to_string(&requests[1].messages).unwrap();
         assert!(blocks.contains("FRESH_B") && blocks.contains("FRESH_C"));
         assert!(!blocks.contains("STALE_403"));
         drop(requests);
         let old = f.service.store.get_job_notification("notif-subagent-old").unwrap().unwrap();
         assert!(old.delivered_at.is_some());
-        assert_eq!(serde_json::from_str::<Value>(&old.payload).unwrap()["superseded"],true);
+        assert_eq!(serde_json::from_str::<Value>(&old.payload).unwrap()["superseded"], true);
         assert!(f.service.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty());
         f.shutdown().await;
     }
@@ -1053,11 +1312,11 @@ mod tests {
     async fn deferred_retry_after_quota_failure_skips_superseded_cards_without_replay() {
         let f = Fixture::new();
         let sid = f.create();
-        for (id, child, text) in [("old","child-a","STALE_QUOTA"),("valid","child-b","CURRENT_QUOTA")] {
-            insert_subagent_job(&f,&sid,id,child,1);
-            enqueue_subagent_result(&f,&sid,id,child,text,false,2);
+        for (id, child, text) in [("old", "child-a", "STALE_QUOTA"), ("valid", "child-b", "CURRENT_QUOTA")] {
+            insert_subagent_job(&f, &sid, id, child, 1);
+            enqueue_subagent_result(&f, &sid, id, child, text, false, 2);
             let row = f.service.store.get_job_notification(&format!("notif-subagent-{id}")).unwrap().unwrap();
-            assert!(accept_notification(&f.service.store,&f.service.dispatcher,&row).unwrap().is_some());
+            assert!(accept_notification(&f.service.store, &f.service.dispatcher, &row).unwrap().is_some());
         }
         // The quota recovery path parks the previously attempted cards without a receipt.
         let parked_sid = sid.clone();
@@ -1065,14 +1324,14 @@ mod tests {
             tx.execute("UPDATE job_notification SET payload=json_set(payload,'$.deferred_until_user',json('true')) WHERE session_id=?1",[&parked_sid])?;
             Ok(())
         }).unwrap();
-        insert_subagent_job(&f,&sid,"new","child-a",3);
-        submit_deferred_results_turn(&f,&sid,"post-quota").await;
+        insert_subagent_job(&f, &sid, "new", "child-a", 3);
+        submit_deferred_results_turn(&f, &sid, "post-quota").await;
         let notes = latest_deferred_notes(&f);
-        assert_eq!(notes.len(),1);
+        assert_eq!(notes.len(), 1);
         assert!(notes[0].contains("CURRENT_QUOTA"));
-        submit_deferred_results_turn(&f,&sid,"after-receipt").await;
+        submit_deferred_results_turn(&f, &sid, "after-receipt").await;
         assert!(latest_deferred_notes(&f).is_empty());
-        assert_eq!(f.events(&sid,"input.enqueued").iter().filter(|e| e["role"]=="system_notification").count(),2);
+        assert_eq!(f.events(&sid, "input.enqueued").iter().filter(|e| e["role"] == "system_notification").count(), 2);
         assert!(f.service.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty());
         f.shutdown().await;
     }
@@ -1085,24 +1344,43 @@ mod tests {
         let (jobs, mut rounds) = worker_state(&f.service, &sid);
         seed_origin(&f, &sid, "origin");
         script_reply(&f);
-        let ids: Vec<_> = ["cargo", "npm"].into_iter().map(|name| {
-            let id = jobs.register_bridge_job(JobKind::Exec, name.into(), CancelToken::new(), "origin");
-            assert!(jobs.promote(&id).unwrap());
-            id
-        }).collect();
+        let ids: Vec<_> = ["cargo", "npm"]
+            .into_iter()
+            .map(|name| {
+                let id = jobs.register_bridge_job(JobKind::Exec, name.into(), CancelToken::new(), "origin");
+                assert!(jobs.promote(&id).unwrap());
+                id
+            })
+            .collect();
         for id in &ids {
             let output = f.service.store.put_blob(b"complete build output", "text/plain").unwrap();
-            jobs.finish_job_with_result(id, JobState::Succeeded, Some(0), vec![output], None, Some("complete build output".into()), 0);
+            jobs.finish_job_with_result(
+                id,
+                JobState::Succeeded,
+                Some(0),
+                vec![output],
+                None,
+                Some("complete build output".into()),
+                0,
+            );
         }
         wait_round(&mut rounds, 1).await;
-        let inputs = f.events(&sid,"input.enqueued");
+        let inputs = f.events(&sid, "input.enqueued");
         assert_eq!(inputs.len(), 1);
         assert_eq!(inputs[0]["notification"]["jobs"].as_array().unwrap().len(), 2);
         for id in &ids {
-            assert!(f.service.store.get_job_notification(&format!("notif-job-{id}")).unwrap().unwrap().delivered_at.is_some());
+            assert!(f
+                .service
+                .store
+                .get_job_notification(&format!("notif-job-{id}"))
+                .unwrap()
+                .unwrap()
+                .delivered_at
+                .is_some());
         }
         assert!(f.model.requests.lock().unwrap()[0].messages.iter().any(|m| m.blocks.iter().any(|b| matches!(b, Block::Text {text} if text.contains("job(action: wait") && text.contains("complete build output")))));
-        let interrupted = jobs.register_bridge_job(JobKind::RunCode,"lost process".into(),CancelToken::new(),"origin");
+        let interrupted =
+            jobs.register_bridge_job(JobKind::RunCode, "lost process".into(), CancelToken::new(), "origin");
         assert!(jobs.promote(&interrupted).unwrap());
         script_reply(&f);
         let restarted = f.restart();
@@ -1112,7 +1390,7 @@ mod tests {
         let receipt = f.service.store.get_job_notification(&format!("notif-job-{interrupted}")).unwrap().unwrap();
         assert_eq!(serde_json::from_str::<Value>(&receipt.payload).unwrap()["status"], "interrupted");
         assert!(receipt.delivered_at.is_some());
-        assert_eq!(f.events(&sid,"job.changed").iter().filter(|e| e["state"]=="interrupted").count(), 1);
+        assert_eq!(f.events(&sid, "job.changed").iter().filter(|e| e["state"] == "interrupted").count(), 1);
         f.shutdown().await;
     }
 
@@ -1129,16 +1407,21 @@ mod tests {
         script_reply(&f);
         script_reply(&f);
         let busy = handle.submit_turn_channel(TurnRequest::new("another user turn")).await.unwrap();
-        let id = jobs.register_bridge_job(JobKind::Exec,"busy completion".into(),CancelToken::new(),"detached-origin");
+        let id =
+            jobs.register_bridge_job(JobKind::Exec, "busy completion".into(), CancelToken::new(), "detached-origin");
         assert!(jobs.promote(&id).unwrap());
-        jobs.finish_job(&id,JobState::Succeeded,Some(0),vec![],None);
+        jobs.finish_job(&id, JobState::Succeeded, Some(0), vec![], None);
         let queued = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let inputs = f.events(&sid, "input.enqueued");
-                if !inputs.is_empty() && handle.snapshot().await.unwrap().pending_turns == 1 { return inputs; }
+                if !inputs.is_empty() && handle.snapshot().await.unwrap().pending_turns == 1 {
+                    return inputs;
+                }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }).await.expect("the completion notice was not queued while the turn was running");
+        })
+        .await
+        .expect("the completion notice was not queued while the turn was running");
         assert_eq!(queued[0]["role"], "system_notification");
         assert_eq!(handle.snapshot().await.unwrap().state, SessionActorState::Running);
         assert_eq!(f.model.requests.lock().unwrap().len(), 1);
@@ -1146,7 +1429,14 @@ mod tests {
         assert_eq!(busy.await.unwrap().unwrap().status, RunStatus::Succeeded);
         wait_round(&mut rounds, 1).await;
         assert_eq!(f.model.requests.lock().unwrap().len(), 2);
-        assert!(f.service.store.get_job_notification(&format!("notif-job-{id}")).unwrap().unwrap().delivered_at.is_some());
+        assert!(f
+            .service
+            .store
+            .get_job_notification(&format!("notif-job-{id}"))
+            .unwrap()
+            .unwrap()
+            .delivered_at
+            .is_some());
         f.shutdown().await;
     }
 
@@ -1161,31 +1451,53 @@ mod tests {
         let release = Arc::new(tokio::sync::Notify::new());
         *f.model.pause_after_first.lock().unwrap() = Some(release.clone());
         f.model.scripts.lock().unwrap().extend([
-            vec![ModelEvent::ToolCall { call_id: CallId::new("read-missing"), name: "read".into(), input: json!({"path":"missing-file"}) }],
+            vec![ModelEvent::ToolCall {
+                call_id: CallId::new("read-missing"),
+                name: "read".into(),
+                input: json!({"path":"missing-file"}),
+            }],
             vec![ModelEvent::TextDelta { text: "notice handled".into() }],
             vec![ModelEvent::TextDelta { text: "LATER_STEP_OF_THE_FIRST_RUN".into() }],
         ]);
         let first = handle.submit_turn_channel(TurnRequest::new("a long task")).await.unwrap();
-        let id = jobs.register_bridge_job(JobKind::Exec,"mid-run completion".into(),CancelToken::new(),"detached-origin");
+        let id =
+            jobs.register_bridge_job(JobKind::Exec, "mid-run completion".into(), CancelToken::new(), "detached-origin");
         assert!(jobs.promote(&id).unwrap());
-        jobs.finish_job_with_result(&id, JobState::Succeeded, Some(0), vec![], None, Some("MID_RUN_COMMAND_OUTPUT".into()), 0);
+        jobs.finish_job_with_result(
+            &id,
+            JobState::Succeeded,
+            Some(0),
+            vec![],
+            None,
+            Some("MID_RUN_COMMAND_OUTPUT".into()),
+            0,
+        );
         tokio::time::timeout(Duration::from_secs(10), async {
             while f.events(&sid, "input.enqueued").is_empty() || handle.snapshot().await.unwrap().pending_turns != 1 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }).await.expect("the notice was not queued while the run was active");
+        })
+        .await
+        .expect("the notice was not queued while the run was active");
         assert_eq!(f.model.requests.lock().unwrap().len(), 1);
         release.notify_one();
         let first = first.await.unwrap().unwrap();
         assert_eq!(first.status, RunStatus::Succeeded);
         assert_eq!(first.tool_outputs.len(), 1, "the tool batch in flight was completed first");
-        assert!(first.events.iter().any(|event| matches!(event,
-            PersistentEvent::RunFinished { reason, .. } if reason == "batch_boundary")), "{:?}", first.events);
+        assert!(
+            first.events.iter().any(|event| matches!(event,
+            PersistentEvent::RunFinished { reason, .. } if reason == "batch_boundary")),
+            "{:?}",
+            first.events
+        );
         wait_round(&mut rounds, 1).await;
         let requests = f.model.requests.lock().unwrap();
         assert_eq!(requests.len(), 2, "the first run must not request another model step before the notice");
         let sent = serde_json::to_string(&requests[1].messages).unwrap();
-        let (tool_at, notice_at) = (sent.find("read-missing").expect("tool batch kept in context"), sent.find("MID_RUN_COMMAND_OUTPUT").expect("notice delivered"));
+        let (tool_at, notice_at) = (
+            sent.find("read-missing").expect("tool batch kept in context"),
+            sent.find("MID_RUN_COMMAND_OUTPUT").expect("notice delivered"),
+        );
         assert!(tool_at < notice_at, "the notice follows the finished tool batch");
         assert!(sent.contains("continue that work"), "the model is told it may be mid-task");
         drop(requests);
@@ -1204,29 +1516,66 @@ mod tests {
         let release = Arc::new(tokio::sync::Notify::new());
         *f.model.pause_after_first.lock().unwrap() = Some(release.clone());
         f.model.scripts.lock().unwrap().extend([
-            vec![ModelEvent::ToolCall { call_id: CallId::new("read-missing"), name: "read".into(), input: json!({"path":"missing-file"}) }],
+            vec![ModelEvent::ToolCall {
+                call_id: CallId::new("read-missing"),
+                name: "read".into(),
+                input: json!({"path":"missing-file"}),
+            }],
             vec![ModelEvent::TextDelta { text: "FIRST_RUN_WENT_ON".into() }],
         ]);
         let first = handle.submit_turn_channel(TurnRequest::new("a long task")).await.unwrap();
-        let id = jobs.register_bridge_job(JobKind::Exec,"read mid-run".into(),CancelToken::new(),"detached-origin");
+        let id = jobs.register_bridge_job(JobKind::Exec, "read mid-run".into(), CancelToken::new(), "detached-origin");
         assert!(jobs.promote(&id).unwrap());
-        jobs.finish_job_with_result(&id, JobState::Succeeded, Some(0), vec![], None, Some("READ_COMMAND_OUTPUT".into()), 0);
-        let read = crate::agy_mcp::jobs::control(Some(&f.service.store), &sid, &jobs, &json!({"job_id":id,"action":"wait"}), CancellationToken::new()).await;
+        jobs.finish_job_with_result(
+            &id,
+            JobState::Succeeded,
+            Some(0),
+            vec![],
+            None,
+            Some("READ_COMMAND_OUTPUT".into()),
+            0,
+        );
+        let read = crate::agy_mcp::jobs::control(
+            Some(&f.service.store),
+            &sid,
+            &jobs,
+            &json!({"job_id":id,"action":"wait"}),
+            CancellationToken::new(),
+        )
+        .await;
         assert!(read.output.contains("READ_COMMAND_OUTPUT"), "{}", read.output);
         // Longer than the delivery round's debounce.
         tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(f.events(&sid, "input.enqueued").is_empty(), "a read result must not be queued behind the running turn");
+        assert!(
+            f.events(&sid, "input.enqueued").is_empty(),
+            "a read result must not be queued behind the running turn"
+        );
         release.notify_one();
         let first = tokio::time::timeout(Duration::from_secs(10), first).await.expect("first run").unwrap().unwrap();
-        assert!(!first.events.iter().any(|event| matches!(event,
-            PersistentEvent::RunFinished { reason, .. } if reason == "batch_boundary")), "{:?}", first.events);
+        assert!(
+            !first.events.iter().any(|event| matches!(event,
+            PersistentEvent::RunFinished { reason, .. } if reason == "batch_boundary")),
+            "{:?}",
+            first.events
+        );
         wait_round(&mut rounds, 1).await;
         let requests = f.model.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2, "the first run went on to its next step; the read result gets no turn of its own");
+        assert_eq!(
+            requests.len(),
+            2,
+            "the first run went on to its next step; the read result gets no turn of its own"
+        );
         assert!(!serde_json::to_string(&requests[1].messages).unwrap().contains("READ_COMMAND_OUTPUT"));
         drop(requests);
         // 没有文件改动要记：空闲后直接结清，不再补发。 / No file changes to checkpoint: settled once idle, not delivered again.
-        assert!(f.service.store.get_job_notification(&format!("notif-job-{id}")).unwrap().unwrap().delivered_at.is_some());
+        assert!(f
+            .service
+            .store
+            .get_job_notification(&format!("notif-job-{id}"))
+            .unwrap()
+            .unwrap()
+            .delivered_at
+            .is_some());
         assert!(f.events(&sid, "input.enqueued").iter().all(|event| event["role"] != "system_notification"));
         f.shutdown().await;
     }
@@ -1240,22 +1589,32 @@ mod tests {
         f.service.ensure_session(&sid).unwrap();
         let (jobs, _rounds) = worker_state(&f.service, &sid);
         jobs.attach_hot_drain(harness_tools::HotDrainSignal {
-            flag: f.service.hot_drain.clone(), started: f.service.hot_drain_started.clone(),
+            flag: f.service.hot_drain.clone(),
+            started: f.service.hot_drain_started.clone(),
         });
         seed_origin(&f, &sid, "detached-origin");
         let token = CancelToken::new();
         let id = jobs.register_bridge_job(JobKind::Exec, "long job".into(), token.clone(), "detached-origin");
         assert!(jobs.promote(&id).unwrap());
-        let wait = |jobs: JobRegistry, store: Store, sid: String, id: harness_types::JobId| tokio::spawn(async move {
-            crate::agy_mcp::jobs::control(Some(&store), &sid, &jobs,
-                &json!({"job_id":id,"action":"wait","wait_ms":600000}), CancellationToken::new()).await
-        });
+        let wait = |jobs: JobRegistry, store: Store, sid: String, id: harness_types::JobId| {
+            tokio::spawn(async move {
+                crate::agy_mcp::jobs::control(
+                    Some(&store),
+                    &sid,
+                    &jobs,
+                    &json!({"job_id":id,"action":"wait","wait_ms":600000}),
+                    CancellationToken::new(),
+                )
+                .await
+            })
+        };
         let blocked = wait(jobs.clone(), f.service.store.clone(), sid.clone(), id.clone());
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!blocked.is_finished(), "wait must block while no drain is running");
         f.service.hot_drain.store(true, Ordering::Release);
         f.service.hot_drain_started.notify_waiters();
-        let early = tokio::time::timeout(Duration::from_secs(2), blocked).await.expect("wait returns on drain").unwrap();
+        let early =
+            tokio::time::timeout(Duration::from_secs(2), blocked).await.expect("wait returns on drain").unwrap();
         assert!(!early.is_error, "{}", early.output);
         let value: Value = serde_json::from_str(&early.output).unwrap();
         assert_eq!(value["hot_update"], true, "{value}");
@@ -1263,8 +1622,13 @@ mod tests {
         assert_eq!(value["job"]["state"], "running", "{value}");
         assert!(value["reason"].as_str().unwrap().contains("still running"));
         // A wait that starts after the drain began also returns immediately.
-        let late = tokio::time::timeout(Duration::from_secs(2),
-            wait(jobs.clone(), f.service.store.clone(), sid.clone(), id.clone())).await.expect("late wait returns").unwrap();
+        let late = tokio::time::timeout(
+            Duration::from_secs(2),
+            wait(jobs.clone(), f.service.store.clone(), sid.clone(), id.clone()),
+        )
+        .await
+        .expect("late wait returns")
+        .unwrap();
         assert_eq!(serde_json::from_str::<Value>(&late.output).unwrap()["hot_update"], true);
         assert!(!token.is_cancelled(), "the job must not be cancelled");
         assert!(!jobs.is_settled(&id));
@@ -1276,17 +1640,25 @@ mod tests {
     #[harness_fixture_test::test]
     async fn hot_keeper_daemon_terminal_wait_settles_notice_without_waking_owner() {
         use harness_process::keeper::*;
-        use harness_tools::{DaemonStartOptions, jobs::KeeperJobWait};
+        use harness_tools::{jobs::KeeperJobWait, DaemonStartOptions};
 
         // The fixture replaces only the keeper wire: daemon lifecycle, durable
         // notification, top-level wait, and the notification drain are real.
         #[derive(Default)]
         struct Keeper(AtomicBool);
         impl KeeperProcesses for Keeper {
-            fn spawn(&self, _: SpawnProcess) -> std::io::Result<ProcessStatus> { self.status("") }
+            fn spawn(&self, _: SpawnProcess) -> std::io::Result<ProcessStatus> {
+                self.status("")
+            }
             fn status(&self, _: &str) -> std::io::Result<ProcessStatus> {
                 let exited = self.0.load(Ordering::Acquire);
-                Ok(ProcessStatus { pid: 42, running: !exited, exit_code: exited.then_some(0), timed_out: false, endpoint: None })
+                Ok(ProcessStatus {
+                    pid: 42,
+                    running: !exited,
+                    exit_code: exited.then_some(0),
+                    timed_out: false,
+                    endpoint: None,
+                })
             }
             fn read(&self, _: &str, _: OutputStream, offset: u64) -> std::io::Result<OutputChunk> {
                 Ok(OutputChunk { start: offset, end: offset, data: vec![], eof: self.0.load(Ordering::Acquire) })
@@ -1295,7 +1667,9 @@ mod tests {
                 self.0.store(true, Ordering::Release);
                 self.status(id)
             }
-            fn forget(&self, _: &str) -> std::io::Result<()> { Ok(()) }
+            fn forget(&self, _: &str) -> std::io::Result<()> {
+                Ok(())
+            }
         }
 
         let f = Fixture::new();
@@ -1305,21 +1679,36 @@ mod tests {
         let handle = f.service.ensure_session(&sid).unwrap();
         let (jobs, mut rounds) = worker_state(&f.service, &sid);
         let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
-        let status = runner.gateway.lock().unwrap()
-            .daemon_start("keeper-test", "echo done", DaemonStartOptions::default()).unwrap();
+        let status = runner
+            .gateway
+            .lock()
+            .unwrap()
+            .daemon_start("keeper-test", "echo done", DaemonStartOptions::default())
+            .unwrap();
         let id = status.job_id.unwrap();
         let call = CallId::new("keeper-retry");
         let mut args = json!({"job_id":id,"action":"wait","wait_ms":1});
         let timed = crate::agy_mcp::jobs::control_keyed_in_turn(
-            Some(&f.service.store), &sid, &jobs, &args, CancellationToken::new(), None, Some(&call),
-        ).await;
+            Some(&f.service.store),
+            &sid,
+            &jobs,
+            &args,
+            CancellationToken::new(),
+            None,
+            Some(&call),
+        )
+        .await;
         assert_eq!(serde_json::from_str::<Value>(&timed.output).unwrap()["wait_timed_out"], true);
         assert!(f.service.store.get_job_notification(&id).unwrap().is_none());
 
         let release = Arc::new(tokio::sync::Notify::new());
         *f.model.pause_after_first.lock().unwrap() = Some(release.clone());
         f.model.scripts.lock().unwrap().extend([
-            vec![ModelEvent::ToolCall { call_id: CallId::new("read-missing"), name: "read".into(), input: json!({"path":"missing-file"}) }],
+            vec![ModelEvent::ToolCall {
+                call_id: CallId::new("read-missing"),
+                name: "read".into(),
+                input: json!({"path":"missing-file"}),
+            }],
             vec![ModelEvent::TextDelta { text: "DAEMON_WAIT_DID_NOT_INTERRUPT".into() }],
         ]);
         let first = handle.submit_turn_channel(TurnRequest::new("a long task")).await.unwrap();
@@ -1327,26 +1716,43 @@ mod tests {
         jobs.restore_keeper_wait(&call, KeeperJobWait { job_id: id.clone(), deadline_ms: Some(1), finished: None });
         keeper.0.store(true, Ordering::Release);
         let drain = Drain {
-            hot_drain: f.service.hot_drain.clone(), store: f.service.store.clone(),
-            dispatcher: f.service.dispatcher.clone(), registry: f.service.registry.clone(),
-            submissions: f.service.pending_submissions.clone(), update_gate: f.service.update_gate.clone(),
-            rewinding: f.service.rewinding.clone(), sid: sid.clone(), handle: handle.clone(),
-            jobs: jobs.clone(), features: runner.features.clone(), inflight: Default::default(),
-            retry_armed: Default::default(), retry_attempt: Default::default(),
+            hot_drain: f.service.hot_drain.clone(),
+            store: f.service.store.clone(),
+            dispatcher: f.service.dispatcher.clone(),
+            registry: f.service.registry.clone(),
+            submissions: f.service.pending_submissions.clone(),
+            update_gate: f.service.update_gate.clone(),
+            rewinding: f.service.rewinding.clone(),
+            sid: sid.clone(),
+            handle: handle.clone(),
+            jobs: jobs.clone(),
+            features: runner.features.clone(),
+            inflight: Default::default(),
+            retry_armed: Default::default(),
+            retry_attempt: Default::default(),
         };
         tokio::time::timeout(Duration::from_secs(5), async {
             while jobs.keeper_daemon(&id).unwrap().borrow().state == harness_types::events::DaemonState::Running {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }).await.expect("fixture daemon did not finish");
+        })
+        .await
+        .expect("fixture daemon did not finish");
         assert!(f.service.store.get_job_notification(&id).unwrap().unwrap().delivered_at.is_none());
         assert!(drain.pending(Scope::Running).unwrap().is_empty(), "completion must wait for the adapter to claim it");
         assert!(drain.pending(Scope::All).unwrap().is_empty());
 
         args["wait_ms"] = json!(1000);
         let done = crate::agy_mcp::jobs::control_keyed_in_turn(
-            Some(&f.service.store), &sid, &jobs, &args, CancellationToken::new(), None, Some(&call),
-        ).await;
+            Some(&f.service.store),
+            &sid,
+            &jobs,
+            &args,
+            CancellationToken::new(),
+            None,
+            Some(&call),
+        )
+        .await;
         let output: Value = serde_json::from_str(&done.output).unwrap();
         assert_eq!(output["job"]["exit_code"], 0);
         assert!(output.get("wait_timed_out").is_none());
@@ -1372,8 +1778,12 @@ mod tests {
     /// Subagent results keep waiting for an idle actor: only command and daemon notices are queued mid-turn.
     #[test]
     fn commands_children_and_daemons_follow_the_tool_boundary() {
-        for kind in ["job.bridge", "job.exec", "job.run_code", "daemon", "job.subagent"] { assert!(delivers_at_tool_boundary(kind), "{kind}"); }
-        for kind in ["quota.wrap", "quota.resume", AUTO_WAKE_KIND] { assert!(!delivers_at_tool_boundary(kind), "{kind}"); }
+        for kind in ["job.bridge", "job.exec", "job.run_code", "daemon", "job.subagent"] {
+            assert!(delivers_at_tool_boundary(kind), "{kind}");
+        }
+        for kind in ["quota.wrap", "quota.resume", AUTO_WAKE_KIND] {
+            assert!(!delivers_at_tool_boundary(kind), "{kind}");
+        }
     }
 
     #[harness_fixture_test::test]
@@ -1382,22 +1792,45 @@ mod tests {
         let sid = f.create();
         let handle = f.service.ensure_session(&sid).unwrap();
         script_reply(&f);
-        let outcome = handle.submit_turn_channel(TurnRequest::new("checkpoint before job")).await.unwrap().await.unwrap().unwrap();
+        let outcome = handle
+            .submit_turn_channel(TurnRequest::new("checkpoint before job"))
+            .await
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(outcome.status, RunStatus::Succeeded);
         let checkpoint = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
         let (jobs, _) = worker_state(&f.service, &sid);
         script_reply(&f);
-        let later = handle.submit_turn_channel(TurnRequest::new("context that will be reverted")).await.unwrap().await.unwrap().unwrap();
+        let later = handle
+            .submit_turn_channel(TurnRequest::new("context that will be reverted"))
+            .await
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(later.status, RunStatus::Succeeded);
         let (cancelled_tx, cancelled_rx) = oneshot::channel();
         let cancel = CancelToken::new();
-        cancel.register_abort_hook(move || { let _ = cancelled_tx.send(()); });
-        let id = jobs.register_bridge_job(JobKind::Exec,"must settle before revert".into(),cancel,later.run_id.as_str());
+        cancel.register_abort_hook(move || {
+            let _ = cancelled_tx.send(());
+        });
+        let id =
+            jobs.register_bridge_job(JobKind::Exec, "must settle before revert".into(), cancel, later.run_id.as_str());
         assert!(jobs.promote(&id).unwrap());
         let already_queued = "success-before-revert";
-        let data=json!({"job_id":already_queued,"job_kind":"exec","status":"succeeded","origin_run_id":later.run_id});
-        f.service.store.enqueue_job_notification(already_queued,&sid,"job.bridge",&data.to_string(),auth::now_ms()).unwrap();
-        let completed_race = jobs.register_bridge_job(JobKind::Exec,"finishes during rewind".into(),CancelToken::new(),later.run_id.as_str());
+        let data = json!({"job_id":already_queued,"job_kind":"exec","status":"succeeded","origin_run_id":later.run_id});
+        f.service
+            .store
+            .enqueue_job_notification(already_queued, &sid, "job.bridge", &data.to_string(), auth::now_ms())
+            .unwrap();
+        let completed_race = jobs.register_bridge_job(
+            JobKind::Exec,
+            "finishes during rewind".into(),
+            CancelToken::new(),
+            later.run_id.as_str(),
+        );
         assert!(jobs.promote(&completed_race).unwrap());
         let (stopping_tx, stopping_rx) = oneshot::channel();
         let (finish_tx, finish_rx) = oneshot::channel();
@@ -1411,49 +1844,69 @@ mod tests {
             exec_jobs.finish_job(&exec_id, JobState::Cancelled, None, vec![], None);
             exec_jobs.finish_job(&race_id, JobState::Succeeded, Some(0), vec![], None);
         });
-        let params = w11_review_tests::command("revert-job-origin",json!({"session_id":sid,"target_checkpoint_id":checkpoint,"expected_seq":f.seq(&sid),"mode":"context_only"}));
-        let other = f.service.session_create(&f.admin,w11_review_tests::command("create-independent",json!({"workspace_id":"isolated"}))).unwrap()["session_id"].as_str().unwrap().to_owned();
-        assert_ne!(sid,other);
-        let undo = f.service.session_context_mutate(&f.admin,"session.revert",params);
+        let params = w11_review_tests::command(
+            "revert-job-origin",
+            json!({"session_id":sid,"target_checkpoint_id":checkpoint,"expected_seq":f.seq(&sid),"mode":"context_only"}),
+        );
+        let other = f
+            .service
+            .session_create(
+                &f.admin,
+                w11_review_tests::command("create-independent", json!({"workspace_id":"isolated"})),
+            )
+            .unwrap()["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(sid, other);
+        let undo = f.service.session_context_mutate(&f.admin, "session.revert", params);
         let concurrent = async {
             stopping_rx.await.unwrap();
-            let input = |id: &str, session: &str| w11_review_tests::command(id,json!({"session_id":session,"skip_prefetch":true,"content":[{"type":"text","text":"independent submission"}]}));
-            assert!(f.service.turn_send(&f.admin,input("same-blocked",&sid)).await.is_err());
-            f.service.turn_send(&f.admin,input("other-not-blocked",&other)).await.unwrap();
+            let input = |id: &str, session: &str| {
+                w11_review_tests::command(
+                    id,
+                    json!({"session_id":session,"skip_prefetch":true,"content":[{"type":"text","text":"independent submission"}]}),
+                )
+            };
+            assert!(f.service.turn_send(&f.admin, input("same-blocked", &sid)).await.is_err());
+            f.service.turn_send(&f.admin, input("other-not-blocked", &other)).await.unwrap();
             finish_tx.send(()).unwrap();
         };
-        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10),async {tokio::join!(undo,concurrent)}).await.unwrap();
+        let (outcome, ()) =
+            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(undo, concurrent) }).await.unwrap();
         outcome.unwrap();
         worker.await.unwrap();
-        for job in [&id,&completed_race] {
+        for job in [&id, &completed_race] {
             let notice = f.service.store.get_job_notification(&format!("notif-job-{job}")).unwrap().unwrap();
             assert!(notice.delivered_at.is_some());
             assert_eq!(serde_json::from_str::<Value>(&notice.payload).unwrap()["withdrawn"], true);
         }
         assert_eq!(jobs.get(&id).unwrap().state, JobState::Cancelled);
         assert!(jobs.is_settled(&id));
-        let withdrawn=f.service.store.get_job_notification(already_queued).unwrap().unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&withdrawn.payload).unwrap()["withdrawn"],true);
-        assert!(f.events(&sid,"input.enqueued").iter().all(|event| event["role"]!="system_notification"));
+        let withdrawn = f.service.store.get_job_notification(already_queued).unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&withdrawn.payload).unwrap()["withdrawn"], true);
+        assert!(f.events(&sid, "input.enqueued").iter().all(|event| event["role"] != "system_notification"));
         // The independent session's turn is settled by a detached task; let it release the store first.
         tokio::time::timeout(Duration::from_secs(10), async {
             while f.service.pending_submissions.lock().unwrap().get(&other).is_some_and(|count| *count > 0) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }).await.expect("the independent turn did not settle");
+        })
+        .await
+        .expect("the independent turn did not settle");
         f.shutdown().await;
     }
 
-    #[harness_fixture_test::test(flavor="multi_thread", worker_threads=2)]
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn real_bash_jobs_report_terminal_status_and_queued_cancel_does_not_wait_for_holder() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let f = Fixture::new();
         let sid = f.create();
         f.service.ensure_session(&sid).unwrap();
-        seed_origin(&f,&sid,"bash-origin");
+        seed_origin(&f, &sid, "bash-origin");
         let mcp = f.service.registry.agy_mcp();
-        mcp.set_bridge_turn(&sid,"bash-origin".into(),&CancellationToken::new(),CancellationToken::new());
-        let (url,token,_) = mcp.session_env(&sid).unwrap();
+        mcp.set_bridge_turn(&sid, "bash-origin".into(), &CancellationToken::new(), CancellationToken::new());
+        let (url, token, _) = mcp.session_env(&sid).unwrap();
         let addr = url.trim_start_matches("http://").trim_end_matches("/mcp/tool");
         let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
         *runner.policy_id.lock().unwrap() = "auto_approve".into();
@@ -1465,39 +1918,49 @@ mod tests {
                 stream.write_all(format!("POST /mcp/tool HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nX-Harness-Mcp-Token: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
                 let mut raw = String::new();
                 stream.read_to_string(&mut raw).await.unwrap();
-                let reply: Value=serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
-                assert_eq!(reply["ok"],true,"{reply}");
+                let reply: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+                assert_eq!(reply["ok"], true, "{reply}");
                 serde_json::from_str::<Value>(reply["output"].as_str().unwrap()).unwrap()
             }
         };
-        let start = |cmd: &str, shell: &str, ms: u64| invoke(json!({"tool":"bash","arguments":{"cmd":cmd,"shell":shell,"background":true,"timeout_ms":ms,"rationale":"Exercise managed command completion and cancellation"}}));
+        let start = |cmd: &str, shell: &str, ms: u64| {
+            invoke(
+                json!({"tool":"bash","arguments":{"cmd":cmd,"shell":shell,"background":true,"timeout_ms":ms,"rationale":"Exercise managed command completion and cancellation"}}),
+            )
+        };
         let action = |id: &str, action: &str| invoke(json!({"tool":"job","arguments":{"job_id":id,"action":action}}));
         let (sleep, sleep_queued, shell) = if cfg!(windows) {
             ("Start-Sleep -Seconds 30", "Start-Sleep -Seconds 31", "power_shell")
         } else {
             ("sleep 30", "sleep 31", "sh")
         };
-        let timed = start(sleep,shell,500).await;
-        assert_eq!(action(timed["job_id"].as_str().unwrap(),"wait").await["job"]["state"],"timed_out");
-        let nonzero = start(if cfg!(windows) {"exit /b 7"} else {"exit 7"},if cfg!(windows) {"cmd"} else {"sh"},4000).await;
-        let result = action(nonzero["job_id"].as_str().unwrap(),"wait").await;
-        assert_eq!(result["job"]["state"],"failed");
-        assert_eq!(result["job"]["exit_code"],7);
-        let holder = start(sleep,shell,60_000).await;
+        let timed = start(sleep, shell, 500).await;
+        assert_eq!(action(timed["job_id"].as_str().unwrap(), "wait").await["job"]["state"], "timed_out");
+        let nonzero =
+            start(if cfg!(windows) { "exit /b 7" } else { "exit 7" }, if cfg!(windows) { "cmd" } else { "sh" }, 4000)
+                .await;
+        let result = action(nonzero["job_id"].as_str().unwrap(), "wait").await;
+        assert_eq!(result["job"]["state"], "failed");
+        assert_eq!(result["job"]["exit_code"], 7);
+        let holder = start(sleep, shell, 60_000).await;
         let holder_id = holder["job_id"].as_str().unwrap();
-        tokio::time::timeout(Duration::from_secs(6),async {
-            while runner.jobs.get(&harness_types::JobId::new(holder_id)).unwrap().pid.is_none() {tokio::time::sleep(Duration::from_millis(10)).await;}
-        }).await.unwrap();
-        assert!(runner.gateway.try_lock().is_ok(),"Bash must release the gateway while its child exists");
-        let queued = start(sleep_queued,shell,60_000).await;
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while runner.jobs.get(&harness_types::JobId::new(holder_id)).unwrap().pid.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(runner.gateway.try_lock().is_ok(), "Bash must release the gateway while its child exists");
+        let queued = start(sleep_queued, shell, 60_000).await;
         let queued_id = queued["job_id"].as_str().unwrap();
-        assert_eq!(action(queued_id,"cancel").await["cancellation_requested"],true);
-        let result = tokio::time::timeout(Duration::from_secs(4),action(queued_id,"wait")).await.unwrap();
-        assert_eq!(result["job"]["state"],"cancelled");
+        assert_eq!(action(queued_id, "cancel").await["cancellation_requested"], true);
+        let result = tokio::time::timeout(Duration::from_secs(4), action(queued_id, "wait")).await.unwrap();
+        assert_eq!(result["job"]["state"], "cancelled");
         assert!(result["job"]["pid"].is_null());
-        assert_eq!(action(holder_id,"status").await["job"]["state"],"running");
-        action(holder_id,"cancel").await;
-        assert_eq!(action(holder_id,"wait").await["job"]["state"],"cancelled");
+        assert_eq!(action(holder_id, "status").await["job"]["state"], "running");
+        action(holder_id, "cancel").await;
+        assert_eq!(action(holder_id, "wait").await["job"]["state"], "cancelled");
         drop(runner);
         f.shutdown().await;
     }
@@ -1515,19 +1978,31 @@ mod tests {
             release: AtomicBool,
         }
         impl KeeperProcesses for Keeper {
-            fn spawn(&self, _: SpawnProcess) -> std::io::Result<ProcessStatus> { self.status("") }
+            fn spawn(&self, _: SpawnProcess) -> std::io::Result<ProcessStatus> {
+                self.status("")
+            }
             fn status(&self, _: &str) -> std::io::Result<ProcessStatus> {
                 Ok(ProcessStatus { pid: 42, running: true, exit_code: None, timed_out: false, endpoint: None })
             }
             fn read(&self, _: &str, _: OutputStream, offset: u64) -> std::io::Result<OutputChunk> {
-                let mut frames = format!("{}\n{}\n", json!({"type":"ready"}), json!({
-                    "type":"rpc_call", "call_id":"keeper-script", "req_id":"1", "tool":"h.write",
-                    "args":{"path":"keeper.txt","content":"background"}
-                }));
+                let mut frames = format!(
+                    "{}\n{}\n",
+                    json!({"type":"ready"}),
+                    json!({
+                        "type":"rpc_call", "call_id":"keeper-script", "req_id":"1", "tool":"h.write",
+                        "args":{"path":"keeper.txt","content":"background"}
+                    })
+                );
                 if self.release.load(Ordering::Acquire) {
-                    frames.push_str(&format!("{}\n", json!({"type":"exec_result","call_id":"keeper-script","ok":true})));
+                    frames
+                        .push_str(&format!("{}\n", json!({"type":"exec_result","call_id":"keeper-script","ok":true})));
                 }
-                Ok(OutputChunk { start: offset, end: frames.len() as u64, data: frames.as_bytes()[offset as usize..].to_vec(), eof: false })
+                Ok(OutputChunk {
+                    start: offset,
+                    end: frames.len() as u64,
+                    data: frames.as_bytes()[offset as usize..].to_vec(),
+                    eof: false,
+                })
             }
             fn write(&self, _: &str, bytes: &[u8]) -> std::io::Result<()> {
                 let frame: Value = serde_json::from_slice(bytes).unwrap();
@@ -1537,8 +2012,12 @@ mod tests {
                 }
                 Ok(())
             }
-            fn stop(&self, id: &str) -> std::io::Result<ProcessStatus> { self.status(id) }
-            fn forget(&self, _: &str) -> std::io::Result<()> { Ok(()) }
+            fn stop(&self, id: &str) -> std::io::Result<ProcessStatus> {
+                self.status(id)
+            }
+            fn forget(&self, _: &str) -> std::io::Result<()> {
+                Ok(())
+            }
         }
 
         let f = Fixture::new();
@@ -1550,10 +2029,18 @@ mod tests {
         let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
         *runner.policy_id.lock().unwrap() = "auto_approve".into();
         let run = RunId::new("keeper-origin");
-        let receipt = runner.execute_in_turn(&run, CallId::new("keeper-script"), "run_code".into(), json!({
-            "code":"await h.write('keeper.txt', 'background');", "background":true, "timeout_ms":20000,
-            "rationale":"Keep a detached script alive while a foreground batch commits",
-        }), CancellationToken::new()).await;
+        let receipt = runner
+            .execute_in_turn(
+                &run,
+                CallId::new("keeper-script"),
+                "run_code".into(),
+                json!({
+                    "code":"await h.write('keeper.txt', 'background');", "background":true, "timeout_ms":20000,
+                    "rationale":"Keep a detached script alive while a foreground batch commits",
+                }),
+                CancellationToken::new(),
+            )
+            .await;
         assert!(!receipt.is_error, "{}", receipt.output);
         let receipt: Value = serde_json::from_str(&receipt.output).unwrap();
         let id = receipt["job_id"].as_str().unwrap();
@@ -1567,8 +2054,14 @@ mod tests {
         keeper.release.store(true, Ordering::Release);
         assert!(!result.is_error && result.output.contains("done"), "{}", result.output);
         assert_eq!(result.applied_file_changes, 1);
-        let terminal = jobs::control(Some(&f.service.store), &sid, &runner.jobs,
-            &json!({"job_id":id,"action":"wait","wait_ms":5000}), CancellationToken::new()).await;
+        let terminal = jobs::control(
+            Some(&f.service.store),
+            &sid,
+            &runner.jobs,
+            &json!({"job_id":id,"action":"wait","wait_ms":5000}),
+            CancellationToken::new(),
+        )
+        .await;
         let terminal: Value = serde_json::from_str(&terminal.output).unwrap();
         assert_eq!(terminal["job"]["state"], "succeeded", "{terminal}");
         let attributed: i64 = f.service.store.read_with(|c| Ok(c.query_row(
@@ -1590,29 +2083,71 @@ mod tests {
         *runner.policy_id.lock().unwrap() = "auto_approve".into();
         let slot = runner.execution_slot.lock("job_id=slot-holder", None).await;
         let run = RunId::new("slot-origin");
-        let strict = tokio::time::timeout(Duration::from_secs(2), runner.execute_in_turn(&run,
-            CallId::new("strict-wait"), "run_code".into(), json!({
-                "code":"return 'not executed';", "timeout_ms":50, "background":false,
-                "rationale":"Check that the execution slot wait respects the hard timeout",
-            }), CancellationToken::new())).await.unwrap();
-        assert!(strict.is_error && strict.output.contains("TIMEOUT") && strict.output.contains("slot-holder"), "{}", strict.output);
+        let strict = tokio::time::timeout(
+            Duration::from_secs(2),
+            runner.execute_in_turn(
+                &run,
+                CallId::new("strict-wait"),
+                "run_code".into(),
+                json!({
+                    "code":"return 'not executed';", "timeout_ms":50, "background":false,
+                    "rationale":"Check that the execution slot wait respects the hard timeout",
+                }),
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(
+            strict.is_error && strict.output.contains("TIMEOUT") && strict.output.contains("slot-holder"),
+            "{}",
+            strict.output
+        );
         // Promotion needs a persisted origin. If it fails, do not await a
         // still-queued worker until the (much later) hard execution deadline.
-        let refused = tokio::time::timeout(Duration::from_secs(2), runner.execute_in_turn(&RunId::new("missing-origin"),
-            CallId::new("failed-promotion"), "run_code".into(), json!({
-                "code":"return 'not executed';", "foreground_wait_ms":100, "timeout_ms":10000,
-                "rationale":"Report the slot owner when this turn cannot create a durable job",
-            }), CancellationToken::new())).await.unwrap();
-        assert!(refused.is_error && refused.output.contains("TIMEOUT") && refused.output.contains("slot-holder"), "{}", refused.output);
-        let promoted = runner.execute_in_turn(&run, CallId::new("soft-wait"), "run_code".into(), json!({
-            "code":"return 'released';", "foreground_wait_ms":150, "timeout_ms":5000,
-            "rationale":"Identify the current slot owner in the promotion receipt",
-        }), CancellationToken::new()).await;
+        let refused = tokio::time::timeout(
+            Duration::from_secs(2),
+            runner.execute_in_turn(
+                &RunId::new("missing-origin"),
+                CallId::new("failed-promotion"),
+                "run_code".into(),
+                json!({
+                    "code":"return 'not executed';", "foreground_wait_ms":100, "timeout_ms":10000,
+                    "rationale":"Report the slot owner when this turn cannot create a durable job",
+                }),
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(
+            refused.is_error && refused.output.contains("TIMEOUT") && refused.output.contains("slot-holder"),
+            "{}",
+            refused.output
+        );
+        let promoted = runner
+            .execute_in_turn(
+                &run,
+                CallId::new("soft-wait"),
+                "run_code".into(),
+                json!({
+                    "code":"return 'released';", "foreground_wait_ms":150, "timeout_ms":5000,
+                    "rationale":"Identify the current slot owner in the promotion receipt",
+                }),
+                CancellationToken::new(),
+            )
+            .await;
         drop(slot);
         let receipt: Value = serde_json::from_str(&promoted.output).unwrap();
         assert_eq!(receipt["blocked_by"], "job_id=slot-holder", "{receipt}");
-        let terminal = jobs::control(Some(&f.service.store), &sid, &runner.jobs,
-            &json!({"job_id":receipt["job_id"],"action":"wait","wait_ms":5000}), CancellationToken::new()).await;
+        let terminal = jobs::control(
+            Some(&f.service.store),
+            &sid,
+            &runner.jobs,
+            &json!({"job_id":receipt["job_id"],"action":"wait","wait_ms":5000}),
+            CancellationToken::new(),
+        )
+        .await;
         let terminal: Value = serde_json::from_str(&terminal.output).unwrap();
         assert_eq!(terminal["job"]["state"], "succeeded", "{terminal}");
         drop(runner);
@@ -1632,7 +2167,10 @@ mod tests {
         let parent = CancellationToken::new();
         let turn = TurnJobs::new("script-origin".into(), &parent);
         let (cmd, shell) = if cfg!(windows) {
-            ("while (!(Test-Path release-script)) { Start-Sleep -Milliseconds 25 }; Write-Output same-script", "power_shell")
+            (
+                "while (!(Test-Path release-script)) { Start-Sleep -Milliseconds 25 }; Write-Output same-script",
+                "power_shell",
+            )
         } else {
             ("while [ ! -f release-script ]; do sleep 0.025; done; echo same-script", "sh")
         };
@@ -1643,15 +2181,26 @@ mod tests {
         let launched = {
             let runner = runner.clone();
             tokio::spawn(async move {
-                jobs::dispatch(runner, Some(&turn), &CallId::new("soft-script"), "run_code", &mut args,
-                    CancellationToken::new(), Duration::from_secs(300)).await.unwrap()
+                jobs::dispatch(
+                    runner,
+                    Some(&turn),
+                    &CallId::new("soft-script"),
+                    "run_code",
+                    &mut args,
+                    CancellationToken::new(),
+                    Duration::from_secs(300),
+                )
+                .await
+                .unwrap()
             })
         };
         tokio::time::timeout(Duration::from_secs(10), async {
             while !root.join("script-once.txt").is_file() && !launched.is_finished() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert!(root.join("script-once.txt").is_file() && !launched.is_finished());
         tokio::time::pause();
         tokio::time::advance(Duration::from_millis(600001)).await;
@@ -1661,12 +2210,26 @@ mod tests {
         let receipt: Value = serde_json::from_str(&receipt.output).unwrap();
         assert_eq!(receipt["detach_reason"], "foreground_timeout");
         let id = receipt["job_id"].as_str().unwrap();
-        let queued = tokio::time::timeout(Duration::from_secs(2), runner.execute_in_turn(&RunId::new("script-origin"),
-            CallId::new("lane-wait"), "run_code".into(), json!({
-                "code":"return 'not executed';", "background":false, "timeout_ms":50,
-                "rationale":"Report the managed script holding the resident Node lane",
-            }), CancellationToken::new())).await.unwrap();
-        assert!(queued.is_error && queued.output.contains("TIMEOUT") && queued.output.contains(id), "{}", queued.output);
+        let queued = tokio::time::timeout(
+            Duration::from_secs(2),
+            runner.execute_in_turn(
+                &RunId::new("script-origin"),
+                CallId::new("lane-wait"),
+                "run_code".into(),
+                json!({
+                    "code":"return 'not executed';", "background":false, "timeout_ms":50,
+                    "rationale":"Report the managed script holding the resident Node lane",
+                }),
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(
+            queued.is_error && queued.output.contains("TIMEOUT") && queued.output.contains(id),
+            "{}",
+            queued.output
+        );
         // The write is attributed while the batch is still live, not only after commit.
         let attributed: i64 = f.service.store.read_with(|c| Ok(c.query_row(
             "SELECT COUNT(*) FROM file_change WHERE json_extract(metadata_json,'$.bridge_job_id')=?1 AND json_extract(metadata_json,'$.origin_run_id')='script-origin'",
@@ -1675,14 +2238,25 @@ mod tests {
         parent.cancel();
         std::fs::write(root.join("release-script"), "").unwrap();
         let query = json!({"job_id":id,"action":"wait"});
-        let result = tokio::time::timeout(Duration::from_secs(10), jobs::control(Some(&f.service.store), &sid,
-            &runner.jobs, &query, CancellationToken::new())).await.unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            jobs::control(Some(&f.service.store), &sid, &runner.jobs, &query, CancellationToken::new()),
+        )
+        .await
+        .unwrap();
         let result: Value = serde_json::from_str(&result.output).unwrap();
         assert_eq!(result["job"]["state"], "succeeded");
         assert!(result["output"].as_str().unwrap().contains("same-script"));
         assert_eq!(std::fs::read_to_string(root.join("script-once.txt")).unwrap(), "once");
-        let count: i64 = f.service.store.read_with(|c| Ok(c.query_row(
-            "SELECT COUNT(*) FROM file_change WHERE path_key='script-once.txt'", [], |row| row.get(0))?)).unwrap();
+        let count: i64 = f
+            .service
+            .store
+            .read_with(|c| {
+                Ok(c.query_row("SELECT COUNT(*) FROM file_change WHERE path_key='script-once.txt'", [], |row| {
+                    row.get(0)
+                })?)
+            })
+            .unwrap();
         assert_eq!(count, 1, "the script must not be replayed after detachment");
         assert!(f.service.store.get_job_notification(&format!("notif-job-{id}")).unwrap().is_some());
 
@@ -1699,22 +2273,48 @@ mod tests {
 
         let mut hard_args = json!({"code":"while (true) {}", "timeout_ms":400, "foreground_wait_ms":10000,
             "rationale":"Verify the hard watchdog terminates a running script"});
-        let (hard, detached) = tokio::time::timeout(Duration::from_secs(9), jobs::dispatch(runner.clone(), Some(&turn),
-            &CallId::new("hard-first"), "run_code", &mut hard_args, CancellationToken::new(), Duration::from_secs(300))).await.unwrap().unwrap();
+        let (hard, detached) = tokio::time::timeout(
+            Duration::from_secs(9),
+            jobs::dispatch(
+                runner.clone(),
+                Some(&turn),
+                &CallId::new("hard-first"),
+                "run_code",
+                &mut hard_args,
+                CancellationToken::new(),
+                Duration::from_secs(300),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert!(!detached && hard.is_error && hard.output.contains("TIMEOUT"), "{}", hard.output);
         let explicit_args = json!({"code":"while (true) {}", "timeout_ms":400, "background":true,
             "rationale":"Verify detached jobs retain their hard watchdog"});
         let mut input = explicit_args;
-        let (explicit, detached) = jobs::dispatch(runner.clone(), Some(&turn), &CallId::new("hard-detached"), "run_code",
-            &mut input, CancellationToken::new(), Duration::from_secs(300)).await.unwrap();
+        let (explicit, detached) = jobs::dispatch(
+            runner.clone(),
+            Some(&turn),
+            &CallId::new("hard-detached"),
+            "run_code",
+            &mut input,
+            CancellationToken::new(),
+            Duration::from_secs(300),
+        )
+        .await
+        .unwrap();
         assert!(detached && !explicit.is_error, "{}", explicit.output);
         let explicit: Value = serde_json::from_str(&explicit.output).unwrap();
         assert_eq!(explicit["detach_reason"], "explicit");
         assert_eq!(explicit["promoted"], false);
         assert_eq!(explicit["foreground_timed_out"], false);
         let query = json!({"job_id":explicit["job_id"],"action":"wait"});
-        let terminal = tokio::time::timeout(Duration::from_secs(9), jobs::control(Some(&f.service.store), &sid,
-            &runner.jobs, &query, CancellationToken::new())).await.unwrap();
+        let terminal = tokio::time::timeout(
+            Duration::from_secs(9),
+            jobs::control(Some(&f.service.store), &sid, &runner.jobs, &query, CancellationToken::new()),
+        )
+        .await
+        .unwrap();
         let terminal: Value = serde_json::from_str(&terminal.output).unwrap();
         assert_eq!(terminal["job"]["state"], "timed_out", "{terminal}");
         drop(runner);
@@ -1737,16 +2337,34 @@ mod tests {
             "code":format!("return await h.bash({}, {{shell: {}, timeout_ms:60000}});", json!(cmd), json!(shell)),
             "rationale":"Verify a user stop ends detached scripts", "background":true, "timeout_ms":60000,
         });
-        let (receipt, detached) = jobs::dispatch(runner.clone(), Some(&turn), &CallId::new("stop-script"), "run_code", &mut args,
-            CancellationToken::new(), Duration::from_secs(300)).await.unwrap();
+        let (receipt, detached) = jobs::dispatch(
+            runner.clone(),
+            Some(&turn),
+            &CallId::new("stop-script"),
+            "run_code",
+            &mut args,
+            CancellationToken::new(),
+            Duration::from_secs(300),
+        )
+        .await
+        .unwrap();
         assert!(detached && !receipt.is_error, "{}", receipt.output);
         let id = serde_json::from_str::<Value>(&receipt.output).unwrap()["job_id"].as_str().unwrap().to_owned();
         assert_eq!(runner.jobs.get(&harness_types::JobId::new(&id)).unwrap().state, JobState::Running);
-        f.service.turn_interrupt(&f.admin, w11_review_tests::command("stop-bg",
-            json!({"session_id":sid,"run_id":"stop-origin"}))).await.unwrap();
+        f.service
+            .turn_interrupt(
+                &f.admin,
+                w11_review_tests::command("stop-bg", json!({"session_id":sid,"run_id":"stop-origin"})),
+            )
+            .await
+            .unwrap();
         let query = json!({"job_id":id,"action":"wait"});
-        let result = tokio::time::timeout(Duration::from_secs(15), jobs::control(Some(&f.service.store), &sid,
-            &runner.jobs, &query, CancellationToken::new())).await.unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            jobs::control(Some(&f.service.store), &sid, &runner.jobs, &query, CancellationToken::new()),
+        )
+        .await
+        .unwrap();
         let result: Value = serde_json::from_str(&result.output).unwrap();
         assert_eq!(result["job"]["state"], "cancelled", "{result}");
         drop(runner);
@@ -1762,12 +2380,18 @@ mod tests {
         let jobs = JobRegistry::new(Some(store.clone()));
         jobs.attach_session(SessionId::new(&sid), None);
         let register = || {
-            let id = jobs.register_bridge_job(JobKind::RunCode, "test crash window".into(), CancelToken::new(), "fault-origin");
+            let id = jobs.register_bridge_job(
+                JobKind::RunCode,
+                "test crash window".into(),
+                CancelToken::new(),
+                "fault-origin",
+            );
             assert!(jobs.promote(&id).unwrap());
             id
         };
         // Promotion must fail closed without a durably owned origin; no worker is launched here.
-        let unowned = jobs.register_bridge_job(JobKind::RunCode, "missing origin".into(), CancelToken::new(), "missing-run");
+        let unowned =
+            jobs.register_bridge_job(JobKind::RunCode, "missing origin".into(), CancelToken::new(), "missing-run");
         assert!(!jobs.promote(&unowned).unwrap());
         jobs.finish_job(&unowned, JobState::Failed, None, vec![], None);
         let root = f.service.resolve_workspace_path("isolated").unwrap();
@@ -1778,22 +2402,55 @@ mod tests {
                 WHEN NEW.kind='job.bridge' BEGIN SELECT RAISE(ABORT, 'failpoint: before terminal and notification commit'); END;")?;
             Ok(())
         }).unwrap();
-        jobs.finish_job_with_result(&before_notification, JobState::Succeeded, None, vec![], None, Some("not committed".into()), 0);
+        jobs.finish_job_with_result(
+            &before_notification,
+            JobState::Succeeded,
+            None,
+            vec![],
+            None,
+            Some("not committed".into()),
+            0,
+        );
         assert!(store.get_job_notification(&format!("notif-job-{before_notification}")).unwrap().is_none());
-        store.write_with(|tx,_| { tx.execute_batch("DROP TRIGGER fail_bridge_notice")?; Ok(()) }).unwrap();
+        store
+            .write_with(|tx, _| {
+                tx.execute_batch("DROP TRIGGER fail_bridge_notice")?;
+                Ok(())
+            })
+            .unwrap();
 
         let before_event = register();
-        store.write_with(|tx, _| {
-            tx.execute_batch("CREATE TRIGGER fail_bridge_event BEFORE INSERT ON event WHEN NEW.type='job.changed'
+        store
+            .write_with(|tx, _| {
+                tx.execute_batch(
+                    "CREATE TRIGGER fail_bridge_event BEFORE INSERT ON event WHEN NEW.type='job.changed'
                 AND json_extract(NEW.payload_json,'$.state')='succeeded'
-                BEGIN SELECT RAISE(ABORT, 'failpoint: after terminal and notification commit'); END;")?;
-            Ok(())
-        }).unwrap();
-        jobs.finish_job_with_result(&before_event, JobState::Succeeded, None, vec![], None, Some("committed once".into()), 0);
+                BEGIN SELECT RAISE(ABORT, 'failpoint: after terminal and notification commit'); END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        jobs.finish_job_with_result(
+            &before_event,
+            JobState::Succeeded,
+            None,
+            vec![],
+            None,
+            Some("committed once".into()),
+            0,
+        );
         let notice_id = format!("notif-job-{before_event}");
         let original = store.get_job_notification(&notice_id).unwrap().unwrap();
-        store.write_with(|tx,_| { tx.execute_batch("DROP TRIGGER fail_bridge_event")?; Ok(()) }).unwrap();
-        assert!(!f.events(&sid,"job.changed").iter().any(|ev| ev["job_id"]==before_event.as_str() && ev["state"]=="succeeded"));
+        store
+            .write_with(|tx, _| {
+                tx.execute_batch("DROP TRIGGER fail_bridge_event")?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(!f
+            .events(&sid, "job.changed")
+            .iter()
+            .any(|ev| ev["job_id"] == before_event.as_str() && ev["state"] == "succeeded"));
         drop(jobs);
         let restarted = f.restart();
         recover_bridge_jobs(store, &restarted.dispatcher).unwrap();
@@ -1803,8 +2460,8 @@ mod tests {
         assert_eq!(original.payload, retained.payload);
         assert_eq!(std::fs::read_to_string(root.join("crash-side-effect.txt")).unwrap(), "written once");
         for (id, state) in [(before_notification, "interrupted"), (before_event, "succeeded")] {
-            let events = f.events(&sid,"job.changed");
-            assert_eq!(events.iter().filter(|ev| ev["job_id"]==id.as_str() && ev["state"]==state).count(), 1);
+            let events = f.events(&sid, "job.changed");
+            assert_eq!(events.iter().filter(|ev| ev["job_id"] == id.as_str() && ev["state"] == state).count(), 1);
         }
         f.shutdown().await;
     }
@@ -1816,14 +2473,25 @@ mod tests {
         let handle = f.service.ensure_session(&sid).unwrap();
         let (jobs, mut rounds) = worker_state(&f.service, &sid);
         script_reply(&f);
-        assert_eq!(handle.submit_turn_channel(TurnRequest::new("before job")).await.unwrap().await.unwrap().unwrap().status, RunStatus::Succeeded);
+        assert_eq!(
+            handle.submit_turn_channel(TurnRequest::new("before job")).await.unwrap().await.unwrap().unwrap().status,
+            RunStatus::Succeeded
+        );
         let target = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
         script_reply(&f);
-        let later = handle.submit_turn_channel(TurnRequest::new("later turn with no file writes")).await.unwrap().await.unwrap().unwrap();
+        let later = handle
+            .submit_turn_channel(TurnRequest::new("later turn with no file writes"))
+            .await
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(later.status, RunStatus::Succeeded);
         let (stopped, stopping) = oneshot::channel();
         let cancel = CancelToken::new();
-        cancel.register_abort_hook(move || { let _ = stopped.send(()); });
+        cancel.register_abort_hook(move || {
+            let _ = stopped.send(());
+        });
         let job = jobs.register_bridge_job(JobKind::Exec, "no file writes".into(), cancel, later.run_id.as_str());
         assert!(jobs.promote(&job).unwrap());
         script_reply(&f);
@@ -1831,10 +2499,15 @@ mod tests {
             stopping.await.unwrap();
             jobs.finish_job(&job, JobState::Cancelled, None, vec![], None);
         };
-        let params = w11_review_tests::command("no-op-job-revert",json!({"session_id":sid,"target_checkpoint_id":target,"expected_seq":f.seq(&sid),"mode":"files_only"}));
+        let params = w11_review_tests::command(
+            "no-op-job-revert",
+            json!({"session_id":sid,"target_checkpoint_id":target,"expected_seq":f.seq(&sid),"mode":"files_only"}),
+        );
         let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-            tokio::join!(f.service.session_context_mutate(&f.admin,"session.revert",params), settle)
-        }).await.unwrap();
+            tokio::join!(f.service.session_context_mutate(&f.admin, "session.revert", params), settle)
+        })
+        .await
+        .unwrap();
         assert_eq!(outcome.unwrap_err().message, "NOTHING_TO_REVERT");
         wait_round(&mut rounds, 1).await;
         let receipt = f.service.store.get_job_notification(&format!("notif-job-{job}")).unwrap().unwrap();
@@ -1859,7 +2532,14 @@ mod tests {
         assert!(jobs.promote(&id).unwrap());
         let args = json!({"job_id":id,"action":"wait"});
         let control = harness_runtime::TurnInputControl::default();
-        let wait = crate::agy_mcp::jobs::control_in_turn(Some(store), &sid, &jobs, &args, CancellationToken::new(), Some(&control));
+        let wait = crate::agy_mcp::jobs::control_in_turn(
+            Some(store),
+            &sid,
+            &jobs,
+            &args,
+            CancellationToken::new(),
+            Some(&control),
+        );
         tokio::pin!(wait);
         // A background notice leaves the wait alone; a queued user message ends it and the job keeps running.
         control.enqueue(false);
@@ -1882,14 +2562,21 @@ mod tests {
         // A finished job's status tells the model what the notice would.
         let status = json!({"job_id":id,"action":"status"});
         crate::agy_mcp::jobs::control(Some(store), &sid, &jobs, &status, CancellationToken::new()).await;
-        assert_eq!(serde_json::from_str::<Value>(&store.get_job_notification(&notice).unwrap().unwrap().payload).unwrap()["result_read"], true);
+        assert_eq!(
+            serde_json::from_str::<Value>(&store.get_job_notification(&notice).unwrap().unwrap().payload).unwrap()
+                ["result_read"],
+            true
+        );
         let result = crate::agy_mcp::jobs::control(Some(store), &sid, &jobs, &args, CancellationToken::new()).await;
         assert_eq!(serde_json::from_str::<Value>(&result.output).unwrap()["output"], "build ok");
         // Still pending for the idle delivery, which checkpoints the job's file changes.
         let read = store.get_job_notification(&notice).unwrap().unwrap();
         assert!(read.delivered_at.is_none());
-        assert_eq!(serde_json::from_str::<Value>(&read.payload).unwrap()["result_read"], true,
-            "a result the model has read must not cut its turn short");
+        assert_eq!(
+            serde_json::from_str::<Value>(&read.payload).unwrap()["result_read"],
+            true,
+            "a result the model has read must not cut its turn short"
+        );
         f.shutdown().await;
     }
 
@@ -1905,8 +2592,14 @@ mod tests {
         assert!(jobs.promote(&id).unwrap());
         tokio::time::pause();
         let started = tokio::time::Instant::now();
-        let result = crate::agy_mcp::jobs::control(Some(store), &sid, &jobs,
-            &json!({"job_id":id,"action":"wait","wait_ms":600000}), CancellationToken::new()).await;
+        let result = crate::agy_mcp::jobs::control(
+            Some(store),
+            &sid,
+            &jobs,
+            &json!({"job_id":id,"action":"wait","wait_ms":600000}),
+            CancellationToken::new(),
+        )
+        .await;
         let waited = started.elapsed();
         tokio::time::resume();
         assert!(waited >= Duration::from_secs(60) && waited < Duration::from_secs(70), "{waited:?}");
@@ -1914,7 +2607,10 @@ mod tests {
         assert_eq!(data["wait_timed_out"], true);
         assert!(data["next"].as_str().unwrap().contains("end the turn"), "{data}");
         assert!(!jobs.get(&id).unwrap().state.is_terminal(), "the job keeps running");
-        assert!(!crate::agy_mcp::jobs::woken_when_done(&format!("{sid}-subagent-1-run-2")), "a child is not woken, so it may wait longer");
+        assert!(
+            !crate::agy_mcp::jobs::woken_when_done(&format!("{sid}-subagent-1-run-2")),
+            "a child is not woken, so it may wait longer"
+        );
         f.shutdown().await;
     }
     #[harness_fixture_test::test]
@@ -1926,7 +2622,8 @@ mod tests {
         let store = &f.service.store;
         let jobs = JobRegistry::new(Some(store.clone()));
         jobs.attach_session(SessionId::new(&sid), None);
-        let register = || jobs.register_bridge_job(JobKind::Exec, "cache test".into(), CancelToken::new(), "cache-origin");
+        let register =
+            || jobs.register_bridge_job(JobKind::Exec, "cache test".into(), CancelToken::new(), "cache-origin");
         for _ in 0..140 {
             let foreground = register();
             jobs.finish_job(&foreground, JobState::Succeeded, Some(0), vec![], None);
@@ -1970,7 +2667,8 @@ mod tests {
         let result = crate::agy_mcp::jobs::control(Some(store), &sid, &jobs, &args, CancellationToken::new()).await;
         assert!(!result.is_error);
         assert_eq!(serde_json::from_str::<Value>(&result.output).unwrap()["output"], output);
-        let result = crate::agy_mcp::jobs::control(Some(store), "wrong-session", &jobs, &args, CancellationToken::new()).await;
+        let result =
+            crate::agy_mcp::jobs::control(Some(store), "wrong-session", &jobs, &args, CancellationToken::new()).await;
         assert!(result.is_error);
         f.shutdown().await;
     }
@@ -1987,52 +2685,80 @@ mod tests {
 
         let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
         *runner.policy_id.lock().unwrap() = "auto_approve".into();
-        let scope = crate::agy_mcp::jobs::RunningJob { queue: Default::default(), id: job.clone(), origin: RunId::new("before-B"), execution: Default::default(), progress: Default::default(), full_output: Default::default(), exec_status: Default::default() };
+        let scope = crate::agy_mcp::jobs::RunningJob {
+            queue: Default::default(),
+            id: job.clone(),
+            origin: RunId::new("before-B"),
+            execution: Default::default(),
+            progress: Default::default(),
+            full_output: Default::default(),
+            exec_status: Default::default(),
+        };
         let result = crate::agy_mcp::jobs::RUNNING_JOB.scope(scope, runner.execute(CallId::new("late-write"),"run_code".into(),json!({"code":"return await h.write('late.txt', 'before B');","rationale":"Verify restoration of a journalled file written before the checkpoint"}), CancellationToken::new())).await;
 
-        assert_eq!(result.applied_file_changes,1,"{}",result.output);
-
+        assert_eq!(result.applied_file_changes, 1, "{}", result.output);
 
         script_reply(&f);
-        assert_eq!(handle.submit_turn_channel(TurnRequest::new("checkpoint B")).await.unwrap().await.unwrap().unwrap().status,RunStatus::Succeeded);
+        assert_eq!(
+            handle.submit_turn_channel(TurnRequest::new("checkpoint B")).await.unwrap().await.unwrap().unwrap().status,
+            RunStatus::Succeeded
+        );
         let checkpoint = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
         let (checkpoint_cut, prepared, completed): (i64, i64, i64) = f.service.store.read_with(|c| {
             Ok(c.query_row("SELECT cp.file_change_cut, fc.prepared_gseq, fc.completed_gseq FROM checkpoint cp CROSS JOIN file_change fc WHERE cp.id=?1 AND json_extract(fc.metadata_json,'$.bridge_job_id')=?2", (checkpoint.as_str(), job.as_str()), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?)
         }).unwrap();
         assert!(prepared <= checkpoint_cut && completed <= checkpoint_cut);
         script_reply(&f);
-        *f.model.failure_after_script.lock().unwrap() = Some(ProviderError::Transport { message:"notification failed".into(),retryable:false });
-        jobs.finish_job_with_result(&job,JobState::Succeeded,Some(0),vec![],None,Some("wrote late.txt".into()),1);
-        wait_round(&mut rounds,1).await;
+        *f.model.failure_after_script.lock().unwrap() =
+            Some(ProviderError::Transport { message: "notification failed".into(), retryable: false });
+        jobs.finish_job_with_result(&job, JobState::Succeeded, Some(0), vec![], None, Some("wrote late.txt".into()), 1);
+        wait_round(&mut rounds, 1).await;
         let receipt = f.service.store.get_job_notification(&format!("notif-job-{job}")).unwrap().unwrap();
         assert!(receipt.delivered_at.is_none(), "failed wake must not acknowledge model delivery");
-        let data: String = f.service.store.read_with(|c|Ok(c.query_row("SELECT result_json FROM job WHERE id=?1",[job.as_str()],|r|r.get(0))?)).unwrap();
+        let data: String = f
+            .service
+            .store
+            .read_with(|c| Ok(c.query_row("SELECT result_json FROM job WHERE id=?1", [job.as_str()], |r| r.get(0))?))
+            .unwrap();
         let data: Value = serde_json::from_str(&data).unwrap();
-        assert_eq!(data["attribution"],"assigned");
+        assert_eq!(data["attribution"], "assigned");
         let wake_run = data["notification_run_id"].as_str().unwrap();
         let wake_checkpoint = data["checkpoint_id"].as_str().unwrap();
-        let (status, wake_cut, membership): (String, i64, i64) = f.service.store.read_with(|c| {
-            Ok(c.query_row("SELECT json_extract(f.payload_json,'$.status'), cp.file_change_cut, fc.checkpoint_gseq
+        let (status, wake_cut, membership): (String, i64, i64) = f
+            .service
+            .store
+            .read_with(|c| {
+                Ok(c.query_row(
+                    "SELECT json_extract(f.payload_json,'$.status'), cp.file_change_cut, fc.checkpoint_gseq
                 FROM event f JOIN checkpoint cp ON cp.session_id=f.stream_id CROSS JOIN file_change fc
                 WHERE f.stream_id=?1 AND f.run_id=?2 AND f.type='run.finished' AND cp.id=?3
-                AND json_extract(fc.metadata_json,'$.bridge_job_id')=?4", (&sid, wake_run, wake_checkpoint, job.as_str()),
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?)
-        }).unwrap();
+                AND json_extract(fc.metadata_json,'$.bridge_job_id')=?4",
+                    (&sid, wake_run, wake_checkpoint, job.as_str()),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?)
+            })
+            .unwrap();
         assert_eq!(status, "failed");
         assert!(wake_cut > checkpoint_cut);
         assert_eq!(membership, wake_cut);
         let workspace = f.service.sessions.lock().unwrap()[&sid].workspace_root.clone();
         assert!(workspace.join("late.txt").is_file());
-        let params = w11_review_tests::command("late-revert",json!({"session_id":sid,"target_checkpoint_id":checkpoint,"expected_seq":f.seq(&sid),"mode":"files_only"}));
-        f.service.session_context_mutate(&f.admin,"session.revert",params).await.unwrap();
+        let params = w11_review_tests::command(
+            "late-revert",
+            json!({"session_id":sid,"target_checkpoint_id":checkpoint,"expected_seq":f.seq(&sid),"mode":"files_only"}),
+        );
+        f.service.session_context_mutate(&f.admin, "session.revert", params).await.unwrap();
         assert!(!workspace.join("late.txt").exists());
         let result = runner.execute(CallId::new("another-write"), "run_code".into(),
             json!({"code":"return await h.write('another.txt', 'after first rewind');","rationale":"Exercise another journalled write before the second rewind"}),
             CancellationToken::new()).await;
         assert_eq!(result.applied_file_changes, 1, "{}", result.output);
         assert!(workspace.join("another.txt").is_file());
-        let params = w11_review_tests::command("late-revert-again",json!({"session_id":sid,"target_checkpoint_id":checkpoint,"expected_seq":f.seq(&sid),"mode":"files_only"}));
-        f.service.session_context_mutate(&f.admin,"session.revert",params).await.unwrap();
+        let params = w11_review_tests::command(
+            "late-revert-again",
+            json!({"session_id":sid,"target_checkpoint_id":checkpoint,"expected_seq":f.seq(&sid),"mode":"files_only"}),
+        );
+        f.service.session_context_mutate(&f.admin, "session.revert", params).await.unwrap();
         assert!(!workspace.join("late.txt").exists());
         assert!(!workspace.join("another.txt").exists());
         drop(runner);
@@ -2050,19 +2776,32 @@ mod tests {
         assert!(jobs.promote(&job).unwrap());
         let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
         *runner.policy_id.lock().unwrap() = "auto_approve".into();
-        let scope = crate::agy_mcp::jobs::RunningJob { queue: Default::default(), id: job.clone(), origin: RunId::new("before-wake"), execution: Default::default(), progress: Default::default(), full_output: Default::default(), exec_status: Default::default() };
+        let scope = crate::agy_mcp::jobs::RunningJob {
+            queue: Default::default(),
+            id: job.clone(),
+            origin: RunId::new("before-wake"),
+            execution: Default::default(),
+            progress: Default::default(),
+            full_output: Default::default(),
+            exec_status: Default::default(),
+        };
         let result = crate::agy_mcp::jobs::RUNNING_JOB.scope(scope, runner.execute(CallId::new("wake-write"), "run_code".into(),
             json!({"code":"return await h.write('wake.txt', 'keep this');","rationale":"Journal a background write before the wake starts"}), CancellationToken::new())).await;
         assert_eq!(result.applied_file_changes, 1, "{}", result.output);
         let release = Arc::new(tokio::sync::Notify::new());
         *f.model.pause_after_first.lock().unwrap() = Some(release.clone());
-        *f.model.failure_after_script.lock().unwrap() = Some(ProviderError::Transport { message:"wake failed".into(), retryable:false });
+        *f.model.failure_after_script.lock().unwrap() =
+            Some(ProviderError::Transport { message: "wake failed".into(), retryable: false });
         script_reply(&f);
         script_reply(&f);
         jobs.finish_job_with_result(&job, JobState::Succeeded, Some(0), vec![], None, Some("wrote wake.txt".into()), 1);
         tokio::time::timeout(Duration::from_secs(5), async {
-            while f.model.requests.lock().unwrap().is_empty() { tokio::task::yield_now().await; }
-        }).await.unwrap();
+            while f.model.requests.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         let mut request = TurnRequest::new("queued user input C").with_input_id("input-C");
         request.accepted_message_id = Some(MessageId::new("accepted-input-C"));
         let c = handle.submit_turn_channel(request).await.unwrap();
@@ -2084,12 +2823,22 @@ mod tests {
         }).unwrap();
         assert_eq!(status, "failed");
         assert!(wake_cut < c_cut && wake_finished < c_sealed);
-        assert!(f.service.store.get_job_notification(&format!("notif-job-{job}")).unwrap().unwrap().delivered_at.is_some());
+        assert!(f
+            .service
+            .store
+            .get_job_notification(&format!("notif-job-{job}"))
+            .unwrap()
+            .unwrap()
+            .delivered_at
+            .is_some());
         let result = runner.execute(CallId::new("after-c"), "run_code".into(),
             json!({"code":"return await h.write('after-c.txt', 'revert this');","rationale":"Verify C keeps the background write while reverting a later regular write"}),
             CancellationToken::new()).await;
         assert_eq!(result.applied_file_changes, 1, "{}", result.output);
-        let params = w11_review_tests::command("revert-to-c", json!({"session_id":sid,"target_checkpoint_id":checkpoint_c,"expected_seq":f.seq(&sid),"mode":"files_only"}));
+        let params = w11_review_tests::command(
+            "revert-to-c",
+            json!({"session_id":sid,"target_checkpoint_id":checkpoint_c,"expected_seq":f.seq(&sid),"mode":"files_only"}),
+        );
         f.service.session_context_mutate(&f.admin, "session.revert", params).await.unwrap();
         let workspace = f.service.sessions.lock().unwrap()[&sid].workspace_root.clone();
         assert_eq!(std::fs::read_to_string(workspace.join("wake.txt")).unwrap(), "keep this");
@@ -2104,16 +2853,24 @@ mod tests {
         let sid = f.create();
         let notice = |id: &str| {
             let payload = json!({"job_id":id,"job_kind":"exec","status":"succeeded"});
-            f.service.store.enqueue_job_notification(id,&sid,"job.bridge",&payload.to_string(),1).unwrap();
+            f.service.store.enqueue_job_notification(id, &sid, "job.bridge", &payload.to_string(), 1).unwrap();
             f.service.store.get_job_notification(id).unwrap().unwrap()
         };
         let pending = notice("pending-member");
         let stale = notice("withdrawn-member");
-        f.service.store.write_with(|tx,_| { harness_store::mark_job_notification_delivered_in_tx(tx,"withdrawn-member",2)?; Ok(()) }).unwrap();
-        assert!(accept_notifications(&f.service.store,&f.service.dispatcher,&[pending.clone(),stale],None).unwrap().is_none());
-        assert!(f.events(&sid,"input.enqueued").is_empty());
+        f.service
+            .store
+            .write_with(|tx, _| {
+                harness_store::mark_job_notification_delivered_in_tx(tx, "withdrawn-member", 2)?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(accept_notifications(&f.service.store, &f.service.dispatcher, &[pending.clone(), stale], None)
+            .unwrap()
+            .is_none());
+        assert!(f.events(&sid, "input.enqueued").is_empty());
         assert!(f.service.store.get_job_notification("pending-member").unwrap().unwrap().delivered_at.is_none());
-        assert!(accept_notification(&f.service.store,&f.service.dispatcher,&pending).unwrap().is_some());
+        assert!(accept_notification(&f.service.store, &f.service.dispatcher, &pending).unwrap().is_some());
         f.shutdown().await;
     }
 
@@ -2126,69 +2883,100 @@ mod tests {
         let store = &f.service.store;
         let enqueue = |id: &str, kind: &str, token: &str| {
             let data = json!({"job_id": id,"job_kind":kind,"status":"failed","summary":token});
-            assert!(store.enqueue_job_notification(id,&sid,kind,&data.to_string(),auth::now_ms()).unwrap());
+            assert!(store.enqueue_job_notification(id, &sid, kind, &data.to_string(), auth::now_ms()).unwrap());
         };
-        let paused = || store.read_with(|db| harness_store::job_notifications::job_wakes_paused(db,&sid)).unwrap();
+        let paused = || store.read_with(|db| harness_store::job_notifications::job_wakes_paused(db, &sid)).unwrap();
         let delivered = |id| store.get_job_notification(id).unwrap().unwrap().delivered_at.is_some();
         let markers = ["ORIGINAL_NOTICE", "DAEMON_NOTICE", "COMMAND_NOTICE", "NEXT_CHILD_NOTICE"];
         *f.model.failure_after_script.lock().unwrap() = Some(ProviderError::RateLimited {
-            message: "You've hit your 5-hour limit · resets 4:20am (Asia/Singapore)".into(), retry_after_ms: None,
+            message: "You've hit your 5-hour limit · resets 4:20am (Asia/Singapore)".into(),
+            retry_after_ms: None,
         });
-        enqueue("first-child","job.subagent",markers[0]);
+        enqueue("first-child", "job.subagent", markers[0]);
         jobs.wake_notifications();
-        wait_round(&mut rounds,1).await;
+        wait_round(&mut rounds, 1).await;
         assert!(paused());
         assert!(!delivered("first-child"));
-        let enqueued = f.events(&sid,"input.enqueued");
-        assert_eq!(enqueued.len(),1, "the failed card remains in the timeline");
-        assert!(!handle.context_snapshot().await.unwrap().window_messages.iter().any(|m|
-            m.id.as_str() == enqueued[0]["message_id"].as_str().unwrap()));
-        for ((id, kind), marker) in [("daemon","daemon"),("command","job.bridge"),("next-child","job.subagent")].into_iter().zip(&markers[1..]) {
-            enqueue(id,kind,marker);
+        let enqueued = f.events(&sid, "input.enqueued");
+        assert_eq!(enqueued.len(), 1, "the failed card remains in the timeline");
+        assert!(!handle
+            .context_snapshot()
+            .await
+            .unwrap()
+            .window_messages
+            .iter()
+            .any(|m| m.id.as_str() == enqueued[0]["message_id"].as_str().unwrap()));
+        for ((id, kind), marker) in [("daemon", "daemon"), ("command", "job.bridge"), ("next-child", "job.subagent")]
+            .into_iter()
+            .zip(&markers[1..])
+        {
+            enqueue(id, kind, marker);
             jobs.wake_notifications();
         }
-        wait_round(&mut rounds,2).await;
-        assert_eq!(f.model.requests.lock().unwrap().len(),1);
+        wait_round(&mut rounds, 2).await;
+        assert_eq!(f.model.requests.lock().unwrap().len(), 1);
         f.service.shutdown().await;
         let restarted = f.restart();
-        let (jobs, mut rounds) = worker_state(&restarted,&sid);
-        wait_round(&mut rounds,1).await;
+        let (jobs, mut rounds) = worker_state(&restarted, &sid);
+        wait_round(&mut rounds, 1).await;
         assert!(paused());
-        assert_eq!(f.events(&sid,"run.started").len(),1);
-        assert_eq!(store.list_undelivered_job_notifications(Some(&sid)).unwrap().len(),4);
+        assert_eq!(f.events(&sid, "run.started").len(), 1);
+        assert_eq!(store.list_undelivered_job_notifications(Some(&sid)).unwrap().len(), 4);
 
         // A failed user attempt does not clear the circuit or consume results.
-        *f.model.failure_after_script.lock().unwrap() = Some(ProviderError::Transport { message:"still offline".into(), retryable:false });
-        let submit = |command_id| w11_review_tests::command(command_id,json!({
-            "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"Check saved results"}]
-        }));
-        restarted.turn_send(&f.admin,submit("user-retry-failed")).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(8),async {
-            while f.events(&sid,"run.finished").len()<2 { tokio::time::sleep(Duration::from_millis(10)).await; }
-        }).await.unwrap();
+        *f.model.failure_after_script.lock().unwrap() =
+            Some(ProviderError::Transport { message: "still offline".into(), retryable: false });
+        let submit = |command_id| {
+            w11_review_tests::command(
+                command_id,
+                json!({
+                    "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"Check saved results"}]
+                }),
+            )
+        };
+        restarted.turn_send(&f.admin, submit("user-retry-failed")).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while f.events(&sid, "run.finished").len() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
         assert!(paused());
-        assert_eq!(store.list_undelivered_job_notifications(Some(&sid)).unwrap().len(),4);
+        assert_eq!(store.list_undelivered_job_notifications(Some(&sid)).unwrap().len(), 4);
         script_reply(&f);
-        restarted.turn_send(&f.admin,submit("user-retry-ok")).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(8),async {
-            while f.events(&sid,"run.finished").len()<3 { tokio::time::sleep(Duration::from_millis(10)).await; }
-        }).await.unwrap();
+        restarted.turn_send(&f.admin, submit("user-retry-ok")).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while f.events(&sid, "run.finished").len() < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
         assert!(!paused());
-        for id in ["first-child","daemon","command","next-child"] { assert!(delivered(id),"{id}"); }
+        for id in ["first-child", "daemon", "command", "next-child"] {
+            assert!(delivered(id), "{id}");
+        }
         let requests = f.model.requests.lock().unwrap().clone();
-        assert_eq!(requests.len(),3);
+        assert_eq!(requests.len(), 3);
         for request in &requests[1..] {
             let model_text = request.messages.iter().map(message_text).collect::<Vec<_>>().join("\n");
-            for marker in markers { assert_eq!(model_text.matches(marker).count(),1,"{model_text}"); }
+            for marker in markers {
+                assert_eq!(model_text.matches(marker).count(), 1, "{model_text}");
+            }
         }
-        assert_eq!(f.events(&sid,"input.enqueued").iter().filter(|e| e["role"]=="system_notification").count(),1);
+        assert_eq!(f.events(&sid, "input.enqueued").iter().filter(|e| e["role"] == "system_notification").count(), 1);
         script_reply(&f);
-        enqueue("normal-daemon","daemon","AFTER_RECOVERY_NOTICE");
+        enqueue("normal-daemon", "daemon", "AFTER_RECOVERY_NOTICE");
         jobs.wake_notifications();
-        tokio::time::timeout(Duration::from_secs(8),async {
-            while !delivered("normal-daemon") { tokio::time::sleep(Duration::from_millis(10)).await; }
-        }).await.unwrap();
-        assert_eq!(f.model.requests.lock().unwrap().len(),4);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while !delivered("normal-daemon") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(f.model.requests.lock().unwrap().len(), 4);
         f.shutdown().await;
     }
 
@@ -2196,22 +2984,22 @@ mod tests {
     async fn explicitly_deferred_subagent_result_waits_for_a_real_user_turn() {
         let f = Fixture::new();
         let sid = f.create();
-        enqueue_subagent_result(&f,&sid,"parked","child","PARKED_RESULT_42",true,1);
+        enqueue_subagent_result(&f, &sid, "parked", "child", "PARKED_RESULT_42", true, 1);
         let id = "notif-subagent-parked";
         let parked = f.service.store.get_job_notification(id).unwrap().unwrap();
-        assert!(accept_notification(&f.service.store,&f.service.dispatcher,&parked).unwrap().is_none());
+        assert!(accept_notification(&f.service.store, &f.service.dispatcher, &parked).unwrap().is_none());
         f.service.ensure_session(&sid).unwrap();
-        let (jobs, mut rounds) = worker_state(&f.service,&sid);
+        let (jobs, mut rounds) = worker_state(&f.service, &sid);
         jobs.wake_notifications();
-        wait_round(&mut rounds,1).await;
+        wait_round(&mut rounds, 1).await;
         assert!(f.model.requests.lock().unwrap().is_empty());
         assert!(f.service.store.get_job_notification(id).unwrap().unwrap().delivered_at.is_none());
 
-        submit_deferred_results_turn(&f,&sid,"new real input").await;
+        submit_deferred_results_turn(&f, &sid, "new real input").await;
         let notes = latest_deferred_notes(&f);
-        assert_eq!(notes.len(),1);
+        assert_eq!(notes.len(), 1);
         assert!(notes[0].contains("PARKED_RESULT_42"));
-        assert_eq!(f.model.requests.lock().unwrap().len(),1, "parked result must not start an auto-wake");
+        assert_eq!(f.model.requests.lock().unwrap().len(), 1, "parked result must not start an auto-wake");
         assert!(f.service.store.get_job_notification(id).unwrap().unwrap().delivered_at.is_some());
         f.shutdown().await;
     }
@@ -2221,50 +3009,69 @@ mod tests {
         let f = Fixture::new();
         let sid = f.create();
         f.service.ensure_session(&sid).unwrap();
-        let (jobs, _) = worker_state(&f.service,&sid);
+        let (jobs, _) = worker_state(&f.service, &sid);
 
         for n in 1..=21 {
             let child = format!("child-{n}");
             let id = format!("notif-subagent-{child}");
             let result = format!("result for {child}");
             script_reply(&f);
-            enqueue_subagent_result(&f,&sid,&child,&child,&result,false,n);
+            enqueue_subagent_result(&f, &sid, &child, &child, &result, false, n);
             jobs.wake_notifications();
             // Settle each result before enqueueing the next so all 21 wakes are separate.
             tokio::time::timeout(Duration::from_secs(10), async {
                 while f.service.store.get_job_notification(&id).unwrap().unwrap().delivered_at.is_none() {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-            }).await.unwrap_or_else(|_| panic!("completion {n} did not wake the session"));
+            })
+            .await
+            .unwrap_or_else(|_| panic!("completion {n} did not wake the session"));
         }
-        let inputs = f.events(&sid,"input.enqueued");
-        assert_eq!(inputs.len(),21);
+        let inputs = f.events(&sid, "input.enqueued");
+        assert_eq!(inputs.len(), 21);
         assert!(inputs.iter().all(|input| input["role"] == "system_notification"));
-        assert_eq!(inputs[20]["notification"]["output"],"result for child-21");
-        assert_eq!(f.model.requests.lock().unwrap().len(),21);
+        assert_eq!(inputs[20]["notification"]["output"], "result for child-21");
+        assert_eq!(f.model.requests.lock().unwrap().len(), 21);
         assert!(f.service.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty());
         f.shutdown().await;
     }
 
     async fn submit_deferred_results_turn(f: &Fixture, sid: &str, label: &str) {
-        let expected = f.events(sid,"run.finished").len() + 1;
+        let expected = f.events(sid, "run.finished").len() + 1;
         script_reply(f);
-        f.service.turn_send(&f.admin, w11_review_tests::command(label,json!({
-            "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":label}]
-        }))).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(8),async {
-            while f.events(sid,"run.finished").len() < expected { tokio::time::sleep(Duration::from_millis(10)).await; }
-        }).await.unwrap();
-        assert_eq!(f.events(sid,"run.finished").last().unwrap()["status"], "succeeded");
+        f.service
+            .turn_send(
+                &f.admin,
+                w11_review_tests::command(
+                    label,
+                    json!({
+                        "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":label}]
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while f.events(sid, "run.finished").len() < expected {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(f.events(sid, "run.finished").last().unwrap()["status"], "succeeded");
     }
 
     fn latest_deferred_notes(f: &Fixture) -> Vec<String> {
         let requests = f.model.requests.lock().unwrap();
-        let user = requests.last().unwrap().messages.iter().rfind(|m| matches!(m.source, Provenance::User { .. })).unwrap();
-        user.blocks.iter().filter_map(|b| match b {
-            Block::HarnessNote {source,text} if source == "background_job" => Some(text.clone()),
-            _ => None,
-        }).collect()
+        let user =
+            requests.last().unwrap().messages.iter().rfind(|m| matches!(m.source, Provenance::User { .. })).unwrap();
+        user.blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::HarnessNote { source, text } if source == "background_job" => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     #[harness_fixture_test::test]
@@ -2273,20 +3080,25 @@ mod tests {
         let sid = f.create();
         let store = &f.service.store;
         let pause_key = format!("job_wake_paused:{sid}");
-        store.write_with(move |tx,_| {
-            tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,'true')", [&pause_key])?;
-            Ok(())
-        }).unwrap();
+        store
+            .write_with(move |tx, _| {
+                tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,'true')", [&pause_key])?;
+                Ok(())
+            })
+            .unwrap();
         let huge = "结果长".repeat(2500);
-        for (id, kind, data) in [("big-child","job.subagent",huge.as_str()),
-                                 ("big-command","job.bridge",huge.as_str()), ("leftover","daemon","LEFTOVER_RESULT")] {
+        for (id, kind, data) in [
+            ("big-child", "job.subagent", huge.as_str()),
+            ("big-command", "job.bridge", huge.as_str()),
+            ("leftover", "daemon", "LEFTOVER_RESULT"),
+        ] {
             let payload = json!({"job_id":id,"status":"succeeded","output":data,"output_refs":["ref"]});
-            store.enqueue_job_notification(id,&sid,kind,&payload.to_string(),1).unwrap();
+            store.enqueue_job_notification(id, &sid, kind, &payload.to_string(), 1).unwrap();
         }
-        submit_deferred_results_turn(&f,&sid,"recover-pause").await;
-        assert!(!store.read_with(|db| harness_store::job_notifications::job_wakes_paused(db,&sid)).unwrap());
+        submit_deferred_results_turn(&f, &sid, "recover-pause").await;
+        assert!(!store.read_with(|db| harness_store::job_notifications::job_wakes_paused(db, &sid)).unwrap());
         let first = latest_deferred_notes(&f);
-        assert_eq!(first.len(),2);
+        assert_eq!(first.len(), 2);
         assert!(first.iter().map(|s| s.len()).sum::<usize>() <= 8 * 1024);
         assert!(first[0].contains("结果已截断") && first[0].contains("子代理 big-child 的会话记录"));
         assert!(first[1].contains("结果已截断") && first[1].contains("job(action: wait, job_id: big-command)"));
@@ -2298,13 +3110,13 @@ mod tests {
         }
         let leftover = row("leftover");
         assert!(leftover.delivered_at.is_none());
-        assert_eq!(serde_json::from_str::<Value>(&leftover.payload).unwrap()["deferred_until_user"],true);
-        submit_deferred_results_turn(&f,&sid,"drain-leftover").await;
+        assert_eq!(serde_json::from_str::<Value>(&leftover.payload).unwrap()["deferred_until_user"], true);
+        submit_deferred_results_turn(&f, &sid, "drain-leftover").await;
         let second = latest_deferred_notes(&f);
-        assert_eq!(second.len(),1);
+        assert_eq!(second.len(), 1);
         assert!(second[0].contains("LEFTOVER_RESULT"));
         assert!(store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty());
-        assert_eq!(f.model.requests.lock().unwrap().len(),2);
+        assert_eq!(f.model.requests.lock().unwrap().len(), 2);
         f.shutdown().await;
     }
 
@@ -2318,51 +3130,65 @@ mod tests {
             let mut payload = origin;
             payload["job_id"] = json!(id);
             payload["deferred_until_user"] = json!(true);
-            store.enqueue_job_notification(id,&sid,kind,&payload.to_string(),1).unwrap();
+            store.enqueue_job_notification(id, &sid, kind, &payload.to_string(), 1).unwrap();
         };
-        seed_origin(&f,&sid,"surviving-origin");
-        enqueue("already-kept","job.bridge",json!({"origin_run_id":"surviving-origin"}));
-        submit_deferred_results_turn(&f,&sid,"keep-delivery").await;
+        seed_origin(&f, &sid, "surviving-origin");
+        enqueue("already-kept", "job.bridge", json!({"origin_run_id":"surviving-origin"}));
+        submit_deferred_results_turn(&f, &sid, "keep-delivery").await;
         let kept_checkpoint = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
         let kept_seq: u64 = f.seq(&sid).parse().unwrap();
-        seed_origin(&f,&sid,"rewound-origin");
-        enqueue("bridge-valid","job.bridge",json!({"origin_run_id":"surviving-origin"}));
-        enqueue("bridge-invalid","job.bridge",json!({"origin_run_id":"rewound-origin"}));
-        enqueue("child-valid","job.subagent",json!({"dispatch_seq":1}));
-        enqueue("child-invalid","job.subagent",json!({"dispatch_seq":kept_seq+1}));
-        submit_deferred_results_turn(&f,&sid,"discard-delivery").await;
+        seed_origin(&f, &sid, "rewound-origin");
+        enqueue("bridge-valid", "job.bridge", json!({"origin_run_id":"surviving-origin"}));
+        enqueue("bridge-invalid", "job.bridge", json!({"origin_run_id":"rewound-origin"}));
+        enqueue("child-valid", "job.subagent", json!({"dispatch_seq":1}));
+        enqueue("child-invalid", "job.subagent", json!({"dispatch_seq":kept_seq+1}));
+        submit_deferred_results_turn(&f, &sid, "discard-delivery").await;
         let row = |id| store.get_job_notification(id).unwrap().unwrap();
-        for id in ["already-kept","bridge-valid","bridge-invalid","child-valid","child-invalid"] {
+        for id in ["already-kept", "bridge-valid", "bridge-invalid", "child-valid", "child-invalid"] {
             let receipt = row(id);
             assert!(receipt.delivered_at.is_some());
-            assert!(serde_json::from_str::<Value>(&receipt.payload).unwrap()["deferred_delivery_message_id"].is_string());
+            assert!(
+                serde_json::from_str::<Value>(&receipt.payload).unwrap()["deferred_delivery_message_id"].is_string()
+            );
         }
         f.service.session_context_mutate(&f.admin,"session.revert",w11_review_tests::command("rewind-deferred",json!({
             "session_id":sid,"target_checkpoint_id":kept_checkpoint,"expected_seq":f.seq(&sid),"mode":"context_only"
         }))).await.unwrap();
         assert!(row("already-kept").delivered_at.is_some());
-        for id in ["bridge-valid","child-valid"] {
+        for id in ["bridge-valid", "child-valid"] {
             let receipt = row(id);
-            assert!(receipt.delivered_at.is_none(),"{id}");
+            assert!(receipt.delivered_at.is_none(), "{id}");
             let payload = serde_json::from_str::<Value>(&receipt.payload).unwrap();
             assert!(payload["deferred_delivery_message_id"].is_null());
-            assert_eq!(payload["deferred_until_user"],true);
+            assert_eq!(payload["deferred_until_user"], true);
         }
-        for id in ["bridge-invalid","child-invalid"] {
+        for id in ["bridge-invalid", "child-invalid"] {
             let receipt = row(id);
-            assert!(receipt.delivered_at.is_some(),"{id}");
-            assert_eq!(serde_json::from_str::<Value>(&receipt.payload).unwrap()["withdrawn"],true);
+            assert!(receipt.delivered_at.is_some(), "{id}");
+            assert_eq!(serde_json::from_str::<Value>(&receipt.payload).unwrap()["withdrawn"], true);
         }
-        f.service.session_context_mutate(&f.admin,"session.revert",w11_review_tests::command("undo-deferred-rewind",json!({
-            "session_id":sid,"expected_seq":f.seq(&sid),"mode":"context_only","undo":true
-        }))).await.unwrap();
-        for id in ["bridge-valid","child-valid"] { assert!(row(id).delivered_at.is_some(),"{id}"); }
+        f.service
+            .session_context_mutate(
+                &f.admin,
+                "session.revert",
+                w11_review_tests::command(
+                    "undo-deferred-rewind",
+                    json!({
+                        "session_id":sid,"expected_seq":f.seq(&sid),"mode":"context_only","undo":true
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        for id in ["bridge-valid", "child-valid"] {
+            assert!(row(id).delivered_at.is_some(), "{id}");
+        }
         f.service.session_context_mutate(&f.admin,"session.revert",w11_review_tests::command("rewind-deferred-again",json!({
             "session_id":sid,"target_checkpoint_id":kept_checkpoint,"expected_seq":f.seq(&sid),"mode":"context_only"
         }))).await.unwrap();
-        submit_deferred_results_turn(&f,&sid,"redeliver-survivors").await;
+        submit_deferred_results_turn(&f, &sid, "redeliver-survivors").await;
         let notes = latest_deferred_notes(&f);
-        assert_eq!(notes.len(),2);
+        assert_eq!(notes.len(), 2);
         assert!(notes[0].contains("bridge-valid"));
         assert!(notes[1].contains("child-valid"));
         assert!(store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty());
@@ -2411,13 +3237,16 @@ mod tests {
         let sid = f.create();
         let handle = f.service.ensure_session(&sid).unwrap();
         let (jobs, mut rounds) = worker_state(&f.service, &sid);
-        f.service.store.write_with(|tx, _| {
-            tx.execute_batch(
-                "CREATE TRIGGER fail_job_receipt BEFORE UPDATE OF delivered_at ON job_notification
+        f.service
+            .store
+            .write_with(|tx, _| {
+                tx.execute_batch(
+                    "CREATE TRIGGER fail_job_receipt BEFORE UPDATE OF delivered_at ON job_notification
                  BEGIN SELECT RAISE(ABORT, 'test receipt write failed'); END;",
-            )?;
-            Ok(())
-        }).unwrap();
+                )?;
+                Ok(())
+            })
+            .unwrap();
         let release = Arc::new(tokio::sync::Notify::new());
         *f.model.pause_after_first.lock().unwrap() = Some(release.clone());
         f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::Usage {
@@ -2426,8 +3255,12 @@ mod tests {
         let job = jobs.register_job(JobKind::Exec, "metered job", CancelToken::default());
         jobs.finish_job(&job, JobState::Succeeded, Some(0), vec![], None);
         tokio::time::timeout(Duration::from_secs(5), async {
-            while f.model.requests.lock().unwrap().is_empty() { tokio::task::yield_now().await; }
-        }).await.unwrap();
+            while f.model.requests.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         let queued = handle.submit_turn_channel(TurnRequest::new("must not start before receipt")).await.unwrap();
         assert_eq!(handle.snapshot().await.unwrap().pending_turns, 1);
         // One usage item, followed by the gated terminal item.
@@ -2449,34 +3282,57 @@ mod tests {
         let sid = f.create();
         let handle = f.service.ensure_session(&sid).unwrap();
         let (jobs, _) = worker_state(&f.service, &sid);
-        f.service.store.write_with(|tx, _| {
-            tx.execute_batch("CREATE TRIGGER fail_job_receipt BEFORE UPDATE OF delivered_at ON job_notification
-                BEGIN SELECT RAISE(ABORT, 'test receipt write failed'); END;")?;
-            Ok(())
-        }).unwrap();
+        f.service
+            .store
+            .write_with(|tx, _| {
+                tx.execute_batch(
+                    "CREATE TRIGGER fail_job_receipt BEFORE UPDATE OF delivered_at ON job_notification
+                BEGIN SELECT RAISE(ABORT, 'test receipt write failed'); END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
         let release = Arc::new(tokio::sync::Notify::new());
         *f.model.pause_after_first.lock().unwrap() = Some(release.clone());
         script_reply(f);
         let job = jobs.register_job(JobKind::Exec, "lost receipt", CancelToken::default());
         jobs.finish_job(&job, JobState::Succeeded, Some(0), vec![], None);
         tokio::time::timeout(Duration::from_secs(5), async {
-            while f.model.requests.lock().unwrap().is_empty() { tokio::time::sleep(Duration::from_millis(10)).await; }
-        }).await.unwrap();
-        f.service.turn_send(&f.admin, plain_message("queued-before-exit", &sid, "queued before the exit")).await.unwrap();
+            while f.model.requests.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        f.service
+            .turn_send(&f.admin, plain_message("queued-before-exit", &sid, "queued before the exit"))
+            .await
+            .unwrap();
         release.notify_one();
         tokio::time::timeout(Duration::from_secs(10), async {
             while handle.snapshot().await.is_ok() || f.service.pending_submissions.lock().unwrap().contains_key(&sid) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }).await.expect("the failed commit must end the actor");
-        f.service.store.write_with(|tx, _| { tx.execute_batch("DROP TRIGGER fail_job_receipt")?; Ok(()) }).unwrap();
+        })
+        .await
+        .expect("the failed commit must end the actor");
+        f.service
+            .store
+            .write_with(|tx, _| {
+                tx.execute_batch("DROP TRIGGER fail_job_receipt")?;
+                Ok(())
+            })
+            .unwrap();
         assert!(f.events(&sid, "run.finished").is_empty());
         let run = f.events(&sid, "run.started")[0]["run_id"].as_str().unwrap().to_owned();
         (sid, run)
     }
 
     fn plain_message(id: &str, sid: &str, text: &str) -> Value {
-        w11_review_tests::command(id, json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":text}]}))
+        w11_review_tests::command(
+            id,
+            json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":text}]}),
+        )
     }
 
     /// 以前执行体退出后，这个会话的每次发送都报内部错误，只能重启服务。
@@ -2485,23 +3341,40 @@ mod tests {
     async fn sending_to_a_session_whose_actor_exited_rebuilds_it_and_loses_nothing() {
         let f = Fixture::new();
         let (sid, lost) = session_whose_actor_exited(&f).await;
-        for _ in 0..4 { script_reply(&f); }
+        for _ in 0..4 {
+            script_reply(&f);
+        }
         f.service.turn_send(&f.admin, plain_message("after-exit", &sid, "sent after the exit")).await.unwrap();
-        let texts = |request: &PreparedRequest| request.messages.iter().flat_map(|m| m.blocks.iter())
-            .filter_map(|b| match b { Block::Text { text } => Some(text.clone()), _ => None }).collect::<Vec<_>>().join("\n");
+        let texts = |request: &PreparedRequest| {
+            request
+                .messages
+                .iter()
+                .flat_map(|m| m.blocks.iter())
+                .filter_map(|b| match b {
+                    Block::Text { text } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let seen = f.model.requests.lock().unwrap().last().map(&texts).unwrap_or_default();
                 let delivered = f.service.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty();
-                if delivered && seen.contains("queued before the exit") && seen.contains("sent after the exit") { break; }
+                if delivered && seen.contains("queued before the exit") && seen.contains("sent after the exit") {
+                    break;
+                }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        }).await.expect("the queued message, the new message and the lost notice must all be handled");
+        })
+        .await
+        .expect("the queued message, the new message and the lost notice must all be handled");
         let last = f.model.requests.lock().unwrap().last().map(&texts).unwrap();
         for text in ["queued before the exit", "sent after the exit"] {
             assert_eq!(last.matches(text).count(), 1, "{text} must reach the model once");
         }
-        let ended: Vec<_> = f.events(&sid, "run.finished").into_iter().filter(|e| e["run_id"] == lost.as_str()).collect();
+        let ended: Vec<_> =
+            f.events(&sid, "run.finished").into_iter().filter(|e| e["run_id"] == lost.as_str()).collect();
         assert_eq!(ended.len(), 1);
         assert_eq!((&ended[0]["status"], &ended[0]["reason"]), (&json!("cancelled"), &json!("会话意外中断，可重试")));
         f.shutdown().await;
@@ -2511,7 +3384,10 @@ mod tests {
     async fn stop_ends_the_run_left_open_by_an_exited_actor() {
         let f = Fixture::new();
         let (sid, lost) = session_whose_actor_exited(&f).await;
-        f.service.turn_interrupt(&f.admin, w11_review_tests::command("stop-exited", json!({"session_id":sid,"run_id":lost}))).await.unwrap();
+        f.service
+            .turn_interrupt(&f.admin, w11_review_tests::command("stop-exited", json!({"session_id":sid,"run_id":lost})))
+            .await
+            .unwrap();
         let ended = f.events(&sid, "run.finished");
         assert_eq!((ended.len(), &ended[0]["run_id"], &ended[0]["status"]), (1, &json!(lost), &json!("cancelled")));
         // 热部署排空前也要先重建，否则已退出的执行体会让每次切换都失败。
@@ -2529,17 +3405,29 @@ mod tests {
         let handle = f.service.ensure_session(&sid).unwrap();
         let (jobs, mut rounds) = worker_state(&f.service, &sid);
         seed_origin(&f, &sid, "cancel-wake-origin");
-        let job = jobs.register_bridge_job(JobKind::Exec, "cancel wake".into(), CancelToken::new(), "cancel-wake-origin");
+        let job =
+            jobs.register_bridge_job(JobKind::Exec, "cancel wake".into(), CancelToken::new(), "cancel-wake-origin");
         assert!(jobs.promote(&job).unwrap());
         *f.model.pause_after_first.lock().unwrap() = Some(Arc::new(tokio::sync::Notify::new()));
         script_reply(&f);
         jobs.finish_job(&job, JobState::Succeeded, Some(0), vec![], None);
         tokio::time::timeout(Duration::from_secs(5), async {
-            while f.model.requests.lock().unwrap().is_empty() { tokio::task::yield_now().await; }
-        }).await.unwrap();
+            while f.model.requests.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         assert!(handle.cancel_active_turn().await.unwrap());
         wait_round(&mut rounds, 1).await;
-        assert!(f.service.store.get_job_notification(&format!("notif-job-{job}")).unwrap().unwrap().delivered_at.is_some());
+        assert!(f
+            .service
+            .store
+            .get_job_notification(&format!("notif-job-{job}"))
+            .unwrap()
+            .unwrap()
+            .delivered_at
+            .is_some());
         let terminal_status = f.service.store.read_with(|db| {
             Ok(db.query_row("SELECT json_extract(e.payload_json,'$.status') FROM job j
                 JOIN checkpoint c ON c.id=json_extract(j.result_json,'$.checkpoint_id')
@@ -2563,18 +3451,37 @@ mod tests {
         let cancel = CancelToken::new();
         let job = jobs.register_bridge_job(JobKind::Exec, "long build".into(), cancel.clone(), "stopped-job-origin");
         assert!(jobs.promote(&job).unwrap());
-        let reply = f.service.job_cancel(&f.admin, w11_review_tests::command("stop-live-job", json!({"job_id":job,"session_id":sid}))).unwrap();
+        let reply = f
+            .service
+            .job_cancel(&f.admin, w11_review_tests::command("stop-live-job", json!({"job_id":job,"session_id":sid})))
+            .unwrap();
         assert_eq!(reply["cancelled"], true);
         assert!(cancel.is_cancelled());
-        jobs.finish_job_with_result(&job, JobState::Cancelled, None, vec![], None, Some("partial build output".into()), 0);
+        jobs.finish_job_with_result(
+            &job,
+            JobState::Cancelled,
+            None,
+            vec![],
+            None,
+            Some("partial build output".into()),
+            0,
+        );
         let id = job.to_string();
-        let (state, result): (String, Option<String>) = f.service.store.read_with(move |c| {
-            Ok(c.query_row("SELECT state,result_json FROM job WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?)
-        }).unwrap();
+        let (state, result): (String, Option<String>) = f
+            .service
+            .store
+            .read_with(move |c| {
+                Ok(c.query_row("SELECT state,result_json FROM job WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?)
+            })
+            .unwrap();
         assert_eq!(state, "cancelled");
         assert!(result.unwrap_or_default().contains("partial build output"));
         assert!(f.service.store.get_job_notification(&format!("notif-job-{job}")).unwrap().is_some());
-        let ended: Vec<_> = f.events(&sid, "job.changed").into_iter().filter(|e| e["job_id"] == job.as_str() && e["state"] == "cancelled").collect();
+        let ended: Vec<_> = f
+            .events(&sid, "job.changed")
+            .into_iter()
+            .filter(|e| e["job_id"] == job.as_str() && e["state"] == "cancelled")
+            .collect();
         assert_eq!(ended.len(), 1);
         assert_eq!(ended[0]["output_summary"], "partial build output");
         f.shutdown().await;
@@ -2592,8 +3499,12 @@ mod tests {
         script_reply(&f);
         let stopped = handle.submit_turn_channel(TurnRequest::new("stopped work")).await.unwrap();
         tokio::time::timeout(Duration::from_secs(8), async {
-            while f.events(&sid, "run.started").is_empty() { tokio::time::sleep(Duration::from_millis(10)).await; }
-        }).await.unwrap();
+            while f.events(&sid, "run.started").is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
         let run = f.events(&sid, "run.started")[0]["run_id"].as_str().unwrap().to_owned();
         let enqueue = |i: u32| {
             let id = format!("old-receipt-{i}");
@@ -2601,24 +3512,40 @@ mod tests {
             let payload = json!({"job_id":id,"job_kind":kind,"status":"succeeded","origin_run_id":run,"summary":format!("OLD_RESULT_{i}")});
             assert!(store.enqueue_job_notification(&id, &sid, kind, &payload.to_string(), auth::now_ms()).unwrap());
         };
-        for i in 0..11 { enqueue(i); }
+        for i in 0..11 {
+            enqueue(i);
+        }
         // One notice was already admitted behind the old run before Stop acquired the gate.
         let row = store.get_job_notification("old-receipt-0").unwrap().unwrap();
         let queued = accept_notification(store, &f.service.dispatcher, &row).unwrap().unwrap();
         let receipt_reply = handle.submit_turn_channel(queued).await.unwrap();
-        f.service.turn_interrupt(&f.admin, w11_review_tests::command("explicit-stop", json!({
-            "session_id":sid,"run_id":run,"reason":"user_stop"
-        }))).await.unwrap();
+        f.service
+            .turn_interrupt(
+                &f.admin,
+                w11_review_tests::command(
+                    "explicit-stop",
+                    json!({
+                        "session_id":sid,"run_id":run,"reason":"user_stop"
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
         assert_eq!(stopped.await.unwrap().unwrap().status, RunStatus::Cancelled);
         assert!(matches!(receipt_reply.await.unwrap(), Err(RuntimeError::JobWakeDeferred)));
-        for i in 11..15 { enqueue(i); }
+        for i in 11..15 {
+            enqueue(i);
+        }
         let prior = *rounds.borrow_and_update();
         jobs.wake_notifications();
         wait_round(&mut rounds, prior + 1).await;
         assert_eq!(f.events(&sid, "run.started").len(), 1);
         assert_eq!(store.list_undelivered_job_notifications(Some(&sid)).unwrap().len(), 15);
-        assert!(store.list_undelivered_job_notifications(Some(&sid)).unwrap().iter().all(|row|
-            serde_json::from_str::<Value>(&row.payload).unwrap()["deferred_until_user"] == true));
+        assert!(store
+            .list_undelivered_job_notifications(Some(&sid))
+            .unwrap()
+            .iter()
+            .all(|row| serde_json::from_str::<Value>(&row.payload).unwrap()["deferred_until_user"] == true));
 
         let before_user = f.model.requests.lock().unwrap().len();
         submit_deferred_results_turn(&f, &sid, "resume-after-stop").await;
@@ -2626,7 +3553,11 @@ mod tests {
         assert_eq!(f.model.requests.lock().unwrap().len(), before_user + 1);
         // A callback from the stopped generation is still parked even after a successful user turn.
         enqueue(15);
-        assert_eq!(serde_json::from_str::<Value>(&store.get_job_notification("old-receipt-15").unwrap().unwrap().payload).unwrap()["deferred_until_user"], true);
+        assert_eq!(
+            serde_json::from_str::<Value>(&store.get_job_notification("old-receipt-15").unwrap().unwrap().payload)
+                .unwrap()["deferred_until_user"],
+            true
+        );
         f.shutdown().await;
     }
 
@@ -2649,7 +3580,9 @@ mod tests {
             while f.events(&sid, "input.enqueued").is_empty() || handle.snapshot().await.unwrap().pending_turns != 1 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }).await.expect("the notice was not queued while the turn was running");
+        })
+        .await
+        .expect("the notice was not queued while the turn was running");
         assert_eq!(handle.snapshot().await.unwrap().state, SessionActorState::Running);
         assert_eq!(f.model.requests.lock().unwrap().len(), 1);
         assert_eq!(*rounds.borrow(), 0);
@@ -2720,10 +3653,18 @@ mod tests {
         let sid = f.create();
         for n in 0..10i64 {
             let payload = json!({"version":1,"job_id":format!("daemon-{n}"),"job_kind":"daemon","status":"succeeded","summary":format!("BACKLOG_{n}_DONE")});
-            assert!(f.service.store.enqueue_job_notification(&format!("notif-daemon-{n}"), &sid, "daemon", &payload.to_string(), 1 + n).unwrap());
+            assert!(f
+                .service
+                .store
+                .enqueue_job_notification(&format!("notif-daemon-{n}"), &sid, "daemon", &payload.to_string(), 1 + n)
+                .unwrap());
         }
         let payload = json!({"version":1,"job_id":"job-1","job_kind":"exec","status":"succeeded","summary":"COMMAND_DONE","applied_file_changes":1});
-        assert!(f.service.store.enqueue_job_notification("notif-job-job-1", &sid, "job.bridge", &payload.to_string(), 20).unwrap());
+        assert!(f
+            .service
+            .store
+            .enqueue_job_notification("notif-job-job-1", &sid, "job.bridge", &payload.to_string(), 20)
+            .unwrap());
         script_reply(&f);
         // 重启后恢复积压的通知。 / A restart resumes the pending notices.
         let restarted = f.restart();
@@ -2740,7 +3681,9 @@ mod tests {
         let requests = f.model.requests.lock().unwrap();
         assert_eq!(requests.len(), 1, "one model turn for the whole backlog");
         let sent = serde_json::to_string(&requests[0].messages).unwrap();
-        for mark in ["BACKLOG_0_DONE", "BACKLOG_9_DONE", "COMMAND_DONE"] { assert!(sent.contains(mark), "{mark}"); }
+        for mark in ["BACKLOG_0_DONE", "BACKLOG_9_DONE", "COMMAND_DONE"] {
+            assert!(sent.contains(mark), "{mark}");
+        }
         drop(requests);
         for id in (0..10).map(|n| format!("notif-daemon-{n}")).chain(["notif-job-job-1".to_owned()]) {
             assert!(f.service.store.get_job_notification(&id).unwrap().unwrap().delivered_at.is_some(), "{id}");
@@ -2755,10 +3698,18 @@ mod tests {
         let f = Fixture::new();
         let sid = f.create();
         let read = json!({"version":1,"job_id":"job-read","job_kind":"exec","status":"succeeded","summary":"READ_ALREADY","result_read":true,"applied_file_changes":0});
-        assert!(f.service.store.enqueue_job_notification("notif-job-job-read", &sid, "job.bridge", &read.to_string(), 1).unwrap());
+        assert!(f
+            .service
+            .store
+            .enqueue_job_notification("notif-job-job-read", &sid, "job.bridge", &read.to_string(), 1)
+            .unwrap());
         // 有文件改动的仍然送达：那个回合给改动做检查点。 / One with file changes is still delivered: its turn checkpoints them.
         let changed = json!({"version":1,"job_id":"job-changed","job_kind":"exec","status":"succeeded","summary":"CHANGED_FILES","result_read":true,"applied_file_changes":1});
-        assert!(f.service.store.enqueue_job_notification("notif-job-job-changed", &sid, "job.bridge", &changed.to_string(), 2).unwrap());
+        assert!(f
+            .service
+            .store
+            .enqueue_job_notification("notif-job-job-changed", &sid, "job.bridge", &changed.to_string(), 2)
+            .unwrap());
         script_reply(&f);
         // 重启后恢复积压的通知。 / A restart resumes the pending notices.
         let restarted = f.restart();
@@ -2787,20 +3738,39 @@ mod tests {
         let sid = f.create();
         f.service.ensure_session(&sid).unwrap();
         let gateway = Arc::clone(&f.service.sessions.lock().unwrap()[sid.as_str()].session_tool_runner.gateway);
-        let notices = || f.service.store.read_with(|c| Ok(c.query_row(
+        let notices = || {
+            f.service
+                .store
+                .read_with(|c| {
+                    Ok(c.query_row(
             "SELECT COUNT(*),COUNT(delivered_at) FROM job_notification WHERE session_id=?1 AND kind='daemon'", [&sid],
-            |r| Ok((r.get::<_,i64>(0)?, r.get::<_,i64>(1)?)))?)).unwrap();
-        gateway.lock().unwrap().daemon_start("keeper", "ping -n 60 127.0.0.1", harness_tools::DaemonStartOptions::default()).unwrap();
+            |r| Ok((r.get::<_,i64>(0)?, r.get::<_,i64>(1)?)))?)
+                })
+                .unwrap()
+        };
+        gateway
+            .lock()
+            .unwrap()
+            .daemon_start("keeper", "ping -n 60 127.0.0.1", harness_tools::DaemonStartOptions::default())
+            .unwrap();
         let stopped = gateway.lock().unwrap().daemon_stop("keeper").unwrap();
         assert!(stopped.pid.is_none());
         assert_eq!(notices().0, 0, "the stop result already told the model");
         assert!(!f.events(&sid, "daemon.changed").is_empty(), "the UI still learns the daemon stopped");
 
         script_reply(&f);
-        gateway.lock().unwrap().daemon_start("oneshot", "echo done", harness_tools::DaemonStartOptions::default()).unwrap();
+        gateway
+            .lock()
+            .unwrap()
+            .daemon_start("oneshot", "echo done", harness_tools::DaemonStartOptions::default())
+            .unwrap();
         tokio::time::timeout(Duration::from_secs(20), async {
-            while notices() != (1, 1) { tokio::time::sleep(Duration::from_millis(50)).await; }
-        }).await.expect("a daemon that exits by itself is still reported");
+            while notices() != (1, 1) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("a daemon that exits by itself is still reported");
         f.shutdown().await;
     }
 }

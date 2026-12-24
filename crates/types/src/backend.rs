@@ -212,9 +212,11 @@ pub struct TokenUsage {
 impl TokenUsage {
     /// Input including cache reads and known cache writes, excluding output.
     pub fn total_input_tokens(&self) -> u64 {
-        self.input_tokens
-            .saturating_add(self.cache_read_tokens)
-            .saturating_add(if self.cache_write_known { self.cache_write_tokens } else { 0 })
+        self.input_tokens.saturating_add(self.cache_read_tokens).saturating_add(if self.cache_write_known {
+            self.cache_write_tokens
+        } else {
+            0
+        })
     }
 }
 
@@ -245,10 +247,10 @@ pub struct StableDeveloperPrefix {
 
 impl StableDeveloperPrefix {
     pub fn capture(standing_layers: &[String]) -> Option<Self> {
-        standing_layers.iter().any(|layer| !layer.is_empty()).then(|| Self {
-            layer_count: standing_layers.len(),
-            revision: Self::revision(standing_layers),
-        })
+        standing_layers
+            .iter()
+            .any(|layer| !layer.is_empty())
+            .then(|| Self { layer_count: standing_layers.len(), revision: Self::revision(standing_layers) })
     }
 
     pub fn split_verified<'a>(&self, layers: &'a [String]) -> Option<(&'a [String], &'a [String])> {
@@ -342,9 +344,9 @@ pub fn decode_tool_arguments(raw: &str) -> Value {
     if raw.trim().is_empty() {
         return serde_json::json!({});
     }
-    serde_json::from_str(raw).unwrap_or_else(|err| {
-        serde_json::json!({ INVALID_TOOL_ARGUMENTS: format!("{err} ({} bytes received)", raw.len()) })
-    })
+    serde_json::from_str(raw).unwrap_or_else(
+        |err| serde_json::json!({ INVALID_TOOL_ARGUMENTS: format!("{err} ({} bytes received)", raw.len()) }),
+    )
 }
 
 /// The error text for a call whose arguments could not be decoded. It never varies, so the

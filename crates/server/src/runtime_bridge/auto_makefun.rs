@@ -34,12 +34,24 @@ impl Default for Settings {
     }
 }
 impl Settings {
-    pub(super) fn limit(&self) -> u8 { self.limit }
-    pub(super) fn root(&self) -> Option<&str> { self.root.as_deref() }
-    pub(super) fn main_model(&self) -> Option<&str> { self.main_model.as_deref() }
-    pub(super) fn main_effort(&self) -> Option<ThinkingLevel> { self.main_effort }
-    pub(super) fn subagent_model(&self) -> Option<&str> { self.subagent_model.as_deref() }
-    pub(super) fn subagent_effort(&self) -> Option<ThinkingLevel> { self.subagent_effort }
+    pub(super) fn limit(&self) -> u8 {
+        self.limit
+    }
+    pub(super) fn root(&self) -> Option<&str> {
+        self.root.as_deref()
+    }
+    pub(super) fn main_model(&self) -> Option<&str> {
+        self.main_model.as_deref()
+    }
+    pub(super) fn main_effort(&self) -> Option<ThinkingLevel> {
+        self.main_effort
+    }
+    pub(super) fn subagent_model(&self) -> Option<&str> {
+        self.subagent_model.as_deref()
+    }
+    pub(super) fn subagent_effort(&self) -> Option<ThinkingLevel> {
+        self.subagent_effort
+    }
     pub(super) fn from_automation(a: &automation::WorkflowAutomation) -> Self {
         Self {
             enabled: a.enabled,
@@ -53,17 +65,10 @@ impl Settings {
     }
     pub fn parse(value: &Value) -> Result<Self> {
         let mut cfg: Self = serde_json::from_value(value.clone()).map_err(|_| Error::invalid())?;
-        cfg.root = cfg
-            .root
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        cfg.root = cfg.root.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
         if let Some(raw) = &cfg.root {
             let path = Path::new(raw);
-            if !path.is_absolute()
-                || raw.contains('\0')
-                || path.components().any(|c| matches!(c, Component::ParentDir))
+            if !path.is_absolute() || raw.contains('\0') || path.components().any(|c| matches!(c, Component::ParentDir))
             {
                 return Err(Error::rpc(-32602, "WORKSPACE_PATH_INVALID"));
             }
@@ -78,10 +83,8 @@ impl Settings {
         if let Some(path) = &self.root {
             return Ok(PathBuf::from(path));
         }
-        let home =
-            crate::harness_home().map_err(|_| Error::rpc(-32603, "HARNESS_HOME_UNAVAILABLE"))?;
-        std::path::absolute(home.join("makefun"))
-            .map_err(|_| Error::rpc(-32603, "MAKEFUN_WORKSPACE"))
+        let home = crate::harness_home().map_err(|_| Error::rpc(-32603, "HARNESS_HOME_UNAVAILABLE"))?;
+        std::path::absolute(home.join("makefun")).map_err(|_| Error::rpc(-32603, "MAKEFUN_WORKSPACE"))
     }
 }
 
@@ -89,15 +92,11 @@ pub(super) fn settings(store: &Store) -> Result<Settings> {
     let raw: Option<String> = store.read_with(|db| Ok(db.query_row(
         "SELECT (SELECT json_extract(body_json,'$.auto_makefun') FROM config_entry WHERE scope='machine' AND owner_id='default')",
         [], |r| r.get(0))?))?;
-    Ok(raw
-        .map(|v| serde_json::from_str(&v))
-        .transpose()?
-        .unwrap_or_default())
+    Ok(raw.map(|v| serde_json::from_str(&v)).transpose()?.unwrap_or_default())
 }
 
 pub(super) fn has_completion_marker(text: &str) -> bool {
-    text.lines()
-        .any(|line| matches!(line.trim(), "[auto-makefun:none]" | "[auto-makefun:done]"))
+    text.lines().any(|line| matches!(line.trim(), "[auto-makefun:none]" | "[auto-makefun:done]"))
 }
 
 fn marker(text: &str) -> bool {
@@ -115,11 +114,7 @@ pub(super) fn next_hour_ms(store: &Store, now: i64) -> Result<i64> {
 
 fn next_hour(store: &Store, now: i64) -> Result<i64> {
     let local: i64 = store.read_with(move |db| {
-        Ok(db.query_row(
-            "SELECT unixepoch(?1,'unixepoch','localtime')",
-            [now / 1000],
-            |r| r.get(0),
-        )?)
+        Ok(db.query_row("SELECT unixepoch(?1,'unixepoch','localtime')", [now / 1000], |r| r.get(0))?)
     })?;
     Ok(now + HOUR - (local * 1000 + now % 1000).rem_euclid(HOUR))
 }
@@ -173,10 +168,7 @@ impl RuntimeService {
         eprintln!("make.fun: {reason}");
         let raw = json!(reason).to_string();
         if let Err(err) = self.store.write_with(move |tx, _| {
-            tx.execute(
-                "INSERT OR REPLACE INTO meta(key,value_json) VALUES('makefun:last_failure',?1)",
-                [raw],
-            )?;
+            tx.execute("INSERT OR REPLACE INTO meta(key,value_json) VALUES('makefun:last_failure',?1)", [raw])?;
             Ok(())
         }) {
             eprintln!("make.fun status: {err}");
@@ -197,13 +189,28 @@ impl RuntimeService {
     // Attribute internal commands to the managing device that configured automation.
     // Never turn a settings change into a root grant or store a device token.
     pub(super) fn makefun_device(&self) -> Result<Device> {
-        let (mut device, scopes) = self.store.read_with(|db| Ok(db.query_row(
-            "SELECT d.id,d.label,d.auth_revision,d.created_at_ms,d.expires_at_ms,d.revoked_at_ms,d.scopes_json
+        let (mut device, scopes) = self.store.read_with(|db| {
+            Ok(db.query_row(
+                "SELECT d.id,d.label,d.auth_revision,d.created_at_ms,d.expires_at_ms,d.revoked_at_ms,d.scopes_json
              FROM config_entry c JOIN device d ON d.id=json_extract(c.body_json,'$.makefun_owner')
-             WHERE c.scope='machine' AND c.owner_id='default'", [], |r| Ok((Device {
-                id:r.get(0)?,label:r.get(1)?,auth_revision:r.get(2)?,created_at_ms:r.get(3)?,
-                expires_at_ms:r.get(4)?,revoked_at_ms:r.get(5)?,scopes:vec![]
-             },r.get::<_,String>(6)?)))?))?;
+             WHERE c.scope='machine' AND c.owner_id='default'",
+                [],
+                |r| {
+                    Ok((
+                        Device {
+                            id: r.get(0)?,
+                            label: r.get(1)?,
+                            auth_revision: r.get(2)?,
+                            created_at_ms: r.get(3)?,
+                            expires_at_ms: r.get(4)?,
+                            revoked_at_ms: r.get(5)?,
+                            scopes: vec![],
+                        },
+                        r.get::<_, String>(6)?,
+                    ))
+                },
+            )?)
+        })?;
         device.scopes = serde_json::from_str(&scopes)?;
         auth::Auth::new(self.store.clone()).current(&device, auth::now_ms())?;
         device.require(harness_types::DeviceScope::Manage)?;
@@ -259,11 +266,9 @@ impl RuntimeService {
         let registry = &self.registry;
         let table = registry.capability_table();
         let ready = |id: &str| {
-            registry.catalog_available(id).unwrap_or_else(|| {
-                registry
-                    .get_provider(id)
-                    .is_some_and(|p| p.has_key && p.provider.is_some())
-            })
+            registry
+                .catalog_available(id)
+                .unwrap_or_else(|| registry.get_provider(id).is_some_and(|p| p.has_key && p.provider.is_some()))
         };
         // Match ordinary creation: last tier, or the UI's ready Med / first ready tier.
         // Deliberately discard the saved effort and both automatic selection flags.
@@ -275,9 +280,7 @@ impl RuntimeService {
                     .iter()
                     .filter(|b| {
                         ready(b.primary.provider_id.as_str())
-                            || b.fallback
-                                .as_ref()
-                                .is_some_and(|t| ready(t.provider_id.as_str()))
+                            || b.fallback.as_ref().is_some_and(|t| ready(t.provider_id.as_str()))
                     })
                     .min_by_key(|b| b.tier != Tier::Med)
                     .map(|b| b.tier)
@@ -287,16 +290,13 @@ impl RuntimeService {
                         requested: Option<ThinkingLevel>,
                         preferred: Option<ThinkingLevel>|
          -> std::result::Result<TierBindingTarget, String> {
-            let (provider, name) = model
-                .split_once('/')
-                .ok_or_else(|| format!("模型格式应为 provider/model：{model}"))?;
+            let (provider, name) =
+                model.split_once('/').ok_or_else(|| format!("模型格式应为 provider/model：{model}"))?;
             let entry = registry
                 .get_provider(provider)
                 .filter(|_| ready(provider))
                 .ok_or_else(|| format!("供应商 {provider} 未配置或不可用"))?;
-            let cap = table
-                .resolve(provider, &entry.kind, name)
-                .ok_or_else(|| format!("未找到模型能力：{model}"))?;
+            let cap = table.resolve(provider, &entry.kind, name).ok_or_else(|| format!("未找到模型能力：{model}"))?;
             let item = router
                 .enabled_pool
                 .iter()
@@ -307,9 +307,8 @@ impl RuntimeService {
                 *effort != ThinkingLevel::Persistent
                     && (levels.contains(effort)
                         || (*effort == ThinkingLevel::Max
-                            && harness_providers::capabilities::advertised_upper_effort(
-                                levels, *effort,
-                            ) == Some(ThinkingLevel::XHigh)))
+                            && harness_providers::capabilities::advertised_upper_effort(levels, *effort)
+                                == Some(ThinkingLevel::XHigh)))
             };
             let effort = requested
                 .or_else(|| preferred.filter(supports))
@@ -317,10 +316,7 @@ impl RuntimeService {
                 .or_else(|| levels.iter().copied().find(supports))
                 .ok_or_else(|| format!("{model} 没有可用的普通档位"))?;
             if !supports(&effort) {
-                return Err(format!(
-                    "{model} 不支持普通模式档位 {}",
-                    thinking_to_str(effort)
-                ));
+                return Err(format!("{model} 不支持普通模式档位 {}", thinking_to_str(effort)));
             }
             Ok(TierBindingTarget {
                 provider_id: item.provider_id.clone(),
@@ -351,11 +347,7 @@ impl RuntimeService {
             .map_err(|e| format!("主会话：{e}"))?;
             let child = match (config.subagent_model.as_deref(), config.subagent_effort) {
                 (None, None) => Ok(main.clone()),
-                (None, effort) => validate(
-                    &format!("{}/{}", main.provider_id, main.model_id),
-                    effort,
-                    None,
-                ),
+                (None, effort) => validate(&format!("{}/{}", main.provider_id, main.model_id), effort, None),
                 (Some(model), effort) => validate(model, effort, None),
             }
             .map_err(|e| format!("子代理：{e}"))?;
@@ -390,11 +382,7 @@ impl RuntimeService {
         };
         let id = auth::random_secret()?;
         let stamp: String = self.store.read_with(|db| {
-            Ok(db.query_row(
-                "SELECT strftime('%Y%m%d-%H%M%f','now','localtime')",
-                [],
-                |r| r.get(0),
-            )?)
+            Ok(db.query_row("SELECT strftime('%Y%m%d-%H%M%f','now','localtime')", [], |r| r.get(0))?)
         })?;
         let workspace = root.join(format!("{stamp}-{}", &id[..8]));
         std::fs::create_dir(&workspace).map_err(|_| Error::rpc(-32603, "MAKEFUN_WORKSPACE"))?;
@@ -445,8 +433,7 @@ impl RuntimeService {
 
     pub(crate) async fn run_makefun(&self, mut stop: tokio::sync::watch::Receiver<bool>) {
         let state = &self.registry.makefun;
-        let mut target =
-            next_hour(&self.store, auth::now_ms()).unwrap_or_else(|_| auth::now_ms() + 30_000);
+        let mut target = next_hour(&self.store, auth::now_ms()).unwrap_or_else(|_| auth::now_ms() + 30_000);
         match self.recover_archives() {
             Ok(rows) => state.archives.lock().unwrap().extend(rows),
             Err(e) => eprintln!("make.fun archive recovery: {e}"),
@@ -514,10 +501,7 @@ mod tests {
         f.service
             .create_with_origin(
                 &f.admin,
-                cmd(
-                    id,
-                    json!({"workspace_id":"isolated", "policy_id":"auto_approve"}),
-                ),
+                cmd(id, json!({"workspace_id":"isolated", "policy_id":"auto_approve"})),
                 Some(&Settings::default()),
             )
             .unwrap()["session_id"]
@@ -537,12 +521,7 @@ mod tests {
             let cfg = Settings::parse(&raw).unwrap();
             assert_eq!(cfg.root, None);
             assert_eq!(
-                (
-                    cfg.main_model.as_ref(),
-                    cfg.main_effort,
-                    cfg.subagent_model.as_ref(),
-                    cfg.subagent_effort
-                ),
+                (cfg.main_model.as_ref(), cfg.main_effort, cfg.subagent_model.as_ref(), cfg.subagent_effort),
                 (None, None, None, None)
             );
             assert_eq!(cfg.effective_root().unwrap(), expected);
@@ -553,7 +532,8 @@ mod tests {
     #[harness_fixture_test::test]
     async fn ordinary_default_uses_last_tier_but_never_persistent_or_ultra() {
         let f = Fixture::new();
-        let previous = json!({"baseline_tier":"high","baseline_effort":"persistent","tier_auto":true,"effort_auto":true});
+        let previous =
+            json!({"baseline_tier":"high","baseline_effort":"persistent","tier_auto":true,"effort_auto":true});
         let raw = previous.to_string();
         f.service.store.write_with(move |tx,_| {
             tx.execute("INSERT OR REPLACE INTO meta(key,value_json) VALUES('auto_selection:last',?1)",[raw])?;
@@ -571,9 +551,7 @@ mod tests {
             json!({"baseline_tier":"high","baseline_effort":"low","tier_auto":false,"effort_auto":false})
         );
         assert_eq!(json!(auto_selection::last(&f.service.store)), previous);
-        let runner = f.service.sessions.lock().unwrap()[&sid]
-            .session_tool_runner
-            .clone();
+        let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
         let target = &runner.child_override.as_ref().unwrap().target;
         assert_eq!(target.model_id, "two");
         assert_eq!(target.default_thinking, ThinkingLevel::Low);
@@ -582,10 +560,16 @@ mod tests {
     #[harness_fixture_test::test]
     async fn first_launch_uses_first_ready_tier_when_med_is_unavailable() {
         let f = Fixture::new();
-        f.service.store.write_with(|tx,_| {
-            tx.execute("UPDATE tier_binding SET primary_provider_id='unconfigured' WHERE tier='med' AND scope='machine'",[])?;
-            Ok(())
-        }).unwrap();
+        f.service
+            .store
+            .write_with(|tx, _| {
+                tx.execute(
+                    "UPDATE tier_binding SET primary_provider_id='unconfigured' WHERE tier='med' AND scope='machine'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
         let sid = create(&f, "fallback");
         assert_eq!(f.events(&sid, "session.created")[0]["baseline_tier"], "low");
     }
@@ -607,36 +591,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         register_claude_models(&f);
         for (id, patch, expected) in [
-            (
-                "haiku",
-                json!({"main_model":"anthropic/claude-haiku-5-5","main_effort":"xhigh"}),
-                "xhigh",
-            ),
-            (
-                "persistent",
-                json!({"main_effort":"persistent"}),
-                "persistent",
-            ),
-            (
-                "missing",
-                json!({"main_model":"test/not-in-pool"}),
-                "test/not-in-pool",
-            ),
-            (
-                "child",
-                json!({"subagent_model":"test/two","subagent_effort":"persistent"}),
-                "子代理",
-            ),
+            ("haiku", json!({"main_model":"anthropic/claude-haiku-5-5","main_effort":"xhigh"}), "xhigh"),
+            ("persistent", json!({"main_effort":"persistent"}), "persistent"),
+            ("missing", json!({"main_model":"test/not-in-pool"}), "test/not-in-pool"),
+            ("child", json!({"subagent_model":"test/two","subagent_effort":"persistent"}), "子代理"),
         ] {
             let mut cfg = json!({"enabled":true,"limit":2,"root":dir.path()});
-            cfg.as_object_mut()
-                .unwrap()
-                .extend(patch.as_object().unwrap().clone());
+            cfg.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
             f.service
-                .features_set(
-                    &f.admin,
-                    cmd(id, json!({"scope":"machine","auto_makefun":cfg})),
-                )
+                .features_set(&f.admin, cmd(id, json!({"scope":"machine","auto_makefun":cfg})))
                 .await
                 .map(|_| ())
                 .expect_err("invalid settings must not be saved");
@@ -646,19 +609,10 @@ mod tests {
             f.service.store.write_with(move |tx,_| {
                 tx.execute("INSERT OR REPLACE INTO config_entry(scope,owner_id,revision,body_json) VALUES('machine','default',1,?1)",[raw])?; Ok(())
             }).unwrap();
-            assert_eq!(
-                f.service.launch_makefun().await.unwrap_err().message,
-                "MAKEFUN_UNSUPPORTED_ROUTE"
-            );
+            assert_eq!(f.service.launch_makefun().await.unwrap_err().message, "MAKEFUN_UNSUPPORTED_ROUTE");
             let status = f.restart().features_get(json!({})).unwrap();
-            assert!(status["auto_makefun"]["last_skip"]
-                .as_str()
-                .unwrap()
-                .contains(expected));
-            assert_eq!(
-                f.service.session_list(json!({})).unwrap()["items"],
-                json!([])
-            );
+            assert!(status["auto_makefun"]["last_skip"].as_str().unwrap().contains(expected));
+            assert_eq!(f.service.session_list(json!({})).unwrap()["items"], json!([]));
         }
         assert!(f.model.requests.lock().unwrap().is_empty());
     }
@@ -670,27 +624,19 @@ mod tests {
         register_claude_models(&f);
         let cfg = json!({"enabled":true,"limit":2,"root":dir.path(),"main_model":"anthropic/claude-opus-5-5","main_effort":"high",
             "subagent_model":"test/one","subagent_effort":"low"});
-        f.service
-            .features_set(
-                &f.admin,
-                cmd("explicit", json!({"scope":"machine","auto_makefun":cfg})),
-            )
-            .await
-            .unwrap();
+        f.service.features_set(&f.admin, cmd("explicit", json!({"scope":"machine","auto_makefun":cfg}))).await.unwrap();
         let read = f.service.features_get(json!({})).unwrap();
-        for field in [
-            "main_model",
-            "main_effort",
-            "subagent_model",
-            "subagent_effort",
-        ] {
+        for field in ["main_model", "main_effort", "subagent_model", "subagent_effort"] {
             assert_eq!(read["auto_makefun"][field], cfg[field]);
         }
         f.model.scripts.lock().unwrap().extend([
-            vec![ModelEvent::ToolCall{call_id:CallId::new("delegate"),name:"subagent".into(),
-                input:json!({"task":"inspect the workspace","background":false,"model":"test/two","thinking":"high"})}],
-            vec![ModelEvent::TextDelta{text:"child done".into()}],
-            vec![ModelEvent::TextDelta{text:"main done".into()}],
+            vec![ModelEvent::ToolCall {
+                call_id: CallId::new("delegate"),
+                name: "subagent".into(),
+                input: json!({"task":"inspect the workspace","background":false,"model":"test/two","thinking":"high"}),
+            }],
+            vec![ModelEvent::TextDelta { text: "child done".into() }],
+            vec![ModelEvent::TextDelta { text: "main done".into() }],
         ]);
         f.service.launch_makefun().await.unwrap();
         let list = f.service.session_list(json!({})).unwrap();
@@ -698,30 +644,15 @@ mod tests {
         assert_eq!(f.finalized(sid).await["text"], "main done");
         let requests = f.model.requests.lock().unwrap();
         let receipt = serde_json::to_string(&requests.last().unwrap().messages).unwrap();
-        assert!(
-            receipt.contains("test/one")
-                && receipt.contains("thinking=low")
-                && receipt.contains("context=fresh")
-        );
+        assert!(receipt.contains("test/one") && receipt.contains("thinking=low") && receipt.contains("context=fresh"));
         let main = &requests[0];
         assert_eq!(
-            (
-                main.provider_id.as_str(),
-                main.model_id.as_str(),
-                main.thinking
-            ),
+            (main.provider_id.as_str(), main.model_id.as_str(), main.thinking),
             ("anthropic", "claude-opus-5-5", ThinkingLevel::High)
         );
-        let child = requests
-            .iter()
-            .find(|r| r.session_id.as_str() != sid)
-            .unwrap();
+        let child = requests.iter().find(|r| r.session_id.as_str() != sid).unwrap();
         assert_eq!(
-            (
-                child.provider_id.as_str(),
-                child.model_id.as_str(),
-                child.thinking
-            ),
+            (child.provider_id.as_str(), child.model_id.as_str(), child.thinking),
             ("test", "one", ThinkingLevel::Low)
         );
     }
@@ -734,46 +665,24 @@ mod tests {
         std::fs::create_dir_all(root.join(".auto")).unwrap();
         std::fs::write(root.join(".auto/prompt.md"), "custom opening text").unwrap();
         let cfg = json!({"enabled": true, "limit": 2, "root":root});
-        f.service
-            .features_set(
-                &f.admin,
-                cmd("custom", json!({"scope":"machine","auto_makefun":cfg})),
-            )
-            .await
-            .unwrap();
-        let state = f
-            .restart()
-            .features_get(json!({"scope":"machine"}))
-            .unwrap();
+        f.service.features_set(&f.admin, cmd("custom", json!({"scope":"machine","auto_makefun":cfg}))).await.unwrap();
+        let state = f.restart().features_get(json!({"scope":"machine"})).unwrap();
         assert_eq!(state["auto_makefun"]["root"], json!(root));
         assert_eq!(state["auto_makefun"]["effective_root"], json!(root));
-        f.model
-            .scripts
-            .lock()
-            .unwrap()
-            .push_back(vec![ModelEvent::TextDelta { text: "ok".into() }]);
+        f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "ok".into() }]);
         f.service.launch_makefun().await.unwrap();
         let list = f.service.session_list(json!({})).unwrap();
         let row = &list["items"][0];
         assert_eq!(
-            std::fs::canonicalize(row["workspace_path"].as_str().unwrap())
-                .unwrap()
-                .parent()
-                .unwrap(),
+            std::fs::canonicalize(row["workspace_path"].as_str().unwrap()).unwrap().parent().unwrap(),
             std::fs::canonicalize(&root).unwrap()
         );
         let sid = row["session_id"].as_str().unwrap();
         f.finalized(sid).await;
-        assert_eq!(
-            f.events(sid, "input.enqueued")[0]["text"],
-            "custom opening text"
-        );
+        assert_eq!(f.events(sid, "input.enqueued")[0]["text"], "custom opening text");
         save(&f, "clear", false, 2).await.unwrap();
         assert_eq!(
-            settings(&f.service.store)
-                .unwrap()
-                .effective_root()
-                .unwrap(),
+            settings(&f.service.store).unwrap().effective_root().unwrap(),
             Settings::default().effective_root().unwrap()
         );
     }
@@ -791,12 +700,7 @@ mod tests {
         assert!(!due(boundary + HOUR * 3, boundary));
         assert_eq!(
             settings(&rt.store).unwrap(),
-            Settings {
-                enabled: false,
-                limit: 3,
-                root: None,
-                ..Settings::default()
-            }
+            Settings { enabled: false, limit: 3, root: None, ..Settings::default() }
         );
         assert!(!rt.claim_makefun(now, true).unwrap());
         for n in [0, 11] {
@@ -805,19 +709,14 @@ mod tests {
         save(&f, "enable", true, 10).await.unwrap();
         assert!(rt.claim_makefun(now, false).unwrap());
         let restarted = f.restart();
-        assert_eq!(
-            json!(settings(&restarted.store).unwrap()),
-            json!({"enabled":true,"limit":10})
-        );
+        assert_eq!(json!(settings(&restarted.store).unwrap()), json!({"enabled":true,"limit":10}));
         let status = restarted.features_get(json!({})).unwrap();
         assert!(status["auto_makefun"]["next_hour_ms"].as_i64().unwrap() > now);
         assert_eq!(status["auto_makefun"]["running"], 0);
         assert!(!restarted.claim_makefun(now, false).unwrap());
         save(&f, "limit", true, 2).await.unwrap();
         assert!(!rt.claim_makefun(now, false).unwrap());
-        assert!(!restarted
-            .claim_makefun(boundary + 2 * HOUR + 1000, false)
-            .unwrap());
+        assert!(!restarted.claim_makefun(boundary + 2 * HOUR + 1000, false).unwrap());
         assert!(rt.claim_makefun(boundary + 3 * HOUR, true).unwrap());
         assert!(!restarted.claim_makefun(boundary + 3 * HOUR, true).unwrap());
         save(&f, "off", false, 1).await.unwrap();
@@ -842,34 +741,20 @@ mod tests {
             Ok(())
         }).unwrap();
         let now = auth::now_ms();
-        assert!(
-            rt.claim_makefun(now, false).unwrap(),
-            "one running automatic session leaves room"
-        );
+        assert!(rt.claim_makefun(now, false).unwrap(), "one running automatic session leaves room");
         let pending = turns::PendingSubmission::new(rt.pending_submissions.clone(), b);
         assert!(!rt.claim_makefun(now + HOUR, true).unwrap());
         drop(pending);
-        assert!(
-            !rt.claim_makefun(now + HOUR, true).unwrap(),
-            "full slot is not retried"
-        );
+        assert!(!rt.claim_makefun(now + HOUR, true).unwrap(), "full slot is not retried");
         assert!(rt.claim_makefun(now + 2 * HOUR, true).unwrap());
     }
 
     #[test]
     fn exact_marker_lines() {
-        for text in [
-            "[auto-makefun:none]",
-            "报告\r\n  [auto-makefun:done] \r\n尾注",
-        ] {
+        for text in ["[auto-makefun:none]", "报告\r\n  [auto-makefun:done] \r\n尾注"] {
             assert!(marker(text));
         }
-        for text in [
-            "",
-            "[auto-makefun:other]",
-            "例：[auto-makefun:none]",
-            "[auto-makefun:done]!",
-        ] {
+        for text in ["", "[auto-makefun:other]", "例：[auto-makefun:none]", "[auto-makefun:done]!"] {
             assert!(!marker(text));
         }
     }
@@ -881,13 +766,7 @@ mod tests {
         let auto = create(&f, "auto");
         let manual = f
             .service
-            .session_create(
-                &f.admin,
-                cmd(
-                    "user",
-                    json!({"workspace_id":"isolated","origin":"auto_makefun"}),
-                ),
-            )
+            .session_create(&f.admin, cmd("user", json!({"workspace_id":"isolated","origin":"auto_makefun"})))
             .unwrap()["session_id"]
             .as_str()
             .unwrap()
@@ -899,10 +778,7 @@ mod tests {
             .iter()
             .any(|s| s["session_id"] == auto && s["origin"] == "auto_makefun"));
         for sid in [&manual, &auto] {
-            f.service
-                .archive_makefun(sid.clone(), format!("run-{sid}"))
-                .await
-                .unwrap();
+            f.service.archive_makefun(sid.clone(), format!("run-{sid}")).await.unwrap();
             assert!(
                 !sessions::is_archived(&f.service.store, sid).unwrap() // neither session has a completed automatic opening
             );
@@ -914,30 +790,30 @@ mod tests {
         let f = Fixture::new();
         save(&f, "configure", false, 3).await.unwrap();
         let sid = create(&f, "auto");
-        f.model
-            .scripts
-            .lock()
-            .unwrap()
-            .push_back(vec![ModelEvent::TextDelta {
-                text: "[auto-makefun:none]".into(),
-            }]);
-        f.service.turn_send(&f.admin,cmd("makefun-send-start",json!({"session_id":sid,"content":[{"type":"text","text":"start"}],"skip_prefetch":true}))).await.unwrap();
+        f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "[auto-makefun:none]".into() }]);
+        f.service
+            .turn_send(
+                &f.admin,
+                cmd(
+                    "makefun-send-start",
+                    json!({"session_id":sid,"content":[{"type":"text","text":"start"}],"skip_prefetch":true}),
+                ),
+            )
+            .await
+            .unwrap();
         f.finalized(&sid).await;
         let recovered = f.restart().recover_archives().unwrap();
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].0, sid);
-        f.model
-            .scripts
-            .lock()
-            .unwrap()
-            .push_back(vec![ModelEvent::TextDelta {
-                text: "[auto-makefun:done]".into(),
-            }]);
-        f.service.turn_send(&f.admin,cmd("human",json!({"session_id":sid,"content":[{"type":"text","text":"go on"}],"skip_prefetch":true}))).await.unwrap();
+        f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "[auto-makefun:done]".into() }]);
         f.service
-            .archive_makefun(sid.clone(), recovered[0].1.clone())
+            .turn_send(
+                &f.admin,
+                cmd("human", json!({"session_id":sid,"content":[{"type":"text","text":"go on"}],"skip_prefetch":true})),
+            )
             .await
             .unwrap();
+        f.service.archive_makefun(sid.clone(), recovered[0].1.clone()).await.unwrap();
         assert!(!sessions::is_archived(&f.service.store, &sid).unwrap());
     }
 
@@ -955,10 +831,17 @@ mod tests {
             .scripts
             .lock()
             .unwrap()
-            .push_back(vec![ModelEvent::TextDelta {
-                text: "报告\n[auto-makefun:done]".into(),
-            }]);
-        f.service.turn_send(&f.admin,cmd("makefun-send-turn",json!({"session_id":sid,"content":[{"type":"text","text":"test"}],"skip_prefetch":true}))).await.unwrap();
+            .push_back(vec![ModelEvent::TextDelta { text: "报告\n[auto-makefun:done]".into() }]);
+        f.service
+            .turn_send(
+                &f.admin,
+                cmd(
+                    "makefun-send-turn",
+                    json!({"session_id":sid,"content":[{"type":"text","text":"test"}],"skip_prefetch":true}),
+                ),
+            )
+            .await
+            .unwrap();
         f.finalized(&sid).await;
         tokio::time::timeout(Duration::from_secs(5), async {
             while !sessions::is_archived(&f.service.store, &sid).unwrap() {

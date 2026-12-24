@@ -1,8 +1,8 @@
+use std::collections::hash_map::RandomState;
 use std::fs::{self, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -114,10 +114,7 @@ pub struct DiskSpaceBudget {
 
 impl Default for DiskSpaceBudget {
     fn default() -> Self {
-        Self {
-            fail_closed_free_bytes: DEFAULT_FAIL_CLOSED_FREE_BYTES,
-            simulated_free_bytes: None,
-        }
+        Self { fail_closed_free_bytes: DEFAULT_FAIL_CLOSED_FREE_BYTES, simulated_free_bytes: None }
     }
 }
 
@@ -134,9 +131,7 @@ impl BlobStorageKind {
             "inline" => Ok(Self::Inline),
             "file" => Ok(Self::File),
             "evicted" => Ok(Self::Evicted),
-            other => Err(StoreError::InvalidArgument(format!(
-                "unknown blob storage kind: {other}"
-            ))),
+            other => Err(StoreError::InvalidArgument(format!("unknown blob storage kind: {other}"))),
         }
     }
 }
@@ -202,11 +197,7 @@ impl StagedBlob {
     }
 }
 
-fn check_disk_space_budget(
-    root_dir: &Path,
-    required: u64,
-    budget: DiskSpaceBudget,
-) -> Result<(), StoreError> {
+fn check_disk_space_budget(root_dir: &Path, required: u64, budget: DiskSpaceBudget) -> Result<(), StoreError> {
     let available = match budget.simulated_free_bytes {
         Some(v) => v,
         None => available_disk_bytes(root_dir)?,
@@ -215,18 +206,13 @@ fn check_disk_space_budget(
         || required > available
         || available - required < budget.fail_closed_free_bytes
     {
-        return Err(StoreError::StorageFull {
-            available_bytes: available,
-            required_bytes: required,
-        });
+        return Err(StoreError::StorageFull { available_bytes: available, required_bytes: required });
     }
     Ok(())
 }
 
 fn has_expected_file_len(path: &Path, expected_len: usize) -> bool {
-    fs::metadata(path)
-        .map(|meta| meta.is_file() && meta.len() == expected_len as u64)
-        .unwrap_or(false)
+    fs::metadata(path).map(|meta| meta.is_file() && meta.len() == expected_len as u64).unwrap_or(false)
 }
 
 /// Compute BLAKE3 and stage large blob files to a synced temporary file OUTSIDE
@@ -248,10 +234,7 @@ pub(crate) fn stage_blob_with_ref_outside_tx(
     budget: DiskSpaceBudget,
 ) -> Result<StagedBlob, StoreError> {
     if bytes.len() <= INLINE_BLOB_THRESHOLD {
-        return Ok(StagedBlob::Inline {
-            blob_ref,
-            bytes: bytes.to_vec(),
-        });
+        return Ok(StagedBlob::Inline { blob_ref, bytes: bytes.to_vec() });
     }
 
     check_disk_space_budget(root_dir, bytes.len() as u64, budget)?;
@@ -259,22 +242,12 @@ pub(crate) fn stage_blob_with_ref_outside_tx(
     fs::create_dir_all(&blobs_dir)?;
     let final_path = blobs_dir.join(&blob_ref.blake3);
 
-    if fs::metadata(&final_path).is_ok()
-        && is_valid_disk_blob(&final_path, bytes.len(), &blob_ref.blake3)
-    {
-        return Ok(StagedBlob::File {
-            blob_ref,
-            staged_tmp: None,
-            fallback_bytes: Some(bytes.to_vec()),
-        });
+    if fs::metadata(&final_path).is_ok() && is_valid_disk_blob(&final_path, bytes.len(), &blob_ref.blake3) {
+        return Ok(StagedBlob::File { blob_ref, staged_tmp: None, fallback_bytes: Some(bytes.to_vec()) });
     }
 
     let tmp_path = write_staged_tmp_file(&blobs_dir, &blob_ref.blake3, bytes, true)?;
-    Ok(StagedBlob::File {
-        blob_ref,
-        staged_tmp: Some(StagedTmpFile::new(tmp_path)),
-        fallback_bytes: None,
-    })
+    Ok(StagedBlob::File { blob_ref, staged_tmp: Some(StagedTmpFile::new(tmp_path)), fallback_bytes: None })
 }
 
 /// Commit a pre-staged blob inside `BEGIN IMMEDIATE` without re-hashing or `sync_all()`.
@@ -288,11 +261,7 @@ pub(crate) fn commit_staged_blob_in_tx(
     match staged {
         StagedBlob::Inline { blob_ref, bytes } => {
             let existing: Option<String> = tx
-                .query_row(
-                    "SELECT storage FROM blob WHERE hash = ?1",
-                    params![blob_ref.blake3],
-                    |row| row.get(0),
-                )
+                .query_row("SELECT storage FROM blob WHERE hash = ?1", params![blob_ref.blake3], |row| row.get(0))
                 .optional()?;
             if existing.as_deref() == Some("inline") {
                 return Ok(blob_ref);
@@ -304,33 +273,19 @@ pub(crate) fn commit_staged_blob_in_tx(
                    storage = 'inline',
                    inline_data = excluded.inline_data,
                    relpath = NULL",
-                params![
-                    blob_ref.blake3,
-                    blob_ref.rev_short,
-                    blob_ref.bytes as i64,
-                    blob_ref.media_type,
-                    bytes,
-                    now_ms
-                ],
+                params![blob_ref.blake3, blob_ref.rev_short, blob_ref.bytes as i64, blob_ref.media_type, bytes, now_ms],
             )?;
             Ok(blob_ref)
         }
-        StagedBlob::File {
-            blob_ref,
-            mut staged_tmp,
-            fallback_bytes,
-        } => {
+        StagedBlob::File { blob_ref, mut staged_tmp, fallback_bytes } => {
             let relpath = format!("blobs/{}", blob_ref.blake3);
             let final_path = root_dir.join(&relpath);
             let existing: Option<(String, Option<String>)> = tx
-                .query_row(
-                    "SELECT storage, relpath FROM blob WHERE hash = ?1",
-                    params![blob_ref.blake3],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
+                .query_row("SELECT storage, relpath FROM blob WHERE hash = ?1", params![blob_ref.blake3], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
                 .optional()?;
-            let had_file_row =
-                matches!(existing.as_ref(), Some((s, Some(r))) if s == "file" && r == &relpath);
+            let had_file_row = matches!(existing.as_ref(), Some((s, Some(r))) if s == "file" && r == &relpath);
 
             if let Some(mut tmp) = staged_tmp.take() {
                 let tmp_path = tmp.path().expect("staged tmp path").to_path_buf();
@@ -341,8 +296,7 @@ pub(crate) fn commit_staged_blob_in_tx(
                     }
                     Err(err) if final_path.exists() => {
                         drop(tmp);
-                        if is_valid_disk_blob(&final_path, blob_ref.bytes as usize, &blob_ref.blake3)
-                        {
+                        if is_valid_disk_blob(&final_path, blob_ref.bytes as usize, &blob_ref.blake3) {
                             false
                         } else {
                             return Err(StoreError::Io(err));
@@ -361,19 +315,12 @@ pub(crate) fn commit_staged_blob_in_tx(
                     return Ok(blob_ref);
                 }
             } else {
-                let bytes = fallback_bytes.as_deref().ok_or_else(|| StoreError::NotFound {
-                    entity: "blob_file",
-                    id: blob_ref.blake3.clone(),
-                })?;
+                let bytes = fallback_bytes
+                    .as_deref()
+                    .ok_or_else(|| StoreError::NotFound { entity: "blob_file", id: blob_ref.blake3.clone() })?;
                 let blobs_dir = root_dir.join("blobs");
                 fs::create_dir_all(&blobs_dir)?;
-                write_atomic_blob_file_inner(
-                    &blobs_dir,
-                    &final_path,
-                    &blob_ref.blake3,
-                    bytes,
-                    false,
-                )?;
+                write_atomic_blob_file_inner(&blobs_dir, &final_path, &blob_ref.blake3, bytes, false)?;
                 if !had_file_row {
                     created_files.push(final_path);
                 }
@@ -428,11 +375,9 @@ pub(crate) fn put_blob_with_ref_in_tx_with_budget(
     }
 
     let existing: Option<(String, Option<String>)> = tx
-        .query_row(
-            "SELECT storage, relpath FROM blob WHERE hash = ?1",
-            params![blob_ref.blake3],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
+        .query_row("SELECT storage, relpath FROM blob WHERE hash = ?1", params![blob_ref.blake3], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
         .optional()?;
 
     if bytes.len() <= INLINE_BLOB_THRESHOLD {
@@ -446,14 +391,7 @@ pub(crate) fn put_blob_with_ref_in_tx_with_budget(
                storage = 'inline',
                inline_data = excluded.inline_data,
                relpath = NULL",
-            params![
-                blob_ref.blake3,
-                blob_ref.rev_short,
-                blob_ref.bytes as i64,
-                blob_ref.media_type,
-                bytes,
-                now_ms
-            ],
+            params![blob_ref.blake3, blob_ref.rev_short, blob_ref.bytes as i64, blob_ref.media_type, bytes, now_ms],
         )?;
         return Ok(blob_ref);
     }
@@ -461,8 +399,7 @@ pub(crate) fn put_blob_with_ref_in_tx_with_budget(
     let relpath = format!("blobs/{}", blob_ref.blake3);
     let blobs_dir = root_dir.join("blobs");
     let final_path = root_dir.join(&relpath);
-    let had_file_row =
-        matches!(existing.as_ref(), Some((s, Some(r))) if s == "file" && r == &relpath);
+    let had_file_row = matches!(existing.as_ref(), Some((s, Some(r))) if s == "file" && r == &relpath);
 
     // Check existing custom relpath if it differs from canonical blobs/<hash>.
     if let Some((storage, Some(rel))) = existing.as_ref() {
@@ -497,14 +434,7 @@ pub(crate) fn put_blob_with_ref_in_tx_with_budget(
                storage = 'file',
                inline_data = NULL,
                relpath = excluded.relpath",
-            params![
-                blob_ref.blake3,
-                blob_ref.rev_short,
-                blob_ref.bytes as i64,
-                blob_ref.media_type,
-                relpath,
-                now_ms
-            ],
+            params![blob_ref.blake3, blob_ref.rev_short, blob_ref.bytes as i64, blob_ref.media_type, relpath, now_ms],
         )?;
     }
 
@@ -538,18 +468,10 @@ pub(crate) fn cleanup_stale_tmp_files(blobs_dir: &Path) {
     }
 }
 
-fn write_staged_tmp_file(
-    blobs_dir: &Path,
-    blake3_hex: &str,
-    bytes: &[u8],
-    sync: bool,
-) -> Result<PathBuf, StoreError> {
+fn write_staged_tmp_file(blobs_dir: &Path, blake3_hex: &str, bytes: &[u8], sync: bool) -> Result<PathBuf, StoreError> {
     let tmp_path = create_unique_tmp_path(blobs_dir, blake3_hex)?;
     let write_result = (|| -> Result<(), StoreError> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp_path)?;
         file.write_all(bytes)?;
         file.flush()?;
         if sync {
@@ -601,22 +523,14 @@ fn create_unique_tmp_path(blobs_dir: &Path, blake3_hex: &str) -> Result<PathBuf,
             return Ok(candidate);
         }
     }
-    Err(StoreError::InvalidArgument(
-        "failed to allocate unique temporary blob file".to_owned(),
-    ))
+    Err(StoreError::InvalidArgument("failed to allocate unique temporary blob file".to_owned()))
 }
 
-pub fn get_blob_with_conn(
-    conn: &Connection,
-    root_dir: &Path,
-    hash: &str,
-) -> Result<Option<Vec<u8>>, StoreError> {
+pub fn get_blob_with_conn(conn: &Connection, root_dir: &Path, hash: &str) -> Result<Option<Vec<u8>>, StoreError> {
     let row: Option<(String, Option<Vec<u8>>, Option<String>)> = conn
-        .query_row(
-            "SELECT storage, inline_data, relpath FROM blob WHERE hash = ?1",
-            params![hash],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
+        .query_row("SELECT storage, inline_data, relpath FROM blob WHERE hash = ?1", params![hash], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
         .optional()?;
 
     let Some((storage, inline_data, relpath)) = row else {
@@ -626,16 +540,13 @@ pub fn get_blob_with_conn(
     match storage.as_str() {
         "inline" => Ok(inline_data),
         "file" => {
-            let rel = relpath.ok_or_else(|| {
-                StoreError::InvalidArgument(format!("missing relpath for file blob {hash}"))
-            })?;
+            let rel =
+                relpath.ok_or_else(|| StoreError::InvalidArgument(format!("missing relpath for file blob {hash}")))?;
             let bytes = fs::read(root_dir.join(rel))?;
             Ok(Some(bytes))
         }
         "evicted" => Ok(None),
-        other => Err(StoreError::InvalidArgument(format!(
-            "unknown blob storage kind: {other}"
-        ))),
+        other => Err(StoreError::InvalidArgument(format!("unknown blob storage kind: {other}"))),
     }
 }
 
@@ -672,48 +583,27 @@ pub fn read_verified_blob_with_conn(
         }
         data
     };
-    Ok((bytes.len() as u64 == reference.bytes && blake3::hash(&bytes).to_hex().as_str() == hash)
-        .then_some(bytes))
+    Ok((bytes.len() as u64 == reference.bytes && blake3::hash(&bytes).to_hex().as_str() == hash).then_some(bytes))
 }
 
-pub fn get_blob_meta_with_conn(
-    conn: &Connection,
-    hash: &str,
-) -> Result<Option<BlobRecord>, StoreError> {
+pub fn get_blob_meta_with_conn(conn: &Connection, hash: &str) -> Result<Option<BlobRecord>, StoreError> {
     let row: Option<(String, String, i64, String, String, Option<String>, i64)> = conn
         .query_row(
             "SELECT hash, rev_short, byte_len, media_type, storage, relpath, created_at_ms
              FROM blob WHERE hash = ?1",
             params![hash],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                ))
-            },
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
         )
         .optional()?;
 
-    row.map(
-        |(blake3, rev_short, byte_len, media_type, storage, relpath, created_at_ms)| {
-            Ok(BlobRecord {
-                blob_ref: BlobRef {
-                    blake3,
-                    rev_short,
-                    bytes: byte_len as u64,
-                    media_type,
-                },
-                storage: BlobStorageKind::from_db_str(&storage)?,
-                relpath,
-                created_at_ms,
-            })
-        },
-    )
+    row.map(|(blake3, rev_short, byte_len, media_type, storage, relpath, created_at_ms)| {
+        Ok(BlobRecord {
+            blob_ref: BlobRef { blake3, rev_short, bytes: byte_len as u64, media_type },
+            storage: BlobStorageKind::from_db_str(&storage)?,
+            relpath,
+            created_at_ms,
+        })
+    })
     .transpose()
 }
 
@@ -737,17 +627,11 @@ pub fn link_event_blob_in_tx(
     Ok(())
 }
 
-pub fn link_event_blobs_in_tx(
-    tx: &Transaction<'_>,
-    event_id: &str,
-    payload: &Value,
-) -> Result<(), StoreError> {
+pub fn link_event_blobs_in_tx(tx: &Transaction<'_>, event_id: &str, payload: &Value) -> Result<(), StoreError> {
     if let Some(arr) = payload.get("output_refs").and_then(Value::as_array) {
         for item in arr {
             if let Some(hash) = item.get("blake3").and_then(Value::as_str) {
-                let purpose = if item.get("media_type").and_then(Value::as_str)
-                    == Some("application/json")
-                {
+                let purpose = if item.get("media_type").and_then(Value::as_str) == Some("application/json") {
                     "output_meta"
                 } else {
                     "output"
@@ -759,20 +643,12 @@ pub fn link_event_blobs_in_tx(
         }
     }
     if let Some(out_ref) = payload.get("output_ref") {
-        if let Some(hash) = out_ref
-            .get("blake3")
-            .and_then(Value::as_str)
-            .or_else(|| out_ref.as_str())
-        {
+        if let Some(hash) = out_ref.get("blake3").and_then(Value::as_str).or_else(|| out_ref.as_str()) {
             link_event_blob_in_tx(tx, event_id, hash, "output")?;
         }
     }
     if let Some(meta_ref) = payload.get("output_meta_ref") {
-        if let Some(hash) = meta_ref
-            .get("blake3")
-            .and_then(Value::as_str)
-            .or_else(|| meta_ref.as_str())
-        {
+        if let Some(hash) = meta_ref.get("blake3").and_then(Value::as_str).or_else(|| meta_ref.as_str()) {
             link_event_blob_in_tx(tx, event_id, hash, "output_meta")?;
         }
     }
@@ -780,20 +656,12 @@ pub fn link_event_blobs_in_tx(
         if out_str.trim_start().starts_with('{') {
             if let Ok(inner) = serde_json::from_str::<Value>(out_str) {
                 if let Some(out_ref) = inner.get("output_ref") {
-                    if let Some(hash) = out_ref
-                        .get("blake3")
-                        .and_then(Value::as_str)
-                        .or_else(|| out_ref.as_str())
-                    {
+                    if let Some(hash) = out_ref.get("blake3").and_then(Value::as_str).or_else(|| out_ref.as_str()) {
                         link_event_blob_in_tx(tx, event_id, hash, "output")?;
                     }
                 }
                 if let Some(meta_ref) = inner.get("output_meta_ref") {
-                    if let Some(hash) = meta_ref
-                        .get("blake3")
-                        .and_then(Value::as_str)
-                        .or_else(|| meta_ref.as_str())
-                    {
+                    if let Some(hash) = meta_ref.get("blake3").and_then(Value::as_str).or_else(|| meta_ref.as_str()) {
                         link_event_blob_in_tx(tx, event_id, hash, "output_meta")?;
                     }
                 }
@@ -803,12 +671,8 @@ pub fn link_event_blobs_in_tx(
     Ok(())
 }
 
-
 fn now_ms_blobs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or(std::time::Duration::ZERO)
-        .as_millis() as i64
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or(std::time::Duration::ZERO).as_millis() as i64
 }
 
 pub fn is_bare_blake3_hex(s: &str) -> bool {
@@ -825,24 +689,17 @@ pub fn issue_evidence_handle_in_tx(
     let blob_hash = blob_hash.trim();
     if session_id.is_empty() || blob_hash.is_empty() {
         return Err(StoreError::InvalidArgument(
-            "INVALID_ARGUMENT: issue_evidence_handle requires non-empty session_id and blob_hash"
-                .to_owned(),
+            "INVALID_ARGUMENT: issue_evidence_handle requires non-empty session_id and blob_hash".to_owned(),
         ));
     }
     let seq = HANDLE_SEQ.fetch_add(1, Ordering::Relaxed);
     let now = now_ms_blobs();
     let rand_bits = RandomState::new().build_hasher().finish();
     let pid = std::process::id();
-    let digest = blake3::hash(
-        format!("evh-nonce:{pid}:{now}:{seq}:{rand_bits}:{session_id}:{blob_hash}").as_bytes(),
-    )
-    .to_hex();
+    let digest =
+        blake3::hash(format!("evh-nonce:{pid}:{now}:{seq}:{rand_bits}:{session_id}:{blob_hash}").as_bytes()).to_hex();
     let handle = format!("evh_{}", &digest[..24]);
-    let source_tool = if meta.source_tool.trim().is_empty() {
-        "bash"
-    } else {
-        meta.source_tool.trim()
-    };
+    let source_tool = if meta.source_tool.trim().is_empty() { "bash" } else { meta.source_tool.trim() };
     tx.execute(
         "INSERT INTO evidence_handle(
             handle, session_id, blob_hash, captured_bytes,
@@ -922,8 +779,7 @@ pub fn read_evidence_slice_by_handle_in_tx(
     )) = row
     else {
         return Err(StoreError::InvalidArgument(
-            "PERMISSION_DENIED: evidence handle is not accessible in the current session"
-                .to_owned(),
+            "PERMISSION_DENIED: evidence handle is not accessible in the current session".to_owned(),
         ));
     };
 
@@ -931,10 +787,7 @@ pub fn read_evidence_slice_by_handle_in_tx(
     let handle_read_bytes = usize::try_from(handle_read_i64.max(0)).unwrap_or(0);
 
     // 2. Enforce per-handle and per-session cumulative read-back quotas.
-    let is_exempt = matches!(
-        source_tool.as_str(),
-        RUN_CODE_OUTPUT_SOURCE | SUBAGENT_REPORT_SOURCE
-    );
+    let is_exempt = matches!(source_tool.as_str(), RUN_CODE_OUTPUT_SOURCE | SUBAGENT_REPORT_SOURCE);
     let rem_quota = if is_exempt {
         usize::MAX
     } else {
@@ -948,20 +801,15 @@ pub fn read_evidence_slice_by_handle_in_tx(
             |r| r.get(0),
         )?;
         let session_read_bytes = usize::try_from(session_read_i64.max(0)).unwrap_or(0);
-        let max_handle = req
-            .max_handle_bytes
-            .unwrap_or(DEFAULT_MAX_HANDLE_READ_BYTES);
-        let max_session = req
-            .max_session_bytes
-            .unwrap_or(DEFAULT_MAX_SESSION_EVIDENCE_READ_BYTES);
+        let max_handle = req.max_handle_bytes.unwrap_or(DEFAULT_MAX_HANDLE_READ_BYTES);
+        let max_session = req.max_session_bytes.unwrap_or(DEFAULT_MAX_SESSION_EVIDENCE_READ_BYTES);
         let rem_handle = max_handle.saturating_sub(handle_read_bytes);
         let rem_session = max_session.saturating_sub(session_read_bytes);
         rem_handle.min(rem_session)
     };
     if rem_quota == 0 {
         return Err(StoreError::InvalidArgument(
-            "QUOTA_EXCEEDED: evidence_slice cumulative read quota exhausted for this session/handle"
-                .to_owned(),
+            "QUOTA_EXCEEDED: evidence_slice cumulative read quota exhausted for this session/handle".to_owned(),
         ));
     }
 
@@ -984,10 +832,7 @@ pub fn read_evidence_slice_by_handle_in_tx(
         clipped: false,
         available: false,
         error_code: Some("EVIDENCE_UNAVAILABLE".to_owned()),
-        message: Some(
-            "证据缺失：原始输出 Blob 不存在、已被清理或校验失败，无法从证据存储恢复"
-                .to_owned(),
-        ),
+        message: Some("证据缺失：原始输出 Blob 不存在、已被清理或校验失败，无法从证据存储恢复".to_owned()),
     };
 
     let Some(record) = get_blob_meta_with_conn(tx, &blob_hash)? else {
@@ -1013,11 +858,7 @@ pub fn read_evidence_slice_by_handle_in_tx(
         }
         BlobStorageKind::Inline => {
             let inline_data: Option<Vec<u8>> = tx
-                .query_row(
-                    "SELECT inline_data FROM blob WHERE hash = ?1",
-                    params![&blob_hash],
-                    |r| r.get(0),
-                )
+                .query_row("SELECT inline_data FROM blob WHERE hash = ?1", params![&blob_hash], |r| r.get(0))
                 .optional()?
                 .flatten();
             let Some(data) = inline_data else {
@@ -1062,18 +903,13 @@ pub fn read_evidence_slice_by_handle_in_tx(
     // empty page forever without ever reaching QUOTA_EXCEEDED.
     if bytes_read == 0 && has_more && effective_limit > 0 && effective_limit < capped_limit {
         return Err(StoreError::InvalidArgument(
-            "QUOTA_EXCEEDED: evidence_slice remaining read quota is smaller than the next UTF-8 character"
-                .to_owned(),
+            "QUOTA_EXCEEDED: evidence_slice remaining read quota is smaller than the next UTF-8 character".to_owned(),
         ));
     }
 
     // 7. Record read-back metering in handle table, read log, and meta summary.
     let now = now_ms_blobs();
-    let caller = if req.caller.trim().is_empty() {
-        "gateway"
-    } else {
-        req.caller.trim()
-    };
+    let caller = if req.caller.trim().is_empty() { "gateway" } else { req.caller.trim() };
     tx.execute(
         "UPDATE evidence_handle SET read_bytes = read_bytes + ?1 WHERE handle = ?2",
         params![i64::try_from(bytes_read).unwrap_or(i64::MAX), handle],
@@ -1134,7 +970,6 @@ pub fn read_evidence_slice_by_handle_in_tx(
     })
 }
 
-
 fn record_evidence_read_in_tx(
     tx: &Transaction<'_>,
     session_id: &str,
@@ -1146,11 +981,7 @@ fn record_evidence_read_in_tx(
     bytes_read: usize,
 ) -> Result<(), StoreError> {
     let now = now_ms_blobs();
-    let caller = if caller.trim().is_empty() {
-        "gateway"
-    } else {
-        caller.trim()
-    };
+    let caller = if caller.trim().is_empty() { "gateway" } else { caller.trim() };
     tx.execute(
         "INSERT INTO evidence_read_log(
             session_id, handle, caller, anchor, slice_start, slice_end, bytes_read, created_at_ms
@@ -1223,19 +1054,10 @@ pub fn read_evidence_slice_in_tx(
     let rem_session = max_session.saturating_sub(session_read_bytes);
     if rem_session == 0 {
         return Err(StoreError::InvalidArgument(
-            "QUOTA_EXCEEDED: evidence_slice cumulative read quota exhausted for this session"
-                .to_owned(),
+            "QUOTA_EXCEEDED: evidence_slice cumulative read quota exhausted for this session".to_owned(),
         ));
     }
-    let slice = read_evidence_slice_core(
-        tx,
-        root_dir,
-        session_id,
-        blob_hash,
-        offset,
-        limit,
-        Some(rem_session),
-    )?;
+    let slice = read_evidence_slice_core(tx, root_dir, session_id, blob_hash, offset, limit, Some(rem_session))?;
     record_evidence_read_in_tx(
         tx,
         sid,
@@ -1284,51 +1106,36 @@ fn read_evidence_slice_core(
     }
 
     let Some(record) = get_blob_meta_with_conn(conn, blob_hash)? else {
-        return Err(StoreError::NotFound {
-            entity: "blob",
-            id: blob_hash.to_owned(),
-        });
+        return Err(StoreError::NotFound { entity: "blob", id: blob_hash.to_owned() });
     };
-    let expected_len = usize::try_from(record.blob_ref.bytes).map_err(|_| {
-        StoreError::InvalidArgument(format!("blob byte_len overflow for {blob_hash}"))
-    })?;
+    let expected_len = usize::try_from(record.blob_ref.bytes)
+        .map_err(|_| StoreError::InvalidArgument(format!("blob byte_len overflow for {blob_hash}")))?;
     let (bytes, base) = match record.storage {
         BlobStorageKind::Evicted => {
-            return Err(StoreError::NotFound {
-                entity: "blob",
-                id: blob_hash.to_owned(),
-            });
+            return Err(StoreError::NotFound { entity: "blob", id: blob_hash.to_owned() });
         }
         BlobStorageKind::File => {
-            let rel = record.relpath.as_deref().ok_or_else(|| {
-                StoreError::InvalidArgument(format!("missing relpath for file blob {blob_hash}"))
-            })?;
+            let rel = record
+                .relpath
+                .as_deref()
+                .ok_or_else(|| StoreError::InvalidArgument(format!("missing relpath for file blob {blob_hash}")))?;
             let path = root_dir.join(rel);
             if !path.exists() {
-                return Err(StoreError::NotFound {
-                    entity: "blob_file",
-                    id: blob_hash.to_owned(),
-                });
+                return Err(StoreError::NotFound { entity: "blob_file", id: blob_hash.to_owned() });
             }
-            evidence_window(&path, expected_len, blob_hash, EvidenceAnchor::Head, offset)?
-                .ok_or_else(|| StoreError::InvalidArgument(format!(
+            evidence_window(&path, expected_len, blob_hash, EvidenceAnchor::Head, offset)?.ok_or_else(|| {
+                StoreError::InvalidArgument(format!(
                     "EVIDENCE_BLOB_CORRUPTED: disk blob '{blob_hash}' failed integrity check"
-                )))?
+                ))
+            })?
         }
         BlobStorageKind::Inline => {
             let inline_data: Option<Vec<u8>> = conn
-                .query_row(
-                    "SELECT inline_data FROM blob WHERE hash = ?1",
-                    params![blob_hash],
-                    |r| r.get(0),
-                )
+                .query_row("SELECT inline_data FROM blob WHERE hash = ?1", params![blob_hash], |r| r.get(0))
                 .optional()?
                 .flatten();
             let Some(data) = inline_data else {
-                return Err(StoreError::NotFound {
-                    entity: "blob",
-                    id: blob_hash.to_owned(),
-                });
+                return Err(StoreError::NotFound { entity: "blob", id: blob_hash.to_owned() });
             };
             if data.len() != expected_len || blake3::hash(&data).to_hex().as_str() != blob_hash {
                 return Err(StoreError::InvalidArgument(format!(
@@ -1359,12 +1166,10 @@ fn read_evidence_slice_core(
     let eof = actual_offset + len == total_len;
     if len == 0 && !eof && effective_limit > 0 && effective_limit < capped_limit {
         return Err(StoreError::InvalidArgument(
-            "QUOTA_EXCEEDED: evidence_slice remaining read quota is smaller than the next UTF-8 character"
-                .to_owned(),
+            "QUOTA_EXCEEDED: evidence_slice remaining read quota is smaller than the next UTF-8 character".to_owned(),
         ));
     }
-    let truncated =
-        resolve_evidence_truncated(conn, root_dir, session_id, blob_hash, &event_ids)?;
+    let truncated = resolve_evidence_truncated(conn, root_dir, session_id, blob_hash, &event_ids)?;
 
     Ok(EvidenceSlice {
         blob_ref: record.blob_ref.blake3,
@@ -1383,7 +1188,11 @@ fn read_evidence_slice_core(
 // file, never access decisions or evidence bytes. Recheck the pages we serve
 // even if a same-length overwrite did not advance the filesystem timestamp.
 fn evidence_window(
-    path: &Path, len: usize, hash: &str, anchor: EvidenceAnchor, offset: usize,
+    path: &Path,
+    len: usize,
+    hash: &str,
+    anchor: EvidenceAnchor,
+    offset: usize,
 ) -> std::io::Result<Option<(Vec<u8>, usize)>> {
     use std::collections::VecDeque;
     use std::io::{Read, Seek, SeekFrom};
@@ -1395,7 +1204,9 @@ fn evidence_window(
 
     let mut file = fs::File::open(path)?;
     let meta = file.metadata()?;
-    if meta.len() != len as u64 { return Ok(None); }
+    if meta.len() != len as u64 {
+        return Ok(None);
+    }
     let key = meta.modified().ok().map(|time| (path.to_owned(), hash.to_owned(), len, time));
     let cached = key.as_ref().and_then(|key| {
         let cache = VERIFIED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1413,7 +1224,9 @@ fn evidence_window(
             hasher.update(chunk);
             digests.push(blake3::hash(chunk));
         }
-        if hasher.finalize().to_hex().as_str() != hash { return Ok(None); }
+        if hasher.finalize().to_hex().as_str() != hash {
+            return Ok(None);
+        }
         let pages = Arc::new(digests);
         if let Some(key) = key {
             let mut cache = VERIFIED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1437,7 +1250,9 @@ fn evidence_window(
     let mut bytes = vec![0; end - base];
     file.read_exact(&mut bytes)?;
     for (i, chunk) in bytes.chunks(PAGE).enumerate() {
-        if blake3::hash(chunk) != pages[first + i] { return Ok(None); }
+        if blake3::hash(chunk) != pages[first + i] {
+            return Ok(None);
+        }
     }
     Ok(Some((bytes, base)))
 }
@@ -1457,20 +1272,16 @@ fn evidence_windows_keep_absolute_offsets_and_check_cached_pages() {
                 EvidenceAnchor::Head => offset - base,
                 EvidenceAnchor::Tail => offset - (text.len() - base - window.len()),
             };
-            let (s,e,t,_,_) = slice_utf8_safe_anchored(&window,anchor,local,8192);
-            let (a,b,expected,_,_) = slice_utf8_safe_anchored(text.as_bytes(),anchor,offset,8192);
-            assert_eq!((s + base,e + base,t), (a,b,expected));
+            let (s, e, t, _, _) = slice_utf8_safe_anchored(&window, anchor, local, 8192);
+            let (a, b, expected, _, _) = slice_utf8_safe_anchored(text.as_bytes(), anchor, offset, 8192);
+            assert_eq!((s + base, e + base, t), (a, b, expected));
         }
     }
     fs::write(&path, vec![b'x'; text.len()]).unwrap();
     assert!(evidence_window(&path, text.len(), &hash, EvidenceAnchor::Head, 0).unwrap().is_none());
 }
 
-fn slice_utf8_safe(
-    bytes: &[u8],
-    offset: usize,
-    effective_limit: usize,
-) -> (usize, String, usize, bool) {
+fn slice_utf8_safe(bytes: &[u8], offset: usize, effective_limit: usize) -> (usize, String, usize, bool) {
     let total_len = bytes.len();
     if total_len == 0 {
         return (0, String::new(), 0, true);
@@ -1509,11 +1320,7 @@ fn slice_utf8_safe(
     (start, text, len, end >= total_len)
 }
 
-fn extract_truncated_from_meta_json(
-    meta: &Value,
-    target_hash: &str,
-    allow_unreferenced_sibling: bool,
-) -> Option<bool> {
+fn extract_truncated_from_meta_json(meta: &Value, target_hash: &str, allow_unreferenced_sibling: bool) -> Option<bool> {
     let obj = meta.as_object()?;
     let ref_matches = match obj.get("output_ref") {
         Some(Value::Object(r)) => r.get("blake3").and_then(Value::as_str) == Some(target_hash),
@@ -1524,22 +1331,15 @@ fn extract_truncated_from_meta_json(
     if !ref_matches {
         return None;
     }
-    let has_flag = obj.contains_key("truncated")
-        || obj.contains_key("stdout_truncated")
-        || obj.contains_key("stderr_truncated");
+    let has_flag =
+        obj.contains_key("truncated") || obj.contains_key("stdout_truncated") || obj.contains_key("stderr_truncated");
     if !has_flag {
         return None;
     }
     Some(
         obj.get("truncated").and_then(Value::as_bool).unwrap_or(false)
-            || obj
-                .get("stdout_truncated")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            || obj
-                .get("stderr_truncated")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            || obj.get("stdout_truncated").and_then(Value::as_bool).unwrap_or(false)
+            || obj.get("stderr_truncated").and_then(Value::as_bool).unwrap_or(false),
     )
 }
 
@@ -1574,13 +1374,9 @@ fn resolve_evidence_truncated(
         }
     }
     // 2. Check truncation metadata directly on the owning event payload(s).
-    let mut payload_stmt =
-        conn.prepare_cached("SELECT payload_json FROM event WHERE event_id = ?1")?;
+    let mut payload_stmt = conn.prepare_cached("SELECT payload_json FROM event WHERE event_id = ?1")?;
     for ev_id in event_ids {
-        if let Some(raw_payload) = payload_stmt
-            .query_row(params![ev_id], |r| r.get::<_, String>(0))
-            .optional()?
-        {
+        if let Some(raw_payload) = payload_stmt.query_row(params![ev_id], |r| r.get::<_, String>(0)).optional()? {
             if let Ok(payload) = serde_json::from_str::<Value>(&raw_payload) {
                 if let Some(trunc) = extract_truncated_from_meta_json(&payload, target_hash, true) {
                     return Ok(trunc);
@@ -1740,23 +1536,12 @@ pub(crate) fn available_disk_bytes(path: &Path) -> Result<u64, StoreError> {
         ) -> i32;
     }
 
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     let mut free_available: u64 = 0;
     let mut total_bytes: u64 = 0;
     let mut total_free: u64 = 0;
     // SAFETY: wide is null-terminated UTF-16 and output pointers are valid stack locals.
-    let ok = unsafe {
-        GetDiskFreeSpaceExW(
-            wide.as_ptr(),
-            &mut free_available,
-            &mut total_bytes,
-            &mut total_free,
-        )
-    };
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free_available, &mut total_bytes, &mut total_free) };
     if ok == 0 {
         return Err(StoreError::Io(std::io::Error::last_os_error()));
     }
@@ -1768,9 +1553,8 @@ pub(crate) fn available_disk_bytes(path: &Path) -> Result<u64, StoreError> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
-    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
-        StoreError::InvalidArgument("path contains interior NUL byte".to_owned())
-    })?;
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| StoreError::InvalidArgument("path contains interior NUL byte".to_owned()))?;
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: c_path is NUL-terminated and stat is valid stack memory.
     let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };

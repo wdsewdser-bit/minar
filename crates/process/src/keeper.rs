@@ -22,8 +22,12 @@ pub enum ProcessOutput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         background: Option<ShellBackground>,
     },
-    DuplexJob { timeout_ms: u64 },
-    Browser { profile: PathBuf },
+    DuplexJob {
+        timeout_ms: u64,
+    },
+    Browser {
+        profile: PathBuf,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

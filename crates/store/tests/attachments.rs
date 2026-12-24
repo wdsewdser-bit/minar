@@ -8,82 +8,42 @@ fn fixture() -> (tempfile::TempDir, Store) {
     let mut cfg = StoreConfig::new(dir.path());
     cfg.simulated_free_bytes = Some(10 * 1024 * 1024 * 1024);
     let store = Store::open(cfg).unwrap();
-    store
-        .create_workspace(WorkspaceId::new("w"), "/tmp/w", "/tmp/w", 0)
-        .unwrap();
+    store.create_workspace(WorkspaceId::new("w"), "/tmp/w", "/tmp/w", 0).unwrap();
     store.write_with(|tx,_|{for sid in ["a","b"]{tx.execute("INSERT INTO stream(id,kind,last_seq) VALUES (?1,'session',0)",[sid])?;tx.execute("INSERT INTO session(id,workspace_id,title,baseline_tier,active_tier,backend_id,model_id,features_json,policy_json,settings_json,state,created_at_ms,updated_at_ms) VALUES (?1,'w','test','med','med','mock','m','{}','{}','{}','idle',0,0)",[sid])?;}Ok(())}).unwrap();
     (dir, store)
 }
 #[test]
 fn claimed_files_survive_reopen_and_ttl() {
     let (dir, store) = fixture();
-    let a = store
-        .put_attachment(
-            "a",
-            "att_a",
-            "notes.txt",
-            "text/plain",
-            b"attachment contents",
-            1000,
-        )
-        .unwrap();
+    let a = store.put_attachment("a", "att_a", "notes.txt", "text/plain", b"attachment contents", 1000).unwrap();
     let path = a.path(&store);
     assert_eq!(std::fs::read(&path).unwrap(), b"attachment contents");
     assert!(store.attachment("b", "att_a").unwrap().is_none());
-    store
-        .write_with(|tx, _| claim_in_tx(tx, "a", &["att_a".into()]))
-        .unwrap();
+    store.write_with(|tx, _| claim_in_tx(tx, "a", &["att_a".into()])).unwrap();
     store.flush().unwrap();
     drop(store);
     let store = Store::open(StoreConfig::new(dir.path())).unwrap();
-    store
-        .expire_attachments(1000 + UNCLAIMED_TTL_MS + 1)
-        .unwrap();
+    store.expire_attachments(1000 + UNCLAIMED_TTL_MS + 1).unwrap();
     let restored = store.attachment("a", "att_a").unwrap().unwrap();
     assert_eq!(restored.blob, a.blob);
     assert!(restored.claimed);
     assert!(path.exists());
-    assert_eq!(
-        store.get_blob(&a.blob.blake3).unwrap().unwrap(),
-        b"attachment contents"
-    );
+    assert_eq!(store.get_blob(&a.blob.blake3).unwrap().unwrap(), b"attachment contents");
 }
 #[test]
 fn expiry_and_session_delete_protect_shared_blob_references() {
     let (_dir, store) = fixture();
     let bytes = vec![b'x'; 40000];
-    let a = store
-        .put_attachment(
-            "a",
-            "att_a",
-            "x.bin",
-            "application/octet-stream",
-            &bytes,
-            1000,
-        )
-        .unwrap();
-    let b = store
-        .put_attachment(
-            "b",
-            "att_b",
-            "x.bin",
-            "application/octet-stream",
-            &bytes,
-            1001,
-        )
-        .unwrap();
-    store
-        .write_with(|tx, _| claim_in_tx(tx, "b", &["att_b".into()]))
-        .unwrap();
+    let a = store.put_attachment("a", "att_a", "x.bin", "application/octet-stream", &bytes, 1000).unwrap();
+    let b = store.put_attachment("b", "att_b", "x.bin", "application/octet-stream", &bytes, 1001).unwrap();
+    store.write_with(|tx, _| claim_in_tx(tx, "b", &["att_b".into()])).unwrap();
     store.expire_attachments(1000 + UNCLAIMED_TTL_MS).unwrap();
     assert!(store.attachment("a", "att_a").unwrap().is_none());
     assert!(!a.path(&store).exists());
     assert!(store.get_blob(&a.blob.blake3).unwrap().is_some());
     assert!(b.path(&store).exists());
     let root = store.root_dir().to_owned();
-    let result = store
-        .write_with(move |tx, _| delete_session_in_tx(tx, &root, "b", None))
-        .unwrap();
+    let result = store.write_with(move |tx, _| delete_session_in_tx(tx, &root, "b", None)).unwrap();
     store.cleanup_deleted_session_files(result.files_to_delete);
     assert!(store.get_blob(&a.blob.blake3).unwrap().is_none());
     assert!(!b.path(&store).exists());
@@ -92,14 +52,10 @@ fn expiry_and_session_delete_protect_shared_blob_references() {
 fn session_cleanup_keeps_blob_reuploaded_after_delete_commit() {
     let (dir, store) = fixture();
     let bytes = vec![b'x'; INLINE_BLOB_THRESHOLD + 1];
-    let original = store
-        .put_attachment("a", "att_a", "x.bin", "application/octet-stream", &bytes, 1000)
-        .unwrap();
+    let original = store.put_attachment("a", "att_a", "x.bin", "application/octet-stream", &bytes, 1000).unwrap();
     let hash = original.blob.blake3;
     let path = dir.path().join("blobs").join(&hash);
-    let result = store
-        .write_with(|tx, root| delete_session_in_tx(tx, root, "a", None))
-        .unwrap();
+    let result = store.write_with(|tx, root| delete_session_in_tx(tx, root, "a", None)).unwrap();
     assert_eq!(result.deleted_blobs, 1);
     assert!(store.get_blob_meta(&hash).unwrap().is_none());
     assert!(path.is_file());
@@ -107,10 +63,7 @@ fn session_cleanup_keeps_blob_reuploaded_after_delete_commit() {
     // Force the upload to commit between the deletion commit and the cleanup.
     let uploaded = std::thread::scope(|scope| {
         scope
-            .spawn(|| {
-                store.put_attachment("b", "att_b", "x.bin", "application/octet-stream", &bytes, 1001)
-                    .unwrap()
-            })
+            .spawn(|| store.put_attachment("b", "att_b", "x.bin", "application/octet-stream", &bytes, 1001).unwrap())
             .join()
             .unwrap()
     });
@@ -126,9 +79,7 @@ fn session_cleanup_keeps_blob_reuploaded_after_delete_commit() {
 #[test]
 fn unclaimed_unique_blob_is_collected() {
     let (_dir, store) = fixture();
-    let a = store
-        .put_attachment("a", "att_a", "a.txt", "text/plain", b"unique", 0)
-        .unwrap();
+    let a = store.put_attachment("a", "att_a", "a.txt", "text/plain", b"unique", 0).unwrap();
     store.expire_attachments(UNCLAIMED_TTL_MS).unwrap();
     assert!(store.get_blob(&a.blob.blake3).unwrap().is_none());
 }
@@ -137,9 +88,7 @@ fn unclaimed_unique_blob_is_collected() {
 fn unclaimed_unique_external_blob_is_collected() {
     let (dir, store) = fixture();
     let bytes = vec![b'x'; INLINE_BLOB_THRESHOLD + 1];
-    let a = store
-        .put_attachment("a", "att_a", "x.bin", "application/octet-stream", &bytes, 0)
-        .unwrap();
+    let a = store.put_attachment("a", "att_a", "x.bin", "application/octet-stream", &bytes, 0).unwrap();
     let path = dir.path().join("blobs").join(&a.blob.blake3);
     assert!(path.is_file());
     store.expire_attachments(UNCLAIMED_TTL_MS).unwrap();
@@ -182,8 +131,6 @@ fn tool_images_do_not_consume_user_upload_quota() {
         })
         .unwrap();
     // User upload must still succeed because tool screenshots do not count toward user upload quota.
-    let uploaded = store
-        .put_attachment("a", "att_user_1", "image.png", "image/png", &png, 200)
-        .unwrap();
+    let uploaded = store.put_attachment("a", "att_user_1", "image.png", "image/png", &png, 200).unwrap();
     assert_eq!(uploaded.id, "att_user_1");
 }

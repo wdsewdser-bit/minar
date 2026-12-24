@@ -28,11 +28,7 @@ fn short(text: &str, limit: usize) -> String {
 
 impl Task {
     fn label(&self) -> String {
-        let status = if self.blocked {
-            "blocked"
-        } else {
-            "in_progress"
-        };
+        let status = if self.blocked { "blocked" } else { "in_progress" };
         format!("{} [{}] {}", short(&self.id, 100), status, self.title)
     }
 }
@@ -77,9 +73,7 @@ fn open_tasks(store: &Store, sid: &str) -> Result<Vec<Task>, StoreError> {
             "SELECT seq FROM event WHERE stream_id=?1 AND type='run.started' AND seq>?2
              AND json_extract(payload_json,'$.input_ids[0]') GLOB 'inp_*' ORDER BY seq",
         )?;
-        let seqs = starts
-            .query_map((sid, first.seq), |row| row.get::<_, i64>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
+        let seqs = starts.query_map((sid, first.seq), |row| row.get::<_, i64>(0))?.collect::<Result<Vec<_>, _>>()?;
         // A queued user reply can join an API step without starting another turn.
         // Only a confirmed delivery consumes this one-shot follow-up.
         let delivered: i64 = db.query_row(
@@ -106,24 +100,12 @@ fn elapsed(ms: i64) -> String {
     }
 }
 
-pub(crate) fn receipt(
-    store: &Store,
-    sid: &str,
-    current: &str,
-    now: i64,
-) -> Result<Option<String>, StoreError> {
+pub(crate) fn receipt(store: &Store, sid: &str, current: &str, now: i64) -> Result<Option<String>, StoreError> {
     let mut lines: Vec<_> = open_tasks(store, sid)?
         .into_iter()
         .filter(|task| task.id != current)
         .take(8)
-        .map(|task| {
-            format!(
-                "{} · {} 轮 / {}前",
-                task.label(),
-                task.turns,
-                elapsed(now.saturating_sub(task.at_ms))
-            )
-        })
+        .map(|task| format!("{} · {} 轮 / {}前", task.label(), task.turns, elapsed(now.saturating_sub(task.at_ms))))
         .collect();
     if lines.is_empty() {
         return Ok(None);
@@ -135,31 +117,18 @@ pub(crate) fn receipt(
 
 // The actor serializes preparation within a session. Each new note has a new
 // source seq, resetting both reminders without touching ledger history.
-pub(super) fn reminder(
-    store: &Store,
-    sid: &str,
-    new_turn: bool,
-) -> Result<Option<String>, StoreError> {
+pub(super) fn reminder(store: &Store, sid: &str, new_turn: bool) -> Result<Option<String>, StoreError> {
     let tasks = open_tasks(store, sid)?;
     let mut lines: Vec<_> = tasks
         .iter()
         .filter(|t| t.blocked && !t.replied)
-        .map(|t| {
-            format!(
-                "受阻任务 {}（{}）——用户已回复，判断能否继续或结束。",
-                short(&t.id, 100),
-                t.reason
-            )
-        })
+        .map(|t| format!("受阻任务 {}（{}）——用户已回复，判断能否继续或结束。", short(&t.id, 100), t.reason))
         .collect();
     if new_turn && tasks.iter().any(|t| t.turns >= INTERVAL) {
         let key = format!("ledger_nudge:{sid}");
         let mut last: BTreeMap<i64, usize> = store.read_with(|db| {
-            let raw: String = db.query_row(
-                "SELECT COALESCE((SELECT value_json FROM meta WHERE key=?1),'{}')",
-                [&key],
-                |r| r.get(0),
-            )?;
+            let raw: String =
+                db.query_row("SELECT COALESCE((SELECT value_json FROM meta WHERE key=?1),'{}')", [&key], |r| r.get(0))?;
             Ok(serde_json::from_str(&raw)?)
         })?;
         let mut stale = Vec::new();
@@ -201,17 +170,11 @@ mod tests {
             kind: "progress".into(),
             task_key: Some(task.into()),
             status: Some(status.into()),
-            content: json!({"task_id":task,"title":format!("标题 {task}"),"text":"缺少\n输入参数"})
-                .to_string(),
+            content: json!({"task_id":task,"title":format!("标题 {task}"),"text":"缺少\n输入参数"}).to_string(),
             evidence_seq: None,
             is_pinned: false,
         };
-        harness_runtime::rewind::execute_store_record_note(
-            &f.service.store,
-            &SessionId::new(sid),
-            &row,
-        )
-        .unwrap();
+        harness_runtime::rewind::execute_store_record_note(&f.service.store, &SessionId::new(sid), &row).unwrap();
     }
 
     fn start(f: &Fixture, sid: &str, prefix: &str) {
@@ -227,10 +190,15 @@ mod tests {
         )
         .unwrap();
         append_internal_event(
-            &f.service.dispatcher, sid, "run.finished", Some(&format!("r{seq}")),
+            &f.service.dispatcher,
+            sid,
+            "run.finished",
+            Some(&format!("r{seq}")),
             json!({"run_id":format!("r{seq}"),"status":"succeeded","reason":"succeeded","pending_input_ids":[]}),
-            None, crate::auth::now_ms(),
-        ).unwrap();
+            None,
+            crate::auth::now_ms(),
+        )
+        .unwrap();
     }
 
     #[harness_fixture_test::test]
@@ -238,9 +206,7 @@ mod tests {
         let f = Fixture::new();
         let sid = f.create();
         update(&f, &sid, "current", "active");
-        assert!(receipt(&f.service.store, &sid, "current", 0)
-            .unwrap()
-            .is_none());
+        assert!(receipt(&f.service.store, &sid, "current", 0).unwrap().is_none());
         for status in ["done", "revoked"] {
             update(&f, &sid, status, "blocked");
             update(&f, &sid, status, status);
@@ -253,22 +219,12 @@ mod tests {
             update(&f, &sid, &format!("work-{i}"), "active");
         }
         update(&f, &sid, "refreshed", "blocked");
-        let text = receipt(
-            &f.service.store,
-            &sid,
-            "current",
-            crate::auth::now_ms() + 7_200_000,
-        )
-        .unwrap()
-        .unwrap();
+        let text = receipt(&f.service.store, &sid, "current", crate::auth::now_ms() + 7_200_000).unwrap().unwrap();
         let lines: Vec<_> = text.lines().collect();
         assert_eq!(lines.len(), 10, "{text}");
         assert_eq!(lines[1], "oldest [blocked] 标题 oldest · 1 轮 / 2 小时前");
         for i in 1..=7 {
-            assert!(
-                lines[i + 1].starts_with(&format!("work-{i} [in_progress] 标题 work-{i} · 0 轮")),
-                "{text}"
-            );
+            assert!(lines[i + 1].starts_with(&format!("work-{i} [in_progress] 标题 work-{i} · 0 轮")), "{text}");
         }
         assert_eq!(lines[9], "已完成或已过时的请标 done/superseded。");
     }
@@ -288,11 +244,7 @@ mod tests {
         start(&f, &sid, "inp");
         assert!(reminder(&f.service.store, &sid, false).unwrap().is_none());
         let text = check().unwrap();
-        assert!(
-            text.contains("A [in_progress] 标题 A")
-                && !text.contains("标题 B")
-                && !text.contains("输入参数")
-        );
+        assert!(text.contains("A [in_progress] 标题 A") && !text.contains("标题 B") && !text.contains("输入参数"));
         assert!(reminder(&f.restart().store, &sid, true).unwrap().is_none());
         for _ in 0..4 {
             start(&f, &sid, "inp");
@@ -312,10 +264,7 @@ mod tests {
     }
 
     fn send(sid: &str, id: &str) -> Value {
-        command(
-            id,
-            json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":id}]}),
-        )
+        command(id, json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":id}]}))
     }
     fn assert_blocked_tail(f: &Fixture) {
         let reqs = f.model.requests.lock().unwrap();
@@ -329,23 +278,13 @@ mod tests {
         let sid = f.create();
         update(&f, &sid, "T", "blocked");
         start(&f, &sid, "jinp");
-        f.model
-            .scripts
-            .lock()
-            .unwrap()
-            .push_back(vec![ModelEvent::TextDelta { text: "ok".into() }]);
-        f.service
-            .turn_send(&f.admin, send(&sid, "reply"))
-            .await
-            .unwrap();
+        f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "ok".into() }]);
+        f.service.turn_send(&f.admin, send(&sid, "reply")).await.unwrap();
         f.finalized(&sid).await;
         assert_blocked_tail(&f);
         assert!(reminder(&f.service.store, &sid, true).unwrap().is_none());
         update(&f, &sid, "T", "blocked");
-        assert!(reminder(&f.service.store, &sid, true)
-            .unwrap()
-            .unwrap()
-            .contains("受阻任务 T"));
+        assert!(reminder(&f.service.store, &sid, true).unwrap().unwrap().contains("受阻任务 T"));
         update(&f, &sid, "T", "revoked");
         assert!(reminder(&f.service.store, &sid, true).unwrap().is_none());
     }
@@ -364,10 +303,7 @@ mod tests {
             }],
             vec![ModelEvent::TextDelta { text: "ok".into() }],
         ]);
-        f.service
-            .turn_send(&f.admin, send(&sid, "initial"))
-            .await
-            .unwrap();
+        f.service.turn_send(&f.admin, send(&sid, "initial")).await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while f.model.started_requests.lock().unwrap().is_empty() {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -376,10 +312,7 @@ mod tests {
         .await
         .unwrap();
         update(&f, &sid, "T", "blocked");
-        f.service
-            .turn_send(&f.admin, send(&sid, "answer"))
-            .await
-            .unwrap();
+        f.service.turn_send(&f.admin, send(&sid, "answer")).await.unwrap();
         gate.notify_one();
         f.finalized(&sid).await;
         assert_blocked_tail(&f);

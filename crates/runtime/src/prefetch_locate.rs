@@ -145,8 +145,7 @@ fn locate_workspace(
             if coords.len() >= MAX_LOCATE_SLICES {
                 break;
             }
-            let budget = (MAX_FILE_LINES.saturating_sub(file_used))
-                .min(MAX_TOTAL_LINES.saturating_sub(total_used));
+            let budget = (MAX_FILE_LINES.saturating_sub(file_used)).min(MAX_TOTAL_LINES.saturating_sub(total_used));
             if budget < MIN_TRUNCATED_WINDOW {
                 break;
             }
@@ -258,21 +257,13 @@ fn windows(lines: &[&str], terms: &[LocateTerm], allow_fallback: bool) -> Vec<Wi
                 let mut start = seg_start;
                 while start <= seg_end {
                     let end = (start + MAX_WINDOW_LINES - 1).min(seg_end);
-                    let focus = group_hits
-                        .iter()
-                        .copied()
-                        .find(|line| *line >= start && *line <= end);
+                    let focus = group_hits.iter().copied().find(|line| *line >= start && *line <= end);
                     if focus.is_none() && !allow_fallback {
                         start = end + 1;
                         continue;
                     }
                     let focus = focus.unwrap_or(start);
-                    out.push(Window {
-                        start,
-                        end,
-                        focus,
-                        reason: bounded_reason(&terms[term_index]),
-                    });
+                    out.push(Window { start, end, focus, reason: bounded_reason(&terms[term_index]) });
                     claimed.push((start, end));
                     start = end + 1;
                 }
@@ -286,11 +277,7 @@ fn windows(lines: &[&str], terms: &[LocateTerm], allow_fallback: bool) -> Vec<Wi
 /// [start,end] 去掉已被更稀有词条占用的区间后剩下的段。
 /// Segments of [start,end] not already claimed by rarer terms.
 fn uncovered(start: usize, end: usize, covered: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    let mut taken: Vec<(usize, usize)> = covered
-        .iter()
-        .copied()
-        .filter(|(s, e)| *s <= end && *e >= start)
-        .collect();
+    let mut taken: Vec<(usize, usize)> = covered.iter().copied().filter(|(s, e)| *s <= end && *e >= start).collect();
     taken.sort();
     let mut out = Vec::new();
     let mut cursor = start;
@@ -308,9 +295,7 @@ fn uncovered(start: usize, end: usize, covered: &[(usize, usize)]) -> Vec<(usize
 
 fn matching_terms(line: &str, terms: &[LocateTerm], normalized: &[String]) -> Vec<usize> {
     let lowered = line.to_ascii_lowercase();
-    (0..terms.len())
-        .filter(|i| line.contains(&terms[*i].text) || lowered.contains(normalized[*i].as_str()))
-        .collect()
+    (0..terms.len()).filter(|i| line.contains(&terms[*i].text) || lowered.contains(normalized[*i].as_str())).collect()
 }
 
 fn bounded_reason(term: &LocateTerm) -> String {
@@ -348,11 +333,7 @@ fn tokens(text: &str) -> Vec<String> {
         let current = chars[index];
         if matches!(current, '"' | '\'' | '\u{60}') {
             let mut end = index + 1;
-            while end < chars.len()
-                && end - index <= MAX_TERM_CHARS
-                && chars[end] != current
-                && chars[end] != '\n'
-            {
+            while end < chars.len() && end - index <= MAX_TERM_CHARS && chars[end] != current && chars[end] != '\n' {
                 end += 1;
             }
             if end < chars.len() && chars[end] == current && end > index + 1 {
@@ -363,8 +344,7 @@ fn tokens(text: &str) -> Vec<String> {
                 continue;
             }
         }
-        let keep = current.is_ascii_alphanumeric()
-            || matches!(current, '_' | '/' | '\\' | '.' | '-' | ':' | '@' | '$');
+        let keep = current.is_ascii_alphanumeric() || matches!(current, '_' | '/' | '\\' | '.' | '-' | ':' | '@' | '$');
         rest.push(if keep { current } else { ' ' });
         index += 1;
     }
@@ -386,8 +366,30 @@ fn words(text: &str) -> Vec<String> {
             word.trim_matches(|c: char| {
                 matches!(
                     c,
-                    '.' | ',' | ';' | ':' | '-' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
-                        | '!' | '?' | '/' | '\\' | '=' | '+' | '*' | '&' | '|' | '~' | '^' | '%'
+                    '.' | ','
+                        | ';'
+                        | ':'
+                        | '-'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '<'
+                        | '>'
+                        | '!'
+                        | '?'
+                        | '/'
+                        | '\\'
+                        | '='
+                        | '+'
+                        | '*'
+                        | '&'
+                        | '|'
+                        | '~'
+                        | '^'
+                        | '%'
                         | '#'
                 )
             })
@@ -418,9 +420,7 @@ fn expand_word(word: &str, out: &mut Vec<String>) {
     }
     let first = word.chars().next().unwrap_or(' ');
     let identifier = (first.is_ascii_alphabetic() || first == '_')
-        && word
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.'));
+        && word.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.'));
     if !identifier {
         return;
     }
@@ -435,13 +435,9 @@ fn expand_word(word: &str, out: &mut Vec<String>) {
 
 fn split_extension(word: &str) -> Option<&str> {
     let (stem, extension) = word.rsplit_once('.')?;
-    const SOURCE_EXTENSIONS: [&str; 16] = [
-        "rs", "ts", "tsx", "js", "mjs", "cjs", "jsx", "py", "json", "toml", "md", "c", "h", "go",
-        "java", "css",
-    ];
-    (SOURCE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
-        && stem.chars().count() >= 3)
-        .then_some(stem)
+    const SOURCE_EXTENSIONS: [&str; 16] =
+        ["rs", "ts", "tsx", "js", "mjs", "cjs", "jsx", "py", "json", "toml", "md", "c", "h", "go", "java", "css"];
+    (SOURCE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str()) && stem.chars().count() >= 3).then_some(stem)
 }
 
 fn push_unique(out: &mut Vec<String>, word: &str) {
@@ -461,13 +457,99 @@ fn push_unique(out: &mut Vec<String>, word: &str) {
 /// 高频泛词与语言关键字，命中只会浪费切片预算。
 /// High-frequency generic words and language keywords would only waste the slice budget.
 const STOPWORDS: &[&str] = &[
-    "the", "and", "for", "with", "this", "that", "from", "into", "not", "but", "you", "your",
-    "are", "was", "were", "has", "have", "had", "how", "why", "what", "when", "where", "which",
-    "should", "would", "could", "can", "cannot", "please", "then", "than", "there", "here",
-    "they", "them", "their", "its", "all", "any", "some", "one", "two", "use", "using", "used",
-    "run", "runs", "file", "files", "line", "lines", "code", "source", "function", "functions",
-    "test", "tests", "error", "errors", "fix", "bug", "issue", "change", "make", "add", "remove",
-    "update", "check", "read", "write", "edit", "grep", "path", "value", "string", "type", "name",
-    "return", "const", "struct", "impl", "enum", "match", "self", "true", "false", "none", "some",
-    "async", "await", "static", "import", "export", "class",
+    "the",
+    "and",
+    "for",
+    "with",
+    "this",
+    "that",
+    "from",
+    "into",
+    "not",
+    "but",
+    "you",
+    "your",
+    "are",
+    "was",
+    "were",
+    "has",
+    "have",
+    "had",
+    "how",
+    "why",
+    "what",
+    "when",
+    "where",
+    "which",
+    "should",
+    "would",
+    "could",
+    "can",
+    "cannot",
+    "please",
+    "then",
+    "than",
+    "there",
+    "here",
+    "they",
+    "them",
+    "their",
+    "its",
+    "all",
+    "any",
+    "some",
+    "one",
+    "two",
+    "use",
+    "using",
+    "used",
+    "run",
+    "runs",
+    "file",
+    "files",
+    "line",
+    "lines",
+    "code",
+    "source",
+    "function",
+    "functions",
+    "test",
+    "tests",
+    "error",
+    "errors",
+    "fix",
+    "bug",
+    "issue",
+    "change",
+    "make",
+    "add",
+    "remove",
+    "update",
+    "check",
+    "read",
+    "write",
+    "edit",
+    "grep",
+    "path",
+    "value",
+    "string",
+    "type",
+    "name",
+    "return",
+    "const",
+    "struct",
+    "impl",
+    "enum",
+    "match",
+    "self",
+    "true",
+    "false",
+    "none",
+    "some",
+    "async",
+    "await",
+    "static",
+    "import",
+    "export",
+    "class",
 ];

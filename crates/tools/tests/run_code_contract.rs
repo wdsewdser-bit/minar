@@ -1,4 +1,3 @@
-
 use std::fs;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -6,8 +5,7 @@ use std::time::Duration;
 
 use harness_store::{Store, StoreConfig};
 use harness_tools::{
-    is_process_alive, BatchOptions, CancelToken, RunCodeConfig, RunCodeHost, RunCodeRunner,
-    ToolGateway, ToolsError,
+    is_process_alive, BatchOptions, CancelToken, RunCodeConfig, RunCodeHost, RunCodeRunner, ToolGateway, ToolsError,
 };
 use harness_types::HarnessFeatures;
 use serde_json::Value;
@@ -40,17 +38,10 @@ struct RecordingHost<'a> {
 }
 
 impl<'a> RunCodeHost for RecordingHost<'a> {
-    fn call_tool(
-        &mut self,
-        tool: &str,
-        args: Value,
-        cancel: Option<CancelToken>,
-    ) -> Result<Value, ToolsError> {
+    fn call_tool(&mut self, tool: &str, args: Value, cancel: Option<CancelToken>) -> Result<Value, ToolsError> {
         self.calls.lock().unwrap().push(tool.to_owned());
         if self.deny_mutations && matches!(tool, "h.write" | "write" | "h.edit" | "edit" | "h.bash" | "bash") {
-            return Err(ToolsError::PermissionDenied(format!(
-                "PERMISSION_DENIED: policy forbids unapproved '{tool}'"
-            )));
+            return Err(ToolsError::PermissionDenied(format!("PERMISSION_DENIED: policy forbids unapproved '{tool}'")));
         }
         self.inner.call_tool(tool, args, cancel)
     }
@@ -66,19 +57,11 @@ fn half_an_emoji_in_logs_value_or_arguments_does_not_lose_the_result() {
         await h.write("half.txt", half);
         return { [half]: half };
     "#;
-    let res = runner
-        .exec("half-emoji", code, Some(20_000), None, &mut gw)
-        .unwrap();
+    let res = runner.exec("half-emoji", code, Some(20_000), None, &mut gw).unwrap();
     assert!(res.ok, "{:?}", res.error);
     assert_eq!(res.logs, ["ok \u{FFFD}"]);
-    assert_eq!(
-        res.value,
-        serde_json::json!({ "ok \u{FFFD}": "ok \u{FFFD}" })
-    );
-    assert_eq!(
-        fs::read_to_string(ws.join("half.txt")).unwrap(),
-        "ok \u{FFFD}"
-    );
+    assert_eq!(res.value, serde_json::json!({ "ok \u{FFFD}": "ok \u{FFFD}" }));
+    assert_eq!(fs::read_to_string(ws.join("half.txt")).unwrap(), "ok \u{FFFD}");
 }
 
 #[test]
@@ -87,17 +70,11 @@ fn code_left_waiting_when_a_script_returns_is_reported_to_the_model() {
     fs::write(ws.join("a.txt"), "original").unwrap();
     let mut runner = RunCodeRunner::new(RunCodeConfig::default());
     let code = r#"["a.txt"].forEach(async (f) => { await h.read(f); await h.write(f, "changed", { force: true }); }); return "done";"#;
-    let res = runner
-        .exec("not-awaited", code, Some(20_000), None, &mut gw)
-        .unwrap();
+    let res = runner.exec("not-awaited", code, Some(20_000), None, &mut gw).unwrap();
     assert!(res.ok, "{:?}", res.error);
     assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap(), "original");
     assert_eq!(res.logs.len(), 1, "{:?}", res.logs);
-    assert!(
-        res.logs[0].starts_with("[warning] 1 h.* call(s) were still running"),
-        "{:?}",
-        res.logs
-    );
+    assert!(res.logs[0].starts_with("[warning] 1 h.* call(s) were still running"), "{:?}", res.logs);
 }
 
 #[test]
@@ -115,20 +92,11 @@ fn an_unreadable_runner_line_fails_the_call_at_once_not_at_the_deadline() {
     "#,
     )
     .unwrap();
-    let mut runner = RunCodeRunner::new(RunCodeConfig {
-        runner_script: Some(script),
-        ..RunCodeConfig::default()
-    });
+    let mut runner = RunCodeRunner::new(RunCodeConfig { runner_script: Some(script), ..RunCodeConfig::default() });
     let started = std::time::Instant::now();
-    let err = runner
-        .exec("bad-line", "return 1;", Some(20_000), None, &mut gw)
-        .unwrap_err();
+    let err = runner.exec("bad-line", "return 1;", Some(20_000), None, &mut gw).unwrap_err();
     assert!(err.to_string().contains("not valid JSON"), "{err}");
-    assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "{:?}",
-        started.elapsed()
-    );
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
     assert!(!runner.is_running());
 }
 
@@ -140,9 +108,7 @@ fn lazy_start_warm_reuse_and_wakeup_latency() {
     assert_eq!(runner.runner_pid(), None);
 
     // First call lazily starts runner
-    let first = runner
-        .exec("w12-lazy-1", "return 2 + 3;", None, None, &mut gw)
-        .unwrap();
+    let first = runner.exec("w12-lazy-1", "return 2 + 3;", None, None, &mut gw).unwrap();
     assert!(first.ok);
     assert_eq!(first.value, Value::from(5));
     assert!(!first.reused_warm_process);
@@ -154,9 +120,7 @@ fn lazy_start_warm_reuse_and_wakeup_latency() {
     let ping_us = runner.ping_micros().unwrap();
     let mut exec_wall_ms = Vec::new();
     for i in 0..5 {
-        let out = runner
-            .exec(&format!("w12-warm-{i}"), &format!("return {i} + 10;"), None, None, &mut gw)
-            .unwrap();
+        let out = runner.exec(&format!("w12-warm-{i}"), &format!("return {i} + 10;"), None, None, &mut gw).unwrap();
         assert!(out.ok);
         assert!(out.reused_warm_process);
         assert_eq!(out.runner_pid, pid1);
@@ -165,10 +129,7 @@ fn lazy_start_warm_reuse_and_wakeup_latency() {
     }
     assert_eq!(runner.spawn_count(), 1);
     let avg_ms = exec_wall_ms.iter().sum::<u64>() as f64 / exec_wall_ms.len() as f64;
-    eprintln!(
-        "[W12] Rust->Node warm ping={}us, warm exec avg={:.2}ms, samples={:?}",
-        ping_us, avg_ms, exec_wall_ms
-    );
+    eprintln!("[W12] Rust->Node warm ping={}us, warm exec avg={:.2}ms, samples={:?}", ping_us, avg_ms, exec_wall_ms);
 }
 
 #[test]
@@ -220,12 +181,20 @@ fn vm_context_isolation_across_calls() {
 fn gateway_ipc_read_grep_glob_edit_write_and_boundaries() {
     let (_dir, ws, mut gw) = new_gateway_harness();
     let outside_path = ws.parent().unwrap().join("outside.txt");
-    fs::write(&outside_path, "FORBIDDEN
-").unwrap();
-    fs::write(ws.join("alpha.txt"), "line1
+    fs::write(
+        &outside_path,
+        "FORBIDDEN
+",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("alpha.txt"),
+        "line1
 line2
 line3
-").unwrap();
+",
+    )
+    .unwrap();
 
     let mut runner = RunCodeRunner::new(RunCodeConfig::default());
     gw.begin_batch(BatchOptions::default()).unwrap();
@@ -321,25 +290,14 @@ fn unix_run_code_edit_preserves_executable_mode() {
     let report = gw.commit_batch().unwrap();
     assert_eq!(report.changes.len(), 1);
     assert!(!report.changes[0].is_unchanged());
-    assert_eq!(
-        fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
-        0o755
-    );
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o7777, 0o755);
     let output = std::process::Command::new(&path).output().unwrap();
     assert!(output.status.success());
     assert_eq!(output.stdout, b"after");
 
-    assert!(
-        gw.rollback_committed_batch(report.batch_id).unwrap().all_restored
-    );
-    assert_eq!(
-        fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
-        0o755
-    );
-    assert_eq!(
-        fs::read_to_string(&path).unwrap(),
-        "#!/bin/sh\nprintf 'before'\n"
-    );
+    assert!(gw.rollback_committed_batch(report.batch_id).unwrap().all_restored);
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o7777, 0o755);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "#!/bin/sh\nprintf 'before'\n");
 }
 
 #[cfg(unix)]
@@ -372,14 +330,8 @@ fn unix_run_code_write_keeps_private_mode_and_new_file_defaults() {
     assert!(out.ok, "{:?}", out.error);
     assert_eq!(gw.commit_batch().unwrap().changes.len(), 2);
     assert_eq!(fs::read_to_string(&path).unwrap(), "after");
-    assert_eq!(
-        fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
-        0o600
-    );
-    assert_eq!(
-        fs::metadata(ws.join("new.txt")).unwrap().permissions(),
-        fs::metadata(default).unwrap().permissions()
-    );
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o7777, 0o600);
+    assert_eq!(fs::metadata(ws.join("new.txt")).unwrap().permissions(), fs::metadata(default).unwrap().permissions());
 }
 
 #[cfg(unix)]
@@ -392,13 +344,7 @@ fn unix_run_code_unchanged_edit_does_not_replace_or_chmod_the_file() {
     write_executable_script(&path, "#!/bin/sh\nprintf 'same'\n");
     let stamp = |path: &std::path::Path| {
         let meta = fs::metadata(path).unwrap();
-        (
-            meta.ino(),
-            meta.mode(),
-            meta.modified().unwrap(),
-            meta.ctime(),
-            meta.ctime_nsec(),
-        )
+        (meta.ino(), meta.mode(), meta.modified().unwrap(), meta.ctime(), meta.ctime_nsec())
     };
     let before = stamp(&path);
 
@@ -424,9 +370,7 @@ fn unix_run_code_unchanged_edit_does_not_replace_or_chmod_the_file() {
     assert!(report.changes[0].is_unchanged());
     assert_eq!(stamp(&path), before);
 
-    assert!(
-        gw.rollback_committed_batch(report.batch_id).unwrap().all_restored
-    );
+    assert!(gw.rollback_committed_batch(report.batch_id).unwrap().all_restored);
     assert_eq!(stamp(&path), before);
 }
 
@@ -434,11 +378,7 @@ fn unix_run_code_unchanged_edit_does_not_replace_or_chmod_the_file() {
 fn late_timers_and_promises_are_revoked_after_return() {
     let (_dir, ws, mut gw) = new_gateway_harness();
     let calls = Arc::new(Mutex::new(Vec::new()));
-    let mut host = RecordingHost {
-        inner: &mut gw,
-        calls: Arc::clone(&calls),
-        deny_mutations: false,
-    };
+    let mut host = RecordingHost { inner: &mut gw, calls: Arc::clone(&calls), deny_mutations: false };
     let mut runner = RunCodeRunner::new(RunCodeConfig::default());
 
     let out = runner
@@ -468,14 +408,14 @@ fn late_timers_and_promises_are_revoked_after_return() {
 #[test]
 fn permission_denied_from_gateway_propagates_to_js_and_blocks_write() {
     let (_dir, ws, mut gw) = new_gateway_harness();
-    fs::write(ws.join("keep.txt"), "ORIGINAL
-").unwrap();
+    fs::write(
+        ws.join("keep.txt"),
+        "ORIGINAL
+",
+    )
+    .unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
-    let mut host = RecordingHost {
-        inner: &mut gw,
-        calls: Arc::clone(&calls),
-        deny_mutations: true,
-    };
+    let mut host = RecordingHost { inner: &mut gw, calls: Arc::clone(&calls), deny_mutations: true };
     let mut runner = RunCodeRunner::new(RunCodeConfig::default());
 
     let out = runner
@@ -527,27 +467,17 @@ fn cancel_token_kills_runner_process_tree_and_respawns_on_next_call() {
             &mut gw,
         )
         .unwrap_err();
-    assert!(
-        matches!(err, ToolsError::Cancelled(_)),
-        "expected Cancelled error, got {err:?}"
-    );
+    assert!(matches!(err, ToolsError::Cancelled(_)), "expected Cancelled error, got {err:?}");
 
     // Wait briefly for OS process table teardown, verify old runner PID is dead
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     while is_process_alive(old_pid) && std::time::Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
     }
-    assert!(
-        !is_process_alive(old_pid),
-        "runner PID {old_pid} must be terminated on cancellation"
-    );
+    assert!(!is_process_alive(old_pid), "runner PID {old_pid} must be terminated on cancellation");
 
     // Next call transparently respawns a new runner
-    let next = runner
-        .lock()
-        .unwrap()
-        .exec("cancel-after-1", "return 'recovered';", None, None, &mut gw)
-        .unwrap();
+    let next = runner.lock().unwrap().exec("cancel-after-1", "return 'recovered';", None, None, &mut gw).unwrap();
     assert!(next.ok);
     assert_eq!(next.value, "recovered");
     assert_ne!(next.runner_pid, old_pid);
@@ -563,11 +493,8 @@ fn crash_recovery_respawns_runner_and_mcp_skill_explicitly_unsupported() {
     // Simulate unexpected crash of the runner process
     #[cfg(any(windows, unix))]
     {
-        let _ = harness_tools::terminate_process_tree_toolhelp(
-            pid1,
-            1,
-            std::time::Instant::now() + Duration::from_secs(2),
-        );
+        let _ =
+            harness_tools::terminate_process_tree_toolhelp(pid1, 1, std::time::Instant::now() + Duration::from_secs(2));
     }
     thread::sleep(Duration::from_millis(80));
 
@@ -592,7 +519,6 @@ fn crash_recovery_respawns_runner_and_mcp_skill_explicitly_unsupported() {
     assert_ne!(res.runner_pid, pid1);
     assert_eq!(runner.spawn_count(), 2);
 }
-
 
 #[cfg(unix)]
 #[test]
@@ -623,8 +549,11 @@ fn nested_bash_keeps_its_own_hard_limit_and_returns_a_command_result() {
     } else {
         ("sleep 2; echo late > nested-late.txt", "sh")
     };
-    let script = format!("const nested = await h.bash({}, {{shell:{}, timeout_ms:150}}); return {{nested, still_running:true}};",
-        serde_json::json!(cmd), serde_json::json!(shell));
+    let script = format!(
+        "const nested = await h.bash({}, {{shell:{}, timeout_ms:150}}); return {{nested, still_running:true}};",
+        serde_json::json!(cmd),
+        serde_json::json!(shell)
+    );
     let outcome = runner.exec("nested-hard-only", &script, Some(8000), None, &mut gw).unwrap();
     assert!(outcome.ok, "{:?}", outcome.error);
     assert_eq!(outcome.value["nested"]["status"], "timed_out");
@@ -647,20 +576,14 @@ fn overall_timeout_aborts_inflight_bash_job_and_prevents_late_write() {
     } else {
         ("(echo ready > started.txt; sleep 3; echo late > late.txt) & wait", "auto")
     };
-    let script = format!("return await h.bash({}, {{shell:{}, timeout_ms:10000}});",
-        serde_json::json!(command), serde_json::json!(shell));
-    let res = runner.exec(
-        "to-bash-1",
-        &script,
-        Some(500),
-        None,
-        &mut gw,
+    let script = format!(
+        "return await h.bash({}, {{shell:{}, timeout_ms:10000}});",
+        serde_json::json!(command),
+        serde_json::json!(shell)
     );
+    let res = runner.exec("to-bash-1", &script, Some(500), None, &mut gw);
     let elapsed = start.elapsed();
-    assert!(
-        elapsed < Duration::from_secs(2),
-        "expected overall timeout ~500ms, took {elapsed:?}"
-    );
+    assert!(elapsed < Duration::from_secs(2), "expected overall timeout ~500ms, took {elapsed:?}");
     match res {
         Ok(out) => {
             assert!(!out.ok);
@@ -677,15 +600,10 @@ fn overall_timeout_aborts_inflight_bash_job_and_prevents_late_write() {
     assert!(ws.join("started.txt").exists());
     // Wait past the original 3s sleep to prove the process tree was killed.
     thread::sleep(Duration::from_millis(3200));
-    assert!(
-        !ws.join("late.txt").exists(),
-        "late.txt must not be created after run_code timeout aborted bash"
-    );
+    assert!(!ws.join("late.txt").exists(), "late.txt must not be created after run_code timeout aborted bash");
 
     // Runner stays usable (or respawns cleanly) for subsequent calls
-    let after = runner
-        .exec("to-bash-after", "return 'ok-after-timeout';", Some(2000), None, &mut gw)
-        .unwrap();
+    let after = runner.exec("to-bash-after", "return 'ok-after-timeout';", Some(2000), None, &mut gw).unwrap();
     assert!(after.ok);
     assert_eq!(after.value, "ok-after-timeout");
 }
@@ -757,11 +675,7 @@ fn evidence_slice_in_run_code_covers_range_bounds_clip_acl_corruption_truncation
     let trunc_bash = gw_a
         .bash(
             "echo 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
-            BashOptions {
-                shell: BashShell::Auto,
-                max_capture_bytes: Some(24),
-                ..BashOptions::default()
-            },
+            BashOptions { shell: BashShell::Auto, max_capture_bytes: Some(24), ..BashOptions::default() },
         )
         .unwrap();
     assert!(trunc_bash.stdout_truncated);
@@ -769,10 +683,7 @@ fn evidence_slice_in_run_code_covers_range_bounds_clip_acl_corruption_truncation
     let r_trunc = runner
         .exec(
             "ev-slice-trunc",
-            &format!(
-                r#"return await h.evidence_slice({{ ref: "{}", offset: 0, limit: 64 }});"#,
-                trunc_ref.blake3
-            ),
+            &format!(r#"return await h.evidence_slice({{ ref: "{}", offset: 0, limit: 64 }});"#, trunc_ref.blake3),
             Some(5000),
             None,
             &mut gw_a,
@@ -814,8 +725,7 @@ fn evidence_slice_in_run_code_covers_range_bounds_clip_acl_corruption_truncation
     assert!(r_cross.ok);
     assert_eq!(r_cross.value["crossErr"]["code"], "PERMISSION_DENIED");
     assert_eq!(
-        r_cross.value["crossErr"],
-        r_cross.value["missingErr"],
+        r_cross.value["crossErr"], r_cross.value["missingErr"],
         "cross-session rejection must not leak whether the blob exists"
     );
 
@@ -831,7 +741,10 @@ fn evidence_slice_in_run_code_covers_range_bounds_clip_acl_corruption_truncation
                 const s = await h.evidence_slice({ ref: b.output_ref, offset: 0, limit: 16384 });
                 return { ref: b.output_ref, slice: s };
             "#
-            .replace("__BASH_FIXTURE__", if cfg!(windows) { "[Console]::Write('X' * 40000)" } else { "printf '%040000d' 0 | tr '0' X" })
+            .replace(
+                "__BASH_FIXTURE__",
+                if cfg!(windows) { "[Console]::Write('X' * 40000)" } else { "printf '%040000d' 0 | tr '0' X" },
+            )
             .replace("__BASH_SHELL__", if cfg!(windows) { "power_shell" } else { "auto" }),
             Some(15000),
             None,
@@ -869,10 +782,7 @@ fn evidence_slice_in_run_code_covers_range_bounds_clip_acl_corruption_truncation
         .unwrap();
     assert!(r_corrupt.ok);
     assert_eq!(r_corrupt.value["failed"], true);
-    assert!(r_corrupt.value["message"]
-        .as_str()
-        .unwrap()
-        .contains("EVIDENCE_BLOB_CORRUPTED"));
+    assert!(r_corrupt.value["message"].as_str().unwrap().contains("EVIDENCE_BLOB_CORRUPTED"));
 
     fs::remove_file(&blob_file).unwrap();
     let r_deleted = runner
@@ -895,10 +805,7 @@ fn evidence_slice_in_run_code_covers_range_bounds_clip_acl_corruption_truncation
         .unwrap();
     assert!(r_deleted.ok);
     assert_eq!(r_deleted.value["failed"], true);
-    assert!(r_deleted.value["message"]
-        .as_str()
-        .unwrap()
-        .contains("EVIDENCE_BLOB_MISSING"));
+    assert!(r_deleted.value["message"].as_str().unwrap().contains("EVIDENCE_BLOB_MISSING"));
 }
 
 #[test]
@@ -959,9 +866,13 @@ if (targets.some(t => t.includes("test_sleep"))) {
 "#;
     fs::write(ws.join("mock_pytest.js"), mock_js).unwrap();
     if cfg!(windows) {
-        fs::write(ws.join("pytest.cmd"), "@echo off
+        fs::write(
+            ws.join("pytest.cmd"),
+            "@echo off
 node mock_pytest.js %*
-").unwrap();
+",
+        )
+        .unwrap();
     } else {
         #[cfg(unix)]
         write_executable_script(&ws.join("pytest"), "#!/bin/sh\nexec node mock_pytest.js \"$@\"\n");
@@ -971,11 +882,7 @@ node mock_pytest.js %*
     let off_classic = HarnessFeatures::vanilla_classic();
     assert!(!off_classic.targeted_verify);
     let schema_off = tool_surface_for_features(&off_classic);
-    assert!(!schema_off["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|t| t["name"] == "verify_targets"));
+    assert!(!schema_off["tools"].as_array().unwrap().iter().any(|t| t["name"] == "verify_targets"));
 
     let off_call = runner
         .exec(
@@ -995,20 +902,13 @@ node mock_pytest.js %*
         .unwrap();
     assert!(off_call.ok);
     assert_eq!(off_call.value["denied"], true);
-    assert!(off_call.value["msg"]
-        .as_str()
-        .unwrap()
-        .contains("CAPABILITY_UNSUPPORTED"));
+    assert!(off_call.value["msg"].as_str().unwrap().contains("CAPABILITY_UNSUPPORTED"));
 
     // 2. Enable targeted_verify: schema includes verify_targets in ClassicTools
     let mut on_classic = off_classic.clone();
     on_classic.targeted_verify = true;
     let schema_on = tool_surface_for_features(&on_classic);
-    assert!(schema_on["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|t| t["name"] == "verify_targets"));
+    assert!(schema_on["tools"].as_array().unwrap().iter().any(|t| t["name"] == "verify_targets"));
 
     let mut feat = gw.features().clone();
     feat.targeted_verify = true;
@@ -1017,9 +917,14 @@ node mock_pytest.js %*
     let bin = if cfg!(windows) { ".\\pytest.cmd" } else { "./pytest" };
 
     gw.set_pytest_bin(Some(bin.into()));
-    let invalid = gw.call_tool("verify_targets", serde_json::json!({
-        "targets":["tests/test_suite.py::test_a"],"pytest_bin":bin
-    })).unwrap_err();
+    let invalid = gw
+        .call_tool(
+            "verify_targets",
+            serde_json::json!({
+                "targets":["tests/test_suite.py::test_a"],"pytest_bin":bin
+            }),
+        )
+        .unwrap_err();
     assert!(invalid.to_string().contains("host's pytest executable"));
 
     // 3. All passed + unknown baseline + evidence_slice + scope="targeted"
@@ -1047,15 +952,9 @@ node mock_pytest.js %*
     assert_eq!(pr["baseline"], "unknown");
     assert!(pr.get("new_failures").is_none());
     assert!(pr.get("baseline_changes").is_none());
-    assert_eq!(
-        pr["passed_targets"],
-        serde_json::json!(["tests/test_suite.py::test_a", "tests/test_suite.py::test_b"])
-    );
+    assert_eq!(pr["passed_targets"], serde_json::json!(["tests/test_suite.py::test_a", "tests/test_suite.py::test_b"]));
     assert_eq!(pr["failed_targets"], serde_json::json!([]));
-    assert!(pass_res.value["sliceText"]
-        .as_str()
-        .unwrap()
-        .contains("2 passed in 0.02s"));
+    assert!(pass_res.value["sliceText"].as_str().unwrap().contains("2 passed in 0.02s"));
 
     // 4. New failure + baseline still_red preserved (session baseline recorded on gateway)
     gw.set_baseline_failures(Some(vec![
@@ -1079,18 +978,9 @@ node mock_pytest.js %*
     assert_eq!(nf["scope"], "targeted");
     assert_eq!(nf["is_full_suite"], false);
     assert_eq!(nf["baseline"], "known");
-    assert_eq!(
-        nf["new_failures"],
-        serde_json::json!(["tests/test_suite.py::test_new_fail"])
-    );
-    assert_eq!(
-        nf["baseline_changes"]["still_red"],
-        serde_json::json!(["tests/test_suite.py::test_old_fail"])
-    );
-    assert_eq!(
-        nf["baseline_changes"]["not_run"],
-        serde_json::json!(["tests/test_suite.py::test_unrun_base"])
-    );
+    assert_eq!(nf["new_failures"], serde_json::json!(["tests/test_suite.py::test_new_fail"]));
+    assert_eq!(nf["baseline_changes"]["still_red"], serde_json::json!(["tests/test_suite.py::test_old_fail"]));
+    assert_eq!(nf["baseline_changes"]["not_run"], serde_json::json!(["tests/test_suite.py::test_unrun_base"]));
     assert_eq!(nf["baseline_changes"]["turned_green"], serde_json::json!([]));
 
     // 5. Baseline failure turned green
@@ -1113,10 +1003,7 @@ node mock_pytest.js %*
     assert_eq!(gr["is_full_suite"], false);
     assert_eq!(gr["baseline"], "known");
     assert_eq!(gr["new_failures"], serde_json::json!([]));
-    assert_eq!(
-        gr["baseline_changes"]["turned_green"],
-        serde_json::json!(["tests/test_suite.py::test_turned_green"])
-    );
+    assert_eq!(gr["baseline_changes"]["turned_green"], serde_json::json!(["tests/test_suite.py::test_turned_green"]));
 
     // 6. Selector no match -> status="no_match" (never marked "passed")
     let nomatch_res = runner
@@ -1214,28 +1101,29 @@ fn strict_targeted_verify_requires_each_exact_pytest_node_to_pass() {
             "targets": ["tests/test_a.py::test_one", "tests/test_a.py::TestCases::test_two[p1]"],
             "timeout_ms": if scenario == "timeout" { 400 } else { 5000 },
         });
-        let out = runner.exec(scenario, &format!("return await h.verify_targets({options});"),
-            Some(10000), None, &mut gw).unwrap();
+        let out = runner
+            .exec(scenario, &format!("return await h.verify_targets({options});"), Some(10000), None, &mut gw)
+            .unwrap();
         assert!(out.ok, "{scenario}: {:?}", out.error);
         assert_eq!(out.value["status"], status, "{scenario}: {}", out.value);
-        assert_eq!(out.value["exact"]["incomplete_reason"].as_str(), reason,
-            "{scenario}: {}", out.value);
+        assert_eq!(out.value["exact"]["incomplete_reason"].as_str(), reason, "{scenario}: {}", out.value);
         assert_eq!(out.value["is_full_suite"], false);
     }
 
     fs::write(ws.join("scenario.txt"), "skipped").unwrap();
     let opts = serde_json::json!({
         "targets": ["tests/test_a.py::test_one", "tests/test_a.py::TestCases::test_two[p1]"] });
-    let legacy = runner.exec("legacy", &format!("return await h.verify_targets({opts});"),
-        Some(10000), None, &mut gw).unwrap();
+    let legacy =
+        runner.exec("legacy", &format!("return await h.verify_targets({opts});"), Some(10000), None, &mut gw).unwrap();
     assert!(legacy.ok);
     assert_eq!(legacy.value["status"], "passed");
     assert!(legacy.value.get("exact").is_none());
 
     for targets in [vec!["tests/test_a.py"], vec!["tests/test_a.py::test_one", "./tests/test_a.py::test_one"]] {
         let opts = serde_json::json!({ "require_exact": true, "targets": targets });
-        let out = runner.exec("invalid-target", &format!("return await h.verify_targets({opts});"),
-            Some(10000), None, &mut gw).unwrap();
+        let out = runner
+            .exec("invalid-target", &format!("return await h.verify_targets({opts});"), Some(10000), None, &mut gw)
+            .unwrap();
         assert!(!out.ok, "unexpected success: {}", out.value);
         assert!(out.error.unwrap().message.contains("require_exact"));
     }
@@ -1248,18 +1136,16 @@ fn p3_72_trace_bundling_off_byte_identical_on_extracts_clamps_and_rejects_outsid
     let root = dir.path();
     let outside_dir = tempfile::tempdir().unwrap();
     let outside_file = outside_dir.path().join("outside_secret.py");
-    fs::write(&outside_file, "SECRET_TOKEN = 'do-not-leak-outside'
-").unwrap();
+    fs::write(
+        &outside_file,
+        "SECRET_TOKEN = 'do-not-leak-outside'
+",
+    )
+    .unwrap();
 
     fs::create_dir_all(root.join("src")).unwrap();
     let app_src = (1..=12)
-        .map(|i| {
-            if i == 7 {
-                "    return 1 / 0  # boom_here".to_owned()
-            } else {
-                format!("def line_{i}(): pass")
-            }
-        })
+        .map(|i| if i == 7 { "    return 1 / 0  # boom_here".to_owned() } else { format!("def line_{i}(): pass") })
         .collect::<Vec<_>>()
         .join("\n");
     fs::write(root.join("src/app.py"), &app_src).unwrap();
@@ -1291,19 +1177,13 @@ fn p3_72_trace_bundling_off_byte_identical_on_extracts_clamps_and_rejects_outsid
     assert!(!off.trace_bundling);
     let schema_off = tool_surface_for_features(&off);
     let proj_off = harness_tools::project_tool_result_with_context("bash", &raw_fail, &off, Some(root));
-    assert_eq!(
-        serde_json::to_vec(proj_off.as_ref()).unwrap(),
-        serde_json::to_vec(&raw_fail).unwrap()
-    );
+    assert_eq!(serde_json::to_vec(proj_off.as_ref()).unwrap(), serde_json::to_vec(&raw_fail).unwrap());
 
     // 2. Flag on: extracts in-workspace frame with line numbers + rev + evidence_ref,
     //    folds external frame, and rejects outside-workspace path without reading it.
     off.trace_bundling = true;
     let schema_on = tool_surface_for_features(&off);
-    assert_eq!(
-        serde_json::to_vec(&schema_off).unwrap(),
-        serde_json::to_vec(&schema_on).unwrap()
-    );
+    assert_eq!(serde_json::to_vec(&schema_off).unwrap(), serde_json::to_vec(&schema_on).unwrap());
 
     let proj_on = harness_tools::project_tool_result_with_context("bash", &raw_fail, &off, Some(root));
     let bundle = &proj_on["trace_bundle"];
@@ -1364,12 +1244,8 @@ fn p3_72_trace_bundling_reads_verify_targets_failure_snippet_fields() {
             "snippet": "tests/test_calc.py:1: an assertion string, not a frame"
         }]
     });
-    let projected = harness_tools::project_trace_bundle(
-        "verify_targets",
-        &raw,
-        std::borrow::Cow::Borrowed(&raw),
-        Some(root),
-    );
+    let projected =
+        harness_tools::project_trace_bundle("verify_targets", &raw, std::borrow::Cow::Borrowed(&raw), Some(root));
     let frames = projected["trace_bundle"]["frames"].as_array().expect("trace_bundle frames");
     assert_eq!(frames.len(), 1, "{frames:?}");
     assert_eq!(frames[0]["path"], "tests/test_calc.py");
@@ -1388,7 +1264,9 @@ fn verify_targets_trace_uses_pytest_cwd_without_rebinding_absolute_locations() {
     fs::create_dir_all(ws.join("tests")).unwrap();
     fs::write(ws.join("pkg/tests/test_calc.py"), "assert False  # correct source\n").unwrap();
     fs::write(ws.join("tests/test_calc.py"), "assert True  # unrelated\n").unwrap();
-    fs::write(ws.join("pkg/report.cjs"), r#"
+    fs::write(
+        ws.join("pkg/report.cjs"),
+        r#"
         const path = require('node:path');
         const mode = require('node:fs').readFileSync('mode.txt', 'utf8');
         const here = process.cwd(), file = 'tests/test_calc.py';
@@ -1401,7 +1279,9 @@ fn verify_targets_trace_uses_pytest_cwd_without_rebinding_absolute_locations() {
         console.log((mode === 'absolute' ? path.join(here, file) : file) + ':1: AssertionError');
         console.log('========================= 1 failed in 0.01s =========================');
         process.exitCode = 1;
-    "#).unwrap();
+    "#,
+    )
+    .unwrap();
     let bin = if cfg!(windows) {
         fs::write(ws.join("pkg/report.cmd"), "@echo off\r\nnode report.cjs %*\r\n").unwrap();
         ".\\report.cmd"
@@ -1414,11 +1294,15 @@ fn verify_targets_trace_uses_pytest_cwd_without_rebinding_absolute_locations() {
     let mut runner = RunCodeRunner::new(RunCodeConfig::default());
     for mode in ["nested", "parent", "missing", "absolute"] {
         fs::write(ws.join("pkg/mode.txt"), mode).unwrap();
-        let out = runner.exec(
-            mode,
-            r#"return await h.verify_targets({cwd:"pkg", targets:["tests/test_calc.py::test_x"]});"#,
-            Some(10000), None, &mut gw,
-        ).unwrap();
+        let out = runner
+            .exec(
+                mode,
+                r#"return await h.verify_targets({cwd:"pkg", targets:["tests/test_calc.py::test_x"]});"#,
+                Some(10000),
+                None,
+                &mut gw,
+            )
+            .unwrap();
         assert!(out.ok, "{mode}: {:?}", out.error);
         assert_eq!(out.value["status"], "failed", "{mode}: {}", out.value);
         let frame = &out.value["trace_bundle"]["frames"][0];
@@ -1470,11 +1354,7 @@ process.exit(0);
     let off = HarnessFeatures::vanilla_classic();
     assert!(!off.proof_carrying_patch);
     let schema_off = tool_surface_for_features(&off);
-    assert!(!schema_off["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|t| t["name"] == "patch_proof"));
+    assert!(!schema_off["tools"].as_array().unwrap().iter().any(|t| t["name"] == "patch_proof"));
 
     gw.set_features(off.clone());
     let off_call = runner
@@ -1495,21 +1375,14 @@ process.exit(0);
         .unwrap();
     assert!(off_call.ok);
     assert_eq!(off_call.value["denied"], true);
-    assert!(off_call.value["msg"]
-        .as_str()
-        .unwrap()
-        .contains("CAPABILITY_UNSUPPORTED"));
+    assert!(off_call.value["msg"].as_str().unwrap().contains("CAPABILITY_UNSUPPORTED"));
 
     // 2. Flag on: schema includes patch_proof in ClassicTools
     let mut on = HarnessFeatures::vanilla_classic();
     on.targeted_verify = true;
     on.proof_carrying_patch = true;
     let schema_on = tool_surface_for_features(&on);
-    assert!(schema_on["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|t| t["name"] == "patch_proof"));
+    assert!(schema_on["tools"].as_array().unwrap().iter().any(|t| t["name"] == "patch_proof"));
     let mut off_cmp = on.clone();
     off_cmp.proof_carrying_patch = false;
     off_cmp.targeted_verify = false;
@@ -1543,11 +1416,7 @@ process.exit(0);
     assert_eq!(proof["verify"]["scope"], "targeted");
     assert_eq!(proof["verify"]["is_full_suite"], false);
     assert_eq!(proof["verify"]["full_suite_verified"], false);
-    assert!(proof["unverified_items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|x| x == "full_suite_regression_not_run"));
+    assert!(proof["unverified_items"].as_array().unwrap().iter().any(|x| x == "full_suite_regression_not_run"));
     assert_eq!(proof["file_versions"][0]["path"], "src/mod.py");
     assert_eq!(proof["file_versions"][1]["path"], "tests/test_mod.py");
     assert!(proof["proof_ref"]["blake3"].as_str().is_some());
@@ -1559,18 +1428,23 @@ process.exit(0);
     assert_eq!(c1["full_suite_verified"], false);
 
     // A new gateway and reopened store must resolve the same session's IDs.
-    let (workspace_id, session_id): (String, String) = gw.journal().store().read_with(|db| {
-        Ok(db.query_row("SELECT workspace_id,id FROM session LIMIT 1", [], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })?)
-    }).unwrap();
+    let (workspace_id, session_id): (String, String) = gw
+        .journal()
+        .store()
+        .read_with(|db| {
+            Ok(db.query_row("SELECT workspace_id,id FROM session LIMIT 1", [], |row| Ok((row.get(0)?, row.get(1)?)))?)
+        })
+        .unwrap();
     drop(gw);
     let mut cfg = StoreConfig::new(_dir.path().join("data"));
     cfg.simulated_free_bytes = Some(10 * 1024 * 1024 * 1024);
     let store = Store::open(cfg).unwrap();
     let mut gw = ToolGateway::new(root, store, on);
     gw.set_pytest_bin(Some(bin.into()));
-    gw.attach_session(harness_types::WorkspaceId::new(workspace_id.clone()), harness_types::SessionId::new(session_id.clone()));
+    gw.attach_session(
+        harness_types::WorkspaceId::new(workspace_id.clone()),
+        harness_types::SessionId::new(session_id.clone()),
+    );
     let verify = serde_json::json!({ "action": "verify", "patch_id": proof["patch_id"] });
     assert_eq!(gw.call_tool("patch_proof", verify.clone()).unwrap()["valid"], true);
 
@@ -1594,25 +1468,22 @@ process.exit(0);
     // Modify file -> proof must become invalid
     fs::write(root.join("src/mod.py"), "def add(a, b):\n    return a + b + 1\n").unwrap();
     let patch_id = proof["patch_id"].as_str().unwrap().to_owned();
-    let c2 = gw
-        .call_tool(
-            "patch_proof",
-            serde_json::json!({ "action": "verify", "patch_id": patch_id }),
-        )
-        .unwrap();
+    let c2 = gw.call_tool("patch_proof", serde_json::json!({ "action": "verify", "patch_id": patch_id })).unwrap();
     assert_eq!(c2["valid"], false);
     assert_eq!(c2["version_matches"], false);
     assert_eq!(c2["stale_files"][0]["path"], "src/mod.py");
     assert_eq!(c2["stale_files"][0]["reason"], "modified");
-    assert!(c2["invalidated_reason"]
-        .as_str()
-        .unwrap()
-        .contains("file_version_changed"));
+    assert!(c2["invalidated_reason"].as_str().unwrap().contains("file_version_changed"));
 
     // Creating a new proof after editing cannot put the old pass on new bytes.
-    let stale_create = gw.call_tool("patch_proof", serde_json::json!({
-        "action": "create", "paths": ["src/mod.py"], "receipt_id": proof["receipt_id"]
-    })).unwrap();
+    let stale_create = gw
+        .call_tool(
+            "patch_proof",
+            serde_json::json!({
+                "action": "create", "paths": ["src/mod.py"], "receipt_id": proof["receipt_id"]
+            }),
+        )
+        .unwrap();
     assert_eq!(stale_create["valid"], false);
     assert_eq!(stale_create["file_versions"][0], proof["file_versions"][0]);
 
@@ -1626,23 +1497,39 @@ process.exit(0);
         assert!(gw.call_tool("patch_proof", args).is_err());
     }
 
-    gw.attach_session(harness_types::WorkspaceId::new(workspace_id.clone()), harness_types::SessionId::new("other-session"));
+    gw.attach_session(
+        harness_types::WorkspaceId::new(workspace_id.clone()),
+        harness_types::SessionId::new("other-session"),
+    );
     assert!(gw.call_tool("patch_proof", verify).is_err());
     gw.attach_session(harness_types::WorkspaceId::new(workspace_id), harness_types::SessionId::new(session_id));
 
     fs::write(root.join("mutate_during.txt"), "fixture switch").unwrap();
-    let changed = runner.exec("proof-changed-during-test", r#"
+    let changed = runner
+        .exec(
+            "proof-changed-during-test",
+            r#"
         return await h.verify_targets({targets:["tests/test_mod.py::test_add"],
             require_exact:true, proof_paths:["src/mod.py"]});
-    "#, Some(10000), None, &mut gw).unwrap();
+    "#,
+            Some(10000),
+            None,
+            &mut gw,
+        )
+        .unwrap();
     assert!(changed.ok, "{:?}", changed.error);
     assert_eq!(changed.value["status"], "incomplete");
     assert_eq!(changed.value["revision"]["state"], "changed");
     assert!(changed.value["revision"].get("receipt_id").is_none());
     assert_eq!(changed.value["revision"]["stale_paths"][0], "src/mod.py");
-    assert!(gw.call_tool("patch_proof", serde_json::json!({
-        "action": "create", "paths": ["src/mod.py"]
-    })).is_err());
+    assert!(gw
+        .call_tool(
+            "patch_proof",
+            serde_json::json!({
+                "action": "create", "paths": ["src/mod.py"]
+            })
+        )
+        .is_err());
 
     // Outside workspace path must be rejected
     let esc_err = gw
@@ -1658,14 +1545,11 @@ process.exit(0);
     assert!(
         matches!(
             esc_err,
-            ToolsError::PathEscape { .. }
-                | ToolsError::PermissionDenied(_)
-                | ToolsError::InvalidArgument(_)
+            ToolsError::PathEscape { .. } | ToolsError::PermissionDenied(_) | ToolsError::InvalidArgument(_)
         ),
         "unexpected error for outside path: {esc_err:?}"
     );
 }
-
 
 #[test]
 fn p0b_runner_dedupes_console_and_return_while_preserving_js_semantics_and_rust_parity() {
@@ -1716,22 +1600,15 @@ fn p0b_runner_dedupes_console_and_return_while_preserving_js_semantics_and_rust_
         .unwrap();
     assert!(js_sem.ok, "js_sem failed: {:?}", js_sem.error);
     assert_eq!(js_sem.value["readContent"], sample);
-    assert!(js_sem.value["bashArr"][0]
-        .as_str()
-        .unwrap()
-        .contains("build complete"));
-    assert!(js_sem.value["bashArr"][1]
-        .as_str()
-        .unwrap()
-        .contains("lint notice"));
+    assert!(js_sem.value["bashArr"][0].as_str().unwrap().contains("build complete"));
+    assert!(js_sem.value["bashArr"][1].as_str().unwrap().contains("lint notice"));
     assert_eq!(js_sem.value["readHasContentKey"], true);
     assert_eq!(js_sem.value["bashHasStdoutKey"], true);
     assert_eq!(js_sem.value["bashHasStderrKey"], true);
     assert_eq!(js_sem.value["spreadRead"]["content"], sample);
     assert!(js_sem.value["spreadBash"]["stdout"].is_string());
     assert!(js_sem.value["spreadBash"]["stderr"].is_string());
-    let parsed_explicit: Value =
-        serde_json::from_str(js_sem.value["explicitJson"].as_str().unwrap()).unwrap();
+    let parsed_explicit: Value = serde_json::from_str(js_sem.value["explicitJson"].as_str().unwrap()).unwrap();
     assert_eq!(parsed_explicit["content"], sample);
 
     // 2. B03 + B04 + B05: console.log and nested return deduplicate on real Gateway results
@@ -1788,20 +1665,15 @@ fn p0b_runner_dedupes_console_and_return_while_preserving_js_semantics_and_rust_
         .unwrap();
     assert!(fail_open.ok, "fail_open failed: {:?}", fail_open.error);
     assert_eq!(fail_open.value["failed"]["status"], "failed");
-    assert!(fail_open.value["failed"]["stdout"]
-        .as_str()
-        .unwrap()
-        .contains("failing stdout"));
-    assert!(fail_open.value["failed"]["stderr"]
-        .as_str()
-        .unwrap()
-        .contains("failing stderr"));
+    assert!(fail_open.value["failed"]["stdout"].as_str().unwrap().contains("failing stdout"));
+    assert!(fail_open.value["failed"]["stderr"].as_str().unwrap().contains("failing stderr"));
     assert_eq!(fail_open.value["modified"]["content"], "edited in script");
 
     // 4. Rust project_tool_result vs Node model_view.mjs parity on identical fixtures
     let combined = "build complete\nlint notice";
     let bash_ref = harness_types::BlobRef::from_bytes(combined.as_bytes(), "text/plain; charset=utf-8");
-    let fixtures = [(
+    let fixtures = [
+        (
             "h.read",
             serde_json::json!({
                 "path": "sample.rs", "start_line": 3, "end_line": 6, "total_lines": 8,
@@ -1858,21 +1730,17 @@ fn p0b_runner_dedupes_console_and_return_while_preserving_js_semantics_and_rust_
             }),
         ),
         ("h.read", serde_json::json!(null)),
-        ("h.bash", serde_json::json!([1, 2, 3]))];
+        ("h.bash", serde_json::json!([1, 2, 3])),
+    ];
 
-    let rust_projected: Vec<Value> = fixtures
-        .iter()
-        .map(|(tool, val)| harness_tools::project_tool_result(tool, val).into_owned())
-        .collect();
+    let rust_projected: Vec<Value> =
+        fixtures.iter().map(|(tool, val)| harness_tools::project_tool_result(tool, val).into_owned()).collect();
 
-    let model_view_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../runners/run-code/model_view.mjs");
+    let model_view_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runners/run-code/model_view.mjs");
     let model_view_url = format!("file:///{}", model_view_path.to_string_lossy().replace('\\', "/"));
     let fixtures_json = serde_json::to_string(
-        &fixtures
-            .iter()
-            .map(|(t, v)| serde_json::json!({ "tool": t, "val": v }))
-            .collect::<Vec<_>>(),
+        &fixtures.iter().map(|(t, v)| serde_json::json!({ "tool": t, "val": v })).collect::<Vec<_>>(),
     )
     .unwrap();
     let node_script = format!(
@@ -1886,11 +1754,7 @@ fn p0b_runner_dedupes_console_and_return_while_preserving_js_semantics_and_rust_
         .arg(&fixtures_json)
         .output()
         .expect("run node parity check");
-    assert!(
-        output.status.success(),
-        "node parity script failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "node parity script failed: {}", String::from_utf8_lossy(&output.stderr));
     let node_projected: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(node_projected, rust_projected);
 }
@@ -1898,8 +1762,12 @@ fn p0b_runner_dedupes_console_and_return_while_preserving_js_semantics_and_rust_
 #[test]
 fn p1a_evidence_handle_tail_utf8_bare_blake3_rejected_fail_open_in_run_code() {
     let (dir, ws_path, mut gw) = new_gateway_harness();
-    fs::write(ws_path.join("p1a_fail.js"), "console.log('out'); console.error('TAIL_FAIL'); process.exit(1);
-").unwrap();
+    fs::write(
+        ws_path.join("p1a_fail.js"),
+        "console.log('out'); console.error('TAIL_FAIL'); process.exit(1);
+",
+    )
+    .unwrap();
     let mut runner = RunCodeRunner::new(RunCodeConfig::default());
 
     let r1 = runner
@@ -1920,7 +1788,14 @@ fn p1a_evidence_handle_tail_utf8_bare_blake3_rejected_fail_open_in_run_code() {
                 }
                 return { ref: b.output_ref, handle: b.evidence_handle, tail, head, bareCode };
             "#
-            .replace("__BASH_FIXTURE__", if cfg!(windows) { "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::Write('alpha-你好世界-omega')" } else { "printf '%s' 'alpha-你好世界-omega'" })
+            .replace(
+                "__BASH_FIXTURE__",
+                if cfg!(windows) {
+                    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::Write('alpha-你好世界-omega')"
+                } else {
+                    "printf '%s' 'alpha-你好世界-omega'"
+                },
+            )
             .replace("__BASH_SHELL__", if cfg!(windows) { "power_shell" } else { "auto" }),
             Some(15000),
             None,
@@ -1937,15 +1812,8 @@ fn p1a_evidence_handle_tail_utf8_bare_blake3_rejected_fail_open_in_run_code() {
     assert_eq!(r1.value["bareCode"], "INVALID_ARGUMENT");
 
     // Failed bash keeps stdout/stderr and attaches an evidence handle and hint.
-    let r_fail_off = runner
-        .exec(
-            "p1a-fail-off",
-            r#"return await h.bash("node p1a_fail.js");"#,
-            Some(10000),
-            None,
-            &mut gw,
-        )
-        .unwrap();
+    let r_fail_off =
+        runner.exec("p1a-fail-off", r#"return await h.bash("node p1a_fail.js");"#, Some(10000), None, &mut gw).unwrap();
     assert!(r_fail_off.ok);
     assert_eq!(r_fail_off.value["status"], "failed");
     assert!(r_fail_off.value["evidence_handle"].as_str().unwrap().starts_with("evh_"));
@@ -1981,7 +1849,10 @@ fn p1a_evidence_handle_tail_utf8_bare_blake3_rejected_fail_open_in_run_code() {
                 const b = await h.bash("__BASH_FIXTURE__", { shell: "__BASH_SHELL__" });
                 return { hash: b.output_ref.blake3, handle: b.evidence_handle };
             "#
-            .replace("__BASH_FIXTURE__", if cfg!(windows) { "[Console]::Write('Z' * 40000)" } else { "printf '%040000d' 0 | tr '0' Z" })
+            .replace(
+                "__BASH_FIXTURE__",
+                if cfg!(windows) { "[Console]::Write('Z' * 40000)" } else { "printf '%040000d' 0 | tr '0' Z" },
+            )
             .replace("__BASH_SHELL__", if cfg!(windows) { "power_shell" } else { "auto" }),
             Some(15000),
             None,
@@ -1994,7 +1865,10 @@ fn p1a_evidence_handle_tail_utf8_bare_blake3_rejected_fail_open_in_run_code() {
     let r_miss = runner
         .exec(
             "p1a-miss-check",
-            &format!(r#"return await h.evidence_slice({{ handle: "{}", anchor: "tail", limit: 64 }});"#, r_big.value["handle"].as_str().unwrap()),
+            &format!(
+                r#"return await h.evidence_slice({{ handle: "{}", anchor: "tail", limit: 64 }});"#,
+                r_big.value["handle"].as_str().unwrap()
+            ),
             Some(5000),
             None,
             &mut gw,
@@ -2035,10 +1909,7 @@ fn p1b_receipt_facts_flag_off_preserves_byte_for_byte_output_and_on_projects_fac
     // Default (receipt_facts = false): byte-for-byte identical to project_tool_result
     let off_proj = project_tool_result_with_context("bash", &bash_raw, &features_off, None);
     let base_proj = project_tool_result("bash", &bash_raw);
-    assert_eq!(
-        serde_json::to_string(off_proj.as_ref()).unwrap(),
-        serde_json::to_string(base_proj.as_ref()).unwrap()
-    );
+    assert_eq!(serde_json::to_string(off_proj.as_ref()).unwrap(), serde_json::to_string(base_proj.as_ref()).unwrap());
     assert!(off_proj.get("receipt_facts").is_none());
 
     // Enabled (receipt_facts = true): projects objective receipt_facts without altering exit/status
@@ -2057,8 +1928,8 @@ fn p1b_receipt_facts_flag_off_preserves_byte_for_byte_output_and_on_projects_fac
 #[test]
 fn p1b_receipt_facts_offline_rebuild_from_real_workspace_and_tool_states() {
     use harness_tools::{
-        capture_workspace_snapshot, rebuild_receipt_facts, rebuild_receipt_facts_from_tool_states,
-        ChangeAttribution, FactCertainty, ReceiptRebuildInput, ReceiptToolRecord,
+        capture_workspace_snapshot, rebuild_receipt_facts, rebuild_receipt_facts_from_tool_states, ChangeAttribution,
+        FactCertainty, ReceiptRebuildInput, ReceiptToolRecord,
     };
     use serde_json::json;
     use tempfile::tempdir;
@@ -2304,7 +2175,9 @@ fn targeted_verify_keeps_write_exclusion_but_allows_concurrent_gateway_reads() {
     let mut features = gw.features().clone();
     features.targeted_verify = true;
     gw.set_features(features);
-    fs::write(root.join("fixture.cjs"), r#"
+    fs::write(
+        root.join("fixture.cjs"),
+        r#"
         const fs = require("node:fs");
         fs.writeFileSync("ready.txt","ready");
         const t = setInterval(() => {
@@ -2313,7 +2186,9 @@ fn targeted_verify_keeps_write_exclusion_but_allows_concurrent_gateway_reads() {
                 console.log("========== 1 passed in 0.10s ==========");
             }
         }, 10);
-    "#).unwrap();
+    "#,
+    )
+    .unwrap();
     let bin = if cfg!(windows) {
         fs::write(root.join("check.cmd"), "@echo off\r\nnode fixture.cjs\r\n").unwrap();
         ".\\check.cmd"
@@ -2326,17 +2201,21 @@ fn targeted_verify_keeps_write_exclusion_but_allows_concurrent_gateway_reads() {
     let write_lock = gw.write_lock();
     let gateway = Arc::new(Mutex::new(gw));
     let shared = Arc::clone(&gateway);
-    let job = thread::spawn(move || ToolGateway::verify_targets_shared(&shared,
-        &serde_json::json!({"targets":["test_fixture.py::test_ok"],"timeout_ms":10000}), None));
+    let job = thread::spawn(move || {
+        ToolGateway::verify_targets_shared(
+            &shared,
+            &serde_json::json!({"targets":["test_fixture.py::test_ok"],"timeout_ms":10000}),
+            None,
+        )
+    });
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
     while !root.join("ready.txt").is_file() && !job.is_finished() && std::time::Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
     }
     let in_progress = root.join("ready.txt").is_file();
     let exclusive = write_lock.try_lock().is_err();
-    let read = gateway.try_lock().ok().map(|mut gw| {
-        gw.call_tool("read", serde_json::json!({"path":"ready.txt"})).is_ok()
-    });
+    let read =
+        gateway.try_lock().ok().map(|mut gw| gw.call_tool("read", serde_json::json!({"path":"ready.txt"})).is_ok());
     fs::write(root.join("release.txt"), "ok").unwrap();
     let result = job.join().unwrap().unwrap();
     assert!(in_progress && exclusive);
@@ -2359,28 +2238,49 @@ fn read_many_returns_canonical_reads_in_order_and_never_writes() {
         const rows = await Promise.all([h.read('b.rs',{outline_only:true}), h.read('a',{start:2,end:2}), h.read('b.rs')]);
         return {rows,raw:rows[1].content};
     "#, None, None, &mut gateway).unwrap();
-    let many = runner.exec("many", r#"
+    let many = runner
+        .exec(
+            "many",
+            r#"
         const rows = await h.read_many([{path:'b.rs',outline_only:true}, {path:'a',start:2,end:2}, 'b.rs']);
         return {rows,raw:rows[1].content};
-    "#, None, None, &mut gateway).unwrap();
+    "#,
+            None,
+            None,
+            &mut gateway,
+        )
+        .unwrap();
     assert!(ordinary.ok && many.ok, "{ordinary:?} {many:?}");
     assert_eq!(many.value, ordinary.value);
     assert_eq!(many.value["raw"], "中文\r\n");
     assert_eq!(many.value["rows"][1]["numbered_content"], "2: 中文");
     assert!(many.value["rows"][1].get("content").is_none());
 
-    let bad = runner.exec("bad", r#"
+    let bad = runner
+        .exec(
+            "bad",
+            r#"
         await h.read_many(['a',{path:'b.rs',content:'not a write'}]);
         await h.write('never-created','not reached');
-    "#, None, None, &mut gateway).unwrap();
+    "#,
+            None,
+            None,
+            &mut gateway,
+        )
+        .unwrap();
     assert!(!bad.ok);
     assert_eq!(bad.error.unwrap().code, "INVALID_ARGUMENT");
     assert!(!root.join("never-created").exists());
 
     let cancelled = CancelToken::new();
     cancelled.cancel();
-    let err = RunCodeHost::call_tool(&mut gateway, "h.read_many",
-        serde_json::json!({"reads":[{"path":"a"},{"path":"b.rs"}]}), Some(cancelled)).unwrap_err();
+    let err = RunCodeHost::call_tool(
+        &mut gateway,
+        "h.read_many",
+        serde_json::json!({"reads":[{"path":"a"},{"path":"b.rs"}]}),
+        Some(cancelled),
+    )
+    .unwrap_err();
     assert!(matches!(err, ToolsError::Cancelled(_)));
     assert_eq!(fs::read_to_string(root.join("a")).unwrap(), a);
     assert_eq!(fs::read_to_string(root.join("b.rs")).unwrap(), b);
@@ -2399,20 +2299,31 @@ fn read_many_compare_native_file_elapsed() {
     let prefix = format!("const files = {}; ", serde_json::to_string(&files).unwrap());
     let scripts = [
         "const rows = await Promise.all(files.map(p=>h.read(p,{start:1,end:3})));",
-        "const rows = await h.read_many(files.map(path=>({path,start:1,end:3})));"
-    ].map(|script| format!("{prefix}{script} return rows.map(r=>[r.blake3,r.content]);"));
-    let mut samples = [Vec::new(),Vec::new()];
+        "const rows = await h.read_many(files.map(path=>({path,start:1,end:3})));",
+    ]
+    .map(|script| format!("{prefix}{script} return rows.map(r=>[r.blake3,r.content]);"));
+    let mut samples = [Vec::new(), Vec::new()];
     let mut expected = None;
     for round in 0..12 {
-        for index in [round%2, 1-round%2] {
+        for index in [round % 2, 1 - round % 2] {
             let start = std::time::Instant::now();
-            let r = runner.exec(&format!("compare-{round}-{index}"), &scripts[index], None, None, &mut gateway).unwrap();
+            let r =
+                runner.exec(&format!("compare-{round}-{index}"), &scripts[index], None, None, &mut gateway).unwrap();
             let micros = start.elapsed().as_micros();
             assert!(r.ok, "{r:?}");
             assert_eq!(expected.get_or_insert_with(|| r.value.clone()), &r.value);
-            if round != 0 { samples[index].push(micros); }
+            if round != 0 {
+                samples[index].push(micros);
+            }
         }
     }
-    for v in &mut samples { v.sort_unstable(); }
-    eprintln!("warm file fixture median: Promise.all={} us read_many={} us; n={} each",samples[0][5],samples[1][5],samples[0].len());
+    for v in &mut samples {
+        v.sort_unstable();
+    }
+    eprintln!(
+        "warm file fixture median: Promise.all={} us read_many={} us; n={} each",
+        samples[0][5],
+        samples[1][5],
+        samples[0].len()
+    );
 }

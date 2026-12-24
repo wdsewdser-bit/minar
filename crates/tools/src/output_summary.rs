@@ -59,13 +59,8 @@ pub fn normalize_summary_path(raw: &str, rootdir: Option<&str>) -> String {
 }
 
 pub fn clamp_snippet_chars(raw: &str, max_chars: usize) -> String {
-    let normalized = raw
-        .replace('\\', "/")
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join(" | ");
+    let normalized =
+        raw.replace('\\', "/").lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" | ");
     let count = normalized.chars().count();
     if count <= max_chars {
         normalized
@@ -93,11 +88,8 @@ fn parse_pytest_footer_line(line: &str) -> Option<SummaryCounts> {
     let (before_in, after_in) = inner.rsplit_once(" in ")?;
     let time_part = after_in.trim();
     // Validate "<float>s" or "<float>s (H:MM:SS)" or "<float> seconds"
-    let secs_str = time_part
-        .split_whitespace()
-        .next()?
-        .strip_suffix('s')
-        .or_else(|| time_part.strip_suffix(" seconds"))?;
+    let secs_str =
+        time_part.split_whitespace().next()?.strip_suffix('s').or_else(|| time_part.strip_suffix(" seconds"))?;
     if secs_str.is_empty() || !secs_str.chars().all(|c| c.is_ascii_digit() || c == '.') {
         return None;
     }
@@ -213,15 +205,12 @@ pub(crate) fn parse_pytest_with_exact_evidence(
         Regex::new(r"^(PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS)\s+(\S+?\.py(?:::\S+)+)(?:\s+-\s+(.*))?$")
             .expect("verbose_prefix_re")
     });
-    let block_header_re = BLOCK_HEADER_RE.get_or_init(|| {
-        Regex::new(r"^_{3,}\s+(.+?)\s+_{3,}$").expect("block_header_re")
-    });
-    let file_line_re = FILE_LINE_RE.get_or_init(|| {
-        Regex::new(r"^((?:[A-Za-z]:[\\/])?[^\s:]+\.py):(\d+):\s*(.*)$").expect("file_line_re")
-    });
-    let collected_re = COLLECTED_RE.get_or_init(|| {
-        Regex::new(r"^collected\s+(\d+)\s+items?(?:\s*/\s*(\d+)\s+errors?)?").expect("collected_re")
-    });
+    let block_header_re =
+        BLOCK_HEADER_RE.get_or_init(|| Regex::new(r"^_{3,}\s+(.+?)\s+_{3,}$").expect("block_header_re"));
+    let file_line_re = FILE_LINE_RE
+        .get_or_init(|| Regex::new(r"^((?:[A-Za-z]:[\\/])?[^\s:]+\.py):(\d+):\s*(.*)$").expect("file_line_re"));
+    let collected_re = COLLECTED_RE
+        .get_or_init(|| Regex::new(r"^collected\s+(\d+)\s+items?(?:\s*/\s*(\d+)\s+errors?)?").expect("collected_re"));
 
     let mut has_collected_line = false;
     let mut collected_items: Option<usize> = None;
@@ -377,11 +366,8 @@ pub(crate) fn parse_pytest_with_exact_evidence(
                         blocks.push(blk);
                     }
                     let title = caps.get(1).unwrap().as_str().trim().to_owned();
-                    current_block = Some(RawBlock {
-                        is_error_section: section == PytestSection::Errors,
-                        title,
-                        lines: Vec::new(),
-                    });
+                    current_block =
+                        Some(RawBlock { is_error_section: section == PytestSection::Errors, title, lines: Vec::new() });
                 } else if let Some(blk) = current_block.as_mut() {
                     blk.lines.push(line.to_owned());
                 }
@@ -398,10 +384,7 @@ pub(crate) fn parse_pytest_with_exact_evidence(
                         }
                         short_summary_reasons.push((norm_id, reason, status == "ERROR"));
                     }
-                } else if let Some(rest) = trimmed
-                    .strip_prefix("FAILED ")
-                    .or_else(|| trimmed.strip_prefix("ERROR "))
-                {
+                } else if let Some(rest) = trimmed.strip_prefix("FAILED ").or_else(|| trimmed.strip_prefix("ERROR ")) {
                     let is_err = trimmed.starts_with("ERROR ");
                     let (raw_id, reason) = match rest.split_once(" - ") {
                         Some((id, r)) => (id.trim(), Some(r.trim().to_owned())),
@@ -426,13 +409,10 @@ pub(crate) fn parse_pytest_with_exact_evidence(
 
     // Decide whether this is a valid recognizable pytest output.
     let has_footer = footer_counts.is_some();
-    let empty_collection = allow_empty_collection
-        && (exit_code == Some(5) || (has_collected_line && collected_items == Some(0)));
-    let has_evidence_of_tests = has_footer
-        || verbose_total > 0
-        || !blocks.is_empty()
-        || !short_summary_reasons.is_empty()
-        || empty_collection;
+    let empty_collection =
+        allow_empty_collection && (exit_code == Some(5) || (has_collected_line && collected_items == Some(0)));
+    let has_evidence_of_tests =
+        has_footer || verbose_total > 0 || !blocks.is_empty() || !short_summary_reasons.is_empty() || empty_collection;
     if !has_evidence_of_tests {
         return None;
     }
@@ -495,12 +475,7 @@ pub(crate) fn parse_pytest_with_exact_evidence(
         }
 
         // Resolve canonical normalized ID for this block.
-        let id = resolve_block_test_id(
-            &blk.title,
-            loc_path.as_deref(),
-            rootdir.as_deref(),
-            &failed_tests,
-        );
+        let id = resolve_block_test_id(&blk.title, loc_path.as_deref(), rootdir.as_deref(), &failed_tests);
         if !failed_tests.contains(&id) {
             failed_tests.push(id.clone());
         }
@@ -535,12 +510,7 @@ pub(crate) fn parse_pytest_with_exact_evidence(
             let path = cwd.join(normalize_summary_path(raw, None));
             loc_path = path.to_str().map(str::to_owned);
         }
-        failures.push(FailureSnippet {
-            id,
-            path: loc_path,
-            line: loc_line,
-            snippet,
-        });
+        failures.push(FailureSnippet { id, path: loc_path, line: loc_line, snippet });
     }
 
     // Merge short test summary info items that weren't in blocks (or enrich existing ones).
@@ -553,9 +523,7 @@ pub(crate) fn parse_pytest_with_exact_evidence(
             summary_fail_items += 1;
         }
         if let Some(existing) = failures.iter_mut().find(|f| {
-            f.id == norm_id
-                || norm_id.ends_with(&format!("::{}", f.id))
-                || f.id.ends_with(&format!("::{norm_id}"))
+            f.id == norm_id || norm_id.ends_with(&format!("::{}", f.id)) || f.id.ends_with(&format!("::{norm_id}"))
         }) {
             existing.id = norm_id.clone();
             if existing.snippet.is_empty() {
@@ -564,42 +532,20 @@ pub(crate) fn parse_pytest_with_exact_evidence(
                 }
             }
         } else {
-            let path = norm_id
-                .split("::")
-                .next()
-                .filter(|p| p.ends_with(".py"))
-                .map(str::to_owned);
+            let path = norm_id.split("::").next().filter(|p| p.ends_with(".py")).map(str::to_owned);
             let snippet = clamp_snippet_chars(
-                reason.as_deref().unwrap_or(if is_err {
-                    "collection/setup error"
-                } else {
-                    "test failed"
-                }),
+                reason.as_deref().unwrap_or(if is_err { "collection/setup error" } else { "test failed" }),
                 MAX_FAILURE_SNIPPET_CHARS,
             );
-            failures.push(FailureSnippet {
-                id: norm_id,
-                path,
-                line: None,
-                snippet,
-            });
+            failures.push(FailureSnippet { id: norm_id, path, line: None, snippet });
         }
     }
 
     // Ensure every failed_test has a FailureSnippet entry.
     for ft in &failed_tests {
         if !failures.iter().any(|f| &f.id == ft) {
-            let path = ft
-                .split("::")
-                .next()
-                .filter(|p| p.ends_with(".py"))
-                .map(str::to_owned);
-            failures.push(FailureSnippet {
-                id: ft.clone(),
-                path,
-                line: None,
-                snippet: "test failed".to_owned(),
-            });
+            let path = ft.split("::").next().filter(|p| p.ends_with(".py")).map(str::to_owned);
+            failures.push(FailureSnippet { id: ft.clone(), path, line: None, snippet: "test failed".to_owned() });
         }
     }
 
@@ -607,24 +553,14 @@ pub(crate) fn parse_pytest_with_exact_evidence(
         Some(fc) => fc,
         None => SummaryCounts {
             passed: verbose_counts.passed,
-            failed: verbose_counts
-                .failed
-                .max(block_failures)
-                .max(summary_fail_items),
+            failed: verbose_counts.failed.max(block_failures).max(summary_fail_items),
             skipped: verbose_counts.skipped,
-            errors: verbose_counts
-                .errors
-                .max(block_errors)
-                .max(summary_error_items)
-                .max(collected_errors),
+            errors: verbose_counts.errors.max(block_errors).max(summary_error_items).max(collected_errors),
         },
     };
 
     let no_tests_ran = (exit_code == Some(5))
-        || (collected_items == Some(0)
-            && counts.errors == 0
-            && counts.passed == 0
-            && counts.failed == 0);
+        || (collected_items == Some(0) && counts.errors == 0 && counts.passed == 0 && counts.failed == 0);
     Some(PytestDetailedParse {
         counts,
         failed_tests,

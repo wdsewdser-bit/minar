@@ -46,12 +46,7 @@ pub(crate) struct UsageProbe {
     account_dir: Option<PathBuf>,
 }
 impl UsageProbe {
-    pub(crate) fn new(
-        bin: PathBuf,
-        runner: Arc<dyn AgyCommandRunner>,
-        timeout: Duration,
-        ttl: Duration,
-    ) -> Arc<Self> {
+    pub(crate) fn new(bin: PathBuf, runner: Arc<dyn AgyCommandRunner>, timeout: Duration, ttl: Duration) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::default(),
             cancel: CancellationToken::new(),
@@ -95,28 +90,18 @@ impl UsageProbe {
         tokio::task::spawn_blocking(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 this.runner
-                    .usage_for_account(
-                        &this.bin,
-                        this.account_dir.as_deref(),
-                        &this.cancel,
-                        this.timeout,
-                    )
+                    .usage_for_account(&this.bin, this.account_dir.as_deref(), &this.cancel, this.timeout)
                     .and_then(|raw| parse_agy_usage_json(&raw))
             }))
             .unwrap_or_else(|_| {
-                Err(ProviderError::Transport {
-                    message: "usage worker panicked".into(),
-                    retryable: true,
-                })
+                Err(ProviderError::Transport { message: "usage worker panicked".into(), retryable: true })
             });
             let mut state = this.state.lock().expect("usage_state");
             if let Ok(snapshot) = &result {
                 state.last_good = Some(snapshot.clone());
                 state.observed_at_ms = Some(
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as i64,
+                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()
+                        as i64,
                 );
             }
             state.result = Some(result.clone());
@@ -153,7 +138,7 @@ impl UsageProbe {
         UsageSnapshot {
             snapshot: state.last_good.clone(),
             observed_at_ms: state.observed_at_ms,
-            error: state.result.as_ref().and_then(|r|r.as_ref().err()).map(|e|e.to_string()),
+            error: state.result.as_ref().and_then(|r| r.as_ref().err()).map(|e| e.to_string()),
             stale: state.result.as_ref().is_none_or(|r| r.is_err())
                 || state.attempted.is_none_or(|t| t.elapsed() >= self.ttl),
             refreshing: state.active.is_some(),

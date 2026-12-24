@@ -9,22 +9,19 @@ use std::time::Duration;
 
 use harness_types::{
     Block, CallId, Message, ModelEvent, NativeItem, PreparedRequest, Provenance, ProviderError, QuotaBucketId,
-    RequestCapabilities, Role, SquashStrategy, ThinkingLevel, ThinkingTextAvailability, TokenUsage,
-    WireRequest,
+    RequestCapabilities, Role, SquashStrategy, ThinkingLevel, ThinkingTextAvailability, TokenUsage, WireRequest,
 };
 use serde_json::{json, Map, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::capabilities::{CapabilityTable, DEFAULT_NATIVE_CACHE_TTL_SECS};
 use crate::stream::{
-    HttpRequestSpec, HttpStatusFailure,
-    HttpTimeoutConfig, HttpTransport, HttpTransportError, ReqwestTransport, RetryPolicy, SseEvent,
-    SseEventDecoder, DEFAULT_CONNECT_TIMEOUT,
+    HttpRequestSpec, HttpStatusFailure, HttpTimeoutConfig, HttpTransport, HttpTransportError, ReqwestTransport,
+    RetryPolicy, SseEvent, SseEventDecoder, DEFAULT_CONNECT_TIMEOUT,
 };
 use crate::{
-    build_request_key, compute_wire_hash, extract_tool_definitions, resolve_image_base64,
-    resolve_quota_bucket, BoxFuture, ImageResolver, ModelStream, PreparedBucketStore,
-    RequestProvider,
+    build_request_key, compute_wire_hash, extract_tool_definitions, resolve_image_base64, resolve_quota_bucket,
+    BoxFuture, ImageResolver, ModelStream, PreparedBucketStore, RequestProvider,
 };
 
 /// 本地 AGY Gemini 网关默认基础地址 / Default loopback base URL for `sidecars/agy-gateway`.
@@ -172,18 +169,12 @@ impl GeminiNativeProvider {
         self
     }
 
-    pub fn with_agy_gateway_sidecar(
-        mut self,
-        sidecar: Arc<crate::agy_gateway_sidecar::AgyGatewaySidecar>,
-    ) -> Self {
+    pub fn with_agy_gateway_sidecar(mut self, sidecar: Arc<crate::agy_gateway_sidecar::AgyGatewaySidecar>) -> Self {
         self.gateway_sidecar = Some(sidecar);
         self
     }
 
-    pub fn with_agy_accounts(
-        mut self,
-        accounts: Arc<crate::agy_accounts::AgyAccountSession>,
-    ) -> Self {
+    pub fn with_agy_accounts(mut self, accounts: Arc<crate::agy_accounts::AgyAccountSession>) -> Self {
         self.agy_accounts = Some(accounts);
         self
     }
@@ -193,11 +184,7 @@ impl GeminiNativeProvider {
     }
 
     pub fn build_payload(&self, req: &PreparedRequest) -> Result<Value, ProviderError> {
-        build_gemini_native_payload_with_options(
-            req,
-            &self.config,
-            self.image_resolver.as_deref(),
-        )
+        build_gemini_native_payload_with_options(req, &self.config, self.image_resolver.as_deref())
     }
 }
 
@@ -230,11 +217,7 @@ impl RequestProvider for GeminiNativeProvider {
         request: PreparedRequest,
         _table: &CapabilityTable,
     ) -> Result<WireRequest, ProviderError> {
-        let payload = build_gemini_native_payload_with_options(
-            &request,
-            &self.config,
-            self.image_resolver.as_deref(),
-        )?;
+        let payload = build_gemini_native_payload_with_options(&request, &self.config, self.image_resolver.as_deref())?;
         let url_model = normalize_gemini_model_id(&request.model_id);
         let request_key = build_request_key(&request);
         let wire_hash = compute_wire_hash(&payload)?;
@@ -245,43 +228,19 @@ impl RequestProvider for GeminiNativeProvider {
             Some(&self.config.default_quota_bucket_id),
         );
         self.buckets.insert(&request_key, &wire_hash, bucket);
-        Ok(WireRequest {
-            request_key,
-            provider_id: request.provider_id,
-            model_id: url_model,
-            wire_hash,
-            payload,
-        })
+        Ok(WireRequest { request_key, provider_id: request.provider_id, model_id: url_model, wire_hash, payload })
     }
 
-    fn start(
-        &self,
-        request: WireRequest,
-        cancel: CancellationToken,
-    ) -> BoxFuture<Result<ModelStream, ProviderError>> {
+    fn start(&self, request: WireRequest, cancel: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
         let transport = Arc::clone(&self.transport);
         let retry_policy = self.config.retry_policy.clone();
         let http_timeouts = self.config.http_timeouts;
         let idle_timeout = http_timeouts.stream_idle_timeout;
         let model_id = normalize_gemini_model_id(&request.model_id);
-        let api_key = self
-            .config
-            .api_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let bucket = self
-            .buckets
-            .lookup(&request.request_key, &request.wire_hash)
-            .unwrap_or_else(|| {
-                resolve_quota_bucket(
-                    &request.provider_id,
-                    &model_id,
-                    None,
-                    Some(&self.config.default_quota_bucket_id),
-                )
-            });
+        let api_key = self.config.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        let bucket = self.buckets.lookup(&request.request_key, &request.wire_hash).unwrap_or_else(|| {
+            resolve_quota_bucket(&request.provider_id, &model_id, None, Some(&self.config.default_quota_bucket_id))
+        });
         let body = request.payload;
         let sidecar = self.gateway_sidecar.clone();
         let base_url = self.config.base_url.clone();
@@ -308,9 +267,7 @@ impl RequestProvider for GeminiNativeProvider {
                     idle_timeout,
                     retry_policy,
                     MAX_AGY_HEADER_TIMEOUT_RETRY_TOTAL,
-                    crate::keeper_http::NativeDecoderSpec::GeminiNative {
-                        quota_bucket_id: bucket.0,
-                    },
+                    crate::keeper_http::NativeDecoderSpec::GeminiNative { quota_bucket_id: bucket.0 },
                     agy_accounts,
                     crate::stream::current_retry_observer(),
                     cancel,
@@ -334,13 +291,9 @@ impl RequestProvider for GeminiNativeProvider {
                     }
                 })
             });
-            crate::stream::open_model_stream_with_opener(
-                opener,
-                retry_policy,
-                cancel,
-                idle_timeout,
-                move |_signal| GeminiNativeStreamDecoder::new(bucket.clone()),
-            )
+            crate::stream::open_model_stream_with_opener(opener, retry_policy, cancel, idle_timeout, move |_signal| {
+                GeminiNativeStreamDecoder::new(bucket.clone())
+            })
             .await
         })
     }
@@ -373,28 +326,19 @@ pub fn map_gemini_thinking_level(thinking: ThinkingLevel) -> &'static str {
 
 /// 构造 `:streamGenerateContent?alt=sse` 完整端点 URL / Resolve Gemini streaming endpoint URL.
 pub fn resolve_gemini_stream_endpoint(base_url: &str, model_id: &str) -> String {
-    let root = base_url
-        .trim()
-        .trim_end_matches('/')
-        .trim_end_matches("/v1beta");
+    let root = base_url.trim().trim_end_matches('/').trim_end_matches("/v1beta");
     format!("{root}/v1beta/models/{model_id}:streamGenerateContent?alt=sse")
 }
 
 /// 构造 `:generateContent` 非流式端点 URL / Resolve Gemini non-streaming endpoint URL.
 pub fn resolve_gemini_generate_endpoint(base_url: &str, model_id: &str) -> String {
-    let root = base_url
-        .trim()
-        .trim_end_matches('/')
-        .trim_end_matches("/v1beta");
+    let root = base_url.trim().trim_end_matches('/').trim_end_matches("/v1beta");
     format!("{root}/v1beta/models/{model_id}:generateContent")
 }
 
 /// 构造 Gemini `GenerateContentRequest` JSON 负载（严禁注入 `maxOutputTokens` 等输出上限）。
 /// Build Gemini `GenerateContentRequest` payload without any output token cap.
-pub fn build_gemini_native_payload(
-    req: &PreparedRequest,
-    config: &GeminiNativeConfig,
-) -> Result<Value, ProviderError> {
+pub fn build_gemini_native_payload(req: &PreparedRequest, config: &GeminiNativeConfig) -> Result<Value, ProviderError> {
     build_gemini_native_payload_with_options(req, config, None)
 }
 
@@ -413,10 +357,7 @@ pub fn build_gemini_native_payload_with_options(
     }
 
     if !system_parts.is_empty() {
-        payload.insert(
-            "systemInstruction".to_owned(),
-            json!({ "parts": system_parts }),
-        );
+        payload.insert("systemInstruction".to_owned(), json!({ "parts": system_parts }));
     }
 
     payload.insert("contents".to_owned(), Value::Array(contents));
@@ -433,28 +374,16 @@ pub fn build_gemini_native_payload_with_options(
         .collect();
 
     if !declarations.is_empty() {
-        payload.insert(
-            "tools".to_owned(),
-            json!([{ "functionDeclarations": declarations }]),
-        );
-        payload.insert(
-            "toolConfig".to_owned(),
-            json!({ "functionCallingConfig": { "mode": "AUTO" } }),
-        );
+        payload.insert("tools".to_owned(), json!([{ "functionDeclarations": declarations }]));
+        payload.insert("toolConfig".to_owned(), json!({ "functionCallingConfig": { "mode": "AUTO" } }));
     }
 
     let mut thinking_cfg = Map::new();
-    thinking_cfg.insert(
-        "thinkingLevel".to_owned(),
-        json!(map_gemini_thinking_level(req.thinking)),
-    );
+    thinking_cfg.insert("thinkingLevel".to_owned(), json!(map_gemini_thinking_level(req.thinking)));
     if config.include_thoughts {
         thinking_cfg.insert("includeThoughts".to_owned(), json!(true));
     }
-    payload.insert(
-        "generationConfig".to_owned(),
-        json!({ "thinkingConfig": Value::Object(thinking_cfg) }),
-    );
+    payload.insert("generationConfig".to_owned(), json!({ "thinkingConfig": Value::Object(thinking_cfg) }));
 
     Ok(Value::Object(payload))
 }
@@ -470,11 +399,7 @@ struct HistoryConversionStats {
 fn maybe_log_route_switch_once(session_id: &str, stats: &HistoryConversionStats) {
     static SEEN: OnceLock<Mutex<VecDeque<(String, u64, usize)>>> = OnceLock::new();
     let seen = SEEN.get_or_init(|| Mutex::new(VecDeque::new()));
-    let key = (
-        session_id.to_owned(),
-        stats.boundary_seq,
-        stats.unmatched_tool_results,
-    );
+    let key = (session_id.to_owned(), stats.boundary_seq, stats.unmatched_tool_results);
     {
         let mut guard = seen.lock().expect("route_switch log cache");
         if guard.iter().any(|k| k == &key) {
@@ -509,10 +434,9 @@ fn try_coalesce_gemini_part(prev: &mut Value, next: &Value) -> bool {
     let (Some(prev_obj), Some(next_obj)) = (prev.as_object_mut(), next.as_object()) else {
         return false;
     };
-    let (Some(prev_text), Some(next_text)) = (
-        prev_obj.get("text").and_then(Value::as_str),
-        next_obj.get("text").and_then(Value::as_str),
-    ) else {
+    let (Some(prev_text), Some(next_text)) =
+        (prev_obj.get("text").and_then(Value::as_str), next_obj.get("text").and_then(Value::as_str))
+    else {
         return false;
     };
     // Plain text: both objects have only {"text": String}.
@@ -525,13 +449,11 @@ fn try_coalesce_gemini_part(prev: &mut Value, next: &Value) -> bool {
     }
     // Unsigned thought text: prev is {"text": ..., "thought": true} (no thoughtSignature yet),
     // and next is {"text": ..., "thought": true} optionally carrying the closing thoughtSignature.
-    let prev_is_unsigned_thought = prev_obj.len() == 2
-        && prev_obj.get("thought").and_then(Value::as_bool) == Some(true);
+    let prev_is_unsigned_thought =
+        prev_obj.len() == 2 && prev_obj.get("thought").and_then(Value::as_bool) == Some(true);
     if prev_is_unsigned_thought
         && next_obj.get("thought").and_then(Value::as_bool) == Some(true)
-        && next_obj
-            .keys()
-            .all(|k| matches!(k.as_str(), "text" | "thought" | "thoughtSignature"))
+        && next_obj.keys().all(|k| matches!(k.as_str(), "text" | "thought" | "thoughtSignature"))
     {
         let mut merged = String::with_capacity(prev_text.len() + next_text.len());
         merged.push_str(prev_text);
@@ -584,8 +506,7 @@ fn push_or_merge_single_run(
     }
     if let Some(last) = contents.last_mut() {
         let same_role = last.get("role").and_then(Value::as_str) == Some(role);
-        let compatible_kind =
-            role != "user" || content_is_function_response(last) == is_function_response_run;
+        let compatible_kind = role != "user" || content_is_function_response(last) == is_function_response_run;
         if same_role && compatible_kind {
             if let Some(existing_parts) = last.get_mut("parts").and_then(Value::as_array_mut) {
                 existing_parts.append(&mut parts);
@@ -669,10 +590,7 @@ fn build_native_tool_result_parts(
         fr.insert("id".to_owned(), json!(id));
     }
     fr.insert("name".to_owned(), json!(tool_name));
-    fr.insert(
-        "response".to_owned(),
-        format_function_response_object(&text_with_fallback, is_error),
-    );
+    fr.insert("response".to_owned(), format_function_response_object(&text_with_fallback, is_error));
     if let Some(resolver) = image_resolver {
         // Embed multimodal tool outputs inside `functionResponse.parts` instead of as
         // sibling `inlineData` parts in the `user` turn; Gemini 4 rejects sibling
@@ -726,9 +644,7 @@ fn build_plain_text_tool_result_parts(
 }
 
 fn has_gemini_native_content_parts(msg: &Message) -> bool {
-    msg.native_items.iter().any(|item| {
-        item.backend == GEMINI_NATIVE_BACKEND && item.kind == GEMINI_CONTENT_PART_KIND
-    })
+    msg.native_items.iter().any(|item| item.backend == GEMINI_NATIVE_BACKEND && item.kind == GEMINI_CONTENT_PART_KIND)
 }
 
 fn encode_legacy_assistant_as_text_parts(
@@ -752,12 +668,7 @@ fn encode_legacy_assistant_as_text_parts(
             Block::Text { text } if !text.is_empty() => {
                 parts.push(json!({ "text": text }));
             }
-            Block::ToolUse {
-                call_id,
-                name,
-                input,
-                ..
-            } => {
+            Block::ToolUse { call_id, name, input, .. } => {
                 converted_non_text = true;
                 stats.converted_legacy_tool_calls += 1;
                 legacy_tool_names.insert(call_id.as_str().to_owned(), name.clone());
@@ -782,11 +693,8 @@ fn convert_gemini_messages(
     messages: &[Message],
     image_resolver: Option<&dyn ImageResolver>,
 ) -> Result<(Vec<Value>, Vec<Value>, HistoryConversionStats), ProviderError> {
-    let mut system_parts: Vec<Value> = system_layers
-        .iter()
-        .filter(|s| !s.is_empty())
-        .map(|s| json!({ "text": s }))
-        .collect();
+    let mut system_parts: Vec<Value> =
+        system_layers.iter().filter(|s| !s.is_empty()).map(|s| json!({ "text": s })).collect();
 
     let mut contents: Vec<Value> = Vec::new();
     let mut stats = HistoryConversionStats::default();
@@ -797,18 +705,19 @@ fn convert_gemini_messages(
         .iter()
         .enumerate()
         .rev()
-        .find(|(_, m)| m.role == Role::Assistant
-            && m.complete
-            && m.source != Provenance::CoreSynthetic
-            && !has_gemini_native_content_parts(m))
+        .find(|(_, m)| {
+            m.role == Role::Assistant
+                && m.complete
+                && m.source != Provenance::CoreSynthetic
+                && !has_gemini_native_content_parts(m)
+        })
         .map(|(idx, _)| idx);
 
     let mut pending_gemini_calls: HashMap<String, PendingNativeGeminiCall> = HashMap::new();
     let mut legacy_tool_names: HashMap<String, String> = HashMap::new();
 
     for (idx, msg) in messages.iter().enumerate() {
-        let before_switch_boundary =
-            last_non_gateway_assistant_idx.is_some_and(|boundary| idx <= boundary);
+        let before_switch_boundary = last_non_gateway_assistant_idx.is_some_and(|boundary| idx <= boundary);
 
         match msg.role {
             Role::System => {
@@ -862,13 +771,7 @@ fn convert_gemini_messages(
                                 "text": harness_types::format_harness_note(source, text),
                             }));
                         }
-                        Block::ToolResult {
-                            call_id,
-                            content,
-                            is_error,
-                            images,
-                            ..
-                        } => {
+                        Block::ToolResult { call_id, content, is_error, images, .. } => {
                             parts.extend(encode_tool_result_block(
                                 call_id,
                                 content,
@@ -889,14 +792,7 @@ fn convert_gemini_messages(
             Role::Tool => {
                 let mut parts: Vec<Value> = Vec::new();
                 for block in &msg.blocks {
-                    if let Block::ToolResult {
-                        call_id,
-                        content,
-                        is_error,
-                        images,
-                        ..
-                    } = block
-                    {
+                    if let Block::ToolResult { call_id, content, is_error, images, .. } = block {
                         parts.extend(encode_tool_result_block(
                             call_id,
                             content,
@@ -914,8 +810,7 @@ fn convert_gemini_messages(
             }
             Role::Assistant => {
                 if before_switch_boundary || !has_gemini_native_content_parts(msg) {
-                    let text_parts =
-                        encode_legacy_assistant_as_text_parts(msg, &mut legacy_tool_names, &mut stats);
+                    let text_parts = encode_legacy_assistant_as_text_parts(msg, &mut legacy_tool_names, &mut stats);
                     push_or_merge_content(&mut contents, "model", text_parts);
                     continue;
                 }
@@ -925,9 +820,7 @@ fn convert_gemini_messages(
                     .blocks
                     .iter()
                     .filter_map(|b| match b {
-                        Block::ToolUse { call_id, name, .. } => {
-                            Some((call_id.as_str().to_owned(), name.clone()))
-                        }
+                        Block::ToolUse { call_id, name, .. } => Some((call_id.as_str().to_owned(), name.clone())),
                         _ => None,
                     })
                     .collect();
@@ -935,26 +828,15 @@ fn convert_gemini_messages(
                 let native_parts: Vec<Value> = msg
                     .native_items
                     .iter()
-                    .filter(|item| {
-                        item.backend == GEMINI_NATIVE_BACKEND
-                            && item.kind == GEMINI_CONTENT_PART_KIND
-                    })
+                    .filter(|item| item.backend == GEMINI_NATIVE_BACKEND && item.kind == GEMINI_CONTENT_PART_KIND)
                     .map(|item| item.payload.clone())
                     .collect();
 
                 let mut fc_idx = 0usize;
                 for part in &native_parts {
                     if let Some(fc) = part.get("functionCall").and_then(Value::as_object) {
-                        let name = fc
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned();
-                        if let Some(id) = fc
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        {
+                        let name = fc.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
+                        if let Some(id) = fc.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                             pending_gemini_calls
                                 .entry(id.to_owned())
                                 .and_modify(|e| e.remaining_responses += 1)
@@ -1019,13 +901,7 @@ fn encode_tool_result_block(
     } else {
         stats.unmatched_tool_results += 1;
         stats.boundary_seq = stats.boundary_seq.max(msg_seq);
-        build_plain_text_tool_result_parts(
-            call_id.as_str(),
-            content,
-            is_error,
-            images,
-            image_resolver,
-        )
+        build_plain_text_tool_result_parts(call_id.as_str(), content, is_error, images, image_resolver)
     }
 }
 
@@ -1043,15 +919,8 @@ pub struct GeminiErrorInfo {
 
 pub fn extract_gemini_error_info(http_status: Option<u16>, err_obj: &Value) -> GeminiErrorInfo {
     let target = err_obj.get("error").unwrap_or(err_obj);
-    let google_code = target
-        .get("code")
-        .and_then(Value::as_u64)
-        .and_then(|n| u16::try_from(n).ok());
-    let google_status = target
-        .get("status")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let google_code = target.get("code").and_then(Value::as_u64).and_then(|n| u16::try_from(n).ok());
+    let google_status = target.get("status").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
     let message = target
         .get("message")
         .and_then(Value::as_str)
@@ -1063,33 +932,18 @@ pub fn extract_gemini_error_info(http_status: Option<u16>, err_obj: &Value) -> G
     let mut domain = None;
     if let Some(details) = target.get("details").and_then(Value::as_array) {
         for d in details {
-            if let Some(r) = d
-                .get("reason")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
+            if let Some(r) = d.get("reason").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                 if !reasons.iter().any(|existing| existing == r) {
                     reasons.push(r.to_owned());
                 }
             }
             if domain.is_none() {
-                domain = d
-                    .get("domain")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
+                domain = d.get("domain").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
             }
         }
     }
 
-    GeminiErrorInfo {
-        http_status,
-        google_code,
-        google_status,
-        reasons,
-        domain,
-        message,
-    }
+    GeminiErrorInfo { http_status, google_code, google_status, reasons, domain, message }
 }
 
 impl GeminiErrorInfo {
@@ -1100,16 +954,9 @@ impl GeminiErrorInfo {
             (None, Some(gc)) => format!("code {gc}"),
             (None, None) => "error".to_owned(),
         };
-        let status_part = self
-            .google_status
-            .as_deref()
-            .map(|s| format!(" {s}"))
-            .unwrap_or_default();
-        let reason_part = if self.reasons.is_empty() {
-            String::new()
-        } else {
-            format!(" [{}]", self.reasons.join(","))
-        };
+        let status_part = self.google_status.as_deref().map(|s| format!(" {s}")).unwrap_or_default();
+        let reason_part =
+            if self.reasons.is_empty() { String::new() } else { format!(" [{}]", self.reasons.join(",")) };
         format!("{prefix} {code_part}{status_part}{reason_part}: {}", self.message)
     }
 
@@ -1120,9 +967,7 @@ impl GeminiErrorInfo {
 
 /// 将流开始前的 HTTP 非 2xx 失败分类为 `ProviderError`，完整保留 HTTP 状态与 Google JSON 错误原因。
 /// Classify pre-stream HTTP failures while retaining HTTP status and Google `error.details[].reason`.
-pub fn classify_gemini_http_failure(
-    failure: HttpStatusFailure,
-) -> (ProviderError, bool, Option<u64>) {
+pub fn classify_gemini_http_failure(failure: HttpStatusFailure) -> (ProviderError, bool, Option<u64>) {
     let inferred_retry_after = failure.retry_after_ms.or_else(|| {
         let now = chrono::Utc::now().timestamp_millis();
         crate::quota_reset::quota_reset_from_message(&failure.body, now)
@@ -1149,21 +994,11 @@ pub fn classify_gemini_http_failure(
     match failure.status {
         401 | 403 => (ProviderError::AuthRequired { message: msg }, false, None),
         429 => (
-            ProviderError::RateLimited {
-                message: msg,
-                retry_after_ms: inferred_retry_after,
-            },
+            ProviderError::RateLimited { message: msg, retry_after_ms: inferred_retry_after },
             true,
             inferred_retry_after,
         ),
-        s if s >= 500 => (
-            ProviderError::Transport {
-                message: msg,
-                retryable: true,
-            },
-            true,
-            failure.retry_after_ms,
-        ),
+        s if s >= 500 => (ProviderError::Transport { message: msg, retryable: true }, true, failure.retry_after_ms),
         _ => (ProviderError::Protocol { message: msg }, false, None),
     }
 }
@@ -1175,24 +1010,11 @@ fn classify_parsed_gemini_error(
     retry_after_ms: Option<u64>,
 ) -> (ProviderError, bool, Option<u64>) {
     let gstatus = info.google_status.as_deref().unwrap_or_default();
-    if matches!(effective_status, 401 | 403)
-        || matches!(gstatus, "UNAUTHENTICATED" | "PERMISSION_DENIED")
-    {
-        return (
-            ProviderError::AuthRequired { message: formatted },
-            false,
-            None,
-        );
+    if matches!(effective_status, 401 | 403) || matches!(gstatus, "UNAUTHENTICATED" | "PERMISSION_DENIED") {
+        return (ProviderError::AuthRequired { message: formatted }, false, None);
     }
     if effective_status == 429 || gstatus == "RESOURCE_EXHAUSTED" || info.has_reason("BUSY") {
-        return (
-            ProviderError::RateLimited {
-                message: formatted,
-                retry_after_ms,
-            },
-            true,
-            retry_after_ms,
-        );
+        return (ProviderError::RateLimited { message: formatted, retry_after_ms }, true, retry_after_ms);
     }
     if effective_status >= 500
         || matches!(gstatus, "UNAVAILABLE" | "DEADLINE_EXCEEDED" | "INTERNAL")
@@ -1205,20 +1027,9 @@ fn classify_parsed_gemini_error(
         || info.has_reason("UPSTREAM_REJECTED")
     {
         let retryable = !info.has_reason("AGY_SPAWN_FAILED");
-        return (
-            ProviderError::Transport {
-                message: formatted,
-                retryable,
-            },
-            retryable,
-            retry_after_ms,
-        );
+        return (ProviderError::Transport { message: formatted, retryable }, retryable, retry_after_ms);
     }
-    (
-        ProviderError::Protocol { message: formatted },
-        false,
-        None,
-    )
+    (ProviderError::Protocol { message: formatted }, false, None)
 }
 
 async fn post_gemini_sse_with_retry(
@@ -1282,8 +1093,7 @@ async fn post_gemini_sse_with_retry_inner(
                     retryable = false;
                 }
                 if is_upstream_header_timeout(&mapped) {
-                    header_timeout_elapsed = header_timeout_elapsed
-                        .saturating_add(attempt_started.elapsed());
+                    header_timeout_elapsed = header_timeout_elapsed.saturating_add(attempt_started.elapsed());
                     if header_timeout_elapsed >= MAX_AGY_HEADER_TIMEOUT_RETRY_TOTAL {
                         return Err(mapped);
                     }
@@ -1328,39 +1138,28 @@ async fn post_gemini_sse_with_agy_accounts(
         attempted.insert(account.key.clone());
         let mut spec = base_spec.clone();
         spec.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("x-harness-agy-account"));
-        spec.headers
-            .push(("x-harness-agy-account".to_owned(), account.slot.clone()));
+        spec.headers.push(("x-harness-agy-account".to_owned(), account.slot.clone()));
 
         match post_gemini_sse_with_retry_inner(transport, spec.clone(), policy, cancel.clone(), false).await {
             Ok(resp) => {
                 accounts.record_success(&account.key);
                 return Ok((resp, spec));
             }
-            Err(ProviderError::RateLimited { message, retry_after_ms })
-                if message.contains("[BUSY]") =>
-            {
+            Err(ProviderError::RateLimited { message, retry_after_ms }) if message.contains("[BUSY]") => {
                 // Local gateway BUSY is not an upstream account quota error; never poison account cooldowns.
-                return Err(ProviderError::RateLimited {
-                    message,
-                    retry_after_ms,
-                });
+                return Err(ProviderError::RateLimited { message, retry_after_ms });
             }
             Err(ProviderError::RateLimited { message, retry_after_ms }) => {
                 let now = chrono::Utc::now().timestamp_millis();
                 let reset_at_ms = crate::quota_reset::quota_reset_from_message(&message, now)
                     .or_else(|| retry_after_ms.map(|ms| now.saturating_add(ms.min(i64::MAX as u64) as i64)));
                 match accounts.handle_rate_limit(&account.key, reset_at_ms, &message) {
-                    crate::agy_accounts::AgyRotateOutcome::Rotated(next)
-                        if !attempted.contains(&next.key) =>
-                    {
+                    crate::agy_accounts::AgyRotateOutcome::Rotated(next) if !attempted.contains(&next.key) => {
                         account = next;
                         continue;
                     }
                     crate::agy_accounts::AgyRotateOutcome::Rotated(_) => {
-                        return Err(ProviderError::RateLimited {
-                            message,
-                            retry_after_ms,
-                        });
+                        return Err(ProviderError::RateLimited { message, retry_after_ms });
                     }
                     crate::agy_accounts::AgyRotateOutcome::NoAlternate(err) => {
                         return Err(err);
@@ -1369,9 +1168,7 @@ async fn post_gemini_sse_with_agy_accounts(
             }
             Err(ProviderError::AuthRequired { message }) => {
                 match accounts.handle_auth_failure(&account.key, &message) {
-                    crate::agy_accounts::AgyRotateOutcome::Rotated(next)
-                        if !attempted.contains(&next.key) =>
-                    {
+                    crate::agy_accounts::AgyRotateOutcome::Rotated(next) if !attempted.contains(&next.key) => {
                         account = next;
                         continue;
                     }
@@ -1395,19 +1192,10 @@ async fn post_gemini_sse_with_agy_accounts(
 /// - `output_tokens = candidatesTokenCount + thoughtsTokenCount`
 /// - `reasoning_tokens = thoughtsTokenCount` (subset of `output_tokens`, not double-counted)
 pub fn parse_gemini_usage(usage_meta: &Value, quota_bucket_id: &QuotaBucketId) -> TokenUsage {
-    let prompt_tokens = usage_meta
-        .get("promptTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cache_read_tokens = usage_meta
-        .get("cachedContentTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let prompt_tokens = usage_meta.get("promptTokenCount").and_then(Value::as_u64).unwrap_or(0);
+    let cache_read_tokens = usage_meta.get("cachedContentTokenCount").and_then(Value::as_u64).unwrap_or(0);
     let uncached_input = prompt_tokens.saturating_sub(cache_read_tokens);
-    let candidates_tokens = usage_meta
-        .get("candidatesTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let candidates_tokens = usage_meta.get("candidatesTokenCount").and_then(Value::as_u64).unwrap_or(0);
     let thoughts_tokens = usage_meta.get("thoughtsTokenCount").and_then(Value::as_u64);
     let output_tokens = candidates_tokens.saturating_add(thoughts_tokens.unwrap_or(0));
 
@@ -1497,9 +1285,8 @@ impl SseEventDecoder for GeminiNativeStreamDecoder {
             return Ok(Vec::new());
         }
 
-        let val: Value = serde_json::from_str(trimmed).map_err(|err| ProviderError::Protocol {
-            message: format!("invalid Gemini SSE JSON: {err}"),
-        })?;
+        let val: Value = serde_json::from_str(trimmed)
+            .map_err(|err| ProviderError::Protocol { message: format!("invalid Gemini SSE JSON: {err}") })?;
         self.saw_any_event = true;
 
         if let Some(err_obj) = val.get("error") {
@@ -1512,24 +1299,16 @@ impl SseEventDecoder for GeminiNativeStreamDecoder {
             }
         }
 
-        if let Some(block_reason) = val
-            .pointer("/promptFeedback/blockReason")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+        if let Some(block_reason) =
+            val.pointer("/promptFeedback/blockReason").and_then(Value::as_str).filter(|s| !s.is_empty())
         {
-            return Err(ProviderError::Protocol {
-                message: format!("Gemini prompt blocked: {block_reason}"),
-            });
+            return Err(ProviderError::Protocol { message: format!("Gemini prompt blocked: {block_reason}") });
         }
 
         let mut out = Vec::new();
 
         if !self.emitted_actual_model {
-            if let Some(model_ver) = val
-                .get("modelVersion")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
+            if let Some(model_ver) = val.get("modelVersion").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                 self.emitted_actual_model = true;
                 out.push(ModelEvent::NativeItemCaptured {
                     item: NativeItem {
@@ -1554,38 +1333,24 @@ impl SseEventDecoder for GeminiNativeStreamDecoder {
                 .or_else(|| candidates.first());
 
             if let Some(cand) = primary {
-                if let Some(fr) = cand
-                    .get("finishReason")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
+                if let Some(fr) = cand.get("finishReason").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                     self.finish_reason = Some(fr.to_owned());
                 }
 
-                if let Some(parts) = cand
-                    .pointer("/content/parts")
-                    .and_then(Value::as_array)
-                {
+                if let Some(parts) = cand.pointer("/content/parts").and_then(Value::as_array) {
                     for part in parts {
                         // 原样保存完整 Part（含 thoughtSignature、thought、functionCall、inlineData 等未知字段），
                         // 同时合并相邻同类无签名文本/思考块以减少历史与存储膨胀。
                         push_coalesced_part(&mut self.captured_parts, part.clone());
 
-                        let is_thought = part
-                            .get("thought")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
+                        let is_thought = part.get("thought").and_then(Value::as_bool).unwrap_or(false);
 
                         if let Some(text) = part.get("text").and_then(Value::as_str) {
                             if !text.is_empty() {
                                 if is_thought {
-                                    out.push(ModelEvent::ReasoningDelta {
-                                        text: text.to_owned(),
-                                    });
+                                    out.push(ModelEvent::ReasoningDelta { text: text.to_owned() });
                                 } else {
-                                    out.push(ModelEvent::TextDelta {
-                                        text: text.to_owned(),
-                                    });
+                                    out.push(ModelEvent::TextDelta { text: text.to_owned() });
                                 }
                             }
                         }
@@ -1599,11 +1364,7 @@ impl SseEventDecoder for GeminiNativeStreamDecoder {
                                     message: "Gemini functionCall missing tool name".to_owned(),
                                 })?
                                 .to_owned();
-                            let call_id = match fc
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
-                            {
+                            let call_id = match fc.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                                 Some(id) => CallId::new(id),
                                 None => {
                                     let idx = self.next_synthetic_call_index;
@@ -1611,15 +1372,8 @@ impl SseEventDecoder for GeminiNativeStreamDecoder {
                                     CallId::new(format!("gemini_call_{}_{idx}", self.call_nonce))
                                 }
                             };
-                            let args = fc
-                                .get("args")
-                                .cloned()
-                                .unwrap_or_else(|| json!({}));
-                            self.pending_tool_calls.push(PendingGeminiToolCall {
-                                call_id,
-                                name,
-                                input: args,
-                            });
+                            let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                            self.pending_tool_calls.push(PendingGeminiToolCall { call_id, name, input: args });
                         }
                     }
                 }
@@ -1656,9 +1410,7 @@ impl SseEventDecoder for GeminiNativeStreamDecoder {
         if native_finish == "MALFORMED_FUNCTION_CALL" {
             self.captured_parts.clear();
             self.pending_tool_calls.clear();
-            return Err(ProviderError::Protocol {
-                message: "Gemini finished with MALFORMED_FUNCTION_CALL".to_owned(),
-            });
+            return Err(ProviderError::Protocol { message: "Gemini finished with MALFORMED_FUNCTION_CALL".to_owned() });
         }
 
         let mut out = Vec::new();
@@ -1675,11 +1427,7 @@ impl SseEventDecoder for GeminiNativeStreamDecoder {
         let calls = std::mem::take(&mut self.pending_tool_calls);
         let has_tool_calls = !calls.is_empty();
         for tc in calls {
-            out.push(ModelEvent::ToolCall {
-                call_id: tc.call_id,
-                name: tc.name,
-                input: tc.input,
-            });
+            out.push(ModelEvent::ToolCall { call_id: tc.call_id, name: tc.name, input: tc.input });
         }
 
         if let Some(usage) = self.latest_usage.take() {
@@ -1700,9 +1448,7 @@ mod tests {
     use super::*;
     use crate::stream::sse_bytes_to_model_stream_with_idle_timeout;
     use bytes::Bytes;
-    use harness_types::{
-        DeviceId, MessageId, Provenance, ProviderId, RunId, SessionId, StepId, Tier,
-    };
+    use harness_types::{DeviceId, MessageId, Provenance, ProviderId, RunId, SessionId, StepId, Tier};
     use std::collections::VecDeque;
     use std::future::poll_fn;
     use std::pin::Pin;
@@ -1721,13 +1467,7 @@ mod tests {
         poll_fn(|cx| stream.as_mut().poll_next(cx)).await
     }
 
-    fn sample_message(
-        id: &str,
-        seq: u64,
-        role: Role,
-        blocks: Vec<Block>,
-        native_items: Vec<NativeItem>,
-    ) -> Message {
+    fn sample_message(id: &str, seq: u64, role: Role, blocks: Vec<Block>, native_items: Vec<NativeItem>) -> Message {
         Message {
             id: MessageId::new(id),
             seq,
@@ -1742,9 +1482,7 @@ mod tests {
                     model_id: "gemini-4-hydrogen".to_owned(),
                     tier: Tier::Med,
                 },
-                _ => Provenance::User {
-                    device_id: DeviceId::new("dev-1"),
-                },
+                _ => Provenance::User { device_id: DeviceId::new("dev-1") },
             },
             is_pinned: false,
             complete: true,
@@ -1767,10 +1505,7 @@ mod tests {
             tier: Tier::Med,
             thinking,
             quota_bucket_id: QuotaBucketId::new("agy:gemini"),
-            system_layers: vec![
-                "Layer 1 instructions".to_owned(),
-                "Layer 2 rules".to_owned(),
-            ],
+            system_layers: vec!["Layer 1 instructions".to_owned(), "Layer 2 rules".to_owned()],
             messages,
             tools_schema,
             max_output_tokens: 16_384,
@@ -1779,27 +1514,12 @@ mod tests {
 
     #[test]
     fn model_and_thinking_mapping_and_no_output_cap() {
-        assert_eq!(
-            normalize_gemini_model_id("gemini-4-hydrogen-low"),
-            "gemini-4-hydrogen"
-        );
-        assert_eq!(
-            normalize_gemini_model_id("gemini-4-carbon-high"),
-            "gemini-4-carbon"
-        );
-        assert_eq!(
-            normalize_gemini_model_id("gemini-4-neon-medium"),
-            "gemini-4-neon"
-        );
-        assert_eq!(
-            normalize_gemini_model_id("gemini-4-neon"),
-            "gemini-4-neon"
-        );
+        assert_eq!(normalize_gemini_model_id("gemini-4-hydrogen-low"), "gemini-4-hydrogen");
+        assert_eq!(normalize_gemini_model_id("gemini-4-carbon-high"), "gemini-4-carbon");
+        assert_eq!(normalize_gemini_model_id("gemini-4-neon-medium"), "gemini-4-neon");
+        assert_eq!(normalize_gemini_model_id("gemini-4-neon"), "gemini-4-neon");
         assert_eq!(normalize_gemini_model_id("gemini-helium-xhigh"), "gemini-helium");
-        assert_eq!(
-            normalize_gemini_model_id("gemini-pro-orchestrator-neon"),
-            "gemini-pro-orchestrator-neon"
-        );
+        assert_eq!(normalize_gemini_model_id("gemini-pro-orchestrator-neon"), "gemini-pro-orchestrator-neon");
         assert_eq!(
             resolve_gemini_stream_endpoint("http://127.0.0.1:8790/", "gemini-4-carbon"),
             "http://127.0.0.1:8790/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse"
@@ -1822,15 +1542,7 @@ mod tests {
             let req = sample_prepared(
                 "gemini-4-carbon-high",
                 level,
-                vec![sample_message(
-                    "m1",
-                    1,
-                    Role::User,
-                    vec![Block::Text {
-                        text: "hello".to_owned(),
-                    }],
-                    Vec::new(),
-                )],
+                vec![sample_message("m1", 1, Role::User, vec![Block::Text { text: "hello".to_owned() }], Vec::new())],
                 json!({
                     "mode": "compact_2",
                     "tools": [{
@@ -1847,11 +1559,7 @@ mod tests {
             );
             let wire = provider.prepare(req).unwrap();
             assert_eq!(wire.model_id, "gemini-4-carbon");
-            assert_eq!(
-                wire.payload
-                    .pointer("/generationConfig/thinkingConfig/thinkingLevel"),
-                Some(&json!(expected))
-            );
+            assert_eq!(wire.payload.pointer("/generationConfig/thinkingConfig/thinkingLevel"), Some(&json!(expected)));
             // 严禁附加任何输出 token 上限字段
             assert!(wire.payload.get("maxOutputTokens").is_none());
             assert!(wire.payload.get("max_output_tokens").is_none());
@@ -1863,24 +1571,10 @@ mod tests {
                     { "text": "Layer 2 rules" }
                 ]))
             );
-            assert_eq!(
-                wire.payload
-                    .pointer("/tools/0/functionDeclarations/0/name"),
-                Some(&json!("run_code"))
-            );
-            assert!(wire
-                .payload
-                .pointer("/tools/0/functionDeclarations/0/parametersJsonSchema/$schema")
-                .is_some());
-            assert!(wire
-                .payload
-                .pointer("/tools/0/functionDeclarations/0/parameters")
-                .is_none());
-            assert_eq!(
-                wire.payload
-                    .pointer("/toolConfig/functionCallingConfig/mode"),
-                Some(&json!("AUTO"))
-            );
+            assert_eq!(wire.payload.pointer("/tools/0/functionDeclarations/0/name"), Some(&json!("run_code")));
+            assert!(wire.payload.pointer("/tools/0/functionDeclarations/0/parametersJsonSchema/$schema").is_some());
+            assert!(wire.payload.pointer("/tools/0/functionDeclarations/0/parameters").is_none());
+            assert_eq!(wire.payload.pointer("/toolConfig/functionCallingConfig/mode"), Some(&json!("AUTO")));
         }
     }
 
@@ -1920,17 +1614,15 @@ mod tests {
                 ModelEvent::ReasoningDelta { text: t } => reasoning.push_str(&t),
                 ModelEvent::TextDelta { text: t } => text.push_str(&t),
                 ModelEvent::NativeItemCaptured { item } => native_items.push(item),
-                ModelEvent::ToolCall {
-                    call_id,
-                    name,
-                    input,
-                } => tool_calls.push((call_id, name, input)),
+                ModelEvent::ToolCall { call_id, name, input } => tool_calls.push((call_id, name, input)),
                 ModelEvent::Usage { usage } => final_usage = Some(usage),
-                ModelEvent::Finished {
-                    finish_reason,
-                    native_finish_reason,
-                } => finish = Some((finish_reason, native_finish_reason)),
-                ModelEvent::PartialUsage { .. } | ModelEvent::ContextSnapshot { .. } | ModelEvent::RequestCacheUsage { .. } | ModelEvent::ThinkingProgress { .. } => {}
+                ModelEvent::Finished { finish_reason, native_finish_reason } => {
+                    finish = Some((finish_reason, native_finish_reason))
+                }
+                ModelEvent::PartialUsage { .. }
+                | ModelEvent::ContextSnapshot { .. }
+                | ModelEvent::RequestCacheUsage { .. }
+                | ModelEvent::ThinkingProgress { .. } => {}
             }
         }
 
@@ -1940,10 +1632,7 @@ mod tests {
         assert_eq!(tool_calls[0].0.as_str(), "call_abc_1");
         assert_eq!(tool_calls[0].1, "probe");
         assert_eq!(tool_calls[0].2, json!({ "value": 815 }));
-        assert_eq!(
-            finish,
-            Some(("tool_calls".to_owned(), Some("STOP".to_owned())))
-        );
+        assert_eq!(finish, Some(("tool_calls".to_owned(), Some("STOP".to_owned()))));
 
         let usage = final_usage.expect("usage emitted");
         assert_eq!(usage.input_tokens, 300); // 1500 - 1200
@@ -1960,10 +1649,7 @@ mod tests {
             2,
             Role::Assistant,
             vec![
-                Block::Reasoning {
-                    text: reasoning,
-                    signature: None,
-                },
+                Block::Reasoning { text: reasoning, signature: None },
                 Block::Text { text },
                 Block::ToolUse {
                     call_id: tool_calls[0].0.clone(),
@@ -1995,10 +1681,7 @@ mod tests {
             "m4",
             4,
             Role::User,
-            vec![Block::HarnessNote {
-                source: "gate".to_owned(),
-                text: "proceed".to_owned(),
-            }],
+            vec![Block::HarnessNote { source: "gate".to_owned(), text: "proceed".to_owned() }],
             Vec::new(),
         );
 
@@ -2006,15 +1689,7 @@ mod tests {
             "gemini-4-hydrogen",
             ThinkingLevel::Low,
             vec![
-                sample_message(
-                    "m1",
-                    1,
-                    Role::User,
-                    vec![Block::Text {
-                        text: "Run probe 815".to_owned(),
-                    }],
-                    Vec::new(),
-                ),
+                sample_message("m1", 1, Role::User, vec![Block::Text { text: "Run probe 815".to_owned() }], Vec::new()),
                 persisted_assistant,
                 tool_msg,
                 note_msg,
@@ -2061,10 +1736,7 @@ mod tests {
             }])
         );
         assert_eq!(contents[3]["role"], "user");
-        assert!(contents[3]["parts"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("<harness_note source=\"gate\">"));
+        assert!(contents[3]["parts"][0]["text"].as_str().unwrap().contains("<harness_note source=\"gate\">"));
     }
 
     #[tokio::test]
@@ -2088,9 +1760,8 @@ mod tests {
 
         // 2. 提前断流（未收到 finishReason）不得刷新未确认工具调用
         let truncated_sse = "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"c1\",\"name\":\"probe\",\"args\":{}}}]}}]}\n\n";
-        let stream2: crate::stream::ByteChunkStream = Box::pin(VecChunkStream(VecDeque::from(vec![
-            Ok(Bytes::from(truncated_sse)),
-        ])));
+        let stream2: crate::stream::ByteChunkStream =
+            Box::pin(VecChunkStream(VecDeque::from(vec![Ok(Bytes::from(truncated_sse))])));
         let mut model_stream2 = sse_bytes_to_model_stream_with_idle_timeout(
             stream2,
             GeminiNativeStreamDecoder::new(QuotaBucketId::new("agy:gemini")),
@@ -2102,9 +1773,7 @@ mod tests {
             events.push(item);
         }
         assert!(
-            !events
-                .iter()
-                .any(|e| matches!(e, Ok(ModelEvent::ToolCall { .. }))),
+            !events.iter().any(|e| matches!(e, Ok(ModelEvent::ToolCall { .. }))),
             "unconfirmed tool call must not flush on premature EOF"
         );
         assert!(matches!(events.last(), Some(Err(ProviderError::Protocol { .. }))));
@@ -2179,10 +1848,7 @@ mod tests {
         struct PendingWithDrop(#[allow(dead_code)] DropTracker);
         impl futures_core::Stream for PendingWithDrop {
             type Item = Result<Bytes, ProviderError>;
-            fn poll_next(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-            ) -> Poll<Option<Self::Item>> {
+            fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
                 Poll::Pending
             }
         }
@@ -2212,9 +1878,7 @@ mod tests {
             "u_pre",
             1,
             Role::User,
-            vec![Block::Text {
-                text: "Read config first".to_owned(),
-            }],
+            vec![Block::Text { text: "Read config first".to_owned() }],
             Vec::new(),
         );
         let pre_assistant = sample_message(
@@ -2255,15 +1919,8 @@ mod tests {
         );
 
         // 切换到 agy_gateway 之后产生的原生 Gemini 轮次（必须原样重放 functionCall + thoughtSignature + functionResponse）
-        let gw_user = sample_message(
-            "u_gw",
-            4,
-            Role::User,
-            vec![Block::Text {
-                text: "Now run probe".to_owned(),
-            }],
-            Vec::new(),
-        );
+        let gw_user =
+            sample_message("u_gw", 4, Role::User, vec![Block::Text { text: "Now run probe".to_owned() }], Vec::new());
         let gw_part_thought = json!({
             "text": "Gemini native thought",
             "thought": true,
@@ -2282,10 +1939,7 @@ mod tests {
             5,
             Role::Assistant,
             vec![
-                Block::Reasoning {
-                    text: "Gemini native thought".to_owned(),
-                    signature: None,
-                },
+                Block::Reasoning { text: "Gemini native thought".to_owned(), signature: None },
                 Block::ToolUse {
                     call_id: CallId::new("gw_fc_1"),
                     name: "probe".to_owned(),
@@ -2367,17 +2021,25 @@ mod tests {
     #[test]
     fn synthetic_cancellation_keeps_earlier_gemini_native_parts() {
         let native_part = json!({ "text": "signed thought", "thought": true, "thoughtSignature": "opaque" });
-        let native = sample_message("native", 1, Role::Assistant, vec![], vec![NativeItem {
-            backend: GEMINI_NATIVE_BACKEND.into(),
-            kind: GEMINI_CONTENT_PART_KIND.into(),
-            payload: native_part.clone(),
-        }]);
+        let native = sample_message(
+            "native",
+            1,
+            Role::Assistant,
+            vec![],
+            vec![NativeItem {
+                backend: GEMINI_NATIVE_BACKEND.into(),
+                kind: GEMINI_CONTENT_PART_KIND.into(),
+                payload: native_part.clone(),
+            }],
+        );
         let user = sample_message("cancel-user", 2, Role::User, vec![Block::Text { text: "cancel me".into() }], vec![]);
         for text in ["（上一回合已被取消，未完成。）", "part of the reply"] {
-            let mut closing = sample_message("cancel-assistant", 3, Role::Assistant, vec![Block::Text { text: text.into() }], vec![]);
+            let mut closing =
+                sample_message("cancel-assistant", 3, Role::Assistant, vec![Block::Text { text: text.into() }], vec![]);
             closing.source = Provenance::CoreSynthetic;
             closing.complete = false;
-            let (_, contents, stats) = convert_gemini_messages(&[], &[native.clone(), user.clone(), closing], None).unwrap();
+            let (_, contents, stats) =
+                convert_gemini_messages(&[], &[native.clone(), user.clone(), closing], None).unwrap();
             assert_eq!(stats, HistoryConversionStats::default());
             assert_eq!(contents[0]["parts"], json!([native_part]));
             assert_eq!(contents[2]["parts"], json!([{ "text": text }]));
@@ -2413,10 +2075,7 @@ mod tests {
         let (cid2, _native2) = collect_once().await;
         assert!(cid1.as_str().starts_with("gemini_call_"));
         assert!(cid2.as_str().starts_with("gemini_call_"));
-        assert_ne!(
-            cid1, cid2,
-            "synthetic call IDs across separate streams must never collide"
-        );
+        assert_ne!(cid1, cid2, "synthetic call IDs across separate streams must never collide");
 
         // 重放无 id 的原 Part + 配对结果 + 一个找不到对应 functionCall 的孤儿 ToolResult
         let orphan_tool = sample_message(
@@ -2432,15 +2091,7 @@ mod tests {
             }],
             Vec::new(),
         );
-        let user_msg = sample_message(
-            "u1",
-            2,
-            Role::User,
-            vec![Block::Text {
-                text: "go".to_owned(),
-            }],
-            Vec::new(),
-        );
+        let user_msg = sample_message("u1", 2, Role::User, vec![Block::Text { text: "go".to_owned() }], Vec::new());
         let assistant_no_id = sample_message(
             "a1",
             3,
@@ -2531,7 +2182,11 @@ mod tests {
         // 2) GeminiNativeProvider::start wraps decoder with ProtectedDecoder so echoed x-goog-api-key is suppressed.
         struct EchoKeyTransport;
         impl HttpTransport for EchoKeyTransport {
-            fn post_sse(&self, _req: HttpRequestSpec, _cancel: CancellationToken) -> BoxFuture<Result<crate::stream::HttpSseResponse, HttpTransportError>> {
+            fn post_sse(
+                &self,
+                _req: HttpRequestSpec,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<Result<crate::stream::HttpSseResponse, HttpTransportError>> {
                 let body = "data: {\"candidates\":[{\"index\":0,\"finishReason\":\"STOP\",\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"leaked super-secret-gemini-key\"}]}}]}\n\n";
                 Box::pin(async move {
                     Ok(crate::stream::HttpSseResponse {
@@ -2642,26 +2297,12 @@ mod tests {
             "n1",
             5,
             Role::User,
-            vec![Block::HarnessNote {
-                source: "history".into(),
-                text: "run_code [#68896]".into(),
-            }],
+            vec![Block::HarnessNote { source: "history".into(), text: "run_code [#68896]".into() }],
             vec![],
         );
-        let queued = sample_message(
-            "u2",
-            6,
-            Role::User,
-            vec![Block::Text { text: "also check tests".into() }],
-            vec![],
-        );
+        let queued = sample_message("u2", 6, Role::User, vec![Block::Text { text: "also check tests".into() }], vec![]);
 
-        let req = sample_prepared(
-            "gemini-4-neon",
-            ThinkingLevel::High,
-            vec![u1, a1, t1, t2, note, queued],
-            json!([]),
-        );
+        let req = sample_prepared("gemini-4-neon", ThinkingLevel::High, vec![u1, a1, t1, t2, note, queued], json!([]));
         let payload = build_gemini_native_payload_with_options(
             &req,
             &GeminiNativeConfig::agy_gateway(),
@@ -2674,7 +2315,10 @@ mod tests {
         assert_eq!(contents[2]["role"], "user");
         let fr_parts = contents[2]["parts"].as_array().unwrap();
         assert_eq!(fr_parts.len(), 2, "two parallel tool responses must merge into one pure functionResponse turn");
-        assert!(fr_parts.iter().all(|p| p.get("functionResponse").is_some()), "no non-functionResponse parts allowed: {fr_parts:?}");
+        assert!(
+            fr_parts.iter().all(|p| p.get("functionResponse").is_some()),
+            "no non-functionResponse parts allowed: {fr_parts:?}"
+        );
         assert_eq!(
             fr_parts[0]["functionResponse"]["parts"],
             json!([{ "inlineData": { "mimeType": "image/png", "data": "AQID" } }])
@@ -2729,10 +2373,7 @@ mod tests {
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
         ));
         std::fs::create_dir_all(&root).unwrap();
-        let accounts = Arc::new(crate::agy_accounts::AgyAccountSession::with_root(
-            root.clone(),
-            None,
-        ));
+        let accounts = Arc::new(crate::agy_accounts::AgyAccountSession::with_root(root.clone(), None));
         for (i, email) in ["a@team.test", "b@team.test", "c@team.test"].iter().enumerate() {
             let stg = root.join(format!("_staging-seed-{i}"));
             let cli = stg.join("antigravity-cli");
@@ -2747,9 +2388,7 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-            accounts
-                .commit_staging_dir(None, &stg, Some((*email).to_owned()), 10_000)
-                .unwrap();
+            accounts.commit_staging_dir(None, &stg, Some((*email).to_owned()), 10_000).unwrap();
         }
         let key_a = crate::agy_accounts::account_key_for_email("a@team.test");
         let key_b = crate::agy_accounts::account_key_for_email("b@team.test");
@@ -2758,12 +2397,7 @@ mod tests {
 
         let status_before = accounts.status();
         let slot_of = |key: &str| -> String {
-            status_before["accounts"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|a| a["key"] == key)
-                .unwrap()["slot"]
+            status_before["accounts"].as_array().unwrap().iter().find(|a| a["key"] == key).unwrap()["slot"]
                 .as_str()
                 .unwrap()
                 .to_owned()
@@ -2797,11 +2431,8 @@ mod tests {
             ])),
         });
 
-        let provider = GeminiNativeProvider::with_transport(
-            GeminiNativeConfig::agy_gateway(),
-            transport,
-        )
-        .with_agy_accounts(Arc::clone(&accounts));
+        let provider = GeminiNativeProvider::with_transport(GeminiNativeConfig::agy_gateway(), transport)
+            .with_agy_accounts(Arc::clone(&accounts));
 
         let req = sample_prepared(
             "gemini-4-neon",
@@ -2818,10 +2449,7 @@ mod tests {
             }
         }
         assert_eq!(text, "ok-from-c");
-        assert_eq!(
-            *seen_slots.lock().unwrap(),
-            vec![Some(slot_a), Some(slot_b), Some(slot_c)]
-        );
+        assert_eq!(*seen_slots.lock().unwrap(), vec![Some(slot_a), Some(slot_b), Some(slot_c)]);
         let status_after = accounts.status();
         assert_eq!(status_after["active"], key_c);
         let accs = status_after["accounts"].as_array().unwrap();
@@ -2865,10 +2493,7 @@ mod tests {
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
         ));
         std::fs::create_dir_all(&root).unwrap();
-        let accounts = Arc::new(crate::agy_accounts::AgyAccountSession::with_root(
-            root.clone(),
-            None,
-        ));
+        let accounts = Arc::new(crate::agy_accounts::AgyAccountSession::with_root(root.clone(), None));
         for (i, email) in ["a@team.test", "b@team.test"].iter().enumerate() {
             let stg = root.join(format!("_staging-seed-{i}"));
             let cli = stg.join("antigravity-cli");
@@ -2883,35 +2508,23 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-            accounts
-                .commit_staging_dir(None, &stg, Some((*email).to_owned()), 10_000)
-                .unwrap();
+            accounts.commit_staging_dir(None, &stg, Some((*email).to_owned()), 10_000).unwrap();
         }
         let key_a = crate::agy_accounts::account_key_for_email("a@team.test");
         accounts.switch_account(&key_a).unwrap();
 
         let seen_slots = Arc::new(Mutex::new(Vec::new()));
-        let transport: Arc<dyn HttpTransport> = Arc::new(AlwaysBusyTransport {
-            seen_slots: Arc::clone(&seen_slots),
-        });
+        let transport: Arc<dyn HttpTransport> = Arc::new(AlwaysBusyTransport { seen_slots: Arc::clone(&seen_slots) });
         let spec = HttpRequestSpec {
             url: "http://127.0.0.1:8790/v1beta/models/gemini-4-neon:streamGenerateContent".to_owned(),
             headers: Vec::new(),
             body: json!({}),
         };
-        let policy = RetryPolicy {
-            max_retries: 0,
-            ..RetryPolicy::default()
-        };
+        let policy = RetryPolicy { max_retries: 0, ..RetryPolicy::default() };
 
-        let Err(err) = post_gemini_sse_with_agy_accounts(
-            &transport,
-            spec,
-            &policy,
-            &accounts,
-            CancellationToken::new(),
-        )
-        .await else {
+        let Err(err) =
+            post_gemini_sse_with_agy_accounts(&transport, spec, &policy, &accounts, CancellationToken::new()).await
+        else {
             panic!("expected BUSY RateLimited error");
         };
         assert!(matches!(err, ProviderError::RateLimited { ref message, .. } if message.contains("[BUSY]")));
@@ -2975,8 +2588,7 @@ mod tests {
     #[tokio::test]
     async fn premature_eof_without_pending_tool_calls_and_in_stream_502_are_retryable() {
         // 1. 0-event empty SSE stream -> retryable Transport error
-        let empty_stream: crate::stream::ByteChunkStream =
-            Box::pin(VecChunkStream(VecDeque::new()));
+        let empty_stream: crate::stream::ByteChunkStream = Box::pin(VecChunkStream(VecDeque::new()));
         let mut s0 = sse_bytes_to_model_stream_with_idle_timeout(
             empty_stream,
             GeminiNativeStreamDecoder::new(QuotaBucketId::new("agy:gemini")),

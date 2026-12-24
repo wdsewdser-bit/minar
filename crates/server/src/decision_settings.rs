@@ -1,43 +1,82 @@
 //! Shared decision backend settings. Persist only a key reference or Windows DPAPI ciphertext.
 use crate::{auth::Device, runtime_bridge::ProviderRegistry, Error, Result};
-use harness_providers::decision::{DecisionConfig, PrefetchAutoOffStatus, protect_key};
-use serde_json::{json,Value};
+use harness_providers::decision::{protect_key, DecisionConfig, PrefetchAutoOffStatus};
+use serde_json::{json, Value};
 impl ProviderRegistry {
-    pub fn configure_decision(&self, config:DecisionConfig) {
+    pub fn configure_decision(&self, config: DecisionConfig) {
         self.decision.configure(config);
-        let dispatcher=self.dispatcher.clone();
+        let dispatcher = self.dispatcher.clone();
         self.decision.set_audit_sink(std::sync::Arc::new(move |audit| {
-            let sid=audit.session_id.clone().unwrap_or_else(||"global".into());
-            crate::runtime_bridge::append_observed_event(&dispatcher,&sid,"decision.completed",None,serde_json::to_value(audit).expect("decision audit"),None,crate::auth::now_ms());
+            let sid = audit.session_id.clone().unwrap_or_else(|| "global".into());
+            crate::runtime_bridge::append_observed_event(
+                &dispatcher,
+                &sid,
+                "decision.completed",
+                None,
+                serde_json::to_value(audit).expect("decision audit"),
+                None,
+                crate::auth::now_ms(),
+            );
         }));
     }
-    pub fn decision_get(&self)->Value {self.decision.public_state()}
-    pub fn decision_key_delete(&self,device:&Device,params:Value)->Result<Value> {
+    pub fn decision_get(&self) -> Value {
+        self.decision.public_state()
+    }
+    pub fn decision_key_delete(&self, device: &Device, params: Value) -> Result<Value> {
         device.require(harness_types::DeviceScope::Manage)?;
-        let id=params["key_id"].as_str().ok_or_else(Error::invalid)?;
-        if let Some(name)=id.strip_prefix("env:") {
+        let id = params["key_id"].as_str().ok_or_else(Error::invalid)?;
+        if let Some(name) = id.strip_prefix("env:") {
             let _save = self.catalog.save_lock.lock().expect("config save");
-            let prefix=self.decision.stored_config().api_key_env;
-            if !(name==prefix || (1..=32).any(|i|name==format!("{prefix}_{i}"))) {return Err(Error::invalid());}
-            harness_providers::catalog::delete_user_key(name).map_err(|_|Error::rpc(-32000,"KEY_DELETE_FAILED"))?;
+            let prefix = self.decision.stored_config().api_key_env;
+            if !(name == prefix || (1..=32).any(|i| name == format!("{prefix}_{i}"))) {
+                return Err(Error::invalid());
+            }
+            harness_providers::catalog::delete_user_key(name).map_err(|_| Error::rpc(-32000, "KEY_DELETE_FAILED"))?;
             self.decision.configure(self.decision.stored_config());
             return Ok(self.decision_get());
         }
-        self.decision_set(device,json!({"config":{},"delete_saved_key_id":id}))
+        self.decision_set(device, json!({"config":{},"delete_saved_key_id":id}))
     }
-    pub fn decision_set(&self,device:&Device,params:Value)->Result<Value> {
+    pub fn decision_set(&self, device: &Device, params: Value) -> Result<Value> {
         device.require(harness_types::DeviceScope::Manage)?;
         let _save = self.catalog.save_lock.lock().expect("config save");
-        let current=self.decision.stored_config();
-        let mut saved=serde_json::to_value(&current)?;
-        let patch=params["config"].as_object().ok_or_else(Error::invalid)?;
+        let current = self.decision.stored_config();
+        let mut saved = serde_json::to_value(&current)?;
+        let patch = params["config"].as_object().ok_or_else(Error::invalid)?;
         let has_mode = patch.contains_key("prefetch_mode");
         let has_locate = patch.contains_key("prefetch_locate");
-        for (key,value) in patch {
-            if !matches!(key.as_str(),"api_key_env"|"prefetch_backend"|"prefetch_threshold"|"relevance_threshold"|"max_files"|"timeout_ms"|"prefetch_locate"|"prefetch_mode"|"prefetch_subagent_timeout_ms"|"prefetch_next"|"auto_tier"|"auto_tier_mode"|"auto_tier_shadow"|"tier_upgrade_threshold"|"tier_downgrade_threshold"|"tier_slump_protection_turns"|"tier_downgrade_confirmations"|"early_stop"|"early_stop_threshold"|"early_stop_timeout_ms"|"prefetch_cost_gate"|"prefetch_prices"|"prefetch_auto_off_window"){return Err(Error::invalid());}
-            saved[key]=value.clone();
+        for (key, value) in patch {
+            if !matches!(
+                key.as_str(),
+                "api_key_env"
+                    | "prefetch_backend"
+                    | "prefetch_threshold"
+                    | "relevance_threshold"
+                    | "max_files"
+                    | "timeout_ms"
+                    | "prefetch_locate"
+                    | "prefetch_mode"
+                    | "prefetch_subagent_timeout_ms"
+                    | "prefetch_next"
+                    | "auto_tier"
+                    | "auto_tier_mode"
+                    | "auto_tier_shadow"
+                    | "tier_upgrade_threshold"
+                    | "tier_downgrade_threshold"
+                    | "tier_slump_protection_turns"
+                    | "tier_downgrade_confirmations"
+                    | "early_stop"
+                    | "early_stop_threshold"
+                    | "early_stop_timeout_ms"
+                    | "prefetch_cost_gate"
+                    | "prefetch_prices"
+                    | "prefetch_auto_off_window"
+            ) {
+                return Err(Error::invalid());
+            }
+            saved[key] = value.clone();
         }
-        let mut config:DecisionConfig=serde_json::from_value(saved)?;
+        let mut config: DecisionConfig = serde_json::from_value(saved)?;
         // The settings page sends every field on each save; only a changed backend is the user's own choice.
         if patch.contains_key("prefetch_backend") && config.prefetch_backend != current.prefetch_backend {
             config.prefetch_auto_off = None;
@@ -56,19 +95,36 @@ impl ProviderRegistry {
         } else if has_locate && !has_mode {
             config.prefetch_mode = config.prefetch_locate.clone();
         }
-        if params["clear_key"].as_bool()==Some(true) || config.api_key_env!=current.api_key_env {config.api_keys_encrypted.clear();}
-        if let Some(key)=params.get("api_key").and_then(Value::as_str).filter(|k|!k.is_empty()) {
-            if key.len()>4096 {return Err(Error::invalid());}
-            let keys:Vec<_>=key.lines().map(str::trim).filter(|s|!s.is_empty()).collect();
-            if keys.len()>32{return Err(Error::invalid());}
-            config.api_keys_encrypted=keys.into_iter().map(|key|protect_key(key,true).map_err(|_|Error::rpc(-32000,"密钥加密存储不可用，请使用环境变量引用"))).collect::<Result<Vec<_>>>()?;
+        if params["clear_key"].as_bool() == Some(true) || config.api_key_env != current.api_key_env {
+            config.api_keys_encrypted.clear();
         }
-        if let Some(id)=params["delete_saved_key_id"].as_str() {
-            let before=config.api_keys_encrypted.len();
-            config.api_keys_encrypted.retain(|cipher|format!("saved:{}",blake3::hash(cipher.as_bytes()).to_hex())!=id);
-            if config.api_keys_encrypted.len()==before {return Err(Error::not_found());}
+        if let Some(key) = params.get("api_key").and_then(Value::as_str).filter(|k| !k.is_empty()) {
+            if key.len() > 4096 {
+                return Err(Error::invalid());
+            }
+            let keys: Vec<_> = key.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+            if keys.len() > 32 {
+                return Err(Error::invalid());
+            }
+            config.api_keys_encrypted = keys
+                .into_iter()
+                .map(|key| {
+                    protect_key(key, true).map_err(|_| Error::rpc(-32000, "密钥加密存储不可用，请使用环境变量引用"))
+                })
+                .collect::<Result<Vec<_>>>()?;
         }
-        if !config.valid(){return Err(Error::invalid());}
+        if let Some(id) = params["delete_saved_key_id"].as_str() {
+            let before = config.api_keys_encrypted.len();
+            config
+                .api_keys_encrypted
+                .retain(|cipher| format!("saved:{}", blake3::hash(cipher.as_bytes()).to_hex()) != id);
+            if config.api_keys_encrypted.len() == before {
+                return Err(Error::not_found());
+            }
+        }
+        if !config.valid() {
+            return Err(Error::invalid());
+        }
         self.update_decision_file(true, |value| {
             value["decision_api"] = serde_json::to_value(&config)?;
             Ok(())
@@ -130,11 +186,7 @@ impl ProviderRegistry {
     }
 
     /// 统计近 N 轮 prefetch.outcome 净收益；为负时自动将决策 API 分流降级为关闭（low），并写事件与持久化状态。
-    pub fn check_prefetch_auto_off(
-        &self,
-        session_id: &str,
-        input_id: Option<&str>,
-    ) -> Option<PrefetchAutoOffStatus> {
+    pub fn check_prefetch_auto_off(&self, session_id: &str, input_id: Option<&str>) -> Option<PrefetchAutoOffStatus> {
         let current = self.decision.stored_config();
         if current.prefetch_backend != "gemini" || current.prefetch_auto_off_window == 0 {
             return None;
@@ -197,8 +249,12 @@ impl ProviderRegistry {
                     let _: DecisionConfig = serde_json::from_value(settings.clone())?;
                     let settings = settings.as_object_mut().ok_or_else(Error::invalid)?;
                     if settings.get("prefetch_backend").is_some_and(|v| v != "gemini")
-                        || settings.get("prefetch_auto_off_window").is_some_and(|v| v.as_u64() != Some(current.prefetch_auto_off_window as u64))
-                        || settings.get("prefetch_auto_off_since_gseq").is_some_and(|v| v.as_u64() != Some(current.prefetch_auto_off_since_gseq))
+                        || settings
+                            .get("prefetch_auto_off_window")
+                            .is_some_and(|v| v.as_u64() != Some(current.prefetch_auto_off_window as u64))
+                        || settings
+                            .get("prefetch_auto_off_since_gseq")
+                            .is_some_and(|v| v.as_u64() != Some(current.prefetch_auto_off_since_gseq))
                     {
                         return Err(Error::rpc(-32000, "CONFIG_CHANGED"));
                     }

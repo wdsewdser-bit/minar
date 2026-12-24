@@ -2,7 +2,7 @@
 use super::{cuts, percentiles, HANDOFF_INTRO, HANDOFF_SECTIONS, SESSION_KINDS};
 use harness_store::Store;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -44,7 +44,9 @@ fn overlap(prompt: &str) -> Option<Overlap> {
             // A verbatim label inside private prompt content may be ambiguous.
             // Prefer an unknown sample to plausible but incorrectly split text.
             let (part, rest) = tail.split_once(next)?;
-            if rest.contains(next) { return None; }
+            if rest.contains(next) {
+                return None;
+            }
             parts[i] = part;
             tail = &tail[part.len()..];
         } else {
@@ -57,22 +59,36 @@ fn overlap(prompt: &str) -> Option<Overlap> {
     let mut stream = serde_json::Deserializer::from_str(parts[4]).into_iter::<Vec<Value>>();
     let actions = stream.next()?.ok()?;
     let suffix = &parts[4][stream.byte_offset()..];
-    if !suffix.is_empty() && !suffix.starts_with(HANDOFF_SECTIONS[5].1) { return None; }
+    if !suffix.is_empty() && !suffix.starts_with(HANDOFF_SECTIONS[5].1) {
+        return None;
+    }
     let mut count = Overlap::default();
     for action in actions {
-        if !action.is_object() { return None; }
+        if !action.is_object() {
+            return None;
+        }
         for field in ["input", "result"] {
             let value = action.get(field)?;
-            if value.is_null() { continue; }
+            if value.is_null() {
+                continue;
+            }
             let text = value.as_str()?;
             let bytes = text.len();
-            if bytes < MIN_FIELD_BYTES || text.trim().is_empty() { continue; }
+            if bytes < MIN_FIELD_BYTES || text.trim().is_empty() {
+                continue;
+            }
             let in_tower = tower.contains(text);
             let in_ledger = ledger_texts.iter().any(|other| other.contains(text));
             count.eligible += bytes;
-            if in_tower { count.tower += bytes; }
-            if in_ledger { count.ledger += bytes; }
-            if in_tower || in_ledger { count.either += bytes; }
+            if in_tower {
+                count.tower += bytes;
+            }
+            if in_ledger {
+                count.ledger += bytes;
+            }
+            if in_tower || in_ledger {
+                count.either += bytes;
+            }
         }
     }
     Some(count)
@@ -92,17 +108,25 @@ pub fn captured_report(db: &Path, path: &Path) -> Result<Value, &'static str> {
     let mut line = Vec::new();
     loop {
         line.clear();
-        let size = (&mut reader).take(MAX_CAPTURE_ROW_BYTES as u64 + 1).read_until(b'\n', &mut line)
+        let size = (&mut reader)
+            .take(MAX_CAPTURE_ROW_BYTES as u64 + 1)
+            .read_until(b'\n', &mut line)
             .map_err(|_| "could not read captured packets")?;
-        if size == 0 { break; }
+        if size == 0 {
+            break;
+        }
         if size > MAX_CAPTURE_ROW_BYTES {
             if line.last() != Some(&b'\n') {
                 reader.skip_until(b'\n').map_err(|_| "could not read captured packets")?;
             }
             continue;
         }
-        let Ok(capture) = serde_json::from_slice::<Capture>(&line) else { continue; };
-        let Some(Some(index)) = targets.get(capture.new_native_session.as_str()) else { continue; };
+        let Ok(capture) = serde_json::from_slice::<Capture>(&line) else {
+            continue;
+        };
+        let Some(Some(index)) = targets.get(capture.new_native_session.as_str()) else {
+            continue;
+        };
         let row = &mut counts[*index];
         if row.seen {
             row.duplicate = true;
@@ -144,8 +168,11 @@ mod tests {
     fn captured_framing_does_not_guess_ambiguous_sections() {
         let packet = format!(
             "{HANDOFF_INTRO}{}fixture request{}fixture tower{}[]{}{}[]",
-            HANDOFF_SECTIONS[0].1, HANDOFF_SECTIONS[1].1, HANDOFF_SECTIONS[2].1,
-            HANDOFF_SECTIONS[3].1, HANDOFF_SECTIONS[4].1,
+            HANDOFF_SECTIONS[0].1,
+            HANDOFF_SECTIONS[1].1,
+            HANDOFF_SECTIONS[2].1,
+            HANDOFF_SECTIONS[3].1,
+            HANDOFF_SECTIONS[4].1,
         );
         assert_eq!(overlap(&packet).unwrap().either, 0);
         assert_eq!(overlap(&format!("{packet}{}bounded past history", HANDOFF_SECTIONS[5].1)).unwrap().eligible, 0);

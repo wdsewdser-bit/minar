@@ -88,10 +88,7 @@ impl Default for SlumpGuard {
 impl SlumpGuard {
     /// 使用默认阈值（2 次）创建熔断器 / Create an anti-slump guard with threshold = 2.
     pub fn new() -> Self {
-        Self {
-            threshold: DEFAULT_SLUMP_THRESHOLD,
-            consecutive_failures: 0,
-        }
+        Self { threshold: DEFAULT_SLUMP_THRESHOLD, consecutive_failures: 0 }
     }
 
     /// 返回当前连续失败计数 / Return the current consecutive failure streak.
@@ -142,14 +139,13 @@ impl SlumpGuard {
         if self.consecutive_failures >= self.threshold {
             let count = self.consecutive_failures;
             self.consecutive_failures = 0;
-            let rejection = RejectionError::new(RejectionCode::SlumpGuardEscalated, SLUMP_HEADER)
-                .with_detail(json!({
-                    "from_tier": Tier::Low,
-                    "to_tier": Tier::Med,
-                    "trigger": signal,
-                    "consecutive_failures": count,
-                    "header": SLUMP_HEADER,
-                }));
+            let rejection = RejectionError::new(RejectionCode::SlumpGuardEscalated, SLUMP_HEADER).with_detail(json!({
+                "from_tier": Tier::Low,
+                "to_tier": Tier::Med,
+                "trigger": signal,
+                "consecutive_failures": count,
+                "header": SLUMP_HEADER,
+            }));
             Some(SlumpEscalation {
                 rejection,
                 from_tier: Tier::Low,

@@ -2,10 +2,21 @@ use super::w11_review_tests::{command, Fixture};
 use super::*;
 
 fn new_session(f: &Fixture, id: &str) -> String {
-    f.service.session_create(&f.admin, command(id, json!({
-        "workspace_id": "isolated", "policy_id": "auto_approve",
-        "features_override": {"enable_rationale": false, "soft_gate": false}
-    }))).unwrap()["session_id"].as_str().unwrap().to_owned()
+    f.service
+        .session_create(
+            &f.admin,
+            command(
+                id,
+                json!({
+                    "workspace_id": "isolated", "policy_id": "auto_approve",
+                    "features_override": {"enable_rationale": false, "soft_gate": false}
+                }),
+            ),
+        )
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -39,9 +50,19 @@ async fn send_times_out_with_draining_error() {
     let sid = new_session(&f, "drain-s2");
     f.service.hot_drain_wait_ms.store(100, Ordering::Relaxed);
     f.service.hot_drain.store(true, Ordering::Release);
-    let err = f.service.turn_send(&f.admin, command("drain-timeout", json!({
-        "session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "hi"}]
-    }))).await.unwrap_err();
+    let err = f
+        .service
+        .turn_send(
+            &f.admin,
+            command(
+                "drain-timeout",
+                json!({
+                    "session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "hi"}]
+                }),
+            ),
+        )
+        .await
+        .unwrap_err();
     assert_eq!(err.code, -32006);
     assert!(f.events(&sid, "run.finished").is_empty());
 }

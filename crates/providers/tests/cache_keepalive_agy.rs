@@ -28,18 +28,10 @@ impl AgyCommandRunner for Runner {
         input: &str,
         env: &[(String, String)],
     ) -> Result<SpawnedAgyTurn, ProviderError> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push((args.to_vec(), input.into(), env.to_vec()));
-        let id = args
-            .windows(2)
-            .find(|a| a[0] == "--conversation")
-            .map(|a| a[1].clone())
-            .unwrap();
+        self.calls.lock().unwrap().push((args.to_vec(), input.into(), env.to_vec()));
+        let id = args.windows(2).find(|a| a[0] == "--conversation").map(|a| a[1].clone()).unwrap();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        tx.send(json!({"event":"init","conversation_id":id}).to_string())
-            .unwrap();
+        tx.send(json!({"event":"init","conversation_id":id}).to_string()).unwrap();
         let mut result = json!({"event":"result","result":{"status":"SUCCESS","conversation_id":id,"usage":{"input_tokens":4,"output_tokens":1}}});
         if let Some(n) = *self.cache_read.lock().unwrap() {
             result["result"]["usage"]["cache_read_tokens"] = json!(n);
@@ -60,10 +52,7 @@ async fn fork_replays_same_agent_settings_env_and_removes_copy() {
     let id = "11111111-1111-4111-8111-111111111111";
     let root = std::env::temp_dir().join(format!(
         "harness-agy-keeper-test-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
     ));
     let conv = root.join("conversations");
     let agents = root.join("agents");
@@ -72,17 +61,10 @@ async fn fork_replays_same_agent_settings_env_and_removes_copy() {
     let src = conv.join(format!("{id}.db"));
     let db = rusqlite::Connection::open(&src).unwrap();
     db.execute_batch("CREATE TABLE trajectory_meta(trajectory_id TEXT,cascade_id TEXT);CREATE TABLE steps(idx INTEGER PRIMARY KEY,data BLOB)").unwrap();
-    db.execute(
-        "INSERT INTO trajectory_meta VALUES (?1,?2)",
-        ["22222222-2222-4222-8222-222222222222", id],
-    )
-    .unwrap();
+    db.execute("INSERT INTO trajectory_meta VALUES (?1,?2)", ["22222222-2222-4222-8222-222222222222", id]).unwrap();
     drop(db);
     let before = std::fs::read(&src).unwrap();
-    let runner = Arc::new(Runner {
-        cache_read: Mutex::new(Some(8000)),
-        calls: Mutex::new(vec![]),
-    });
+    let runner = Arc::new(Runner { cache_read: Mutex::new(Some(8000)), calls: Mutex::new(vec![]) });
     let b = AgyBridge::with_runner(
         AgyBridgeConfig {
             agents_dir: Some(agents.clone()),
@@ -111,10 +93,7 @@ async fn fork_replays_same_agent_settings_env_and_removes_copy() {
     while let Some(e) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
         e.unwrap();
     }
-    let agent_files = std::fs::read_dir(&agents)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .collect::<Vec<_>>();
+    let agent_files = std::fs::read_dir(&agents).unwrap().map(|e| e.unwrap().path()).collect::<Vec<_>>();
     let p = b
         .cache_keepalive(
             sid.into(),
@@ -144,10 +123,7 @@ async fn fork_replays_same_agent_settings_env_and_removes_copy() {
     }
     assert_eq!(std::fs::read(&src).unwrap(), before);
     assert_eq!(std::fs::read_dir(&conv).unwrap().count(), 1);
-    assert_eq!(
-        std::fs::read_dir(&agents).unwrap().count(),
-        agent_files.len()
-    );
+    assert_eq!(std::fs::read_dir(&agents).unwrap().count(), agent_files.len());
     let calls = runner.calls.lock().unwrap();
     let mut a = calls[0].0.clone();
     let mut bargs = calls[1].0.clone();

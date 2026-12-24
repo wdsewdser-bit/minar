@@ -36,11 +36,7 @@ fn chapter_migration_recovers_colliding_labels_and_deduplicates_ranges() {
             "id": id, "start_seq": start, "end_seq": end, "title": "Title",
             "user_quotes": ["Use GPU"], "outcome_summary": "Summary", "token_count": 12,
         });
-        let body = if blob_kind == "invalid" {
-            b"not JSON".to_vec()
-        } else {
-            serde_json::to_vec(&card).unwrap()
-        };
+        let body = if blob_kind == "invalid" { b"not JSON".to_vec() } else { serde_json::to_vec(&card).unwrap() };
         let card_ref = BlobRef::from_bytes(&body, "application/json");
         if blob_kind != "missing" {
             conn.execute(
@@ -51,8 +47,13 @@ fn chapter_migration_recovers_colliding_labels_and_deduplicates_ranges() {
             .unwrap();
         }
         let event = serde_json::to_value(PersistentEvent::ChapterSealed {
-            chapter_id: ChapterId::new(id), session_id: SessionId::new(sid),
-            start_seq: start, end_seq: end, title: "Title".into(), token_count: 12, card_ref,
+            chapter_id: ChapterId::new(id),
+            session_id: SessionId::new(sid),
+            start_seq: start,
+            end_seq: end,
+            title: "Title".into(),
+            token_count: 12,
+            card_ref,
         })
         .unwrap();
         conn.execute(
@@ -88,8 +89,16 @@ fn chapter_migration_recovers_colliding_labels_and_deduplicates_ranges() {
         conn.query_row(
             "SELECT title,user_quotes_json,outcome_summary,token_count,created_at_ms
              FROM chapter_card WHERE source_event_id='same-label'",
-            [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?)),
-        ).unwrap(),
+            [],
+            |r| Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?
+            )),
+        )
+        .unwrap(),
         ("Title".into(), "[\"Use GPU\"]".into(), "Summary".into(), 12, 1020),
     );
     assert!(!conn.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());

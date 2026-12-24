@@ -2,7 +2,6 @@
 
 use super::*;
 
-
 /// 会话目录语句。每次目录轮询都会跑，事件表上的子查询必须走索引；计划由
 /// session_list_tests::directory_queries_use_event_indexes 守住。
 /// Directory statements run on every directory poll, so their event subqueries must stay
@@ -47,8 +46,6 @@ pub(super) const WORKSPACE_LIST_SQL: &str = "SELECT w.id, w.path_display, w.crea
                           w.path_display ASC,
                           w.id ASC";
 
-
-
 impl RuntimeService {
     /// 一次性回填 0920590 之前的旧会话标题：那时标题只由前端从 input.enqueued 推导，
     /// 服务端仍存占位标题（“会话 N / Session N”）而首条用户消息已在库里。
@@ -64,20 +61,14 @@ impl RuntimeService {
         // message.finalized with the body in a blob, so nothing matched; a new key reruns it.
         const META_KEY: &str = "session_title_backfill_v2";
         let done: bool = self.store.read_with(|c| {
-            Ok(c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM meta WHERE key=?1)",
-                [META_KEY],
-                |r| r.get(0),
-            )?)
+            Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key=?1)", [META_KEY], |r| r.get(0))?)
         })?;
         if done {
             return Ok(());
         }
         self.store.write_with(|tx, root| {
             let sessions: Vec<(String, String)> = {
-                let mut q = tx.prepare(
-                    "SELECT id, title FROM session WHERE state <> 'deleted' ORDER BY id",
-                )?;
+                let mut q = tx.prepare("SELECT id, title FROM session WHERE state <> 'deleted' ORDER BY id")?;
                 let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
                 rows.collect::<std::result::Result<Vec<_>, _>>()?
             };
@@ -119,10 +110,7 @@ impl RuntimeService {
                 if title == prev_title {
                     continue;
                 }
-                let last_seq: i64 =
-                    tx.query_row("SELECT last_seq FROM stream WHERE id=?1", [&sid], |r| {
-                        r.get(0)
-                    })?;
+                let last_seq: i64 = tx.query_row("SELECT last_seq FROM stream WHERE id=?1", [&sid], |r| r.get(0))?;
                 let seq = last_seq + 1;
                 tx.execute("UPDATE stream SET last_seq=?1 WHERE id=?2", (seq, &sid))?;
                 tx.execute("UPDATE session SET title=?1 WHERE id=?2", (&title, &sid))?;
@@ -159,9 +147,8 @@ impl RuntimeService {
         params: Value,
         makefun: Option<&auto_makefun::Settings>,
     ) -> Result<Value> {
-        let automation = makefun.map(|cfg| {
-            automation::WorkflowAutomation::from_makefun_settings(cfg, Some(device.id.clone()))
-        });
+        let automation =
+            makefun.map(|cfg| automation::WorkflowAutomation::from_makefun_settings(cfg, Some(device.id.clone())));
         self.create_with_automation_opt(device, params, automation.as_ref())
     }
 
@@ -211,27 +198,15 @@ impl RuntimeService {
         let ws_key_q = ws_key.clone();
         let req_id_q = requested_ws_id.clone();
         let existing_ws_id: Option<String> = self.store.read_with(move |c| {
-            let mut q =
-                c.prepare("SELECT id FROM workspace WHERE path_key = ?1 OR id = ?2 LIMIT 1")?;
+            let mut q = c.prepare("SELECT id FROM workspace WHERE path_key = ?1 OR id = ?2 LIMIT 1")?;
             let mut rows = q.query((&ws_key_q, &req_id_q))?;
-            Ok(if let Some(r) = rows.next()? {
-                Some(r.get(0)?)
-            } else {
-                None
-            })
+            Ok(if let Some(r) = rows.next()? { Some(r.get(0)?) } else { None })
         })?;
         let workspace_id = existing_ws_id.unwrap_or(requested_ws_id);
 
-        let title = params
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("New Session")
-            .to_owned();
-        let ultra = automation_cfg.is_none() && params
-            .get("ultra")
-            .map(|v| v.as_bool().ok_or_else(Error::invalid))
-            .transpose()?
-            .unwrap_or(false);
+        let title = params.get("title").and_then(Value::as_str).unwrap_or("New Session").to_owned();
+        let ultra = automation_cfg.is_none()
+            && params.get("ultra").map(|v| v.as_bool().ok_or_else(Error::invalid)).transpose()?.unwrap_or(false);
         let inherited_selection = params
             .get("auto_tier_selection")
             .filter(|_| automation_cfg.is_none())
@@ -240,10 +215,10 @@ impl RuntimeService {
             .transpose()?
             .or_else(|| {
                 // Ordinary sessions inherit the last choice; a new Ultra root uses its own default.
-                if automation_cfg.is_none() && !ultra && (params["inherit_auto_selection"].as_bool() == Some(true)
-                    || ["baseline_tier", "thinking", "explicit_model"]
-                        .iter()
-                        .all(|k| params.get(*k).is_none()))
+                if automation_cfg.is_none()
+                    && !ultra
+                    && (params["inherit_auto_selection"].as_bool() == Some(true)
+                        || ["baseline_tier", "thinking", "explicit_model"].iter().all(|k| params.get(*k).is_none()))
                 {
                     auto_selection::last(&self.store)
                 } else {
@@ -258,11 +233,7 @@ impl RuntimeService {
             params["baseline_tier"] = json!(session_settings::ultra_default_tiers(&self.store)?.main);
         }
         let baseline_tier = parse_tier(params["baseline_tier"].as_str().unwrap_or("med"))?;
-        let policy_id = params
-            .get("policy_id")
-            .and_then(Value::as_str)
-            .unwrap_or("default")
-            .to_owned();
+        let policy_id = params.get("policy_id").and_then(Value::as_str).unwrap_or("default").to_owned();
         // A configured automation carries its owner's Manage grant; running it only takes Send.
         if automation_cfg.is_none() {
             session_settings::require_policy_scope(device, Some(&policy_id))?;
@@ -281,21 +252,20 @@ impl RuntimeService {
         let operation_id = format!("op_{}", auth::random_secret()?);
         let now = auth::now_ms();
 
-        let mut router_config =
-            self.load_tier_config(&session_id, baseline_tier, Some(&workspace_id))?;
+        let mut router_config = self.load_tier_config(&session_id, baseline_tier, Some(&workspace_id))?;
         let child_target = if let Some(config) = automation_cfg {
             let (main, child) = self.resolve_automation_routes(config, &mut router_config)?;
             params["explicit_model"] = json!(format!("{}/{}", main.provider_id, main.model_id));
             params["thinking"] = json!(main.default_thinking);
             Some(child)
-        } else { None };
+        } else {
+            None
+        };
         let baseline_tier = router_config.baseline_tier;
         let baseline_tier_str = tier_to_str(baseline_tier);
         let mut router = TierRouter::new(router_config).map_err(|_| Error::invalid())?;
         let selector = parse_session_selector(&params, baseline_tier)?;
-        router
-            .update_baseline(selector.clone())
-            .map_err(|_| Error::invalid())?;
+        router.update_baseline(selector.clone()).map_err(|_| Error::invalid())?;
         let mut settings = serde_json::to_value(&selector)?;
         settings["ultra"] = json!(ultra);
         if let (Some(origin), Some(cfg)) = (origin, automation_cfg) {
@@ -317,9 +287,8 @@ impl RuntimeService {
         }
         let settings_str = serde_json::to_string(&settings)?;
         let resolved = router.baseline().clone();
-        let selection = inherited_selection.unwrap_or_else(|| {
-            harness_types::auto_tier::AutoSelection::manual(baseline_tier, resolved.thinking)
-        });
+        let selection = inherited_selection
+            .unwrap_or_else(|| harness_types::auto_tier::AutoSelection::manual(baseline_tier, resolved.thinking));
         let selection_json = serde_json::to_string(&selection)?;
         let features_json = serde_json::to_value(&features)?;
 
@@ -416,19 +385,11 @@ impl RuntimeService {
     }
 
     pub fn session_list(&self, params: Value) -> Result<Value> {
-        let limit = params
-            .get("limit")
-            .and_then(Value::as_u64)
-            .unwrap_or(100)
-            .min(500);
-        let workspace_id = params
-            .get("workspace_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(100).min(500);
+        let workspace_id = params.get("workspace_id").and_then(Value::as_str).map(str::to_owned);
         let archived = params.get("archived").and_then(Value::as_bool);
 
-        let default_ws_display =
-            Self::display_workspace_path(&self.workspaces_base_dir.join("default"));
+        let default_ws_display = Self::display_workspace_path(&self.workspaces_base_dir.join("default"));
         let after = params
             .get("after_gseq")
             .map(|v| {
@@ -439,10 +400,10 @@ impl RuntimeService {
         let (items, ws_rows, has_default, directory_gseq) = self.store.read_with(move |c| {
             // Capture the cut first. Concurrent commits can be listed early, but
             // must never be skipped by the next incremental directory request.
-            let directory_gseq: i64 = c.query_row(
-                "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)",
-                [], |r| r.get(0),
-            )?;
+            let directory_gseq: i64 =
+                c.query_row("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)", [], |r| {
+                    r.get(0)
+                })?;
             // Backfilled events can advance the delta cursor without being recent activity.
             let mut q = c.prepare(SESSION_LIST_SQL)?;
             let arch_flag: Option<i64> = archived.map(|b| if b { 1 } else { 0 });
@@ -452,9 +413,8 @@ impl RuntimeService {
             while let Some(r) = rows.next()? {
                 let ws_id: String = r.get(1)?;
                 let ws_path_raw: Option<String> = r.get(2)?;
-                let ws_path = ws_path_raw
-                    .map(|p| Self::display_workspace_path(Path::new(&p)))
-                    .unwrap_or_else(|| ws_id.clone());
+                let ws_path =
+                    ws_path_raw.map(|p| Self::display_workspace_path(Path::new(&p))).unwrap_or_else(|| ws_id.clone());
                 let state: String = r.get(8)?;
                 let seq: i64 = r.get(11)?;
                 let last_active_at_ms: i64 = r.get(12)?;
@@ -550,23 +510,12 @@ impl RuntimeService {
     }
 
     pub(super) fn session_get_with_cache_activity(&self, params: Value) -> Result<(Value, Option<i64>)> {
-        let session_id = params
-            .get("session_id")
-            .and_then(Value::as_str)
-            .ok_or_else(Error::invalid)?
-            .to_owned();
-        let include = params
-            .get("include")
-            .and_then(Value::as_str)
-            .unwrap_or("summary");
+        let session_id = params.get("session_id").and_then(Value::as_str).ok_or_else(Error::invalid)?.to_owned();
+        let include = params.get("include").and_then(Value::as_str).unwrap_or("summary");
         if include != "summary" && include != "timeline" && include != "tower" {
             return Err(Error::invalid());
         }
-        let limit = params
-            .get("limit")
-            .and_then(Value::as_u64)
-            .unwrap_or(100)
-            .min(500);
+        let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(100).min(500);
 
         let sid_q = session_id.clone();
         let mut resp: Value = self
@@ -618,13 +567,9 @@ impl RuntimeService {
             .ok_or_else(Error::not_found)?;
 
         // 用同一个 seq 切点投影摘要和记忆塔 / Project summary and tower at the same sequence cut.
-        let cut = resp["view_revision"]
-            .as_str()
-            .ok_or_else(Error::internal)
-            .and_then(decimal)?;
-        resp["summary"][session_constraint::KEY] = json!(
-            session_constraint::load(&self.store, &session_id, Some(cut))?
-        );
+        let cut = resp["view_revision"].as_str().ok_or_else(Error::internal).and_then(decimal)?;
+        resp["summary"][session_constraint::KEY] =
+            json!(session_constraint::load(&self.store, &session_id, Some(cut))?);
         let context = harness_runtime::reconstruct_session_context_up_to(
             &self.store,
             &SessionId::new(&session_id),
@@ -634,11 +579,8 @@ impl RuntimeService {
         .map_err(runtime_rpc_error)?;
         let backend = resp["summary"]["backend"].as_str().unwrap_or("");
         let model = resp["summary"]["model"].as_str().unwrap_or("");
-        let has_request = context.completed_turns > 0
-            || context
-                .window_messages
-                .iter()
-                .any(|m| m.role == Role::Assistant);
+        let has_request =
+            context.completed_turns > 0 || context.window_messages.iter().any(|m| m.role == Role::Assistant);
         let mut observed_at_ms = resp["summary"]["last_active_at_ms"].clone();
         resp["context_usage"] = if let Some((tokens, at_ms)) =
             context_usage::last_reported_usage(&self.store, &session_id, backend, model, Some(cut))?
@@ -646,12 +588,7 @@ impl RuntimeService {
             observed_at_ms = json!(at_ms);
             self.registry.context_usage_value(backend, model, tokens, "reported_canonical")
         } else if let Some(usage) = context.last_canonical_input_usage.filter(|u| u.total_input_tokens > 0) {
-            self.registry.context_usage_value(
-                backend,
-                model,
-                usage.total_input_tokens,
-                "reported_canonical",
-            )
+            self.registry.context_usage_value(backend, model, usage.total_input_tokens, "reported_canonical")
         } else if has_request {
             let estimated = context_usage::local_context_estimate(
                 &self.store,
@@ -661,12 +598,7 @@ impl RuntimeService {
                 Some(cut),
                 &context.window_messages,
             )?;
-            self.registry.context_usage_value(
-                backend,
-                model,
-                estimated,
-                "local_estimated",
-            )
+            self.registry.context_usage_value(backend, model, estimated, "local_estimated")
         } else {
             self.registry.empty_context_usage_value(backend, model)
         };
@@ -679,11 +611,8 @@ impl RuntimeService {
                 context.tower_state.clone(),
             );
             let rendered = engine.rebuild_sealed_layer3(&features, &context.window_messages);
-            resp["tower_summary"] = build_tower_summary_value(
-                &context.tower_state,
-                json!(rendered),
-                json!(engine.tower_budget()),
-            );
+            resp["tower_summary"] =
+                build_tower_summary_value(&context.tower_state, json!(rendered), json!(engine.tower_budget()));
             resp["checkpoints"] = json!(context.checkpoints);
         }
         if include == "timeline" {
@@ -707,26 +636,14 @@ impl RuntimeService {
         }
         resp["auto_tier_selection"] = json!(auto_selection::load(&self.store, &session_id));
         resp["summary"]["auto_tier_selection"] = resp["auto_tier_selection"].clone();
-        fit_session_get_response_budget(
-            &mut resp,
-            harness_types::rpc::MAX_WS_FRAME_BYTES.saturating_sub(65_536),
-        );
+        fit_session_get_response_budget(&mut resp, harness_types::rpc::MAX_WS_FRAME_BYTES.saturating_sub(65_536));
         Ok((resp, context.last_cache_activity_ms))
     }
 
     pub async fn session_archive(&self, device: &Device, params: Value) -> Result<Value> {
-        let session_id = params
-            .get("session_id")
-            .and_then(Value::as_str)
-            .ok_or_else(Error::invalid)?;
-        let expected_seq = params
-            .get("expected_seq")
-            .and_then(Value::as_str)
-            .ok_or_else(Error::invalid)?;
-        let archived = params
-            .get("archived")
-            .and_then(Value::as_bool)
-            .ok_or_else(Error::invalid)?;
+        let session_id = params.get("session_id").and_then(Value::as_str).ok_or_else(Error::invalid)?;
+        let expected_seq = params.get("expected_seq").and_then(Value::as_str).ok_or_else(Error::invalid)?;
+        let archived = params.get("archived").and_then(Value::as_bool).ok_or_else(Error::invalid)?;
         let command = params.get("command").cloned().ok_or_else(Error::invalid)?;
         self.session_update(
             device,
@@ -754,20 +671,10 @@ impl RuntimeService {
             .filter(|s| !s.is_empty() && *s != "global")
             .ok_or_else(Error::invalid)?
             .to_owned();
-        let expected_seq = params
-            .get("expected_seq")
-            .map(|v| v.as_str().ok_or_else(Error::invalid).and_then(decimal))
-            .transpose()?;
+        let expected_seq =
+            params.get("expected_seq").map(|v| v.as_str().ok_or_else(Error::invalid).and_then(decimal)).transpose()?;
 
-        if self
-            .pending_submissions
-            .lock()
-            .expect("pending")
-            .get(&session_id)
-            .copied()
-            .unwrap_or(0)
-            > 0
-        {
+        if self.pending_submissions.lock().expect("pending").get(&session_id).copied().unwrap_or(0) > 0 {
             return Err(Error::rpc(-32006, "SESSION_BUSY"));
         }
 
@@ -786,35 +693,32 @@ impl RuntimeService {
         let evt_id = format!("evt_{}", auth::random_secret()?);
 
         if let Some(expected) = expected_seq {
-            let actual = self.store.read_with(|c| Ok(c.query_row("SELECT last_seq FROM stream WHERE id=?1",[&session_id],|r| r.get::<_,u64>(0))?))?;
-            if expected != actual { return Err(Error::rpc(-32005,"REVISION_CONFLICT")); }
+            let actual = self.store.read_with(|c| {
+                Ok(c.query_row("SELECT last_seq FROM stream WHERE id=?1", [&session_id], |r| r.get::<_, u64>(0))?)
+            })?;
+            if expected != actual {
+                return Err(Error::rpc(-32005, "REVISION_CONFLICT"));
+            }
         }
         let stopped_jobs = self.registry.agy_mcp().cancel_background(&session_id, None).await;
         let stopped_children = self.registry.cancel_subagents(Some(&session_id), None).await?;
         let expected_seq = if (stopped_jobs || stopped_children) && expected_seq.is_some() {
-            Some(self.store.read_with(|c| Ok(c.query_row("SELECT last_seq FROM stream WHERE id=?1",[&session_id],|r| r.get(0))?))?)
-        } else { expected_seq };
+            Some(self.store.read_with(|c| {
+                Ok(c.query_row("SELECT last_seq FROM stream WHERE id=?1", [&session_id], |r| r.get(0))?)
+            })?)
+        } else {
+            expected_seq
+        };
         let (out, files_to_delete, deleted_children) = self.dispatcher.commit(move |store| {
             store
                 .write_with(move |tx, root_dir| {
                     if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
                         return Ok((prev, Default::default(), Vec::new()));
                     }
-                    let del = harness_store::delete_session_in_tx(
-                        tx,
-                        root_dir,
-                        &sid,
-                        expected_seq,
-                    )?;
-                    tx.execute(
-                        "UPDATE stream SET last_seq = last_seq + 1 WHERE id = 'global'",
-                        [],
-                    )?;
-                    let g_seq: i64 = tx.query_row(
-                        "SELECT last_seq FROM stream WHERE id = 'global'",
-                        [],
-                        |r| r.get(0),
-                    )?;
+                    let del = harness_store::delete_session_in_tx(tx, root_dir, &sid, expected_seq)?;
+                    tx.execute("UPDATE stream SET last_seq = last_seq + 1 WHERE id = 'global'", [])?;
+                    let g_seq: i64 =
+                        tx.query_row("SELECT last_seq FROM stream WHERE id = 'global'", [], |r| r.get(0))?;
                     let payload = json!({ "session_id": sid }).to_string();
                     tx.execute(
                         "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
@@ -897,11 +801,7 @@ impl RuntimeService {
             .filter(|s| !s.is_empty() && *s != "global")
             .ok_or_else(Error::invalid)?
             .to_owned();
-        let limit = params
-            .get("limit")
-            .and_then(Value::as_u64)
-            .unwrap_or(100)
-            .clamp(1, 500) as i64;
+        let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(100).clamp(1, 500) as i64;
 
         let items = list_subagents(&self.store, Some(&self.registry), &session_id, Some(limit))?;
         let mut result = json!({ "items": items });
@@ -948,7 +848,9 @@ impl SubagentEventProjection {
             payload["state"] = json!("completed");
             payload["finished_at_ms"] = json!(at_ms);
         } else if etype == "subagent.failed" {
-            if payload["state"].is_null() { payload["state"] = json!("failed"); }
+            if payload["state"].is_null() {
+                payload["state"] = json!("failed");
+            }
             payload["finished_at_ms"] = json!(at_ms);
         } else if etype == "subagent.started" {
             payload["started_at_ms"] = json!(at_ms);
@@ -961,7 +863,21 @@ impl SubagentEventProjection {
             let entry = self.by_child.entry(cid).or_insert_with(|| json!({}));
             if let (Some(dst), Some(src)) = (entry.as_object_mut(), payload.as_object()) {
                 if etype == "subagent.started" || (etype == "tool.state" && payload["state"] == "running") {
-                    for k in ["state", "status", "finished_at_ms", "duration_ms", "error", "failure_reason", "timed_out", "partial", "output", "summary", "report_handle", "output_truncated", "background"] {
+                    for k in [
+                        "state",
+                        "status",
+                        "finished_at_ms",
+                        "duration_ms",
+                        "error",
+                        "failure_reason",
+                        "timed_out",
+                        "partial",
+                        "output",
+                        "summary",
+                        "report_handle",
+                        "output_truncated",
+                        "background",
+                    ] {
                         dst.remove(k);
                     }
                 }
@@ -986,16 +902,33 @@ impl SubagentEventProjection {
 
 /// One session-scoped projection for both the UI and the parent tool.
 /// The UI keeps its paged session rows; the tool also sees pre-upgrade event-only children.
-pub(super) fn list_subagents(store: &Store, registry: Option<&ProviderRegistry>, session_id: &str, limit: Option<i64>) -> Result<Vec<Value>> {
+pub(super) fn list_subagents(
+    store: &Store,
+    registry: Option<&ProviderRegistry>,
+    session_id: &str,
+    limit: Option<i64>,
+) -> Result<Vec<Value>> {
     let mut uncached = HashMap::new();
     let mut guard = registry.map(|r| r.subagent_projections.lock().expect("subagent projections"));
     let projections = guard.as_deref_mut().unwrap_or(&mut uncached);
-    if projections.len() >= 32 && !projections.contains_key(session_id) { projections.clear(); }
+    if projections.len() >= 32 && !projections.contains_key(session_id) {
+        projections.clear();
+    }
     let projection = projections.entry(session_id.to_owned()).or_default();
     // A child persists its receipt before leaving the live map. Snapshot live IDs
     // first, so a concurrent completion cannot look terminal in an older SQL view.
-    let active: BTreeSet<String> = registry.map(|registry| registry.subagent_runs.lock().expect("subagent runs")
-        .iter().filter(|(_, run)| run.parent == session_id).map(|(id, _)| id.clone()).collect()).unwrap_or_default();
+    let active: BTreeSet<String> = registry
+        .map(|registry| {
+            registry
+                .subagent_runs
+                .lock()
+                .expect("subagent runs")
+                .iter()
+                .filter(|(_, run)| run.parent == session_id)
+                .map(|(id, _)| id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
     let items = store.read_with(|c| {
             let mut parent = c.prepare_cached(
                 "SELECT st.last_seq FROM session s JOIN stream st ON st.id=s.id WHERE s.id=?1 AND s.state<>'deleted'",
@@ -1237,7 +1170,9 @@ pub(super) fn list_subagents(store: &Store, registry: Option<&ProviderRegistry>,
 }
 
 fn subagent_status(ev: &Value, state: &str, active: bool) -> &'static str {
-    if active { return "running"; }
+    if active {
+        return "running";
+    }
     match ev["status"].as_str().unwrap_or(state) {
         "completed" | "succeeded" if ev["timed_out"] != true => "succeeded",
         "completed" | "succeeded" | "failed" | "timed_out" => "failed",
@@ -1247,21 +1182,32 @@ fn subagent_status(ev: &Value, state: &str, active: bool) -> &'static str {
 }
 
 fn listed_failure(ev: &Value, status: &str) -> Option<String> {
-    if !matches!(status, "failed" | "interrupted" | "paused") { return None; }
+    if !matches!(status, "failed" | "interrupted" | "paused") {
+        return None;
+    }
     Some(ev["failure_reason"].as_str().map(str::to_owned).unwrap_or_else(|| {
         let reason = ev["error"].as_str().unwrap_or(if status == "interrupted" {
             "子代理已停止或宿主已重启，未记录终态"
-        } else { "未记录具体错误" });
-        subagent_background::failure_reason(reason, ev["actual_model"].as_str().or(ev["model"].as_str()),
-            ev["timed_out"] == true, status == "interrupted")
+        } else {
+            "未记录具体错误"
+        });
+        subagent_background::failure_reason(
+            reason,
+            ev["actual_model"].as_str().or(ev["model"].as_str()),
+            ev["timed_out"] == true,
+            status == "interrupted",
+        )
     }))
 }
 
 pub(super) fn is_child_session(store: &Store, sid: &str) -> Result<bool> {
-    Ok(store.read_with(|c| Ok(c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND parent_session_id IS NOT NULL)",
-        [sid], |row| row.get(0),
-    )?))?)
+    Ok(store.read_with(|c| {
+        Ok(c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND parent_session_id IS NOT NULL)",
+            [sid],
+            |row| row.get(0),
+        )?)
+    })?)
 }
 
 pub(super) fn is_api_child(store: &Store, sid: &str) -> Result<bool> {
@@ -1271,7 +1217,9 @@ pub(super) fn is_api_child(store: &Store, sid: &str) -> Result<bool> {
 pub(super) fn is_archived(store: &Store, sid: &str) -> Result<bool> {
     let sid = sid.to_owned();
     Ok(store.read_with(move |c| {
-        Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND state='archived')", [&sid], |r| r.get::<_, bool>(0))?)
+        Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND state='archived')", [&sid], |r| {
+            r.get::<_, bool>(0)
+        })?)
     })?)
 }
 
@@ -1326,7 +1274,8 @@ fn insert_child_session(
     let features = serde_json::to_string(features)?;
     let (parent, sid, provider, model) = (parent.to_owned(), sid.to_owned(), provider.to_owned(), model.to_owned());
     let created = json!({ "session_id": sid, "parent_session_id": parent, "title": "子代理",
-        "baseline_tier": tier, "active_tier": tier, "backend": provider, "model": model, "thinking": thinking }).to_string();
+        "baseline_tier": tier, "active_tier": tier, "backend": provider, "model": model, "thinking": thinking })
+    .to_string();
     let now = auth::now_ms();
     let event = format!("evt_{}", auth::random_secret()?);
     dispatcher.commit(move |store| store.write_with(move |tx, _| {
@@ -1360,13 +1309,34 @@ fn insert_child_session(
 }
 
 pub(super) fn insert_api_child_session(
-    dispatcher: &Dispatcher, parent: &str, sid: &str, provider: &str, model: &str,
-    tier: Tier, thinking: ThinkingLevel, features: &HarnessFeatures, child: subagent::api::ChildSettings,
-    meta: ChildSessionMeta<'_>, background: Option<subagent_background::Job>, team_kind: Option<harness_store::team::TeamKind>,
+    dispatcher: &Dispatcher,
+    parent: &str,
+    sid: &str,
+    provider: &str,
+    model: &str,
+    tier: Tier,
+    thinking: ThinkingLevel,
+    features: &HarnessFeatures,
+    child: subagent::api::ChildSettings,
+    meta: ChildSessionMeta<'_>,
+    background: Option<subagent_background::Job>,
+    team_kind: Option<harness_store::team::TeamKind>,
 ) -> Result<(Option<u64>, String)> {
-    insert_child_session(dispatcher, parent, sid, provider, model, tier, thinking, features, meta, Some(child), background, team_kind)
+    insert_child_session(
+        dispatcher,
+        parent,
+        sid,
+        provider,
+        model,
+        tier,
+        thinking,
+        features,
+        meta,
+        Some(child),
+        background,
+        team_kind,
+    )
 }
-
 
 pub(in crate::runtime_bridge) struct ResumableChild {
     pub child_id: String,
@@ -1550,9 +1520,7 @@ pub(in crate::runtime_bridge) fn next_run_seq_for_stream(store: &Store, sid: &st
     let prefix = format!("{sid}-run-");
     store
         .read_with(move |c| {
-            let mut q = c.prepare(
-                "SELECT DISTINCT run_id FROM event WHERE stream_id = ?1 AND run_id IS NOT NULL",
-            )?;
+            let mut q = c.prepare("SELECT DISTINCT run_id FROM event WHERE stream_id = ?1 AND run_id IS NOT NULL")?;
             let mut rows = q.query([&sid])?;
             let mut max_n: u64 = 0;
             while let Some(r) = rows.next()? {
@@ -1749,10 +1717,15 @@ pub(super) fn finalized_text(store: &Store, event: &Value) -> String {
     let bytes = event["content_ref"]["blake3"].as_str().and_then(|hash| store.get_blob(hash).ok().flatten());
     let Some(bytes) = bytes else { return String::new() };
     match serde_json::from_slice::<Message>(&bytes) {
-        Ok(message) => message.blocks.iter().filter_map(|block| match block {
-            Block::Text { text } => Some(text.as_str()),
-            _ => None,
-        }).collect::<Vec<_>>().join("\n"),
+        Ok(message) => message
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
         Err(_) => crate::attachments::decode_text(&bytes),
     }
 }
@@ -1813,11 +1786,20 @@ fn fit_fallback_summary(parts: &[String], gap_after_first: bool, budget: usize) 
 }
 
 pub(super) fn insert_bridge_child_session(
-    dispatcher: &Dispatcher, parent: &str, sid: &str, provider: &str, model: &str,
-    tier: Tier, thinking: ThinkingLevel, features: &HarnessFeatures, meta: ChildSessionMeta<'_>,
+    dispatcher: &Dispatcher,
+    parent: &str,
+    sid: &str,
+    provider: &str,
+    model: &str,
+    tier: Tier,
+    thinking: ThinkingLevel,
+    features: &HarnessFeatures,
+    meta: ChildSessionMeta<'_>,
     background: Option<subagent_background::Job>,
 ) -> Result<(Option<u64>, String)> {
-    insert_child_session(dispatcher, parent, sid, provider, model, tier, thinking, features, meta, None, background, None)
+    insert_child_session(
+        dispatcher, parent, sid, provider, model, tier, thinking, features, meta, None, background, None,
+    )
 }
 
 /// 标题是否仍是创建时的占位符（服务端统一判定，避免各端各自猜测）。
@@ -1850,11 +1832,7 @@ pub(super) fn derive_session_title(text: &str) -> Option<String> {
 /// Compacts `recent_skeletal_history` to lightweight metadata rows (preserving exact array
 /// length for UI digests) and drops large internal-only fields like `legacy_prompt_prefix`,
 /// preventing multi-megabyte sessions from exceeding MAX_WS_FRAME_BYTES (RESULT_TOO_LARGE).
-fn build_tower_summary_value(
-    tower: &harness_runtime::TowerStateSnapshot,
-    projection: Value,
-    budget: Value,
-) -> Value {
+fn build_tower_summary_value(tower: &harness_runtime::TowerStateSnapshot, projection: Value, budget: Value) -> Value {
     let recent_history: Vec<Value> = tower
         .recent_skeletal_history
         .iter()
@@ -1920,8 +1898,12 @@ fn trim_tower_projection_field(resp: &mut Value, max_str_bytes: usize) {
     let mut truncated = false;
     match proj {
         Value::String(s) if s.len() > max_str_bytes => {
-            *s = truncate_utf8_with_suffix(s, max_str_bytes, "
-... [truncated for RPC frame limit]");
+            *s = truncate_utf8_with_suffix(
+                s,
+                max_str_bytes,
+                "
+... [truncated for RPC frame limit]",
+            );
             truncated = true;
         }
         Value::Object(map) => {
@@ -2020,10 +2002,7 @@ fn fit_session_get_response_budget(resp: &mut Value, max_bytes: usize) {
             }
         }
         while serialized_len(resp) > max_bytes {
-            let can_pop = resp
-                .get("messages")
-                .and_then(Value::as_array)
-                .is_some_and(|a| a.len() > 1);
+            let can_pop = resp.get("messages").and_then(Value::as_array).is_some_and(|a| a.len() > 1);
             if !can_pop {
                 break;
             }
@@ -2053,11 +2032,7 @@ mod tower_budget_tests {
                 id: format!("m-{i}").into(),
                 seq: i + 1,
                 role: Role::Assistant,
-                source: Provenance::Model {
-                    provider_id: "test".into(),
-                    model_id: "test".into(),
-                    tier: Tier::High,
-                },
+                source: Provenance::Model { provider_id: "test".into(), model_id: "test".into(), tier: Tier::High },
                 blocks: vec![Block::Text { text: big_text.clone() }],
                 complete: true,
                 is_pinned: i == 0,
@@ -2074,20 +2049,14 @@ mod tower_budget_tests {
             "tower_summary": build_tower_summary_value(&tower, json!("rendered layer3"), json!({"used": 100})),
             "checkpoints": [],
         });
-        fit_session_get_response_budget(
-            &mut resp,
-            harness_types::rpc::MAX_WS_FRAME_BYTES - 65_536,
-        );
+        fit_session_get_response_budget(&mut resp, harness_types::rpc::MAX_WS_FRAME_BYTES - 65_536);
         let serialized = serde_json::to_string(&resp).unwrap();
         assert!(
             serialized.len() < harness_types::rpc::MAX_WS_FRAME_BYTES,
             "expected < MAX_WS_FRAME_BYTES, got {}",
             serialized.len()
         );
-        assert_eq!(
-            resp["tower_summary"]["recent_skeletal_history"].as_array().unwrap().len(),
-            400
-        );
+        assert_eq!(resp["tower_summary"]["recent_skeletal_history"].as_array().unwrap().len(), 400);
         assert_eq!(resp["tower_summary"]["epoch_id"], "epoch-1");
     }
 }

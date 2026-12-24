@@ -28,17 +28,13 @@ async fn typed_tool_images_reach_followup_request_and_remain_blob_refs() {
     )
     .with_context_config(harness_runtime::ContextAssemblyConfig::default());
     let actor = SessionActorHandle::spawn(config, backend.clone(), tools).unwrap();
-    actor
-        .submit_turn(TurnRequest::new("take screenshot"))
-        .await
-        .unwrap();
-    actor
-        .submit_turn(TurnRequest::new("next turn"))
-        .await
-        .unwrap();
+    actor.submit_turn(TurnRequest::new("take screenshot")).await.unwrap();
+    actor.submit_turn(TurnRequest::new("next turn")).await.unwrap();
     let requests = backend.recorded_requests();
     let has_image = |r: &harness_types::PreparedRequest| {
-        r.messages.iter().flat_map(|m|&m.blocks).any(|b|matches!(b,harness_types::Block::ToolResult{images,..}if images.first().is_some_and(|i|i.blob==blob)))
+        r.messages.iter().flat_map(|m| &m.blocks).any(
+            |b| matches!(b,harness_types::Block::ToolResult{images,..}if images.first().is_some_and(|i|i.blob==blob)),
+        )
     };
     assert!(has_image(&requests[1]));
     assert!(has_image(&requests[2]));

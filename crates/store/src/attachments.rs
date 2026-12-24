@@ -36,13 +36,7 @@ impl Attachment {
 fn safe_name(name: &str) -> String {
     let name: String = name
         .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
         .take(100)
         .collect();
     format!("file_{}", name)
@@ -79,12 +73,9 @@ pub fn validate_upload(name: &str, mime: &str, bytes: &[u8]) -> Result<(), Store
             _ => false,
         };
         if !valid {
-            return Err(invalid(
-                "unsupported image or MIME/signature mismatch (PNG/JPEG/GIF/WebP only)",
-            ));
+            return Err(invalid("unsupported image or MIME/signature mismatch (PNG/JPEG/GIF/WebP only)"));
         }
-    } else if mime.len() > 128 || !mime.contains('/') || !mime.bytes().all(|b| b.is_ascii_graphic())
-    {
+    } else if mime.len() > 128 || !mime.contains('/') || !mime.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(invalid("invalid MIME type"));
     }
     Ok(())
@@ -105,12 +96,7 @@ impl Store {
         }
         self.expire_attachments(now)?;
         self.ensure_writable()?;
-        let staged = crate::blobs::stage_blob_outside_tx(
-            self.root_dir(),
-            bytes,
-            mime,
-            self.disk_budget(),
-        )?;
+        let staged = crate::blobs::stage_blob_outside_tx(self.root_dir(), bytes, mime, self.disk_budget())?;
         let sid = session.to_owned();
         let aid = id.to_owned();
         let name = name.to_owned();
@@ -173,10 +159,7 @@ impl Store {
             Ok(a)
         })?;
         if !attachment.is_image() {
-            if let Ok(file) = std::fs::OpenOptions::new()
-                .write(true)
-                .open(attachment.path(self))
-            {
+            if let Ok(file) = std::fs::OpenOptions::new().write(true).open(attachment.path(self)) {
                 let _ = file.sync_all();
             }
         }
@@ -219,11 +202,7 @@ impl Store {
 }
 pub fn claim_in_tx(tx: &Transaction<'_>, session: &str, ids: &[String]) -> Result<(), StoreError> {
     for id in ids {
-        if tx.execute(
-            "UPDATE attachment SET claimed=1 WHERE session_id=?1 AND id=?2",
-            (session, id),
-        )? != 1
-        {
+        if tx.execute("UPDATE attachment SET claimed=1 WHERE session_id=?1 AND id=?2", (session, id))? != 1 {
             return Err(invalid("attachment missing or belongs to another session"));
         }
     }

@@ -7,14 +7,16 @@ use crate::Error;
 
 pub(super) const ROUTES: &[Route] = &[
     Route::runtime(
-        ClaudeChannelGet, Read,
+        ClaudeChannelGet,
+        Read,
         handler!(|server, _, _, _| match &server.runtime {
             Some(rt) => Ok(rt.registry.claude_channel_get()),
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         }),
     ),
     Route::runtime(
-        ClaudeChannelSet, Manage,
+        ClaudeChannelSet,
+        Manage,
         handler!(async |server, device, _, params| match &server.runtime {
             Some(rt) => {
                 let registry = rt.registry.clone();
@@ -22,10 +24,13 @@ pub(super) const ROUTES: &[Route] = &[
                 let (before, saved) = crate::blocking(move || {
                     let before = registry.claude_channel_get();
                     Ok((before, registry.claude_channel_set(&device, params)?))
-                }).await?;
-                if saved != before { rt.registry.refresh_claude_catalog().await; }
+                })
+                .await?;
+                if saved != before {
+                    rt.registry.refresh_claude_catalog().await;
+                }
                 Ok(saved)
-            },
+            }
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         }),
     ),
@@ -35,7 +40,8 @@ pub(super) const ROUTES: &[Route] = &[
         handler!(|server, _, _, params| match &server.runtime {
             Some(rt) => match params.get("workspace_id").filter(|v| !v.is_null()) {
                 None => rt.tier_list(),
-                Some(v) => rt.tier_list_for_workspace(Some(v.as_str().filter(|id| !id.is_empty()).ok_or_else(Error::invalid)?)),
+                Some(v) =>
+                    rt.tier_list_for_workspace(Some(v.as_str().filter(|id| !id.is_empty()).ok_or_else(Error::invalid)?)),
             },
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         }),

@@ -48,21 +48,14 @@ impl RuntimeService {
                 // Keep admission serialized even if the web socket closes before the
                 // actor handles this command. The accepted reply is replayable.
                 let _update_guard = update_guard;
-                let accepted = commit_withdrawal(
-                    &store,
-                    cmd,
-                    sid,
-                    input_id,
-                    message_id.to_string(),
-                    event_id,
-                    saved_reply,
-                )
-                .map_err(|error| match error {
-                    harness_store::StoreError::CommandConflict { .. } => {
-                        RuntimeError::InvalidArgument("COMMAND_CONFLICT".into())
-                    }
-                    other => other.into(),
-                })?;
+                let accepted =
+                    commit_withdrawal(&store, cmd, sid, input_id, message_id.to_string(), event_id, saved_reply)
+                        .map_err(|error| match error {
+                            harness_store::StoreError::CommandConflict { .. } => {
+                                RuntimeError::InvalidArgument("COMMAND_CONFLICT".into())
+                            }
+                            other => other.into(),
+                        })?;
                 // Waking readers is independent of the committed fence. A replay
                 // projection failure must never leave a cancelled input runnable.
                 if accepted {
@@ -97,7 +90,8 @@ fn commit_withdrawal(
     let now = auth::now_ms();
     let payload = json!({
         "input_id": input_id, "message_id": message_id, "reason": CANCEL_REASON, "device_id": cmd.device_id,
-    }).to_string();
+    })
+    .to_string();
     let reply = reply.to_string();
     // The source message gives an indexed ticket, not a scan of previous inputs.
     // Recheck the same terminal/claim barrier as startup recovery while holding
@@ -147,7 +141,7 @@ fn commit_withdrawal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime_bridge::w11_review_tests::{Fixture, command};
+    use crate::runtime_bridge::w11_review_tests::{command, Fixture};
     use tokio::sync::Notify;
 
     async fn wait_for(mut ready: impl FnMut() -> bool) {
@@ -169,10 +163,7 @@ mod tests {
     }
 
     fn withdraw(sid: &str, label: &str, input: &Value) -> Value {
-        command(
-            label,
-            json!({"session_id":sid,"input_id":input["input_id"]}),
-        )
+        command(label, json!({"session_id":sid,"input_id":input["input_id"]}))
     }
 
     async fn pause_before_tool_boundary(f: &Fixture, sid: &str) -> Arc<Notify> {
@@ -184,14 +175,9 @@ mod tests {
                 name: "read".into(),
                 input: json!({"path":"not-present"}),
             }],
-            vec![ModelEvent::TextDelta {
-                text: "current turn finished".into(),
-            }],
+            vec![ModelEvent::TextDelta { text: "current turn finished".into() }],
         ]);
-        f.service
-            .turn_send(&f.admin, send(sid, "initial", "stay on this run"))
-            .await
-            .unwrap();
+        f.service.turn_send(&f.admin, send(sid, "initial", "stay on this run")).await.unwrap();
         wait_for(|| f.model.started_requests.lock().unwrap().len() == 1).await;
         gate
     }
@@ -213,25 +199,14 @@ mod tests {
         let f = Fixture::new();
         let sid = f.create();
         let gate = pause_before_tool_boundary(&f, &sid).await;
-        let unwanted = f
-            .service
-            .turn_send(&f.admin, send(&sid, "unwanted", "NEVER_PUT_IN_PROMPT"))
-            .await
-            .unwrap();
-        let keep = f
-            .service
-            .turn_send(&f.admin, send(&sid, "keep", "KEEP_IN_PROMPT"))
-            .await
-            .unwrap();
+        let unwanted = f.service.turn_send(&f.admin, send(&sid, "unwanted", "NEVER_PUT_IN_PROMPT")).await.unwrap();
+        let keep = f.service.turn_send(&f.admin, send(&sid, "keep", "KEEP_IN_PROMPT")).await.unwrap();
         let handle = f.service.ensure_session(&sid).unwrap();
         assert_eq!(handle.snapshot().await.unwrap().pending_turns, 2);
         let unreadable = f
             .service
             .input_cancel(
-                &Device {
-                    scopes: vec![DeviceScope::Read],
-                    ..f.admin.clone()
-                },
+                &Device { scopes: vec![DeviceScope::Read], ..f.admin.clone() },
                 withdraw(&sid, "read-cannot-cancel", &unwanted),
             )
             .await
@@ -239,85 +214,40 @@ mod tests {
         assert_eq!(unreadable.code, -32002);
         assert_eq!(
             f.service
-                .input_cancel(
-                    &f.admin,
-                    withdraw("another-session", "wrong-session", &unwanted)
-                )
+                .input_cancel(&f.admin, withdraw("another-session", "wrong-session", &unwanted))
                 .await
                 .unwrap_err()
                 .message,
             NOT_PENDING
         );
         let params = withdraw(&sid, "cancel-one", &unwanted);
-        let send_only = Device {
-            scopes: vec![DeviceScope::Send],
-            ..f.admin.clone()
-        };
-        let accepted = f
-            .service
-            .input_cancel(&send_only, params.clone())
-            .await
-            .unwrap();
+        let send_only = Device { scopes: vec![DeviceScope::Send], ..f.admin.clone() };
+        let accepted = f.service.input_cancel(&send_only, params.clone()).await.unwrap();
+        assert_eq!(accepted, json!({"input_id":unwanted["input_id"],"status":"cancelled"}));
+        assert_eq!(f.service.input_cancel(&send_only, params.clone()).await.unwrap(), accepted);
         assert_eq!(
-            accepted,
-            json!({"input_id":unwanted["input_id"],"status":"cancelled"})
-        );
-        assert_eq!(
-            f.service
-                .input_cancel(&send_only, params.clone())
-                .await
-                .unwrap(),
-            accepted
-        );
-        assert_eq!(
-            f.service
-                .input_cancel(&send_only, withdraw(&sid, "cancel-one", &keep))
-                .await
-                .unwrap_err()
-                .message,
+            f.service.input_cancel(&send_only, withdraw(&sid, "cancel-one", &keep)).await.unwrap_err().message,
             "COMMAND_CONFLICT"
         );
         assert_eq!(
-            f.service
-                .input_cancel(&send_only, withdraw(&sid, "different-retry", &unwanted))
-                .await
-                .unwrap_err()
-                .message,
+            f.service.input_cancel(&send_only, withdraw(&sid, "different-retry", &unwanted)).await.unwrap_err().message,
             NOT_PENDING
         );
         assert_eq!(handle.snapshot().await.unwrap().pending_turns, 1);
         assert_eq!(f.events(&sid, "input.cancelled").len(), 1);
-        assert_eq!(
-            f.events(&sid, "input.cancelled")[0]["reason"],
-            CANCEL_REASON
-        );
+        assert_eq!(f.events(&sid, "input.cancelled")[0]["reason"], CANCEL_REASON);
         gate.notify_one();
         wait_for(|| f.events(&sid, "run.finished").len() == 1).await;
         assert_eq!(f.events(&sid, "run.finished")[0]["status"], "succeeded");
-        assert_eq!(
-            f.events(&sid, "input.delivered")[0]["input_id"],
-            keep["input_id"]
-        );
+        assert_eq!(f.events(&sid, "input.delivered")[0]["input_id"], keep["input_id"]);
         assert!(observed(&f, "KEEP_IN_PROMPT"));
         assert!(!observed(&f, "NEVER_PUT_IN_PROMPT"));
 
         f.service.shutdown().await;
         let restarted = f.restart();
-        assert_eq!(
-            restarted.input_cancel(&send_only, params).await.unwrap(),
-            accepted
-        );
-        f.model
-            .scripts
-            .lock()
-            .unwrap()
-            .push_back(vec![ModelEvent::TextDelta {
-                text: "post restart".into(),
-            }]);
-        restarted
-            .turn_send(&f.admin, send(&sid, "after-restart", "new input"))
-            .await
-            .unwrap();
+        assert_eq!(restarted.input_cancel(&send_only, params).await.unwrap(), accepted);
+        f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "post restart".into() }]);
+        restarted.turn_send(&f.admin, send(&sid, "after-restart", "new input")).await.unwrap();
         wait_for(|| f.events(&sid, "run.finished").len() == 2).await;
         assert!(!observed(&f, "NEVER_PUT_IN_PROMPT"));
         assert_eq!(f.events(&sid, "input.cancelled").len(), 1);
@@ -330,33 +260,17 @@ mod tests {
         let gate = pause_before_tool_boundary(&f, &sid).await;
         let in_progress = Arc::new(Notify::new());
         *f.model.pause_after_first.lock().unwrap() = Some(Arc::clone(&in_progress));
-        let input = f
-            .service
-            .turn_send(&f.admin, send(&sid, "selected", "IN_STEP_PROMPT"))
-            .await
-            .unwrap();
+        let input = f.service.turn_send(&f.admin, send(&sid, "selected", "IN_STEP_PROMPT")).await.unwrap();
         gate.notify_one();
-        wait_for(|| {
-            f.events(&sid, "input.dispatching")
-                .iter()
-                .any(|e| e["input_id"] == input["input_id"])
-        })
-        .await;
+        wait_for(|| f.events(&sid, "input.dispatching").iter().any(|e| e["input_id"] == input["input_id"])).await;
         assert_eq!(
-            f.service
-                .input_cancel(&f.admin, withdraw(&sid, "already-started", &input))
-                .await
-                .unwrap_err()
-                .message,
+            f.service.input_cancel(&f.admin, withdraw(&sid, "already-started", &input)).await.unwrap_err().message,
             NOT_PENDING
         );
         assert!(f.events(&sid, "input.cancelled").is_empty());
         in_progress.notify_one();
         wait_for(|| f.events(&sid, "run.finished").len() == 1).await;
-        assert_eq!(
-            f.events(&sid, "input.delivered")[0]["input_id"],
-            input["input_id"]
-        );
+        assert_eq!(f.events(&sid, "input.delivered")[0]["input_id"], input["input_id"]);
         assert!(observed(&f, "IN_STEP_PROMPT"));
     }
 
@@ -365,40 +279,20 @@ mod tests {
         let f = Fixture::new();
         let sid = f.create();
         let gate = pause_before_tool_boundary(&f, &sid).await;
-        let input = f
-            .service
-            .turn_send(&f.admin, send(&sid, "persist", "KEEP_UNTIL_DURABLE"))
-            .await
-            .unwrap();
+        let input = f.service.turn_send(&f.admin, send(&sid, "persist", "KEEP_UNTIL_DURABLE")).await.unwrap();
         f.service.store.write_with(|tx, _| {
             tx.execute_batch("CREATE TEMP TRIGGER deny_cancel BEFORE INSERT ON event WHEN new.type='input.cancelled' BEGIN SELECT RAISE(ABORT,'test failpoint'); END;")?;
             Ok(())
         }).unwrap();
         assert_eq!(
-            f.service
-                .input_cancel(&f.admin, withdraw(&sid, "failed-commit", &input))
-                .await
-                .unwrap_err()
-                .code,
+            f.service.input_cancel(&f.admin, withdraw(&sid, "failed-commit", &input)).await.unwrap_err().code,
             -32603
         );
         assert!(f.events(&sid, "input.cancelled").is_empty());
-        assert_eq!(
-            f.service
-                .ensure_session(&sid)
-                .unwrap()
-                .snapshot()
-                .await
-                .unwrap()
-                .pending_turns,
-            1
-        );
+        assert_eq!(f.service.ensure_session(&sid).unwrap().snapshot().await.unwrap().pending_turns, 1);
         gate.notify_one();
         wait_for(|| f.events(&sid, "run.finished").len() == 1).await;
         assert!(observed(&f, "KEEP_UNTIL_DURABLE"));
-        assert_eq!(
-            f.events(&sid, "input.delivered")[0]["input_id"],
-            input["input_id"]
-        );
+        assert_eq!(f.events(&sid, "input.delivered")[0]["input_id"], input["input_id"]);
     }
 }

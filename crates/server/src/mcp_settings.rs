@@ -10,11 +10,9 @@ const MCP_SETTINGS_META_KEY: &str = "mcp_settings";
 pub(crate) fn load_mcp_config_from_store(store: &harness_store::Store) -> McpConfig {
     store
         .read_with(|c| {
-            Ok(c.query_row(
-                "SELECT value_json FROM meta WHERE key=?1",
-                [MCP_SETTINGS_META_KEY],
-                |r| r.get::<_, String>(0),
-            )
+            Ok(c.query_row("SELECT value_json FROM meta WHERE key=?1", [MCP_SETTINGS_META_KEY], |r| {
+                r.get::<_, String>(0)
+            })
             .ok())
         })
         .ok()
@@ -64,8 +62,7 @@ impl ProviderRegistry {
             }
             Some(_) => return Err(Error::invalid()),
         };
-        self.mcp_host.reconnect_server_background(server.as_deref())
-            .map_err(|_| Error::invalid())?;
+        self.mcp_host.reconnect_server_background(server.as_deref()).map_err(|_| Error::invalid())?;
         Ok(self.mcp_get())
     }
 }

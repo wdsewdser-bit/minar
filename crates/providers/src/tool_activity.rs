@@ -20,14 +20,21 @@ impl Default for ToolActivity {
 
 impl ToolActivity {
     pub fn start(&self) -> ToolActivityGuard {
-        self.0.send_modify(|state| { state.active += 1; state.generation = state.generation.wrapping_add(1); });
+        self.0.send_modify(|state| {
+            state.active += 1;
+            state.generation = state.generation.wrapping_add(1);
+        });
         ToolActivityGuard(self.clone())
     }
 
     #[doc(hidden)]
-    pub fn is_active(&self) -> bool { self.0.borrow().active != 0 }
+    pub fn is_active(&self) -> bool {
+        self.0.borrow().active != 0
+    }
 
-    pub(crate) fn generation(&self) -> u64 { self.0.borrow().generation }
+    pub(crate) fn generation(&self) -> u64 {
+        self.0.borrow().generation
+    }
 
     pub fn touch(&self) {
         self.0.send_modify(|state| {
@@ -44,15 +51,19 @@ impl ToolActivity {
     /// Active host work pauses the idle clock. A fresh bridge attachment must not grant
     /// an idle child a second full timeout; subsequent genuine progress resets it normally.
     pub fn idle_elapsed(&self) -> Option<Duration> {
-        let state=*self.0.borrow();
-        if state.active!=0 {Some(Duration::ZERO)} else {state.last_finished.map(|t|t.elapsed())}
+        let state = *self.0.borrow();
+        if state.active != 0 {
+            Some(Duration::ZERO)
+        } else {
+            state.last_finished.map(|t| t.elapsed())
+        }
     }
 
     pub async fn wait_idle_timeout(&self, timeout: Duration) {
-        self.wait_idle_timeout_initial(timeout,timeout).await
+        self.wait_idle_timeout_initial(timeout, timeout).await
     }
 
-    pub async fn wait_idle_timeout_initial(&self, timeout: Duration, first:Duration) {
+    pub async fn wait_idle_timeout_initial(&self, timeout: Duration, first: Duration) {
         let mut rx = self.0.subscribe();
         let start = Instant::now();
         loop {
@@ -63,7 +74,7 @@ impl ToolActivity {
             }
             // 跟踪器按会话复用，上一轮留下的结束时间不能算进本次空闲 / The tracker outlives a run; earlier activity must not count as idle time.
             let base = state.last_finished.map_or(start, |end| end.max(start));
-            let deadline = if base>start {base+timeout} else {start+first};
+            let deadline = if base > start { base + timeout } else { start + first };
             tokio::select! {
                 biased;
                 _ = rx.changed() => {},
@@ -94,7 +105,7 @@ pub struct ToolActivityGuard(ToolActivity);
 
 impl Drop for ToolActivityGuard {
     fn drop(&mut self) {
-        self.0.0.send_modify(|state| {
+        self.0 .0.send_modify(|state| {
             state.active -= 1;
             if state.active == 0 {
                 state.last_finished = Some(Instant::now());

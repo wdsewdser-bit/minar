@@ -11,10 +11,7 @@ async fn agy_cache_keepalive_live() {
     std::fs::create_dir_all(&root).unwrap();
     let session = format!(
         "harness-cache-live-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis()
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
     );
     let model = "gemini-4-hydrogen-low";
     let b = AgyBridge::new(AgyBridgeConfig {
@@ -23,7 +20,12 @@ async fn agy_cache_keepalive_live() {
         turn_timeout: std::time::Duration::from_secs(90),
         ..Default::default()
     });
-    let system=vec![format!("Cache timing acceptance. Do not call tools. Reply only OK.\n{}",(0..700).map(|i|format!("Stable line {i}: amber birch cobalt delta elm fern granite hazel indigo juniper.\n")).collect::<String>())];
+    let system = vec![format!(
+        "Cache timing acceptance. Do not call tools. Reply only OK.\n{}",
+        (0..700)
+            .map(|i| format!("Stable line {i}: amber birch cobalt delta elm fern granite hazel indigo juniper.\n"))
+            .collect::<String>()
+    )];
     async fn drain(
         mut s: harness_providers::BackendStream,
     ) -> Result<Option<harness_types::TokenUsage>, harness_types::ProviderError> {
@@ -50,7 +52,8 @@ async fn agy_cache_keepalive_live() {
         .unwrap(),
     )
     .await;
-    let mut report = json!({"model":model,"first":format!("{first:?}"),"conversation":b.session_conversation_id(&session)});
+    let mut report =
+        json!({"model":model,"first":format!("{first:?}"),"conversation":b.session_conversation_id(&session)});
     if first.is_ok() {
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         let probe = b
@@ -81,11 +84,7 @@ async fn agy_cache_keepalive_live() {
         .await;
         report["next"] = json!(format!("{next:?}"));
     }
-    std::fs::write(
-        root.join("agy-live.json"),
-        serde_json::to_vec_pretty(&report).unwrap(),
-    )
-    .unwrap();
+    std::fs::write(root.join("agy-live.json"), serde_json::to_vec_pretty(&report).unwrap()).unwrap();
     println!("{report}");
     b.close_session(&session);
 }

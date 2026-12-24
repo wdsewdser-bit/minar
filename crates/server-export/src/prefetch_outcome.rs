@@ -49,17 +49,115 @@ const MAX_EVIDENCE_IDENTIFIERS: usize = 5;
 /// 常见关键字与噪声词：即使出现在切片正文里也不作为命中证据。
 /// Keywords and noise words: never used as coverage evidence even when present in a slice.
 const IGNORED_IDENTIFIERS: &[&str] = &[
-    "self", "super", "crate", "this", "that", "then", "than", "with", "from", "into", "none",
-    "null", "true", "false", "some", "void", "async", "await", "else", "elif", "while", "loop",
-    "break", "continue", "match", "return", "const", "static", "struct", "class", "trait", "impl",
-    "enum", "type", "where", "pub", "let", "mut", "ref", "move", "dyn", "unsafe", "extern", "fn",
-    "def", "lambda", "pass", "raise", "catch", "throw", "finally", "switch", "case", "default",
-    "public", "private", "protected", "function", "import", "export", "require", "console",
-    "print", "format", "string", "number", "object", "array", "boolean", "float", "double",
-    "char", "line", "lines", "test", "tests", "name", "path", "file", "files", "value", "values",
-    "data", "args", "arg", "input", "output", "start", "end", "main", "body", "text", "and",
-    "not", "for", "the", "var", "new", "delete", "typeof", "yield", "select", "goto", "result",
-    "option", "unwrap", "expect", "collect", "iter",
+    "self",
+    "super",
+    "crate",
+    "this",
+    "that",
+    "then",
+    "than",
+    "with",
+    "from",
+    "into",
+    "none",
+    "null",
+    "true",
+    "false",
+    "some",
+    "void",
+    "async",
+    "await",
+    "else",
+    "elif",
+    "while",
+    "loop",
+    "break",
+    "continue",
+    "match",
+    "return",
+    "const",
+    "static",
+    "struct",
+    "class",
+    "trait",
+    "impl",
+    "enum",
+    "type",
+    "where",
+    "pub",
+    "let",
+    "mut",
+    "ref",
+    "move",
+    "dyn",
+    "unsafe",
+    "extern",
+    "fn",
+    "def",
+    "lambda",
+    "pass",
+    "raise",
+    "catch",
+    "throw",
+    "finally",
+    "switch",
+    "case",
+    "default",
+    "public",
+    "private",
+    "protected",
+    "function",
+    "import",
+    "export",
+    "require",
+    "console",
+    "print",
+    "format",
+    "string",
+    "number",
+    "object",
+    "array",
+    "boolean",
+    "float",
+    "double",
+    "char",
+    "line",
+    "lines",
+    "test",
+    "tests",
+    "name",
+    "path",
+    "file",
+    "files",
+    "value",
+    "values",
+    "data",
+    "args",
+    "arg",
+    "input",
+    "output",
+    "start",
+    "end",
+    "main",
+    "body",
+    "text",
+    "and",
+    "not",
+    "for",
+    "the",
+    "var",
+    "new",
+    "delete",
+    "typeof",
+    "yield",
+    "select",
+    "goto",
+    "result",
+    "option",
+    "unwrap",
+    "expect",
+    "collect",
+    "iter",
 ];
 
 /// 一次 read 工具调用观察到的目标；行号为 None 表示整文件读取。
@@ -93,17 +191,9 @@ pub fn read_tool_call(name: &str, args: &Value) -> Option<ObservedRead> {
     if path.is_empty() {
         return None;
     }
-    let bound = |key: &str| {
-        args.get(key)
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-            .filter(|v| *v >= 1)
-    };
-    Some(ObservedRead {
-        path: path.to_owned(),
-        start_line: bound("start"),
-        end_line: bound("end"),
-    })
+    let bound =
+        |key: &str| args.get(key).and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).filter(|v| *v >= 1);
+    Some(ObservedRead { path: path.to_owned(), start_line: bound("start"), end_line: bound("end") })
 }
 
 /// 本回合的观察缓冲：读取记录与工具入参，运行时与工具执行器共享同一份。
@@ -153,8 +243,10 @@ impl TurnObservations {
 
     /// Non-destructive: an aborted swap continues collecting in the original process.
     pub fn at_fence(&self) -> (Vec<ObservedRead>, Vec<String>) {
-        (self.reads.lock().expect("prefetch read log").clone(),
-         self.tool_inputs.lock().expect("prefetch tool log").clone())
+        (
+            self.reads.lock().expect("prefetch read log").clone(),
+            self.tool_inputs.lock().expect("prefetch tool log").clone(),
+        )
     }
 
     pub fn adopt(&self, reads: Vec<ObservedRead>, inputs: Vec<String>) {
@@ -290,7 +382,9 @@ impl OutcomeReport {
     ) -> Value {
         let mut notes = Vec::new();
         if self.whole_file_reads > 0 {
-            notes.push("whole_file_read_counts_as_miss: reads without both start and end cannot be proven inside a slice");
+            notes.push(
+                "whole_file_read_counts_as_miss: reads without both start and end cannot be proven inside a slice",
+            );
         }
         let mut obj = json!({
             "schema_version": SCHEMA_VERSION,
@@ -326,9 +420,7 @@ pub fn extract_cited_slices_from_conclusion(
     let mut seen: BTreeSet<(String, u32, u32)> = BTreeSet::new();
     let normalized_candidates: Vec<String> = candidate_files.iter().map(|p| path_key(p)).collect();
 
-    let is_path_char = |b: u8| {
-        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'\\' | b'-')
-    };
+    let is_path_char = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'\\' | b'-');
 
     for (colon_idx, _) in conclusion.match_indices(':') {
         let mut start_idx = colon_idx;
@@ -341,10 +433,7 @@ pub fn extract_cited_slices_from_conclusion(
         }
         let after = &conclusion[colon_idx + 1..];
         let after_trimmed = after.trim_start_matches(' ');
-        let start_digits: String = after_trimmed
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect();
+        let start_digits: String = after_trimmed.chars().take_while(char::is_ascii_digit).collect();
         if start_digits.is_empty() {
             continue;
         }
@@ -353,17 +442,13 @@ pub fn extract_cited_slices_from_conclusion(
         };
         let rest_after_start = &after_trimmed[start_digits.len()..];
         // Seed-window echoes (path:1..80) are not verified path:line citations.
-        if rest_after_start.starts_with('.') { continue; }
+        if rest_after_start.starts_with('.') {
+            continue;
+        }
         let mut end_line = start_line;
-        if let Some(after_dash) = rest_after_start
-            .strip_prefix('-')
-            .or_else(|| rest_after_start.strip_prefix('–'))
-        {
-            let end_digits: String = after_dash
-                .trim_start_matches(' ')
-                .chars()
-                .take_while(char::is_ascii_digit)
-                .collect();
+        if let Some(after_dash) = rest_after_start.strip_prefix('-').or_else(|| rest_after_start.strip_prefix('–')) {
+            let end_digits: String =
+                after_dash.trim_start_matches(' ').chars().take_while(char::is_ascii_digit).collect();
             if let Ok(parsed_end) = end_digits.parse::<u32>() {
                 end_line = parsed_end;
             }
@@ -373,12 +458,16 @@ pub fn extract_cited_slices_from_conclusion(
         // Retain missing/unsafe citations for runtime validation and rejection events.
         // Only an unambiguous bare filename may resolve to a candidate; never remap ../x.
         let mut path = norm.clone();
-        if !norm.contains('/') && !harness_tools::files::resolve_workspace_path(workspace_root, &norm)
-            .ok().is_some_and(|wp| wp.abs.is_file())
+        if !norm.contains('/')
+            && !harness_tools::files::resolve_workspace_path(workspace_root, &norm)
+                .ok()
+                .is_some_and(|wp| wp.abs.is_file())
         {
-            let matches: Vec<_> = normalized_candidates.iter()
-                .filter(|c| c.rsplit('/').next() == Some(norm.as_str())).collect();
-            if matches.len() == 1 { path = matches[0].clone(); }
+            let matches: Vec<_> =
+                normalized_candidates.iter().filter(|c| c.rsplit('/').next() == Some(norm.as_str())).collect();
+            if matches.len() == 1 {
+                path = matches[0].clone();
+            }
         }
         let resolved = Some(path);
 
@@ -413,9 +502,7 @@ fn contained(read: &ObservedRead, slices: &[SliceSpan]) -> bool {
     if start > end {
         return false;
     }
-    slices
-        .iter()
-        .any(|s| s.start_line <= start && end <= s.end_line)
+    slices.iter().any(|s| s.start_line <= start && end <= s.end_line)
 }
 
 /// 从切片正文抽出的候选标识符（长度 >= 4、含字母、非关键字、去重排序）。
@@ -489,19 +576,35 @@ fn cites_line_in_slices(text: &str, path: &str, slices: &[SliceSpan]) -> bool {
         let number = if let Some(rest) = rest.strip_prefix('第') {
             let rest = rest.trim_start();
             let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-            if rest[digits.len()..].trim_start().starts_with('行') { digits.parse::<u32>().ok() } else { None }
+            if rest[digits.len()..].trim_start().starts_with('行') {
+                digits.parse::<u32>().ok()
+            } else {
+                None
+            }
         } else if (idx == 0 || !lower[..idx].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_'))
-            && rest.starts_with("line") && rest[4..].starts_with(char::is_whitespace) {
+            && rest.starts_with("line")
+            && rest[4..].starts_with(char::is_whitespace)
+        {
             let rest = rest[4..].trim_start();
             let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-            if rest[digits.len()..].chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_') { None } else { digits.parse::<u32>().ok() }
-        } else { None };
-        if number.is_some_and(|line| slices.iter().any(|s| s.start_line <= line && line <= s.end_line)) { return true; }
+            if rest[digits.len()..].chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                None
+            } else {
+                digits.parse::<u32>().ok()
+            }
+        } else {
+            None
+        };
+        if number.is_some_and(|line| slices.iter().any(|s| s.start_line <= line && line <= s.end_line)) {
+            return true;
+        }
     }
     false
 }
 
-fn compact(text: &str) -> String { text.chars().filter(|c| !c.is_whitespace()).collect() }
+fn compact(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
 
 fn quotes_code_line(text: &str, lines: &[String]) -> bool {
     let answer = compact(text);
@@ -531,28 +634,16 @@ struct FileGroup {
 
 /// 对照注入切片与本回合行为，产出判定报告；纯函数，不读写磁盘。
 /// Classify injected slices against this turn's behaviour; pure function, no I/O.
-pub fn classify(
-    prefetched: &[PrefetchedSlice],
-    reads: &[ObservedRead],
-    signals: TurnSignals<'_>,
-) -> OutcomeReport {
+pub fn classify(prefetched: &[PrefetchedSlice], reads: &[ObservedRead], signals: TurnSignals<'_>) -> OutcomeReport {
     let mut order: Vec<String> = Vec::new();
     let mut groups: std::collections::BTreeMap<String, FileGroup> = std::collections::BTreeMap::new();
     for slice in prefetched {
         let key = path_key(&slice.path);
         let group = groups.entry(key.clone()).or_insert_with(|| {
             order.push(key);
-            FileGroup {
-                path: slice.path.clone(),
-                slices: Vec::new(),
-                identifiers: Vec::new(),
-                code_lines: Vec::new(),
-            }
+            FileGroup { path: slice.path.clone(), slices: Vec::new(), identifiers: Vec::new(), code_lines: Vec::new() }
         });
-        group.slices.push(SliceSpan {
-            start_line: slice.start_line,
-            end_line: slice.end_line,
-        });
+        group.slices.push(SliceSpan { start_line: slice.start_line, end_line: slice.end_line });
         // 切片正文在注入时留存，这里抽标识符；同一文件多个切片取并集。
         // Slice bodies are kept at injection time; identifiers are unioned per file.
         group.identifiers.extend(identifiers(&slice.verbatim_lines));
@@ -560,10 +651,11 @@ pub fn classify(
             let trimmed = line.trim();
             let code = compact(line);
             // Exclude blank lines, comments, delimiters and trivial keyword-only lines.
-            (code.len() >= 8 && code.chars().filter(|c| c.is_alphanumeric()).count() >= 4
+            (code.len() >= 8
+                && code.chars().filter(|c| c.is_alphanumeric()).count() >= 4
                 && !trimmed.starts_with(['/', '#', '*'])
                 && code.chars().any(|c| "=();.[]:".contains(c)))
-                .then_some(code)
+            .then_some(code)
         }));
     }
     let mut report = OutcomeReport::default();
@@ -571,10 +663,7 @@ pub fn classify(
         let group = groups.get_mut(key).expect("prefetch group");
         group.identifiers.sort();
         group.identifiers.dedup();
-        let file_reads: Vec<&ObservedRead> = reads
-            .iter()
-            .filter(|r| path_key(&r.path) == *key)
-            .collect();
+        let file_reads: Vec<&ObservedRead> = reads.iter().filter(|r| path_key(&r.path) == *key).collect();
         let mut outcome = FileOutcome {
             path: group.path.clone(),
             slices: group.slices.clone(),
@@ -588,8 +677,7 @@ pub fn classify(
         outcome.verdict = if file_reads.is_empty() {
             // 没再读：区分“预取已够用”和“预取没用上”。
             // Not read again: tell "coverage was enough" from "coverage was not used".
-            outcome.line_reference =
-                cites_line_in_slices(signals.final_text, &group.path, &group.slices);
+            outcome.line_reference = cites_line_in_slices(signals.final_text, &group.path, &group.slices);
             outcome.identifier_hits = identifier_hits(&group.identifiers, signals.tool_inputs);
             outcome.code_quote = quotes_code_line(signals.final_text, &group.code_lines);
             if outcome.line_reference || outcome.code_quote || !outcome.identifier_hits.is_empty() {
@@ -614,8 +702,7 @@ pub fn classify(
     // 预取集合之外的文件：按文件聚合，保持首次出现的顺序。
     // Files outside the prefetch set: one entry per file, first-seen order.
     let mut miss_order: Vec<String> = Vec::new();
-    let mut miss_groups: std::collections::BTreeMap<String, Vec<ObservedRead>> =
-        std::collections::BTreeMap::new();
+    let mut miss_groups: std::collections::BTreeMap<String, Vec<ObservedRead>> = std::collections::BTreeMap::new();
     for read in reads.iter().filter(|r| !groups.contains_key(&path_key(&r.path))) {
         let key = path_key(&read.path);
         if !miss_groups.contains_key(&key) {
@@ -643,11 +730,7 @@ pub fn classify(
 }
 
 fn read_span(read: &ObservedRead) -> ReadSpan {
-    ReadSpan {
-        start_line: read.start_line,
-        end_line: read.end_line,
-        whole_file: read.is_whole_file(),
-    }
+    ReadSpan { start_line: read.start_line, end_line: read.end_line, whole_file: read.is_whole_file() }
 }
 
 /// 近 N 轮 prefetch.outcome 净收益汇总。
@@ -708,11 +791,7 @@ mod tests {
     }
 
     fn read(path: &str, start: Option<u32>, end: Option<u32>) -> ObservedRead {
-        ObservedRead {
-            path: path.into(),
-            start_line: start,
-            end_line: end,
-        }
+        ObservedRead { path: path.into(), start_line: start, end_line: end }
     }
 
     fn scheduler() -> PrefetchedSlice {
@@ -749,10 +828,7 @@ mod tests {
         let report = classify(
             &[scheduler()],
             &[],
-            TurnSignals {
-                final_text: "The limiter is applied at scheduler.rs:478-484.",
-                tool_inputs: "",
-            },
+            TurnSignals { final_text: "The limiter is applied at scheduler.rs:478-484.", tool_inputs: "" },
         );
         assert_eq!(report.files[0].verdict, Verdict::CoveredUsed);
         assert!(report.files[0].line_reference);
@@ -770,7 +846,11 @@ mod tests {
             assert_eq!(report.files[0].verdict, Verdict::CoveredUsed, "{text}");
             assert!(report.files[0].line_reference);
         }
-        let report = classify(&[scheduler()], &[], TurnSignals { final_text: "原因是 let budget=RateLimiterBudget::load(&config);", tool_inputs: "" });
+        let report = classify(
+            &[scheduler()],
+            &[],
+            TurnSignals { final_text: "原因是 let budget=RateLimiterBudget::load(&config);", tool_inputs: "" },
+        );
         assert_eq!(report.files[0].verdict, Verdict::CoveredUsed);
         assert!(report.files[0].code_quote);
         for text in ["scheduler.rs needs a fix", "第 778 行", "line 439", "outline 478", "line 478abc", "}", "fn"] {
@@ -804,10 +884,7 @@ mod tests {
         let report = classify(
             &[scheduler()],
             &[],
-            TurnSignals {
-                final_text: "Nothing to report.",
-                tool_inputs: r#"{"pattern":"unrelated","path":"web"}"#,
-            },
+            TurnSignals { final_text: "Nothing to report.", tool_inputs: r#"{"pattern":"unrelated","path":"web"}"# },
         );
         assert_eq!(report.files[0].verdict, Verdict::Unused);
         assert_eq!(
@@ -821,10 +898,7 @@ mod tests {
         let report = classify(
             &[scheduler()],
             &[],
-            TurnSignals {
-                final_text: "See scheduler.rs:778 for the retry path.",
-                tool_inputs: "",
-            },
+            TurnSignals { final_text: "See scheduler.rs:778 for the retry path.", tool_inputs: "" },
         );
         assert_eq!(report.files[0].verdict, Verdict::Unused);
     }
@@ -834,10 +908,7 @@ mod tests {
         let report = classify(
             &[slice("src/a.rs", 1, 20, "return let self mut pub struct impl")],
             &[],
-            TurnSignals {
-                final_text: "",
-                tool_inputs: "return let self mut pub struct impl",
-            },
+            TurnSignals { final_text: "", tool_inputs: "return let self mut pub struct impl" },
         );
         assert_eq!(report.files[0].verdict, Verdict::Unused);
     }
@@ -876,11 +947,8 @@ mod tests {
 
     #[test]
     fn whole_file_read_is_miss_and_flagged_in_the_payload() {
-        let report = classify(
-            &[scheduler()],
-            &[read("crates/runtime/src/scheduler.rs", None, None)],
-            TurnSignals::default(),
-        );
+        let report =
+            classify(&[scheduler()], &[read("crates/runtime/src/scheduler.rs", None, None)], TurnSignals::default());
         assert_eq!(report.files[0].verdict, Verdict::Miss);
         assert_eq!(report.files[0].whole_file_reads, 1);
         assert_eq!(report.whole_file_reads, 1);
@@ -928,9 +996,7 @@ mod tests {
     #[test]
     fn one_sided_or_inverted_ranges_are_out_of_slice() {
         let slices = [slice("src/a.rs", 10, 40, "")];
-        for (start, end) in
-            [(Some(12), None), (None, Some(12)), (Some(30), Some(20)), (Some(0), Some(5))]
-        {
+        for (start, end) in [(Some(12), None), (None, Some(12)), (Some(30), Some(20)), (Some(0), Some(5))] {
             let report = classify(&slices, &[read("src/a.rs", start, end)], TurnSignals::default());
             assert_eq!(report.files[0].verdict, Verdict::Miss, "range {start:?}..{end:?} must be a miss");
         }
@@ -954,14 +1020,8 @@ mod tests {
             read_tool_call("read", &json!({"path":"a.rs","start":3,"end":8})),
             Some(read("a.rs", Some(3), Some(8)))
         );
-        assert_eq!(
-            read_tool_call("h.read", &json!({"path":"a.rs","start":3})),
-            Some(read("a.rs", Some(3), None))
-        );
-        assert_eq!(
-            read_tool_call("read", &json!({"path":"a.rs"})),
-            Some(read("a.rs", None, None))
-        );
+        assert_eq!(read_tool_call("h.read", &json!({"path":"a.rs","start":3})), Some(read("a.rs", Some(3), None)));
+        assert_eq!(read_tool_call("read", &json!({"path":"a.rs"})), Some(read("a.rs", None, None)));
         assert_eq!(read_tool_call("grep", &json!({"path":"a.rs"})), None);
         assert_eq!(read_tool_call("read", &json!({"start":1,"end":2})), None);
         assert_eq!(

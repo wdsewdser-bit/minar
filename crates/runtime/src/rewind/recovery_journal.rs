@@ -45,17 +45,22 @@ pub(super) fn persist_rewind_intent(
     prepared: &[PreparedFileRestore],
     now: i64,
 ) -> Result<Option<String>, RuntimeError> {
-    let entries: Vec<_> = prepared.iter().filter_map(|file| {
-        let reverted_hash = file.before_bytes.as_ref().and(file.before_blake3.as_ref());
-        (file.sampled_disk_blake3.as_ref() != reverted_hash).then(|| (
-            RewindIntentFile {
-                path: file.abs_path.clone(),
-                original_blob: file.sampled_disk_blake3.clone(),
-                reverted_hash: reverted_hash.cloned(),
-            },
-            file.sampled_disk_bytes.clone(),
-        ))
-    }).collect();
+    let entries: Vec<_> = prepared
+        .iter()
+        .filter_map(|file| {
+            let reverted_hash = file.before_bytes.as_ref().and(file.before_blake3.as_ref());
+            (file.sampled_disk_blake3.as_ref() != reverted_hash).then(|| {
+                (
+                    RewindIntentFile {
+                        path: file.abs_path.clone(),
+                        original_blob: file.sampled_disk_blake3.clone(),
+                        reverted_hash: reverted_hash.cloned(),
+                    },
+                    file.sampled_disk_bytes.clone(),
+                )
+            })
+        })
+        .collect();
     if entries.is_empty() {
         return Ok(None);
     }
@@ -68,7 +73,8 @@ pub(super) fn persist_rewind_intent(
         // so unrelated workspaces never block each other.
         let pending: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM event WHERE stream_id IN (?1, ?2) AND type=?3)",
-            (&journal_stream, REWIND_JOURNAL, REWIND_PENDING), |row| row.get(0),
+            (&journal_stream, REWIND_JOURNAL, REWIND_PENDING),
+            |row| row.get(0),
         )?;
         if pending {
             return Err(StoreError::InvalidArgument("a previous file rewind still needs recovery".into()));
@@ -120,11 +126,7 @@ pub(super) fn clear_rewind_intent(store: &Store, id: &str, kind: &'static str) -
 }
 
 // A conflict is terminal for this file; an I/O or snapshot failure is retried on the next startup.
-fn recover_rewind_file(
-    store: &Store,
-    root: &Path,
-    file: &RewindIntentFile,
-) -> Result<Option<String>, RuntimeError> {
+fn recover_rewind_file(store: &Store, root: &Path, file: &RewindIntentFile) -> Result<Option<String>, RuntimeError> {
     let path = &file.path;
     let Some(path_text) = path.to_str() else {
         return Ok(Some("rewind target path is not UTF-8".into()));
@@ -186,10 +188,10 @@ pub fn recover_interrupted_reverts(store: &Store) -> Result<(), StoreError> {
              LEFT JOIN meta m ON m.key='rewind_intent:'||e.event_id
              WHERE (e.stream_id=?1 OR e.stream_id LIKE ?2) AND e.type IN (?3,?4) ORDER BY e.gseq DESC",
         )?;
-        let rows = stmt.query_map(
-            (REWIND_JOURNAL, workspace_journal_like.as_str(), REWIND_PENDING, REWIND_COMPLETE),
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?)),
-        )?;
+        let rows = stmt
+            .query_map((REWIND_JOURNAL, workspace_journal_like.as_str(), REWIND_PENDING, REWIND_COMPLETE), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?))
+            })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     })?;
     for (id, kind, payload) in intents {
@@ -197,10 +199,8 @@ pub fn recover_interrupted_reverts(store: &Store) -> Result<(), StoreError> {
             clear_rewind_intent(store, &id, REWIND_COMPLETE)?;
             continue;
         }
-        let payload = payload.ok_or_else(|| StoreError::NotFound {
-            entity: "rewind intent metadata",
-            id: id.clone(),
-        })?;
+        let payload =
+            payload.ok_or_else(|| StoreError::NotFound { entity: "rewind intent metadata", id: id.clone() })?;
         let mut intent: RewindIntent = serde_json::from_str(&payload)?;
         let mut retry = Vec::new();
         for file in std::mem::take(&mut intent.files).into_iter().rev() {
@@ -224,8 +224,11 @@ pub fn recover_interrupted_reverts(store: &Store) -> Result<(), StoreError> {
             let next_kind = if intent.files.is_empty() { REWIND_CONFLICT } else { REWIND_PENDING };
             let payload = serde_json::to_string(&intent)?;
             store.write_with(move |tx, _| {
-                if tx.execute("UPDATE event SET type=?1 WHERE event_id=?2 AND type=?3",
-                    (next_kind, &id, REWIND_PENDING))? == 1 {
+                if tx.execute(
+                    "UPDATE event SET type=?1 WHERE event_id=?2 AND type=?3",
+                    (next_kind, &id, REWIND_PENDING),
+                )? == 1
+                {
                     tx.execute("UPDATE meta SET value_json=?1 WHERE key=?2", (&payload, rewind_intent_key(&id)))?;
                     if next_kind == REWIND_CONFLICT {
                         tx.execute("DELETE FROM event_blob WHERE event_id=?1", [&id])?;
@@ -237,4 +240,3 @@ pub fn recover_interrupted_reverts(store: &Store) -> Result<(), StoreError> {
     }
     Ok(())
 }
-

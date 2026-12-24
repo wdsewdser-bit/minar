@@ -3,20 +3,14 @@ use super::*;
 pub(super) static ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn next_uid(prefix: &str) -> String {
-    let ts_nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let ts_nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let pid = std::process::id();
     let n = ID_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("{prefix}-{ts_nanos:x}-{pid:x}-{n}")
 }
 
 pub(super) fn now_unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 /// 三向回退目标定位方式 / Target locator for three-way revert.
@@ -94,18 +88,11 @@ impl FileRestoreReport {
     /// 若存在冲突或中途 I/O 停止，生成确定的拒绝载荷 / Build deterministic rejection if conflicts or partial I/O errors exist.
     pub fn into_rejection(&self) -> Option<RejectionError> {
         if !self.conflicts.is_empty() {
-            let paths: Vec<&str> = self
-                .conflicts
-                .iter()
-                .map(|c| c.path_display.as_str())
-                .collect();
+            let paths: Vec<&str> = self.conflicts.iter().map(|c| c.path_display.as_str()).collect();
             return Some(
                 RejectionError::new(
                     RejectionCode::RestoreExternalModified,
-                    format!(
-                        "refused to overwrite externally modified file(s): {}",
-                        paths.join(", ")
-                    ),
+                    format!("refused to overwrite externally modified file(s): {}", paths.join(", ")),
                 )
                 .with_detail(json!({
                     "conflicts": self.conflicts,
@@ -247,32 +234,32 @@ pub struct CheckpointEntry {
 
 /// Resolve a sealed checkpoint to the native anchor and the sequence of its seal.
 /// An anchorless squash refers back to its basis; its own seal is not the native cut.
-pub fn sealed_checkpoint_native_ref(
-    store: &Store,
-    session: &str,
-    checkpoint: &str,
-) -> Option<(String, u64)> {
+pub fn sealed_checkpoint_native_ref(store: &Store, session: &str, checkpoint: &str) -> Option<(String, u64)> {
     let mut checkpoint = checkpoint.to_owned();
     let mut before = None;
     loop {
-        let (anchor, seq, hash) = store.read_with(|c| {
-            let row = c.query_row(
-                "SELECT json_extract(payload_json,'$.backend_checkpoint_ref'), seq,
+        let (anchor, seq, hash) = store
+            .read_with(|c| {
+                let row = c.query_row(
+                    "SELECT json_extract(payload_json,'$.backend_checkpoint_ref'), seq,
                         json_extract(payload_json,'$.context_hash')
                  FROM event WHERE stream_id=?1 AND type='checkpoint.sealed'
                    AND json_extract(payload_json,'$.checkpoint_id')=?2
                  ORDER BY seq DESC LIMIT 1",
-                (session, &checkpoint),
-                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, u64>(1)?, r.get::<_, String>(2)?)),
-            )?;
-            let crossed_handoff = c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND seq>?2 AND (
+                    (session, &checkpoint),
+                    |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, u64>(1)?, r.get::<_, String>(2)?)),
+                )?;
+                let crossed_handoff = c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND seq>?2 AND (
                    type='context.bridge_handoff' OR (type='context.activated'
                      AND json_extract(payload_json,'$.reason')='skeletal_handoff'))) ",
-                (session, row.1), |r| r.get::<_, bool>(0),
-            )?;
-            Ok((!crossed_handoff).then_some(row))
-        }).ok().flatten()?;
+                    (session, row.1),
+                    |r| r.get::<_, bool>(0),
+                )?;
+                Ok((!crossed_handoff).then_some(row))
+            })
+            .ok()
+            .flatten()?;
         if before.is_some_and(|upper| seq >= upper) || checkpoint.starts_with("ckpt-handoff") {
             return None;
         }
@@ -293,15 +280,29 @@ pub fn sealed_checkpoint_native_ref(
 
 /// RPC 与 Actor 使用相同的显式/隐式折叠边界 / RPC and actor share explicit/implicit squash boundary selection.
 pub fn resolve_squash_checkpoint(
-    checkpoints: &[CheckpointEntry], tx_start: Option<&CheckpointId>, target: Option<&CheckpointId>,
+    checkpoints: &[CheckpointEntry],
+    tx_start: Option<&CheckpointId>,
+    target: Option<&CheckpointId>,
 ) -> Result<Option<CheckpointEntry>, RuntimeError> {
     if let Some(id) = target {
-        return checkpoints.iter().find(|cp| &cp.checkpoint_id == id).cloned().map(Some)
+        return checkpoints
+            .iter()
+            .find(|cp| &cp.checkpoint_id == id)
+            .cloned()
+            .map(Some)
             .ok_or_else(|| RuntimeError::NotFound(format!("checkpoint: {}", id.0)));
     }
-    Ok(tx_start.and_then(|id| checkpoints.iter().find(|cp| &cp.checkpoint_id == id)).cloned()
-        .or_else(|| checkpoints.iter().rev().find(|cp| ["ckpt-squash", "ckpt-handoff", "ckpt-revert"].iter()
-            .any(|prefix| cp.checkpoint_id.0.starts_with(prefix))).cloned()))
+    Ok(tx_start.and_then(|id| checkpoints.iter().find(|cp| &cp.checkpoint_id == id)).cloned().or_else(|| {
+        checkpoints
+            .iter()
+            .rev()
+            .find(|cp| {
+                ["ckpt-squash", "ckpt-handoff", "ckpt-revert"]
+                    .iter()
+                    .any(|prefix| cp.checkpoint_id.0.starts_with(prefix))
+            })
+            .cloned()
+    }))
 }
 
 /// 在线与事件重放共用的检查点索引更新 / Shared checkpoint index updates for live actors and replay.
@@ -311,10 +312,7 @@ pub fn apply_checkpoint_sealed(
     tx_start_checkpoint: &mut Option<CheckpointEntry>,
     entry: CheckpointEntry,
 ) {
-    if let Some(existing) = checkpoints
-        .iter_mut()
-        .find(|c| c.checkpoint_id == entry.checkpoint_id)
-    {
+    if let Some(existing) = checkpoints.iter_mut().find(|c| c.checkpoint_id == entry.checkpoint_id) {
         *existing = entry.clone();
     } else {
         checkpoints.push(entry.clone());
@@ -493,4 +491,3 @@ pub(super) struct PlannedFileRestore {
     pub(super) restored_disk_blake3: Option<String>,
     pub(super) last_change_id: ChangeId,
 }
-

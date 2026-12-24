@@ -92,7 +92,9 @@ impl Record {
             if let Some(current) = live.iter().find(|m| m.pid == saved.pid) {
                 if current.start != saved.start {
                     // A reused leader identifies a different group. Other PIDs can churn.
-                    if saved.pid == pgid { return Ok(false); }
+                    if saved.pid == pgid {
+                        return Ok(false);
+                    }
                     continue;
                 }
                 verified = true;
@@ -157,7 +159,9 @@ impl Registry {
         });
         if self.records.len() != before {
             self.save()?;
-            for path in remove_logs { let _ = fs::remove_file(path); }
+            for path in remove_logs {
+                let _ = fs::remove_file(path);
+            }
         }
         first_error.map_or(Ok(()), Err)
     }
@@ -244,7 +248,8 @@ mod tests {
             let child = spawn_in_job(
                 Command::new("sleep").arg("30").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()),
                 &job,
-            ).unwrap();
+            )
+            .unwrap();
             Self(job, child)
         }
 
@@ -252,8 +257,12 @@ mod tests {
             owner.retain_child(&self.0, &self.1).unwrap();
         }
 
-        fn live(&self) -> bool { is_process_alive(self.1.id()) }
-        fn stopped(&self) -> bool { self.0.wait_until_empty(Duration::from_secs(2)) }
+        fn live(&self) -> bool {
+            is_process_alive(self.1.id())
+        }
+        fn stopped(&self) -> bool {
+            self.0.wait_until_empty(Duration::from_secs(2))
+        }
     }
 
     impl Drop for Group {
@@ -373,4 +382,3 @@ mod tests {
         assert_eq!(Registry::open(root.path()).unwrap().records.len(), MAX_GROUPS);
     }
 }
-

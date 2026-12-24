@@ -1,8 +1,6 @@
 use super::*;
-use harness_runtime::{
-    ContextAssemblyConfig, TowerEngine, reconstruct_session_context_from_events,
-};
-use harness_types::{SessionId, features::HarnessFeatures};
+use harness_runtime::{reconstruct_session_context_from_events, ContextAssemblyConfig, TowerEngine};
+use harness_types::{features::HarnessFeatures, SessionId};
 
 fn fixture() -> (tempfile::TempDir, WindowTurn) {
     let dir = tempfile::tempdir().unwrap();
@@ -17,16 +15,9 @@ fn fixture() -> (tempfile::TempDir, WindowTurn) {
         Ok(())
     }).unwrap();
     let dispatcher = Dispatcher::new(store.clone()).unwrap();
-    let mut turn = WindowTurn::new(
-        "catalog".into(),
-        "s".into(),
-        "r".into(),
-        "claude-bridge".into(),
-        store,
-        dispatcher,
-        Some(100),
-    )
-    .unwrap();
+    let mut turn =
+        WindowTurn::new("catalog".into(), "s".into(), "r".into(), "claude-bridge".into(), store, dispatcher, Some(100))
+            .unwrap();
     turn.limit = 100;
     turn.thresholds = ContextThresholds::default();
     turn.cooldown = 30;
@@ -37,7 +28,11 @@ fn fixture() -> (tempfile::TempDir, WindowTurn) {
 fn configured_handoff_percentages_move_the_claude_window_levels() {
     let (_dir, turn) = fixture();
     assert_eq!([74, 75, 89, 90].map(|tokens| turn.level(tokens)), [1, 2, 2, 3]);
-    let turn = turn.with_features(&HarnessFeatures { handoff_soft_remind_percent: Some(60), handoff_force_percent: Some(80), ..HarnessFeatures::default() });
+    let turn = turn.with_features(&HarnessFeatures {
+        handoff_soft_remind_percent: Some(60),
+        handoff_force_percent: Some(80),
+        ..HarnessFeatures::default()
+    });
     assert_eq!([59, 60, 79, 80].map(|tokens| turn.level(tokens)), [1, 2, 2, 3]);
 }
 
@@ -45,7 +40,8 @@ fn configured_handoff_percentages_move_the_claude_window_levels() {
 async fn dedup_high_context_hint_only_within_the_same_native_response() {
     let (_dir, turn) = fixture();
     let raw = json!({"logs":["keep"], "_harness_hint":{"rule":"high_context_stall",
-        "message": crate::runtime_bridge::HIGH_CONTEXT_STALL_MESSAGE, "phase":"grace"}}).to_string();
+        "message": crate::runtime_bridge::HIGH_CONTEXT_STALL_MESSAGE, "phase":"grace"}})
+    .to_string();
     let ok = ToolExecResult::ok_readonly(raw.clone());
     let block = || vec![json!({"type":"text","text":format!("{raw}\nimage placeholder")})];
     turn.observe(&json!({"native":"old","request":"m1","tokens":1})).await.unwrap();
@@ -54,22 +50,28 @@ async fn dedup_high_context_hint_only_within_the_same_native_response() {
     let failed = ToolExecResult { is_error: true, ..ok.clone() };
     turn.dedup_high_context_hint(&first, &failed, &mut error).await;
     assert_eq!(error, block());
-    let mut a = block(); let mut b = block();
-    tokio::join!(turn.dedup_high_context_hint(&first, &ok, &mut a),
-                 turn.dedup_high_context_hint(&first, &ok, &mut b));
-    assert!((a == block() && b[0]["text"] == "{\"logs\":[\"keep\"]}\nimage placeholder") ||
-            (b == block() && a[0]["text"] == "{\"logs\":[\"keep\"]}\nimage placeholder"));
+    let mut a = block();
+    let mut b = block();
+    tokio::join!(turn.dedup_high_context_hint(&first, &ok, &mut a), turn.dedup_high_context_hint(&first, &ok, &mut b));
+    assert!(
+        (a == block() && b[0]["text"] == "{\"logs\":[\"keep\"]}\nimage placeholder")
+            || (b == block() && a[0]["text"] == "{\"logs\":[\"keep\"]}\nimage placeholder")
+    );
     assert_eq!(ok.output, raw);
-    let other = ToolExecResult::ok_readonly(json!({"_harness_hint":{"rule":"micro_hint_only","message":"keep"}}).to_string());
-    let mut c = vec![json!({"text":other.output})]; let unchanged = c.clone();
+    let other =
+        ToolExecResult::ok_readonly(json!({"_harness_hint":{"rule":"micro_hint_only","message":"keep"}}).to_string());
+    let mut c = vec![json!({"text":other.output})];
+    let unchanged = c.clone();
     turn.dedup_high_context_hint(&first, &other, &mut c).await;
     assert_eq!(c, unchanged);
     turn.observe(&json!({"native":"old","request":"m2","tokens":2})).await.unwrap();
     let next = turn.hint_batch().await.unwrap();
-    let mut stale = block(); let mut fresh = block();
+    let mut stale = block();
+    let mut fresh = block();
     turn.dedup_high_context_hint(&first, &ok, &mut stale).await;
     turn.dedup_high_context_hint(&next, &ok, &mut fresh).await;
-    assert_eq!(stale, block()); assert_eq!(fresh, block());
+    assert_eq!(stale, block());
+    assert_eq!(fresh, block());
 }
 
 fn append_ledger_fixture(turn: &WindowTurn, id: usize, task: &str, status: &str) {
@@ -87,9 +89,7 @@ fn append_ledger_fixture(turn: &WindowTurn, id: usize, task: &str, status: &str)
         evidence_seq: None,
         is_pinned: false,
     };
-    harness_runtime::rewind::execute_store_record_note(
-        &turn.store, &SessionId::new(&turn.session), &note,
-    ).unwrap();
+    harness_runtime::rewind::execute_store_record_note(&turn.store, &SessionId::new(&turn.session), &note).unwrap();
 }
 
 #[tokio::test]
@@ -142,8 +142,7 @@ fn ledger_latest_ranks_only_latest_state_and_keeps_the_existing_cap() {
     assert_eq!(entries[1]["task_id"], "old-blocked");
     assert_eq!(entries[2]["revision"], 30);
     assert_eq!(entries[24]["revision"], 8);
-    assert!(!entries.iter().any(|entry| matches!(entry["task_id"].as_str(),
-        Some("finished" | "replaced"))));
+    assert!(!entries.iter().any(|entry| matches!(entry["task_id"].as_str(), Some("finished" | "replaced"))));
     assert_eq!(turn.entries(Some("finished")).unwrap()[0]["status"], "done");
     assert_eq!(turn.entries(Some("replaced")).unwrap()[0]["status"], "superseded");
 }
@@ -193,9 +192,10 @@ fn anchor_entry(task: &str, path: &str, text: &str, rev: Option<&str>) -> Value 
 }
 
 fn wide_anchor_file(marker: &str) -> String {
-    (0..9).map(|i| {
-        if i == 3 { format!("{marker} {}", "字".repeat(145)) } else { "字".repeat(160) }
-    }).collect::<Vec<_>>().join("\n")
+    (0..9)
+        .map(|i| if i == 3 { format!("{marker} {}", "字".repeat(145)) } else { "字".repeat(160) })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[test]
@@ -207,12 +207,15 @@ fn anchor_byte_budget_keeps_other_small_ranges_and_reports_omissions() {
     std::fs::write(root.join("large-b.txt"), wide_anchor_file("SHARED_TEXT")).unwrap();
     std::fs::write(root.join("small.txt"), "MATCH_SMALL\nFRESH_BODY").unwrap();
     let anchor = |task, path| anchor_entry(task, path, "SHARED_TEXT", None);
-    let excerpt = snippets(root, &[
-        anchor("first", "large-a.txt"),
-        anchor("second", "large-a.txt"),
-        anchor("other_file", "large-b.txt"),
-        anchor_entry("unrelated", "small.txt", "MATCH_SMALL", None),
-    ]);
+    let excerpt = snippets(
+        root,
+        &[
+            anchor("first", "large-a.txt"),
+            anchor("second", "large-a.txt"),
+            anchor("other_file", "large-b.txt"),
+            anchor_entry("unrelated", "small.txt", "MATCH_SMALL", None),
+        ],
+    );
     assert!(excerpt.len() <= anchors::ANCHOR_BYTES);
     assert_eq!(excerpt.matches("SHARED_TEXT").count(), 1, "{excerpt}");
     assert!(excerpt.contains(r#"tasks=["first","second"]"#));
@@ -221,10 +224,13 @@ fn anchor_byte_budget_keeps_other_small_ranges_and_reports_omissions() {
 
     std::fs::write(root.join("large-a.txt"), "SAME_SMALL").unwrap();
     std::fs::write(root.join("large-b.txt"), "SAME_SMALL").unwrap();
-    let separate = snippets(root, &[
-        anchor_entry("first", "large-a.txt", "SAME_SMALL", None),
-        anchor_entry("second", "large-b.txt", "SAME_SMALL", None),
-    ]);
+    let separate = snippets(
+        root,
+        &[
+            anchor_entry("first", "large-a.txt", "SAME_SMALL", None),
+            anchor_entry("second", "large-b.txt", "SAME_SMALL", None),
+        ],
+    );
     assert_eq!(separate.matches("SAME_SMALL").count(), 2, "{separate}");
 }
 
@@ -262,11 +268,14 @@ fn anchor_aliases_share_in_root_passages_without_exposing_link_targets() {
     std::fs::write(dir.path().join("source.txt"), "MARKER\nSHARED_BODY").unwrap();
     symlink("source.txt", dir.path().join("alias.txt")).unwrap();
     symlink(outside.path().join("private.txt"), dir.path().join("external.txt")).unwrap();
-    let excerpt = snippets(dir.path(), &[
-        anchor_entry("first", "alias.txt", "MARKER", None),
-        anchor_entry("second", "source.txt", "MARKER", None),
-        anchor_entry("outside", "external.txt", "MARKER", None),
-    ]);
+    let excerpt = snippets(
+        dir.path(),
+        &[
+            anchor_entry("first", "alias.txt", "MARKER", None),
+            anchor_entry("second", "source.txt", "MARKER", None),
+            anchor_entry("outside", "external.txt", "MARKER", None),
+        ],
+    );
     assert_eq!(excerpt.matches("SHARED_BODY").count(), 1);
     assert!(excerpt.contains(r#"tasks=["first","second"]"#), "{excerpt}");
     assert!(excerpt.contains(r#""external.txt" task="outside" Anchor moved"#));
@@ -276,8 +285,10 @@ fn anchor_aliases_share_in_root_passages_without_exposing_link_targets() {
 
 #[tokio::test]
 async fn handoff_packet_projects_shared_anchors_once_and_keeps_ledger_originals() {
-    use harness_runtime::{FakeBackend, FakeStepScript, FakeToolRunner, SessionActorConfig,
-        SessionActorHandle, TierRouterConfig, TurnRequest};
+    use harness_runtime::{
+        FakeBackend, FakeStepScript, FakeToolRunner, SessionActorConfig, SessionActorHandle, TierRouterConfig,
+        TurnRequest,
+    };
     use harness_types::{ProviderId, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget};
     use tokio::sync::Notify;
 
@@ -288,10 +299,20 @@ async fn handoff_packet_projects_shared_anchors_once_and_keeps_ledger_originals(
     std::fs::write(dir.path().join("stale.txt"), "MATCH_STALE\nDO_NOT_CARRY").unwrap();
 
     let sid = SessionId::new(&turn.session);
-    let router = TierRouterConfig { session_id: sid.clone(), baseline_tier: Tier::Low,
-        tier_bindings: vec![TierBindingInfo { tier: Tier::Low, primary: TierBindingTarget {
-            provider_id: ProviderId::new("fixture"), model_id: "fixture".into(),
-            default_thinking: ThinkingLevel::Off }, fallback: None }], enabled_pool: vec![] };
+    let router = TierRouterConfig {
+        session_id: sid.clone(),
+        baseline_tier: Tier::Low,
+        tier_bindings: vec![TierBindingInfo {
+            tier: Tier::Low,
+            primary: TierBindingTarget {
+                provider_id: ProviderId::new("fixture"),
+                model_id: "fixture".into(),
+                default_thinking: ThinkingLevel::Off,
+            },
+            fallback: None,
+        }],
+        enabled_pool: vec![],
+    };
     let config = SessionActorConfig::new(sid, HarnessFeatures::default(), router)
         .with_store(Arc::new(turn.store.clone()))
         .with_context_config(ContextAssemblyConfig::default());
@@ -322,8 +343,13 @@ async fn handoff_packet_projects_shared_anchors_once_and_keeps_ledger_originals(
     let plan = turn.control(&reg, json!({"op":"prepare","native":"old"})).await.unwrap();
     assert_eq!(plan["switch"], true);
     let text = plan["prompt"].as_str().unwrap();
-    let section = text.split_once("\n\nCurrent disk anchors:\n").unwrap().1
-        .split_once("\n\nRecent completed actions:\n").unwrap().0;
+    let section = text
+        .split_once("\n\nCurrent disk anchors:\n")
+        .unwrap()
+        .1
+        .split_once("\n\nRecent completed actions:\n")
+        .unwrap()
+        .0;
     assert_eq!(section.matches("MATCH_SHARED").count(), 1);
     assert!(section.contains(r#"tasks=["first","second"]"#), "{section}");
     assert!(section.contains("UNRELATED_CURRENT_BODY"));
@@ -344,22 +370,14 @@ async fn handoff_packet_projects_shared_anchors_once_and_keeps_ledger_originals(
 async fn soft_watermarks_and_hard_reminder_are_each_emitted_once() {
     let (_dir, turn) = fixture();
     let ok = ToolExecResult::ok_readonly("marker");
-    turn.observe(&json!({"native":"old","request":"m1","tokens":50}))
-        .await
-        .unwrap();
-    let first = turn
-        .finish_tool("run_code", json!({"code":"marker"}), &ok, false)
-        .await;
+    turn.observe(&json!({"native":"old","request":"m1","tokens":50})).await.unwrap();
+    let first = turn.finish_tool("run_code", json!({"code":"marker"}), &ok, false).await;
     assert_eq!(first.len(), 2);
     assert!(first[1].contains("50%"));
     assert!(first[0].starts_with("[#"));
-    turn.observe(&json!({"native":"old","request":"m1","tokens":50}))
-        .await
-        .unwrap();
+    turn.observe(&json!({"native":"old","request":"m1","tokens":50})).await.unwrap();
     assert_eq!(turn.state.lock().await.window.requests, 1);
-    turn.observe(&json!({"native":"old","request":"m2","tokens":75}))
-        .await
-        .unwrap();
+    turn.observe(&json!({"native":"old","request":"m2","tokens":75})).await.unwrap();
     let second = turn.finish_tool("run_code", json!({}), &ok, false).await;
     assert_eq!(second.len(), 2);
     assert!(second[1].contains("75%"));
@@ -376,17 +394,8 @@ async fn soft_watermarks_and_hard_reminder_are_each_emitted_once() {
     .unwrap();
     reopened.limit = 100;
     reopened.thresholds = ContextThresholds::default();
-    assert_eq!(
-        reopened
-            .finish_tool("context", json!({}), &ok, false)
-            .await
-            .len(),
-        0
-    );
-    reopened
-        .observe(&json!({"native":"fresh","request":"m3","tokens":90}))
-        .await
-        .unwrap();
+    assert_eq!(reopened.finish_tool("context", json!({}), &ok, false).await.len(), 0);
+    reopened.observe(&json!({"native":"fresh","request":"m3","tokens":90})).await.unwrap();
     let hard = reopened.finish_tool("context", json!({}), &ok, false).await;
     assert_eq!(hard.len(), 1);
     assert!(hard[0].contains("Context force: 90/100 input tokens"));
@@ -412,35 +421,26 @@ async fn history_evidence_and_freshness_use_durable_session_numbers() {
     assert!(entry("in_progress", "", vec![]).validate().is_err());
     assert!(entry("done", "", vec![]).validate().is_err());
     assert!(entry("in_progress", "verify", vec![]).validate().is_ok());
-    let mut window = Window {
-        native: "old".into(),
-        ..Window::default()
-    };
+    let mut window = Window { native: "old".into(), ..Window::default() };
     assert!(turn.voluntary(&window, true).unwrap().unwrap().contains("stale"));
-    let seq=turn.event(ACTION,json!({"name":"run_code","input":{"code":"some code"},"output":"exact original","is_error":false})).unwrap();
+    let seq = turn
+        .event(
+            ACTION,
+            json!({"name":"run_code","input":{"code":"some code"},"output":"exact original","is_error":false}),
+        )
+        .unwrap();
     assert!(turn.successful_evidence(seq).unwrap());
     assert!(!turn.successful_evidence(seq + 1).unwrap());
     let failed = turn.event(ACTION, json!({"is_error":true})).unwrap();
     assert!(!turn.successful_evidence(failed).unwrap());
     let value = turn.history(&json!({"action":"read","seq":seq})).unwrap();
     assert_eq!(value["records"][0]["original"]["output"], "exact original");
-    assert_eq!(
-        turn.history(&json!({"action":"search","query":"EXACT"}))
-            .unwrap()["records"][0]["seq"],
-        seq
-    );
-    turn.event("context.bridge_ledger", json!({"native":"old"}))
-        .unwrap();
+    assert_eq!(turn.history(&json!({"action":"search","query":"EXACT"})).unwrap()["records"][0]["seq"], seq);
+    turn.event("context.bridge_ledger", json!({"native":"old"})).unwrap();
     assert!(turn.fresh("old").unwrap());
     assert!(!turn.fresh("fresh").unwrap());
-    turn.event(SWITCH, json!({"new_native_session":"old"}))
-        .unwrap();
-    assert!(
-        turn.voluntary(&window, true)
-            .unwrap()
-            .unwrap()
-            .contains("cooldown")
-    );
+    turn.event(SWITCH, json!({"new_native_session":"old"})).unwrap();
+    assert!(turn.voluntary(&window, true).unwrap().unwrap().contains("cooldown"));
     window.requests = 30;
     assert_eq!(turn.voluntary(&window, true).unwrap(), None);
     turn.event(ACTION, json!({"mutated":true})).unwrap();
@@ -448,20 +448,31 @@ async fn history_evidence_and_freshness_use_durable_session_numbers() {
 }
 
 // Keep a real actor and store alive across prepare + commit, with no provider or timing races.
-async fn active_window_fixture() -> (
-    tempfile::TempDir, WindowTurn, SessionMcpRegistration, impl std::future::Future<Output = ()>,
-) {
-    use harness_runtime::{FakeBackend, FakeStepScript, FakeToolRunner, SessionActorConfig,
-        SessionActorHandle, TierRouterConfig, TurnRequest};
+async fn active_window_fixture(
+) -> (tempfile::TempDir, WindowTurn, SessionMcpRegistration, impl std::future::Future<Output = ()>) {
+    use harness_runtime::{
+        FakeBackend, FakeStepScript, FakeToolRunner, SessionActorConfig, SessionActorHandle, TierRouterConfig,
+        TurnRequest,
+    };
     use harness_types::{ProviderId, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget};
     use tokio::sync::Notify;
 
     let (dir, mut turn) = fixture();
     let sid = SessionId::new(&turn.session);
-    let router = TierRouterConfig { session_id: sid.clone(), baseline_tier: Tier::Low,
-        tier_bindings: vec![TierBindingInfo { tier: Tier::Low, primary: TierBindingTarget {
-            provider_id: ProviderId::new("fixture"), model_id: "fixture".into(),
-            default_thinking: ThinkingLevel::Off }, fallback: None }], enabled_pool: vec![] };
+    let router = TierRouterConfig {
+        session_id: sid.clone(),
+        baseline_tier: Tier::Low,
+        tier_bindings: vec![TierBindingInfo {
+            tier: Tier::Low,
+            primary: TierBindingTarget {
+                provider_id: ProviderId::new("fixture"),
+                model_id: "fixture".into(),
+                default_thinking: ThinkingLevel::Off,
+            },
+            fallback: None,
+        }],
+        enabled_pool: vec![],
+    };
     let config = SessionActorConfig::new(sid, HarnessFeatures::default(), router)
         .with_store(Arc::new(turn.store.clone()))
         .with_context_config(ContextAssemblyConfig::default());
@@ -495,14 +506,23 @@ async fn window_cost_switch_requires_a_fresh_open_task_and_honors_legacy_hot_sta
     assert!(hot.get("hourly").is_none());
     hot["hourly"] = json!(1);
     let _: HotWindowTurn = serde_json::from_value(hot).unwrap();
-    let entry = json!({"task_id":"task", "title":"Work", "status":"in_progress", "text":"Ready", "next_step":"Verify changes"});
+    let entry =
+        json!({"task_id":"task", "title":"Work", "status":"in_progress", "text":"Ready", "next_step":"Verify changes"});
     turn.execute_tool(&reg, "ledger_append", entry).await.unwrap();
     let plan = turn.prepare(&reg, &prepare).await.unwrap();
     assert_eq!(plan["switch"], true);
     assert_eq!(plan["include_images"], false);
     assert!(plan["prompt"].as_str().unwrap().ends_with(HANDOFF_NEXT));
-    let event:String=turn.store.read_with(|c|Ok(c.query_row("SELECT payload_json FROM event WHERE type='context.economic_handoff'",[],|r|r.get(0))?)).unwrap();
-    assert_eq!(serde_json::from_str::<Value>(&event).unwrap(),json!({"reason":"cheaper_to_rebuild","window_tokens":100000,"prompt_tokens":harness_context::estimate_tokens(plan["prompt"].as_str().unwrap())}));
+    let event: String = turn
+        .store
+        .read_with(|c| {
+            Ok(c.query_row("SELECT payload_json FROM event WHERE type='context.economic_handoff'", [], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&event).unwrap(),
+        json!({"reason":"cheaper_to_rebuild","window_tokens":100000,"prompt_tokens":harness_context::estimate_tokens(plan["prompt"].as_str().unwrap())})
+    );
     assert!(!turn.state.lock().await.pending.as_ref().unwrap().forced);
     finish.await;
 }
@@ -551,7 +571,8 @@ async fn failed_ledger_vetoes_only_this_batch_but_not_the_hard_limit() {
     let boundary = |native| json!({"op":"prepare","native":native});
     let commit = |native, plan: &Value| json!({"op":"commit","native":native,"token":plan["token"]});
     let good = || json!({"task_id":"t","title":"Work","status":"in_progress","text":"checkpoint","next_step":"verify"});
-    let bad = || json!({"task_id":"t","title":"Work","status":"in_progress","text":"字".repeat(601),"next_step":"retry"});
+    let bad =
+        || json!({"task_id":"t","title":"Work","status":"in_progress","text":"字".repeat(601),"next_step":"retry"});
     // A fresh durable checkpoint must not mask a failed update, in either tool ordering.
     turn.observe(&json!({"native":"old","request":"m0","tokens":50})).await.unwrap();
     assert_eq!(turn.execute_tool(&reg, "ledger_append", good()).await.unwrap()["recorded"], true);
@@ -591,12 +612,17 @@ async fn failed_ledger_vetoes_only_this_batch_but_not_the_hard_limit() {
     let forced = turn.control(&reg, boundary("next")).await.unwrap();
     assert_eq!(forced["switch"], true);
     assert_eq!(turn.control(&reg, commit("final", &forced)).await.unwrap()["committed"], true);
-    let reasons = turn.store.read_with(|db| {
-        let mut q = db.prepare("SELECT json_extract(payload_json,'$.reason') FROM event
-            WHERE stream_id=?1 AND type=?2 ORDER BY seq")?;
-        let rows = q.query_map((&turn.session, SWITCH), |row| row.get::<_, String>(0))?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
-    }).unwrap();
+    let reasons = turn
+        .store
+        .read_with(|db| {
+            let mut q = db.prepare(
+                "SELECT json_extract(payload_json,'$.reason') FROM event
+            WHERE stream_id=?1 AND type=?2 ORDER BY seq",
+            )?;
+            let rows = q.query_map((&turn.session, SWITCH), |row| row.get::<_, String>(0))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .unwrap();
     assert_eq!(reasons, ["requested", "force"]);
     finish.await;
 }
@@ -623,14 +649,29 @@ fn history_original_offsets_survive_unicode_lowercasing_and_round_trip_pages() {
     let (_dir, turn) = fixture();
     let prefix = "İK🪐".repeat(300);
     let body = format!("{prefix}{}NeEdLe.[5]{}", "字".repeat(70), "人🚀\n".repeat(1200));
-    let seq = turn.store.record_message(harness_store::RecordMessageRequest {
-        message_id: harness_types::MessageId::new("fixture-msg"), session_id: SessionId::new("s"),
-        event_id: harness_types::EventId::new("fixture-event"), run_id: None, role: "assistant".into(),
-        body_bytes: body.as_bytes().to_vec(), media_type: "text/plain".into(), skeletal_summary: "fixture".into(),
-        rationale_text: String::new(), is_pinned: false, complete: true, at_ms: 1,
-    }).unwrap().seq;
+    let seq = turn
+        .store
+        .record_message(harness_store::RecordMessageRequest {
+            message_id: harness_types::MessageId::new("fixture-msg"),
+            session_id: SessionId::new("s"),
+            event_id: harness_types::EventId::new("fixture-event"),
+            run_id: None,
+            role: "assistant".into(),
+            body_bytes: body.as_bytes().to_vec(),
+            media_type: "text/plain".into(),
+            skeletal_summary: "fixture".into(),
+            rationale_text: String::new(),
+            is_pinned: false,
+            complete: true,
+            at_ms: 1,
+        })
+        .unwrap()
+        .seq;
     let full = turn.history(&json!({"action":"read","seq":seq})).unwrap();
-    assert_eq!(full, json!({"records":[{"seq":seq,"kind":"message.finalized","original":body}],"search_truncated":false}));
+    assert_eq!(
+        full,
+        json!({"records":[{"seq":seq,"kind":"message.finalized","original":body}],"search_truncated":false})
+    );
     let search = turn.history(&json!({"action":"search","query":"needle.[5]"})).unwrap();
     let hit = &search["records"][0];
     assert_eq!(hit["seq"], seq);
@@ -651,7 +692,9 @@ fn history_original_offsets_survive_unicode_lowercasing_and_round_trip_pages() {
         assert!(!text.is_empty() && text.len() <= 257);
         assembled.push_str(text);
         assert!(body.starts_with(&assembled));
-        if record["next_offset_bytes"].is_null() { break; }
+        if record["next_offset_bytes"].is_null() {
+            break;
+        }
         assert_eq!(record["next_offset_bytes"], assembled.len());
         args["offset_bytes"] = record["next_offset_bytes"].clone();
     }
@@ -671,7 +714,15 @@ async fn native_window_standalone_agy_child_persists_and_rebuilds_ledger() {
     let token = server.register_session("s", dir.path().into(), Arc::new(harness_runtime::fake::FakeToolRunner::new()));
     server.set_is_subagent("s", true);
     let base = server.pin_tools("s", &json!({"tools":[]})).unwrap();
-    let (catalog, window) = server.pin_agy_window("s", base, "r".into(), fixture.store.clone(), fixture.dispatcher.clone(), Some(100), false);
+    let (catalog, window) = server.pin_agy_window(
+        "s",
+        base,
+        "r".into(),
+        fixture.store.clone(),
+        fixture.dispatcher.clone(),
+        Some(100),
+        false,
+    );
     let window = window.unwrap();
     assert!(catalog.tools.iter().any(|t| t["name"] == "ledger_append" && t["inputSchema"].is_object()));
     server.set_bridge_window("s", Some(window.clone()));
@@ -679,10 +730,18 @@ async fn native_window_standalone_agy_child_persists_and_rebuilds_ledger() {
     let mut headers = HeaderMap::new();
     headers.insert("x-harness-mcp-token", token.parse().unwrap());
     headers.insert("x-harness-mcp-catalog", catalog.id.parse().unwrap());
-    let (status, Json(result)) = handle_mcp_tool(State(server.inner.clone()), headers,
-        Json(McpToolRequest { tool: "ledger_append".into(), call_id: None, arguments: json!({
-            "task_id":"agy", "title":"Investigate", "status":"in_progress", "text":"located", "next_step":"AGY_NEXT"
-        }) })).await;
+    let (status, Json(result)) = handle_mcp_tool(
+        State(server.inner.clone()),
+        headers,
+        Json(McpToolRequest {
+            tool: "ledger_append".into(),
+            call_id: None,
+            arguments: json!({
+                "task_id":"agy", "title":"Investigate", "status":"in_progress", "text":"located", "next_step":"AGY_NEXT"
+            }),
+        }),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(result["is_error"], false, "{result}");
     let prompt = window.child_resume_prompt("Continue", "Earlier").unwrap().unwrap();
@@ -714,8 +773,11 @@ async fn history_mcp_missing_seq_only_suggests_readable_ids_in_this_session() {
         let mut headers = HeaderMap::new();
         headers.insert("x-harness-mcp-token", token.parse().unwrap());
         headers.insert("x-harness-mcp-catalog", catalog.parse().unwrap());
-        handle_mcp_tool(State(server.inner.clone()), headers,
-            Json(McpToolRequest { tool: "history".into(), arguments, call_id: None }))
+        handle_mcp_tool(
+            State(server.inner.clone()),
+            headers,
+            Json(McpToolRequest { tool: "history".into(), arguments, call_id: None }),
+        )
     };
     let args = json!({"action":"read","seq":gap,"max_bytes":64});
     let (status, Json(denied)) = invoke("not-registered", "catalog", args.clone()).await;
@@ -764,7 +826,9 @@ fn history_page_schema_and_errors_do_not_fall_back_to_unbounded_reads() {
         assert!(turn.history(&args).is_err(), "{args}");
     }
     // Strict-schema models send every declared field; the other action's fields are ignored.
-    let filled = turn.history(&json!({"action":"read","seq":seq,"query":"","before_seq":seq+1,"max_bytes":4096,"offset_bytes":0})).unwrap();
+    let filled = turn
+        .history(&json!({"action":"read","seq":seq,"query":"","before_seq":seq+1,"max_bytes":4096,"offset_bytes":0}))
+        .unwrap();
     assert_eq!(filled["records"][0]["seq"], seq);
     assert!(turn.history(&json!({"action":"search","query":"a b","seq":seq,"max_bytes":4,"offset_bytes":0})).is_ok());
     let empty = turn.history(&json!({"action":"search","query":"a.*c"})).unwrap();
@@ -790,7 +854,8 @@ async fn force_asks_for_ledger_once_then_obeys_the_hard_limit() {
 #[test]
 fn handoff_budget_protects_open_tasks_and_decisions() {
     let mut entries = (0..25).map(|i| json!({"status":"done","task_id":i,"text":"旧".repeat(600)})).collect::<Vec<_>>();
-    let active = json!({"task_id":"current","status":"in_progress","next_step":"verify","anchors":[{"path":"a","text":"b"}]});
+    let active =
+        json!({"task_id":"current","status":"in_progress","next_step":"verify","anchors":[{"path":"a","text":"b"}]});
     let decision = json!({"task_id":"chosen","status":"done","text":"Decision: keep local"});
     entries.extend([active.clone(), decision.clone()]);
     let ledger = budgeted_ledger(entries);
@@ -831,7 +896,15 @@ async fn review_fresh_request_precedes_prompt_to_refresh_ledger() {
 async fn review_failed_voluntary_attempt_does_not_disable_hard_limit() {
     let (_dir, turn) = fixture();
     let reg = review_registration();
-    let failed = |forced| Pending { token:"t".into(), epoch:"epoch-1".into(), old:"old".into(), forced, resume:false, tokens:100, first_sdk_request:None };
+    let failed = |forced| Pending {
+        token: "t".into(),
+        epoch: "epoch-1".into(),
+        old: "old".into(),
+        forced,
+        resume: false,
+        tokens: 100,
+        first_sdk_request: None,
+    };
     turn.observe(&json!({"native":"old","request":"m","tokens":101})).await.unwrap();
     turn.state.lock().await.pending = Some(failed(false));
     turn.control(&reg, json!({"op":"failed","message":"candidate startup failed"})).await.unwrap();
@@ -890,7 +963,8 @@ fn atomic_native_commit_is_visible_in_restart_replay() {
         serde_json::from_value::<NativeHandoffCommit>(json!({
             "backend_kind":"claude-bridge","run_id":"r","old_ref":"old","new_ref":"new",
             "token":"token","input_tokens":256_000,"forced":true,"system_prompt":"Pinned prefix\n\n原文",
-        })).unwrap(),
+        }))
+        .unwrap(),
     )
     .unwrap();
     let restored = reconstruct_session_context_from_events(&turn.store, &sid).unwrap();
@@ -930,7 +1004,11 @@ async fn resumed_child_switches_before_its_first_request_only_past_the_force_lin
     assert_eq!(turn.control(&reg, resume.clone()).await.unwrap_err(), "No session actor");
     turn.observe(&json!({"native":"old","request":"small","tokens":50})).await.unwrap();
     assert_eq!(turn.bridge_options("http://localhost/mcp/tool", Some("old")).await["resume_input_tokens"], 50);
-    assert!(turn.bridge_options("http://localhost/mcp/tool", Some("different")).await.get("resume_input_tokens").is_none());
+    assert!(turn
+        .bridge_options("http://localhost/mcp/tool", Some("different"))
+        .await
+        .get("resume_input_tokens")
+        .is_none());
     assert_eq!(turn.control(&reg, resume.clone()).await.unwrap(), json!({"switch":false}), "observed window wins");
     turn.observe(&json!({"native":"old","request":"large","tokens":400})).await.unwrap();
     assert_eq!(turn.control(&reg, resume).await.unwrap_err(), "No session actor");
@@ -957,8 +1035,12 @@ async fn stalled_child_gets_one_ledger_prompt_then_is_interrupted() {
 async fn child_ledger_only_advances_on_changes_and_stall_survives_a_native_change() {
     let (_dir, mut turn) = fixture();
     turn.rollover_budget = Some(12);
-    let entry = |status: &str, next_step: &str, text: &str| serde_json::from_value::<Entry>(
-        json!({"task_id":"task","title":"Test","status":status,"text":text,"next_step":next_step})).unwrap();
+    let entry = |status: &str, next_step: &str, text: &str| {
+        serde_json::from_value::<Entry>(
+            json!({"task_id":"task","title":"Test","status":status,"text":text,"next_step":next_step}),
+        )
+        .unwrap()
+    };
     assert!(turn.advances_ledger(&entry("in_progress", "read", "first")).unwrap(), "new task");
     record_auto_ledger(&turn, "bridge-ledger-a", "in_progress", "read");
     // 只换措辞不算进展 / Rewording alone is not progress.
@@ -976,10 +1058,16 @@ async fn economic_handoff_is_off_by_default_and_never_emits_its_event() {
     let (_dir, mut turn, reg, finish) = active_window_fixture().await;
     turn.limit = 256_000;
     turn.observe(&json!({"native":"old","request":"m","tokens":100_000})).await.unwrap();
-    let entry = json!({"task_id":"task", "title":"Work", "status":"in_progress", "text":"Ready", "next_step":"Verify changes"});
+    let entry =
+        json!({"task_id":"task", "title":"Work", "status":"in_progress", "text":"Ready", "next_step":"Verify changes"});
     turn.execute_tool(&reg, "ledger_append", entry).await.unwrap();
     assert_eq!(turn.prepare(&reg, &json!({"native":"old"})).await.unwrap()["switch"], false);
-    let n: i64 = turn.store.read_with(|c| Ok(c.query_row("SELECT COUNT(*) FROM event WHERE type='context.economic_handoff'", [], |r| r.get(0))?)).unwrap();
+    let n: i64 = turn
+        .store
+        .read_with(|c| {
+            Ok(c.query_row("SELECT COUNT(*) FROM event WHERE type='context.economic_handoff'", [], |r| r.get(0))?)
+        })
+        .unwrap();
     assert_eq!(n, 0);
     finish.await;
 }
@@ -998,22 +1086,41 @@ async fn standing_is_sticky_replaced_only_by_the_model_and_flags_dropped_items()
     let (_dir, turn, reg, finish) = active_window_fixture().await;
     let entry = |extra: Value| {
         let mut v = json!({"task_id":"task", "title":"Work", "status":"in_progress", "text":"Ready", "next_step":"Verify changes"});
-        if let Some(s) = extra.as_str() { v["standing"] = json!(s); }
+        if let Some(s) = extra.as_str() {
+            v["standing"] = json!(s);
+        }
         v
     };
-    let first = turn.execute_tool(&reg, "ledger_append", entry(json!("- run lint at every milestone\n- constraints are in CONSTRAINTS.md"))).await.unwrap();
+    let first = turn
+        .execute_tool(
+            &reg,
+            "ledger_append",
+            entry(json!("- run lint at every milestone\n- constraints are in CONSTRAINTS.md")),
+        )
+        .await
+        .unwrap();
     assert!(first.get("standing_removed").is_none());
     let second = turn.execute_tool(&reg, "ledger_append", entry(Value::Null)).await.unwrap();
     assert!(second.get("standing_removed").is_none());
     let latest = turn.entries(Some("task")).unwrap();
     assert_eq!(latest[0]["standing"], "- run lint at every milestone\n- constraints are in CONSTRAINTS.md");
-    let third = turn.execute_tool(&reg, "ledger_append", entry(json!("1. constraints are in CONSTRAINTS.md\n2. run tests before commit"))).await.unwrap();
+    let third = turn
+        .execute_tool(
+            &reg,
+            "ledger_append",
+            entry(json!("1. constraints are in CONSTRAINTS.md\n2. run tests before commit")),
+        )
+        .await
+        .unwrap();
     assert_eq!(third["standing_removed"], json!(["run lint at every milestone"]));
     assert!(third["standing_note"].as_str().unwrap().contains("rewrite standing"));
     let latest = turn.entries(Some("task")).unwrap();
     assert_eq!(latest[0]["standing"], "1. constraints are in CONSTRAINTS.md\n2. run tests before commit");
     turn.execute_tool(&reg, "ledger_append", entry(Value::Null)).await.unwrap();
-    assert_eq!(turn.entries(Some("task")).unwrap()[0]["standing"], "1. constraints are in CONSTRAINTS.md\n2. run tests before commit");
+    assert_eq!(
+        turn.entries(Some("task")).unwrap()[0]["standing"],
+        "1. constraints are in CONSTRAINTS.md\n2. run tests before commit"
+    );
     finish.await;
 }
 
@@ -1027,14 +1134,33 @@ async fn checkpoint_can_add_lines_and_omitted_notes_are_kept() {
         v
     };
     let latest = || turn.entries(Some("task")).unwrap()[0].clone();
-    turn.execute_tool(&reg, "ledger_append", entry(json!({"text":"A done", "work_style":"batch reads", "standing":"- run lint"}))).await.unwrap();
-    let added = turn.execute_tool(&reg, "ledger_append", entry(json!({"text":"A done\nB done", "standing":"- run tests", "add":true}))).await.unwrap();
+    turn.execute_tool(
+        &reg,
+        "ledger_append",
+        entry(json!({"text":"A done", "work_style":"batch reads", "standing":"- run lint"})),
+    )
+    .await
+    .unwrap();
+    let added = turn
+        .execute_tool(
+            &reg,
+            "ledger_append",
+            entry(json!({"text":"A done\nB done", "standing":"- run tests", "add":true})),
+        )
+        .await
+        .unwrap();
     assert!(added.get("standing_removed").is_none());
     assert_eq!(added["stored_bytes"]["text"], format!("13/{TEXT_MAX_BYTES}"));
     let now = latest();
-    assert_eq!((&now["text"], &now["work_style"], &now["standing"]), (&json!("A done\nB done"), &json!("batch reads"), &json!("- run lint\n- run tests")));
+    assert_eq!(
+        (&now["text"], &now["work_style"], &now["standing"]),
+        (&json!("A done\nB done"), &json!("batch reads"), &json!("- run lint\n- run tests"))
+    );
     assert!(now.get("add").is_none());
-    let err = turn.execute_tool(&reg, "ledger_append", entry(json!({"text":"x".repeat(TEXT_MAX_BYTES), "add":true}))).await.unwrap_err();
+    let err = turn
+        .execute_tool(&reg, "ledger_append", entry(json!({"text":"x".repeat(TEXT_MAX_BYTES), "add":true})))
+        .await
+        .unwrap_err();
     assert!(err.contains("Nothing was saved") && err.contains("without add"), "{err}");
     turn.execute_tool(&reg, "ledger_append", entry(json!({"text":"Decision: use B", "add":true}))).await.unwrap();
     assert_eq!(latest()["text"], "Decision: use B");
@@ -1051,7 +1177,9 @@ async fn handoff_shows_standing_verbatim_before_next_step_and_omits_it_when_abse
         turn.limit = 256_000;
         turn.observe(&json!({"native":"old","request":"m","tokens":100_000})).await.unwrap();
         let mut entry = json!({"task_id":"task", "title":"Work", "status":"in_progress", "text":"Ready", "next_step":"Verify changes"});
-        if with { entry["standing"] = json!("ALWAYS run cargo clippy before each commit"); }
+        if with {
+            entry["standing"] = json!("ALWAYS run cargo clippy before each commit");
+        }
         turn.execute_tool(&reg, "ledger_append", entry).await.unwrap();
         let plan = turn.prepare(&reg, &json!({"native":"old"})).await.unwrap();
         let prompt = plan["prompt"].as_str().unwrap();
@@ -1085,15 +1213,27 @@ fn handoff_carries_latest_work_style_in_ledger_and_keeps_legacy_entries_valid() 
     let legacy: Entry = serde_json::from_value(value.clone()).unwrap();
     legacy.validate().unwrap();
     assert!(serde_json::to_value(legacy).unwrap().get("work_style").is_none());
-    for (id, style) in [("old", "Read each config separately"), ("new", "Inspect independent files together; apply dependent changes in order.")] {
+    for (id, style) in [
+        ("old", "Read each config separately"),
+        ("new", "Inspect independent files together; apply dependent changes in order."),
+    ] {
         value["work_style"] = json!(style);
         let entry: Entry = serde_json::from_value(value.clone()).unwrap();
         entry.validate().unwrap();
-        harness_runtime::rewind::execute_store_record_note(&turn.store, &sid, &LedgerNoteEntry {
-            id: format!("bridge-ledger-{id}"), kind: "progress".into(), task_key: Some("a".into()),
-            status: Some("active".into()), content: serde_json::to_string(&entry).unwrap(),
-            evidence_seq: None, is_pinned: false,
-        }).unwrap();
+        harness_runtime::rewind::execute_store_record_note(
+            &turn.store,
+            &sid,
+            &LedgerNoteEntry {
+                id: format!("bridge-ledger-{id}"),
+                kind: "progress".into(),
+                task_key: Some("a".into()),
+                status: Some("active".into()),
+                content: serde_json::to_string(&entry).unwrap(),
+                evidence_seq: None,
+                is_pinned: false,
+            },
+        )
+        .unwrap();
     }
     let entries = turn.entries(None).unwrap();
     assert_eq!(entries.len(), 1);
@@ -1113,8 +1253,13 @@ fn handoff_tower_keeps_each_repeated_body_once() {
     let note = "12:06 reviewed the props pass, type check is clean and the sign fit test passes";
     let tower = format!("[L3.1]\n- 📌 [PIN:message @#2] user #2: {brief}\n{detail}\n- [note:progress task=a] {note}\n- 📌 [MSG #2] {brief}\n{detail}\n[L3.3]\n[#2 USER 📌PIN] {brief}\n{detail}\n- 事务笔记 (<note:progress task=a>): {note}\nshort\nshort");
     let out = dedupe_tower(&tower);
-    for body in [brief, detail, note] { assert_eq!(out.matches(body).count(), 1, "{out}"); }
-    assert!(out.contains("[#2 USER 📌PIN] （正文见前文）") && out.contains("[L3.3]") && out.ends_with("short\nshort"), "{out}");
+    for body in [brief, detail, note] {
+        assert_eq!(out.matches(body).count(), 1, "{out}");
+    }
+    assert!(
+        out.contains("[#2 USER 📌PIN] （正文见前文）") && out.contains("[L3.3]") && out.ends_with("short\nshort"),
+        "{out}"
+    );
 }
 
 fn record_auto_ledger(turn: &WindowTurn, id: &str, status: &str, next_step: &str) {
@@ -1123,7 +1268,8 @@ fn record_auto_ledger(turn: &WindowTurn, id: &str, status: &str, next_step: &str
         kind: "progress".into(),
         task_key: Some("task".into()),
         status: Some(if status == "in_progress" { "active" } else { status }.into()),
-        content: json!({"task_id":"task","title":"Test", "status":status,"text":"Read sources","next_step":next_step}).to_string(),
+        content: json!({"task_id":"task","title":"Test", "status":status,"text":"Read sources","next_step":next_step})
+            .to_string(),
         evidence_seq: None,
         is_pinned: false,
     };
@@ -1159,15 +1305,19 @@ async fn automatic_handoff_requires_an_unambiguous_normal_end_and_latest_actiona
     turn.event("permission.requested", json!({"permission_id":"awaiting"})).unwrap();
     assert!(check(RunStatus::Succeeded, "可以在这里换窗").await.unwrap().is_none(), "unresolved approval");
     turn.event("permission.resolved", json!({"permission_id":"awaiting"})).unwrap();
-    turn.store.write_with(|tx, _| {
-        tx.execute("INSERT INTO meta(key,value_json) VALUES ('job_wake_paused:s','true')", [])?;
-        Ok(())
-    }).unwrap();
+    turn.store
+        .write_with(|tx, _| {
+            tx.execute("INSERT INTO meta(key,value_json) VALUES ('job_wake_paused:s','true')", [])?;
+            Ok(())
+        })
+        .unwrap();
     assert!(check(RunStatus::Succeeded, "可以在这里换窗").await.unwrap().is_none(), "provider wake pause");
-    turn.store.write_with(|tx, _| {
-        tx.execute("DELETE FROM meta WHERE key='job_wake_paused:s'", [])?;
-        Ok(())
-    }).unwrap();
+    turn.store
+        .write_with(|tx, _| {
+            tx.execute("DELETE FROM meta WHERE key='job_wake_paused:s'", [])?;
+            Ok(())
+        })
+        .unwrap();
     turn.observe(&json!({"native":"old","request":"small","tokens":10})).await.unwrap();
     assert!(check(RunStatus::Succeeded, "可以在这里换窗").await.unwrap().is_none(), "below hint");
     turn.observe(&json!({"native":"old","request":"large","tokens":75})).await.unwrap();
@@ -1184,8 +1334,16 @@ async fn completed_turn_auto_wake_still_observes_cooldown_at_the_force_line() {
         let (_dir, turn) = fixture();
         let turn = turn.with_route("test".into(), "model".into(), None);
         // The earlier switch must belong to another run: the wake has an independent same-run veto.
-        append_internal_event(&turn.dispatcher, &turn.session, SWITCH, Some("earlier"),
-            json!({"old_native_session":"previous","new_native_session":"old"}), None, 1).unwrap();
+        append_internal_event(
+            &turn.dispatcher,
+            &turn.session,
+            SWITCH,
+            Some("earlier"),
+            json!({"old_native_session":"previous","new_native_session":"old"}),
+            None,
+            1,
+        )
+        .unwrap();
         turn.event("input.enqueued", json!({"input_id":"inp"})).unwrap();
         for n in 1..=requests {
             turn.observe(&json!({"native":"old","request":n.to_string(),"tokens":90})).await.unwrap();
@@ -1214,10 +1372,12 @@ async fn automatic_handoff_allows_only_durable_bridge_background_jobs() {
         Ok(())
     }).unwrap();
     assert!(plan().await.unwrap().is_none());
-    turn.store.write_with(|tx, _| {
-        tx.execute("UPDATE job SET spec_json=?1 WHERE id='bg'", [json!({"bridge_background":true}).to_string()])?;
-        Ok(())
-    }).unwrap();
+    turn.store
+        .write_with(|tx, _| {
+            tx.execute("UPDATE job SET spec_json=?1 WHERE id='bg'", [json!({"bridge_background":true}).to_string()])?;
+            Ok(())
+        })
+        .unwrap();
     assert!(plan().await.unwrap().is_some());
 }
 
@@ -1244,20 +1404,45 @@ async fn automatic_handoff_is_cancelled_by_new_user_input_and_skips_model_reques
 #[test]
 fn automatic_handoff_close_distinguishes_waiting_from_leaving_the_switch_to_the_user() {
     for text in [
-        "要不要继续", "请确认", "你决定", "你选 A 还是 B", "等待用户输入", "下一步：待确认",
-        "可以在这里换窗吗？", "请确认能否换窗。可以在这里换窗。", "下一步：等待你的回复。",
-        "Should I continue", "Please confirm", "You decide.", "Please choose A or B", "I'm waiting for your reply.",
-        "You can switch windows here, if you'd like.", "Which option", "Could you review. You can switch windows here.",
-        "下一步：未定。", "下一步：", "Next step: unknown.", "Next step:",
-        "I updated the ledger but haven't decided what to do.", "Status unchanged.", "", "完成。",
-        "任务已完成。可以在这里换窗。", "All done. You can switch windows here.",
+        "要不要继续",
+        "请确认",
+        "你决定",
+        "你选 A 还是 B",
+        "等待用户输入",
+        "下一步：待确认",
+        "可以在这里换窗吗？",
+        "请确认能否换窗。可以在这里换窗。",
+        "下一步：等待你的回复。",
+        "Should I continue",
+        "Please confirm",
+        "You decide.",
+        "Please choose A or B",
+        "I'm waiting for your reply.",
+        "You can switch windows here, if you'd like.",
+        "Which option",
+        "Could you review. You can switch windows here.",
+        "下一步：未定。",
+        "下一步：",
+        "Next step: unknown.",
+        "Next step:",
+        "I updated the ledger but haven't decided what to do.",
+        "Status unchanged.",
+        "",
+        "完成。",
+        "任务已完成。可以在这里换窗。",
+        "All done. You can switch windows here.",
     ] {
         assert!(!allows_automatic_handoff(text), "{text}");
     }
     for text in [
-        "可以在这里换窗", "我已写入账本，可以在这里换窗。", "准备完成。现在可以换窗。", "请换窗。",
-        "已记录台账。下一步：运行测试。", "You can switch windows here.",
-        "I recorded the progress. You can switch to a new context window.", "The next step is running tests.",
+        "可以在这里换窗",
+        "我已写入账本，可以在这里换窗。",
+        "准备完成。现在可以换窗。",
+        "请换窗。",
+        "已记录台账。下一步：运行测试。",
+        "You can switch windows here.",
+        "I recorded the progress. You can switch to a new context window.",
+        "The next step is running tests.",
     ] {
         assert!(allows_automatic_handoff(text), "{text}");
     }
@@ -1308,8 +1493,11 @@ fn first_sdk_request_counts_framing_and_ignores_bad_measurements() {
     assert!(confirm_first_sdk_request(metrics.clone(), &images).is_none());
     assert!(public.as_object().unwrap().values().all(Value::is_u64));
     assert!(confirm_first_sdk_request(metrics.clone(), &json!({})).is_none());
-    assert!(confirm_first_sdk_request(metrics.clone(), &json!({"text_utf8_bytes":prompt.len(),"image_count":-1})).is_none());
-    assert!(confirm_first_sdk_request(metrics, &json!({"text_utf8_bytes":prompt.chars().count(),"image_count":0})).is_none());
+    assert!(
+        confirm_first_sdk_request(metrics.clone(), &json!({"text_utf8_bytes":prompt.len(),"image_count":-1})).is_none()
+    );
+    assert!(confirm_first_sdk_request(metrics, &json!({"text_utf8_bytes":prompt.chars().count(),"image_count":0}))
+        .is_none());
     let (_, ordinary) = prepare_prompt(["", "", "[]", "", "[]"], None, 0);
     assert_eq!(ordinary.unwrap().resume_history_bytes, 0);
 }
@@ -1336,8 +1524,11 @@ async fn stale_request_does_not_disable_the_later_after_turn_wake() {
     record_auto_ledger(&turn, "next", "in_progress", "Run tests");
     turn.event("run.finished", json!({"status":"succeeded","reason":"succeeded"})).unwrap();
     turn.control(&reg, json!({"op":"complete","normal":true})).await.unwrap();
-    assert!(turn.plan_auto_handoff("r", "inp", harness_types::events::RunStatus::Succeeded,
-        "可以在这里换窗").await.unwrap().is_some());
+    assert!(turn
+        .plan_auto_handoff("r", "inp", harness_types::events::RunStatus::Succeeded, "可以在这里换窗")
+        .await
+        .unwrap()
+        .is_some());
 }
 
 #[tokio::test]
@@ -1358,17 +1549,29 @@ async fn boundary_rejection_is_explained_once_and_does_not_switch_a_later_batch(
 
 #[tokio::test]
 async fn continue_after_turn_is_armed_only_when_the_turn_end_would_honor_it() {
-    use harness_runtime::{FakeBackend, FakeStepScript, FakeToolRunner, SessionActorConfig,
-        SessionActorHandle, TierRouterConfig, TurnRequest};
+    use harness_runtime::{
+        FakeBackend, FakeStepScript, FakeToolRunner, SessionActorConfig, SessionActorHandle, TierRouterConfig,
+        TurnRequest,
+    };
     use harness_types::{ProviderId, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget};
     use tokio::sync::Notify;
 
     let (_dir, mut turn) = fixture();
     let sid = SessionId::new(&turn.session);
-    let router = TierRouterConfig { session_id: sid.clone(), baseline_tier: Tier::Low,
-        tier_bindings: vec![TierBindingInfo { tier: Tier::Low, primary: TierBindingTarget {
-            provider_id: ProviderId::new("fixture"), model_id: "fixture".into(),
-            default_thinking: ThinkingLevel::Off }, fallback: None }], enabled_pool: vec![] };
+    let router = TierRouterConfig {
+        session_id: sid.clone(),
+        baseline_tier: Tier::Low,
+        tier_bindings: vec![TierBindingInfo {
+            tier: Tier::Low,
+            primary: TierBindingTarget {
+                provider_id: ProviderId::new("fixture"),
+                model_id: "fixture".into(),
+                default_thinking: ThinkingLevel::Off,
+            },
+            fallback: None,
+        }],
+        enabled_pool: vec![],
+    };
     let config = SessionActorConfig::new(sid, HarnessFeatures::default(), router)
         .with_store(Arc::new(turn.store.clone()))
         .with_context_config(ContextAssemblyConfig::default());
@@ -1382,8 +1585,10 @@ async fn continue_after_turn_is_armed_only_when_the_turn_end_would_honor_it() {
     turn.run = backend.recorded_requests()[0].run_id.to_string();
     let mut reg = review_registration();
     reg.actor = Some(actor.downgrade());
-    let ledger = |step: &str| json!({"task_id":"task","title":"Work","status":"in_progress",
-        "text":"A real checkpoint","next_step":step,"continue_after_turn":true});
+    let ledger = |step: &str| {
+        json!({"task_id":"task","title":"Work","status":"in_progress",
+        "text":"A real checkpoint","next_step":step,"continue_after_turn":true})
+    };
 
     // 27% of the window: the turn end would drop the wake, so it must not be promised.
     turn.observe(&json!({"native":"old","request":"m1","tokens":27})).await.unwrap();
@@ -1404,17 +1609,29 @@ async fn continue_after_turn_is_armed_only_when_the_turn_end_would_honor_it() {
 
 #[tokio::test]
 async fn failed_handoff_retries_only_once_after_a_changed_ledger_and_resets_on_commit() {
-    use harness_runtime::{FakeBackend, FakeStepScript, FakeToolRunner, SessionActorConfig,
-        SessionActorHandle, TierRouterConfig, TurnRequest};
+    use harness_runtime::{
+        FakeBackend, FakeStepScript, FakeToolRunner, SessionActorConfig, SessionActorHandle, TierRouterConfig,
+        TurnRequest,
+    };
     use harness_types::{ProviderId, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget};
     use tokio::sync::Notify;
 
     let (_dir, mut turn) = fixture();
     let sid = SessionId::new(&turn.session);
-    let router = TierRouterConfig { session_id: sid.clone(), baseline_tier: Tier::Low,
-        tier_bindings: vec![TierBindingInfo { tier: Tier::Low, primary: TierBindingTarget {
-            provider_id: ProviderId::new("fixture"), model_id: "fixture".into(),
-            default_thinking: ThinkingLevel::Off }, fallback: None }], enabled_pool: vec![] };
+    let router = TierRouterConfig {
+        session_id: sid.clone(),
+        baseline_tier: Tier::Low,
+        tier_bindings: vec![TierBindingInfo {
+            tier: Tier::Low,
+            primary: TierBindingTarget {
+                provider_id: ProviderId::new("fixture"),
+                model_id: "fixture".into(),
+                default_thinking: ThinkingLevel::Off,
+            },
+            fallback: None,
+        }],
+        enabled_pool: vec![],
+    };
     let config = SessionActorConfig::new(sid, HarnessFeatures::default(), router)
         .with_store(Arc::new(turn.store.clone()))
         .with_context_config(ContextAssemblyConfig::default());
@@ -1430,8 +1647,10 @@ async fn failed_handoff_retries_only_once_after_a_changed_ledger_and_resets_on_c
     reg.actor = Some(actor.downgrade());
 
     let request = || json!({"action":"new"});
-    let ledger = |next_step| json!({"task_id":"task","title":"Work","status":"in_progress",
-        "text":"A real checkpoint","next_step":next_step});
+    let ledger = |next_step| {
+        json!({"task_id":"task","title":"Work","status":"in_progress",
+        "text":"A real checkpoint","next_step":next_step})
+    };
     turn.observe(&json!({"native":"old","request":"m1","tokens":75})).await.unwrap();
     turn.execute_tool(&reg, "ledger_append", ledger("Run tests")).await.unwrap();
     for (step, rejected) in [("Run tests", "new progress"), ("Report test results", "no more voluntary retries")] {
@@ -1474,9 +1693,16 @@ async fn growth_unlocks_a_batched_window_before_the_request_fallback_and_survive
     assert_eq!(status["cooldown_remaining_requests"], 28);
     let error = turn.execute_tool(&reg, "context", json!({"action":"new"})).await.unwrap_err();
     assert!(error.contains("remaining growth: 1") && error.contains("28 more requests"), "{error}");
-    let rejected: String = turn.store.read_with(|c| Ok(c.query_row(
-        "SELECT payload_json FROM event WHERE stream_id='s' AND type='context.handoff_rejected'",
-        [], |row| row.get(0))?)).unwrap();
+    let rejected: String = turn
+        .store
+        .read_with(|c| {
+            Ok(c.query_row(
+                "SELECT payload_json FROM event WHERE stream_id='s' AND type='context.handoff_rejected'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
     let rejected: Value = serde_json::from_str(&rejected).unwrap();
     assert_eq!(rejected["remaining_tokens"], 1);
     assert_eq!(rejected["reason"], "cooldown");
@@ -1512,8 +1738,16 @@ async fn experimental_cost_advice_is_once_at_an_eligible_checkpoint_never_a_swit
     turn.limit = 256_000;
     turn.cooldown_tokens = 60_000;
     turn.cost_hint_tokens = 0;
-    let mut state = State { window: Window { native: "new".into(), tokens: 120_000, opening_tokens: Some(65_000),
-        requests: 2, ..Window::default() }, ..State::default() };
+    let mut state = State {
+        window: Window {
+            native: "new".into(),
+            tokens: 120_000,
+            opening_tokens: Some(65_000),
+            requests: 2,
+            ..Window::default()
+        },
+        ..State::default()
+    };
     assert!(turn.cost_advice(&mut state).is_none(), "disabled");
     turn.cost_hint_tokens = 100_000;
     turn.event(SWITCH, json!({"new_native_session":"new"})).unwrap();
@@ -1524,8 +1758,16 @@ async fn experimental_cost_advice_is_once_at_an_eligible_checkpoint_never_a_swit
     assert!(turn.cost_advice(&mut state).unwrap().contains("130000"));
     assert!(turn.cost_advice(&mut state).is_none(), "already advised");
     assert!(!state.requested && !state.model_requested);
-    let reopened = WindowTurn::new("catalog".into(), "s".into(), "later".into(),
-        "claude-bridge".into(), turn.store, turn.dispatcher, Some(256_000)).unwrap();
+    let reopened = WindowTurn::new(
+        "catalog".into(),
+        "s".into(),
+        "later".into(),
+        "claude-bridge".into(),
+        turn.store,
+        turn.dispatcher,
+        Some(256_000),
+    )
+    .unwrap();
     assert!(reopened.state.lock().await.window.cost_hint_sent);
 }
 
@@ -1596,16 +1838,34 @@ async fn a_declined_safety_or_automatic_switch_says_why() {
     let mut turn = turn.with_route("test".into(), "model".into(), None);
     let reg = review_registration();
     turn.observe(&json!({"native":"old","request":"m","tokens":75})).await.unwrap();
-    let pending = Pending { token: "t".into(), epoch: "e".into(), old: "old".into(), forced: false, resume: false,
-        tokens: 75, first_sdk_request: None };
+    let pending = Pending {
+        token: "t".into(),
+        epoch: "e".into(),
+        old: "old".into(),
+        forced: false,
+        resume: false,
+        tokens: 75,
+        first_sdk_request: None,
+    };
     turn.state.lock().await.pending = Some(pending);
     let safety = json!({"op":"prepare_safety","native":"old"});
     let plan = turn.control(&reg, safety.clone()).await.unwrap();
-    assert_eq!((&plan["switch"], plan["reason"].as_str().unwrap().contains("already")), (&json!(false), true), "{plan}");
+    assert_eq!(
+        (&plan["switch"], plan["reason"].as_str().unwrap().contains("already")),
+        (&json!(false), true),
+        "{plan}"
+    );
     turn.state.lock().await.pending = None;
 
-    turn.after_turn = Some(AutoHandoff { native: "old".into(), depth: 1, origin_run: "r".into(), input_seq: 0,
-        finished_seq: 0, provider_id: "test".into(), model_id: "model".into() });
+    turn.after_turn = Some(AutoHandoff {
+        native: "old".into(),
+        depth: 1,
+        origin_run: "r".into(),
+        input_seq: 0,
+        finished_seq: 0,
+        provider_id: "test".into(),
+        model_id: "model".into(),
+    });
     turn.event("input.enqueued", json!({"input_id":"later","role":"user"})).unwrap();
     let plan = turn.control(&reg, json!({"op":"prepare_auto"})).await.unwrap();
     assert_eq!(plan["switch"], false);
@@ -1620,15 +1880,24 @@ async fn a_declined_safety_or_automatic_switch_says_why() {
 async fn opt_in_progress_excerpt_is_bounded_deduplicated_and_never_replayed() {
     let (_dir, turn) = fixture();
     let status = "已通过".repeat(500);
-    let seq = turn.event(ACTION,json!({"name":"run_code","input":{"code":"ignored input"},"output":status,
-        "is_error":false,"mutated":false})).unwrap();
+    let seq = turn
+        .event(
+            ACTION,
+            json!({"name":"run_code","input":{"code":"ignored input"},"output":status,
+        "is_error":false,"mutated":false}),
+        )
+        .unwrap();
     let recent = turn.recent_actions(&turn.run, Some(seq)).unwrap();
     assert_eq!(recent.as_array().unwrap().len(), 1);
     assert_eq!(recent[0]["recorded_progress_excerpt"], true);
     assert!(turn.progress_snapshot("another-run", seq).unwrap().is_none());
     assert!(turn.progress_snapshot(&turn.run, u64::MAX).unwrap().is_none());
     for n in 1..=8 {
-        turn.event(ACTION,json!({"name":"read","input":{},"output":format!("read {n}"),"is_error":false,"mutated":false})).unwrap();
+        turn.event(
+            ACTION,
+            json!({"name":"read","input":{},"output":format!("read {n}"),"is_error":false,"mutated":false}),
+        )
+        .unwrap();
     }
     let ordinary = turn.recent_actions(&turn.run, None).unwrap();
     assert_eq!(ordinary.as_array().unwrap().len(), 8);
@@ -1636,11 +1905,12 @@ async fn opt_in_progress_excerpt_is_bounded_deduplicated_and_never_replayed() {
     let expanded = turn.recent_actions(&turn.run, Some(seq)).unwrap();
     assert_eq!(expanded.as_array().unwrap().len(), 9);
     assert_eq!(expanded[0]["seq"], seq);
-    assert_eq!(expanded[0]["result"].as_str().unwrap().chars().count(),640);
+    assert_eq!(expanded[0]["result"].as_str().unwrap().chars().count(), 640);
     assert!(!expanded.to_string().contains("ignored input"));
-    let failed = turn.event(ACTION,json!({"name":"read","output":"error","is_error":true,"mutated":false})).unwrap();
+    let failed = turn.event(ACTION, json!({"name":"read","output":"error","is_error":true,"mutated":false})).unwrap();
     assert!(turn.progress_snapshot(&turn.run, failed).unwrap().is_none());
-    let write = turn.event(ACTION,json!({"name":"run_code","output":"saved","is_error":false,"mutated":true})).unwrap();
+    let write =
+        turn.event(ACTION, json!({"name":"run_code","output":"saved","is_error":false,"mutated":true})).unwrap();
     assert!(turn.progress_snapshot(&turn.run, write).unwrap().is_none());
     assert!(turn.progress_snapshot(&turn.run, seq).unwrap().is_none());
     assert_eq!(turn.recent_actions(&turn.run, Some(seq)).unwrap().as_array().unwrap().len(), 8);
@@ -1679,8 +1949,10 @@ async fn mistake_trial_preserves_executor_words_and_checks_run_evidence() {
     let note = "遇到匹配语法错误时，先验证表达式再跑批处理。";
     let args = json!({"failure_seq":failure,"repair_seq":repair,"note":note});
     let reg = review_registration();
-    assert!(turn.execute_tool(&reg, MISTAKE_TOOL, args.clone()).await.is_err(),
-        "a caller cannot enable the trial by sending a raw MCP request");
+    assert!(
+        turn.execute_tool(&reg, MISTAKE_TOOL, args.clone()).await.is_err(),
+        "a caller cannot enable the trial by sending a raw MCP request"
+    );
     assert!(turn.record_mistake(json!({"failure_seq":repair,"repair_seq":failure,"note":note})).is_err());
     assert!(turn.record_mistake(json!({"failure_seq":failure,"repair_seq":repair+1,"note":note})).is_err());
     let delegated = turn.event(ACTION, json!({"name":"subagent","is_error":false})).unwrap();
@@ -1691,8 +1963,10 @@ async fn mistake_trial_preserves_executor_words_and_checks_run_evidence() {
     let mut child = review_registration();
     child.is_subagent = true;
     turn.mistake_trial = true;
-    assert!(turn.execute_tool(&child, MISTAKE_TOOL, args.clone()).await.is_err(),
-        "a forked child cannot use the parent tool even with its schema");
+    assert!(
+        turn.execute_tool(&child, MISTAKE_TOOL, args.clone()).await.is_err(),
+        "a forked child cannot use the parent tool even with its schema"
+    );
 
     assert!(turn.record_mistake(json!({"failure_seq":failure,"repair_seq":repair,"note":"错".repeat(101)})).is_err());
     assert_eq!(turn.record_mistake(args.clone()).unwrap()["recorded"], true);
@@ -1720,9 +1994,11 @@ fn mistake_trial_keeps_note_volume_bounded() {
     for n in 0..MISTAKE_MAX_NOTES + 1 {
         let fail = turn.event(ACTION, json!({"is_error":true})).unwrap();
         let fix = turn.event(ACTION, json!({"is_error":false})).unwrap();
-        let result = turn.record_mistake(json!({
-            "failure_seq": fail, "repair_seq": fix, "note": format!("Model's chosen wording {n}"),
-        })).unwrap();
+        let result = turn
+            .record_mistake(json!({
+                "failure_seq": fail, "repair_seq": fix, "note": format!("Model's chosen wording {n}"),
+            }))
+            .unwrap();
         assert_eq!(result["recorded"], n < MISTAKE_MAX_NOTES);
     }
     assert_eq!(turn.mistake_notes().unwrap().len(), MISTAKE_MAX_NOTES as usize);
@@ -1739,9 +2015,18 @@ async fn mistake_trial_enabled_tool_round_trips_through_real_native_handoff() {
     let failure = parse(turn.finish_tool("run_code", json!({"code":"bad test syntax"}), &bad, false).await);
     let repair = parse(turn.finish_tool("run_code", json!({"code":"fixed test syntax"}), &good, false).await);
     let note = "When the input uses an escaped literal, check the exact compiled pattern first.";
-    assert_eq!(turn.execute_tool(&reg, MISTAKE_TOOL, json!({
-        "failure_seq":failure,"repair_seq":repair,"note":note,
-    })).await.unwrap()["recorded"], true);
+    assert_eq!(
+        turn.execute_tool(
+            &reg,
+            MISTAKE_TOOL,
+            json!({
+                "failure_seq":failure,"repair_seq":repair,"note":note,
+            })
+        )
+        .await
+        .unwrap()["recorded"],
+        true
+    );
     assert_eq!(turn.execute_tool(&reg, "ledger_append", json!({
         "task_id":"probe","title":"Probe","status":"in_progress","text":"Checked first section","next_step":"Inspect next section",
     })).await.unwrap()["recorded"], true);
@@ -1749,7 +2034,10 @@ async fn mistake_trial_enabled_tool_round_trips_through_real_native_handoff() {
     let handoff = turn.control(&reg, json!({"op":"prepare","native":"old"})).await.unwrap();
     assert_eq!(handoff["switch"], true);
     assert_eq!(handoff["prompt"].as_str().unwrap().matches(note).count(), 1);
-    assert_eq!(turn.control(&reg, json!({"op":"commit","native":"next","token":handoff["token"]})).await.unwrap()["committed"], true);
+    assert_eq!(
+        turn.control(&reg, json!({"op":"commit","native":"next","token":handoff["token"]})).await.unwrap()["committed"],
+        true
+    );
     finish.await;
 }
 
@@ -1757,7 +2045,8 @@ async fn mistake_trial_enabled_tool_round_trips_through_real_native_handoff() {
 async fn automatic_window_mistake_note_persists_ledger_and_exposes_on_agy() {
     let (dir, _fixture) = fixture();
     let server = AgyMcpServer::new();
-    let _token = server.register_session("s", dir.path().into(), Arc::new(harness_runtime::fake::FakeToolRunner::new()));
+    let _token =
+        server.register_session("s", dir.path().into(), Arc::new(harness_runtime::fake::FakeToolRunner::new()));
     let base = server.pin_tools("s", &json!({"tools":[]})).unwrap();
     // Simulate a main-session automatic AGY window with global mistake notes enabled.
     let mut reg = review_registration();
@@ -1769,24 +2058,36 @@ async fn automatic_window_mistake_note_persists_ledger_and_exposes_on_agy() {
         auto_turn.store.clone(),
         auto_turn.dispatcher.clone(),
         Some(auto_turn.limit),
-    ).with_mistake_trial(true);
+    )
+    .with_mistake_trial(true);
     let bad = ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly("failed cmd") };
     let good = ToolExecResult::ok_readonly("verified ok");
     let parse = |value: Vec<String>| value[0].trim_start_matches("[#").trim_end_matches(']').parse::<u64>().unwrap();
     let failure = parse(auto_turn.finish_tool("run_code", json!({"code":"bad"}), &bad, false).await);
     let repair = parse(auto_turn.finish_tool("run_code", json!({"code":"good"}), &good, false).await);
     let note = "Always check exit code before parsing JSON stdout.";
-    let res = auto_turn.execute_tool(&auto_reg, MISTAKE_TOOL, json!({
-        "failure_seq": failure, "repair_seq": repair, "note": note,
-    })).await.unwrap();
+    let res = auto_turn
+        .execute_tool(
+            &auto_reg,
+            MISTAKE_TOOL,
+            json!({
+                "failure_seq": failure, "repair_seq": repair, "note": note,
+            }),
+        )
+        .await
+        .unwrap();
     assert_eq!(res["recorded"], true);
     // Verify the automatic window mirrored the mistake note into ledger_note (carried by Tower handoff).
-    let saved: Vec<(String, String)> = auto_turn.store.read_with(|db| {
-        let mut stmt = db.prepare("SELECT kind, content FROM ledger_note WHERE session_id=?1 AND id LIKE 'bridge-mistake-%'")?;
-        let rows = stmt.query_map([&auto_turn.session], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
-    }).unwrap();
+    let saved: Vec<(String, String)> = auto_turn
+        .store
+        .read_with(|db| {
+            let mut stmt =
+                db.prepare("SELECT kind, content FROM ledger_note WHERE session_id=?1 AND id LIKE 'bridge-mistake-%'")?;
+            let rows =
+                stmt.query_map([&auto_turn.session], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .unwrap();
     assert_eq!(saved, vec![("reasoning".to_owned(), format!("[mistake_note] {note}"))]);
     // Verify extend_automatic includes mistake_note when enabled and excludes when disabled.
     let mut tools_on = Vec::new();
@@ -1800,8 +2101,15 @@ async fn automatic_window_mistake_note_persists_ledger_and_exposes_on_agy() {
 }
 
 fn api_turn(claude: &WindowTurn) -> WindowTurn {
-    let mut turn = WindowTurn::automatic(String::new(), claude.session.clone(), claude.run.clone(),
-        claude.store.clone(), claude.dispatcher.clone(), Some(claude.limit)).with_in_turn(None, false);
+    let mut turn = WindowTurn::automatic(
+        String::new(),
+        claude.session.clone(),
+        claude.run.clone(),
+        claude.store.clone(),
+        claude.dispatcher.clone(),
+        Some(claude.limit),
+    )
+    .with_in_turn(None, false);
     turn.thresholds = ContextThresholds::default();
     turn
 }
@@ -1847,8 +2155,10 @@ async fn native_context_new_uses_the_claude_checks_and_the_next_window_needs_its
     assert_eq!(turn.boundary(&reg, &batch(10)).await, WindowVerdict::Switch);
     turn.switched(&reg, &[]).await;
     let status = turn.execute_tool(&reg, "context", json!({"action":"status"})).await.unwrap();
-    assert_eq!((status["ledger_fresh"].as_bool(), status["requests_in_window"].as_u64(), status["input_tokens"].as_u64()),
-        (Some(false), Some(0), Some(0)));
+    assert_eq!(
+        (status["ledger_fresh"].as_bool(), status["requests_in_window"].as_u64(), status["input_tokens"].as_u64()),
+        (Some(false), Some(0), Some(0))
+    );
     assert!(turn.execute_tool(&reg, "context", new).await.unwrap_err().contains("Ledger is stale"));
     // A rebuilt controller still knows that this is the second window.
     assert_eq!(api_turn(&claude).state.lock().await.window.native, turn.state.lock().await.window.native);
@@ -1865,7 +2175,8 @@ async fn native_and_claude_windows_give_the_same_reminders_once_per_level() {
         claude.observe(&json!({"native":"old","request":request,"tokens":tokens})).await.unwrap();
         native.event("context.usage", json!({"context_tokens":tokens})).unwrap();
         for repeat in [1, 0] {
-            let strip = |lines: Vec<String>| lines.into_iter().filter(|line| !line.starts_with("[#")).collect::<Vec<_>>();
+            let strip =
+                |lines: Vec<String>| lines.into_iter().filter(|line| !line.starts_with("[#")).collect::<Vec<_>>();
             let a = strip(claude.finish_tool("run_code", json!({}), &ok, false).await);
             let b = strip(native.finish_tool("run_code", json!({}), &ok, false).await);
             assert_eq!(a, b);

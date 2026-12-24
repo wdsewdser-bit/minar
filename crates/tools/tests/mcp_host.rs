@@ -4,35 +4,25 @@ use std::path::PathBuf;
 use harness_store::{Store, StoreConfig};
 use harness_tools::jobs::CancelToken;
 use harness_tools::mcp::{
-    qualify_mcp_tool_name, validate_mcp_config, McpConfig, McpConnectionState, McpHost,
-    McpServerConfig,
+    qualify_mcp_tool_name, validate_mcp_config, McpConfig, McpConnectionState, McpHost, McpServerConfig,
 };
 use harness_tools::windows_process::is_process_alive;
 use serde_json::json;
 
 fn fake_server_script() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("fake_mcp_server.mjs")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("fake_mcp_server.mjs")
 }
 
 fn make_server(tag: &str, srv_arg: &str, state_file: Option<&std::path::Path>) -> McpServerConfig {
     let mut env = BTreeMap::new();
     env.insert("FAKE_MCP_TAG".to_owned(), tag.to_owned());
     if let Some(p) = state_file {
-        env.insert(
-            "FAKE_MCP_STATE_FILE".to_owned(),
-            p.to_string_lossy().into_owned(),
-        );
+        env.insert("FAKE_MCP_STATE_FILE".to_owned(), p.to_string_lossy().into_owned());
     }
     McpServerConfig {
         enabled: true,
         command: "node".to_owned(),
-        args: vec![
-            fake_server_script().to_string_lossy().into_owned(),
-            srv_arg.to_owned(),
-        ],
+        args: vec![fake_server_script().to_string_lossy().into_owned(), srv_arg.to_owned()],
         env,
         cwd: None,
         timeout_secs: 30,
@@ -58,7 +48,10 @@ fn anode_default_example_matches_spec_and_validates() {
 
 #[tokio::test]
 async fn timed_out_mcp_call_sends_cancellation_without_retry() {
-    use harness_tools::{mcp::{McpConfig, McpHost, McpServerConfig}, CancelToken};
+    use harness_tools::{
+        mcp::{McpConfig, McpHost, McpServerConfig},
+        CancelToken,
+    };
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("timeout.mjs");
@@ -78,17 +71,30 @@ for await (const line of readline.createInterface({input: process.stdin})) {
 }
 "#).unwrap();
     let host = McpHost::new();
-    let cfg = McpServerConfig { enabled: true, command: "node".into(), args: vec![script.display().to_string(), record.display().to_string()], env: Default::default(), cwd: None, timeout_secs: 1, allowed_tools: vec![], blocked_tools: vec![] };
-    assert_eq!(host.apply_config_sync(McpConfig { servers: [("fixture".into(),cfg)].into() }).tools.len(), 1);
+    let cfg = McpServerConfig {
+        enabled: true,
+        command: "node".into(),
+        args: vec![script.display().to_string(), record.display().to_string()],
+        env: Default::default(),
+        cwd: None,
+        timeout_secs: 1,
+        allowed_tools: vec![],
+        blocked_tools: vec![],
+    };
+    assert_eq!(host.apply_config_sync(McpConfig { servers: [("fixture".into(), cfg)].into() }).tools.len(), 1);
     let err = host.call_tool("fixture", "demo", json!({}), None, CancelToken::new()).await.unwrap_err();
     assert!(err.contains("outcome unknown, not retried"), "{err}");
     let log = tokio::time::timeout(std::time::Duration::from_secs(4), async {
         loop {
             let log = std::fs::read_to_string(&record).unwrap_or_default();
-            if log.lines().count() >= 2 { break log; }
+            if log.lines().count() >= 2 {
+                break log;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     assert_eq!(log, "call\ncancelled\n");
     host.shutdown();
 }
@@ -111,11 +117,7 @@ async fn e2e_fake_node_mcp_list_call_reconnect_and_byte_stability() {
     let host = McpHost::new();
     let snap1 = host.apply_config_sync(McpConfig { servers });
 
-    let names1: Vec<String> = snap1
-        .tool_schema_values
-        .iter()
-        .map(|v| v["name"].as_str().unwrap().to_owned())
-        .collect();
+    let names1: Vec<String> = snap1.tool_schema_values.iter().map(|v| v["name"].as_str().unwrap().to_owned()).collect();
     assert!(names1.contains(&qualify_mcp_tool_name("a", "echo")));
     assert!(names1.contains(&qualify_mcp_tool_name("a-b", "ping")));
     // All "a" tools must precede all "a-b" tools.
@@ -131,18 +133,13 @@ async fn e2e_fake_node_mcp_list_call_reconnect_and_byte_stability() {
     assert!(is_process_alive(pid_ab_1));
 
     // Call echo + screenshot (image -> Store blob -> ToolImage).
-    let echo_out = host
-        .call_tool("a", "echo", json!({"text": "hello"}), Some(&store), CancelToken::new())
-        .await
-        .unwrap();
+    let echo_out =
+        host.call_tool("a", "echo", json!({"text": "hello"}), Some(&store), CancelToken::new()).await.unwrap();
     assert!(!echo_out.is_error);
     assert!(echo_out.output.contains("echo:t1:hello"));
     assert!(echo_out.output.contains("[structuredContent]"));
 
-    let shot_out = host
-        .call_tool("a", "screenshot", json!({}), Some(&store), CancelToken::new())
-        .await
-        .unwrap();
+    let shot_out = host.call_tool("a", "screenshot", json!({}), Some(&store), CancelToken::new()).await.unwrap();
     assert!(!shot_out.is_error);
     assert_eq!(shot_out.images.len(), 1);
     assert_eq!(shot_out.images[0].width, 1);
@@ -157,9 +154,7 @@ async fn e2e_fake_node_mcp_list_call_reconnect_and_byte_stability() {
     assert_eq!(snap1.catalog_fingerprint, snap2.catalog_fingerprint);
 
     // Force disconnect by crashing server "a", verify status shows Disconnected, then reconnect.
-    let crash_res = host
-        .call_tool("a", "crash", json!({}), Some(&store), CancelToken::new())
-        .await;
+    let crash_res = host.call_tool("a", "crash", json!({}), Some(&store), CancelToken::new()).await;
     assert!(crash_res.is_err(), "mid-call crash must fail without replay");
     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
     let st_after_crash = host.statuses();
@@ -167,10 +162,7 @@ async fn e2e_fake_node_mcp_list_call_reconnect_and_byte_stability() {
     assert_eq!(st_a.state, McpConnectionState::Disconnected);
 
     // Auto-reconnect on next call_tool when idle-disconnected.
-    let ping_after = host
-        .call_tool("a", "ping", json!({}), Some(&store), CancelToken::new())
-        .await
-        .unwrap();
+    let ping_after = host.call_tool("a", "ping", json!({}), Some(&store), CancelToken::new()).await.unwrap();
     assert!(ping_after.output.contains("pong:t1:a"));
 
     // Now add a new tool in state file and reconnect -> tool table MUST change.
@@ -178,17 +170,9 @@ async fn e2e_fake_node_mcp_list_call_reconnect_and_byte_stability() {
     let snap3 = host.reconnect_server_sync(Some("a")).unwrap();
     let bytes3 = serde_json::to_vec(&snap3.tool_schema_values).unwrap();
     assert_ne!(bytes1, bytes3, "tool table must change when server tool list changes");
-    assert!(snap3
-        .by_qualified_name
-        .contains_key(&qualify_mcp_tool_name("a", "extra_op")));
+    assert!(snap3.by_qualified_name.contains_key(&qualify_mcp_tool_name("a", "extra_op")));
 
-    let pid_a_now = host
-        .statuses()
-        .iter()
-        .find(|s| s.name == "a")
-        .unwrap()
-        .pid
-        .unwrap();
+    let pid_a_now = host.statuses().iter().find(|s| s.name == "a").unwrap().pid.unwrap();
 
     // Shutdown must terminate all child processes.
     host.shutdown();

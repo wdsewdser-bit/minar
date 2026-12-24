@@ -1,5 +1,5 @@
+use super::w11_review_tests::{command, Fixture};
 use super::*;
-use super::w11_review_tests::{Fixture, command};
 use harness_providers::{ClaudeBridge, ClaudeBridgeConfig};
 use harness_types::{TokenUsage, WireRequest};
 use std::collections::VecDeque;
@@ -60,11 +60,7 @@ impl RequestProvider for RecordingSubagentProvider {
         let is_subagent = request.run_id.as_str().contains("subagent");
         let cache_read = if !is_subagent {
             let mut prev = self.last_main_prefix.lock().unwrap();
-            let cur = (
-                request.model_id.clone(),
-                request.system_layers.clone(),
-                request.tools_schema.clone(),
-            );
+            let cur = (request.model_id.clone(), request.system_layers.clone(), request.tools_schema.clone());
             let hit = prev.as_ref().is_some_and(|p| *p == cur);
             if prev.is_none() || !hit {
                 *prev = Some(cur);
@@ -121,19 +117,23 @@ impl RequestProvider for RecordingSubagentProvider {
                     struct CancelFlagGuard(CancellationToken, Arc<AtomicBool>);
                     impl Drop for CancelFlagGuard {
                         fn drop(&mut self) {
-
                             if self.0.is_cancelled() {
                                 self.1.store(true, Ordering::SeqCst);
                             }
                         }
                     }
                     let guard = CancelFlagGuard(cancel.clone(), flag.clone());
-                    if let Some(started) = started { started.store(true, Ordering::SeqCst); }
+                    if let Some(started) = started {
+                        started.store(true, Ordering::SeqCst);
+                    }
                     let s = futures_util::stream::unfold(Some((cancel, flag, guard)), |state| async move {
                         let (c, f, _g) = state?;
                         c.cancelled().await;
                         f.store(true, Ordering::SeqCst);
-                        None::<(std::result::Result<ModelEvent, ProviderError>, Option<(CancellationToken, Arc<AtomicBool>, CancelFlagGuard)>)>
+                        None::<(
+                            std::result::Result<ModelEvent, ProviderError>,
+                            Option<(CancellationToken, Arc<AtomicBool>, CancelFlagGuard)>,
+                        )>
                     });
                     Ok(Box::pin(s) as harness_providers::ModelStream)
                 }
@@ -153,10 +153,7 @@ impl RequestProvider for RecordingSubagentProvider {
                             quota_bucket_id: None,
                         },
                     });
-                    events.push(ModelEvent::Finished {
-                        finish_reason: "stop".into(),
-                        native_finish_reason: None,
-                    });
+                    events.push(ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None });
                     let s = futures_util::stream::iter(events.into_iter().map(Ok));
                     Ok(Box::pin(s) as harness_providers::ModelStream)
                 }
@@ -233,15 +230,8 @@ async fn setup_tiered_fixture_on(f: Fixture, policy_id: &str) -> (Fixture, Arc<R
 
 fn tool_call_events(id: &str, name: &str, input: Value) -> Vec<ModelEvent> {
     vec![
-        ModelEvent::ToolCall {
-            call_id: CallId::new(id),
-            name: name.into(),
-            input,
-        },
-        ModelEvent::Finished {
-            finish_reason: "tool_calls".into(),
-            native_finish_reason: None,
-        },
+        ModelEvent::ToolCall { call_id: CallId::new(id), name: name.into(), input },
+        ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None },
     ]
 }
 
@@ -249,9 +239,13 @@ fn tool_call_events(id: &str, name: &str, input: Value) -> Vec<ModelEvent> {
 async fn anti_slump_subagent_success_preserves_main_cache_read_and_uses_med_model() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let ws = f._dir.path().join("data/workspaces/isolated");
-    std::fs::write(ws.join("target.txt"), "anchor line 1
+    std::fs::write(
+        ws.join("target.txt"),
+        "anchor line 1
 anchor line 2
-").unwrap();
+",
+    )
+    .unwrap();
 
     // Seed file_workset for this session so workset anchors appear in TaskBrief.
     f.service.store.write_with({
@@ -266,8 +260,16 @@ anchor line 2
     }).unwrap();
 
     // Turn 1: two consecutive bash failures on low tier -> triggers med subagent -> main continues on low.
-    provider.push_low(tool_call_events("b1", "bash", json!({"cmd": "node -e \"console.error('FIRST_FAIL'); process.exit(7)\""})));
-    provider.push_low(tool_call_events("b2", "bash", json!({"cmd": "node -e \"console.error('SECOND_FAIL'); process.exit(9)\""})));
+    provider.push_low(tool_call_events(
+        "b1",
+        "bash",
+        json!({"cmd": "node -e \"console.error('FIRST_FAIL'); process.exit(7)\""}),
+    ));
+    provider.push_low(tool_call_events(
+        "b2",
+        "bash",
+        json!({"cmd": "node -e \"console.error('SECOND_FAIL'); process.exit(9)\""}),
+    ));
     provider.push_low(vec![ModelEvent::TextDelta { text: "main-recovered-turn1".into() }]);
 
     // Med subagent reads target.txt then returns advice.
@@ -322,7 +324,10 @@ anchor line 2
     let cache_reads = provider.main_cache_reads.lock().unwrap().clone();
     assert_eq!(cache_reads.len(), 5, "expected 3 steps in turn 1 + 2 steps in turn 2: {cache_reads:?}");
     assert_eq!(cache_reads[0].2, 0); // cold start step 0
-    assert!(cache_reads.iter().skip(1).all(|(_, m, cr)| m == "model-low" && *cr > 0), "all subsequent main steps/turns must keep cache_read > 0: {cache_reads:?}");
+    assert!(
+        cache_reads.iter().skip(1).all(|(_, m, cr)| m == "model-low" && *cr > 0),
+        "all subsequent main steps/turns must keep cache_read > 0: {cache_reads:?}"
+    );
     assert!(f.events(&sid, "provider.warning").iter().all(|w| w["code"] != "CACHE_DOWNGRADE"));
 
     // Subagent ran once using med tier (model-med) with full Harness-built TaskBrief.
@@ -369,7 +374,10 @@ anchor line 2
     assert!(note_text.contains("Harness 运行时"), "must attribute to Harness runtime: {note_text}");
     assert!(note_text.contains("SUBAGENT_DIAGNOSIS: fix exit code"));
     for forbidden in ["思考", "reasoning", "推理", "ANTI-SLUMP SUBAGENT"] {
-        assert!(!note_text.to_lowercase().contains(&forbidden.to_lowercase()), "forbidden wording {forbidden} in {note_text}");
+        assert!(
+            !note_text.to_lowercase().contains(&forbidden.to_lowercase()),
+            "forbidden wording {forbidden} in {note_text}"
+        );
     }
     // Earlier cached prefix messages remain untouched.
     let prefix_len = main_reqs[1].messages.len();
@@ -391,16 +399,26 @@ anchor line 2
     assert!(completed[0]["duration_ms"].as_u64().is_some());
     assert!(completed[0]["summary"].as_str().unwrap_or("").contains("SUBAGENT_DIAGNOSIS: fix exit code"));
     assert!(completed[0]["usage"]["input_tokens"].as_u64().is_some());
-    f.service.store.read_with(|c| {
-        let (count,model,input)=c.query_row("SELECT count(*),model_id,sum(input_uncached) FROM usage WHERE purpose='subagent'",[],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,u64>(2)?)))?;
-        assert_eq!(count,1); assert_eq!(model,"model-med");
-        assert_eq!(input,completed[0]["usage"]["input_tokens"].as_u64().unwrap());
-        Ok(())
-    }).unwrap();
+    f.service
+        .store
+        .read_with(|c| {
+            let (count, model, input) = c.query_row(
+                "SELECT count(*),model_id,sum(input_uncached) FROM usage WHERE purpose='subagent'",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, u64>(2)?)),
+            )?;
+            assert_eq!(count, 1);
+            assert_eq!(model, "model-med");
+            assert_eq!(input, completed[0]["usage"]["input_tokens"].as_u64().unwrap());
+            Ok(())
+        })
+        .unwrap();
     assert!(completed[0]["trigger_reason"].as_str().unwrap_or("").contains("BASH_NON_ZERO_EXIT"));
 
     let tool_states: Vec<_> = f.events(&sid, "tool.state").into_iter().filter(|e| e["name"] == "subagent").collect();
-    assert!(tool_states.iter().any(|e| e["state"] == "completed" && e["model"] == "model-med" && e["summary"].is_string()));
+    assert!(tool_states
+        .iter()
+        .any(|e| e["state"] == "completed" && e["model"] == "model-med" && e["summary"].is_string()));
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -416,7 +434,10 @@ async fn anti_slump_subagent_failure_persists_reason_and_main_continues() {
     f.service
         .turn_send(
             &f.admin,
-            command("t-fail", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "fix build"}]})),
+            command(
+                "t-fail",
+                json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "fix build"}]}),
+            ),
         )
         .await
         .unwrap();
@@ -431,7 +452,11 @@ async fn anti_slump_subagent_failure_persists_reason_and_main_continues() {
     assert!(failed[0]["error"].as_str().unwrap().contains("reasoning_extraction"));
     assert!(failed[0]["summary"].is_null());
 
-    let sub_states: Vec<_> = f.events(&sid, "tool.state").into_iter().filter(|e| e["name"] == "subagent" && e["state"] == "failed").collect();
+    let sub_states: Vec<_> = f
+        .events(&sid, "tool.state")
+        .into_iter()
+        .filter(|e| e["name"] == "subagent" && e["state"] == "failed")
+        .collect();
     assert_eq!(sub_states.len(), 1);
     assert!(sub_states[0]["error"].as_str().unwrap().contains("reasoning_extraction"));
     assert!(sub_states[0]["output"].as_str().unwrap().contains("子代理失败，主会话保持原模型继续"));
@@ -441,7 +466,13 @@ async fn anti_slump_subagent_failure_persists_reason_and_main_continues() {
 async fn anti_slump_subagent_timeout_persists_reason_and_main_continues() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     f.service
-        .turn_send(&f.admin, command("seed-t", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "warm"}]})))
+        .turn_send(
+            &f.admin,
+            command(
+                "seed-t",
+                json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "warm"}]}),
+            ),
+        )
         .await
         .unwrap();
     f.finalized(&sid).await;
@@ -470,9 +501,18 @@ async fn anti_slump_subagent_timeout_persists_reason_and_main_continues() {
         runner
     };
     provider.push_med_hang(Arc::new(AtomicBool::new(false)));
-    let r1 = runner_arc.execute(CallId::new("auto-to-1"), "bash".into(), json!({"cmd": "node -e \"process.exit(4)\""}), runner_cancel.clone()).await;
+    let r1 = runner_arc
+        .execute(
+            CallId::new("auto-to-1"),
+            "bash".into(),
+            json!({"cmd": "node -e \"process.exit(4)\""}),
+            runner_cancel.clone(),
+        )
+        .await;
     assert!(r1.is_error);
-    let r2 = runner_arc.execute(CallId::new("auto-to-2"), "bash".into(), json!({"cmd": "node -e \"process.exit(5)\""}), runner_cancel).await;
+    let r2 = runner_arc
+        .execute(CallId::new("auto-to-2"), "bash".into(), json!({"cmd": "node -e \"process.exit(5)\""}), runner_cancel)
+        .await;
     assert!(r2.is_error);
     assert!(!r2.output.contains("ANTI-SLUMP SUBAGENT"), "{}", r2.output);
     assert!(!r2.output.contains("deadline exceeded"), "{}", r2.output);
@@ -483,7 +523,11 @@ async fn anti_slump_subagent_timeout_persists_reason_and_main_continues() {
     let failed = f.events(&sid, "subagent.failed");
     assert_eq!(failed.len(), 1);
     assert!(failed[0]["error"].as_str().unwrap().contains("deadline exceeded"));
-    let sub_states: Vec<_> = f.events(&sid, "tool.state").into_iter().filter(|e| e["name"] == "subagent" && e["state"] == "failed").collect();
+    let sub_states: Vec<_> = f
+        .events(&sid, "tool.state")
+        .into_iter()
+        .filter(|e| e["name"] == "subagent" && e["state"] == "failed")
+        .collect();
     assert_eq!(sub_states.len(), 1);
     assert!(sub_states[0]["error"].as_str().unwrap().contains("deadline exceeded"));
 }
@@ -499,32 +543,46 @@ async fn subagent_timeout_evidence_uses_the_projected_classic_read() {
         "evidence-subagent", "subagent",
         json!({"background": false, "brief":"Inspect the fixture", "context":"fresh", "allow_write":false, "timeout_ms":2_000}),
     ));
-    provider.push_med(tool_call_events(
-        "evidence-read", "read", json!({"path":"timeout-evidence.txt"}),
-    ));
+    provider.push_med(tool_call_events("evidence-read", "read", json!({"path":"timeout-evidence.txt"})));
     let cancelled = Arc::new(AtomicBool::new(false));
     provider.push_med_hang(cancelled.clone());
     provider.push_low(vec![ModelEvent::TextDelta { text: "parent continued".into() }]);
-    f.service.turn_send(&f.admin, command("subagent-model-view", json!({
-        "session_id":sid, "skip_prefetch":true,
-        "content":[{"type":"text","text":"Inspect the fixture."}]
-    }))).await.unwrap();
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "subagent-model-view",
+                json!({
+                    "session_id":sid, "skip_prefetch":true,
+                    "content":[{"type":"text","text":"Inspect the fixture."}]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
     assert_eq!(f.finalized(&sid).await["text"], "parent continued");
     assert!(cancelled.load(Ordering::SeqCst), "timeout must cancel the second child request");
 
     let requests = provider.take_requests();
-    let sent = requests.iter().filter(|r| r.run_id.as_str().contains("subagent"))
-        .flat_map(|r| &r.messages).flat_map(|m| &m.blocks)
+    let sent = requests
+        .iter()
+        .filter(|r| r.run_id.as_str().contains("subagent"))
+        .flat_map(|r| &r.messages)
+        .flat_map(|m| &m.blocks)
         .find_map(|b| match b {
-            Block::ToolResult { call_id, content, is_error: false, .. }
-                if call_id.as_str() == "evidence-read" => Some(content.as_str()),
+            Block::ToolResult { call_id, content, is_error: false, .. } if call_id.as_str() == "evidence-read" => {
+                Some(content.as_str())
+            }
             _ => None,
-        }).expect("child provider must receive the read result before the timeout");
+        })
+        .expect("child provider must receive the read result before the timeout");
     let projected: Value = serde_json::from_str(sent).unwrap();
     assert!(projected.get("content").is_none());
     assert_eq!(projected["numbered_content"], format!("1: {marker}"));
 
-    let event = f.events(&sid, "tool.state").into_iter()
+    let event = f
+        .events(&sid, "tool.state")
+        .into_iter()
         .find(|e| e["call_id"] == "evidence-subagent" && e["state"] == "completed")
         .expect("the timed-out child must report partial findings");
     assert_eq!(event["timed_out"], true);
@@ -544,11 +602,23 @@ async fn explicit_subagent_timeout_cancel_tier_and_parent_permissions() {
     // 1. Timeout case
     let hung_cancelled = Arc::new(AtomicBool::new(false));
     provider.push_med_hang(hung_cancelled.clone());
-    provider.push_low(tool_call_events("to-1", "subagent", json!({"background": false, "brief": "check slow thing", "context": "fresh", "timeout_ms": 150})));
+    provider.push_low(tool_call_events(
+        "to-1",
+        "subagent",
+        json!({"background": false, "brief": "check slow thing", "context": "fresh", "timeout_ms": 150}),
+    ));
     // 2. Explicit tier=high + allow_write=true -> must trigger parent permission request on write!
-    provider.push_high(tool_call_events("child-w", "write", json!({"path": "sub.txt", "content": "from-high-subagent"})));
+    provider.push_high(tool_call_events(
+        "child-w",
+        "write",
+        json!({"path": "sub.txt", "content": "from-high-subagent"}),
+    ));
     provider.push_high(vec![ModelEvent::TextDelta { text: "wrote sub.txt".into() }]);
-    provider.push_low(tool_call_events("hi-1", "subagent", json!({"background": false, "brief": "write file", "context": "fresh", "tier": "high", "allow_write": true})));
+    provider.push_low(tool_call_events(
+        "hi-1",
+        "subagent",
+        json!({"background": false, "brief": "write file", "context": "fresh", "tier": "high", "allow_write": true}),
+    ));
     provider.push_low(vec![ModelEvent::TextDelta { text: "parent-done".into() }]);
 
     f.service
@@ -571,32 +641,45 @@ async fn explicit_subagent_timeout_cancel_tier_and_parent_permissions() {
     .await
     .unwrap();
     f.service
-        .permission_reply(
-            &f.admin,
-            command("perm-reject", json!({"permission_id": perm_id, "decision": "reject"})),
-        )
+        .permission_reply(&f.admin, command("perm-reject", json!({"permission_id": perm_id, "decision": "reject"})))
         .unwrap();
 
     let fin = f.finalized(&sid).await;
     assert_eq!(fin["text"], "parent-done");
     assert!(hung_cancelled.load(Ordering::SeqCst), "timed-out subagent must cancel child");
-    assert!(!f._dir.path().join("data/workspaces/isolated/sub.txt").exists(), "rejected parent permission must prevent child write");
+    assert!(
+        !f._dir.path().join("data/workspaces/isolated/sub.txt").exists(),
+        "rejected parent permission must prevent child write"
+    );
 
     let sub_states: Vec<_> = f.events(&sid, "tool.state").into_iter().filter(|e| e["name"] == "subagent").collect();
-    assert!(sub_states.iter().any(|e| e["call_id"] == "to-1" && e["state"] == "failed" && e["error"].as_str().unwrap().contains("deadline exceeded")));
-    assert!(sub_states.iter().any(|e| e["call_id"] == "hi-1" && e["state"] == "completed" && e["tier"] == "high" && e["model"] == "model-high"));
+    assert!(sub_states.iter().any(|e| e["call_id"] == "to-1"
+        && e["state"] == "failed"
+        && e["error"].as_str().unwrap().contains("deadline exceeded")));
+    assert!(sub_states.iter().any(|e| e["call_id"] == "hi-1"
+        && e["state"] == "completed"
+        && e["tier"] == "high"
+        && e["model"] == "model-high"));
 
     // 3. Parent turn cancellation cancels running subagent cleanly.
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let child_provider_started = Arc::new(AtomicBool::new(false));
     provider.med_scripts.lock().unwrap().push_back(ScriptAction::Hang {
-        cancelled: cancel_flag.clone(), started: Some(child_provider_started.clone()),
+        cancelled: cancel_flag.clone(),
+        started: Some(child_provider_started.clone()),
     });
-    provider.push_low(tool_call_events("can-1", "subagent", json!({"background": false, "brief": "long wait", "context": "fresh", "timeout_ms": 30000})));
+    provider.push_low(tool_call_events(
+        "can-1",
+        "subagent",
+        json!({"background": false, "brief": "long wait", "context": "fresh", "timeout_ms": 30000}),
+    ));
     f.service
         .turn_send(
             &f.admin,
-            command("t-cancel", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "cancel test"}]})),
+            command(
+                "t-cancel",
+                json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "cancel test"}]}),
+            ),
         )
         .await
         .unwrap();
@@ -611,7 +694,10 @@ async fn explicit_subagent_timeout_cancel_tier_and_parent_permissions() {
     .unwrap();
     let active_run = f.events(&sid, "run.started").last().unwrap()["run_id"].as_str().unwrap().to_owned();
     f.service
-        .turn_interrupt(&f.admin, command("cancel-turn", json!({"session_id": sid, "run_id": active_run, "reason": "user_stop"})))
+        .turn_interrupt(
+            &f.admin,
+            command("cancel-turn", json!({"session_id": sid, "run_id": active_run, "reason": "user_stop"})),
+        )
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -629,19 +715,36 @@ async fn foreground_api_child_run_code_approval_lands_on_parent() {
     let (f, provider, sid) = setup_tiered_fixture("ask").await;
     let ws = f._dir.path().join("data/workspaces/isolated");
     let child_permission_requests = || -> i64 {
-        f.service.store.read_with(|db| Ok(db.query_row(
-            "SELECT count(*) FROM event WHERE type='permission.requested' AND stream_id<>?1",
-            [&sid], |r| r.get(0))?)).unwrap()
+        f.service
+            .store
+            .read_with(|db| {
+                Ok(db.query_row(
+                    "SELECT count(*) FROM event WHERE type='permission.requested' AND stream_id<>?1",
+                    [&sid],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap()
     };
 
     // 第一次：h.write 的审批必须出现在父会话上；回“始终允许”记在父会话。
     // First run: the h.write approval must appear on the parent session; "always" is recorded there.
     provider.push_high(tool_call_events("rc-1", "run_code", json!({"code": "await h.write('rc1.txt', 'one')"})));
     provider.push_high(vec![ModelEvent::TextDelta { text: "wrote rc1".into() }]);
-    provider.push_low(tool_call_events("sub-1", "subagent", json!({"background": false, "brief": "write rc1", "context": "fresh", "tier": "high", "allow_write": true})));
+    provider.push_low(tool_call_events(
+        "sub-1",
+        "subagent",
+        json!({"background": false, "brief": "write rc1", "context": "fresh", "tier": "high", "allow_write": true}),
+    ));
     provider.push_low(vec![ModelEvent::TextDelta { text: "parent-1".into() }]);
     f.service
-        .turn_send(&f.admin, command("t-rc-1", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "go"}]})))
+        .turn_send(
+            &f.admin,
+            command(
+                "t-rc-1",
+                json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "go"}]}),
+            ),
+        )
         .await
         .unwrap();
     let perm_id = tokio::time::timeout(Duration::from_secs(10), async {
@@ -649,7 +752,11 @@ async fn foreground_api_child_run_code_approval_lands_on_parent() {
             if let Some(ev) = f.events(&sid, "permission.requested").into_iter().next() {
                 break ev["permission_id"].as_str().unwrap().to_owned();
             }
-            assert_eq!(child_permission_requests(), 0, "a foreground API child's run_code approval must not land on the child stream");
+            assert_eq!(
+                child_permission_requests(),
+                0,
+                "a foreground API child's run_code approval must not land on the child stream"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -665,10 +772,20 @@ async fn foreground_api_child_run_code_approval_lands_on_parent() {
     // Second run: the parent's always rule covers a new foreground API child, with no new prompt.
     provider.push_high(tool_call_events("rc-2", "run_code", json!({"code": "await h.write('rc2.txt', 'two')"})));
     provider.push_high(vec![ModelEvent::TextDelta { text: "wrote rc2".into() }]);
-    provider.push_low(tool_call_events("sub-2", "subagent", json!({"background": false, "brief": "write rc2", "context": "fresh", "tier": "high", "allow_write": true})));
+    provider.push_low(tool_call_events(
+        "sub-2",
+        "subagent",
+        json!({"background": false, "brief": "write rc2", "context": "fresh", "tier": "high", "allow_write": true}),
+    ));
     provider.push_low(vec![ModelEvent::TextDelta { text: "parent-2".into() }]);
     f.service
-        .turn_send(&f.admin, command("t-rc-2", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "again"}]})))
+        .turn_send(
+            &f.admin,
+            command(
+                "t-rc-2",
+                json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "again"}]}),
+            ),
+        )
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -833,10 +950,9 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
         has_key: true,
         provider: None,
     });
-    for (tier_s, model, thinking) in [
-        ("low", "claude-low", ThinkingLevel::Off),
-        ("med", "claude-med", ThinkingLevel::Medium),
-    ] {
+    for (tier_s, model, thinking) in
+        [("low", "claude-low", ThinkingLevel::Off), ("med", "claude-med", ThinkingLevel::Medium)]
+    {
         f.service
             .tier_set(
                 &f.admin,
@@ -877,10 +993,16 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
 
     if team {
         let team_sid = sid.clone();
-        f.service.store.write_with(move |tx, _| {
-            tx.execute("UPDATE session SET settings_json=json_set(settings_json,'$.ultra',json('true')) WHERE id=?1", [team_sid])?;
-            Ok(())
-        }).unwrap();
+        f.service
+            .store
+            .write_with(move |tx, _| {
+                tx.execute(
+                    "UPDATE session SET settings_json=json_set(settings_json,'$.ultra',json('true')) WHERE id=?1",
+                    [team_sid],
+                )?;
+                Ok(())
+            })
+            .unwrap();
     }
     f.service
         .turn_send(
@@ -896,12 +1018,18 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
         assert!(!text.contains("CLUE_42"), "{text}");
         let report = tokio::time::timeout(Duration::from_secs(12), async {
             loop {
-                if let Some(e) = f.events(&sid, "message.finalized").into_iter().find(|e| {
-                    e["text"].as_str().is_some_and(|text| text.contains("PARENT_GOT:NOTIFIED:"))
-                }) { break e; }
+                if let Some(e) = f
+                    .events(&sid, "message.finalized")
+                    .into_iter()
+                    .find(|e| e["text"].as_str().is_some_and(|text| text.contains("PARENT_GOT:NOTIFIED:")))
+                {
+                    break e;
+                }
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let report = report["text"].as_str().unwrap();
         assert!(report.contains("CHILD_FOUND:") && report.contains("CLUE_42"));
         if team {
@@ -919,24 +1047,31 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     assert_eq!(started[0]["model"], "claude-med");
     if team {
         let child = started[0]["child_id"].as_str().unwrap();
-        f.service.store.read_with(|db| {
-            let run: String = db.query_row("SELECT team FROM team_cards WHERE child=?1", [child], |row| row.get(0))?;
-            let board = harness_store::team::read_root(db, &sid, &run)?;
-            let raw = board.to_string();
-            assert!(raw.contains("fixture interface") && raw.contains("direct_owner"), "{raw}");
-            assert!(!raw.contains("not bound"), "{raw}");
-            assert_eq!(board["cards"][0]["card_state"], "accepted");
-            assert_eq!(board["cards"][0]["questions"][0]["decision"], "Use the stable fixture");
-            Ok(())
-        }).unwrap();
+        f.service
+            .store
+            .read_with(|db| {
+                let run: String =
+                    db.query_row("SELECT team FROM team_cards WHERE child=?1", [child], |row| row.get(0))?;
+                let board = harness_store::team::read_root(db, &sid, &run)?;
+                let raw = board.to_string();
+                assert!(raw.contains("fixture interface") && raw.contains("direct_owner"), "{raw}");
+                assert!(!raw.contains("not bound"), "{raw}");
+                assert_eq!(board["cards"][0]["card_state"], "accepted");
+                assert_eq!(board["cards"][0]["questions"][0]["decision"], "Use the stable fixture");
+                Ok(())
+            })
+            .unwrap();
     }
     bridge.shutdown(Duration::from_secs(2)).await;
 }
 
-
 #[test]
 fn harness_note_block_stays_out_of_tool_output_and_preserves_anthropic_and_chat_prefixes() {
-    use harness_providers::{anthropic::{AnthropicConfig, AnthropicProvider}, chat_completions::{ChatCompletionsConfig, ChatCompletionsDialect, ChatCompletionsProvider}, RequestProvider};
+    use harness_providers::{
+        anthropic::{AnthropicConfig, AnthropicProvider},
+        chat_completions::{ChatCompletionsConfig, ChatCompletionsDialect, ChatCompletionsProvider},
+        RequestProvider,
+    };
     let sys = vec!["static-layer-1".to_owned(), "static-layer-2".to_owned()];
     let tools_schema = json!({"mode": "classic_tools", "tools": [{"name": "bash", "description": "run", "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]}}]});
     let mk_msg = |id: &str, seq: u64, role: Role, blocks: Vec<Block>| Message {
@@ -954,8 +1089,29 @@ fn harness_note_block_stays_out_of_tool_output_and_preserves_anthropic_and_chat_
     };
     let base_msgs = vec![
         mk_msg("u1", 1, Role::User, vec![Block::Text { text: "turn 1".into() }]),
-        mk_msg("a1", 2, Role::Assistant, vec![Block::ToolUse { call_id: CallId::new("c1"), name: "bash".into(), input: json!({"cmd": "exit 1"}), rationale: None }]),
-        mk_msg("t1", 3, Role::Tool, vec![Block::ToolResult { call_id: CallId::new("c1"), content: "exit 1".into(), is_error: true, images: Vec::new(), artifact_ref: None }]),
+        mk_msg(
+            "a1",
+            2,
+            Role::Assistant,
+            vec![Block::ToolUse {
+                call_id: CallId::new("c1"),
+                name: "bash".into(),
+                input: json!({"cmd": "exit 1"}),
+                rationale: None,
+            }],
+        ),
+        mk_msg(
+            "t1",
+            3,
+            Role::Tool,
+            vec![Block::ToolResult {
+                call_id: CallId::new("c1"),
+                content: "exit 1".into(),
+                is_error: true,
+                images: Vec::new(),
+                artifact_ref: None,
+            }],
+        ),
     ];
     let mut with_note_msgs = base_msgs.clone();
     with_note_msgs.push(mk_msg(
@@ -983,15 +1139,15 @@ fn harness_note_block_stays_out_of_tool_output_and_preserves_anthropic_and_chat_
         max_output_tokens: 1024,
     };
 
-    let anth = AnthropicProvider::new(AnthropicConfig {
-        api_key: Some("sk-test".into()),
-        ..Default::default()
-    });
+    let anth = AnthropicProvider::new(AnthropicConfig { api_key: Some("sk-test".into()), ..Default::default() });
     let w_base = anth.prepare(mk_req(base_msgs.clone())).unwrap();
     let w_note = anth.prepare(mk_req(with_note_msgs.clone())).unwrap();
     assert_eq!(w_base.payload["system"], w_note.payload["system"], "Anthropic system prefix must remain identical");
     assert_eq!(w_base.payload["tools"], w_note.payload["tools"], "Anthropic tools prefix must remain identical");
-    assert_eq!(harness_providers::anthropic::count_cache_breakpoints(&w_base.payload), harness_providers::anthropic::count_cache_breakpoints(&w_note.payload));
+    assert_eq!(
+        harness_providers::anthropic::count_cache_breakpoints(&w_base.payload),
+        harness_providers::anthropic::count_cache_breakpoints(&w_note.payload)
+    );
     let anth_last = w_note.payload["messages"].as_array().unwrap().last().unwrap();
     let anth_last_blocks = anth_last["content"].as_array().unwrap();
     assert_eq!(anth_last_blocks[0]["type"], "tool_result");
@@ -1051,7 +1207,6 @@ async fn anti_slump_brief_includes_files_named_by_failed_commands() {
     assert!(brief.contains("STEP_ONE_FAIL"), "the referenced file excerpt must reach the subagent: {brief}");
 }
 
-
 fn tiered_bindings(low: &str, med: &str) -> Vec<TierBindingInfo> {
     [
         (Tier::Low, low, ThinkingLevel::Off),
@@ -1076,7 +1231,13 @@ fn machine_model(f: &Fixture, tier: &str) -> String {
     let tier = tier.to_owned();
     f.service
         .store
-        .read_with(move |c| Ok(c.query_row("SELECT primary_model_id FROM tier_binding WHERE scope='machine' AND owner_id='default' AND tier=?1", [tier], |r| r.get(0))?))
+        .read_with(move |c| {
+            Ok(c.query_row(
+                "SELECT primary_model_id FROM tier_binding WHERE scope='machine' AND owner_id='default' AND tier=?1",
+                [tier],
+                |r| r.get(0),
+            )?)
+        })
         .unwrap()
 }
 
@@ -1117,7 +1278,9 @@ async fn subagent_follows_user_config_med_over_stale_db_binding() {
     runner.on_turn_context("config med regression".into(), Tier::Low);
     provider.push_med(vec![ModelEvent::TextDelta { text: "DIAG_USER_MED".into() }]);
     let cancel = CancellationToken::new();
-    runner.execute(CallId::new("cm-1"), "bash".into(), json!({"cmd": "node -e \"process.exit(4)\""}), cancel.clone()).await;
+    runner
+        .execute(CallId::new("cm-1"), "bash".into(), json!({"cmd": "node -e \"process.exit(4)\""}), cancel.clone())
+        .await;
     runner.execute(CallId::new("cm-2"), "bash".into(), json!({"cmd": "node -e \"process.exit(5)\""}), cancel).await;
     let started = f.events(&sid, "subagent.started");
     assert_eq!(started.len(), 1);
@@ -1139,7 +1302,12 @@ async fn startup_can_name_the_tiers_whose_provider_is_gone() {
     assert!(f.service.tiers_without_provider().unwrap().is_empty());
     f.service
         .store
-        .write_with(|tx, _| Ok(tx.execute("UPDATE tier_binding SET primary_provider_id='gone' WHERE scope='machine' AND tier='high'", [])?))
+        .write_with(|tx, _| {
+            Ok(tx.execute(
+                "UPDATE tier_binding SET primary_provider_id='gone' WHERE scope='machine' AND tier='high'",
+                [],
+            )?)
+        })
         .unwrap();
     assert_eq!(f.service.tiers_without_provider().unwrap(), [(Tier::High, "gone".to_owned())]);
 }
@@ -1174,8 +1342,8 @@ async fn subagent_fork_inherits_exact_system_and_tools_and_child_reports_with_im
     let ws = f._dir.path().join("data/workspaces/isolated");
     std::fs::create_dir_all(&ws).unwrap();
     let png: &[u8] = &[
-        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
-        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00,
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
     ];
     std::fs::write(ws.join("shot.png"), png).unwrap();
     std::fs::write(ws.join("notes.txt"), "x").unwrap();
@@ -1241,11 +1409,7 @@ async fn subagent_fork_inherits_exact_system_and_tools_and_child_reports_with_im
     assert_eq!(completed[0]["context"], "fork");
 
     // Child's report must NOT appear in parent's tool.state
-    let parent_reports: Vec<_> = f
-        .events(&sid, "tool.state")
-        .into_iter()
-        .filter(|e| e["name"] == "report")
-        .collect();
+    let parent_reports: Vec<_> = f.events(&sid, "tool.state").into_iter().filter(|e| e["name"] == "report").collect();
     assert!(parent_reports.is_empty(), "child report must not leak into parent tool.state: {parent_reports:?}");
 
     let child = started[0]["child_id"].as_str().unwrap().to_owned();
@@ -1283,7 +1447,11 @@ async fn subagent_idle_timeout_resets_on_activity_and_fires_on_silence() {
                 wire_hash: "paced".into(),
             })
         }
-        fn start(&self, _wire: WireRequest, _cancel: CancellationToken) -> harness_providers::BoxFuture<std::result::Result<harness_providers::ModelStream, ProviderError>> {
+        fn start(
+            &self,
+            _wire: WireRequest,
+            _cancel: CancellationToken,
+        ) -> harness_providers::BoxFuture<std::result::Result<harness_providers::ModelStream, ProviderError>> {
             Box::pin(async {
                 let s = stream::unfold(0u8, |step| async move {
                     tokio::time::sleep(Duration::from_millis(60)).await;
@@ -1310,16 +1478,25 @@ async fn subagent_idle_timeout_resets_on_activity_and_fires_on_silence() {
         provider: Some(Arc::new(PacedStreamProvider)),
     });
     f.service
-        .tier_set(&f.admin, command("paced-med", json!({
-            "scope": "machine",
-            "tier": "med",
-            "primary": { "provider_id": "paced", "model_id": "paced-m", "default_thinking": "low" }
-        })))
+        .tier_set(
+            &f.admin,
+            command(
+                "paced-med",
+                json!({
+                    "scope": "machine",
+                    "tier": "med",
+                    "primary": { "provider_id": "paced", "model_id": "paced-m", "default_thinking": "low" }
+                }),
+            ),
+        )
         .await
         .unwrap();
     let sid = f
         .service
-        .session_create(&f.admin, command("s-paced", json!({ "workspace_id": "isolated", "policy_id": "auto_approve" })))
+        .session_create(
+            &f.admin,
+            command("s-paced", json!({ "workspace_id": "isolated", "policy_id": "auto_approve" })),
+        )
         .unwrap()["session_id"]
         .as_str()
         .unwrap()
@@ -1347,27 +1524,45 @@ async fn subagent_idle_timeout_resets_on_activity_and_fires_on_silence() {
 fn rollover_step(number: u64) -> Vec<ModelEvent> {
     let mut events = tool_call_events(&format!("read-{number}"), "read", json!({"path":"rollover.txt"}));
     events.insert(0, ModelEvent::ContextSnapshot { input_tokens: 2_700 });
-    events.insert(0, ModelEvent::TextDelta {
-        text: format!("Progress {number}. <note kind=\"progress\">LEDGER_STEP_{number}</note>"),
-    });
+    events.insert(
+        0,
+        ModelEvent::TextDelta {
+            text: format!("Progress {number}. <note kind=\"progress\">LEDGER_STEP_{number}</note>"),
+        },
+    );
     events
 }
 
 fn override_child_window(f: &Fixture, model: &str) {
     f.service.registry.config_model_overrides.lock().unwrap().entry("tiered".into()).or_default().insert(
-        model.into(), harness_providers::ModelCapabilityOverride { context_window: Some(4_000), ..Default::default() },
+        model.into(),
+        harness_providers::ModelCapabilityOverride { context_window: Some(4_000), ..Default::default() },
     );
     assert_eq!(f.service.registry.model_context_window_override("tiered", model), Some(4_000));
 }
 
-async fn dispatch_rollover_test(f: &Fixture, provider: &RecordingSubagentProvider, sid: &str, mut args: Value) -> String {
+async fn dispatch_rollover_test(
+    f: &Fixture,
+    provider: &RecordingSubagentProvider,
+    sid: &str,
+    mut args: Value,
+) -> String {
     args["background"] = json!(false);
     provider.push_low(tool_call_events("delegation", "subagent", args));
     provider.push_low(vec![ModelEvent::TextDelta { text: "parent-done".into() }]);
-    f.service.turn_send(&f.admin, command("rollover-turn", json!({
-        "session_id": sid, "skip_prefetch": true,
-        "content": [{"type":"text", "text":"Delegate the window test"}]
-    }))).await.unwrap();
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "rollover-turn",
+                json!({
+                    "session_id": sid, "skip_prefetch": true,
+                    "content": [{"type":"text", "text":"Delegate the window test"}]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
     assert_eq!(f.finalized(sid).await["text"], "parent-done");
     let started = f.events(sid, "subagent.started");
     assert_eq!(started.len(), 1);
@@ -1383,12 +1578,25 @@ async fn writable_child_keeps_run_code_after_first_tool_step() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     provider.push_med(tool_call_events("child-rc", "run_code", json!({"code":"console.log(1)"})));
     provider.push_med(vec![ModelEvent::TextDelta { text: "child-done".into() }]);
-    let child = dispatch_rollover_test(&f, &provider, &sid,
-        json!({"brief":"Write a file", "context":"fresh", "allow_write":true})).await;
+    let child = dispatch_rollover_test(
+        &f,
+        &provider,
+        &sid,
+        json!({"brief":"Write a file", "context":"fresh", "allow_write":true}),
+    )
+    .await;
     let requests = provider.take_requests();
-    let names: Vec<Vec<String>> = requests.iter().filter(|r| r.session_id.as_str() == child)
-        .map(|r| r.tools_schema["tools"].as_array().unwrap().iter()
-            .map(|t| t["name"].as_str().unwrap_or_default().to_owned()).collect())
+    let names: Vec<Vec<String>> = requests
+        .iter()
+        .filter(|r| r.session_id.as_str() == child)
+        .map(|r| {
+            r.tools_schema["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap_or_default().to_owned())
+                .collect()
+        })
         .collect();
     assert!(names.len() >= 2, "{names:?}");
     for step in &names {
@@ -1399,12 +1607,21 @@ async fn writable_child_keeps_run_code_after_first_tool_step() {
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_window_readonly_child_has_its_own_ledger() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
-    provider.push_med(tool_call_events("child-note", "ledger_append", json!({
-        "task_id":"isolated", "title":"investigate", "status":"in_progress", "text":"examined", "next_step":"review"
-    })));
+    provider.push_med(tool_call_events(
+        "child-note",
+        "ledger_append",
+        json!({
+            "task_id":"isolated", "title":"investigate", "status":"in_progress", "text":"examined", "next_step":"review"
+        }),
+    ));
     provider.push_med(vec![ModelEvent::TextDelta { text: "child-done".into() }]);
-    let child = dispatch_rollover_test(&f, &provider, &sid,
-        json!({"brief":"Investigate", "context":"fresh", "allow_write":false})).await;
+    let child = dispatch_rollover_test(
+        &f,
+        &provider,
+        &sid,
+        json!({"brief":"Investigate", "context":"fresh", "allow_write":false}),
+    )
+    .await;
     let requests = provider.take_requests();
     let request = requests.iter().find(|r| r.session_id.as_str() == child).unwrap();
     let tools = request.tools_schema["tools"].as_array().unwrap();
@@ -1425,33 +1642,88 @@ async fn api_child_stalled_windows_interrupt_with_remaining_tasks_first_and_resu
         step[0] = ModelEvent::TextDelta { text: format!("Progress {i}. <note kind=\"progress\">SAME_NOTE</note>") };
         provider.push_med(step);
     }
-    let child = dispatch_rollover_test(&f, &provider, &sid,
-        json!({"brief":"PINNED_CHILD_TASK", "context":"fresh", "allow_write":false, "done_when":"ALL_CHECKS_GREEN"})).await;
+    let child = dispatch_rollover_test(
+        &f,
+        &provider,
+        &sid,
+        json!({"brief":"PINNED_CHILD_TASK", "context":"fresh", "allow_write":false, "done_when":"ALL_CHECKS_GREEN"}),
+    )
+    .await;
     let activations = f.events(&child, "context.activated");
-    assert_eq!(activations.iter().filter(|e| e["reason"] == "skeletal_handoff").count(), 2, "activations={activations:?}; child result={:?}", f.events(&sid, "subagent.completed"));
+    assert_eq!(
+        activations.iter().filter(|e| e["reason"] == "skeletal_handoff").count(),
+        2,
+        "activations={activations:?}; child result={:?}",
+        f.events(&sid, "subagent.completed")
+    );
     let states = f.events(&sid, "tool.state");
     let result = states.iter().find(|e| e["call_id"] == "delegation" && e["partial"] == true).unwrap();
     assert_eq!(result["child_id"], child);
     let text = result["output"].as_str().unwrap();
-    assert!(text.starts_with("[被程序中断，不是做完了") && text.contains("连续 2 个窗口") && text.contains("Progress 3.") && text.contains("SAME_NOTE"), "{text}");
+    assert!(
+        text.starts_with("[被程序中断，不是做完了")
+            && text.contains("连续 2 个窗口")
+            && text.contains("Progress 3.")
+            && text.contains("SAME_NOTE"),
+        "{text}"
+    );
     assert!(text.find("未结束的账本任务和下一步").unwrap() < text.find("阶段总结").unwrap(), "{text}");
     assert_eq!(f.events(&sid, "subagent.completed")[0]["status"], "paused");
     assert!(f.events(&sid, "note.recorded").is_empty());
-    let stored = f.service.store.read_with(|c| Ok(c.query_row("SELECT json_extract(settings_json,'$.api_child.max_rollovers') FROM session WHERE id=?1", [&child], |r| r.get::<_, u64>(0))?)).unwrap();
+    let stored = f
+        .service
+        .store
+        .read_with(|c| {
+            Ok(c.query_row(
+                "SELECT json_extract(settings_json,'$.api_child.max_rollovers') FROM session WHERE id=?1",
+                [&child],
+                |r| r.get::<_, u64>(0),
+            )?)
+        })
+        .unwrap();
     assert_eq!(stored, 12);
-    assert!(format!("{:?}", provider.take_requests().iter().filter(|r| r.session_id.as_str() == child).map(|r| &r.messages).collect::<Vec<_>>()).contains("ALL_CHECKS_GREEN"));
+    assert!(format!(
+        "{:?}",
+        provider
+            .take_requests()
+            .iter()
+            .filter(|r| r.session_id.as_str() == child)
+            .map(|r| &r.messages)
+            .collect::<Vec<_>>()
+    )
+    .contains("ALL_CHECKS_GREEN"));
 
-    provider.push_low(tool_call_events("again", "subagent", json!({"resume":child, "brief":"CARRY_ON", "background":false})));
+    provider.push_low(tool_call_events(
+        "again",
+        "subagent",
+        json!({"resume":child, "brief":"CARRY_ON", "background":false}),
+    ));
     provider.push_med(vec![ModelEvent::TextDelta { text: "finished".into() }]);
     provider.push_low(vec![ModelEvent::TextDelta { text: "parent-done-again".into() }]);
-    f.service.turn_send(&f.admin, command("rollover-again", json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"Resume it"}]}))).await.unwrap();
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "rollover-again",
+                json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"Resume it"}]}),
+            ),
+        )
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(20), async {
-        while f.events(&sid, "run.finished").len() < 2 { tokio::time::sleep(Duration::from_millis(20)).await; }
-    }).await.unwrap();
+        while f.events(&sid, "run.finished").len() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
     let requests = provider.take_requests();
     let resumed = requests.iter().find(|r| r.session_id.as_str() == child).expect("resumed child request");
     let last = format!("{:?}", resumed.messages.last().unwrap().blocks);
-    assert!(last.contains("上次是被换窗上限中断的") && last.contains("CARRY_ON") && last.contains("ALL_CHECKS_GREEN"), "{last}");
+    assert!(
+        last.contains("上次是被换窗上限中断的") && last.contains("CARRY_ON") && last.contains("ALL_CHECKS_GREEN"),
+        "{last}"
+    );
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1460,16 +1732,28 @@ async fn background_child_interruption_is_reported_and_listed_as_paused() {
     override_child_window(&f, "model-med");
     initialize_rollover_file(&f);
     provider.push_med(rollover_step(1));
-    provider.push_low(tool_call_events("bg", "subagent", json!({"background":true,"brief":"BG_TASK","context":"fresh","allow_write":false,"max_rollovers":0})));
+    provider.push_low(tool_call_events(
+        "bg",
+        "subagent",
+        json!({"background":true,"brief":"BG_TASK","context":"fresh","allow_write":false,"max_rollovers":0}),
+    ));
     provider.push_low(vec![ModelEvent::TextDelta { text: "parent-done".into() }]);
     provider.push_low(vec![ModelEvent::TextDelta { text: "woke".into() }]);
     f.service.turn_send(&f.admin, command("bg-pause", json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"Delegate in background"}]}))).await.unwrap();
     tokio::time::timeout(Duration::from_secs(20), async {
-        while f.events(&sid, "run.finished").len() < 2 { tokio::time::sleep(Duration::from_millis(20)).await; }
-    }).await.expect("the interruption wakes the parent");
+        while f.events(&sid, "run.finished").len() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the interruption wakes the parent");
     let ended = f.events(&sid, "subagent.failed");
     assert_eq!(ended.len(), 1, "{ended:?}");
-    assert_eq!((ended[0]["status"].as_str(), ended[0]["state"].as_str()), (Some("paused"), Some("paused")), "{ended:?}");
+    assert_eq!(
+        (ended[0]["status"].as_str(), ended[0]["state"].as_str()),
+        (Some("paused"), Some("paused")),
+        "{ended:?}"
+    );
     let list = f.service.session_subagents(json!({"session_id":sid})).unwrap();
     assert_eq!(list["items"][0]["state"], "paused", "{list}");
 }
@@ -1479,12 +1763,21 @@ async fn api_child_progressing_windows_run_to_the_hard_cap() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     override_child_window(&f, "model-med");
     initialize_rollover_file(&f);
-    for i in 1..=13 { provider.push_med(rollover_step(i)); }
-    let child = dispatch_rollover_test(&f, &provider, &sid,
-        json!({"brief":"LONG_TASK", "context":"fresh", "allow_write":false})).await;
+    for i in 1..=13 {
+        provider.push_med(rollover_step(i));
+    }
+    let child = dispatch_rollover_test(
+        &f,
+        &provider,
+        &sid,
+        json!({"brief":"LONG_TASK", "context":"fresh", "allow_write":false}),
+    )
+    .await;
     assert_eq!(f.events(&child, "context.activated").iter().filter(|e| e["reason"] == "skeletal_handoff").count(), 12);
     let states = f.events(&sid, "tool.state");
-    let text = states.iter().find(|e| e["call_id"] == "delegation" && e["partial"] == true).unwrap()["output"].as_str().unwrap();
+    let text = states.iter().find(|e| e["call_id"] == "delegation" && e["partial"] == true).unwrap()["output"]
+        .as_str()
+        .unwrap();
     assert!(text.contains("换窗预算已用尽（12 次）") && text.contains("LEDGER_STEP_13"), "{text}");
 }
 
@@ -1494,7 +1787,9 @@ async fn api_child_continues_past_default_budget_with_fork_and_surviving_brief()
     override_child_window(&f, "model-low");
     initialize_rollover_file(&f);
     provider.push_low(tool_call_events("delegation", "subagent", json!({"background": false, "brief":"PINNED_CHILD_TASK","context":"fork","allow_write":false,"max_rollovers":6})));
-    for i in 1..=5 { provider.push_low(rollover_step(i)); }
+    for i in 1..=5 {
+        provider.push_low(rollover_step(i));
+    }
     provider.push_low(vec![ModelEvent::TextDelta { text: "ONLY_THE_FINAL_REPORT".into() }]);
     provider.push_low(vec![ModelEvent::TextDelta { text: "parent-done".into() }]);
     f.service.turn_send(&f.admin, command("rollover-fork", json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"Delegate the fork window test"}]}))).await.unwrap();
@@ -1502,7 +1797,13 @@ async fn api_child_continues_past_default_budget_with_fork_and_surviving_brief()
     let started = f.events(&sid, "subagent.started");
     let child = started[0]["child_id"].as_str().unwrap();
     let activations = f.events(child, "context.activated");
-    assert_eq!(activations.iter().filter(|e| e["reason"] == "skeletal_handoff").count(), 5, "activations={activations:?}; usage={:?}; child result={:?}", f.events(child, "context.usage"), f.events(&sid, "subagent.completed"));
+    assert_eq!(
+        activations.iter().filter(|e| e["reason"] == "skeletal_handoff").count(),
+        5,
+        "activations={activations:?}; usage={:?}; child result={:?}",
+        f.events(child, "context.usage"),
+        f.events(&sid, "subagent.completed")
+    );
     let completed = f.events(&sid, "subagent.completed");
     assert_eq!(completed[0]["summary"], "ONLY_THE_FINAL_REPORT");
     let requests = provider.take_requests();
@@ -1511,15 +1812,21 @@ async fn api_child_continues_past_default_budget_with_fork_and_surviving_brief()
     assert_eq!(child_requests.len(), 6);
     assert_eq!(child_requests[0].system_layers, parent.system_layers);
     assert_eq!(child_requests[0].tools_schema, parent.tools_schema);
-    let subagent_schema = parent.tools_schema["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == "subagent").unwrap();
+    let subagent_schema =
+        parent.tools_schema["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == "subagent").unwrap();
     assert_eq!(subagent_schema["parameters"]["properties"]["max_rollovers"]["default"], 12);
     assert!(subagent_schema["parameters"]["properties"]["done_when"].is_object());
     assert!(subagent_schema["parameters"]["properties"]["max_rollovers"].get("maximum").is_none());
     let first_new_window = child_requests[1];
     assert_ne!(first_new_window.system_layers, parent.system_layers);
     assert!(first_new_window.system_layers.iter().any(|s| s.contains("LEDGER_STEP_1")));
-    assert!(first_new_window.messages.iter().any(|m| m.is_pinned && m.blocks.iter().any(|b| matches!(b, Block::Text { text } if text.contains("PINNED_CHILD_TASK")))));
-    assert!(first_new_window.messages.iter().flat_map(|m| &m.blocks).any(|b| matches!(b, Block::ToolResult { content, .. } if content.contains("RECENT_TOOL_EVIDENCE"))));
+    assert!(first_new_window.messages.iter().any(|m| m.is_pinned
+        && m.blocks.iter().any(|b| matches!(b, Block::Text { text } if text.contains("PINNED_CHILD_TASK")))));
+    assert!(first_new_window
+        .messages
+        .iter()
+        .flat_map(|m| &m.blocks)
+        .any(|b| matches!(b, Block::ToolResult { content, .. } if content.contains("RECENT_TOOL_EVIDENCE"))));
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1528,11 +1835,20 @@ async fn api_child_provider_failure_returns_partial_and_child_lifecycle_is_priva
     initialize_rollover_file(&f);
     provider.push_med(rollover_step(1));
     provider.push_med_error(ProviderError::Transport { message: "mock child failure".into(), retryable: false });
-    let child = dispatch_rollover_test(&f, &provider, &sid, json!({"brief":"FAILURE_TASK", "context":"fresh", "allow_write":false, "max_rollovers":7})).await;
+    let child = dispatch_rollover_test(
+        &f,
+        &provider,
+        &sid,
+        json!({"brief":"FAILURE_TASK", "context":"fresh", "allow_write":false, "max_rollovers":7}),
+    )
+    .await;
     let states = f.events(&sid, "tool.state");
     let partial = states.iter().find(|e| e["call_id"] == "delegation" && e["partial"] == true).unwrap();
     let text = partial["output"].as_str().unwrap();
-    assert!(text.contains("mock child failure") && text.contains("Progress 1.") && text.contains("LEDGER_STEP_1"), "{text}");
+    assert!(
+        text.contains("mock child failure") && text.contains("Progress 1.") && text.contains("LEDGER_STEP_1"),
+        "{text}"
+    );
     assert!(f.events(&sid, "note.recorded").is_empty());
     let directory = f.service.session_list(json!({})).unwrap();
     assert!(directory["items"].as_array().unwrap().iter().any(|row| row["session_id"] == sid));
@@ -1549,11 +1865,21 @@ async fn api_child_provider_failure_returns_partial_and_child_lifecycle_is_priva
     let runner = f.service.sessions.lock().unwrap()[&child].session_tool_runner.clone();
     assert_eq!(runner.readonly_tool_access, Some(true));
     for name in ["subagent", "write"] {
-        let denied = runner.execute_in_turn(&RunId::new("test"), CallId::new(name), name.into(), json!({}), CancellationToken::new()).await;
+        let denied = runner
+            .execute_in_turn(&RunId::new("test"), CallId::new(name), name.into(), json!({}), CancellationToken::new())
+            .await;
         assert!(denied.is_error, "{name} must remain blocked after rebuild");
     }
     // report 不写工作区，只读子代理也可汇报 / Readonly children may report: it never writes the workspace.
-    let reported = runner.execute_in_turn(&RunId::new("test"), CallId::new("report"), "report".into(), json!({"text":"进度"}), CancellationToken::new()).await;
+    let reported = runner
+        .execute_in_turn(
+            &RunId::new("test"),
+            CallId::new("report"),
+            "report".into(),
+            json!({"text":"进度"}),
+            CancellationToken::new(),
+        )
+        .await;
     assert!(!reported.is_error, "{}", reported.output);
     f.service.session_delete(&f.admin, command("delete-parent-and-child", json!({"session_id":sid}))).await.unwrap();
     assert!(f.service.session_get(json!({"session_id":child})).is_err());
@@ -1575,15 +1901,20 @@ fn note_step(marker: &str, input_tokens: u64) -> Vec<ModelEvent> {
 }
 
 async fn dispatch_note_test(f: &Fixture, provider: &RecordingSubagentProvider, sid: &str, limit: u64) -> String {
-    dispatch_rollover_test(f, provider, sid, json!({
-        "brief": "Continue until the investigation has a public answer",
-        "context": "fresh", "allow_write": false, "max_rollovers": limit,
-    })).await
+    dispatch_rollover_test(
+        f,
+        provider,
+        sid,
+        json!({
+            "brief": "Continue until the investigation has a public answer",
+            "context": "fresh", "allow_write": false, "max_rollovers": limit,
+        }),
+    )
+    .await
 }
 
 fn note_test_rollovers(f: &Fixture, child: &str) -> usize {
-    f.events(child, "context.activated").iter()
-        .filter(|e| e["reason"] == "skeletal_handoff").count()
+    f.events(child, "context.activated").iter().filter(|e| e["reason"] == "skeletal_handoff").count()
 }
 
 fn note_test_requests(provider: &RecordingSubagentProvider, child: &str) -> Vec<PreparedRequest> {
@@ -1632,7 +1963,12 @@ async fn api_child_note_only_with_zero_budget_continues_at_urge_but_hands_back_a
     let reports = f.events(&sid, "subagent.completed");
     assert_eq!(reports[0]["partial"], true);
     let summary = reports[0]["summary"].as_str().unwrap();
-    assert!(summary.contains("换窗预算已用尽（0 次）") && summary.contains("URGE_LEDGER") && summary.contains("FORCE_LEDGER"), "{summary}");
+    assert!(
+        summary.contains("换窗预算已用尽（0 次）")
+            && summary.contains("URGE_LEDGER")
+            && summary.contains("FORCE_LEDGER"),
+        "{summary}"
+    );
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1648,7 +1984,10 @@ async fn api_child_note_only_rolls_at_urge_not_hint_and_resets_streak_in_new_win
     assert_eq!(requests.len(), 4);
     assert_eq!(requests[0].system_layers, requests[1].system_layers, "Hint must not change the epoch");
     assert_note_followup(&requests[1]);
-    assert!(requests[2].system_layers.iter().any(|layer| layer.contains("URGE_LEDGER")), "Urge with budget seals the ledger into the next window");
+    assert!(
+        requests[2].system_layers.iter().any(|layer| layer.contains("URGE_LEDGER")),
+        "Urge with budget seals the ledger into the next window"
+    );
     assert_note_followup(&requests[3]);
     assert_eq!(note_test_rollovers(&f, &child), 1);
     let reports = f.events(&sid, "subagent.completed");
@@ -1670,7 +2009,12 @@ async fn api_child_two_note_only_responses_without_rollover_return_partial_ledge
     let reports = f.events(&sid, "subagent.completed");
     assert_eq!(reports[0]["partial"], true);
     let summary = reports[0]["summary"].as_str().unwrap();
-    assert!(summary.contains("连续两次只记录笔记") && summary.contains("FIRST_DIFFERENT_NOTE") && summary.contains("SECOND_DIFFERENT_NOTE"), "{summary}");
+    assert!(
+        summary.contains("连续两次只记录笔记")
+            && summary.contains("FIRST_DIFFERENT_NOTE")
+            && summary.contains("SECOND_DIFFERENT_NOTE"),
+        "{summary}"
+    );
     assert!(!summary.contains("换窗预算已用尽"), "{summary}");
 }
 
@@ -1747,7 +2091,12 @@ async fn api_child_prose_with_note_at_force_returns_partial_after_budget_is_used
     let reports = f.events(&sid, "subagent.completed");
     assert_eq!(reports[0]["partial"], true);
     let summary = reports[0]["summary"].as_str().unwrap();
-    assert!(summary.contains("换窗预算已用尽（1 次）") && summary.contains("只读完部分文件") && summary.contains("FORCE_PROGRESS"), "{summary}");
+    assert!(
+        summary.contains("换窗预算已用尽（1 次）")
+            && summary.contains("只读完部分文件")
+            && summary.contains("FORCE_PROGRESS"),
+        "{summary}"
+    );
     assert_eq!(f.events(&child, "run.finished")[0]["status"], "failed");
 }
 
@@ -1835,10 +2184,9 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
         has_key: true,
         provider: None,
     });
-    for (tier_s, model, thinking) in [
-        ("low", "claude-low", ThinkingLevel::Off),
-        ("med", "claude-med", ThinkingLevel::Medium),
-    ] {
+    for (tier_s, model, thinking) in
+        [("low", "claude-low", ThinkingLevel::Off), ("med", "claude-med", ThinkingLevel::Medium)]
+    {
         f.service
             .tier_set(
                 &f.admin,
@@ -1877,7 +2225,10 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     f.service
         .turn_send(
             &f.admin,
-            command("cb-cs-turn-1", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "OK_CHILD"}]})),
+            command(
+                "cb-cs-turn-1",
+                json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "OK_CHILD"}]}),
+            ),
         )
         .await
         .unwrap();
@@ -1896,7 +2247,9 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     // Child stream must contain task, run.started, parts, read tool.state, assistant message.finalized, run.finished
     let child_msgs = f.events(&ok_child_id, "message.finalized");
     assert!(child_msgs.iter().any(|m| m["role"] == "user" && m["text"].as_str().unwrap().contains("OK_TASK_BRIEF")));
-    assert!(child_msgs.iter().any(|m| m["role"] == "assistant" && m["complete"] == true && m["text"].as_str().unwrap().contains("CHILD_OK:")));
+    assert!(child_msgs.iter().any(|m| m["role"] == "assistant"
+        && m["complete"] == true
+        && m["text"].as_str().unwrap().contains("CHILD_OK:")));
     let child_parts = f.events(&ok_child_id, "message.part");
     assert!(child_parts.iter().any(|p| p["kind"] == "reasoning" && p["text"] == "THINK_OK"));
     assert!(child_parts.iter().any(|p| p["kind"] == "text" && p["text"].as_str().unwrap().contains("CHILD_OK:")));
@@ -1911,7 +2264,10 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     f.service
         .turn_send(
             &f.admin,
-            command("cb-cs-turn-2", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "FAIL_CHILD"}]})),
+            command(
+                "cb-cs-turn-2",
+                json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "FAIL_CHILD"}]}),
+            ),
         )
         .await
         .unwrap();
@@ -1919,7 +2275,9 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
         while f.events(&sid, "run.finished").len() < 2 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let started_all = f.events(&sid, "subagent.started");
     assert_eq!(started_all.len(), 2);
     let fail_child_id = started_all[1]["child_id"].as_str().unwrap().to_owned();
@@ -1929,10 +2287,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     assert!(!f.events(&fail_child_id, "error.recorded").is_empty());
 
     // 3. session.list excludes child sessions; session.get & session.subagents expose them
-    let list_ids: Vec<String> = f
-        .service
-        .session_list(json!({}))
-        .unwrap()["items"]
+    let list_ids: Vec<String> = f.service.session_list(json!({})).unwrap()["items"]
         .as_array()
         .unwrap()
         .iter()
@@ -1956,19 +2311,56 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     assert_eq!(items[1]["child_session"], true);
 
     // 4. Non-API child session is strictly read-only
-    let err_turn = f.service.turn_send(&f.admin, command("deny-child-turn", json!({"session_id": ok_child_id, "content": [{"type": "text", "text": "hi"}]}))).await.unwrap_err();
+    let err_turn = f
+        .service
+        .turn_send(
+            &f.admin,
+            command("deny-child-turn", json!({"session_id": ok_child_id, "content": [{"type": "text", "text": "hi"}]})),
+        )
+        .await
+        .unwrap_err();
     assert!(err_turn.to_string().contains("PRIVATE_SUBAGENT_SESSION"), "{err_turn}");
-    let err_upd = f.service.session_update(&f.admin, command("deny-child-upd", json!({"session_id": ok_child_id, "expected_seq": "1", "patch": {"title": "hack"}}))).await.unwrap_err();
+    let err_upd = f
+        .service
+        .session_update(
+            &f.admin,
+            command(
+                "deny-child-upd",
+                json!({"session_id": ok_child_id, "expected_seq": "1", "patch": {"title": "hack"}}),
+            ),
+        )
+        .await
+        .unwrap_err();
     assert!(err_upd.to_string().contains("PRIVATE_SUBAGENT_SESSION"), "{err_upd}");
     let err_ensure = f.service.ensure_session(&ok_child_id).err().unwrap();
     assert!(err_ensure.to_string().contains("PRIVATE_SUBAGENT_SESSION"), "{err_ensure}");
 
     // 5. Cascade archive & delete
-    f.service.session_archive(&f.admin, command("arch-parent", json!({"session_id": sid, "expected_seq": f.seq(&sid), "archived": true}))).await.unwrap();
-    let child_state: String = f.service.store.read_with(|c| Ok(c.query_row("SELECT state FROM session WHERE id=?1", [&ok_child_id], |r| r.get(0))?)).unwrap();
+    f.service
+        .session_archive(
+            &f.admin,
+            command("arch-parent", json!({"session_id": sid, "expected_seq": f.seq(&sid), "archived": true})),
+        )
+        .await
+        .unwrap();
+    let child_state: String = f
+        .service
+        .store
+        .read_with(|c| Ok(c.query_row("SELECT state FROM session WHERE id=?1", [&ok_child_id], |r| r.get(0))?))
+        .unwrap();
     assert_eq!(child_state, "archived");
     f.service.session_delete(&f.admin, command("del-parent", json!({"session_id": sid}))).await.unwrap();
-    let remaining: i64 = f.service.store.read_with(|c| Ok(c.query_row("SELECT COUNT(*) FROM session WHERE id IN (?1,?2,?3)", [&sid, &ok_child_id, &fail_child_id], |r| r.get(0))?)).unwrap();
+    let remaining: i64 = f
+        .service
+        .store
+        .read_with(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM session WHERE id IN (?1,?2,?3)",
+                [&sid, &ok_child_id, &fail_child_id],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
     assert_eq!(remaining, 0);
 
     bridge.shutdown(Duration::from_secs(2)).await;
@@ -1979,15 +2371,16 @@ async fn subagent_image_delivery_and_writable_tools_parity() {
     struct NoVisionProvider;
     impl RequestProvider for NoVisionProvider {
         fn capabilities(&self) -> RequestCapabilities {
-            RequestCapabilities {
-                supports_vision: false,
-                ..RequestCapabilities::native_api(200_000)
-            }
+            RequestCapabilities { supports_vision: false, ..RequestCapabilities::native_api(200_000) }
         }
         fn prepare(&self, _request: PreparedRequest) -> std::result::Result<WireRequest, ProviderError> {
             Err(ProviderError::Transport { message: "unused".into(), retryable: false })
         }
-        fn start(&self, _wire: WireRequest, _cancel: CancellationToken) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
+        fn start(
+            &self,
+            _wire: WireRequest,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
             Box::pin(async { Err(ProviderError::Transport { message: "unused".into(), retryable: false }) })
         }
     }
@@ -2002,21 +2395,31 @@ async fn subagent_image_delivery_and_writable_tools_parity() {
         "parameters": {"type": "object", "properties": {}, "additionalProperties": false}
     })];
     let writable = subagent::build_writable_subagent_schema(&feat, &ext);
-    let writable_names: Vec<&str> = writable["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|t| t["name"].as_str())
-        .collect();
-    for expected in ["read", "write", "edit", "glob", "grep", "bash", "browser", "verify_targets", "patch_proof", "run_code", "mcp__custom__ping"] {
+    let writable_names: Vec<&str> =
+        writable["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    for expected in [
+        "read",
+        "write",
+        "edit",
+        "glob",
+        "grep",
+        "bash",
+        "browser",
+        "verify_targets",
+        "patch_proof",
+        "run_code",
+        "mcp__custom__ping",
+    ] {
         assert!(writable_names.contains(&expected), "missing {expected} in {writable_names:?}");
     }
     assert!(writable_names.contains(&"report"), "subagents may report: {writable_names:?}");
     for forbidden in ["subagent", "effort", "history"] {
         assert!(!writable_names.contains(&forbidden), "unexpected {forbidden} in {writable_names:?}");
     }
-    let api_writable = subagent::api::ChildSettings { readonly: false, max_rollovers: 2, native_claude: false }.schema_with_mcp(&feat, &ext);
-    let api_names: Vec<&str> = api_writable["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    let api_writable = subagent::api::ChildSettings { readonly: false, max_rollovers: 2, native_claude: false }
+        .schema_with_mcp(&feat, &ext);
+    let api_names: Vec<&str> =
+        api_writable["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
     assert!(api_names.contains(&"run_code"));
     assert!(api_names.contains(&"mcp__custom__ping"));
     assert!(api_names.contains(&"report"), "API children may report: {api_names:?}");
@@ -2026,15 +2429,10 @@ async fn subagent_image_delivery_and_writable_tools_parity() {
     std::fs::create_dir_all(&ws).unwrap();
     std::fs::write(ws.join("clue.txt"), "CLUE_PARITY").unwrap();
     let png_bytes: &[u8] = &[
-        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
-        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
-        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
-        0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54,
-        0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01,
-        0x0D, 0x0A, 0x2D, 0xB4,
-        0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44,
-        0xAE, 0x42, 0x60, 0x82,
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00,
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+        0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D,
+        0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
     ];
     std::fs::write(ws.join("pixel.png"), png_bytes).unwrap();
 
@@ -2118,19 +2516,42 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
         has_key: true,
         provider: Some(Arc::new(NoVisionProvider)),
     });
-    for (tier_s, model, thinking) in [("low", "claude-low", ThinkingLevel::Off), ("med", "claude-med", ThinkingLevel::Medium)] {
-        f.service.tier_set(&f.admin, command(&format!("vis-tier-{tier_s}"), json!({
-            "scope": "machine",
-            "tier": tier_s,
-            "primary": { "provider_id": "cb", "model_id": model, "default_thinking": thinking }
-        }))).await.unwrap();
+    for (tier_s, model, thinking) in
+        [("low", "claude-low", ThinkingLevel::Off), ("med", "claude-med", ThinkingLevel::Medium)]
+    {
+        f.service
+            .tier_set(
+                &f.admin,
+                command(
+                    &format!("vis-tier-{tier_s}"),
+                    json!({
+                        "scope": "machine",
+                        "tier": tier_s,
+                        "primary": { "provider_id": "cb", "model_id": model, "default_thinking": thinking }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
     }
-    let sid = f.service.session_create(&f.admin, command("vis-create", json!({
-        "workspace_id": "isolated",
-        "baseline_tier": "low",
-        "policy_id": "auto_approve",
-        "features_override": {"enable_rationale": false, "enable_prefetch": false}
-    }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    let sid = f
+        .service
+        .session_create(
+            &f.admin,
+            command(
+                "vis-create",
+                json!({
+                    "workspace_id": "isolated",
+                    "baseline_tier": "low",
+                    "policy_id": "auto_approve",
+                    "features_override": {"enable_rationale": false, "enable_prefetch": false}
+                }),
+            ),
+        )
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     // Verify ToolGateway parent attachment fallback reads parent attachment cleanly
     let att_blob = f.service.store.put_blob(png_bytes, "image/png").unwrap();
@@ -2153,28 +2574,64 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     assert_eq!(imgs.len(), 1);
 
     // 1. Vision-capable writable child
-    f.service.turn_send(&f.admin, command("vis-t1", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "VISION"}]}))).await.unwrap();
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "vis-t1",
+                json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "VISION"}]}),
+            ),
+        )
+        .await
+        .unwrap();
     let fin1 = f.finalized(&sid).await;
-    let fin1_body = fin1["text"].as_str().unwrap().rsplit_once("\n\n[subagent_dispatch: ").expect("dispatch metadata separates the child answer").0;
+    let fin1_body = fin1["text"]
+        .as_str()
+        .unwrap()
+        .rsplit_once("\n\n[subagent_dispatch: ")
+        .expect("dispatch metadata separates the child answer")
+        .0;
     let v1: Value = serde_json::from_str(fin1_body).unwrap();
     assert_eq!(v1["hasImage"], true, "{v1}");
     assert_eq!(v1["hasPlaceholder"], false, "{v1}");
     assert!(v1["runCodeText"].as_str().unwrap().contains("CLUE_PARITY"), "{v1}");
 
     let vision_child_id = f.events(&sid, "subagent.started")[0]["child_id"].as_str().unwrap().to_owned();
-    assert!(f.events(&sid, "tool.state").into_iter().all(|t| t["name"] != "read"), "parent should not get child image tool.state");
-    assert!(f.events(&vision_child_id, "tool.state").into_iter().any(|t| t["name"] == "read" && t["images"].as_array().is_some_and(|a| a.len() == 1)));
+    assert!(
+        f.events(&sid, "tool.state").into_iter().all(|t| t["name"] != "read"),
+        "parent should not get child image tool.state"
+    );
+    assert!(f
+        .events(&vision_child_id, "tool.state")
+        .into_iter()
+        .any(|t| t["name"] == "read" && t["images"].as_array().is_some_and(|a| a.len() == 1)));
 
     // 2. Non-vision child degrades gracefully without image block
-    f.service.turn_send(&f.admin, command("vis-t2", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "NO_VISION"}]}))).await.unwrap();
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "vis-t2",
+                json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "NO_VISION"}]}),
+            ),
+        )
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         while f.events(&sid, "run.finished").len() < 2 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let msgs = f.events(&sid, "message.finalized");
     let fin2 = msgs.into_iter().rfind(|m| m["role"] == "assistant" && m["complete"] == true).unwrap();
-    let fin2_body = fin2["text"].as_str().unwrap().rsplit_once("\n\n[subagent_dispatch: ").expect("dispatch metadata separates the child answer").0;
+    let fin2_body = fin2["text"]
+        .as_str()
+        .unwrap()
+        .rsplit_once("\n\n[subagent_dispatch: ")
+        .expect("dispatch metadata separates the child answer")
+        .0;
     let v2: Value = serde_json::from_str(fin2_body).unwrap();
     assert_eq!(v2["hasImage"], false, "{v2}");
     assert_eq!(v2["hasPlaceholder"], true, "{v2}");
@@ -2333,12 +2790,18 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
 });
 "#.replace("__SAFETY__", if safety { "true" } else { "false" })).unwrap();
     let bridge = Arc::new(ClaudeBridge::new(ClaudeBridgeConfig {
-        bridge_script: Some(script), auto_strip_tail_on_idle: false, ..Default::default()
+        bridge_script: Some(script),
+        auto_strip_tail_on_idle: false,
+        ..Default::default()
     }));
     f.service.registry.set_claude_bridge(bridge.clone());
     f.service.registry.register(ProviderEntry {
-        id: "cb".into(), kind: "claude-bridge".into(), base_url: "cli://fixture".into(),
-        models: vec!["claude-low".into(), "claude-med".into()], has_key: true, provider: None,
+        id: "cb".into(),
+        kind: "claude-bridge".into(),
+        base_url: "cli://fixture".into(),
+        models: vec!["claude-low".into(), "claude-med".into()],
+        has_key: true,
+        provider: None,
     });
     for (tier, model) in [("low", "claude-low"), ("med", "claude-med")] {
         f.service.tier_set(&f.admin, command(&format!("claude-window-{tier}"), json!({
@@ -2349,9 +2812,18 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
         "workspace_id":"isolated","baseline_tier":"low","policy_id":"auto_approve",
         "features_override":{"enable_claude_in_turn_handoff":true,"enable_skeletal_handoff":true,"enable_rationale":false,"tool_surface_mode":"classic_tools"}
     }))).unwrap()["session_id"].as_str().unwrap().to_owned();
-    f.service.turn_send(&f.admin, command("claude-window-first", json!({
-        "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"Delegate test"}]
-    }))).await.unwrap();
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "claude-window-first",
+                json!({
+                    "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"Delegate test"}]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
     (bridge, sid)
 }
 
@@ -2378,14 +2850,25 @@ async fn subagent_claude_sdk_fork_rollovers_keep_private_ledger_and_resume_lates
     let (bridge, sid) = start_claude_child_window_fixture(&f, false).await;
     let reply = f.finalized(&sid).await;
     let text = reply["text"].as_str().unwrap();
-    assert!(text.contains("子代理换窗预算已用尽（4 次）") && text.contains("LATEST_WINDOW_TEXT") && text.contains("CHILD_LEDGER_5"), "{text}");
+    assert!(
+        text.contains("子代理换窗预算已用尽（4 次）")
+            && text.contains("LATEST_WINDOW_TEXT")
+            && text.contains("CHILD_LEDGER_5"),
+        "{text}"
+    );
     assert!(!text.contains("STALE_WINDOW_") && !text.contains("PARENT_LEDGER_ONLY"), "{text}");
     let child = f.events(&sid, "subagent.started")[0]["child_id"].as_str().unwrap().to_owned();
-    let notes = |id: &str| f.service.store.read_with(|c| {
-        let mut q = c.prepare("SELECT content FROM ledger_note WHERE session_id=?1 ORDER BY created_at_ms,rowid")?;
-        let rows = q.query_map([id], |r| r.get::<_, String>(0))?;
-        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
-    }).unwrap();
+    let notes = |id: &str| {
+        f.service
+            .store
+            .read_with(|c| {
+                let mut q =
+                    c.prepare("SELECT content FROM ledger_note WHERE session_id=?1 ORDER BY created_at_ms,rowid")?;
+                let rows = q.query_map([id], |r| r.get::<_, String>(0))?;
+                Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+            })
+            .unwrap()
+    };
     let parent_notes = notes(&sid);
     assert_eq!(parent_notes.len(), 1);
     assert!(parent_notes[0].contains("PARENT_LEDGER_ONLY"));
@@ -2402,21 +2885,37 @@ async fn subagent_claude_sdk_fork_rollovers_keep_private_ledger_and_resume_lates
     assert!(f.service.registry.agy_mcp().session_env(&child).is_err());
     assert_eq!(load_backend_resume(&f.service.store, "claude-bridge", &child).as_deref(), Some("child-native-5"));
 
-    f.service.turn_send(&f.admin, command("claude-window-resume", json!({
-        "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":format!("RESUME:{child}")}]
-    }))).await.unwrap();
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "claude-window-resume",
+                json!({
+                    "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":format!("RESUME:{child}")}]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         while f.events(&sid, "run.finished").len() < 2 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    }).await.unwrap();
-    let options: Value = serde_json::from_slice(&std::fs::read(f._dir.path().join("resume-window-options")).unwrap()).unwrap();
+    })
+    .await
+    .unwrap();
+    let options: Value =
+        serde_json::from_slice(&std::fs::read(f._dir.path().join("resume-window-options")).unwrap()).unwrap();
     assert_eq!(options["tokens"], 10_000_000, "host must avoid transcript sampling on SDK resume");
     let messages = f.events(&sid, "message.finalized");
-    assert!(messages.iter().any(|e| e["text"].as_str().is_some_and(|s|
-        s.starts_with("RESUMED_FROM_LATEST_WINDOW") && s.contains(&child)
-            && !s.contains("STALE_RESUME_WINDOW") && !s.contains("subagent_resume_fallback"))),
-        "parent output: {:?}", messages.last().map(|e| &e["text"]));
+    assert!(
+        messages.iter().any(|e| e["text"].as_str().is_some_and(|s| s.starts_with("RESUMED_FROM_LATEST_WINDOW")
+            && s.contains(&child)
+            && !s.contains("STALE_RESUME_WINDOW")
+            && !s.contains("subagent_resume_fallback"))),
+        "parent output: {:?}",
+        messages.last().map(|e| &e["text"])
+    );
     assert_eq!(f.events(&child, "context.bridge_handoff").len(), 6);
     assert_eq!(load_backend_resume(&f.service.store, "claude-bridge", &child).as_deref(), Some("child-native-6"));
     assert_eq!(notes(&sid), parent_notes);
@@ -2493,22 +2992,54 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
 
     let bridge1 = register_cb(&f.service, script.clone());
     bridge1.startup_self_check().await;
-    for (tier_s, model, thinking) in [("low", "claude-low", ThinkingLevel::Off), ("med", "claude-med", ThinkingLevel::Medium)] {
-        f.service.tier_set(&f.admin, command(&format!("res-tier-{tier_s}"), json!({
-            "scope": "machine",
-            "tier": tier_s,
-            "primary": { "provider_id": "cb", "model_id": model, "default_thinking": thinking }
-        }))).await.unwrap();
+    for (tier_s, model, thinking) in
+        [("low", "claude-low", ThinkingLevel::Off), ("med", "claude-med", ThinkingLevel::Medium)]
+    {
+        f.service
+            .tier_set(
+                &f.admin,
+                command(
+                    &format!("res-tier-{tier_s}"),
+                    json!({
+                        "scope": "machine",
+                        "tier": tier_s,
+                        "primary": { "provider_id": "cb", "model_id": model, "default_thinking": thinking }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
     }
-    let sid = f.service.session_create(&f.admin, command("res-create", json!({
-        "workspace_id": "isolated",
-        "baseline_tier": "low",
-        "policy_id": "auto_approve",
-        "features_override": {"enable_rationale": false, "enable_prefetch": false}
-    }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    let sid = f
+        .service
+        .session_create(
+            &f.admin,
+            command(
+                "res-create",
+                json!({
+                    "workspace_id": "isolated",
+                    "baseline_tier": "low",
+                    "policy_id": "auto_approve",
+                    "features_override": {"enable_rationale": false, "enable_prefetch": false}
+                }),
+            ),
+        )
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     // Turn 1: create initial Claude subagent
-    f.service.turn_send(&f.admin, command("res-t1", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "INITIAL"}]}))).await.unwrap();
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "res-t1",
+                json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "INITIAL"}]}),
+            ),
+        )
+        .await
+        .unwrap();
     let fin1 = f.finalized(&sid).await;
     let txt1 = fin1["text"].as_str().unwrap();
     let child_id = txt1.rsplit("[subagent_id: ").next().unwrap().trim_end_matches(']').to_owned();
@@ -2526,34 +3057,58 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
         f.service.dispatcher.clone(),
         Arc::clone(&registry2),
         f.service.default_bindings.lock().unwrap().clone(),
-    ).unwrap();
+    )
+    .unwrap();
     let bridge2 = register_cb(&service2, script.clone());
     bridge2.startup_self_check().await;
 
     // Also alter med tier binding before resume to prove resume inherits original child model!
-    service2.tier_set(&f.admin, command("res-tier-med-new", json!({
-        "scope": "machine",
-        "tier": "med",
-        "primary": { "provider_id": "cb", "model_id": "claude-low", "default_thinking": "off" }
-    }))).await.unwrap();
+    service2
+        .tier_set(
+            &f.admin,
+            command(
+                "res-tier-med-new",
+                json!({
+                    "scope": "machine",
+                    "tier": "med",
+                    "primary": { "provider_id": "cb", "model_id": "claude-low", "default_thinking": "off" }
+                }),
+            ),
+        )
+        .await
+        .unwrap();
 
     // Turn 2 after restart: resume the same child_id
-    service2.turn_send(&f.admin, command("res-t2", json!({
-        "session_id": sid,
-        "skip_prefetch": true,
-        "content": [{"type": "text", "text": format!("RESUME:{child_id}:FOLLOWUP_QUESTION")}]
-    }))).await.unwrap();
+    service2
+        .turn_send(
+            &f.admin,
+            command(
+                "res-t2",
+                json!({
+                    "session_id": sid,
+                    "skip_prefetch": true,
+                    "content": [{"type": "text", "text": format!("RESUME:{child_id}:FOLLOWUP_QUESTION")}]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         while f.events(&sid, "run.finished").len() < 2 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let msgs2 = f.events(&sid, "message.finalized");
     let fin2 = msgs2.into_iter().rfind(|m| m["role"] == "assistant" && m["complete"] == true).unwrap();
     let txt2 = fin2["text"].as_str().unwrap();
     assert!(txt2.ends_with(&format!("[subagent_id: {child_id}]")), "{txt2}");
     assert!(!txt2.contains("[subagent_resume_fallback:"), "{txt2}");
-    let body2: Value = serde_json::from_str(txt2.rsplit_once("\n\n[subagent_dispatch: ").expect("dispatch metadata separates the child answer").0).unwrap();
+    let body2: Value = serde_json::from_str(
+        txt2.rsplit_once("\n\n[subagent_dispatch: ").expect("dispatch metadata separates the child answer").0,
+    )
+    .unwrap();
     assert_eq!(body2["initSessionId"], "claude-native-123");
     assert_eq!(body2["model"], "claude-med", "must inherit original model even if tier changed");
     assert_eq!(body2["prompt"], "FOLLOWUP_QUESTION");
@@ -2565,39 +3120,74 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     // Pre-upgrade legacy <session>-subagent-<random> without session row / backend_resume
     let legacy_id = format!("{sid}-subagent-legacy999");
     let now = auth::now_ms();
-    append_observed_event(&f.service.dispatcher, &sid, "subagent.started", None, json!({
-        "call_id": "legacy-call-1",
-        "child_id": legacy_id,
-        "tier": "med",
-        "provider": "cb",
-        "model": "claude-med",
-        "readonly": true,
-        "trigger_reason": "历史遗留子代理",
-    }), None, now);
-    append_observed_event(&f.service.dispatcher, &sid, "tool.state", None, json!({
-        "call_id": "legacy-call-1",
-        "name": "subagent",
-        "state": "completed",
-        "child_id": legacy_id,
-        "brief": "检查遗留日志",
-        "output": "LEGACY_OUTPUT_EVIDENCE",
-    }), None, now + 1);
-    append_observed_event(&f.service.dispatcher, &sid, "subagent.completed", None, json!({
-        "call_id": "legacy-call-1",
-        "child_id": legacy_id,
-        "summary": "LEGACY_SUMMARY_42",
-    }), None, now + 2);
+    append_observed_event(
+        &f.service.dispatcher,
+        &sid,
+        "subagent.started",
+        None,
+        json!({
+            "call_id": "legacy-call-1",
+            "child_id": legacy_id,
+            "tier": "med",
+            "provider": "cb",
+            "model": "claude-med",
+            "readonly": true,
+            "trigger_reason": "历史遗留子代理",
+        }),
+        None,
+        now,
+    );
+    append_observed_event(
+        &f.service.dispatcher,
+        &sid,
+        "tool.state",
+        None,
+        json!({
+            "call_id": "legacy-call-1",
+            "name": "subagent",
+            "state": "completed",
+            "child_id": legacy_id,
+            "brief": "检查遗留日志",
+            "output": "LEGACY_OUTPUT_EVIDENCE",
+        }),
+        None,
+        now + 1,
+    );
+    append_observed_event(
+        &f.service.dispatcher,
+        &sid,
+        "subagent.completed",
+        None,
+        json!({
+            "call_id": "legacy-call-1",
+            "child_id": legacy_id,
+            "summary": "LEGACY_SUMMARY_42",
+        }),
+        None,
+        now + 2,
+    );
 
-    service2.turn_send(&f.admin, command("res-t3", json!({
-        "session_id": sid,
-        "skip_prefetch": true,
-        "content": [{"type": "text", "text": format!("RESUME:{legacy_id}:CONTINUE_LEGACY")}]
-    }))).await.unwrap();
+    service2
+        .turn_send(
+            &f.admin,
+            command(
+                "res-t3",
+                json!({
+                    "session_id": sid,
+                    "skip_prefetch": true,
+                    "content": [{"type": "text", "text": format!("RESUME:{legacy_id}:CONTINUE_LEGACY")}]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         while f.events(&sid, "run.finished").len() < 3 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let msgs3 = f.events(&sid, "message.finalized");
     let fin3 = msgs3.into_iter().rfind(|m| m["role"] == "assistant" && m["complete"] == true).unwrap();
     let txt3 = fin3["text"].as_str().unwrap();
@@ -2609,40 +3199,93 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     assert_eq!(body3["model"], "claude-med");
 
     let subs_after_legacy = service2.session_subagents(json!({"session_id": sid})).unwrap();
-    assert_eq!(subs_after_legacy["items"].as_array().unwrap().len(), 2, "legacy backfill should create child session row");
+    assert_eq!(
+        subs_after_legacy["items"].as_array().unwrap().len(),
+        2,
+        "legacy backfill should create child session row"
+    );
 
     // Production pre-upgrade Claude children had a real bridge-mode row, no
     // api_child settings, and ordinary message/run events on their own stream.
     for (idx, native) in [(4, Some("old-direct-native-ref")), (5, None)] {
         let old_id = format!("{sid}-subagent-old-direct-{idx}");
         let old_run = format!("{old_id}-run-1");
-        let settings = || f.service.store.read_with(|c| Ok(c.query_row(
-            "SELECT settings_json FROM session WHERE id=?1", [&old_id], |r| r.get::<_, String>(0),
-        )?)).map(|raw| serde_json::from_str::<Value>(&raw).unwrap()).unwrap();
+        let settings = || {
+            f.service
+                .store
+                .read_with(|c| {
+                    Ok(c.query_row("SELECT settings_json FROM session WHERE id=?1", [&old_id], |r| {
+                        r.get::<_, String>(0)
+                    })?)
+                })
+                .map(|raw| serde_json::from_str::<Value>(&raw).unwrap())
+                .unwrap()
+        };
         sessions::insert_bridge_child_session(
-            &f.service.dispatcher, &sid, &old_id, "cb", "claude-med", Tier::Med, ThinkingLevel::Medium,
-            &HarnessFeatures::default(), sessions::ChildSessionMeta {
-                name_base: "old-bridge", task_summary: "Old direct body", call_id: "old-direct-call",
-                trigger: "manual", trigger_reason: None, brief: "OLD_DIRECT_BRIEF", readonly: true, automatic: false,
-            }, None,
-        ).unwrap();
+            &f.service.dispatcher,
+            &sid,
+            &old_id,
+            "cb",
+            "claude-med",
+            Tier::Med,
+            ThinkingLevel::Medium,
+            &HarnessFeatures::default(),
+            sessions::ChildSessionMeta {
+                name_base: "old-bridge",
+                task_summary: "Old direct body",
+                call_id: "old-direct-call",
+                trigger: "manual",
+                trigger_reason: None,
+                brief: "OLD_DIRECT_BRIEF",
+                readonly: true,
+                automatic: false,
+            },
+            None,
+        )
+        .unwrap();
         assert_eq!(settings()["child_mode"], "bridge");
         assert!(settings().get("api_child").is_none());
-        for (role, text, run) in [("user", "OLD_DIRECT_BRIEF", None), ("assistant", "OLD_DIRECT_REPORT", Some(old_run.as_str()))] {
+        for (role, text, run) in
+            [("user", "OLD_DIRECT_BRIEF", None), ("assistant", "OLD_DIRECT_REPORT", Some(old_run.as_str()))]
+        {
             if run.is_some() {
-                append_internal_event(&f.service.dispatcher, &old_id, "run.started", run,
+                append_internal_event(
+                    &f.service.dispatcher,
+                    &old_id,
+                    "run.started",
+                    run,
                     json!({"run_id":old_run,"tier":"med","backend":"cb","model":"claude-med","thinking":"medium"}),
-                    None, now).unwrap();
+                    None,
+                    now,
+                )
+                .unwrap();
             }
             let blob = f.service.store.put_blob(text.as_bytes(), "text/plain").unwrap();
-            append_internal_event(&f.service.dispatcher, &old_id, "message.finalized", run,
+            append_internal_event(
+                &f.service.dispatcher,
+                &old_id,
+                "message.finalized",
+                run,
                 json!({"message_id":format!("{old_id}-{role}"),"role":role,"content_ref":blob,"text":text,
-                    "extracted_notes":[],"finish":"stop","complete":true}), None, now).unwrap();
+                    "extracted_notes":[],"finish":"stop","complete":true}),
+                None,
+                now,
+            )
+            .unwrap();
         }
-        persistence::append_finished_event(&f.service.dispatcher, &old_id, &old_run,
-            json!({"run_id":old_run,"status":"succeeded","reason":"completed","pending_input_ids":[]}), now).unwrap();
+        persistence::append_finished_event(
+            &f.service.dispatcher,
+            &old_id,
+            &old_run,
+            json!({"run_id":old_run,"status":"succeeded","reason":"completed","pending_input_ids":[]}),
+            now,
+        )
+        .unwrap();
         let replay = reconstruct_session_context_from_events(&f.service.store, &SessionId::new(&old_id)).unwrap();
-        assert!(replay.completed_turns > 0 || !replay.window_messages.is_empty(), "must exercise old rows with recoverable events");
+        assert!(
+            replay.completed_turns > 0 || !replay.window_messages.is_empty(),
+            "must exercise old rows with recoverable events"
+        );
         if let Some(native) = native {
             checkpoints::persist_backend_resume(&f.service.store, "claude-bridge", &old_id, native, &old_run);
         }
@@ -2650,25 +3293,46 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
             "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":format!("RESUME:{old_id}:FOLLOWUP_OLD_DIRECT")}]
         }))).await.unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
-            while f.events(&sid,"run.finished").len() < idx { tokio::time::sleep(Duration::from_millis(20)).await; }
-        }).await.unwrap();
-        let text = f.events(&sid,"message.finalized").into_iter().rfind(|m|m["role"] == "assistant" && m["complete"] == true)
-            .unwrap()["text"].as_str().unwrap().to_owned();
+            while f.events(&sid, "run.finished").len() < idx {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let text = f
+            .events(&sid, "message.finalized")
+            .into_iter()
+            .rfind(|m| m["role"] == "assistant" && m["complete"] == true)
+            .unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         assert!(text.ends_with(&format!("[subagent_id: {old_id}]")), "{text}");
-        let body: Value = serde_json::from_str(text.split("\n[subagent_resume_fallback:").next().unwrap()
-            .split("\n\n[subagent_dispatch: ").next().unwrap()).unwrap();
+        let body: Value = serde_json::from_str(
+            text.split("\n[subagent_resume_fallback:")
+                .next()
+                .unwrap()
+                .split("\n\n[subagent_dispatch: ")
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(body["initSessionId"], json!(native));
         if native.is_some() {
             assert_eq!(body["prompt"], "FOLLOWUP_OLD_DIRECT");
             assert!(!text.contains("subagent_resume_fallback"));
         } else {
             let prompt = body["prompt"].as_str().unwrap();
-            assert!(prompt.contains("OLD_DIRECT_BRIEF") && prompt.contains("OLD_DIRECT_REPORT")
-                && prompt.contains("FOLLOWUP_OLD_DIRECT"), "{prompt}");
+            assert!(
+                prompt.contains("OLD_DIRECT_BRIEF")
+                    && prompt.contains("OLD_DIRECT_REPORT")
+                    && prompt.contains("FOLLOWUP_OLD_DIRECT"),
+                "{prompt}"
+            );
             assert!(text.contains("native_claude_session_unavailable_reconstructed_from_history"));
         }
         assert_eq!(settings()["api_child"]["native_claude"], true);
-        assert_eq!(f.events(&old_id,"run.finished").len(), 2);
+        assert_eq!(f.events(&old_id, "run.finished").len(), 2);
     }
 
     service2.shutdown().await;
@@ -2679,21 +3343,40 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subagent_resume_api_history_and_errors() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
-    let other_sid = f.service.session_create(&f.admin, command("create-other", json!({
-        "workspace_id": "isolated",
-        "baseline_tier": "low",
-        "policy_id": "auto_approve",
-        "features_override": {"enable_rationale": false, "enable_prefetch": false}
-    }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    let other_sid = f
+        .service
+        .session_create(
+            &f.admin,
+            command(
+                "create-other",
+                json!({
+                    "workspace_id": "isolated",
+                    "baseline_tier": "low",
+                    "policy_id": "auto_approve",
+                    "features_override": {"enable_rationale": false, "enable_prefetch": false}
+                }),
+            ),
+        )
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     let runner1 = f.service.sessions.lock().unwrap().get(&sid).unwrap().session_tool_runner.clone();
     let runner_other = f.service.sessions.lock().unwrap().get(&other_sid).unwrap().session_tool_runner.clone();
 
     // Unknown ID error
-    let err_unknown = runner1.execute(CallId::new("c-unk"), "subagent".into(), json!({
-        "resume": "nonexistent-subagent-xyz",
-        "background": false, "brief": "hello"
-    }), CancellationToken::new()).await;
+    let err_unknown = runner1
+        .execute(
+            CallId::new("c-unk"),
+            "subagent".into(),
+            json!({
+                "resume": "nonexistent-subagent-xyz",
+                "background": false, "brief": "hello"
+            }),
+            CancellationToken::new(),
+        )
+        .await;
     assert!(err_unknown.is_error, "{}", err_unknown.output);
     assert!(err_unknown.output.contains("UNKNOWN_SUBAGENT_ID"), "{}", err_unknown.output);
 
@@ -2702,21 +3385,35 @@ async fn subagent_resume_api_history_and_errors() {
         ModelEvent::TextDelta { text: "FIRST_TURN_ANSWER".into() },
         ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None },
     ]);
-    let res1 = runner1.execute(CallId::new("c-api-1"), "subagent".into(), json!({
-        "background": false, "name": "route-check", "brief": "FIRST_STEP_TASK",
-        "context": "fresh",
-        "tier": "med",
-        "allow_write": false,
-        "rationale": "First turn investigation"
-    }), CancellationToken::new()).await;
+    let res1 = runner1
+        .execute(
+            CallId::new("c-api-1"),
+            "subagent".into(),
+            json!({
+                "background": false, "name": "route-check", "brief": "FIRST_STEP_TASK",
+                "context": "fresh",
+                "tier": "med",
+                "allow_write": false,
+                "rationale": "First turn investigation"
+            }),
+            CancellationToken::new(),
+        )
+        .await;
     assert!(!res1.is_error, "{}", res1.output);
     let cid = res1.output.rsplit("[subagent_id: ").next().unwrap().trim_end_matches(']').to_owned();
 
     // Cross-parent reject
-    let err_cross = runner_other.execute(CallId::new("c-cross"), "subagent".into(), json!({
-        "resume": cid,
-        "background": false, "brief": "hijack"
-    }), CancellationToken::new()).await;
+    let err_cross = runner_other
+        .execute(
+            CallId::new("c-cross"),
+            "subagent".into(),
+            json!({
+                "resume": cid,
+                "background": false, "brief": "hijack"
+            }),
+            CancellationToken::new(),
+        )
+        .await;
     assert!(err_cross.is_error, "{}", err_cross.output);
     assert!(err_cross.output.contains("CROSS_PARENT_SUBAGENT_RESUME"), "{}", err_cross.output);
 
@@ -2728,22 +3425,42 @@ async fn subagent_resume_api_history_and_errors() {
         ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None },
     ]);
     let _ = provider.take_requests();
-    let res2 = runner1.execute(CallId::new("c-api-2"), "subagent".into(), json!({
-        "resume": "route-check", "tier": "high",
-        "background": false, "brief": "SECOND_STEP_FOLLOWUP",
-        "rationale": "Continue previous API subagent"
-    }), CancellationToken::new()).await;
+    let res2 = runner1
+        .execute(
+            CallId::new("c-api-2"),
+            "subagent".into(),
+            json!({
+                "resume": "route-check", "tier": "high",
+                "background": false, "brief": "SECOND_STEP_FOLLOWUP",
+                "rationale": "Continue previous API subagent"
+            }),
+            CancellationToken::new(),
+        )
+        .await;
     assert!(!res2.is_error, "{}", res2.output);
-    assert!(res2.output.starts_with("SECOND_TURN_ANSWER") && res2.output.contains(&format!("[subagent_id: {cid}]")), "{}", res2.output);
-    assert!(!res2.output.contains("[subagent_resume_fallback:"), "API resume with history should not fall back: {}", res2.output);
+    assert!(
+        res2.output.starts_with("SECOND_TURN_ANSWER") && res2.output.contains(&format!("[subagent_id: {cid}]")),
+        "{}",
+        res2.output
+    );
+    assert!(
+        !res2.output.contains("[subagent_resume_fallback:"),
+        "API resume with history should not fall back: {}",
+        res2.output
+    );
 
     let reqs2 = provider.take_requests();
     assert_eq!(reqs2.len(), 1);
     assert_eq!(list()["items"][0]["tier"], "high");
     assert_eq!(list()["items"][0]["model"], "model-high");
-    let msgs_text: String = reqs2[0].messages.iter()
+    let msgs_text: String = reqs2[0]
+        .messages
+        .iter()
         .flat_map(|m| m.blocks.iter())
-        .filter_map(|b| match b { Block::Text { text } => Some(text.as_str()), _ => None })
+        .filter_map(|b| match b {
+            Block::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
         .collect::<Vec<_>>()
         .join("\n");
     assert!(msgs_text.contains("FIRST_STEP_TASK"), "missing turn 1 user msg: {msgs_text}");
@@ -2758,11 +3475,18 @@ async fn subagent_resume_api_history_and_errors() {
     let hang_cancel_clone = hang_cancel.clone();
     let runner_bg = Arc::clone(&runner1);
     let hang_handle = tokio::spawn(async move {
-        runner_bg.execute(CallId::new("c-hang"), "subagent".into(), json!({
-            "background": false, "brief": "HANG_TASK",
-            "context": "fresh",
-            "tier": "med"
-        }), hang_cancel_clone).await
+        runner_bg
+            .execute(
+                CallId::new("c-hang"),
+                "subagent".into(),
+                json!({
+                    "background": false, "brief": "HANG_TASK",
+                    "context": "fresh",
+                    "tier": "med"
+                }),
+                hang_cancel_clone,
+            )
+            .await
     });
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -2771,12 +3495,22 @@ async fn subagent_resume_api_history_and_errors() {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.unwrap();
-    let hanging_cid = f.service.registry.cache_keepalive.active_subagents.lock().unwrap().iter().next().unwrap().clone();
-    let err_running = runner1.execute(CallId::new("c-busy"), "subagent".into(), json!({
-        "resume": hanging_cid,
-        "background": false, "brief": "too early"
-    }), CancellationToken::new()).await;
+    })
+    .await
+    .unwrap();
+    let hanging_cid =
+        f.service.registry.cache_keepalive.active_subagents.lock().unwrap().iter().next().unwrap().clone();
+    let err_running = runner1
+        .execute(
+            CallId::new("c-busy"),
+            "subagent".into(),
+            json!({
+                "resume": hanging_cid,
+                "background": false, "brief": "too early"
+            }),
+            CancellationToken::new(),
+        )
+        .await;
     assert!(err_running.is_error, "{}", err_running.output);
     assert!(err_running.output.contains("SUBAGENT_STILL_RUNNING"), "{}", err_running.output);
     let subs_while_running = f.service.session_subagents(json!({"session_id": sid})).unwrap();
@@ -2800,12 +3534,18 @@ async fn resume_fallback_summary_keeps_the_task_and_the_latest_entries() {
     let ev = |kind: &str, payload: Value| {
         append_internal_event(&f.service.dispatcher, &sid, kind, Some("r1"), payload, None, auth::now_ms()).unwrap();
     };
-    ev("message.finalized", json!({"message_id": "m-task", "role": "user", "text": format!("原始任务：修复渲染管线。{}任务结尾", "细节".repeat(1500))}));
+    ev(
+        "message.finalized",
+        json!({"message_id": "m-task", "role": "user", "text": format!("原始任务：修复渲染管线。{}任务结尾", "细节".repeat(1500))}),
+    );
     let short_history = build_child_history_fallback_summary(&f.service.store, &sid, &[]);
     assert!(short_history.ends_with("任务结尾"), "the first task gets the same budget in a short history");
     for i in 0..80 {
         ev("tool.state", json!({"state": "running", "name": "run_code", "call_id": format!("c{i}")}));
-        ev("tool.state", json!({"state": "completed", "name": "run_code", "call_id": format!("c{i}"), "output": format!("第{i}步输出 {}", "结果".repeat(200))}));
+        ev(
+            "tool.state",
+            json!({"state": "completed", "name": "run_code", "call_id": format!("c{i}"), "output": format!("第{i}步输出 {}", "结果".repeat(200))}),
+        );
     }
     ev("error.recorded", json!({"code": "TIMEOUT", "message_key": "最后一次失败：渲染超时"}));
     let summary = build_child_history_fallback_summary(&f.service.store, &sid, &[]);
@@ -2820,10 +3560,12 @@ async fn resume_fallback_summary_keeps_the_task_and_the_latest_entries() {
     assert_eq!(summary.matches("原始任务").count(), 1);
 
     // 2. A short history is returned whole, without a marker or a repeated first entry.
-    let short = f.service.session_create(&f.admin, command("create-short", json!({"workspace_id": "isolated"}))).unwrap()["session_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let short =
+        f.service.session_create(&f.admin, command("create-short", json!({"workspace_id": "isolated"}))).unwrap()
+            ["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
     for (kind, payload) in [
         ("message.finalized", json!({"message_id": "m1", "role": "user", "text": "小任务"})),
         ("tool.state", json!({"state": "failed", "name": "bash", "call_id": "c", "error": "命令失败"})),
@@ -2836,33 +3578,61 @@ async fn resume_fallback_summary_keeps_the_task_and_the_latest_entries() {
         "[user] 小任务\n[tool:bash] 命令失败\n[assistant] 已处理",
     );
 
-    let huge = f.service.session_create(&f.admin, command("create-oversized-brief", json!({"workspace_id":"isolated"}))).unwrap();
+    let huge = f
+        .service
+        .session_create(&f.admin, command("create-oversized-brief", json!({"workspace_id":"isolated"})))
+        .unwrap();
     let huge = huge["session_id"].as_str().unwrap();
-    append_internal_event(&f.service.dispatcher, huge, "message.finalized", Some("r1"), json!({
-        "message_id":"huge-brief", "role":"user", "text":format!("任务开头{}尾部验收", "细节".repeat(2_500))
-    }), None, auth::now_ms()).unwrap();
+    append_internal_event(
+        &f.service.dispatcher,
+        huge,
+        "message.finalized",
+        Some("r1"),
+        json!({
+            "message_id":"huge-brief", "role":"user", "text":format!("任务开头{}尾部验收", "细节".repeat(2_500))
+        }),
+        None,
+        auth::now_ms(),
+    )
+    .unwrap();
     let summary = build_child_history_fallback_summary(&f.service.store, huge, &[]);
     assert!(summary.starts_with("[user] 任务开头") && summary.contains("omitted") && summary.ends_with("尾部验收"));
 
     // 3. Legacy parent-stream events go through the same budget.
     let mut legacy = vec![("subagent.started".to_owned(), json!({"trigger_reason": "首个原因"}).to_string(), 1)];
     for i in 0..12 {
-        legacy.push(("tool.state".to_owned(), json!({"brief": format!("第{i}轮任务"), "output": "输出".repeat(900)}).to_string(), 2 + i));
+        legacy.push((
+            "tool.state".to_owned(),
+            json!({"brief": format!("第{i}轮任务"), "output": "输出".repeat(900)}).to_string(),
+            2 + i,
+        ));
     }
     legacy.push(("subagent.failed".to_owned(), json!({"error": "最近失败"}).to_string(), 99));
     let summary = build_child_history_fallback_summary(&f.service.store, "missing-child", &legacy);
     assert!(chars(&summary) <= 8000, "{}", chars(&summary));
     assert!(summary.starts_with("Trigger reason: 首个原因"), "{summary}");
     assert!(summary.ends_with("Previous failure: 最近失败"), "{summary}");
-    assert!(summary.contains("earlier entries omitted") && summary.contains("第11轮任务") && !summary.contains("第0轮任务"), "{summary}");
+    assert!(
+        summary.contains("earlier entries omitted") && summary.contains("第11轮任务") && !summary.contains("第0轮任务"),
+        "{summary}"
+    );
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ultra_review_subagents_share_prefix_with_fresh_context_and_tail_perspective() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
-    f.service.session_update(&f.admin, command("ultra-on", json!({
-        "session_id": sid, "expected_seq": f.seq(&sid), "patch": { "ultra": true }
-    }))).await.unwrap();
+    f.service
+        .session_update(
+            &f.admin,
+            command(
+                "ultra-on",
+                json!({
+                    "session_id": sid, "expected_seq": f.seq(&sid), "patch": { "ultra": true }
+                }),
+            ),
+        )
+        .await
+        .unwrap();
 
     let shared_brief = "请审查 crates/server/src/usage.rs 的变更逻辑，确认不存在空值或时间解析遗漏。";
     provider.push_low(tool_call_events(
@@ -2879,10 +3649,19 @@ async fn ultra_review_subagents_share_prefix_with_fresh_context_and_tail_perspec
     provider.push_med(vec![ModelEvent::TextDelta { text: "boundary ok".into() }]);
     provider.push_low(vec![ModelEvent::TextDelta { text: "reviews complete".into() }]);
 
-    f.service.turn_send(&f.admin, command("ultra-review-dispatch", json!({
-        "session_id": sid, "skip_prefetch": true,
-        "content": [{"type": "text", "text": "run ultra review"}]
-    }))).await.unwrap();
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "ultra-review-dispatch",
+                json!({
+                    "session_id": sid, "skip_prefetch": true,
+                    "content": [{"type": "text", "text": "run ultra review"}]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
     assert_eq!(f.finalized(&sid).await["text"], "reviews complete");
 
     let reqs = provider.take_requests();
@@ -2894,8 +3673,14 @@ async fn ultra_review_subagents_share_prefix_with_fresh_context_and_tail_perspec
     assert!(!child_reqs[0].system_layers.iter().any(|l| l.contains("Ultra 模式 · 编排规则")));
 
     // 2. Shared brief prefix is identical; perspective difference appears only at the tail.
-    let prompt0 = match &child_reqs[0].messages[0].blocks[0] { Block::Text { text } => text.as_str(), _ => panic!("expected text") };
-    let prompt1 = match &child_reqs[1].messages[0].blocks[0] { Block::Text { text } => text.as_str(), _ => panic!("expected text") };
+    let prompt0 = match &child_reqs[0].messages[0].blocks[0] {
+        Block::Text { text } => text.as_str(),
+        _ => panic!("expected text"),
+    };
+    let prompt1 = match &child_reqs[1].messages[0].blocks[0] {
+        Block::Text { text } => text.as_str(),
+        _ => panic!("expected text"),
+    };
     assert!(prompt0.starts_with(shared_brief));
     assert!(prompt1.starts_with(shared_brief));
     assert!(prompt0.contains("[审查视角：安全（security）]"));
@@ -2918,10 +3703,26 @@ async fn parent_receives_final_subagent_report_tail_and_can_page_the_full_report
     let prefix = "证".repeat(16_000);
     let conclusion = "
 END_OF_SUBAGENT_REPORT";
-    provider.push_low(tool_call_events("long-report", "subagent", json!({"context":"fresh","background":false,"task":"Write report"})));
-    provider.push_med(vec![ModelEvent::TextDelta { text: prefix.clone() }, ModelEvent::TextDelta { text: conclusion.into() }]);
+    provider.push_low(tool_call_events(
+        "long-report",
+        "subagent",
+        json!({"context":"fresh","background":false,"task":"Write report"}),
+    ));
+    provider.push_med(vec![
+        ModelEvent::TextDelta { text: prefix.clone() },
+        ModelEvent::TextDelta { text: conclusion.into() },
+    ]);
     provider.push_low(vec![ModelEvent::TextDelta { text: "PARENT_DONE".into() }]);
-    f.service.turn_send(&f.admin, command("parent-report", json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"delegate"}]}))).await.unwrap();
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "parent-report",
+                json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"delegate"}]}),
+            ),
+        )
+        .await
+        .unwrap();
     assert_eq!(f.finalized(&sid).await["text"], "PARENT_DONE");
     let requests = provider.take_requests();
     let parent = requests.iter().rev().find(|r| r.session_id.as_str() == sid).unwrap();
@@ -2934,12 +3735,24 @@ END_OF_SUBAGENT_REPORT";
     let mut restored = String::new();
     let mut offset = 0;
     loop {
-        let slice = f.service.store.read_evidence_slice_by_handle(harness_store::EvidenceSliceRequest {
-            session_id: &sid, handle, anchor: harness_store::EvidenceAnchor::Head, offset,
-            limit: Some(8_192), caller: "ptc", max_handle_bytes: None, max_session_bytes: None,
-        }).unwrap();
+        let slice = f
+            .service
+            .store
+            .read_evidence_slice_by_handle(harness_store::EvidenceSliceRequest {
+                session_id: &sid,
+                handle,
+                anchor: harness_store::EvidenceAnchor::Head,
+                offset,
+                limit: Some(8_192),
+                caller: "ptc",
+                max_handle_bytes: None,
+                max_session_bytes: None,
+            })
+            .unwrap();
         restored.push_str(&slice.text);
-        if !slice.has_more { break; }
+        if !slice.has_more {
+            break;
+        }
         assert!(slice.next_offset > offset);
         offset = slice.next_offset;
     }
@@ -2958,13 +3771,26 @@ async fn subagent_bare_model_routes_to_matching_provider_instead_of_tier() {
         has_key: true,
         provider: Some(other.clone()),
     });
-    parent.push_low(tool_call_events("delegate", "subagent", json!({
-        "background":false, "context":"fresh", "task":"check route", "tier":"xhigh", "model":"claude-opus-5-5"
-    })));
+    parent.push_low(tool_call_events(
+        "delegate",
+        "subagent",
+        json!({
+            "background":false, "context":"fresh", "task":"check route", "tier":"xhigh", "model":"claude-opus-5-5"
+        }),
+    ));
     parent.push_low(vec![ModelEvent::TextDelta { text: "PARENT_DONE".into() }]);
-    f.service.turn_send(&f.admin, command("bare-route", json!({
-        "session_id":sid, "skip_prefetch":true, "content":[{"type":"text","text":"delegate"}]
-    }))).await.unwrap();
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "bare-route",
+                json!({
+                    "session_id":sid, "skip_prefetch":true, "content":[{"type":"text","text":"delegate"}]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
     assert_eq!(f.finalized(&sid).await["text"], "PARENT_DONE");
     assert!(parent.take_requests().iter().all(|r| r.session_id.as_str() == sid));
     let requests = other.take_requests();
@@ -2976,14 +3802,27 @@ async fn subagent_unknown_model_or_provider_fails_before_dispatch() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let invalid = ["no-such-model", "missing/model-high", "tiered/no-such-model"];
     for model in invalid {
-        provider.push_low(tool_call_events(model, "subagent", json!({
-            "background":false, "context":"fresh", "task":"check route", "tier":"high", "model":model
-        })));
+        provider.push_low(tool_call_events(
+            model,
+            "subagent",
+            json!({
+                "background":false, "context":"fresh", "task":"check route", "tier":"high", "model":model
+            }),
+        ));
     }
     provider.push_low(vec![ModelEvent::TextDelta { text: "PARENT_DONE".into() }]);
-    f.service.turn_send(&f.admin, command("bad-route", json!({
-        "session_id":sid, "skip_prefetch":true, "content":[{"type":"text","text":"delegate"}]
-    }))).await.unwrap();
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "bad-route",
+                json!({
+                    "session_id":sid, "skip_prefetch":true, "content":[{"type":"text","text":"delegate"}]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
     assert_eq!(f.finalized(&sid).await["text"], "PARENT_DONE");
     assert!(f.events(&sid, "subagent.started").is_empty());
     let requests = provider.take_requests();
@@ -2998,11 +3837,24 @@ async fn subagent_unknown_model_or_provider_fails_before_dispatch() {
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn default_fork_rejects_conflicting_route_options_before_starting_child() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
-    provider.push_low(tool_call_events("bad-fork", "subagent", json!({
-        "background":false,"task":"conflicting fork","tier":"high","model":"tiered/model-high","thinking":"max"
-    })));
+    provider.push_low(tool_call_events(
+        "bad-fork",
+        "subagent",
+        json!({
+            "background":false,"task":"conflicting fork","tier":"high","model":"tiered/model-high","thinking":"max"
+        }),
+    ));
     provider.push_low(vec![ModelEvent::TextDelta { text: "PARENT_RECOVERED".into() }]);
-    f.service.turn_send(&f.admin, command("fork-conflict", json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"delegate"}]}))).await.unwrap();
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "fork-conflict",
+                json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"delegate"}]}),
+            ),
+        )
+        .await
+        .unwrap();
     assert_eq!(f.finalized(&sid).await["text"], "PARENT_RECOVERED");
     assert!(f.events(&sid, "subagent.started").is_empty());
     let requests = provider.take_requests();
@@ -3018,9 +3870,15 @@ async fn automatic_api_diagnosis_releases_caller_after_one_minute() {
     let hung = Arc::new(AtomicBool::new(false));
     provider.push_med_hang(hung.clone());
     let start = tokio::time::Instant::now();
-    let (result, meta) = runner.execute_subagent_detailed(CallId::new("automatic-deadline"), json!({
-        "task":"Diagnose without blocking the main turn", "tier":"med", "automatic":true, "allow_write":false
-    }), CancellationToken::new()).await;
+    let (result, meta) = runner
+        .execute_subagent_detailed(
+            CallId::new("automatic-deadline"),
+            json!({
+                "task":"Diagnose without blocking the main turn", "tier":"med", "automatic":true, "allow_write":false
+            }),
+            CancellationToken::new(),
+        )
+        .await;
     assert!(hung.load(Ordering::SeqCst));
     assert!(result.is_error && meta.timed_out, "{}", result.output);
     assert!(start.elapsed() <= Duration::from_secs(61), "{:?}", start.elapsed());
@@ -3032,36 +3890,52 @@ async fn automatic_api_diagnosis_releases_caller_after_one_minute() {
 async fn ultra_dispatch_snapshots_actual_route_and_resume_never_reapplies_defaults() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let root = sid.clone();
-    f.service.store.write_with(move |tx,_| {
-        tx.execute("UPDATE session SET settings_json=json_set(settings_json,'$.ultra',json('true')) WHERE id=?1", [&root])?;
-        Ok(())
-    }).unwrap();
+    f.service
+        .store
+        .write_with(move |tx, _| {
+            tx.execute(
+                "UPDATE session SET settings_json=json_set(settings_json,'$.ultra',json('true')) WHERE id=?1",
+                [&root],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     // The synthetic runner is invoked directly; a real request registers its channel before tools run.
-    f.service.registry.agy_mcp().set_team_access(&sid,true,false,false);
+    f.service.registry.agy_mcp().set_team_access(&sid, true, false, false);
     let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
-    let admit = |call: &str, args: Value| runner.dispatch_subagent(CallId::new(call), args,
-        CancellationToken::new(), Some(RunId::new("synthetic-board")));
+    let admit = |call: &str, args: Value| {
+        runner.dispatch_subagent(CallId::new(call), args, CancellationToken::new(), Some(RunId::new("synthetic-board")))
+    };
     async fn completed(f: &Fixture, result: ToolExecResult) -> String {
         assert!(!result.is_error, "{}", result.output);
-        let id=result.output.rsplit("[subagent_id: ").next().unwrap().trim_end_matches(']').to_owned();
+        let id = result.output.rsplit("[subagent_id: ").next().unwrap().trim_end_matches(']').to_owned();
         tokio::time::timeout(Duration::from_secs(10), async {
             while f.service.registry.subagent_runs.lock().unwrap().contains_key(&id) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-        }).await.expect("synthetic child settled");
+        })
+        .await
+        .expect("synthetic child settled");
         id
     }
-    let snapshots = |id: &str| f.service.store.read_with(|db| {
-        let mut q=db.prepare("SELECT json_array(json_extract(spec_json,'$.tier'),json_extract(spec_json,'$.provider_id'),
+    let snapshots = |id: &str| {
+        f.service
+            .store
+            .read_with(|db| {
+                let mut q = db.prepare(
+                    "SELECT json_array(json_extract(spec_json,'$.tier'),json_extract(spec_json,'$.provider_id'),
             json_extract(spec_json,'$.model_id'),json_extract(spec_json,'$.thinking')) FROM job
-            WHERE kind='subagent' AND json_extract(spec_json,'$.child_id')=?1 ORDER BY rowid")?;
-        let rows=q.query_map([id],|r| r.get::<_,String>(0))?;
-        Ok(rows.collect::<std::result::Result<Vec<_>,_>>()?)
-    }).unwrap();
-    let first = completed(&f, admit("new",json!({"kind":"one_shot","task":"First synthetic card"})).await).await;
-    let low = json!(["low","tiered","model-low","off"]).to_string();
-    let med = json!(["med","tiered","model-med","medium"]).to_string();
-    let high = json!(["high","tiered","model-high","high"]).to_string();
+            WHERE kind='subagent' AND json_extract(spec_json,'$.child_id')=?1 ORDER BY rowid",
+                )?;
+                let rows = q.query_map([id], |r| r.get::<_, String>(0))?;
+                Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+            })
+            .unwrap()
+    };
+    let first = completed(&f, admit("new", json!({"kind":"one_shot","task":"First synthetic card"})).await).await;
+    let low = json!(["low", "tiered", "model-low", "off"]).to_string();
+    let med = json!(["med", "tiered", "model-med", "medium"]).to_string();
+    let high = json!(["high", "tiered", "model-high", "high"]).to_string();
     assert_eq!(snapshots(&first), [low.clone()]);
     // A mutable child-session selector isn't the historical job's actual selector.
     let mutable = first.clone();
@@ -3074,91 +3948,163 @@ async fn ultra_dispatch_snapshots_actual_route_and_resume_never_reapplies_defaul
     f.service.features_set(&f.admin, command("role-defaults",json!({"scope":"machine",
         "ultra_default_tiers":{"main":"high","lead":"med","one_shot":"high","resident":"med","review":"high"}
     }))).await.unwrap();
-    f.service.registry.register(ProviderEntry { id:"other".into(),kind:"anthropic".into(),base_url:String::new(),
-        models:vec!["different".into()],has_key:true,provider:Some(provider) });
-    f.service.tier_set(&f.admin, command("new-low",json!({"scope":"machine","tier":"low",
-        "primary":{"provider_id":"other","model_id":"different","default_thinking":"high"}}))).await.unwrap();
+    f.service.registry.register(ProviderEntry {
+        id: "other".into(),
+        kind: "anthropic".into(),
+        base_url: String::new(),
+        models: vec!["different".into()],
+        has_key: true,
+        provider: Some(provider),
+    });
+    f.service
+        .tier_set(
+            &f.admin,
+            command(
+                "new-low",
+                json!({"scope":"machine","tier":"low",
+        "primary":{"provider_id":"other","model_id":"different","default_thinking":"high"}}),
+            ),
+        )
+        .await
+        .unwrap();
 
-    for (call,tier) in [("same",None),("overridden",Some("med")),("inherit-override",None)] {
-        let result=admit(call,json!({"resume":first,"tier":tier,"task":"Continue card"})).await;
-        assert_eq!(completed(&f,result).await, first);
+    for (call, tier) in [("same", None), ("overridden", Some("med")), ("inherit-override", None)] {
+        let result = admit(call, json!({"resume":first,"tier":tier,"task":"Continue card"})).await;
+        assert_eq!(completed(&f, result).await, first);
     }
-    assert_eq!(snapshots(&first), [low.clone(),low,med.clone(),med.clone()]);
-    for (args,why) in [
-        (json!({"resume":first,"tier":"low","task":"Continue"}),"provider"),
-        (json!({"resume":first,"model":"other/different","task":"Continue"}),"provider"),
-        (json!({"resume":first,"kind":"lead","task":"Continue"}),"inherits"),
+    assert_eq!(snapshots(&first), [low.clone(), low, med.clone(), med.clone()]);
+    for (args, why) in [
+        (json!({"resume":first,"tier":"low","task":"Continue"}), "provider"),
+        (json!({"resume":first,"model":"other/different","task":"Continue"}), "provider"),
+        (json!({"resume":first,"kind":"lead","task":"Continue"}), "inherits"),
     ] {
-        let result=admit("blocked",args).await;
-        assert!(result.is_error && result.output.contains(why),"{}",result.output);
+        let result = admit("blocked", args).await;
+        assert!(result.is_error && result.output.contains(why), "{}", result.output);
     }
-    assert_eq!(snapshots(&first).len(),4, "no rejected override created a job");
-    let next=completed(&f,admit("next",json!({"kind":"one_shot","task":"New default"})).await).await;
-    let explicit=completed(&f,admit("explicit",json!({"kind":"one_shot","tier":"med","task":"Explicit override"})).await).await;
+    assert_eq!(snapshots(&first).len(), 4, "no rejected override created a job");
+    let next = completed(&f, admit("next", json!({"kind":"one_shot","task":"New default"})).await).await;
+    let explicit =
+        completed(&f, admit("explicit", json!({"kind":"one_shot","tier":"med","task":"Explicit override"})).await)
+            .await;
     assert_eq!(snapshots(&next), [high.clone()]);
     assert_eq!(snapshots(&explicit), [med]);
-    let review=completed(&f,admit("old-lens",json!({"perspective":"correctness","task":"Review fixture"})).await).await;
+    let review =
+        completed(&f, admit("old-lens", json!({"perspective":"correctness","task":"Review fixture"})).await).await;
     assert_eq!(snapshots(&review), [high], "legacy Ultra lenses also use the review default");
-    assert_eq!(f.service.store.read_with(|db| harness_store::team::kind_for_card(db,&review)).unwrap(),
-        Some(harness_store::team::TeamKind::Review), "a fresh background lens retains identity on resume");
-    let denied=admit("review-reroute",json!({"resume":review,"tier":"low","task":"Follow up"})).await;
-    assert!(denied.is_error && denied.output.contains("provider"),"{}",denied.output);
+    assert_eq!(
+        f.service.store.read_with(|db| harness_store::team::kind_for_card(db, &review)).unwrap(),
+        Some(harness_store::team::TeamKind::Review),
+        "a fresh background lens retains identity on resume"
+    );
+    let denied = admit("review-reroute", json!({"resume":review,"tier":"low","task":"Follow up"})).await;
+    assert!(denied.is_error && denied.output.contains("provider"), "{}", denied.output);
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ultra_accepted_lead_can_collect_member_report_without_reopening_its_card() {
-    let (f,p,sid) = setup_tiered_fixture("auto_approve").await;
-    let root=sid.clone();
-    f.service.store.write_with(move |tx,_| {
-        tx.execute("UPDATE session SET settings_json=json_set(settings_json,'$.ultra',json('true')) WHERE id=?1",[root])?;
-        Ok(())
-    }).unwrap();
-    f.service.registry.agy_mcp().set_team_access(&sid,true,false,false);
-    let runner=f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
-    let call=|id: &str, args: Value| runner.dispatch_subagent(CallId::new(id),args,
-        CancellationToken::new(),Some(RunId::new("synthetic-board")));
-    p.push_med(tool_call_events("member","subagent",json!({"kind":"one_shot","tier":"high","task":"Check contract"})));
-    p.push_med(tool_call_events("verify","bash",json!({"cmd":"node --version","cwd":"."})));
-    p.push_med(vec![ModelEvent::TextDelta{text:"Lead complete".into()}]);
-    let release=Arc::new(tokio::sync::Notify::new());
-    p.high_scripts.lock().unwrap().push_back(ScriptAction::Wait(release.clone(),
-        vec![ModelEvent::TextDelta{text:"SYNTHETIC_LATE_REPORT".into()}]));
-    let first=call("start",json!({"kind":"lead","task":"Lead fixture","team_card":{"acceptance":{
-        "kind":"named_test","command":"node --version","cwd":"."}}})).await;
-    assert!(!first.is_error,"{}",first.output);
-    let id=first.output.rsplit("[subagent_id: ").next().unwrap().trim_end_matches(']').to_owned();
-    let wait=|id: String| { let registry=f.service.registry.clone(); async move {
-        tokio::time::timeout(Duration::from_secs(10),async {
-            while registry.subagent_runs.lock().unwrap().contains_key(&id) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        }).await.unwrap()
-    }};
-    let member=ultra_api::wait_for_ultra_card(&f,&id,"one_shot").await;
-    p.push_med(vec![ModelEvent::TextDelta{text:"Lead processed the member result".into()}]);
+    let (f, p, sid) = setup_tiered_fixture("auto_approve").await;
+    let root = sid.clone();
+    f.service
+        .store
+        .write_with(move |tx, _| {
+            tx.execute(
+                "UPDATE session SET settings_json=json_set(settings_json,'$.ultra',json('true')) WHERE id=?1",
+                [root],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    f.service.registry.agy_mcp().set_team_access(&sid, true, false, false);
+    let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
+    let call = |id: &str, args: Value| {
+        runner.dispatch_subagent(CallId::new(id), args, CancellationToken::new(), Some(RunId::new("synthetic-board")))
+    };
+    p.push_med(tool_call_events(
+        "member",
+        "subagent",
+        json!({"kind":"one_shot","tier":"high","task":"Check contract"}),
+    ));
+    p.push_med(tool_call_events("verify", "bash", json!({"cmd":"node --version","cwd":"."})));
+    p.push_med(vec![ModelEvent::TextDelta { text: "Lead complete".into() }]);
+    let release = Arc::new(tokio::sync::Notify::new());
+    p.high_scripts.lock().unwrap().push_back(ScriptAction::Wait(
+        release.clone(),
+        vec![ModelEvent::TextDelta { text: "SYNTHETIC_LATE_REPORT".into() }],
+    ));
+    let first = call(
+        "start",
+        json!({"kind":"lead","task":"Lead fixture","team_card":{"acceptance":{
+        "kind":"named_test","command":"node --version","cwd":"."}}}),
+    )
+    .await;
+    assert!(!first.is_error, "{}", first.output);
+    let id = first.output.rsplit("[subagent_id: ").next().unwrap().trim_end_matches(']').to_owned();
+    let wait = |id: String| {
+        let registry = f.service.registry.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while registry.subagent_runs.lock().unwrap().contains_key(&id) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let member = ultra_api::wait_for_ultra_card(&f, &id, "one_shot").await;
+    p.push_med(vec![ModelEvent::TextDelta { text: "Lead processed the member result".into() }]);
     release.notify_one();
     wait(member).await;
     wait(id.clone()).await;
-    let accepted_job=|| f.service.store.read_with(|db| Ok(db.query_row(
-        "SELECT job_id FROM team_cards WHERE child=?1 AND card_state='accepted'",[&id],|r|r.get::<_,String>(0))?)).unwrap();
-    let original=accepted_job();
-    p.push_med(tool_call_events("get-member","subagent",json!({"action":"list"})));
-    p.push_med(tool_call_events("new-member","subagent",json!({"kind":"resident","task":"Should not admit"})));
-    p.push_med(vec![ModelEvent::TextDelta{text:"Collected".into()}]);
-    let second=call("collect",json!({"resume":id,"task":"Collect member result"})).await;
-    assert!(!second.is_error,"{}",second.output); wait(id.clone()).await;
-    assert_eq!(accepted_job(),original);
-    assert_eq!(f.service.store.read_with(|db| Ok(db.query_row("SELECT count(*) FROM session WHERE parent_session_id=?1",
-        [&id],|r|r.get::<_,i64>(0))?)).unwrap(),1);
-    let requests=p.take_requests();
-    let reports:Vec<_>=requests.iter().filter(|r|r.session_id.as_str()==id)
-        .flat_map(|r|&r.messages).flat_map(|m|&m.blocks).collect();
+    let accepted_job = || {
+        f.service
+            .store
+            .read_with(|db| {
+                Ok(db.query_row(
+                    "SELECT job_id FROM team_cards WHERE child=?1 AND card_state='accepted'",
+                    [&id],
+                    |r| r.get::<_, String>(0),
+                )?)
+            })
+            .unwrap()
+    };
+    let original = accepted_job();
+    p.push_med(tool_call_events("get-member", "subagent", json!({"action":"list"})));
+    p.push_med(tool_call_events("new-member", "subagent", json!({"kind":"resident","task":"Should not admit"})));
+    p.push_med(vec![ModelEvent::TextDelta { text: "Collected".into() }]);
+    let second = call("collect", json!({"resume":id,"task":"Collect member result"})).await;
+    assert!(!second.is_error, "{}", second.output);
+    wait(id.clone()).await;
+    assert_eq!(accepted_job(), original);
+    assert_eq!(
+        f.service
+            .store
+            .read_with(|db| Ok(db.query_row(
+                "SELECT count(*) FROM session WHERE parent_session_id=?1",
+                [&id],
+                |r| r.get::<_, i64>(0)
+            )?))
+            .unwrap(),
+        1
+    );
+    let requests = p.take_requests();
+    let reports: Vec<_> = requests
+        .iter()
+        .filter(|r| r.session_id.as_str() == id)
+        .flat_map(|r| &r.messages)
+        .flat_map(|m| &m.blocks)
+        .collect();
     // The member report reaches the lead once (its wake); a later list must not repeat an already-delivered report.
-    assert!(requests.iter().filter(|r|r.session_id.as_str()==id)
-        .any(|r|format!("{:?}",r.messages).contains("SYNTHETIC_LATE_REPORT")), "member report was delivered to the lead");
-    assert!(reports.iter().any(|b|matches!(b,Block::ToolResult{call_id,content,is_error:false,..}
+    assert!(
+        requests
+            .iter()
+            .filter(|r| r.session_id.as_str() == id)
+            .any(|r| format!("{:?}", r.messages).contains("SYNTHETIC_LATE_REPORT")),
+        "member report was delivered to the lead"
+    );
+    assert!(reports.iter().any(|b| matches!(b,Block::ToolResult{call_id,content,is_error:false,..}
         if call_id.as_str()=="get-member" && !content.contains("SYNTHETIC_LATE_REPORT"))));
-    assert!(reports.iter().any(|b|matches!(b,Block::ToolResult{call_id,is_error:true,..}
+    assert!(reports.iter().any(|b| matches!(b,Block::ToolResult{call_id,is_error:true,..}
         if call_id.as_str()=="new-member")));
 }
 
@@ -3166,19 +4112,41 @@ async fn ultra_accepted_lead_can_collect_member_report_without_reopening_its_car
 async fn ultra_failed_member_wake_is_not_acknowledged_and_explicit_resume_retries_same_route() {
     let (f, p, sid) = setup_tiered_fixture("auto_approve").await;
     let late_provider = Arc::new(RecordingSubagentProvider::default());
-    f.service.registry.register(ProviderEntry { id:"synthetic-late".into(),kind:"anthropic".into(),base_url:String::new(),
-        models:vec!["model-late".into()],has_key:true,provider:Some(late_provider.clone()) });
-    f.service.tier_set(&f.admin, command("late-tier", json!({"scope":"machine","tier":"xhigh",
-        "primary":{"provider_id":"synthetic-late","model_id":"model-late","default_thinking":"off"}}))).await.unwrap();
+    f.service.registry.register(ProviderEntry {
+        id: "synthetic-late".into(),
+        kind: "anthropic".into(),
+        base_url: String::new(),
+        models: vec!["model-late".into()],
+        has_key: true,
+        provider: Some(late_provider.clone()),
+    });
+    f.service
+        .tier_set(
+            &f.admin,
+            command(
+                "late-tier",
+                json!({"scope":"machine","tier":"xhigh",
+        "primary":{"provider_id":"synthetic-late","model_id":"model-late","default_thinking":"off"}}),
+            ),
+        )
+        .await
+        .unwrap();
     let root = sid.clone();
-    f.service.store.write_with(move |tx, _| {
-        tx.execute("UPDATE session SET settings_json=json_set(settings_json,'$.ultra',json('true')) WHERE id=?1", [root])?;
-        Ok(())
-    }).unwrap();
+    f.service
+        .store
+        .write_with(move |tx, _| {
+            tx.execute(
+                "UPDATE session SET settings_json=json_set(settings_json,'$.ultra',json('true')) WHERE id=?1",
+                [root],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     f.service.registry.agy_mcp().set_team_access(&sid, true, false, false);
     let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
-    let call = |id: &str, args: Value| runner.dispatch_subagent(CallId::new(id), args,
-        CancellationToken::new(), Some(RunId::new("synthetic-board")));
+    let call = |id: &str, args: Value| {
+        runner.dispatch_subagent(CallId::new(id), args, CancellationToken::new(), Some(RunId::new("synthetic-board")))
+    };
     let wait = |lead: String| {
         let registry = f.service.registry.clone();
         async move {
@@ -3186,37 +4154,68 @@ async fn ultra_failed_member_wake_is_not_acknowledged_and_explicit_resume_retrie
                 while registry.subagent_runs.lock().unwrap().contains_key(&lead) {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-            }).await.expect("lead settled");
+            })
+            .await
+            .expect("lead settled");
         }
     };
-    p.push_med(tool_call_events("member", "subagent",
-        json!({"kind":"one_shot","tier":"high","task":"Check synthetic build"})));
-    p.push_med(tool_call_events("later-member", "subagent",
-        json!({"kind":"resident","tier":"xhigh","task":"Check second synthetic build"})));
+    p.push_med(tool_call_events(
+        "member",
+        "subagent",
+        json!({"kind":"one_shot","tier":"high","task":"Check synthetic build"}),
+    ));
+    p.push_med(tool_call_events(
+        "later-member",
+        "subagent",
+        json!({"kind":"resident","tier":"xhigh","task":"Check second synthetic build"}),
+    ));
     p.push_med(vec![ModelEvent::TextDelta { text: "Initial lead report".into() }]);
     p.push_med_error(ProviderError::Protocol { message: "synthetic wake rejected".into() });
     p.push_high(vec![ModelEvent::TextDelta { text: "SYNTHETIC_RETRY_RECEIPT".into() }]);
     let release = Arc::new(tokio::sync::Notify::new());
-    late_provider.low_scripts.lock().unwrap().push_back(ScriptAction::Wait(release.clone(),
-        vec![ModelEvent::TextDelta { text: "SYNTHETIC_REMAINING_MEMBER".into() }]));
+    late_provider.low_scripts.lock().unwrap().push_back(ScriptAction::Wait(
+        release.clone(),
+        vec![ModelEvent::TextDelta { text: "SYNTHETIC_REMAINING_MEMBER".into() }],
+    ));
     let first = call("lead", json!({"kind":"lead","task":"Lead fixture"})).await;
     assert!(!first.is_error, "{}", first.output);
     let lead = first.output.rsplit("[subagent_id: ").next().unwrap().trim_end_matches(']').to_owned();
     wait(lead.clone()).await;
-    let notice = f.service.store.list_undelivered_job_notifications(Some(&lead)).unwrap()
-        .into_iter().find(|row| row.kind == "job.subagent").expect("failed wake left the member report undelivered");
+    let notice = f
+        .service
+        .store
+        .list_undelivered_job_notifications(Some(&lead))
+        .unwrap()
+        .into_iter()
+        .find(|row| row.kind == "job.subagent")
+        .expect("failed wake left the member report undelivered");
     assert!(notice.payload.contains("SYNTHETIC_RETRY_RECEIPT"));
     let only_lead = |r: &&PreparedRequest| r.session_id.as_str() == lead;
-    let latest_text = |r: &PreparedRequest| r.messages.iter().rev().find(|m| m.role == Role::User).unwrap()
-        .blocks.iter().filter_map(|b| match b { Block::Text { text } => Some(text.as_str()), _ => None }).collect::<String>();
+    let latest_text = |r: &PreparedRequest| {
+        r.messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::User)
+            .unwrap()
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>()
+    };
     let first = p.take_requests();
     let failed: Vec<_> = first.iter().filter(only_lead).collect();
     assert_eq!(failed.len(), 4, "the failure must not spin up another automatic retry");
     assert_eq!(failed.iter().map(|r| &r.run_id).collect::<std::collections::HashSet<_>>().len(), 2);
     assert_eq!(latest_text(failed[3]).matches("<task-notification>").count(), 1);
     assert_eq!(latest_text(failed[3]).matches("<result>SYNTHETIC_RETRY_RECEIPT</result>").count(), 1);
-    assert_eq!(f.service.session_subagents(json!({"session_id":sid,"include_team_board":true})).unwrap()
-        ["team_board"]["cards"][0]["card_state"], "needs_work");
+    assert_eq!(
+        f.service.session_subagents(json!({"session_id":sid,"include_team_board":true})).unwrap()["team_board"]
+            ["cards"][0]["card_state"],
+        "needs_work"
+    );
 
     p.push_med(vec![ModelEvent::TextDelta { text: "Explicit resume accepted".into() }]);
     p.push_med(vec![ModelEvent::TextDelta { text: "Member report processed on the same route".into() }]);
@@ -3225,25 +4224,38 @@ async fn ultra_failed_member_wake_is_not_acknowledged_and_explicit_resume_retrie
     assert!(!resumed.is_error, "{}", resumed.output);
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if f.service.store.get_job_notification(&notice.id).unwrap().unwrap().delivered_at.is_some() { break; }
+            if f.service.store.get_job_notification(&notice.id).unwrap().unwrap().delivered_at.is_some() {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-    }).await.expect("explicit resume processes first report before the other member finishes");
+    })
+    .await
+    .expect("explicit resume processes first report before the other member finishes");
     release.notify_one();
     wait(lead.clone()).await;
     let resumed_calls = p.take_requests();
     let resumed: Vec<_> = resumed_calls.iter().filter(only_lead).collect();
     assert_eq!(resumed.len(), 3, "one explicit resume, the pending report, and the other member from the old actor");
     assert_eq!(resumed.iter().map(|r| &r.run_id).collect::<std::collections::HashSet<_>>().len(), 3);
-    let copies = |r: &PreparedRequest| r.messages.iter().flat_map(|m| &m.blocks).map(|b| match b {
-        Block::Text { text } => text.matches("<result>SYNTHETIC_RETRY_RECEIPT</result>").count(),
-        _ => 0,
-    }).sum::<usize>();
+    let copies = |r: &PreparedRequest| {
+        r.messages
+            .iter()
+            .flat_map(|m| &m.blocks)
+            .map(|b| match b {
+                Block::Text { text } => text.matches("<result>SYNTHETIC_RETRY_RECEIPT</result>").count(),
+                _ => 0,
+            })
+            .sum::<usize>()
+    };
     assert_eq!(copies(resumed[0]), 0, "the failed wake must not leak into explicit resume's context");
     assert_eq!(copies(resumed[1]), 1, "the retry appends the durable notice once");
     assert_eq!(latest_text(resumed[2]).matches("<result>SYNTHETIC_REMAINING_MEMBER</result>").count(), 1);
     assert_eq!(latest_text(resumed[1]).matches("<result>SYNTHETIC_RETRY_RECEIPT</result>").count(), 1);
-    assert_eq!((resumed[1].provider_id.as_str(), resumed[1].model_id.as_str(), resumed[1].tier), ("tiered", "model-med", Tier::Med));
+    assert_eq!(
+        (resumed[1].provider_id.as_str(), resumed[1].model_id.as_str(), resumed[1].tier),
+        ("tiered", "model-med", Tier::Med)
+    );
     assert!(f.service.store.get_job_notification(&notice.id).unwrap().unwrap().delivered_at.is_some());
 }
 
@@ -3258,10 +4270,21 @@ async fn run_main_window(steps: Vec<Vec<ModelEvent>>) -> (Vec<PreparedRequest>, 
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     override_child_window(&f, "model-low");
     initialize_rollover_file(&f);
-    for step in steps { provider.push_low(step); }
+    for step in steps {
+        provider.push_low(step);
+    }
     provider.push_low(vec![ModelEvent::TextDelta { text: "main-done".into() }]);
-    f.service.turn_send(&f.admin, command("main-window", json!({"session_id":sid,"skip_prefetch":true,
-        "content":[{"type":"text","text":"MAIN_WINDOW_TASK"}]}))).await.unwrap();
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "main-window",
+                json!({"session_id":sid,"skip_prefetch":true,
+        "content":[{"type":"text","text":"MAIN_WINDOW_TASK"}]}),
+            ),
+        )
+        .await
+        .unwrap();
     assert_eq!(f.finalized(&sid).await["text"], "main-done");
     let switches = f.events(&sid, "context.activated").iter().filter(|e| e["reason"] == "skeletal_handoff").count();
     (provider.take_requests(), switches)
@@ -3272,8 +4295,13 @@ fn read_step(number: u64, tokens: u64) -> Vec<ModelEvent> {
 }
 
 fn ledger_step(number: u64, tokens: u64) -> Vec<ModelEvent> {
-    main_window_step(number, tokens, "ledger_append", json!({"task_id":"t","title":"Task","status":"in_progress",
-        "text":"Did part one","next_step":"Do part two","standing":"MAIN_STANDING_RULE"}))
+    main_window_step(
+        number,
+        tokens,
+        "ledger_append",
+        json!({"task_id":"t","title":"Task","status":"in_progress",
+        "text":"Did part one","next_step":"Do part two","standing":"MAIN_STANDING_RULE"}),
+    )
 }
 
 fn request_text(request: &PreparedRequest) -> String {
@@ -3291,11 +4319,18 @@ async fn main_api_window_asks_for_the_ledger_before_a_forced_switch() {
     assert!(second.contains(NEED_LEDGER_TEXT) && !second.contains(HANDOFF_TEXT), "{second}");
     assert_eq!(requests[0].system_layers, requests[1].system_layers);
     assert_eq!(requests[0].tools_schema, requests[1].tools_schema);
-    let context = requests[0].tools_schema["tools"].as_array().unwrap().iter().find(|t| t["name"] == "context").unwrap();
-    assert_eq!(context["parameters"]["properties"]["action"]["enum"], json!(["status","new"]));
+    let context =
+        requests[0].tools_schema["tools"].as_array().unwrap().iter().find(|t| t["name"] == "context").unwrap();
+    assert_eq!(context["parameters"]["properties"]["action"]["enum"], json!(["status", "new"]));
     let third = request_text(&requests[2]);
-    for part in [HANDOFF_TEXT, "Task ledger (latest per task)", "Current disk anchors", "Recent completed actions",
-        "Now carry out the next authorized unfinished step", "MAIN_WINDOW_TASK"] {
+    for part in [
+        HANDOFF_TEXT,
+        "Task ledger (latest per task)",
+        "Current disk anchors",
+        "Recent completed actions",
+        "Now carry out the next authorized unfinished step",
+        "MAIN_WINDOW_TASK",
+    ] {
         assert!(third.contains(part), "missing {part}: {third}");
     }
     assert_eq!(third.matches("MAIN_STANDING_RULE").count(), 1, "{third}");

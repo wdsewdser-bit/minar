@@ -46,9 +46,7 @@ pub enum AuthError {
     DiscoverySuperseded,
     #[error("ChatGPT account not found")]
     AccountNotFound,
-    #[error(
-        "OAuth permanently rejected credentials (invalid_grant/revoked); explicit login required"
-    )]
+    #[error("OAuth permanently rejected credentials (invalid_grant/revoked); explicit login required")]
     Permanent,
     #[error("OAuth temporarily unavailable; retry later")]
     Temporary,
@@ -127,31 +125,19 @@ impl AuthManager {
         if issuer.is_empty() || account.is_empty() {
             return Err(AuthError::InvalidConfig);
         }
-        Ok(Self {
-            enabled,
-            issuer,
-            account,
-            keyring,
-            transport,
-            state: Arc::new(Mutex::new(State::default())),
-        })
+        Ok(Self { enabled, issuer, account, keyring, transport, state: Arc::new(Mutex::new(State::default())) })
     }
     /// 只在用户显式完成授权后安装凭据；不会隐式重新登录。
     /// Install credentials only after an explicit authorization; never silently re-login.
-    pub async fn complete_authorization(
-        &self,
-        attempt: AuthorizationAttempt,
-        callback: &str,
-    ) -> Result<(), AuthError> {
+    pub async fn complete_authorization(&self, attempt: AuthorizationAttempt, callback: &str) -> Result<(), AuthError> {
         if !self.enabled {
             return Err(AuthError::Disabled);
         }
         let request = attempt.finish(callback)?;
         let mut state = self.state.clone().lock_owned().await;
-        let tokens =
-            tokio::time::timeout(Duration::from_secs(30), self.transport.exchange(request))
-                .await
-                .map_err(|_| AuthError::Temporary)??;
+        let tokens = tokio::time::timeout(Duration::from_secs(30), self.transport.exchange(request))
+            .await
+            .map_err(|_| AuthError::Temporary)??;
         self.validate(&tokens, unix_now())?;
         self.keyring_store(&tokens).await?;
         // 显式授权划分独立纪元；普通 token 刷新只推进 generation。
@@ -175,10 +161,7 @@ impl AuthManager {
     pub async fn access_token(&self, now_secs: u64) -> Result<String, AuthError> {
         self.access_credential(now_secs).await.map(|c| c.token)
     }
-    pub(super) async fn access_credential(
-        &self,
-        now_secs: u64,
-    ) -> Result<AccessCredential, AuthError> {
+    pub(super) async fn access_credential(&self, now_secs: u64) -> Result<AccessCredential, AuthError> {
         if !self.enabled {
             return Err(AuthError::Disabled);
         }
@@ -237,9 +220,7 @@ impl AuthManager {
                 authorization_epoch: state.authorization_epoch,
             }));
         }
-        self.refresh_locked(state, tokens, now_secs)
-            .await
-            .map(Some)
+        self.refresh_locked(state, tokens, now_secs).await.map(Some)
     }
     async fn refresh_locked(
         &self,
@@ -256,7 +237,11 @@ impl AuthManager {
         if disk.access_token != tokens.access_token && disk.expires_at_secs > now_secs.saturating_add(30) {
             state.generation += 1;
             state.cached = Some(disk.clone());
-            return Ok(AccessCredential { token: disk.access_token, generation: state.generation, authorization_epoch: state.authorization_epoch });
+            return Ok(AccessCredential {
+                token: disk.access_token,
+                generation: state.generation,
+                authorization_epoch: state.authorization_epoch,
+            });
         }
         // The refresh owns the lock through persistence even if its waiter stops.
         let manager = self.clone();
@@ -271,7 +256,12 @@ impl AuthManager {
         result
     }
 
-    async fn commit_refresh(&self, state: &mut State, tokens: TokenSet, now_secs: u64) -> Result<AccessCredential, AuthError> {
+    async fn commit_refresh(
+        &self,
+        state: &mut State,
+        tokens: TokenSet,
+        now_secs: u64,
+    ) -> Result<AccessCredential, AuthError> {
         let refreshed = tokio::time::timeout(Duration::from_secs(30), self.transport.refresh(tokens)).await;
         let next = match refreshed {
             Ok(Ok(t)) => t,
@@ -284,7 +274,10 @@ impl AuthManager {
                 state.terminal = Some(e.clone());
                 return Err(e);
             }
-            Err(_) => { state.terminal = Some(AuthError::RefreshUncertain); return Err(AuthError::RefreshUncertain); }
+            Err(_) => {
+                state.terminal = Some(AuthError::RefreshUncertain);
+                return Err(AuthError::RefreshUncertain);
+            }
         };
         if let Err(e) = self.validate(&next, now_secs) {
             state.terminal = Some(e.clone());
@@ -299,24 +292,16 @@ impl AuthManager {
         state.cached = Some(next);
         state.terminal = None;
         state.transient = None;
-        Ok(AccessCredential {
-            token,
-            generation: state.generation,
-            authorization_epoch: state.authorization_epoch,
-        })
+        Ok(AccessCredential { token, generation: state.generation, authorization_epoch: state.authorization_epoch })
     }
     async fn keyring_load(&self) -> Result<Option<TokenSet>, AuthError> {
         let keyring = Arc::clone(&self.keyring);
-        tokio::task::spawn_blocking(move || keyring.load())
-            .await
-            .map_err(|_| AuthError::KeyringUnavailable)?
+        tokio::task::spawn_blocking(move || keyring.load()).await.map_err(|_| AuthError::KeyringUnavailable)?
     }
     async fn keyring_store(&self, tokens: &TokenSet) -> Result<(), AuthError> {
         let keyring = Arc::clone(&self.keyring);
         let tokens = tokens.clone();
-        tokio::task::spawn_blocking(move || keyring.store(&tokens))
-            .await
-            .map_err(|_| AuthError::KeyringUnavailable)?
+        tokio::task::spawn_blocking(move || keyring.store(&tokens)).await.map_err(|_| AuthError::KeyringUnavailable)?
     }
     fn validate_identity(&self, tokens: &TokenSet) -> Result<(), AuthError> {
         if tokens.issuer != self.issuer || tokens.account_id != self.account {
@@ -339,8 +324,5 @@ fn valid_secret(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic())
 }
 pub fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }

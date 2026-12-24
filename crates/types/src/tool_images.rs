@@ -10,9 +10,6 @@ pub struct ToolImage {
 }
 impl ToolImage {
     pub fn placeholder(&self) -> String {
-        format!(
-            "截图已保存：{}，{}x{}，模型不可见",
-            self.path, self.width, self.height
-        )
+        format!("截图已保存：{}，{}x{}，模型不可见", self.path, self.width, self.height)
     }
 }

@@ -1,19 +1,38 @@
+use super::w11_review_tests::{command, Fixture};
 use super::*;
-use super::w11_review_tests::{Fixture,command};
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn report_blocker_dispatch_and_gpt_responses_tool_surface() {
     let f = Fixture::new();
-    let sid = f.service.session_create(&f.admin, command("create-blocker", json!({
-        "workspace_id":"isolated", "policy_id":"auto_approve",
-        "features_override":{"tool_surface_mode":"classic_tools"}
-    }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    let sid = f
+        .service
+        .session_create(
+            &f.admin,
+            command(
+                "create-blocker",
+                json!({
+                    "workspace_id":"isolated", "policy_id":"auto_approve",
+                    "features_override":{"tool_surface_mode":"classic_tools"}
+                }),
+            ),
+        )
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let handle = f.service.ensure_session(&sid).unwrap();
     let summary = "The build needs a signing key; the local config has none.";
     f.model.scripts.lock().unwrap().extend([
-        vec![ModelEvent::ToolCall { call_id: CallId::new("no-summary"), name: "report_blocker".into(), input: json!({}) }],
-        vec![ModelEvent::ToolCall { call_id: CallId::new("has-summary"), name: "report_blocker".into(),
-            input: json!({"summary": summary, "kind": "missing_input"}) }],
+        vec![ModelEvent::ToolCall {
+            call_id: CallId::new("no-summary"),
+            name: "report_blocker".into(),
+            input: json!({}),
+        }],
+        vec![ModelEvent::ToolCall {
+            call_id: CallId::new("has-summary"),
+            name: "report_blocker".into(),
+            input: json!({"summary": summary, "kind": "missing_input"}),
+        }],
         vec![ModelEvent::TextDelta { text: "Resumed".into() }],
     ]);
 
@@ -32,14 +51,20 @@ async fn report_blocker_dispatch_and_gpt_responses_tool_surface() {
     let schema = wire["tools"].as_array().unwrap().iter().find(|t| t["name"] == "report_blocker").unwrap();
     assert_eq!(schema["type"], "function");
     assert_eq!(schema["parameters"]["required"], json!(["summary"]));
-    assert_eq!(schema["parameters"]["properties"]["kind"]["enum"], json!(["missing_input", "broken_tool", "environment", "other"]));
+    assert_eq!(
+        schema["parameters"]["properties"]["kind"]["enum"],
+        json!(["missing_input", "broken_tool", "environment", "other"])
+    );
 
     let next = handle.submit_turn(TurnRequest::new("Here is the missing input")).await.unwrap();
     assert_eq!(next.status, RunStatus::Succeeded);
     assert_eq!(next.assistant_text, "Resumed");
     let follow_up = f.model.requests.lock().unwrap().last().unwrap().clone();
-    assert!(follow_up.messages.iter().flat_map(|m| &m.blocks).any(|block|
-        matches!(block, Block::ToolResult { call_id, content, is_error: false, .. }
+    assert!(follow_up
+        .messages
+        .iter()
+        .flat_map(|m| &m.blocks)
+        .any(|block| matches!(block, Block::ToolResult { call_id, content, is_error: false, .. }
             if call_id.as_str() == "has-summary" && content == "ok")));
 }
 
@@ -49,11 +74,16 @@ async fn native_window_catalog_ledger_panel_and_automatic_handoff() {
     let sid = f.create();
     let handle = f.service.ensure_session(&sid).unwrap();
     let call = |name: &str, input: Value| ModelEvent::ToolCall {
-        call_id: CallId::new(format!("test-{name}")), name: name.into(), input,
+        call_id: CallId::new(format!("test-{name}")),
+        name: name.into(),
+        input,
     };
     f.model.scripts.lock().unwrap().extend([
-        vec![call("ledger_append", json!({"task_id":"native-task","title":"Verify",
-            "status":"in_progress","text":"compiled","next_step":"CHECK_NEXT_WINDOW"}))],
+        vec![call(
+            "ledger_append",
+            json!({"task_id":"native-task","title":"Verify",
+            "status":"in_progress","text":"compiled","next_step":"CHECK_NEXT_WINDOW"}),
+        )],
         vec![ModelEvent::ContextSnapshot { input_tokens: 192_000 }, call("context", json!({"action":"status"}))],
         vec![call("ledger_read", json!({})), call("history", json!({"action":"search","query":"CHECK_NEXT_WINDOW"}))],
         vec![ModelEvent::TextDelta { text: "done".into() }],
@@ -71,31 +101,41 @@ async fn native_window_catalog_ledger_panel_and_automatic_handoff() {
     assert_eq!(result("ledger_read")["entries"][0]["next_step"], "CHECK_NEXT_WINDOW");
     assert!(result("history")["records"].as_array().is_some_and(|r| !r.is_empty()));
     let panel = f.service.session_get(json!({"session_id":sid,"include":"tower"})).unwrap();
-    assert!(panel["tower_summary"]["notes"].as_array().unwrap().iter().any(|n|
-        n["task_key"] == "native-task" && n["status"] == "active" && n["content"].as_str().unwrap().contains("CHECK_NEXT_WINDOW")));
+    assert!(panel["tower_summary"]["notes"].as_array().unwrap().iter().any(|n| n["task_key"] == "native-task"
+        && n["status"] == "active"
+        && n["content"].as_str().unwrap().contains("CHECK_NEXT_WINDOW")));
     assert!(f.events(&sid, "context.activated").iter().any(|e| e["reason"] == "skeletal_handoff"));
     let requests = f.model.requests.lock().unwrap();
     assert!(requests[2].system_layers.join("\n").contains("CHECK_NEXT_WINDOW"));
     // The prompt's tool list must match the schema actually sent, window tools included.
     for request in requests.iter() {
-        let names: Vec<_> = request.tools_schema["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        let names: Vec<_> =
+            request.tools_schema["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
         assert!(names.contains(&"ledger_append"));
         assert!(request.system_layers[0].contains(&format!("[{}]", names.join(", "))), "{}", request.system_layers[0]);
     }
     let anthropic = harness_providers::anthropic::build_anthropic_payload(&requests[0], &Default::default()).unwrap();
     let responses = harness_providers::ResponsesProvider::new(Default::default()).build_payload(&requests[0]).unwrap();
-    let chat = harness_providers::chat_completions::build_chat_completions_payload(&requests[0], &Default::default()).unwrap();
-    let gemini = harness_providers::gemini_native::build_gemini_native_payload(&requests[0], &Default::default()).unwrap();
+    let chat =
+        harness_providers::chat_completions::build_chat_completions_payload(&requests[0], &Default::default()).unwrap();
+    let gemini =
+        harness_providers::gemini_native::build_gemini_native_payload(&requests[0], &Default::default()).unwrap();
     let functions = Value::Array(chat["tools"].as_array().unwrap().iter().map(|t| t["function"].clone()).collect());
-    for (definitions, schema) in [(&anthropic["tools"], "input_schema"), (&responses["tools"], "parameters"),
-        (&functions, "parameters"), (&gemini["tools"][0]["functionDeclarations"], "parametersJsonSchema")] {
+    for (definitions, schema) in [
+        (&anthropic["tools"], "input_schema"),
+        (&responses["tools"], "parameters"),
+        (&functions, "parameters"),
+        (&gemini["tools"][0]["functionDeclarations"], "parametersJsonSchema"),
+    ] {
         for name in ["context", "ledger_append", "ledger_read", "history"] {
             let tools: Vec<_> = definitions.as_array().unwrap().iter().filter(|t| t["name"] == name).collect();
             assert_eq!(tools.len(), 1, "{schema} {name}");
             assert_eq!(tools[0][schema]["type"], "object");
         }
-        assert!(definitions.as_array().unwrap().iter().all(|t| t["name"] != "mistake_note"),
-            "mistake_note must stay hidden when global switch is off");
+        assert!(
+            definitions.as_array().unwrap().iter().all(|t| t["name"] != "mistake_note"),
+            "mistake_note must stay hidden when global switch is off"
+        );
     }
 }
 
@@ -105,14 +145,25 @@ async fn native_universal_mistake_note_applies_globally_and_carries_across_hando
     // Create session BEFORE enabling the global switch to verify existing sessions get it immediately.
     let sid = f.create();
     std::fs::write(f.service.resolve_workspace_path("isolated").unwrap().join("ok.txt"), "fixed").unwrap();
-    f.service.features_set(&f.admin, command("enable-global-mistake", json!({
-        "scope": "machine",
-        "patch": { "enable_mistake_notes": true }
-    }))).await.unwrap();
+    f.service
+        .features_set(
+            &f.admin,
+            command(
+                "enable-global-mistake",
+                json!({
+                    "scope": "machine",
+                    "patch": { "enable_mistake_notes": true }
+                }),
+            ),
+        )
+        .await
+        .unwrap();
 
     let handle = f.service.ensure_session(&sid).unwrap();
     let call = |id: &str, name: &str, input: Value| ModelEvent::ToolCall {
-        call_id: CallId::new(id), name: name.into(), input,
+        call_id: CallId::new(id),
+        name: name.into(),
+        input,
     };
     f.model.scripts.lock().unwrap().extend([
         // 1. Trigger a failed read and a repaired read so we get real [#seq] evidence.
@@ -124,8 +175,10 @@ async fn native_universal_mistake_note_applies_globally_and_carries_across_hando
     assert_eq!(out1.status, RunStatus::Succeeded, "{:?}", out1.error);
     let first_req = f.model.requests.lock().unwrap()[0].clone();
     let responses = harness_providers::ResponsesProvider::new(Default::default()).build_payload(&first_req).unwrap();
-    assert!(responses["tools"].as_array().unwrap().iter().any(|t| t["name"] == "mistake_note"),
-        "mistake_note must be exposed on native/Responses/ChatGPT/Gemini codecs when global switch is on");
+    assert!(
+        responses["tools"].as_array().unwrap().iter().any(|t| t["name"] == "mistake_note"),
+        "mistake_note must be exposed on native/Responses/ChatGPT/Gemini codecs when global switch is on"
+    );
 
     // Now verify same-run evidence isolation on native/ChatGPT/Gemini codecs.
     f.model.requests.lock().unwrap().clear();
@@ -152,7 +205,11 @@ async fn native_universal_mistake_note_applies_globally_and_carries_across_hando
     // Verify fail_seq/fix_seq from the previous run are rejected in a new run (same-run isolation).
     f.model.requests.lock().unwrap().clear();
     f.model.scripts.lock().unwrap().extend([
-        vec![call("bad-cross-run", "mistake_note", json!({"failure_seq": fail_seq, "repair_seq": fix_seq, "note": marker}))],
+        vec![call(
+            "bad-cross-run",
+            "mistake_note",
+            json!({"failure_seq": fail_seq, "repair_seq": fix_seq, "note": marker}),
+        )],
         vec![ModelEvent::TextDelta { text: "rejected old run".into() }],
     ]);
     let out3 = handle.submit_turn(TurnRequest::new("Try cross-run seq")).await.unwrap();
@@ -163,19 +220,23 @@ async fn native_universal_mistake_note_applies_globally_and_carries_across_hando
 async fn native_window_responses_history_receipt_can_complete_a_task() {
     let f = Fixture::new();
     f.service.registry.register(ProviderEntry {
-        id: "test".into(), kind: "responses".into(), base_url: String::new(),
-        models: vec!["one".into(), "two".into()], has_key: true, provider: Some(f.model.clone()),
+        id: "test".into(),
+        kind: "responses".into(),
+        base_url: String::new(),
+        models: vec!["one".into(), "two".into()],
+        has_key: true,
+        provider: Some(f.model.clone()),
     });
     let sid = f.service.session_create(&f.admin, command("responses-window", json!({
         "workspace_id":"isolated", "policy_id":"auto_approve", "features_override":{"tool_surface_mode":"classic_tools"}
     }))).unwrap()["session_id"].as_str().unwrap().to_owned();
     std::fs::write(f.service.resolve_workspace_path("isolated").unwrap().join("proof.txt"), "verified-marker").unwrap();
     let handle = f.service.ensure_session(&sid).unwrap();
-    let call = |name: &str, input: Value| ModelEvent::ToolCall {call_id: CallId::new(name), name:name.into(), input};
+    let call = |name: &str, input: Value| ModelEvent::ToolCall { call_id: CallId::new(name), name: name.into(), input };
     f.model.scripts.lock().unwrap().extend([
         vec![ModelEvent::ContextSnapshot { input_tokens: 150_000 }, call("read", json!({"path":"proof.txt"}))],
         vec![call("history", json!({"action":"search","query":"verified-marker"}))],
-        vec![ModelEvent::TextDelta {text:"checked".into()}],
+        vec![ModelEvent::TextDelta { text: "checked".into() }],
     ]);
     let out = handle.submit_turn(TurnRequest::new("Read proof.txt")).await.unwrap();
     let history: Value = serde_json::from_str(&out.tool_outputs[1].output).unwrap();
@@ -183,13 +244,23 @@ async fn native_window_responses_history_receipt_can_complete_a_task() {
     assert_eq!(history["records"][0]["kind"], "context.bridge_action");
     let request = f.model.requests.lock().unwrap()[1].clone();
     assert_eq!(request.tools_schema["tools"].as_array().unwrap().iter().filter(|t| t["name"] == "history").count(), 1);
-    let notes = request.messages.iter().flat_map(|m| &m.blocks).filter_map(|b| match b {
-        Block::HarnessNote { text, .. } => Some(text.as_str()), _ => None,
-    }).collect::<Vec<_>>().join("\n");
+    let notes = request
+        .messages
+        .iter()
+        .flat_map(|m| &m.blocks)
+        .filter_map(|b| match b {
+            Block::HarnessNote { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(notes.contains(&format!("[#{seq}]")) && notes.contains("Keep the task ledger current."), "{notes}");
     f.model.scripts.lock().unwrap().extend([
-        vec![call("ledger_append", json!({"task_id":"proof","title":"Check","text":"verified","status":"done","evidence":[seq]}))],
-        vec![ModelEvent::TextDelta {text:"done".into()}],
+        vec![call(
+            "ledger_append",
+            json!({"task_id":"proof","title":"Check","text":"verified","status":"done","evidence":[seq]}),
+        )],
+        vec![ModelEvent::TextDelta { text: "done".into() }],
     ]);
     let done = handle.submit_turn(TurnRequest::new("Record the result")).await.unwrap();
     assert!(!done.tool_outputs[0].is_error, "{}", done.tool_outputs[0].output);
@@ -202,7 +273,7 @@ async fn native_window_hot_blocker_names_running_actor() {
     let handle = f.service.ensure_session(&sid).unwrap();
     let gate = Arc::new(tokio::sync::Notify::new());
     *f.model.pause_after_first.lock().unwrap() = Some(gate.clone());
-    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text:"running".into() }]);
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "running".into() }]);
     let reply = handle.submit_turn_channel(TurnRequest::new("hold this step")).await.unwrap();
     let blocker = f.service.transient_hot_blocker(&[]).await.unwrap();
     gate.notify_one();
@@ -216,12 +287,25 @@ async fn native_window_hot_blocker_names_running_actor() {
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn classic_tool_model_view_deduplicates_new_results_and_replays_legacy_bytes() {
     let f = Fixture::new();
-    let sid = f.service.session_create(&f.admin, command("create-model-view", json!({
-        "workspace_id":"isolated", "policy_id":"auto_approve",
-        "features_override":{"tool_surface_mode":"classic_tools", "enable_rationale":false}
-    }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    let sid = f
+        .service
+        .session_create(
+            &f.admin,
+            command(
+                "create-model-view",
+                json!({
+                    "workspace_id":"isolated", "policy_id":"auto_approve",
+                    "features_override":{"tool_surface_mode":"classic_tools", "enable_rationale":false}
+                }),
+            ),
+        )
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
-    let sample = "fn answer() -> u32 {\r\n    // Model-view fixture: preserve indentation and line numbers.\r\n    42\r\n}\r\n";
+    let sample =
+        "fn answer() -> u32 {\r\n    // Model-view fixture: preserve indentation and line numbers.\r\n    42\r\n}\r\n";
     std::fs::write(root.join("model-view.rs"), sample).unwrap();
     let (shell, cmd) = if cfg!(windows) {
         ("power_shell", "[Console]::WriteLine('compiled model-view fixture'); [Console]::Error.WriteLine('lint notice from model-view fixture')")
@@ -237,9 +321,18 @@ async fn classic_tool_model_view_deduplicates_new_results_and_replays_legacy_byt
         ],
         vec![ModelEvent::TextDelta { text: "new-results-complete".into() }],
     ]);
-    f.service.turn_send(&f.admin, command("model-view-turn", json!({
-        "session_id":sid, "skip_prefetch":true, "content":[{"type":"text","text":"Check the fixture."}]
-    }))).await.unwrap();
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "model-view-turn",
+                json!({
+                    "session_id":sid, "skip_prefetch":true, "content":[{"type":"text","text":"Check the fixture."}]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
     assert_eq!(f.finalized(&sid).await["text"], "new-results-complete");
 
     let new_request = f.model.requests.lock().unwrap().last().unwrap().clone();
@@ -264,7 +357,10 @@ async fn classic_tool_model_view_deduplicates_new_results_and_replays_legacy_byt
             assert_eq!(expected["compressed"], false);
             assert!(expected["stdout"].as_str().unwrap().contains("compiled model-view fixture"));
             assert!(expected["stderr"].as_str().unwrap().contains("lint notice from model-view fixture"));
-            assert!(expected["output"].as_str().unwrap().starts_with("compiled model-view fixture\nlint notice from model-view fixture"));
+            assert!(expected["output"]
+                .as_str()
+                .unwrap()
+                .starts_with("compiled model-view fixture\nlint notice from model-view fixture"));
         }
         for key in omit {
             assert!(expected.as_object_mut().unwrap().remove(*key).unwrap().is_string());
@@ -274,9 +370,13 @@ async fn classic_tool_model_view_deduplicates_new_results_and_replays_legacy_byt
         assert_eq!(serde_json::from_str::<Value>(sent_text).unwrap(), expected);
         let mut old_block = block.clone();
         old_block["content"] = json!(raw_text);
-        eprintln!("model-view {name}: {} -> {} UTF-8 text bytes; {} -> {} wire block bytes",
-            raw_text.len(), sent_text.len(), serde_json::to_vec(&old_block).unwrap().len(),
-            serde_json::to_vec(block).unwrap().len());
+        eprintln!(
+            "model-view {name}: {} -> {} UTF-8 text bytes; {} -> {} wire block bytes",
+            raw_text.len(),
+            sent_text.len(),
+            serde_json::to_vec(&old_block).unwrap().len(),
+            serde_json::to_vec(block).unwrap().len()
+        );
         legacy.push((id, name, input, raw_text.to_owned(), old_block));
     }
 
@@ -285,12 +385,25 @@ async fn classic_tool_model_view_deduplicates_new_results_and_replays_legacy_byt
     let old_sid = f.service.session_create(&f.admin, command("create-legacy-model-view", json!({
         "workspace_id":"isolated", "features_override":{"tool_surface_mode":"classic_tools", "enable_rationale":false}
     }))).unwrap()["session_id"].as_str().unwrap().to_owned();
-    let uses = legacy.iter().map(|(id, name, input, _, _)| Block::ToolUse {
-        call_id: CallId::new(*id), name: (*name).into(), input: input.clone(), rationale: None,
-    }).collect();
-    let results = legacy.iter().map(|(id, _, _, text, _)| Block::ToolResult {
-        call_id: CallId::new(*id), content: text.clone(), is_error: false, images: Vec::new(), artifact_ref: None,
-    }).collect();
+    let uses = legacy
+        .iter()
+        .map(|(id, name, input, _, _)| Block::ToolUse {
+            call_id: CallId::new(*id),
+            name: (*name).into(),
+            input: input.clone(),
+            rationale: None,
+        })
+        .collect();
+    let results = legacy
+        .iter()
+        .map(|(id, _, _, text, _)| Block::ToolResult {
+            call_id: CallId::new(*id),
+            content: text.clone(),
+            is_error: false,
+            images: Vec::new(),
+            artifact_ref: None,
+        })
+        .collect();
     let mut legacy_prefix = Vec::new();
     for (message_id, role, blocks) in [
         ("legacy-user", Role::User, vec![Block::Text { text: "Check the legacy fixture.".into() }]),
@@ -299,22 +412,49 @@ async fn classic_tool_model_view_deduplicates_new_results_and_replays_legacy_byt
         ("legacy-answer", Role::Assistant, vec![Block::Text { text: "Legacy run complete.".into() }]),
     ] {
         let msg = Message {
-            id: harness_types::MessageId::new(message_id), seq: f.seq(&old_sid).parse::<u64>().unwrap() + 1,
-            role, blocks, extracted_notes: Vec::new(), skeletal_summary: String::new(),
-            canonical_bytes_ref: None, source: Provenance::CoreSynthetic, is_pinned: false,
-            complete: true, native_items: Vec::new(),
+            id: harness_types::MessageId::new(message_id),
+            seq: f.seq(&old_sid).parse::<u64>().unwrap() + 1,
+            role,
+            blocks,
+            extracted_notes: Vec::new(),
+            skeletal_summary: String::new(),
+            canonical_bytes_ref: None,
+            source: Provenance::CoreSynthetic,
+            is_pinned: false,
+            complete: true,
+            native_items: Vec::new(),
         };
         let content_ref = f.service.store.put_blob(&serde_json::to_vec(&msg).unwrap(), "application/json").unwrap();
-        commit_persistent_event(&f.service.dispatcher, &old_sid, None,
-            &PersistentEvent::MessageFinalized { message_id: msg.id.clone(), role, content_ref,
-                extracted_notes: Vec::new(), finish: "stop".into(), complete: true }).unwrap();
+        commit_persistent_event(
+            &f.service.dispatcher,
+            &old_sid,
+            None,
+            &PersistentEvent::MessageFinalized {
+                message_id: msg.id.clone(),
+                role,
+                content_ref,
+                extracted_notes: Vec::new(),
+                finish: "stop".into(),
+                complete: true,
+            },
+        )
+        .unwrap();
         legacy_prefix.push(msg);
     }
     let restarted = f.restart();
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "replayed-legacy".into() }]);
-    restarted.turn_send(&f.admin, command("replay-legacy-model-view", json!({
-        "session_id":old_sid, "skip_prefetch":true, "content":[{"type":"text","text":"Continue."}]
-    }))).await.unwrap();
+    restarted
+        .turn_send(
+            &f.admin,
+            command(
+                "replay-legacy-model-view",
+                json!({
+                    "session_id":old_sid, "skip_prefetch":true, "content":[{"type":"text","text":"Continue."}]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         while f.events(&old_sid, "run.finished").is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -333,7 +473,10 @@ async fn classic_tool_model_view_deduplicates_new_results_and_replays_legacy_byt
     for (id, name, _, _, old_block) in legacy {
         let old_bytes = serde_json::to_vec(&old_block).unwrap();
         assert_eq!(serde_json::to_vec(model_view_wire_block(&replay_wire, id)).unwrap(), old_bytes);
-        eprintln!("model-view legacy {name}: {} wire block bytes unchanged after content_ref recovery", old_bytes.len());
+        eprintln!(
+            "model-view legacy {name}: {} wire block bytes unchanged after content_ref recovery",
+            old_bytes.len()
+        );
     }
     f.shutdown().await;
 }
@@ -343,10 +486,22 @@ async fn native_bash_auto_background_job_wakes_model_with_full_output() {
     use std::time::Duration;
 
     let f = Fixture::new();
-    let sid = f.service.session_create(&f.admin, command("create-native-job", json!({
-        "workspace_id":"isolated", "policy_id":"auto_approve",
-        "features_override":{"tool_surface_mode":"classic_tools", "enable_rationale":false}
-    }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    let sid = f
+        .service
+        .session_create(
+            &f.admin,
+            command(
+                "create-native-job",
+                json!({
+                    "workspace_id":"isolated", "policy_id":"auto_approve",
+                    "features_override":{"tool_surface_mode":"classic_tools", "enable_rationale":false}
+                }),
+            ),
+        )
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
     let handle = f.service.ensure_session(&sid).unwrap();
     let jobs = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.jobs.clone();
@@ -357,7 +512,8 @@ async fn native_bash_auto_background_job_wakes_model_with_full_output() {
     };
     f.model.scripts.lock().unwrap().extend([
         vec![ModelEvent::ToolCall {
-            call_id: CallId::new("native-long-bash"), name: "bash".into(),
+            call_id: CallId::new("native-long-bash"),
+            name: "bash".into(),
             input: json!({"shell":shell,"cmd":cmd}),
         }],
         vec![ModelEvent::TextDelta { text: "Bash detached.".into() }],
@@ -365,30 +521,41 @@ async fn native_bash_auto_background_job_wakes_model_with_full_output() {
     let turn = handle.submit_turn_channel(TurnRequest::new("Run a long native command")).await.unwrap();
     let job = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            if let Some(job) = jobs.list().into_iter().find(|job| job.pid.is_some()) { break job; }
+            if let Some(job) = jobs.list().into_iter().find(|job| job.pid.is_some()) {
+                break job;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.expect("native bash should start a child");
+    })
+    .await
+    .expect("native bash should start a child");
     assert!(!jobs.is_bridge_background(&job.job_id));
     tokio::time::pause();
     tokio::time::advance(crate::agy_mcp::jobs::auto_background_after()).await;
     tokio::time::resume();
-    assert_eq!(tokio::time::timeout(Duration::from_secs(10), turn).await.unwrap().unwrap().unwrap().status, RunStatus::Succeeded);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), turn).await.unwrap().unwrap().unwrap().status,
+        RunStatus::Succeeded
+    );
     assert!(jobs.is_bridge_background(&job.job_id));
     assert!(jobs.get(&job.job_id).unwrap().pid == job.pid, "promotion must not restart bash");
 
     let request = f.model.requests.lock().unwrap().last().unwrap().clone();
     let wire = harness_providers::anthropic::build_anthropic_payload(&request, &Default::default()).unwrap();
-    let detached: Value = serde_json::from_str(model_view_wire_block(&wire, "native-long-bash")["content"].as_str().unwrap()).unwrap();
+    let detached: Value =
+        serde_json::from_str(model_view_wire_block(&wire, "native-long-bash")["content"].as_str().unwrap()).unwrap();
     assert_eq!(detached["job_id"], job.job_id.as_str());
     assert_eq!(detached["status"], "running");
     let tools = request.tools_schema["tools"].as_array().unwrap();
     assert!(tools.iter().any(|tool| tool["name"] == "job"));
-    assert!(tools.iter().any(|tool| tool["name"] == "bash" && tool["parameters"]["properties"]["background"]["type"] == "boolean"));
+    assert!(tools
+        .iter()
+        .any(|tool| tool["name"] == "bash" && tool["parameters"]["properties"]["background"]["type"] == "boolean"));
 
     f.model.scripts.lock().unwrap().extend([
         vec![ModelEvent::ToolCall {
-            call_id: CallId::new("native-job-wait"), name: "job".into(),
+            call_id: CallId::new("native-job-wait"),
+            name: "job".into(),
             input: json!({"action":"wait","job_id":job.job_id}),
         }],
         vec![ModelEvent::TextDelta { text: "Received native job output.".into() }],
@@ -397,20 +564,28 @@ async fn native_bash_auto_background_job_wakes_model_with_full_output() {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if let Some(request) = f.model.requests.lock().unwrap().get(3).cloned() {
-                let wire = harness_providers::anthropic::build_anthropic_payload(&request, &Default::default()).unwrap();
-                let result: Value = serde_json::from_str(model_view_wire_block(&wire, "native-job-wait")["content"].as_str().unwrap()).unwrap();
+                let wire =
+                    harness_providers::anthropic::build_anthropic_payload(&request, &Default::default()).unwrap();
+                let result: Value =
+                    serde_json::from_str(model_view_wire_block(&wire, "native-job-wait")["content"].as_str().unwrap())
+                        .unwrap();
                 assert_eq!(result["job"]["state"], "succeeded");
                 assert!(result["output"].as_str().unwrap().contains("native-job-finished"));
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.expect("completion must wake the native model and let it read the result");
+    })
+    .await
+    .expect("completion must wake the native model and let it read the result");
     f.shutdown().await;
 }
 
 fn model_view_wire_block<'a>(wire: &'a Value, id: &str) -> &'a Value {
-    wire["messages"].as_array().unwrap().iter()
+    wire["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
         .flat_map(|m| m["content"].as_array().into_iter().flatten())
         .find(|b| b["type"] == "tool_result" && b["tool_use_id"] == id)
         .unwrap_or_else(|| panic!("missing {id} in {wire}"))
@@ -431,7 +606,10 @@ async fn ptc_run_code_model_view_deduplicates_console_and_return_for_provider() 
 ";
     std::fs::write(root.join("ptc-fixture.rs"), sample).unwrap();
     let (shell, cmd) = if cfg!(windows) {
-        ("power_shell", "[Console]::WriteLine('ptc-ok stdout line'); [Console]::Error.WriteLine('ptc-ok stderr notice')")
+        (
+            "power_shell",
+            "[Console]::WriteLine('ptc-ok stdout line'); [Console]::Error.WriteLine('ptc-ok stderr notice')",
+        )
     } else {
         ("sh", "printf '%s\n' 'ptc-ok stdout line'; printf '%s\n' 'ptc-ok stderr notice' >&2")
     };
@@ -457,9 +635,18 @@ async fn ptc_run_code_model_view_deduplicates_console_and_return_for_provider() 
         }],
         vec![ModelEvent::TextDelta { text: "ptc-dedupe-done".into() }],
     ]);
-    f.service.turn_send(&f.admin, command("ptc-model-view-turn", json!({
-        "session_id":sid, "skip_prefetch":true, "content":[{"type":"text","text":"Run PTC fixture."}]
-    }))).await.unwrap();
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "ptc-model-view-turn",
+                json!({
+                    "session_id":sid, "skip_prefetch":true, "content":[{"type":"text","text":"Run PTC fixture."}]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
     assert_eq!(f.finalized(&sid).await["text"], "ptc-dedupe-done");
 
     let req = f.model.requests.lock().unwrap().last().unwrap().clone();
@@ -468,7 +655,8 @@ async fn ptc_run_code_model_view_deduplicates_console_and_return_for_provider() 
     let block = model_view_wire_block(&wire, "ptc-run-1");
     let sent_text = block["content"].as_str().unwrap();
     let note = |prefix: &str| -> Value {
-        let line = sent_text.lines().find_map(|l| l.strip_prefix(prefix)).unwrap_or_else(|| panic!("{prefix}: {sent_text}"));
+        let line =
+            sent_text.lines().find_map(|l| l.strip_prefix(prefix)).unwrap_or_else(|| panic!("{prefix}: {sent_text}"));
         serde_json::from_str(line).unwrap()
     };
     let value = note("[run_code] return: ");
@@ -508,13 +696,16 @@ async fn ptc_run_code_model_view_deduplicates_console_and_return_for_provider() 
     let previous = previous[0].to_string();
     let compact = compact.to_string();
     assert!(compact.chars().count() < previous.chars().count());
-    println!("EDIT_ACK sample (same write; chars): {} -> {}\nold: {}\nnew: {}",
-        previous.chars().count(), compact.chars().count(), previous, compact);
+    println!(
+        "EDIT_ACK sample (same write; chars): {} -> {}\nold: {}\nnew: {}",
+        previous.chars().count(),
+        compact.chars().count(),
+        previous,
+        compact
+    );
 
     f.shutdown().await;
 }
-
-
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_bridge_mcp_effort_changes_next_turn_params() {
@@ -562,42 +753,78 @@ for await (const line of readline.createInterface({input: process.stdin})) {
 "#).unwrap();
     let registry = &f.service.registry;
     let bridge = Arc::new(ClaudeBridge::new(harness_providers::ClaudeBridgeConfig {
-        bridge_script: Some(script), auto_strip_tail_on_idle: false, ..Default::default()
+        bridge_script: Some(script),
+        auto_strip_tail_on_idle: false,
+        ..Default::default()
     }));
     bridge.startup_self_check().await;
     registry.set_claude_bridge(bridge.clone());
     registry.register(ProviderEntry {
-        id: "test".into(), kind: "claude-bridge".into(), base_url: "cli://fixture".into(),
-        models: vec!["claude-haiku-5-5".into()], has_key: true, provider: None,
+        id: "test".into(),
+        kind: "claude-bridge".into(),
+        base_url: "cli://fixture".into(),
+        models: vec!["claude-haiku-5-5".into()],
+        has_key: true,
+        provider: None,
     });
-    let sid = f.service.session_create(&f.admin, command("effort-session", json!({
-        "workspace_id":"isolated", "explicit_model":"test/claude-haiku-5-5", "thinking":"low"
-    }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    let sid = f
+        .service
+        .session_create(
+            &f.admin,
+            command(
+                "effort-session",
+                json!({
+                    "workspace_id":"isolated", "explicit_model":"test/claude-haiku-5-5", "thinking":"low"
+                }),
+            ),
+        )
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     for (round, id) in [(1, "effort-first"), (2, "effort-next")] {
-        f.service.turn_send(&f.admin, command(id, json!({
-            "session_id":sid, "skip_prefetch":true, "content":[{"type":"text","text":id}]
-        }))).await.unwrap();
+        f.service
+            .turn_send(
+                &f.admin,
+                command(
+                    id,
+                    json!({
+                        "session_id":sid, "skip_prefetch":true, "content":[{"type":"text","text":id}]
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
         let events = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 if f.events(&sid, "run.finished").len() >= round {
-                    break f.events(&sid, "message.finalized").into_iter()
+                    break f
+                        .events(&sid, "message.finalized")
+                        .into_iter()
                         .filter(|event| event["role"] == "assistant" && event["text"].is_string())
                         .collect::<Vec<_>>();
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        }).await.unwrap();
-        assert_eq!(events.last().map(|event| &event["text"]), Some(&json!(format!("verified turn {round}"))), "run results: {:?}", f.events(&sid, "run.finished"));
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            events.last().map(|event| &event["text"]),
+            Some(&json!(format!("verified turn {round}"))),
+            "run results: {:?}",
+            f.events(&sid, "run.finished")
+        );
     }
     bridge.shutdown(Duration::from_millis(100)).await;
 }
 
-#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_mcp_two_exit3_failures_escalate_without_reexecution() {
- let f=Fixture::new();
- let sid=f.service.session_create(&f.admin,command("low",json!({"workspace_id":"isolated","baseline_tier":"low","policy_id":"auto_approve","features_override":{"anti_slump_mode":"borrow"}}))).unwrap()["session_id"].as_str().unwrap().to_owned();
- let script=f._dir.path().join("native-tools.mjs");
- std::fs::write(&script,r#"
+    let f = Fixture::new();
+    let sid=f.service.session_create(&f.admin,command("low",json!({"workspace_id":"isolated","baseline_tier":"low","policy_id":"auto_approve","features_override":{"anti_slump_mode":"borrow"}}))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    let script = f._dir.path().join("native-tools.mjs");
+    std::fs::write(&script,r#"
 import readline from 'node:readline';const emit=x=>console.log(JSON.stringify(x));
 readline.createInterface({input:process.stdin}).on('line',async line=>{
  const r=JSON.parse(line),p=r.params??{};
@@ -615,36 +842,97 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
  emit({type:'event',event:'turn_completed',data:{session_id:'native-tools',is_error:false}});emit({type:'event',event:'state_changed',data:{to:'Idle'}});
 });
 "#).unwrap();
- let bridge=Arc::new(ClaudeBridge::new(harness_providers::ClaudeBridgeConfig{bridge_script:Some(script),auto_strip_tail_on_idle:false,..Default::default()}));
- bridge.startup_self_check().await;f.service.registry.set_claude_bridge(bridge.clone());
- f.service.registry.register(ProviderEntry{id:"test".into(),kind:"claude-bridge".into(),base_url:"cli://fixture".into(),models:vec!["one".into()],has_key:true,provider:None});
- f.service.turn_send(&f.admin,command("failures",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"two failure probes"}]}))).await.unwrap();
- f.finalized(&sid).await;
- assert_eq!(f.events(&sid,"tool.state").iter().filter(|e|e["state"]!="running").count(),2,"native tools must execute exactly once; terminal={:?}",f.events(&sid,"run.finished"));
- assert!(!f.events(&sid,"effort.changed").iter().any(|e|e["reason"]=="SLUMP_GUARD_ESCALATED"));
- assert!(f.events(&sid,"provider.warning").iter().any(|e|e["code"]=="SLUMP_GUARD_QUEUED"));
- f.service.turn_send(&f.admin,command("next",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"Review the two intentional failures, no tools."}]}))).await.unwrap();
- tokio::time::timeout(Duration::from_secs(10),async{while f.events(&sid,"run.finished").len()<2{tokio::time::sleep(Duration::from_millis(20)).await;}}).await.unwrap();
- let started=f.events(&sid,"run.started");assert_eq!(started[0]["tier"],"low");assert_eq!(started[1]["tier"],"med");
- assert_eq!(f.events(&sid,"tool.state").iter().filter(|e|e["state"]!="running").count(),2);
- let order:Vec<String>=f.service.store.read_with(|c|{let mut q=c.prepare("SELECT type FROM event WHERE stream_id=?1 AND (type='effort.changed' OR type='run.started') ORDER BY gseq")?;let rows=q.query_map([&sid],|r|r.get(0))?;Ok(rows.collect::<std::result::Result<Vec<_>,_>>()?)}).unwrap();
- assert_eq!(order,vec!["run.started","effort.changed","run.started","effort.changed"]);
- bridge.shutdown(Duration::from_millis(100)).await;
+    let bridge = Arc::new(ClaudeBridge::new(harness_providers::ClaudeBridgeConfig {
+        bridge_script: Some(script),
+        auto_strip_tail_on_idle: false,
+        ..Default::default()
+    }));
+    bridge.startup_self_check().await;
+    f.service.registry.set_claude_bridge(bridge.clone());
+    f.service.registry.register(ProviderEntry {
+        id: "test".into(),
+        kind: "claude-bridge".into(),
+        base_url: "cli://fixture".into(),
+        models: vec!["one".into()],
+        has_key: true,
+        provider: None,
+    });
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "failures",
+                json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"two failure probes"}]}),
+            ),
+        )
+        .await
+        .unwrap();
+    f.finalized(&sid).await;
+    assert_eq!(
+        f.events(&sid, "tool.state").iter().filter(|e| e["state"] != "running").count(),
+        2,
+        "native tools must execute exactly once; terminal={:?}",
+        f.events(&sid, "run.finished")
+    );
+    assert!(!f.events(&sid, "effort.changed").iter().any(|e| e["reason"] == "SLUMP_GUARD_ESCALATED"));
+    assert!(f.events(&sid, "provider.warning").iter().any(|e| e["code"] == "SLUMP_GUARD_QUEUED"));
+    f.service.turn_send(&f.admin,command("next",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"Review the two intentional failures, no tools."}]}))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.events(&sid, "run.finished").len() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let started = f.events(&sid, "run.started");
+    assert_eq!(started[0]["tier"], "low");
+    assert_eq!(started[1]["tier"], "med");
+    assert_eq!(f.events(&sid, "tool.state").iter().filter(|e| e["state"] != "running").count(), 2);
+    let order:Vec<String>=f.service.store.read_with(|c|{let mut q=c.prepare("SELECT type FROM event WHERE stream_id=?1 AND (type='effort.changed' OR type='run.started') ORDER BY gseq")?;let rows=q.query_map([&sid],|r|r.get(0))?;Ok(rows.collect::<std::result::Result<Vec<_>,_>>()?)}).unwrap();
+    assert_eq!(order, vec!["run.started", "effort.changed", "run.started", "effort.changed"]);
+    bridge.shutdown(Duration::from_millis(100)).await;
 }
 
-#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_write_sets_checkpoint_applied_writes() {
- let f=Fixture::new();let sid=f.create();
- let runner=f.service.sessions.lock().unwrap()[&sid].tool_runner.clone();
- f.service.registry.agy_mcp.register_session(&sid,f._dir.path().to_owned(),runner);
- let result=ToolExecResult {applied_file_changes:1,preflight_status:Some(PreflightCompileStatus::Skipped),..ToolExecResult::ok_readonly("written")};
- f.service.registry.agy_mcp.record_completed_for_test(&sid,CallId::new("write"),"write".into(),result);
- f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta{text:"written".into()}]);
- f.service.turn_send(&f.admin,command("written",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"record native write"}]}))).await.unwrap();
- f.finalized(&sid).await;
- let count:i64=f.service.store.read_with(|c|Ok(c.query_row("SELECT count(*) FROM checkpoint WHERE session_id=?1 AND has_applied_writes=1",[&sid],|r|r.get(0))?)).unwrap();
- assert_eq!(count,1);
- for e in f.events(&sid,"preflight.checked") {assert_eq!(e["tier1_syntax_passed"],false);assert_eq!(e["tier2_compile_status"],"skipped");}
+    let f = Fixture::new();
+    let sid = f.create();
+    let runner = f.service.sessions.lock().unwrap()[&sid].tool_runner.clone();
+    f.service.registry.agy_mcp.register_session(&sid, f._dir.path().to_owned(), runner);
+    let result = ToolExecResult {
+        applied_file_changes: 1,
+        preflight_status: Some(PreflightCompileStatus::Skipped),
+        ..ToolExecResult::ok_readonly("written")
+    };
+    f.service.registry.agy_mcp.record_completed_for_test(&sid, CallId::new("write"), "write".into(), result);
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "written".into() }]);
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "written",
+                json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"record native write"}]}),
+            ),
+        )
+        .await
+        .unwrap();
+    f.finalized(&sid).await;
+    let count: i64 = f
+        .service
+        .store
+        .read_with(|c| {
+            Ok(c.query_row(
+                "SELECT count(*) FROM checkpoint WHERE session_id=?1 AND has_applied_writes=1",
+                [&sid],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(count, 1);
+    for e in f.events(&sid, "preflight.checked") {
+        assert_eq!(e["tier1_syntax_passed"], false);
+        assert_eq!(e["tier2_compile_status"], "skipped");
+    }
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -664,11 +952,14 @@ async fn native_claude_mcp_namespace_on_the_actual_model_wire() {
             data["type"] = json!(kind);
             response.push_str(&format!("event: {kind}\ndata: {data}\n\n"));
         };
-        frame("message_start", json!({"message":{
-            "id":if tool_call { "msg_mcp_call" } else { "msg_mcp_done" },
-            "type":"message", "role":"assistant", "model":request["model"], "content":[],
-            "stop_reason":null, "usage":{"input_tokens":100,"output_tokens":0}
-        }}));
+        frame(
+            "message_start",
+            json!({"message":{
+                "id":if tool_call { "msg_mcp_call" } else { "msg_mcp_done" },
+                "type":"message", "role":"assistant", "model":request["model"], "content":[],
+                "stop_reason":null, "usage":{"input_tokens":100,"output_tokens":0}
+            }}),
+        );
         let content = if tool_call {
             json!({"type":"tool_use","name":NAME,"id":"toolu_wire_fixture","input":{}})
         } else {
@@ -679,10 +970,13 @@ async fn native_claude_mcp_namespace_on_the_actual_model_wire() {
             frame("content_block_delta", json!({"index":0,"delta":{"type":"text_delta","text":DONE}}));
         }
         frame("content_block_stop", json!({"index":0}));
-        frame("message_delta", json!({
-            "delta":{"stop_reason":if tool_call {"tool_use"} else {"end_turn"},"stop_sequence":null},
-            "usage":{"output_tokens":3}
-        }));
+        frame(
+            "message_delta",
+            json!({
+                "delta":{"stop_reason":if tool_call {"tool_use"} else {"end_turn"},"stop_sequence":null},
+                "usage":{"output_tokens":3}
+            }),
+        );
         frame("message_stop", json!({}));
         response
     }
@@ -714,7 +1008,8 @@ async fn native_claude_mcp_namespace_on_the_actual_model_wire() {
     )).with_state(wire_tx);
     // Avoid Fetch bad ports (e.g. 6000, 6665-6669, 10080) when OS picks a low dynamic port.
     const BAD_PORTS: &[u16] = &[
-        1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+        1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697,
+        10080,
     ];
     let mut held = Vec::new();
     let listener = loop {
@@ -727,7 +1022,9 @@ async fn native_claude_mcp_namespace_on_the_actual_model_wire() {
     };
     drop(held);
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let api_task = tokio::spawn(async move { axum::serve(listener, api).await.unwrap(); });
+    let api_task = tokio::spawn(async move {
+        axum::serve(listener, api).await.unwrap();
+    });
 
     let seat = f._dir.path().join("seat.mjs");
     std::fs::write(&seat, format!(r#"
@@ -742,24 +1039,39 @@ for await (const line of readline.createInterface({{input:process.stdin}})) {{
     console.log(JSON.stringify({{jsonrpc:'2.0', id, result}}));
 }}
 "#)).unwrap();
-    f.service.registry.mcp_set(&f.admin, json!({"config":{"servers":{"anode":{
-        "enabled":true,"command":"node","args":[seat],"timeout_secs":10
-    }}}})).await.unwrap();
+    f.service
+        .registry
+        .mcp_set(
+            &f.admin,
+            json!({"config":{"servers":{"anode":{
+                "enabled":true,"command":"node","args":[seat],"timeout_secs":10
+            }}}}),
+        )
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let state = f.service.registry.mcp_get();
             let status = &state["runtime"]["servers"][0]["state"];
-            if status == "connected" { break; }
+            if status == "connected" {
+                break;
+            }
             assert_ne!(status, "error", "fake seat failed to connect: {state}");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.expect("fake seat must connect before creating a new session");
+    })
+    .await
+    .expect("fake seat must connect before creating a new session");
 
     let registry = &f.service.registry;
     let model = "claude-haiku-5-5";
     registry.register(ProviderEntry {
-        id: "test".into(), kind: "claude-bridge".into(), base_url: "cli://fixture".into(),
-        models: vec![model.into()], has_key: true, provider: None,
+        id: "test".into(),
+        kind: "claude-bridge".into(),
+        base_url: "cli://fixture".into(),
+        models: vec![model.into()],
+        has_key: true,
+        provider: None,
     });
     let config_dir = f._dir.path().join("claude-config");
     let harness_home_dir = f._dir.path().join("harness-home");
@@ -807,7 +1119,10 @@ for await (const line of readline.createInterface({{input:process.stdin}})) {{
             ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
             ("DISABLE_TELEMETRY", "1"),
             ("DISABLE_ERROR_REPORTING", "1"),
-        ].into_iter().map(|(k, v)| (k.into(), v.into())).collect(),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect(),
         ..Default::default()
     }));
     let check = bridge.startup_self_check().await;
@@ -816,18 +1131,31 @@ for await (const line of readline.createInterface({{input:process.stdin}})) {{
     let sid = f.service.session_create(&f.admin, command("create-wire", json!({
         "workspace_id":"isolated", "policy_id":"auto_approve", "features_override":{"enable_rationale":false}
     }))).unwrap()["session_id"].as_str().unwrap().to_owned();
-    f.service.turn_send(&f.admin, command("wire-turn", json!({
-        "session_id":sid, "skip_prefetch":true, "model_override":format!("test/{model}"),
-        "content":[{"type":"text","text":"Read the fixture seat status."}]
-    }))).await.unwrap();
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "wire-turn",
+                json!({
+                    "session_id":sid, "skip_prefetch":true, "model_override":format!("test/{model}"),
+                    "content":[{"type":"text","text":"Read the fixture seat status."}]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
 
     let (sent_model, names, _) = tokio::time::timeout(Duration::from_secs(30), wire_rx.recv())
-        .await.expect("Claude must send a model request on the isolated endpoint").unwrap();
+        .await
+        .expect("Claude must send a model request on the isolated endpoint")
+        .unwrap();
     assert_eq!(sent_model, model);
     let seat_tools: Vec<_> = names.iter().filter(|t| t.ends_with("seat_status")).map(String::as_str).collect();
     assert_eq!(seat_tools, [NAME], "Claude must advertise exactly one canonical seat tool on the actual model wire");
     let (_, _, successful_tool_result) = tokio::time::timeout(Duration::from_secs(20), wire_rx.recv())
-        .await.expect("the SDK must send the MCP tool result back to the model").unwrap();
+        .await
+        .expect("the SDK must send the MCP tool result back to the model")
+        .unwrap();
     assert!(successful_tool_result, "scoped MCP tool must be allowed and execute through the Harness loopback");
     assert_eq!(f.finalized(&sid).await["text"], DONE);
     assert!(f.events(&sid, "tool.state").iter().any(|e| e["name"] == NAME && e["state"] == "completed"));
@@ -839,11 +1167,23 @@ for await (const line of readline.createInterface({{input:process.stdin}})) {{
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_code_records_hot_files_to_workset_skipping_failed_and_unchanged_and_isolating_subagent() {
     let f = Fixture::new();
-    let sid = f.service.session_create(&f.admin, command("create-hotfile-e2e", json!({
-        "workspace_id": "isolated",
-        "policy_id": "auto_approve",
-        "features_override": { "enable_rationale": false }
-    }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    let sid = f
+        .service
+        .session_create(
+            &f.admin,
+            command(
+                "create-hotfile-e2e",
+                json!({
+                    "workspace_id": "isolated",
+                    "policy_id": "auto_approve",
+                    "features_override": { "enable_rationale": false }
+                }),
+            ),
+        )
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
     std::fs::write(root.join("alpha.txt"), "alpha-v1\n").unwrap();
     std::fs::write(root.join("gamma.txt"), "same-content\n").unwrap();
@@ -867,11 +1207,20 @@ async fn run_code_records_hot_files_to_workset_skipping_failed_and_unchanged_and
         }],
         vec![ModelEvent::TextDelta { text: "turn1-done".into() }],
     ]);
-    f.service.turn_send(&f.admin, command("hotfile-turn-1", json!({
-        "session_id": sid,
-        "skip_prefetch": true,
-        "content": [{ "type": "text", "text": "Touch files via run_code." }]
-    }))).await.unwrap();
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "hotfile-turn-1",
+                json!({
+                    "session_id": sid,
+                    "skip_prefetch": true,
+                    "content": [{ "type": "text", "text": "Touch files via run_code." }]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
     assert_eq!(f.finalized(&sid).await["text"], "turn1-done");
 
     let workset = |session_id: &str| -> Vec<(String, String, i64, i64)> {
@@ -886,7 +1235,11 @@ async fn run_code_records_hot_files_to_workset_skipping_failed_and_unchanged_and
 
     let rows1 = workset(&sid);
     let paths1: Vec<&str> = rows1.iter().map(|r| r.0.as_str()).collect();
-    assert_eq!(paths1, vec!["alpha.txt", "beta.txt"], "failed read and unchanged write must not enter workset: {rows1:?}");
+    assert_eq!(
+        paths1,
+        vec!["alpha.txt", "beta.txt"],
+        "failed read and unchanged write must not enter workset: {rows1:?}"
+    );
     let (_, beta_rev_after_edit, _) = harness_tools::files::read_file(&root, "beta.txt", Default::default())
         .map(|r| (r.path, r.rev_short, r.blake3))
         .unwrap();
@@ -927,11 +1280,20 @@ async fn run_code_records_hot_files_to_workset_skipping_failed_and_unchanged_and
         }
     };
 
-    f.service.turn_send(&f.admin, command("hotfile-turn-2", json!({
-        "session_id": sid,
-        "skip_prefetch": true,
-        "content": [{ "type": "text", "text": "Edit alpha." }]
-    }))).await.unwrap();
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "hotfile-turn-2",
+                json!({
+                    "session_id": sid,
+                    "skip_prefetch": true,
+                    "content": [{ "type": "text", "text": "Edit alpha." }]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
     wait_turn_n(2).await;
     assert_eq!(f.finalized(&sid).await["text"], "turn2-done");
 
@@ -955,11 +1317,20 @@ async fn run_code_records_hot_files_to_workset_skipping_failed_and_unchanged_and
         vec![ModelEvent::TextDelta { text: "sub-done".into() }],
         vec![ModelEvent::TextDelta { text: "main-after-sub".into() }],
     ]);
-    f.service.turn_send(&f.admin, command("hotfile-turn-3", json!({
-        "session_id": sid,
-        "skip_prefetch": true,
-        "content": [{ "type": "text", "text": "Delegate to subagent." }]
-    }))).await.unwrap();
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "hotfile-turn-3",
+                json!({
+                    "session_id": sid,
+                    "skip_prefetch": true,
+                    "content": [{ "type": "text", "text": "Delegate to subagent." }]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
     wait_turn_n(3).await;
     assert_eq!(f.finalized(&sid).await["text"], "main-after-sub");
 
@@ -970,7 +1341,6 @@ async fn run_code_records_hot_files_to_workset_skipping_failed_and_unchanged_and
     );
     f.shutdown().await;
 }
-
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stable_developer_prefix_real_actor_keeps_turn_guidance_outside_standing_layers() {
@@ -989,12 +1359,17 @@ async fn stable_developer_prefix_real_actor_keeps_turn_guidance_outside_standing
             self.codec.prepare(request)
         }
         fn prepare_with_stable_developer_prefix(
-            &self, request: PreparedRequest, table: &CapabilityTable, prefix: &StableDeveloperPrefix,
+            &self,
+            request: PreparedRequest,
+            table: &CapabilityTable,
+            prefix: &StableDeveloperPrefix,
         ) -> std::result::Result<WireRequest, ProviderError> {
             self.codec.prepare_with_stable_developer_prefix(request, table, prefix)
         }
         fn start(
-            &self, wire: WireRequest, _: CancellationToken,
+            &self,
+            wire: WireRequest,
+            _: CancellationToken,
         ) -> BoxFuture<std::result::Result<ProviderStream, ProviderError>> {
             self.started.lock().unwrap().push(wire);
             Box::pin(async {
@@ -1009,20 +1384,33 @@ async fn stable_developer_prefix_real_actor_keeps_turn_guidance_outside_standing
 
     let f = Fixture::new();
     let mock = Arc::new(FixtureResponses {
-        codec: ResponsesProvider::new(ResponsesConfig {
-            stable_developer_prefix: true, ..ResponsesConfig::default()
-        }),
+        codec: ResponsesProvider::new(ResponsesConfig { stable_developer_prefix: true, ..ResponsesConfig::default() }),
         started: Mutex::new(vec![]),
     });
     f.service.registry.register(ProviderEntry {
-        id: "official-test".into(), kind: "responses".into(),
+        id: "official-test".into(),
+        kind: "responses".into(),
         base_url: "https://api.openai.com/v1".into(),
-        models: vec!["gpt-6.3-astra".into()], provider: Some(mock.clone()), has_key: true,
+        models: vec!["gpt-6.3-astra".into()],
+        provider: Some(mock.clone()),
+        has_key: true,
     });
-    let sid = f.service.session_create(&f.admin, command("create-prefix-opt-in", json!({
-        "workspace_id":"isolated", "baseline_tier":"high",
-        "explicit_model":"official-test/gpt-6.3-astra", "thinking":"high"
-    }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    let sid = f
+        .service
+        .session_create(
+            &f.admin,
+            command(
+                "create-prefix-opt-in",
+                json!({
+                    "workspace_id":"isolated", "baseline_tier":"high",
+                    "explicit_model":"official-test/gpt-6.3-astra", "thinking":"high"
+                }),
+            ),
+        )
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let handle = f.service.ensure_session(&sid).unwrap();
     for (user, dynamic) in [("first user", "first turn detail"), ("second user", "second turn detail")] {
         let mut turn = TurnRequest::new(user);

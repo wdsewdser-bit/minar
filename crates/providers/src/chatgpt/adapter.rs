@@ -2,9 +2,8 @@
 //! Keep explicit transport injection for offline contracts.
 use super::auth::{unix_now, AuthError, AuthManager};
 use crate::{
-    post_sse_with_retry, BoxFuture, HttpRequestSpec,
-    HttpTransport, ModelStream, RequestProvider, ResponsesConfig, ResponsesProvider,
-    ResponsesStreamDecoder,
+    post_sse_with_retry, BoxFuture, HttpRequestSpec, HttpTransport, ModelStream, RequestProvider, ResponsesConfig,
+    ResponsesProvider, ResponsesStreamDecoder,
 };
 use harness_types::{PreparedRequest, ProviderError, RequestCapabilities, WireRequest};
 use std::sync::{Arc, Mutex};
@@ -54,8 +53,7 @@ impl ChatGptProvider {
             if !cfg!(feature = "chatgpt-experimental") {
                 return Err(AuthError::Disabled);
             }
-            let url =
-                reqwest::Url::parse(&config.responses_url).map_err(|_| AuthError::InvalidConfig)?;
+            let url = reqwest::Url::parse(&config.responses_url).map_err(|_| AuthError::InvalidConfig)?;
             if url.scheme() != "https"
                 || url.host_str().is_none()
                 || !url.username().is_empty()
@@ -68,13 +66,7 @@ impl ChatGptProvider {
         }
         let responses = Self::responses_config();
         let codec = ResponsesProvider::with_transport(responses.clone(), Arc::clone(&transport));
-        Ok(Self {
-            config,
-            auth,
-            transport,
-            codec,
-            responses,
-        })
+        Ok(Self { config, auth, transport, codec, responses })
     }
 }
 impl RequestProvider for ChatGptProvider {
@@ -87,7 +79,9 @@ impl RequestProvider for ChatGptProvider {
     }
 
     fn prepare_with_capability_table(
-        &self, request: PreparedRequest, table: &crate::CapabilityTable,
+        &self,
+        request: PreparedRequest,
+        table: &crate::CapabilityTable,
     ) -> Result<WireRequest, ProviderError> {
         if !self.config.enabled || !cfg!(feature = "chatgpt-experimental") {
             return Err(provider_auth(AuthError::Disabled));
@@ -99,8 +93,7 @@ impl RequestProvider for ChatGptProvider {
             )
         {
             return Err(ProviderError::Protocol {
-                message: "ChatGPT requires explicit chatgpt identity and subscription quota bucket"
-                    .into(),
+                message: "ChatGPT requires explicit chatgpt identity and subscription quota bucket".into(),
             });
         }
         // Route every request of a session to the same cache shard, as Codex does;
@@ -110,26 +103,18 @@ impl RequestProvider for ChatGptProvider {
         let payload = wire
             .payload
             .as_object_mut()
-            .ok_or_else(|| ProviderError::Protocol {
-                message: "expected Responses object".into(),
-            })?;
+            .ok_or_else(|| ProviderError::Protocol { message: "expected Responses object".into() })?;
         for key in ["max_output_tokens", "temperature", "prompt_cache_retention"] {
             payload.remove(key);
         }
         payload.insert("store".into(), serde_json::json!(false));
-        payload
-            .entry("instructions")
-            .or_insert(serde_json::json!(""));
+        payload.entry("instructions").or_insert(serde_json::json!(""));
         payload.insert("parallel_tool_calls".into(), serde_json::json!(true));
         payload.insert("prompt_cache_key".into(), serde_json::json!(cache_key));
         wire.wire_hash = crate::compute_wire_hash(&wire.payload)?;
         Ok(wire)
     }
-    fn start(
-        &self,
-        request: WireRequest,
-        cancel: CancellationToken,
-    ) -> BoxFuture<Result<ModelStream, ProviderError>> {
+    fn start(&self, request: WireRequest, cancel: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
         let enabled = self.config.enabled && cfg!(feature = "chatgpt-experimental");
         let auth = Arc::clone(&self.auth);
         let transport = Arc::clone(&self.transport);
@@ -226,18 +211,12 @@ impl RequestProvider for ChatGptProvider {
                     }
                 })
             });
-            crate::stream::open_model_stream_with_opener(
-                opener,
-                retry_policy,
-                cancel,
-                idle_timeout,
-                move |signal| {
-                    let mut decoder = ResponsesStreamDecoder::new(bucket.clone());
-                    decoder.set_requested_service_tier(requested.clone());
-                    decoder.retry_signal = signal;
-                    decoder
-                },
-            )
+            crate::stream::open_model_stream_with_opener(opener, retry_policy, cancel, idle_timeout, move |signal| {
+                let mut decoder = ResponsesStreamDecoder::new(bucket.clone());
+                decoder.set_requested_service_tier(requested.clone());
+                decoder.retry_signal = signal;
+                decoder
+            })
             .await
         })
     }
@@ -276,7 +255,9 @@ impl HttpTransport for StatusTransport {
 }
 pub(super) fn redacted_status_body(status: &crate::HttpStatusFailure) -> String {
     const REDACTED: &str = "ChatGPT upstream request rejected (body redacted)";
-    if status.status != 429 { return REDACTED.into(); }
+    if status.status != 429 {
+        return REDACTED.into();
+    }
     let parsed = serde_json::from_str::<serde_json::Value>(&status.body).unwrap_or_default();
     let err = &parsed["error"];
     if err["type"] == "overloaded_error" || err["code"] == "overloaded_error" {
@@ -286,8 +267,12 @@ pub(super) fn redacted_status_body(status: &crate::HttpStatusFailure) -> String 
         return serde_json::json!({"type":"subscription_reset", "quota_exhausted":true, "resets_at":err["resets_at"].as_i64(), "resets_in_seconds":err["resets_in_seconds"].as_i64()}).to_string();
     }
     let exhausted = ["usage_limit_reached", "quota_exceeded", "billing_hard_limit_reached"]
-        .iter().any(|kind| err["type"] == *kind || err["code"] == *kind || parsed["type"] == *kind || parsed["code"] == *kind);
-    let resets_at = err.get("resets_at").or_else(|| parsed.get("resets_at")).filter(|v| v.is_number() || v.as_str().is_some_and(|s| crate::parse_quota_reset_time(s).is_some()));
+        .iter()
+        .any(|kind| err["type"] == *kind || err["code"] == *kind || parsed["type"] == *kind || parsed["code"] == *kind);
+    let resets_at = err
+        .get("resets_at")
+        .or_else(|| parsed.get("resets_at"))
+        .filter(|v| v.is_number() || v.as_str().is_some_and(|s| crate::parse_quota_reset_time(s).is_some()));
     let resets_in = err["resets_in_seconds"].as_i64().filter(|n| *n > 0);
     if exhausted || resets_at.is_some() || resets_in.is_some() {
         // Only allow-list timing metadata for actual subscription quota resets; plain transient 429s
@@ -306,15 +291,19 @@ fn subscription_429_preserves_timing_without_exposing_body_or_retrying() {
     };
     failure.body = redacted_status_body(&failure);
     assert!(!failure.body.contains("secret"));
-    let (error,retryable,_) = crate::classify_http_failure(failure);
+    let (error, retryable, _) = crate::classify_http_failure(failure);
     assert!(!retryable);
-    let ProviderError::RateLimited { message, .. } = error else { panic!("not a quota error"); };
+    let ProviderError::RateLimited { message, .. } = error else {
+        panic!("not a quota error");
+    };
     assert_eq!(crate::quota_reset_from_message(&message, 0), Some(1_900_000_000_000));
     let mut overload = crate::HttpStatusFailure {
-        status:429, retry_after_ms:Some(1000), body:r#"{"error":{"type":"overloaded_error","message":"secret"}}"#.into(),
+        status: 429,
+        retry_after_ms: Some(1000),
+        body: r#"{"error":{"type":"overloaded_error","message":"secret"}}"#.into(),
     };
     overload.body = redacted_status_body(&overload);
-    assert!(matches!(crate::classify_http_failure(overload).0,ProviderError::Transport { .. }));
+    assert!(matches!(crate::classify_http_failure(overload).0, ProviderError::Transport { .. }));
     // Non-exhausted transient 429 with Retry-After must remain retryable (not marked subscription_reset).
     let mut transient = crate::HttpStatusFailure {
         status: 429,
@@ -339,10 +328,8 @@ async fn post_preserving_auth_status(
     cancel: CancellationToken,
 ) -> Result<crate::HttpSseResponse, RequestFailure> {
     let auth_failure = Arc::new(Mutex::new(None));
-    let scoped: Arc<dyn HttpTransport> = Arc::new(StatusTransport {
-        inner: Arc::clone(transport),
-        auth_failure: Arc::clone(&auth_failure),
-    });
+    let scoped: Arc<dyn HttpTransport> =
+        Arc::new(StatusTransport { inner: Arc::clone(transport), auth_failure: Arc::clone(&auth_failure) });
     let result = post_sse_with_retry(&scoped, req, policy, cancel).await;
     let failure = auth_failure.lock().expect("status lock poisoned").take();
     match result {
@@ -356,14 +343,9 @@ async fn post_preserving_auth_status(
 }
 fn provider_auth(e: AuthError) -> ProviderError {
     if e == AuthError::Temporary {
-        ProviderError::Transport {
-            message: e.to_string(),
-            retryable: true,
-        }
+        ProviderError::Transport { message: e.to_string(), retryable: true }
     } else {
-        ProviderError::AuthRequired {
-            message: e.to_string(),
-        }
+        ProviderError::AuthRequired { message: e.to_string() }
     }
 }
 
@@ -377,7 +359,10 @@ pub(super) fn instructions_as_developer(payload: &mut serde_json::Value) {
         _ => return,
     };
     let Some(input) = object.get_mut("input").and_then(serde_json::Value::as_array_mut) else { return };
-    input.insert(0, serde_json::json!({"type":"message","role":"developer","content":[{"type":"input_text","text":text}]}));
+    input.insert(
+        0,
+        serde_json::json!({"type":"message","role":"developer","content":[{"type":"input_text","text":text}]}),
+    );
     object.insert("instructions".into(), serde_json::json!(""));
 }
 

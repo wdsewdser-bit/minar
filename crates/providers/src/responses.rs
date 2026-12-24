@@ -12,24 +12,23 @@ use std::sync::Arc;
 
 use harness_types::backend::StableDeveloperPrefix;
 use harness_types::{
-    Block, CallId, Message, ModelEvent, NativeItem, PreparedRequest, ProviderError,
-    QuotaBucketId, RequestCapabilities, Role, TokenUsage, WireRequest,
+    Block, CallId, Message, ModelEvent, NativeItem, PreparedRequest, ProviderError, QuotaBucketId, RequestCapabilities,
+    Role, TokenUsage, WireRequest,
 };
 use serde_json::{json, Map, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::capabilities::{
-    resolve_openai_reasoning_effort, CapabilityTable, ChannelTtlConfig, OpenAiReasoningMode,
-    ProviderThinkingMode, DEFAULT_NATIVE_CACHE_TTL_SECS,
+    resolve_openai_reasoning_effort, CapabilityTable, ChannelTtlConfig, OpenAiReasoningMode, ProviderThinkingMode,
+    DEFAULT_NATIVE_CACHE_TTL_SECS,
 };
 use crate::stream::{
-    open_model_stream, RetrySignal, HttpRequestSpec,
-    HttpTimeoutConfig, HttpTransport, ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
+    open_model_stream, HttpRequestSpec, HttpTimeoutConfig, HttpTransport, ReqwestTransport, RetryPolicy, RetrySignal,
+    SseEvent, SseEventDecoder,
 };
 use crate::{
-    build_request_key, compute_wire_hash, extract_tool_definitions,
-    resolve_image_base64, resolve_quota_bucket, resolve_v1_endpoint, BoxFuture, ImageResolver,
-    ModelStream, PreparedBucketStore, RequestProvider,
+    build_request_key, compute_wire_hash, extract_tool_definitions, resolve_image_base64, resolve_quota_bucket,
+    resolve_v1_endpoint, BoxFuture, ImageResolver, ModelStream, PreparedBucketStore, RequestProvider,
 };
 
 /// OpenAI Responses API 适配器配置（自定义 `Debug` 脱敏 `api_key`，SEC1）。
@@ -166,7 +165,11 @@ impl ResponsesProvider {
         stable_prefix: Option<&StableDeveloperPrefix>,
     ) -> Result<WireRequest, ProviderError> {
         let payload = build_responses_payload_inner(
-            &request, &self.config, table, self.image_resolver.as_deref(), stable_prefix,
+            &request,
+            &self.config,
+            table,
+            self.image_resolver.as_deref(),
+            stable_prefix,
         )?;
         let request_key = build_request_key(&request);
         let wire_hash = compute_wire_hash(&payload)?;
@@ -213,11 +216,7 @@ impl RequestProvider for ResponsesProvider {
         self.prepare_with_layout(request, table, Some(prefix))
     }
 
-    fn start(
-        &self,
-        request: WireRequest,
-        cancel: CancellationToken,
-    ) -> BoxFuture<Result<ModelStream, ProviderError>> {
+    fn start(&self, request: WireRequest, cancel: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
         let transport = Arc::clone(&self.transport);
         let retry_policy = self.config.retry_policy.clone();
         let http_timeouts = self.config.http_timeouts;
@@ -225,24 +224,15 @@ impl RequestProvider for ResponsesProvider {
         let url = resolve_v1_endpoint(&self.config.base_url, "responses");
         let read_openai_cache_writes = crate::direct_usage_billing_profile("responses", &self.config.base_url)
             == harness_types::UsageBillingProfile::OpenAiApi;
-        let api_key = self
-            .config
-            .api_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let bucket = self
-            .buckets
-            .lookup(&request.request_key, &request.wire_hash)
-            .unwrap_or_else(|| {
-                resolve_quota_bucket(
-                    &request.provider_id,
-                    &request.model_id,
-                    None,
-                    Some(&self.config.default_quota_bucket_id),
-                )
-            });
+        let api_key = self.config.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        let bucket = self.buckets.lookup(&request.request_key, &request.wire_hash).unwrap_or_else(|| {
+            resolve_quota_bucket(
+                &request.provider_id,
+                &request.model_id,
+                None,
+                Some(&self.config.default_quota_bucket_id),
+            )
+        });
         let body = request.payload;
 
         Box::pin(async move {
@@ -279,15 +269,13 @@ impl RequestProvider for ResponsesProvider {
                 decoder.retry_signal = signal;
                 decoder.read_openai_cache_writes = read_openai_cache_writes;
                 decoder
-            }).await
+            })
+            .await
         })
     }
 }
 
-pub fn build_responses_payload(
-    req: &PreparedRequest,
-    config: &ResponsesConfig,
-) -> Result<Value, ProviderError> {
+pub fn build_responses_payload(req: &PreparedRequest, config: &ResponsesConfig) -> Result<Value, ProviderError> {
     let mut ttl = ChannelTtlConfig::default();
     ttl.openai_cache_ttl_secs = config.cache_ttl_secs;
     let table = CapabilityTable::new(ttl);
@@ -316,33 +304,41 @@ fn build_responses_payload_inner(
     payload.insert("stream".to_owned(), json!(true));
 
     let (standing, remaining) = stable_prefix
-        .filter(|_| config.stable_prefix_enabled()
-            && req.provider_id.as_str() != "chatgpt"
-            && crate::capabilities::supports_openai_responses_developer_prefix(&req.model_id))
+        .filter(|_| {
+            config.stable_prefix_enabled()
+                && req.provider_id.as_str() != "chatgpt"
+                && crate::capabilities::supports_openai_responses_developer_prefix(&req.model_id)
+        })
         .and_then(|prefix| prefix.split_verified(&req.system_layers))
         .unwrap_or((&[], &req.system_layers));
     let mut instructions: Vec<&str> = nonempty_layers(remaining).collect();
     // Retain existing top-level placement for system squash and other system message text.
-    instructions.extend(req.messages.iter().filter(|m|m.role == Role::System).flat_map(|m|m.blocks.iter().filter_map(|b|match b {Block::SystemSquash{summary,..} => Some(summary.as_str()), Block::Text{text} => Some(text.as_str()), _ => None})));
+    instructions.extend(req.messages.iter().filter(|m| m.role == Role::System).flat_map(|m| {
+        m.blocks.iter().filter_map(|b| match b {
+            Block::SystemSquash { summary, .. } => Some(summary.as_str()),
+            Block::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+    }));
     if !instructions.is_empty() {
         payload.insert("instructions".to_owned(), json!(instructions.join("\n\n")));
     }
 
     // B2 + B3: 按模型能力校验推理档位；Off 显式发 "none"；启用推理时请求 encrypted_content 与 summary。
     // Folded models express thinking in the advertised wire ID, never a second time in the payload.
-    if !table.get(req.provider_id.as_str(), &req.model_id)
+    if !table
+        .get(req.provider_id.as_str(), &req.model_id)
         .is_some_and(|entry| entry.effort_variants.values().any(|wire| wire == &req.model_id))
     {
         let mut level = req.thinking;
         let mut openai_extensions = true;
-        let reasoning_mode = match table.resolve(req.provider_id.as_str(), "responses", &req.model_id)
-        {
+        let reasoning_mode = match table.resolve(req.provider_id.as_str(), "responses", &req.model_id) {
             Some(entry) => match entry.thinking_mode {
                 ProviderThinkingMode::OpenAi(m) => {
                     let mode = entry.openai_reasoning_mode(m);
                     level = entry.openai_reasoning_level(mode, level);
                     mode
-                },
+                }
                 _ => {
                     // A model family is not a wire protocol. Compatible endpoints may
                     // implement effort but not OpenAI summaries/encrypted reasoning.
@@ -354,7 +350,9 @@ fn build_responses_payload_inner(
                             .unwrap_or(harness_types::ThinkingLevel::Off);
                     }
                     entry.openai_reasoning_mode(OpenAiReasoningMode::Efforts {
-                        allow_none: true, allow_xhigh: true, allow_max: true,
+                        allow_none: true,
+                        allow_xhigh: true,
+                        allow_max: true,
                     })
                 }
             },
@@ -371,17 +369,10 @@ fn build_responses_payload_inner(
             let mut reasoning_obj = Map::new();
             reasoning_obj.insert("effort".to_owned(), json!(effort));
             if openai_extensions && effort != "none" {
-                if let Some(summary) = config
-                    .reasoning_summary
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                {
+                if let Some(summary) = config.reasoning_summary.as_deref().filter(|s| !s.is_empty()) {
                     reasoning_obj.insert("summary".to_owned(), json!(summary));
                 }
-                payload.insert(
-                    "include".to_owned(),
-                    json!(["reasoning.encrypted_content"]),
-                );
+                payload.insert("include".to_owned(), json!(["reasoning.encrypted_content"]));
             }
             payload.insert("reasoning".to_owned(), Value::Object(reasoning_obj));
         }
@@ -402,21 +393,20 @@ fn build_responses_payload_inner(
         payload.insert("tools".to_owned(), Value::Array(tools_arr));
     }
 
-    let mut input = convert_responses_messages(
-        &req.messages,
-        config.strip_historical_thinking,
-        image_resolver,
-    )?;
+    let mut input = convert_responses_messages(&req.messages, config.strip_historical_thinking, image_resolver)?;
     if !standing.is_empty() {
         let text = nonempty_layers(standing).collect::<Vec<_>>().join("\n\n");
         // On these models OpenAI renders top-level developer guidance after
         // input. Keeping the suffix there avoids moving turn-specific guidance
         // or changing the role/order of user, assistant and tool items.
-        input.insert(0, json!({
-            "type": "message",
-            "role": "developer",
-            "content": [{ "type": "input_text", "text": text }],
-        }));
+        input.insert(
+            0,
+            json!({
+                "type": "message",
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": text }],
+            }),
+        );
     }
     payload.insert("input".to_owned(), Value::Array(input));
 
@@ -431,11 +421,9 @@ fn build_responses_payload_inner(
             Some(t) if !matches!(t, ProviderThinkingMode::OpenAi(_))
         );
     if openai_semantics {
-        let digest = blake3::hash(format!("minar-prompt-cache:{}", crate::cache_cohort(req.session_id.as_str())).as_bytes());
-        payload.insert(
-            "prompt_cache_key".to_owned(),
-            json!(format!("minar-{}", &digest.to_hex()[..32])),
-        );
+        let digest =
+            blake3::hash(format!("minar-prompt-cache:{}", crate::cache_cohort(req.session_id.as_str())).as_bytes());
+        payload.insert("prompt_cache_key".to_owned(), json!(format!("minar-{}", &digest.to_hex()[..32])));
     }
 
     let mut payload = Value::Object(payload);
@@ -558,10 +546,8 @@ fn convert_responses_messages(
                                     "content": std::mem::take(&mut assistant_content),
                                 }));
                             }
-                            let arguments = serde_json::to_string(input).map_err(|err| {
-                                ProviderError::Protocol {
-                                    message: format!("failed to serialize tool arguments: {err}"),
-                                }
+                            let arguments = serde_json::to_string(input).map_err(|err| ProviderError::Protocol {
+                                message: format!("failed to serialize tool arguments: {err}"),
                             })?;
                             items.push(json!({
                                 "type": "function_call",
@@ -653,10 +639,8 @@ impl ResponsesStreamDecoder {
     fn parse_usage(&self, usage: &Value) -> TokenUsage {
         let total_input = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
         let output_tokens = usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-        let cache_read_tokens = usage
-            .pointer("/input_tokens_details/cached_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+        let cache_read_tokens =
+            usage.pointer("/input_tokens_details/cached_tokens").and_then(Value::as_u64).unwrap_or(0);
         let non_read_input = total_input.saturating_sub(cache_read_tokens);
         let details = &usage["input_tokens_details"];
         let writes = if self.read_openai_cache_writes {
@@ -668,14 +652,15 @@ impl ResponsesStreamDecoder {
             let total = match details.get("cache_write_tokens") {
                 Some(total) => total.as_u64(),
                 None => split.map(|(_, _, sum)| sum),
-            }.filter(|&total| cache_read_tokens <= total_input && total <= non_read_input);
+            }
+            .filter(|&total| cache_read_tokens <= total_input && total <= non_read_input);
             let split = split.filter(|(_, _, sum)| Some(*sum) == total);
             (total, split)
-        } else { (None, None) };
+        } else {
+            (None, None)
+        };
         let (cache_write_total, split) = writes;
-        let reasoning_tokens = usage
-            .pointer("/output_tokens_details/reasoning_tokens")
-            .and_then(Value::as_u64);
+        let reasoning_tokens = usage.pointer("/output_tokens_details/reasoning_tokens").and_then(Value::as_u64);
         TokenUsage {
             // Official Responses writes and reads are disjoint subsets of input;
             // exclude both from ordinary input. Missing/inconsistent writes stay unknown.
@@ -706,12 +691,19 @@ async fn native_responses_meters_reported_openai_writes_without_applying_them_to
     }
     struct Mock(Value);
     impl HttpTransport for Mock {
-        fn post_sse(&self, _: HttpRequestSpec, _: CancellationToken) -> BoxFuture<Result<crate::HttpSseResponse, crate::HttpTransportError>> {
+        fn post_sse(
+            &self,
+            _: HttpRequestSpec,
+            _: CancellationToken,
+        ) -> BoxFuture<Result<crate::HttpSseResponse, crate::HttpTransportError>> {
             let data = json!({ "type":"response.completed", "response":{"status":"completed","usage":self.0} });
             Box::pin(async move {
-                Ok(crate::HttpSseResponse { status: 200, stream: Box::pin(BytesOnce(Some(
-                    bytes::Bytes::from(format!("event: response.completed\ndata: {data}\n\n"))
-                ))) })
+                Ok(crate::HttpSseResponse {
+                    status: 200,
+                    stream: Box::pin(BytesOnce(Some(bytes::Bytes::from(format!(
+                        "event: response.completed\ndata: {data}\n\n"
+                    ))))),
+                })
             })
         }
     }
@@ -725,58 +717,78 @@ async fn native_responses_meters_reported_openai_writes_without_applying_them_to
         "output_tokens_details":{"reasoning_tokens":20}
     });
     let decode = async |base_url: &str, usage: Value| {
-        let provider = ResponsesProvider::with_transport(ResponsesConfig {
-            base_url: base_url.into(), api_key: Some("fixture-not-a-key".into()), ..Default::default()
-        }, Arc::new(Mock(usage)));
-        let wire = provider.prepare(PreparedRequest {
-            session_id: "fixture".into(), run_id: "r".into(), step_id: "s".into(),
-            provider_id: "openai".into(), model_id: "gpt-5".into(), tier: harness_types::Tier::Low,
-            thinking: harness_types::ThinkingLevel::Low, quota_bucket_id: "fixture".into(),
-            system_layers: vec![], messages: vec![], tools_schema: json!([]), max_output_tokens: 100,
-        }).unwrap();
+        let provider = ResponsesProvider::with_transport(
+            ResponsesConfig {
+                base_url: base_url.into(),
+                api_key: Some("fixture-not-a-key".into()),
+                ..Default::default()
+            },
+            Arc::new(Mock(usage)),
+        );
+        let wire = provider
+            .prepare(PreparedRequest {
+                session_id: "fixture".into(),
+                run_id: "r".into(),
+                step_id: "s".into(),
+                provider_id: "openai".into(),
+                model_id: "gpt-5".into(),
+                tier: harness_types::Tier::Low,
+                thinking: harness_types::ThinkingLevel::Low,
+                quota_bucket_id: "fixture".into(),
+                system_layers: vec![],
+                messages: vec![],
+                tools_schema: json!([]),
+                max_output_tokens: 100,
+            })
+            .unwrap();
         let mut stream = provider.start(wire, CancellationToken::new()).await.unwrap();
         while let Some(event) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
-            if let ModelEvent::Usage { usage } = event.unwrap() { return usage; }
+            if let ModelEvent::Usage { usage } = event.unwrap() {
+                return usage;
+            }
         }
         panic!("no usage on completed response");
     };
     let official = "https://api.openai.com/v1";
     let u = decode(official, usage.clone()).await;
-    assert_eq!((u.input_tokens,u.cache_read_tokens,u.cache_write_tokens,u.total_input_tokens()), (1000,4000,7000,12000));
-    assert_eq!((u.output_tokens,u.reasoning_tokens), (100,Some(20)));
-    assert_eq!((u.cache_write_30m_tokens,u.cache_write_12h_tokens), (Some(3000),Some(4000)));
-    assert_eq!((u.cache_write_5m_tokens,u.cache_write_1h_tokens), (None,None));
+    assert_eq!(
+        (u.input_tokens, u.cache_read_tokens, u.cache_write_tokens, u.total_input_tokens()),
+        (1000, 4000, 7000, 12000)
+    );
+    assert_eq!((u.output_tokens, u.reasoning_tokens), (100, Some(20)));
+    assert_eq!((u.cache_write_30m_tokens, u.cache_write_12h_tokens), (Some(3000), Some(4000)));
+    assert_eq!((u.cache_write_5m_tokens, u.cache_write_1h_tokens), (None, None));
     assert!(u.cache_write_known);
 
     // Existing compatible gateways may emit look-alike fields; no new billing categorization.
     let relay = decode("https://relay.example/v1", usage.clone()).await;
-    assert_eq!((relay.input_tokens,relay.cache_write_known,relay.cache_write_30m_tokens), (8000,false,None));
+    assert_eq!((relay.input_tokens, relay.cache_write_known, relay.cache_write_30m_tokens), (8000, false, None));
 
     let mut total_only = usage.clone();
     total_only["input_tokens_details"].as_object_mut().unwrap().remove("cache_write_tokens_details");
     let u = decode(official, total_only).await;
     assert!(u.cache_write_known);
-    assert_eq!((u.input_tokens,u.cache_write_tokens,u.cache_write_30m_tokens), (1000,7000,None));
+    assert_eq!((u.input_tokens, u.cache_write_tokens, u.cache_write_30m_tokens), (1000, 7000, None));
 
     let mut wrong_split = usage.clone();
     wrong_split["input_tokens_details"]["cache_write_tokens_details"]["ttl_30m_tokens"] = json!(5000);
     let u = decode(official, wrong_split).await;
     assert!(u.cache_write_known);
-    assert_eq!((u.input_tokens,u.cache_write_tokens,u.cache_write_12h_tokens), (1000,7000,None));
+    assert_eq!((u.input_tokens, u.cache_write_tokens, u.cache_write_12h_tokens), (1000, 7000, None));
 
     let mut impossible = usage.clone();
     impossible["input_tokens_details"]["cache_write_tokens"] = json!(9000);
     let u = decode(official, impossible).await;
-    assert_eq!((u.input_tokens,u.cache_write_known,u.cache_write_30m_tokens), (8000,false,None));
+    assert_eq!((u.input_tokens, u.cache_write_known, u.cache_write_30m_tokens), (8000, false, None));
 
     let mut absent = usage.clone();
     absent["input_tokens_details"] = json!({"cached_tokens":4000});
     let u = decode(official, absent.clone()).await;
-    assert_eq!((u.input_tokens,u.cache_write_known,u.cache_write_12h_tokens), (8000,false,None));
+    assert_eq!((u.input_tokens, u.cache_write_known, u.cache_write_12h_tokens), (8000, false, None));
     absent["input_tokens_details"]["cache_write_tokens"] = json!(0);
     absent["input_tokens_details"]["cache_write_tokens_details"] = json!({"ttl_30m_tokens":0,"ttl_12h_tokens":0});
     let u = decode(official, absent).await;
-    assert_eq!((u.input_tokens,u.cache_write_known,u.cache_write_12h_tokens), (8000,true,Some(0)));
+    assert_eq!((u.input_tokens, u.cache_write_known, u.cache_write_12h_tokens), (8000, true, Some(0)));
 }
 
 #[test]
@@ -784,7 +796,14 @@ fn reports_actual_service_tier_without_equating_it_to_requested_tier() {
     let mut decoder = ResponsesStreamDecoder::new("test".into());
     decoder.set_requested_service_tier(Some("priority".into()));
     for (event, tier) in [("response.created", "flex"), ("response.completed", "default")] {
-        let output = decoder.on_sse_event(SseEvent { event: None, data: json!({"type":event,"response":{"service_tier":tier}}).to_string(), id: None, retry_ms: None }).unwrap();
+        let output = decoder
+            .on_sse_event(SseEvent {
+                event: None,
+                data: json!({"type":event,"response":{"service_tier":tier}}).to_string(),
+                id: None,
+                retry_ms: None,
+            })
+            .unwrap();
         assert!(matches!(&output[0], ModelEvent::NativeItemCaptured { item }
             if item.payload["service_tier"] == tier && item.payload["requested_service_tier"] == "priority"));
     }
@@ -800,16 +819,11 @@ impl SseEventDecoder for ResponsesStreamDecoder {
             return Ok(Vec::new());
         }
 
-        let val: Value = serde_json::from_str(trimmed).map_err(|err| ProviderError::Protocol {
-            message: format!("invalid OpenAI Responses SSE JSON: {err}"),
-        })?;
+        let val: Value = serde_json::from_str(trimmed)
+            .map_err(|err| ProviderError::Protocol { message: format!("invalid OpenAI Responses SSE JSON: {err}") })?;
         self.saw_any_event = true;
 
-        let event_type = val
-            .get("type")
-            .and_then(Value::as_str)
-            .or(event.event.as_deref())
-            .unwrap_or("");
+        let event_type = val.get("type").and_then(Value::as_str).or(event.event.as_deref()).unwrap_or("");
 
         let mut out = Vec::new();
         if matches!(event_type, "response.created" | "response.completed" | "response.incomplete") {
@@ -842,65 +856,45 @@ impl SseEventDecoder for ResponsesStreamDecoder {
             "response.output_text.delta" => {
                 if let Some(delta) = val.get("delta").and_then(Value::as_str) {
                     if !delta.is_empty() {
-                        out.push(ModelEvent::TextDelta {
-                            text: delta.to_owned(),
-                        });
+                        out.push(ModelEvent::TextDelta { text: delta.to_owned() });
                     }
                 }
             }
             "response.reasoning_summary_part.added" => {
                 // 多段摘要之间补段落分隔，否则各段标题首尾相连。
                 if val["summary_index"].as_u64().unwrap_or(0) > 0 {
-                    out.push(ModelEvent::ReasoningDelta { text: "
+                    out.push(ModelEvent::ReasoningDelta {
+                        text: "
 
-".to_owned() });
+"
+                        .to_owned(),
+                    });
                 }
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
                 if let Some(delta) = val.get("delta").and_then(Value::as_str) {
                     if !delta.is_empty() {
-                        out.push(ModelEvent::ReasoningDelta {
-                            text: delta.to_owned(),
-                        });
+                        out.push(ModelEvent::ReasoningDelta { text: delta.to_owned() });
                     }
                 }
             }
             "response.output_item.added" => {
                 if let Some(item) = val.get("item") {
                     if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                        let item_key = item
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| {
-                                val.get("output_index")
-                                    .and_then(Value::as_u64)
-                                    .unwrap_or(0)
-                                    .to_string()
-                            });
+                        let item_key = item.get("id").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| {
+                            val.get("output_index").and_then(Value::as_u64).unwrap_or(0).to_string()
+                        });
                         let call_id = item
                             .get("call_id")
                             .and_then(Value::as_str)
                             .or_else(|| item.get("id").and_then(Value::as_str))
                             .unwrap_or("")
                             .to_owned();
-                        let name = item
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
-                        let args = item
-                            .get("arguments")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
+                        let name = item.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
+                        let args = item.get("arguments").and_then(Value::as_str).unwrap_or("").to_owned();
                         self.active_calls.insert(
                             item_key,
-                            ActiveFunctionCall {
-                                call_id: CallId::new(call_id),
-                                name,
-                                arguments: args,
-                            },
+                            ActiveFunctionCall { call_id: CallId::new(call_id), name, arguments: args },
                         );
                     }
                 }
@@ -910,12 +904,7 @@ impl SseEventDecoder for ResponsesStreamDecoder {
                     .get("item_id")
                     .and_then(Value::as_str)
                     .map(str::to_owned)
-                    .unwrap_or_else(|| {
-                        val.get("output_index")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0)
-                            .to_string()
-                    });
+                    .unwrap_or_else(|| val.get("output_index").and_then(Value::as_u64).unwrap_or(0).to_string());
                 if let Some(delta) = val.get("delta").and_then(Value::as_str) {
                     if let Some(call) = self.active_calls.get_mut(&item_key) {
                         call.arguments.push_str(delta);
@@ -927,12 +916,7 @@ impl SseEventDecoder for ResponsesStreamDecoder {
                     .get("item_id")
                     .and_then(Value::as_str)
                     .map(str::to_owned)
-                    .unwrap_or_else(|| {
-                        val.get("output_index")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0)
-                            .to_string()
-                    });
+                    .unwrap_or_else(|| val.get("output_index").and_then(Value::as_u64).unwrap_or(0).to_string());
                 if let Some(full) = val.get("arguments").and_then(Value::as_str) {
                     if let Some(call) = self.active_calls.get_mut(&item_key) {
                         call.arguments = full.to_owned();
@@ -943,15 +927,9 @@ impl SseEventDecoder for ResponsesStreamDecoder {
                 if let Some(item) = val.get("item") {
                     match item.get("type").and_then(Value::as_str) {
                         Some("function_call") => {
-                            let item_key = item
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| {
-                                    val.get("output_index")
-                                        .and_then(Value::as_u64)
-                                        .unwrap_or(0)
-                                        .to_string()
+                            let item_key =
+                                item.get("id").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| {
+                                    val.get("output_index").and_then(Value::as_u64).unwrap_or(0).to_string()
                                 });
                             let tracked = self.active_calls.remove(&item_key);
                             let call_id = item
@@ -974,11 +952,7 @@ impl SseEventDecoder for ResponsesStreamDecoder {
                                 .or_else(|| tracked.map(|t| t.arguments))
                                 .unwrap_or_default();
                             let input = harness_types::decode_tool_arguments(&raw_args);
-                            out.push(ModelEvent::ToolCall {
-                                call_id: CallId::new(call_id),
-                                name,
-                                input,
-                            });
+                            out.push(ModelEvent::ToolCall { call_id: CallId::new(call_id), name, input });
                         }
                         Some("message") => self.finish_refusal_item(output_index, item, &mut out),
                         Some("reasoning") => {
@@ -1001,34 +975,32 @@ impl SseEventDecoder for ResponsesStreamDecoder {
                     self.finish_refusal_item(index as u64, item, &mut out);
                 }
                 if let Some(usage) = val.pointer("/response/usage") {
-                    out.push(ModelEvent::Usage {
-                        usage: self.parse_usage(usage),
-                    });
+                    out.push(ModelEvent::Usage { usage: self.parse_usage(usage) });
                 }
                 if let Some(id) = self.observed_id.as_deref() {
                     let usage = &val["response"]["usage"];
                     let read = usage["input_tokens_details"]["cached_tokens"].as_u64();
                     let input = usage["input_tokens"].as_u64();
                     out.push(crate::response_observation::direct(
-                        "responses", id, Some(&self.parse_usage(usage)), input.is_some(),
-                        usage["output_tokens"].is_u64(), read.zip(input).is_some_and(|(a,b)|a<=b), true,
+                        "responses",
+                        id,
+                        Some(&self.parse_usage(usage)),
+                        input.is_some(),
+                        usage["output_tokens"].is_u64(),
+                        read.zip(input).is_some_and(|(a, b)| a <= b),
+                        true,
                     ));
                 }
-                let native_status = val
-                    .pointer("/response/status")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                let finish_reason = match (event_type, val.pointer("/response/incomplete_details/reason").and_then(Value::as_str)) {
-                    ("response.incomplete", Some("max_output_tokens")) => "length".to_owned(),
-                    ("response.incomplete", Some(r)) => r.to_owned(),
-                    ("response.incomplete", None) => "incomplete".to_owned(),
-                    _ if self.refusals.values().any(|r| !r.is_empty()) => "refusal".to_owned(),
-                    _ => "stop".to_owned(),
-                };
-                out.push(ModelEvent::Finished {
-                    finish_reason,
-                    native_finish_reason: native_status,
-                });
+                let native_status = val.pointer("/response/status").and_then(Value::as_str).map(str::to_owned);
+                let finish_reason =
+                    match (event_type, val.pointer("/response/incomplete_details/reason").and_then(Value::as_str)) {
+                        ("response.incomplete", Some("max_output_tokens")) => "length".to_owned(),
+                        ("response.incomplete", Some(r)) => r.to_owned(),
+                        ("response.incomplete", None) => "incomplete".to_owned(),
+                        _ if self.refusals.values().any(|r| !r.is_empty()) => "refusal".to_owned(),
+                        _ => "stop".to_owned(),
+                    };
+                out.push(ModelEvent::Finished { finish_reason, native_finish_reason: native_status });
             }
             "response.failed" | "error" => {
                 // response.failed 把错误放在 response.error；顶层 error 事件的 message、code 直接在事件上。
@@ -1039,7 +1011,19 @@ impl SseEventDecoder for ResponsesStreamDecoder {
                         .flatten()
                         .find_map(|node| node.get(name).and_then(Value::as_str).filter(|s| !s.is_empty()))
                 };
-                if matches!(field("code"), Some("server_error" | "internal_server_error" | "rate_limit_exceeded" | "overloaded" | "server_is_overloaded" | "slow_down" | "service_unavailable" | "timeout")) {
+                if matches!(
+                    field("code"),
+                    Some(
+                        "server_error"
+                            | "internal_server_error"
+                            | "rate_limit_exceeded"
+                            | "overloaded"
+                            | "server_is_overloaded"
+                            | "slow_down"
+                            | "service_unavailable"
+                            | "timeout"
+                    )
+                ) {
                     self.retry_signal.reject();
                 }
                 let message = match (field("message"), field("code")) {

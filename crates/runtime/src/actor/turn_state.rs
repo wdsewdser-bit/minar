@@ -9,7 +9,9 @@ pub(super) struct QueuedTurn {
 }
 
 impl QueuedTurn {
-    pub(super) fn steers(&self) -> bool { self.deferred.as_ref().is_some_and(|input| input.policy == InputPolicy::Steer) }
+    pub(super) fn steers(&self) -> bool {
+        self.deferred.as_ref().is_some_and(|input| input.policy == InputPolicy::Steer)
+    }
 }
 
 pub(super) struct StepFailure {
@@ -90,7 +92,11 @@ pub(super) enum StreakAction {
 }
 
 impl ToolFailureStreak {
-    pub(super) fn observe(streak: &mut Option<Self>, call: &CollectedToolCall, result: &ToolExecResult) -> StreakAction {
+    pub(super) fn observe(
+        streak: &mut Option<Self>,
+        call: &CollectedToolCall,
+        result: &ToolExecResult,
+    ) -> StreakAction {
         if !result.is_error {
             *streak = None;
             return StreakAction::Continue;
@@ -108,26 +114,47 @@ impl ToolFailureStreak {
             diagnoses = previous.diagnoses;
             recent = previous.recent;
         }
-        recent.push(FailedCallRecord { name: call.name.clone(), input: call.input.clone(), error: result.output.chars().take(600).collect() });
+        recent.push(FailedCallRecord {
+            name: call.name.clone(),
+            input: call.input.clone(),
+            error: result.output.chars().take(600).collect(),
+        });
         if recent.len() > TOOL_LOOP_RECENT_FAILURES {
             recent.remove(0);
         }
-        let summary: String = result.output.lines().map(str::trim)
-            .find(|line| !line.is_empty()).unwrap_or("(empty tool error)")
-            .chars().take(200).collect();
+        let summary: String = result
+            .output
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("(empty tool error)")
+            .chars()
+            .take(200)
+            .collect();
         let at_limit = same_call >= TOOL_LOOP_FAILURE_LIMIT || same_error >= TOOL_LOOP_FAILURE_LIMIT;
         let mut action = StreakAction::Continue;
         if at_limit {
             if diagnoses >= TOOL_LOOP_MAX_DIAGNOSES {
-                let cause = if same_call >= TOOL_LOOP_FAILURE_LIMIT { "same call failed" } else { "same error repeated" };
-                return StreakAction::Stop(format!("tool loop: {cause} {TOOL_LOOP_FAILURE_LIMIT} times after {diagnoses} diagnoses: {summary}"));
+                let cause =
+                    if same_call >= TOOL_LOOP_FAILURE_LIMIT { "same call failed" } else { "same error repeated" };
+                return StreakAction::Stop(format!(
+                    "tool loop: {cause} {TOOL_LOOP_FAILURE_LIMIT} times after {diagnoses} diagnoses: {summary}"
+                ));
             }
             diagnoses += 1;
             action = StreakAction::Diagnose;
         } else if same_call == TOOL_LOOP_NUDGE_AT || same_error == TOOL_LOOP_NUDGE_AT {
             action = StreakAction::Nudge;
         }
-        *streak = Some(Self { name: call.name.clone(), input: call.input.clone(), output: result.output.clone(), same_call, same_error, diagnoses, recent });
+        *streak = Some(Self {
+            name: call.name.clone(),
+            input: call.input.clone(),
+            output: result.output.clone(),
+            same_call,
+            same_error,
+            diagnoses,
+            recent,
+        });
         action
     }
 
@@ -141,7 +168,13 @@ impl ToolFailureStreak {
     pub(super) fn diagnosis_prompt(&self) -> String {
         let mut prompt = String::from("The same tool call or error keeps repeating. Failed calls, oldest first:\n");
         for (index, failure) in self.recent.iter().enumerate() {
-            prompt.push_str(&format!("\n#{} tool={} input={}\nerror: {}\n", index + 1, failure.name, failure.input, failure.error));
+            prompt.push_str(&format!(
+                "\n#{} tool={} input={}\nerror: {}\n",
+                index + 1,
+                failure.name,
+                failure.input,
+                failure.error
+            ));
         }
         prompt
     }
@@ -201,22 +234,31 @@ pub(super) fn render_deferred_job(kind: &str, receipt: &str, payload: &Value) ->
     let status = payload["status"].as_str().unwrap_or("unknown");
     let mut text = format!("后台作业 {id} ({kind}) · {status}");
     for key in ["command", "summary", "error", "output"] {
-        if let Some(value) = payload[key].as_str() { text.push_str(&format!("\n{key}: {value}")); }
+        if let Some(value) = payload[key].as_str() {
+            text.push_str(&format!("\n{key}: {value}"));
+        }
     }
     for key in ["exit_code", "port"] {
-        if let Some(value) = payload[key].as_i64() { text.push_str(&format!("\n{key}: {value}")); }
+        if let Some(value) = payload[key].as_i64() {
+            text.push_str(&format!("\n{key}: {value}"));
+        }
     }
-    let output_access = (kind == "job.bridge" && payload["output_refs"].as_array().is_some_and(|refs| !refs.is_empty()))
-        .then(|| format!("\njob(action: wait, job_id: {id}) returns full output"));
-    if text.len() + DEFERRED_JOB_NOTE_OVERHEAD + output_access.as_ref().map_or(0, String::len) > DEFERRED_JOB_NOTE_BYTES {
+    let output_access = (kind == "job.bridge"
+        && payload["output_refs"].as_array().is_some_and(|refs| !refs.is_empty()))
+    .then(|| format!("\njob(action: wait, job_id: {id}) returns full output"));
+    if text.len() + DEFERRED_JOB_NOTE_OVERHEAD + output_access.as_ref().map_or(0, String::len) > DEFERRED_JOB_NOTE_BYTES
+    {
         let original = match (kind, output_access) {
             (_, Some(access)) => access,
             ("job.subagent", None) => format!("可在子代理 {id} 的会话记录中查看原结果"),
             _ => format!("可查作业 {id} 的原始通知记录（回执 {receipt}）"),
         };
         let truncated = format!("\n[结果已截断；{}]", original.trim());
-        let mut end = DEFERRED_JOB_NOTE_BYTES.saturating_sub(DEFERRED_JOB_NOTE_OVERHEAD + truncated.len()).min(text.len());
-        while !text.is_char_boundary(end) { end -= 1; }
+        let mut end =
+            DEFERRED_JOB_NOTE_BYTES.saturating_sub(DEFERRED_JOB_NOTE_OVERHEAD + truncated.len()).min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
         text.truncate(end);
         text.push_str(&truncated);
     } else if let Some(access) = output_access {
@@ -386,12 +428,13 @@ pub(super) struct SessionActor<B, T> {
     pub(super) next_step_routing_mode: RoutingMode,
     pub(super) pending_once_override: Option<ModelSelector>,
     pub(super) tier_history: harness_types::auto_tier::TierHistory,
-    pub(super) auto_slump_protection:u8,
+    pub(super) auto_slump_protection: u8,
     pub(super) pending_slump: bool,
-    pub(super) cache_keeper:crate::cache_keepalive::Keeper,
-    pub(super) cache_request:Option<(PreparedRequest,tokio::time::Instant)>,
-    pub(super) pending_cache_request:Option<(PreparedRequest,tokio::time::Instant,Option<crate::cache_keepalive::Policy>)>,
-    pub(super) cache_policy:Option<crate::cache_keepalive::Policy>,
+    pub(super) cache_keeper: crate::cache_keepalive::Keeper,
+    pub(super) cache_request: Option<(PreparedRequest, tokio::time::Instant)>,
+    pub(super) pending_cache_request:
+        Option<(PreparedRequest, tokio::time::Instant, Option<crate::cache_keepalive::Policy>)>,
+    pub(super) cache_policy: Option<crate::cache_keepalive::Policy>,
     pub(super) cache_probe: Option<CacheProbe>,
     pub(super) job_wake: Arc<Notify>,
     pub(super) idle_wake_tx: Option<mpsc::Sender<()>>,
@@ -403,7 +446,9 @@ pub(super) struct SessionActor<B, T> {
 /// Aborts the wrapped task when dropped, so cancelling a batch also stops its in-flight call.
 pub(super) struct AbortOnDrop<T>(pub(super) JoinHandle<T>);
 impl<T> Drop for AbortOnDrop<T> {
-    fn drop(&mut self) { self.0.abort(); }
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 pub(super) enum InFlightDone {
@@ -441,7 +486,8 @@ pub(super) fn reply_error_to_command(cmd: ActorCommand, error: RuntimeError) {
         | ActorCommand::UpdateFeatures { reply, .. } => {
             let _ = reply.send(Err(error));
         }
-        ActorCommand::CancelActiveTurn { reply } | ActorCommand::CancelRun { reply, .. }
+        ActorCommand::CancelActiveTurn { reply }
+        | ActorCommand::CancelRun { reply, .. }
         | ActorCommand::WithdrawQueuedInput { reply, .. } => {
             let _ = reply.send(Err(error));
         }
@@ -460,12 +506,13 @@ pub(super) fn reply_error_to_command(cmd: ActorCommand, error: RuntimeError) {
         ActorCommand::TogglePin { reply, .. } => {
             let _ = reply.send(Err(error));
         }
-        ActorCommand::BridgeHandoff { reply, .. } => { let _ = reply.send(Err(error)); }
+        ActorCommand::BridgeHandoff { reply, .. } => {
+            let _ = reply.send(Err(error));
+        }
         ActorCommand::RecordNote { reply, .. } | ActorCommand::UpsertHotFile { reply, .. } => {
             let _ = reply.send(Err(error));
         }
-        ActorCommand::ContextSnapshot { reply }
-        | ActorCommand::RestoreFromStoreEvents { reply } => {
+        ActorCommand::ContextSnapshot { reply } | ActorCommand::RestoreFromStoreEvents { reply } => {
             let _ = reply.send(Err(error));
         }
         ActorCommand::AssembleCurrentContext { reply, .. } => {
@@ -487,4 +534,3 @@ pub(super) fn reply_error_to_command(cmd: ActorCommand, error: RuntimeError) {
         }
     }
 }
-

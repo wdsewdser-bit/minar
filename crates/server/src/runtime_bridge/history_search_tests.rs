@@ -8,21 +8,13 @@ pub(super) fn reader(f: &Fixture) -> (Server, Device) {
     let allow = Allowlist::new(vec!["127.0.0.1:1".into()], vec!["http://127.0.0.1:1".into()]).unwrap();
     // No runtime attached: the read cannot start an actor, warm a model or call a provider.
     let server = Server::new(f.service.store.clone(), allow).unwrap();
-    (
-        server,
-        Device {
-            scopes: vec![Read],
-            ..f.admin.clone()
-        },
-    )
+    (server, Device { scopes: vec![Read], ..f.admin.clone() })
 }
 
 pub(super) async fn send(f: &Fixture, sid: &str, key: &str, text: &str, reply: &str) {
     let before = f.events(sid, "run.finished").len();
     f.model.scripts.lock().unwrap().push_back(vec![
-        ModelEvent::ReasoningDelta {
-            text: "隐藏思考".into(),
-        },
+        ModelEvent::ReasoningDelta { text: "隐藏思考".into() },
         ModelEvent::TextDelta { text: reply.into() },
     ]);
     let mut params = json!({"session_id":sid, "skip_prefetch":true,"content":[{"type":"text","text":text}]});
@@ -30,14 +22,7 @@ pub(super) async fn send(f: &Fixture, sid: &str, key: &str, text: &str, reply: &
         let file = f
             .service
             .store
-            .put_attachment(
-                sid,
-                "att_original",
-                "隐藏附件.txt",
-                "text/plain",
-                b"attachment body",
-                auth::now_ms(),
-            )
+            .put_attachment(sid, "att_original", "隐藏附件.txt", "text/plain", b"attachment body", auth::now_ms())
             .unwrap();
         params["attachments"] = json!([file.id]);
     }
@@ -58,22 +43,12 @@ async fn chinese_cross_window_cursor_and_read_only_jump() {
     let (server, device) = reader(&f);
     // The query is beyond both the inline input preview and the skeletal FTS summary.
     let original = format!("{}🚀跨窗测🧪试", "原文".repeat(6000));
-    send(
-        &f,
-        &sid,
-        "first",
-        &original,
-        "一号跨窗测🧪试<note kind=\"reasoning\">隐藏笔记</note>",
-    )
-    .await;
+    send(&f, &sid, "first", &original, "一号跨窗测🧪试<note kind=\"reasoning\">隐藏笔记</note>").await;
     f.service
         .session_context_mutate(
             &f.admin,
             "session.compact",
-            command(
-                "new-window",
-                json!({"session_id":sid,"expected_seq":f.seq(&sid),"mode":"skeletal_handoff"}),
-            ),
+            command("new-window", json!({"session_id":sid,"expected_seq":f.seq(&sid),"mode":"skeletal_handoff"})),
         )
         .await
         .unwrap();
@@ -81,9 +56,7 @@ async fn chinese_cross_window_cursor_and_read_only_jump() {
 
     let through = f.seq(&sid);
     let mut params = json!({"session_id":sid,"query":"跨窗测🧪试","limit":1});
-    let first = dispatch(&server, &device, "history.search", params.clone())
-        .await
-        .unwrap();
+    let first = dispatch(&server, &device, "history.search", params.clone()).await.unwrap();
     assert_eq!(first["through_seq"], through);
     assert_eq!(first["hits"][0]["snippet"], "🙂跨窗测🧪试 跨窗测🧪试");
     assert_eq!(first["hits"][0]["match_start"], 2);
@@ -95,13 +68,7 @@ async fn chinese_cross_window_cursor_and_read_only_jump() {
         json!({"session_id":sid,"query":"变更","cursor":token}),
         json!({"session_id":sid,"query":"跨窗测🧪试","cursor":format!("{token}x")}),
     ] {
-        assert_eq!(
-            dispatch(&server, &device, "history.search", invalid)
-                .await
-                .unwrap_err()
-                .code,
-            -32602
-        );
+        assert_eq!(dispatch(&server, &device, "history.search", invalid).await.unwrap_err().code, -32602);
     }
 
     // Appending between pages must not change the fence, repeat, or lose older hits.
@@ -109,9 +76,7 @@ async fn chinese_cross_window_cursor_and_read_only_jump() {
     let head = f.seq(&sid);
     params["cursor"] = json!(token);
     params["limit"] = json!(20);
-    let page = dispatch(&server, &device, "history.search", params)
-        .await
-        .unwrap();
+    let page = dispatch(&server, &device, "history.search", params).await.unwrap();
     assert_eq!(page["through_seq"], through);
     assert_eq!(page["next_cursor"], Value::Null);
     assert_eq!(page["skipped_messages"], 0, "{page}");
@@ -133,32 +98,15 @@ async fn chinese_cross_window_cursor_and_read_only_jump() {
         )
         .await
         .unwrap();
-        assert_eq!(
-            local["events"][0]["data"]["message_id"], hit["message_id"],
-            "{local}"
-        );
-        let text = dispatch(
-            &server,
-            &device,
-            "message.content",
-            json!({"session_id":sid,"message_id":hit["message_id"]}),
-        )
-        .await
-        .unwrap();
-        assert!(text["text"]
-            .as_str()
-            .unwrap()
-            .contains(hit["snippet"].as_str().unwrap()));
+        assert_eq!(local["events"][0]["data"]["message_id"], hit["message_id"], "{local}");
+        let text =
+            dispatch(&server, &device, "message.content", json!({"session_id":sid,"message_id":hit["message_id"]}))
+                .await
+                .unwrap();
+        assert!(text["text"].as_str().unwrap().contains(hit["snippet"].as_str().unwrap()));
     }
     for q in ["隐藏", "User file attachment:", "attachment body"] {
-        let page = dispatch(
-            &server,
-            &device,
-            "history.search",
-            json!({"session_id":sid, "query":q}),
-        )
-        .await
-        .unwrap();
+        let page = dispatch(&server, &device, "history.search", json!({"session_id":sid, "query":q})).await.unwrap();
         assert_eq!(page["hits"], json!([]), "{page}");
     }
     assert_eq!(head, f.seq(&sid));
@@ -169,10 +117,8 @@ async fn chinese_cross_window_cursor_and_read_only_jump() {
 async fn scope_isolation_literal_and_reverted_labels() {
     let f = Fixture::new();
     let sid = f.create();
-    let other = f
-        .service
-        .session_create(&f.admin, command("other", json!({"workspace_id":"isolated"})))
-        .unwrap()["session_id"]
+    let other = f.service.session_create(&f.admin, command("other", json!({"workspace_id":"isolated"}))).unwrap()
+        ["session_id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -183,30 +129,16 @@ async fn scope_isolation_literal_and_reverted_labels() {
         .session_context_mutate(
             &f.admin,
             "session.revert",
-            command(
-                "back",
-                json!({"session_id":sid,"expected_seq":f.seq(&sid),"mode":"context_only"}),
-            ),
+            command("back", json!({"session_id":sid,"expected_seq":f.seq(&sid),"mode":"context_only"})),
         )
         .await
         .unwrap();
     let (server, device) = reader(&f);
     let params = json!({"session_id":sid,"query":"%_.*"});
-    let denied = Device {
-        scopes: vec![Send],
-        ..device.clone()
-    };
-    assert_eq!(
-        dispatch(&server, &denied, "history.search", params.clone())
-            .await
-            .unwrap_err()
-            .code,
-        -32002
-    );
+    let denied = Device { scopes: vec![Send], ..device.clone() };
+    assert_eq!(dispatch(&server, &denied, "history.search", params.clone()).await.unwrap_err().code, -32002);
     let before = f.seq(&sid);
-    let page = dispatch(&server, &device, "history.search", params.clone())
-        .await
-        .unwrap();
+    let page = dispatch(&server, &device, "history.search", params.clone()).await.unwrap();
     assert_eq!(page["hits"].as_array().unwrap().len(), 1, "{page}");
     assert_eq!(page["hits"][0]["archived"], true);
     assert_eq!(page["hits"][0]["snippet"], "结果%_.*");
@@ -220,34 +152,19 @@ async fn scope_isolation_literal_and_reverted_labels() {
         json!({"session_id":sid,"query":"测试","limit":0}),
         json!({"session_id":sid,"query":"测试","limit":51}),
     ] {
-        assert_eq!(
-            dispatch(&server, &device, "history.search", invalid)
-                .await
-                .unwrap_err()
-                .code,
-            -32602
-        );
+        assert_eq!(dispatch(&server, &device, "history.search", invalid).await.unwrap_err().code, -32602);
     }
     let private = other.clone();
     f.service
         .store
         .write_with(move |tx, _| {
-            tx.execute(
-                "UPDATE session SET parent_session_id=?2 WHERE id=?1",
-                (&private, &sid),
-            )?;
+            tx.execute("UPDATE session SET parent_session_id=?2 WHERE id=?1", (&private, &sid))?;
             tx.execute("UPDATE session SET state='deleted' WHERE id=?1", [&sid])?;
             Ok(())
         })
         .unwrap();
     for blocked in [params, json!({"session_id":other,"query":"%_.*"})] {
-        assert_eq!(
-            dispatch(&server, &device, "history.search", blocked)
-                .await
-                .unwrap_err()
-                .code,
-            -32004
-        );
+        assert_eq!(dispatch(&server, &device, "history.search", blocked).await.unwrap_err().code, -32004);
     }
 }
 
@@ -258,11 +175,7 @@ async fn empty_page_progress_and_fail_closed_sources() {
     let (server, device) = reader(&f);
     send(&f, &sid, "seed", "目标用户文本", "公开回复").await;
     let owner = sid.clone();
-    let body = f
-        .service
-        .store
-        .put_blob(b"not a valid structured body", "application/json")
-        .unwrap();
+    let body = f.service.store.put_blob(b"not a valid structured body", "application/json").unwrap();
     f.service.store.write_with(move |tx, _| {
         let mut seq: u64 = tx.query_row("SELECT last_seq FROM stream WHERE id=?1", [&owner], |r| r.get(0))?;
         for n in 0..270 {
@@ -287,15 +200,11 @@ async fn empty_page_progress_and_fail_closed_sources() {
         Ok(())
     }).unwrap();
     let mut params = json!({"session_id":sid, "query":"目标"});
-    let first = dispatch(&server, &device, "history.search", params.clone())
-        .await
-        .unwrap();
+    let first = dispatch(&server, &device, "history.search", params.clone()).await.unwrap();
     assert_eq!(first["hits"], json!([]));
     assert!(first["next_cursor"].is_string());
     params["cursor"] = first["next_cursor"].clone();
-    let older = dispatch(&server, &device, "history.search", params)
-        .await
-        .unwrap();
+    let older = dispatch(&server, &device, "history.search", params).await.unwrap();
     assert_eq!(older["hits"].as_array().unwrap().len(), 1, "{older}");
     assert_eq!(older["hits"][0]["snippet"], "目标用户文本");
     assert_eq!(older["skipped_messages"], 2);
@@ -308,29 +217,11 @@ async fn byte_fence_preserves_legacy_inputs_skips_corrupt_and_oversized_bodies()
     let sid = f.create();
     let (server, device) = reader(&f);
     let store = &f.service.store;
-    let body = store
-        .put_blob(
-            format!("{}原始记录", "测".repeat(250_000)).as_bytes(),
-            "text/plain",
-        )
+    let body = store.put_blob(format!("{}原始记录", "测".repeat(250_000)).as_bytes(), "text/plain").unwrap();
+    let huge = store.put_blob(format!("{}原始记录", "大".repeat(360_000)).as_bytes(), "text/plain").unwrap();
+    let bad = store.put_blob(format!("{}原始记录", "坏".repeat(20_000)).as_bytes(), "text/plain").unwrap();
+    std::fs::write(store.root_dir().join("blobs").join(&bad.blake3), format!("{}原始记录", "错".repeat(20_000)))
         .unwrap();
-    let huge = store
-        .put_blob(
-            format!("{}原始记录", "大".repeat(360_000)).as_bytes(),
-            "text/plain",
-        )
-        .unwrap();
-    let bad = store
-        .put_blob(
-            format!("{}原始记录", "坏".repeat(20_000)).as_bytes(),
-            "text/plain",
-        )
-        .unwrap();
-    std::fs::write(
-        store.root_dir().join("blobs").join(&bad.blake3),
-        format!("{}原始记录", "错".repeat(20_000)),
-    )
-    .unwrap();
     let owner = sid.clone();
     store.write_with(move |tx, _| {
         let mut seq: u64 = tx.query_row("SELECT last_seq FROM stream WHERE id=?1", [&owner], |r| r.get(0))?;
@@ -350,26 +241,15 @@ async fn byte_fence_preserves_legacy_inputs_skips_corrupt_and_oversized_bodies()
     let mut found = Vec::new();
     let mut skipped = 0;
     for _ in 0..6 {
-        let page = dispatch(&server, &device, "history.search", params.clone())
-            .await
-            .unwrap();
+        let page = dispatch(&server, &device, "history.search", params.clone()).await.unwrap();
         skipped += page["skipped_messages"].as_u64().unwrap();
-        found.extend(
-            page["hits"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|h| h["message_id"].clone()),
-        );
+        found.extend(page["hits"].as_array().unwrap().iter().map(|h| h["message_id"].clone()));
         if page["next_cursor"].is_null() {
             break;
         }
         params["cursor"] = page["next_cursor"].clone();
     }
-    assert!(
-        params["cursor"].is_string(),
-        "byte budget should require a second page"
-    );
+    assert!(params["cursor"].is_string(), "byte budget should require a second page");
     assert_eq!(found, vec!["legacy-5", "legacy-4", "legacy-3", "legacy-2"]);
     assert_eq!(skipped, 2);
 }

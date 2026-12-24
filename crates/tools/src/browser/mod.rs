@@ -2,8 +2,8 @@
 mod cdp;
 mod page;
 pub(crate) use page::image_dimensions;
-mod process;
 mod handoff;
+mod process;
 pub use handoff::BrowserHandoff;
 use harness_process::keeper::KeeperProcesses;
 
@@ -38,11 +38,7 @@ fn profile_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<Path
     }
     var("HARNESS_HOME")
         .map(PathBuf::from)
-        .or_else(|| {
-            var("USERPROFILE")
-                .or_else(|| var("HOME"))
-                .map(|home| PathBuf::from(home).join(".harness"))
-        })
+        .or_else(|| var("USERPROFILE").or_else(|| var("HOME")).map(|home| PathBuf::from(home).join(".harness")))
         .map(|home| home.join("browser-profile"))
 }
 
@@ -57,11 +53,7 @@ pub fn valid_url_in(url: &str, root: Option<&std::path::Path>) -> Result<()> {
 }
 /// With `loopback`, pages on this machine pass as well. The caller must then check that the user
 /// approved their `domain()`, which includes the port.
-pub(super) fn valid_url_with_policy(
-    url: &str,
-    root: Option<&std::path::Path>,
-    loopback: bool,
-) -> Result<()> {
+pub(super) fn valid_url_with_policy(url: &str, root: Option<&std::path::Path>, loopback: bool) -> Result<()> {
     if url == "about:blank" {
         return Ok(());
     }
@@ -74,16 +66,12 @@ pub(super) fn valid_url_with_policy(
         || !u.username().is_empty()
         || u.password().is_some()
     {
-        return Err(
-            "Only http, https, about:blank and workspace file URLs without credentials are permitted".into(),
-        );
+        return Err("Only http, https, about:blank and workspace file URLs without credentials are permitted".into());
     }
     let host = u.host().expect("checked host above");
     if is_ssrf_host(&host) && !(loopback && is_loopback_host(&host)) {
         let host_str = u.host_str().unwrap_or("").to_ascii_lowercase();
-        return Err(format!(
-            "Blocked private, loopback, or metadata URL host: {host_str}"
-        ));
+        return Err(format!("Blocked private, loopback, or metadata URL host: {host_str}"));
     }
     Ok(())
 }
@@ -108,9 +96,9 @@ fn is_ssrf_ipv6(ip: std::net::Ipv6Addr) -> bool {
     let seg0 = ip.segments()[0];
     // NAT64 and 6to4 addresses contain the IPv4 address they lead to.
     let inner = match ip.segments() {
-        [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] | [0x2002, hi, lo, ..] => Some(
-            std::net::Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)),
-        ),
+        [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] | [0x2002, hi, lo, ..] => {
+            Some(std::net::Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)))
+        }
         _ => None,
     };
     ip.is_loopback()
@@ -166,8 +154,8 @@ fn check_file_url(u: &url::Url, root: Option<&std::path::Path>) -> Result<()> {
     }
     let root = std::fs::canonicalize(root).map_err(|e| format!("workspace root unavailable: {e}"))?;
     let path = u.to_file_path().map_err(|_| "invalid file URL".to_string())?;
-    let target = std::fs::canonicalize(&path)
-        .map_err(|_| "file URL does not resolve to an existing file".to_string())?;
+    let target =
+        std::fs::canonicalize(&path).map_err(|_| "file URL does not resolve to an existing file".to_string())?;
     if !target.starts_with(&root) {
         return Err("file URL is outside the workspace".into());
     }
@@ -192,14 +180,8 @@ pub fn requested_domains(args: &Value) -> Result<Vec<String>> {
 pub fn requested_domains_in(args: &Value, root: Option<&std::path::Path>) -> Result<Vec<String>> {
     requested_domains_with_policy(args, root, false)
 }
-fn requested_domains_with_policy(
-    args: &Value,
-    root: Option<&std::path::Path>,
-    loopback: bool,
-) -> Result<Vec<String>> {
-    let steps = args["steps"]
-        .as_array()
-        .ok_or("browser requires a steps array")?;
+fn requested_domains_with_policy(args: &Value, root: Option<&std::path::Path>, loopback: bool) -> Result<Vec<String>> {
+    let steps = args["steps"].as_array().ok_or("browser requires a steps array")?;
     if steps.is_empty() || steps.len() > 64 {
         return Err("browser requires 1..64 steps".into());
     }
@@ -252,7 +234,10 @@ impl Drop for CancelHookGuard {
         }
     }
 }
-pub struct BrowserCall { pub value: Value, pub images: Vec<harness_types::ToolImage> }
+pub struct BrowserCall {
+    pub value: Value,
+    pub images: Vec<harness_types::ToolImage>,
+}
 struct Request {
     images: Arc<Mutex<Vec<harness_types::ToolImage>>>,
     session: u64,
@@ -275,7 +260,9 @@ impl Drop for Lease {
     fn drop(&mut self) {
         if let Some(name) = &self.name {
             let mut owners = self.service.owners.lock().unwrap();
-            if owners.get(name).is_some_and(|e| e.id == self.id && e.lease.strong_count()==0) { owners.remove(name); }
+            if owners.get(name).is_some_and(|e| e.id == self.id && e.lease.strong_count() == 0) {
+                owners.remove(name);
+            }
         }
         let (reply, _) = mpsc::channel();
         let _ = self.service.tx.send(BrowserMessage::Call(Request {
@@ -489,32 +476,22 @@ impl BrowserService {
         }
     }
     pub fn global() -> Self {
-        GLOBAL
-            .get_or_init(|| {
-                Self::new(
-                    default_profile().expect("home directory"),
-                    Duration::from_secs(300),
-                )
-            })
-            .clone()
+        GLOBAL.get_or_init(|| Self::new(default_profile().expect("home directory"), Duration::from_secs(300))).clone()
     }
     /// Stable logical owner used for restored gateways; CDP session ids are ephemeral.
     pub fn session_for(&self, name: &str, enabled: bool) -> BrowserSession {
         let mut owners = self.owners.lock().unwrap();
         let owner = owners.entry(name.to_owned()).or_insert_with(|| NamedOwner {
-            id: SESSION_SEQ.fetch_add(1,Ordering::Relaxed), lease: Weak::new(), approved: Default::default(),
+            id: SESSION_SEQ.fetch_add(1, Ordering::Relaxed),
+            lease: Weak::new(),
+            approved: Default::default(),
         });
         let lease = owner.lease.upgrade().unwrap_or_else(|| {
-            let lease = Arc::new(Lease {service:self.clone(),id:owner.id,name:Some(name.into())});
+            let lease = Arc::new(Lease { service: self.clone(), id: owner.id, name: Some(name.into()) });
             owner.lease = Arc::downgrade(&lease);
             lease
         });
-        BrowserSession {
-            lease,
-            enabled,
-            approved: owner.approved.clone(),
-            root: None,
-        }
+        BrowserSession { lease, enabled, approved: owner.approved.clone(), root: None }
     }
     /// Call after closing browser tool admission. Queued work settles before the snapshot.
     pub fn detach_for_hot(&self) -> Result<BrowserHandoff> {
@@ -530,7 +507,7 @@ impl BrowserService {
     pub fn restore_hot(&self, state: BrowserHandoff) -> Result<()> {
         self.prepare_hot(&state)?;
         let (reply, rx) = mpsc::channel();
-        self.tx.send(BrowserMessage::Restore(state,reply)).map_err(|_| "browser service stopped")?;
+        self.tx.send(BrowserMessage::Restore(state, reply)).map_err(|_| "browser service stopped")?;
         rx.recv().map_err(|_| "browser service stopped")?
     }
     pub fn session(&self, enabled: bool) -> BrowserSession {
@@ -560,37 +537,45 @@ impl BrowserSession {
     }
     pub fn unapproved(&self, args: &Value) -> Result<Vec<String>> {
         let approved = self.approved.lock().unwrap();
-        Ok(
-            requested_domains_with_policy(args, self.root.as_deref(), true)?
-                .into_iter()
-                .filter(|d| !approved.contains(d))
-                .collect(),
-        )
+        Ok(requested_domains_with_policy(args, self.root.as_deref(), true)?
+            .into_iter()
+            .filter(|d| !approved.contains(d))
+            .collect())
     }
     pub fn approve(&self, domains: &[String]) {
-        self.approved
-            .lock()
-            .unwrap()
-            .extend(domains.iter().cloned());
+        self.approved.lock().unwrap().extend(domains.iter().cloned());
     }
     /// Caller must perform permission approval before calling; defaults do not auto-authorize domains.
-    pub fn call(&self,args:Value,store:Option<Store>,cancel:Option<CancelToken>)->std::result::Result<Value,ToolsError>{
-        Ok(self.call_with_images(args,store,cancel)?.value)
+    pub fn call(
+        &self,
+        args: Value,
+        store: Option<Store>,
+        cancel: Option<CancelToken>,
+    ) -> std::result::Result<Value, ToolsError> {
+        Ok(self.call_with_images(args, store, cancel)?.value)
     }
-    pub fn call_with_images(&self,args:Value,store:Option<Store>,cancel:Option<CancelToken>)->std::result::Result<BrowserCall,ToolsError>{
-        let images=Arc::new(Mutex::new(Vec::new()));
-        let value=self.call_inner(args,store,cancel,images.clone())?;
-        let images=images.lock().unwrap().clone();
-        Ok(BrowserCall{value,images})
+    pub fn call_with_images(
+        &self,
+        args: Value,
+        store: Option<Store>,
+        cancel: Option<CancelToken>,
+    ) -> std::result::Result<BrowserCall, ToolsError> {
+        let images = Arc::new(Mutex::new(Vec::new()));
+        let value = self.call_inner(args, store, cancel, images.clone())?;
+        let images = images.lock().unwrap().clone();
+        Ok(BrowserCall { value, images })
     }
-    fn call_inner(&self,args:Value,store:Option<Store>,cancel:Option<CancelToken>,images:Arc<Mutex<Vec<harness_types::ToolImage>>>)->std::result::Result<Value,ToolsError>{
+    fn call_inner(
+        &self,
+        args: Value,
+        store: Option<Store>,
+        cancel: Option<CancelToken>,
+        images: Arc<Mutex<Vec<harness_types::ToolImage>>>,
+    ) -> std::result::Result<Value, ToolsError> {
         if !self.enabled {
-            return Err(ToolsError::CapabilityUnsupported(
-                "browser disabled for this session".into(),
-            ));
+            return Err(ToolsError::CapabilityUnsupported("browser disabled for this session".into()));
         }
-        requested_domains_with_policy(&args, self.root.as_deref(), true)
-            .map_err(ToolsError::InvalidArgument)?;
+        requested_domains_with_policy(&args, self.root.as_deref(), true).map_err(ToolsError::InvalidArgument)?;
         let cancel = cancel.unwrap_or_default();
         if cancel.is_cancelled() {
             return Err(ToolsError::Cancelled("browser cancelled".into()));
@@ -691,65 +676,47 @@ impl Browser {
         let endpoint = process.endpoint(&profile).await?;
         let cdp = Cdp::connect(&endpoint, Default::default(), Default::default()).await?;
         Self::configure(&cdp).await?;
-        Ok(Self {cdp, process:guard.0.take().unwrap(), profile, pages:Default::default(), active:Default::default(), headed})
+        Ok(Self {
+            cdp,
+            process: guard.0.take().unwrap(),
+            profile,
+            pages: Default::default(),
+            active: Default::default(),
+            headed,
+        })
     }
     async fn configure(cdp: &Cdp) -> Result<()> {
-        cdp.call(
-            None,
-            "Browser.setDownloadBehavior",
-            json!({"behavior":"deny"}),
-        )
-        .await?;
-        cdp.call(None, "Target.setDiscoverTargets", json!({"discover":true}))
+        cdp.call(None, "Browser.setDownloadBehavior", json!({"behavior":"deny"})).await?;
+        cdp.call(None, "Target.setDiscoverTargets", json!({"discover":true})).await?;
+        cdp.call(None, "Target.setAutoAttach", json!({"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true}))
             .await?;
-        cdp.call(
-            None,
-            "Target.setAutoAttach",
-            json!({"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true}),
-        )
-        .await?;
         Ok(())
     }
     async fn shutdown(&mut self) {
-        let _ = tokio::time::timeout(
-            Duration::from_secs(1),
-            self.cdp.call(None, "Browser.close", json!({})),
-        )
-        .await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), self.cdp.call(None, "Browser.close", json!({}))).await;
         for _ in 0..40 {
             if !self.process.alive() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        if self.process.keeper().is_some() { self.process.terminate(); }
+        if self.process.keeper().is_some() {
+            self.process.terminate();
+        }
     }
     async fn close_session(&mut self, owner: u64) {
-        let targets: Vec<_> = self
-            .pages
-            .iter()
-            .filter(|(_, p)| p.owner == owner)
-            .map(|(id, _)| id.clone())
-            .collect();
+        let targets: Vec<_> = self.pages.iter().filter(|(_, p)| p.owner == owner).map(|(id, _)| id.clone()).collect();
         for id in targets {
             if let Some(page) = self.pages.remove(&id) {
                 let mut e = self.cdp.events.lock().unwrap();
                 e.roots.remove(&page.sid);
             }
-            let _ = self
-                .cdp
-                .call(None, "Target.closeTarget", json!({"targetId":id}))
-                .await;
+            let _ = self.cdp.call(None, "Target.closeTarget", json!({"targetId":id})).await;
         }
         self.active.remove(&owner);
     }
     fn notices(&self, owner: u64) -> Vec<Value> {
-        let sids: HashSet<_> = self
-            .pages
-            .values()
-            .filter(|p| p.owner == owner)
-            .map(|p| p.sid.clone())
-            .collect();
+        let sids: HashSet<_> = self.pages.values().filter(|p| p.owner == owner).map(|p| p.sid.clone()).collect();
         let mut e = self.cdp.events.lock().unwrap();
         let mut mine = Vec::new();
         e.notices.retain(|v| {
@@ -771,23 +738,12 @@ mod tests {
     #[test]
     fn default_profile_follows_instance_home() {
         fn env<'a>(pairs: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<std::ffi::OsString> + 'a {
-            move |key| {
-                pairs
-                    .iter()
-                    .find(|(k, _)| *k == key)
-                    .map(|(_, v)| std::ffi::OsString::from(v))
-            }
+            move |key| pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| std::ffi::OsString::from(v))
         }
         let user = [("USERPROFILE", "u"), ("HOME", "u")];
-        assert_eq!(
-            profile_from(env(&user)),
-            Some(PathBuf::from("u").join(".harness").join("browser-profile"))
-        );
+        assert_eq!(profile_from(env(&user)), Some(PathBuf::from("u").join(".harness").join("browser-profile")));
         let moved = [("HARNESS_HOME", "h2"), ("USERPROFILE", "u"), ("HOME", "u")];
-        assert_eq!(
-            profile_from(env(&moved)),
-            Some(PathBuf::from("h2").join("browser-profile"))
-        );
+        assert_eq!(profile_from(env(&moved)), Some(PathBuf::from("h2").join("browser-profile")));
         let explicit = [("HARNESS_BROWSER_PROFILE", "p"), ("HARNESS_HOME", "h2")];
         assert_eq!(profile_from(env(&explicit)), Some(PathBuf::from("p")));
         assert_eq!(profile_from(env(&[])), None);
@@ -811,16 +767,9 @@ mod tests {
         });
         let started = Instant::now();
         let err = session
-            .call(
-                json!({"steps":[{"action":"open","url":"about:blank"}]}),
-                None,
-                Some(cancel),
-            )
+            .call(json!({"steps":[{"action":"open","url":"about:blank"}]}), None, Some(cancel))
             .expect_err("queued browser call must abort on cancel");
-        assert!(
-            matches!(err, ToolsError::Cancelled(_)),
-            "expected ToolsError::Cancelled, got {err:?}"
-        );
+        assert!(matches!(err, ToolsError::Cancelled(_)), "expected ToolsError::Cancelled, got {err:?}");
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "cancel in queue wait must return promptly, took {:?}",

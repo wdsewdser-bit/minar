@@ -7,13 +7,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-use crate::resolve_quota_bucket;
 use super::resident::{
     default_agy_settings_path, default_pty_script, DEFAULT_ESC_INTERRUPT_TIMEOUT,
-    DEFAULT_INTERACTIVE_ERROR_STALL_TIMEOUT, DEFAULT_INTERACTIVE_QUIET_PERIOD,
-    DEFAULT_MODEL_SWITCH_TIMEOUT, DEFAULT_RESUME_READY_TIMEOUT, DEFAULT_TRANSCRIPT_POLL_INTERVAL,
-    DEFAULT_TRANSCRIPT_STALL_TIMEOUT,
+    DEFAULT_INTERACTIVE_ERROR_STALL_TIMEOUT, DEFAULT_INTERACTIVE_QUIET_PERIOD, DEFAULT_MODEL_SWITCH_TIMEOUT,
+    DEFAULT_RESUME_READY_TIMEOUT, DEFAULT_TRANSCRIPT_POLL_INTERVAL, DEFAULT_TRANSCRIPT_STALL_TIMEOUT,
 };
+use crate::resolve_quota_bucket;
 /// 默认并发回合上限 / Default max concurrent agy turn processes.
 pub const DEFAULT_AGY_MAX_CONCURRENT_TURNS: usize = 16;
 /// 工具步活跃时 Steer/Cancel 的默认宽限期 / Default grace period while a tool step is ACTIVE.
@@ -121,14 +120,25 @@ pub fn conversation_data_bytes(root: &Path) -> u64 {
     let mut visited = 0usize;
     while let Some(path) = pending.pop() {
         visited += 1;
-        if visited > 4096 { return 20 * 1024 * 1024; }
-        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue; };
-        if meta.file_type().is_symlink() { continue; }
-        if meta.is_file() { bytes = bytes.saturating_add(meta.len()); }
-        else if let Ok(entries) = std::fs::read_dir(path) {
-            for entry in entries.flatten() { pending.push(entry.path()); }
+        if visited > 4096 {
+            return 20 * 1024 * 1024;
         }
-        if bytes >= 20 * 1024 * 1024 { break; }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() {
+            bytes = bytes.saturating_add(meta.len());
+        } else if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.flatten() {
+                pending.push(entry.path());
+            }
+        }
+        if bytes >= 20 * 1024 * 1024 {
+            break;
+        }
     }
     bytes
 }
@@ -176,28 +186,14 @@ pub struct AgyBucketQuota {
 
 impl AgyBucketQuota {
     pub fn is_exhausted(&self) -> bool {
-        let fh_zero = self
-            .five_hour
-            .as_ref()
-            .is_some_and(|w| w.remaining_fraction <= 0.0);
-        let wk_zero = self
-            .weekly
-            .as_ref()
-            .is_some_and(|w| w.remaining_fraction <= 0.0);
+        let fh_zero = self.five_hour.as_ref().is_some_and(|w| w.remaining_fraction <= 0.0);
+        let wk_zero = self.weekly.as_ref().is_some_and(|w| w.remaining_fraction <= 0.0);
         fh_zero || wk_zero
     }
 
     pub fn earliest_reset_time(&self) -> Option<&str> {
-        let fh_zero = self
-            .five_hour
-            .as_ref()
-            .filter(|w| w.remaining_fraction <= 0.0)
-            .map(|w| w.reset_time.as_str());
-        let wk_zero = self
-            .weekly
-            .as_ref()
-            .filter(|w| w.remaining_fraction <= 0.0)
-            .map(|w| w.reset_time.as_str());
+        let fh_zero = self.five_hour.as_ref().filter(|w| w.remaining_fraction <= 0.0).map(|w| w.reset_time.as_str());
+        let wk_zero = self.weekly.as_ref().filter(|w| w.remaining_fraction <= 0.0).map(|w| w.reset_time.as_str());
         fh_zero
             .or(wk_zero)
             .or_else(|| self.five_hour.as_ref().map(|w| w.reset_time.as_str()))
@@ -230,9 +226,7 @@ pub fn bucket_for_model(model_id: &str) -> QuotaBucketId {
 }
 
 pub(super) fn user_home_dir() -> Option<PathBuf> {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
+    std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from)
 }
 
 pub fn default_agents_dir() -> Option<PathBuf> {
@@ -266,13 +260,7 @@ pub fn resolve_agy_bin_in_local_app_data(local_app_data: &Path) -> Option<PathBu
     let mut candidates = vec![local_app_data.join("agy").join("bin").join("agy.exe")];
     if let Ok(entries) = std::fs::read_dir(local_app_data.join("Packages")) {
         for entry in entries.flatten() {
-            let path = entry
-                .path()
-                .join("LocalCache")
-                .join("Local")
-                .join("agy")
-                .join("bin")
-                .join("agy.exe");
+            let path = entry.path().join("LocalCache").join("Local").join("agy").join("bin").join("agy.exe");
             candidates.push(path);
         }
     }
@@ -322,16 +310,8 @@ pub fn resolve_agy_bin(configured: Option<&Path>) -> PathBuf {
 
 /// 会话专用 agent 目录名（`harness-<session_id>`）/ Safe session agent name.
 pub fn agent_name_for_session(session_id: &str) -> String {
-    let sanitized: String = session_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
+    let sanitized: String =
+        session_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
     let trimmed = sanitized.trim_matches('_');
     if trimmed.is_empty() {
         "harness-session".to_owned()
@@ -341,39 +321,44 @@ pub fn agent_name_for_session(session_id: &str) -> String {
 }
 
 /// 生成精简 `agent.md`（frontmatter 含 `excludeDefaultComponents: true`，绝不写 tools 白名单与 mcpServers）。
-pub fn build_agent_markdown(
-    agent_name: &str,
-    system_layers: &[String],
-    workspace_root: &str,
-) -> String {
+pub fn build_agent_markdown(agent_name: &str, system_layers: &[String], workspace_root: &str) -> String {
     build_agent_markdown_with_tools(agent_name, system_layers, workspace_root, &default_harness_tools())
 }
 
 pub(super) fn default_harness_tools() -> Vec<Value> {
-    harness_types::features::bridge_tool_definitions(false, true, false, false).iter()
-        .map(|tool| json!({"name": tool["name"], "description": tool["description"], "inputSchema": tool["parameters"]}))
+    harness_types::features::bridge_tool_definitions(false, true, false, false)
+        .iter()
+        .map(
+            |tool| json!({"name": tool["name"], "description": tool["description"], "inputSchema": tool["parameters"]}),
+        )
         .collect()
 }
 
 // Elide primitive types inside nested objects while retaining optionality and enum choices.
 fn signature_fields(schema: &Value, typed: bool) -> String {
     let Some(properties) = schema["properties"].as_object() else { return String::new() };
-    let required: Vec<_> = schema["required"].as_array().into_iter().flatten()
-        .filter_map(Value::as_str).collect();
-    properties.iter().map(|(name, field)| {
-        let suffix = if required.contains(&name.as_str()) { "" } else { "?" };
-        if typed || field.get("enum").is_some() || matches!(field["type"].as_str(), Some("array" | "object")) {
-            format!("{name}{suffix}: {}", signature_type(field))
-        } else {
-            format!("{name}{suffix}")
-        }
-    }).collect::<Vec<_>>().join(", ")
+    let required: Vec<_> = schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    properties
+        .iter()
+        .map(|(name, field)| {
+            let suffix = if required.contains(&name.as_str()) { "" } else { "?" };
+            if typed || field.get("enum").is_some() || matches!(field["type"].as_str(), Some("array" | "object")) {
+                format!("{name}{suffix}: {}", signature_type(field))
+            } else {
+                format!("{name}{suffix}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn signature_type(schema: &Value) -> String {
     if let Some(values) = schema["enum"].as_array() {
-        return values.iter().map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string()))
-            .collect::<Vec<_>>().join("|");
+        return values
+            .iter()
+            .map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string()))
+            .collect::<Vec<_>>()
+            .join("|");
     }
     match schema["type"].as_str() {
         Some("array") => format!("[{}]", signature_type(&schema["items"])),
@@ -391,8 +376,8 @@ mod signature_tests {
     fn agent_parameter_table_uses_compact_schema_signatures() {
         let tools = default_harness_tools();
         let md = build_agent_markdown_with_tools("fixture", &[], ".", &tools);
-        let table: String = md.lines().filter(|line| line.starts_with("  - `"))
-            .map(|line| format!("{line}\n")).collect();
+        let table: String =
+            md.lines().filter(|line| line.starts_with("  - `")).map(|line| format!("{line}\n")).collect();
         let read = table.lines().find(|line| line.starts_with("  - `read(")).unwrap();
         assert!(read.contains("path: string") && read.contains("start?: integer"));
         let nested = json!({"type":"object", "properties":{
@@ -401,10 +386,13 @@ mod signature_tests {
             },"required":["state"]}}
         },"required":["modes"]});
         assert_eq!(signature_fields(&nested, true), "modes: [{label?, state: a|b|c}]");
-        let old_chars: usize = tools.iter().map(|tool| {
-            let name = tool["name"].as_str().unwrap();
-            format!("  - `{name}`: `{}`\n", tool["inputSchema"]).chars().count()
-        }).sum();
+        let old_chars: usize = tools
+            .iter()
+            .map(|tool| {
+                let name = tool["name"].as_str().unwrap();
+                format!("  - `{name}`: `{}`\n", tool["inputSchema"]).chars().count()
+            })
+            .sum();
         let new_chars = table.chars().count();
         println!("AGY tool parameter table: {old_chars} -> {new_chars} characters");
         assert!(new_chars * 3 < old_chars, "signature table must stay compact");
@@ -433,7 +421,9 @@ pub(super) fn build_agent_markdown_with_tools(
     out.push_str("- `ToolName` and `Arguments`: use the names and parameter signatures below.\n");
     for tool in tools {
         let Some(name) = tool["name"].as_str() else { continue };
-        if harness_tools::mcp::is_mcp_tool_name(name) { continue; }
+        if harness_tools::mcp::is_mcp_tool_name(name) {
+            continue;
+        }
         out.push_str(&format!("  - `{name}({})`\n", signature_fields(&tool["inputSchema"], true)));
     }
     if let Some(run_code) = tools.iter().find(|tool| tool["name"] == "run_code") {
@@ -455,11 +445,7 @@ pub(super) fn build_agent_markdown_with_tools(
 }
 
 /// 写入会话专用 `<agents_dir>/harness-<session_id>/agent.md`。
-pub fn write_session_agent(
-    agents_dir: &Path,
-    session_id: &str,
-    content: &str,
-) -> Result<PathBuf, ProviderError> {
+pub fn write_session_agent(agents_dir: &Path, session_id: &str, content: &str) -> Result<PathBuf, ProviderError> {
     let agent_name = agent_name_for_session(session_id);
     let dir = agents_dir.join(&agent_name);
     std::fs::create_dir_all(&dir).map_err(|e| ProviderError::Transport {
@@ -484,35 +470,64 @@ pub fn remove_session_agent(agents_dir: &Path, session_id: &str) -> std::io::Res
 }
 
 /// 旧接口无法证明归属，保守保留所有目录。/ Legacy callers cannot prove ownership, so preserve all directories.
-pub fn cleanup_stale_harness_agents(_agents_dir: &Path) -> std::io::Result<usize> { Ok(0) }
+pub fn cleanup_stale_harness_agents(_agents_dir: &Path) -> std::io::Result<usize> {
+    Ok(0)
+}
 
 /// 写入可验证归属；只有同数据目录且数据库已无该会话才允许启动清理。/ Record ownership; cleanup requires the same data directory and a missing DB session.
-pub fn write_owned_session_agent(dir: &Path, sid: &str, content: &str, owner: Option<&Path>) -> Result<PathBuf, ProviderError> {
-    let path=write_session_agent(dir,sid,content)?;
-    if let Some(owner)=owner {
-        let owner=std::fs::canonicalize(owner).map_err(|e|ProviderError::Protocol{message:e.to_string()})?;
-        let marker=serde_json::json!({"data_dir":owner.to_string_lossy(),"session_id":sid});
-        std::fs::write(path.parent().unwrap().join("harness-owner.json"),marker.to_string()).map_err(|e|ProviderError::Protocol{message:e.to_string()})?;
+pub fn write_owned_session_agent(
+    dir: &Path,
+    sid: &str,
+    content: &str,
+    owner: Option<&Path>,
+) -> Result<PathBuf, ProviderError> {
+    let path = write_session_agent(dir, sid, content)?;
+    if let Some(owner) = owner {
+        let owner = std::fs::canonicalize(owner).map_err(|e| ProviderError::Protocol { message: e.to_string() })?;
+        let marker = serde_json::json!({"data_dir":owner.to_string_lossy(),"session_id":sid});
+        std::fs::write(path.parent().unwrap().join("harness-owner.json"), marker.to_string())
+            .map_err(|e| ProviderError::Protocol { message: e.to_string() })?;
     }
     Ok(path)
 }
 
 /// 不删除其他数据目录、数据库内仍存在、旧版未标记或标记损坏的 agent。/ Preserve foreign, live, legacy and malformed-marker agents.
-pub fn cleanup_owned_harness_agents(dir: &Path, owner: &Path, sessions: &std::collections::BTreeSet<String>) -> std::io::Result<usize> {
-    if !dir.exists() {return Ok(0);}
-    let owner=std::fs::canonicalize(owner)?.to_string_lossy().into_owned();
-    let mut removed=0;
+pub fn cleanup_owned_harness_agents(
+    dir: &Path,
+    owner: &Path,
+    sessions: &std::collections::BTreeSet<String>,
+) -> std::io::Result<usize> {
+    if !dir.exists() {
+        return Ok(0);
+    }
+    let owner = std::fs::canonicalize(owner)?.to_string_lossy().into_owned();
+    let mut removed = 0;
     for entry in std::fs::read_dir(dir)? {
-        let entry=entry?;
-        if !entry.file_type()?.is_dir() {continue;}
-        let name=entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("harness-") {continue;}
-        let marker=std::fs::read(entry.path().join("harness-owner.json")).ok().and_then(|b|serde_json::from_slice::<Value>(&b).ok());
-        let Some(marker)=marker else {continue;};
-        let Some(sid)=marker["session_id"].as_str() else {continue;};
-        if marker["data_dir"].as_str()!=Some(owner.as_str()) || name!=agent_name_for_session(sid) || sessions.contains(sid) {continue;}
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("harness-") {
+            continue;
+        }
+        let marker = std::fs::read(entry.path().join("harness-owner.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        let Some(marker) = marker else {
+            continue;
+        };
+        let Some(sid) = marker["session_id"].as_str() else {
+            continue;
+        };
+        if marker["data_dir"].as_str() != Some(owner.as_str())
+            || name != agent_name_for_session(sid)
+            || sessions.contains(sid)
+        {
+            continue;
+        }
         std::fs::remove_dir_all(entry.path())?;
-        removed+=1;
+        removed += 1;
     }
     Ok(removed)
 }
@@ -546,11 +561,7 @@ pub fn check_mcp_config_needs_registration(mcp_config_path: &Path, script_path: 
     if entry.get("command").and_then(Value::as_str) != Some("node") {
         return true;
     }
-    let Some(first_arg) = entry
-        .get("args")
-        .and_then(Value::as_array)
-        .and_then(|a| a.first())
-        .and_then(Value::as_str)
+    let Some(first_arg) = entry.get("args").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str)
     else {
         return true;
     };
@@ -584,7 +595,8 @@ pub fn build_turn_settings_json(extra_allow_rules: &[String]) -> String {
 }
 
 pub(super) fn build_turn_settings_with_tools(tools: &[Value], extra_allow_rules: &[String]) -> String {
-    let mut allow: Vec<String> = tools.iter()
+    let mut allow: Vec<String> = tools
+        .iter()
         .filter_map(|tool| tool["name"].as_str())
         .map(|t| format!("mcp({HARNESS_MCP_SERVER_NAME}/{t})"))
         .collect();
@@ -645,32 +657,18 @@ pub fn encode_stdin_user_message(prompt: &str) -> String {
 }
 
 /// 被中断后的续接前缀 / Prefix prepended on the resumed turn after user interruption.
-pub fn format_interrupted_resume_prefix(
-    last_active_tool: Option<&str>,
-    new_prompt: &str,
-) -> String {
-    let tool = last_active_tool
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("无");
-    format!(
-        "上一回合被用户中断，最后活跃工具为 {tool}，不要盲目重跑非幂等命令。\n\n{new_prompt}"
-    )
+pub fn format_interrupted_resume_prefix(last_active_tool: Option<&str>, new_prompt: &str) -> String {
+    let tool = last_active_tool.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("无");
+    format!("上一回合被用户中断，最后活跃工具为 {tool}，不要盲目重跑非幂等命令。\n\n{new_prompt}")
 }
 
 /// 解析 `agy usage --json` 输出为 `agy:gemini` 与 `agy:argon` 双桶。
 pub fn parse_agy_usage_json(raw: &str) -> Result<AgyQuotaSnapshot, ProviderError> {
-    let v: Value = serde_json::from_str(raw.trim()).map_err(|e| ProviderError::Protocol {
-        message: format!("failed to parse agy /usage json: {e}"),
-    })?;
-    let cmd_name = v
-        .get("command")
-        .and_then(|c| c.get("name"))
-        .and_then(Value::as_str);
+    let v: Value = serde_json::from_str(raw.trim())
+        .map_err(|e| ProviderError::Protocol { message: format!("failed to parse agy /usage json: {e}") })?;
+    let cmd_name = v.get("command").and_then(|c| c.get("name")).and_then(Value::as_str);
     if cmd_name != Some("usage") {
-        return Err(ProviderError::Protocol {
-            message: format!("unexpected /usage command response: {cmd_name:?}"),
-        });
+        return Err(ProviderError::Protocol { message: format!("unexpected /usage command response: {cmd_name:?}") });
     }
     let groups = v
         .get("command")
@@ -678,22 +676,14 @@ pub fn parse_agy_usage_json(raw: &str) -> Result<AgyQuotaSnapshot, ProviderError
         .and_then(|d| d.get("groups"))
         .and_then(Value::as_array)
         .ok_or_else(|| ProviderError::Protocol {
-            message: "agy /usage output missing command.data.groups".to_owned(),
-        })?;
+        message: "agy /usage output missing command.data.groups".to_owned(),
+    })?;
 
-    let mut gemini = AgyBucketQuota {
-        bucket_id: QuotaBucketId::new("agy:gemini"),
-        five_hour: None,
-        weekly: None,
-    };
-    let mut argon = AgyBucketQuota {
-        bucket_id: QuotaBucketId::new("agy:argon"),
-        five_hour: None,
-        weekly: None,
-    };
+    let mut gemini = AgyBucketQuota { bucket_id: QuotaBucketId::new("agy:gemini"), five_hour: None, weekly: None };
+    let mut argon = AgyBucketQuota { bucket_id: QuotaBucketId::new("agy:argon"), five_hour: None, weekly: None };
 
-    let mut unknown_gemini=false;
-    let mut unknown_argon=false;
+    let mut unknown_gemini = false;
+    let mut unknown_argon = false;
     for group in groups {
         let gname = group.get("name").and_then(Value::as_str).unwrap_or("");
         let Some(buckets) = group.get("buckets").and_then(Value::as_array) else {
@@ -704,29 +694,22 @@ pub fn parse_agy_usage_json(raw: &str) -> Result<AgyQuotaSnapshot, ProviderError
             let name = b.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
             let window = b.get("window").and_then(Value::as_str).unwrap_or("").to_owned();
             // 同桶字段漂移时保守标整桶未知，不拿另一个窗口冒充 / Mark the bucket unknown on schema drift, never substitute a different window.
-            let Some(remaining_fraction) = b.get("remaining_fraction").and_then(Value::as_f64)
-                .filter(|n| n.is_finite() && (0.0..=1.0).contains(n)) else {
-                    if gname.to_ascii_lowercase().contains("argon") || id.contains("argon") {unknown_argon=true;}
-                    else if gname.to_ascii_lowercase().contains("gemini") || id.contains("gemini") {unknown_gemini=true;}
-                    continue;
-                };
-            let reset_time = b
-                .get("reset_time")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let qw = QuotaWindow {
-                id: id.clone(),
-                name,
-                window: window.clone(),
-                remaining_fraction,
-                reset_time,
+            let Some(remaining_fraction) = b
+                .get("remaining_fraction")
+                .and_then(Value::as_f64)
+                .filter(|n| n.is_finite() && (0.0..=1.0).contains(n))
+            else {
+                if gname.to_ascii_lowercase().contains("argon") || id.contains("argon") {
+                    unknown_argon = true;
+                } else if gname.to_ascii_lowercase().contains("gemini") || id.contains("gemini") {
+                    unknown_gemini = true;
+                }
+                continue;
             };
+            let reset_time = b.get("reset_time").and_then(Value::as_str).unwrap_or("").to_owned();
+            let qw = QuotaWindow { id: id.clone(), name, window: window.clone(), remaining_fraction, reset_time };
 
-            if gname.eq_ignore_ascii_case("Gemini Models")
-                || id.starts_with("gemini-5h")
-                || id == "gemini-weekly"
-            {
+            if gname.eq_ignore_ascii_case("Gemini Models") || id.starts_with("gemini-5h") || id == "gemini-weekly" {
                 if window == "5h" || id.contains("5h") {
                     gemini.five_hour = Some(qw);
                 } else if window == "weekly" || id.contains("weekly") {
@@ -742,13 +725,15 @@ pub fn parse_agy_usage_json(raw: &str) -> Result<AgyQuotaSnapshot, ProviderError
         }
     }
 
-    if unknown_gemini {gemini.five_hour=None;gemini.weekly=None;}
-    if unknown_argon {argon.five_hour=None;argon.weekly=None;}
-    Ok(AgyQuotaSnapshot {
-        gemini,
-        argon,
-        raw_groups: Value::Array(groups.clone()),
-    })
+    if unknown_gemini {
+        gemini.five_hour = None;
+        gemini.weekly = None;
+    }
+    if unknown_argon {
+        argon.five_hour = None;
+        argon.weekly = None;
+    }
+    Ok(AgyQuotaSnapshot { gemini, argon, raw_groups: Value::Array(groups.clone()) })
 }
 
 #[cfg(test)]
@@ -762,10 +747,7 @@ mod resolve_agy_bin_tests {
         let dir = std::env::temp_dir().join(format!(
             "harness-agy-bin-test-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
         let msix = dir

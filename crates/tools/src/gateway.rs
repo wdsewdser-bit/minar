@@ -1,8 +1,8 @@
 //! ToolGateway 统一入口：挂载 h.read/h.grep/h.edit/h.write 与批次双层静默预检门禁（W04）。
 //! ToolGateway unified entrypoint: dispatches h.read/h.grep/h.edit/h.write and batch two-tier preflight gate (W04).
 
-use std::path::{Path, PathBuf};
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -14,20 +14,18 @@ use harness_types::{BlobRef, HarnessFeatures, JobId, RejectionCode, RunId, Sessi
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::daemon::{
-    DaemonLogs, DaemonLogsOptions, DaemonManager, DaemonStartOptions, DaemonStatus,
-};
+use crate::daemon::{DaemonLogs, DaemonLogsOptions, DaemonManager, DaemonStartOptions, DaemonStatus};
 use crate::exec::{execute_bash, BashOptions, BashResult, BashShell};
 use crate::files::{
-    atomic_write_bytes_cas, glob_workspace_with_cancel, grep_workspace_with_cancel, prepare_edit,
-    prepare_write, read_file_with_cancel, EditHunk, GlobOptions, GlobResult, GrepOptions,
-    GrepResult, ReadOptions, ReadResult, WriteOptions,
+    atomic_write_bytes_cas, glob_workspace_with_cancel, grep_workspace_with_cancel, prepare_edit, prepare_write,
+    read_file_with_cancel, EditHunk, GlobOptions, GlobResult, GrepOptions, GrepResult, ReadOptions, ReadResult,
+    WriteOptions,
 };
 use crate::jobs::JobRegistry;
 use crate::journal::{ChangeJournal, ChangeOperation, RollbackReport};
 use crate::preflight::{
-    run_preflight_gate_arc, DefaultPreflightChecker, PreflightChecker, PreflightDiagnostic,
-    PreflightOutcome, PreflightStatus, TouchedFile, DEFAULT_SYNTAX_TOOL_TIMEOUT,
+    run_preflight_gate_arc, DefaultPreflightChecker, PreflightChecker, PreflightDiagnostic, PreflightOutcome,
+    PreflightStatus, TouchedFile, DEFAULT_SYNTAX_TOOL_TIMEOUT,
 };
 use crate::ToolsError;
 
@@ -205,12 +203,18 @@ impl VerificationContext {
     ) -> Result<crate::targeted_verify::VerifyTargetsResult, ToolsError> {
         let revisions = crate::proof_carrying_patch::prepare_revision_scope(&self.workspace_root, &opts)?;
         let res = crate::targeted_verify::execute_verify_targets(
-            &self.workspace_root, opts, &self.features, &self.jobs, Some(&self.store),
+            &self.workspace_root,
+            opts,
+            &self.features,
+            &self.jobs,
+            Some(&self.store),
         )?;
         self.publish(revisions, res)
     }
 
-    fn publish(&self, revision_scope: Option<Vec<crate::proof_carrying_patch::VersionedInput>>,
+    fn publish(
+        &self,
+        revision_scope: Option<Vec<crate::proof_carrying_patch::VersionedInput>>,
         mut res: crate::targeted_verify::VerifyTargetsResult,
     ) -> Result<crate::targeted_verify::VerifyTargetsResult, ToolsError> {
         use crate::proof_carrying_patch::{record_verification_receipt, stale_inputs};
@@ -235,8 +239,8 @@ impl VerificationContext {
         }
         if let Some(inputs) = revision_scope {
             let file_count = inputs.len();
-            let stale_paths: Vec<_> = stale_inputs(&self.workspace_root, &inputs)
-                .into_iter().map(|stale| stale.path).collect();
+            let stale_paths: Vec<_> =
+                stale_inputs(&self.workspace_root, &inputs).into_iter().map(|stale| stale.path).collect();
             let (state, receipt_id) = if !stale_paths.is_empty() {
                 (VerificationRevisionState::Changed, None)
             } else if let Some(id) = self.attachment_session.as_deref() {
@@ -258,17 +262,8 @@ impl VerificationContext {
 
 impl ToolGateway {
     /// 使用默认预检器创建工具网关 / Create a ToolGateway with the default Tier 1 checker.
-    pub fn new(
-        workspace_root: impl Into<PathBuf>,
-        store: Store,
-        features: HarnessFeatures,
-    ) -> Self {
-        Self::with_checker(
-            workspace_root,
-            store,
-            features,
-            Arc::new(DefaultPreflightChecker),
-        )
+    pub fn new(workspace_root: impl Into<PathBuf>, store: Store, features: HarnessFeatures) -> Self {
+        Self::with_checker(workspace_root, store, features, Arc::new(DefaultPreflightChecker))
     }
 
     /// 使用可注入的假/自定义预检器创建工具网关 / Create a ToolGateway with an injectable PreflightChecker.
@@ -285,7 +280,9 @@ impl ToolGateway {
         Self {
             workspace_root,
             store: store.clone(),
-            browser: crate::browser::BrowserService::global().session(features.enable_browser).with_root(Some(browser_root)),
+            browser: crate::browser::BrowserService::global()
+                .session(features.enable_browser)
+                .with_root(Some(browser_root)),
             features,
             journal: ChangeJournal::new(store),
             checker,
@@ -306,19 +303,27 @@ impl ToolGateway {
 
     /// Keep refused content and return its handle; None when it is short enough to resend.
     pub fn keep_refused_write(&self, path: &str, content: &str) -> Option<String> {
-        if content.len() < KEPT_WRITE_MIN_BYTES { return None; }
+        if content.len() < KEPT_WRITE_MIN_BYTES {
+            return None;
+        }
         let id = crate::files::compute_blake3(content.as_bytes()).1;
         let mut kept = self.kept_writes.lock().expect("kept writes");
         kept.retain(|w| w.id != id || w.path != path);
-        if kept.len() == KEPT_WRITES_MAX { kept.pop_front(); }
+        if kept.len() == KEPT_WRITES_MAX {
+            kept.pop_front();
+        }
         kept.push_back(KeptWrite { id: id.clone(), path: path.to_owned(), content: content.to_owned() });
         Some(id)
     }
 
     /// Content kept for exactly this path. It stays until pushed out, so a refused retry can use it again.
     pub fn kept_write(&self, path: &str, id: &str) -> Option<String> {
-        self.kept_writes.lock().expect("kept writes").iter()
-            .find(|w| w.id == id && w.path == path).map(|w| w.content.clone())
+        self.kept_writes
+            .lock()
+            .expect("kept writes")
+            .iter()
+            .find(|w| w.id == id && w.path == path)
+            .map(|w| w.content.clone())
     }
 
     /// A keeper owns its Node exchange and batch, including journal indices. Keep
@@ -348,12 +353,10 @@ impl ToolGateway {
 
     /// 绑定已存在的 workspace/session 审计上下文 / Attach an existing store workspace/session context.
     pub fn attach_session(&mut self, workspace_id: WorkspaceId, session_id: SessionId) {
-        self.attachment_session=Some(session_id.to_string());
-        self.journal
-            .attach_session(workspace_id.clone(), session_id.clone());
+        self.attachment_session = Some(session_id.to_string());
+        self.journal.attach_session(workspace_id.clone(), session_id.clone());
         self.jobs.attach_session(session_id.clone(), None);
-        self.daemons
-            .attach_session(workspace_id, session_id, None);
+        self.daemons.attach_session(workspace_id, session_id, None);
     }
 
     pub fn set_fallback_attachment_session(&mut self, session_id: String) {
@@ -362,20 +365,21 @@ impl ToolGateway {
 
     /// 在 store 中初始化默认会话并绑定审计上下文 / Bootstrap default session rows in store and attach context.
     pub fn bootstrap_session(&mut self) -> Result<(WorkspaceId, SessionId), ToolsError> {
-        let (ws_id, sess_id) = self
-            .journal
-            .bootstrap_default_session(&self.workspace_root)?;
+        let (ws_id, sess_id) = self.journal.bootstrap_default_session(&self.workspace_root)?;
         self.attachment_session = Some(sess_id.to_string());
         self.jobs.attach_session(sess_id.clone(), None);
-        self.daemons
-            .attach_session(ws_id.clone(), sess_id.clone(), None);
+        self.daemons.attach_session(ws_id.clone(), sess_id.clone(), None);
         Ok((ws_id, sess_id))
     }
 
     /// 返回工作区根目录 / Return workspace root path.
     /// Clone before waiting on browser I/O; callers must release the gateway mutex.
-    pub fn browser(&self) -> crate::browser::BrowserSession { self.browser.clone() }
-    pub fn browser_store(&self) -> Store { self.store.clone() }
+    pub fn browser(&self) -> crate::browser::BrowserSession {
+        self.browser.clone()
+    }
+    pub fn browser_store(&self) -> Store {
+        self.store.clone()
+    }
 
     pub fn workspace_root(&self) -> &Path {
         &self.workspace_root
@@ -425,11 +429,7 @@ impl ToolGateway {
     /// h.bash：在工作区写租约与 Windows Job Object 保护下执行受控命令（支持超时、取消、exit 0 折叠与前后 10 行栈提取）。
     /// h.bash: admit a shell command under workspace write lease and Windows Job Object isolation.
     /// 设置或清除当前会话/工作区已知基线失败集合 / Set or clear known baseline failures for TargetedVerify.
-    pub fn set_evidence_read_quota(
-        &mut self,
-        max_handle_bytes: Option<usize>,
-        max_session_bytes: Option<usize>,
-    ) {
+    pub fn set_evidence_read_quota(&mut self, max_handle_bytes: Option<usize>, max_session_bytes: Option<usize>) {
         self.evidence_max_handle_bytes = max_handle_bytes;
         self.evidence_max_session_bytes = max_session_bytes;
     }
@@ -450,8 +450,7 @@ impl ToolGateway {
         };
         let merged_not_interleaved = !res.stdout.trim_end_matches(&['\r', '\n'][..]).is_empty()
             && !res.stderr.trim_end_matches(&['\r', '\n'][..]).is_empty();
-        let captured_bytes =
-            usize::try_from(blob.bytes).unwrap_or(res.stdout.len() + res.stderr.len());
+        let captured_bytes = usize::try_from(blob.bytes).unwrap_or(res.stdout.len() + res.stderr.len());
         if let Ok(handle) = self.store.issue_evidence_handle(
             sid,
             &blob.blake3,
@@ -509,7 +508,8 @@ impl ToolGateway {
     ) -> Result<(MutexGuard<'a, ()>, VerificationContext), ToolsError> {
         if !self.features.targeted_verify {
             return Err(ToolsError::CapabilityUnsupported(
-                "CAPABILITY_UNSUPPORTED: tool 'verify_targets' is disabled (HarnessFeatures::targeted_verify = false)".to_owned(),
+                "CAPABILITY_UNSUPPORTED: tool 'verify_targets' is disabled (HarnessFeatures::targeted_verify = false)"
+                    .to_owned(),
             ));
         }
         let guard = lock.try_lock().map_err(|_| {
@@ -525,13 +525,16 @@ impl ToolGateway {
         if opts.baseline_failures.is_none() {
             opts.baseline_failures = self.baseline_failures.clone();
         }
-        Ok((guard, VerificationContext {
-            workspace_root: self.workspace_root.clone(),
-            store: self.store.clone(),
-            features: self.features.clone(),
-            jobs: self.jobs.clone(),
-            attachment_session: self.attachment_session.clone(),
-        }))
+        Ok((
+            guard,
+            VerificationContext {
+                workspace_root: self.workspace_root.clone(),
+                store: self.store.clone(),
+                features: self.features.clone(),
+                jobs: self.jobs.clone(),
+                attachment_session: self.attachment_session.clone(),
+            },
+        ))
     }
 
     /// Keep the same exclusive write lease through receipt publication,
@@ -557,7 +560,9 @@ impl ToolGateway {
     /// Reacquire the workspace lease before exposing a resumed verifier to other
     /// tools. Only a fresh invocation receives a command it may actually launch.
     pub fn verify_targets_keeper(
-        gateway: &Mutex<Self>, args: &Value, cancel: crate::CancelToken,
+        gateway: &Mutex<Self>,
+        args: &Value,
+        cancel: crate::CancelToken,
         saved: Option<&KeeperVerification>,
         run: impl FnOnce(&KeeperVerification, Option<(String, BashOptions)>) -> Result<BashResult, ToolsError>,
     ) -> Result<crate::targeted_verify::VerifyTargetsResult, ToolsError> {
@@ -574,7 +579,12 @@ impl ToolGateway {
             (KeeperVerification { plan, revisions }, Some((cmd, bash)))
         };
         let output = run(&check, command)?;
-        let res = crate::targeted_verify::finish_verify_targets(&context.workspace_root, &context.features, check.plan, output)?;
+        let res = crate::targeted_verify::finish_verify_targets(
+            &context.workspace_root,
+            &context.features,
+            check.plan,
+            output,
+        )?;
         let res = context.publish(check.revisions, res)?;
         gateway.lock().unwrap().last_verify_result = Some(res.clone());
         Ok(res)
@@ -595,7 +605,9 @@ impl ToolGateway {
         })?;
         match crate::proof_carrying_patch::parse_patch_proof_args(args)? {
             crate::proof_carrying_patch::PatchProofAction::Create(opts) => {
-                let last_receipt_id = self.last_verify_result.as_ref()
+                let last_receipt_id = self
+                    .last_verify_result
+                    .as_ref()
                     .and_then(|res| res.revision.as_ref())
                     .and_then(|revision| revision.receipt_id.as_deref());
                 let proof = crate::proof_carrying_patch::create_patch_proof(
@@ -638,7 +650,8 @@ impl ToolGateway {
         }
         if !self.features.targeted_verify {
             return Err(ToolsError::CapabilityUnsupported(
-                "CAPABILITY_UNSUPPORTED: tool 'verify_targets' is disabled (HarnessFeatures::targeted_verify = false)".to_owned(),
+                "CAPABILITY_UNSUPPORTED: tool 'verify_targets' is disabled (HarnessFeatures::targeted_verify = false)"
+                    .to_owned(),
             ));
         }
         let mut opts = crate::targeted_verify::parse_verify_targets_args(args, cancel)?;
@@ -653,11 +666,26 @@ impl ToolGateway {
     }
 
     /// Snapshot execution dependencies while holding the gateway lock, then run without it.
-    pub fn prepare_bash(&self, cmd: String, opts: BashOptions) -> impl FnOnce() -> Result<BashResult, ToolsError> + Send + 'static {
-        let (lock, root, features, jobs, store) = (self.write_lock(), self.workspace_root.clone(), self.features.clone(), self.jobs.clone(), self.store.clone());
+    pub fn prepare_bash(
+        &self,
+        cmd: String,
+        opts: BashOptions,
+    ) -> impl FnOnce() -> Result<BashResult, ToolsError> + Send + 'static {
+        let (lock, root, features, jobs, store) = (
+            self.write_lock(),
+            self.workspace_root.clone(),
+            self.features.clone(),
+            self.jobs.clone(),
+            self.store.clone(),
+        );
         move || {
-            let _guard = lock.try_lock().map_err(|_| ToolsError::rejected(RejectionCode::WorkspaceLocked,
-                "workspace write lease is held; cannot execute h.bash", json!({"cmd":cmd})))?;
+            let _guard = lock.try_lock().map_err(|_| {
+                ToolsError::rejected(
+                    RejectionCode::WorkspaceLocked,
+                    "workspace write lease is held; cannot execute h.bash",
+                    json!({"cmd":cmd}),
+                )
+            })?;
             // Arbitrary shell writes cannot be predicted. Serialize admission only;
             // file tools use path locks and revision CAS at the actual write.
             drop(_guard);
@@ -665,9 +693,15 @@ impl ToolGateway {
         }
     }
 
-    pub fn finish_bash(&self, res: &mut BashResult) { self.maybe_issue_bash_evidence_handle(res, "bash"); }
+    pub fn finish_bash(&self, res: &mut BashResult) {
+        self.maybe_issue_bash_evidence_handle(res, "bash");
+    }
 
-    pub fn prepare_bash_call(&self, args: Value, cancel: Option<crate::CancelToken>) -> Result<impl FnOnce() -> Result<BashResult, ToolsError> + Send + 'static, ToolsError> {
+    pub fn prepare_bash_call(
+        &self,
+        args: Value,
+        cancel: Option<crate::CancelToken>,
+    ) -> Result<impl FnOnce() -> Result<BashResult, ToolsError> + Send + 'static, ToolsError> {
         #[derive(Deserialize)]
         struct Args {
             cmd: String,
@@ -679,15 +713,18 @@ impl ToolGateway {
             pipefail: bool,
         }
         let a: Args = serde_json::from_value(args)?;
-        Ok(self.prepare_bash(a.cmd, BashOptions {
-            cwd: a.cwd,
-            timeout_ms: a.timeout_ms,
-            shell: a.shell,
-            pipefail: a.pipefail,
-            cancel,
-            cleanup_timeout: Some(Duration::from_secs(2)),
-            ..Default::default()
-        }))
+        Ok(self.prepare_bash(
+            a.cmd,
+            BashOptions {
+                cwd: a.cwd,
+                timeout_ms: a.timeout_ms,
+                shell: a.shell,
+                pipefail: a.pipefail,
+                cancel,
+                cleanup_timeout: Some(Duration::from_secs(2)),
+                ..Default::default()
+            },
+        ))
     }
 
     /// The caller still holds the foreground slot. Preserve the session's
@@ -705,9 +742,11 @@ impl ToolGateway {
     }
 
     pub fn restore_keeper_batch(&mut self, saved: KeeperBatch, origin: (JobId, RunId)) -> Result<(), ToolsError> {
-        if self.active_batch.is_some() || !self.journal.entries().is_empty()
+        if self.active_batch.is_some()
+            || !self.journal.entries().is_empty()
             || saved.active.bridge_origin.as_ref() != Some(&origin)
-            || saved.active.entry_indices.iter().any(|&i| i >= saved.entries.len()) {
+            || saved.active.entry_indices.iter().any(|&i| i >= saved.entries.len())
+        {
             return Err(ToolsError::InvalidArgument("inconsistent keeper batch".into()));
         }
         BATCH_SEQ.fetch_max(saved.active.batch_id + 1, Ordering::Relaxed);
@@ -719,10 +758,15 @@ impl ToolGateway {
 
     /// An empty batch can be reconstructed under the same identity after GO.
     pub fn hot_empty_batch(&self) -> Option<u64> {
-        self.active_batch.as_ref().filter(|b| {
-            !b.options.squash_transaction && b.entry_indices.is_empty()
-                && b.touched_files.is_empty() && b.changes.is_empty()
-        }).map(|b| b.batch_id)
+        self.active_batch
+            .as_ref()
+            .filter(|b| {
+                !b.options.squash_transaction
+                    && b.entry_indices.is_empty()
+                    && b.touched_files.is_empty()
+                    && b.changes.is_empty()
+            })
+            .map(|b| b.batch_id)
     }
 
     pub fn restore_hot_empty_batch(&mut self, id: u64, origin: (JobId, RunId)) -> Result<(), ToolsError> {
@@ -734,21 +778,12 @@ impl ToolGateway {
     }
 
     /// h.daemon_start：启动长驻后台开发服务 / h.daemon_start: start a long-lived background daemon.
-    pub fn daemon_start(
-        &mut self,
-        id: &str,
-        cmd: &str,
-        opts: DaemonStartOptions,
-    ) -> Result<DaemonStatus, ToolsError> {
+    pub fn daemon_start(&mut self, id: &str, cmd: &str, opts: DaemonStartOptions) -> Result<DaemonStatus, ToolsError> {
         self.daemons.start(id, cmd, opts)
     }
 
     /// h.daemon_logs：从环形缓冲拉取守护服务日志 / h.daemon_logs: fetch trailing ring-buffer logs.
-    pub fn daemon_logs(
-        &self,
-        id: &str,
-        opts: DaemonLogsOptions,
-    ) -> Result<DaemonLogs, ToolsError> {
+    pub fn daemon_logs(&self, id: &str, opts: DaemonLogsOptions) -> Result<DaemonLogs, ToolsError> {
         self.daemons.logs(id, opts)
     }
 
@@ -767,8 +802,7 @@ impl ToolGateway {
     ) -> Result<EvidenceSlice, ToolsError> {
         let Some(session_id) = self.attachment_session.as_deref() else {
             return Err(ToolsError::PermissionDenied(
-                "PERMISSION_DENIED: evidence ref is not accessible in the current session"
-                    .to_owned(),
+                "PERMISSION_DENIED: evidence ref is not accessible in the current session".to_owned(),
             ));
         };
         self.evidence_slice_for_session(session_id, blob_hash, offset, limit, "gateway")
@@ -783,18 +817,10 @@ impl ToolGateway {
         caller: &str,
     ) -> Result<EvidenceSlice, ToolsError> {
         self.store
-            .read_evidence_slice_metered(
-                session_id,
-                blob_hash,
-                offset,
-                limit,
-                caller,
-                self.evidence_max_session_bytes,
-            )
+            .read_evidence_slice_metered(session_id, blob_hash, offset, limit, caller, self.evidence_max_session_bytes)
             .map_err(|err| match err {
                 StoreError::InvalidArgument(msg)
-                    if msg.starts_with("PERMISSION_DENIED:")
-                        || msg.starts_with("QUOTA_EXCEEDED:") =>
+                    if msg.starts_with("PERMISSION_DENIED:") || msg.starts_with("QUOTA_EXCEEDED:") =>
                 {
                     ToolsError::PermissionDenied(msg)
                 }
@@ -828,8 +854,7 @@ impl ToolGateway {
             })
             .map_err(|err| match err {
                 StoreError::InvalidArgument(msg)
-                    if msg.starts_with("PERMISSION_DENIED:")
-                        || msg.starts_with("QUOTA_EXCEEDED:") =>
+                    if msg.starts_with("PERMISSION_DENIED:") || msg.starts_with("QUOTA_EXCEEDED:") =>
                 {
                     ToolsError::PermissionDenied(msg)
                 }
@@ -838,11 +863,7 @@ impl ToolGateway {
             })
     }
 
-    pub fn evidence_slice_from_args(
-        &self,
-        session_override: Option<&str>,
-        args: &Value,
-    ) -> Result<Value, ToolsError> {
+    pub fn evidence_slice_from_args(&self, session_override: Option<&str>, args: &Value) -> Result<Value, ToolsError> {
         self.evidence_slice_from_args_with_caller(session_override, args, "classic")
     }
 
@@ -868,15 +889,11 @@ impl ToolGateway {
                         )));
                     }
                     usize::try_from(i).map_err(|_| {
-                        ToolsError::InvalidArgument(format!(
-                            "OUT_OF_BOUNDS: evidence_slice offset {i} overflow"
-                        ))
+                        ToolsError::InvalidArgument(format!("OUT_OF_BOUNDS: evidence_slice offset {i} overflow"))
                     })?
                 } else if let Some(u) = v.as_u64() {
                     usize::try_from(u).map_err(|_| {
-                        ToolsError::InvalidArgument(format!(
-                            "OUT_OF_BOUNDS: evidence_slice offset {u} overflow"
-                        ))
+                        ToolsError::InvalidArgument(format!("OUT_OF_BOUNDS: evidence_slice offset {u} overflow"))
                     })?
                 } else {
                     return Err(ToolsError::InvalidArgument(
@@ -912,8 +929,7 @@ impl ToolGateway {
                 Some(s) => s,
                 None => {
                     return Err(ToolsError::PermissionDenied(
-                        "PERMISSION_DENIED: evidence ref is not accessible in the current session"
-                            .to_owned(),
+                        "PERMISSION_DENIED: evidence ref is not accessible in the current session".to_owned(),
                     ));
                 }
             },
@@ -928,8 +944,7 @@ impl ToolGateway {
                 .map(str::to_owned)
                 .ok_or_else(|| {
                     ToolsError::InvalidArgument(
-                        "INVALID_ARGUMENT: evidence_slice requires a non-empty 'handle' string"
-                            .to_owned(),
+                        "INVALID_ARGUMENT: evidence_slice requires a non-empty 'handle' string".to_owned(),
                     )
                 })?;
 
@@ -946,15 +961,12 @@ impl ToolGateway {
                 },
                 Some(_) => {
                     return Err(ToolsError::InvalidArgument(
-                        "INVALID_ARGUMENT: evidence_slice 'anchor' must be 'head' or 'tail'"
-                            .to_owned(),
+                        "INVALID_ARGUMENT: evidence_slice 'anchor' must be 'head' or 'tail'".to_owned(),
                     ));
                 }
             };
 
-            let res = self.evidence_slice_by_handle_for_session(
-                sid, &handle, anchor, offset, limit, caller,
-            )?;
+            let res = self.evidence_slice_by_handle_for_session(sid, &handle, anchor, offset, limit, caller)?;
             return Ok(serde_json::to_value(res)?);
         }
 
@@ -974,8 +986,7 @@ impl ToolGateway {
                 })?,
             _ => {
                 return Err(ToolsError::InvalidArgument(
-                    "INVALID_ARGUMENT: evidence_slice requires 'handle' or 'ref' (BlobRef or blake3 string)"
-                        .to_owned(),
+                    "INVALID_ARGUMENT: evidence_slice requires 'handle' or 'ref' (BlobRef or blake3 string)".to_owned(),
                 ));
             }
         };
@@ -1015,8 +1026,12 @@ impl ToolGateway {
         opts: ReadOptions,
         cancel: Option<&crate::CancelToken>,
     ) -> Result<ReadResult, ToolsError> {
-        for sess in [self.attachment_session.as_deref(), self.fallback_attachment_session.as_deref()].into_iter().flatten() {
-            if let Some(result) = crate::attachment_reads::read_attachment(&self.store, Some(sess), path, opts.clone(), cancel) {
+        for sess in
+            [self.attachment_session.as_deref(), self.fallback_attachment_session.as_deref()].into_iter().flatten()
+        {
+            if let Some(result) =
+                crate::attachment_reads::read_attachment(&self.store, Some(sess), path, opts.clone(), cancel)
+            {
                 return result;
             }
         }
@@ -1094,11 +1109,8 @@ impl ToolGateway {
 
         // 第二阶段：带 rename 前置 CAS 校验的原子写入；若 I/O 失败标为 uncertain 并返回 OPERATION_UNCERTAIN。
         // Phase 2: Atomic CAS write; on I/O failure mark uncertain and reject with OPERATION_UNCERTAIN.
-        if let Err(err) = atomic_write_bytes_cas(
-            &prepared.wp.abs,
-            Some(&prepared.before_blake3),
-            &prepared.after_bytes,
-        ) {
+        if let Err(err) = atomic_write_bytes_cas(&prepared.wp.abs, Some(&prepared.before_blake3), &prepared.after_bytes)
+        {
             if err.rejection_code() == Some(RejectionCode::StaleRevision) {
                 if let Some(batch) = self.active_batch.as_mut() {
                     batch.entry_indices.pop();
@@ -1121,11 +1133,7 @@ impl ToolGateway {
 
         // 写盘成功立即在内存标记 Applied（无失败路径），再持久化至 store。
         // Immediately mark Applied in memory upon disk write success before store persistence.
-        self.journal.mark_applied_in_memory(
-            entry_idx,
-            after_blob_ref,
-            prepared.unified_diff.clone(),
-        );
+        self.journal.mark_applied_in_memory(entry_idx, after_blob_ref, prepared.unified_diff.clone());
 
         let result = FileMutationResult {
             change_id,
@@ -1164,12 +1172,7 @@ impl ToolGateway {
 
     /// h.write：两阶段整文件写入/新建，带可选 expected_rev、防盲覆盖保护与 CAS 落盘。
     /// h.write: two-phase full-file write/create with expected_rev CAS protection.
-    pub fn write(
-        &mut self,
-        path: &str,
-        content: &str,
-        opts: WriteOptions,
-    ) -> Result<FileMutationResult, ToolsError> {
+    pub fn write(&mut self, path: &str, content: &str, opts: WriteOptions) -> Result<FileMutationResult, ToolsError> {
         let lock = Arc::clone(&self.write_lock);
         let _guard = lock.try_lock().map_err(|_| {
             ToolsError::rejected(
@@ -1204,11 +1207,9 @@ impl ToolGateway {
 
         // 第二阶段：CAS 原子落盘，I/O 失败标 uncertain 并返回 OPERATION_UNCERTAIN。
         // Phase 2: Atomic CAS disk write; on I/O error mark uncertain and reject with OPERATION_UNCERTAIN.
-        if let Err(err) = atomic_write_bytes_cas(
-            &prepared.wp.abs,
-            prepared.before_blake3.as_deref(),
-            &prepared.after_bytes,
-        ) {
+        if let Err(err) =
+            atomic_write_bytes_cas(&prepared.wp.abs, prepared.before_blake3.as_deref(), &prepared.after_bytes)
+        {
             if err.rejection_code() == Some(RejectionCode::StaleRevision) {
                 if let Some(batch) = self.active_batch.as_mut() {
                     batch.entry_indices.pop();
@@ -1229,11 +1230,7 @@ impl ToolGateway {
             ));
         }
 
-        self.journal.mark_applied_in_memory(
-            entry_idx,
-            after_blob_ref,
-            prepared.unified_diff.clone(),
-        );
+        self.journal.mark_applied_in_memory(entry_idx, after_blob_ref, prepared.unified_diff.clone());
 
         let result = FileMutationResult {
             change_id,
@@ -1387,8 +1384,7 @@ impl ToolGateway {
                 })
             })
             .collect();
-        let mut failure_messages: Vec<String> =
-            batch.errors.iter().map(|e| e.message.clone()).collect();
+        let mut failure_messages: Vec<String> = batch.errors.iter().map(|e| e.message.clone()).collect();
 
         for op in batch.valid {
             let op_path = op.path;
@@ -1461,9 +1457,7 @@ impl ToolGateway {
         for action in planned {
             let result = match action {
                 crate::apply_patch::Planned::Write(prepared) => self.commit_write(prepared),
-                crate::apply_patch::Planned::Delete { path, expected_rev } => {
-                    self.delete_locked(&path, &expected_rev)
-                }
+                crate::apply_patch::Planned::Delete { path, expected_rev } => self.delete_locked(&path, &expected_rev),
             }
             .map_err(|err| {
                 // A store failure can occur after the mutation. Include that path
@@ -1503,12 +1497,12 @@ impl ToolGateway {
     }
 
     pub fn begin_batch_with_origin(
-        &mut self, options: BatchOptions, bridge_origin: Option<(JobId, RunId)>,
+        &mut self,
+        options: BatchOptions,
+        bridge_origin: Option<(JobId, RunId)>,
     ) -> Result<u64, ToolsError> {
         if self.active_batch.is_some() {
-            return Err(ToolsError::InvalidArgument(
-                "a batch is already active on this ToolGateway".to_owned(),
-            ));
+            return Err(ToolsError::InvalidArgument("a batch is already active on this ToolGateway".to_owned()));
         }
         let batch_id = BATCH_SEQ.fetch_add(1, Ordering::Relaxed);
         self.active_batch = Some(ActiveBatch {
@@ -1537,9 +1531,10 @@ impl ToolGateway {
     ///   - Failed -> writes stay landed (no rollback), snapshots preserved, returns PREFLIGHT_FAILED_NO_SQUASH,
     ///     squash_allowed=false, and diagnostic error lines.
     pub fn commit_batch(&mut self) -> Result<BatchReport, ToolsError> {
-        let batch = self.active_batch.take().ok_or_else(|| {
-            ToolsError::InvalidArgument("no active batch to commit".to_owned())
-        })?;
+        let batch = self
+            .active_batch
+            .take()
+            .ok_or_else(|| ToolsError::InvalidArgument("no active batch to commit".to_owned()))?;
 
         if batch.touched_files.is_empty() {
             if !batch.options.squash_transaction {
@@ -1573,14 +1568,11 @@ impl ToolGateway {
             });
         }
 
-        let run_tier2 = batch
-            .options
-            .run_tier2
-            .unwrap_or(batch.options.squash_transaction || self.features.enable_tier2_preflight);
+        let run_tier2 =
+            batch.options.run_tier2.unwrap_or(batch.options.squash_transaction || self.features.enable_tier2_preflight);
         let file_results = Arc::new(Mutex::new(std::collections::HashMap::new()));
-        let reporting = self
-            .checker
-            .reporting_files_with_tier2(Arc::clone(&file_results), self.features.enable_tier2_preflight);
+        let reporting =
+            self.checker.reporting_files_with_tier2(Arc::clone(&file_results), self.features.enable_tier2_preflight);
         let tracked = reporting.is_some();
         let outcome = run_preflight_gate_arc(
             reporting.unwrap_or_else(|| Arc::clone(&self.checker)),
@@ -1591,9 +1583,7 @@ impl ToolGateway {
             batch.options.tier2_timeout,
         );
         let results = tracked.then(|| file_results.lock().expect("preflight files").clone());
-        self.journal.set_preflight_results(
-            batch.batch_id, &batch.entry_indices, &outcome, results.as_ref(),
-        );
+        self.journal.set_preflight_results(batch.batch_id, &batch.entry_indices, &outcome, results.as_ref());
 
         if outcome.status == PreflightStatus::Failed {
             let diagnostics = outcome.diagnostics.clone();
@@ -1622,9 +1612,10 @@ impl ToolGateway {
     /// 显式回滚当前活动批次内的全部已写文件（带 RESTORE_EXTERNAL_MODIFIED 防覆盖校验）。
     /// Explicitly roll back all applied changes in the active batch (with RESTORE_EXTERNAL_MODIFIED guard).
     pub fn rollback_batch(&mut self) -> Result<RollbackReport, ToolsError> {
-        let batch = self.active_batch.take().ok_or_else(|| {
-            ToolsError::InvalidArgument("no active batch to roll back".to_owned())
-        })?;
+        let batch = self
+            .active_batch
+            .take()
+            .ok_or_else(|| ToolsError::InvalidArgument("no active batch to roll back".to_owned()))?;
         self.journal.rollback_entries(&batch.entry_indices)
     }
 
@@ -1640,11 +1631,7 @@ impl ToolGateway {
     ///
     /// Execute a transactional multi-file batch via closure:
     /// rolls back partial writes on closure error, or runs commit_batch preflight gate on success.
-    pub fn execute_batch<T, F>(
-        &mut self,
-        options: BatchOptions,
-        f: F,
-    ) -> Result<BatchOutcome<T>, ToolsError>
+    pub fn execute_batch<T, F>(&mut self, options: BatchOptions, f: F) -> Result<BatchOutcome<T>, ToolsError>
     where
         F: FnOnce(&mut BatchSession<'_>) -> Result<T, ToolsError>,
     {
@@ -1663,9 +1650,7 @@ impl ToolGateway {
                 if !rb.all_restored {
                     return Err(ToolsError::rejected(
                         RejectionCode::RestoreExternalModified,
-                        format!(
-                            "batch aborted ({err}) and rollback refused to overwrite externally modified file(s)"
-                        ),
+                        format!("batch aborted ({err}) and rollback refused to overwrite externally modified file(s)"),
                         json!({
                             "cause": err.to_string(),
                             "rollback": rb,
@@ -1678,8 +1663,12 @@ impl ToolGateway {
     }
 
     /// Copy only the handles required for I/O; never wait on a process under the gateway lock.
-    pub fn independent_call(&self, name: &str, args: Value, cancel: Option<crate::CancelToken>)
-        -> impl FnOnce() -> Result<Value, ToolsError> + Send + 'static {
+    pub fn independent_call(
+        &self,
+        name: &str,
+        args: Value,
+        cancel: Option<crate::CancelToken>,
+    ) -> impl FnOnce() -> Result<Value, ToolsError> + Send + 'static {
         let root = self.workspace_root.clone();
         let daemons = self.daemons.clone();
         let name = name.to_owned();
@@ -1710,7 +1699,8 @@ impl ToolGateway {
                     max_matches: Option<usize>,
                 }
                 let a: Args = serde_json::from_value(args)?;
-                let res = grep_workspace_with_cancel(root,
+                let res = grep_workspace_with_cancel(
+                    root,
                     &a.pattern,
                     GrepOptions {
                         path: a.path,
@@ -1733,12 +1723,10 @@ impl ToolGateway {
                     max_files: Option<usize>,
                 }
                 let a: Args = serde_json::from_value(args)?;
-                let res = glob_workspace_with_cancel(root,
+                let res = glob_workspace_with_cancel(
+                    root,
                     &a.pattern,
-                    GlobOptions {
-                        path: a.path,
-                        max_files: a.max_files,
-                    },
+                    GlobOptions { path: a.path, max_files: a.max_files },
                     cancel.as_ref(),
                 )?;
                 Ok(serde_json::to_value(res)?)
@@ -1747,21 +1735,37 @@ impl ToolGateway {
         }
     }
 
-    pub fn keeper_daemon_ready(gateway: &Mutex<Self>, id: &str, port: u16, timeout: Duration,
-        checkpoint: impl FnMut() -> Result<(), ToolsError>) -> Result<bool, ToolsError> {
+    pub fn keeper_daemon_ready(
+        gateway: &Mutex<Self>,
+        id: &str,
+        port: u16,
+        timeout: Duration,
+        checkpoint: impl FnMut() -> Result<(), ToolsError>,
+    ) -> Result<bool, ToolsError> {
         let daemons = gateway.lock().unwrap().daemons.clone();
         Self::wait_daemon_ready(&daemons, id, port, timeout, checkpoint)
     }
 
-    fn wait_daemon_ready(daemons: &DaemonManager, id: &str, port: u16, timeout: Duration,
-        mut checkpoint: impl FnMut() -> Result<(), ToolsError>) -> Result<bool, ToolsError> {
+    fn wait_daemon_ready(
+        daemons: &DaemonManager,
+        id: &str,
+        port: u16,
+        timeout: Duration,
+        mut checkpoint: impl FnMut() -> Result<(), ToolsError>,
+    ) -> Result<bool, ToolsError> {
         let started = std::time::Instant::now();
-        let addr = std::net::SocketAddr::from(([127,0,0,1], port));
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
         loop {
             checkpoint()?;
             let left = timeout.saturating_sub(started.elapsed());
-            if left.is_zero() || !daemons.status(id).is_ok_and(|s| s.state == harness_types::events::DaemonState::Running) { return Ok(false); }
-            if std::net::TcpStream::connect_timeout(&addr, left.min(Duration::from_millis(100))).is_ok() { return Ok(true); }
+            if left.is_zero()
+                || !daemons.status(id).is_ok_and(|s| s.state == harness_types::events::DaemonState::Running)
+            {
+                return Ok(false);
+            }
+            if std::net::TcpStream::connect_timeout(&addr, left.min(Duration::from_millis(100))).is_ok() {
+                return Ok(true);
+            }
             std::thread::sleep(Duration::from_millis(25).min(left));
         }
     }
@@ -1803,7 +1807,8 @@ impl ToolGateway {
                 )?;
                 let mut reply = serde_json::to_value(&res)?;
                 if let (Some(ms), Some(port)) = (a.ready_timeout_ms, a.port) {
-                    reply["ready"] = json!(Self::wait_daemon_ready(daemons, &a.id, port, Duration::from_millis(ms), || Ok(()))?);
+                    reply["ready"] =
+                        json!(Self::wait_daemon_ready(daemons, &a.id, port, Duration::from_millis(ms), || Ok(()))?);
                 }
                 if res.job_id.is_some() {
                     reply["wait_hint"] = serde_json::json!("If the top-level job tool is available, use action=wait with this job_id to await this launch. Read logs with h.daemon_logs.");
@@ -1841,11 +1846,14 @@ impl ToolGateway {
     }
 
     /// Dispatch with the owning turn's process cancellation token.
-    pub fn call_tool_with_cancel(&mut self, name: &str, args: Value, cancel: Option<crate::CancelToken>) -> Result<Value, ToolsError> {
+    pub fn call_tool_with_cancel(
+        &mut self,
+        name: &str,
+        args: Value,
+        cancel: Option<crate::CancelToken>,
+    ) -> Result<Value, ToolsError> {
         if cancel.as_ref().is_some_and(crate::CancelToken::is_cancelled) {
-            return Err(ToolsError::Cancelled(
-                "CANCELLED: tool call cancelled before execution".to_owned(),
-            ));
+            return Err(ToolsError::Cancelled("CANCELLED: tool call cancelled before execution".to_owned()));
         }
         match name {
             "browser" | "h.browser" => self.browser.call(args, Some(self.store.clone()), cancel),
@@ -1867,26 +1875,18 @@ impl ToolGateway {
                 let a: Args = serde_json::from_value(args)?;
                 let res = self.read_with_cancel(
                     &a.path,
-                    ReadOptions {
-                        start: a.start,
-                        end: a.end,
-                        outline_only: a.outline_only,
-                    },
+                    ReadOptions { start: a.start, end: a.end, outline_only: a.outline_only },
                     cancel.as_ref(),
                 )?;
                 let mut value = serde_json::to_value(res)?;
                 if !(a.force || a.fresh) {
                     let cap = 32 * 1024;
                     for key in ["content", "numbered_content"] {
-                        if let Some(text) = value[key]
-                            .as_str()
-                            .filter(|s| s.len() > cap && s.chars().nth(cap).is_some())
+                        if let Some(text) =
+                            value[key].as_str().filter(|s| s.len() > cap && s.chars().nth(cap).is_some())
                         {
-                            value[key] = json!(crate::output_limit::clip_with(
-                                text,
-                                cap,
-                                crate::output_limit::READ_MARK
-                            ));
+                            value[key] =
+                                json!(crate::output_limit::clip_with(text, cap, crate::output_limit::READ_MARK));
                             value["output_truncated"] = json!(true);
                         }
                     }
@@ -1930,14 +1930,8 @@ impl ToolGateway {
                     force: bool,
                 }
                 let a: Args = serde_json::from_value(args)?;
-                let res = self.write(
-                    &a.path,
-                    &a.content,
-                    WriteOptions {
-                        expected_rev: a.expected_rev,
-                        force: a.force,
-                    },
-                )?;
+                let res =
+                    self.write(&a.path, &a.content, WriteOptions { expected_rev: a.expected_rev, force: a.force })?;
                 Ok(serde_json::to_value(res)?)
             }
             "apply_patch" | "h.apply_patch" => {
@@ -1955,19 +1949,16 @@ impl ToolGateway {
                 self.finish_bash(&mut res);
                 Ok(serde_json::to_value(res)?)
             }
-            "daemon_start" | "h.daemon_start" | "daemon_logs" | "h.daemon_logs" | "daemon_stop" | "h.daemon_stop" =>
-                Self::daemon_call(&self.daemons, name, args),
-            "evidence_slice" | "h.evidence_slice" => {
-                self.evidence_slice_from_args_with_caller(None, &args, "classic")
+            "daemon_start" | "h.daemon_start" | "daemon_logs" | "h.daemon_logs" | "daemon_stop" | "h.daemon_stop" => {
+                Self::daemon_call(&self.daemons, name, args)
             }
+            "evidence_slice" | "h.evidence_slice" => self.evidence_slice_from_args_with_caller(None, &args, "classic"),
             "verify_targets" | "h.verify_targets" => {
                 let res = self.verify_targets_from_args(&args, cancel)?;
                 Ok(serde_json::to_value(res)?)
             }
             "patch_proof" | "h.patch_proof" => self.patch_proof_from_args(&args),
-            other => Err(ToolsError::InvalidArgument(format!(
-                "unknown tool name: {other}"
-            ))),
+            other => Err(ToolsError::InvalidArgument(format!("unknown tool name: {other}"))),
         }
     }
 }
@@ -1996,12 +1987,7 @@ impl<'a> BatchSession<'a> {
         self.gateway.edit(path, edits, expected_rev)
     }
 
-    pub fn write(
-        &mut self,
-        path: &str,
-        content: &str,
-        opts: WriteOptions,
-    ) -> Result<FileMutationResult, ToolsError> {
+    pub fn write(&mut self, path: &str, content: &str, opts: WriteOptions) -> Result<FileMutationResult, ToolsError> {
         self.gateway.write(path, content, opts)
     }
 }
@@ -2075,9 +2061,7 @@ mod tests {
         std::fs::write(ws.join("big.txt"), body.as_bytes()).unwrap();
 
         // Default read clips > 32 KiB.
-        let clipped = gw
-            .call_tool("h.read", json!({ "path": "big.txt" }))
-            .unwrap();
+        let clipped = gw.call_tool("h.read", json!({ "path": "big.txt" })).unwrap();
         assert_eq!(clipped["output_truncated"], true);
         assert!(clipped["content"].as_str().unwrap().len() < body.len());
 
@@ -2088,35 +2072,26 @@ mod tests {
             json!({ "path": "big.txt", "fresh": true }),
         ] {
             let full = gw.call_tool("read", flag.clone()).unwrap();
-            assert!(
-                full.get("output_truncated").is_none(),
-                "flag {flag} must bypass truncation"
-            );
+            assert!(full.get("output_truncated").is_none(), "flag {flag} must bypass truncation");
             assert_eq!(full["content"].as_str().unwrap(), body);
         }
 
         // fresh: true reflects immediate disk updates and bypasses classic_read_preview truncation.
         let updated = format!("UPDATED\n{}\nEND\n", "b".repeat(40_000));
         std::fs::write(ws.join("big.txt"), updated.as_bytes()).unwrap();
-        let fresh_val = gw
-            .call_tool("h.read", json!({ "path": "big.txt", "fresh": true }))
-            .unwrap();
+        let fresh_val = gw.call_tool("h.read", json!({ "path": "big.txt", "fresh": true })).unwrap();
         assert_eq!(fresh_val["content"].as_str().unwrap(), updated);
-        assert!(
-            crate::model_view::classic_read_preview(
-                "h.read",
-                &json!({ "path": "big.txt", "fresh": true }),
-                &fresh_val,
-            )
-            .is_none()
-        );
-        assert!(
-            crate::model_view::classic_read_preview(
-                "read",
-                &json!({ "path": "big.txt", "force": true }),
-                &fresh_val,
-            )
-            .is_none()
-        );
+        assert!(crate::model_view::classic_read_preview(
+            "h.read",
+            &json!({ "path": "big.txt", "fresh": true }),
+            &fresh_val,
+        )
+        .is_none());
+        assert!(crate::model_view::classic_read_preview(
+            "read",
+            &json!({ "path": "big.txt", "force": true }),
+            &fresh_val,
+        )
+        .is_none());
     }
 }

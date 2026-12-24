@@ -29,16 +29,10 @@ pub fn normalize_url(raw: &str) -> Result<String> {
         || url.query().is_some()
         || url.fragment().is_some()
     {
-        return Err(Error::usage(
-            "--url must be an http(s) origin without credentials, path, query or fragment",
-        ));
+        return Err(Error::usage("--url must be an http(s) origin without credentials, path, query or fragment"));
     }
-    if url.scheme() == "http"
-        && !matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
-    {
-        eprintln!(
-            "Warning: remote HTTP exposes pairing codes and tokens; use a trusted tunnel/HTTPS."
-        );
+    if url.scheme() == "http" && !matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) {
+        eprintln!("Warning: remote HTTP exposes pairing codes and tokens; use a trusted tunnel/HTTPS.");
     }
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
@@ -47,21 +41,15 @@ pub fn transport_url(url: &str) -> String {
     url.replace("[::1]", "127.0.0.1")
 }
 pub fn is_loopback(url: &str) -> bool {
-    reqwest::Url::parse(url)
-        .ok()
-        .is_some_and(|url| matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")))
+    reqwest::Url::parse(url).ok().is_some_and(|url| matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")))
 }
 pub async fn credential(url: &str, input: &mut Input, renew: bool) -> Result<String> {
     let path = token_path()?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
     // Serialize first pairing, so concurrent CLI invocations cannot create duplicate devices.
     let lock_path = path.with_extension("pair-lock");
-    let _lock = fs::OpenOptions::new()
-        .read(true).write(true).create(true).truncate(false).open(lock_path)?;
+    let _lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path)?;
     // A persistent lock file avoids unlink/recreate races. The OS unlocks it on exit.
     loop {
         match _lock.try_lock() {
@@ -75,27 +63,23 @@ pub async fn credential(url: &str, input: &mut Input, renew: bool) -> Result<Str
         match serde_json::from_str::<Credential>(&fs::read_to_string(&path)?) {
             Ok(saved) => {
                 if saved.url != url && !is_loopback(url) {
-                    return Err(Error::client("Saved credential belongs to another URL; use a separate HARNESS_CLI_TOKEN_FILE"));
+                    return Err(Error::client(
+                        "Saved credential belongs to another URL; use a separate HARNESS_CLI_TOKEN_FILE",
+                    ));
                 }
                 if saved.url == url && !renew {
                     return Ok(saved.token);
                 }
             }
             Err(_) if is_loopback(url) => {} // Interrupted local credential writes recover without user input.
-            Err(_) => {
-                return Err(Error::client(
-                    "Invalid credential file; move it aside to pair again",
-                ))
-            }
+            Err(_) => return Err(Error::client("Invalid credential file; move it aside to pair again")),
         }
     }
     let local = is_loopback(url);
     let code = if local {
         String::new()
     } else {
-        eprintln!(
-            "First use: generate a device pairing code in the logged-in web UI. Device name: CLI."
-        );
+        eprintln!("First use: generate a device pairing code in the logged-in web UI. Device name: CLI.");
         eprint!("Pairing code: ");
         std::io::stderr().flush()?;
         tokio::select! {
@@ -111,11 +95,7 @@ pub async fn credential(url: &str, input: &mut Input, renew: bool) -> Result<Str
         .build()
         .map_err(|_| Error::client("HTTP initialization failed"))?;
     let response = client
-        .post(format!(
-            "{}/auth/{}",
-            transport_url(url),
-            if local { "local/cli" } else { "pair/consume" }
-        ))
+        .post(format!("{}/auth/{}", transport_url(url), if local { "local/cli" } else { "pair/consume" }))
         .header("Content-Type", "application/json")
         .body(if local {
             "{}".into()
@@ -125,11 +105,7 @@ pub async fn credential(url: &str, input: &mut Input, renew: bool) -> Result<Str
         .send()
         .await
         .map_err(|_| {
-            Error::client(if local {
-                "Local login connection failed"
-            } else {
-                "Pairing connection failed"
-            })
+            Error::client(if local { "Local login connection failed" } else { "Pairing connection failed" })
         })?;
     if !response.status().is_success() {
         return Err(Error::client(format!(
@@ -142,13 +118,9 @@ pub async fn credential(url: &str, input: &mut Input, renew: bool) -> Result<Str
             response.status().as_u16()
         )));
     }
-    let grant: serde_json::Value = serde_json::from_str(
-        &response
-            .text()
-            .await
-            .map_err(|_| Error::client("Cannot read pairing response"))?,
-    )
-    .map_err(|_| Error::client("Invalid pairing response"))?;
+    let grant: serde_json::Value =
+        serde_json::from_str(&response.text().await.map_err(|_| Error::client("Cannot read pairing response"))?)
+            .map_err(|_| Error::client("Invalid pairing response"))?;
     let token = grant["token"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -171,22 +143,10 @@ pub async fn credential(url: &str, input: &mut Input, renew: bool) -> Result<Str
     // Protect the empty file before writing any secret (also on Windows).
     secure_path(&path, false)?;
     file.write_all(
-        serde_json::to_string(&Credential {
-            url: url.to_owned(),
-            token: token.clone(),
-        })
-        .unwrap()
-        .as_bytes(),
+        serde_json::to_string(&Credential { url: url.to_owned(), token: token.clone() }).unwrap().as_bytes(),
     )?;
     file.sync_all()?;
-    eprintln!(
-        "{}; saved CLI credential for reuse.",
-        if local {
-            "Logged in locally"
-        } else {
-            "Paired as CLI"
-        }
-    );
+    eprintln!("{}; saved CLI credential for reuse.", if local { "Logged in locally" } else { "Paired as CLI" });
     Ok(token)
 }
 #[cfg(unix)]
@@ -201,9 +161,7 @@ fn secure_path(path: &Path, directory: bool) -> Result<()> {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, LocalFree},
         Security::{
-            Authorization::{
-                ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            },
+            Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW},
             GetTokenInformation, SetFileSecurityW, TokenUser, DACL_SECURITY_INFORMATION,
             PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
         },
@@ -218,13 +176,7 @@ fn secure_path(path: &Path, directory: bool) -> Result<()> {
         let mut needed = 0;
         GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
         let mut data = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
-        let ok = GetTokenInformation(
-            token,
-            TokenUser,
-            data.as_mut_ptr().cast(),
-            needed,
-            &mut needed,
-        );
+        let ok = GetTokenInformation(token, TokenUser, data.as_mut_ptr().cast(), needed, &mut needed);
         CloseHandle(token);
         if ok == 0 {
             return Err(Error::client("Cannot protect credential ACL"));
@@ -241,26 +193,13 @@ fn secure_path(path: &Path, directory: bool) -> Result<()> {
         let sid_text = String::from_utf16_lossy(std::slice::from_raw_parts(sid, len));
         LocalFree(sid.cast());
         let rights = if directory { "OICI;FA" } else { ";FR" };
-        let sddl: Vec<u16> = format!("D:P(A;{rights};;;{sid_text})")
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
+        let sddl: Vec<u16> = format!("D:P(A;{rights};;;{sid_text})").encode_utf16().chain(Some(0)).collect();
         let mut sd = ptr::null_mut();
-        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            1,
-            &mut sd,
-            ptr::null_mut(),
-        ) == 0
-        {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, ptr::null_mut()) == 0 {
             return Err(Error::client("Cannot protect credential ACL"));
         }
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let ok = SetFileSecurityW(
-            wide.as_ptr(),
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            sd,
-        );
+        let ok = SetFileSecurityW(wide.as_ptr(), DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, sd);
         LocalFree(sd);
         if ok == 0 {
             return Err(Error::client("Cannot protect credential ACL"));

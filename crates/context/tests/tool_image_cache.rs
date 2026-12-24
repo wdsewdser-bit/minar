@@ -1,6 +1,4 @@
-use harness_context::{
-    assemble_sandwich, estimate_block_tokens, fold_expired_images, SandwichInput,
-};
+use harness_context::{assemble_sandwich, estimate_block_tokens, fold_expired_images, SandwichInput};
 use harness_types::*;
 fn msg(id: &str, seq: u64, role: Role, blocks: Vec<Block>) -> Message {
     Message {
@@ -48,14 +46,7 @@ fn tool_screenshots_keep_cached_prefix_and_only_fold_at_transition() {
         sealed_layer3_text: Some("sealed".into()),
         skeletal_tower: None,
         window_messages: vec![
-            msg(
-                "u",
-                1,
-                Role::User,
-                vec![Block::Text {
-                    text: "screenshot".into(),
-                }],
-            ),
+            msg("u", 1, Role::User, vec![Block::Text { text: "screenshot".into() }]),
             msg(
                 "a",
                 2,
@@ -76,25 +67,12 @@ fn tool_screenshots_keep_cached_prefix_and_only_fold_at_transition() {
         extra_tools: vec![],
     };
     let first = assemble_sandwich(&input);
-    let select = |m: &[Message]| {
-        m.iter()
-            .find(|m| m.id == MessageId::new("t"))
-            .unwrap()
-            .blocks
-            .clone()
-    };
+    let select = |m: &[Message]| m.iter().find(|m| m.id == MessageId::new("t")).unwrap().blocks.clone();
     assert_eq!(select(&first.messages), vec![result.clone()]);
 
     // Within TTL (age = 2 < 3): screenshot stays intact.
     for n in 4..=5 {
-        input.window_messages.push(msg(
-            &format!("u{n}"),
-            n,
-            Role::User,
-            vec![Block::Text {
-                text: "next".into(),
-            }],
-        ));
+        input.window_messages.push(msg(&format!("u{n}"), n, Role::User, vec![Block::Text { text: "next".into() }]));
     }
     let within_ttl = assemble_sandwich(&input);
     assert_eq!(select(&within_ttl.messages), vec![result.clone()]);
@@ -103,14 +81,7 @@ fn tool_screenshots_keep_cached_prefix_and_only_fold_at_transition() {
     // Past TTL (age >= 3): active window MUST NOT rewrite earlier tool screenshot bytes
     // (preserving KV-cache prefix immutability mid-epoch).
     for n in 6..=9 {
-        input.window_messages.push(msg(
-            &format!("u{n}"),
-            n,
-            Role::User,
-            vec![Block::Text {
-                text: "next".into(),
-            }],
-        ));
+        input.window_messages.push(msg(&format!("u{n}"), n, Role::User, vec![Block::Text { text: "next".into() }]));
     }
     let later = assemble_sandwich(&input);
     assert_eq!(first.prefix_blob, later.prefix_blob);

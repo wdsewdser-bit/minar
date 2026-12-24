@@ -13,10 +13,7 @@ pub(super) fn prepare_file_restores(
         if rec.phase == "applied" {
             groups.entry(rec.path_key.clone()).or_default().push(rec.clone());
         } else {
-            non_applied
-                .entry(rec.path_key.clone())
-                .or_default()
-                .push(rec.clone());
+            non_applied.entry(rec.path_key.clone()).or_default().push(rec.clone());
         }
     }
 
@@ -53,16 +50,20 @@ pub(super) fn prepare_file_restores(
         group.sort_by(|a, b| a.prepared_gseq.cmp(&b.prepared_gseq).then_with(|| a.id.cmp(&b.id)));
         let first = &group[0];
         let last = &group[group.len() - 1];
-        if let Some(pair) = group.windows(2).find(|pair| {
-            pair[0].after_exists != pair[1].before_exists || pair[0].after_blake3 != pair[1].before_blake3
-        }) {
+        if let Some(pair) = group
+            .windows(2)
+            .find(|pair| pair[0].after_exists != pair[1].before_exists || pair[0].after_blake3 != pair[1].before_blake3)
+        {
             conflicts.push(FileRestoreConflict {
                 change_id: last.id.clone(),
                 path_display: last.path_display.clone(),
                 path_key,
                 expected_after_blake3: last.after_blake3.clone(),
                 actual_disk_blake3: None,
-                reason: format!("discontinuous file change journal between {} and {}; refusing overwrite", pair[0].id, pair[1].id),
+                reason: format!(
+                    "discontinuous file change journal between {} and {}; refusing overwrite",
+                    pair[0].id, pair[1].id
+                ),
                 code: RejectionCode::RestoreExternalModified,
             });
             continue;
@@ -128,8 +129,7 @@ pub(super) fn prepare_file_restores(
                         path_key,
                         expected_after_blake3: None,
                         actual_disk_blake3: Some(actual_hash),
-                        reason: "file was deleted by agent but recreated externally on disk"
-                            .to_string(),
+                        reason: "file was deleted by agent but recreated externally on disk".to_string(),
                         code: RejectionCode::RestoreExternalModified,
                     });
                     continue;
@@ -141,7 +141,8 @@ pub(super) fn prepare_file_restores(
                         path_key,
                         expected_after_blake3: last.after_blake3.clone(),
                         actual_disk_blake3: Some(actual_hash),
-                        reason: "external modification detected: disk BLAKE3 differs from recorded after_blake3".to_string(),
+                        reason: "external modification detected: disk BLAKE3 differs from recorded after_blake3"
+                            .to_string(),
                         code: RejectionCode::RestoreExternalModified,
                     });
                     continue;
@@ -156,8 +157,7 @@ pub(super) fn prepare_file_restores(
                         path_key,
                         expected_after_blake3: last.after_blake3.clone(),
                         actual_disk_blake3: None,
-                        reason: "external deletion detected: expected file on disk is missing"
-                            .to_string(),
+                        reason: "external deletion detected: expected file on disk is missing".to_string(),
                         code: RejectionCode::RestoreExternalModified,
                     });
                     continue;
@@ -169,14 +169,11 @@ pub(super) fn prepare_file_restores(
         // 动盘之前先把所有前置快照 Blob 加载并完成 BLAKE3 完整性校验；任一失败则零盘改动返回 Err。
         let before_bytes = if first.before_exists {
             let hash = first.before_blob_hash.as_deref().ok_or_else(|| {
-                RuntimeError::InvalidArgument(format!(
-                    "file_change '{}' missing before_blob_hash",
-                    first.id
-                ))
+                RuntimeError::InvalidArgument(format!("file_change '{}' missing before_blob_hash", first.id))
             })?;
-            let bytes = store.get_blob(hash)?.ok_or_else(|| {
-                RuntimeError::NotFound(format!("missing pre-write snapshot blob '{hash}'"))
-            })?;
+            let bytes = store
+                .get_blob(hash)?
+                .ok_or_else(|| RuntimeError::NotFound(format!("missing pre-write snapshot blob '{hash}'")))?;
             let actual_blob_hash = blake3::hash(&bytes).to_hex().to_string();
             if Some(actual_blob_hash.as_str()) != first.before_blake3.as_deref() {
                 return Err(RuntimeError::InvalidArgument(format!(
@@ -226,46 +223,33 @@ pub(super) fn apply_prepared_file_restores(
         }
 
         match &item.before_bytes {
-            Some(bytes) => {
-                match atomic_write_bytes_cas(
-                    &item.abs_path,
-                    item.sampled_disk_blake3.as_deref(),
-                    bytes,
-                ) {
-                    Ok(()) => {}
-                    Err(ToolsError::Rejection(rej))
-                        if rej.code == RejectionCode::StaleRevision =>
-                    {
-                        let actual_disk_blake3 = rej
-                            .detail
-                            .as_ref()
-                            .and_then(|d| d.get("actual_blake3"))
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned)
-                            .or_else(|| {
-                                fs::read(&item.abs_path)
-                                    .ok()
-                                    .map(|b| blake3::hash(&b).to_hex().to_string())
-                            });
-                        conflicts.push(FileRestoreConflict {
-                            change_id: item.last_change_id.clone(),
-                            path_display: item.path_display.clone(),
-                            path_key: item.path_key.clone(),
-                            expected_after_blake3: item.sampled_disk_blake3.clone(),
-                            actual_disk_blake3,
-                            reason: format!("CAS check failed before restore write: {}", rej.message),
-                            code: RejectionCode::RestoreExternalModified,
-                        });
-                        continue;
-                    }
-                    Err(err) => {
-                        partial_io_error = Some(err.to_string());
-                        unrestored_paths
-                            .extend(prepared[idx..].iter().map(|p| p.path_display.clone()));
-                        break;
-                    }
+            Some(bytes) => match atomic_write_bytes_cas(&item.abs_path, item.sampled_disk_blake3.as_deref(), bytes) {
+                Ok(()) => {}
+                Err(ToolsError::Rejection(rej)) if rej.code == RejectionCode::StaleRevision => {
+                    let actual_disk_blake3 = rej
+                        .detail
+                        .as_ref()
+                        .and_then(|d| d.get("actual_blake3"))
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .or_else(|| fs::read(&item.abs_path).ok().map(|b| blake3::hash(&b).to_hex().to_string()));
+                    conflicts.push(FileRestoreConflict {
+                        change_id: item.last_change_id.clone(),
+                        path_display: item.path_display.clone(),
+                        path_key: item.path_key.clone(),
+                        expected_after_blake3: item.sampled_disk_blake3.clone(),
+                        actual_disk_blake3,
+                        reason: format!("CAS check failed before restore write: {}", rej.message),
+                        code: RejectionCode::RestoreExternalModified,
+                    });
+                    continue;
                 }
-            }
+                Err(err) => {
+                    partial_io_error = Some(err.to_string());
+                    unrestored_paths.extend(prepared[idx..].iter().map(|p| p.path_display.clone()));
+                    break;
+                }
+            },
             None => {
                 // Keep recheck + delete indivisible with respect to other in-process writers.
                 let lock = match file_write_lock(&item.abs_path) {
@@ -287,8 +271,7 @@ pub(super) fn apply_prepared_file_restores(
                                 path_key: item.path_key.clone(),
                                 expected_after_blake3: item.sampled_disk_blake3.clone(),
                                 actual_disk_blake3: None,
-                                reason: "target changed into non-regular file before delete"
-                                    .to_string(),
+                                reason: "target changed into non-regular file before delete".to_string(),
                                 code: RejectionCode::RestoreExternalModified,
                             });
                             continue;
@@ -297,8 +280,7 @@ pub(super) fn apply_prepared_file_restores(
                             Ok(b) => b,
                             Err(err) => {
                                 partial_io_error = Some(err.to_string());
-                                unrestored_paths
-                                    .extend(prepared[idx..].iter().map(|p| p.path_display.clone()));
+                                unrestored_paths.extend(prepared[idx..].iter().map(|p| p.path_display.clone()));
                                 break;
                             }
                         };
@@ -310,16 +292,14 @@ pub(super) fn apply_prepared_file_restores(
                                 path_key: item.path_key.clone(),
                                 expected_after_blake3: item.sampled_disk_blake3.clone(),
                                 actual_disk_blake3: Some(cur_hash),
-                                reason: "external modification detected right before file delete"
-                                    .to_string(),
+                                reason: "external modification detected right before file delete".to_string(),
                                 code: RejectionCode::RestoreExternalModified,
                             });
                             continue;
                         }
                         if let Err(err) = atomic_remove_file(&item.abs_path) {
                             partial_io_error = Some(err.to_string());
-                            unrestored_paths
-                                .extend(prepared[idx..].iter().map(|p| p.path_display.clone()));
+                            unrestored_paths.extend(prepared[idx..].iter().map(|p| p.path_display.clone()));
                             break;
                         }
                     }
@@ -331,8 +311,7 @@ pub(super) fn apply_prepared_file_restores(
                                 path_key: item.path_key.clone(),
                                 expected_after_blake3: item.sampled_disk_blake3.clone(),
                                 actual_disk_blake3: None,
-                                reason: "target file disappeared externally right before delete"
-                                    .to_string(),
+                                reason: "target file disappeared externally right before delete".to_string(),
                                 code: RejectionCode::RestoreExternalModified,
                             });
                             continue;
@@ -340,8 +319,7 @@ pub(super) fn apply_prepared_file_restores(
                     }
                     Err(err) => {
                         partial_io_error = Some(err.to_string());
-                        unrestored_paths
-                            .extend(prepared[idx..].iter().map(|p| p.path_display.clone()));
+                        unrestored_paths.extend(prepared[idx..].iter().map(|p| p.path_display.clone()));
                         break;
                     }
                 }
@@ -350,11 +328,7 @@ pub(super) fn apply_prepared_file_restores(
 
         restored_paths.push(item.path_display.clone());
         restored_change_ids.extend(item.change_ids.iter().cloned());
-        let restored_disk_blake3 = if item.before_bytes.is_some() {
-            item.before_blake3.clone()
-        } else {
-            None
-        };
+        let restored_disk_blake3 = if item.before_bytes.is_some() { item.before_blake3.clone() } else { None };
         planned.push(PlannedFileRestore {
             change_ids: item.change_ids.clone(),
             path_display: item.path_display.clone(),
@@ -398,11 +372,9 @@ pub(super) fn compensate_restored_files(
         }
         match &item.pre_revert_disk_bytes {
             Some(orig_bytes) => {
-                if let Err(err) = atomic_write_bytes_cas(
-                    &item.abs_path,
-                    item.restored_disk_blake3.as_deref(),
-                    orig_bytes,
-                ) {
+                if let Err(err) =
+                    atomic_write_bytes_cas(&item.abs_path, item.restored_disk_blake3.as_deref(), orig_bytes)
+                {
                     failures.push((item.path_display.clone(), err.to_string()));
                 }
             }
@@ -421,8 +393,7 @@ pub(super) fn compensate_restored_files(
                         if is_reparse_or_symlink(&meta) || meta.is_dir() || !meta.is_file() {
                             failures.push((
                                 item.path_display.clone(),
-                                "target changed into non-regular file before compensation delete"
-                                    .to_string(),
+                                "target changed into non-regular file before compensation delete".to_string(),
                             ));
                             continue;
                         }
@@ -453,8 +424,7 @@ pub(super) fn compensate_restored_files(
                         if item.restored_disk_blake3.is_some() {
                             failures.push((
                                 item.path_display.clone(),
-                                "restored file disappeared externally before compensation delete"
-                                    .to_string(),
+                                "restored file disappeared externally before compensation delete".to_string(),
                             ));
                         }
                     }
@@ -467,4 +437,3 @@ pub(super) fn compensate_restored_files(
     }
     failures
 }
-

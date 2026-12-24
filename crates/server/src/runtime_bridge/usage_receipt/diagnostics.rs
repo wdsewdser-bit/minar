@@ -11,20 +11,14 @@ use std::sync::LazyLock;
 static PRICES: LazyLock<BTreeMap<String, TokenPrices>> = LazyLock::new(default_prices);
 const LIMIT: usize = 2048;
 
-fn price(
-    route: &EffectiveUsageRoute,
-    tier: Option<&str>,
-    sample: &Sample,
-) -> Option<(f64, String)> {
+fn price(route: &EffectiveUsageRoute, tier: Option<&str>, sample: &Sample) -> Option<(f64, String)> {
     // These are *local normalization assumptions*, not official billing data.
     // No API long-context or TTL multiplier is inferred for subscriptions.
     if !matches!(tier, None | Some("standard" | "default" | "auto")) {
         return None;
     }
     let p = PRICES.get(&format!("{}/{}", route.provider_id, route.model_id))?;
-    let write = sample
-        .write
-        .or_else(|| sample.short?.checked_add(sample.long?))?;
+    let write = sample.write.or_else(|| sample.short?.checked_add(sample.long?))?;
     let write_cost = match route.billing_profile {
         Profile::ClaudeSubscription => write as f64 * p.cache_write_5m,
         Profile::AnthropicApi if write == 0 => 0.,
@@ -42,11 +36,7 @@ fn price(
         + sample.output? as f64 * p.output
         + write_cost)
         / 1e6;
-    let long = if route.billing_profile == Profile::ClaudeSubscription {
-        p.cache_write_5m
-    } else {
-        p.cache_write_1h
-    };
+    let long = if route.billing_profile == Profile::ClaudeSubscription { p.cache_write_5m } else { p.cache_write_1h };
     let basis = format!(
         "v1:{:?}:{}:{}:{}:{}:{}",
         route.billing_profile, p.input, p.cache_read, p.cache_write_5m, long, p.output
@@ -64,20 +54,12 @@ pub(super) struct Diagnostics {
 }
 
 impl Diagnostics {
-    pub(super) fn add(
-        &mut self,
-        run: &str,
-        data: &Value,
-        complete: bool,
-        counts: &[Option<u64>; 9],
-    ) {
-        let Ok(observed) = serde_json::from_value::<Observations>(data["response_samples"].clone())
-        else {
+    pub(super) fn add(&mut self, run: &str, data: &Value, complete: bool, counts: &[Option<u64>; 9]) {
+        let Ok(observed) = serde_json::from_value::<Observations>(data["response_samples"].clone()) else {
             return;
         };
         self.truncated |= observed.truncated;
-        let route =
-            serde_json::from_value::<EffectiveUsageRoute>(data["effective_route"].clone()).ok();
+        let route = serde_json::from_value::<EffectiveUsageRoute>(data["effective_route"].clone()).ok();
         let tier = data["service_tier"].as_str();
         let mut sum = [Some(0u64); 4];
         let before = self.samples.len();
@@ -97,26 +79,16 @@ impl Diagnostics {
                 continue;
             }
             let provider = route.as_ref().map(|r| r.provider_id.as_str()).unwrap_or("");
-            let id = blake3::hash(format!("{run}\0{provider}\0{}", sample.key).as_bytes()).to_hex()
-                [..32]
-                .to_string();
+            let id = blake3::hash(format!("{run}\0{provider}\0{}", sample.key).as_bytes()).to_hex()[..32].to_string();
             if !self.seen.insert(id.clone()) {
                 full = false;
                 continue;
             }
             let summary = sample.summary();
-            let elapsed = sample
-                .started_at_ms
-                .filter(|&t| t >= 0 && t <= at)
-                .map(|t| at - t);
+            let elapsed = sample.started_at_ms.filter(|&t| t >= 0 && t <= at).map(|t| at - t);
             let pricing = route.as_ref().and_then(|r| price(r, tier, &sample));
-            let writes = sample
-                .write
-                .or_else(|| sample.short?.checked_add(sample.long?));
-            for (slot, n) in sum
-                .iter_mut()
-                .zip([sample.input, sample.read, writes, sample.output])
-            {
+            let writes = sample.write.or_else(|| sample.short?.checked_add(sample.long?));
+            for (slot, n) in sum.iter_mut().zip([sample.input, sample.read, writes, sample.output]) {
                 *slot = slot.and_then(|v| v.checked_add(n?));
             }
             self.samples.push(json!({
@@ -142,14 +114,10 @@ impl Diagnostics {
         }
     }
 
-    pub(super) fn finish(
-        mut self,
-        c: &rusqlite::Connection,
-        sid: &str,
-        run: &str,
-    ) -> rusqlite::Result<Value> {
+    pub(super) fn finish(mut self, c: &rusqlite::Connection, sid: &str, run: &str) -> rusqlite::Result<Value> {
         self.samples.sort_by_key(|s| s["at_ms"].as_i64());
-        let mut q=c.prepare("SELECT at_ms,
+        let mut q = c.prepare(
+            "SELECT at_ms,
             CASE type WHEN 'context.activated' THEN 'window'
                       WHEN 'context.handoff_advised' THEN 'advice'
                       WHEN 'context.handoff_rejected' THEN 'cooldown'
@@ -158,7 +126,8 @@ impl Diagnostics {
             ((type='context.activated' AND json_extract(payload_json,'$.reason')='skeletal_handoff') OR
               type IN ('context.handoff_advised','diagnostic.hint') OR
              (type='context.handoff_rejected' AND json_extract(payload_json,'$.reason')='cooldown'))
-          ORDER BY seq LIMIT ?3")?;
+          ORDER BY seq LIMIT ?3",
+        )?;
         let mut marks = q
             .query_map((sid, run, LIMIT as i64 + 1), |r| {
                 Ok(json!({
@@ -168,10 +137,8 @@ impl Diagnostics {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let marks_truncated = marks.len() > LIMIT;
         marks.truncate(LIMIT);
-        Ok(
-            json!({"version":1,"rows_with_ids":self.rows_with_ids,"balanced_rows":self.balanced_rows,
-            "truncated":self.truncated,"samples":self.samples,"marks":marks,"marks_truncated":marks_truncated}),
-        )
+        Ok(json!({"version":1,"rows_with_ids":self.rows_with_ids,"balanced_rows":self.balanced_rows,
+            "truncated":self.truncated,"samples":self.samples,"marks":marks,"marks_truncated":marks_truncated}))
     }
 }
 

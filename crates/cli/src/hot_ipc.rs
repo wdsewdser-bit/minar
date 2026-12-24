@@ -13,10 +13,7 @@ pub(crate) struct Listener {
 #[cfg(unix)]
 pub(crate) fn bind(endpoint: &str) -> io::Result<Listener> {
     use std::os::unix::fs::PermissionsExt;
-    let listener = Listener {
-        inner: tokio::net::UnixListener::bind(endpoint)?,
-        path: endpoint.into(),
-    };
+    let listener = Listener { inner: tokio::net::UnixListener::bind(endpoint)?, path: endpoint.into() };
     std::fs::set_permissions(endpoint, std::fs::Permissions::from_mode(0o600))?;
     Ok(listener)
 }
@@ -50,9 +47,7 @@ mod windows {
     };
     use tokio::{
         io::{AsyncRead, AsyncWrite, ReadBuf},
-        net::windows::named_pipe::{
-            ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
-        },
+        net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions},
     };
 
     use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
@@ -72,21 +67,13 @@ mod windows {
     }
 
     impl AsyncRead for Stream {
-        fn poll_read(
-            self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
+        fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
             pipe_io!(self.poll_read(cx, buf))
         }
     }
 
     impl AsyncWrite for Stream {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
+        fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
             pipe_io!(self.poll_write(cx, buf))
         }
 
@@ -113,23 +100,14 @@ mod windows {
     }
 
     fn server(endpoint: &str, first: bool) -> io::Result<NamedPipeServer> {
-        ServerOptions::new()
-            .first_pipe_instance(first)
-            .reject_remote_clients(true)
-            .create(endpoint)
+        ServerOptions::new().first_pipe_instance(first).reject_remote_clients(true).create(endpoint)
     }
 
     pub(crate) fn bind(endpoint: &str) -> io::Result<Listener> {
         if !endpoint.starts_with(r"\\.\pipe\") {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected a local named pipe",
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a local named pipe"));
         }
-        let mut listener = Listener {
-            endpoint: endpoint.to_owned(),
-            waiting: Default::default(),
-        };
+        let mut listener = Listener { endpoint: endpoint.to_owned(), waiting: Default::default() };
         for i in 0..WAITING {
             listener.listen(i == 0)?;
         }
@@ -164,10 +142,7 @@ mod windows {
 
     async fn connect_within(endpoint: &str, wait: Duration) -> io::Result<Stream> {
         if !endpoint.starts_with(r"\\.\pipe\") {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected a local named pipe",
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a local named pipe"));
         }
         let deadline = tokio::time::Instant::now() + wait;
         loop {
@@ -190,10 +165,7 @@ mod windows {
     #[tokio::test]
     async fn hot_ipc_connect_retries_busy_pipe_until_accept() {
         let dir = tempfile::tempdir().unwrap();
-        let endpoint = format!(
-            r"\\.\pipe\minar-hot-busy-{}",
-            dir.path().file_name().unwrap().to_string_lossy()
-        );
+        let endpoint = format!(r"\\.\pipe\minar-hot-busy-{}", dir.path().file_name().unwrap().to_string_lossy());
         let mut listener = bind(&endpoint).unwrap();
         let mut taken = vec![];
         let busy = loop {
@@ -220,18 +192,11 @@ mod windows {
     #[tokio::test]
     async fn hot_ipc_listener_takes_a_burst_without_turning_clients_away() {
         let dir = tempfile::tempdir().unwrap();
-        let endpoint = format!(
-            r"\\.\pipe\minar-hot-burst-{}",
-            dir.path().file_name().unwrap().to_string_lossy()
-        );
+        let endpoint = format!(r"\\.\pipe\minar-hot-burst-{}", dir.path().file_name().unwrap().to_string_lossy());
         let mut listener = bind(&endpoint).unwrap();
         // One command polls status, stdout and stderr over separate connections, and several run at once.
         let clients: Vec<_> = (0..6)
-            .map(|i| {
-                ClientOptions::new()
-                    .open(&endpoint)
-                    .unwrap_or_else(|e| panic!("client {i}: {e}"))
-            })
+            .map(|i| ClientOptions::new().open(&endpoint).unwrap_or_else(|e| panic!("client {i}: {e}")))
             .collect();
         for _ in &clients {
             tokio::time::timeout(Duration::from_secs(5), listener.accept())
@@ -245,10 +210,7 @@ mod windows {
     #[tokio::test]
     async fn hot_ipc_connect_outlasts_a_keeper_that_is_slow_to_accept() {
         let dir = tempfile::tempdir().unwrap();
-        let endpoint = format!(
-            r"\\.\pipe\minar-hot-slow-{}",
-            dir.path().file_name().unwrap().to_string_lossy()
-        );
+        let endpoint = format!(r"\\.\pipe\minar-hot-slow-{}", dir.path().file_name().unwrap().to_string_lossy());
         let mut listener = bind(&endpoint).unwrap();
         let mut taken = vec![];
         while let Ok(client) = ClientOptions::new().open(&endpoint) {

@@ -2,17 +2,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use harness_context::skeletal_tower::{build_skeletal_tower_with_live_pins, evaluate_handoff_at_limit, has_skeleton};
 use harness_context::{
     assemble_sandwich_with_prefix_and_patch, build_skeletal_tower, compress_messages_to_chapter_card,
-    effective_context_limit, fold_expired_images, normalize_newlines, AssembledContext, ChapterCard,
-    HandoffDecision, HandoffReason, HotFileEntry, LedgerNoteEntry, PinnedItem, SandwichInput,
-    SkeletalTower, SkeletalTowerInput, TowerBudget, DEFAULT_IMAGE_TTL_TURNS,
+    effective_context_limit, fold_expired_images, normalize_newlines, AssembledContext, ChapterCard, HandoffDecision,
+    HandoffReason, HotFileEntry, LedgerNoteEntry, PinnedItem, SandwichInput, SkeletalTower, SkeletalTowerInput,
+    TowerBudget, DEFAULT_IMAGE_TTL_TURNS,
 };
-use harness_context::skeletal_tower::{build_skeletal_tower_with_live_pins, evaluate_handoff_at_limit, has_skeleton};
 use harness_types::events::{Block, PinTargetKind, PrefetchedSlice};
 use harness_types::{
-    BlobRef, EpochId, HarnessFeatures, Message, MessageId, Provenance, RequestCapabilities, Role,
-    Tier,
+    BlobRef, EpochId, HarnessFeatures, Message, MessageId, Provenance, RequestCapabilities, Role, Tier,
 };
 use serde::{Deserialize, Serialize};
 
@@ -219,10 +218,7 @@ fn hash_sealed_layer3(features: &HarnessFeatures, sealed_layer3: Option<&str>) -
 
 fn is_job_notification_message(msg: &Message) -> bool {
     msg.role == Role::User
-        && msg
-            .native_items
-            .iter()
-            .any(|item| item.backend == "harness" && item.kind == "job_notification")
+        && msg.native_items.iter().any(|item| item.backend == "harness" && item.kind == "job_notification")
 }
 
 /// 骨架历史只留能渲染进塔的消息。工具原始输出没有骨架，永远不会被淘汰，却会让之后每回合的快照都再存一份。
@@ -237,10 +233,7 @@ fn is_active_turn_trigger(msg: &Message) -> bool {
         || is_job_notification_message(msg)
         || (msg.role == Role::User
             && matches!(msg.source, Provenance::CoreSynthetic)
-            && msg
-                .blocks
-                .iter()
-                .any(|b| matches!(b, Block::Text { .. } | Block::Image { .. })))
+            && msg.blocks.iter().any(|b| matches!(b, Block::Text { .. } | Block::Image { .. })))
 }
 
 /// 回合中途换窗保留的触发请求上的说明：请求已在前面窗口处理过，防止模型把它当新请求重做。
@@ -257,9 +250,9 @@ fn mark_resumed_turn_trigger(source: &[Message], retained: &mut [Message]) {
     if !kept.contains(source[t_idx].id.0.as_str()) {
         return;
     }
-    let dropped_steps = source[t_idx + 1..].iter().any(|m| {
-        matches!(m.role, Role::Assistant | Role::Tool) && !kept.contains(m.id.0.as_str())
-    });
+    let dropped_steps = source[t_idx + 1..]
+        .iter()
+        .any(|m| matches!(m.role, Role::Assistant | Role::Tool) && !kept.contains(m.id.0.as_str()));
     if !dropped_steps {
         return;
     }
@@ -299,10 +292,7 @@ fn finalize_handoff_retained(source: &[Message], mut keep: Vec<bool>) -> Vec<Mes
                 }
             }
         }
-        let unmatched: BTreeSet<String> = kept_uses
-            .symmetric_difference(&kept_results)
-            .cloned()
-            .collect();
+        let unmatched: BTreeSet<String> = kept_uses.symmetric_difference(&kept_results).cloned().collect();
         if unmatched.is_empty() {
             break;
         }
@@ -312,9 +302,7 @@ fn finalize_handoff_retained(source: &[Message], mut keep: Vec<bool>) -> Vec<Mes
                 continue;
             }
             if msg.blocks.iter().any(|b| match b {
-                Block::ToolUse { call_id, .. } | Block::ToolResult { call_id, .. } => {
-                    unmatched.contains(&call_id.0)
-                }
+                Block::ToolUse { call_id, .. } | Block::ToolResult { call_id, .. } => unmatched.contains(&call_id.0),
                 _ => false,
             }) {
                 keep[idx] = true;
@@ -368,9 +356,7 @@ fn finalize_handoff_retained(source: &[Message], mut keep: Vec<bool>) -> Vec<Mes
         let mut cloned = msg.clone();
         let before = cloned.blocks.len();
         cloned.blocks.retain(|b| match b {
-            Block::ToolUse { call_id, .. } | Block::ToolResult { call_id, .. } => {
-                matched_calls.contains(&call_id.0)
-            }
+            Block::ToolUse { call_id, .. } | Block::ToolResult { call_id, .. } => matched_calls.contains(&call_id.0),
             _ => true,
         });
         if cloned.blocks.len() != before {
@@ -392,9 +378,7 @@ fn finalize_handoff_retained(source: &[Message], mut keep: Vec<bool>) -> Vec<Mes
                     id: MessageId(format!("handoff-continuation-anchor-{anchor_seq}")),
                     seq: anchor_seq,
                     role: Role::User,
-                    blocks: vec![Block::Text {
-                        text: "[Continuation after context handoff]".to_string(),
-                    }],
+                    blocks: vec![Block::Text { text: "[Continuation after context handoff]".to_string() }],
                     extracted_notes: Vec::new(),
                     skeletal_summary: String::new(),
                     canonical_bytes_ref: None,
@@ -472,11 +456,7 @@ impl TowerEngine {
 
     /// 同步来自 `HarnessFeatures` 的用户自定义换窗阈值，确保路由刷新 `update_model_context` 后仍严格生效。
     /// Sync user-configured handoff thresholds from `HarnessFeatures` so `update_model_context` always respects them.
-    pub fn set_feature_handoff_thresholds(
-        &mut self,
-        soft_remind_percent: Option<u8>,
-        force_percent: Option<u8>,
-    ) {
+    pub fn set_feature_handoff_thresholds(&mut self, soft_remind_percent: Option<u8>, force_percent: Option<u8>) {
         self.feature_handoff_thresholds = (soft_remind_percent, force_percent);
         self.apply_stored_feature_thresholds();
     }
@@ -490,14 +470,10 @@ impl TowerEngine {
         let mut f = HarnessFeatures::default();
         f.handoff_soft_remind_percent = soft;
         f.handoff_force_percent = force;
-        self.config.limits.thresholds =
-            f.apply_handoff_thresholds(self.routed_base_thresholds.clone());
+        self.config.limits.thresholds = f.apply_handoff_thresholds(self.routed_base_thresholds.clone());
     }
 
-    fn effective_limits_for_features(
-        &self,
-        features: &HarnessFeatures,
-    ) -> harness_types::features::ContextLimits {
+    fn effective_limits_for_features(&self, features: &HarnessFeatures) -> harness_types::features::ContextLimits {
         let mut limits = self.config.limits.clone();
         limits.thresholds = self.routed_base_thresholds.clone();
         if features.has_custom_handoff_thresholds() {
@@ -582,27 +558,33 @@ impl TowerEngine {
 
     /// 计算当前模型有效上限与 15k 抽骨预算 / Compute effective context limit and 15k tower budget.
     pub fn tower_budget(&self) -> TowerBudget {
-        let effective_limit = effective_context_limit(
-            &self.config.limits,
-            self.config.model_window,
-            self.config.max_output_reserve,
-        );
+        let effective_limit =
+            effective_context_limit(&self.config.limits, self.config.model_window, self.config.max_output_reserve);
         TowerBudget::for_effective_limit(effective_limit)
     }
 
     /// Upgrade compatibility: old epochs reuse their actual persisted prefix, never reconstructed literals.
-    pub fn retain_legacy_prompt_from_canonical(&mut self,bytes:&[u8]) {
-        if self.state.legacy_prompt_prefix.is_some(){return;}
-        let Ok(value)=serde_json::from_slice::<serde_json::Value>(bytes) else{return;};
-        if value["epoch_no"].as_u64()!=Some(self.state.epoch_no){return;}
-        let Ok(layers)=serde_json::from_value::<Vec<String>>(value["system_layers"].clone()) else{return;};
+    pub fn retain_legacy_prompt_from_canonical(&mut self, bytes: &[u8]) {
+        if self.state.legacy_prompt_prefix.is_some() {
+            return;
+        }
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+            return;
+        };
+        if value["epoch_no"].as_u64() != Some(self.state.epoch_no) {
+            return;
+        }
+        let Ok(layers) = serde_json::from_value::<Vec<String>>(value["system_layers"].clone()) else {
+            return;
+        };
         // Only freeze upgraded prefixes containing the prior contract. Fresh epochs use current text.
         if layers.iter().any(|s| {
             s.contains("已排除死胡同")
                 || s.contains("decision|progress|constraint|reasoning")
                 || s.contains("写清为什么执行这一步、已排除的方案和预期结果")
-        }) || value["tools_schema"].to_string().contains("alternatives already ruled out") {
-            self.state.legacy_prompt_prefix=Some((self.state.epoch_no,layers,value["tools_schema"].clone()));
+        }) || value["tools_schema"].to_string().contains("alternatives already ruled out")
+        {
+            self.state.legacy_prompt_prefix = Some((self.state.epoch_no, layers, value["tools_schema"].clone()));
         } else if value["tools_schema"].is_object() && self.epoch_prefix.is_none() {
             self.epoch_prefix = Some(EpochPrefixCache {
                 epoch_no: self.state.epoch_no,
@@ -729,18 +711,12 @@ impl TowerEngine {
             extra_tools: mcp_tools.to_vec(),
         };
 
-        if self
-            .state
-            .legacy_prompt_prefix
-            .as_ref()
-            .is_some_and(|(epoch, _, _)| *epoch != self.state.epoch_no)
-        {
+        if self.state.legacy_prompt_prefix.as_ref().is_some_and(|(epoch, _, _)| *epoch != self.state.epoch_no) {
             self.state.legacy_prompt_prefix = None;
         }
 
         let features_hash = hash_features_for_prefix(features);
-        let sealed_layer3_hash =
-            hash_sealed_layer3(features, self.state.sealed_layer3_text.as_deref());
+        let sealed_layer3_hash = hash_sealed_layer3(features, self.state.sealed_layer3_text.as_deref());
 
         let (layers_override, schema_override, cache_hit) =
             if let Some((_, layers, schema)) = &self.state.legacy_prompt_prefix {
@@ -749,29 +725,18 @@ impl TowerEngine {
                 p.epoch_no == self.state.epoch_no
                     && p.prefix_version == self.prefix_version
                     && p.features_hash.as_ref().is_none_or(|h| *h == features_hash)
-                    && p.sealed_layer3_hash
-                        .as_ref()
-                        .is_none_or(|h| *h == sealed_layer3_hash)
+                    && p.sealed_layer3_hash.as_ref().is_none_or(|h| *h == sealed_layer3_hash)
             }) {
                 // Layers stay byte-stable within an epoch; the tool catalog must follow live
                 // MCP changes (reconnect adding a tool has to reach the model immediately).
                 // A delegated child keeps its dispatch catalog: the session surface would drop
                 // run_code and expose subagent/effort from the second step on.
-                (
-                    Some(cached.system_layers.clone()),
-                    self.delegation_tools_schema.clone(),
-                    true,
-                )
+                (Some(cached.system_layers.clone()), self.delegation_tools_schema.clone(), true)
             } else {
                 (None, self.delegation_tools_schema.clone(), false)
             };
 
-        let assembled = assemble_sandwich_with_prefix_and_patch(
-            &input,
-            layers_override,
-            schema_override,
-            patch_tools,
-        );
+        let assembled = assemble_sandwich_with_prefix_and_patch(&input, layers_override, schema_override, patch_tools);
 
         if self.state.legacy_prompt_prefix.is_none() {
             let needs_store = !cache_hit
@@ -805,14 +770,14 @@ impl TowerEngine {
     ) -> HandoffDecision {
         let limits = self.effective_limits_for_features(features);
         let limit = self.resolved_window.unwrap_or_else(|| {
-            effective_context_limit(
-                &limits,
-                self.config.model_window,
-                self.config.max_output_reserve,
-            )
+            effective_context_limit(&limits, self.config.model_window, self.config.max_output_reserve)
         });
         let mut decision = evaluate_handoff_at_limit(
-            &limits, capabilities, features, limit, current_usage_tokens,
+            &limits,
+            capabilities,
+            features,
+            limit,
+            current_usage_tokens,
             last_cache_write_elapsed_secs.unwrap_or(0),
         );
         // 字节限制独立于 token 比例；到达 80% 时在安全边界交接 / Byte cap is independent: hand off at 80% on a safe boundary.
@@ -831,16 +796,24 @@ impl TowerEngine {
         caps: &RequestCapabilities,
         idle_secs: Option<u64>,
     ) -> HandoffDecision {
-        if matches!(decision.action, harness_context::HandoffAction::ForceHandoff { reason: HandoffReason::ForceThreshold })
-            && decision.current_usage_tokens < decision.effective_limit
+        if matches!(
+            decision.action,
+            harness_context::HandoffAction::ForceHandoff { reason: HandoffReason::ForceThreshold }
+        ) && decision.current_usage_tokens < decision.effective_limit
             && self.local_data_bytes < 20 * 1024 * 1024
         {
             // The shared evaluator checks the token threshold before cache expiration. Re-evaluate
             // without the soft threshold so an expired cache at (say) 95% still triggers a switch.
             let mut limits = self.effective_limits_for_features(features);
             limits.thresholds.force = 1.0;
-            return evaluate_handoff_at_limit(&limits, caps, features, decision.effective_limit,
-                decision.current_usage_tokens, idle_secs.unwrap_or(0));
+            return evaluate_handoff_at_limit(
+                &limits,
+                caps,
+                features,
+                decision.effective_limit,
+                decision.current_usage_tokens,
+                idle_secs.unwrap_or(0),
+            );
         }
         decision
     }
@@ -895,12 +868,7 @@ impl TowerEngine {
         // Merge persisted structured recent skeletal history with incremental window messages.
         let mut combined_messages: Vec<Message> = Vec::new();
         let mut seen_ids: BTreeSet<String> = BTreeSet::new();
-        for msg in self
-            .state
-            .recent_skeletal_history
-            .iter()
-            .chain(window_messages.iter())
-        {
+        for msg in self.state.recent_skeletal_history.iter().chain(window_messages.iter()) {
             if seen_ids.insert(msg.id.0.clone()) {
                 combined_messages.push(msg.clone());
             }
@@ -940,10 +908,7 @@ impl TowerEngine {
                 keep[t_idx] = true;
             }
             let search_from = trigger_idx.unwrap_or(0);
-            if let Some(rel_tool) = folded_window[search_from..]
-                .iter()
-                .rposition(|m| m.role == Role::Tool)
-            {
+            if let Some(rel_tool) = folded_window[search_from..].iter().rposition(|m| m.role == Role::Tool) {
                 let last_tool = search_from + rel_tool;
                 // Keep trailing messages after the latest tool result (e.g. harness notes / steers).
                 for flag in &mut keep[last_tool..] {
@@ -955,10 +920,7 @@ impl TowerEngine {
                     k -= 1;
                     keep[k] = true;
                 }
-            } else if let Some(rel_user) = folded_window[search_from..]
-                .iter()
-                .rposition(|m| m.role == Role::User)
-            {
+            } else if let Some(rel_user) = folded_window[search_from..].iter().rposition(|m| m.role == Role::User) {
                 // Keep any trailing harness-note continuation after the active trigger.
                 let last_user = search_from + rel_user;
                 if Some(last_user) != trigger_idx {
@@ -977,10 +939,7 @@ impl TowerEngine {
                     keep[idx] = true;
                 }
             }
-            if let Some(last_tool) = folded_combined
-                .iter()
-                .rposition(|m| m.role == Role::Tool)
-            {
+            if let Some(last_tool) = folded_combined.iter().rposition(|m| m.role == Role::Tool) {
                 keep[last_tool] = true;
                 let mut k = last_tool;
                 while k > 0 && folded_combined[k - 1].role == Role::Tool {
@@ -997,19 +956,21 @@ impl TowerEngine {
         } else {
             Vec::new()
         };
-        let live_pins = retained_messages.iter().filter(|msg| {
-            live_briefs && msg.is_pinned && msg.is_real_user_input()
-                && msg.extracted_notes.is_empty()
-                && msg.blocks.iter().all(|block| matches!(block, Block::Text { .. }))
-        }).map(|msg| msg.id.clone()).collect();
+        let live_pins = retained_messages
+            .iter()
+            .filter(|msg| {
+                live_briefs
+                    && msg.is_pinned
+                    && msg.is_real_user_input()
+                    && msg.extracted_notes.is_empty()
+                    && msg.blocks.iter().all(|block| matches!(block, Block::Text { .. }))
+            })
+            .map(|msg| msg.id.clone())
+            .collect();
 
         let budget = self.tower_budget();
         const MAX_COMPACTION_PASSES: usize = 5;
-        let card_id = format!(
-            "chap-ep{}-{}",
-            previous_epoch_no,
-            self.state.chapter_cards.len() + 1
-        );
+        let card_id = format!("chap-ep{}-{}", previous_epoch_no, self.state.chapter_cards.len() + 1);
         let mut evicted_seqs: BTreeSet<u64> = BTreeSet::new();
         let mut new_chapter_card = None;
         let mut card_slot: Option<usize> = None;
@@ -1027,17 +988,10 @@ impl TowerEngine {
             if evicted_seqs.len() == before_len {
                 break;
             }
-            tier3_retained = combined_messages
-                .iter()
-                .filter(|m| m.is_pinned || !evicted_seqs.contains(&m.seq))
-                .cloned()
-                .collect();
+            tier3_retained =
+                combined_messages.iter().filter(|m| m.is_pinned || !evicted_seqs.contains(&m.seq)).cloned().collect();
             let evicted_vec: Vec<u64> = evicted_seqs.iter().copied().collect();
-            if let Some(card) = compress_messages_to_chapter_card(
-                card_id.clone(),
-                &combined_messages,
-                &evicted_vec,
-            ) {
+            if let Some(card) = compress_messages_to_chapter_card(card_id.clone(), &combined_messages, &evicted_vec) {
                 if let Some(idx) = card_slot {
                     if let Some(slot) = self.state.chapter_cards.get_mut(idx) {
                         *slot = card.clone();
@@ -1067,13 +1021,10 @@ impl TowerEngine {
         let new_epoch_id = EpochId(format!("epoch-{}", new_epoch_no));
         self.state.epoch_no = new_epoch_no;
         self.state.epoch_id = new_epoch_id.clone();
-        self.state.handoff_advice_level=0;
-        self.state.handoff_advice_prompt=None;
-        self.state.sealed_layer3_text = if final_tower.rendered_text.is_empty() {
-            None
-        } else {
-            Some(final_tower.rendered_text.clone())
-        };
+        self.state.handoff_advice_level = 0;
+        self.state.handoff_advice_prompt = None;
+        self.state.sealed_layer3_text =
+            if final_tower.rendered_text.is_empty() { None } else { Some(final_tower.rendered_text.clone()) };
         self.invalidate_epoch_prefix();
 
         let tokens_freed = before_tokens.saturating_sub(final_tower.total_tokens);
@@ -1105,10 +1056,7 @@ impl TowerEngine {
         match target_kind {
             PinTargetKind::Message => {
                 // 同步更新当前窗口与已转入抽骨底座的历史消息，防止二次换窗时旧状态重钉或新 Pin 漏网。
-                for msg in window_messages
-                    .iter_mut()
-                    .chain(self.state.recent_skeletal_history.iter_mut())
-                {
+                for msg in window_messages.iter_mut().chain(self.state.recent_skeletal_history.iter_mut()) {
                     if msg.id.0 == target_id && msg.is_pinned != pinned {
                         msg.is_pinned = pinned;
                         msg.canonical_bytes_ref = None;
@@ -1127,9 +1075,7 @@ impl TowerEngine {
                     }
                 } else {
                     let before = self.state.pinned_items.len();
-                    self.state
-                        .pinned_items
-                        .retain(|p| !(p.kind == "message" && p.id == target_id));
+                    self.state.pinned_items.retain(|p| !(p.kind == "message" && p.id == target_id));
                     if self.state.pinned_items.len() != before {
                         changed = true;
                     }
@@ -1144,9 +1090,7 @@ impl TowerEngine {
                 }
                 if !pinned {
                     let before = self.state.pinned_items.len();
-                    self.state
-                        .pinned_items
-                        .retain(|p| !(p.kind == "note" && p.id == target_id));
+                    self.state.pinned_items.retain(|p| !(p.kind == "note" && p.id == target_id));
                     if self.state.pinned_items.len() != before {
                         changed = true;
                     }
@@ -1178,9 +1122,9 @@ impl TowerEngine {
                     }
                 } else {
                     let before = self.state.pinned_items.len();
-                    self.state.pinned_items.retain(|p| {
-                        !(p.kind == "file_slice" && hot_file_path_key(&p.id) == target_key)
-                    });
+                    self.state
+                        .pinned_items
+                        .retain(|p| !(p.kind == "file_slice" && hot_file_path_key(&p.id) == target_key));
                     if self.state.pinned_items.len() != before {
                         changed = true;
                     }
@@ -1213,15 +1157,9 @@ impl TowerEngine {
     /// 其返回值即为持久化与事件重放采用的权威载荷。
     /// Live merge helper preserving the existing Pin; its return value is the single source of truth
     /// that both the Store row and the event payload carry.
-    pub fn merge_hot_file_entry(
-        hot_files: &mut Vec<HotFileEntry>,
-        mut file: HotFileEntry,
-    ) -> HotFileEntry {
+    pub fn merge_hot_file_entry(hot_files: &mut Vec<HotFileEntry>, mut file: HotFileEntry) -> HotFileEntry {
         let target_key = hot_file_path_key(&file.path_display);
-        if let Some(existing) = hot_files
-            .iter_mut()
-            .find(|f| hot_file_path_key(&f.path_display) == target_key)
-        {
+        if let Some(existing) = hot_files.iter_mut().find(|f| hot_file_path_key(&f.path_display) == target_key) {
             file.is_pinned = file.is_pinned || existing.is_pinned;
             *existing = file.clone();
             file
@@ -1235,10 +1173,7 @@ impl TowerEngine {
     /// Replay-only: adopt the event payload verbatim; the live actor already performed the merge.
     pub fn apply_hot_file_event(hot_files: &mut Vec<HotFileEntry>, file: HotFileEntry) {
         let target_key = hot_file_path_key(&file.path_display);
-        if let Some(existing) = hot_files
-            .iter_mut()
-            .find(|f| hot_file_path_key(&f.path_display) == target_key)
-        {
+        if let Some(existing) = hot_files.iter_mut().find(|f| hot_file_path_key(&f.path_display) == target_key) {
             *existing = file;
         } else {
             hot_files.push(file);
@@ -1253,11 +1188,7 @@ impl TowerEngine {
 
     /// 重新构建并锁定当前 epoch 的 Layer 3 抽骨文本（在 Pin 变更或回退后调用）。
     /// Rebuild and lock Layer 3 skeletal tower text for the current state.
-    pub fn rebuild_sealed_layer3(
-        &mut self,
-        features: &HarnessFeatures,
-        window_messages: &[Message],
-    ) -> SkeletalTower {
+    pub fn rebuild_sealed_layer3(&mut self, features: &HarnessFeatures, window_messages: &[Message]) -> SkeletalTower {
         if !features.enable_skeletal_handoff {
             self.state.sealed_layer3_text = None;
             self.invalidate_epoch_prefix();
@@ -1266,12 +1197,7 @@ impl TowerEngine {
         let budget = self.tower_budget();
         let mut combined: Vec<Message> = Vec::new();
         let mut seen_ids: BTreeSet<String> = BTreeSet::new();
-        for msg in self
-            .state
-            .recent_skeletal_history
-            .iter()
-            .chain(window_messages.iter())
-        {
+        for msg in self.state.recent_skeletal_history.iter().chain(window_messages.iter()) {
             if seen_ids.insert(msg.id.0.clone()) {
                 combined.push(msg.clone());
             }
@@ -1280,11 +1206,8 @@ impl TowerEngine {
         let image_ttl_turns = features.effective_image_ttl_turns(self.config.image_ttl_turns);
         let tower_input = self.build_tower_input(budget, &combined, image_ttl_turns);
         let tower = build_skeletal_tower(&tower_input, features);
-        self.state.sealed_layer3_text = if tower.rendered_text.is_empty() {
-            None
-        } else {
-            Some(tower.rendered_text.clone())
-        };
+        self.state.sealed_layer3_text =
+            if tower.rendered_text.is_empty() { None } else { Some(tower.rendered_text.clone()) };
         self.invalidate_epoch_prefix();
         tower
     }
@@ -1310,18 +1233,29 @@ impl TowerEngine {
             budget,
             core_ledger_summary: self.state.core_ledger_summary.clone(),
             pinned_items: self.state.pinned_items.clone(),
-            notes: self.state.notes.iter().cloned().map(|mut note| {
-                // Only open tasks: the handoff message carries theirs, not a finished task's.
-                let open = self.state.notes.iter().rev().find(|n| n.task_key == note.task_key)
-                    .is_some_and(|n| matches!(n.status.as_deref(), Some("active" | "blocked")));
-                if self.omit_standing_notes && open && note.id.starts_with("bridge-ledger-") {
-                    if let Ok(serde_json::Value::Object(mut entry)) = serde_json::from_str(&note.content) {
-                        entry.remove("standing");
-                        note.content = serde_json::Value::Object(entry).to_string();
+            notes: self
+                .state
+                .notes
+                .iter()
+                .cloned()
+                .map(|mut note| {
+                    // Only open tasks: the handoff message carries theirs, not a finished task's.
+                    let open = self
+                        .state
+                        .notes
+                        .iter()
+                        .rev()
+                        .find(|n| n.task_key == note.task_key)
+                        .is_some_and(|n| matches!(n.status.as_deref(), Some("active" | "blocked")));
+                    if self.omit_standing_notes && open && note.id.starts_with("bridge-ledger-") {
+                        if let Ok(serde_json::Value::Object(mut entry)) = serde_json::from_str(&note.content) {
+                            entry.remove("standing");
+                            note.content = serde_json::Value::Object(entry).to_string();
+                        }
                     }
-                }
-                note
-            }).collect(),
+                    note
+                })
+                .collect(),
             hot_files: self.state.hot_files.clone(),
             chapter_cards: self.state.chapter_cards.clone(),
             messages: window_messages.to_vec(),
@@ -1330,12 +1264,7 @@ impl TowerEngine {
     }
 
     fn promote_pinned_message(&mut self, msg: &Message) {
-        if self
-            .state
-            .pinned_items
-            .iter()
-            .any(|p| p.kind == "message" && p.id == msg.id.0)
-        {
+        if self.state.pinned_items.iter().any(|p| p.kind == "message" && p.id == msg.id.0) {
             return;
         }
         let mut text_parts = Vec::new();
@@ -1360,11 +1289,7 @@ impl TowerEngine {
                 _ => {}
             }
         }
-        let content = if text_parts.is_empty() {
-            msg.skeletal_summary.clone()
-        } else {
-            text_parts.join(" ")
-        };
+        let content = if text_parts.is_empty() { msg.skeletal_summary.clone() } else { text_parts.join(" ") };
         let role_tag = match msg.role {
             Role::User => "user",
             Role::Assistant => "assistant",

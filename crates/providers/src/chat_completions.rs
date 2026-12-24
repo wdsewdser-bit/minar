@@ -11,25 +11,24 @@ use std::fmt;
 use std::sync::Arc;
 
 use harness_types::{
-    Block, CallId, Message, ModelEvent, PreparedRequest, ProviderError, QuotaBucketId,
-    RequestCapabilities, Role, ThinkingLevel, ThinkingTextAvailability, TokenUsage, WireRequest,
+    Block, CallId, Message, ModelEvent, PreparedRequest, ProviderError, QuotaBucketId, RequestCapabilities, Role,
+    ThinkingLevel, ThinkingTextAvailability, TokenUsage, WireRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::capabilities::{
-    resolve_openai_reasoning_effort, CapabilityTable, ChannelTtlConfig, DeepSeekThinkingMode,
-    OpenAiReasoningMode, ProviderThinkingMode, DEFAULT_NATIVE_CACHE_TTL_SECS,
+    resolve_openai_reasoning_effort, CapabilityTable, ChannelTtlConfig, DeepSeekThinkingMode, OpenAiReasoningMode,
+    ProviderThinkingMode, DEFAULT_NATIVE_CACHE_TTL_SECS,
 };
 use crate::stream::{
-    post_sse_with_retry, sse_bytes_to_model_stream_with_idle_timeout, HttpRequestSpec,
-    HttpTimeoutConfig, HttpTransport, ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
+    post_sse_with_retry, sse_bytes_to_model_stream_with_idle_timeout, HttpRequestSpec, HttpTimeoutConfig,
+    HttpTransport, ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
 };
 use crate::{
-    build_request_key, compute_wire_hash, extract_tool_definitions,
-    resolve_image_base64, resolve_quota_bucket, resolve_v1_endpoint, BoxFuture, ImageResolver,
-    ModelStream, PreparedBucketStore, RequestProvider,
+    build_request_key, compute_wire_hash, extract_tool_definitions, resolve_image_base64, resolve_quota_bucket,
+    resolve_v1_endpoint, BoxFuture, ImageResolver, ModelStream, PreparedBucketStore, RequestProvider,
 };
 
 /// Chat Completions 适配器方言 / Dialect for OpenAI-compatible Chat Completions adapters.
@@ -171,8 +170,8 @@ impl RequestProvider for ChatCompletionsProvider {
     fn capabilities(&self) -> RequestCapabilities {
         let mut caps = RequestCapabilities::native_api(self.config.cache_ttl_secs);
         caps.can_strip_thinking_in_window = self.config.strip_historical_thinking;
-        caps.can_strip_thinking_mid_tool_loop = self.config.strip_historical_thinking
-            && self.config.dialect != ChatCompletionsDialect::DeepSeek;
+        caps.can_strip_thinking_mid_tool_loop =
+            self.config.strip_historical_thinking && self.config.dialect != ChatCompletionsDialect::DeepSeek;
         caps.supports_explicit_cache_breakpoints = false;
         caps.reports_cache_write = false;
         caps.lossless_thinking_switch = false;
@@ -191,9 +190,8 @@ impl RequestProvider for ChatCompletionsProvider {
         request: PreparedRequest,
         table: &CapabilityTable,
     ) -> Result<WireRequest, ProviderError> {
-        let payload = build_chat_completions_payload_with_options(
-            &request, &self.config, table, self.image_resolver.as_deref(),
-        )?;
+        let payload =
+            build_chat_completions_payload_with_options(&request, &self.config, table, self.image_resolver.as_deref())?;
         let request_key = build_request_key(&request);
         let wire_hash = compute_wire_hash(&payload)?;
         let bucket = resolve_quota_bucket(
@@ -212,38 +210,25 @@ impl RequestProvider for ChatCompletionsProvider {
         })
     }
 
-    fn start(
-        &self,
-        request: WireRequest,
-        cancel: CancellationToken,
-    ) -> BoxFuture<Result<ModelStream, ProviderError>> {
+    fn start(&self, request: WireRequest, cancel: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
         let transport = Arc::clone(&self.transport);
         let retry_policy = self.config.retry_policy.clone();
         let http_timeouts = self.config.http_timeouts;
         let idle_timeout = http_timeouts.stream_idle_timeout;
         let url = resolve_v1_endpoint(&self.config.base_url, "chat/completions");
-        let api_key = self
-            .config
-            .api_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        let api_key = self.config.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
         let dialect_label = match self.config.dialect {
             ChatCompletionsDialect::OpenAi => "OpenAI",
             ChatCompletionsDialect::DeepSeek => "DeepSeek",
         };
-        let bucket = self
-            .buckets
-            .lookup(&request.request_key, &request.wire_hash)
-            .unwrap_or_else(|| {
-                resolve_quota_bucket(
-                    &request.provider_id,
-                    &request.model_id,
-                    None,
-                    Some(&self.config.default_quota_bucket_id),
-                )
-            });
+        let bucket = self.buckets.lookup(&request.request_key, &request.wire_hash).unwrap_or_else(|| {
+            resolve_quota_bucket(
+                &request.provider_id,
+                &request.model_id,
+                None,
+                Some(&self.config.default_quota_bucket_id),
+            )
+        });
         let body = request.payload;
 
         Box::pin(async move {
@@ -266,9 +251,7 @@ impl RequestProvider for ChatCompletionsProvider {
                     idle_timeout,
                     retry_policy,
                     crate::stream::MAX_HEADER_TIMEOUT_RETRY_TOTAL,
-                    crate::keeper_http::NativeDecoderSpec::ChatCompletions {
-                        quota_bucket_id: bucket.0,
-                    },
+                    crate::keeper_http::NativeDecoderSpec::ChatCompletions { quota_bucket_id: bucket.0 },
                     crate::stream::current_retry_observer(),
                     cancel,
                 )
@@ -276,12 +259,7 @@ impl RequestProvider for ChatCompletionsProvider {
             }
             let decoder = spec.protected(ChatCompletionsStreamDecoder::new(bucket));
             let resp = post_sse_with_retry(&transport, spec, &retry_policy, cancel.clone()).await?;
-            Ok(sse_bytes_to_model_stream_with_idle_timeout(
-                resp.stream,
-                decoder,
-                cancel,
-                idle_timeout,
-            ))
+            Ok(sse_bytes_to_model_stream_with_idle_timeout(resp.stream, decoder, cancel, idle_timeout))
         })
     }
 }
@@ -349,10 +327,7 @@ pub fn build_chat_completions_payload_with_options(
         hasher.update(b":");
         hasher.update(req.model_id.as_bytes());
         let digest = hasher.finalize();
-        payload.insert(
-            "prompt_cache_key".to_owned(),
-            Value::String(format!("minar-{}", &digest.to_hex()[..32])),
-        );
+        payload.insert("prompt_cache_key".to_owned(), Value::String(format!("minar-{}", &digest.to_hex()[..32])));
     }
 
     let messages = convert_chat_messages(
@@ -376,25 +351,34 @@ fn apply_chat_thinking_config(
     config: &ChatCompletionsConfig,
     table: &CapabilityTable,
 ) -> Result<(), ProviderError> {
-    if table.get(req.provider_id.as_str(), &req.model_id)
-        .is_some_and(|entry| entry.effort_variants.values().any(|wire| wire == &req.model_id)) {
+    if table
+        .get(req.provider_id.as_str(), &req.model_id)
+        .is_some_and(|entry| entry.effort_variants.values().any(|wire| wire == &req.model_id))
+    {
         return Ok(());
     }
     match config.dialect {
         ChatCompletionsDialect::OpenAi => {
             let mut level = req.thinking;
-            let mode = match table.resolve(req.provider_id.as_str(), "openai", &req.model_id)
-            {
+            let mode = match table.resolve(req.provider_id.as_str(), "openai", &req.model_id) {
                 Some(entry) => match entry.thinking_mode {
                     ProviderThinkingMode::OpenAi(m) => {
                         let mode = entry.openai_reasoning_mode(m);
                         level = entry.openai_reasoning_level(mode, level);
                         mode
-                    },
+                    }
                     // Generic OpenAI-compatible gateways historically pass effort through.
-                    ProviderThinkingMode::Fixed => OpenAiReasoningMode::Efforts { allow_none: true, allow_xhigh: true, allow_max: crate::capabilities::is_gpt_model(&req.model_id) },
+                    ProviderThinkingMode::Fixed => OpenAiReasoningMode::Efforts {
+                        allow_none: true,
+                        allow_xhigh: true,
+                        allow_max: crate::capabilities::is_gpt_model(&req.model_id),
+                    },
                     ProviderThinkingMode::DeepSeek(_) if entry.provider_id.as_str() != "deepseek" => {
-                        OpenAiReasoningMode::Efforts { allow_none: true, allow_xhigh: true, allow_max: crate::capabilities::is_gpt_model(&req.model_id) }
+                        OpenAiReasoningMode::Efforts {
+                            allow_none: true,
+                            allow_xhigh: true,
+                            allow_max: crate::capabilities::is_gpt_model(&req.model_id),
+                        }
                     }
                     _ => {
                         return Err(ProviderError::CapabilityUnsupported {
@@ -413,8 +397,7 @@ fn apply_chat_thinking_config(
             }
         }
         ChatCompletionsDialect::DeepSeek => {
-            let ds_mode = match table.resolve(req.provider_id.as_str(), "deepseek", &req.model_id)
-            {
+            let ds_mode = match table.resolve(req.provider_id.as_str(), "deepseek", &req.model_id) {
                 Some(entry) => match entry.thinking_mode {
                     ProviderThinkingMode::DeepSeek(m) => m,
                     _ => {
@@ -464,11 +447,7 @@ fn convert_chat_messages(
 ) -> Result<Vec<Value>, ProviderError> {
     let mut out = Vec::new();
 
-    let non_empty_sys: Vec<&str> = system_layers
-        .iter()
-        .map(String::as_str)
-        .filter(|s| !s.is_empty())
-        .collect();
+    let non_empty_sys: Vec<&str> = system_layers.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
     if !non_empty_sys.is_empty() {
         out.push(json!({
             "role": "system",
@@ -480,9 +459,9 @@ fn convert_chat_messages(
     let deepseek_thinking = dialect == ChatCompletionsDialect::DeepSeek && thinking_enabled;
     let turn_start = Message::active_user_turn_start(messages);
     for (index, msg) in messages.iter().enumerate() {
-        let replay_reasoning = deepseek_thinking && (!strip_historical_thinking ||
-            (index >= turn_start &&
-             msg.blocks.iter().any(|b| matches!(b, Block::ToolUse { .. }))));
+        let replay_reasoning = deepseek_thinking
+            && (!strip_historical_thinking
+                || (index >= turn_start && msg.blocks.iter().any(|b| matches!(b, Block::ToolUse { .. }))));
         match msg.role {
             Role::System => {
                 let text: Vec<&str> = msg
@@ -555,10 +534,8 @@ fn convert_chat_messages(
                 if !parts.is_empty() {
                     let all_text = parts.iter().all(|p| p.get("type").and_then(Value::as_str) == Some("text"));
                     if all_text {
-                        let merged: Vec<&str> = parts
-                            .iter()
-                            .filter_map(|p| p.get("text").and_then(Value::as_str))
-                            .collect();
+                        let merged: Vec<&str> =
+                            parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect();
                         out.push(json!({
                             "role": "user",
                             "content": merged.join("\n"),
@@ -592,10 +569,8 @@ fn convert_chat_messages(
                         Block::Text { text } => text_parts.push(text.as_str()),
                         Block::Reasoning { text, .. } if replay_reasoning => reasoning_parts.push(text.as_str()),
                         Block::ToolUse { call_id, name, input, .. } => {
-                            let arguments = serde_json::to_string(input).map_err(|err| {
-                                ProviderError::Protocol {
-                                    message: format!("failed to serialize chat tool arguments: {err}"),
-                                }
+                            let arguments = serde_json::to_string(input).map_err(|err| ProviderError::Protocol {
+                                message: format!("failed to serialize chat tool arguments: {err}"),
                             })?;
                             tool_calls.push(json!({
                                 "id": call_id.as_str(),
@@ -672,23 +647,15 @@ impl ChatCompletionsStreamDecoder {
     }
 
     fn parse_usage(&self, usage: &Value) -> TokenUsage {
-        let prompt_tokens = usage
-            .get("prompt_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+        let prompt_tokens = usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
         let cache_read_tokens = usage
             .pointer("/prompt_tokens_details/cached_tokens")
             .and_then(Value::as_u64)
             .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
             .unwrap_or(0);
         let uncached_input = prompt_tokens.saturating_sub(cache_read_tokens);
-        let output_tokens = usage
-            .get("completion_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let reasoning_tokens = usage
-            .pointer("/completion_tokens_details/reasoning_tokens")
-            .and_then(Value::as_u64);
+        let output_tokens = usage.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0);
+        let reasoning_tokens = usage.pointer("/completion_tokens_details/reasoning_tokens").and_then(Value::as_u64);
         TokenUsage {
             input_tokens: uncached_input,
             output_tokens,
@@ -709,11 +676,7 @@ impl ChatCompletionsStreamDecoder {
         let calls = std::mem::take(&mut self.tool_calls);
         for (_, tc) in calls {
             let input = harness_types::decode_tool_arguments(&tc.arguments);
-            out.push(ModelEvent::ToolCall {
-                call_id: CallId::new(tc.id),
-                name: tc.name,
-                input,
-            });
+            out.push(ModelEvent::ToolCall { call_id: CallId::new(tc.id), name: tc.name, input });
         }
         Ok(())
     }
@@ -750,7 +713,13 @@ impl SseEventDecoder for ChatCompletionsStreamDecoder {
                 if !self.emitted_finished {
                     self.emitted_finished = true;
                     out.push(ModelEvent::Finished {
-                        finish_reason: if self.refusal.values().any(|r| !r.is_empty()) && matches!(self.finish_reason.as_deref(), Some("stop") | None) { "refusal".to_owned() } else { map_chat_finish_reason(self.finish_reason.as_deref()) },
+                        finish_reason: if self.refusal.values().any(|r| !r.is_empty())
+                            && matches!(self.finish_reason.as_deref(), Some("stop") | None)
+                        {
+                            "refusal".to_owned()
+                        } else {
+                            map_chat_finish_reason(self.finish_reason.as_deref())
+                        },
                         native_finish_reason: self.finish_reason.clone(),
                     });
                 }
@@ -758,20 +727,14 @@ impl SseEventDecoder for ChatCompletionsStreamDecoder {
             return Ok(out);
         }
 
-        let val: Value = serde_json::from_str(trimmed).map_err(|err| ProviderError::Protocol {
-            message: format!("invalid Chat Completions SSE JSON: {err}"),
-        })?;
+        let val: Value = serde_json::from_str(trimmed)
+            .map_err(|err| ProviderError::Protocol { message: format!("invalid Chat Completions SSE JSON: {err}") })?;
         self.saw_any_event = true;
 
         if let Some(err_obj) = val.get("error") {
             if !err_obj.is_null() {
-                let msg = err_obj
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Chat Completions stream error");
-                return Err(ProviderError::Protocol {
-                    message: msg.to_owned(),
-                });
+                let msg = err_obj.get("message").and_then(Value::as_str).unwrap_or("Chat Completions stream error");
+                return Err(ProviderError::Protocol { message: msg.to_owned() });
             }
         }
 
@@ -797,23 +760,13 @@ impl SseEventDecoder for ChatCompletionsStreamDecoder {
                     }
                 }
                 if let Some(delta) = choice.get("delta") {
-                    if let Some(reasoning) = delta
-                        .get("reasoning_content")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
+                    if let Some(reasoning) =
+                        delta.get("reasoning_content").and_then(Value::as_str).filter(|s| !s.is_empty())
                     {
-                        out.push(ModelEvent::ReasoningDelta {
-                            text: reasoning.to_owned(),
-                        });
+                        out.push(ModelEvent::ReasoningDelta { text: reasoning.to_owned() });
                     }
-                    if let Some(text) = delta
-                        .get("content")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        out.push(ModelEvent::TextDelta {
-                            text: text.to_owned(),
-                        });
+                    if let Some(text) = delta.get("content").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        out.push(ModelEvent::TextDelta { text: text.to_owned() });
                     }
                     if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
                         for tc in tcs {
@@ -879,9 +832,6 @@ mod deepseek_thinking_tests {
             tools_schema: json!([]),
             max_output_tokens: 4096,
         };
-        assert!(matches!(
-            provider.prepare(req),
-            Err(ProviderError::CapabilityUnsupported { .. })
-        ));
+        assert!(matches!(provider.prepare(req), Err(ProviderError::CapabilityUnsupported { .. })));
     }
 }

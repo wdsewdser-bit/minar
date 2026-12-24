@@ -198,17 +198,10 @@ impl ActorHandoff {
 }
 
 pub(super) enum HotCommand {
-    Snapshot(
-        u64,
-        oneshot::Sender<Result<Option<ActorHandoff>, RuntimeError>>,
-    ),
+    Snapshot(u64, oneshot::Sender<Result<Option<ActorHandoff>, RuntimeError>>),
     ArmNative(u64, oneshot::Sender<Result<Option<RunId>, RuntimeError>>),
     NativeParked(u64, oneshot::Sender<Result<Option<RunId>, RuntimeError>>),
-    Release(
-        u64,
-        Option<String>,
-        oneshot::Sender<Result<(), RuntimeError>>,
-    ),
+    Release(u64, Option<String>, oneshot::Sender<Result<(), RuntimeError>>),
     Detach(u64, oneshot::Sender<Result<(), RuntimeError>>),
     FinishForHotContinue(u64, oneshot::Sender<Result<(), RuntimeError>>),
     Attach(
@@ -253,10 +246,7 @@ impl SessionActorHandle {
         build: impl FnOnce(oneshot::Sender<Result<T, RuntimeError>>) -> HotCommand,
     ) -> Result<T, RuntimeError> {
         let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(ActorCommand::Hot(Box::new(build(tx))))
-            .await
-            .map_err(|_| RuntimeError::ActorClosed)?;
+        self.tx.send(ActorCommand::Hot(Box::new(build(tx)))).await.map_err(|_| RuntimeError::ActorClosed)?;
         rx.await.map_err(|_| RuntimeError::ActorClosed)?
     }
 
@@ -265,8 +255,7 @@ impl SessionActorHandle {
     }
 
     pub async fn hot_arm_native(&self, deploy_id: u64) -> Result<Option<RunId>, RuntimeError> {
-        self.hot_cmd(|tx| HotCommand::ArmNative(deploy_id, tx))
-            .await
+        self.hot_cmd(|tx| HotCommand::ArmNative(deploy_id, tx)).await
     }
 
     pub async fn hot_native_parked(&self, deploy_id: u64) -> Result<bool, RuntimeError> {
@@ -277,13 +266,8 @@ impl SessionActorHandle {
         self.hot_cmd(|tx| HotCommand::NativeParked(deploy_id, tx)).await
     }
 
-    pub async fn hot_release_with_verdict(
-        &self,
-        deploy_id: u64,
-        verdict: Option<String>,
-    ) -> Result<(), RuntimeError> {
-        self.hot_cmd(|tx| HotCommand::Release(deploy_id, verdict, tx))
-            .await
+    pub async fn hot_release_with_verdict(&self, deploy_id: u64, verdict: Option<String>) -> Result<(), RuntimeError> {
+        self.hot_cmd(|tx| HotCommand::Release(deploy_id, verdict, tx)).await
     }
 
     pub async fn hot_release(&self, deploy_id: u64) -> Result<(), RuntimeError> {
@@ -305,10 +289,7 @@ impl SessionActorHandle {
         cancel: CancellationToken,
         control: Arc<crate::TurnInputControl>,
     ) -> Result<TurnReply, RuntimeError> {
-        self.hot_cmd(|tx| {
-            HotCommand::Attach(state, AttachPoint::Claude(stream), cancel, control, tx)
-        })
-        .await
+        self.hot_cmd(|tx| HotCommand::Attach(state, AttachPoint::Claude(stream), cancel, control, tx)).await
     }
 }
 
@@ -322,36 +303,25 @@ impl SessionActorHandle {
         cancel: CancellationToken,
         control: Arc<crate::TurnInputControl>,
     ) -> Result<TurnReply, RuntimeError> {
-        self.hot_cmd(|tx| {
-            HotCommand::Attach(state, AttachPoint::Native(deploy_id), cancel, control, tx)
-        })
-        .await
+        self.hot_cmd(|tx| HotCommand::Attach(state, AttachPoint::Native(deploy_id), cancel, control, tx)).await
     }
 }
 
 impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
     fn fenced_snapshot(&mut self, id: u64) -> Result<Option<ActorHandoff>, RuntimeError> {
-        if self.preparing.is_some() || !self.pending_turns.is_empty() || self.cache_probe.is_some()
-        {
+        if self.preparing.is_some() || !self.pending_turns.is_empty() || self.cache_probe.is_some() {
             return Err(RuntimeError::SessionBusy);
         }
         let Some(turn) = self.active_turn.as_mut() else {
             return Ok(None);
         };
-        let (step, backend) = if turn.native_arm == Some(id)
-            && matches!(turn.phase, InFlightPhase::BeforeNextStep(_))
-        {
+        let (step, backend) = if turn.native_arm == Some(id) && matches!(turn.phase, InFlightPhase::BeforeNextStep(_)) {
             if turn.fence.0.lock().expect("step fence").native_meter_failed {
-                return Err(RuntimeError::InvalidArgument(
-                    "native usage was not persisted".into(),
-                ));
+                return Err(RuntimeError::InvalidArgument("native usage was not persisted".into()));
             }
             (
                 HandoffStep::BeforeNextStep {
-                    previous_step: StepId(format!(
-                        "{}-step-{}",
-                        turn.run_id.0, turn.steps_executed
-                    )),
+                    previous_step: StepId(format!("{}-step-{}", turn.run_id.0, turn.steps_executed)),
                 },
                 Value::Null,
             )
@@ -364,10 +334,7 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
         if turn.cancel.is_cancelled() || turn.end_reason.is_some() || turn.dispatching.is_some() {
             return Err(RuntimeError::SessionBusy);
         }
-        let input_state = turn
-            .input_control
-            .fenced_state()
-            .ok_or(RuntimeError::SessionBusy)?;
+        let input_state = turn.input_control.fenced_state().ok_or(RuntimeError::SessionBusy)?;
         if input_state.waiting || input_state.steer || input_state.hard_stopped {
             return Err(RuntimeError::SessionBusy);
         }
@@ -396,16 +363,12 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
             tx_exploration: self.cumulative_tx_exploration_tokens,
             tx_thinking: self.cumulative_tx_thinking_tokens,
             exploration_basis: self.exploration_basis_checkpoint.clone(),
-            behavior_gate: self
-                .behavior_gate
-                .as_ref()
-                .map(|gate| gate.lock().expect("behavior gate").hot_state()),
+            behavior_gate: self.behavior_gate.as_ref().map(|gate| gate.lock().expect("behavior gate").hot_state()),
             safety_retry_count: self.safety_retry_count,
             safety_switch_pending: self.safety_switch_pending,
             safety_window_switched: self.safety_window_switched,
             cache_request: self.cache_request.as_ref().map(|(req, started)| {
-                let elapsed_ms = crate::clock_util::elapsed(self.clock.as_ref(), *started)
-                    .as_millis() as i64;
+                let elapsed_ms = crate::clock_util::elapsed(self.clock.as_ref(), *started).as_millis() as i64;
                 (req.clone(), self.clock.now_ms().saturating_sub(elapsed_ms))
             }),
             explicit_model: self.tier_router.has_explicit_model(),
@@ -430,23 +393,17 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
         if state.session_id != self.session_id
             || !match (&state.step, &point) {
                 (HandoffStep::Claude(s), AttachPoint::Claude(_)) => {
-                    s.identity.session_id == self.session_id
-                        && s.identity.run_id == state.progress.run_id
+                    s.identity.session_id == self.session_id && s.identity.run_id == state.progress.run_id
                 }
-                (HandoffStep::BeforeNextStep { previous_step }
-                | HandoffStep::PersistentBoundary { persistent_previous_step: previous_step }, AttachPoint::Native(_)) => {
-                    previous_step.0
-                        == format!(
-                            "{}-step-{}",
-                            state.progress.run_id.0, state.progress.steps_executed
-                        )
-                }
+                (
+                    HandoffStep::BeforeNextStep { previous_step }
+                    | HandoffStep::PersistentBoundary { persistent_previous_step: previous_step },
+                    AttachPoint::Native(_),
+                ) => previous_step.0 == format!("{}-step-{}", state.progress.run_id.0, state.progress.steps_executed),
                 _ => false,
             }
         {
-            return Err(RuntimeError::InvalidArgument(
-                "actor handoff identifiers disagree".into(),
-            ));
+            return Err(RuntimeError::InvalidArgument("actor handoff identifiers disagree".into()));
         }
         self.tier_router.restore_hot_route(
             state.baseline,
@@ -461,9 +418,7 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
         if let Some((req, started_ms)) = state.cache_request {
             let now = crate::clock_util::now(self.clock.as_ref());
             let age_ms = self.clock.now_ms().saturating_sub(started_ms).max(0) as u64;
-            let started = now
-                .checked_sub(Duration::from_millis(age_ms))
-                .unwrap_or(now);
+            let started = now.checked_sub(Duration::from_millis(age_ms)).unwrap_or(now);
             self.cache_policy = self.backend.cache_keepalive_policy(&req);
             self.cache_request = Some((req, started));
         }
@@ -493,10 +448,7 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
                 (InFlightPhase::BeforeNextStep(cancel.clone()), Some(id))
             }
             (HandoffStep::Claude(step), AttachPoint::Claude(stream)) => {
-                let store = self
-                    .store
-                    .clone()
-                    .filter(|_| self.in_turn_rollover_limit.is_none());
+                let store = self.store.clone().filter(|_| self.in_turn_rollover_limit.is_none());
                 let meter = harness_store::metering::RequestMeter::attach_existing(
                     store.clone(),
                     step.identity.clone(),
@@ -504,19 +456,12 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
                     step.partial,
                     step.actual_model,
                 );
-                let sink = self
-                    .features
-                    .soft_gate
-                    .then(|| self.tools.behavior_gate_context_sink())
-                    .flatten();
+                let sink = self.features.soft_gate.then(|| self.tools.behavior_gate_context_sink()).flatten();
                 // Intentionally no on_turn_start, dispatch.begin, cache probe, or backend.run_step.
                 let phase = InFlightPhase::RunningStep(tokio::spawn(collect_step(
                     stream,
                     cancel.child_token(),
-                    StepMeter {
-                        meter,
-                        native_fence: None,
-                    },
+                    StepMeter { meter, native_fence: None },
                     store,
                     sink,
                     sample.clone(),
@@ -532,20 +477,13 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
         };
         let (tx, rx) = oneshot::channel();
         self.last_assembled = state.progress.last_assembled.clone();
-        self.active_turn = Some(
-            state
-                .progress
-                .attach(phase, fence, input, cancel, sample, receiver, tx),
-        );
+        self.active_turn = Some(state.progress.attach(phase, fence, input, cancel, sample, receiver, tx));
         self.active_turn.as_mut().expect("just attached").native_arm = native_arm;
         self.state = SessionActorState::Running;
         Ok(rx)
     }
 
-    pub(super) async fn handle_hot(
-        &mut self,
-        cmd: HotCommand,
-    ) -> Option<Option<oneshot::Sender<()>>> {
+    pub(super) async fn handle_hot(&mut self, cmd: HotCommand) -> Option<Option<oneshot::Sender<()>>> {
         match cmd {
             HotCommand::Snapshot(id, reply) => {
                 let _ = reply.send(self.fenced_snapshot(id));
@@ -559,11 +497,8 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
                         // Completions, Gemini, ChatGPT) owns its history in the actor. The open
                         // request and its tools settle normally (nothing is replayed); only
                         // before_next_step may park this run.
-                        self.backend.input_boundary(
-                            &self.session_id,
-                            &turn.step_provider_id,
-                            &turn.run_id,
-                        ) == InputBoundary::Api
+                        self.backend.input_boundary(&self.session_id, &turn.step_provider_id, &turn.run_id)
+                            == InputBoundary::Api
                     })
                     .map(|turn| {
                         turn.native_arm = Some(id);
@@ -576,8 +511,7 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
                     .active_turn
                     .as_ref()
                     .filter(|t| {
-                        (t.native_arm == Some(id)
-                            && matches!(t.phase, InFlightPhase::BeforeNextStep(_)))
+                        (t.native_arm == Some(id) && matches!(t.phase, InFlightPhase::BeforeNextStep(_)))
                             || t.fence.snapshot(id).is_some()
                     })
                     .map(|t| t.run_id.clone());
@@ -588,9 +522,7 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
                     if turn.native_arm == Some(id) {
                         turn.native_arm = None;
                         turn.pending_verdict = verdict;
-                        if matches!(turn.phase, InFlightPhase::BeforeNextStep(_))
-                            && !turn.cancel.is_cancelled()
-                        {
+                        if matches!(turn.phase, InFlightPhase::BeforeNextStep(_)) && !turn.cancel.is_cancelled() {
                             self.before_next_step(&mut turn);
                         }
                     }
@@ -600,9 +532,12 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
                 let _ = reply.send(Ok(()));
             }
             HotCommand::FinishForHotContinue(id, reply) => {
-                let eligible = self.pending_turns.is_empty() && self.active_turn.as_ref().is_some_and(|turn|
-                    turn.native_arm == Some(id) && !turn.cancel.is_cancelled()
-                    && matches!(turn.phase, InFlightPhase::BeforeNextStep(_)));
+                let eligible = self.pending_turns.is_empty()
+                    && self.active_turn.as_ref().is_some_and(|turn| {
+                        turn.native_arm == Some(id)
+                            && !turn.cancel.is_cancelled()
+                            && matches!(turn.phase, InFlightPhase::BeforeNextStep(_))
+                    });
                 if eligible {
                     let mut turn = self.active_turn.take().expect("checked");
                     turn.end_reason = Some("hot_deploy_continued".to_string());
@@ -614,8 +549,7 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
             }
             HotCommand::Detach(id, reply) => {
                 if self.active_turn.as_ref().is_some_and(|t| {
-                    (t.native_arm == Some(id)
-                        && matches!(t.phase, InFlightPhase::BeforeNextStep(_)))
+                    (t.native_arm == Some(id) && matches!(t.phase, InFlightPhase::BeforeNextStep(_)))
                         || t.fence.finish(id, Disposition::Detach)
                 }) {
                     let turn = self.active_turn.take().expect("checked active turn");

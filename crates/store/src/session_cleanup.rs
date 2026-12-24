@@ -45,8 +45,7 @@ impl Store {
         // write_with holds an IMMEDIATE transaction on the Store writer. Keep the
         // lock through unlink so an upload can't reuse the file after the recheck.
         let result = self.write_with(move |tx, _| {
-            let mut exists =
-                tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)")?;
+            let mut exists = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)")?;
             for BlobFileToDelete { hash, path } in files {
                 let has_metadata: bool = exists.query_row([&hash], |row| row.get(0))?;
                 if has_metadata || is_blob_referenced(tx, &hash)? {
@@ -145,15 +144,22 @@ fn cleanup_and_message_projection_seek_by_hash_and_message_id() {
     let mut db = rusqlite::Connection::open_in_memory().unwrap();
     crate::migrate::apply_migrations(&mut db).unwrap();
     let plan = |sql: &str| {
-        db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap()
-            .query_map(["probe"], |r| r.get::<_,String>(3)).unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>().unwrap().join("\n")
+        db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(["probe"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .join("\n")
     };
     let refs = plan(BLOB_REFERENCED_SQL);
     assert!(!refs.lines().any(|s| s.starts_with("SCAN ") && s != "SCAN CONSTANT ROW"), "{refs}");
     for kind in ["message.part", "input.enqueued"] {
         let query = plan(&format!("SELECT payload_json FROM event WHERE stream_id='s' AND type='{kind}' AND json_extract(payload_json,'$.message_id')=?1 ORDER BY seq"));
-        assert!(query.contains("event_project_message") && query.contains("<expr>=?") && !query.contains("TEMP B-TREE"), "{query}");
+        assert!(
+            query.contains("event_project_message") && query.contains("<expr>=?") && !query.contains("TEMP B-TREE"),
+            "{query}"
+        );
     }
 }
 
@@ -177,19 +183,14 @@ pub(crate) fn delete_unreferenced_blob_in_tx(
         return Ok(0);
     }
     let relpath = tx
-        .query_row(
-            "SELECT relpath FROM blob WHERE hash = ?1 AND storage = 'file'",
-            [&hash],
-            |row| row.get::<_, Option<String>>(0),
-        )
+        .query_row("SELECT relpath FROM blob WHERE hash = ?1 AND storage = 'file'", [&hash], |row| {
+            row.get::<_, Option<String>>(0)
+        })
         .optional()?
         .flatten();
     let deleted = tx.execute("DELETE FROM blob WHERE hash = ?1", [&hash])?;
     if let Some(relpath) = relpath.filter(|rel| is_safe_blob_relpath(rel)) {
-        files.push(BlobFileToDelete {
-            hash,
-            path: root_dir.join(relpath),
-        });
+        files.push(BlobFileToDelete { hash, path: root_dir.join(relpath) });
     }
     Ok(deleted)
 }
@@ -206,29 +207,16 @@ pub fn delete_session_in_tx(
     expected_seq: Option<u64>,
 ) -> Result<DeleteSessionResult, StoreError> {
     if session_id.is_empty() || session_id == "global" {
-        return Err(StoreError::InvalidArgument(
-            "invalid session_id for delete".into(),
-        ));
+        return Err(StoreError::InvalidArgument("invalid session_id for delete".into()));
     }
 
-    let state: Option<String> = tx
-        .query_row(
-            "SELECT state FROM session WHERE id = ?1",
-            [session_id],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let state: Option<String> =
+        tx.query_row("SELECT state FROM session WHERE id = ?1", [session_id], |r| r.get(0)).optional()?;
     let Some(state) = state else {
-        return Err(StoreError::NotFound {
-            entity: "session",
-            id: session_id.to_owned(),
-        });
+        return Err(StoreError::NotFound { entity: "session", id: session_id.to_owned() });
     };
     if state == "deleted" {
-        return Err(StoreError::NotFound {
-            entity: "session",
-            id: session_id.to_owned(),
-        });
+        return Err(StoreError::NotFound { entity: "session", id: session_id.to_owned() });
     }
 
     let has_active_run: bool = tx.query_row(
@@ -241,22 +229,13 @@ pub fn delete_session_in_tx(
         |r| r.get(0),
     )?;
     if state == "running" || has_active_run {
-        return Err(StoreError::SessionBusy {
-            session_id: session_id.to_owned(),
-        });
+        return Err(StoreError::SessionBusy { session_id: session_id.to_owned() });
     }
 
     let actual_seq: i64 = tx
-        .query_row(
-            "SELECT last_seq FROM stream WHERE id = ?1",
-            [session_id],
-            |r| r.get(0),
-        )
+        .query_row("SELECT last_seq FROM stream WHERE id = ?1", [session_id], |r| r.get(0))
         .optional()?
-        .ok_or_else(|| StoreError::NotFound {
-            entity: "session",
-            id: session_id.to_owned(),
-        })?;
+        .ok_or_else(|| StoreError::NotFound { entity: "session", id: session_id.to_owned() })?;
     let actual_seq_u64 = actual_seq.max(0) as u64;
     if let Some(expected) = expected_seq {
         if actual_seq_u64 != expected {
@@ -283,15 +262,13 @@ pub fn delete_session_in_tx(
         deleted_children.extend(deleted.deleted_children);
         deleted_blobs += deleted.deleted_blobs;
         files_to_delete.blobs.extend(deleted.files_to_delete.blobs);
-        files_to_delete
-            .attachment_dirs
-            .extend(deleted.files_to_delete.attachment_dirs);
+        files_to_delete.attachment_dirs.extend(deleted.files_to_delete.attachment_dirs);
     }
 
     // 1. Collect candidate blob hashes before deleting rows.
     let mut candidate_blobs = BTreeSet::new();
-    collect_hashes(tx,"SELECT blob_hash FROM attachment WHERE session_id=?1",session_id,&mut candidate_blobs)?;
-    let attachment_dir=root_dir.join("attachments").join(blake3::hash(session_id.as_bytes()).to_hex().as_str());
+    collect_hashes(tx, "SELECT blob_hash FROM attachment WHERE session_id=?1", session_id, &mut candidate_blobs)?;
+    let attachment_dir = root_dir.join("attachments").join(blake3::hash(session_id.as_bytes()).to_hex().as_str());
     collect_hashes(
         tx,
         "SELECT eb.blob_hash FROM event_blob eb
@@ -336,12 +313,7 @@ pub fn delete_session_in_tx(
         session_id,
         &mut candidate_blobs,
     )?;
-    collect_hashes(
-        tx,
-        "SELECT content_hash FROM inbox WHERE session_id = ?1",
-        session_id,
-        &mut candidate_blobs,
-    )?;
+    collect_hashes(tx, "SELECT content_hash FROM inbox WHERE session_id = ?1", session_id, &mut candidate_blobs)?;
     collect_pair_hashes(
         tx,
         "SELECT tc.args_hash, tc.result_hash FROM tool_call tc
@@ -386,10 +358,7 @@ pub fn delete_session_in_tx(
          WHERE id = ?1",
         [session_id],
     )?;
-    tx.execute(
-        "UPDATE checkpoint SET basis_checkpoint_id = NULL WHERE session_id = ?1",
-        [session_id],
-    )?;
+    tx.execute("UPDATE checkpoint SET basis_checkpoint_id = NULL WHERE session_id = ?1", [session_id])?;
 
     // 3. Delete dependent records from leaves up to session, event, and stream.
     // Use exact run ownership, not LIKE (session ids may include _, % or :).
@@ -422,18 +391,12 @@ pub fn delete_session_in_tx(
             OR call_id IN (SELECT tc.id FROM tool_call tc JOIN run r ON tc.run_id = r.id WHERE r.session_id = ?1)",
         [session_id],
     )?;
-    tx.execute(
-        "DELETE FROM usage WHERE run_id IN (SELECT id FROM run WHERE session_id = ?1)",
-        [session_id],
-    )?;
+    tx.execute("DELETE FROM usage WHERE run_id IN (SELECT id FROM run WHERE session_id = ?1)", [session_id])?;
     tx.execute("DELETE FROM job_notification WHERE session_id = ?1", [session_id])?;
     // System notices have no producer-card cascade.
     tx.execute("DELETE FROM team_fact WHERE recipient=?1 AND producer IS NULL", [session_id])?;
     tx.execute("DELETE FROM inbox WHERE session_id = ?1", [session_id])?;
-    tx.execute(
-        "DELETE FROM tool_call WHERE run_id IN (SELECT id FROM run WHERE session_id = ?1)",
-        [session_id],
-    )?;
+    tx.execute("DELETE FROM tool_call WHERE run_id IN (SELECT id FROM run WHERE session_id = ?1)", [session_id])?;
     tx.execute("DELETE FROM run WHERE session_id = ?1", [session_id])?;
 
     tx.execute(
@@ -486,10 +449,7 @@ pub fn delete_session_in_tx(
             OR source_event_id IN (SELECT event_id FROM event WHERE stream_id = ?1)",
         [session_id],
     )?;
-    tx.execute(
-        "DELETE FROM projection_checkpoint WHERE stream_id = ?1",
-        [session_id],
-    )?;
+    tx.execute("DELETE FROM projection_checkpoint WHERE stream_id = ?1", [session_id])?;
     tx.execute(
         "DELETE FROM event_blob
          WHERE event_id IN (SELECT event_id FROM event WHERE stream_id = ?1)",
@@ -521,10 +481,5 @@ pub fn delete_session_in_tx(
         deleted_blobs += delete_unreferenced_blob_in_tx(tx, root_dir, hash, &mut files_to_delete.blobs)?;
     }
 
-    Ok(DeleteSessionResult {
-        prior_seq: actual_seq_u64,
-        deleted_blobs,
-        files_to_delete,
-        deleted_children,
-    })
+    Ok(DeleteSessionResult { prior_seq: actual_seq_u64, deleted_blobs, files_to_delete, deleted_children })
 }

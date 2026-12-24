@@ -14,10 +14,7 @@ fn build_chat_lines(state: &State, budget: usize) -> Vec<Line<'static>> {
             }
             let mut lines: Vec<Line<'static>> = Vec::new();
             if row.kind == "tool" {
-                lines.push(Line::styled(
-                    format!("  [tool] {}", safe(&row.text)),
-                    Style::default().fg(Color::Yellow),
-                ));
+                lines.push(Line::styled(format!("  [tool] {}", safe(&row.text)), Style::default().fg(Color::Yellow)));
                 count += 1;
                 chunks.push(lines);
                 continue;
@@ -26,9 +23,7 @@ fn build_chat_lines(state: &State, budget: usize) -> Vec<Line<'static>> {
                 "user" => ("You", Style::default().fg(Color::Cyan), None),
                 "system_notification" => (
                     "[System]",
-                    Style::default()
-                        .fg(Color::Magenta)
-                        .add_modifier(Modifier::BOLD),
+                    Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD),
                     Some(Style::default().fg(Color::Gray)),
                 ),
                 _ => ("Assistant", Style::default().fg(Color::Green), None),
@@ -36,19 +31,12 @@ fn build_chat_lines(state: &State, budget: usize) -> Vec<Line<'static>> {
             lines.push(Line::styled(label, label_style));
             if !row.reasoning.is_empty() {
                 lines.push(Line::styled(
-                    if state.show_thinking {
-                        "  [thinking]"
-                    } else {
-                        "  [thinking collapsed: F2]"
-                    },
+                    if state.show_thinking { "  [thinking]" } else { "  [thinking collapsed: F2]" },
                     Style::default().fg(Color::DarkGray),
                 ));
                 if state.show_thinking {
                     for text in safe(&row.reasoning).lines() {
-                        lines.push(Line::styled(
-                            format!("  {text}"),
-                            Style::default().fg(Color::DarkGray),
-                        ));
+                        lines.push(Line::styled(format!("  {text}"), Style::default().fg(Color::DarkGray)));
                     }
                 }
             }
@@ -79,9 +67,7 @@ pub(super) fn clamp_scroll(state: &State, desired: u16) -> u16 {
     let lines = build_chat_lines(state, budget);
     let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
     let visual_rows = paragraph.line_count(chat_width);
-    let max_scroll = visual_rows
-        .saturating_sub(chat_height as usize)
-        .min(u16::MAX as usize) as u16;
+    let max_scroll = visual_rows.saturating_sub(chat_height as usize).min(u16::MAX as usize) as u16;
     desired.min(max_scroll)
 }
 
@@ -89,20 +75,13 @@ pub fn draw(frame: &mut Frame, state: &State) {
     let area = frame.area();
     if area.width < 36 || area.height < 10 {
         frame.render_widget(
-            Paragraph::new("Harness: enlarge terminal (36 x 10 minimum)")
-                .wrap(Wrap { trim: false }),
+            Paragraph::new("Harness: enlarge terminal (36 x 10 minimum)").wrap(Wrap { trim: false }),
             area,
         );
         return;
     }
-    let vertical = Layout::vertical([
-        Constraint::Min(1),
-        Constraint::Length(4),
-        Constraint::Length(2),
-    ])
-    .split(area);
-    let columns = Layout::horizontal([Constraint::Percentage(27), Constraint::Percentage(73)])
-        .split(vertical[0]);
+    let vertical = Layout::vertical([Constraint::Min(1), Constraint::Length(4), Constraint::Length(2)]).split(area);
+    let columns = Layout::horizontal([Constraint::Percentage(27), Constraint::Percentage(73)]).split(vertical[0]);
     let items: Vec<ListItem> = state
         .order
         .iter()
@@ -115,15 +94,9 @@ pub fn draw(frame: &mut Frame, state: &State) {
             } else {
                 " "
             };
-            let title = format!(
-                "{mark} {}{}",
-                session.title,
-                if session.archived { " [archived]" } else { "" }
-            );
+            let title = format!("{mark} {}{}", session.title, if session.archived { " [archived]" } else { "" });
             let style = if Some(&session.id) == state.selected.as_ref() {
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
             };
@@ -131,18 +104,9 @@ pub fn draw(frame: &mut Frame, state: &State) {
         })
         .collect();
     let mut selection = ratatui::widgets::ListState::default();
-    selection.select(
-        state
-            .order
-            .iter()
-            .position(|id| Some(id) == state.selected.as_ref()),
-    );
+    selection.select(state.order.iter().position(|id| Some(id) == state.selected.as_ref()));
     frame.render_stateful_widget(
-        List::new(items).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" Sessions [Alt+Up/Down] "),
-        ),
+        List::new(items).block(Block::default().borders(Borders::ALL).title(" Sessions [Alt+Up/Down] ")),
         columns[0],
         &mut selection,
     );
@@ -154,62 +118,43 @@ pub fn draw(frame: &mut Frame, state: &State) {
     // far enough to fill the viewport plus its scroll offset before wrapping.
     let budget = chat_height as usize + state.scroll as usize;
     let lines = build_chat_lines(state, budget);
-    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(" Harness [F2 thinking | PgUp/PgDn] "),
-    );
+    let paragraph = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .block(Block::default().borders(Borders::ALL).title(" Harness [F2 thinking | PgUp/PgDn] "));
     // Ratatui's Unicode-aware wrapping computes visual rows (including CJK width and wrapped lines).
     let visual_rows = paragraph.line_count(chat_width);
-    let max_scroll = visual_rows
-        .saturating_sub(chat_height as usize)
-        .min(u16::MAX as usize) as u16;
+    let max_scroll = visual_rows.saturating_sub(chat_height as usize).min(u16::MAX as usize) as u16;
     let effective_scroll = state.scroll.min(max_scroll);
-    frame.render_widget(
-        paragraph.scroll((max_scroll.saturating_sub(effective_scroll), 0)),
-        columns[1],
-    );
+    frame.render_widget(paragraph.scroll((max_scroll.saturating_sub(effective_scroll), 0)), columns[1]);
 
     let input = safe(&state.input);
     let prefix = safe(&state.input[..state.input_cursor]);
     let row = prefix.bytes().filter(|&b| b == b'\n').count();
     let col = Line::raw(prefix.rsplit('\n').next().unwrap_or("")).width();
     let input_width = vertical[1].width.saturating_sub(2).max(1) as usize;
-    let horizontal = col
-        .saturating_sub(input_width.saturating_sub(1))
-        .min(u16::MAX as usize) as u16;
+    let horizontal = col.saturating_sub(input_width.saturating_sub(1)).min(u16::MAX as usize) as u16;
     let height = vertical[1].height.saturating_sub(2).max(1) as usize;
     let scroll_top = row.saturating_sub(height - 1);
     frame.render_widget(
-        Paragraph::new(input)
-            .scroll((scroll_top.min(u16::MAX as usize) as u16, horizontal))
-            .block(Block::default().borders(Borders::ALL).title(
-                " Enter send | F1 help | F3/4/5 model/effort/tier | F6 settings | Ctrl+N new | Ctrl+C ",
-            )),
+        Paragraph::new(input).scroll((scroll_top.min(u16::MAX as usize) as u16, horizontal)).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Enter send | F1 help | F3/4/5 model/effort/tier | F6 settings | Ctrl+N new | Ctrl+C "),
+        ),
         vertical[1],
     );
-    if state.chooser.is_none()
-        && !state.help_open
-        && state.settings.is_none()
-        && !state.approval_focused()
-    {
+    if state.chooser.is_none() && !state.help_open && state.settings.is_none() && !state.approval_focused() {
         frame.set_cursor_position((
             vertical[1].x + 1 + (col - horizontal as usize).min(input_width - 1) as u16,
             vertical[1].y + 1 + (row - scroll_top) as u16,
         ));
     }
-    let (session_model, thinking, tier) = state
-        .current()
-        .map(|s| (s.model.as_str(), s.thinking.as_str(), s.tier.as_str()))
-        .unwrap_or(("-", "-", "-"));
+    let (session_model, thinking, tier) =
+        state.current().map(|s| (s.model.as_str(), s.thinking.as_str(), s.tier.as_str())).unwrap_or(("-", "-", "-"));
     frame.render_widget(
         Paragraph::new(format!(
             "{} | model: {} | thinking: {} | tier: {}\n{}",
-            if state.connected {
-                "connected"
-            } else {
-                "DISCONNECTED"
-            },
+            if state.connected { "connected" } else { "DISCONNECTED" },
             session_model,
             thinking,
             tier,
@@ -225,21 +170,13 @@ pub fn draw(frame: &mut Frame, state: &State) {
             .items
             .iter()
             .enumerate()
-            .map(|(i, (title, _))| {
-                ListItem::new(format!(
-                    "{} {title}",
-                    if i == choice.selected { ">" } else { " " }
-                ))
-            })
+            .map(|(i, (title, _))| ListItem::new(format!("{} {title}", if i == choice.selected { ">" } else { " " })))
             .collect::<Vec<_>>();
         let mut selection = ratatui::widgets::ListState::default();
         selection.select(Some(choice.selected));
         frame.render_stateful_widget(
-            List::new(items).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(format!(" {} [Up/Down Enter Esc] ", choice.title)),
-            ),
+            List::new(items)
+                .block(Block::default().borders(Borders::ALL).title(format!(" {} [Up/Down Enter Esc] ", choice.title))),
             popup,
             &mut selection,
         );
@@ -258,11 +195,7 @@ pub fn draw(frame: &mut Frame, state: &State) {
                 }
             ))
             .wrap(Wrap { trim: false })
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(" Permission approval "),
-            ),
+            .block(Block::default().borders(Borders::ALL).title(" Permission approval ")),
             popup,
         );
     } else if state.help_open {
@@ -296,11 +229,7 @@ pub fn draw(frame: &mut Frame, state: &State) {
         frame.render_widget(
             Paragraph::new(help_text)
                 .wrap(Wrap { trim: false })
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(" Keyboard Shortcuts [Esc / F1 close] "),
-                ),
+                .block(Block::default().borders(Borders::ALL).title(" Keyboard Shortcuts [Esc / F1 close] ")),
             popup,
         );
     } else if let Some(overlay) = &state.settings {
@@ -312,10 +241,7 @@ pub fn draw(frame: &mut Frame, state: &State) {
             .enumerate()
             .flat_map(|(i, sec)| {
                 let style = if i == overlay.section_idx {
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD)
+                    Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(Color::Gray)
                 };
@@ -329,32 +255,22 @@ pub fn draw(frame: &mut Frame, state: &State) {
             text_lines.push(Line::raw(l.to_owned()));
         }
         frame.render_widget(
-            Paragraph::new(text_lines)
-                .wrap(Wrap { trim: false })
-                .scroll((overlay.scroll, 0))
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(" Settings (Read-only) [Left/Right section | Up/Down scroll | Esc / F6 close] "),
-                ),
+            Paragraph::new(text_lines).wrap(Wrap { trim: false }).scroll((overlay.scroll, 0)).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Settings (Read-only) [Left/Right section | Up/Down scroll | Esc / F6 close] "),
+            ),
             popup,
         );
     }
 }
 
 fn safe(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-        .collect()
+    text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
 }
 
 fn popup(area: Rect, width: u16, height: u16) -> Rect {
     let w = area.width.saturating_mul(width) / 100;
     let h = area.height.saturating_mul(height) / 100;
-    Rect::new(
-        area.x + (area.width - w) / 2,
-        area.y + (area.height - h) / 2,
-        w,
-        h,
-    )
+    Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h)
 }

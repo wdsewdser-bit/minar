@@ -72,10 +72,7 @@ impl PendingStop {
     }
     /// Ctrl+C with no run in the selected session. Returns whether an input is queued there.
     pub fn arm(&mut self, selected: Option<&str>) -> bool {
-        let here = self
-            .target
-            .as_ref()
-            .is_some_and(|(session, _)| Some(session.as_str()) == selected);
+        let here = self.target.as_ref().is_some_and(|(session, _)| Some(session.as_str()) == selected);
         self.armed |= here;
         here
     }
@@ -96,9 +93,7 @@ impl PendingStop {
         let kind = event["type"].as_str().unwrap_or("");
         let started = (kind == "input.delivered" && direct)
             || (kind == "run.started"
-                && event["data"]["input_ids"]
-                    .as_array()
-                    .is_some_and(|ids| ids.iter().any(|id| id == input.as_str())));
+                && event["data"]["input_ids"].as_array().is_some_and(|ids| ids.iter().any(|id| id == input.as_str())));
         if started {
             let (session, _) = self.target.take()?;
             return std::mem::take(&mut self.armed).then(|| (session, s(&event["data"], "run_id")));
@@ -126,9 +121,7 @@ impl SettingsOverlay {
     }
     pub fn current_section(&self) -> super::super::settings::SettingsSection {
         let tabs = Self::tabs();
-        tabs.get(self.section_idx)
-            .copied()
-            .unwrap_or(super::super::settings::SettingsSection::All)
+        tabs.get(self.section_idx).copied().unwrap_or(super::super::settings::SettingsSection::All)
     }
     /// 滚动不超过最后一行 / Never scroll past the last line.
     pub fn scroll_down(&mut self, lines: u16) {
@@ -143,11 +136,7 @@ impl SettingsOverlay {
     }
     pub fn prev_section(&mut self) {
         let len = Self::tabs().len();
-        self.section_idx = if self.section_idx == 0 {
-            len - 1
-        } else {
-            self.section_idx - 1
-        };
+        self.section_idx = if self.section_idx == 0 { len - 1 } else { self.section_idx - 1 };
         self.scroll = 0;
     }
 }
@@ -183,10 +172,7 @@ impl State {
     }
 
     pub(super) fn viewport(&self) -> (u16, u16) {
-        (
-            self.viewport_width.load(Ordering::Relaxed),
-            self.viewport_height.load(Ordering::Relaxed),
-        )
+        (self.viewport_width.load(Ordering::Relaxed), self.viewport_height.load(Ordering::Relaxed))
     }
 
     /// Scroll up (older history) clamped to the actual rendered content height so no
@@ -224,11 +210,7 @@ impl State {
                 session.run = run_val.as_str().filter(|r| !r.is_empty()).map(str::to_owned);
             }
         }
-        if self
-            .selected
-            .as_ref()
-            .is_none_or(|id| !self.order.contains(id))
-        {
+        if self.selected.as_ref().is_none_or(|id| !self.order.contains(id)) {
             let next = self.order.first().cloned();
             self.select_preserving_unassigned_draft(next);
         }
@@ -259,9 +241,7 @@ impl State {
             return;
         }
         if self.selected.is_none() && !self.input.is_empty() {
-            let keep_unassigned = next
-                .as_ref()
-                .is_none_or(|id| !self.drafts.contains_key(id));
+            let keep_unassigned = next.as_ref().is_none_or(|id| !self.drafts.contains_key(id));
             if keep_unassigned {
                 self.selected = next;
                 self.scroll = 0;
@@ -281,10 +261,7 @@ impl State {
         let d = &event["data"];
 
         if kind == "session.deleted" {
-            let target = d["session_id"]
-                .as_str()
-                .filter(|id| !id.is_empty())
-                .unwrap_or(&sid);
+            let target = d["session_id"].as_str().filter(|id| !id.is_empty()).unwrap_or(&sid);
             if !target.is_empty() && target != "global" {
                 self.remove_session(target);
             }
@@ -297,10 +274,10 @@ impl State {
                     if !self.order.iter().any(|id| id == &listed_id) {
                         self.order.insert(0, listed_id.clone());
                     }
-                    let session = self.sessions.entry(listed_id.clone()).or_insert_with(|| Session {
-                        id: listed_id,
-                        ..Default::default()
-                    });
+                    let session = self
+                        .sessions
+                        .entry(listed_id.clone())
+                        .or_insert_with(|| Session { id: listed_id, ..Default::default() });
                     let title = s(d, "title");
                     if !title.is_empty() && session.title.is_empty() {
                         session.title = title;
@@ -311,10 +288,7 @@ impl State {
         }
 
         let seq = parse_seq(event.get("seq"));
-        let session = self.sessions.entry(sid.clone()).or_insert_with(|| Session {
-            id: sid,
-            ..Default::default()
-        });
+        let session = self.sessions.entry(sid.clone()).or_insert_with(|| Session { id: sid, ..Default::default() });
 
         match kind {
             "session.created" => {
@@ -343,11 +317,7 @@ impl State {
             }
             "input.enqueued" => {
                 let msg_id = message_id_of(d);
-                let row_kind = if d["role"] == "system_notification" {
-                    "system_notification"
-                } else {
-                    "user"
-                };
+                let row_kind = if d["role"] == "system_notification" { "system_notification" } else { "user" };
                 upsert(session, &msg_id, row_kind, &s(d, "text"), "", true, seq);
             }
             "message.part" => {
@@ -360,15 +330,7 @@ impl State {
                 }
                 let msg_id = message_id_of(d);
                 if role == "system_notification" {
-                    upsert(
-                        session,
-                        &msg_id,
-                        "system_notification",
-                        &s(d, "text"),
-                        "",
-                        true,
-                        seq,
-                    );
+                    upsert(session, &msg_id, "system_notification", &s(d, "text"), "", true, seq);
                 } else if role == "user" {
                     upsert(session, &msg_id, "user", &s(d, "text"), "", true, seq);
                 } else if role == "assistant" {
@@ -381,10 +343,7 @@ impl State {
                     }
                     let preview_text = s(d, "text");
                     let keep_streamed_text = d["content_deferred"] == true
-                        && session
-                            .texts
-                            .get(&msg_id)
-                            .is_some_and(|existing| existing.len() > preview_text.len());
+                        && session.texts.get(&msg_id).is_some_and(|existing| existing.len() > preview_text.len());
                     if keep_streamed_text {
                         finalize_assistant_rows(session, &msg_id, &reasoning);
                     } else {
@@ -402,23 +361,13 @@ impl State {
                 session.tier = s(d, "tier");
             }
             "run.finished" => {
-                if session.run.as_deref()
-                    == event["run_id"].as_str().or_else(|| d["run_id"].as_str())
-                {
+                if session.run.as_deref() == event["run_id"].as_str().or_else(|| d["run_id"].as_str()) {
                     session.run = None;
                 }
             }
             "tool.state" => {
                 let text = format!("{} [{}]", s(d, "name"), s(d, "state"));
-                upsert(
-                    session,
-                    &format!("tool:{}", s(d, "call_id")),
-                    "tool",
-                    &text,
-                    "",
-                    false,
-                    seq,
-                );
+                upsert(session, &format!("tool:{}", s(d, "call_id")), "tool", &text, "", false, seq);
             }
             "permission.requested" => {
                 session.approvals.insert(s(d, "permission_id"), d.clone());
@@ -446,28 +395,14 @@ impl State {
     }
 
     /// Replace a deferred message preview with hydrated full text fetched asynchronously.
-    pub(super) fn apply_hydrated_content(
-        &mut self,
-        sid: &str,
-        message_id: &str,
-        role: &str,
-        full_text: &str,
-    ) {
+    pub(super) fn apply_hydrated_content(&mut self, sid: &str, message_id: &str, role: &str, full_text: &str) {
         let Some(session) = self.sessions.get_mut(sid) else {
             return;
         };
         if role == "assistant" {
-            let parts = session
-                .rows
-                .iter()
-                .filter(|r| is_part_of(&r.id, message_id))
-                .count();
+            let parts = session.rows.iter().filter(|r| is_part_of(&r.id, message_id)).count();
             if parts == 1 {
-                if let Some(row) = session
-                    .rows
-                    .iter_mut()
-                    .find(|r| is_part_of(&r.id, message_id))
-                {
+                if let Some(row) = session.rows.iter_mut().find(|r| is_part_of(&r.id, message_id)) {
                     row.text.clear();
                     row.text.push_str(full_text);
                 }
@@ -489,23 +424,14 @@ impl State {
             }
             update_existing_history_rows(session, message_id);
         } else {
-            let row_kind = if role == "system_notification" {
-                "system_notification"
-            } else {
-                "user"
-            };
+            let row_kind = if role == "system_notification" { "system_notification" } else { "user" };
             upsert(session, message_id, row_kind, full_text, "", true, None);
             update_existing_history_rows(session, message_id);
         }
     }
 
     /// Replace a deferred reasoning preview with hydrated full reasoning fetched asynchronously.
-    pub(super) fn apply_hydrated_reasoning(
-        &mut self,
-        sid: &str,
-        message_id: &str,
-        full_reasoning: &str,
-    ) {
+    pub(super) fn apply_hydrated_reasoning(&mut self, sid: &str, message_id: &str, full_reasoning: &str) {
         let Some(session) = self.sessions.get_mut(sid) else {
             return;
         };
@@ -526,10 +452,8 @@ impl State {
     }
 
     pub(super) fn live_content(&mut self, sid: &str, id: &str, text: &str, reasoning: &str) {
-        let session = self.sessions.entry(sid.to_owned()).or_insert_with(|| Session {
-            id: sid.to_owned(),
-            ..Default::default()
-        });
+        let session =
+            self.sessions.entry(sid.to_owned()).or_insert_with(|| Session { id: sid.to_owned(), ..Default::default() });
         if is_message_finalized(session, id) {
             return;
         }
@@ -547,18 +471,13 @@ impl State {
         reasoning_delta: &str,
         full_reasoning: &str,
     ) {
-        let session = self.sessions.entry(sid.to_owned()).or_insert_with(|| Session {
-            id: sid.to_owned(),
-            ..Default::default()
-        });
+        let session =
+            self.sessions.entry(sid.to_owned()).or_insert_with(|| Session { id: sid.to_owned(), ..Default::default() });
         if is_message_finalized(session, id) {
             return;
         }
 
-        let text_aligned = session
-            .texts
-            .get(id)
-            .map_or(prev_text_len == 0, |t| t.len() == prev_text_len);
+        let text_aligned = session.texts.get(id).map_or(prev_text_len == 0, |t| t.len() == prev_text_len);
         if text_aligned {
             if !text_delta.is_empty() || !session.rows.iter().any(|r| r.id == id) {
                 if let Some(prev) = session.texts.get_mut(id) {
@@ -599,15 +518,10 @@ impl State {
             if self.input.is_empty() {
                 self.drafts.remove(prev);
             } else {
-                self.drafts
-                    .insert(prev.clone(), (std::mem::take(&mut self.input), self.input_cursor));
+                self.drafts.insert(prev.clone(), (std::mem::take(&mut self.input), self.input_cursor));
             }
         }
-        (self.input, self.input_cursor) = next
-            .as_ref()
-            .and_then(|id| self.drafts.get(id))
-            .cloned()
-            .unwrap_or_default();
+        (self.input, self.input_cursor) = next.as_ref().and_then(|id| self.drafts.get(id)).cloned().unwrap_or_default();
         self.selected = next;
         self.scroll = 0;
     }
@@ -654,23 +568,14 @@ impl State {
         if self.order.is_empty() {
             return;
         }
-        let current = self
-            .order
-            .iter()
-            .position(|id| Some(id) == self.selected.as_ref())
-            .unwrap_or(0);
-        let next = self.order
-            [(current as isize + offset).rem_euclid(self.order.len() as isize) as usize]
-            .clone();
+        let current = self.order.iter().position(|id| Some(id) == self.selected.as_ref()).unwrap_or(0);
+        let next = self.order[(current as isize + offset).rem_euclid(self.order.len() as isize) as usize].clone();
         self.switch_selected(Some(next));
     }
 }
 
 fn is_part_of(row_id: &str, msg_id: &str) -> bool {
-    row_id == msg_id
-        || row_id
-            .strip_prefix(msg_id)
-            .is_some_and(|rest| rest.starts_with(":part:"))
+    row_id == msg_id || row_id.strip_prefix(msg_id).is_some_and(|rest| rest.starts_with(":part:"))
 }
 
 fn base_message_id(row_id: &str) -> &str {
@@ -678,25 +583,16 @@ fn base_message_id(row_id: &str) -> &str {
 }
 
 fn is_message_finalized(session: &Session, id: &str) -> bool {
-    session
-        .rows
-        .iter()
-        .any(|r| is_part_of(&r.id, id) && r.finalized)
+    session.rows.iter().any(|r| is_part_of(&r.id, id) && r.finalized)
 }
 
 fn parse_seq(value: Option<&Value>) -> Option<u64> {
     let val = value?;
-    val.as_u64()
-        .or_else(|| val.as_str().and_then(|s| s.parse::<u64>().ok()))
+    val.as_u64().or_else(|| val.as_str().and_then(|s| s.parse::<u64>().ok()))
 }
 
 fn message_id_of(d: &Value) -> String {
-    d["message_id"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .or_else(|| d["input_id"].as_str())
-        .unwrap_or("")
-        .to_owned()
+    d["message_id"].as_str().filter(|s| !s.is_empty()).or_else(|| d["input_id"].as_str()).unwrap_or("").to_owned()
 }
 
 fn sync_history_rows(session: &mut Session) {
@@ -720,18 +616,10 @@ fn update_existing_history_rows(session: &mut Session, id: &str) {
 fn append_assistant_chunk(session: &mut Session, id: &str, delta: &str, seq: Option<u64>) {
     let has_base = session.rows.iter().any(|r| r.id == id);
     if !delta.is_empty() || !has_base {
-        if let Some(last) = session
-            .rows
-            .last_mut()
-            .filter(|r| r.kind == "assistant" && is_part_of(&r.id, id))
-        {
+        if let Some(last) = session.rows.last_mut().filter(|r| r.kind == "assistant" && is_part_of(&r.id, id)) {
             last.text.push_str(delta);
         } else {
-            let row_id = if has_base {
-                format!("{id}:part:{}", session.rows.len())
-            } else {
-                id.to_owned()
-            };
+            let row_id = if has_base { format!("{id}:part:{}", session.rows.len()) } else { id.to_owned() };
             if let Some(sq) = seq {
                 session.row_seqs.entry(row_id.clone()).or_insert(sq);
             }
@@ -765,14 +653,7 @@ fn finalize_assistant_rows(session: &mut Session, id: &str, reasoning: &str) {
     update_existing_history_rows(session, id);
 }
 
-fn assistant(
-    session: &mut Session,
-    id: &str,
-    text: &str,
-    reasoning: &str,
-    finalized: bool,
-    seq: Option<u64>,
-) {
+fn assistant(session: &mut Session, id: &str, text: &str, reasoning: &str, finalized: bool, seq: Option<u64>) {
     let mut replace_single = false;
     let mut delta_start = 0usize;
     let mut skip_text_update = false;
@@ -796,11 +677,7 @@ fn assistant(
 
     if !skip_text_update {
         if replace_single {
-            let matching = session
-                .rows
-                .iter()
-                .filter(|r| is_part_of(&r.id, id))
-                .count();
+            let matching = session.rows.iter().filter(|r| is_part_of(&r.id, id)).count();
             if matching == 1 {
                 if let Some(row) = session.rows.iter_mut().find(|r| is_part_of(&r.id, id)) {
                     row.text.clear();
@@ -850,10 +727,7 @@ fn apply_message_part(session: &mut Session, d: &Value, seq: Option<u64>) {
         "text" => {
             let step_id = d["step_id"].as_str().unwrap_or("");
             let need_sep = if !step_id.is_empty() {
-                let changed = session
-                    .part_last_step
-                    .get(&id)
-                    .is_some_and(|prev| prev != step_id);
+                let changed = session.part_last_step.get(&id).is_some_and(|prev| prev != step_id);
                 if changed || !session.part_last_step.contains_key(&id) {
                     session.part_last_step.insert(id.clone(), step_id.to_owned());
                 }
@@ -888,10 +762,8 @@ fn apply_message_part(session: &mut Session, d: &Value, seq: Option<u64>) {
                     initial.push_str(chunk);
                     session.texts.insert(id.clone(), initial);
                 }
-                let continuing_last = session
-                    .rows
-                    .last()
-                    .is_some_and(|r| r.kind == "assistant" && is_part_of(&r.id, &id));
+                let continuing_last =
+                    session.rows.last().is_some_and(|r| r.kind == "assistant" && is_part_of(&r.id, &id));
                 if continuing_last && sep_used {
                     append_assistant_chunk(session, &id, "\n", seq);
                 }
@@ -927,24 +799,20 @@ fn apply_message_part(session: &mut Session, d: &Value, seq: Option<u64>) {
             if !session.rows.iter().any(|r| r.id == id) {
                 append_assistant_chunk(session, &id, "", seq);
             }
-            let suffix = session
-                .rows
-                .iter()
-                .find(|r| r.id == id)
-                .and_then(|first| {
-                    if first.reasoning.len() == prev_part_len {
-                        Some(chunk.to_owned())
-                    } else if first.reasoning.len() < new_part_len {
-                        session
-                            .part_reasonings
-                            .get(&id)
-                            .and_then(|part_buf| part_buf.strip_prefix(first.reasoning.as_str()))
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    } else {
-                        None
-                    }
-                });
+            let suffix = session.rows.iter().find(|r| r.id == id).and_then(|first| {
+                if first.reasoning.len() == prev_part_len {
+                    Some(chunk.to_owned())
+                } else if first.reasoning.len() < new_part_len {
+                    session
+                        .part_reasonings
+                        .get(&id)
+                        .and_then(|part_buf| part_buf.strip_prefix(first.reasoning.as_str()))
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                } else {
+                    None
+                }
+            });
             if let Some(s) = suffix {
                 if let Some(first) = session.rows.iter_mut().find(|r| r.id == id) {
                     first.reasoning.push_str(&s);
@@ -986,9 +854,7 @@ fn apply_context_activated(session: &mut Session, d: &Value) {
                 let base = base_message_id(&row.id);
                 active_set.contains(base)
                     || (session.folded_message_ids.contains(base)
-                        && cut.is_none_or(|c| {
-                            session.row_seqs.get(&row.id).copied().unwrap_or(0) <= c
-                        }))
+                        && cut.is_none_or(|c| session.row_seqs.get(&row.id).copied().unwrap_or(0) <= c))
             })
             .map(|(idx, _)| idx);
 
@@ -1019,36 +885,22 @@ fn apply_context_activated(session: &mut Session, d: &Value) {
         prune_message_caches(session);
     } else if reason != "skeletal_handoff" {
         if let Some(c) = cut {
-            session
-                .rows
-                .retain(|row| session.row_seqs.get(&row.id).copied().unwrap_or(0) <= c);
+            session.rows.retain(|row| session.row_seqs.get(&row.id).copied().unwrap_or(0) <= c);
             prune_message_caches(session);
         }
     }
 }
 
 fn prune_message_caches(session: &mut Session) {
-    let kept: HashSet<String> = session
-        .rows
-        .iter()
-        .filter(|r| r.kind != "tool")
-        .map(|r| base_message_id(&r.id).to_owned())
-        .collect();
+    let kept: HashSet<String> =
+        session.rows.iter().filter(|r| r.kind != "tool").map(|r| base_message_id(&r.id).to_owned()).collect();
     session.texts.retain(|id, _| kept.contains(id));
     session.part_texts.retain(|id, _| kept.contains(id));
     session.part_reasonings.retain(|id, _| kept.contains(id));
     session.part_last_step.retain(|id, _| kept.contains(id));
 }
 
-fn upsert(
-    session: &mut Session,
-    id: &str,
-    kind: &str,
-    text: &str,
-    reasoning: &str,
-    finalized: bool,
-    seq: Option<u64>,
-) {
+fn upsert(session: &mut Session, id: &str, kind: &str, text: &str, reasoning: &str, finalized: bool, seq: Option<u64>) {
     if let Some(sq) = seq {
         session.row_seqs.entry(id.to_owned()).or_insert(sq);
     }

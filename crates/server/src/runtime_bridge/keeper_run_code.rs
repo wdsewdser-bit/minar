@@ -5,10 +5,7 @@ use harness_process::keeper::{KeeperProcesses, OutputStream, ProcessOutput, Spaw
 use harness_tools::{
     exec::keeper::{KeeperBash, Silence},
     jobs::{JobExecution, KeeperRunCodeJob},
-    run_code::{
-        decode_exec_result, encode_tools_error_info, resolve_runner_script, RunCodeConfig,
-        RunCodeExecOutcome,
-    },
+    run_code::{decode_exec_result, encode_tools_error_info, resolve_runner_script, RunCodeConfig, RunCodeExecOutcome},
     BashOptions, BashShell,
 };
 use harness_types::JobId;
@@ -83,15 +80,8 @@ impl HostSnapshot {
 #[serde(untagged)]
 enum Driver {
     // Read manifests produced by the Bash-only driver.
-    Legacy {
-        batch: u64,
-        req: Request,
-        shell: KeeperBash,
-    },
-    Saved {
-        batch: Box<harness_tools::gateway::KeeperBatch>,
-        boundary: Boundary,
-    },
+    Legacy { batch: u64, req: Request, shell: KeeperBash },
+    Saved { batch: Box<harness_tools::gateway::KeeperBatch>, boundary: Boundary },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -106,18 +96,9 @@ enum HostWait {
     BeforeCall,
     Bash(KeeperBash),
     Approval(Approval),
-    DaemonReady {
-        reply: Value,
-        deadline_ms: i64,
-    },
-    Verify {
-        check: harness_tools::gateway::KeeperVerification,
-        shell: KeeperBash,
-    },
-    Children {
-        selected: Vec<Value>,
-        deadline_ms: i64,
-    },
+    DaemonReady { reply: Value, deadline_ms: i64 },
+    Verify { check: harness_tools::gateway::KeeperVerification, shell: KeeperBash },
+    Children { selected: Vec<Value>, deadline_ms: i64 },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -137,16 +118,11 @@ impl RunCodeHandoff {
 
     pub(super) fn prepare(&self, processes: &dyn KeeperProcesses) -> std::io::Result<()> {
         if processes.status(&self.guest.id)?.pid != self.guest.pid {
-            return Err(std::io::Error::other(
-                "keeper run_code PID differs from handoff",
-            ));
+            return Err(std::io::Error::other("keeper run_code PID differs from handoff"));
         }
         match &self.driver {
             Driver::Legacy { shell, .. } => shell.prepare(processes)?,
-            Driver::Saved {
-                boundary: Boundary::Call(_, wait),
-                ..
-            } => {
+            Driver::Saved { boundary: Boundary::Call(_, wait), .. } => {
                 if let HostWait::Bash(shell) | HostWait::Verify { shell, .. } = wait.as_ref() {
                     shell.prepare(processes)?;
                 }
@@ -200,9 +176,7 @@ impl SessionToolRunner {
             }
             *state = Program::Requested;
         }
-        programs
-            .values()
-            .all(|state| matches!(state, Program::Parked(_)))
+        programs.values().all(|state| matches!(state, Program::Parked(_)))
     }
 
     pub(super) fn paused_keeper_programs(&self) -> Vec<RunCodeHandoff> {
@@ -218,11 +192,7 @@ impl SessionToolRunner {
                 let mut handoff = (**saved).clone();
                 // Ingress is closed now. Include cancellation accepted during pre-drain.
                 handoff.cfg.job = self.jobs.keeper_run_code_identity(id).expect("frozen job");
-                if let Driver::Saved {
-                    boundary: Boundary::Call(_, wait),
-                    ..
-                } = &mut handoff.driver
-                {
+                if let Driver::Saved { boundary: Boundary::Call(_, wait), .. } = &mut handoff.driver {
                     if let HostWait::Approval(approval) = wait.as_mut() {
                         approval.refresh(&self.permissions);
                     }
@@ -237,11 +207,7 @@ impl SessionToolRunner {
         self.jobs.release_keeper_run_code(detach);
         for state in programs.values_mut() {
             if matches!(state, Program::Requested | Program::Parked(_)) {
-                *state = if detach {
-                    Program::Detached
-                } else {
-                    Program::Running
-                };
+                *state = if detach { Program::Detached } else { Program::Running };
             }
         }
         self.keeper_run_code.released.notify_all();
@@ -257,9 +223,7 @@ impl SessionToolRunner {
         let id = &cfg.job.record.job_id;
         let mut programs = self.keeper_run_code.states.lock().unwrap();
         match programs.get(id) {
-            Some(Program::Detached) => {
-                return Err(ToolsError::Cancelled("collector transferred".into()))
-            }
+            Some(Program::Detached) => return Err(ToolsError::Cancelled("collector transferred".into())),
             Some(Program::Requested) => (),
             _ => return Ok(()),
         }
@@ -281,9 +245,7 @@ impl SessionToolRunner {
             programs = self.keeper_run_code.released.wait(programs).unwrap();
             match programs.get(id) {
                 Some(Program::Parked(_)) => continue,
-                Some(Program::Detached) => {
-                    return Err(ToolsError::Cancelled("collector transferred".into()))
-                }
+                Some(Program::Detached) => return Err(ToolsError::Cancelled("collector transferred".into())),
                 _ => return Ok(()), // abort: same stack, shell, and cursor
             }
         }
@@ -304,10 +266,7 @@ impl SessionToolRunner {
         hint: Option<harness_runtime::SoftGateHint>,
     ) -> ToolExecResult {
         let cfg = Config {
-            job: self
-                .jobs
-                .keeper_run_code_identity(&job.id)
-                .expect("managed run_code job"),
+            job: self.jobs.keeper_run_code_identity(&job.id).expect("managed run_code job"),
             features,
             policy,
             output_cap,
@@ -340,14 +299,7 @@ impl SessionToolRunner {
         if result_is_timeout(&joined) {
             *job.exec_status.lock().unwrap() = Some((harness_tools::ExecStatus::TimedOut, None));
         }
-        self.finish_run_code_tool(
-            call,
-            cfg.output_cap,
-            cfg.squash,
-            cfg.features,
-            cfg.hint,
-            joined,
-        )
+        self.finish_run_code_tool(call, cfg.output_cap, cfg.squash, cfg.features, cfg.hint, joined)
     }
 
     pub(super) async fn adopt_keeper_run_code(
@@ -356,15 +308,9 @@ impl SessionToolRunner {
         handoff: RunCodeHandoff,
     ) -> std::result::Result<(), String> {
         let mut cfg = handoff.cfg.clone();
-        let lease_ready = handoff
-            .holds_write_lease()
-            .then(|| Arc::new(tokio::sync::Notify::new()));
+        let lease_ready = handoff.holds_write_lease().then(|| Arc::new(tokio::sync::Notify::new()));
         cfg.lease_ready = lease_ready.clone();
-        if let Driver::Saved {
-            boundary: Boundary::Call(_, wait),
-            ..
-        } = &handoff.driver
-        {
+        if let Driver::Saved { boundary: Boundary::Call(_, wait), .. } = &handoff.driver {
             if let HostWait::Approval(approval) = wait.as_ref() {
                 approval.restore(&self.permissions, &cfg.job.call_id);
             }
@@ -382,12 +328,7 @@ impl SessionToolRunner {
             let id = cfg.job.record.job_id.clone();
             let left = cfg.lifetime_deadline().saturating_sub(now_ms()).max(0) as u64;
             async move {
-                crate::agy_mcp::jobs::wait_run_code_watchdog(
-                    &jobs,
-                    &id,
-                    Duration::from_millis(left),
-                )
-                .await;
+                crate::agy_mcp::jobs::wait_run_code_watchdog(&jobs, &id, Duration::from_millis(left)).await;
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 let message = "TIMEOUT: background run_code exceeded its original lifetime limit";
                 jobs.finish_job_with_result(
@@ -535,17 +476,9 @@ impl SessionToolRunner {
                 observations: self.observations.clone(),
                 h_summary: saved.summary,
             };
-            let active = host.job_execution.as_ref().map(|e| e.start_until(std::time::Instant::now() + guest.remaining()));
-            let exec_res = guest.drive(
-                self,
-                processes,
-                cfg,
-                &mut host,
-                &inner,
-                &cancel,
-                &output,
-                boundary,
-            );
+            let active =
+                host.job_execution.as_ref().map(|e| e.start_until(std::time::Instant::now() + guest.remaining()));
+            let exec_res = guest.drive(self, processes, cfg, &mut host, &inner, &cancel, &output, boundary);
             drop(active);
             if matches!(self.keeper_run_code.states.lock().unwrap().get(id), Some(Program::Detached)) {
                 return Err(ToolsError::Cancelled("collector transferred".into()));
@@ -569,11 +502,7 @@ impl SessionToolRunner {
             let mut hot_files = host.h_summary.take_hot_files();
             for change in &report.changes {
                 if !change.is_unchanged() {
-                    run_code_host::upsert_hot_file_in_batch(
-                        &mut hot_files,
-                        &change.path,
-                        &change.after_rev_short,
-                    );
+                    run_code_host::upsert_hot_file_in_batch(&mut hot_files, &change.path, &change.after_rev_short);
                 }
             }
             Ok((
@@ -604,9 +533,7 @@ enum Start {
 fn result_is_timeout(joined: &RunCodeWorkerResult) -> bool {
     match joined {
         Ok((Ok(outcome), ..)) => outcome.error.as_ref().is_some_and(|e| e.code == "TIMEOUT"),
-        Ok((Err(ToolsError::RunCode { code, .. }), ..)) | Err(ToolsError::RunCode { code, .. }) => {
-            code == "TIMEOUT"
-        }
+        Ok((Err(ToolsError::RunCode { code, .. }), ..)) | Err(ToolsError::RunCode { code, .. }) => code == "TIMEOUT",
         _ => false,
     }
 }
@@ -617,11 +544,7 @@ fn stop_guest(processes: &dyn KeeperProcesses, id: &str) {
     }
 }
 
-fn send(
-    processes: &dyn KeeperProcesses,
-    id: &str,
-    msg: &Value,
-) -> std::result::Result<(), ToolsError> {
+fn send(processes: &dyn KeeperProcesses, id: &str, msg: &Value) -> std::result::Result<(), ToolsError> {
     let mut line = serde_json::to_vec(msg)?;
     line.push(b'\n');
     processes.write(id, &line)?;
@@ -633,10 +556,7 @@ fn now_ms() -> i64 {
 }
 
 fn timeout() -> ToolsError {
-    ToolsError::RunCode {
-        code: "TIMEOUT".into(),
-        message: "keeper run_code reached its original deadline".into(),
-    }
+    ToolsError::RunCode { code: "TIMEOUT".into(), message: "keeper run_code reached its original deadline".into() }
 }
 
 fn stopped(cancel: &CancellationToken, guest: &Guest) -> std::result::Result<(), ToolsError> {
@@ -657,9 +577,7 @@ impl Guest {
         cancel: &CancellationToken,
     ) -> std::result::Result<Self, ToolsError> {
         if cancel.is_cancelled() {
-            return Err(ToolsError::Cancelled(
-                "run_code cancelled before spawn".into(),
-            ));
+            return Err(ToolsError::Cancelled("run_code cancelled before spawn".into()));
         }
         let settings = RunCodeConfig::default();
         let script = resolve_runner_script(settings.runner_script.as_deref())?;
@@ -669,16 +587,12 @@ impl Guest {
         let process = processes.spawn(SpawnProcess {
             id: id.clone(),
             program: settings.node_binary,
-            args: vec![harness_process::path_for_node(&script)
-                .to_string_lossy()
-                .into_owned()],
+            args: vec![harness_process::path_for_node(&script).to_string_lossy().into_owned()],
             windows_raw_arg: None,
             cwd: std::env::current_dir().ok(),
             env: vec![],
             output: ProcessOutput::DuplexJob {
-                timeout_ms: startup
-                    + cfg.timeout_ms
-                    + settings.extra_grace_timeout.as_millis() as u64,
+                timeout_ms: startup + cfg.timeout_ms + settings.extra_grace_timeout.as_millis() as u64,
             },
         })?;
         let mut guest = Self {
@@ -720,10 +634,7 @@ impl Guest {
         Duration::from_millis(self.deadline_ms.saturating_sub(now_ms()).max(0) as u64)
     }
 
-    fn next(
-        &mut self,
-        processes: &dyn KeeperProcesses,
-    ) -> std::result::Result<Option<Value>, ToolsError> {
+    fn next(&mut self, processes: &dyn KeeperProcesses) -> std::result::Result<Option<Value>, ToolsError> {
         if let Some(newline) = self.pending.iter().position(|b| *b == b'\n') {
             let frame = serde_json::from_slice::<Value>(&self.pending[..newline]);
             self.pending.drain(..=newline);
@@ -736,9 +647,7 @@ impl Guest {
         }
         let read = read?;
         if read.start != self.offset {
-            return Err(ToolsError::Io(std::io::Error::other(
-                "keeper lost a run_code protocol byte",
-            )));
+            return Err(ToolsError::Io(std::io::Error::other("keeper lost a run_code protocol byte")));
         }
         self.offset = read.end;
         if read.data.is_empty() {
@@ -805,23 +714,10 @@ impl Guest {
                 Some("rpc_call") if expired => return Err(timeout()),
                 Some("rpc_call") => {
                     let req: Request = serde_json::from_value(msg)?;
-                    self.call(
-                        runner,
-                        processes,
-                        cfg,
-                        host,
-                        inner,
-                        cancel,
-                        req,
-                        HostWait::BeforeCall,
-                    )?;
+                    self.call(runner, processes, cfg, host, inner, cancel, req, HostWait::BeforeCall)?;
                 }
                 Some("exec_result") => {
-                    if expired
-                        && !msg["duration_ms"]
-                            .as_u64()
-                            .is_some_and(|ms| ms <= cfg.timeout_ms)
-                    {
+                    if expired && !msg["duration_ms"].as_u64().is_some_and(|ms| ms <= cfg.timeout_ms) {
                         return Err(timeout());
                     }
                     return Ok(decode_exec_result(
@@ -847,15 +743,7 @@ impl Guest {
         req: Request,
         wait: HostWait,
     ) -> std::result::Result<(), ToolsError> {
-        let callback = KeeperCallback {
-            runner,
-            processes,
-            cfg,
-            guest: self,
-            req: &req,
-            cancel,
-            wait: &wait,
-        };
+        let callback = KeeperCallback { runner, processes, cfg, guest: self, req: &req, cancel, wait: &wait };
         let result = if let HostWait::Bash(shell) = &wait {
             // Launch and approval already happened. Resume collection, not admission.
             let result = callback.run_shell(host, shell.clone(), inner);
@@ -870,12 +758,7 @@ impl Guest {
                 }
                 return Err(e);
             }
-            host.call_tool_with_keeper(
-                &req.name,
-                req.args.clone(),
-                Some(inner.clone()),
-                Some(&callback),
-            )
+            host.call_tool_with_keeper(&req.name, req.args.clone(), Some(inner.clone()), Some(&callback))
         };
         stopped(cancel, self)?;
         let mut msg = json!({"type":"rpc_result", "req_id":req.req_id, "call_id":cfg.job.call_id});
@@ -918,9 +801,7 @@ impl KeeperCallback<'_> {
         host: &SessionRunCodeHost,
         wait: impl FnOnce() -> HostWait,
     ) -> std::result::Result<(), ToolsError> {
-        self.runner.checkpoint(self.cfg, self.guest, host, || {
-            Boundary::Call(self.req.clone(), Box::new(wait()))
-        })
+        self.runner.checkpoint(self.cfg, self.guest, host, || Boundary::Call(self.req.clone(), Box::new(wait())))
     }
 
     pub(super) fn run(
@@ -943,11 +824,7 @@ impl KeeperCallback<'_> {
         stopped(self.cancel, self.guest)?;
         let (root, write, background) = {
             let gw = host.gateway.lock().unwrap();
-            (
-                gw.workspace_root().to_owned(),
-                gw.write_lock(),
-                gw.jobs().background_owner(),
-            )
+            (gw.workspace_root().to_owned(), gw.write_lock(), gw.jobs().background_owner())
         };
         let _write = write.try_lock().map_err(|_| {
             ToolsError::rejected(
@@ -956,10 +833,7 @@ impl KeeperCallback<'_> {
                 json!({"cmd":a.cmd}),
             )
         })?;
-        let id = JobId::new(format!(
-            "{}:bash:{}",
-            self.cfg.job.record.job_id, self.req.req_id
-        ));
+        let id = JobId::new(format!("{}:bash:{}", self.cfg.job.record.job_id, self.req.req_id));
         let shell = KeeperBash::start_nested(
             &root,
             &a.cmd,
@@ -969,9 +843,7 @@ impl KeeperCallback<'_> {
                 shell: a.shell,
                 pipefail: a.pipefail,
                 timeout_ms: Some(
-                    a.timeout_ms
-                        .unwrap_or(self.cfg.timeout_ms)
-                        .min(self.guest.remaining().as_millis().max(1) as u64),
+                    a.timeout_ms.unwrap_or(self.cfg.timeout_ms).min(self.guest.remaining().as_millis().max(1) as u64),
                 ),
                 cleanup_timeout: Some(Duration::from_secs(2)),
                 ..Default::default()
@@ -991,8 +863,7 @@ impl KeeperCallback<'_> {
         shell: KeeperBash,
         inner: &CancelToken,
     ) -> std::result::Result<Value, ToolsError> {
-        let output =
-            self.collect_shell(host, shell, inner, |shell| HostWait::Bash(shell.clone()))?;
+        let output = self.collect_shell(host, shell, inner, |shell| HostWait::Bash(shell.clone()))?;
         host.finish_keeper_bash(output, &self.req.name)
     }
 
@@ -1008,9 +879,7 @@ impl KeeperCallback<'_> {
             let poll = stopped(self.cancel, self.guest)
                 .and_then(|_| shell.poll(self.processes, inner).map_err(ToolsError::from));
             match poll {
-                Ok((_, Some(outcome))) => {
-                    return Ok(shell.render(outcome, &self.runner.jobs, &host.store))
-                }
+                Ok((_, Some(outcome))) => return Ok(shell.render(outcome, &self.runner.jobs, &host.store)),
                 Ok((false, None)) => std::thread::sleep(Duration::from_millis(50)),
                 Ok((true, None)) => (),
                 Err(e) => {

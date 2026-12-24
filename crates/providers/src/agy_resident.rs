@@ -9,9 +9,7 @@ use harness_types::{BackendEvent, ProviderError};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use super::{
-    bucket_for_model, AgyMcpSessionEnv, AgySessionState,
-};
+use super::{bucket_for_model, AgyMcpSessionEnv, AgySessionState};
 
 /// 默认交互回合静默收尾窗口（1.5 秒内无新步判定回合结束）。
 pub const DEFAULT_INTERACTIVE_QUIET_PERIOD: Duration = Duration::from_millis(1500);
@@ -56,11 +54,7 @@ pub fn default_agy_settings_path() -> Option<PathBuf> {
 }
 
 pub fn transcript_file_path(brain_dir: &Path, conv_id: &str) -> PathBuf {
-    brain_dir
-        .join(conv_id)
-        .join(".system_generated")
-        .join("logs")
-        .join("transcript_full.jsonl")
+    brain_dir.join(conv_id).join(".system_generated").join("logs").join("transcript_full.jsonl")
 }
 
 /// 只读解析会话 `transcript_full.jsonl` 的全部完整步骤行。
@@ -90,14 +84,18 @@ pub fn read_transcript_steps(brain_dir: &Path, conv_id: &str) -> Vec<Value> {
 fn transcript_identity(file: &std::fs::File) -> Option<(u64, u128)> {
     use std::os::windows::io::{AsRawHandle, RawHandle};
     #[repr(C)]
-    struct FileIdInfo { volume: u64, id: [u8; 16] }
+    struct FileIdInfo {
+        volume: u64,
+        id: [u8; 16],
+    }
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetFileInformationByHandleEx(handle: RawHandle, class: i32, info: *mut FileIdInfo, size: u32) -> i32;
     }
     let mut info = FileIdInfo { volume: 0, id: [0; 16] };
     // SAFETY: the file handle remains open and info has the FILE_ID_INFO layout.
-    let ok = unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), 18, &mut info, size_of::<FileIdInfo>() as u32) };
+    let ok =
+        unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), 18, &mut info, size_of::<FileIdInfo>() as u32) };
     (ok != 0).then(|| (info.volume, u128::from_ne_bytes(info.id)))
 }
 
@@ -109,7 +107,9 @@ fn transcript_identity(file: &std::fs::File) -> Option<(u64, u128)> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn transcript_identity(_: &std::fs::File) -> Option<(u64, u128)> { None }
+fn transcript_identity(_: &std::fs::File) -> Option<(u64, u128)> {
+    None
+}
 
 /// 增量读取 `transcript_full.jsonl`（按文件偏移只解析新增行，避免长会话重复全量解析）。
 #[derive(Default)]
@@ -146,7 +146,9 @@ impl IncrementalTranscriptReader {
         }
         let path = transcript_file_path(brain_dir, conv_id);
         let Ok(mut file) = std::fs::File::open(&path) else {
-            if self.snapshot.take().is_some() { self.invalidate(); }
+            if self.snapshot.take().is_some() {
+                self.invalidate();
+            }
             return &self.steps;
         };
         let Some(identity) = transcript_identity(&file) else {
@@ -196,9 +198,7 @@ impl IncrementalTranscriptReader {
 }
 
 pub fn is_transcript_error_step(step: &Value) -> bool {
-    step.get("type")
-        .and_then(Value::as_str)
-        .is_some_and(|t| t.contains("ERROR"))
+    step.get("type").and_then(Value::as_str).is_some_and(|t| t.contains("ERROR"))
 }
 
 fn is_user_input(step: &Value) -> bool {
@@ -211,7 +211,8 @@ fn is_submitted_prompt(content: &str, prompt: &str) -> bool {
     }
     // The CLI wraps the full user request and appends its own metadata; do
     // not use substring matching (including inside another prompt or metadata).
-    content.strip_prefix("<USER_REQUEST>\n")
+    content
+        .strip_prefix("<USER_REQUEST>\n")
         .and_then(|rest| rest.strip_prefix(prompt))
         .and_then(|rest| rest.strip_prefix("\n</USER_REQUEST>"))
         .is_some_and(|tail| tail.is_empty() || tail.starts_with("\n<ADDITIONAL_METADATA>\n"))
@@ -219,8 +220,11 @@ fn is_submitted_prompt(content: &str, prompt: &str) -> bool {
 
 pub(super) fn submitted_steps<'a>(steps: &'a [Value], prompt: &str) -> &'a [Value] {
     let Some(start) = steps.iter().position(|step| {
-        is_user_input(step) && step.get("content").and_then(Value::as_str).is_some_and(|content| is_submitted_prompt(content, prompt))
-    }) else { return &[]; };
+        is_user_input(step)
+            && step.get("content").and_then(Value::as_str).is_some_and(|content| is_submitted_prompt(content, prompt))
+    }) else {
+        return &[];
+    };
     let rest = &steps[start..];
     let end = rest.iter().skip(1).position(is_user_input).map_or(rest.len(), |i| i + 1);
     &rest[..end]
@@ -229,12 +233,7 @@ pub(super) fn submitted_steps<'a>(steps: &'a [Value], prompt: &str) -> &'a [Valu
 pub(super) enum ResidentTurnOutcome {
     Completed,
     Cancelled,
-    RateLimited {
-        message: String,
-        conv_id: Option<String>,
-        had_side_effects: bool,
-        last_tool: Option<String>,
-    },
+    RateLimited { message: String, conv_id: Option<String>, had_side_effects: bool, last_tool: Option<String> },
     FallbackToPrint(String), // Only before delivery is possible.
     FailedAfterDispatch(String),
 }
@@ -265,17 +264,13 @@ pub(super) async fn emit_resident_rate_limited(
     }
     let bucket_id = bucket_for_model(model_id);
     let snap = usage_probe.query().await.ok();
-    let reset_time = snap
-        .as_ref()
-        .and_then(|s| s.bucket_for_model(model_id).earliest_reset_time().map(str::to_owned));
+    let reset_time = snap.as_ref().and_then(|s| s.bucket_for_model(model_id).earliest_reset_time().map(str::to_owned));
     let continuation_hint = if had_side_effects {
         let mut g = session_state.lock().expect("session_state");
         g.was_interrupted = true;
         g.last_active_tool = last_tool;
         let tool = g.last_active_tool.clone().unwrap_or_else(|| "无".to_owned());
-        format!(
-            "；本回合已执行工具步骤（最后活跃工具 {tool}），未自动重放原任务，下一回合将按「上一回合被中断」续接"
-        )
+        format!("；本回合已执行工具步骤（最后活跃工具 {tool}），未自动重放原任务，下一回合将按「上一回合被中断」续接")
     } else {
         String::new()
     };

@@ -95,11 +95,21 @@ fn content_text(v: &Value) -> String {
 }
 
 fn clip(s: String) -> String {
-    if s.chars().count() > MAX_RESULT_CHARS { s.chars().take(MAX_RESULT_CHARS).collect() } else { s }
+    if s.chars().count() > MAX_RESULT_CHARS {
+        s.chars().take(MAX_RESULT_CHARS).collect()
+    } else {
+        s
+    }
 }
 
 /// 逐行解析 jsonl（只在内存里处理，不输出任何内容）。
-pub fn parse_lines(lines: impl Iterator<Item = Value>, minar_session: &str, parent: Option<&str>, cwd: &str, changes: &[ChangeRow]) -> Option<(Value, ClaudeStats)> {
+pub fn parse_lines(
+    lines: impl Iterator<Item = Value>,
+    minar_session: &str,
+    parent: Option<&str>,
+    cwd: &str,
+    changes: &[ChangeRow],
+) -> Option<(Value, ClaudeStats)> {
     let mut items: Vec<Item> = Vec::new();
     let mut asst_idx: HashMap<String, usize> = HashMap::new();
     let mut call_idx: HashMap<String, (usize, usize)> = HashMap::new();
@@ -168,7 +178,13 @@ pub fn parse_lines(lines: impl Iterator<Item = Value>, minar_session: &str, pare
                     Some("tool_use") => {
                         let id = b["id"].as_str().unwrap_or("").to_owned();
                         call_idx.insert(id.clone(), (idx, a.calls.len()));
-                        a.calls.push(Call { id, name: b["name"].as_str().unwrap_or("unknown").to_owned(), input: b["input"].clone(), start_ms: ts, end_ms: None });
+                        a.calls.push(Call {
+                            id,
+                            name: b["name"].as_str().unwrap_or("unknown").to_owned(),
+                            input: b["input"].clone(),
+                            start_ms: ts,
+                            end_ms: None,
+                        });
                     }
                     _ => {}
                 }
@@ -181,10 +197,17 @@ pub fn parse_lines(lines: impl Iterator<Item = Value>, minar_session: &str, pare
                 Value::Array(a) => {
                     for b in a {
                         if b["type"] == "tool_result" {
-                            let Some(&(ai, ci)) = b["tool_use_id"].as_str().and_then(|id| call_idx.get(id)) else { continue };
+                            let Some(&(ai, ci)) = b["tool_use_id"].as_str().and_then(|id| call_idx.get(id)) else {
+                                continue;
+                            };
                             if let Item::Asst(asst) = &mut items[ai] {
                                 asst.calls[ci].end_ms = Some(asst.calls[ci].end_ms.map_or(ts, |e| e.max(ts)));
-                                asst.results.push((asst.calls[ci].id.clone(), clip(content_text(&b["content"])), b["is_error"] == true, ts));
+                                asst.results.push((
+                                    asst.calls[ci].id.clone(),
+                                    clip(content_text(&b["content"])),
+                                    b["is_error"] == true,
+                                    ts,
+                                ));
                             }
                         } else if b["type"] == "text" || b["type"] == "image" {
                             text_parts.push(b.clone());
@@ -232,7 +255,14 @@ pub fn parse_lines(lines: impl Iterator<Item = Value>, minar_session: &str, pare
     let mut steps: Vec<Value> = Vec::new();
     let (mut first, mut last) = (i64::MAX, 0i64);
     if let Some((ts, text)) = &system_prompt {
-        let first_item = items.iter().map(|i| match i { Item::User(u) => u.ts_ms, Item::Asst(a) => a.ts_ms }).min().unwrap_or(*ts);
+        let first_item = items
+            .iter()
+            .map(|i| match i {
+                Item::User(u) => u.ts_ms,
+                Item::Asst(a) => a.ts_ms,
+            })
+            .min()
+            .unwrap_or(*ts);
         let ts = (*ts).min(first_item);
         first = ts;
         steps.push(json!({"step_id": 1, "timestamp": crate::makefun_atif::iso(ts), "source": "system", "message": text, "extra": {"system_prompt": true, "message_id": "system-prompt"}}));
@@ -331,10 +361,22 @@ pub fn parse_lines(lines: impl Iterator<Item = Value>, minar_session: &str, pare
 /// 读 jsonl 文件并转换；解析失败的行直接跳过。
 /// `seen` 是同一 Minar 会话里已导出过的 assistant message.id：SDK 分叉会把旧历史抄进新文件，抄来的前缀不再导出第二遍。
 /// `seen` holds assistant message ids already exported for this Minar session; a forked file's copied prefix is skipped.
-pub fn build_claude_atif(jsonl: &Path, minar_session: &str, parent: Option<&str>, cwd: &str, changes: &[ChangeRow], seen: &mut HashSet<String>) -> Option<(Value, ClaudeStats)> {
+pub fn build_claude_atif(
+    jsonl: &Path,
+    minar_session: &str,
+    parent: Option<&str>,
+    cwd: &str,
+    changes: &[ChangeRow],
+    seen: &mut HashSet<String>,
+) -> Option<(Value, ClaudeStats)> {
     let file = std::fs::File::open(jsonl).ok()?;
-    let mut lines: Vec<Value> = std::io::BufReader::new(file).lines().map_while(Result::ok).filter_map(|l| serde_json::from_str::<Value>(&l).ok()).collect();
-    let id_of = |l: &Value| (l["type"] == "assistant").then(|| l["message"]["id"].as_str().map(str::to_owned)).flatten();
+    let mut lines: Vec<Value> = std::io::BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|l| serde_json::from_str::<Value>(&l).ok())
+        .collect();
+    let id_of =
+        |l: &Value| (l["type"] == "assistant").then(|| l["message"]["id"].as_str().map(str::to_owned)).flatten();
     if let Some(last) = lines.iter().rposition(|l| id_of(l).is_some_and(|id| seen.contains(&id))) {
         let mut at = 0;
         lines.retain(|l| {
@@ -366,7 +408,12 @@ mod tests {
     }
 
     fn change(at: &str, id: &str) -> ChangeRow {
-        ChangeRow { at_ms: parse_ms(at).unwrap(), change_id: id.into(), path: "D:/w/repo/a.js".into(), content: "x\n".into() }
+        ChangeRow {
+            at_ms: parse_ms(at).unwrap(),
+            change_id: id.into(),
+            path: "D:/w/repo/a.js".into(),
+            content: "x\n".into(),
+        }
     }
 
     #[test]
@@ -425,7 +472,12 @@ mod tests {
         assert_eq!(w[0]["extra"]["derived_from"], "minar file.change event");
         assert_eq!(w[0]["extra"]["parent_call_id"], "toolu_1");
         // 其它步骤里没有 write
-        assert!(doc["steps"].as_array().unwrap().iter().enumerate().all(|(i, s)| i == 1 || s["tool_calls"].as_array().is_none()));
+        assert!(doc["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .all(|(i, s)| i == 1 || s["tool_calls"].as_array().is_none()));
     }
 
     #[test]
@@ -434,11 +486,13 @@ mod tests {
         // 第二个 run_code 调用，窗口与第一个重叠
         ls.insert(5, json!({"type":"assistant","uuid":"a9","sessionId":"sess-1","timestamp":"2026-12-15T05:00:04.000Z","message":{"id":"msg_9","model":"claude-x","usage":{"input_tokens":1,"output_tokens":1},"content":[{"type":"tool_use","id":"toolu_9","name":"mcp__harness__run_code","input":{}}]}}));
         ls.insert(6, json!({"type":"user","uuid":"u9","sessionId":"sess-1","timestamp":"2026-12-15T05:00:09.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_9","content":"x"}]}}));
-        let (_, stats) = parse_lines(ls.into_iter(), "ses_x", None, "D:/w", &[change("2026-12-15T05:00:05.000Z", "c1")]).unwrap();
+        let (_, stats) =
+            parse_lines(ls.into_iter(), "ses_x", None, "D:/w", &[change("2026-12-15T05:00:05.000Z", "c1")]).unwrap();
         assert_eq!((stats.derived, stats.dropped_changes), (0, 1));
         let mut other = lines();
         other[4]["message"]["content"][0]["name"] = json!("mcp__harness__bash");
-        let (_, stats) = parse_lines(other.into_iter(), "ses_x", None, "D:/w", &[change("2026-12-15T05:00:05.000Z", "c1")]).unwrap();
+        let (_, stats) =
+            parse_lines(other.into_iter(), "ses_x", None, "D:/w", &[change("2026-12-15T05:00:05.000Z", "c1")]).unwrap();
         assert_eq!(stats.derived, 0);
     }
 

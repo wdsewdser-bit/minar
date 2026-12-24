@@ -2,8 +2,8 @@
 //! W08 prefetch contracts; fake model, temporary workspace, no network.
 use harness_runtime::{prefetch::*, TierRouter, TierRouterConfig};
 use harness_types::{
-    events::PrefetchAction, BlobRef, Block, HarnessFeatures, InputId, PersistentEvent, ProviderId,
-    SessionId, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget,
+    events::PrefetchAction, BlobRef, Block, HarnessFeatures, InputId, PersistentEvent, ProviderId, SessionId,
+    ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget,
 };
 use std::{
     sync::{
@@ -61,12 +61,8 @@ impl PrefetchModel for Fake {
     }
     fn decide(&self, prompt: PrefetchPrompt) -> PrefetchFuture<Result<PrefetchDecision, String>> {
         self.prompts.lock().unwrap().push(prompt);
-        let (d, result, changed, flag) = (
-            self.delay,
-            self.decision.clone(),
-            self.changed.clone(),
-            self.dropped.clone(),
-        );
+        let (d, result, changed, flag) =
+            (self.delay, self.decision.clone(), self.changed.clone(), self.dropped.clone());
         Box::pin(async move {
             let _guard = DropFlag(flag);
             tokio::time::sleep(d).await;
@@ -107,22 +103,18 @@ fn router() -> TierRouter {
     TierRouter::new(TierRouterConfig {
         session_id: SessionId::new("s"),
         baseline_tier: Tier::High,
-        tier_bindings: [
-            (Tier::Low, "flash"),
-            (Tier::Med, "eye"),
-            (Tier::High, "main"),
-        ]
-        .into_iter()
-        .map(|(tier, model)| TierBindingInfo {
-            tier,
-            primary: TierBindingTarget {
-                provider_id: ProviderId::new("fake"),
-                model_id: model.into(),
-                default_thinking: ThinkingLevel::Medium,
-            },
-            fallback: None,
-        })
-        .collect(),
+        tier_bindings: [(Tier::Low, "flash"), (Tier::Med, "eye"), (Tier::High, "main")]
+            .into_iter()
+            .map(|(tier, model)| TierBindingInfo {
+                tier,
+                primary: TierBindingTarget {
+                    provider_id: ProviderId::new("fake"),
+                    model_id: model.into(),
+                    default_thinking: ThinkingLevel::Medium,
+                },
+                fallback: None,
+            })
+            .collect(),
         enabled_pool: vec![],
     })
     .unwrap()
@@ -147,12 +139,7 @@ fn input(dir: &TempDir) -> PrefetchInput {
     }
 }
 fn coord(path: &str, start_line: u32, end_line: u32) -> SliceCoordinate {
-    SliceCoordinate {
-        path: path.into(),
-        start_line,
-        end_line,
-        reason: "inspect".into(),
-    }
+    SliceCoordinate { path: path.into(), start_line, end_line, reason: "inspect".into() }
 }
 fn slices(cs: Vec<SliceCoordinate>) -> PrefetchDecision {
     PrefetchDecision::Prefetch { slices: cs }
@@ -170,21 +157,12 @@ async fn disabled_is_zero_latency_without_model_or_route() {
     let events = Arc::new(Events::default());
     let service = SmartSlicePrefetcher::new(model.clone(), events.clone());
     let start = tokio::time::Instant::now();
-    let out = service
-        .run(&HarnessFeatures::vanilla_classic(), &router(), i)
-        .await;
+    let out = service.run(&HarnessFeatures::vanilla_classic(), &router(), i).await;
     assert_eq!(out.action, PrefetchAction::Skipped);
     assert_eq!(start.elapsed(), Duration::ZERO);
     assert!(model.prompts.lock().unwrap().is_empty());
     assert_eq!(events.0.lock().unwrap().len(), 1);
-    assert!(matches!(
-        out.event,
-        PersistentEvent::PrefetchCompleted {
-            duration_ms: 0,
-            model_id: None,
-            ..
-        }
-    ));
+    assert!(matches!(out.event, PersistentEvent::PrefetchCompleted { duration_ms: 0, model_id: None, .. }));
 }
 #[tokio::test(start_paused = true)]
 async fn skip_prefetch_also_bypasses() {
@@ -209,13 +187,7 @@ async fn pass_fast_channel_finishes_at_300ms_without_waiting_four_seconds() {
 async fn pass_returns_immediately_not_after_fast_budget() {
     let dir = TempDir::new().unwrap();
     let out = run(Arc::new(Fake::new(PrefetchDecision::Pass)), input(&dir)).await;
-    assert!(matches!(
-        out.event,
-        PersistentEvent::PrefetchCompleted {
-            duration_ms: 0..=1,
-            ..
-        }
-    ));
+    assert!(matches!(out.event, PersistentEvent::PrefetchCompleted { duration_ms: 0..=1, .. }));
 }
 #[tokio::test(start_paused = true)]
 async fn timeout_drops_model_and_turn_continues_at_ten_seconds() {
@@ -230,18 +202,12 @@ async fn timeout_drops_model_and_turn_continues_at_ten_seconds() {
     assert_eq!(start.elapsed(), HARD_TIMEOUT);
     assert!(f.dropped.load(Ordering::SeqCst));
     assert!(f.generation_dropped.load(Ordering::SeqCst));
-    let mut blocks = vec![Block::Text {
-        text: "continue turn".into(),
-    }];
+    let mut blocks = vec![Block::Text { text: "continue turn".into() }];
     out.append_to(&mut blocks);
     assert_eq!(blocks.len(), 1);
     assert!(matches!(
         out.event,
-        PersistentEvent::PrefetchCompleted {
-            action: PrefetchAction::Skipped,
-            duration_ms: 10000,
-            ..
-        }
+        PersistentEvent::PrefetchCompleted { action: PrefetchAction::Skipped, duration_ms: 10000, .. }
     ));
 }
 #[tokio::test(start_paused = true)]
@@ -272,8 +238,7 @@ async fn late_pass_is_cancelled_at_300ms() {
     f.delay = Duration::from_millis(800);
     let f = Arc::new(f);
     let clock = Arc::new(harness_types::ManualClock::new(0));
-    let prefetch = SmartSlicePrefetcher::new(f.clone(), Arc::new(Events::default()))
-        .with_clock(clock.clone());
+    let prefetch = SmartSlicePrefetcher::new(f.clone(), Arc::new(Events::default())).with_clock(clock.clone());
     let features = HarnessFeatures { enable_prefetch: true, ..HarnessFeatures::ultra_saver() };
     let router = router();
     let work = prefetch.run(&features, &router, input(&dir));
@@ -284,7 +249,8 @@ async fn late_pass_is_cancelled_at_300ms() {
         std::future::poll_fn(|cx| {
             assert!(std::future::Future::poll(work.as_mut(), cx).is_pending());
             std::task::Poll::Ready(())
-        }).await;
+        })
+        .await;
     }
     clock.advance_ms(1);
     let out = work.await;
@@ -322,11 +288,7 @@ async fn coordinates_are_real_verbatim_lines_with_raw_byte_revision() {
     let dir = TempDir::new().unwrap();
     let i = input(&dir);
     let hash = i.hot_files[0].current_blob_hash.clone();
-    let out = run(
-        Arc::new(Fake::new(slices(vec![coord("source.rs", 1, 2)]))),
-        i,
-    )
-    .await;
+    let out = run(Arc::new(Fake::new(slices(vec![coord("source.rs", 1, 2)]))), i).await;
     assert_eq!(out.action, PrefetchAction::Prefetch);
     assert_eq!(out.slices[0].verbatim_lines, "first\r\nsecond\n");
     assert_eq!(out.slices[0].rev_short, hash[..8]);
@@ -335,13 +297,7 @@ async fn coordinates_are_real_verbatim_lines_with_raw_byte_revision() {
     let mut blocks = vec![];
     out.append_to(&mut blocks);
     assert!(matches!(&blocks[0], Block::PrefetchedContext { .. }));
-    if let PersistentEvent::PrefetchCompleted {
-        slices,
-        tier,
-        model_id,
-        ..
-    } = out.event
-    {
+    if let PersistentEvent::PrefetchCompleted { slices, tier, model_id, .. } = out.event {
         assert_eq!(slices[0].rev_short, hash[..8]);
         assert_eq!(tier, Tier::Low);
         assert_eq!(model_id.as_deref(), Some("flash"));
@@ -403,19 +359,10 @@ async fn binary_and_empty_files_are_rejected() {
     let mut i = input(&dir);
     for (name, data) in [("binary", vec![255, 0]), ("empty", vec![])] {
         std::fs::write(dir.path().join(name), &data).unwrap();
-        i.hot_files.push(HotFile {
-            path: name.into(),
-            current_blob_hash: BlobRef::from_bytes(&data, "text/plain").blake3,
-        });
+        i.hot_files
+            .push(HotFile { path: name.into(), current_blob_hash: BlobRef::from_bytes(&data, "text/plain").blake3 });
     }
-    let out = run(
-        Arc::new(Fake::new(slices(vec![
-            coord("binary", 1, 1),
-            coord("empty", 1, 1),
-        ]))),
-        i,
-    )
-    .await;
+    let out = run(Arc::new(Fake::new(slices(vec![coord("binary", 1, 1), coord("empty", 1, 1)]))), i).await;
     assert!(out.slices.is_empty());
     assert_eq!(out.diagnostics.len(), 2);
 }
@@ -437,9 +384,7 @@ async fn low_off_route_preserves_main_router_and_limits_prompt() {
     assert_eq!(p.target.thinking, ThinkingLevel::Off);
     assert_eq!(p.recent_text_turns.len(), 2);
     assert!(
-        p.user_text.len()
-            + p.ledger_and_notes.len()
-            + p.recent_text_turns.iter().map(String::len).sum::<usize>()
+        p.user_text.len() + p.ledger_and_notes.len() + p.recent_text_turns.iter().map(String::len).sum::<usize>()
             <= 16384
     );
     assert_eq!(router.active(), &before);
@@ -462,8 +407,7 @@ async fn med_vision_borrow_only_when_main_lacks_vision() {
     let dir = TempDir::new().unwrap();
     let mut i = input(&dir);
     i.main_supports_vision = false;
-    i.screenshots
-        .push(BlobRef::from_bytes(b"fake image", "image/png"));
+    i.screenshots.push(BlobRef::from_bytes(b"fake image", "image/png"));
     let f = Arc::new(Fake::new(PrefetchDecision::Pass));
     let out = run(f.clone(), i.clone()).await;
     assert_eq!(*f.vision.lock().unwrap(), vec![(Tier::Med, "eye".into())]);
@@ -491,11 +435,7 @@ async fn slice_count_and_lines_are_bounded() {
     let text = "line\n".repeat(500);
     std::fs::write(dir.path().join("source.rs"), &text).unwrap();
     i.hot_files[0].current_blob_hash = BlobRef::from_bytes(text.as_bytes(), "text/plain").blake3;
-    let out = run(
-        Arc::new(Fake::new(slices(vec![coord("source.rs", 1, 500); 40]))),
-        i,
-    )
-    .await;
+    let out = run(Arc::new(Fake::new(slices(vec![coord("source.rs", 1, 500); 40]))), i).await;
     assert_eq!(out.slices.len(), 16);
     assert!(out.slices.iter().all(|s| s.end_line == 200));
 }
@@ -517,11 +457,7 @@ async fn symlink_or_junction_escape_is_rejected() {
             .arg(outside.path())
             .output()
             .unwrap();
-        assert!(
-            output.status.success(),
-            "junction creation failed: {:?}",
-            output
-        );
+        assert!(output.status.success(), "junction creation failed: {:?}", output);
     }
     #[cfg(unix)]
     std::os::unix::fs::symlink(outside.path(), &link).unwrap();
@@ -529,11 +465,7 @@ async fn symlink_or_junction_escape_is_rejected() {
         path: "link/secret.rs".into(),
         current_blob_hash: BlobRef::from_bytes(b"outside\n", "text/plain").blake3,
     });
-    let out = run(
-        Arc::new(Fake::new(slices(vec![coord("link/secret.rs", 1, 1)]))),
-        i,
-    )
-    .await;
+    let out = run(Arc::new(Fake::new(slices(vec![coord("link/secret.rs", 1, 1)]))), i).await;
     assert!(out.slices.is_empty());
     assert!(!out.diagnostics.is_empty());
 }
@@ -553,14 +485,7 @@ async fn oversized_file_and_output_are_rejected() {
         path: "long".into(),
         current_blob_hash: BlobRef::from_bytes(long_line.as_bytes(), "text/plain").blake3,
     });
-    let out = run(
-        Arc::new(Fake::new(slices(vec![
-            coord("huge", 1, 1),
-            coord("long", 1, 1),
-        ]))),
-        i,
-    )
-    .await;
+    let out = run(Arc::new(Fake::new(slices(vec![coord("huge", 1, 1), coord("long", 1, 1)]))), i).await;
     assert!(out.slices.is_empty());
     assert_eq!(out.diagnostics.len(), 2);
 }
@@ -568,22 +493,13 @@ async fn oversized_file_and_output_are_rejected() {
 async fn prompt_metadata_and_text_share_one_budget() {
     let dir = TempDir::new().unwrap();
     let mut i = input(&dir);
-    i.hot_files = (0..100)
-        .map(|_| HotFile {
-            path: "p".repeat(500),
-            current_blob_hash: "a".repeat(64),
-        })
-        .collect();
+    i.hot_files = (0..100).map(|_| HotFile { path: "p".repeat(500), current_blob_hash: "a".repeat(64) }).collect();
     i.user_text = "u".repeat(20000);
     let f = Arc::new(Fake::new(PrefetchDecision::Pass));
     run(f.clone(), i).await;
     let prompts = f.prompts.lock().unwrap();
     let p = &prompts[0];
-    let metadata: usize = p
-        .hot_files
-        .iter()
-        .map(|f| f.path.len() + f.current_blob_hash.len() + 32)
-        .sum();
+    let metadata: usize = p.hot_files.iter().map(|f| f.path.len() + f.current_blob_hash.len() + 32).sum();
     assert!(
         metadata
             + p.user_text.len()

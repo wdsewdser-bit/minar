@@ -23,16 +23,12 @@ impl DeployState {
         }
         // All script launch descriptors carry a quoted --web-dist. The rest
         // of the command line, including data/auth/LAN flags, stays byte-identical.
-        let (before, after) = record["current"]["arguments"].as_str()
+        let (before, after) = record["current"]["arguments"]
+            .as_str()
             .and_then(|args| args.split_once("--web-dist \""))
             .and_then(|(before, value)| value.split_once('"').map(|(_, after)| (before, after)))
             .ok_or_else(|| io::Error::other("deploy state has no quoted --web-dist"))?;
-        Ok(Self {
-            path: path.to_owned(),
-            args_before_web: before.to_owned(),
-            args_after_web: after.to_owned(),
-            record,
-        })
+        Ok(Self { path: path.to_owned(), args_before_web: before.to_owned(), args_after_web: after.to_owned(), record })
     }
 
     fn descriptor(&self, release: &ReleaseIdentity) -> Value {

@@ -126,10 +126,7 @@ fn seven_concurrent_streams_on_large_histories_stay_indexed_and_fast() {
             Ok(details.join(" | "))
         })
         .unwrap();
-    assert!(
-        plan.contains("event_finalized_msg"),
-        "expected query plan to use event_finalized_msg index, got: {plan}"
-    );
+    assert!(plan.contains("event_finalized_msg"), "expected query plan to use event_finalized_msg index, got: {plan}");
 
     // Subscribe tail on all 7 sessions.
     let mut sub = server
@@ -164,7 +161,8 @@ fn seven_concurrent_streams_on_large_histories_stay_indexed_and_fast() {
                 .dispatcher
                 .commit(|s| {
                     s.write_with(move |tx, _| {
-                        let seq: i64 = tx.query_row("SELECT last_seq + 1 FROM stream WHERE id=?1", [&sid_str], |r| r.get(0))?;
+                        let seq: i64 =
+                            tx.query_row("SELECT last_seq + 1 FROM stream WHERE id=?1", [&sid_str], |r| r.get(0))?;
                         tx.execute("UPDATE stream SET last_seq=?1 WHERE id=?2", (seq, &sid_str))?;
                         tx.execute(
                             "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json)
@@ -218,13 +216,7 @@ fn seven_concurrent_streams_on_large_histories_stay_indexed_and_fast() {
         "streaming_perf: 7-stream x 10 steps={:?}, 30 idle polls={:?}, context_reconstruct(3k events)={:?}, plan={}",
         stream_elapsed, idle_elapsed, ctx_elapsed, plan
     );
-    assert!(
-        stream_elapsed.as_secs_f64() < 5.0,
-        "7-stream streaming took too long: {stream_elapsed:?}"
-    );
-    assert!(
-        idle_elapsed.as_millis() < 500,
-        "30 idle polls took too long: {idle_elapsed:?}"
-    );
+    assert!(stream_elapsed.as_secs_f64() < 5.0, "7-stream streaming took too long: {stream_elapsed:?}");
+    assert!(idle_elapsed.as_millis() < 500, "30 idle polls took too long: {idle_elapsed:?}");
     assert!(admin.scopes.contains(&DeviceScope::Read));
 }

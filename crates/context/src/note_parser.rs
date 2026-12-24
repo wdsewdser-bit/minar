@@ -58,11 +58,7 @@ fn extract_notes_internal(
 
     // 开关关闭时直接透传归一化文本，不解析也不剥离 <note> / Pass through normalized text when disabled.
     if !features.enable_inline_notes {
-        return NoteExtractionResult {
-            notes: Vec::new(),
-            diagnostics: Vec::new(),
-            cleaned_text: text,
-        };
+        return NoteExtractionResult { notes: Vec::new(), diagnostics: Vec::new(), cleaned_text: text };
     }
 
     let mut mask_text = text.clone();
@@ -81,15 +77,9 @@ fn extract_notes_internal(
 
         if is_note_open_at(&text, i) {
             let after_tag = i + "<note".len();
-            if let Some((attr_end, self_closing)) =
-                find_tag_close(&text, after_tag, &masks.all_masked)
-            {
+            if let Some((attr_end, self_closing)) = find_tag_close(&text, after_tag, &masks.all_masked) {
                 let attr_str = &text[after_tag..attr_end];
-                let open_end = if self_closing {
-                    attr_end + 2
-                } else {
-                    attr_end + 1
-                };
+                let open_end = if self_closing { attr_end + 2 } else { attr_end + 1 };
 
                 if self_closing {
                     let (note, diag) = build_note_tag(attr_str, "", valid_session_seqs);
@@ -117,10 +107,8 @@ fn extract_notes_internal(
                     if used_fallback || text[i..close_end].contains('`') {
                         // 用非空白 ASCII `'x'` 占位（保留 `'\n'` 与 1:1 字节偏移），避免 ≥4 个空格触发 CommonMark 缩进代码块。
                         // Fill with non-whitespace ASCII `'x'` (preserving `'\n'` & byte offsets) so >=4 spaces never form an indented code block.
-                        let blanked: String = mask_text[i..close_end]
-                            .bytes()
-                            .map(|b| if b == b'\n' { '\n' } else { 'x' })
-                            .collect();
+                        let blanked: String =
+                            mask_text[i..close_end].bytes().map(|b| if b == b'\n' { '\n' } else { 'x' }).collect();
                         mask_text.replace_range(i..close_end, &blanked);
                         masks = compute_code_masks(&mask_text);
                     }
@@ -134,17 +122,9 @@ fn extract_notes_internal(
         i = advance_char(&text, i);
     }
 
-    let cleaned_text = if remove_ranges.is_empty() {
-        text
-    } else {
-        strip_ranges(&text, &remove_ranges)
-    };
+    let cleaned_text = if remove_ranges.is_empty() { text } else { strip_ranges(&text, &remove_ranges) };
 
-    NoteExtractionResult {
-        notes,
-        diagnostics,
-        cleaned_text,
-    }
+    NoteExtractionResult { notes, diagnostics, cleaned_text }
 }
 
 fn is_note_open_at(text: &str, offset: usize) -> bool {
@@ -154,9 +134,7 @@ fn is_note_open_at(text: &str, offset: usize) -> bool {
     }
     let after = offset + "<note".len();
     after < bytes.len()
-        && (bytes[after].is_ascii_whitespace()
-            || bytes[after] == b'>'
-            || text[after..].starts_with("/>"))
+        && (bytes[after].is_ascii_whitespace() || bytes[after] == b'>' || text[after..].starts_with("/>"))
 }
 
 /// 使用 `pulldown-cmark` 单趟取得全部代码块与行内代码字节区间。
@@ -227,20 +205,12 @@ fn enclosing_range(offset: usize, masked: &[(usize, usize)]) -> Option<(usize, u
 }
 
 fn advance_char(text: &str, offset: usize) -> usize {
-    text[offset..]
-        .chars()
-        .next()
-        .map(|c| offset + c.len_utf8())
-        .unwrap_or(text.len())
+    text[offset..].chars().next().map(|c| offset + c.len_utf8()).unwrap_or(text.len())
 }
 
 /// 查找 `<note ...>` 起始标签闭合 `>` 或 `/>`：遇到掩码区间或非引号 `<` 立即放弃，防止跨块吞并。
 /// Find closing `>` or `/>` of `<note ...>`, aborting on masked regions or unquoted `<`.
-fn find_tag_close(
-    text: &str,
-    start: usize,
-    masked_ranges: &[(usize, usize)],
-) -> Option<(usize, bool)> {
+fn find_tag_close(text: &str, start: usize, masked_ranges: &[(usize, usize)]) -> Option<(usize, bool)> {
     let bytes = text.as_bytes();
     let mut i = start;
     let mut quote: Option<u8> = None;
@@ -275,13 +245,8 @@ fn find_tag_close(
 
 /// 在 `open_end` 之后查找匹配的 `</note>`；若先遇到新的未掩码 `<note` 起始标签则放弃。
 /// Find matching `</note>` after `open_end`, aborting if an unmasked `<note` appears first.
-fn find_closing_note_tag(
-    text: &str,
-    open_end: usize,
-    masks: &CodeMasks,
-) -> Option<(usize, usize, bool)> {
-    let next_note_limit = find_next_unmasked_note_open(text, open_end, &masks.all_masked)
-        .unwrap_or(text.len());
+fn find_closing_note_tag(text: &str, open_end: usize, masks: &CodeMasks) -> Option<(usize, usize, bool)> {
+    let next_note_limit = find_next_unmasked_note_open(text, open_end, &masks.all_masked).unwrap_or(text.len());
     let window = &text[..next_note_limit];
 
     // 1. 优先在 [open_end, next_note_limit) 中寻找完全未被代码块与行内代码掩码的 `</note>`
@@ -322,11 +287,7 @@ fn find_closing_note_tag(
     None
 }
 
-fn find_next_unmasked_note_open(
-    text: &str,
-    mut pos: usize,
-    masked_ranges: &[(usize, usize)],
-) -> Option<usize> {
+fn find_next_unmasked_note_open(text: &str, mut pos: usize, masked_ranges: &[(usize, usize)]) -> Option<usize> {
     while pos < text.len() {
         let rel = text[pos..].find("<note")?;
         let abs = pos + rel;
@@ -344,23 +305,13 @@ fn build_note_tag(
     valid_session_seqs: Option<&BTreeSet<u64>>,
 ) -> (NoteTag, Option<RejectionError>) {
     let attrs = parse_attributes(attr_str);
-    let kind = attrs
-        .iter()
-        .find(|(k, _)| k == "kind")
-        .map(|(_, v)| v.clone())
-        .unwrap_or_else(|| "progress".to_string());
+    let kind =
+        attrs.iter().find(|(k, _)| k == "kind").map(|(_, v)| v.clone()).unwrap_or_else(|| "progress".to_string());
 
-    let task_key = attrs
-        .iter()
-        .find(|(k, _)| k == "task" || k == "task_key")
-        .map(|(_, v)| v.clone())
-        .filter(|v| !v.is_empty());
+    let task_key =
+        attrs.iter().find(|(k, _)| k == "task" || k == "task_key").map(|(_, v)| v.clone()).filter(|v| !v.is_empty());
 
-    let status = attrs
-        .iter()
-        .find(|(k, _)| k == "status")
-        .map(|(_, v)| v.clone())
-        .filter(|v| !v.is_empty());
+    let status = attrs.iter().find(|(k, _)| k == "status").map(|(_, v)| v.clone()).filter(|v| !v.is_empty());
 
     let raw_evidence = attrs
         .iter()
@@ -539,18 +490,11 @@ pub fn strip_thinking_from_message(msg: &mut Message) -> bool {
 }
 
 fn is_thinking_native_item(item: &harness_types::NativeItem) -> bool {
-    if matches!(
-        item.kind.as_str(),
-        "thinking" | "redacted_thinking" | "reasoning"
-    ) {
+    if matches!(item.kind.as_str(), "thinking" | "redacted_thinking" | "reasoning") {
         return true;
     }
     if item.backend == "gemini_native" && item.kind == "content_part" {
-        let is_thought = item
-            .payload
-            .get("thought")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let is_thought = item.payload.get("thought").and_then(|v| v.as_bool()).unwrap_or(false);
         let has_function_call = item.payload.get("functionCall").is_some();
         return is_thought && !has_function_call;
     }
@@ -580,31 +524,52 @@ mod strip_thinking_tests {
             is_pinned: false,
             complete: true,
             native_items: vec![
-                NativeItem { backend: "anthropic".into(), kind: "thinking".into(), payload: json!({"thinking":"x","signature":"s"}) },
-                NativeItem { backend: "anthropic".into(), kind: "redacted_thinking".into(), payload: json!({"data":"abc"}) },
-                NativeItem { backend: "responses".into(), kind: "reasoning".into(), payload: json!({"encrypted_content":"enc"}) },
-                NativeItem { backend: "gemini_native".into(), kind: "content_part".into(), payload: json!({"thought":true,"text":"hmm"}) },
-                NativeItem { backend: "gemini_native".into(), kind: "content_part".into(), payload: json!({"thoughtSignature":"sig","functionCall":{"name":"run_code","args":{}}}) },
-                NativeItem { backend: "anthropic".into(), kind: "token_usage".into(), payload: json!({"input_tokens":10}) },
-                NativeItem { backend: "harness".into(), kind: "request_backend".into(), payload: json!({"provider":"anthropic"}) },
+                NativeItem {
+                    backend: "anthropic".into(),
+                    kind: "thinking".into(),
+                    payload: json!({"thinking":"x","signature":"s"}),
+                },
+                NativeItem {
+                    backend: "anthropic".into(),
+                    kind: "redacted_thinking".into(),
+                    payload: json!({"data":"abc"}),
+                },
+                NativeItem {
+                    backend: "responses".into(),
+                    kind: "reasoning".into(),
+                    payload: json!({"encrypted_content":"enc"}),
+                },
+                NativeItem {
+                    backend: "gemini_native".into(),
+                    kind: "content_part".into(),
+                    payload: json!({"thought":true,"text":"hmm"}),
+                },
+                NativeItem {
+                    backend: "gemini_native".into(),
+                    kind: "content_part".into(),
+                    payload: json!({"thoughtSignature":"sig","functionCall":{"name":"run_code","args":{}}}),
+                },
+                NativeItem {
+                    backend: "anthropic".into(),
+                    kind: "token_usage".into(),
+                    payload: json!({"input_tokens":10}),
+                },
+                NativeItem {
+                    backend: "harness".into(),
+                    kind: "request_backend".into(),
+                    payload: json!({"provider":"anthropic"}),
+                },
             ],
         };
         assert!(strip_thinking_from_message(&mut msg));
         assert!(msg.canonical_bytes_ref.is_none());
         assert_eq!(msg.blocks.len(), 1);
         assert!(matches!(msg.blocks[0], Block::Text { .. }));
-        let remaining: Vec<(&str, &str)> = msg
-            .native_items
-            .iter()
-            .map(|i| (i.backend.as_str(), i.kind.as_str()))
-            .collect();
+        let remaining: Vec<(&str, &str)> =
+            msg.native_items.iter().map(|i| (i.backend.as_str(), i.kind.as_str())).collect();
         assert_eq!(
             remaining,
-            vec![
-                ("gemini_native", "content_part"),
-                ("anthropic", "token_usage"),
-                ("harness", "request_backend"),
-            ]
+            vec![("gemini_native", "content_part"), ("anthropic", "token_usage"), ("harness", "request_backend"),]
         );
     }
 }

@@ -2,14 +2,13 @@ use std::sync::{Arc, Barrier};
 use std::time::Instant;
 
 use harness_store::{
-    apply_migrations_with, sql_checksum, AppendEventRequest, BlobStorageKind,
-    CreateCheckpointRequest, CreateSessionRequest, IdempotentCommand, MessageSearchEntry,
-    Migration, RecordFileChangeRequest, RecordMessageRequest, SearchMessagesQuery, Store,
-    StoreConfig, StoreError, INLINE_BLOB_THRESHOLD, MIGRATIONS,
+    apply_migrations_with, sql_checksum, AppendEventRequest, BlobStorageKind, CreateCheckpointRequest,
+    CreateSessionRequest, IdempotentCommand, MessageSearchEntry, Migration, RecordFileChangeRequest,
+    RecordMessageRequest, SearchMessagesQuery, Store, StoreConfig, StoreError, INLINE_BLOB_THRESHOLD, MIGRATIONS,
 };
 use harness_types::{
-    BlobRef, ChangeId, CheckpointId, CommandId, DeviceId, DeviceScope, EventId, MessageId,
-    RevertMode, RpcErrorCode, SessionId, StreamId, Tier, WorkspaceId,
+    BlobRef, ChangeId, CheckpointId, CommandId, DeviceId, DeviceScope, EventId, MessageId, RevertMode, RpcErrorCode,
+    SessionId, StreamId, Tier, WorkspaceId,
 };
 use rusqlite::Connection;
 use serde_json::json;
@@ -30,9 +29,7 @@ fn setup_base(store: &Store) -> (DeviceId, WorkspaceId, SessionId) {
             1_000,
         )
         .expect("register device");
-    store
-        .create_workspace(workspace_id.clone(), "D:/Harness", "d:/harness", 1_000)
-        .expect("create workspace");
+    store.create_workspace(workspace_id.clone(), "D:/Harness", "d:/harness", 1_000).expect("create workspace");
     let created = store
         .create_session(CreateSessionRequest {
             session_id: session_id.clone(),
@@ -68,11 +65,8 @@ fn migration_idempotent_and_checksum_tamper_rejected() {
 
         let (checksum, mode, fk, r_cache, r_temp): (String, String, i64, i64, i64) = store
             .read_with(|conn| {
-                let c: String = conn.query_row(
-                    "SELECT checksum FROM schema_migration WHERE version = 1",
-                    [],
-                    |r| r.get(0),
-                )?;
+                let c: String =
+                    conn.query_row("SELECT checksum FROM schema_migration WHERE version = 1", [], |r| r.get(0))?;
                 let m: String = conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?;
                 let f: i64 = conn.query_row("PRAGMA foreign_keys;", [], |r| r.get(0))?;
                 let cache: i64 = conn.query_row("PRAGMA cache_size;", [], |r| r.get(0))?;
@@ -113,36 +107,24 @@ fn migration_idempotent_and_checksum_tamper_rejected() {
     // Tamper stored checksum in schema_migration.
     {
         let conn = Connection::open(root.join("database.sqlite")).expect("raw open");
-        conn.execute(
-            "UPDATE schema_migration SET checksum = 'tampered-deadbeef' WHERE version = 1",
-            [],
-        )
-        .expect("tamper checksum");
+        conn.execute("UPDATE schema_migration SET checksum = 'tampered-deadbeef' WHERE version = 1", [])
+            .expect("tamper checksum");
     }
 
     let err = match Store::open(StoreConfig::new(&root)) {
         Ok(_) => panic!("tampered checksum must fail"),
         Err(e) => e,
     };
-    assert!(matches!(
-        err,
-        StoreError::MigrationChecksumMismatch { version: 1, .. }
-    ));
+    assert!(matches!(err, StoreError::MigrationChecksumMismatch { version: 1, .. }));
 
     // Also verify apply_migrations_with rejects modified SQL text for an applied version.
     let tmp2 = TempDir::new().expect("tempdir 2");
     let mut conn2 = Connection::open(tmp2.path().join("m2.sqlite")).expect("open m2");
     apply_migrations_with(&mut conn2, MIGRATIONS).expect("apply v1");
     let mut altered = MIGRATIONS.to_vec();
-    altered[0] = Migration {
-        version: 1,
-        sql: "CREATE TABLE dummy(id TEXT PRIMARY KEY);",
-    };
+    altered[0] = Migration { version: 1, sql: "CREATE TABLE dummy(id TEXT PRIMARY KEY);" };
     let err2 = apply_migrations_with(&mut conn2, &altered).expect_err("altered sql must fail");
-    assert!(matches!(
-        err2,
-        StoreError::MigrationChecksumMismatch { version: 1, .. }
-    ));
+    assert!(matches!(err2, StoreError::MigrationChecksumMismatch { version: 1, .. }));
 }
 
 #[test]
@@ -215,15 +197,10 @@ fn concurrent_command_idempotency_across_8_threads() {
     }
 
     // Total seq should be 1 (session.created) + 10 rounds = 11.
-    let last_seq = store
-        .get_stream_last_seq(session_id.as_str())
-        .expect("get last seq")
-        .expect("stream exists");
+    let last_seq = store.get_stream_last_seq(session_id.as_str()).expect("get last seq").expect("stream exists");
     assert_eq!(last_seq, 11);
 
-    let events = store
-        .list_events(session_id.as_str(), 0, 100)
-        .expect("list events");
+    let events = store.list_events(session_id.as_str(), 0, 100).expect("list events");
     assert_eq!(events.len(), 11);
 
     // Same command_id with different params_hash must fail with CommandConflict.
@@ -282,24 +259,12 @@ fn expected_seq_revision_conflict() {
         )
         .expect_err("stale expected_seq must fail");
 
-    assert!(matches!(
-        err,
-        StoreError::RevisionConflict {
-            expected_seq: 99,
-            actual_seq: 1,
-            ..
-        }
-    ));
+    assert!(matches!(err, StoreError::RevisionConflict { expected_seq: 99, actual_seq: 1, .. }));
     assert_eq!(err.rpc_code(), RpcErrorCode::RevisionConflict);
     assert_eq!(err.code_name(), "REVISION_CONFLICT");
 
     // Failed command must not advance seq or poison command_dedupe.
-    assert_eq!(
-        store
-            .get_stream_last_seq(session_id.as_str())
-            .expect("last seq"),
-        Some(1)
-    );
+    assert_eq!(store.get_stream_last_seq(session_id.as_str()).expect("last seq"), Some(1));
     let ok = store
         .append_event_idempotent(
             IdempotentCommand {
@@ -333,50 +298,25 @@ fn blobs_inline_file_dedup_and_disk_fail_closed() {
 
     // 1. Exactly 32 KiB -> inline
     let inline_bytes = vec![0x41u8; INLINE_BLOB_THRESHOLD];
-    let inline_ref = store
-        .put_blob(&inline_bytes, "text/plain")
-        .expect("put inline blob");
+    let inline_ref = store.put_blob(&inline_bytes, "text/plain").expect("put inline blob");
     assert_eq!(inline_ref, BlobRef::from_bytes(&inline_bytes, "text/plain"));
     assert_eq!(inline_ref.rev_short, inline_ref.blake3[..8]);
 
-    let meta_inline = store
-        .get_blob_meta(&inline_ref.blake3)
-        .expect("get meta")
-        .expect("exists");
+    let meta_inline = store.get_blob_meta(&inline_ref.blake3).expect("get meta").expect("exists");
     assert_eq!(meta_inline.storage, BlobStorageKind::Inline);
     assert_eq!(meta_inline.relpath, None);
     assert!(!tmp.path().join("blobs").join(&inline_ref.blake3).exists());
-    assert_eq!(
-        store
-            .get_blob(&inline_ref.blake3)
-            .expect("read inline")
-            .expect("bytes"),
-        inline_bytes
-    );
+    assert_eq!(store.get_blob(&inline_ref.blake3).expect("read inline").expect("bytes"), inline_bytes);
 
     // 2. 32 KiB + 1 -> file under blobs/<blake3>
     let file_bytes = vec![0x42u8; INLINE_BLOB_THRESHOLD + 1];
-    let file_ref = store
-        .put_blob(&file_bytes, "application/octet-stream")
-        .expect("put file blob");
-    let meta_file = store
-        .get_blob_meta(&file_ref.blake3)
-        .expect("get meta")
-        .expect("exists");
+    let file_ref = store.put_blob(&file_bytes, "application/octet-stream").expect("put file blob");
+    let meta_file = store.get_blob_meta(&file_ref.blake3).expect("get meta").expect("exists");
     assert_eq!(meta_file.storage, BlobStorageKind::File);
-    assert_eq!(
-        meta_file.relpath.as_deref(),
-        Some(format!("blobs/{}", file_ref.blake3).as_str())
-    );
+    assert_eq!(meta_file.relpath.as_deref(), Some(format!("blobs/{}", file_ref.blake3).as_str()));
     let blob_path = tmp.path().join("blobs").join(&file_ref.blake3);
     assert!(blob_path.exists());
-    assert_eq!(
-        store
-            .get_blob(&file_ref.blake3)
-            .expect("read file blob")
-            .expect("bytes"),
-        file_bytes
-    );
+    assert_eq!(store.get_blob(&file_ref.blake3).expect("read file blob").expect("bytes"), file_bytes);
 
     // No leftover temp files in blobs/.
     let entries: Vec<String> = std::fs::read_dir(tmp.path().join("blobs"))
@@ -386,15 +326,10 @@ fn blobs_inline_file_dedup_and_disk_fail_closed() {
     assert_eq!(entries, vec![file_ref.blake3.clone()]);
 
     // 3. Deduplication: putting identical content again returns same ref and keeps 1 row & 1 file.
-    let file_ref_dup = store
-        .put_blob(&file_bytes, "application/octet-stream")
-        .expect("put duplicate blob");
+    let file_ref_dup = store.put_blob(&file_bytes, "application/octet-stream").expect("put duplicate blob");
     assert_eq!(file_ref_dup, file_ref);
     let blob_count: i64 = store
-        .read_with(|conn| {
-            conn.query_row("SELECT COUNT(*) FROM blob", [], |r| r.get(0))
-                .map_err(StoreError::from)
-        })
+        .read_with(|conn| conn.query_row("SELECT COUNT(*) FROM blob", [], |r| r.get(0)).map_err(StoreError::from))
         .expect("count blobs");
     assert_eq!(blob_count, 2);
 
@@ -510,7 +445,8 @@ fn three_way_revert_queries() {
             before_bytes: Some(b"v1".to_vec()),
             after_bytes: Some(b"v2".to_vec()),
             unified_diff: "-v1
-+v2".to_owned(),
++v2"
+            .to_owned(),
             phase: "applied".to_owned(),
             event_id: EventId::new("ev-fc-2"),
             at_ms: 1_400,
@@ -556,32 +492,14 @@ fn three_way_revert_queries() {
         .expect("fc3");
 
     // 1. ContextOnly
-    let ctx_only = store
-        .query_revert_plan(&session_id, &cp1, RevertMode::ContextOnly)
-        .expect("context_only");
+    let ctx_only = store.query_revert_plan(&session_id, &cp1, RevertMode::ContextOnly).expect("context_only");
     assert_eq!(ctx_only.through_seq, 3);
-    assert_eq!(
-        ctx_only
-            .messages_after
-            .iter()
-            .map(|m| m.id.as_str())
-            .collect::<Vec<_>>(),
-        vec!["msg-2", "msg-3"]
-    );
-    assert_eq!(
-        ctx_only
-            .events_after
-            .iter()
-            .map(|e| e.seq)
-            .collect::<Vec<_>>(),
-        vec![4, 5, 6, 7]
-    );
+    assert_eq!(ctx_only.messages_after.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["msg-2", "msg-3"]);
+    assert_eq!(ctx_only.events_after.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![4, 5, 6, 7]);
     assert!(ctx_only.file_changes_after.is_empty());
 
     // 2. FilesOnly (ordered newest first for reverse replay)
-    let files_only = store
-        .query_revert_plan(&session_id, &cp1, RevertMode::FilesOnly)
-        .expect("files_only");
+    let files_only = store.query_revert_plan(&session_id, &cp1, RevertMode::FilesOnly).expect("files_only");
     assert!(files_only.messages_after.is_empty());
     assert!(files_only.events_after.is_empty());
     assert_eq!(files_only.file_changes_after.len(), 2);
@@ -596,31 +514,18 @@ fn three_way_revert_queries() {
     assert_eq!(files_only.file_changes_after[1].prepared_gseq, fc2_gseq);
     let expected_v1_hash = BlobRef::from_bytes(b"v1", "application/octet-stream").blake3;
     let expected_v2_hash = BlobRef::from_bytes(b"v2", "application/octet-stream").blake3;
-    assert_eq!(
-        files_only.file_changes_after[1].before_blake3.as_deref(),
-        Some(expected_v1_hash.as_str())
-    );
-    assert_eq!(
-        files_only.file_changes_after[1].after_blake3.as_deref(),
-        Some(expected_v2_hash.as_str())
-    );
+    assert_eq!(files_only.file_changes_after[1].before_blake3.as_deref(), Some(expected_v1_hash.as_str()));
+    assert_eq!(files_only.file_changes_after[1].after_blake3.as_deref(), Some(expected_v2_hash.as_str()));
     assert_eq!(
         store
-            .get_blob(
-                files_only.file_changes_after[1]
-                    .before_blob_hash
-                    .as_deref()
-                    .expect("before blob")
-            )
+            .get_blob(files_only.file_changes_after[1].before_blob_hash.as_deref().expect("before blob"))
             .expect("get v1")
             .as_deref(),
         Some(b"v1".as_slice())
     );
 
     // 3. Both
-    let both = store
-        .query_revert_plan(&session_id, &cp1, RevertMode::Both)
-        .expect("both");
+    let both = store.query_revert_plan(&session_id, &cp1, RevertMode::Both).expect("both");
     assert_eq!(both.messages_after.len(), 2);
     assert_eq!(both.events_after.len(), 4);
     assert_eq!(both.file_changes_after.len(), 2);
@@ -654,9 +559,7 @@ fn fts5_search_10k_rows_under_50ms() {
         });
     }
 
-    let inserted = store
-        .index_message_search_batch(entries)
-        .expect("batch insert 10k rows");
+    let inserted = store.index_message_search_batch(entries).expect("batch insert 10k rows");
     assert_eq!(inserted, 10_000);
 
     // Query keyword + seq range [4200, 4250]
@@ -678,11 +581,7 @@ fn fts5_search_10k_rows_under_50ms() {
     for h in &hits {
         assert!(h.snippet.contains("nexus_rollback_token"));
     }
-    assert!(
-        elapsed.as_millis() < 50,
-        "FTS5 range query took {:?}, expected < 50ms",
-        elapsed
-    );
+    assert!(elapsed.as_millis() < 50, "FTS5 range query took {:?}, expected < 50ms", elapsed);
 
     // Also test a denser term matching 2,000 rows constrained to [5000, 5050].
     let start2 = Instant::now();
@@ -697,11 +596,7 @@ fn fts5_search_10k_rows_under_50ms() {
         .expect("fts5 dense search");
     let elapsed2 = start2.elapsed();
     assert_eq!(hits2.len(), 11); // 5000, 5005, ..., 5050
-    assert!(
-        elapsed2.as_millis() < 50,
-        "FTS5 dense range query took {:?}, expected < 50ms",
-        elapsed2
-    );
+    assert!(elapsed2.as_millis() < 50, "FTS5 dense range query took {:?}, expected < 50ms", elapsed2);
 }
 
 #[test]
@@ -712,15 +607,9 @@ fn read_pool_concurrency_empty_blob_and_shutdown() {
 
     // 0-byte blob must store inline cleanly
     let empty_ref = store.put_blob(b"", "application/octet-stream").expect("empty blob");
-    let empty_meta = store
-        .get_blob_meta(&empty_ref.blake3)
-        .expect("meta")
-        .expect("exists");
+    let empty_meta = store.get_blob_meta(&empty_ref.blake3).expect("meta").expect("exists");
     assert_eq!(empty_meta.storage, BlobStorageKind::Inline);
-    assert_eq!(
-        store.get_blob(&empty_ref.blake3).expect("read empty"),
-        Some(Vec::new())
-    );
+    assert_eq!(store.get_blob(&empty_ref.blake3).expect("read empty"), Some(Vec::new()));
 
     // 4 concurrent readers sharing 2 read-only connections
     let barrier = Arc::new(Barrier::new(4));
@@ -732,10 +621,7 @@ fn read_pool_concurrency_empty_blob_and_shutdown() {
         readers.push(std::thread::spawn(move || {
             b.wait();
             for _ in 0..10 {
-                let seq = s
-                    .get_stream_last_seq(sid.as_str())
-                    .expect("read seq")
-                    .expect("exists");
+                let seq = s.get_stream_last_seq(sid.as_str()).expect("read seq").expect("exists");
                 assert_eq!(seq, 1);
             }
         }));
@@ -830,9 +716,7 @@ fn file_change_prepared_lifecycle_and_preflight_status_update() {
             at_ms: 102,
         })
         .expect("record abort candidate");
-    assert!(store
-        .delete_prepared_file_change(&chg_abort)
-        .expect("delete prepared"));
+    assert!(store.delete_prepared_file_change(&chg_abort).expect("delete prepared"));
     assert_eq!(store.get_file_change_status(&chg_abort).expect("get"), None);
     let abort_events = store.list_events(sess.as_str(), 0, 100).expect("list events after delete_prepared");
     assert!(abort_events.iter().any(|ev| {
@@ -861,12 +745,7 @@ fn file_change_prepared_lifecycle_and_preflight_status_update() {
         })
         .expect("record uncertain candidate");
     assert!(store
-        .mark_prepared_file_change_uncertain(
-            &chg_unc,
-            &sess,
-            &EventId::new("ev-unc-3"),
-            104
-        )
+        .mark_prepared_file_change_uncertain(&chg_unc, &sess, &EventId::new("ev-unc-3"), 104)
         .expect("mark uncertain"));
     assert_eq!(
         store.get_file_change_status(&chg_unc).expect("get"),
@@ -911,9 +790,7 @@ fn delete_prepared_file_change_collects_unreferenced_before_blob() {
     assert!(store.get_blob_meta(&unique_hash).expect("meta").is_some());
     assert!(unique_path.exists());
 
-    assert!(store
-        .delete_prepared_file_change(&ChangeId::new("fc-gc-unique"))
-        .expect("delete prepared"));
+    assert!(store.delete_prepared_file_change(&ChangeId::new("fc-gc-unique")).expect("delete prepared"));
     assert!(store.get_blob_meta(&unique_hash).expect("meta").is_none());
     assert!(!unique_path.exists());
 
@@ -922,9 +799,7 @@ fn delete_prepared_file_change_collects_unreferenced_before_blob() {
     let shared_hash = BlobRef::from_bytes(&shared, "application/octet-stream").blake3;
     record("fc-gc-keep", "src/s.rs", &shared, "applied", 201);
     record("fc-gc-shared", "src/s2.rs", &shared, "prepared", 202);
-    assert!(store
-        .delete_prepared_file_change(&ChangeId::new("fc-gc-shared"))
-        .expect("delete prepared"));
+    assert!(store.delete_prepared_file_change(&ChangeId::new("fc-gc-shared")).expect("delete prepared"));
     assert!(store.get_blob_meta(&shared_hash).expect("meta").is_some());
     assert!(tmp.path().join("blobs").join(&shared_hash).exists());
 }
@@ -958,27 +833,45 @@ fn evidence_slice_contract_range_bounds_clip_acl_corruption_truncation_and_utf8(
 
     // Same output bytes cannot confer provenance on a different session's JSON metadata.
     let shared = store.put_blob(b"same output", "text/plain").unwrap();
-    let other_meta = store.put_blob(&serde_json::to_vec(&json!({
-        "output_ref": shared, "truncated": true,
-    })).unwrap(), "application/json").unwrap();
+    let other_meta = store
+        .put_blob(
+            &serde_json::to_vec(&json!({
+                "output_ref": shared, "truncated": true,
+            }))
+            .unwrap(),
+            "application/json",
+        )
+        .unwrap();
     for (suffix, session, refs) in [("a", &sess_a, json!([shared])), ("b", &sess_b, json!([shared, other_meta]))] {
-        store.append_event_idempotent(IdempotentCommand {
-            device_id: dev.clone(), command_id: CommandId::new(format!("cmd-shared-{suffix}")),
-            method: "job.changed".into(), params_hash: format!("shared-{suffix}"), expected_seq: None, created_at_ms: 1006,
-        }, AppendEventRequest {
-            event_id: EventId::new(format!("ev-shared-{suffix}")), stream_id: StreamId::new(session.as_str()),
-            event_type: "job.changed".into(), event_version: 1, at_ms: 1006, operation_id: None, run_id: None,
-            payload_json: json!({"output_refs":refs}),
-        }).unwrap();
+        store
+            .append_event_idempotent(
+                IdempotentCommand {
+                    device_id: dev.clone(),
+                    command_id: CommandId::new(format!("cmd-shared-{suffix}")),
+                    method: "job.changed".into(),
+                    params_hash: format!("shared-{suffix}"),
+                    expected_seq: None,
+                    created_at_ms: 1006,
+                },
+                AppendEventRequest {
+                    event_id: EventId::new(format!("ev-shared-{suffix}")),
+                    stream_id: StreamId::new(session.as_str()),
+                    event_type: "job.changed".into(),
+                    event_version: 1,
+                    at_ms: 1006,
+                    operation_id: None,
+                    run_id: None,
+                    payload_json: json!({"output_refs":refs}),
+                },
+            )
+            .unwrap();
     }
     assert!(!store.read_evidence_slice(sess_a.as_str(), &shared.blake3, 0, None).unwrap().truncated);
     assert!(store.read_evidence_slice(sess_b.as_str(), &shared.blake3, 0, None).unwrap().truncated);
 
     // 1. Exact range, multi-byte UTF-8 boundary, and truncated=false via output_meta
     let utf8_body = "prefix:你好世界🚀suffix";
-    let body_ref = store
-        .put_blob(utf8_body.as_bytes(), "text/plain; charset=utf-8")
-        .expect("put utf8 blob");
+    let body_ref = store.put_blob(utf8_body.as_bytes(), "text/plain; charset=utf-8").expect("put utf8 blob");
     let meta_clean = json!({
         "job_id": "job-utf8-1",
         "output_ref": body_ref,
@@ -986,9 +879,8 @@ fn evidence_slice_contract_range_bounds_clip_acl_corruption_truncation_and_utf8(
         "stdout_truncated": false,
         "stderr_truncated": false,
     });
-    let meta_clean_ref = store
-        .put_blob(&serde_json::to_vec(&meta_clean).unwrap(), "application/json")
-        .expect("put clean meta");
+    let meta_clean_ref =
+        store.put_blob(&serde_json::to_vec(&meta_clean).unwrap(), "application/json").expect("put clean meta");
 
     store
         .append_event_idempotent(
@@ -1020,9 +912,7 @@ fn evidence_slice_contract_range_bounds_clip_acl_corruption_truncation_and_utf8(
 
     // "prefix:" is 7 bytes; "你" is bytes 7..10, "好" is 10..13, "世" is 13..16, "界" is 16..19, "🚀" is 19..23, "suffix" is 23..29.
     // Request limit=11 from offset=0 -> 0..11 lands inside "好" (10..13), must snap back to byte 10 ("prefix:你").
-    let s1 = store
-        .read_evidence_slice(sess_a.as_str(), &body_ref.blake3, 0, Some(11))
-        .expect("slice s1");
+    let s1 = store.read_evidence_slice(sess_a.as_str(), &body_ref.blake3, 0, Some(11)).expect("slice s1");
     assert_eq!(s1.blob_ref, body_ref.blake3);
     assert_eq!(s1.offset, 0);
     assert_eq!(s1.len, 10);
@@ -1034,18 +924,16 @@ fn evidence_slice_contract_range_bounds_clip_acl_corruption_truncation_and_utf8(
     assert_eq!(s1.content_type, "text/plain; charset=utf-8");
 
     // Continue from s1.offset + s1.len = 10, limit=11 -> 10..21 lands inside "🚀" (19..23), must snap back to byte 19 ("好世界").
-    let s2 = store
-        .read_evidence_slice(sess_a.as_str(), &body_ref.blake3, s1.offset + s1.len, Some(11))
-        .expect("slice s2");
+    let s2 =
+        store.read_evidence_slice(sess_a.as_str(), &body_ref.blake3, s1.offset + s1.len, Some(11)).expect("slice s2");
     assert_eq!(s2.offset, 10);
     assert_eq!(s2.len, 9);
     assert_eq!(s2.text, "好世界");
     assert!(!s2.eof);
 
     // Continue from 19 to end -> "🚀suffix", eof=true.
-    let s3 = store
-        .read_evidence_slice(sess_a.as_str(), &body_ref.blake3, s2.offset + s2.len, Some(100))
-        .expect("slice s3");
+    let s3 =
+        store.read_evidence_slice(sess_a.as_str(), &body_ref.blake3, s2.offset + s2.len, Some(100)).expect("slice s3");
     assert_eq!(s3.offset, 19);
     assert_eq!(s3.len, 10);
     assert_eq!(s3.text, "🚀suffix");
@@ -1053,9 +941,8 @@ fn evidence_slice_contract_range_bounds_clip_acl_corruption_truncation_and_utf8(
     assert!(!s3.clipped);
 
     // Unaligned start offset inside 4-byte emoji "🚀" (bytes 19..23): offset=21 snaps back to 19 without cutting char.
-    let s_unaligned = store
-        .read_evidence_slice(sess_a.as_str(), &body_ref.blake3, 21, Some(4))
-        .expect("unaligned start slice");
+    let s_unaligned =
+        store.read_evidence_slice(sess_a.as_str(), &body_ref.blake3, 21, Some(4)).expect("unaligned start slice");
     assert_eq!(s_unaligned.offset, 19);
     assert_eq!(s_unaligned.len, 4);
     assert_eq!(s_unaligned.text, "🚀");
@@ -1090,9 +977,7 @@ fn evidence_slice_contract_range_bounds_clip_acl_corruption_truncation_and_utf8(
 
     // 4. Limit clamping (> 8192 -> clipped: true, len == 8192) and truncated=true via output_meta, plus disk blob corruption/deletion
     let big_body = "A".repeat(40_000); // > 32 KiB -> stored as file blob on disk
-    let big_ref = store
-        .put_blob(big_body.as_bytes(), "text/plain; charset=utf-8")
-        .expect("put big file blob");
+    let big_ref = store.put_blob(big_body.as_bytes(), "text/plain; charset=utf-8").expect("put big file blob");
     let meta_trunc = json!({
         "job_id": "job-big-1",
         "output_ref": big_ref,
@@ -1100,9 +985,8 @@ fn evidence_slice_contract_range_bounds_clip_acl_corruption_truncation_and_utf8(
         "stdout_truncated": true,
         "stderr_truncated": false,
     });
-    let meta_trunc_ref = store
-        .put_blob(&serde_json::to_vec(&meta_trunc).unwrap(), "application/json")
-        .expect("put trunc meta");
+    let meta_trunc_ref =
+        store.put_blob(&serde_json::to_vec(&meta_trunc).unwrap(), "application/json").expect("put trunc meta");
 
     store
         .append_event_idempotent(
@@ -1132,9 +1016,8 @@ fn evidence_slice_contract_range_bounds_clip_acl_corruption_truncation_and_utf8(
         )
         .expect("append big job.changed");
 
-    let clipped_slice = store
-        .read_evidence_slice(sess_a.as_str(), &big_ref.blake3, 0, Some(20_000))
-        .expect("read clipped slice");
+    let clipped_slice =
+        store.read_evidence_slice(sess_a.as_str(), &big_ref.blake3, 0, Some(20_000)).expect("read clipped slice");
     assert!(clipped_slice.clipped);
     assert_eq!(clipped_slice.len, 8192);
     assert_eq!(clipped_slice.total_len, 40_000);
@@ -1148,10 +1031,7 @@ fn evidence_slice_contract_range_bounds_clip_acl_corruption_truncation_and_utf8(
     let corrupt_err = store
         .read_evidence_slice(sess_a.as_str(), &big_ref.blake3, 0, Some(100))
         .expect_err("corrupted disk blob must fail is_valid_disk_blob");
-    assert!(
-        corrupt_err.to_string().contains("EVIDENCE_BLOB_CORRUPTED"),
-        "unexpected error: {corrupt_err}"
-    );
+    assert!(corrupt_err.to_string().contains("EVIDENCE_BLOB_CORRUPTED"), "unexpected error: {corrupt_err}");
 
     std::fs::remove_file(&disk_path).expect("delete disk blob file");
     let missing_file_err = store
@@ -1192,9 +1072,7 @@ fn evidence_handle_contract_tail_utf8_bare_blake3_rejected_quota_metering_and_fa
         .expect("create session B");
 
     let utf8_body = "prefix:你好世界🚀suffix";
-    let body_ref = store
-        .put_blob(utf8_body.as_bytes(), "text/plain; charset=utf-8")
-        .expect("put utf8 blob");
+    let body_ref = store.put_blob(utf8_body.as_bytes(), "text/plain; charset=utf-8").expect("put utf8 blob");
     let handle_utf8 = store
         .issue_evidence_handle(
             sess_a.as_str(),
@@ -1279,9 +1157,7 @@ fn evidence_handle_contract_tail_utf8_bare_blake3_rejected_quota_metering_and_fa
 
     // Big file blob: 8 KiB clip, metering, quota, and fail-open on corruption/deletion
     let big_body = "A".repeat(40_000);
-    let big_ref = store
-        .put_blob(big_body.as_bytes(), "text/plain; charset=utf-8")
-        .expect("put big file blob");
+    let big_ref = store.put_blob(big_body.as_bytes(), "text/plain; charset=utf-8").expect("put big file blob");
     let handle_big = store
         .issue_evidence_handle(
             sess_a.as_str(),
@@ -1381,9 +1257,7 @@ fn evidence_slice_quota_smaller_than_next_utf8_char_reports_quota_exceeded() {
 
     // 1000 x "中" = 3000 bytes, every character is 3 bytes wide.
     let cjk_body = "中".repeat(1000);
-    let body_ref = store
-        .put_blob(cjk_body.as_bytes(), "text/plain; charset=utf-8")
-        .expect("put cjk blob");
+    let body_ref = store.put_blob(cjk_body.as_bytes(), "text/plain; charset=utf-8").expect("put cjk blob");
     let issue = |source: &str| {
         store
             .issue_evidence_handle(
@@ -1420,8 +1294,7 @@ fn evidence_slice_quota_smaller_than_next_utf8_char_reports_quota_exceeded() {
         assert_eq!(first.slice_end - first.slice_start, 9);
         assert_eq!(first.next_offset, 9);
         // 1 byte of handle quota left, next character needs 3.
-        let err = read(&handle, anchor, first.next_offset, None)
-            .expect_err("quota smaller than next char must reject");
+        let err = read(&handle, anchor, first.next_offset, None).expect_err("quota smaller than next char must reject");
         assert!(err.to_string().contains("QUOTA_EXCEEDED"), "{err}");
         // An explicit tiny limit chosen by the caller is still a valid empty page.
         let fresh = issue("bash");
@@ -1461,14 +1334,7 @@ fn evidence_slice_quota_smaller_than_next_utf8_char_reports_quota_exceeded() {
     let meter = store.evidence_read_meter(sess.as_str()).unwrap().unwrap();
     let used = usize::try_from(meter["total_bytes"].as_u64().unwrap()).unwrap();
     let ref_err = store
-        .read_evidence_slice_metered(
-            sess.as_str(),
-            &body_ref.blake3,
-            0,
-            None,
-            "classic",
-            Some(used + 2),
-        )
+        .read_evidence_slice_metered(sess.as_str(), &body_ref.blake3, 0, None, "classic", Some(used + 2))
         .expect_err("ref quota smaller than next char must reject");
     assert!(ref_err.to_string().contains("QUOTA_EXCEEDED"), "{ref_err}");
 }
@@ -1542,17 +1408,16 @@ fn bridge_ledger_selects_latest_states_at_the_requested_cut() {
         Ok(())
     }).unwrap();
 
-    let read = |cut| store.read_with(|db| {
-        harness_store::queries::latest_bridge_ledger(db, session.as_str(), cut)
-    }).unwrap();
+    let read =
+        |cut| store.read_with(|db| harness_store::queries::latest_bridge_ledger(db, session.as_str(), cut)).unwrap();
     assert_eq!(read(Some(2)), vec![json!({"task_id":"older","status":"in_progress"})]);
-    assert_eq!(read(Some(3)), vec![
-        json!({"task_id":"newer","status":"blocked"}),
-        json!({"task_id":"older","status":"in_progress"}),
-    ]);
-    assert_eq!(read(None), vec![
-        json!({"task_id":"newer","status":"blocked"}),
-        json!({"task_id":"older","status":"done"}),
-    ]);
+    assert_eq!(
+        read(Some(3)),
+        vec![json!({"task_id":"newer","status":"blocked"}), json!({"task_id":"older","status":"in_progress"}),]
+    );
+    assert_eq!(
+        read(None),
+        vec![json!({"task_id":"newer","status":"blocked"}), json!({"task_id":"older","status":"done"}),]
+    );
     assert_eq!(read(Some(5)), read(None));
 }

@@ -9,26 +9,22 @@ use harness_types::backend::{
 };
 use harness_types::errors::{RejectionCode, RejectionError, RpcErrorCode, RpcErrorPayload};
 use harness_types::events::{
-    BlobRef, Block, ContextActivationReason, EphemeralNotification, EventEnvelope, Message,
-    NativeItem, NoteTag, PersistentEvent, PrefetchedSlice, Provenance, Role,
-    PERSISTENT_EVENT_TYPES,
+    BlobRef, Block, ContextActivationReason, EphemeralNotification, EventEnvelope, Message, NativeItem, NoteTag,
+    PersistentEvent, PrefetchedSlice, Provenance, Role, PERSISTENT_EVENT_TYPES,
 };
 use harness_types::features::{
-    tool_surface, ContextLimits, ContextThresholds, FeaturePreset, HarnessFeatures,
-    HarnessFeaturesPatch, ToolSurfaceMode, HANDOFF_RESERVE_TOKENS,
+    tool_surface, ContextLimits, ContextThresholds, FeaturePreset, HarnessFeatures, HarnessFeaturesPatch,
+    ToolSurfaceMode, HANDOFF_RESERVE_TOKENS,
 };
 use harness_types::ids::{
-    CallId, CheckpointId, ClientInstanceId, CommandId, DeviceId, EpochId, EventId, MessageId,
-    PolicyId, ProviderId, QuotaBucketId, RunId, ServerInstanceId, SessionId, StreamId,
-    WorkspaceId,
+    CallId, CheckpointId, ClientInstanceId, CommandId, DeviceId, EpochId, EventId, MessageId, PolicyId, ProviderId,
+    QuotaBucketId, RunId, ServerInstanceId, SessionId, StreamId, WorkspaceId,
 };
 use harness_types::rpc::{
-    CommandMeta, DeviceHandshakeInfo, DeviceScope, InitializeParams, InitializeResult,
-    MutationHeader, ProtocolVersion, ProtocolVersionRange, RpcMethod,
+    CommandMeta, DeviceHandshakeInfo, DeviceScope, InitializeParams, InitializeResult, MutationHeader, ProtocolVersion,
+    ProtocolVersionRange, RpcMethod,
 };
-use harness_types::tiers::{
-    ModelSelector, OverrideDuration, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget,
-};
+use harness_types::tiers::{ModelSelector, OverrideDuration, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -49,10 +45,7 @@ where
 #[test]
 fn blob_ref_blake3_hello_and_roundtrip() {
     let blob = BlobRef::from_bytes(b"hello", "text/plain");
-    assert_eq!(
-        blob.blake3,
-        "ea8f163db38682925e4491c5e58d4bb3506ef8c14eb78a86e908c5624a67200f"
-    );
+    assert_eq!(blob.blake3, "ea8f163db38682925e4491c5e58d4bb3506ef8c14eb78a86e908c5624a67200f");
     assert_eq!(blob.blake3.len(), 64);
     assert_eq!(blob.rev_short, "ea8f163d");
     assert_eq!(blob.rev_short, &blob.blake3[0..8]);
@@ -65,12 +58,8 @@ fn blob_ref_blake3_hello_and_roundtrip() {
 
 #[test]
 fn tier_thinking_duration_and_selector_roundtrip() {
-    let tier_cases = [
-        (Tier::Low, r#""low""#),
-        (Tier::Med, r#""med""#),
-        (Tier::High, r#""high""#),
-        (Tier::XHigh, r#""xhigh""#),
-    ];
+    let tier_cases =
+        [(Tier::Low, r#""low""#), (Tier::Med, r#""med""#), (Tier::High, r#""high""#), (Tier::XHigh, r#""xhigh""#)];
     for (variant, expected_json) in tier_cases {
         let s = serde_json::to_string(&variant).unwrap();
         assert_eq!(s, expected_json);
@@ -142,55 +131,25 @@ fn features_presets_and_individual_toggles_roundtrip() {
     assert_ne!(ultra, vanilla);
 
     assert_eq!(ultra.enable_thinking_tail_strip, ultra.enable_rewind_squash);
-    assert_eq!(
-        balanced.enable_thinking_tail_strip,
-        balanced.enable_rewind_squash
-    );
-    assert_eq!(
-        vanilla.enable_thinking_tail_strip,
-        vanilla.enable_rewind_squash
-    );
+    assert_eq!(balanced.enable_thinking_tail_strip, balanced.enable_rewind_squash);
+    assert_eq!(vanilla.enable_thinking_tail_strip, vanilla.enable_rewind_squash);
 
-    assert_eq!(
-        serde_json::to_value(&ultra).unwrap(),
-        presets_fixture["ultra_saver"]
-    );
-    assert_eq!(
-        serde_json::to_value(&balanced).unwrap(),
-        presets_fixture["balanced"]
-    );
-    assert_eq!(
-        serde_json::to_value(&vanilla).unwrap(),
-        presets_fixture["vanilla_classic"]
-    );
+    assert_eq!(serde_json::to_value(&ultra).unwrap(), presets_fixture["ultra_saver"]);
+    assert_eq!(serde_json::to_value(&balanced).unwrap(), presets_fixture["balanced"]);
+    assert_eq!(serde_json::to_value(&vanilla).unwrap(), presets_fixture["vanilla_classic"]);
     let mut legacy_json = presets_fixture["balanced"].clone();
     legacy_json.as_object_mut().unwrap().remove("soft_gate");
     legacy_json.as_object_mut().unwrap().remove("enable_turn_quota");
     let omitted_soft_gate: HarnessFeatures = serde_json::from_value(legacy_json).unwrap();
     assert!(omitted_soft_gate.enable_turn_quota, "legacy settings enable turn quota by default");
-    assert!(
-        omitted_soft_gate.soft_gate,
-        "missing soft_gate in JSON must deserialize to true"
-    );
+    assert!(omitted_soft_gate.soft_gate, "missing soft_gate in JSON must deserialize to true");
 
-    assert_eq!(
-        HarnessFeatures::from_preset(FeaturePreset::UltraSaver),
-        ultra
-    );
-    assert_eq!(
-        HarnessFeatures::from_preset(FeaturePreset::Balanced),
-        balanced
-    );
-    assert_eq!(
-        HarnessFeatures::from_preset(FeaturePreset::VanillaClassic),
-        vanilla
-    );
+    assert_eq!(HarnessFeatures::from_preset(FeaturePreset::UltraSaver), ultra);
+    assert_eq!(HarnessFeatures::from_preset(FeaturePreset::Balanced), balanced);
+    assert_eq!(HarnessFeatures::from_preset(FeaturePreset::VanillaClassic), vanilla);
     assert_eq!(ultra.matching_preset(), Some(FeaturePreset::UltraSaver));
     assert_eq!(balanced.matching_preset(), Some(FeaturePreset::Balanced));
-    assert_eq!(
-        vanilla.matching_preset(),
-        Some(FeaturePreset::VanillaClassic)
-    );
+    assert_eq!(vanilla.matching_preset(), Some(FeaturePreset::VanillaClassic));
 
     // 独立切换 10 个开关并校验往返与 preset 失配
     // Independently toggle all 10 feature switches and verify JSON roundtrip.
@@ -250,14 +209,8 @@ fn features_presets_and_individual_toggles_roundtrip() {
         assert_eq!(decoded, variant);
     }
 
-    assert_eq!(
-        serde_json::to_string(&ToolSurfaceMode::Compact2).unwrap(),
-        r#""compact_2""#
-    );
-    assert_eq!(
-        serde_json::to_string(&ToolSurfaceMode::ClassicTools).unwrap(),
-        r#""classic_tools""#
-    );
+    assert_eq!(serde_json::to_string(&ToolSurfaceMode::Compact2).unwrap(), r#""compact_2""#);
+    assert_eq!(serde_json::to_string(&ToolSurfaceMode::ClassicTools).unwrap(), r#""classic_tools""#);
 
     let mut patched = HarnessFeatures::vanilla_classic();
     patched.apply_patch(&HarnessFeaturesPatch {
@@ -286,10 +239,7 @@ fn context_limits_defaults_validation_and_effective_limit() {
     assert_eq!(roundtrip(&limits), limits);
 
     // 显式开启 AGY 微窗口比例时应校验通过并可往返序列化
-    let with_micro = ContextLimits {
-        agy_micro_window_ratio: Some(0.10),
-        ..Default::default()
-    };
+    let with_micro = ContextLimits { agy_micro_window_ratio: Some(0.10), ..Default::default() };
     assert!(with_micro.validate().is_ok());
     assert_eq!(roundtrip(&with_micro), with_micro);
 
@@ -303,74 +253,21 @@ fn context_limits_defaults_validation_and_effective_limit() {
 
     // 非法阈值边界检验 / Validation rejects out-of-order or out-of-range ratios.
     let bad_cases = [
+        ContextLimits { limit_tokens: 0, ..Default::default() },
+        ContextLimits { thresholds: ContextThresholds { hint: 0.0, urge: 0.75, force: 0.90 }, ..Default::default() },
+        ContextLimits { thresholds: ContextThresholds { hint: 0.75, urge: 0.75, force: 0.90 }, ..Default::default() },
+        ContextLimits { thresholds: ContextThresholds { hint: 0.50, urge: 0.90, force: 0.90 }, ..Default::default() },
+        ContextLimits { thresholds: ContextThresholds { hint: 0.50, urge: 0.75, force: 1.0 }, ..Default::default() },
         ContextLimits {
-            limit_tokens: 0,
+            thresholds: ContextThresholds { hint: f32::NAN, urge: 0.75, force: 0.90 },
             ..Default::default()
         },
-        ContextLimits {
-            thresholds: ContextThresholds {
-                hint: 0.0,
-                urge: 0.75,
-                force: 0.90,
-            },
-            ..Default::default()
-        },
-        ContextLimits {
-            thresholds: ContextThresholds {
-                hint: 0.75,
-                urge: 0.75,
-                force: 0.90,
-            },
-            ..Default::default()
-        },
-        ContextLimits {
-            thresholds: ContextThresholds {
-                hint: 0.50,
-                urge: 0.90,
-                force: 0.90,
-            },
-            ..Default::default()
-        },
-        ContextLimits {
-            thresholds: ContextThresholds {
-                hint: 0.50,
-                urge: 0.75,
-                force: 1.0,
-            },
-            ..Default::default()
-        },
-        ContextLimits {
-            thresholds: ContextThresholds {
-                hint: f32::NAN,
-                urge: 0.75,
-                force: 0.90,
-            },
-            ..Default::default()
-        },
-        ContextLimits {
-            cache_expiry_handoff_ratio: 0.0,
-            ..Default::default()
-        },
-        ContextLimits {
-            cache_expiry_handoff_ratio: 1.0,
-            ..Default::default()
-        },
-        ContextLimits {
-            agy_micro_window_ratio: Some(-0.1),
-            ..Default::default()
-        },
-        ContextLimits {
-            agy_micro_window_ratio: Some(0.0),
-            ..Default::default()
-        },
-        ContextLimits {
-            agy_micro_window_ratio: Some(1.0),
-            ..Default::default()
-        },
-        ContextLimits {
-            agy_micro_window_ratio: Some(1.2),
-            ..Default::default()
-        },
+        ContextLimits { cache_expiry_handoff_ratio: 0.0, ..Default::default() },
+        ContextLimits { cache_expiry_handoff_ratio: 1.0, ..Default::default() },
+        ContextLimits { agy_micro_window_ratio: Some(-0.1), ..Default::default() },
+        ContextLimits { agy_micro_window_ratio: Some(0.0), ..Default::default() },
+        ContextLimits { agy_micro_window_ratio: Some(1.0), ..Default::default() },
+        ContextLimits { agy_micro_window_ratio: Some(1.2), ..Default::default() },
     ];
     for bad in bad_cases {
         assert!(bad.validate().is_err(), "expected invalid: {bad:?}");
@@ -411,8 +308,7 @@ fn rpc_error_codes_and_rejection_codes_unique_and_match_spec() {
     assert_eq!(roundtrip(&rpc_err), rpc_err);
 
     // 1.8 反向拒绝码校验
-    let expected_rej: Vec<String> =
-        serde_json::from_str(FIXTURE_REJECTION_CODES).expect("rejection_codes fixture");
+    let expected_rej: Vec<String> = serde_json::from_str(FIXTURE_REJECTION_CODES).expect("rejection_codes fixture");
     assert_eq!(RejectionCode::ALL.len(), 11);
     assert_eq!(RejectionCode::ALL.len(), expected_rej.len());
 
@@ -435,8 +331,9 @@ fn rpc_error_codes_and_rejection_codes_unique_and_match_spec() {
 #[test]
 fn tool_surface_schemas_match_golden_fixtures() {
     let expected_compact: Value = serde_json::from_str(
-        &FIXTURE_TOOL_SURFACE_COMPACT2.replace("<<HOST_COMMANDS>>", harness_types::features::RUN_CODE_HOST_NOTE)
-    ).unwrap();
+        &FIXTURE_TOOL_SURFACE_COMPACT2.replace("<<HOST_COMMANDS>>", harness_types::features::RUN_CODE_HOST_NOTE),
+    )
+    .unwrap();
     let expected_classic: Value = serde_json::from_str(FIXTURE_TOOL_SURFACE_CLASSIC).unwrap();
 
     let actual_compact = tool_surface(ToolSurfaceMode::Compact2);
@@ -445,24 +342,26 @@ fn tool_surface_schemas_match_golden_fixtures() {
     assert_eq!(actual_compact, expected_compact);
     assert_eq!(actual_classic, expected_classic);
 
-    let compact_names: Vec<&str> = actual_compact["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["name"].as_str().unwrap())
-        .collect();
+    let compact_names: Vec<&str> =
+        actual_compact["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(compact_names, vec!["run_code", "effort", "subagent", "report_blocker", "report_safety_block"]);
 
-    let classic_names: Vec<&str> = actual_classic["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["name"].as_str().unwrap())
-        .collect();
+    let classic_names: Vec<&str> =
+        actual_classic["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         classic_names,
         vec![
-            "read", "edit", "write", "grep", "bash", "subagent", "glob", "effort", "history", "report_blocker", "report_safety_block"
+            "read",
+            "edit",
+            "write",
+            "grep",
+            "bash",
+            "subagent",
+            "glob",
+            "effort",
+            "history",
+            "report_blocker",
+            "report_safety_block"
         ]
     );
 }
@@ -473,7 +372,16 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
     let method_strs: HashSet<&str> = RpcMethod::ALL.iter().map(|m| m.as_str()).collect();
     assert_eq!(method_strs.len(), RpcMethod::ALL.len());
     assert_eq!(RpcMethod::ALL.len(), 87);
-    for m in ["agy.status", "agy.add", "agy.import", "agy.submit_code", "agy.cancel_login", "agy.switch", "agy.delete", "agy.set_auto_rotate"] {
+    for m in [
+        "agy.status",
+        "agy.add",
+        "agy.import",
+        "agy.submit_code",
+        "agy.cancel_login",
+        "agy.switch",
+        "agy.delete",
+        "agy.set_auto_rotate",
+    ] {
         assert!(method_strs.contains(m), "{m}");
     }
     assert!(method_strs.contains("ledger.evidence"));
@@ -493,8 +401,22 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
     assert!(method_strs.contains("mcp.set"));
     assert!(method_strs.contains("mcp.reconnect"));
     assert!(method_strs.contains("chatgpt.login"));
-    for method in ["chatgpt.status","chatgpt.login","chatgpt.import","chatgpt.logout","chatgpt.add","chatgpt.switch","chatgpt.delete","chatgpt.set_auto_rotate","chatgpt.set_fast_mode"] { assert!(method_strs.contains(method)); }
-    for method in ["model.set_enabled","provider.delete","decision.key.delete"] {assert!(method_strs.contains(method));}
+    for method in [
+        "chatgpt.status",
+        "chatgpt.login",
+        "chatgpt.import",
+        "chatgpt.logout",
+        "chatgpt.add",
+        "chatgpt.switch",
+        "chatgpt.delete",
+        "chatgpt.set_auto_rotate",
+        "chatgpt.set_fast_mode",
+    ] {
+        assert!(method_strs.contains(method));
+    }
+    for method in ["model.set_enabled", "provider.delete", "decision.key.delete"] {
+        assert!(method_strs.contains(method));
+    }
     assert!(method_strs.contains("prefetch.skip"));
     assert!(method_strs.contains("decision.get"));
     assert!(method_strs.contains("decision.set"));
@@ -504,15 +426,8 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
 
     // 1.2 握手与 MutationHeader 往返
     let init_req = InitializeParams {
-        client: harness_types::rpc::ClientInfo {
-            name: "web".into(),
-            version: "0.2.4".into(),
-        },
-        protocol: ProtocolVersionRange {
-            major: 1,
-            min_minor: 0,
-            max_minor: 0,
-        },
+        client: harness_types::rpc::ClientInfo { name: "web".into(), version: "0.2.4".into() },
+        protocol: ProtocolVersionRange { major: 1, min_minor: 0, max_minor: 0 },
         features: vec![
             "ephemeral_blocks_v1".into(),
             "skeletal_tower_v1".into(),
@@ -537,10 +452,7 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
     assert_eq!(roundtrip(&init_res), init_res);
 
     let hdr = MutationHeader {
-        command: CommandMeta {
-            id: CommandId::new("cmd-1"),
-            created_at_ms: 1_794_614_400_000,
-        },
+        command: CommandMeta { id: CommandId::new("cmd-1"), created_at_ms: 1_794_614_400_000 },
         expected_seq: Some("42".into()),
     };
     assert_eq!(roundtrip(&hdr), hdr);
@@ -552,9 +464,7 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
         seq: 7,
         role: Role::User,
         blocks: vec![
-            Block::Text {
-                text: "fix bug".into(),
-            },
+            Block::Text { text: "fix bug".into() },
             Block::PrefetchedContext {
                 slices: vec![PrefetchedSlice {
                     path: "crates/types/src/lib.rs".into(),
@@ -576,9 +486,7 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
         }],
         skeletal_summary: "user asked to fix bug".into(),
         canonical_bytes_ref: Some(blob.clone()),
-        source: Provenance::User {
-            device_id: DeviceId::new("dev-1"),
-        },
+        source: Provenance::User { device_id: DeviceId::new("dev-1") },
         is_pinned: false,
         complete: true,
         native_items: vec![NativeItem {
@@ -725,11 +633,7 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
     };
     assert_eq!(roundtrip(&cmd), cmd);
 
-    let ack = BackendAck {
-        accepted: true,
-        ack_ref: Some("ack-1".into()),
-        detail: None,
-    };
+    let ack = BackendAck { accepted: true, ack_ref: Some("ack-1".into()), detail: None };
     assert_eq!(roundtrip(&ack), ack);
 
     let be = BackendEvent::Model(ModelEvent::Usage {

@@ -123,8 +123,8 @@ impl AdoptedBridge {
             }
             (Some("system"), Some("task_started" | "task_updated")) => {
                 if let Some(id) = msg["task_id"].as_str().filter(|_| {
-                    (msg["subtype"] == "task_started" && msg["is_backgrounded"].as_bool() != Some(false)) ||
-                    msg["patch"]["is_backgrounded"] == true
+                    (msg["subtype"] == "task_started" && msg["is_backgrounded"].as_bool() != Some(false))
+                        || msg["patch"]["is_backgrounded"] == true
                 }) {
                     work.tasks.insert(id.to_owned());
                 }
@@ -139,10 +139,11 @@ impl AdoptedBridge {
                 let background = stats["started_in_background"].as_u64().unwrap_or(0);
                 // Aggregate completion counts mix foreground and background agents,
                 // so only the whole population being settled proves this is clear.
-                let settled = ["completed", "failed"].into_iter()
-                    .filter_map(|key| stats[key].as_u64()).sum::<u64>() +
-                    ["parent", "user", "system"].into_iter()
-                    .filter_map(|key| stats["killed"][key].as_u64()).sum::<u64>();
+                let settled = ["completed", "failed"].into_iter().filter_map(|key| stats[key].as_u64()).sum::<u64>()
+                    + ["parent", "user", "system"]
+                        .into_iter()
+                        .filter_map(|key| stats["killed"][key].as_u64())
+                        .sum::<u64>();
                 if background > 0 && settled < stats["spawned"].as_u64().unwrap_or(background) {
                     work.untracked_agents = true;
                 }
@@ -152,9 +153,10 @@ impl AdoptedBridge {
     }
 
     pub(super) fn legacy_ready(&self, status: &Value) -> bool {
-        status["state"] == "Idle" &&
-            self.sdk_work.values().all(|work| work.tasks.is_empty() && !work.untracked_agents) &&
-            ["requests", "open_tools"].into_iter()
+        status["state"] == "Idle"
+            && self.sdk_work.values().all(|work| work.tasks.is_empty() && !work.untracked_agents)
+            && ["requests", "open_tools"]
+                .into_iter()
                 .all(|key| status["pending"][key].as_array().is_some_and(Vec::is_empty))
     }
 }
@@ -164,17 +166,23 @@ impl AdoptedBridge {
 fn adopted_legacy_bridge_requires_terminal_sdk_work() {
     let mut bridge = AdoptedBridge::default();
     let status = json!({"state":"Idle", "pending":{"requests":[], "open_tools":[]}});
-    let frame = |sid:&str, mut data:Value| {
+    let frame = |sid: &str, mut data: Value| {
         data["session_id"] = json!(sid);
         json!({"event":"stream_message", "data":data})
     };
     assert!(bridge.legacy_ready(&status));
     assert!(!bridge.legacy_ready(&json!({"state":"Idle", "pending":{"requests":["ongoing"],"open_tools":[]}})));
-    bridge.observe(&frame("old-window", json!({"type":"result","subagent_stats":{
-        "started_in_background":1,"spawned":2,"completed":1}})));
+    bridge.observe(&frame(
+        "old-window",
+        json!({"type":"result","subagent_stats":{
+        "started_in_background":1,"spawned":2,"completed":1}}),
+    ));
     bridge.observe(&frame("new-window", json!({"type":"system","subtype":"background_tasks_changed","tasks":[]})));
     assert!(!bridge.legacy_ready(&status), "another window cannot clear unfinished old tasks");
-    bridge.observe(&frame("old-window", json!({"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"one"}]})));
+    bridge.observe(&frame(
+        "old-window",
+        json!({"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"one"}]}),
+    ));
     assert!(!bridge.legacy_ready(&status));
     bridge.observe(&frame("old-window", json!({"type":"system","subtype":"task_notification","task_id":"one"})));
     assert!(bridge.legacy_ready(&status));
@@ -234,7 +242,9 @@ pub struct PreparedClaudeBatch {
 }
 
 impl ClaudeRunningBatch {
-    pub fn native_session_id(&self) -> Option<&str> { self.parser.claude_session_id() }
+    pub fn native_session_id(&self) -> Option<&str> {
+        self.parser.claude_session_id()
+    }
 }
 
 #[derive(Clone)]

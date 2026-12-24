@@ -34,31 +34,16 @@ enum ErrorKind {
 }
 impl Error {
     fn transport(message: &str) -> Self {
-        Self {
-            kind: ErrorKind::Transport,
-            ..Self::client(message)
-        }
+        Self { kind: ErrorKind::Transport, ..Self::client(message) }
     }
     fn client(message: impl Into<String>) -> Self {
-        Self {
-            code: 1,
-            message: message.into(),
-            kind: ErrorKind::Other,
-        }
+        Self { code: 1, message: message.into(), kind: ErrorKind::Other }
     }
     fn usage(message: impl Into<String>) -> Self {
-        Self {
-            code: 2,
-            message: message.into(),
-            kind: ErrorKind::Other,
-        }
+        Self { code: 2, message: message.into(), kind: ErrorKind::Other }
     }
     fn interrupted() -> Self {
-        Self {
-            code: 130,
-            message: "Interrupted".into(),
-            kind: ErrorKind::Other,
-        }
+        Self { code: 130, message: "Interrupted".into(), kind: ErrorKind::Other }
     }
 }
 impl fmt::Display for Error {
@@ -121,7 +106,10 @@ struct Options {
 impl Options {
     fn parse(command: Option<String>, args: Vec<String>) -> Result<Self> {
         let command = command.unwrap_or_else(|| "tui".into());
-        if !matches!(command.as_str(), "tui" | "chat" | "run" | "sessions" | "session" | "settings" | "chatgpt" | "cache-keepalive") {
+        if !matches!(
+            command.as_str(),
+            "tui" | "chat" | "run" | "sessions" | "session" | "settings" | "chatgpt" | "cache-keepalive"
+        ) {
             return Err(Error::usage(USAGE));
         }
         let mut options = Self {
@@ -142,8 +130,7 @@ impl Options {
             json: false,
             no_stream: false,
             no_autostart: false,
-            url: std::env::var("HARNESS_URL")
-                .unwrap_or(crate::paths::default_url().map_err(Error::usage)?),
+            url: std::env::var("HARNESS_URL").unwrap_or(crate::paths::default_url().map_err(Error::usage)?),
         };
         let mut args = args.into_iter();
         let mut seen = HashSet::new();
@@ -159,21 +146,22 @@ impl Options {
                 }
                 match arg.as_str() {
                     "--device" if options.command == "chatgpt" => options.device = true,
-                    "--new" if matches!(options.command.as_str(), "chat" | "tui") => {
-                        options.new = true
+                    "--new" if matches!(options.command.as_str(), "chat" | "tui") => options.new = true,
+                    "--json" if matches!(options.command.as_str(), "run" | "session" | "settings") => {
+                        options.json = true
                     }
-                    "--json" if matches!(options.command.as_str(), "run" | "session" | "settings") => options.json = true,
                     "--no-stream" if options.command == "run" => options.no_stream = true,
                     "--no-autostart" => options.no_autostart = true,
                     "--no-auto-tier" if options.command == "session" => options.no_auto_tier = true,
-                    "--url" | "--session" | "--cwd" | "--title" | "--tier" | "--effort" | "--policy" | "--features" | "--features-json" => {
+                    "--url" | "--session" | "--cwd" | "--title" | "--tier" | "--effort" | "--policy" | "--features"
+                    | "--features-json" => {
                         let value = args
                             .next()
                             .filter(|v| !v.is_empty() && !v.starts_with("--"))
                             .ok_or_else(|| Error::usage("Missing option value"))?;
                         match arg.as_str() {
                             "--url" => options.url = value,
-                            "--session" if matches!(options.command.as_str(),"tui"|"chat"|"run"|"session") => {
+                            "--session" if matches!(options.command.as_str(), "tui" | "chat" | "run" | "session") => {
                                 options.session = Some(value)
                             }
                             "--cwd" if matches!(options.command.as_str(), "chat" | "tui" | "session") => {
@@ -190,7 +178,9 @@ impl Options {
                     }
                     _ => return Err(Error::usage("Unknown option; use harness --help")),
                 }
-            } else if matches!(options.command.as_str(),"run"|"chatgpt"|"cache-keepalive"|"session"|"settings") && options.prompt.is_none() {
+            } else if matches!(options.command.as_str(), "run" | "chatgpt" | "cache-keepalive" | "session" | "settings")
+                && options.prompt.is_none()
+            {
                 options.prompt = Some(arg);
             } else if options.command == "session" && options.target_id.is_none() {
                 options.target_id = Some(arg);
@@ -204,7 +194,9 @@ impl Options {
         if options.command == "run" && options.prompt.as_ref().is_none_or(|p| p.trim().is_empty()) {
             return Err(Error::usage("run requires a nonempty prompt"));
         }
-        if options.session.is_some() && options.new || (options.cwd.is_some() && options.command != "session" && !options.new) {
+        if options.session.is_some() && options.new
+            || (options.cwd.is_some() && options.command != "session" && !options.new)
+        {
             return Err(Error::usage("Use --session ID or --new [--cwd DIR]"));
         }
         if options.command == "settings" {
@@ -218,7 +210,11 @@ impl Options {
                 }
             }
         }
-        if options.command == "chatgpt" && !matches!(options.prompt.as_deref(),Some("login"|"status"|"import"|"logout")) {return Err(Error::usage("Use harness chatgpt login [--device] | status | import | logout"));}
+        if options.command == "chatgpt"
+            && !matches!(options.prompt.as_deref(), Some("login" | "status" | "import" | "logout"))
+        {
+            return Err(Error::usage("Use harness chatgpt login [--device] | status | import | logout"));
+        }
         if options.command == "session" {
             let sub = options.prompt.as_deref().ok_or_else(|| Error::usage("Use harness session create|set|get"))?;
             match sub {
@@ -237,7 +233,15 @@ impl Options {
                     if options.session.is_none() && options.target_id.is_none() {
                         return Err(Error::usage("session set|get requires a session ID"));
                     }
-                    if sub == "get" && (options.title.is_some() || options.tier.is_some() || options.effort.is_some() || options.policy.is_some() || options.no_auto_tier || !options.features.is_empty() || options.features_json.is_some()) {
+                    if sub == "get"
+                        && (options.title.is_some()
+                            || options.tier.is_some()
+                            || options.effort.is_some()
+                            || options.policy.is_some()
+                            || options.no_auto_tier
+                            || !options.features.is_empty()
+                            || options.features_json.is_some())
+                    {
                         return Err(Error::usage("session get does not accept update flags"));
                     }
                 }
@@ -265,29 +269,17 @@ impl Input {
                 }
             }
         });
-        Self {
-            lines,
-            eof: false,
-            auth_reader: None,
-        }
+        Self { lines, eof: false, auth_reader: None }
     }
     fn auth_only() -> Self {
         let (sender, lines) = mpsc::channel(1);
-        Self {
-            lines,
-            eof: false,
-            auth_reader: Some(sender),
-        }
+        Self { lines, eof: false, auth_reader: Some(sender) }
     }
     async fn recv(&mut self) -> Option<String> {
         if let Some(sender) = self.auth_reader.take() {
             std::thread::spawn(move || {
                 let mut line = String::new();
-                if std::io::stdin()
-                    .read_line(&mut line)
-                    .ok()
-                    .is_some_and(|n| n > 0)
-                {
+                if std::io::stdin().read_line(&mut line).ok().is_some_and(|n| n > 0) {
                     let _ = sender.blocking_send(line);
                 }
             });
@@ -304,16 +296,11 @@ pub async fn entry(command: Option<String>, args: Vec<String>) -> i32 {
     unsafe {
         windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0);
     }
-    if command
-        .as_deref()
-        .is_some_and(|s| matches!(s, "--version" | "-V"))
-    {
+    if command.as_deref().is_some_and(|s| matches!(s, "--version" | "-V")) {
         println!("harness {}", env!("CARGO_PKG_VERSION"));
         return 0;
     }
-    if command
-        .as_deref()
-        .is_some_and(|s| matches!(s, "--help" | "-h" | "help"))
+    if command.as_deref().is_some_and(|s| matches!(s, "--help" | "-h" | "help"))
         || args.iter().any(|s| s == "--help" || s == "-h")
     {
         println!("{USAGE}");
@@ -321,18 +308,12 @@ pub async fn entry(command: Option<String>, args: Vec<String>) -> i32 {
     }
     let result = async {
         let options = Options::parse(command, args)?;
-        let mut input = if options.command == "tui" {
-            Input::auth_only()
-        } else {
-            Input::start()
-        };
+        let mut input = if options.command == "tui" { Input::auth_only() } else { Input::start() };
         bootstrap::ensure_server(&options.url, options.no_autostart).await?;
         let mut token = auth::credential(&options.url, &mut input, false).await?;
         let mut rpc = match Rpc::connect(&options.url, &token).await {
             Ok(rpc) => rpc,
-            Err(error)
-                if auth::is_loopback(&options.url) && error.message == "LOCAL_AUTH_REQUIRED" =>
-            {
+            Err(error) if auth::is_loopback(&options.url) && error.message == "LOCAL_AUTH_REQUIRED" => {
                 token = auth::credential(&options.url, &mut input, true).await?;
                 Rpc::connect(&options.url, &token).await?
             }
@@ -358,9 +339,7 @@ pub async fn entry(command: Option<String>, args: Vec<String>) -> i32 {
     }
 }
 fn clean(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-        .collect()
+    text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
 }
 fn one_line(text: &str) -> String {
     clean(text).split_whitespace().collect::<Vec<_>>().join(" ")
@@ -369,37 +348,51 @@ fn string(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or("").to_owned()
 }
 async fn execute(options: Options, token: &str, rpc: &mut Rpc, input: &mut Input) -> Result<i32> {
-    if options.command=="cache-keepalive" {
-        let value=if let Some(raw)=options.prompt {
-            let config:Value=serde_json::from_str(&raw).map_err(|_|Error::usage("cache-keepalive expects a JSON settings patch"))?;
-            rpc.call("cache.keepalive.set",json!({"config":config})).await?
-        } else {rpc.call("cache.keepalive.get",json!({})).await?};
-        println!("{}",serde_json::to_string_pretty(&value).map_err(|e|Error::client(e.to_string()))?);return Ok(0);
+    if options.command == "cache-keepalive" {
+        let value = if let Some(raw) = options.prompt {
+            let config: Value = serde_json::from_str(&raw)
+                .map_err(|_| Error::usage("cache-keepalive expects a JSON settings patch"))?;
+            rpc.call("cache.keepalive.set", json!({"config":config})).await?
+        } else {
+            rpc.call("cache.keepalive.get", json!({})).await?
+        };
+        println!("{}", serde_json::to_string_pretty(&value).map_err(|e| Error::client(e.to_string()))?);
+        return Ok(0);
     }
     if options.command == "chatgpt" {
-        let action=options.prompt.as_deref().unwrap_or("status");
+        let action = options.prompt.as_deref().unwrap_or("status");
         if action != "login" {
-            let result=rpc.call(&format!("chatgpt.{action}"),json!({})).await?;
-            println!("{}",result);return Ok(0);
+            let result = rpc.call(&format!("chatgpt.{action}"), json!({})).await?;
+            println!("{}", result);
+            return Ok(0);
         }
-        let device=options.device || !auth::is_loopback(&options.url);
-        let result=rpc.call("chatgpt.login",json!({"method":if device{"device"}else{"browser"}})).await?;
+        let device = options.device || !auth::is_loopback(&options.url);
+        let result = rpc.call("chatgpt.login", json!({"method":if device{"device"}else{"browser"}})).await?;
         if device {
-            println!("Open {} and enter code: {}",string(&result,"verification_url"),string(&result,"user_code"));
+            println!("Open {} and enter code: {}", string(&result, "verification_url"), string(&result, "user_code"));
         } else {
-            let url=string(&result,"authorization_url");
+            let url = string(&result, "authorization_url");
             println!("Complete ChatGPT authorization in your browser.");
-            let (program,args)=crate::browser::launcher(&url);
-            if std::process::Command::new(program).args(args).spawn().is_err(){return Err(Error::client("Cannot open browser; use harness chatgpt login --device"));}
+            let (program, args) = crate::browser::launcher(&url);
+            if std::process::Command::new(program).args(args).spawn().is_err() {
+                return Err(Error::client("Cannot open browser; use harness chatgpt login --device"));
+            }
         }
-        let wait=async {loop {tokio::time::sleep(Duration::from_secs(2)).await;
-            let status=rpc.call("chatgpt.status",json!({})).await?;
-            let state=string(&status,"login_state");
-            if state=="complete" {println!("ChatGPT signed in. Select the chatgpt provider in settings.");return Ok(0);}
-            if !state.starts_with("pending_"){return Err(Error::client(format!("ChatGPT sign-in did not complete: {}",one_line(&state))));}
-        }};
-        return tokio::select!{r=tokio::time::timeout(Duration::from_secs(920),wait)=>r.map_err(|_|Error::client("ChatGPT login timed out"))?,_=tokio::signal::ctrl_c()=>Err(Error::interrupted())};
-
+        let wait = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let status = rpc.call("chatgpt.status", json!({})).await?;
+                let state = string(&status, "login_state");
+                if state == "complete" {
+                    println!("ChatGPT signed in. Select the chatgpt provider in settings.");
+                    return Ok(0);
+                }
+                if !state.starts_with("pending_") {
+                    return Err(Error::client(format!("ChatGPT sign-in did not complete: {}", one_line(&state))));
+                }
+            }
+        };
+        return tokio::select! {r=tokio::time::timeout(Duration::from_secs(920),wait)=>r.map_err(|_|Error::client("ChatGPT login timed out"))?,_=tokio::signal::ctrl_c()=>Err(Error::interrupted())};
     }
     if options.command == "settings" {
         let section = options
@@ -411,8 +404,7 @@ async fn execute(options: Options, token: &str, rpc: &mut Rpc, input: &mut Input
         if options.json {
             println!(
                 "{}",
-                serde_json::to_string_pretty(&snap.to_json(section))
-                    .map_err(|e| Error::client(e.to_string()))?
+                serde_json::to_string_pretty(&snap.to_json(section)).map_err(|e| Error::client(e.to_string()))?
             );
         } else {
             print!("{}", snap.to_text(section));
@@ -427,10 +419,8 @@ async fn execute(options: Options, token: &str, rpc: &mut Rpc, input: &mut Input
         println!("SESSION	STATE	ARCHIVED	LAST ACTIVE	TITLE	WORKSPACE");
         // The server sorts by last_active_at_ms and event gseq (not creation time).
         for item in list["items"].as_array().into_iter().flatten() {
-            let last_active = item["last_active_at_ms"]
-                .as_i64()
-                .map(settings::format_timestamp_ms)
-                .unwrap_or_else(|| "-".into());
+            let last_active =
+                item["last_active_at_ms"].as_i64().map(settings::format_timestamp_ms).unwrap_or_else(|| "-".into());
             println!(
                 "{}	{}	{}	{}	{}	{}",
                 one_line(&string(item, "session_id")),
@@ -447,8 +437,7 @@ async fn execute(options: Options, token: &str, rpc: &mut Rpc, input: &mut Input
         id
     } else {
         let latest = if options.command == "chat" && !options.new {
-            rpc.call("session.list", json!({"limit":1,"archived":false}))
-                .await?["items"]
+            rpc.call("session.list", json!({"limit":1,"archived":false})).await?["items"]
                 .as_array()
                 .and_then(|a| a.first())
                 .and_then(|v| v["session_id"].as_str())
@@ -461,12 +450,7 @@ async fn execute(options: Options, token: &str, rpc: &mut Rpc, input: &mut Input
         } else {
             let cwd = options.cwd.unwrap_or(std::env::current_dir()?);
             let cwd = std::fs::canonicalize(cwd)?;
-            let created = rpc
-                .mutate(
-                    "session.create",
-                    json!({"workspace_path":cwd,"title":"CLI"}),
-                )
-                .await?;
+            let created = rpc.mutate("session.create", json!({"workspace_path":cwd,"title":"CLI"})).await?;
             created["session_id"]
                 .as_str()
                 .ok_or_else(|| Error::client("session.create returned no session_id"))?
@@ -476,7 +460,16 @@ async fn execute(options: Options, token: &str, rpc: &mut Rpc, input: &mut Input
     eprintln!("Session: {}", one_line(&session));
     if options.command == "run" {
         let endpoint = RunEndpoint { url: &options.url, token };
-        return Box::pin(turn(rpc, input, &session, options.prompt.unwrap(), options.json, options.no_stream, endpoint)).await;
+        return Box::pin(turn(
+            rpc,
+            input,
+            &session,
+            options.prompt.unwrap(),
+            options.json,
+            options.no_stream,
+            endpoint,
+        ))
+        .await;
     }
     Box::pin(chat(rpc, input, &session)).await
 }
@@ -499,7 +492,11 @@ impl WakeWatch {
     /// Upper bounds only for servers that never answer; normal paths end on an event.
     const DECISION: Duration = Duration::from_secs(15);
     const WAKE: Duration = Duration::from_secs(90);
-    fn note(&mut self, kind: &str) { if kind == "context.bridge_ledger" { self.ledger_seen = true; } }
+    fn note(&mut self, kind: &str) {
+        if kind == "context.bridge_ledger" {
+            self.ledger_seen = true;
+        }
+    }
     /// True when the CLI must keep listening for a continuation after a clean finish.
     fn finished(&mut self, clean: bool, now: tokio::time::Instant) -> bool {
         let wait = if self.notices.is_empty() { self.ledger_seen.then_some(Self::DECISION) } else { Some(Self::WAKE) };
@@ -508,9 +505,17 @@ impl WakeWatch {
     }
     /// Job notices the finished run left for the run the server starts next.
     fn note_finish(&mut self, data: &Value) {
-        if data["reason"] != "batch_boundary" { return; }
-        self.notices = data["pending_input_ids"].as_array().into_iter().flatten().filter_map(Value::as_str)
-            .filter(|id| id.starts_with("jinp_notif-")).map(str::to_owned).collect();
+        if data["reason"] != "batch_boundary" {
+            return;
+        }
+        self.notices = data["pending_input_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|id| id.starts_with("jinp_notif-"))
+            .map(str::to_owned)
+            .collect();
     }
     /// The run that already continues the finished one, if its start came first.
     fn already_continued(&self) -> Option<String> {
@@ -518,19 +523,31 @@ impl WakeWatch {
     }
     /// True when a run started with these inputs continues the finished one.
     fn continues(&self, input_ids: &Value) -> bool {
-        self.deadline.is_some() && input_ids.as_array().into_iter().flatten().filter_map(Value::as_str)
-            .any(|id| id.starts_with("jinp_context-wake-") || self.notices.iter().any(|n| n == id))
+        self.deadline.is_some()
+            && input_ids
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|id| id.starts_with("jinp_context-wake-") || self.notices.iter().any(|n| n == id))
     }
     /// True when waiting is over without a continuation.
     fn settled(&mut self, kind: &str, now: tokio::time::Instant) -> bool {
-        if self.deadline.is_none() || !self.notices.is_empty() { return false; }
+        if self.deadline.is_none() || !self.notices.is_empty() {
+            return false;
+        }
         match kind {
-            "context.bridge_auto_handoff_planned" => { self.deadline = Some(now + Self::WAKE); false }
+            "context.bridge_auto_handoff_planned" => {
+                self.deadline = Some(now + Self::WAKE);
+                false
+            }
             "context.bridge_auto_handoff_skipped" | "context.bridge_auto_handoff_cancelled" => true,
             _ => false,
         }
     }
-    fn resumed(&mut self) { *self = Self::default(); }
+    fn resumed(&mut self) {
+        *self = Self::default();
+    }
 }
 
 #[derive(Default)]
@@ -619,8 +636,7 @@ async fn read_message_field_with_client(
     let mut text = String::new();
     let mut offset = 0;
     loop {
-        let mut params =
-            json!({"session_id":sid,"message_id":message_id,"offset":offset,"limit":32768});
+        let mut params = json!({"session_id":sid,"message_id":message_id,"offset":offset,"limit":32768});
         if let Some(field) = field {
             params["field"] = json!(field);
         }
@@ -634,12 +650,7 @@ async fn read_message_field_with_client(
     }
 }
 
-async fn read_full_message(
-    rpc: &Rpc,
-    sid: &str,
-    data: &Value,
-    endpoint: Option<&RunEndpoint<'_>>,
-) -> Result<String> {
+async fn read_full_message(rpc: &Rpc, sid: &str, data: &Value, endpoint: Option<&RunEndpoint<'_>>) -> Result<String> {
     if data["content_deferred"] != true {
         return Ok(string(data, "text"));
     }
@@ -706,9 +717,7 @@ impl RunEndpoint<'_> {
         }
         // Use an unsubscribed socket for the reply, so replay traffic cannot
         // fill the notification queue while we are waiting on this command.
-        self.reconnect(async |replacement| {
-            replacement.call(method, params.clone()).await
-        }).await
+        self.reconnect(async |replacement| replacement.call(method, params.clone()).await).await
     }
 
     async fn mutate(&self, rpc: &Rpc, method: &str, mut params: Value) -> Result<Value> {
@@ -718,7 +727,10 @@ impl RunEndpoint<'_> {
     }
 
     async fn reply(&self, rpc: &mut Rpc, data: &Value, decision: &str) -> Result<bool> {
-        match self.mutate(rpc, "permission.reply", json!({"permission_id":data["permission_id"],"decision":decision})).await {
+        match self
+            .mutate(rpc, "permission.reply", json!({"permission_id":data["permission_id"],"decision":decision}))
+            .await
+        {
             Ok(result) => Ok(result["decision"] == "reject"),
             // A replayed permission may no longer exist after a daemon restart.
             Err(e) if e.kind == ErrorKind::Rpc(-32004) => Ok(false),
@@ -730,28 +742,31 @@ impl RunEndpoint<'_> {
         retry_transport(async || {
             let replacement = Rpc::connect(self.url, self.token).await?;
             restore(replacement).await
-        }).await
+        })
+        .await
     }
 
     async fn resubscribe(&self, rpc: &mut Rpc, sid: &str, cursor: &mut Cursor) -> Result<()> {
         eprintln!("Run subscription disconnected; reconnecting (Ctrl+C exits while waiting).");
-        *rpc = self.reconnect(async |replacement| {
-            match replacement.start_subscription(sid, Some(cursor)).await {
-                Ok(_) => {}
-                Err(e) if matches!(e.kind, ErrorKind::Rpc(-32013..=-32011)) => {
-                    let accepted = replacement.start_subscription(sid, None).await?;
-                    cursor.subscription_key = string(&accepted, "subscription_key");
-                    // Keep de-duplication for expired cursors in the same log,
-                    // not when this log has been rolled back or replaced.
-                    if e.kind == ErrorKind::Rpc(-32013) || cursor.log_epoch != replacement.log_epoch {
-                        cursor.log_epoch = replacement.log_epoch.clone();
-                        cursor.gseq = "0".to_owned();
+        *rpc = self
+            .reconnect(async |replacement| {
+                match replacement.start_subscription(sid, Some(cursor)).await {
+                    Ok(_) => {}
+                    Err(e) if matches!(e.kind, ErrorKind::Rpc(-32013..=-32011)) => {
+                        let accepted = replacement.start_subscription(sid, None).await?;
+                        cursor.subscription_key = string(&accepted, "subscription_key");
+                        // Keep de-duplication for expired cursors in the same log,
+                        // not when this log has been rolled back or replaced.
+                        if e.kind == ErrorKind::Rpc(-32013) || cursor.log_epoch != replacement.log_epoch {
+                            cursor.log_epoch = replacement.log_epoch.clone();
+                            cursor.gseq = "0".to_owned();
+                        }
                     }
+                    Err(e) => return Err(e),
                 }
-                Err(e) => return Err(e),
-            }
-            Ok(replacement)
-        }).await?;
+                Ok(replacement)
+            })
+            .await?;
         Ok(())
     }
 }
@@ -764,10 +779,13 @@ async fn next_run_event(rpc: &mut Rpc, timeline: &mut VecDeque<Value>) -> Option
         let mut event = rpc.events.recv().await?;
         if event["method"] == "subscription.snapshot" {
             if let Value::Array(events) = event["params"]["timeline"].take() {
-                timeline.extend(events.into_iter().map(|event| json!({"jsonrpc":"2.0","method":"event","params":event})));
+                timeline
+                    .extend(events.into_iter().map(|event| json!({"jsonrpc":"2.0","method":"event","params":event})));
             }
             if let Value::Array(blocks) = event["params"]["live_blocks"].take() {
-                timeline.extend(blocks.into_iter().map(|block| json!({"jsonrpc":"2.0","method":"stream.snapshot","params":block})));
+                timeline.extend(
+                    blocks.into_iter().map(|block| json!({"jsonrpc":"2.0","method":"stream.snapshot","params":block})),
+                );
             }
         } else {
             return Some(event);
@@ -789,10 +807,7 @@ async fn turn(
     let mut timeline = VecDeque::new();
     let summary = endpoint.call(rpc, "session.get", json!({"session_id":sid})).await?;
     let accepted = endpoint.mutate(rpc, "turn.send", json!({"session_id":sid,"expected_seq":summary["view_revision"],"content":[{"type":"text","text":prompt}],"delivery":"queue"})).await?;
-    let input_id = accepted["input_id"]
-        .as_str()
-        .ok_or_else(|| Error::client("No input_id in acceptance"))?
-        .to_owned();
+    let input_id = accepted["input_id"].as_str().ok_or_else(|| Error::client("No input_id in acceptance"))?.to_owned();
     let mut output = Output::default();
     let mut approvals: VecDeque<Value> = VecDeque::new();
     loop {
@@ -931,12 +946,26 @@ async fn turn(
     Ok(output.terminal.unwrap_or(1))
 }
 fn run_exit_code(data: &Value, stopped: bool, denied: bool) -> i32 {
-    if stopped { return 130; }
-    if !denied && matches!(data["status"].as_str(), Some("succeeded" | "cancelled"))
-        && data["reason"] == harness_runtime::actor::RUN_FINISHED_REASON_QUOTA_PAUSED { return 4; }
-    if data["status"] == "cancelled" { return 130; }
-    if denied { return 3; }
-    if data["status"] == "succeeded" { 0 } else { 1 }
+    if stopped {
+        return 130;
+    }
+    if !denied
+        && matches!(data["status"].as_str(), Some("succeeded" | "cancelled"))
+        && data["reason"] == harness_runtime::actor::RUN_FINISHED_REASON_QUOTA_PAUSED
+    {
+        return 4;
+    }
+    if data["status"] == "cancelled" {
+        return 130;
+    }
+    if denied {
+        return 3;
+    }
+    if data["status"] == "succeeded" {
+        0
+    } else {
+        1
+    }
 }
 
 #[test]
@@ -992,7 +1021,10 @@ fn wake_watch_follows_queued_job_notices() {
     let mut w = WakeWatch::default();
     w.note_finish(&boundary);
     assert!(!w.finished(false, now));
-    for data in [json!({"reason":"batch_boundary","pending_input_ids":["jinp_user"]}), json!({"reason":"succeeded","pending_input_ids":["jinp_notif-job-1"]})] {
+    for data in [
+        json!({"reason":"batch_boundary","pending_input_ids":["jinp_user"]}),
+        json!({"reason":"succeeded","pending_input_ids":["jinp_notif-job-1"]}),
+    ] {
         let mut w = WakeWatch::default();
         w.note_finish(&data);
         assert!(!w.finished(true, now));
@@ -1015,7 +1047,9 @@ fn run_exit_code_differentiates_scheduled_wrap_from_a_completed_task() {
 // Some(None) reserves malformed /approve commands; they must never become prompts.
 fn approval_command(line: &str) -> Option<Option<&'static str>> {
     let mut words = line.split_whitespace();
-    if words.next()? != "/approve" { return None; }
+    if words.next()? != "/approve" {
+        return None;
+    }
     let choice = words.next().and_then(decision);
     Some(if words.next().is_none() { choice } else { None })
 }
@@ -1045,12 +1079,8 @@ fn approval_prompt(data: &Value) {
     );
 }
 async fn reply(rpc: &mut Rpc, data: &Value, decision: &str) -> Result<bool> {
-    let accepted = rpc
-        .mutate(
-            "permission.reply",
-            json!({"permission_id":data["permission_id"],"decision":decision}),
-        )
-        .await?;
+    let accepted =
+        rpc.mutate("permission.reply", json!({"permission_id":data["permission_id"],"decision":decision})).await?;
     Ok(accepted["decision"] == "reject")
 }
 fn parse_feature_value(raw: &str) -> Value {
@@ -1058,10 +1088,7 @@ fn parse_feature_value(raw: &str) -> Value {
         "true" => Value::Bool(true),
         "false" => Value::Bool(false),
         "null" => Value::Null,
-        _ => raw
-            .parse::<i64>()
-            .map(Value::from)
-            .unwrap_or_else(|_| Value::String(raw.to_owned())),
+        _ => raw.parse::<i64>().map(Value::from).unwrap_or_else(|_| Value::String(raw.to_owned())),
     }
 }
 fn parse_features_map(features: &[String], features_json: Option<&str>) -> Result<Option<Value>> {
@@ -1081,9 +1108,8 @@ fn parse_features_map(features: &[String], features_json: Option<&str>) -> Resul
             if pair.is_empty() {
                 continue;
             }
-            let (k, v) = pair
-                .split_once('=')
-                .ok_or_else(|| Error::usage("Invalid --features entry; expected key=value"))?;
+            let (k, v) =
+                pair.split_once('=').ok_or_else(|| Error::usage("Invalid --features entry; expected key=value"))?;
             let key = k.trim();
             if key.is_empty() {
                 return Err(Error::usage("Invalid --features key"));
@@ -1094,46 +1120,22 @@ fn parse_features_map(features: &[String], features_json: Option<&str>) -> Resul
     Ok(Some(Value::Object(map)))
 }
 /// Build a manual `auto_tier_selection` patch without silently downgrading tier/effort to `low`.
-fn build_no_auto_tier_selection(
-    tier: Option<&str>,
-    effort: Option<&str>,
-    current: Option<&Value>,
-) -> Value {
+fn build_no_auto_tier_selection(tier: Option<&str>, effort: Option<&str>, current: Option<&Value>) -> Value {
     let summary = current.map(|c| &c["summary"]);
     let resolved_tier = tier
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            summary
-                .and_then(|s| s["baseline_tier"].as_str())
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            summary
-                .and_then(|s| s["auto_tier_selection"]["baseline_tier"].as_str())
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            current
-                .and_then(|c| c["auto_tier_selection"]["baseline_tier"].as_str())
-                .filter(|s| !s.is_empty())
-        })
+        .or_else(|| summary.and_then(|s| s["baseline_tier"].as_str()).filter(|s| !s.is_empty()))
+        .or_else(|| summary.and_then(|s| s["auto_tier_selection"]["baseline_tier"].as_str()).filter(|s| !s.is_empty()))
+        .or_else(|| current.and_then(|c| c["auto_tier_selection"]["baseline_tier"].as_str()).filter(|s| !s.is_empty()))
         .unwrap_or("med");
     let resolved_effort = effort
         .filter(|s| !s.is_empty())
+        .or_else(|| summary.and_then(|s| s["thinking"].as_str()).filter(|s| !s.is_empty()))
         .or_else(|| {
-            summary
-                .and_then(|s| s["thinking"].as_str())
-                .filter(|s| !s.is_empty())
+            summary.and_then(|s| s["auto_tier_selection"]["baseline_effort"].as_str()).filter(|s| !s.is_empty())
         })
         .or_else(|| {
-            summary
-                .and_then(|s| s["auto_tier_selection"]["baseline_effort"].as_str())
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            current
-                .and_then(|c| c["auto_tier_selection"]["baseline_effort"].as_str())
-                .filter(|s| !s.is_empty())
+            current.and_then(|c| c["auto_tier_selection"]["baseline_effort"].as_str()).filter(|s| !s.is_empty())
         })
         .unwrap_or("medium");
     json!({
@@ -1210,11 +1212,7 @@ async fn execute_session(options: Options, rpc: &mut Rpc) -> Result<i32> {
                 .await?;
             }
             if options.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&created)
-                        .map_err(|e| Error::client(e.to_string()))?
-                );
+                println!("{}", serde_json::to_string_pretty(&created).map_err(|e| Error::client(e.to_string()))?);
             } else {
                 println!("{sid}");
             }
@@ -1249,11 +1247,7 @@ async fn execute_session(options: Options, rpc: &mut Rpc) -> Result<i32> {
             if options.no_auto_tier {
                 patch.insert(
                     "auto_tier_selection".into(),
-                    build_no_auto_tier_selection(
-                        options.tier.as_deref(),
-                        options.effort.as_deref(),
-                        Some(&current),
-                    ),
+                    build_no_auto_tier_selection(options.tier.as_deref(), options.effort.as_deref(), Some(&current)),
                 );
             }
             if patch.is_empty() {
@@ -1270,11 +1264,7 @@ async fn execute_session(options: Options, rpc: &mut Rpc) -> Result<i32> {
                 )
                 .await?;
             if options.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&updated)
-                        .map_err(|e| Error::client(e.to_string()))?
-                );
+                println!("{}", serde_json::to_string_pretty(&updated).map_err(|e| Error::client(e.to_string()))?);
             } else {
                 println!("Updated {sid}");
             }
@@ -1286,11 +1276,7 @@ async fn execute_session(options: Options, rpc: &mut Rpc) -> Result<i32> {
                 .or(options.target_id)
                 .ok_or_else(|| Error::usage("session get requires a session ID"))?;
             let result = rpc.call("session.get", json!({"session_id": sid})).await?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&result)
-                    .map_err(|e| Error::client(e.to_string()))?
-            );
+            println!("{}", serde_json::to_string_pretty(&result).map_err(|e| Error::client(e.to_string()))?);
             Ok(0)
         }
         _ => Err(Error::usage("Use harness session create|set|get")),
@@ -1300,22 +1286,21 @@ async fn execute_session(options: Options, rpc: &mut Rpc) -> Result<i32> {
 mod tests {
     use super::*;
     fn parse(command: &str, args: &[&str]) -> Result<Options> {
-        Options::parse(
-            Some(command.into()),
-            args.iter().map(|s| (*s).into()).collect(),
-        )
+        Options::parse(Some(command.into()), args.iter().map(|s| (*s).into()).collect())
     }
     #[test]
     fn arguments() {
         assert_eq!(Options::parse(None, vec![]).unwrap().command, "tui");
         assert_eq!(parse("tui", &["--new"]).unwrap().command, "tui");
-        for command in ["chat","tui"] {
-            let options=parse(command,&["--new","--cwd","."]).unwrap();
-            assert!(options.new); assert_eq!(options.cwd,Some(PathBuf::from(".")));
-            assert_eq!(parse(command,&["--session","existing"]).unwrap().session.as_deref(),Some("existing"));
+        for command in ["chat", "tui"] {
+            let options = parse(command, &["--new", "--cwd", "."]).unwrap();
+            assert!(options.new);
+            assert_eq!(options.cwd, Some(PathBuf::from(".")));
+            assert_eq!(parse(command, &["--session", "existing"]).unwrap().session.as_deref(), Some("existing"));
         }
-        let implicit=Options::parse(None,vec!["--new".into(),"--cwd".into(),".".into()]).unwrap();
-        assert_eq!(implicit.command,"tui"); assert!(implicit.new);
+        let implicit = Options::parse(None, vec!["--new".into(), "--cwd".into(), ".".into()]).unwrap();
+        assert_eq!(implicit.command, "tui");
+        assert!(implicit.new);
         let json = parse("run", &["hello", "--json"]).unwrap();
         assert!(json.json && !json.no_stream);
         assert!(parse("run", &["--no-stream", "hello", "--json"]).unwrap().no_stream);
@@ -1336,7 +1321,9 @@ mod tests {
     fn chatgpt_auth_arguments() {
         assert!(parse("chatgpt", &["login", "--device", "--no-autostart"]).unwrap().device);
         assert!(parse("chatgpt", &["status"]).is_ok());
-        for args in [vec![],vec!["invalid"],vec!["login","--session","id"]] {assert!(parse("chatgpt",&args).is_err());}
+        for args in [vec![], vec!["invalid"], vec!["login", "--session", "id"]] {
+            assert!(parse("chatgpt", &args).is_err());
+        }
     }
     #[test]
     fn settings_arguments() {
@@ -1469,14 +1456,10 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let ws = tokio_tungstenite::accept_hdr_async(
-                stream,
-                |_req: &Request, mut resp: Response| {
-                    resp.headers_mut()
-                        .insert("Sec-WebSocket-Protocol", "harness.rpc.v1".parse().unwrap());
-                    Ok(resp)
-                },
-            )
+            let ws = tokio_tungstenite::accept_hdr_async(stream, |_req: &Request, mut resp: Response| {
+                resp.headers_mut().insert("Sec-WebSocket-Protocol", "harness.rpc.v1".parse().unwrap());
+                Ok(resp)
+            })
             .await
             .unwrap();
             let (mut sink, mut rx) = ws.split();

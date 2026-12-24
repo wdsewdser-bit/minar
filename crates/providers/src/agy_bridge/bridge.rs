@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use futures_core::Stream;
 use harness_types::{
-    BackendAck, BackendCommand, BackendEvent, ModelEvent, OpenSession, OpenedBackend,
-    ProviderError, RequestCapabilities, ThinkingLevel, TokenUsage,
+    BackendAck, BackendCommand, BackendEvent, ModelEvent, OpenSession, OpenedBackend, ProviderError,
+    RequestCapabilities, ThinkingLevel, TokenUsage,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, Notify, Semaphore};
@@ -20,9 +20,7 @@ use super::config::*;
 use super::process::*;
 use super::protocol::*;
 use super::resident::*;
-use super::resident_stream::{
-    self, kill_and_remove_resident, run_resident_turn_attempt, Residents,
-};
+use super::resident_stream::{self, kill_and_remove_resident, run_resident_turn_attempt, Residents};
 #[derive(Clone, Debug)]
 pub(super) struct AgySessionState {
     #[allow(dead_code)]
@@ -63,11 +61,26 @@ impl Stream for ChannelBackendStream {
 
 /// AGY 官方 CLI 订阅桥接控制器 / Official `agy` CLI bridge controller.
 #[derive(Clone)]
-struct AgyLaunch {args:Vec<String>,cwd:PathBuf,env:Vec<(String,String)>,version:String}
-struct ProbeProcessGuard {pid:u32,kill:Box<dyn Fn(u32)+Send+Sync>,armed:bool}
-impl Drop for ProbeProcessGuard {fn drop(&mut self){if self.armed{(self.kill)(self.pid);}}}
+struct AgyLaunch {
+    args: Vec<String>,
+    cwd: PathBuf,
+    env: Vec<(String, String)>,
+    version: String,
+}
+struct ProbeProcessGuard {
+    pid: u32,
+    kill: Box<dyn Fn(u32) + Send + Sync>,
+    armed: bool,
+}
+impl Drop for ProbeProcessGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            (self.kill)(self.pid);
+        }
+    }
+}
 pub struct AgyBridge {
-    keepalive_launches:Arc<Mutex<HashMap<String,AgyLaunch>>>,
+    keepalive_launches: Arc<Mutex<HashMap<String, AgyLaunch>>>,
     config: AgyBridgeConfig,
     runner: Arc<dyn AgyCommandRunner>,
     usage_probe: Arc<crate::agy_usage::UsageProbe>,
@@ -93,11 +106,16 @@ impl AgyBridge {
 
     pub fn with_runner(config: AgyBridgeConfig, runner: Arc<dyn AgyCommandRunner>) -> Self {
         let permits = config.max_concurrent_turns.max(1);
-        let usage_probe=crate::agy_usage::UsageProbe::new(resolve_agy_bin(config.agy_bin.as_deref()), Arc::clone(&runner),config.usage_timeout,config.usage_cache_ttl);
+        let usage_probe = crate::agy_usage::UsageProbe::new(
+            resolve_agy_bin(config.agy_bin.as_deref()),
+            Arc::clone(&runner),
+            config.usage_timeout,
+            config.usage_cache_ttl,
+        );
         Self {
             config,
             runner,
-            keepalive_launches:Default::default(),
+            keepalive_launches: Default::default(),
             usage_probe,
             account_usage: Default::default(),
             agy_version: Mutex::new(None),
@@ -134,12 +152,17 @@ impl AgyBridge {
     }
 
     /// 兼容旧调用：未知会话存活状态时不清理。/ Legacy call: never clean without session-liveness evidence.
-    pub fn cleanup_stale_agents(&self) -> std::io::Result<usize> { Ok(0) }
+    pub fn cleanup_stale_agents(&self) -> std::io::Result<usize> {
+        Ok(0)
+    }
 
     /// 仅回收已证明属于本数据库且会话已不存在的 agent。/ Reclaim only agents owned by this database whose session is gone.
-    pub fn cleanup_stale_agents_for_sessions(&self, sessions: &std::collections::BTreeSet<String>) -> std::io::Result<usize> {
+    pub fn cleanup_stale_agents_for_sessions(
+        &self,
+        sessions: &std::collections::BTreeSet<String>,
+    ) -> std::io::Result<usize> {
         match (self.config.agents_dir.as_deref(), self.config.agent_owner.as_deref()) {
-            (Some(dir),Some(owner)) => cleanup_owned_harness_agents(dir,owner,sessions),
+            (Some(dir), Some(owner)) => cleanup_owned_harness_agents(dir, owner, sessions),
             _ => Ok(0),
         }
     }
@@ -155,17 +178,15 @@ impl AgyBridge {
                 return Ok(false);
             }
         }
-        let (Some(cfg_path), Some(script_path)) = (
-            self.config.mcp_config_path.as_deref(),
-            self.config.mcp_server_script.as_deref(),
-        ) else {
+        let (Some(cfg_path), Some(script_path)) =
+            (self.config.mcp_config_path.as_deref(), self.config.mcp_server_script.as_deref())
+        else {
             return Ok(false);
         };
         let bin = resolve_agy_bin(self.config.agy_bin.as_deref());
         let runner = Arc::clone(&self.runner);
-        let added = ensure_harness_mcp_registered_with(cfg_path, script_path, |abs_script| {
-            runner.mcp_add(&bin, abs_script)
-        })?;
+        let added =
+            ensure_harness_mcp_registered_with(cfg_path, script_path, |abs_script| runner.mcp_add(&bin, abs_script))?;
         *self.mcp_checked.lock().expect("mcp_checked") = true;
         Ok(added)
     }
@@ -176,10 +197,7 @@ impl AgyBridge {
     }
 
     /// 同上，但查指定账号（其登录目录）；`None` 为本机默认登录 / Same for the account logged in under `account_dir`; `None` is the default login.
-    pub fn query_usage_for(
-        &self,
-        account_dir: Option<&Path>,
-    ) -> BoxFuture<Result<AgyQuotaSnapshot, ProviderError>> {
+    pub fn query_usage_for(&self, account_dir: Option<&Path>) -> BoxFuture<Result<AgyQuotaSnapshot, ProviderError>> {
         self.usage_probe_for(account_dir).query()
     }
 
@@ -188,11 +206,7 @@ impl AgyBridge {
             return Arc::clone(&self.usage_probe);
         };
         let mut probes = self.account_usage.lock().expect("account_usage");
-        Arc::clone(
-            probes
-                .entry(dir.to_owned())
-                .or_insert_with(|| self.usage_probe.for_account(dir)),
-        )
+        Arc::clone(probes.entry(dir.to_owned()).or_insert_with(|| self.usage_probe.for_account(dir)))
     }
 
     /// 只读缓存并触发单个后台刷新，不等待 CLI / Read cache and trigger one background refresh without awaiting CLI.
@@ -211,24 +225,40 @@ impl AgyBridge {
 
     /// 模型容量不能从 usage 猜测 / Do not infer model capacity from token usage.
     pub fn context_window(&self, model: &str) -> u64 {
-        self.config.context_windows.get(model).copied().filter(|n| *n > 0)
+        self.config
+            .context_windows
+            .get(model)
+            .copied()
+            .filter(|n| *n > 0)
             .unwrap_or_else(|| model_context_window(model))
     }
 
     /// 只读累计本地会话文件大小，不跟随链接 / Sum local conversation files read-only, without following links.
     pub fn session_data_bytes(&self, session_id: &str) -> u64 {
-        let Some(id) = self.session_conversation_id(session_id) else { return 0; };
-        if id.contains(['/', '\\']) || id == ".." { return 0; }
-        self.config.brain_dir.as_ref().map(|root| {
-            let mut bytes = conversation_data_bytes(&root.join(&id));
-            // AGY 1.5.9 的原生会话在 conversations/*.db，日志在 brain / Native sessions live in conversations/*.db; logs live in brain.
-            if let Some(base) = root.parent() {
-                for suffix in [".db", ".db-wal", ".db-shm"] {
-                    bytes = bytes.saturating_add(std::fs::metadata(base.join("conversations").join(format!("{id}{suffix}"))).map(|m| m.len()).unwrap_or(0));
+        let Some(id) = self.session_conversation_id(session_id) else {
+            return 0;
+        };
+        if id.contains(['/', '\\']) || id == ".." {
+            return 0;
+        }
+        self.config
+            .brain_dir
+            .as_ref()
+            .map(|root| {
+                let mut bytes = conversation_data_bytes(&root.join(&id));
+                // AGY 1.5.9 的原生会话在 conversations/*.db，日志在 brain / Native sessions live in conversations/*.db; logs live in brain.
+                if let Some(base) = root.parent() {
+                    for suffix in [".db", ".db-wal", ".db-shm"] {
+                        bytes = bytes.saturating_add(
+                            std::fs::metadata(base.join("conversations").join(format!("{id}{suffix}")))
+                                .map(|m| m.len())
+                                .unwrap_or(0),
+                        );
+                    }
                 }
-            }
-            bytes
-        }).unwrap_or(0)
+                bytes
+            })
+            .unwrap_or(0)
     }
 
     pub fn session_conversation_id(&self, session_id: &str) -> Option<String> {
@@ -267,12 +297,7 @@ impl AgyBridge {
 
     /// 向活跃回合发送 Steer/Cancel 信号（首次尊重工具宽限期，二次立即强杀）。
     pub fn signal_session_cancel(&self, session_id: &str) -> bool {
-        let ctrl = self
-            .active_turns
-            .lock()
-            .expect("active_turns")
-            .get(session_id)
-            .cloned();
+        let ctrl = self.active_turns.lock().expect("active_turns").get(session_id).cloned();
         if let Some(c) = ctrl {
             let _ = c.cancel_tx.send(());
             true
@@ -291,11 +316,14 @@ impl AgyBridge {
     /// Run a first-stop fence before the matching resident can finish and release queued work.
     pub fn cancel_resident_run_now_with(&self, session_id: &str, run_id: &str, before_cancel: impl FnOnce()) -> bool {
         let turns = self.active_turns.lock().expect("active_turns");
-        let token = turns.get(session_id)
+        let token = turns
+            .get(session_id)
             .filter(|turn| turn.run_id == run_id && !turn.finished.load(std::sync::atomic::Ordering::Acquire))
             .and_then(|turn| turn.resident_cancel.as_ref());
         if let Some(token) = token {
-            if !token.is_cancelled() { before_cancel(); }
+            if !token.is_cancelled() {
+                before_cancel();
+            }
             token.cancel();
         }
         token.is_some()
@@ -308,8 +336,7 @@ impl AgyBridge {
             .lock()
             .expect("active_turns")
             .get(session_id)
-            .filter(|c| c.run_id == expected_run_id
-                && !c.finished.load(std::sync::atomic::Ordering::Acquire))
+            .filter(|c| c.run_id == expected_run_id && !c.finished.load(std::sync::atomic::Ordering::Acquire))
             .map(|c| c.cancel_tx.clone());
         if let Some(tx) = tx {
             tx.send(()).is_ok()
@@ -331,12 +358,7 @@ impl AgyBridge {
 
     /// 仍在运行的 AGY 子进程 PID 快照 / Snapshot of live child PIDs.
     pub fn live_child_pids(&self) -> Vec<u32> {
-        self.live_pids
-            .lock()
-            .expect("live_pids")
-            .iter()
-            .copied()
-            .collect()
+        self.live_pids.lock().expect("live_pids").iter().copied().collect()
     }
 
     /// 重启后按会话恢复后端 conversation 引用（服务端从持久化存储读回）。
@@ -381,13 +403,7 @@ impl AgyBridge {
     /// Close every AGY turn and child process on service exit, bounded by `timeout`.
     pub async fn shutdown(&self, timeout: Duration) -> usize {
         self.usage_probe.shutdown().await;
-        let account_usage: Vec<_> = self
-            .account_usage
-            .lock()
-            .expect("account_usage")
-            .values()
-            .cloned()
-            .collect();
+        let account_usage: Vec<_> = self.account_usage.lock().expect("account_usage").values().cloned().collect();
         for probe in account_usage {
             probe.shutdown().await;
         }
@@ -397,26 +413,18 @@ impl AgyBridge {
         };
         // 连发两次取消：第二次绕过工具宽限期立即强杀。
         for c in &ctrls {
-            c.cancel_started
-                .store(true, std::sync::atomic::Ordering::Release);
+            c.cancel_started.store(true, std::sync::atomic::Ordering::Release);
             let _ = c.cancel_tx.send(());
             let _ = c.cancel_tx.send(());
         }
         let deadline = tokio::time::Instant::now() + timeout;
         while tokio::time::Instant::now() < deadline
-            && ctrls
-                .iter()
-                .any(|c| !c.finished.load(std::sync::atomic::Ordering::Acquire))
+            && ctrls.iter().any(|c| !c.finished.load(std::sync::atomic::Ordering::Acquire))
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let resident_sids: Vec<String> = self
-            .resident_sessions
-            .lock()
-            .expect("resident_sessions")
-            .keys()
-            .cloned()
-            .collect();
+        let resident_sids: Vec<String> =
+            self.resident_sessions.lock().expect("resident_sessions").keys().cloned().collect();
         let mut killed_residents = 0usize;
         for sid in &resident_sids {
             if self.close_resident_session(sid) {
@@ -427,13 +435,7 @@ impl AgyBridge {
         for pid in &remaining {
             kill_process_tree(*pid);
         }
-        let sids: Vec<String> = self
-            .sessions
-            .lock()
-            .expect("sessions")
-            .keys()
-            .cloned()
-            .collect();
+        let sids: Vec<String> = self.sessions.lock().expect("sessions").keys().cloned().collect();
         for sid in &sids {
             self.close_session(sid);
         }
@@ -442,10 +444,7 @@ impl AgyBridge {
 
     /// 该会话当前是否持有存活的后台常驻交互进程。
     pub fn has_resident_process(&self, session_id: &str) -> bool {
-        self.resident_sessions
-            .lock()
-            .expect("resident_sessions")
-            .contains_key(session_id)
+        self.resident_sessions.lock().expect("resident_sessions").contains_key(session_id)
     }
 
     /// 仅关闭指定会话的常驻交互进程（保留会话记忆与 `conversation_id`，供切回 `-p` 模式使用）。
@@ -456,7 +455,9 @@ impl AgyBridge {
     /// Replace an idle resident with a shared prewarm slot after model commit.
     pub fn prewarm_resident_model(&self, session_id: &str, model: &str) {
         let turns = self.active_turns.lock().expect("active_turns");
-        if turns.contains_key(session_id) { return; }
+        if turns.contains_key(session_id) {
+            return;
+        }
         resident_stream::prewarm_model(&self.config, &self.runner, &self.resident_sessions, session_id, model);
     }
 
@@ -530,42 +531,100 @@ impl AgyBridge {
 
     /// Replay an isolated local SQLite fork with the SAME agent/model/system/MCP options.
     /// The caller serializes this with real turns. Only the disposable bridge sees the fork ID.
-    pub fn cache_keepalive(&self, session_id:String, model:String, _cwd:String, _system:Vec<String>, _mcp:Option<AgyMcpSessionEnv>, cancel:CancellationToken)->BoxFuture<Result<(Option<TokenUsage>,Option<bool>),ProviderError>> {
-        let conv=self.session_conversation_id(&session_id);let config=self.config.clone();let runner=self.runner.clone();
-        let launch=self.keepalive_launches.lock().expect("keepalive launches").get(&session_id).cloned();
+    pub fn cache_keepalive(
+        &self,
+        session_id: String,
+        model: String,
+        _cwd: String,
+        _system: Vec<String>,
+        _mcp: Option<AgyMcpSessionEnv>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<Result<(Option<TokenUsage>, Option<bool>), ProviderError>> {
+        let conv = self.session_conversation_id(&session_id);
+        let config = self.config.clone();
+        let runner = self.runner.clone();
+        let launch = self.keepalive_launches.lock().expect("keepalive launches").get(&session_id).cloned();
         Box::pin(async move {
-            let mut launch=launch.ok_or_else(||ProviderError::Protocol{message:"AGY exact launch baseline missing".into()})?;
-            let root=config.brain_dir.as_ref().and_then(|r|r.parent()).ok_or_else(||ProviderError::Protocol{message:"AGY storage unavailable".into()})?.join("conversations");
-            let conv=conv.ok_or_else(||ProviderError::Protocol{message:"AGY no conversation baseline".into()})?;
+            let mut launch = launch
+                .ok_or_else(|| ProviderError::Protocol { message: "AGY exact launch baseline missing".into() })?;
+            let root = config
+                .brain_dir
+                .as_ref()
+                .and_then(|r| r.parent())
+                .ok_or_else(|| ProviderError::Protocol { message: "AGY storage unavailable".into() })?
+                .join("conversations");
+            let conv =
+                conv.ok_or_else(|| ProviderError::Protocol { message: "AGY no conversation baseline".into() })?;
             let fork_root = root.clone();
             let fork_conv = conv.clone();
-            let fork = tokio::task::spawn_blocking(move || {
-                crate::agy_fork::Fork::create(&fork_root, &fork_conv)
+            let fork = tokio::task::spawn_blocking(move || crate::agy_fork::Fork::create(&fork_root, &fork_conv))
+                .await
+                .map_err(|e| ProviderError::Protocol { message: format!("AGY fork task failed: {e}") })??;
+            if let Some(i) = launch.args.iter().position(|a| a == "--conversation") {
+                launch.args[i + 1] = fork.id.clone();
+            } else {
+                launch.args.extend(["--conversation".into(), fork.id.clone()]);
+            }
+            // The original agent file, settings, MCP environment and model are untouched.
+            let bin = resolve_agy_bin(config.agy_bin.as_deref());
+            let args = launch.args;
+            let cwd = launch.cwd;
+            let env = launch.env;
+            let input = encode_stdin_user_message("[缓存保活] 只回复 OK");
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                let r = runner.spawn_turn(&bin, &args, &cwd, &input, &env);
+                if let Err(Ok(p)) = tx.send(r) {
+                    (p.kill_fn)(p.pid);
+                }
+            });
+            let mut process = tokio::time::timeout(Duration::from_secs(10), rx)
+                .await
+                .map_err(|_| ProviderError::Protocol { message: "AGY fork spawn deadline".into() })?
+                .map_err(|e| ProviderError::Protocol { message: e.to_string() })??;
+            let mut guard = ProbeProcessGuard { pid: process.pid, kill: process.kill_fn, armed: true };
+            let mut parser = AgyStreamParser::new(model, launch.version, config.brain_dir.clone());
+            parser.conversation_id = Some(fork.id.clone());
+            let deadline = tokio::time::sleep(Duration::from_secs(55));
+            tokio::pin!(deadline);
+            let mut usage = None;
+            let mut error = None;
+            let mut cache_metric_reported = false;
+            loop {
+                tokio::select! {line=process.stdout_lines.recv()=>match line{Some(line)=>{if let Ok(raw)=serde_json::from_str::<Value>(&line){cache_metric_reported|=raw.pointer("/result/usage/cache_read_tokens").and_then(Value::as_u64).is_some();}for e in parser.feed_line(&line){match e{Ok(BackendEvent::Model(ModelEvent::Usage{usage:u}))=>usage=Some(u),Err(e)=>error=Some(e),_=>{}}}},None=>break},_=&mut deadline=>{error=Some(ProviderError::Protocol{message:"AGY fork deadline exceeded".into()});(guard.kill)(guard.pid);break;},_=cancel.cancelled()=>{error=Some(ProviderError::Cancelled);(guard.kill)(guard.pid);break;}}
+            }
+            let exit = tokio::task::spawn_blocking(move || {
+                let code = process.wait_handle.join().ok().flatten();
+                let stderr = process.stderr_handle.join().unwrap_or_default();
+                (code, stderr)
             })
             .await
-            .map_err(|e| ProviderError::Protocol { message: format!("AGY fork task failed: {e}") })??;
-            if let Some(i)=launch.args.iter().position(|a|a=="--conversation") {launch.args[i+1]=fork.id.clone();}else{launch.args.extend(["--conversation".into(),fork.id.clone()]);}
-            // The original agent file, settings, MCP environment and model are untouched.
-            let bin=resolve_agy_bin(config.agy_bin.as_deref());let args=launch.args;let cwd=launch.cwd;let env=launch.env;
-            let input=encode_stdin_user_message("[缓存保活] 只回复 OK");
-            let (tx,rx)=tokio::sync::oneshot::channel();
-            tokio::task::spawn_blocking(move||{let r=runner.spawn_turn(&bin,&args,&cwd,&input,&env);if let Err(Ok(p))=tx.send(r){(p.kill_fn)(p.pid);}});
-            let mut process=tokio::time::timeout(Duration::from_secs(10),rx).await.map_err(|_|ProviderError::Protocol{message:"AGY fork spawn deadline".into()})?.map_err(|e|ProviderError::Protocol{message:e.to_string()})??;
-            let mut guard=ProbeProcessGuard{pid:process.pid,kill:process.kill_fn,armed:true};
-            let mut parser=AgyStreamParser::new(model,launch.version,config.brain_dir.clone());parser.conversation_id=Some(fork.id.clone());
-            let deadline=tokio::time::sleep(Duration::from_secs(55));tokio::pin!(deadline);let mut usage=None;let mut error=None;let mut cache_metric_reported=false;
-            loop {tokio::select!{line=process.stdout_lines.recv()=>match line{Some(line)=>{if let Ok(raw)=serde_json::from_str::<Value>(&line){cache_metric_reported|=raw.pointer("/result/usage/cache_read_tokens").and_then(Value::as_u64).is_some();}for e in parser.feed_line(&line){match e{Ok(BackendEvent::Model(ModelEvent::Usage{usage:u}))=>usage=Some(u),Err(e)=>error=Some(e),_=>{}}}},None=>break},_=&mut deadline=>{error=Some(ProviderError::Protocol{message:"AGY fork deadline exceeded".into()});(guard.kill)(guard.pid);break;},_=cancel.cancelled()=>{error=Some(ProviderError::Cancelled);(guard.kill)(guard.pid);break;}}}
-            let exit=tokio::task::spawn_blocking(move||{let code=process.wait_handle.join().ok().flatten();let stderr=process.stderr_handle.join().unwrap_or_default();(code,stderr)}).await.map_err(|e|ProviderError::Protocol{message:e.to_string()})?;
-            guard.armed=false;
-            for e in parser.finish_on_exit(exit.0, error.is_some(), &exit.1) {if let Err(e)=e{error=Some(e);}}
+            .map_err(|e| ProviderError::Protocol { message: e.to_string() })?;
+            guard.armed = false;
+            for e in parser.finish_on_exit(exit.0, error.is_some(), &exit.1) {
+                if let Err(e) = e {
+                    error = Some(e);
+                }
+            }
             tokio::task::spawn_blocking(move || {
                 fork.verify()?;
                 fork.cleanup()
             })
             .await
             .map_err(|e| ProviderError::Protocol { message: format!("AGY fork verify/cleanup task failed: {e}") })??;
-            if let Some(e)=error{return Err(ProviderError::Protocol{message:format!("{e}; source_hash_unchanged=true; fork_removed=true")});}
-            let hit=usage.as_ref().and_then(|u|if u.cache_read_tokens>0 || cache_metric_reported {Some(u.cache_read_tokens>0)}else{None});Ok((usage,hit))
+            if let Some(e) = error {
+                return Err(ProviderError::Protocol {
+                    message: format!("{e}; source_hash_unchanged=true; fork_removed=true"),
+                });
+            }
+            let hit = usage.as_ref().and_then(|u| {
+                if u.cache_read_tokens > 0 || cache_metric_reported {
+                    Some(u.cache_read_tokens > 0)
+                } else {
+                    None
+                }
+            });
+            Ok((usage, hit))
         })
     }
 
@@ -588,10 +647,7 @@ impl AgyBridge {
             workspace_root,
             system_layers,
             user_prompt,
-            AgyTurnOptions {
-                mcp_env,
-                resident: false,
-            },
+            AgyTurnOptions { mcp_env, resident: false },
             cancel,
         )
     }
@@ -608,8 +664,17 @@ impl AgyBridge {
         options: AgyTurnOptions,
         cancel: CancellationToken,
     ) -> BoxFuture<Result<BackendStream, ProviderError>> {
-        self.run_turn_inner(session_id, run_id, model_id, workspace_root, system_layers,
-                            user_prompt, options, cancel, false)
+        self.run_turn_inner(
+            session_id,
+            run_id,
+            model_id,
+            workspace_root,
+            system_layers,
+            user_prompt,
+            options,
+            cancel,
+            false,
+        )
     }
 
     /// Run a direct subagent turn with explicitly scoped per-step and turn-total usage.
@@ -624,8 +689,17 @@ impl AgyBridge {
         mcp_env: Option<AgyMcpSessionEnv>,
         cancel: CancellationToken,
     ) -> BoxFuture<Result<BackendStream, ProviderError>> {
-        self.run_turn_inner(session_id, run_id, model_id, workspace_root, system_layers,
-                            user_prompt, AgyTurnOptions { mcp_env, resident: false }, cancel, true)
+        self.run_turn_inner(
+            session_id,
+            run_id,
+            model_id,
+            workspace_root,
+            system_layers,
+            user_prompt,
+            AgyTurnOptions { mcp_env, resident: false },
+            cancel,
+            true,
+        )
     }
 
     fn run_turn_inner(
@@ -653,49 +727,39 @@ impl AgyBridge {
         let resident_sessions = Arc::clone(&self.resident_sessions);
         let disabled_residents = Arc::clone(&self.disabled_residents);
         let live_pids = Arc::clone(&self.live_pids);
-        let keepalive_launches=Arc::clone(&self.keepalive_launches);
+        let keepalive_launches = Arc::clone(&self.keepalive_launches);
         let usage_probe = Arc::clone(&self.usage_probe);
 
         let agy_version = self.cached_version();
         let mcp_checked = *self.mcp_checked.lock().expect("mcp_checked");
-        let session_state = self.ensure_session_state(
-            &session_id,
-            &model_id,
-            &workspace_root,
-            &system_layers,
-        );
+        let session_state = self.ensure_session_state(&session_id, &model_id, &workspace_root, &system_layers);
 
         Box::pin(async move {
-            let setup_runner=Arc::clone(&runner);let setup_config=config.clone();
-            let setup=tokio::task::spawn_blocking(move || {
-                let bin=resolve_agy_bin(setup_config.agy_bin.as_deref());
-                let version=agy_version.map(Ok).unwrap_or_else(||setup_runner.version(&bin))?;
+            let setup_runner = Arc::clone(&runner);
+            let setup_config = config.clone();
+            let setup = tokio::task::spawn_blocking(move || {
+                let bin = resolve_agy_bin(setup_config.agy_bin.as_deref());
+                let version = agy_version.map(Ok).unwrap_or_else(|| setup_runner.version(&bin))?;
                 if setup_config.auto_register_mcp && !mcp_checked {
-                    if let (Some(cfg),Some(script))=(setup_config.mcp_config_path.as_deref(),setup_config.mcp_server_script.as_deref()) {
-                        ensure_harness_mcp_registered_with(cfg,script,|abs|setup_runner.mcp_add(&bin,abs))?;
+                    if let (Some(cfg), Some(script)) =
+                        (setup_config.mcp_config_path.as_deref(), setup_config.mcp_server_script.as_deref())
+                    {
+                        ensure_harness_mcp_registered_with(cfg, script, |abs| setup_runner.mcp_add(&bin, abs))?;
                     }
                 }
-                Ok::<_,ProviderError>(version)
+                Ok::<_, ProviderError>(version)
             });
-            let agy_version=tokio::select! {
+            let agy_version = tokio::select! {
                 _=cancel.cancelled()=>return Err(ProviderError::Cancelled),
                 result=tokio::time::timeout(config.startup_timeout,setup)=>result
                     .map_err(|_|ProviderError::Transport{message:"AGY_TIMEOUT: initialization deadline exceeded，可重试".into(),retryable:true})?
                     .map_err(|e|ProviderError::Transport{message:e.to_string(),retryable:true})??,
             };
             if model_id.trim().is_empty() {
-                return Err(ProviderError::Protocol {
-                    message: "agy-bridge requires explicit model_id".to_owned(),
-                });
+                return Err(ProviderError::Protocol { message: "agy-bridge requires explicit model_id".to_owned() });
             }
 
-            let prev_turn = {
-                active_turns
-                    .lock()
-                    .expect("active_turns")
-                    .get(&session_id)
-                    .cloned()
-            };
+            let prev_turn = { active_turns.lock().expect("active_turns").get(&session_id).cloned() };
             if let Some(prev) = prev_turn {
                 let notified = prev.done.notified();
                 tokio::pin!(notified);
@@ -810,18 +874,15 @@ impl AgyBridge {
                 let _permit = permit;
                 let mut attempt = 0usize;
                 let mut current_conv = conv_id;
-                let mut turn_deadline=tokio::time::Instant::now()+config.turn_timeout;
+                let mut turn_deadline = tokio::time::Instant::now() + config.turn_timeout;
                 let activity = mcp_env.as_ref().map(|mcp| mcp.tool_activity.clone()).unwrap_or_default();
                 let idle_timeout = config.turn_timeout.min(config.idle_timeout);
 
                 let mut run_print_loop = true;
                 if retire_resident.is_some() {
-                    if let Ok(baseline_args) = build_turn_argv(
-                        &model_id,
-                        &agent_name,
-                        current_conv.as_deref(),
-                        &settings_json,
-                    ) {
+                    if let Ok(baseline_args) =
+                        build_turn_argv(&model_id, &agent_name, current_conv.as_deref(), &settings_json)
+                    {
                         keepalive_launches.lock().expect("keepalive launches").insert(
                             session_id.clone(),
                             AgyLaunch {
@@ -859,12 +920,7 @@ impl AgyBridge {
                         ResidentTurnOutcome::Completed | ResidentTurnOutcome::Cancelled => {
                             run_print_loop = false;
                         }
-                        ResidentTurnOutcome::RateLimited {
-                            message,
-                            conv_id: rl_conv,
-                            had_side_effects,
-                            last_tool,
-                        } => {
+                        ResidentTurnOutcome::RateLimited { message, conv_id: rl_conv, had_side_effects, last_tool } => {
                             emit_resident_rate_limited(
                                 &model_id,
                                 message,
@@ -884,7 +940,9 @@ impl AgyBridge {
                         }
                         ResidentTurnOutcome::FailedAfterDispatch(reason) => {
                             let _ = ev_tx.send(Err(ProviderError::Transport {
-                                message: format!("AGY_RESIDENT_NOT_REPLAYED: 常驻回合投递后失败或投递状态不明，未重发（{reason}）"),
+                                message: format!(
+                                    "AGY_RESIDENT_NOT_REPLAYED: 常驻回合投递后失败或投递状态不明，未重发（{reason}）"
+                                ),
                                 retryable: false,
                             }));
                             run_print_loop = false;
@@ -896,12 +954,7 @@ impl AgyBridge {
 
                 #[allow(clippy::while_immutable_condition)] // a guard; the body leaves with break
                 while run_print_loop {
-                    let args = match build_turn_argv(
-                        &model_id,
-                        &agent_name,
-                        current_conv.as_deref(),
-                        &settings_json,
-                    ) {
+                    let args = match build_turn_argv(&model_id, &agent_name, current_conv.as_deref(), &settings_json) {
                         Ok(a) => a,
                         Err(e) => {
                             let _ = ev_tx.send(Err(e));
@@ -909,23 +962,37 @@ impl AgyBridge {
                         }
                     };
 
-                    keepalive_launches.lock().expect("keepalive launches").insert(session_id.clone(),AgyLaunch{args:args.clone(),cwd:cwd.clone(),env:env_vars.clone(),version:agy_version.clone()});
-                    let mut parser = AgyStreamParser::new(model_id.clone(),agy_version.clone(),config.brain_dir.clone());
-                    parser.conversation_id=current_conv.clone();
+                    keepalive_launches.lock().expect("keepalive launches").insert(
+                        session_id.clone(),
+                        AgyLaunch {
+                            args: args.clone(),
+                            cwd: cwd.clone(),
+                            env: env_vars.clone(),
+                            version: agy_version.clone(),
+                        },
+                    );
+                    let mut parser =
+                        AgyStreamParser::new(model_id.clone(), agy_version.clone(), config.brain_dir.clone());
+                    parser.conversation_id = current_conv.clone();
                     parser.scoped_usage = scoped_usage;
                     parser.defer_sync_thinking_poll = true;
                     // Resumed transcripts contain earlier turns: never replay their thinking as new output.
                     let _ = parser.poll_thinking_async().await;
                     let host_generation = activity.generation();
-                    let (spawn_tx,spawn_rx)=tokio::sync::oneshot::channel();
-                    let spawn_runner=Arc::clone(&runner);let spawn_bin=bin.clone();let spawn_cwd=cwd.clone();
-                    let spawn_payload=stdin_payload.clone();let spawn_env=env_vars.clone();
+                    let (spawn_tx, spawn_rx) = tokio::sync::oneshot::channel();
+                    let spawn_runner = Arc::clone(&runner);
+                    let spawn_bin = bin.clone();
+                    let spawn_cwd = cwd.clone();
+                    let spawn_payload = stdin_payload.clone();
+                    let spawn_env = env_vars.clone();
                     tokio::task::spawn_blocking(move || {
-                        let result=spawn_runner.spawn_turn(&spawn_bin,&args,&spawn_cwd,&spawn_payload,&spawn_env);
+                        let result = spawn_runner.spawn_turn(&spawn_bin, &args, &spawn_cwd, &spawn_payload, &spawn_env);
                         // A late child must not outlive the timed-out request that owned it.
-                        if let Err(Ok(child))=spawn_tx.send(result) {(child.kill_fn)(child.pid);}
+                        if let Err(Ok(child)) = spawn_tx.send(result) {
+                            (child.kill_fn)(child.pid);
+                        }
                     });
-                    let spawned=tokio::select! {
+                    let spawned = tokio::select! {
                         _=cancel.cancelled()=>{let _=ev_tx.send(Err(ProviderError::Cancelled));break;},
                         result=tokio::time::timeout(config.startup_timeout,spawn_rx)=>match result {
                             Ok(Ok(Ok(child)))=>child,
@@ -934,13 +1001,7 @@ impl AgyBridge {
                         }
                     };
 
-                    let SpawnedAgyTurn {
-                        pid,
-                        mut stdout_lines,
-                        stderr_handle,
-                        wait_handle,
-                        kill_fn,
-                    } = spawned;
+                    let SpawnedAgyTurn { pid, mut stdout_lines, stderr_handle, wait_handle, kill_fn } = spawned;
 
                     live_pids.lock().expect("live_pids").insert(pid);
 
@@ -957,10 +1018,10 @@ impl AgyBridge {
                     let mut exit_info: Option<(Option<i32>, String)> = None;
                     let mut pending_rate_limit: Option<String> = None;
                     let mut stdout_closed = false;
-                    let mut idle_deadline=tokio::time::Instant::now()+config.idle_timeout;
-                    let mut timed_out=false;
-                    let mut reap_deadline=None;
-                    let mut thinking_poll=tokio::time::interval(Duration::from_millis(250));
+                    let mut idle_deadline = tokio::time::Instant::now() + config.idle_timeout;
+                    let mut timed_out = false;
+                    let mut reap_deadline = None;
+                    let mut thinking_poll = tokio::time::interval(Duration::from_millis(250));
                     let mut thinking_poll_task: Option<
                         tokio::task::JoinHandle<(
                             IncrementalTranscriptReader,
@@ -1124,20 +1185,22 @@ impl AgyBridge {
                     if let Some(handle) = thinking_poll_task.take() {
                         if let Ok((reader, seen, items)) = handle.await {
                             parser.restore_thinking_poll(reader, seen);
-                            for item in items { let _ = ev_tx.send(item); }
+                            for item in items {
+                                let _ = ev_tx.send(item);
+                            }
                         } else {
                             parser.restore_thinking_poll(IncrementalTranscriptReader::new(), HashSet::new());
                         }
                     }
-                    if timed_out { live_pids.lock().expect("live_pids").remove(&pid); break; }
+                    if timed_out {
+                        live_pids.lock().expect("live_pids").remove(&pid);
+                        break;
+                    }
                     while let Ok(line) = stdout_lines.try_recv() {
                         let events = parser.feed_line(&line);
                         if let Some(ref cid) = parser.conversation_id {
                             current_conv = Some(cid.clone());
-                            session_state
-                                .lock()
-                                .expect("session_state")
-                                .conversation_id = Some(cid.clone());
+                            session_state.lock().expect("session_state").conversation_id = Some(cid.clone());
                         }
                         if parser.emitted_finished {
                             let final_thinking = parser.poll_thinking_async().await;
@@ -1147,13 +1210,17 @@ impl AgyBridge {
                             for item in events {
                                 if matches!(item, Ok(BackendEvent::Model(ModelEvent::Finished { .. }))) {
                                     if let Some(items) = final_thinking.take() {
-                                        for t in items { let _ = ev_tx.send(t); }
+                                        for t in items {
+                                            let _ = ev_tx.send(t);
+                                        }
                                     }
                                 }
                                 let _ = ev_tx.send(item);
                             }
                             if let Some(items) = final_thinking.take() {
-                                for t in items { let _ = ev_tx.send(t); }
+                                for t in items {
+                                    let _ = ev_tx.send(t);
+                                }
                             }
                         } else if let Some(rl) = parser.rate_limited_message.take() {
                             pending_rate_limit = Some(rl);
@@ -1169,8 +1236,7 @@ impl AgyBridge {
                     if we_killed && !parser.saw_result {
                         let mut g = session_state.lock().expect("session_state");
                         g.was_interrupted = true;
-                        g.last_active_tool =
-                            parser.active_tool.clone().or(parser.last_active_tool.clone());
+                        g.last_active_tool = parser.active_tool.clone().or(parser.last_active_tool.clone());
                     }
 
                     let tail_events = parser.finish_on_exit(exit_code, we_killed, &stderr);
@@ -1223,8 +1289,7 @@ impl AgyBridge {
                         let continuation_hint = if had_side_effects && !we_killed {
                             let mut g = session_state.lock().expect("session_state");
                             g.was_interrupted = true;
-                            g.last_active_tool =
-                                parser.last_active_tool.clone().or(parser.active_tool.clone());
+                            g.last_active_tool = parser.last_active_tool.clone().or(parser.active_tool.clone());
                             let tool = g.last_active_tool.clone().unwrap_or_else(|| "无".to_owned());
                             format!(
                                 "；本回合已执行工具步骤（最后活跃工具 {tool}），未自动重放原任务，下一回合将按「上一回合被中断」续接"
@@ -1256,7 +1321,8 @@ impl AgyBridge {
 
                 let mut turns = active_turns.lock().expect("active_turns");
                 if turns.get(&session_id).is_some_and(|c| c.run_id == run_id) {
-                    if retire_resident.as_ref().is_some_and(|retire| retire.load(std::sync::atomic::Ordering::Acquire)) {
+                    if retire_resident.as_ref().is_some_and(|retire| retire.load(std::sync::atomic::Ordering::Acquire))
+                    {
                         kill_and_remove_resident(&resident_sessions, &session_id);
                     }
                     turns.remove(&session_id);
@@ -1275,12 +1341,7 @@ impl SessionBackendFactory for AgyBridge {
         let sid = spec.session_id.as_str().to_owned();
         let ver_res = self.record_version();
         let reg_res = self.ensure_mcp_registered();
-        let state = self.ensure_session_state(
-            &sid,
-            &spec.model_id,
-            &spec.workspace_root,
-            &spec.system_layers,
-        );
+        let state = self.ensure_session_state(&sid, &spec.model_id, &spec.workspace_root, &spec.system_layers);
         {
             let mut g = state.lock().expect("session_state");
             g.thinking = spec.thinking;
@@ -1289,11 +1350,7 @@ impl SessionBackendFactory for AgyBridge {
             }
         }
         let agent_write_res = self.config.agents_dir.as_deref().map(|dir| {
-            let md = build_agent_markdown(
-                &agent_name_for_session(&sid),
-                &spec.system_layers,
-                &spec.workspace_root,
-            );
+            let md = build_agent_markdown(&agent_name_for_session(&sid), &spec.system_layers, &spec.workspace_root);
             write_owned_session_agent(dir, &sid, &md, self.config.agent_owner.as_deref())
         });
 
@@ -1388,32 +1445,20 @@ impl BackendControl for AgyBridge {
                     })
                 }
             }
-            BackendCommand::RewindTo { .. } => Box::pin(async move {
-                Err(ProviderError::CapabilityUnsupported {
-                    capability: "rewind_to".to_owned(),
-                })
-            }),
+            BackendCommand::RewindTo { .. } => {
+                Box::pin(
+                    async move { Err(ProviderError::CapabilityUnsupported { capability: "rewind_to".to_owned() }) },
+                )
+            }
             BackendCommand::UpdateThinking { thinking } => {
                 let sessions = self.sessions.lock().expect("sessions");
                 for st in sessions.values() {
                     st.lock().expect("session_state").thinking = thinking;
                 }
-                Box::pin(async move {
-                    Ok(BackendAck {
-                        accepted: true,
-                        ack_ref: None,
-                        detail: None,
-                    })
-                })
+                Box::pin(async move { Ok(BackendAck { accepted: true, ack_ref: None, detail: None }) })
             }
             BackendCommand::Shutdown => {
-                let sids: Vec<String> = self
-                    .sessions
-                    .lock()
-                    .expect("sessions")
-                    .keys()
-                    .cloned()
-                    .collect();
+                let sids: Vec<String> = self.sessions.lock().expect("sessions").keys().cloned().collect();
                 for sid in &sids {
                     self.close_session(sid);
                 }

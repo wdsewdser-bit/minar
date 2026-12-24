@@ -14,16 +14,8 @@ pub enum SettingsSection {
     Appearance,
 }
 
-pub const SECTION_NAMES: &[&str] = &[
-    "features",
-    "tiers",
-    "decision",
-    "providers",
-    "mcp",
-    "devices",
-    "usage",
-    "appearance",
-];
+pub const SECTION_NAMES: &[&str] =
+    &["features", "tiers", "decision", "providers", "mcp", "devices", "usage", "appearance"];
 
 pub const INDIVIDUAL_SECTIONS: &[SettingsSection] = &[
     SettingsSection::Features,
@@ -115,24 +107,14 @@ pub struct SettingsSnapshot {
 async fn call_sanitized(rpc: &Rpc, method: &str, params: Value, is_mcp: bool) -> RpcResult {
     match rpc.call(method, params).await {
         Ok(val) => {
-            let clean = if is_mcp {
-                sanitize_mcp(&val)
-            } else {
-                sanitize_value(&val)
-            };
+            let clean = if is_mcp { sanitize_mcp(&val) } else { sanitize_value(&val) };
             RpcResult::Ok(clean)
         }
         Err(err) => RpcResult::Err(err.message),
     }
 }
 
-async fn maybe_call(
-    enabled: bool,
-    rpc: &Rpc,
-    method: &str,
-    params: Value,
-    is_mcp: bool,
-) -> Option<RpcResult> {
+async fn maybe_call(enabled: bool, rpc: &Rpc, method: &str, params: Value, is_mcp: bool) -> Option<RpcResult> {
     if enabled {
         Some(call_sanitized(rpc, method, params, is_mcp).await)
     } else {
@@ -150,28 +132,10 @@ pub async fn fetch(rpc: &Rpc, section: SettingsSection) -> SettingsSnapshot {
     let want_devices = all || section == SettingsSection::Devices;
     let want_usage = all || section == SettingsSection::Usage;
 
-    let (
-        features,
-        tiers,
-        models,
-        decision,
-        providers,
-        chatgpt,
-        claude_channel,
-        cache_keepalive,
-        mcp,
-        devices,
-        usage,
-    ) = tokio::join!(
+    let (features, tiers, models, decision, providers, chatgpt, claude_channel, cache_keepalive, mcp, devices, usage) = tokio::join!(
         maybe_call(want_features, rpc, "features.get", json!({}), false),
         maybe_call(want_tiers, rpc, "tier.list", json!({}), false),
-        maybe_call(
-            want_tiers,
-            rpc,
-            "model.list",
-            json!({"include_disabled": true}),
-            false,
-        ),
+        maybe_call(want_tiers, rpc, "model.list", json!({"include_disabled": true}), false,),
         maybe_call(want_decision, rpc, "decision.get", json!({}), false),
         maybe_call(want_providers, rpc, "provider.list", json!({}), false),
         maybe_call(want_providers, rpc, "chatgpt.status", json!({}), false),
@@ -256,13 +220,9 @@ impl SettingsSnapshot {
             SettingsSection::Features => format_features(&self.features, &mut out),
             SettingsSection::Tiers => format_tiers(&self.tiers, &self.models, &mut out),
             SettingsSection::Decision => format_decision(&self.decision, &mut out),
-            SettingsSection::Providers => format_providers(
-                &self.providers,
-                &self.chatgpt,
-                &self.claude_channel,
-                &self.cache_keepalive,
-                &mut out,
-            ),
+            SettingsSection::Providers => {
+                format_providers(&self.providers, &self.chatgpt, &self.claude_channel, &self.cache_keepalive, &mut out)
+            }
             SettingsSection::Mcp => format_mcp(&self.mcp, &mut out),
             SettingsSection::Devices => format_devices(&self.devices, &mut out),
             SettingsSection::Usage => format_usage(&self.usage, &mut out),
@@ -294,16 +254,10 @@ fn format_features(res: &Option<RpcResult>, out: &mut Vec<String>) {
                 out.push(format!("  global_context_window: {w}"));
             }
             if let Some(flags) = v["features"].as_object() {
-                let enabled: Vec<&str> = flags
-                    .iter()
-                    .filter(|(_, val)| val.as_bool() == Some(true))
-                    .map(|(k, _)| k.as_str())
-                    .collect();
-                let disabled: Vec<&str> = flags
-                    .iter()
-                    .filter(|(_, val)| val.as_bool() == Some(false))
-                    .map(|(k, _)| k.as_str())
-                    .collect();
+                let enabled: Vec<&str> =
+                    flags.iter().filter(|(_, val)| val.as_bool() == Some(true)).map(|(k, _)| k.as_str()).collect();
+                let disabled: Vec<&str> =
+                    flags.iter().filter(|(_, val)| val.as_bool() == Some(false)).map(|(k, _)| k.as_str()).collect();
                 out.push(format!(
                     "  enabled ({}): {}",
                     enabled.len(),
@@ -340,11 +294,7 @@ fn format_tiers(tiers: &Option<RpcResult>, models: &Option<RpcResult>, out: &mut
                         (Some(fp), Some(fm)) => format!(" | fallback: {fp}/{fm}"),
                         _ => String::new(),
                     };
-                    let status = if p_status.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" [{p_status}]")
-                    };
+                    let status = if p_status.is_empty() { String::new() } else { format!(" [{p_status}]") };
                     out.push(format!("  {tier}: {p_id}/{p_model}{status}{fallback}"));
                 }
             }
@@ -432,15 +382,8 @@ fn format_providers(
                     let id = p["provider_id"].as_str().unwrap_or("?");
                     let kind = p["kind"].as_str().unwrap_or("?");
                     let avail = p["available"].as_bool().unwrap_or(false);
-                    let url = p["base_url"]
-                        .as_str()
-                        .or_else(|| p["endpoint"].as_str())
-                        .unwrap_or("");
-                    let url_part = if url.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" ({url})")
-                    };
+                    let url = p["base_url"].as_str().or_else(|| p["endpoint"].as_str()).unwrap_or("");
+                    let url_part = if url.is_empty() { String::new() } else { format!(" ({url})") };
                     out.push(format!(
                         "    - {id} [{kind}] {}{}",
                         if avail { "available" } else { "unavailable" },
@@ -498,26 +441,18 @@ fn format_mcp(res: &Option<RpcResult>, out: &mut Vec<String>) {
                     let cmd = cfg["command"].as_str().unwrap_or("");
                     let url = cfg["url"].as_str().unwrap_or("");
                     let target = if !url.is_empty() { url } else { cmd };
-                    out.push(format!(
-                        "    - {name} [{}] {target}",
-                        if enabled { "enabled" } else { "disabled" }
-                    ));
+                    out.push(format!("    - {name} [{}] {target}", if enabled { "enabled" } else { "disabled" }));
                     if let Some(args) = cfg["args"].as_array() {
                         if !args.is_empty() {
-                            let joined: Vec<String> = args
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned)
-                                .collect();
+                            let joined: Vec<String> =
+                                args.iter().filter_map(Value::as_str).map(str::to_owned).collect();
                             out.push(format!("      args: {}", joined.join(" ")));
                         }
                     }
                     if let Some(env) = cfg["env"].as_object() {
                         if !env.is_empty() {
-                            let pairs: Vec<String> = env
-                                .iter()
-                                .map(|(k, val)| format!("{k}={}", val.as_str().unwrap_or("***")))
-                                .collect();
+                            let pairs: Vec<String> =
+                                env.iter().map(|(k, val)| format!("{k}={}", val.as_str().unwrap_or("***"))).collect();
                             out.push(format!("      env: {}", pairs.join(", ")));
                         }
                     }
@@ -534,11 +469,7 @@ fn format_mcp(res: &Option<RpcResult>, out: &mut Vec<String>) {
             }
             if let Some(rt) = runtime_servers {
                 let tools_count = v["runtime"]["tools"].as_array().map_or(0, Vec::len);
-                out.push(format!(
-                    "  runtime: {} server(s), {} tool(s)",
-                    rt.len(),
-                    tools_count
-                ));
+                out.push(format!("  runtime: {} server(s), {} tool(s)", rt.len(), tools_count));
             }
         }
     }
@@ -559,21 +490,12 @@ fn format_devices(res: &Option<RpcResult>, out: &mut Vec<String>) {
                     let label = d["label"].as_str().unwrap_or("-");
                     let scopes = d["scopes"]
                         .as_array()
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .collect::<Vec<_>>()
-                                .join(",")
-                        })
+                        .map(|arr| arr.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(","))
                         .unwrap_or_else(|| "-".into());
-                    let last_seen = d["last_seen_ms"]
-                        .as_i64()
-                        .map(format_timestamp_ms)
-                        .unwrap_or_else(|| "never".into());
+                    let last_seen =
+                        d["last_seen_ms"].as_i64().map(format_timestamp_ms).unwrap_or_else(|| "never".into());
                     let revoked = d["revoked_at_ms"].as_i64().map(|_| " [REVOKED]").unwrap_or("");
-                    out.push(format!(
-                        "    - {id} ({label}) scopes=[{scopes}] last_seen={last_seen}{revoked}"
-                    ));
+                    out.push(format!("    - {id} ({label}) scopes=[{scopes}] last_seen={last_seen}{revoked}"));
                 }
             }
         }
@@ -617,9 +539,11 @@ fn format_quota_buckets(val: &Value, out: &mut Vec<String>) {
         out.push(format!("    {label}{stale}"));
         let mut shown = false;
         let named = [("5h", &bucket["five_hour"]), ("weekly", &bucket["weekly"])];
-        let extra = bucket["windows"].as_array().into_iter().flatten().map(|w| {
-            (w["label"].as_str().or(w["id"].as_str()).unwrap_or("window"), w)
-        });
+        let extra = bucket["windows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|w| (w["label"].as_str().or(w["id"].as_str()).unwrap_or("window"), w));
         for (name, window) in named.into_iter().chain(extra) {
             let Some(used) = window["used_percent"].as_f64() else { continue };
             let reset = window["reset_at_ms"]
@@ -682,17 +606,12 @@ pub fn redact_url(raw: &str) -> String {
         return raw.to_owned();
     };
     let scheme = &raw[..scheme_pos];
-    if !scheme
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    {
+    if !scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
         return raw.to_owned();
     }
     let after_scheme = &raw[scheme_pos + 3..];
     // Authority ends at first '/', '?', or '#'
-    let auth_end = after_scheme
-        .find(['/', '?', '#'])
-        .unwrap_or(after_scheme.len());
+    let auth_end = after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len());
     let authority = &after_scheme[..auth_end];
     let stripped_authority = match authority.rfind('@') {
         Some(at_pos) => &authority[at_pos + 1..],
@@ -744,18 +663,7 @@ fn looks_like_secret_value(val: &str) -> bool {
     // Common secret prefixes
     let lower = trimmed.to_ascii_lowercase();
     for prefix in [
-        "sk-",
-        "sk_",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "glpat-",
-        "xoxb-",
-        "xoxp-",
-        "xoxa-",
-        "aiza",
-        "akia",
+        "sk-", "sk_", "ghp_", "gho_", "ghu_", "ghs_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "aiza", "akia",
         "eyj", // JWT
     ] {
         if lower.starts_with(prefix) && trimmed.len() >= 16 {
@@ -772,9 +680,8 @@ fn looks_like_secret_value(val: &str) -> bool {
     {
         let has_alpha = trimmed.chars().any(|c| c.is_ascii_alphabetic());
         let has_digit = trimmed.chars().any(|c| c.is_ascii_digit());
-        let all_token_chars = trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '='));
+        let all_token_chars =
+            trimmed.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '='));
         if has_alpha && has_digit && all_token_chars {
             return true;
         }
@@ -901,10 +808,8 @@ fn sanitize_mcp_server(server: &Value) -> Value {
         let val = match k.as_str() {
             "env" | "headers" => {
                 if let Some(obj) = v.as_object() {
-                    let masked: Map<String, Value> = obj
-                        .keys()
-                        .map(|ek| (ek.clone(), Value::String("***".into())))
-                        .collect();
+                    let masked: Map<String, Value> =
+                        obj.keys().map(|ek| (ek.clone(), Value::String("***".into()))).collect();
                     Value::Object(masked)
                 } else {
                     sanitize_value(v)
@@ -912,16 +817,8 @@ fn sanitize_mcp_server(server: &Value) -> Value {
             }
             "args" => {
                 if let Some(arr) = v.as_array() {
-                    let strings: Vec<String> = arr
-                        .iter()
-                        .map(|item| item.as_str().unwrap_or("").to_owned())
-                        .collect();
-                    Value::Array(
-                        redact_mcp_args(&strings)
-                            .into_iter()
-                            .map(Value::String)
-                            .collect(),
-                    )
+                    let strings: Vec<String> = arr.iter().map(|item| item.as_str().unwrap_or("").to_owned()).collect();
+                    Value::Array(redact_mcp_args(&strings).into_iter().map(Value::String).collect())
                 } else {
                     sanitize_value(v)
                 }
@@ -939,11 +836,7 @@ fn sanitize_mcp_server(server: &Value) -> Value {
 
 pub fn sanitize_mcp(value: &Value) -> Value {
     let mut root = sanitize_value(value);
-    if let Some(servers) = root
-        .get_mut("config")
-        .and_then(|c| c.get_mut("servers"))
-        .and_then(Value::as_object_mut)
-    {
+    if let Some(servers) = root.get_mut("config").and_then(|c| c.get_mut("servers")).and_then(Value::as_object_mut) {
         for (_, srv) in servers.iter_mut() {
             *srv = sanitize_mcp_server(srv);
         }
@@ -957,10 +850,11 @@ mod tests {
 
     #[test]
     fn masks_short_named_secrets() {
-        let args: Vec<String> = ["PGPASSWORD=hunter2", "Authorization: Basic abc", "--github-token=x", "C:/tools/a.exe", "LANG=C"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let args: Vec<String> =
+            ["PGPASSWORD=hunter2", "Authorization: Basic abc", "--github-token=x", "C:/tools/a.exe", "LANG=C"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
         assert_eq!(
             redact_mcp_args(&args),
             ["PGPASSWORD=***", "Authorization: ***", "--github-token=***", "C:/tools/a.exe", "LANG=C"]
@@ -977,10 +871,7 @@ mod tests {
             redact_url("https://apikey@api.example.com/v1/mcp?key=abc#frag"),
             "https://api.example.com/v1/mcp#frag"
         );
-        assert_eq!(
-            redact_url("http://127.0.0.1:8787/rpc"),
-            "http://127.0.0.1:8787/rpc"
-        );
+        assert_eq!(redact_url("http://127.0.0.1:8787/rpc"), "http://127.0.0.1:8787/rpc");
         assert_eq!(redact_url("not-a-url"), "not-a-url");
     }
 
@@ -1085,14 +976,10 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let ws = tokio_tungstenite::accept_hdr_async(
-                stream,
-                |_req: &Request, mut resp: Response| {
-                    resp.headers_mut()
-                        .insert("Sec-WebSocket-Protocol", "harness.rpc.v1".parse().unwrap());
-                    Ok(resp)
-                },
-            )
+            let ws = tokio_tungstenite::accept_hdr_async(stream, |_req: &Request, mut resp: Response| {
+                resp.headers_mut().insert("Sec-WebSocket-Protocol", "harness.rpc.v1".parse().unwrap());
+                Ok(resp)
+            })
             .await
             .unwrap();
             let (mut sink, mut rx) = ws.split();
@@ -1122,12 +1009,9 @@ mod tests {
         });
 
         let rpc = Rpc::connect(&format!("http://{addr}"), "tok").await.unwrap();
-        let snap = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            fetch(&rpc, SettingsSection::All),
-        )
-        .await
-        .expect("settings::fetch must dispatch all 11 RPCs concurrently");
+        let snap = tokio::time::timeout(std::time::Duration::from_secs(5), fetch(&rpc, SettingsSection::All))
+            .await
+            .expect("settings::fetch must dispatch all 11 RPCs concurrently");
 
         assert!(matches!(snap.features, Some(RpcResult::Ok(_))));
         assert!(matches!(snap.tiers, Some(RpcResult::Ok(_))));

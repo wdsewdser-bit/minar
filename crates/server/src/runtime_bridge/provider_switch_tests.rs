@@ -63,8 +63,11 @@ impl Switching {
             .service
             .session_update(
                 &self.f.admin,
-                command(&id, json!({"session_id": self.sid, "expected_seq": self.f.seq(&self.sid),
-                    "patch": {"explicit_model": model, "thinking": "low"}})),
+                command(
+                    &id,
+                    json!({"session_id": self.sid, "expected_seq": self.f.seq(&self.sid),
+                    "patch": {"explicit_model": model, "thinking": "low"}}),
+                ),
             )
             .await
             .unwrap();
@@ -75,8 +78,11 @@ impl Switching {
         service
             .turn_send(
                 &self.f.admin,
-                command(&format!("send-{}", self.sent), json!({"session_id": self.sid, "skip_prefetch": true,
-                    "content": [{"type": "text", "text": text}]})),
+                command(
+                    &format!("send-{}", self.sent),
+                    json!({"session_id": self.sid, "skip_prefetch": true,
+                    "content": [{"type": "text", "text": text}]}),
+                ),
             )
             .await
             .unwrap();
@@ -156,14 +162,19 @@ async fn claude_gets_the_turns_another_backend_answered() {
 async fn a_pending_context_change_does_not_hide_the_turns_after_it() {
     let mut s = Switching::new();
     s.api_turn("the codeword is PINEAPPLE", "API_ANSWER_1").await;
-    let checkpoint = s.f.service.session_get(json!({"session_id": s.sid, "include": "tower"})).unwrap()["active_checkpoint_id"].clone();
+    let checkpoint = s.f.service.session_get(json!({"session_id": s.sid, "include": "tower"})).unwrap()
+        ["active_checkpoint_id"]
+        .clone();
     s.api_turn("discard this turn", "API_ANSWER_2").await;
     s.f.service
         .session_context_mutate(
             &s.f.admin,
             "session.revert",
-            command("revert-before-switch", json!({"session_id": s.sid, "expected_seq": s.f.seq(&s.sid),
-                "target_checkpoint_id": checkpoint, "mode": "context_only"})),
+            command(
+                "revert-before-switch",
+                json!({"session_id": s.sid, "expected_seq": s.f.seq(&s.sid),
+                "target_checkpoint_id": checkpoint, "mode": "context_only"}),
+            ),
         )
         .await
         .unwrap();

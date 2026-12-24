@@ -97,7 +97,9 @@ struct Capture {
 
 impl Capture {
     fn decoded(&self) -> crate::windows_process::DecodedOutput {
-        if !self.truncated { return decode_raw_output(&self.data); }
+        if !self.truncated {
+            return decode_raw_output(&self.data);
+        }
         let mut capture = crate::output_limit::Capture::default();
         let cap = self.data.len().saturating_sub(1);
         capture.push(&self.data, cap);
@@ -114,9 +116,7 @@ mod bytes {
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
-        STANDARD
-            .decode(String::deserialize(d)?)
-            .map_err(serde::de::Error::custom)
+        STANDARD.decode(String::deserialize(d)?).map_err(serde::de::Error::custom)
     }
 }
 
@@ -129,10 +129,7 @@ impl KeeperBash {
     }
 
     pub(crate) fn slot(self) -> BashSlot {
-        Arc::new(Mutex::new(Slot {
-            bash: Some(self),
-            paused: false,
-        }))
+        Arc::new(Mutex::new(Slot { bash: Some(self), paused: false }))
     }
 
     pub fn poll(
@@ -156,7 +153,12 @@ impl KeeperBash {
         if self.exit.is_none() {
             let process = host.status(id)?;
             if !process.running || cancel.is_cancelled() {
-                let stopped = if self.retain_background && !process.running && !process.timed_out && !cancel.is_cancelled() { process.clone() } else { host.stop(id)? };
+                let stopped =
+                    if self.retain_background && !process.running && !process.timed_out && !cancel.is_cancelled() {
+                        process.clone()
+                    } else {
+                        host.stop(id)?
+                    };
                 self.exit = Some(Exit {
                     code: stopped.exit_code,
                     status: if stopped.timed_out {
@@ -174,10 +176,7 @@ impl KeeperBash {
         }
 
         let mut progress = false;
-        for (stream, capture) in [
-            (OutputStream::Stdout, &mut self.stdout),
-            (OutputStream::Stderr, &mut self.stderr),
-        ] {
+        for (stream, capture) in [(OutputStream::Stdout, &mut self.stdout), (OutputStream::Stderr, &mut self.stderr)] {
             if capture.eof || self.released {
                 continue;
             }
@@ -200,7 +199,10 @@ impl KeeperBash {
         let Some(mut exit) = self.exit else {
             return Ok((progress, None));
         };
-        if self.retain_background && cancel.is_cancelled() && matches!(exit.status, ExecStatus::Succeeded | ExecStatus::Failed) {
+        if self.retain_background
+            && cancel.is_cancelled()
+            && matches!(exit.status, ExecStatus::Succeeded | ExecStatus::Failed)
+        {
             host.stop(id)?;
             exit.status = ExecStatus::Cancelled;
             self.exit = Some(exit);
@@ -261,17 +263,7 @@ pub(super) fn capture(
     cancel: &CancelToken,
     timeout: Duration,
 ) -> Result<ProcessTreeOutcome, ToolsError> {
-    let bash = start(
-        command,
-        cmd,
-        id.clone(),
-        opts,
-        features,
-        host,
-        cancel,
-        timeout,
-        jobs.background_owner(),
-    )?;
+    let bash = start(command, cmd, id.clone(), opts, features, host, cancel, timeout, jobs.background_owner())?;
     let pid = bash.pid;
     let slot = bash.slot();
     jobs.track_keeper_bash(id, pid, slot.clone());
@@ -302,7 +294,8 @@ fn start(
         id.to_string(),
         ProcessOutput::Job {
             timeout_ms: timeout.as_millis() as u64,
-            background: background.map(|owner| harness_process::keeper::ShellBackground { root: owner.root, session: owner.session }),
+            background: background
+                .map(|owner| harness_process::keeper::ShellBackground { root: owner.root, session: owner.session }),
         },
     );
     let started_ms = crate::jobs::now_unix_ms();
@@ -312,13 +305,8 @@ fn start(
         pid: process.pid,
         started_ms,
         max_capture_bytes: opts.max_capture_bytes.unwrap_or(DEFAULT_MAX_CAPTURE_BYTES),
-        cleanup_ms: opts
-            .cleanup_timeout
-            .unwrap_or(DEFAULT_CLEANUP_TIMEOUT)
-            .as_millis() as u64,
-        compress: opts
-            .compress_override
-            .unwrap_or(features.enable_bash_compress),
+        cleanup_ms: opts.cleanup_timeout.unwrap_or(DEFAULT_CLEANUP_TIMEOUT).as_millis() as u64,
+        compress: opts.compress_override.unwrap_or(features.enable_bash_compress),
         compress_config: opts.compress_config.clone().unwrap_or_default(),
         stdout: Capture::default(),
         stderr: Capture::default(),
@@ -341,16 +329,11 @@ impl KeeperBash {
         background: Option<crate::BackgroundOwner>,
     ) -> Result<Self, ToolsError> {
         if opts.timeout_ms == Some(0) {
-            return Err(ToolsError::InvalidArgument(
-                "timeout_ms must be >= 1".into(),
-            ));
+            return Err(ToolsError::InvalidArgument("timeout_ms must be >= 1".into()));
         }
         let cwd = resolve_workspace_cwd(root, opts.cwd.as_deref())?;
         let command = shell_command(cmd, &cwd, opts.shell, opts.pipefail)?;
-        let timeout = opts
-            .timeout_ms
-            .map(Duration::from_millis)
-            .unwrap_or(DEFAULT_BASH_TIMEOUT);
+        let timeout = opts.timeout_ms.map(Duration::from_millis).unwrap_or(DEFAULT_BASH_TIMEOUT);
         start(command, cmd, id, opts, features, host, cancel, timeout, background)
     }
 
@@ -360,27 +343,14 @@ impl KeeperBash {
         }
     }
 
-    pub fn render(
-        self,
-        outcome: ProcessTreeOutcome,
-        jobs: &JobRegistry,
-        store: &Store,
-    ) -> BashResult {
+    pub fn render(self, outcome: ProcessTreeOutcome, jobs: &JobRegistry, store: &Store) -> BashResult {
         let opts = BashOptions {
             max_capture_bytes: Some(self.max_capture_bytes),
             compress_override: Some(self.compress),
             compress_config: Some(self.compress_config),
             ..Default::default()
         };
-        render_bash(
-            outcome,
-            opts,
-            &HarnessFeatures::default(),
-            jobs,
-            Some(store),
-            self.id,
-            false,
-        )
+        render_bash(outcome, opts, &HarnessFeatures::default(), jobs, Some(store), self.id, false)
     }
 }
 
@@ -454,22 +424,14 @@ pub(crate) fn shell_process_spec(
         args: if raw.is_some() {
             vec![]
         } else {
-            command
-                .get_args()
-                .map(|a| a.to_string_lossy().into_owned())
-                .collect()
+            command.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
         },
         windows_raw_arg: raw,
         cwd: command.get_current_dir().map(Path::to_owned),
         env: command
             .get_envs()
             .filter_map(|(key, value)| {
-                value.map(|v| {
-                    (
-                        key.to_string_lossy().into_owned(),
-                        v.to_string_lossy().into_owned(),
-                    )
-                })
+                value.map(|v| (key.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
             })
             .collect(),
         output,
@@ -512,12 +474,7 @@ mod tests {
                 (true, OutputStream::Stderr) => &b"new err\n"[..],
             };
             assert_eq!(offset, if eof { 8 } else { 0 });
-            Ok(OutputChunk {
-                start: offset,
-                end: offset + data.len() as u64,
-                data: data.into(),
-                eof,
-            })
+            Ok(OutputChunk { start: offset, end: offset + data.len() as u64, data: data.into(), eof })
         }
         fn stop(&self, id: &str) -> io::Result<ProcessStatus> {
             let status = self.status(id)?;
@@ -543,47 +500,21 @@ mod tests {
             panic!("reattachment must not spawn")
         }
         fn status(&self, _: &str) -> io::Result<ProcessStatus> {
-            if self
-                .failures
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
-                .is_ok()
-            {
+            if self.failures.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_ok() {
                 return Err((self.failure)());
             }
-            Ok(ProcessStatus {
-                pid: 42,
-                running: false,
-                exit_code: Some(7),
-                timed_out: false,
-                endpoint: None,
-            })
+            Ok(ProcessStatus { pid: 42, running: false, exit_code: Some(7), timed_out: false, endpoint: None })
         }
         fn read(&self, _: &str, stream: OutputStream, offset: u64) -> io::Result<OutputChunk> {
-            let data = if matches!(stream, OutputStream::Stdout) {
-                &b"kept\n"[offset as usize..]
-            } else {
-                b""
-            };
-            Ok(OutputChunk {
-                start: offset,
-                end: offset + data.len() as u64,
-                data: data.into(),
-                eof: true,
-            })
+            let data = if matches!(stream, OutputStream::Stdout) { &b"kept\n"[offset as usize..] } else { b"" };
+            Ok(OutputChunk { start: offset, end: offset + data.len() as u64, data: data.into(), eof: true })
         }
         fn stop(&self, _: &str) -> io::Result<ProcessStatus> {
             self.stopped.fetch_add(1, Ordering::AcqRel);
-            Ok(ProcessStatus {
-                pid: 42,
-                running: false,
-                exit_code: Some(7),
-                timed_out: false,
-                endpoint: None,
-            })
+            Ok(ProcessStatus { pid: 42, running: false, exit_code: Some(7), timed_out: false, endpoint: None })
         }
         fn forget(&self, _: &str) -> io::Result<()> {
-            self.forget
-                .map_or(Ok(()), |reason| Err(io::Error::other(reason)))
+            self.forget.map_or(Ok(()), |reason| Err(io::Error::other(reason)))
         }
     }
 
@@ -597,13 +528,7 @@ mod tests {
             panic!("reattachment must not spawn")
         }
         fn status(&self, _: &str) -> io::Result<ProcessStatus> {
-            Ok(ProcessStatus {
-                pid: 42,
-                running: false,
-                exit_code: Some(0),
-                timed_out: false,
-                endpoint: None,
-            })
+            Ok(ProcessStatus { pid: 42, running: false, exit_code: Some(0), timed_out: false, endpoint: None })
         }
         fn read(&self, id: &str, stream: OutputStream, offset: u64) -> io::Result<OutputChunk> {
             if self.0.load(Ordering::Acquire) {
@@ -614,12 +539,7 @@ mod tests {
                 OutputStream::Stderr => b"",
             };
             assert_eq!(id, "job-exec-unsteady");
-            Ok(OutputChunk {
-                start: offset,
-                end: kept.len() as u64,
-                data: kept[offset as usize..].into(),
-                eof: false,
-            })
+            Ok(OutputChunk { start: offset, end: kept.len() as u64, data: kept[offset as usize..].into(), eof: false })
         }
         fn stop(&self, id: &str) -> io::Result<ProcessStatus> {
             self.status(id)
@@ -636,12 +556,8 @@ mod tests {
     #[test]
     fn a_lost_answer_to_the_release_keeps_the_command_result() {
         let host = LostRelease::default();
-        let (outcome, _) =
-            collect(&host, &running_bash().slot(), &CancelToken::new()).unwrap();
-        assert_eq!(
-            (outcome.exit_code, outcome.stdout.text.as_str()),
-            (Some(0), "kept\n")
-        );
+        let (outcome, _) = collect(&host, &running_bash().slot(), &CancelToken::new()).unwrap();
+        assert_eq!((outcome.exit_code, outcome.stdout.text.as_str()), (Some(0), "kept\n"));
         assert!(outcome.cleanup_incomplete);
     }
 
@@ -671,12 +587,8 @@ mod tests {
             forget: None,
             stopped: 0.into(),
         };
-        let (outcome, _) =
-            collect(&host, &running_bash().slot(), &CancelToken::new()).unwrap();
-        assert_eq!(
-            (outcome.exit_code, outcome.stdout.text.as_str()),
-            (Some(7), "kept\n")
-        );
+        let (outcome, _) = collect(&host, &running_bash().slot(), &CancelToken::new()).unwrap();
+        assert_eq!((outcome.exit_code, outcome.stdout.text.as_str()), (Some(7), "kept\n"));
         assert_eq!(host.stopped.load(Ordering::Acquire), 0);
     }
 
@@ -688,9 +600,7 @@ mod tests {
             forget: None,
             stopped: 0.into(),
         };
-        let err = collect(&host, &running_bash().slot(), &CancelToken::new())
-            .err()
-            .unwrap();
+        let err = collect(&host, &running_bash().slot(), &CancelToken::new()).err().unwrap();
         assert!(err.to_string().contains("unknown keeper process"), "{err}");
     }
 
@@ -702,21 +612,17 @@ mod tests {
             forget: Some("retained background group limit reached (64)"),
             stopped: 0.into(),
         };
-        let (outcome, _) =
-            collect(&host, &running_bash().slot(), &CancelToken::new()).unwrap();
+        let (outcome, _) = collect(&host, &running_bash().slot(), &CancelToken::new()).unwrap();
+        assert_eq!((outcome.exit_code, outcome.stdout.text.as_str()), (Some(7), "kept\n"));
         assert_eq!(
-            (outcome.exit_code, outcome.stdout.text.as_str()),
-            (Some(7), "kept\n")
+            outcome.warnings,
+            ["background group could not be retained: retained background group limit reached (64)"]
         );
-        assert_eq!(outcome.warnings, ["background group could not be retained: retained background group limit reached (64)"]);
     }
 
     #[test]
     fn keeper_bash_exit_in_gap_resumes_both_byte_cursors() {
-        let host = Keeper {
-            turn: 0.into(),
-            forgotten: 0.into(),
-        };
+        let host = Keeper { turn: 0.into(), forgotten: 0.into() };
         let cancel = CancelToken::new();
         let mut old = KeeperBash {
             id: JobId::new("job-exec-original"),

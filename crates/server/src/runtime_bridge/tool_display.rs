@@ -20,11 +20,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 }
 
 fn first_line_preview(text: &str) -> String {
-    let line = text
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("");
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
     let mut chars = line.chars();
     let preview: String = chars.by_ref().take(90).collect();
     if chars.next().is_some() {
@@ -35,10 +31,7 @@ fn first_line_preview(text: &str) -> String {
 }
 
 fn infer_language(path: &str) -> &'static str {
-    let ext = std::path::Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase());
+    let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase());
     match ext.as_deref() {
         Some("rs") => "rust",
         Some("ts" | "tsx" | "mts" | "cts") => "typescript",
@@ -65,15 +58,9 @@ fn canonical_tool_name(name: &str) -> &str {
 }
 
 fn build_read_display(obj: &serde_json::Map<String, Value>) -> Option<ToolResultDisplay> {
-    let body_raw = obj
-        .get("numbered_content")
-        .and_then(Value::as_str)
-        .or_else(|| obj.get("content").and_then(Value::as_str))?;
-    let path = obj
-        .get("path")
-        .or_else(|| obj.get("file"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let body_raw =
+        obj.get("numbered_content").and_then(Value::as_str).or_else(|| obj.get("content").and_then(Value::as_str))?;
+    let path = obj.get("path").or_else(|| obj.get("file")).and_then(Value::as_str).unwrap_or("");
     let start_line = obj.get("start_line").and_then(Value::as_u64);
     let end_line = obj.get("end_line").and_then(Value::as_u64);
     let line_part = match (start_line, end_line) {
@@ -82,27 +69,11 @@ fn build_read_display(obj: &serde_json::Map<String, Value>) -> Option<ToolResult
         (None, Some(b)) => format!("第 1–{b} 行"),
         (None, None) => String::new(),
     };
-    let summary = [path, line_part.as_str()]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ");
+    let summary = [path, line_part.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
     let body = truncate_chars(&normalize_lines(body_raw), MAX_DISPLAY_BODY_CHARS);
-    let summary = if summary.is_empty() {
-        first_line_preview(&body)
-    } else {
-        summary
-    };
-    let kind = if path.is_empty() {
-        "text"
-    } else {
-        infer_language(path)
-    };
-    Some(ToolResultDisplay {
-        summary,
-        body,
-        kind: kind.to_owned(),
-    })
+    let summary = if summary.is_empty() { first_line_preview(&body) } else { summary };
+    let kind = if path.is_empty() { "text" } else { infer_language(path) };
+    Some(ToolResultDisplay { summary, body, kind: kind.to_owned() })
 }
 
 fn build_bash_display(obj: &serde_json::Map<String, Value>) -> ToolResultDisplay {
@@ -152,11 +123,7 @@ fn build_bash_display(obj: &serde_json::Map<String, Value>) -> ToolResultDisplay
 }
 
 fn build_grep_display(obj: &serde_json::Map<String, Value>) -> ToolResultDisplay {
-    let matches = obj
-        .get("matches")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
+    let matches = obj.get("matches").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
     let total_matches = obj
         .get("returned_count")
         .or_else(|| obj.get("total_matches"))
@@ -192,10 +159,9 @@ fn build_grep_display(obj: &serde_json::Map<String, Value>) -> ToolResultDisplay
             }
             if let Some(before) = m.get("before").and_then(Value::as_array) {
                 for ctx in before {
-                    if let (Some(cln), Some(ctext)) = (
-                        ctx.get("line").and_then(Value::as_u64),
-                        ctx.get("text").and_then(Value::as_str),
-                    ) {
+                    if let (Some(cln), Some(ctext)) =
+                        (ctx.get("line").and_then(Value::as_u64), ctx.get("text").and_then(Value::as_str))
+                    {
                         lines.push(format!("  {cln}: {}", normalize_lines(ctext).trim_end_matches('\n')));
                     }
                 }
@@ -203,10 +169,9 @@ fn build_grep_display(obj: &serde_json::Map<String, Value>) -> ToolResultDisplay
             lines.push(format!("> {ln}: {}", text.trim_end_matches('\n')));
             if let Some(after) = m.get("after").and_then(Value::as_array) {
                 for ctx in after {
-                    if let (Some(cln), Some(ctext)) = (
-                        ctx.get("line").and_then(Value::as_u64),
-                        ctx.get("text").and_then(Value::as_str),
-                    ) {
+                    if let (Some(cln), Some(ctext)) =
+                        (ctx.get("line").and_then(Value::as_u64), ctx.get("text").and_then(Value::as_str))
+                    {
                         lines.push(format!("  {cln}: {}", normalize_lines(ctext).trim_end_matches('\n')));
                     }
                 }
@@ -223,11 +188,7 @@ fn build_grep_display(obj: &serde_json::Map<String, Value>) -> ToolResultDisplay
     } else {
         truncate_chars(&sections.join("\n\n"), MAX_DISPLAY_BODY_CHARS)
     };
-    ToolResultDisplay {
-        summary,
-        body,
-        kind: "grep".to_owned(),
-    }
+    ToolResultDisplay { summary, body, kind: "grep".to_owned() }
 }
 
 /// 从结构化工具返回值构造前端展示载荷（去掉哈希与转义，保留行号和摘要）。
@@ -259,11 +220,7 @@ pub(crate) fn build_tool_display(name: &str, value: &Value) -> ToolResultDisplay
         let body = truncate_chars(&normalize_lines(s), MAX_DISPLAY_BODY_CHARS);
         let summary = first_line_preview(&body);
         return ToolResultDisplay {
-            summary: if summary.is_empty() {
-                "完成".to_owned()
-            } else {
-                summary
-            },
+            summary: if summary.is_empty() { "完成".to_owned() } else { summary },
             body,
             kind: "text".to_owned(),
         };
@@ -274,11 +231,7 @@ pub(crate) fn build_tool_display(name: &str, value: &Value) -> ToolResultDisplay
     let body = truncate_chars(&pretty, MAX_DISPLAY_BODY_CHARS);
     let summary = first_line_preview(&body);
     ToolResultDisplay {
-        summary: if summary.is_empty() {
-            "完成".to_owned()
-        } else {
-            summary
-        },
+        summary: if summary.is_empty() { "完成".to_owned() } else { summary },
         body,
         kind: "json".to_owned(),
     }
@@ -289,11 +242,7 @@ pub(crate) fn build_tool_error_display(_name: &str, err: &str) -> ToolResultDisp
     let body = truncate_chars(&normalize_lines(err), MAX_DISPLAY_BODY_CHARS);
     let summary = first_line_preview(&body);
     ToolResultDisplay {
-        summary: if summary.is_empty() {
-            "执行失败".to_owned()
-        } else {
-            summary
-        },
+        summary: if summary.is_empty() { "执行失败".to_owned() } else { summary },
         body,
         kind: "text".to_owned(),
     }

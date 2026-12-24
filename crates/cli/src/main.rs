@@ -39,7 +39,8 @@ async fn main() -> CliResult {
                     Store::vacuum_database(std::path::Path::new(dir))?;
                     Ok(())
                 }
-                _ => Err("Usage: harness vacuum --data-dir DIR (run while idle; allow 2x database size in free space)".into()),
+                _ => Err("Usage: harness vacuum --data-dir DIR (run while idle; allow 2x database size in free space)"
+                    .into()),
             }
         }
         Some("build-commit") => build_identity::report(args.next()),
@@ -95,7 +96,7 @@ async fn serve(mut args: std::iter::Skip<std::env::Args>, mut managed: Option<Br
     let mut auth_dir = home;
     let mut config_path: Option<PathBuf> = None;
     let mut keeper_ipc = None;
-    let mut web_dist_override: Option<PathBuf> = managed.as_ref().map(|m|m.2.join("web/dist"));
+    let mut web_dist_override: Option<PathBuf> = managed.as_ref().map(|m| m.2.join("web/dist"));
     let mut hosts = Vec::new();
     let mut origins = Vec::new();
     let mut lan_enabled = false;
@@ -112,8 +113,14 @@ async fn serve(mut args: std::iter::Skip<std::env::Args>, mut managed: Option<Br
             lan_enabled = true;
             continue;
         }
-        if arg == "--no-open" { no_open = true; continue; }
-        if arg == "--save-lan" { save_lan = true; continue; }
+        if arg == "--no-open" {
+            no_open = true;
+            continue;
+        }
+        if arg == "--save-lan" {
+            save_lan = true;
+            continue;
+        }
         let value = args.next().ok_or("missing option value")?;
         match arg.as_str() {
             "--port" => port = value.parse()?,
@@ -136,41 +143,53 @@ async fn serve(mut args: std::iter::Skip<std::env::Args>, mut managed: Option<Br
         Some(endpoint) if managed.is_none() => Some(hot::register_cold_brain(endpoint).await?),
         _ => None,
     };
-    if let Some((_,endpoint,_,_))=&managed { keeper_ipc=Some(endpoint.clone()); }
+    if let Some((_, endpoint, _, _)) = &managed {
+        keeper_ipc = Some(endpoint.clone());
+    }
     Allowlist::add_loopback(port, &mut hosts, &mut origins);
 
-    let effective_config=config_path.clone().unwrap_or_else(||auth_dir.join("config.json"));
-    let mut hot_manifest=None;
-    if let Some((mode,_,release,commands))=&mut managed {
+    let effective_config = config_path.clone().unwrap_or_else(|| auth_dir.join("config.json"));
+    let mut hot_manifest = None;
+    if let Some((mode, _, release, commands)) = &mut managed {
         match mode.as_str() {
-            "initial"=>{},
-            "standby"=>{
-                hot::preflight(release,&data,&effective_config)?;
+            "initial" => {}
+            "standby" => {
+                hot::preflight(release, &data, &effective_config)?;
                 hot_managed::frame(serde_json::json!({"ok":true,"phase":"prepared"}))?;
-                while let Some(cmd)=commands.recv().await{
-                    let m=cmd["manifest"].as_str().ok_or("missing handoff manifest")?;
-                    match cmd["op"].as_str(){
-                        Some("validate")=>{
-                            let result=RuntimeService::hot_validate_manifest(m.as_bytes());
+                while let Some(cmd) = commands.recv().await {
+                    let m = cmd["manifest"].as_str().ok_or("missing handoff manifest")?;
+                    match cmd["op"].as_str() {
+                        Some("validate") => {
+                            let result = RuntimeService::hot_validate_manifest(m.as_bytes());
                             hot_managed::frame(hot_managed::reply(result))?;
                         }
-                        Some("attach")=>{
+                        Some("attach") => {
                             RuntimeService::hot_validate_manifest(m.as_bytes())?;
-                            hot_manifest=Some(m.as_bytes().to_vec());break
+                            hot_manifest = Some(m.as_bytes().to_vec());
+                            break;
                         }
-                        _=>return Err("expected validate/attach before GO".into()),
+                        _ => return Err("expected validate/attach before GO".into()),
                     }
                 }
-                if hot_manifest.is_none(){return Err("standby cancelled before attach".into())}
+                if hot_manifest.is_none() {
+                    return Err("standby cancelled before attach".into());
+                }
             }
-            _=>return Err("unknown brain mode".into()),
+            _ => return Err("unknown brain mode".into()),
         }
     }
     let cfg = if hot_manifest.is_some() {
-        let raw:serde_json::Value=serde_json::from_slice(&std::fs::read(&effective_config)?)?;
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&effective_config)?)?;
         AppConfig::parse_current_config(raw)?
-    }else{AppConfig::load(config_path.as_deref(), &auth_dir)?};
-    if !effective_config.is_file(){std::fs::create_dir_all(&auth_dir)?;let mut value=serde_json::to_value(&cfg)?;value["schema_version"]=serde_json::json!(AppConfig::CURRENT_SCHEMA_VERSION);std::fs::write(&effective_config,serde_json::to_string_pretty(&value)?)?;}
+    } else {
+        AppConfig::load(config_path.as_deref(), &auth_dir)?
+    };
+    if !effective_config.is_file() {
+        std::fs::create_dir_all(&auth_dir)?;
+        let mut value = serde_json::to_value(&cfg)?;
+        value["schema_version"] = serde_json::json!(AppConfig::CURRENT_SCHEMA_VERSION);
+        std::fs::write(&effective_config, serde_json::to_string_pretty(&value)?)?;
+    }
     // 局域网地址必须显式登记进精确 Host/Origin 白名单 / LAN addresses join the exact Host/Origin allowlist.
     let lan_ips = resolve_lan_addresses(&cfg.lan, lan_enabled, &lan_overrides)?;
     for ip in &lan_ips {
@@ -183,9 +202,10 @@ async fn serve(mut args: std::iter::Skip<std::env::Args>, mut managed: Option<Br
 
     let web_dist = web_dist_override
         .or_else(|| cfg.web_dist.clone())
-        .map(Ok).unwrap_or_else(harness_cli::web_assets::resolve_default_dist)?;
-    let web_dist=std::fs::canonicalize(&web_dist).unwrap_or(web_dist);
-    eprintln!("Web dist: {}",web_dist.display());
+        .map(Ok)
+        .unwrap_or_else(harness_cli::web_assets::resolve_default_dist)?;
+    let web_dist = std::fs::canonicalize(&web_dist).unwrap_or(web_dist);
+    eprintln!("Web dist: {}", web_dist.display());
     if !web_dist.join("index.html").is_file() {
         eprintln!(
             "Warning: web/dist not found at {}; serving built-in fallback page (build web/ to enable UI).",
@@ -193,37 +213,50 @@ async fn serve(mut args: std::iter::Skip<std::env::Args>, mut managed: Option<Br
         );
     }
 
-    let store = if hot_manifest.is_some(){Store::open_hot(StoreConfig::new(&data))?}else{Store::open(StoreConfig::new(&data))?};
-    let allowlist=Allowlist::new(hosts,origins)?;
-    let mut server = if hot_manifest.is_some(){Server::new_hot(store.clone(),allowlist)?}else{Server::new(store.clone(), allowlist)?};
+    let store = if hot_manifest.is_some() {
+        Store::open_hot(StoreConfig::new(&data))?
+    } else {
+        Store::open(StoreConfig::new(&data))?
+    };
+    let allowlist = Allowlist::new(hosts, origins)?;
+    let mut server = if hot_manifest.is_some() {
+        Server::new_hot(store.clone(), allowlist)?
+    } else {
+        Server::new(store.clone(), allowlist)?
+    };
     let registry = cfg.build_registry_for_data(server.dispatcher.clone(), Some(data));
     if let Some(endpoint) = keeper_ipc {
         registry.set_keeper_processes(Arc::new(hot_process::ProcessClient(endpoint.clone())))?;
         registry.set_keeper_http(Arc::new(hot_http::HttpClient(endpoint.clone())));
         registry.set_keeper_agy_gateway(Arc::new(hot_http::AgyGatewayClient(endpoint.clone())));
-        if managed.is_some(){
+        if managed.is_some() {
             registry.allow_background_breakaway();
-            let address=endpoint.clone();
+            let address = endpoint.clone();
             registry.agy_mcp().set_hot_keeper_endpoint(endpoint.clone());
-            registry.agy_mcp().set_hot_deployer(move |sid,release| {
-                let address=address.clone();
-                Box::pin(async move {hot::queue_deploy(&address,&release,Some(&sid)).await.map_err(|e|e.to_string())})
+            registry.agy_mcp().set_hot_deployer(move |sid, release| {
+                let address = address.clone();
+                Box::pin(
+                    async move { hot::queue_deploy(&address, &release, Some(&sid)).await.map_err(|e| e.to_string()) },
+                )
             });
         }
         registry.set_claude_bridge(Arc::new(harness_providers::ClaudeBridge::with_runner(
-            Default::default(), Arc::new(hot::KeeperClaudeRunner::new(endpoint)),
+            Default::default(),
+            Arc::new(hot::KeeperClaudeRunner::new(endpoint)),
         )));
     }
     registry.set_store(store.clone());
-    registry.configure_catalog(effective_config,cfg.providers.clone());
+    registry.configure_catalog(effective_config, cfg.providers.clone());
     if hot_manifest.is_none() {
         if let Some(agy) = registry.agy_bridge() {
             let sessions = store.read_with(|c| {
-                let mut query=c.prepare("SELECT id FROM session")?;
-                let sessions=query.query_map([], |r|r.get::<_,String>(0))?.collect::<Result<std::collections::BTreeSet<_>,_>>()?;
+                let mut query = c.prepare("SELECT id FROM session")?;
+                let sessions = query
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
                 Ok(sessions)
             })?;
-            if let Err(err)=agy.cleanup_stale_agents_for_sessions(&sessions) {
+            if let Err(err) = agy.cleanup_stale_agents_for_sessions(&sessions) {
                 eprintln!("Warning: AGY owned-agent cleanup skipped: {err}");
             }
         }
@@ -231,23 +264,29 @@ async fn serve(mut args: std::iter::Skip<std::env::Args>, mut managed: Option<Br
         // inputs are resumed; the listener still waits for recovery and auth.
         registry.start_initial_provider_checks();
     }
-    let runtime = if let Some(bytes)=hot_manifest.as_deref() {
-        let r=Arc::new(RuntimeService::assemble_pre_resume(store.clone(),server.dispatcher.clone(),registry,cfg.to_tier_bindings()));
+    let runtime = if let Some(bytes) = hot_manifest.as_deref() {
+        let r = Arc::new(RuntimeService::assemble_pre_resume(
+            store.clone(),
+            server.dispatcher.clone(),
+            registry,
+            cfg.to_tier_bindings(),
+        ));
         r.hot_bind_manifest(bytes).await?;
         r
-    }else{
-        let r=Arc::new(RuntimeService::new(store.clone(),server.dispatcher.clone(),registry,cfg.to_tier_bindings())?);
-        let synced=r.sync_config_tiers(&AppConfig::builtin_tier_bindings())?;
-        if !synced.is_empty(){eprintln!("config.json tier bindings applied: {synced:?}");}
-        for (tier,provider) in r.tiers_without_provider().unwrap_or_default() {
+    } else {
+        let r =
+            Arc::new(RuntimeService::new(store.clone(), server.dispatcher.clone(), registry, cfg.to_tier_bindings())?);
+        let synced = r.sync_config_tiers(&AppConfig::builtin_tier_bindings())?;
+        if !synced.is_empty() {
+            eprintln!("config.json tier bindings applied: {synced:?}");
+        }
+        for (tier, provider) in r.tiers_without_provider().unwrap_or_default() {
             eprintln!("Warning: tier {tier:?} uses provider {provider}, which is not configured; choose another one in Settings / 档位 {tier:?} 指向没有配置的供应商 {provider}，请在设置里重新选择");
         }
         r
     };
     let runtime_for_shutdown = Arc::clone(&runtime);
-    server = server
-        .with_runtime(runtime)
-        .with_web_dist(web_dist);
+    server = server.with_runtime(runtime).with_web_dist(web_dist);
     if let Some(script) = codex_companion_script() {
         server = server.with_codex_companion(&auth_dir, script);
     }
@@ -257,8 +296,8 @@ async fn serve(mut args: std::iter::Skip<std::env::Args>, mut managed: Option<Br
     let master_key = load_or_create_key(&auth_dir)?;
     // Hot switches skip bootstrap but must derive the same CSRF seed, or open pages get 403 on stop/upload.
     harness_server::auth::init_csrf_seed(&master_key);
-    if hot_manifest.is_none(){
-        server.auth.bootstrap(&master_key,now_ms())?;
+    if hot_manifest.is_none() {
+        server.auth.bootstrap(&master_key, now_ms())?;
     }
     let auth = server.auth.clone();
     let ready = move || {
@@ -268,32 +307,40 @@ async fn serve(mut args: std::iter::Skip<std::env::Args>, mut managed: Option<Br
                 harness_cli::browser::open_local(port, &token).map_err(|_| harness_server::Error::internal())
             });
             // 不打印 URL、令牌或底层错误 / Never print the URL, token or underlying errors.
-            eprintln!("{}", if opened.is_ok() { "Default browser launch command executed / 已执行默认浏览器打开命令" } else { "Browser launch failed; use local master-key login / 浏览器打开失败，请在电脑使用主密钥登录" });
+            eprintln!(
+                "{}",
+                if opened.is_ok() {
+                    "Default browser launch command executed / 已执行默认浏览器打开命令"
+                } else {
+                    "Browser launch failed; use local master-key login / 浏览器打开失败，请在电脑使用主密钥登录"
+                }
+            );
         }
     };
     let sockets: Vec<SocketAddr> = lan_ips.iter().map(|ip| lan::socket_for(*ip, port)).collect();
-    if let Some((_,_,_,commands))=managed {
-        return Box::pin(hot_managed::serve_brain(server,runtime_for_shutdown,store,port,sockets,hot_manifest,commands)).await
-    }
-    let serve_result = server
-        .serve_lan_ready(
+    if let Some((_, _, _, commands)) = managed {
+        return Box::pin(hot_managed::serve_brain(
+            server,
+            runtime_for_shutdown,
+            store,
             port,
             sockets,
-            ready,
-            async {
-                let _ = tokio::signal::ctrl_c().await;
-            },
-        )
+            hot_manifest,
+            commands,
+        ))
+        .await;
+    }
+    let serve_result = server
+        .serve_lan_ready(port, sockets, ready, async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
         .await;
     // 服务退出（Ctrl+C 或监听失败）：关闭 agy / claude 桥接的全部会话与子进程并等待清理完成。
     // Service exit (Ctrl+C or listener failure): close both bridges' sessions and child processes.
-    let (agy_sessions, claude_sessions) = runtime_for_shutdown
-        .shutdown_backends(std::time::Duration::from_secs(5))
-        .await;
+    let (agy_sessions, claude_sessions) =
+        runtime_for_shutdown.shutdown_backends(std::time::Duration::from_secs(5)).await;
     if agy_sessions > 0 || claude_sessions > 0 {
-        eprintln!(
-            "Harness shutdown: closed {agy_sessions} agy and {claude_sessions} claude bridge session(s)"
-        );
+        eprintln!("Harness shutdown: closed {agy_sessions} agy and {claude_sessions} claude bridge session(s)");
     }
     serve_result?;
     Ok(())
@@ -302,10 +349,13 @@ async fn serve(mut args: std::iter::Skip<std::env::Args>, mut managed: Option<Br
 fn codex_companion_script() -> Option<PathBuf> {
     // A staged or installed release must run its own adjacent script, never
     // a stale source path captured by the compiler or a mutable web overlay.
-    let adjacent = std::env::current_exe().ok().and_then(|exe| {
-        exe.parent().map(|dir| dir.join("scripts/codex-persistent.mjs"))
-    }).filter(|script| script.is_file());
-    if adjacent.is_some() { return adjacent; }
+    let adjacent = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("scripts/codex-persistent.mjs")))
+        .filter(|script| script.is_file());
+    if adjacent.is_some() {
+        return adjacent;
+    }
     #[cfg(debug_assertions)]
     {
         let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/codex-persistent.mjs");

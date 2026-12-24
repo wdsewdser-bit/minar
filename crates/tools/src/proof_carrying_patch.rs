@@ -16,8 +16,8 @@ use serde_json::Value;
 
 use crate::files::{compute_blake3, is_reparse_or_symlink, resolve_workspace_path};
 use crate::targeted_verify::{
-    exact_node_parts, BaselineChanges, ExactVerification, VerifyTargetsOptions, VerifyTargetsResult,
-    MAX_EXACT_TARGETS, TARGETED_VERIFY_SCOPE, TARGETED_VERIFY_SCOPE_NOTE,
+    exact_node_parts, BaselineChanges, ExactVerification, VerifyTargetsOptions, VerifyTargetsResult, MAX_EXACT_TARGETS,
+    TARGETED_VERIFY_SCOPE, TARGETED_VERIFY_SCOPE_NOTE,
 };
 use crate::ToolsError;
 
@@ -60,11 +60,7 @@ pub struct PatchVerifyBinding {
 impl From<&VerifyTargetsResult> for PatchVerifyBinding {
     fn from(res: &VerifyTargetsResult) -> Self {
         let is_full = res.is_full_suite && res.scope == "full";
-        let scope = if res.scope.trim().is_empty() {
-            TARGETED_VERIFY_SCOPE.to_owned()
-        } else {
-            res.scope.clone()
-        };
+        let scope = if res.scope.trim().is_empty() { TARGETED_VERIFY_SCOPE.to_owned() } else { res.scope.clone() };
         let scope_note = if res.scope_note.trim().is_empty() || !is_full {
             TARGETED_VERIFY_SCOPE_NOTE.to_owned()
         } else {
@@ -160,17 +156,12 @@ struct VerificationReceipt {
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 fn relative_path(raw: &str) -> Result<&Path, ToolsError> {
     let path = Path::new(raw);
-    if raw.trim().is_empty()
-        || path.components().any(|p| matches!(p, Component::RootDir | Component::Prefix(_)))
-    {
+    if raw.trim().is_empty() || path.components().any(|p| matches!(p, Component::RootDir | Component::Prefix(_))) {
         return Err(ToolsError::InvalidArgument(
             "revision verification needs nonempty workspace-relative paths, targets and cwd".to_owned(),
         ));
@@ -182,14 +173,15 @@ fn file_version(root: &Path, input: &str, budget: &mut usize) -> Result<FileVers
     let wp = resolve_workspace_path(root, input)?;
     let meta = fs::symlink_metadata(&wp.abs)?;
     if !meta.is_file() || is_reparse_or_symlink(&meta) {
-        return Err(ToolsError::InvalidArgument(format!(
-            "proof path {} is not a regular file", wp.display
-        )));
+        return Err(ToolsError::InvalidArgument(format!("proof path {} is not a regular file", wp.display)));
     }
     let cap = MAX_FILE_BYTES.min(*budget);
-    let limit = || ToolsError::InvalidArgument(format!(
-        "proof scope exceeds the file (8 MiB) or aggregate (32 MiB) read limit at {}", wp.display
-    ));
+    let limit = || {
+        ToolsError::InvalidArgument(format!(
+            "proof scope exceeds the file (8 MiB) or aggregate (32 MiB) read limit at {}",
+            wp.display
+        ))
+    };
     if meta.len() > cap as u64 {
         return Err(limit());
     }
@@ -208,25 +200,31 @@ fn pytest_file_inputs(cwd: &str, targets: &[String]) -> Result<Vec<String>, Tool
         return Err(ToolsError::InvalidArgument("expected 1-64 exact pytest node IDs".to_owned()));
     }
     let cwd = relative_path(cwd)?;
-    targets.iter().map(|target| {
-        let (file, _) = exact_node_parts(target.trim()).ok_or_else(|| {
-            ToolsError::InvalidArgument("proof_paths requires exact pytest node IDs".to_owned())
-        })?;
-        let path = cwd.join(relative_path(file)?);
-        path.to_str().map(str::to_owned).ok_or_else(|| {
-            ToolsError::InvalidArgument("pytest path is not valid UTF-8".to_owned())
+    targets
+        .iter()
+        .map(|target| {
+            let (file, _) = exact_node_parts(target.trim())
+                .ok_or_else(|| ToolsError::InvalidArgument("proof_paths requires exact pytest node IDs".to_owned()))?;
+            let path = cwd.join(relative_path(file)?);
+            path.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| ToolsError::InvalidArgument("pytest path is not valid UTF-8".to_owned()))
         })
-    }).collect()
+        .collect()
 }
 
 /// Stay within the workspace, and refuse unbounded directory walks. Track
 /// config files conservatively: selection can change when another file appears.
-fn pytest_config_paths<'a>(
-    root: &Path, tests: impl Iterator<Item = &'a str>,
-) -> Result<Vec<String>, ToolsError> {
+fn pytest_config_paths<'a>(root: &Path, tests: impl Iterator<Item = &'a str>) -> Result<Vec<String>, ToolsError> {
     const NAMES: [&str; 8] = [
-        "conftest.py", "pytest.ini", ".pytest.ini", "pyproject.toml",
-        "tox.ini", "setup.cfg", "pytest.toml", ".pytest.toml",
+        "conftest.py",
+        "pytest.ini",
+        ".pytest.ini",
+        "pyproject.toml",
+        "tox.ini",
+        "setup.cfg",
+        "pytest.toml",
+        ".pytest.toml",
     ];
     let mut dirs = BTreeSet::new();
     for test in tests {
@@ -275,8 +273,11 @@ pub(crate) fn prepare_revision_scope(
     let Some(paths) = opts.proof_paths.as_ref() else {
         return Ok(None);
     };
-    if !opts.require_exact || paths.is_empty() || paths.len() > MAX_DECLARED_FILES
-        || opts.targets.is_empty() || opts.targets.len() > MAX_EXACT_TARGETS
+    if !opts.require_exact
+        || paths.is_empty()
+        || paths.len() > MAX_DECLARED_FILES
+        || opts.targets.is_empty()
+        || opts.targets.len() > MAX_EXACT_TARGETS
     {
         return Err(ToolsError::InvalidArgument(
             "proof_paths needs require_exact:true, 1-64 exact node IDs, and 1-64 declared files".to_owned(),
@@ -305,31 +306,38 @@ pub(crate) fn prepare_revision_scope(
 
 pub(crate) fn stale_inputs(root: &Path, inputs: &[VersionedInput]) -> Vec<StaleFileInfo> {
     let mut budget = MAX_SCOPE_BYTES;
-    let mut stale: Vec<_> = inputs.iter().filter_map(|input| {
-        let expected = &input.version;
-        let (actual_blake3, reason) = match file_version(root, &input.input_path, &mut budget) {
-            Ok(live) if live == *expected => return None,
-            Ok(live) if live.path == expected.path => (Some(live.blake3), "modified"),
-            Ok(live) => (Some(live.blake3), "path_changed"),
-            Err(ToolsError::PathEscape { .. }) => (None, "outside_workspace"),
-            Err(ToolsError::Io(err)) if err.kind() == io::ErrorKind::NotFound => (None, "missing"),
-            Err(_) => (None, "unavailable"),
-        };
-        Some(StaleFileInfo {
-            path: expected.path.clone(),
-            expected_blake3: expected.blake3.clone(),
-            actual_blake3,
-            reason: reason.to_owned(),
+    let mut stale: Vec<_> = inputs
+        .iter()
+        .filter_map(|input| {
+            let expected = &input.version;
+            let (actual_blake3, reason) = match file_version(root, &input.input_path, &mut budget) {
+                Ok(live) if live == *expected => return None,
+                Ok(live) if live.path == expected.path => (Some(live.blake3), "modified"),
+                Ok(live) => (Some(live.blake3), "path_changed"),
+                Err(ToolsError::PathEscape { .. }) => (None, "outside_workspace"),
+                Err(ToolsError::Io(err)) if err.kind() == io::ErrorKind::NotFound => (None, "missing"),
+                Err(_) => (None, "unavailable"),
+            };
+            Some(StaleFileInfo {
+                path: expected.path.clone(),
+                expected_blake3: expected.blake3.clone(),
+                actual_blake3,
+                reason: reason.to_owned(),
+            })
         })
-    }).collect();
-    if !stale.is_empty() { return stale; }
+        .collect();
+    if !stale.is_empty() {
+        return stale;
+    }
     let tests = inputs.iter().filter(|i| i.pytest_target).map(|i| i.input_path.as_str());
     match pytest_config_paths(root, tests) {
         Ok(configs) if inputs.iter().any(|i| i.pytest_target) => {
             for path in configs {
                 if !inputs.iter().any(|i| i.input_path == path) {
                     stale.push(StaleFileInfo {
-                        path, expected_blake3: String::new(), actual_blake3: None,
+                        path,
+                        expected_blake3: String::new(),
+                        actual_blake3: None,
                         reason: "configuration_added".into(),
                     });
                 }
@@ -338,7 +346,9 @@ pub(crate) fn stale_inputs(root: &Path, inputs: &[VersionedInput]) -> Vec<StaleF
         // Older receipts didn't freeze configuration; don't promote them
         // silently to the stronger guarantee.
         _ => stale.push(StaleFileInfo {
-            path: "pytest configuration".into(), expected_blake3: String::new(), actual_blake3: None,
+            path: "pytest configuration".into(),
+            expected_blake3: String::new(),
+            actual_blake3: None,
             reason: "configuration_unverified".into(),
         }),
     }
@@ -356,15 +366,19 @@ fn issue_artifact(
         return Err(ToolsError::InvalidArgument("verification artifact too large".to_owned()));
     }
     let blob = store.put_blob(&bytes, "application/json")?;
-    let handle = store.issue_evidence_handle(session_id, &blob.blake3, EvidenceHandleMeta {
-        captured_bytes: bytes.len(),
-        stdout_truncated: false,
-        stderr_truncated: false,
-        stdout_lossy: false,
-        stderr_lossy: false,
-        streams_merged_not_interleaved: false,
-        source_tool: source.to_owned(),
-    })?;
+    let handle = store.issue_evidence_handle(
+        session_id,
+        &blob.blake3,
+        EvidenceHandleMeta {
+            captured_bytes: bytes.len(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            stdout_lossy: false,
+            stderr_lossy: false,
+            streams_merged_not_interleaved: false,
+            source_tool: source.to_owned(),
+        },
+    )?;
     Ok((handle, blob))
 }
 
@@ -374,15 +388,21 @@ fn load_artifact<T: DeserializeOwned>(
     source: &str,
     id: &str,
 ) -> Result<T, ToolsError> {
-    let unavailable = || ToolsError::InvalidArgument(
-        "verification receipt/proof is not available in this session; rerun the scoped check".to_owned(),
-    );
-    let hash = store.read_with(|db| {
-        let mut stmt = db.prepare("SELECT blob_hash FROM evidence_handle
-            WHERE session_id=?1 AND source_tool=?2 AND handle=?3 AND captured_bytes<=?4")?;
-        let mut rows = stmt.query((session_id, source, id, MAX_ARTIFACT_BYTES as i64))?;
-        Ok(rows.next()?.map(|row| row.get::<_, String>(0)).transpose()?)
-    })?.ok_or_else(unavailable)?;
+    let unavailable = || {
+        ToolsError::InvalidArgument(
+            "verification receipt/proof is not available in this session; rerun the scoped check".to_owned(),
+        )
+    };
+    let hash = store
+        .read_with(|db| {
+            let mut stmt = db.prepare(
+                "SELECT blob_hash FROM evidence_handle
+            WHERE session_id=?1 AND source_tool=?2 AND handle=?3 AND captured_bytes<=?4",
+            )?;
+            let mut rows = stmt.query((session_id, source, id, MAX_ARTIFACT_BYTES as i64))?;
+            Ok(rows.next()?.map(|row| row.get::<_, String>(0)).transpose()?)
+        })?
+        .ok_or_else(unavailable)?;
     let bytes = store.get_blob(&hash)?.ok_or_else(unavailable)?;
     if bytes.len() > MAX_ARTIFACT_BYTES || compute_blake3(&bytes).0 != hash {
         return Err(unavailable());
@@ -407,7 +427,12 @@ fn receipt_passed(verify: &PatchVerifyBinding) -> bool {
     verify.status == "passed" && !verify.new_failures.as_ref().is_some_and(|f| !f.is_empty())
 }
 
-pub fn verification_receipt_is_current(root: &Path, session_id: &str, receipt_id: &str, store: &Store) -> Result<bool, ToolsError> {
+pub fn verification_receipt_is_current(
+    root: &Path,
+    session_id: &str,
+    receipt_id: &str,
+    store: &Store,
+) -> Result<bool, ToolsError> {
     let receipt: VerificationReceipt = load_artifact(store, session_id, VERIFY_RECEIPT_SOURCE, receipt_id)?;
     Ok(receipt_passed(&receipt.verify) && stale_inputs(root, &receipt.inputs).is_empty())
 }
@@ -420,9 +445,7 @@ pub fn create_patch_proof(
     store: &Store,
 ) -> Result<PatchProof, ToolsError> {
     if opts.paths.is_empty() || opts.paths.len() > MAX_DECLARED_FILES {
-        return Err(ToolsError::InvalidArgument(
-            "patch_proof create requires 1-64 workspace file paths".to_owned(),
-        ));
+        return Err(ToolsError::InvalidArgument("patch_proof create requires 1-64 workspace file paths".to_owned()));
     }
     let receipt_id = opts.receipt_id.as_deref().or(last_receipt_id).ok_or_else(|| {
         ToolsError::InvalidArgument(
@@ -434,7 +457,11 @@ pub fn create_patch_proof(
         let resolved = resolve_workspace_path(workspace_root, path)?;
         let covered = receipt.inputs.iter().any(|input| {
             let covered = &input.version.path;
-            if cfg!(windows) { covered.eq_ignore_ascii_case(&resolved.display) } else { covered == &resolved.display }
+            if cfg!(windows) {
+                covered.eq_ignore_ascii_case(&resolved.display)
+            } else {
+                covered == &resolved.display
+            }
         });
         if !covered {
             return Err(ToolsError::InvalidArgument(format!(
@@ -481,8 +508,7 @@ pub fn verify_patch_proof(
     store: &Store,
 ) -> Result<PatchProofCheckResult, ToolsError> {
     let proof: PatchProof = load_artifact(store, session_id, PATCH_PROOF_SOURCE, patch_id)?;
-    let receipt: VerificationReceipt =
-        load_artifact(store, session_id, VERIFY_RECEIPT_SOURCE, &proof.receipt_id)?;
+    let receipt: VerificationReceipt = load_artifact(store, session_id, VERIFY_RECEIPT_SOURCE, &proof.receipt_id)?;
     let stale_files = stale_inputs(workspace_root, &receipt.inputs);
     let version_matches = stale_files.is_empty();
     let verify = receipt.verify;
@@ -515,14 +541,9 @@ pub enum PatchProofAction {
 
 pub fn parse_patch_proof_args(args: &Value) -> Result<PatchProofAction, ToolsError> {
     let Some(obj) = args.as_object() else {
-        return Err(ToolsError::InvalidArgument(
-            "patch_proof requires an object argument".to_owned(),
-        ));
+        return Err(ToolsError::InvalidArgument("patch_proof requires an object argument".to_owned()));
     };
-    let action = obj
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("create");
+    let action = obj.get("action").and_then(Value::as_str).unwrap_or("create");
     if obj.contains_key("verify_result") || obj.contains_key("proof") {
         return Err(ToolsError::InvalidArgument(
             "patch_proof requires a host receipt_id or patch_id, not an inline verification result or proof".to_owned(),

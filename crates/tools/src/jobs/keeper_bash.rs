@@ -40,9 +40,13 @@ impl JobRegistry {
     /// Choose a keeper guest before execution, but retain foreground admission.
     pub fn keeper_for_promotable_run_code(&self, id: &JobId) -> Option<Arc<dyn KeeperProcesses>> {
         let host = self.keeper_processes.get()?;
-        if !self.has_durable_owner() { return None; }
+        if !self.has_durable_owner() {
+            return None;
+        }
         self.jobs.lock().unwrap().get(id.as_str()).filter(|e| {
-            e.record.kind == JobKind::RunCode && e.origin_run.is_some() && e.call_id.is_some()
+            e.record.kind == JobKind::RunCode
+                && e.origin_run.is_some()
+                && e.call_id.is_some()
                 && e.cancel.execution.is_some()
         })?;
         Some(host.clone())
@@ -62,8 +66,12 @@ impl JobRegistry {
     pub fn freeze_keeper_run_code(&self, id: &JobId) -> bool {
         let mut jobs = self.jobs.lock().unwrap();
         let Some(e) = jobs.get_mut(id.as_str()) else { return false };
-        if !e.background || e.origin_run.is_none() || e.record.kind != JobKind::RunCode || e.record.state.is_terminal()
-            || e.run_code_owner != RunCodeOwner::Worker {
+        if !e.background
+            || e.origin_run.is_none()
+            || e.record.kind != JobKind::RunCode
+            || e.record.state.is_terminal()
+            || e.run_code_owner != RunCodeOwner::Worker
+        {
             return false;
         }
         e.run_code_owner = RunCodeOwner::Frozen;
@@ -75,7 +83,9 @@ impl JobRegistry {
     pub fn claim_run_code_timeout(&self, id: &JobId) -> bool {
         let mut jobs = self.jobs.lock().unwrap();
         let Some(e) = jobs.get_mut(id.as_str()) else { return true };
-        if e.run_code_owner == RunCodeOwner::Frozen { return false; }
+        if e.run_code_owner == RunCodeOwner::Frozen {
+            return false;
+        }
         e.run_code_owner = RunCodeOwner::Watchdog;
         true
     }
@@ -83,7 +93,9 @@ impl JobRegistry {
     /// A committed handoff transfers the sole right to publish the terminal receipt.
     pub fn release_keeper_run_code(&self, detach: bool) {
         self.jobs.lock().unwrap().retain(|_, e| {
-            if e.run_code_owner != RunCodeOwner::Frozen { return true; }
+            if e.run_code_owner != RunCodeOwner::Frozen {
+                return true;
+            }
             e.run_code_owner = RunCodeOwner::Worker;
             !detach
         });
@@ -122,27 +134,14 @@ pub struct AdoptedBash {
 }
 
 impl AdoptedBash {
-    pub fn collect(
-        &self,
-        jobs: &JobRegistry,
-        store: &Store,
-    ) -> Result<crate::BashResult, crate::ToolsError> {
-        keeper::collect_adopted(
-            jobs.keeper_processes.get().unwrap().as_ref(),
-            &self.slot,
-            &self.cancel,
-            jobs,
-            store,
-        )
+    pub fn collect(&self, jobs: &JobRegistry, store: &Store) -> Result<crate::BashResult, crate::ToolsError> {
+        keeper::collect_adopted(jobs.keeper_processes.get().unwrap().as_ref(), &self.slot, &self.cancel, jobs, store)
     }
 }
 
 impl JobRegistry {
     pub fn set_keeper_processes(&self, host: Arc<dyn KeeperProcesses>) {
-        assert!(
-            self.keeper_processes.set(host).is_ok(),
-            "keeper processes configured twice"
-        );
+        assert!(self.keeper_processes.set(host).is_ok(), "keeper processes configured twice");
     }
 
     /// Foreground bridge `bash` calls in a keeper-managed durable session also spawn
@@ -166,8 +165,7 @@ impl JobRegistry {
     /// Return whether `id` is a foreground bridge job backed by the keeper (`Exec` or `RunCode`)
     /// that can safely yield/promote for a non-blocking hot switch.
     pub fn is_hot_yieldable_job(&self, id: &JobId) -> bool {
-        self.keeper_for_promotable_bash(id).is_some()
-            || self.keeper_for_promotable_run_code(id).is_some()
+        self.keeper_for_promotable_bash(id).is_some() || self.keeper_for_promotable_run_code(id).is_some()
     }
 
     pub(crate) fn keeper_for_bash(&self, id: &JobId) -> Option<&Arc<dyn KeeperProcesses>> {
@@ -176,19 +174,14 @@ impl JobRegistry {
         self.jobs.lock().unwrap().get(id.as_str()).filter(|e| {
             e.record.kind == JobKind::Exec
                 && (e.explicit_background
-                    || (durable
-                        && e.origin_run.is_some()
-                        && e.call_id.is_some()
-                        && e.cancel.execution.is_some()))
+                    || (durable && e.origin_run.is_some() && e.call_id.is_some() && e.cancel.execution.is_some()))
         })?;
         Some(host)
     }
 
     pub(crate) fn track_keeper_bash(&self, id: &JobId, pid: u32, slot: BashSlot) {
         let mut jobs = self.jobs.lock().unwrap();
-        let entry = jobs
-            .get_mut(id.as_str())
-            .expect("managed bash job was registered before spawn");
+        let entry = jobs.get_mut(id.as_str()).expect("managed bash job was registered before spawn");
         entry.record.pid = Some(pid);
         entry.keeper_bash = Some(slot);
     }
@@ -200,18 +193,25 @@ impl JobRegistry {
     /// Jobs that block a hot handoff, as (job id, kind). Single source for the bool gate above.
     pub fn hot_job_blockers_except<'a>(&self, handoff: impl IntoIterator<Item = &'a JobId>) -> Vec<(JobId, JobKind)> {
         let handoff: std::collections::HashSet<_> = handoff.into_iter().collect();
-        let mut out: Vec<_> = self.jobs.lock().unwrap().values().filter(|e| {
-            if e.background && e.record.kind == JobKind::RunCode && handoff.contains(&e.record.job_id) {
-                return false;
-            }
-            // Keep the old gate for brain-owned kinds. A keeper Bash that
-            // just reached EOF still owns its final durable write until settled.
-            match &e.keeper_bash {
-                Some(slot) => !e.settled && !(e.background && slot.lock().unwrap().active()),
-                None if e.background && e.origin_run.is_some() && e.record.kind == JobKind::RunCode => !e.settled,
-                None => !e.record.state.is_terminal(),
-            }
-        }).map(|e| (e.record.job_id.clone(), e.record.kind)).collect();
+        let mut out: Vec<_> = self
+            .jobs
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|e| {
+                if e.background && e.record.kind == JobKind::RunCode && handoff.contains(&e.record.job_id) {
+                    return false;
+                }
+                // Keep the old gate for brain-owned kinds. A keeper Bash that
+                // just reached EOF still owns its final durable write until settled.
+                match &e.keeper_bash {
+                    Some(slot) => !e.settled && !(e.background && slot.lock().unwrap().active()),
+                    None if e.background && e.origin_run.is_some() && e.record.kind == JobKind::RunCode => !e.settled,
+                    None => !e.record.state.is_terminal(),
+                }
+            })
+            .map(|e| (e.record.job_id.clone(), e.record.kind))
+            .collect();
         out.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
         out
     }
@@ -269,12 +269,7 @@ impl JobRegistry {
                 keeper_bash: Some(slot.clone()),
             },
         );
-        AdoptedBash {
-            id,
-            call_id,
-            slot,
-            cancel,
-        }
+        AdoptedBash { id, call_id, slot, cancel }
     }
 }
 
@@ -311,22 +306,9 @@ mod routing_tests {
         jobs.set_keeper_processes(Arc::new(Keeper));
         assert!(jobs.keeper_for_bash(&id).is_none());
         assert!(jobs.keeper_for_promotable_bash(&id).is_none());
-        jobs.jobs
-            .lock()
-            .unwrap()
-            .get_mut(id.as_str())
-            .unwrap()
-            .background = true;
-        assert!(
-            jobs.keeper_for_bash(&id).is_none(),
-            "non-durable or unpromotable bridge job keeps local fast path"
-        );
-        jobs.jobs
-            .lock()
-            .unwrap()
-            .get_mut(id.as_str())
-            .unwrap()
-            .explicit_background = true;
+        jobs.jobs.lock().unwrap().get_mut(id.as_str()).unwrap().background = true;
+        assert!(jobs.keeper_for_bash(&id).is_none(), "non-durable or unpromotable bridge job keeps local fast path");
+        jobs.jobs.lock().unwrap().get_mut(id.as_str()).unwrap().explicit_background = true;
         assert!(jobs.keeper_for_bash(&id).is_some());
         assert!(jobs.keeper_for_bash(&local).is_none());
 
@@ -338,13 +320,7 @@ mod routing_tests {
         managed.set_keeper_processes(Arc::new(Keeper));
         let fg_cancel = CancelToken::new().with_job_execution(JobExecution::default());
         let fg_id = managed
-            .admit_bridge_call(
-                JobKind::Exec,
-                "cargo test".into(),
-                fg_cancel,
-                "run-1",
-                &CallId::new("call-bash-1"),
-            )
+            .admit_bridge_call(JobKind::Exec, "cargo test".into(), fg_cancel, "run-1", &CallId::new("call-bash-1"))
             .unwrap();
         assert!(managed.keeper_for_promotable_bash(&fg_id).is_some());
         assert!(managed.keeper_for_bash(&fg_id).is_some());
@@ -361,13 +337,7 @@ mod routing_tests {
 
     impl KeeperProcesses for StatefulKeeper {
         fn spawn(&self, _: SpawnProcess) -> io::Result<ProcessStatus> {
-            Ok(ProcessStatus {
-                pid: 4242,
-                running: true,
-                exit_code: None,
-                timed_out: false,
-                endpoint: None,
-            })
+            Ok(ProcessStatus { pid: 4242, running: true, exit_code: None, timed_out: false, endpoint: None })
         }
         fn status(&self, _: &str) -> io::Result<ProcessStatus> {
             let done = self.exited.load(Ordering::Acquire);
@@ -391,8 +361,7 @@ mod routing_tests {
                 start: offset,
                 end: offset + data.len() as u64,
                 data: data.to_vec(),
-                eof: done
-                    && (matches!(stream, OutputStream::Stderr) || offset + data.len() as u64 >= 14),
+                eof: done && (matches!(stream, OutputStream::Stderr) || offset + data.len() as u64 >= 14),
             })
         }
         fn stop(&self, id: &str) -> io::Result<ProcessStatus> {

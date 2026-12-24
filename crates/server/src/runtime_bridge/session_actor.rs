@@ -21,14 +21,10 @@ impl RuntimeService {
             return Err(Error::rpc(-32602, "WORKSPACE_PATH_INVALID"));
         }
         let raw_path = Path::new(trimmed);
-        if raw_path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-        {
+        if raw_path.components().any(|c| matches!(c, Component::ParentDir)) {
             return Err(Error::rpc(-32602, "WORKSPACE_PATH_INVALID"));
         }
-        let canonical = std::fs::canonicalize(raw_path)
-            .map_err(|_| Error::rpc(-32602, "WORKSPACE_PATH_INVALID"))?;
+        let canonical = std::fs::canonicalize(raw_path).map_err(|_| Error::rpc(-32602, "WORKSPACE_PATH_INVALID"))?;
         if !canonical.is_dir() {
             return Err(Error::rpc(-32602, "WORKSPACE_PATH_INVALID"));
         }
@@ -45,15 +41,10 @@ impl RuntimeService {
         if let Some(existing_path) = self.store.read_with(move |c| {
             let mut q = c.prepare("SELECT path_display FROM workspace WHERE id=?1")?;
             let mut r = q.query([&sid_owned])?;
-            Ok(if let Some(row) = r.next()? {
-                Some(row.get::<_, String>(0)?)
-            } else {
-                None
-            })
+            Ok(if let Some(row) = r.next()? { Some(row.get::<_, String>(0)?) } else { None })
         })? {
             let p = PathBuf::from(&existing_path);
-            let canonical = std::fs::canonicalize(&p)
-                .map_err(|_| Error::rpc(-32602, "WORKSPACE_PATH_INVALID"))?;
+            let canonical = std::fs::canonicalize(&p).map_err(|_| Error::rpc(-32602, "WORKSPACE_PATH_INVALID"))?;
             if !canonical.is_dir() {
                 return Err(Error::rpc(-32602, "WORKSPACE_PATH_INVALID"));
             }
@@ -69,10 +60,7 @@ impl RuntimeService {
             Self::validate_explicit_workspace_dir(workspace_id)
         } else {
             let raw_path = Path::new(workspace_id);
-            if raw_path
-                .components()
-                .any(|c| matches!(c, Component::ParentDir))
-            {
+            if raw_path.components().any(|c| matches!(c, Component::ParentDir)) {
                 return Err(Error::invalid());
             }
             // 符号工作区 ID 映射到数据目录下的独立隔离目录，防止暴露进程 cwd
@@ -110,7 +98,9 @@ impl RuntimeService {
     /// Keep an existing explicit selection usable even if hidden/deleted. This private actor-only
     /// placeholder is never advertised; validation rejects a deleted provider before sending.
     pub(super) fn keep_selected_model(&self, selector: &harness_types::ModelSelector, pool: &mut Vec<ModelPoolItem>) {
-        let Some((provider, model)) = selector.explicit_model.as_deref().and_then(|m| m.split_once('/')) else { return };
+        let Some((provider, model)) = selector.explicit_model.as_deref().and_then(|m| m.split_once('/')) else {
+            return;
+        };
         if !pool.iter().any(|m| m.provider_id.as_str() == provider && m.model_id == model)
             && (self.registry.provider_deleted(provider) || !self.registry.model_enabled(provider, model))
         {
@@ -128,8 +118,12 @@ impl RuntimeService {
 
     /// 执行体还在运行时才返回句柄 / The session's handle, only while its actor is running.
     pub(super) fn live_handle(&self, session_id: &str) -> Option<SessionActorHandle> {
-        self.sessions.lock().expect("sessions").get(session_id)
-            .map(|s| s.handle.clone()).filter(|handle| !handle.is_closed())
+        self.sessions
+            .lock()
+            .expect("sessions")
+            .get(session_id)
+            .map(|s| s.handle.clone())
+            .filter(|handle| !handle.is_closed())
     }
 
     /// 执行体因写库失败等原因自己退出，会话还留在表里 / The actor ended by itself while its session is still listed.
@@ -143,7 +137,8 @@ impl RuntimeService {
         }
         // Initialisation (history replay, sequence recovery, spawn) is serialised per session only;
         // the global map lock is held just to look up and publish.
-        let init_lock = Arc::clone(self.session_init_locks.lock().expect("init locks").entry(session_id.to_owned()).or_default());
+        let init_lock =
+            Arc::clone(self.session_init_locks.lock().expect("init locks").entry(session_id.to_owned()).or_default());
         let init = init_lock.lock().expect("session init");
         if let Some(handle) = self.live_handle(session_id) {
             return Ok(handle);
@@ -168,8 +163,14 @@ impl RuntimeService {
 
     /// 重建所有执行体已退出的会话 / Rebuild every session whose actor ended by itself.
     pub(super) fn rebuild_exited_sessions(&self) {
-        let exited: Vec<String> = self.sessions.lock().expect("sessions").iter()
-            .filter(|(_, s)| s.handle.is_closed()).map(|(id, _)| id.clone()).collect();
+        let exited: Vec<String> = self
+            .sessions
+            .lock()
+            .expect("sessions")
+            .iter()
+            .filter(|(_, s)| s.handle.is_closed())
+            .map(|(id, _)| id.clone())
+            .collect();
         for sid in exited {
             if let Err(error) = self.ensure_session(&sid) {
                 eprintln!("could not rebuild session {sid} after its actor exited: {error}");
@@ -216,18 +217,14 @@ impl RuntimeService {
         } else {
             None
         };
-        if let Some(settings) = child_settings { settings.restrict(&mut features); }
+        if let Some(settings) = child_settings {
+            settings.restrict(&mut features);
+        }
         let policy_val: Value = serde_json::from_str(&policy_s)?;
-        let policy_id = policy_val
-            .get("policy_id")
-            .and_then(Value::as_str)
-            .unwrap_or("default")
-            .to_owned();
-        let workspace_root =
-            std::fs::canonicalize(&ws_path).unwrap_or_else(|_| PathBuf::from(&ws_path));
+        let policy_id = policy_val.get("policy_id").and_then(Value::as_str).unwrap_or("default").to_owned();
+        let workspace_root = std::fs::canonicalize(&ws_path).unwrap_or_else(|_| PathBuf::from(&ws_path));
 
-        let mut router_config =
-            self.load_tier_config(session_id, baseline_tier, Some(&workspace_id))?;
+        let mut router_config = self.load_tier_config(session_id, baseline_tier, Some(&workspace_id))?;
         let initial_selector = self.session_selector(session_id, baseline_tier, None)?;
         self.keep_selected_model(&initial_selector, &mut router_config.enabled_pool);
         let initial_run_seq = self.next_run_seq_for_session(session_id)?;
@@ -237,35 +234,37 @@ impl RuntimeService {
         let downgrade_store = Arc::new(harness_runtime::FileCapabilityDowngradeStore::new(
             harness_runtime::default_capability_downgrades_path(self.store.root_dir()),
         ));
-        let mut cfg =
-            SessionActorConfig::new(SessionId::new(session_id), features.clone(), router_config)
-                .with_initial_run_seq(initial_run_seq)
-                .with_clock(Arc::clone(&self.registry.clock))
-                .with_downgrade_store(
-                    downgrade_store,
-                    harness_runtime::DEFAULT_CAPABILITY_TABLE_VERSION,
-                    Arc::clone(&self.registry.clock),
-                )
-                .with_store(Arc::new(self.store.clone()))
-                .with_workspace(WorkspaceId::new(&workspace_id), workspace_root.clone())
-                .with_context_config(ContextAssemblyConfig::default())
-                .with_job_wake(Arc::clone(&job_wake))
-                .with_idle_wake_tx(idle_wake_tx)
-                .with_busy_wake_tx(busy_wake_tx)
-                .with_reconstructed_context(
-                    reconstruct_session_context_from_events(
-                        &self.store,
-                        &SessionId::new(session_id),
-                    )
+        let mut cfg = SessionActorConfig::new(SessionId::new(session_id), features.clone(), router_config)
+            .with_initial_run_seq(initial_run_seq)
+            .with_clock(Arc::clone(&self.registry.clock))
+            .with_downgrade_store(
+                downgrade_store,
+                harness_runtime::DEFAULT_CAPABILITY_TABLE_VERSION,
+                Arc::clone(&self.registry.clock),
+            )
+            .with_store(Arc::new(self.store.clone()))
+            .with_workspace(WorkspaceId::new(&workspace_id), workspace_root.clone())
+            .with_context_config(ContextAssemblyConfig::default())
+            .with_job_wake(Arc::clone(&job_wake))
+            .with_idle_wake_tx(idle_wake_tx)
+            .with_busy_wake_tx(busy_wake_tx)
+            .with_reconstructed_context(
+                reconstruct_session_context_from_events(&self.store, &SessionId::new(session_id))
                     .map_err(runtime_rpc_error)?,
-                );
+            );
         cfg.auto_retry_safety_block = true;
         if let Some(settings) = child_settings {
-            let (provider, model) = initial_selector.explicit_model.as_deref()
-                .and_then(|m| m.split_once('/')).ok_or_else(Error::invalid)?;
+            let (provider, model) = initial_selector
+                .explicit_model
+                .as_deref()
+                .and_then(|m| m.split_once('/'))
+                .ok_or_else(Error::invalid)?;
             let window = self.registry.resolve_context_window(provider, model).tokens;
-            cfg = cfg.with_context_config(settings.context(window))
-                .with_in_turn_rollovers(settings.max_rollovers, None, settings.schema(&features));
+            cfg = cfg.with_context_config(settings.context(window)).with_in_turn_rollovers(
+                settings.max_rollovers,
+                None,
+                settings.schema(&features),
+            );
         }
         cfg.initial_baseline = Some(initial_selector);
 
@@ -283,7 +282,10 @@ impl RuntimeService {
         );
         self.registry.configure_keeper_tool_runner(&mut tool_runner_impl);
         self.registry.configure_keeper_bash(&tool_runner_impl);
-        tool_runner_impl.jobs.attach_hot_drain(harness_tools::HotDrainSignal { flag: Arc::clone(&self.hot_drain), started: Arc::clone(&self.hot_drain_started) });
+        tool_runner_impl.jobs.attach_hot_drain(harness_tools::HotDrainSignal {
+            flag: Arc::clone(&self.hot_drain),
+            started: Arc::clone(&self.hot_drain_started),
+        });
         tool_runner_impl.window_server = Arc::downgrade(&self.registry.agy_mcp());
         tool_runner_impl.subagent_registry = Some(Arc::downgrade(&self.registry));
         automation::configure_runner(&mut tool_runner_impl, &settings_s)?;
@@ -300,11 +302,7 @@ impl RuntimeService {
 
         let tool_runner_dyn: Arc<dyn ToolRunner> = Arc::clone(&tool_runner) as Arc<dyn ToolRunner>;
         let session_tool_runner = Arc::clone(&tool_runner);
-        self.registry.agy_mcp().register_session(
-            session_id,
-            workspace_root.clone(),
-            Arc::clone(&tool_runner_dyn),
-        );
+        self.registry.agy_mcp().register_session(session_id, workspace_root.clone(), Arc::clone(&tool_runner_dyn));
 
         {
             let mcp = self.registry.agy_mcp();
@@ -312,16 +310,15 @@ impl RuntimeService {
             mcp.set_browser_enabled(session_id, features.enable_browser);
             mcp.set_subagents_enabled(session_id, features.enable_subagents);
             mcp.set_skeletal_handoff_enabled(session_id, features.enable_skeletal_handoff);
-            mcp.set_keeper_bash_enabled(
-                session_id,
-                session_tool_runner.keeper_bash_enabled.load(Ordering::Acquire),
-            );
+            mcp.set_keeper_bash_enabled(session_id, session_tool_runner.keeper_bash_enabled.load(Ordering::Acquire));
         }
         // Capabilities are queried before the first request after a restart. Use
         // the same persisted selection as the actor, not the tier's primary.
         let mut initial_route = TierRouter::new(cfg.router_config.clone()).map_err(|_| Error::internal())?;
         if let Some(selector) = cfg.initial_baseline.clone() {
-            initial_route.update_baseline(selector).map_err(|_| Error::rpc(-32019, "指定模型不可用，请重新选择模型"))?;
+            initial_route
+                .update_baseline(selector)
+                .map_err(|_| Error::rpc(-32019, "指定模型不可用，请重新选择模型"))?;
         }
         let selected = initial_route.baseline().provider_id.to_string();
         let backend = Arc::new(SessionBackend {
@@ -330,15 +327,20 @@ impl RuntimeService {
             provider: Mutex::new(selected),
             api_child: session_tool_runner.api_child.clone(),
         });
-        let handle =
-            SessionActorHandle::spawn(cfg, backend, tool_runner).map_err(|_| Error::internal())?;
+        let handle = SessionActorHandle::spawn(cfg, backend, tool_runner).map_err(|_| Error::internal())?;
         self.registry.agy_mcp().attach_actor(session_id, &handle);
         if child_settings.is_some() {
             self.registry.agy_mcp().set_disable_subagent(session_id, true);
             self.registry.agy_mcp().set_is_subagent(session_id, true);
         }
         let job_notifications = job_notifications::NotificationWorker::spawn(
-            self, session_id.to_owned(), handle.clone(), session_tool_runner.jobs.clone(), Arc::clone(&features_arc), idle_wake_rx, busy_wake_rx,
+            self,
+            session_id.to_owned(),
+            handle.clone(),
+            session_tool_runner.jobs.clone(),
+            Arc::clone(&features_arc),
+            idle_wake_rx,
+            busy_wake_rx,
         );
         let replaced = self.sessions.lock().expect("sessions").insert(
             session_id.to_owned(),
@@ -355,11 +357,7 @@ impl RuntimeService {
             },
         );
         drop(replaced); // 放开会话表的锁之后再释放 / Released after the map lock.
-        if self
-            .store
-            .list_undelivered_job_notifications(Some(session_id))
-            .is_ok_and(|list| !list.is_empty())
-        {
+        if self.store.list_undelivered_job_notifications(Some(session_id)).is_ok_and(|list| !list.is_empty()) {
             job_wake.notify_one();
         }
         Ok(handle)
@@ -377,20 +375,37 @@ mod init_tests {
     async fn slow_session_open_does_not_block_other_sessions() {
         let f = Fixture::new();
         let slow = f.create();
-        let other = f.service.session_create(&f.admin, command("create-other", serde_json::json!({"workspace_id": "isolated"}))).unwrap()["session_id"].as_str().unwrap().to_owned();
+        let other = f
+            .service
+            .session_create(&f.admin, command("create-other", serde_json::json!({"workspace_id": "isolated"})))
+            .unwrap()["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         assert_ne!(slow, other);
         // Drop the live actors so both sessions take the real cold-start path.
-        for sid in [&slow, &other] { f.service.sessions.lock().unwrap().remove(sid); }
+        for sid in [&slow, &other] {
+            f.service.sessions.lock().unwrap().remove(sid);
+        }
         let slow_lock = f.service.session_init_locks.lock().unwrap().entry(slow.clone()).or_default().clone();
         let held = slow_lock.lock().unwrap(); // stands in for the replay of a huge history
         let (tx, rx) = mpsc::channel();
         let (service, slow_id) = (f.service.clone(), slow.clone());
-        let opener = tokio::task::spawn_blocking(move || { let r = service.ensure_session(&slow_id).is_ok(); tx.send(r).unwrap(); });
+        let opener = tokio::task::spawn_blocking(move || {
+            let r = service.ensure_session(&slow_id).is_ok();
+            tx.send(r).unwrap();
+        });
         std::thread::sleep(Duration::from_millis(100));
         assert!(rx.try_recv().is_err(), "the slow session must still be opening");
         let (service, other_id) = (f.service.clone(), other.clone());
         let started = std::time::Instant::now();
-        let second = tokio::time::timeout(Duration::from_secs(20), tokio::task::spawn_blocking(move || service.ensure_session(&other_id).is_ok())).await.expect("other session must not wait for the slow one").unwrap();
+        let second = tokio::time::timeout(
+            Duration::from_secs(20),
+            tokio::task::spawn_blocking(move || service.ensure_session(&other_id).is_ok()),
+        )
+        .await
+        .expect("other session must not wait for the slow one")
+        .unwrap();
         assert!(second, "another session opens while the first one is mid-replay");
         assert!(started.elapsed() < Duration::from_secs(10));
         assert!(rx.try_recv().is_err(), "the slow session is still blocked");

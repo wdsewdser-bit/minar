@@ -44,12 +44,15 @@ pub(crate) trait TurnLifecycleHook: Send + Sync {
 #[derive(Default)]
 pub(crate) enum ScheduleSpec {
     Hourly,
-    Interval { minutes: u32 },
-    Cron { expr: String },
+    Interval {
+        minutes: u32,
+    },
+    Cron {
+        expr: String,
+    },
     #[default]
     Manual,
 }
-
 
 /// Persisted workflow automation definition.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,10 +101,7 @@ fn default_subagent_slots() -> Option<u8> {
 }
 
 impl WorkflowAutomation {
-    pub(crate) fn from_makefun_settings(
-        cfg: &auto_makefun::Settings,
-        owner: Option<String>,
-    ) -> Self {
+    pub(crate) fn from_makefun_settings(cfg: &auto_makefun::Settings, owner: Option<String>) -> Self {
         Self {
             id: AUTO_MAKEFUN_ID.to_owned(),
             name: "定时自动任务".to_owned(),
@@ -111,10 +111,7 @@ impl WorkflowAutomation {
             concurrency_limit: cfg.limit(),
             workspace_root: cfg.root().map(str::to_owned),
             prompt_template: auto_makefun::DEFAULT_PROMPT.to_owned(),
-            completion_markers: vec![
-                "[auto-makefun:done]".to_owned(),
-                "[auto-makefun:none]".to_owned(),
-            ],
+            completion_markers: vec!["[auto-makefun:done]".to_owned(), "[auto-makefun:none]".to_owned()],
             main_model: cfg.main_model().map(str::to_owned),
             main_effort: cfg.main_effort(),
             subagent_model: cfg.subagent_model().map(str::to_owned),
@@ -129,10 +126,7 @@ impl WorkflowAutomation {
         self.id = self.id.trim().to_owned();
         if self.id.is_empty()
             || self.id.len() > 64
-            || !self
-                .id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            || !self.id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         {
             return Err(Error::invalid());
         }
@@ -151,18 +145,11 @@ impl WorkflowAutomation {
                 return Err(Error::invalid());
             }
         }
-        self.workspace_root = self
-            .workspace_root
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        self.workspace_root =
+            self.workspace_root.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
         if let Some(ref raw) = self.workspace_root {
             let p = Path::new(raw);
-            if !p.is_absolute()
-                || raw.contains('\0')
-                || p.components().any(|c| matches!(c, Component::ParentDir))
-            {
+            if !p.is_absolute() || raw.contains('\0') || p.components().any(|c| matches!(c, Component::ParentDir)) {
                 return Err(Error::rpc(-32602, "WORKSPACE_PATH_INVALID"));
             }
         }
@@ -187,15 +174,9 @@ impl WorkflowAutomation {
         }
         if self.completion_markers.is_empty() {
             if self.template == "auto_makefun" {
-                self.completion_markers = vec![
-                    "[auto-makefun:done]".to_owned(),
-                    "[auto-makefun:none]".to_owned(),
-                ];
+                self.completion_markers = vec!["[auto-makefun:done]".to_owned(), "[auto-makefun:none]".to_owned()];
             } else {
-                self.completion_markers = vec![
-                    "[automation:done]".to_owned(),
-                    "[automation:none]".to_owned(),
-                ];
+                self.completion_markers = vec!["[automation:done]".to_owned(), "[automation:none]".to_owned()];
             }
         }
         Ok(())
@@ -205,8 +186,7 @@ impl WorkflowAutomation {
         if let Some(ref path) = self.workspace_root {
             return Ok(PathBuf::from(path));
         }
-        let home =
-            crate::harness_home().map_err(|_| Error::rpc(-32603, "HARNESS_HOME_UNAVAILABLE"))?;
+        let home = crate::harness_home().map_err(|_| Error::rpc(-32603, "HARNESS_HOME_UNAVAILABLE"))?;
         let subdir = if self.template == "auto_makefun" {
             home.join("makefun")
         } else {
@@ -234,18 +214,15 @@ impl WorkflowAutomation {
     /// Resolve `.auto/prompt.md` inside `effective_root()` when present on disk.
     pub(crate) fn workspace_prompt_file(&self) -> Option<(PathBuf, String)> {
         let root = self.effective_root().ok()?;
-        let prompt_path =
-            harness_tools::files::resolve_workspace_path(&root, ".auto/prompt.md").ok()?;
+        let prompt_path = harness_tools::files::resolve_workspace_path(&root, ".auto/prompt.md").ok()?;
         let text = std::fs::read_to_string(&prompt_path.abs).ok()?;
         Some((prompt_path.abs, text))
     }
 
     pub(crate) fn to_public_json(&self, status: Value) -> Value {
         let disk_prompt = self.workspace_prompt_file();
-        let display_prompt = disk_prompt
-            .as_ref()
-            .map(|(_, text)| text.as_str())
-            .unwrap_or(self.prompt_template.as_str());
+        let display_prompt =
+            disk_prompt.as_ref().map(|(_, text)| text.as_str()).unwrap_or(self.prompt_template.as_str());
         let mut obj = json!({
             "id": self.id,
             "name": self.name,
@@ -370,23 +347,14 @@ fn parse_cron(expr: &str) -> std::result::Result<CronExpr, ()> {
     dom.copy_from_slice(&d);
     let mut months = [false; 13];
     months.copy_from_slice(&mo);
-    Ok(CronExpr {
-        minutes,
-        hours,
-        dom,
-        months,
-        dow,
-    })
+    Ok(CronExpr { minutes, hours, dom, months, dow })
 }
 
 /// Compute local time fields `(minute, hour, dom, month, dow)` via SQLite's localtime conversion.
 fn local_fields(store: &Store, epoch_secs: i64) -> Result<(usize, usize, usize, usize, usize)> {
     let s: String = store.read_with(move |db| {
-        Ok(db.query_row(
-            "SELECT strftime('%M %H %d %m %w', ?1, 'unixepoch', 'localtime')",
-            [epoch_secs],
-            |r| r.get(0),
-        )?)
+        Ok(db
+            .query_row("SELECT strftime('%M %H %d %m %w', ?1, 'unixepoch', 'localtime')", [epoch_secs], |r| r.get(0))?)
     })?;
     let mut parts = s.split_whitespace().filter_map(|p| p.parse::<usize>().ok());
     Ok((
@@ -492,23 +460,14 @@ impl TurnLifecycleHook for AutomationEngine {
         if !matches!(origin, "auto_makefun" | "automation") {
             return;
         }
-        let matched = if let Some(markers) = settings
-            .get("completion_markers")
-            .and_then(Value::as_array)
-        {
+        let matched = if let Some(markers) = settings.get("completion_markers").and_then(Value::as_array) {
             let marker_strs: Vec<&str> = markers.iter().filter_map(Value::as_str).collect();
-            outcome
-                .assistant_text
-                .lines()
-                .any(|line| marker_strs.iter().any(|m| m.trim() == line.trim()))
+            outcome.assistant_text.lines().any(|line| marker_strs.iter().any(|m| m.trim() == line.trim()))
         } else {
             auto_makefun::has_completion_marker(&outcome.assistant_text)
         };
         if matched {
-            self.archives
-                .lock()
-                .expect("automation archives")
-                .push((sid.to_owned(), outcome.run_id.to_string()));
+            self.archives.lock().expect("automation archives").push((sid.to_owned(), outcome.run_id.to_string()));
             self.wake.notify_one();
         }
     }
@@ -527,13 +486,11 @@ pub(super) fn configure_runner(runner: &mut SessionToolRunner, settings_raw: &st
     }
     if value["origin"] == "auto_makefun" {
         runner.child_slots = Some(Arc::new(Semaphore::new(2)));
-        let target: Option<TierBindingTarget> =
-            serde_json::from_value(value["makefun_child"].clone())?;
-        runner.child_override = target.map(|t| ChildRouteOverride {
-            target: t,
-            slots: Some(2),
-            label: Some("定时自动任务".to_owned()),
-        });
+        let target: Option<TierBindingTarget> = serde_json::from_value(value["makefun_child"].clone())?;
+        runner.child_override =
+            target.map(|t| ChildRouteOverride {
+                target: t, slots: Some(2), label: Some("定时自动任务".to_owned())
+            });
     }
     Ok(())
 }
@@ -545,16 +502,10 @@ pub(super) fn sync_legacy_makefun_in_tx(
     cfg: &auto_makefun::Settings,
     owner: Option<String>,
 ) -> std::result::Result<(), harness_store::StoreError> {
-    let raw_list: Option<String> = tx.query_row(
-        "SELECT (SELECT value_json FROM meta WHERE key = ?1)",
-        [META_AUTOMATIONS_KEY],
-        |r| r.get(0),
-    )?;
-    let mut automations: Vec<WorkflowAutomation> = raw_list
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()?
-        .unwrap_or_default();
+    let raw_list: Option<String> =
+        tx.query_row("SELECT (SELECT value_json FROM meta WHERE key = ?1)", [META_AUTOMATIONS_KEY], |r| r.get(0))?;
+    let mut automations: Vec<WorkflowAutomation> =
+        raw_list.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default();
     let migrated = WorkflowAutomation::from_makefun_settings(cfg, owner);
     if let Some(existing) = automations.iter_mut().find(|a| a.id == AUTO_MAKEFUN_ID) {
         existing.enabled = migrated.enabled;
@@ -580,11 +531,8 @@ pub(super) fn sync_legacy_makefun_in_tx(
 /// machine config into `workflow_automations:v1` without synthesizing phantom defaults on fresh installs.
 pub(crate) fn load_automations(store: &Store) -> Result<Vec<WorkflowAutomation>> {
     let (raw_list, legacy_cfg, legacy_owner) = store.read_with(|db| {
-        let list: Option<String> = db.query_row(
-            "SELECT (SELECT value_json FROM meta WHERE key = ?1)",
-            [META_AUTOMATIONS_KEY],
-            |r| r.get(0),
-        )?;
+        let list: Option<String> =
+            db.query_row("SELECT (SELECT value_json FROM meta WHERE key = ?1)", [META_AUTOMATIONS_KEY], |r| r.get(0))?;
         let legacy: Option<(Option<String>, Option<String>)> = db
             .query_row(
                 "SELECT json_extract(body_json,'$.auto_makefun'), json_extract(body_json,'$.makefun_owner')
@@ -597,11 +545,8 @@ pub(crate) fn load_automations(store: &Store) -> Result<Vec<WorkflowAutomation>>
     })?;
 
     let had_persisted_list = raw_list.is_some();
-    let mut automations: Vec<WorkflowAutomation> = raw_list
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()?
-        .unwrap_or_default();
+    let mut automations: Vec<WorkflowAutomation> =
+        raw_list.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default();
 
     let mut needs_persist = false;
     for item in &mut automations {
@@ -694,10 +639,7 @@ fn record_automation_error(store: &Store, automation_id: &str, reason: &str) {
     };
     let raw = json!(reason).to_string();
     let _ = store.write_with(move |tx, _| {
-        tx.execute(
-            "INSERT OR REPLACE INTO meta(key,value_json) VALUES(?1,?2)",
-            (&key, &raw),
-        )?;
+        tx.execute("INSERT OR REPLACE INTO meta(key,value_json) VALUES(?1,?2)", (&key, &raw))?;
         Ok(())
     });
 }
@@ -705,11 +647,7 @@ fn record_automation_error(store: &Store, automation_id: &str, reason: &str) {
 impl RuntimeService {
     fn automation_status(&self, automation: &WorkflowAutomation) -> Result<Value> {
         let now = auth::now_ms();
-        let next_run = if automation.enabled {
-            next_run_ms(&self.store, &automation.schedule, now)?
-        } else {
-            None
-        };
+        let next_run = if automation.enabled { next_run_ms(&self.store, &automation.schedule, now)? } else { None };
         let aid = automation.id.clone();
         let is_makefun = aid == AUTO_MAKEFUN_ID;
         let auto_clone = automation.clone();
@@ -784,24 +722,14 @@ impl RuntimeService {
         if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
             return Ok(replayed);
         }
-        let mut input = params
-            .get("automation")
-            .cloned()
-            .ok_or_else(Error::invalid)?;
+        let mut input = params.get("automation").cloned().ok_or_else(Error::invalid)?;
         if !input.is_object() {
             return Err(Error::invalid());
         }
-        if input
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("")
-            .is_empty()
-        {
+        if input.get("id").and_then(Value::as_str).map(str::trim).unwrap_or("").is_empty() {
             input["id"] = json!(format!("auto_{}", &auth::random_secret()?[..12]));
         }
-        let mut automation: WorkflowAutomation =
-            serde_json::from_value(input).map_err(|_| Error::invalid())?;
+        let mut automation: WorkflowAutomation = serde_json::from_value(input).map_err(|_| Error::invalid())?;
         automation.owner_device_id = Some(device.id.clone());
         automation.validate()?;
 
@@ -823,8 +751,7 @@ impl RuntimeService {
                 && incoming.trim() != auto_makefun::DEFAULT_PROMPT.trim()
                 && incoming.trim() != current_disk_text.trim()
             {
-                std::fs::write(&prompt_path, incoming)
-                    .map_err(|_| Error::rpc(-32603, "AUTOMATION_PROMPT_WRITE"))?;
+                std::fs::write(&prompt_path, incoming).map_err(|_| Error::rpc(-32603, "AUTOMATION_PROMPT_WRITE"))?;
             }
         }
 
@@ -994,14 +921,9 @@ impl RuntimeService {
             .map(str::to_owned);
 
         let list = load_automations(&self.store)?;
-        let automation = list
-            .into_iter()
-            .find(|a| a.id == id)
-            .ok_or_else(Error::not_found)?;
+        let automation = list.into_iter().find(|a| a.id == id).ok_or_else(Error::not_found)?;
 
-        let (session_id, input_id) = self
-            .launch_automation(device, &automation, prompt_override.as_deref())
-            .await?;
+        let (session_id, input_id) = self.launch_automation(device, &automation, prompt_override.as_deref()).await?;
 
         let acceptance = json!({
             "id": id,
@@ -1015,11 +937,10 @@ impl RuntimeService {
             if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
                 return Ok(prev);
             }
-            let gseq: u64 = tx.query_row(
-                "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)",
-                [],
-                |r| r.get(0),
-            )?;
+            let gseq: u64 =
+                tx.query_row("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)", [], |r| {
+                    r.get(0)
+                })?;
             insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
             Ok(acceptance)
         })?)
@@ -1047,9 +968,7 @@ impl RuntimeService {
         if !root.is_absolute() {
             return Err(Error::invalid());
         }
-        tokio::fs::create_dir_all(root)
-            .await
-            .map_err(|_| Error::rpc(-32603, "AUTOMATION_WORKSPACE"))?;
+        tokio::fs::create_dir_all(root).await.map_err(|_| Error::rpc(-32603, "AUTOMATION_WORKSPACE"))?;
         let workspace_str = root.to_str().ok_or_else(Error::invalid)?;
         let canonical = Self::validate_explicit_workspace_dir(workspace_str)?;
         if !Path::new(&Self::display_workspace_path(&canonical)).eq(root) {
@@ -1080,22 +999,12 @@ impl RuntimeService {
 
         let id = auth::random_secret()?;
         let stamp: String = self.store.read_with(|db| {
-            Ok(db.query_row(
-                "SELECT strftime('%Y%m%d-%H%M%f','now','localtime')",
-                [],
-                |r| r.get(0),
-            )?)
+            Ok(db.query_row("SELECT strftime('%Y%m%d-%H%M%f','now','localtime')", [], |r| r.get(0))?)
         })?;
         let run_workspace = root.join(format!("{stamp}-{}", &id[..8]));
-        tokio::fs::create_dir(&run_workspace)
-            .await
-            .map_err(|_| Error::rpc(-32603, "AUTOMATION_WORKSPACE"))?;
+        tokio::fs::create_dir(&run_workspace).await.map_err(|_| Error::rpc(-32603, "AUTOMATION_WORKSPACE"))?;
 
-        let cmd_prefix = if automation.template == "auto_makefun" {
-            "makefun"
-        } else {
-            "automation"
-        };
+        let cmd_prefix = if automation.template == "auto_makefun" { "makefun" } else { "automation" };
         let session = self.create_with_automation(
             device,
             json!({
@@ -1106,10 +1015,7 @@ impl RuntimeService {
             }),
             automation,
         )?;
-        let sid = session["session_id"]
-            .as_str()
-            .ok_or_else(Error::internal)?
-            .to_owned();
+        let sid = session["session_id"].as_str().ok_or_else(Error::internal)?.to_owned();
         let sent = self
             .turn_send(
                 device,
@@ -1125,10 +1031,7 @@ impl RuntimeService {
         let last_key = format!("automation:last_run:{}", automation.id);
         let now = auth::now_ms();
         let _ = self.store.write_with(move |tx, _| {
-            tx.execute(
-                "INSERT OR REPLACE INTO meta(key,value_json) VALUES(?1,?2)",
-                (&last_key, now.to_string()),
-            )?;
+            tx.execute("INSERT OR REPLACE INTO meta(key,value_json) VALUES(?1,?2)", (&last_key, now.to_string()))?;
             Ok(())
         });
         Ok((sid, input_id))
@@ -1138,11 +1041,7 @@ impl RuntimeService {
         if automation.id == AUTO_MAKEFUN_ID && automation.owner_device_id.is_none() {
             return self.makefun_device();
         }
-        let owner = automation
-            .owner_device_id
-            .as_deref()
-            .unwrap_or(auth::LOCAL_ADMIN_ID)
-            .to_owned();
+        let owner = automation.owner_device_id.as_deref().unwrap_or(auth::LOCAL_ADMIN_ID).to_owned();
         let (mut device, scopes) = self.store.read_with(move |db| {
             Ok(db.query_row(
                 "SELECT id,label,auth_revision,created_at_ms,expires_at_ms,revoked_at_ms,scopes_json
@@ -1175,9 +1074,7 @@ impl RuntimeService {
     /// Same bound as `is_due`: a slot more than an hour old is stale and stays skipped.
     fn last_due_cron(&self, cron: &CronExpr, slot_key: &str, now_ms: i64) -> Result<Option<i64>> {
         let last_claim: Option<i64> = self.store.read_with(|db| {
-            Ok(db
-                .query_row("SELECT CAST(value_json AS INTEGER) FROM meta WHERE key=?1", [slot_key], |r| r.get(0))
-                .ok())
+            Ok(db.query_row("SELECT CAST(value_json AS INTEGER) FROM meta WHERE key=?1", [slot_key], |r| r.get(0)).ok())
         })?;
         let mut slot = now_ms / MINUTE_MS * MINUTE_MS;
         // Without a recorded claim only the current minute counts.
@@ -1192,11 +1089,7 @@ impl RuntimeService {
         Ok(None)
     }
 
-    fn claim_generic_automation(
-        &self,
-        automation: &WorkflowAutomation,
-        now_ms: i64,
-    ) -> Result<bool> {
+    fn claim_generic_automation(&self, automation: &WorkflowAutomation, now_ms: i64) -> Result<bool> {
         if !automation.enabled || matches!(automation.schedule, ScheduleSpec::Manual) {
             return Ok(false);
         }
@@ -1222,21 +1115,13 @@ impl RuntimeService {
         let pending = self.pending_submissions.clone();
         Ok(self.store.write_with(move |tx, _| {
             let prev: Option<i64> = tx
-                .query_row(
-                    "SELECT CAST(value_json AS INTEGER) FROM meta WHERE key=?1",
-                    [&slot_key],
-                    |r| r.get(0),
-                )
+                .query_row("SELECT CAST(value_json AS INTEGER) FROM meta WHERE key=?1", [&slot_key], |r| r.get(0))
                 .ok();
             if prev.is_some_and(|p| p >= slot) {
                 return Ok(false);
             }
-            tx.execute(
-                "INSERT OR REPLACE INTO meta(key,value_json) VALUES(?1,?2)",
-                (&slot_key, slot.to_string()),
-            )?;
-            Ok(automation_running_count(tx, &pending, &auto_clone)?
-                < usize::from(auto_clone.concurrency_limit))
+            tx.execute("INSERT OR REPLACE INTO meta(key,value_json) VALUES(?1,?2)", (&slot_key, slot.to_string()))?;
+            Ok(automation_running_count(tx, &pending, &auto_clone)? < usize::from(auto_clone.concurrency_limit))
         })?)
     }
 
@@ -1247,8 +1132,7 @@ impl RuntimeService {
         };
         for automation in list {
             if !automation.enabled
-                || (automation.id == AUTO_MAKEFUN_ID
-                    && matches!(automation.schedule, ScheduleSpec::Hourly))
+                || (automation.id == AUTO_MAKEFUN_ID && matches!(automation.schedule, ScheduleSpec::Hourly))
             {
                 continue;
             }
@@ -1380,45 +1264,58 @@ mod tests {
         assert!(legacy_entry["effective_root"].as_str().is_some());
 
         // Deleting the migrated entry permanently removes it (no resurrection on next list).
-        let del_legacy = f
-            .service
-            .automation_delete(&f.admin, cmd("auto-del-legacy", json!({ "id": AUTO_MAKEFUN_ID })))
-            .unwrap();
+        let del_legacy =
+            f.service.automation_delete(&f.admin, cmd("auto-del-legacy", json!({ "id": AUTO_MAKEFUN_ID }))).unwrap();
         assert_eq!(del_legacy["deleted"], true);
         let after_del_legacy = f.service.automation_list().unwrap();
         assert!(
-            after_del_legacy["automations"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|a| a["id"] != AUTO_MAKEFUN_ID),
+            after_del_legacy["automations"].as_array().unwrap().iter().all(|a| a["id"] != AUTO_MAKEFUN_ID),
             "deleted migrated entry must not respawn"
         );
 
         // Save a new generic automation with cron schedule & custom completion markers.
-        let saved = f.service.automation_save(&f.admin, cmd("auto-save-1", json!({
-            "automation": {
-                "id": "nightly-audit",
-                "name": "Nightly Audit",
-                "template": "generic",
-                "enabled": false,
-                "schedule": { "kind": "cron", "expr": "0 2 * * *" },
-                "concurrency_limit": 2,
-                "workspace_root": ws.path().to_string_lossy(),
-                "prompt_template": "Run nightly audit and report [audit:done].",
-                "completion_markers": ["[audit:done]"],
-                "subagent_slots": 3,
-                "delivery_hook": "none"
-            }
-        }))).unwrap();
+        let saved = f
+            .service
+            .automation_save(
+                &f.admin,
+                cmd(
+                    "auto-save-1",
+                    json!({
+                        "automation": {
+                            "id": "nightly-audit",
+                            "name": "Nightly Audit",
+                            "template": "generic",
+                            "enabled": false,
+                            "schedule": { "kind": "cron", "expr": "0 2 * * *" },
+                            "concurrency_limit": 2,
+                            "workspace_root": ws.path().to_string_lossy(),
+                            "prompt_template": "Run nightly audit and report [audit:done].",
+                            "completion_markers": ["[audit:done]"],
+                            "subagent_slots": 3,
+                            "delivery_hook": "none"
+                        }
+                    }),
+                ),
+            )
+            .unwrap();
         assert_eq!(saved["automation"]["id"], "nightly-audit");
         assert_eq!(saved["automation"]["schedule"]["kind"], "cron");
 
         // Trigger automation.run manually and verify session + child_override created.
-        let run = f.service.automation_run(&f.admin, cmd("auto-run-1", json!({
-            "id": "nightly-audit",
-            "prompt_override": "Quick audit check [audit:done]"
-        }))).await.unwrap();
+        let run = f
+            .service
+            .automation_run(
+                &f.admin,
+                cmd(
+                    "auto-run-1",
+                    json!({
+                        "id": "nightly-audit",
+                        "prompt_override": "Quick audit check [audit:done]"
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
         let sid = run["session_id"].as_str().unwrap().to_owned();
         assert_eq!(run["status"], "started");
         f.finalized(&sid).await;
@@ -1428,9 +1325,18 @@ mod tests {
         assert_eq!(ov.slots, Some(3));
 
         // Delete generic automation cleanly.
-        let del = f.service.automation_delete(&f.admin, cmd("auto-del-1", json!({
-            "id": "nightly-audit"
-        }))).unwrap();
+        let del = f
+            .service
+            .automation_delete(
+                &f.admin,
+                cmd(
+                    "auto-del-1",
+                    json!({
+                        "id": "nightly-audit"
+                    }),
+                ),
+            )
+            .unwrap();
         assert_eq!(del["deleted"], true);
         let after = f.service.automation_list().unwrap();
         assert!(!after["automations"].as_array().unwrap().iter().any(|a| a["id"] == "nightly-audit"));
@@ -1451,13 +1357,16 @@ mod tests {
         });
         let automation: WorkflowAutomation = serde_json::from_value(body.clone()).unwrap();
         let checked_at = |minute: i64| {
-            f.service.store.write_with(move |tx, _| {
-                tx.execute(
-                    "INSERT OR REPLACE INTO meta(key,value_json) VALUES('automation:slot:late',?1)",
-                    [(minute * MINUTE_MS).to_string()],
-                )?;
-                Ok(())
-            }).unwrap();
+            f.service
+                .store
+                .write_with(move |tx, _| {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO meta(key,value_json) VALUES('automation:slot:late',?1)",
+                        [(minute * MINUTE_MS).to_string()],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
         };
         let claim = |at: i64| f.service.claim_generic_automation(&automation, at).unwrap();
 
@@ -1476,20 +1385,34 @@ mod tests {
         use super::super::w11_review_tests::{command as cmd, Fixture};
         let f = Fixture::new();
         let ws = tempfile::tempdir().unwrap();
-        f.service.automation_save(&f.admin, cmd("once-save", json!({ "automation": {
-            "id": "once", "name": "Once", "enabled": false, "prompt_template": "go",
-            "workspace_root": ws.path().to_string_lossy(),
-        }}))).unwrap();
+        f.service
+            .automation_save(
+                &f.admin,
+                cmd(
+                    "once-save",
+                    json!({ "automation": {
+                        "id": "once", "name": "Once", "enabled": false, "prompt_template": "go",
+                        "workspace_root": ws.path().to_string_lossy(),
+                    }}),
+                ),
+            )
+            .unwrap();
         let run = cmd("once-run", json!({ "id": "once" }));
-        let (first, second) = tokio::join!(
-            f.service.automation_run(&f.admin, run.clone()),
-            f.service.automation_run(&f.admin, run),
-        );
+        let (first, second) =
+            tokio::join!(f.service.automation_run(&f.admin, run.clone()), f.service.automation_run(&f.admin, run),);
         let first = first.unwrap();
         assert_eq!(first["session_id"], second.unwrap()["session_id"]);
-        let opened: i64 = f.service.store.read_with(|c| {
-            Ok(c.query_row("SELECT count(*) FROM session WHERE json_extract(settings_json,'$.automation_id')='once'", [], |r| r.get(0))?)
-        }).unwrap();
+        let opened: i64 = f
+            .service
+            .store
+            .read_with(|c| {
+                Ok(c.query_row(
+                    "SELECT count(*) FROM session WHERE json_extract(settings_json,'$.automation_id')='once'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
         assert_eq!(opened, 1);
         f.finalized(first["session_id"].as_str().unwrap()).await;
     }
@@ -1506,7 +1429,8 @@ mod tests {
             "enabled": false,
             "limit": 3,
             "root": ws.path().to_string_lossy()
-        })).unwrap();
+        }))
+        .unwrap();
         let a = WorkflowAutomation::from_makefun_settings(&cfg, None);
         let public = a.to_public_json(json!({"running": 0}));
         assert_eq!(public["prompt_template"], real_prompt);

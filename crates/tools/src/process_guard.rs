@@ -4,12 +4,7 @@
 //! this module only holds the parts they previously each re-implemented.
 
 use crate::windows_process::{bounded_wait_child, terminate_process_tree_toolhelp, JobObject};
-use std::{
-    io,
-    path::Path,
-    process::Child,
-    time::Instant,
-};
+use std::{io, path::Path, process::Child, time::Instant};
 
 /// Terminate the whole tree rooted at `root_pid`: through its Job Object / process group when
 /// there is one, otherwise by walking the tree while the caller still holds the root handle.
@@ -72,7 +67,10 @@ pub(crate) fn load_records<R: serde::de::DeserializeOwned>(path: &Path) -> io::R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{process::{Command, Stdio}, time::Duration};
+    use std::{
+        process::{Command, Stdio},
+        time::Duration,
+    };
 
     fn shell(script_win: &str, script_unix: &str) -> Command {
         let mut cmd;
@@ -104,10 +102,7 @@ mod tests {
     fn terminating_the_tree_also_ends_grandchildren() {
         let job = JobObject::new().unwrap();
         let mut child = crate::spawn_in_job(
-            &mut shell(
-                "start /b ping.exe -n 60 127.0.0.1 >nul & ping.exe -n 60 127.0.0.1 >nul",
-                "sleep 60 & sleep 60",
-            ),
+            &mut shell("start /b ping.exe -n 60 127.0.0.1 >nul & ping.exe -n 60 127.0.0.1 >nul", "sleep 60 & sleep 60"),
             &job,
         )
         .unwrap();

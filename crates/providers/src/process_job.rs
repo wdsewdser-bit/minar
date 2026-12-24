@@ -34,9 +34,7 @@ pub(crate) fn spawn_child(build: impl Fn() -> Command) -> std::io::Result<Child>
             let mut cmd = build();
             match harness_tools::spawn_in_job(&mut cmd, &job) {
                 Ok(child) => return Ok(child),
-                Err(e) => eprintln!(
-                    "warning: process job assignment failed, falling back to plain spawn: {e}"
-                ),
+                Err(e) => eprintln!("warning: process job assignment failed, falling back to plain spawn: {e}"),
             }
         }
         build().spawn()
@@ -51,9 +49,7 @@ pub(crate) fn spawn_child(build: impl Fn() -> Command) -> std::io::Result<Child>
 /// bridge terminates exactly its tree in-process. `taskkill.exe` stalled for
 /// 7–32 s under concurrent process load, holding up bridge_stop and hot switches.
 #[cfg(windows)]
-pub(crate) fn spawn_child_own_job(
-    build: impl Fn() -> Command,
-) -> std::io::Result<(Child, harness_tools::JobObject)> {
+pub(crate) fn spawn_child_own_job(build: impl Fn() -> Command) -> std::io::Result<(Child, harness_tools::JobObject)> {
     let job = harness_tools::JobObject::new()?;
     let child = harness_tools::spawn_in_job(&mut build(), &job)?;
     Ok((child, job))

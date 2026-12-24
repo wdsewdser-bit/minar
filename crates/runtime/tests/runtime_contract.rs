@@ -1,29 +1,25 @@
 //! harness-runtime 契约测试（W05）。
 //! Contract test suite for harness-runtime (W05).
 
-#[path="cases/tool_images.rs"]
+#[path = "cases/tool_images.rs"]
 mod tool_image_cases;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use harness_runtime::{
-    default_capability_downgrades_path, evaluate_idle_squash_policy, CacheInvalidationGuard,
-    CapabilityDowngradeStore, Clock, DowngradeRecord, FakeBackend, FakeStepScript, FakeToolRunner,
-    FileCapabilityDowngradeStore, IdleSquashContext, ManualClock, ModelChannelKey, RoutingMode,
-    RuntimeError, SessionActorConfig, SessionActorHandle, SessionActorState, SlumpGuard,
-    SlumpSignal, SquashDecision, SquashSkipReason, TierRouter, TierRouterConfig, ToolExecResult,
-    TurnRequest, CACHE_INVALIDATION_WARNING_CODE, CAPABILITY_DOWNGRADE_FILE_CORRUPTED_WARNING_CODE,
+    default_capability_downgrades_path, evaluate_idle_squash_policy, CacheInvalidationGuard, CapabilityDowngradeStore,
+    Clock, DowngradeRecord, FakeBackend, FakeStepScript, FakeToolRunner, FileCapabilityDowngradeStore,
+    IdleSquashContext, ManualClock, ModelChannelKey, RoutingMode, RuntimeError, SessionActorConfig, SessionActorHandle,
+    SessionActorState, SlumpGuard, SlumpSignal, SquashDecision, SquashSkipReason, TierRouter, TierRouterConfig,
+    ToolExecResult, TurnRequest, CACHE_INVALIDATION_WARNING_CODE, CAPABILITY_DOWNGRADE_FILE_CORRUPTED_WARNING_CODE,
     CAPABILITY_DOWNGRADE_PERSIST_FAILED_WARNING_CODE, CAPABILITY_NAME_LOSSLESS_THINKING_SWITCH,
     RUN_FINISHED_REASON_EMPTY_RESPONSE, RUN_FINISHED_REASON_SUCCEEDED, SLUMP_HEADER,
 };
-use harness_types::events::{
-    EphemeralNotification, PersistentEvent, PreflightCompileStatus, RunStatus,
-};
+use harness_types::events::{EphemeralNotification, PersistentEvent, PreflightCompileStatus, RunStatus};
 use harness_types::{
-    CallId, HarnessFeatures, ModelPoolItem, ModelSelector, OverrideDuration, ProviderError,
-    ProviderId, RejectionCode, RequestCapabilities, SessionId, ThinkingLevel, Tier,
-    TierBindingInfo, TierBindingTarget,
+    CallId, HarnessFeatures, ModelPoolItem, ModelSelector, OverrideDuration, ProviderError, ProviderId, RejectionCode,
+    RequestCapabilities, SessionId, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget,
 };
 use serde_json::json;
 use tokio::sync::Notify;
@@ -119,11 +115,8 @@ fn spawn_actor<T: harness_runtime::ToolRunner>(
     backend: Arc<FakeBackend>,
     tools: Arc<T>,
 ) -> SessionActorHandle {
-    let mut cfg = SessionActorConfig::new(
-        SessionId("sess-test".to_string()),
-        features,
-        test_router_config(baseline_tier),
-    );
+    let mut cfg =
+        SessionActorConfig::new(SessionId("sess-test".to_string()), features, test_router_config(baseline_tier));
     cfg.auto_retry_safety_block = true;
     SessionActorHandle::spawn(cfg, backend, tools).expect("spawn session actor")
 }
@@ -131,17 +124,23 @@ fn spawn_actor<T: harness_runtime::ToolRunner>(
 struct ConsultBackend(FakeBackend);
 
 impl harness_runtime::RuntimeBackend for ConsultBackend {
-    fn capabilities(&self) -> RequestCapabilities { self.0.capabilities() }
+    fn capabilities(&self) -> RequestCapabilities {
+        self.0.capabilities()
+    }
 
-    fn run_shadow_consult(&self, request: harness_types::PreparedRequest, cancel: tokio_util::sync::CancellationToken)
-        -> harness_runtime::actor::BoxFuture<Result<harness_runtime::actor::ModelStream, ProviderError>>
-    {
+    fn run_shadow_consult(
+        &self,
+        request: harness_types::PreparedRequest,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> harness_runtime::actor::BoxFuture<Result<harness_runtime::actor::ModelStream, ProviderError>> {
         self.0.run_step(request, cancel)
     }
 
-    fn run_step(&self, request: harness_types::PreparedRequest, cancel: tokio_util::sync::CancellationToken)
-        -> harness_runtime::actor::BoxFuture<Result<harness_runtime::actor::ModelStream, ProviderError>>
-    {
+    fn run_step(
+        &self,
+        request: harness_types::PreparedRequest,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> harness_runtime::actor::BoxFuture<Result<harness_runtime::actor::ModelStream, ProviderError>> {
         self.0.run_step(request, cancel)
     }
 }
@@ -151,11 +150,20 @@ fn consult_selector() -> ModelSelector {
 }
 
 async fn consult_fixture(backend: Arc<ConsultBackend>, store: Option<Arc<harness_store::Store>>) -> SessionActorHandle {
-    let mut cfg = SessionActorConfig::new(SessionId("consult-test".into()), HarnessFeatures::default(), test_router_config(Tier::Med))
-        .with_context_config(harness_runtime::ContextAssemblyConfig::new("main system prefix")
-            .with_model_window(200_000).with_auto_handoff_on_force(false))
-        .with_estimated_window_tokens(12_000);
-    if let Some(store) = store { cfg = cfg.with_store(store); }
+    let mut cfg = SessionActorConfig::new(
+        SessionId("consult-test".into()),
+        HarnessFeatures::default(),
+        test_router_config(Tier::Med),
+    )
+    .with_context_config(
+        harness_runtime::ContextAssemblyConfig::new("main system prefix")
+            .with_model_window(200_000)
+            .with_auto_handoff_on_force(false),
+    )
+    .with_estimated_window_tokens(12_000);
+    if let Some(store) = store {
+        cfg = cfg.with_store(store);
+    }
     let handle = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
     for i in 0..7 {
         backend.0.push_script(FakeStepScript::text_with_cache_read("warm reply", 10_000));
@@ -171,16 +179,28 @@ async fn shadow_consult_appends_advice_and_keeps_the_main_route() {
     use harness_types::{Block, EventId, WorkspaceId};
     let temp = tempfile::tempdir().unwrap();
     let store = Arc::new(Store::open(StoreConfig::new(temp.path().join("store"))).unwrap());
-    store.write_with(|tx, _| {
-        tx.execute("INSERT INTO workspace(id,path_display,path_key,created_at_ms) VALUES ('ws','ws','ws',0)", [])?;
-        Ok(())
-    }).unwrap();
-    store.create_session(CreateSessionRequest {
-        session_id: SessionId("consult-test".into()), workspace_id: WorkspaceId("ws".into()),
-        title: "Consult test".into(), baseline_tier: Tier::Med, backend_id: "agy".into(), model_id: "4h".into(),
-        features_json: json!({}), policy_json: json!({}), settings_json: json!({}), created_at_ms: 1,
-        event_id: EventId("evt-consult-test".into()), command: None,
-    }).unwrap();
+    store
+        .write_with(|tx, _| {
+            tx.execute("INSERT INTO workspace(id,path_display,path_key,created_at_ms) VALUES ('ws','ws','ws',0)", [])?;
+            Ok(())
+        })
+        .unwrap();
+    store
+        .create_session(CreateSessionRequest {
+            session_id: SessionId("consult-test".into()),
+            workspace_id: WorkspaceId("ws".into()),
+            title: "Consult test".into(),
+            baseline_tier: Tier::Med,
+            backend_id: "agy".into(),
+            model_id: "4h".into(),
+            features_json: json!({}),
+            policy_json: json!({}),
+            settings_json: json!({}),
+            created_at_ms: 1,
+            event_id: EventId("evt-consult-test".into()),
+            command: None,
+        })
+        .unwrap();
     let backend = Arc::new(ConsultBackend(FakeBackend::default()));
     let actor = consult_fixture(backend.clone(), Some(store.clone())).await;
     backend.0.push_scripts([
@@ -208,24 +228,33 @@ async fn shadow_consult_appends_advice_and_keeps_the_main_route() {
         assert_eq!((request.provider_id.as_str(), request.model_id.as_str()), ("agy", "4h"));
         assert_eq!(request.thinking, ThinkingLevel::Medium);
     }
-    assert!(main.messages.iter().any(|message| message.blocks.iter().any(|block| matches!(block, Block::Text { text } if text.contains("marker-0-end")))));
+    assert!(main.messages.iter().any(|message| message
+        .blocks
+        .iter()
+        .any(|block| matches!(block, Block::Text { text } if text.contains("marker-0-end")))));
     assert!(matches!(&main.messages.last().unwrap().blocks[0], Block::HarnessNote { source, text }
         if source == "shadow_consult" && text.contains("claude / opus") && text.contains("distinct advice")));
     assert_eq!(&next.messages[..main.messages.len()], main.messages.as_slice());
     assert!(!advice.system_layers.iter().any(|layer| layer.contains("main system prefix")));
     assert!(out.cache_downgrades.is_empty());
-    store.read_with(|db| {
-        let consult = db.query_row(
-            "SELECT purpose, json_extract(native_json,'$.consult_model'), cache_read FROM usage
+    store
+        .read_with(|db| {
+            let consult = db.query_row(
+                "SELECT purpose, json_extract(native_json,'$.consult_model'), cache_read FROM usage
              WHERE request_key=?1 AND json_extract(native_json,'$.shadow_consult')=1",
-            [advice.step_id.as_str()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, u64>(2)?)),
-        )?;
-        assert_eq!(consult, ("prefetch".to_owned(), "opus".to_owned(), 10));
-        let main = db.query_row("SELECT count(*), sum(cache_read) FROM usage WHERE run_id=?1 AND purpose='main'",
-            [out.run_id.as_str()], |r| Ok((r.get::<_, u64>(0)?, r.get::<_, u64>(1)?)))?;
-        assert_eq!(main, (2, 10_000));
-        Ok(())
-    }).unwrap();
+                [advice.step_id.as_str()],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, u64>(2)?)),
+            )?;
+            assert_eq!(consult, ("prefetch".to_owned(), "opus".to_owned(), 10));
+            let main = db.query_row(
+                "SELECT count(*), sum(cache_read) FROM usage WHERE run_id=?1 AND purpose='main'",
+                [out.run_id.as_str()],
+                |r| Ok((r.get::<_, u64>(0)?, r.get::<_, u64>(1)?)),
+            )?;
+            assert_eq!(main, (2, 10_000));
+            Ok(())
+        })
+        .unwrap();
     actor.shutdown().await.unwrap();
 }
 
@@ -267,10 +296,14 @@ async fn accepted_input_id_is_preserved_and_legacy_requests_still_work() {
     ] {
         let outcome = actor.submit_turn(request).await.unwrap();
         assert_eq!(outcome.status, RunStatus::Succeeded);
-        let input_ids = outcome.events.iter().find_map(|event| match event {
-            PersistentEvent::RunStarted { input_ids, .. } => Some(input_ids.clone()),
-            _ => None,
-        }).unwrap();
+        let input_ids = outcome
+            .events
+            .iter()
+            .find_map(|event| match event {
+                PersistentEvent::RunStarted { input_ids, .. } => Some(input_ids.clone()),
+                _ => None,
+            })
+            .unwrap();
         assert_eq!(input_ids.len(), 1);
         ids.push(input_ids[0].as_str().to_owned());
     }
@@ -291,7 +324,11 @@ fn tool_loop_call(id: usize, input: usize) -> (CallId, String, serde_json::Value
 }
 
 fn loop_actor(backend: Arc<ConsultBackend>, tools: Arc<FakeToolRunner>) -> SessionActorHandle {
-    let mut cfg = SessionActorConfig::new(SessionId("loop-test".into()), HarnessFeatures::vanilla_classic(), test_router_config(Tier::Med));
+    let mut cfg = SessionActorConfig::new(
+        SessionId("loop-test".into()),
+        HarnessFeatures::vanilla_classic(),
+        test_router_config(Tier::Med),
+    );
     cfg.auto_retry_safety_block = true;
     SessionActorHandle::spawn(cfg, backend, tools).expect("spawn session actor")
 }
@@ -340,8 +377,10 @@ async fn tool_loop_progressing_verdict_injects_the_hint_and_continues() {
     assert_eq!(requests.len(), 10);
     assert!(requests[8].step_id.0.starts_with("shadow-consult:"));
     assert_eq!(requests[8].tools_schema["tools"], json!([]));
-    assert!(matches!(&requests[9].messages.last().unwrap().blocks[0], harness_types::Block::HarnessNote { source, text }
-        if source == "tool_loop_diagnosis" && text.contains("use the absolute path instead")));
+    assert!(
+        matches!(&requests[9].messages.last().unwrap().blocks[0], harness_types::Block::HarnessNote { source, text }
+        if source == "tool_loop_diagnosis" && text.contains("use the absolute path instead"))
+    );
     // The nudge rides along with the third identical failure.
     assert!(serde_json::to_string(&requests[3].messages).unwrap().contains("keeps failing with the same result"));
     assert!(!serde_json::to_string(&requests[2].messages).unwrap().contains("keeps failing with the same result"));
@@ -409,7 +448,10 @@ async fn reported_blocker_stops_the_batch_and_allows_a_follow_up() {
     let outcome = actor.submit_turn(TurnRequest::new("build")).await.unwrap();
     assert_eq!(outcome.status, RunStatus::Failed);
     let expected = format!("needs_human: {summary}");
-    assert!(outcome.events.iter().any(|e| matches!(e, PersistentEvent::RunFinished { reason, .. } if reason == &expected)));
+    assert!(outcome
+        .events
+        .iter()
+        .any(|e| matches!(e, PersistentEvent::RunFinished { reason, .. } if reason == &expected)));
     assert_eq!(outcome.tool_outputs.len(), 1);
     assert_eq!(outcome.tool_outputs[0].output, "ok");
     assert!(!outcome.tool_outputs[0].is_error);
@@ -449,8 +491,13 @@ async fn tool_loop_success_resets_the_streak() {
     let tools = Arc::new(FakeToolRunner::new());
     backend.push_scripts((1..=15).map(|n| FakeStepScript::tool_calls(vec![tool_loop_call(n, 0)])));
     backend.push_scripts([FakeStepScript::text("done")]);
-    tools.push_results((1..=15).map(|n| if n == 8 { ToolExecResult::ok_readonly("same output text") }
-        else { tool_loop_failure("same output text") }));
+    tools.push_results((1..=15).map(|n| {
+        if n == 8 {
+            ToolExecResult::ok_readonly("same output text")
+        } else {
+            tool_loop_failure("same output text")
+        }
+    }));
     let actor = spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend, tools.clone());
     let outcome = actor.submit_turn(TurnRequest::new("try the tool again")).await.unwrap();
     assert_eq!(outcome.status, RunStatus::Succeeded);
@@ -494,17 +541,9 @@ async fn turn_override_fable_medium_reverts_on_success() {
         FakeStepScript::text("next turn on baseline"),
     ]);
 
-    let actor = spawn_actor(
-        Tier::Med,
-        HarnessFeatures::ultra_saver(),
-        Arc::clone(&backend),
-        tools,
-    );
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::ultra_saver(), Arc::clone(&backend), tools);
 
-    let outcome = actor
-        .submit_turn(TurnRequest::new("solve hard bug"))
-        .await
-        .expect("turn 1");
+    let outcome = actor.submit_turn(TurnRequest::new("solve hard bug")).await.expect("turn 1");
 
     assert_eq!(outcome.status, RunStatus::Succeeded);
     assert_eq!(outcome.assistant_text, "done with fable");
@@ -517,10 +556,7 @@ async fn turn_override_fable_medium_reverts_on_success() {
     assert_eq!(outcome.post_turn_target.thinking, ThinkingLevel::Medium);
 
     // 验证第 2 步真实发送给了 fable + medium，而下一回合恢复 agy/4h。
-    let outcome2 = actor
-        .submit_turn(TurnRequest::new("follow up"))
-        .await
-        .expect("turn 2");
+    let outcome2 = actor.submit_turn(TurnRequest::new("follow up")).await.expect("turn 2");
     assert_eq!(outcome2.status, RunStatus::Succeeded);
     assert!(!outcome2.reverted_to_baseline);
 
@@ -544,19 +580,11 @@ async fn turn_override_fable_medium_reverts_on_error() {
     let tools = Arc::new(FakeToolRunner::new());
 
     backend.push_scripts([
-        FakeStepScript::error(ProviderError::Transport {
-            message: "upstream timeout".to_string(),
-            retryable: true,
-        }),
+        FakeStepScript::error(ProviderError::Transport { message: "upstream timeout".to_string(), retryable: true }),
         FakeStepScript::text("recovered on baseline"),
     ]);
 
-    let actor = spawn_actor(
-        Tier::Med,
-        HarnessFeatures::ultra_saver(),
-        Arc::clone(&backend),
-        tools,
-    );
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::ultra_saver(), Arc::clone(&backend), tools);
 
     let selector = ModelSelector {
         tier: None,
@@ -585,10 +613,7 @@ async fn turn_override_fable_medium_reverts_on_error() {
     assert_eq!(snap.active_override_duration, None);
 
     // 下一回合应已自动恢复基准档位 / Next turn runs on baseline.
-    let outcome2 = actor
-        .submit_turn(TurnRequest::new("next"))
-        .await
-        .expect("turn 2");
+    let outcome2 = actor.submit_turn(TurnRequest::new("next")).await.expect("turn 2");
     assert_eq!(outcome2.effective_target.model_id, "4h");
     actor.shutdown().await.expect("shutdown");
 }
@@ -601,17 +626,11 @@ async fn turn_override_fable_medium_reverts_on_cancel() {
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     backend.push_scripts([
-        FakeStepScript::text("should not emit")
-            .with_barriers(Arc::clone(&started), Arc::clone(&release)),
+        FakeStepScript::text("should not emit").with_barriers(Arc::clone(&started), Arc::clone(&release)),
         FakeStepScript::text("after cancel on baseline"),
     ]);
 
-    let actor = spawn_actor(
-        Tier::Med,
-        HarnessFeatures::ultra_saver(),
-        Arc::clone(&backend),
-        tools,
-    );
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::ultra_saver(), Arc::clone(&backend), tools);
 
     let selector = ModelSelector {
         tier: None,
@@ -621,11 +640,10 @@ async fn turn_override_fable_medium_reverts_on_cancel() {
     };
 
     let actor_clone = actor.clone();
-    let turn_handle = tokio::spawn(async move {
-        actor_clone
-            .submit_turn(TurnRequest::new("long running").with_override(selector))
-            .await
-    });
+    let turn_handle =
+        tokio::spawn(
+            async move { actor_clone.submit_turn(TurnRequest::new("long running").with_override(selector)).await },
+        );
 
     started.notified().await;
     let mid_snap = actor.snapshot().await.expect("mid snapshot");
@@ -648,10 +666,7 @@ async fn turn_override_fable_medium_reverts_on_cancel() {
     assert_eq!(after_snap.state, SessionActorState::Idle);
     assert_eq!(after_snap.active.model_id, "4h");
 
-    let outcome2 = actor
-        .submit_turn(TurnRequest::new("after cancel"))
-        .await
-        .expect("turn 2");
+    let outcome2 = actor.submit_turn(TurnRequest::new("after cancel")).await.expect("turn 2");
     assert_eq!(outcome2.effective_target.model_id, "4h");
     actor.shutdown().await.expect("shutdown");
 }
@@ -671,12 +686,7 @@ async fn pinned_override_persists_and_once_override_reverts_after_step() {
         FakeStepScript::text("pinned stays"),
     ]);
 
-    let actor = spawn_actor(
-        Tier::Med,
-        HarnessFeatures::ultra_saver(),
-        Arc::clone(&backend),
-        tools,
-    );
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::ultra_saver(), Arc::clone(&backend), tools);
 
     // Once 越级只在第 1 步生效，第 2 步立即弹回基准 / Once lasts 1 step only.
     let once_sel = ModelSelector {
@@ -685,10 +695,7 @@ async fn pinned_override_persists_and_once_override_reverts_after_step() {
         thinking: Some(ThinkingLevel::High),
         duration: OverrideDuration::Once,
     };
-    let out1 = actor
-        .submit_turn(TurnRequest::new("once test").with_override(once_sel))
-        .await
-        .expect("once turn");
+    let out1 = actor.submit_turn(TurnRequest::new("once test").with_override(once_sel)).await.expect("once turn");
     assert_eq!(out1.status, RunStatus::Succeeded);
     assert_eq!(out1.post_turn_target.model_id, "4h");
 
@@ -699,10 +706,7 @@ async fn pinned_override_persists_and_once_override_reverts_after_step() {
         thinking: Some(ThinkingLevel::Medium),
         duration: OverrideDuration::Pinned,
     };
-    let out2 = actor
-        .submit_turn(TurnRequest::new("pin test").with_override(pinned_sel))
-        .await
-        .expect("pinned turn");
+    let out2 = actor.submit_turn(TurnRequest::new("pin test").with_override(pinned_sel)).await.expect("pinned turn");
     assert!(!out2.reverted_to_baseline);
     assert_eq!(out2.post_turn_target.model_id, "fable");
     assert_eq!(out2.baseline_target.model_id, "fable");
@@ -742,17 +746,9 @@ async fn duplicate_turn_overrides_overwrite_and_still_revert_to_original_baselin
         FakeStepScript::text("completed after double override"),
     ]);
 
-    let actor = spawn_actor(
-        Tier::Med,
-        HarnessFeatures::ultra_saver(),
-        Arc::clone(&backend),
-        tools,
-    );
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::ultra_saver(), Arc::clone(&backend), tools);
 
-    let outcome = actor
-        .submit_turn(TurnRequest::new("double override"))
-        .await
-        .expect("turn");
+    let outcome = actor.submit_turn(TurnRequest::new("double override")).await.expect("turn");
 
     assert_eq!(outcome.effective_target.model_id, "fable");
     assert_eq!(outcome.effective_target.thinking, ThinkingLevel::Medium);
@@ -782,10 +778,7 @@ async fn unavailable_model_override_returns_deterministic_rejection() {
         duration: OverrideDuration::Turn,
     };
 
-    let err = actor
-        .set_effort(bad_sel)
-        .await
-        .expect_err("must reject unknown model");
+    let err = actor.set_effort(bad_sel).await.expect_err("must reject unknown model");
     match err {
         RuntimeError::Rejected(rej) => {
             assert_eq!(rej.code, RejectionCode::UnavailableModelOverride);
@@ -812,31 +805,15 @@ async fn readonly_turn_skips_squash_and_preserves_hot_cache() {
 
     backend.push_scripts([
         FakeStepScript::tool_calls(vec![
-            (
-                CallId("r1".to_string()),
-                "h.read".to_string(),
-                json!({"path": "src/main.rs"}),
-            ),
-            (
-                CallId("r2".to_string()),
-                "h.grep".to_string(),
-                json!({"pattern": "TierRouter"}),
-            ),
+            (CallId("r1".to_string()), "h.read".to_string(), json!({"path": "src/main.rs"})),
+            (CallId("r2".to_string()), "h.grep".to_string(), json!({"pattern": "TierRouter"})),
         ]),
         FakeStepScript::text("read summary"),
     ]);
 
-    let actor = spawn_actor(
-        Tier::Med,
-        HarnessFeatures::ultra_saver(),
-        Arc::clone(&backend),
-        Arc::clone(&tools),
-    );
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::ultra_saver(), Arc::clone(&backend), Arc::clone(&tools));
 
-    let outcome = actor
-        .submit_turn(TurnRequest::new("inspect codebase"))
-        .await
-        .expect("readonly turn");
+    let outcome = actor.submit_turn(TurnRequest::new("inspect codebase")).await.expect("readonly turn");
 
     assert_eq!(outcome.status, RunStatus::Succeeded);
     assert_eq!(outcome.applied_file_changes, 0);
@@ -844,16 +821,9 @@ async fn readonly_turn_skips_squash_and_preserves_hot_cache() {
     assert!(outcome.hot_cache_preserved);
     assert!(matches!(
         outcome.squash_decision,
-        SquashDecision::Skip {
-            reason: SquashSkipReason::ReadonlyTxNoAutoSquash,
-            keep_hot_cache: true,
-            ..
-        }
+        SquashDecision::Skip { reason: SquashSkipReason::ReadonlyTxNoAutoSquash, keep_hot_cache: true, .. }
     ));
-    assert!(outcome
-        .rejections
-        .iter()
-        .any(|r| r.code == RejectionCode::ReadonlyTxNoAutoSquash));
+    assert!(outcome.rejections.iter().any(|r| r.code == RejectionCode::ReadonlyTxNoAutoSquash));
 
     // 对比：存在 applied 写入且 preflight 通过时允许 Squash；preflight 失败时禁止 Squash 且保留热缓存。
     let pass_decision = evaluate_idle_squash_policy(&IdleSquashContext {
@@ -877,13 +847,7 @@ async fn readonly_turn_skips_squash_and_preserves_hot_cache() {
     });
     assert!(!fail_decision.should_squash());
     assert!(fail_decision.keep_hot_cache());
-    assert!(matches!(
-        fail_decision,
-        SquashDecision::Skip {
-            reason: SquashSkipReason::PreflightFailedNoSquash,
-            ..
-        }
-    ));
+    assert!(matches!(fail_decision, SquashDecision::Skip { reason: SquashSkipReason::PreflightFailedNoSquash, .. }));
 
     // agy-bridge 不支持 Rewind-Squash，应跳过并保持热缓存。
     let agy_decision = evaluate_idle_squash_policy(&IdleSquashContext {
@@ -917,7 +881,8 @@ async fn slump_guard_escalates_on_two_consecutive_failures_and_injects_header() 
             preflight_status: None,
             slump_signal: Some(SlumpSignal::StaleRevision),
             slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(), hot_files: Vec::new(),
+            harness_notes: Vec::new(),
+            hot_files: Vec::new(),
         },
         ToolExecResult {
             images: Vec::new(),
@@ -929,16 +894,13 @@ async fn slump_guard_escalates_on_two_consecutive_failures_and_injects_header() 
             preflight_status: None,
             slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 1 }),
             slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(), hot_files: Vec::new(),
+            harness_notes: Vec::new(),
+            hot_files: Vec::new(),
         },
     ]);
 
     backend.push_scripts([
-        FakeStepScript::tool_calls(vec![(
-            CallId("e1".to_string()),
-            "h.edit".to_string(),
-            json!({}),
-        )]),
+        FakeStepScript::tool_calls(vec![(CallId("e1".to_string()), "h.edit".to_string(), json!({}))]),
         FakeStepScript::tool_calls(vec![(
             CallId("b1".to_string()),
             "h.bash".to_string(),
@@ -949,22 +911,19 @@ async fn slump_guard_escalates_on_two_consecutive_failures_and_injects_header() 
 
     let actor = spawn_actor(
         Tier::Low,
-        HarnessFeatures { anti_slump_mode: harness_types::features::AntiSlumpMode::Borrow, ..HarnessFeatures::ultra_saver() },
+        HarnessFeatures {
+            anti_slump_mode: harness_types::features::AntiSlumpMode::Borrow,
+            ..HarnessFeatures::ultra_saver()
+        },
         Arc::clone(&backend),
         tools,
     );
 
-    let outcome = actor
-        .submit_turn(TurnRequest::new("fix compile"))
-        .await
-        .expect("turn");
+    let outcome = actor.submit_turn(TurnRequest::new("fix compile")).await.expect("turn");
 
     assert_eq!(outcome.status, RunStatus::Succeeded);
     assert_eq!(outcome.slump_escalations.len(), 1);
-    assert_eq!(
-        outcome.slump_escalations[0].rejection.code,
-        RejectionCode::SlumpGuardEscalated
-    );
+    assert_eq!(outcome.slump_escalations[0].rejection.code, RejectionCode::SlumpGuardEscalated);
     assert_eq!(outcome.slump_escalations[0].from_tier, Tier::Low);
     assert_eq!(outcome.slump_escalations[0].to_tier, Tier::Med);
     assert_eq!(outcome.slump_escalations[0].header, SLUMP_HEADER);
@@ -992,11 +951,15 @@ async fn slump_guard_escalates_on_two_consecutive_failures_and_injects_header() 
     )));
 
     backend.push_scripts([FakeStepScript::text("next complete med turn")]);
-    let next=actor.submit_turn(TurnRequest::new("review failure")).await.unwrap();
-    assert_eq!(next.effective_target.tier,Tier::Med);
+    let next = actor.submit_turn(TurnRequest::new("review failure")).await.unwrap();
+    assert_eq!(next.effective_target.tier, Tier::Med);
     assert!(next.reverted_to_baseline);
-    let reqs=backend.recorded_requests();assert_eq!(reqs[3].tier,Tier::Med);
-    assert!(matches!(next.events.iter().find(|e|matches!(e,PersistentEvent::RunStarted{..})).unwrap(),PersistentEvent::RunStarted{tier:Tier::Med,..}));
+    let reqs = backend.recorded_requests();
+    assert_eq!(reqs[3].tier, Tier::Med);
+    assert!(matches!(
+        next.events.iter().find(|e| matches!(e, PersistentEvent::RunStarted { .. })).unwrap(),
+        PersistentEvent::RunStarted { tier: Tier::Med, .. }
+    ));
     actor.shutdown().await.expect("shutdown");
 }
 
@@ -1015,11 +978,7 @@ fn slump_guard_single_failure_and_intermediate_success_do_not_escalate() {
     assert_eq!(guard.consecutive_failures(), 0);
 
     // 再来 1 次报错仍不提档 / Another single failure does not escalate.
-    let second = guard.observe_failure(
-        &features,
-        Tier::Low,
-        SlumpSignal::BashNonZeroExit { exit_code: 2 },
-    );
+    let second = guard.observe_failure(&features, Tier::Low, SlumpSignal::BashNonZeroExit { exit_code: 2 });
     assert!(second.is_none());
     assert_eq!(guard.consecutive_failures(), 1);
 }
@@ -1031,9 +990,7 @@ fn slump_guard_disabled_by_feature_flag_does_not_escalate() {
     let mut guard = SlumpGuard::new();
 
     for _ in 0..4 {
-        assert!(guard
-            .observe_failure(&features, Tier::Low, SlumpSignal::StaleRevision)
-            .is_none());
+        assert!(guard.observe_failure(&features, Tier::Low, SlumpSignal::StaleRevision).is_none());
     }
     assert_eq!(guard.consecutive_failures(), 0);
 }
@@ -1045,13 +1002,7 @@ fn slump_guard_non_low_tier_does_not_escalate() {
 
     for tier in [Tier::Med, Tier::High, Tier::XHigh] {
         for _ in 0..3 {
-            assert!(guard
-                .observe_failure(
-                    &features,
-                    tier,
-                    SlumpSignal::BashNonZeroExit { exit_code: 1 }
-                )
-                .is_none());
+            assert!(guard.observe_failure(&features, tier, SlumpSignal::BashNonZeroExit { exit_code: 1 }).is_none());
         }
     }
     assert_eq!(guard.consecutive_failures(), 0);
@@ -1063,12 +1014,7 @@ async fn empty_model_turn_and_empty_user_input_behave_cleanly() {
     let tools = Arc::new(FakeToolRunner::new());
     backend.push_script(FakeStepScript::empty());
 
-    let actor = spawn_actor(
-        Tier::Med,
-        HarnessFeatures::ultra_saver(),
-        Arc::clone(&backend),
-        tools,
-    );
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::ultra_saver(), Arc::clone(&backend), tools);
 
     // 空输入边界拒绝，不影响状态机继续服务 / Empty user input rejected cleanly.
     let err = actor
@@ -1079,10 +1025,7 @@ async fn empty_model_turn_and_empty_user_input_behave_cleanly() {
         .await
         .expect_err("empty input rejected");
     assert_eq!(err, RuntimeError::EmptyTurnInput);
-    assert_eq!(
-        actor.snapshot().await.expect("snap").state,
-        SessionActorState::Idle
-    );
+    assert_eq!(actor.snapshot().await.expect("snap").state, SessionActorState::Idle);
 
     // 模型空回合（无文本、无工具调用），仍执行归还档位与只读保缓存。
     let sel = ModelSelector {
@@ -1091,10 +1034,8 @@ async fn empty_model_turn_and_empty_user_input_behave_cleanly() {
         thinking: Some(ThinkingLevel::Medium),
         duration: OverrideDuration::Turn,
     };
-    let empty_turn = actor
-        .submit_turn(TurnRequest::new("say nothing").with_override(sel))
-        .await
-        .expect("empty model turn");
+    let empty_turn =
+        actor.submit_turn(TurnRequest::new("say nothing").with_override(sel)).await.expect("empty model turn");
     assert_eq!(empty_turn.status, RunStatus::Succeeded);
     assert_eq!(empty_turn.assistant_text, "");
     assert_eq!(empty_turn.steps_executed, 1);
@@ -1114,17 +1055,11 @@ async fn concurrent_turns_are_strictly_serialized() {
     let turn1_started = Arc::new(Notify::new());
     let turn1_release = Arc::new(Notify::new());
     backend.push_scripts([
-        FakeStepScript::text("first done")
-            .with_barriers(Arc::clone(&turn1_started), Arc::clone(&turn1_release)),
+        FakeStepScript::text("first done").with_barriers(Arc::clone(&turn1_started), Arc::clone(&turn1_release)),
         FakeStepScript::text("second done"),
     ]);
 
-    let actor = spawn_actor(
-        Tier::Med,
-        HarnessFeatures::ultra_saver(),
-        Arc::clone(&backend),
-        tools,
-    );
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::ultra_saver(), Arc::clone(&backend), tools);
 
     let a1 = actor.clone();
     let h1 = tokio::spawn(async move { a1.submit_turn(TurnRequest::new("message-1")).await });
@@ -1241,7 +1176,8 @@ async fn slump_guard_preserves_baseline_reverts_on_idle_and_retriggers_next_turn
             preflight_status: None,
             slump_signal: Some(SlumpSignal::StaleRevision),
             slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(), hot_files: Vec::new(),
+            harness_notes: Vec::new(),
+            hot_files: Vec::new(),
         },
         ToolExecResult {
             images: Vec::new(),
@@ -1253,7 +1189,8 @@ async fn slump_guard_preserves_baseline_reverts_on_idle_and_retriggers_next_turn
             preflight_status: None,
             slump_signal: Some(SlumpSignal::AnchorMismatch),
             slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(), hot_files: Vec::new(),
+            harness_notes: Vec::new(),
+            hot_files: Vec::new(),
         },
         ToolExecResult {
             images: Vec::new(),
@@ -1265,7 +1202,8 @@ async fn slump_guard_preserves_baseline_reverts_on_idle_and_retriggers_next_turn
             preflight_status: None,
             slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 1 }),
             slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(), hot_files: Vec::new(),
+            harness_notes: Vec::new(),
+            hot_files: Vec::new(),
         },
         ToolExecResult {
             images: Vec::new(),
@@ -1277,7 +1215,8 @@ async fn slump_guard_preserves_baseline_reverts_on_idle_and_retriggers_next_turn
             preflight_status: None,
             slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 2 }),
             slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(), hot_files: Vec::new(),
+            harness_notes: Vec::new(),
+            hot_files: Vec::new(),
         },
     ]);
 
@@ -1292,19 +1231,30 @@ async fn slump_guard_preserves_baseline_reverts_on_idle_and_retriggers_next_turn
 
     let actor = spawn_actor(
         Tier::Low,
-        HarnessFeatures { anti_slump_mode: harness_types::features::AntiSlumpMode::Borrow, ..HarnessFeatures::ultra_saver() },
+        HarnessFeatures {
+            anti_slump_mode: harness_types::features::AntiSlumpMode::Borrow,
+            ..HarnessFeatures::ultra_saver()
+        },
         Arc::clone(&backend),
         tools,
     );
 
-    let out1=actor.submit_turn(TurnRequest::new("turn 1")).await.unwrap();
-    assert_eq!(out1.slump_escalations.len(),1);assert_eq!(out1.effective_target.tier,Tier::Low);assert!(!out1.reverted_to_baseline);
-    let mid=actor.snapshot().await.unwrap();assert_eq!(mid.active.tier,Tier::Low);
-    let out2=actor.submit_turn(TurnRequest::new("turn 2")).await.unwrap();
-    assert!(out2.slump_escalations.is_empty());assert_eq!(out2.effective_target.tier,Tier::Med);assert!(out2.reverted_to_baseline);
-    let reqs=backend.recorded_requests();assert!(reqs[..3].iter().all(|r|r.tier==Tier::Low));assert!(reqs[3..].iter().all(|r|r.tier==Tier::Med));
+    let out1 = actor.submit_turn(TurnRequest::new("turn 1")).await.unwrap();
+    assert_eq!(out1.slump_escalations.len(), 1);
+    assert_eq!(out1.effective_target.tier, Tier::Low);
+    assert!(!out1.reverted_to_baseline);
+    let mid = actor.snapshot().await.unwrap();
+    assert_eq!(mid.active.tier, Tier::Low);
+    let out2 = actor.submit_turn(TurnRequest::new("turn 2")).await.unwrap();
+    assert!(out2.slump_escalations.is_empty());
+    assert_eq!(out2.effective_target.tier, Tier::Med);
+    assert!(out2.reverted_to_baseline);
+    let reqs = backend.recorded_requests();
+    assert!(reqs[..3].iter().all(|r| r.tier == Tier::Low));
+    assert!(reqs[3..].iter().all(|r| r.tier == Tier::Med));
     backend.push_scripts([FakeStepScript::text("back to low")]);
-    let out3=actor.submit_turn(TurnRequest::new("turn 3")).await.unwrap();assert_eq!(out3.effective_target.tier,Tier::Low);
+    let out3 = actor.submit_turn(TurnRequest::new("turn 3")).await.unwrap();
+    assert_eq!(out3.effective_target.tier, Tier::Low);
     actor.shutdown().await.unwrap();
 }
 
@@ -1324,7 +1274,8 @@ async fn slump_guard_resets_only_on_tracked_ops_not_readonly_tools() {
             preflight_status: None,
             slump_signal: Some(SlumpSignal::StaleRevision),
             slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(), hot_files: Vec::new(),
+            harness_notes: Vec::new(),
+            hot_files: Vec::new(),
         },
         ToolExecResult::ok_readonly("file contents"),
         ToolExecResult {
@@ -1337,7 +1288,8 @@ async fn slump_guard_resets_only_on_tracked_ops_not_readonly_tools() {
             preflight_status: None,
             slump_signal: Some(SlumpSignal::AnchorMismatch),
             slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(), hot_files: Vec::new(),
+            harness_notes: Vec::new(),
+            hot_files: Vec::new(),
         },
     ]);
     backend_a.push_scripts([
@@ -1349,18 +1301,19 @@ async fn slump_guard_resets_only_on_tracked_ops_not_readonly_tools() {
 
     let actor_a = spawn_actor(
         Tier::Low,
-        HarnessFeatures { anti_slump_mode: harness_types::features::AntiSlumpMode::Borrow, ..HarnessFeatures::ultra_saver() },
+        HarnessFeatures {
+            anti_slump_mode: harness_types::features::AntiSlumpMode::Borrow,
+            ..HarnessFeatures::ultra_saver()
+        },
         Arc::clone(&backend_a),
         tools_a,
     );
-    let out_a = actor_a
-        .submit_turn(TurnRequest::new("edit read edit"))
-        .await
-        .expect("turn a");
+    let out_a = actor_a.submit_turn(TurnRequest::new("edit read edit")).await.expect("turn a");
     assert_eq!(out_a.slump_escalations.len(), 1);
     assert!(out_a.tool_outputs[2].output.starts_with(SLUMP_HEADER));
     assert_eq!(backend_a.recorded_requests()[3].tier, Tier::Low);
-    let borrowed=actor_a.submit_turn(TurnRequest::new("review next turn")).await.unwrap();assert_eq!(borrowed.effective_target.tier,Tier::Med);
+    let borrowed = actor_a.submit_turn(TurnRequest::new("review next turn")).await.unwrap();
+    assert_eq!(borrowed.effective_target.tier, Tier::Med);
     actor_a.shutdown().await.expect("shutdown a");
 
     // 场景 B：失败 edit -> 成功 edit -> 失败 edit => 不触发熔断提档。
@@ -1377,7 +1330,8 @@ async fn slump_guard_resets_only_on_tracked_ops_not_readonly_tools() {
             preflight_status: None,
             slump_signal: Some(SlumpSignal::StaleRevision),
             slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(), hot_files: Vec::new(),
+            harness_notes: Vec::new(),
+            hot_files: Vec::new(),
         },
         ToolExecResult {
             images: Vec::new(),
@@ -1389,7 +1343,8 @@ async fn slump_guard_resets_only_on_tracked_ops_not_readonly_tools() {
             preflight_status: None,
             slump_signal: None,
             slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(), hot_files: Vec::new(),
+            harness_notes: Vec::new(),
+            hot_files: Vec::new(),
         },
         ToolExecResult {
             images: Vec::new(),
@@ -1401,7 +1356,8 @@ async fn slump_guard_resets_only_on_tracked_ops_not_readonly_tools() {
             preflight_status: None,
             slump_signal: Some(SlumpSignal::AnchorMismatch),
             slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(), hot_files: Vec::new(),
+            harness_notes: Vec::new(),
+            hot_files: Vec::new(),
         },
     ]);
     backend_b.push_scripts([
@@ -1411,16 +1367,8 @@ async fn slump_guard_resets_only_on_tracked_ops_not_readonly_tools() {
         FakeStepScript::text("stayed low"),
     ]);
 
-    let actor_b = spawn_actor(
-        Tier::Low,
-        HarnessFeatures::ultra_saver(),
-        Arc::clone(&backend_b),
-        tools_b,
-    );
-    let out_b = actor_b
-        .submit_turn(TurnRequest::new("edit ok edit"))
-        .await
-        .expect("turn b");
+    let actor_b = spawn_actor(Tier::Low, HarnessFeatures::ultra_saver(), Arc::clone(&backend_b), tools_b);
+    let out_b = actor_b.submit_turn(TurnRequest::new("edit ok edit")).await.expect("turn b");
     assert!(out_b.slump_escalations.is_empty());
     assert_eq!(backend_b.recorded_requests()[3].tier, Tier::Low);
     actor_b.shutdown().await.expect("shutdown b");
@@ -1456,17 +1404,9 @@ async fn effort_tool_rejects_alias_and_unknown_fields_with_invalid_argument() {
         FakeStepScript::text("remained on baseline"),
     ]);
 
-    let actor = spawn_actor(
-        Tier::Med,
-        HarnessFeatures::ultra_saver(),
-        Arc::clone(&backend),
-        tools,
-    );
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::ultra_saver(), Arc::clone(&backend), tools);
 
-    let outcome = actor
-        .submit_turn(TurnRequest::new("test strict schema"))
-        .await
-        .expect("turn");
+    let outcome = actor.submit_turn(TurnRequest::new("test strict schema")).await.expect("turn");
 
     assert_eq!(outcome.tool_outputs.len(), 2);
     assert!(outcome.tool_outputs[0].is_error);
@@ -1490,29 +1430,14 @@ async fn empty_model_response_has_distinct_run_finished_reason_from_readonly_tur
 
     backend.push_scripts([
         FakeStepScript::empty(),
-        FakeStepScript::tool_calls(vec![(
-            CallId("r1".into()),
-            "h.read".into(),
-            json!({"path": "Cargo.toml"}),
-        )]),
+        FakeStepScript::tool_calls(vec![(CallId("r1".into()), "h.read".into(), json!({"path": "Cargo.toml"}))]),
         FakeStepScript::text("inspected Cargo.toml"),
     ]);
 
-    let actor = spawn_actor(
-        Tier::Med,
-        HarnessFeatures::ultra_saver(),
-        Arc::clone(&backend),
-        tools,
-    );
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::ultra_saver(), Arc::clone(&backend), tools);
 
-    let empty_out = actor
-        .submit_turn(TurnRequest::new("empty response turn"))
-        .await
-        .expect("empty response turn");
-    let readonly_out = actor
-        .submit_turn(TurnRequest::new("normal readonly turn"))
-        .await
-        .expect("normal readonly turn");
+    let empty_out = actor.submit_turn(TurnRequest::new("empty response turn")).await.expect("empty response turn");
+    let readonly_out = actor.submit_turn(TurnRequest::new("normal readonly turn")).await.expect("normal readonly turn");
 
     let extract_reason = |events: &[PersistentEvent]| -> String {
         events
@@ -1565,12 +1490,9 @@ fn lossless_backend_with_opus_baseline() -> (Arc<FakeBackend>, SessionActorConfi
         max_output_tokens: 16_384,
     });
 
-    let cfg = SessionActorConfig::new(
-        SessionId("sess-cache-guard".to_string()),
-        HarnessFeatures::ultra_saver(),
-        router_cfg,
-    )
-    .with_estimated_window_tokens(12_000);
+    let cfg =
+        SessionActorConfig::new(SessionId("sess-cache-guard".to_string()), HarnessFeatures::ultra_saver(), router_cfg)
+            .with_estimated_window_tokens(12_000);
     (backend, cfg)
 }
 
@@ -1588,10 +1510,7 @@ async fn cache_guard_downgrades_on_60_percent_drop_warns_and_routes_next_switch_
     let actor = SessionActorHandle::spawn(cfg, backend, tools).expect("spawn");
 
     // Turn 1：建立基线 cache_read = 10_000。
-    let t1 = actor
-        .submit_turn(TurnRequest::new("turn 1"))
-        .await
-        .expect("t1");
+    let t1 = actor.submit_turn(TurnRequest::new("turn 1")).await.expect("t1");
     assert!(t1.cache_downgrades.is_empty());
     assert!(t1.warnings.is_empty());
 
@@ -1602,17 +1521,11 @@ async fn cache_guard_downgrades_on_60_percent_drop_warns_and_routes_next_switch_
         thinking: Some(ThinkingLevel::XHigh),
         duration: OverrideDuration::Turn,
     };
-    let t2 = actor
-        .submit_turn(TurnRequest::new("turn 2").with_override(switch_sel.clone()))
-        .await
-        .expect("t2");
+    let t2 = actor.submit_turn(TurnRequest::new("turn 2").with_override(switch_sel.clone())).await.expect("t2");
     assert_eq!(t2.override_outcomes.len(), 1);
     assert_eq!(t2.override_outcomes[0].routing_mode, RoutingMode::InPlace);
     assert_eq!(t2.cache_downgrades.len(), 1);
-    assert_eq!(
-        t2.cache_downgrades[0].key,
-        ModelChannelKey::new(ProviderId("claude".into()), "opus")
-    );
+    assert_eq!(t2.cache_downgrades[0].key, ModelChannelKey::new(ProviderId("claude".into()), "opus"));
     assert_eq!(t2.cache_downgrades[0].drop_percent, 60);
     assert_eq!(t2.warnings.len(), 1);
     assert!(matches!(
@@ -1622,15 +1535,9 @@ async fn cache_guard_downgrades_on_60_percent_drop_warns_and_routes_next_switch_
     ));
 
     // Turn 3：同一模型+通道再次切思考，必须读到降级后的 false 而走路径 B (ShadowConsultAndInject)。
-    let t3 = actor
-        .submit_turn(TurnRequest::new("turn 3").with_override(switch_sel))
-        .await
-        .expect("t3");
+    let t3 = actor.submit_turn(TurnRequest::new("turn 3").with_override(switch_sel)).await.expect("t3");
     assert_eq!(t3.override_outcomes.len(), 1);
-    assert_eq!(
-        t3.override_outcomes[0].routing_mode,
-        RoutingMode::ShadowConsultAndInject
-    );
+    assert_eq!(t3.override_outcomes[0].routing_mode, RoutingMode::ShadowConsultAndInject);
     assert!(t3.cache_downgrades.is_empty());
 
     actor.shutdown().await.expect("shutdown");
@@ -1690,19 +1597,13 @@ async fn cache_guard_does_not_downgrade_on_40_percent_drop() {
         thinking: Some(ThinkingLevel::XHigh),
         duration: OverrideDuration::Turn,
     };
-    let t2 = actor
-        .submit_turn(TurnRequest::new("t2").with_override(switch_sel.clone()))
-        .await
-        .expect("t2");
+    let t2 = actor.submit_turn(TurnRequest::new("t2").with_override(switch_sel.clone())).await.expect("t2");
     assert_eq!(t2.override_outcomes[0].routing_mode, RoutingMode::InPlace);
     assert!(t2.cache_downgrades.is_empty());
     assert!(t2.warnings.is_empty());
 
     // 下一次切换仍应保持路径 A (InPlace)。
-    let t3 = actor
-        .submit_turn(TurnRequest::new("t3").with_override(switch_sel))
-        .await
-        .expect("t3");
+    let t3 = actor.submit_turn(TurnRequest::new("t3").with_override(switch_sel)).await.expect("t3");
     assert_eq!(t3.override_outcomes[0].routing_mode, RoutingMode::InPlace);
 
     actor.shutdown().await.expect("shutdown");
@@ -1840,14 +1741,8 @@ async fn cache_guard_no_switch_drop_does_not_downgrade() {
         thinking: Some(ThinkingLevel::Medium),
         duration: OverrideDuration::Turn,
     };
-    let t3 = actor
-        .submit_turn(TurnRequest::new("t3").with_override(cross_sel))
-        .await
-        .expect("t3");
-    assert_eq!(
-        t3.override_outcomes[0].routing_mode,
-        RoutingMode::ShadowConsultAndInject
-    );
+    let t3 = actor.submit_turn(TurnRequest::new("t3").with_override(cross_sel)).await.expect("t3");
+    assert_eq!(t3.override_outcomes[0].routing_mode, RoutingMode::ShadowConsultAndInject);
     assert!(t3.cache_downgrades.is_empty());
 
     // Turn 4：之后对 claude/opus 做同模型切思考仍走路径 A (InPlace)。
@@ -1884,18 +1779,12 @@ async fn cache_guard_cold_start_zero_does_not_false_positive() {
         thinking: Some(ThinkingLevel::XHigh),
         duration: OverrideDuration::Turn,
     };
-    let t1 = actor
-        .submit_turn(TurnRequest::new("t1").with_override(switch_sel.clone()))
-        .await
-        .expect("t1");
+    let t1 = actor.submit_turn(TurnRequest::new("t1").with_override(switch_sel.clone())).await.expect("t1");
     assert_eq!(t1.override_outcomes[0].routing_mode, RoutingMode::InPlace);
     assert!(t1.cache_downgrades.is_empty());
     assert!(t1.warnings.is_empty());
 
-    let t2 = actor
-        .submit_turn(TurnRequest::new("t2").with_override(switch_sel))
-        .await
-        .expect("t2");
+    let t2 = actor.submit_turn(TurnRequest::new("t2").with_override(switch_sel)).await.expect("t2");
     assert_eq!(t2.override_outcomes[0].routing_mode, RoutingMode::InPlace);
 
     actor.shutdown().await.expect("shutdown");
@@ -2002,12 +1891,8 @@ async fn cache_guard_persists_across_sessions_and_routes_new_session_to_path_b()
         FakeStepScript::text_with_cache_read("warm", 10_000),
         FakeStepScript::text_with_cache_read("dropped", 4_000),
     ]);
-    let actor1 = SessionActorHandle::spawn(cfg1, backend1, Arc::new(FakeToolRunner::new()))
-        .expect("spawn 1");
-    let _ = actor1
-        .submit_turn(TurnRequest::new("t1"))
-        .await
-        .expect("t1");
+    let actor1 = SessionActorHandle::spawn(cfg1, backend1, Arc::new(FakeToolRunner::new())).expect("spawn 1");
+    let _ = actor1.submit_turn(TurnRequest::new("t1")).await.expect("t1");
     let t2 = actor1
         .submit_turn(TurnRequest::new("t2").with_override(ModelSelector {
             tier: None,
@@ -2029,23 +1914,17 @@ async fn cache_guard_persists_across_sessions_and_routes_new_session_to_path_b()
         Arc::clone(&clock) as Arc<dyn Clock>,
     );
     backend2.push_script(FakeStepScript::text_with_cache_read("path b", 4_000));
-    let actor2 = SessionActorHandle::spawn(cfg2, backend2, Arc::new(FakeToolRunner::new()))
-        .expect("spawn 2");
+    let actor2 = SessionActorHandle::spawn(cfg2, backend2, Arc::new(FakeToolRunner::new())).expect("spawn 2");
     let s2_turn = actor2
-        .submit_turn(
-            TurnRequest::new("new session").with_override(ModelSelector {
-                tier: None,
-                explicit_model: None,
-                thinking: Some(ThinkingLevel::XHigh),
-                duration: OverrideDuration::Turn,
-            }),
-        )
+        .submit_turn(TurnRequest::new("new session").with_override(ModelSelector {
+            tier: None,
+            explicit_model: None,
+            thinking: Some(ThinkingLevel::XHigh),
+            duration: OverrideDuration::Turn,
+        }))
         .await
         .expect("s2 turn");
-    assert_eq!(
-        s2_turn.override_outcomes[0].routing_mode,
-        RoutingMode::ShadowConsultAndInject
-    );
+    assert_eq!(s2_turn.override_outcomes[0].routing_mode, RoutingMode::ShadowConsultAndInject);
     actor2.shutdown().await.expect("shutdown 2");
 }
 
@@ -2179,24 +2058,18 @@ async fn cache_guard_manual_clear_channel_and_clear_all_restore_path_a() {
         Arc::clone(&clock) as Arc<dyn Clock>,
     );
     backend.push_script(FakeStepScript::text_with_cache_read("after clear", 10_000));
-    let actor =
-        SessionActorHandle::spawn(cfg, backend, Arc::new(FakeToolRunner::new())).expect("spawn");
+    let actor = SessionActorHandle::spawn(cfg, backend, Arc::new(FakeToolRunner::new())).expect("spawn");
 
     // 仅清除 claude/opus：opus 恢复路径 A，haiku 仍保持降级。
-    actor
-        .clear_capability_downgrade(claude.clone(), "opus")
-        .await
-        .expect("clear opus");
+    actor.clear_capability_downgrade(claude.clone(), "opus").await.expect("clear opus");
 
     let t = actor
-        .submit_turn(
-            TurnRequest::new("opus restored").with_override(ModelSelector {
-                tier: None,
-                explicit_model: None,
-                thinking: Some(ThinkingLevel::XHigh),
-                duration: OverrideDuration::Turn,
-            }),
-        )
+        .submit_turn(TurnRequest::new("opus restored").with_override(ModelSelector {
+            tier: None,
+            explicit_model: None,
+            thinking: Some(ThinkingLevel::XHigh),
+            duration: OverrideDuration::Turn,
+        }))
         .await
         .expect("turn");
     assert_eq!(t.override_outcomes[0].routing_mode, RoutingMode::InPlace);
@@ -2210,10 +2083,7 @@ async fn cache_guard_manual_clear_channel_and_clear_all_restore_path_a() {
     assert!(!reloaded_mid.effective_lossless_thinking_switch(&claude, "haiku", true));
 
     // 清空全部降级：haiku 也恢复。
-    actor
-        .clear_all_capability_downgrades()
-        .await
-        .expect("clear all");
+    actor.clear_all_capability_downgrades().await.expect("clear all");
     let reloaded_end = CacheInvalidationGuard::with_store(
         "v1",
         Arc::clone(&clock) as Arc<dyn Clock>,
@@ -2235,11 +2105,7 @@ async fn cache_guard_corrupted_store_file_falls_back_gracefully_with_warning() {
     let store = Arc::new(FileCapabilityDowngradeStore::new(&store_path));
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
     let (backend, mut cfg) = lossless_backend_with_opus_baseline();
-    cfg = cfg.with_downgrade_store(
-        store as Arc<dyn CapabilityDowngradeStore>,
-        "v1",
-        clock as Arc<dyn Clock>,
-    );
+    cfg = cfg.with_downgrade_store(store as Arc<dyn CapabilityDowngradeStore>, "v1", clock as Arc<dyn Clock>);
 
     let actor = SessionActorHandle::spawn(cfg, backend, Arc::new(FakeToolRunner::new()))
         .expect("spawn must not crash on corrupted file");
@@ -2290,15 +2156,11 @@ fn cache_guard_atomic_write_failure_preserves_previous_file() {
     let original_bytes = std::fs::read(&store_path).expect("read initial bytes");
 
     // 模拟写入临时文件后、rename 之前发生故障（例如半途写入/断电/IO 错误）。
-    let failing_store = FileCapabilityDowngradeStore::new(&store_path).with_before_rename_hook(
-        Arc::new(|tmp_file| {
-            // 故意破坏临时文件内容并报错，验证不会覆盖目标旧文件，且临时文件被清理。
-            std::fs::write(tmp_file, b"{half-written")?;
-            Err(std::io::Error::other(
-                "simulated mid-write crash before rename",
-            ))
-        }),
-    );
+    let failing_store = FileCapabilityDowngradeStore::new(&store_path).with_before_rename_hook(Arc::new(|tmp_file| {
+        // 故意破坏临时文件内容并报错，验证不会覆盖目标旧文件，且临时文件被清理。
+        std::fs::write(tmp_file, b"{half-written")?;
+        Err(std::io::Error::other("simulated mid-write crash before rename"))
+    }));
 
     let err = failing_store
         .upsert(
@@ -2329,16 +2191,12 @@ fn cache_guard_atomic_write_failure_preserves_previous_file() {
         .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
         .collect();
     assert!(
-        entries_in_dir
-            .iter()
-            .any(|f| f == "capability_downgrades.json"),
+        entries_in_dir.iter().any(|f| f == "capability_downgrades.json"),
         "expected target file in {:?}",
         entries_in_dir
     );
     assert!(
-        entries_in_dir
-            .iter()
-            .all(|f| f == "capability_downgrades.json" || f.ends_with(".lock")),
+        entries_in_dir.iter().all(|f| f == "capability_downgrades.json" || f.ends_with(".lock")),
         "unexpected temp files remaining: {:?}",
         entries_in_dir
     );
@@ -2352,11 +2210,7 @@ struct BarrierToolRunner {
 
 impl BarrierToolRunner {
     fn new(started: Arc<Notify>, release: Arc<Notify>, result: ToolExecResult) -> Self {
-        Self {
-            started,
-            release,
-            result: Mutex::new(Some(result)),
-        }
+        Self { started, release, result: Mutex::new(Some(result)) }
     }
 }
 
@@ -2396,10 +2250,6 @@ impl futures_core::Stream for DoneStream {
         _cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
         if self.0 {
-
-
-
-
             std::task::Poll::Ready(None)
         } else {
             self.0 = true;
@@ -2426,10 +2276,7 @@ impl Drop for DropGuard {
 
 impl harness_runtime::RuntimeBackend for DropProbeBackend {
     fn capabilities(&self) -> RequestCapabilities {
-        RequestCapabilities {
-            lossless_thinking_switch: true,
-            ..Default::default()
-        }
+        RequestCapabilities { lossless_thinking_switch: true, ..Default::default() }
     }
 
     fn run_step(
@@ -2442,9 +2289,8 @@ impl harness_runtime::RuntimeBackend for DropProbeBackend {
                     Output = Result<
                         std::pin::Pin<
                             Box<
-                                dyn futures_core::Stream<
-                                        Item = Result<harness_types::ModelEvent, ProviderError>,
-                                    > + Send
+                                dyn futures_core::Stream<Item = Result<harness_types::ModelEvent, ProviderError>>
+                                    + Send
                                     + 'static,
                             >,
                         >,
@@ -2464,9 +2310,8 @@ impl harness_runtime::RuntimeBackend for DropProbeBackend {
             Ok(Box::pin(DoneStream(false))
                 as std::pin::Pin<
                     Box<
-                        dyn futures_core::Stream<
-                                Item = Result<harness_types::ModelEvent, ProviderError>,
-                            > + Send
+                        dyn futures_core::Stream<Item = Result<harness_types::ModelEvent, ProviderError>>
+                            + Send
                             + 'static,
                     >,
                 >)
@@ -2482,14 +2327,12 @@ async fn once_single_step_turn_emits_effort_changed_and_sets_run_finished_revert
     let handle = spawn_actor(Tier::Low, HarnessFeatures::default(), backend, tools);
 
     let outcome = handle
-        .submit_turn(
-            TurnRequest::new("once single step").with_override(ModelSelector {
-                tier: Some(Tier::High),
-                explicit_model: None,
-                thinking: None,
-                duration: OverrideDuration::Once,
-            }),
-        )
+        .submit_turn(TurnRequest::new("once single step").with_override(ModelSelector {
+            tier: Some(Tier::High),
+            explicit_model: None,
+            thinking: None,
+            duration: OverrideDuration::Once,
+        }))
         .await
         .expect("turn ok");
 
@@ -2529,22 +2372,13 @@ async fn once_single_step_turn_emits_effort_changed_and_sets_run_finished_revert
 async fn tool_panic_fails_turn_reverts_tier_and_returns_actor_to_idle() {
     let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
     backend.push_scripts([
-        FakeStepScript::tool_calls(vec![(
-            CallId("c1".into()),
-            "h.bash".into(),
-            json!({"cmd": "panic"}),
-        )]),
+        FakeStepScript::tool_calls(vec![(CallId("c1".into()), "h.bash".into(), json!({"cmd": "panic"}))]),
         FakeStepScript::text("recovered next turn"),
     ]);
     let tools = Arc::new(FakeToolRunner::new());
     tools.push_panic("simulated host tool panic");
 
-    let handle = spawn_actor(
-        Tier::Low,
-        HarnessFeatures::default(),
-        Arc::clone(&backend),
-        tools,
-    );
+    let handle = spawn_actor(Tier::Low, HarnessFeatures::default(), Arc::clone(&backend), tools);
 
     let panicked = handle
         .submit_turn(TurnRequest::new("panic turn").with_override(ModelSelector {
@@ -2565,10 +2399,7 @@ async fn tool_panic_fails_turn_reverts_tier_and_returns_actor_to_idle() {
     assert_eq!(snap.state, SessionActorState::Idle);
     assert_eq!(snap.active.tier, Tier::Low);
 
-    let next = handle
-        .submit_turn(TurnRequest::new("after panic"))
-        .await
-        .expect("subsequent turn ok");
+    let next = handle.submit_turn(TurnRequest::new("after panic")).await.expect("subsequent turn ok");
     assert_eq!(next.status, RunStatus::Succeeded);
     assert_eq!(next.assistant_text, "recovered next turn");
 }
@@ -2577,11 +2408,7 @@ async fn tool_panic_fails_turn_reverts_tier_and_returns_actor_to_idle() {
 async fn set_effort_once_during_waiting_gate_applies_to_next_step_and_is_not_eaten() {
     let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
     backend.push_scripts([
-        FakeStepScript::tool_calls(vec![(
-            CallId("c1".into()),
-            "h.read".into(),
-            json!({"path": "a.rs"}),
-        )]),
+        FakeStepScript::tool_calls(vec![(CallId("c1".into()), "h.read".into(), json!({"path": "a.rs"}))]),
         FakeStepScript::text("step 2 on high"),
     ]);
 
@@ -2593,12 +2420,7 @@ async fn set_effort_once_during_waiting_gate_applies_to_next_step_and_is_not_eat
         ToolExecResult::ok_readonly("read ok"),
     ));
 
-    let handle = spawn_actor(
-        Tier::Low,
-        HarnessFeatures::default(),
-        Arc::clone(&backend),
-        tools,
-    );
+    let handle = spawn_actor(Tier::Low, HarnessFeatures::default(), Arc::clone(&backend), tools);
     let h2 = handle.clone();
     let turn_fut = tokio::spawn(async move { h2.submit_turn(TurnRequest::new("gate test")).await });
 
@@ -2633,17 +2455,11 @@ async fn set_effort_turn_while_queued_applies_to_queued_turn_without_early_rever
     let turn1_started = Arc::new(Notify::new());
     let turn1_release = Arc::new(Notify::new());
     backend.push_scripts([
-        FakeStepScript::text("turn1")
-            .with_barriers(Arc::clone(&turn1_started), Arc::clone(&turn1_release)),
+        FakeStepScript::text("turn1").with_barriers(Arc::clone(&turn1_started), Arc::clone(&turn1_release)),
         FakeStepScript::text("turn2"),
     ]);
     let tools = Arc::new(FakeToolRunner::new());
-    let handle = spawn_actor(
-        Tier::Low,
-        HarnessFeatures::default(),
-        Arc::clone(&backend),
-        tools,
-    );
+    let handle = spawn_actor(Tier::Low, HarnessFeatures::default(), Arc::clone(&backend), tools);
 
     let h1 = handle.clone();
     let t1 = tokio::spawn(async move { h1.submit_turn(TurnRequest::new("t1")).await });
@@ -2710,8 +2526,7 @@ async fn update_baseline_preserves_active_slump_override_and_skips_fake_revert_w
                 _name: String,
                 _input: serde_json::Value,
                 _cancel: tokio_util::sync::CancellationToken,
-            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolExecResult> + Send + 'static>>
-            {
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolExecResult> + Send + 'static>> {
                 let idx = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let started = Arc::clone(&self.started);
                 let release = Arc::clone(&self.release);
@@ -2727,7 +2542,8 @@ async fn update_baseline_preserves_active_slump_override_and_skips_fake_revert_w
                             preflight_status: None,
                             slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 1 }),
                             slump_outcomes: Vec::new(),
-                            harness_notes: Vec::new(), hot_files: Vec::new(),
+                            harness_notes: Vec::new(),
+                            hot_files: Vec::new(),
                         }
                     } else {
                         started.notify_waiters();
@@ -2743,10 +2559,7 @@ async fn update_baseline_preserves_active_slump_override_and_skips_fake_revert_w
             started: Arc::clone(&gate_started),
             release: Arc::clone(&gate_release),
         });
-        let features = HarnessFeatures {
-            enable_anti_slump: true,
-            ..Default::default()
-        };
+        let features = HarnessFeatures { enable_anti_slump: true, ..Default::default() };
         let handle = spawn_actor(Tier::Low, features, Arc::clone(&backend), tools);
         let h2 = handle.clone();
         let t = tokio::spawn(async move { h2.submit_turn(TurnRequest::new("slump+update")).await });
@@ -2763,11 +2576,7 @@ async fn update_baseline_preserves_active_slump_override_and_skips_fake_revert_w
             .expect("update_baseline");
         let mid = handle.snapshot().await.expect("mid snap");
         assert_eq!(mid.baseline.tier, Tier::High);
-        assert_eq!(
-            mid.active.tier,
-            Tier::High,
-            "queued slump must not override an explicit baseline change"
-        );
+        assert_eq!(mid.active.tier, Tier::High, "queued slump must not override an explicit baseline change");
 
         gate_release.notify_one();
         let outcome = t.await.expect("join").expect("turn ok");
@@ -2799,8 +2608,7 @@ async fn update_baseline_preserves_active_slump_override_and_skips_fake_revert_w
                 _name: String,
                 _input: serde_json::Value,
                 _cancel: tokio_util::sync::CancellationToken,
-            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolExecResult> + Send + 'static>>
-            {
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolExecResult> + Send + 'static>> {
                 let idx = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let started = Arc::clone(&self.started);
                 let release = Arc::clone(&self.release);
@@ -2816,7 +2624,8 @@ async fn update_baseline_preserves_active_slump_override_and_skips_fake_revert_w
                             preflight_status: None,
                             slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 1 }),
                             slump_outcomes: Vec::new(),
-                            harness_notes: Vec::new(), hot_files: Vec::new(),
+                            harness_notes: Vec::new(),
+                            hot_files: Vec::new(),
                         }
                     } else {
                         started.notify_waiters();
@@ -2831,10 +2640,7 @@ async fn update_baseline_preserves_active_slump_override_and_skips_fake_revert_w
             started: Arc::clone(&gate_started),
             release: Arc::clone(&gate_release),
         });
-        let features = HarnessFeatures {
-            enable_anti_slump: true,
-            ..Default::default()
-        };
+        let features = HarnessFeatures { enable_anti_slump: true, ..Default::default() };
         let handle = spawn_actor(Tier::Low, features, Arc::clone(&backend), tools);
         let h2 = handle.clone();
         let t = tokio::spawn(async move { h2.submit_turn(TurnRequest::new("slump+match")).await });
@@ -2852,10 +2658,7 @@ async fn update_baseline_preserves_active_slump_override_and_skips_fake_revert_w
         gate_release.notify_one();
 
         let outcome = t.await.expect("join").expect("turn ok");
-        assert!(
-            !outcome.reverted_to_baseline,
-            "active == baseline must not report revert"
-        );
+        assert!(!outcome.reverted_to_baseline, "active == baseline must not report revert");
         assert!(!outcome.events.iter().any(|ev| matches!(
             ev,
             PersistentEvent::EffortChanged {
@@ -2870,10 +2673,7 @@ async fn update_baseline_preserves_active_slump_override_and_skips_fake_revert_w
 
 #[tokio::test]
 async fn cache_guard_multi_frame_usage_pinned_cross_turn_and_shadow_compaction_protection() {
-    let caps = RequestCapabilities {
-        lossless_thinking_switch: true,
-        ..Default::default()
-    };
+    let caps = RequestCapabilities { lossless_thinking_switch: true, ..Default::default() };
     let backend = Arc::new(FakeBackend::new(caps));
     backend.push_scripts([
         FakeStepScript::from_events(vec![
@@ -2897,13 +2697,8 @@ async fn cache_guard_multi_frame_usage_pinned_cross_turn_and_shadow_compaction_p
                     ..Default::default()
                 },
             }),
-            Ok(harness_types::ModelEvent::TextDelta {
-                text: "warmed".into(),
-            }),
-            Ok(harness_types::ModelEvent::Finished {
-                finish_reason: "stop".into(),
-                native_finish_reason: None,
-            }),
+            Ok(harness_types::ModelEvent::TextDelta { text: "warmed".into() }),
+            Ok(harness_types::ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None }),
         ]),
         FakeStepScript::from_events(vec![
             Ok(harness_types::ModelEvent::Usage {
@@ -2926,28 +2721,15 @@ async fn cache_guard_multi_frame_usage_pinned_cross_turn_and_shadow_compaction_p
                     ..Default::default()
                 },
             }),
-            Ok(harness_types::ModelEvent::TextDelta {
-                text: "still cached".into(),
-            }),
-            Ok(harness_types::ModelEvent::Finished {
-                finish_reason: "stop".into(),
-                native_finish_reason: None,
-            }),
+            Ok(harness_types::ModelEvent::TextDelta { text: "still cached".into() }),
+            Ok(harness_types::ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None }),
         ]),
         FakeStepScript::text_with_cache_read("pinned dropped", 2_000),
     ]);
     let tools = Arc::new(FakeToolRunner::new());
-    let handle = spawn_actor(
-        Tier::Low,
-        HarnessFeatures::default(),
-        Arc::clone(&backend),
-        tools,
-    );
+    let handle = spawn_actor(Tier::Low, HarnessFeatures::default(), Arc::clone(&backend), tools);
 
-    let o1 = handle
-        .submit_turn(TurnRequest::new("t1"))
-        .await
-        .expect("o1");
+    let o1 = handle.submit_turn(TurnRequest::new("t1")).await.expect("o1");
     assert!(o1.cache_downgrades.is_empty());
 
     let o2 = handle
@@ -2971,17 +2753,12 @@ async fn cache_guard_multi_frame_usage_pinned_cross_turn_and_shadow_compaction_p
         })
         .await
         .expect("set pinned");
-    let o3 = handle
-        .submit_turn(TurnRequest::new("t3"))
-        .await
-        .expect("o3");
+    let o3 = handle.submit_turn(TurnRequest::new("t3")).await.expect("o3");
     assert_eq!(o3.cache_downgrades.len(), 1);
 
     // ShadowConsultAndInject 与 notify_context_compacted 不误降级
-    let backend2 = Arc::new(FakeBackend::new(RequestCapabilities {
-        lossless_thinking_switch: true,
-        ..Default::default()
-    }));
+    let backend2 =
+        Arc::new(FakeBackend::new(RequestCapabilities { lossless_thinking_switch: true, ..Default::default() }));
     backend2.push_scripts([
         FakeStepScript::text_with_cache_read("warm", 10_000),
         FakeStepScript::text_with_cache_read("post-compact", 500),
@@ -2997,12 +2774,7 @@ async fn cache_guard_multi_frame_usage_pinned_cross_turn_and_shadow_compaction_p
     .with_estimated_window_tokens(50_000);
     let handle2 = SessionActorHandle::spawn(cfg, backend2, tools2).expect("spawn2");
 
-    assert!(handle2
-        .submit_turn(TurnRequest::new("warm"))
-        .await
-        .expect("warm")
-        .cache_downgrades
-        .is_empty());
+    assert!(handle2.submit_turn(TurnRequest::new("warm")).await.expect("warm").cache_downgrades.is_empty());
     handle2
         .set_effort(ModelSelector {
             tier: None,
@@ -3012,10 +2784,7 @@ async fn cache_guard_multi_frame_usage_pinned_cross_turn_and_shadow_compaction_p
         })
         .await
         .expect("pinned switch");
-    handle2
-        .notify_context_compacted()
-        .await
-        .expect("notify compacted");
+    handle2.notify_context_compacted().await.expect("notify compacted");
     assert!(handle2
         .submit_turn(TurnRequest::new("after compact"))
         .await
@@ -3023,12 +2792,7 @@ async fn cache_guard_multi_frame_usage_pinned_cross_turn_and_shadow_compaction_p
         .cache_downgrades
         .is_empty());
 
-    assert!(handle2
-        .submit_turn(TurnRequest::new("rewarm"))
-        .await
-        .expect("rewarm")
-        .cache_downgrades
-        .is_empty());
+    assert!(handle2.submit_turn(TurnRequest::new("rewarm")).await.expect("rewarm").cache_downgrades.is_empty());
     let shadow_turn = handle2
         .submit_turn(TurnRequest::new("shadow").with_override(ModelSelector {
             tier: Some(Tier::High),
@@ -3038,10 +2802,7 @@ async fn cache_guard_multi_frame_usage_pinned_cross_turn_and_shadow_compaction_p
         }))
         .await
         .expect("shadow");
-    assert_eq!(
-        shadow_turn.override_outcomes[0].routing_mode,
-        RoutingMode::ShadowConsultAndInject
-    );
+    assert_eq!(shadow_turn.override_outcomes[0].routing_mode, RoutingMode::ShadowConsultAndInject);
     assert!(shadow_turn.cache_downgrades.is_empty());
 }
 
@@ -3076,11 +2837,7 @@ fn cache_guard_concurrent_store_writes_preserve_all_entries() {
     let store = FileCapabilityDowngradeStore::new(&store_path);
     let loaded = store.load("v1", 1_700_000_000_200);
     assert!(loaded.warnings.is_empty());
-    assert_eq!(
-        loaded.entries.len(),
-        8,
-        "all 8 concurrent entries must survive"
-    );
+    assert_eq!(loaded.entries.len(), 8, "all 8 concurrent entries must survive");
 }
 
 #[tokio::test]
@@ -3107,7 +2864,8 @@ async fn slump_guard_compact2_run_code_resets_only_when_tracked_op_succeeded() {
         preflight_status: None,
         slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 1 }),
         slump_outcomes: Vec::new(),
-        harness_notes: Vec::new(), hot_files: Vec::new(),
+        harness_notes: Vec::new(),
+        hot_files: Vec::new(),
     };
     let tools = Arc::new(FakeToolRunner::new());
     tools.push_results([
@@ -3127,21 +2885,12 @@ async fn slump_guard_compact2_run_code_resets_only_when_tracked_op_succeeded() {
     };
     let handle = spawn_actor(Tier::Low, features, backend, tools);
 
-    let o1 = handle
-        .submit_turn(TurnRequest::new("t1"))
-        .await
-        .expect("o1");
+    let o1 = handle.submit_turn(TurnRequest::new("t1")).await.expect("o1");
     assert_eq!(o1.slump_escalations.len(), 1);
     assert_eq!(o1.post_turn_target.tier, Tier::Low);
 
-    let o2 = handle
-        .submit_turn(TurnRequest::new("t2"))
-        .await
-        .expect("o2");
-    assert!(
-        o2.slump_escalations.is_empty(),
-        "tracked run_code success should reset slump counter"
-    );
+    let o2 = handle.submit_turn(TurnRequest::new("t2")).await.expect("o2");
+    assert!(o2.slump_escalations.is_empty(), "tracked run_code success should reset slump counter");
 }
 
 #[tokio::test]
@@ -3149,13 +2898,21 @@ async fn steer_waits_for_unsafe_tool_but_skips_the_unopened_batch_tail() {
     use harness_runtime::{InputDisposition, InputPolicy};
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
-    let tools = Arc::new(BarrierToolRunner::new(started.clone(), release.clone(), ToolExecResult::ok_readonly("kept result")));
+    let tools =
+        Arc::new(BarrierToolRunner::new(started.clone(), release.clone(), ToolExecResult::ok_readonly("kept result")));
     let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
     backend.push_scripts([
-        FakeStepScript::tool_calls(vec![(CallId::new("one"), "external".into(), json!({})),(CallId::new("two"), "external".into(), json!({}))]),
+        FakeStepScript::tool_calls(vec![
+            (CallId::new("one"), "external".into(), json!({})),
+            (CallId::new("two"), "external".into(), json!({})),
+        ]),
         FakeStepScript::text("new run"),
     ]);
-    let cfg = SessionActorConfig::new(SessionId::new("steer-unsafe"), HarnessFeatures::default(), test_router_config(Tier::Low));
+    let cfg = SessionActorConfig::new(
+        SessionId::new("steer-unsafe"),
+        HarnessFeatures::default(),
+        test_router_config(Tier::Low),
+    );
     let actor = SessionActorHandle::spawn(cfg, backend.clone(), tools).unwrap();
     let entered = started.notified();
     let old = actor.submit_turn_channel(TurnRequest::new("first")).await.unwrap();
@@ -3164,8 +2921,12 @@ async fn steer_waits_for_unsafe_tool_but_skips_the_unopened_batch_tail() {
     assert_eq!(actor.snapshot().await.unwrap().pending_turns, 1);
     assert_eq!(backend.recorded_requests().len(), 1);
     release.notify_one();
-    let old = tokio::time::timeout(Duration::from_secs(3), old).await.expect("unopened call must not run").unwrap().unwrap();
-    assert!(old.events.iter().any(|e| matches!(e, PersistentEvent::RunFinished { reason, .. } if reason == "user_steered")));
+    let old =
+        tokio::time::timeout(Duration::from_secs(3), old).await.expect("unopened call must not run").unwrap().unwrap();
+    assert!(old
+        .events
+        .iter()
+        .any(|e| matches!(e, PersistentEvent::RunFinished { reason, .. } if reason == "user_steered")));
     assert_eq!(old.tool_outputs[0].output, "kept result");
     assert!(old.tool_outputs[1].is_error);
     assert_eq!(disposition.await.unwrap(), InputDisposition::Prepare);
@@ -3178,12 +2939,17 @@ async fn steer_waits_for_unsafe_tool_but_skips_the_unopened_batch_tail() {
 async fn a_notice_queued_behind_a_native_run_marks_it_waiting_for_the_tool_boundary() {
     use harness_runtime::InputBoundary;
     let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()).with_input_boundary(InputBoundary::ClaudeSdk));
+    let backend =
+        Arc::new(FakeBackend::new(RequestCapabilities::default()).with_input_boundary(InputBoundary::ClaudeSdk));
     backend.push_scripts([
         FakeStepScript::text("long native run").with_barriers(started.clone(), release.clone()),
         FakeStepScript::text("notice handled"),
     ]);
-    let cfg = SessionActorConfig::new(SessionId::new("native-notice"), HarnessFeatures::default(), test_router_config(Tier::Low));
+    let cfg = SessionActorConfig::new(
+        SessionId::new("native-notice"),
+        HarnessFeatures::default(),
+        test_router_config(Tier::Low),
+    );
     let actor = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
     let entered = started.notified();
     let first = actor.submit_turn_channel(TurnRequest::new("work")).await.unwrap();
@@ -3204,20 +2970,33 @@ async fn a_notice_queued_behind_a_native_run_marks_it_waiting_for_the_tool_bound
 async fn steer_interrupts_a_native_run_that_has_no_open_tool_call() {
     use harness_runtime::{InputBoundary, InputDisposition, InputPolicy};
     let (started, never_released) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()).with_input_boundary(InputBoundary::ClaudeSdk));
+    let backend =
+        Arc::new(FakeBackend::new(RequestCapabilities::default()).with_input_boundary(InputBoundary::ClaudeSdk));
     backend.push_scripts([
         FakeStepScript::text("a long answer").with_barriers(started.clone(), never_released),
         FakeStepScript::text("steered run"),
     ]);
-    let cfg = SessionActorConfig::new(SessionId::new("native-steer"), HarnessFeatures::default(), test_router_config(Tier::Low));
+    let cfg = SessionActorConfig::new(
+        SessionId::new("native-steer"),
+        HarnessFeatures::default(),
+        test_router_config(Tier::Low),
+    );
     let actor = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
     let entered = started.notified();
     let old = actor.submit_turn_channel(TurnRequest::new("write a lot")).await.unwrap();
     entered.await;
-    let (disposition, prepare, next) = actor.admit_turn(TurnRequest::new("stop, do this instead"), InputPolicy::Steer).await.unwrap();
-    let old = tokio::time::timeout(Duration::from_secs(3), old).await.expect("the steer must not wait for the generation to finish").unwrap().unwrap();
+    let (disposition, prepare, next) =
+        actor.admit_turn(TurnRequest::new("stop, do this instead"), InputPolicy::Steer).await.unwrap();
+    let old = tokio::time::timeout(Duration::from_secs(3), old)
+        .await
+        .expect("the steer must not wait for the generation to finish")
+        .unwrap()
+        .unwrap();
     assert_eq!(old.status, RunStatus::Cancelled);
-    assert!(old.events.iter().any(|e| matches!(e, PersistentEvent::RunFinished { reason, .. } if reason == "user_steered")));
+    assert!(old
+        .events
+        .iter()
+        .any(|e| matches!(e, PersistentEvent::RunFinished { reason, .. } if reason == "user_steered")));
     assert_eq!(disposition.await.unwrap(), InputDisposition::Prepare);
     prepare.send(TurnRequest::new("stop, do this instead")).unwrap();
     assert_ne!(next.await.unwrap().unwrap().run_id, old.run_id);
@@ -3228,19 +3007,25 @@ async fn steer_interrupts_a_native_run_that_has_no_open_tool_call() {
 async fn steer_leaves_a_native_run_alone_while_a_tool_call_is_open() {
     use harness_runtime::{InputBoundary, InputPolicy};
     let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()).with_input_boundary(InputBoundary::ClaudeSdk));
+    let backend =
+        Arc::new(FakeBackend::new(RequestCapabilities::default()).with_input_boundary(InputBoundary::ClaudeSdk));
     backend.push_scripts([
         FakeStepScript::text("native run with a tool").with_barriers(started.clone(), release.clone()),
         FakeStepScript::text("steered run"),
     ]);
-    let cfg = SessionActorConfig::new(SessionId::new("native-steer-tool"), HarnessFeatures::default(), test_router_config(Tier::Low));
+    let cfg = SessionActorConfig::new(
+        SessionId::new("native-steer-tool"),
+        HarnessFeatures::default(),
+        test_router_config(Tier::Low),
+    );
     let actor = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
     let entered = started.notified();
     let old = actor.submit_turn_channel(TurnRequest::new("run the build")).await.unwrap();
     entered.await;
     let control = backend.input_controls()[0].clone();
     let open_call = control.open_tool_call().expect("a running native run admits its tool calls");
-    let (_disposition, _prepare, _next) = actor.admit_turn(TurnRequest::new("also check this"), InputPolicy::Steer).await.unwrap();
+    let (_disposition, _prepare, _next) =
+        actor.admit_turn(TurnRequest::new("also check this"), InputPolicy::Steer).await.unwrap();
     assert_eq!(actor.snapshot().await.unwrap().state, SessionActorState::Running);
     assert!(control.state().steer, "the open call is detached through the fence");
     assert!(control.open_tool_call().is_none(), "no further call may start in the steered run");
@@ -3256,9 +3041,8 @@ async fn steer_and_queue_work_on_next_turn_native_boundary() {
 
     // 1. Steer interrupts immediately when no tool call is open.
     let (started, never_released) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let backend = Arc::new(
-        FakeBackend::new(RequestCapabilities::default()).with_input_boundary(InputBoundary::NextTurn),
-    );
+    let backend =
+        Arc::new(FakeBackend::new(RequestCapabilities::default()).with_input_boundary(InputBoundary::NextTurn));
     backend.push_scripts([
         FakeStepScript::text("long agy turn").with_barriers(started.clone(), never_released),
         FakeStepScript::text("steered agy reply"),
@@ -3272,10 +3056,8 @@ async fn steer_and_queue_work_on_next_turn_native_boundary() {
     let entered = started.notified();
     let old = actor.submit_turn_channel(TurnRequest::new("work")).await.unwrap();
     entered.await;
-    let (disposition, prepare, next) = actor
-        .admit_turn(TurnRequest::new("switch direction"), InputPolicy::Steer)
-        .await
-        .unwrap();
+    let (disposition, prepare, next) =
+        actor.admit_turn(TurnRequest::new("switch direction"), InputPolicy::Steer).await.unwrap();
     let old = tokio::time::timeout(Duration::from_secs(3), old)
         .await
         .expect("steer must interrupt NextTurn native run immediately")
@@ -3292,9 +3074,8 @@ async fn steer_and_queue_work_on_next_turn_native_boundary() {
 
     // 2. Queue marks input_control waiting (without steer) so native MCP tools yield cleanly.
     let (started2, release2) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let backend2 = Arc::new(
-        FakeBackend::new(RequestCapabilities::default()).with_input_boundary(InputBoundary::NextTurn),
-    );
+    let backend2 =
+        Arc::new(FakeBackend::new(RequestCapabilities::default()).with_input_boundary(InputBoundary::NextTurn));
     backend2.push_scripts([
         FakeStepScript::text("first turn").with_barriers(started2.clone(), release2.clone()),
         FakeStepScript::text("queued reply"),
@@ -3310,14 +3091,13 @@ async fn steer_and_queue_work_on_next_turn_native_boundary() {
     entered2.await;
     let control = backend2.input_controls()[0].clone();
     assert!(!control.state().waiting);
-    let (disp2, prep2, second) = actor2
-        .admit_turn(TurnRequest::new("follow up"), InputPolicy::Queue)
-        .await
-        .unwrap();
+    let (disp2, prep2, second) = actor2.admit_turn(TurnRequest::new("follow up"), InputPolicy::Queue).await.unwrap();
     assert_eq!(actor2.snapshot().await.unwrap().pending_turns, 1);
     assert!(control.state().waiting, "queued input must signal waiting on NextTurn boundary");
     assert!(!control.state().steer, "queue must not mark steer");
-    tokio::time::timeout(Duration::from_secs(1), control.user_input_arrived()).await.expect("a queued message ends a wait");
+    tokio::time::timeout(Duration::from_secs(1), control.user_input_arrived())
+        .await
+        .expect("a queued message ends a wait");
     release2.notify_one();
     assert_eq!(first.await.unwrap().unwrap().status, RunStatus::Succeeded);
     assert_eq!(disp2.await.unwrap(), InputDisposition::Prepare);
@@ -3334,14 +3114,22 @@ async fn steer_cancels_an_api_step_that_is_still_generating() {
         FakeStepScript::text("a long answer").with_barriers(started.clone(), never_released),
         FakeStepScript::text("steered run"),
     ]);
-    let cfg = SessionActorConfig::new(SessionId::new("api-steer"), HarnessFeatures::default(), test_router_config(Tier::Low));
+    let cfg =
+        SessionActorConfig::new(SessionId::new("api-steer"), HarnessFeatures::default(), test_router_config(Tier::Low));
     let actor = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
     let entered = started.notified();
     let old = actor.submit_turn_channel(TurnRequest::new("write a lot")).await.unwrap();
     entered.await;
     let (disposition, prepare, next) = actor.admit_turn(TurnRequest::new("stop"), InputPolicy::Steer).await.unwrap();
-    let old = tokio::time::timeout(Duration::from_secs(3), old).await.expect("the steer must not wait for the step").unwrap().unwrap();
-    assert!(old.events.iter().any(|e| matches!(e, PersistentEvent::RunFinished { reason, .. } if reason == "user_steered")));
+    let old = tokio::time::timeout(Duration::from_secs(3), old)
+        .await
+        .expect("the steer must not wait for the step")
+        .unwrap()
+        .unwrap();
+    assert!(old
+        .events
+        .iter()
+        .any(|e| matches!(e, PersistentEvent::RunFinished { reason, .. } if reason == "user_steered")));
     assert_eq!(disposition.await.unwrap(), InputDisposition::Prepare);
     prepare.send(TurnRequest::new("stop")).unwrap();
     assert_ne!(next.await.unwrap().unwrap().run_id, old.run_id);
@@ -3351,14 +3139,19 @@ async fn steer_cancels_an_api_step_that_is_still_generating() {
 #[tokio::test]
 async fn a_notice_queued_behind_an_api_run_follows_its_current_tool_batch() {
     let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let tools = Arc::new(BarrierToolRunner::new(started.clone(), release.clone(), ToolExecResult::ok_readonly("tool output")));
+    let tools =
+        Arc::new(BarrierToolRunner::new(started.clone(), release.clone(), ToolExecResult::ok_readonly("tool output")));
     let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
     backend.push_scripts([
         FakeStepScript::tool_calls(vec![(CallId::new("a"), "read".into(), json!({}))]),
         FakeStepScript::text("notice handled"),
         FakeStepScript::text("this step of the first run must not be requested"),
     ]);
-    let cfg = SessionActorConfig::new(SessionId::new("api-notice"), HarnessFeatures::default(), test_router_config(Tier::Low));
+    let cfg = SessionActorConfig::new(
+        SessionId::new("api-notice"),
+        HarnessFeatures::default(),
+        test_router_config(Tier::Low),
+    );
     let actor = SessionActorHandle::spawn(cfg, backend.clone(), tools).unwrap();
     let tool_started = started.notified();
     let first = actor.submit_turn_channel(TurnRequest::new("long task")).await.unwrap();
@@ -3366,9 +3159,16 @@ async fn a_notice_queued_behind_an_api_run_follows_its_current_tool_batch() {
     let notice = actor.submit_turn_channel(TurnRequest::new("JOB_FINISHED_NOTICE")).await.unwrap();
     assert_eq!(actor.snapshot().await.unwrap().pending_turns, 1);
     release.notify_one();
-    let first = tokio::time::timeout(Duration::from_secs(3), first).await.expect("the run must yield after its tool batch").unwrap().unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(3), first)
+        .await
+        .expect("the run must yield after its tool batch")
+        .unwrap()
+        .unwrap();
     assert_eq!(first.status, RunStatus::Succeeded);
-    assert!(first.events.iter().any(|e| matches!(e, PersistentEvent::RunFinished { reason, .. } if reason == "batch_boundary")));
+    assert!(first
+        .events
+        .iter()
+        .any(|e| matches!(e, PersistentEvent::RunFinished { reason, .. } if reason == "batch_boundary")));
     assert_eq!(first.tool_outputs[0].output, "tool output");
     let notice = notice.await.unwrap().unwrap();
     assert_ne!(notice.run_id, first.run_id);
@@ -3383,12 +3183,17 @@ async fn a_notice_queued_behind_an_api_run_follows_its_current_tool_batch() {
 async fn a_steering_notice_does_not_interrupt_a_generating_native_run() {
     use harness_runtime::{InputBoundary, InputPolicy};
     let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()).with_input_boundary(InputBoundary::ClaudeSdk));
+    let backend =
+        Arc::new(FakeBackend::new(RequestCapabilities::default()).with_input_boundary(InputBoundary::ClaudeSdk));
     backend.push_scripts([
         FakeStepScript::text("a long answer").with_barriers(started.clone(), release.clone()),
         FakeStepScript::text("wrap-up run"),
     ]);
-    let cfg = SessionActorConfig::new(SessionId::new("native-wrap"), HarnessFeatures::default(), test_router_config(Tier::Low));
+    let cfg = SessionActorConfig::new(
+        SessionId::new("native-wrap"),
+        HarnessFeatures::default(),
+        test_router_config(Tier::Low),
+    );
     let actor = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
     let entered = started.notified();
     let old = actor.submit_turn_channel(TurnRequest::new("write a lot")).await.unwrap();
@@ -3407,16 +3212,22 @@ async fn a_steering_notice_does_not_interrupt_a_generating_native_run() {
 #[tokio::test]
 async fn a_notice_that_follows_a_run_keeps_its_turn_scoped_tier() {
     let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let tools = Arc::new(BarrierToolRunner::new(started.clone(), release.clone(), ToolExecResult::ok_readonly("tool output")));
+    let tools =
+        Arc::new(BarrierToolRunner::new(started.clone(), release.clone(), ToolExecResult::ok_readonly("tool output")));
     let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
     backend.push_scripts([
         FakeStepScript::tool_calls(vec![(CallId::new("a"), "read".into(), json!({}))]),
         FakeStepScript::text("notice handled on the same tier"),
     ]);
-    let cfg = SessionActorConfig::new(SessionId::new("api-notice-tier"), HarnessFeatures::default(), test_router_config(Tier::Low));
+    let cfg = SessionActorConfig::new(
+        SessionId::new("api-notice-tier"),
+        HarnessFeatures::default(),
+        test_router_config(Tier::Low),
+    );
     let actor = SessionActorHandle::spawn(cfg, backend.clone(), tools).unwrap();
     let tool_started = started.notified();
-    let selector = ModelSelector { tier: Some(Tier::Med), explicit_model: None, thinking: None, duration: OverrideDuration::Turn };
+    let selector =
+        ModelSelector { tier: Some(Tier::Med), explicit_model: None, thinking: None, duration: OverrideDuration::Turn };
     let first = actor.submit_turn_channel(TurnRequest::new("long task").with_override(selector)).await.unwrap();
     tool_started.await;
     let mut notice = TurnRequest::new("JOB_FINISHED_NOTICE");
@@ -3427,7 +3238,10 @@ async fn a_notice_that_follows_a_run_keeps_its_turn_scoped_tier() {
     assert!(waiting.waiting && !waiting.user_waiting, "a notice does not end a wait");
     release.notify_one();
     let first = tokio::time::timeout(Duration::from_secs(3), first).await.expect("first run").unwrap().unwrap();
-    assert!(first.events.iter().any(|e| matches!(e, PersistentEvent::RunFinished { reason, .. } if reason == "batch_boundary")));
+    assert!(first
+        .events
+        .iter()
+        .any(|e| matches!(e, PersistentEvent::RunFinished { reason, .. } if reason == "batch_boundary")));
     let notice = notice.await.unwrap().unwrap();
     assert_ne!(notice.run_id, first.run_id);
     let requests = backend.recorded_requests();
@@ -3442,13 +3256,18 @@ async fn an_input_accepted_before_a_run_starts_marks_that_run_waiting() {
     use harness_runtime::{InputBoundary, InputDisposition, InputPolicy};
     let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     let (second_started, second_release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()).with_input_boundary(InputBoundary::ClaudeSdk));
+    let backend =
+        Arc::new(FakeBackend::new(RequestCapabilities::default()).with_input_boundary(InputBoundary::ClaudeSdk));
     backend.push_scripts([
         FakeStepScript::text("first").with_barriers(started.clone(), release.clone()),
         FakeStepScript::text("second").with_barriers(second_started.clone(), second_release.clone()),
         FakeStepScript::text("third"),
     ]);
-    let cfg = SessionActorConfig::new(SessionId::new("queued-early"), HarnessFeatures::default(), test_router_config(Tier::Low));
+    let cfg = SessionActorConfig::new(
+        SessionId::new("queued-early"),
+        HarnessFeatures::default(),
+        test_router_config(Tier::Low),
+    );
     let actor = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
     let entered = started.notified();
     let first = actor.submit_turn_channel(TurnRequest::new("one")).await.unwrap();
@@ -3484,15 +3303,18 @@ async fn accepted_queue_inputs_follow_the_whole_batch_in_fifo_order() {
         (CallId::new("b"), "read".into(), json!({})),
     ]));
     backend.push_script(FakeStepScript::text("finished"));
-    let cfg = SessionActorConfig::new(SessionId::new("fifo"), HarnessFeatures::default(), test_router_config(Tier::Low))
-        .with_context_config(harness_runtime::ContextAssemblyConfig::default());
+    let cfg =
+        SessionActorConfig::new(SessionId::new("fifo"), HarnessFeatures::default(), test_router_config(Tier::Low))
+            .with_context_config(harness_runtime::ContextAssemblyConfig::default());
     let tools = Arc::new(BarrierToolRunner::new(started.clone(), release.clone(), ToolExecResult::ok_readonly("ok")));
     let actor = SessionActorHandle::spawn(cfg, backend.clone(), tools).unwrap();
     let first_started = started.notified();
     let output = actor.submit_turn_channel(TurnRequest::new("initial")).await.unwrap();
     first_started.await;
-    let (a, _, _) = actor.admit_turn(TurnRequest::new("queued A").with_input_id("A"), InputPolicy::Queue).await.unwrap();
-    let (b, _, _) = actor.admit_turn(TurnRequest::new("queued B").with_input_id("B"), InputPolicy::Queue).await.unwrap();
+    let (a, _, _) =
+        actor.admit_turn(TurnRequest::new("queued A").with_input_id("A"), InputPolicy::Queue).await.unwrap();
+    let (b, _, _) =
+        actor.admit_turn(TurnRequest::new("queued B").with_input_id("B"), InputPolicy::Queue).await.unwrap();
     let second_started = started.notified();
     release.notify_one();
     second_started.await;
@@ -3504,11 +3326,16 @@ async fn accepted_queue_inputs_follow_the_whole_batch_in_fifo_order() {
     let requests = backend.recorded_requests();
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].run_id, requests[1].run_id);
-    let tail: Vec<_> = requests[1].messages.iter().flat_map(|m| &m.blocks).filter_map(|block| match block {
-        Block::ToolResult { call_id, .. } => Some(call_id.as_str()),
-        Block::Text { text } if text.starts_with("queued") => Some(text.as_str()),
-        _ => None,
-    }).collect();
+    let tail: Vec<_> = requests[1]
+        .messages
+        .iter()
+        .flat_map(|m| &m.blocks)
+        .filter_map(|block| match block {
+            Block::ToolResult { call_id, .. } => Some(call_id.as_str()),
+            Block::Text { text } if text.starts_with("queued") => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
     assert_eq!(tail, ["a", "b", "queued A", "queued B"]);
     assert_eq!(outcome.status, RunStatus::Succeeded);
     let actual_request = &requests[1];
@@ -3580,16 +3407,10 @@ async fn queue_capacity_limit_and_shutdown_or_drop_reject_pending_and_abort_infl
         );
         let handle = SessionActorHandle::spawn(cfg, backend, tools).expect("spawn");
 
-        let rx1 = handle
-            .submit_turn_channel(TurnRequest::new("active"))
-            .await
-            .expect("submit1");
+        let rx1 = handle.submit_turn_channel(TurnRequest::new("active")).await.expect("submit1");
         started.notified().await;
 
-        let rx2 = handle
-            .submit_turn_channel(TurnRequest::new("queued"))
-            .await
-            .expect("submit2");
+        let rx2 = handle.submit_turn_channel(TurnRequest::new("queued")).await.expect("submit2");
         while handle.snapshot().await.expect("snap").pending_turns < 1 {
             tokio::task::yield_now().await;
         }
@@ -3628,9 +3449,7 @@ async fn consecutive_queued_empty_inputs_do_not_recurse_and_run_finished_tracks_
     let mut empty_futs = Vec::new();
     for _ in 0..200 {
         let he = handle.clone();
-        empty_futs.push(tokio::spawn(async move {
-            he.submit_turn(TurnRequest::new("   ")).await
-        }));
+        empty_futs.push(tokio::spawn(async move { he.submit_turn(TurnRequest::new("   ")).await }));
     }
     while handle.snapshot().await.expect("snap").pending_turns < 200 {
         tokio::task::yield_now().await;
@@ -3648,9 +3467,7 @@ async fn consecutive_queued_empty_inputs_do_not_recurse_and_run_finished_tracks_
         .events
         .iter()
         .find_map(|ev| match ev {
-            PersistentEvent::RunFinished {
-                pending_input_ids, ..
-            } => Some(pending_input_ids.clone()),
+            PersistentEvent::RunFinished { pending_input_ids, .. } => Some(pending_input_ids.clone()),
             _ => None,
         })
         .expect("RunFinished event");
@@ -3670,8 +3487,7 @@ async fn corrupted_store_startup_warning_surfaces_on_first_turn_only() {
     std::fs::create_dir_all(store_path.parent().expect("parent")).expect("mkdir");
     std::fs::write(&store_path, b"{corrupted json!!!").expect("write corrupt");
 
-    let store: Arc<dyn CapabilityDowngradeStore> =
-        Arc::new(FileCapabilityDowngradeStore::new(&store_path));
+    let store: Arc<dyn CapabilityDowngradeStore> = Arc::new(FileCapabilityDowngradeStore::new(&store_path));
     let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(1_700_000_000_000));
     let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
     backend.push_scripts([FakeStepScript::text("t1"), FakeStepScript::text("t2")]);
@@ -3685,20 +3501,14 @@ async fn corrupted_store_startup_warning_surfaces_on_first_turn_only() {
     .with_downgrade_store(store, "v1", clock);
     let handle = SessionActorHandle::spawn(cfg, backend, tools).expect("spawn");
 
-    let o1 = handle
-        .submit_turn(TurnRequest::new("t1"))
-        .await
-        .expect("o1");
+    let o1 = handle.submit_turn(TurnRequest::new("t1")).await.expect("o1");
     assert!(o1.warnings.iter().any(|w| matches!(
         w,
         EphemeralNotification::ServerWarning { code, .. }
             if code == CAPABILITY_DOWNGRADE_FILE_CORRUPTED_WARNING_CODE
     )));
 
-    let o2 = handle
-        .submit_turn(TurnRequest::new("t2"))
-        .await
-        .expect("o2");
+    let o2 = handle.submit_turn(TurnRequest::new("t2")).await.expect("o2");
     assert!(!o2.warnings.iter().any(|w| matches!(
         w,
         EphemeralNotification::ServerWarning { code, .. }
@@ -3717,43 +3527,20 @@ async fn squash_policy_and_slump_shadow_consult_contract() {
         explicit_squash_requested: true,
         preflight_status: None,
     });
-    assert!(matches!(
-        dec,
-        SquashDecision::Skip {
-            reason: SquashSkipReason::NoTxStartCheckpoint,
-            ..
-        }
-    ));
+    assert!(matches!(dec, SquashDecision::Skip { reason: SquashSkipReason::NoTxStartCheckpoint, .. }));
 
     let backend_fail = Arc::new(FakeBackend::new(RequestCapabilities::default()));
-    backend_fail.push_script(FakeStepScript::error(ProviderError::Transport {
-        message: "net down".into(),
-        retryable: true,
-    }));
+    backend_fail
+        .push_script(FakeStepScript::error(ProviderError::Transport { message: "net down".into(), retryable: true }));
     let tools_fail = Arc::new(FakeToolRunner::new());
-    let handle_fail = spawn_actor(
-        Tier::Low,
-        HarnessFeatures::default(),
-        backend_fail,
-        tools_fail,
-    );
-    let failed_outcome = handle_fail
-        .submit_turn(TurnRequest::new("err"))
-        .await
-        .expect("failed turn outcome");
+    let handle_fail = spawn_actor(Tier::Low, HarnessFeatures::default(), backend_fail, tools_fail);
+    let failed_outcome = handle_fail.submit_turn(TurnRequest::new("err")).await.expect("failed turn outcome");
     assert_eq!(failed_outcome.status, RunStatus::Failed);
     assert!(matches!(
         failed_outcome.squash_decision,
-        SquashDecision::Skip {
-            reason: SquashSkipReason::TurnNotSucceeded,
-            rejection: None,
-            ..
-        }
+        SquashDecision::Skip { reason: SquashSkipReason::TurnNotSucceeded, rejection: None, .. }
     ));
-    assert!(!failed_outcome
-        .rejections
-        .iter()
-        .any(|r| r.code == RejectionCode::ReadonlyTxNoAutoSquash));
+    assert!(!failed_outcome.rejections.iter().any(|r| r.code == RejectionCode::ReadonlyTxNoAutoSquash));
 
     let backend_shadow = Arc::new(FakeBackend::new(RequestCapabilities::default()));
     backend_shadow.push_scripts([
@@ -3772,7 +3559,8 @@ async fn squash_policy_and_slump_shadow_consult_contract() {
         preflight_status: None,
         slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 1 }),
         slump_outcomes: Vec::new(),
-        harness_notes: Vec::new(), hot_files: Vec::new(),
+        harness_notes: Vec::new(),
+        hot_files: Vec::new(),
     };
     tools_shadow.push_results([fail(), fail()]);
 
@@ -3786,34 +3574,22 @@ async fn squash_policy_and_slump_shadow_consult_contract() {
         test_router_config(Tier::Low),
     )
     .with_estimated_window_tokens(50_000);
-    let handle_shadow =
-        SessionActorHandle::spawn(cfg, backend_shadow, tools_shadow).expect("spawn");
-    let outcome_shadow = handle_shadow
-        .submit_turn(TurnRequest::new("slump shadow"))
-        .await
-        .expect("ok");
+    let handle_shadow = SessionActorHandle::spawn(cfg, backend_shadow, tools_shadow).expect("spawn");
+    let outcome_shadow = handle_shadow.submit_turn(TurnRequest::new("slump shadow")).await.expect("ok");
     assert_eq!(outcome_shadow.slump_escalations.len(), 1);
     assert!(outcome_shadow.override_outcomes.is_empty());
-    let borrowed=handle_shadow.submit_turn(TurnRequest::new("next complete turn")).await.unwrap();
-    assert_eq!(borrowed.effective_target.tier,Tier::Med);
-    assert_eq!(
-        borrowed.override_outcomes[0].routing_mode,
-        RoutingMode::ShadowConsultAndInject
-    );
+    let borrowed = handle_shadow.submit_turn(TurnRequest::new("next complete turn")).await.unwrap();
+    assert_eq!(borrowed.effective_target.tier, Tier::Med);
+    assert_eq!(borrowed.override_outcomes[0].routing_mode, RoutingMode::ShadowConsultAndInject);
 }
 
 #[tokio::test]
 async fn synchronous_store_held_file_lock_times_out_with_persist_warning() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("state.json");
-    let store = Arc::new(
-        FileCapabilityDowngradeStore::new(&path).with_lock_timeout(Duration::from_millis(50)),
-    );
+    let store = Arc::new(FileCapabilityDowngradeStore::new(&path).with_lock_timeout(Duration::from_millis(50)));
     let actor = disk_actor(Arc::clone(&store) as Arc<dyn CapabilityDowngradeStore>);
-    actor
-        .submit_turn(TurnRequest::new("warm"))
-        .await
-        .expect("warm");
+    actor.submit_turn(TurnRequest::new("warm")).await.expect("warm");
     let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -3822,18 +3598,14 @@ async fn synchronous_store_held_file_lock_times_out_with_persist_warning() {
         .open(store.lock_path())
         .expect("lock file");
     lock.lock().expect("hold lock");
-    let outcome = actor
-        .submit_turn(disk_switch())
-        .await
-        .expect("disk timeout is a warning");
+    let outcome = actor.submit_turn(disk_switch()).await.expect("disk timeout is a warning");
     assert_eq!(outcome.status, RunStatus::Succeeded);
-    assert!(outcome.warnings.iter().any(|warning| matches!(warning,
-        EphemeralNotification::ServerWarning { code, .. } if code == CAPABILITY_DOWNGRADE_PERSIST_FAILED_WARNING_CODE)));
+    assert!(
+        outcome.warnings.iter().any(|warning| matches!(warning,
+        EphemeralNotification::ServerWarning { code, .. } if code == CAPABILITY_DOWNGRADE_PERSIST_FAILED_WARNING_CODE))
+    );
     drop(lock);
-    actor
-        .snapshot()
-        .await
-        .expect("responsive after bounded synchronous I/O");
+    actor.snapshot().await.expect("responsive after bounded synchronous I/O");
     actor.shutdown().await.expect("shutdown");
 }
 
@@ -3849,23 +3621,13 @@ async fn set_effort_turn_binds_to_next_queued_turn_and_rejects_conflict_with_exp
             FakeStepScript::text("t2"),
             FakeStepScript::text("t3"),
         ]);
-        let handle = spawn_actor(
-            Tier::Low,
-            HarnessFeatures::default(),
-            Arc::clone(&backend),
-            Arc::new(FakeToolRunner::new()),
-        );
+        let handle =
+            spawn_actor(Tier::Low, HarnessFeatures::default(), Arc::clone(&backend), Arc::new(FakeToolRunner::new()));
 
-        let rx1 = handle
-            .submit_turn_channel(TurnRequest::new("t1"))
-            .await
-            .expect("s1");
+        let rx1 = handle.submit_turn_channel(TurnRequest::new("t1")).await.expect("s1");
         s1.notified().await;
 
-        let rx2 = handle
-            .submit_turn_channel(TurnRequest::new("t2"))
-            .await
-            .expect("s2");
+        let rx2 = handle.submit_turn_channel(TurnRequest::new("t2")).await.expect("s2");
         let rx3 = handle
             .submit_turn_channel(TurnRequest::new("t3").with_override(ModelSelector {
                 tier: None,
@@ -3910,17 +3672,10 @@ async fn set_effort_turn_binds_to_next_queued_turn_and_rejects_conflict_with_exp
             FakeStepScript::text("t2"),
             FakeStepScript::text("t3"),
         ]);
-        let handle = spawn_actor(
-            Tier::Low,
-            HarnessFeatures::default(),
-            Arc::clone(&backend),
-            Arc::new(FakeToolRunner::new()),
-        );
+        let handle =
+            spawn_actor(Tier::Low, HarnessFeatures::default(), Arc::clone(&backend), Arc::new(FakeToolRunner::new()));
 
-        let rx1 = handle
-            .submit_turn_channel(TurnRequest::new("t1"))
-            .await
-            .expect("s1");
+        let rx1 = handle.submit_turn_channel(TurnRequest::new("t1")).await.expect("s1");
         s1.notified().await;
 
         let rx2 = handle
@@ -3932,10 +3687,7 @@ async fn set_effort_turn_binds_to_next_queued_turn_and_rejects_conflict_with_exp
             }))
             .await
             .expect("s2");
-        let rx3 = handle
-            .submit_turn_channel(TurnRequest::new("t3"))
-            .await
-            .expect("s3");
+        let rx3 = handle.submit_turn_channel(TurnRequest::new("t3")).await.expect("s3");
         while handle.snapshot().await.expect("snap").pending_turns < 2 {
             tokio::task::yield_now().await;
         }
@@ -3949,11 +3701,7 @@ async fn set_effort_turn_binds_to_next_queued_turn_and_rejects_conflict_with_exp
             })
             .await
             .expect_err("conflict must be rejected explicitly");
-        assert!(
-            matches!(err, RuntimeError::EffortOverrideConflict { .. }),
-            "got {:?}",
-            err
-        );
+        assert!(matches!(err, RuntimeError::EffortOverrideConflict { .. }), "got {:?}", err);
 
         r1.notify_one();
         let _o1 = rx1.await.expect("r1").expect("o1");
@@ -3978,30 +3726,21 @@ async fn once_step_revert_then_pinned_step_reports_last_executed_target_as_effec
         )]),
         FakeStepScript::text("step 2 executed on pinned med"),
     ]);
-    let handle = spawn_actor(
-        Tier::Low,
-        HarnessFeatures::default(),
-        Arc::clone(&backend),
-        Arc::new(FakeToolRunner::new()),
-    );
+    let handle =
+        spawn_actor(Tier::Low, HarnessFeatures::default(), Arc::clone(&backend), Arc::new(FakeToolRunner::new()));
 
     let outcome = handle
-        .submit_turn(
-            TurnRequest::new("once then pinned").with_override(ModelSelector {
-                tier: Some(Tier::High),
-                explicit_model: None,
-                thinking: None,
-                duration: OverrideDuration::Once,
-            }),
-        )
+        .submit_turn(TurnRequest::new("once then pinned").with_override(ModelSelector {
+            tier: Some(Tier::High),
+            explicit_model: None,
+            thinking: None,
+            duration: OverrideDuration::Once,
+        }))
         .await
         .expect("turn ok");
 
     assert_eq!(outcome.status, RunStatus::Succeeded);
-    assert!(
-        outcome.reverted_to_baseline,
-        "step 1 Once revert occurred mid-turn"
-    );
+    assert!(outcome.reverted_to_baseline, "step 1 Once revert occurred mid-turn");
     assert_eq!(
         outcome.effective_target.tier,
         Tier::Med,
@@ -4015,8 +3754,7 @@ async fn once_step_revert_then_pinned_step_reports_last_executed_target_as_effec
 }
 
 #[tokio::test]
-async fn set_effort_once_during_ending_step_does_not_pollute_current_turn_and_applies_next_request()
-{
+async fn set_effort_once_during_ending_step_does_not_pollute_current_turn_and_applies_next_request() {
     let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
     let s1 = Arc::new(Notify::new());
     let r1 = Arc::new(Notify::new());
@@ -4025,17 +3763,10 @@ async fn set_effort_once_during_ending_step_does_not_pollute_current_turn_and_ap
         FakeStepScript::text("t2 uses Once"),
         FakeStepScript::text("t3 back on low"),
     ]);
-    let handle = spawn_actor(
-        Tier::Low,
-        HarnessFeatures::default(),
-        Arc::clone(&backend),
-        Arc::new(FakeToolRunner::new()),
-    );
+    let handle =
+        spawn_actor(Tier::Low, HarnessFeatures::default(), Arc::clone(&backend), Arc::new(FakeToolRunner::new()));
 
-    let rx1 = handle
-        .submit_turn_channel(TurnRequest::new("t1"))
-        .await
-        .expect("s1");
+    let rx1 = handle.submit_turn_channel(TurnRequest::new("t1")).await.expect("s1");
     s1.notified().await;
 
     handle
@@ -4053,32 +3784,21 @@ async fn set_effort_once_during_ending_step_does_not_pollute_current_turn_and_ap
     assert_eq!(o1.effective_target.tier, Tier::Low);
     assert!(!o1.reverted_to_baseline);
     assert!(
-        !o1.events
-            .iter()
-            .any(|ev| matches!(ev, PersistentEvent::EffortChanged { .. })),
+        !o1.events.iter().any(|ev| matches!(ev, PersistentEvent::EffortChanged { .. })),
         "unexecuted Once must not pollute ending turn: {:?}",
         o1.events
     );
 
     // 下一次实际发出的模型请求（T2）消费该 Once 并正确归还。
-    let o2 = handle
-        .submit_turn(TurnRequest::new("t2"))
-        .await
-        .expect("o2");
+    let o2 = handle.submit_turn(TurnRequest::new("t2")).await.expect("o2");
     assert_eq!(o2.effective_target.tier, Tier::High);
     assert!(o2.reverted_to_baseline);
     assert_eq!(o2.post_turn_target.tier, Tier::Low);
 
-    let o3 = handle
-        .submit_turn(TurnRequest::new("t3"))
-        .await
-        .expect("o3");
+    let o3 = handle.submit_turn(TurnRequest::new("t3")).await.expect("o3");
     assert_eq!(o3.effective_target.tier, Tier::Low);
     let reqs = backend.recorded_requests();
-    assert_eq!(
-        reqs.iter().map(|r| r.tier).collect::<Vec<_>>(),
-        vec![Tier::Low, Tier::High, Tier::Low]
-    );
+    assert_eq!(reqs.iter().map(|r| r.tier).collect::<Vec<_>>(), vec![Tier::Low, Tier::High, Tier::Low]);
 }
 
 #[test]
@@ -4109,11 +3829,8 @@ fn cache_guard_read_failure_on_upsert_aborts_write_and_preserves_old_file() {
     {
         use std::os::windows::fs::OpenOptionsExt;
         // 独占打开（share_mode=0）使后续读取旧文件稳定报 PermissionDenied/共享冲突。
-        let exclusive_guard = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(&store_path)
-            .expect("open exclusive handle");
+        let exclusive_guard =
+            std::fs::OpenOptions::new().read(true).share_mode(0).open(&store_path).expect("open exclusive handle");
 
         let err = store
             .upsert(
@@ -4139,10 +3856,7 @@ fn cache_guard_read_failure_on_upsert_aborts_write_and_preserves_old_file() {
     }
 
     let after_bytes = std::fs::read(&store_path).expect("read after aborted upsert");
-    assert_eq!(
-        after_bytes, original_bytes,
-        "existing file bytes must be preserved intact"
-    );
+    assert_eq!(after_bytes, original_bytes, "existing file bytes must be preserved intact");
     let loaded = store.load("v1", 1_700_000_001_500);
     assert_eq!(loaded.entries.len(), 1);
     assert_eq!(loaded.entries[0].model_id, "opus");
@@ -4163,19 +3877,12 @@ async fn shutdown_awaits_aborted_tasks_closes_queue_and_rejects_remaining_comman
         HarnessFeatures::default(),
         test_router_config(Tier::Low),
     );
-    let handle =
-        SessionActorHandle::spawn(cfg, backend, Arc::new(FakeToolRunner::new())).expect("spawn");
+    let handle = SessionActorHandle::spawn(cfg, backend, Arc::new(FakeToolRunner::new())).expect("spawn");
 
-    let rx1 = handle
-        .submit_turn_channel(TurnRequest::new("active"))
-        .await
-        .expect("s1");
+    let rx1 = handle.submit_turn_channel(TurnRequest::new("active")).await.expect("s1");
     started.notified().await;
 
-    let rx2 = handle
-        .submit_turn_channel(TurnRequest::new("queued"))
-        .await
-        .expect("s2");
+    let rx2 = handle.submit_turn_channel(TurnRequest::new("queued")).await.expect("s2");
     while handle.snapshot().await.expect("snap").pending_turns < 1 {
         tokio::task::yield_now().await;
     }
@@ -4189,10 +3896,7 @@ async fn shutdown_awaits_aborted_tasks_closes_queue_and_rejects_remaining_comman
     );
     assert_eq!(rx1.await.expect("r1"), Err(RuntimeError::ActorClosed));
     assert_eq!(rx2.await.expect("r2"), Err(RuntimeError::ActorClosed));
-    assert_eq!(
-        handle.submit_turn(TurnRequest::new("after shutdown")).await,
-        Err(RuntimeError::ActorClosed)
-    );
+    assert_eq!(handle.submit_turn(TurnRequest::new("after shutdown")).await, Err(RuntimeError::ActorClosed));
 }
 
 fn disk_actor(store: Arc<dyn CapabilityDowngradeStore>) -> SessionActorHandle {
@@ -4218,10 +3922,7 @@ fn disk_switch() -> TurnRequest {
 }
 async fn assert_restart_routing(path: &std::path::Path, expected: RoutingMode) {
     let actor = disk_actor(Arc::new(FileCapabilityDowngradeStore::new(path)));
-    let result = actor
-        .submit_turn(disk_switch())
-        .await
-        .expect("restart turn");
+    let result = actor.submit_turn(disk_switch()).await.expect("restart turn");
     assert_eq!(result.override_outcomes[0].routing_mode, expected);
     actor.shutdown().await.expect("restart shutdown");
 }
@@ -4233,46 +3934,15 @@ async fn two_live_actors_share_path_and_both_initialize_read_and_write() {
     let first = disk_actor(Arc::new(FileCapabilityDowngradeStore::new(&path)));
     let second = disk_actor(Arc::new(FileCapabilityDowngradeStore::new(&path)));
     first.snapshot().await.expect("first initialized");
-    second
-        .snapshot()
-        .await
-        .expect("second initialized while first lives");
-    first
-        .submit_turn(TurnRequest::new("warm a"))
-        .await
-        .expect("warm a");
-    second
-        .submit_turn(TurnRequest::new("warm b"))
-        .await
-        .expect("warm b");
-    assert_eq!(
-        first
-            .submit_turn(disk_switch())
-            .await
-            .expect("write a")
-            .cache_downgrades
-            .len(),
-        1
-    );
-    second
-        .clear_all_capability_downgrades()
-        .await
-        .expect("b clears a");
-    assert_eq!(
-        second
-            .submit_turn(disk_switch())
-            .await
-            .expect("write b")
-            .cache_downgrades
-            .len(),
-        1
-    );
+    second.snapshot().await.expect("second initialized while first lives");
+    first.submit_turn(TurnRequest::new("warm a")).await.expect("warm a");
+    second.submit_turn(TurnRequest::new("warm b")).await.expect("warm b");
+    assert_eq!(first.submit_turn(disk_switch()).await.expect("write a").cache_downgrades.len(), 1);
+    second.clear_all_capability_downgrades().await.expect("b clears a");
+    assert_eq!(second.submit_turn(disk_switch()).await.expect("write b").cache_downgrades.len(), 1);
     // A third live session synchronously reads B's committed downgrade.
     assert_restart_routing(&path, RoutingMode::ShadowConsultAndInject).await;
-    first
-        .clear_capability_downgrade(ProviderId("claude".into()), "opus")
-        .await
-        .expect("a clears b");
+    first.clear_capability_downgrade(ProviderId("claude".into()), "opus").await.expect("a clears b");
     assert_restart_routing(&path, RoutingMode::InPlace).await;
     first.shutdown().await.expect("shutdown a");
     second.snapshot().await.expect("b survives a closing");
@@ -4285,21 +3955,12 @@ async fn synchronous_write_then_channel_or_global_clear_stays_cleared_after_rest
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("state.json");
         let actor = disk_actor(Arc::new(FileCapabilityDowngradeStore::new(&path)));
-        actor
-            .submit_turn(TurnRequest::new("warm"))
-            .await
-            .expect("warm");
+        actor.submit_turn(TurnRequest::new("warm")).await.expect("warm");
         actor.submit_turn(disk_switch()).await.expect("write");
         if all {
-            actor
-                .clear_all_capability_downgrades()
-                .await
-                .expect("clear all");
+            actor.clear_all_capability_downgrades().await.expect("clear all");
         } else {
-            actor
-                .clear_capability_downgrade(ProviderId("claude".into()), "opus")
-                .await
-                .expect("clear channel");
+            actor.clear_capability_downgrade(ProviderId("claude".into()), "opus").await.expect("clear channel");
         }
         actor.shutdown().await.expect("shutdown");
         let store = FileCapabilityDowngradeStore::new(&path);
@@ -4314,30 +3975,15 @@ async fn synchronous_clear_then_new_write_survives_restart() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("state.json");
         let actor = disk_actor(Arc::new(FileCapabilityDowngradeStore::new(&path)));
-        actor
-            .submit_turn(TurnRequest::new("warm"))
-            .await
-            .expect("warm");
+        actor.submit_turn(TurnRequest::new("warm")).await.expect("warm");
         if all {
-            actor
-                .clear_all_capability_downgrades()
-                .await
-                .expect("clear all");
+            actor.clear_all_capability_downgrades().await.expect("clear all");
         } else {
-            actor
-                .clear_capability_downgrade(ProviderId("claude".into()), "opus")
-                .await
-                .expect("clear channel");
+            actor.clear_capability_downgrade(ProviderId("claude".into()), "opus").await.expect("clear channel");
         }
         actor.submit_turn(disk_switch()).await.expect("write");
         actor.shutdown().await.expect("shutdown");
-        assert_eq!(
-            FileCapabilityDowngradeStore::new(&path)
-                .read_raw_entries()
-                .expect("read")
-                .len(),
-            1
-        );
+        assert_eq!(FileCapabilityDowngradeStore::new(&path).read_raw_entries().expect("read").len(), 1);
         assert_restart_routing(&path, RoutingMode::ShadowConsultAndInject).await;
     }
 }
@@ -4345,57 +3991,155 @@ async fn synchronous_clear_then_new_write_survives_restart() {
 #[tokio::test]
 async fn auto_tier_runs_only_at_boundary_persists_and_respects_user_override() {
     use harness_types::auto_tier::TierAdvice;
-    let backend=Arc::new(FakeBackend::default());
-    backend.push_scripts((0..6).map(|_|FakeStepScript::text("done")));
-    let mut features=HarnessFeatures::default();features.enable_anti_slump=false;
-    let handle=spawn_actor(Tier::Low,features,backend.clone(),Arc::new(FakeToolRunner::new()));
-    let request=|tier:Option<Tier>| {let mut r=TurnRequest::new("task");r.tier_advice=Some(TierAdvice{input_id:"accepted-input".into(),mode:harness_types::auto_tier::AutoTierMode::Tier,suggested:tier,suggested_effort:None,baseline_tier:Tier::Low,baseline_effort:ThinkingLevel::Off,score:Some(0.5),reason:"rubric".into(),downgrade_confirmations:2,shadow:false,direction:None,confidence:None});r};
-    let first=handle.submit_turn(request(Some(Tier::Med))).await.unwrap();assert_eq!(first.status,RunStatus::Succeeded);
-    assert_eq!(handle.snapshot().await.unwrap().active.tier,Tier::Med);
-    handle.submit_turn(request(Some(Tier::Low))).await.unwrap();assert_eq!(handle.snapshot().await.unwrap().active.tier,Tier::Med);
-    handle.submit_turn(request(Some(Tier::Low))).await.unwrap();assert_eq!(handle.snapshot().await.unwrap().active.tier,Tier::Low);
-    handle.submit_turn(request(None)).await.unwrap();assert_eq!(handle.snapshot().await.unwrap().active.tier,Tier::Low);
-    let explicit=request(Some(Tier::High)).with_override(ModelSelector{tier:Some(Tier::Med),explicit_model:None,thinking:None,duration:OverrideDuration::Turn});
-    handle.submit_turn(explicit).await.unwrap();assert_eq!(handle.snapshot().await.unwrap().active.tier,Tier::Low);
+    let backend = Arc::new(FakeBackend::default());
+    backend.push_scripts((0..6).map(|_| FakeStepScript::text("done")));
+    let mut features = HarnessFeatures::default();
+    features.enable_anti_slump = false;
+    let handle = spawn_actor(Tier::Low, features, backend.clone(), Arc::new(FakeToolRunner::new()));
+    let request = |tier: Option<Tier>| {
+        let mut r = TurnRequest::new("task");
+        r.tier_advice = Some(TierAdvice {
+            input_id: "accepted-input".into(),
+            mode: harness_types::auto_tier::AutoTierMode::Tier,
+            suggested: tier,
+            suggested_effort: None,
+            baseline_tier: Tier::Low,
+            baseline_effort: ThinkingLevel::Off,
+            score: Some(0.5),
+            reason: "rubric".into(),
+            downgrade_confirmations: 2,
+            shadow: false,
+            direction: None,
+            confidence: None,
+        });
+        r
+    };
+    let first = handle.submit_turn(request(Some(Tier::Med))).await.unwrap();
+    assert_eq!(first.status, RunStatus::Succeeded);
+    assert_eq!(handle.snapshot().await.unwrap().active.tier, Tier::Med);
+    handle.submit_turn(request(Some(Tier::Low))).await.unwrap();
+    assert_eq!(handle.snapshot().await.unwrap().active.tier, Tier::Med);
+    handle.submit_turn(request(Some(Tier::Low))).await.unwrap();
+    assert_eq!(handle.snapshot().await.unwrap().active.tier, Tier::Low);
     handle.submit_turn(request(None)).await.unwrap();
-    let requests=backend.recorded_requests();assert_eq!(requests.len(),6);
-    assert_eq!(requests.iter().map(|r|r.model_id.as_str()).collect::<Vec<_>>(),vec!["4h","4h","gemini-flash","gemini-flash","4h","gemini-flash"]);
+    assert_eq!(handle.snapshot().await.unwrap().active.tier, Tier::Low);
+    let explicit = request(Some(Tier::High)).with_override(ModelSelector {
+        tier: Some(Tier::Med),
+        explicit_model: None,
+        thinking: None,
+        duration: OverrideDuration::Turn,
+    });
+    handle.submit_turn(explicit).await.unwrap();
+    assert_eq!(handle.snapshot().await.unwrap().active.tier, Tier::Low);
+    handle.submit_turn(request(None)).await.unwrap();
+    let requests = backend.recorded_requests();
+    assert_eq!(requests.len(), 6);
+    assert_eq!(
+        requests.iter().map(|r| r.model_id.as_str()).collect::<Vec<_>>(),
+        vec!["4h", "4h", "gemini-flash", "gemini-flash", "4h", "gemini-flash"]
+    );
     handle.shutdown().await.unwrap();
 }
 
-
 #[test]
 fn auto_subscription_thinking_cache_zero_uses_existing_durable_warning() {
- let mut router=TierRouter::new(test_router_config(Tier::High)).unwrap();
- let caps=RequestCapabilities::claude_subscription();let provider=ProviderId::new("claude");
- router.cache_guard_mut().observe_usage(&provider,"opus",10000);
- router.apply_auto_selection(ModelSelector{tier:None,explicit_model:None,thinking:Some(ThinkingLevel::Low),duration:OverrideDuration::Pinned},&caps,100,false).unwrap();
- assert!(router.cache_guard().pending_check().is_some());
- let warning=router.cache_guard_mut().observe_usage(&provider,"opus",0).expect("lossless claim must be checked");
- assert!(matches!(warning.persistent_event,PersistentEvent::BackendCapabilityDowngraded{actual_cache_read:0,..}));
- assert!(matches!(warning.notification,EphemeralNotification::ServerWarning{ref code,..} if code==CACHE_INVALIDATION_WARNING_CODE));
+    let mut router = TierRouter::new(test_router_config(Tier::High)).unwrap();
+    let caps = RequestCapabilities::claude_subscription();
+    let provider = ProviderId::new("claude");
+    router.cache_guard_mut().observe_usage(&provider, "opus", 10000);
+    router
+        .apply_auto_selection(
+            ModelSelector {
+                tier: None,
+                explicit_model: None,
+                thinking: Some(ThinkingLevel::Low),
+                duration: OverrideDuration::Pinned,
+            },
+            &caps,
+            100,
+            false,
+        )
+        .unwrap();
+    assert!(router.cache_guard().pending_check().is_some());
+    let warning = router.cache_guard_mut().observe_usage(&provider, "opus", 0).expect("lossless claim must be checked");
+    assert!(matches!(
+        warning.persistent_event,
+        PersistentEvent::BackendCapabilityDowngraded { actual_cache_read: 0, .. }
+    ));
+    assert!(
+        matches!(warning.notification,EphemeralNotification::ServerWarning{ref code,..} if code==CACHE_INVALIDATION_WARNING_CODE)
+    );
 }
-
 
 #[tokio::test]
 async fn auto_relative_effort_is_blocked_for_three_turns_after_slump() {
- use harness_types::auto_tier::{TierAdvice,AutoTierMode};
- let backend=Arc::new(FakeBackend::default());let tools=Arc::new(FakeToolRunner::new());
- for _ in 0..2 {let mut r=ToolExecResult::ok_readonly("failed");r.is_error=true;r.slump_signal=Some(SlumpSignal::StaleRevision);tools.push_result(r);}
- backend.push_scripts([FakeStepScript::tool_calls(vec![(CallId::new("e1"),"h.edit".into(),json!({}))]),FakeStepScript::tool_calls(vec![(CallId::new("e2"),"h.edit".into(),json!({}))]),FakeStepScript::text("failed task")]);
- backend.push_scripts((0..7).map(|_|FakeStepScript::text("done")));
- let actor=spawn_actor(Tier::Low,HarnessFeatures{anti_slump_mode:harness_types::features::AntiSlumpMode::Borrow,..HarnessFeatures::ultra_saver()},backend.clone(),tools);
- actor.update_baseline(ModelSelector{tier:Some(Tier::Low),explicit_model:None,thinking:Some(ThinkingLevel::High),duration:OverrideDuration::Pinned}).await.unwrap();
- actor.submit_turn(TurnRequest::new("hard task")).await.unwrap();
- let req=||{let mut r=TurnRequest::new("继续");r.tier_advice=Some(TierAdvice{input_id:"i".into(),mode:AutoTierMode::Effort,suggested:None,suggested_effort:None,baseline_tier:Tier::Low,baseline_effort:ThinkingLevel::Off,score:Some(0.99),reason:"short followup".into(),downgrade_confirmations:2,shadow:false,direction:Some("down".into()),confidence:Some(0.99)});r};
- let borrowed=actor.submit_turn(req()).await.unwrap();assert_eq!(borrowed.effective_target.tier,Tier::Med);
- // Borrowed turn restores baseline; no automatic downgrade for the next three turns.
- for _ in 0..3 {actor.submit_turn(req()).await.unwrap();}
- assert_eq!(actor.snapshot().await.unwrap().active.thinking,ThinkingLevel::High);
- actor.submit_turn(req()).await.unwrap();assert_eq!(actor.snapshot().await.unwrap().active.thinking,ThinkingLevel::High);
- actor.submit_turn(req()).await.unwrap();assert_eq!(actor.snapshot().await.unwrap().active.thinking,ThinkingLevel::Medium);
- actor.shutdown().await.unwrap();
- let requests=backend.recorded_requests();assert_eq!(requests[3].tier,Tier::Med);assert_eq!(requests[3].thinking,ThinkingLevel::Medium);
+    use harness_types::auto_tier::{AutoTierMode, TierAdvice};
+    let backend = Arc::new(FakeBackend::default());
+    let tools = Arc::new(FakeToolRunner::new());
+    for _ in 0..2 {
+        let mut r = ToolExecResult::ok_readonly("failed");
+        r.is_error = true;
+        r.slump_signal = Some(SlumpSignal::StaleRevision);
+        tools.push_result(r);
+    }
+    backend.push_scripts([
+        FakeStepScript::tool_calls(vec![(CallId::new("e1"), "h.edit".into(), json!({}))]),
+        FakeStepScript::tool_calls(vec![(CallId::new("e2"), "h.edit".into(), json!({}))]),
+        FakeStepScript::text("failed task"),
+    ]);
+    backend.push_scripts((0..7).map(|_| FakeStepScript::text("done")));
+    let actor = spawn_actor(
+        Tier::Low,
+        HarnessFeatures {
+            anti_slump_mode: harness_types::features::AntiSlumpMode::Borrow,
+            ..HarnessFeatures::ultra_saver()
+        },
+        backend.clone(),
+        tools,
+    );
+    actor
+        .update_baseline(ModelSelector {
+            tier: Some(Tier::Low),
+            explicit_model: None,
+            thinking: Some(ThinkingLevel::High),
+            duration: OverrideDuration::Pinned,
+        })
+        .await
+        .unwrap();
+    actor.submit_turn(TurnRequest::new("hard task")).await.unwrap();
+    let req = || {
+        let mut r = TurnRequest::new("继续");
+        r.tier_advice = Some(TierAdvice {
+            input_id: "i".into(),
+            mode: AutoTierMode::Effort,
+            suggested: None,
+            suggested_effort: None,
+            baseline_tier: Tier::Low,
+            baseline_effort: ThinkingLevel::Off,
+            score: Some(0.99),
+            reason: "short followup".into(),
+            downgrade_confirmations: 2,
+            shadow: false,
+            direction: Some("down".into()),
+            confidence: Some(0.99),
+        });
+        r
+    };
+    let borrowed = actor.submit_turn(req()).await.unwrap();
+    assert_eq!(borrowed.effective_target.tier, Tier::Med);
+    // Borrowed turn restores baseline; no automatic downgrade for the next three turns.
+    for _ in 0..3 {
+        actor.submit_turn(req()).await.unwrap();
+    }
+    assert_eq!(actor.snapshot().await.unwrap().active.thinking, ThinkingLevel::High);
+    actor.submit_turn(req()).await.unwrap();
+    assert_eq!(actor.snapshot().await.unwrap().active.thinking, ThinkingLevel::High);
+    actor.submit_turn(req()).await.unwrap();
+    assert_eq!(actor.snapshot().await.unwrap().active.thinking, ThinkingLevel::Medium);
+    actor.shutdown().await.unwrap();
+    let requests = backend.recorded_requests();
+    assert_eq!(requests[3].tier, Tier::Med);
+    assert_eq!(requests[3].thinking, ThinkingLevel::Medium);
 }
 
 #[path = "cases/actor_hot.rs"]
@@ -4405,7 +4149,10 @@ fn truncated_script(text: &str, finish_reason: &str) -> FakeStepScript {
     FakeStepScript {
         events: vec![
             Ok(harness_types::ModelEvent::TextDelta { text: text.to_string() }),
-            Ok(harness_types::ModelEvent::Finished { finish_reason: finish_reason.to_string(), native_finish_reason: None }),
+            Ok(harness_types::ModelEvent::Finished {
+                finish_reason: finish_reason.to_string(),
+                native_finish_reason: None,
+            }),
         ],
         delay: None,
         on_start: None,
@@ -4433,7 +4180,11 @@ async fn tool_panic_is_attributed_to_the_panicking_call_only() {
     let first = by_id("c1").expect("c1 keeps its real result");
     assert!(!first.is_error && first.output == "first call really finished");
     let second = by_id("c2").expect("c2 records the panic");
-    assert!(second.is_error && second.output.contains("panicked") && second.output.contains("disk exploded"), "{}", second.output);
+    assert!(
+        second.is_error && second.output.contains("panicked") && second.output.contains("disk exploded"),
+        "{}",
+        second.output
+    );
     assert!(by_id("c3").is_none(), "c3 never ran and must not be reported as panicked or executed");
     assert!(!outcome.tool_outputs.iter().any(|o| o.output.contains("cancel")));
 }
@@ -4446,10 +4197,14 @@ async fn truncated_reply_finishes_with_explicit_truncation_reason() {
         let handle = spawn_actor(Tier::Low, HarnessFeatures::default(), backend, Arc::new(FakeToolRunner::new()));
         let outcome = handle.submit_turn(TurnRequest::new("write a lot")).await.expect("turn");
         assert_eq!(outcome.status, RunStatus::Succeeded);
-        let finished = outcome.events.iter().find_map(|e| match e {
-            PersistentEvent::RunFinished { reason, truncation, .. } => Some((reason.clone(), truncation.clone())),
-            _ => None,
-        }).expect("run.finished");
+        let finished = outcome
+            .events
+            .iter()
+            .find_map(|e| match e {
+                PersistentEvent::RunFinished { reason, truncation, .. } => Some((reason.clone(), truncation.clone())),
+                _ => None,
+            })
+            .expect("run.finished");
         assert_eq!(finished.0, harness_runtime::RUN_FINISHED_REASON_TRUNCATED);
         assert_eq!(finished.1.as_deref(), Some(finish));
     }
@@ -4465,38 +4220,59 @@ async fn truncated_reply_finishes_with_explicit_truncation_reason() {
 async fn auto_continue_resumes_a_truncated_reply_only_when_enabled() {
     let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
     backend.push_scripts([truncated_script("first half, ", "length"), FakeStepScript::text("second half")]);
-    let mut cfg = SessionActorConfig::new(SessionId("sess-test".to_string()), HarnessFeatures::default(), test_router_config(Tier::Low));
+    let mut cfg = SessionActorConfig::new(
+        SessionId("sess-test".to_string()),
+        HarnessFeatures::default(),
+        test_router_config(Tier::Low),
+    );
     cfg.auto_continue_on_truncation = true;
     let handle = SessionActorHandle::spawn(cfg, Arc::clone(&backend), Arc::new(FakeToolRunner::new())).expect("spawn");
     let outcome = handle.submit_turn(TurnRequest::new("long answer")).await.expect("turn");
-    assert!(outcome.assistant_text.contains("first half") && outcome.assistant_text.contains("second half"), "{}", outcome.assistant_text);
+    assert!(
+        outcome.assistant_text.contains("first half") && outcome.assistant_text.contains("second half"),
+        "{}",
+        outcome.assistant_text
+    );
     assert!(outcome.events.iter().any(|e| matches!(e, PersistentEvent::RunFinished { truncation: None, .. })));
     assert_eq!(backend.recorded_requests().len(), 2);
 }
 
-
 fn refusal_script(text: &str, native: &str, call: Option<&str>) -> FakeStepScript {
     let mut events = vec![Ok(harness_types::ModelEvent::TextDelta { text: text.to_string() })];
     if let Some(name) = call {
-        events.push(Ok(harness_types::ModelEvent::ToolCall { call_id: CallId::new("blocked-call"), name: name.into(), input: json!({"path": "x"}) }));
+        events.push(Ok(harness_types::ModelEvent::ToolCall {
+            call_id: CallId::new("blocked-call"),
+            name: name.into(),
+            input: json!({"path": "x"}),
+        }));
     }
-    events.push(Ok(harness_types::ModelEvent::Finished { finish_reason: native.to_string(), native_finish_reason: Some(native.to_string()) }));
+    events.push(Ok(harness_types::ModelEvent::Finished {
+        finish_reason: native.to_string(),
+        native_finish_reason: Some(native.to_string()),
+    }));
     FakeStepScript { events, delay: None, on_start: None, wait_for_release: None }
 }
 
 fn warning_codes(events: &[PersistentEvent]) -> Vec<String> {
-    events.iter().filter_map(|e| match e { PersistentEvent::ProviderWarning { code, .. } => Some(code.clone()), _ => None }).collect()
+    events
+        .iter()
+        .filter_map(|e| match e {
+            PersistentEvent::ProviderWarning { code, .. } => Some(code.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 #[tokio::test]
 async fn safety_block_without_retry_warns_and_fails() {
-    let backend=Arc::new(FakeBackend::default());
+    let backend = Arc::new(FakeBackend::default());
     backend.push_script(refusal_script("", "refusal", None));
-    let cfg=SessionActorConfig::new(SessionId("child".into()),HarnessFeatures::default(),test_router_config(Tier::Med));
-    let actor=SessionActorHandle::spawn(cfg,backend,Arc::new(FakeToolRunner::new())).unwrap();
-    let out=actor.submit_turn(TurnRequest::new("work")).await.unwrap();
-    assert_eq!(out.status,RunStatus::Failed);
-    assert_eq!(warning_codes(&out.events),vec!["SAFETY_BLOCK_STOPPED"]);
+    let cfg =
+        SessionActorConfig::new(SessionId("child".into()), HarnessFeatures::default(), test_router_config(Tier::Med));
+    let actor = SessionActorHandle::spawn(cfg, backend, Arc::new(FakeToolRunner::new())).unwrap();
+    let out = actor.submit_turn(TurnRequest::new("work")).await.unwrap();
+    assert_eq!(out.status, RunStatus::Failed);
+    assert_eq!(warning_codes(&out.events), vec!["SAFETY_BLOCK_STOPPED"]);
 }
 
 #[tokio::test]
@@ -4511,11 +4287,17 @@ async fn safety_block_retries_without_running_blocked_tools_and_the_model_contin
     assert!(tools.executed_calls().is_empty(), "blocked tool call must not run");
     assert_eq!(backend.recorded_requests().len(), 2);
     assert_eq!(warning_codes(&outcome.events), vec!["SAFETY_BLOCK_RETRY"]);
-    assert!(outcome.events.iter().any(|e| matches!(e, PersistentEvent::ProviderWarning { message, .. } if message.contains("第 1 次"))));
+    assert!(outcome
+        .events
+        .iter()
+        .any(|e| matches!(e, PersistentEvent::ProviderWarning { message, .. } if message.contains("第 1 次"))));
     let second = &backend.recorded_requests()[1];
     let blocks: Vec<&harness_types::Block> = second.messages.iter().flat_map(|m| m.blocks.iter()).collect();
     assert!(blocks.iter().any(|b| matches!(b, harness_types::Block::HarnessNote { source, text } if source == "safety_block" && text.contains("report_safety_block"))), "retry notice must reach the model");
-    assert!(!blocks.iter().any(|b| matches!(b, harness_types::Block::ToolUse { .. })), "blocked tool call must not enter history");
+    assert!(
+        !blocks.iter().any(|b| matches!(b, harness_types::Block::ToolUse { .. })),
+        "blocked tool call must not enter history"
+    );
 }
 
 #[tokio::test]
@@ -4533,7 +4315,10 @@ async fn safety_block_then_report_safety_block_stops_retrying() {
     let outcome = actor.submit_turn(TurnRequest::new("do it")).await.unwrap();
     assert_eq!(outcome.status, RunStatus::Failed);
     let expected = format!("safety_block: {reason}");
-    assert!(outcome.events.iter().any(|e| matches!(e, PersistentEvent::RunFinished { reason, .. } if reason == &expected)));
+    assert!(outcome
+        .events
+        .iter()
+        .any(|e| matches!(e, PersistentEvent::RunFinished { reason, .. } if reason == &expected)));
     assert_eq!(backend.recorded_requests().len(), 2);
     assert_eq!(warning_codes(&outcome.events), vec!["SAFETY_BLOCK_RETRY"]);
 }
@@ -4588,9 +4373,13 @@ async fn safety_block_after_tool_is_not_replayed() {
     let requests = backend.recorded_requests();
     assert_eq!(requests.len(), 3);
     let blocks = requests[2].messages.iter().flat_map(|m| &m.blocks);
-    let calls: Vec<_> = blocks.clone().filter_map(|b| match b {
-        Block::ToolUse { call_id, .. } => Some(call_id.as_str()), _ => None,
-    }).collect();
+    let calls: Vec<_> = blocks
+        .clone()
+        .filter_map(|b| match b {
+            Block::ToolUse { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
     assert_eq!(calls, ["first"]);
     assert!(blocks.clone().any(|b| matches!(b, Block::ToolResult { call_id, content, .. }
         if call_id.as_str() == "first" && content == "first result")));
@@ -4601,20 +4390,27 @@ async fn bridge_safeguards_error_without_window_support_stops_with_reason() {
     // Vanilla features have no in-turn window switch: retrying in the same native window cannot help, so stop.
     let backend = Arc::new(FakeBackend::default());
     backend.push_scripts([bridge_safeguards_error(), FakeStepScript::text("must not run")]);
-    let actor = spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend.clone(), Arc::new(FakeToolRunner::new()));
+    let actor =
+        spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend.clone(), Arc::new(FakeToolRunner::new()));
     let outcome = actor.submit_turn(TurnRequest::new("do it")).await.unwrap();
     assert_eq!(outcome.status, RunStatus::Failed);
     assert_eq!(backend.recorded_requests().len(), 1);
     assert_eq!(backend.safety_window_arms(), 0);
     assert_eq!(warning_codes(&outcome.events), vec!["SAFETY_BLOCK_RETRY_EXHAUSTED"]);
-    assert!(outcome.events.iter().any(|e| matches!(e, PersistentEvent::ProviderWarning { message, .. } if message.contains("无法切换新窗口"))));
+    assert!(outcome
+        .events
+        .iter()
+        .any(|e| matches!(e, PersistentEvent::ProviderWarning { message, .. } if message.contains("无法切换新窗口"))));
 }
 
 #[tokio::test]
 async fn api_refusal_retry_drops_the_blocked_step_from_the_next_request() {
     let backend = Arc::new(FakeBackend::default());
     let tools = Arc::new(FakeToolRunner::new());
-    backend.push_scripts([refusal_script("PARTIAL-BLOCKED-TEXT ", "refusal", Some("read")), FakeStepScript::text("continued")]);
+    backend.push_scripts([
+        refusal_script("PARTIAL-BLOCKED-TEXT ", "refusal", Some("read")),
+        FakeStepScript::text("continued"),
+    ]);
     let actor = spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend.clone(), tools.clone());
     let outcome = actor.submit_turn(TurnRequest::new("do it")).await.unwrap();
     assert_eq!(outcome.status, RunStatus::Succeeded);
@@ -4622,10 +4418,23 @@ async fn api_refusal_retry_drops_the_blocked_step_from_the_next_request() {
     assert_eq!(backend.safety_window_arms(), 0, "API channel has no native window to switch");
     let second = &backend.recorded_requests()[1];
     let texts: Vec<String> = second.messages.iter().flat_map(|m| m.blocks.iter()).map(|b| format!("{b:?}")).collect();
-    assert!(!texts.iter().any(|t| t.contains("PARTIAL-BLOCKED-TEXT")), "blocked reply leaked into the retry: {texts:?}");
-    assert!(!second.messages.iter().any(|m| m.role == harness_types::Role::Assistant), "blocked step must not be resent");
-    let notes: Vec<String> = second.messages.iter().flat_map(|m| m.blocks.iter()).filter_map(|b| match b {
-        harness_types::Block::HarnessNote { source, text } if source == "safety_block" => Some(text.to_lowercase()), _ => None }).collect();
+    assert!(
+        !texts.iter().any(|t| t.contains("PARTIAL-BLOCKED-TEXT")),
+        "blocked reply leaked into the retry: {texts:?}"
+    );
+    assert!(
+        !second.messages.iter().any(|m| m.role == harness_types::Role::Assistant),
+        "blocked step must not be resent"
+    );
+    let notes: Vec<String> = second
+        .messages
+        .iter()
+        .flat_map(|m| m.blocks.iter())
+        .filter_map(|b| match b {
+            harness_types::Block::HarnessNote { source, text } if source == "safety_block" => Some(text.to_lowercase()),
+            _ => None,
+        })
+        .collect();
     assert_eq!(notes.len(), 1);
     for word in ["thinking", "reasoning", "思考", "推理", "转写", "会话记录", "transcript"] {
         assert!(!notes[0].contains(word), "notice must not contain {word}");

@@ -13,9 +13,7 @@ impl DaemonHandoff {
         for e in &self.0 {
             if let Some(capture) = &e.capture {
                 if Some(host.status(&capture.id)?.pid) != e.status.pid {
-                    return Err(std::io::Error::other(
-                        "keeper daemon PID differs from handoff",
-                    ));
+                    return Err(std::io::Error::other("keeper daemon PID differs from handoff"));
                 }
             }
         }
@@ -88,12 +86,7 @@ impl Remote {
     }
 
     fn get(&self, id: &str) -> Result<Slot, ToolsError> {
-        self.slots
-            .lock()
-            .unwrap()
-            .get(id)
-            .cloned()
-            .ok_or_else(|| ToolsError::DaemonNotFound { id: id.to_string() })
+        self.slots.lock().unwrap().get(id).cloned().ok_or_else(|| ToolsError::DaemonNotFound { id: id.to_string() })
     }
 
     // At most one chunk from each pipe, so stderr cannot starve behind continuous stdout.
@@ -120,37 +113,22 @@ impl Remote {
             if chunk.start > cursor.next {
                 // The byte ring is allowed to evict, never splice two partial lines across a gap.
                 cursor.pending.clear();
-                let warning =
-                    format!("{origin:?} exceeded keeper log retention; some bytes were omitted");
+                let warning = format!("{origin:?} exceeded keeper log retention; some bytes were omitted");
                 if !entry.status.warnings.contains(&warning) {
                     entry.status.warnings.push(warning);
                 }
             }
             for bytes in chunk.data.chunks(4096) {
-                feed_log_bytes(
-                    &mut cursor.pending,
-                    bytes,
-                    origin,
-                    &entry.ring,
-                    capture.max_line_bytes,
-                );
+                feed_log_bytes(&mut cursor.pending, bytes, origin, &entry.ring, capture.max_line_bytes);
             }
             cursor.next = chunk.end;
             progress |= !chunk.data.is_empty();
             if chunk.eof {
-                finish_log_bytes(
-                    &mut cursor.pending,
-                    origin,
-                    &entry.ring,
-                    capture.max_line_bytes,
-                );
+                finish_log_bytes(&mut cursor.pending, origin, &entry.ring, capture.max_line_bytes);
                 cursor.eof = true;
             }
         }
-        if let Some(code) = capture
-            .exit
-            .filter(|_| capture.stdout.eof && capture.stderr.eof)
-        {
+        if let Some(code) = capture.exit.filter(|_| capture.stdout.eof && capture.stderr.eof) {
             self.host.forget(&capture.id)?;
             let capture = entry.capture.take().unwrap();
             entry.status.pid = None;
@@ -159,11 +137,7 @@ impl Remote {
                 entry.status.state = DaemonState::Stopped;
                 self.local.emit_daemon_changed(&entry.status);
             } else {
-                entry.status.state = if code == 0 {
-                    DaemonState::Stopped
-                } else {
-                    DaemonState::Failed
-                };
+                entry.status.state = if code == 0 { DaemonState::Stopped } else { DaemonState::Failed };
                 entry.status.exit_code = Some(code);
                 // The same identity crosses detach. The existing notification store is idempotent.
                 self.local.complete_daemon(&entry.status, &capture.id);
@@ -184,11 +158,7 @@ pub(super) struct KeeperDaemons {
 impl KeeperDaemons {
     pub(super) fn new(host: Arc<dyn KeeperProcesses>, local: Arc<DaemonManagerShared>) -> Self {
         Self {
-            remote: Arc::new(Remote {
-                host,
-                local,
-                slots: Mutex::new(HashMap::new()),
-            }),
+            remote: Arc::new(Remote { host, local, slots: Mutex::new(HashMap::new()) }),
             monitor: Mutex::new(None),
             detached: AtomicBool::new(false),
         }
@@ -212,11 +182,7 @@ impl KeeperDaemons {
                     progress |= remote.update(entry).unwrap_or(false);
                 }
             }
-            let wait = if progress {
-                Duration::ZERO
-            } else {
-                Duration::from_millis(200)
-            };
+            let wait = if progress { Duration::ZERO } else { Duration::from_millis(200) };
             match stopped.recv_timeout(wait) {
                 Err(mpsc::RecvTimeoutError::Timeout) => (),
                 _ => return,
@@ -246,14 +212,7 @@ impl KeeperDaemons {
     ) -> Result<DaemonStatus, ToolsError> {
         let cwd = resolve_workspace_cwd(&self.remote.local.workspace_root, opts.cwd.as_deref())?;
         let command = build_shell_command(cmd, &cwd, opts.shell)?;
-        let slot = self
-            .remote
-            .slots
-            .lock()
-            .unwrap()
-            .entry(id.to_owned())
-            .or_default()
-            .clone();
+        let slot = self.remote.slots.lock().unwrap().entry(id.to_owned()).or_default().clone();
         let mut slot = slot.lock().unwrap();
         if let Some(entry) = slot.as_mut() {
             self.remote.update(entry)?;
@@ -263,7 +222,11 @@ impl KeeperDaemons {
         }
         let key = crate::journal::persistent_id("notif-daemon", 0);
         let process = self.remote.host.spawn(crate::exec::keeper::shell_process_spec(
-            command, cmd, opts.shell, key.clone(), ProcessOutput::Capture,
+            command,
+            cmd,
+            opts.shell,
+            key.clone(),
+            ProcessOutput::Capture,
         ))?;
         let status = DaemonStatus {
             job_id: Some(key.clone()),
@@ -284,10 +247,7 @@ impl KeeperDaemons {
             ring,
             capture: Some(Capture {
                 id: key,
-                max_line_bytes: opts
-                    .max_line_bytes
-                    .unwrap_or(DEFAULT_DAEMON_MAX_LINE_BYTES)
-                    .max(4),
+                max_line_bytes: opts.max_line_bytes.unwrap_or(DEFAULT_DAEMON_MAX_LINE_BYTES).max(4),
                 stdout: Cursor::default(),
                 stderr: Cursor::default(),
                 exit: None,
@@ -303,20 +263,14 @@ impl KeeperDaemons {
     pub(super) fn logs(&self, id: &str, opts: DaemonLogsOptions) -> Result<DaemonLogs, ToolsError> {
         let slot = self.remote.get(id)?;
         let mut guard = slot.lock().unwrap();
-        let entry = guard
-            .as_mut()
-            .ok_or_else(|| ToolsError::DaemonNotFound { id: id.to_owned() })?;
+        let entry = guard.as_mut().ok_or_else(|| ToolsError::DaemonNotFound { id: id.to_owned() })?;
         self.remote.update(entry)?;
         let (lines, total_lines, dropped_lines, truncated) = entry.ring.tail(opts.lines);
         Ok(DaemonLogs {
             daemon_id: entry.status.daemon_id.clone(),
             state: entry.status.state,
             pid: entry.status.pid,
-            text: lines
-                .iter()
-                .map(|l| l.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n"),
+            text: lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n"),
             lines,
             total_lines,
             dropped_lines,
@@ -327,9 +281,7 @@ impl KeeperDaemons {
     pub(super) fn status(&self, id: &str) -> Result<DaemonStatus, ToolsError> {
         let slot = self.remote.get(id)?;
         let mut guard = slot.lock().unwrap();
-        let entry = guard
-            .as_mut()
-            .ok_or_else(|| ToolsError::DaemonNotFound { id: id.to_owned() })?;
+        let entry = guard.as_mut().ok_or_else(|| ToolsError::DaemonNotFound { id: id.to_owned() })?;
         self.remote.update(entry)?;
         Ok(entry.status.clone())
     }
@@ -348,9 +300,7 @@ impl KeeperDaemons {
     pub(super) fn stop(&self, id: &str) -> Result<DaemonStatus, ToolsError> {
         let slot = self.remote.get(id)?;
         let mut guard = slot.lock().unwrap();
-        let entry = guard
-            .as_mut()
-            .ok_or_else(|| ToolsError::DaemonNotFound { id: id.to_owned() })?;
+        let entry = guard.as_mut().ok_or_else(|| ToolsError::DaemonNotFound { id: id.to_owned() })?;
         if let Some(cap) = &mut entry.capture {
             let stopped = self.remote.host.stop(&cap.id)?;
             cap.explicit_stop = true;
@@ -398,11 +348,7 @@ impl KeeperDaemons {
                 let slot = slot.lock().unwrap();
                 let e = slot.as_ref()?;
                 let ring = e.ring.inner.lock().unwrap().clone();
-                Some(EntrySnapshot {
-                    status: e.status.clone(),
-                    ring,
-                    capture: e.capture.clone(),
-                })
+                Some(EntrySnapshot { status: e.status.clone(), ring, capture: e.capture.clone() })
             })
             .collect();
         Ok(DaemonHandoff(items))
@@ -419,9 +365,7 @@ impl KeeperDaemons {
                 Arc::new(Mutex::new(Some(Entry {
                     changed: tokio::sync::watch::channel(e.status.clone()).0,
                     status: e.status,
-                    ring: LogRingBuffer {
-                        inner: Arc::new(Mutex::new(e.ring)),
-                    },
+                    ring: LogRingBuffer { inner: Arc::new(Mutex::new(e.ring)) },
                     capture: e.capture,
                 }))),
             );

@@ -13,13 +13,7 @@ use tower::ServiceExt;
 async fn get(router: &Router, path: &str) -> (StatusCode, HeaderMap, String) {
     let response = router
         .clone()
-        .oneshot(
-            Request::builder()
-                .uri(path)
-                .header("host", "127.0.0.1:8787")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(Request::builder().uri(path).header("host", "127.0.0.1:8787").body(Body::empty()).unwrap())
         .await
         .unwrap();
     let (parts, body) = response.into_parts();

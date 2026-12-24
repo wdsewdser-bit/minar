@@ -9,7 +9,10 @@ const MAX_SLICES: usize = 8;
 
 fn file_requests(user: &str) -> impl Iterator<Item = Captures<'_>> {
     static REQUEST: OnceLock<Regex> = OnceLock::new();
-    REQUEST.get_or_init(|| Regex::new(r#"(?ix)
+    REQUEST
+        .get_or_init(|| {
+            Regex::new(
+                r#"(?ix)
         (?:
           (?: `(?P<backtick>[^`\r\n]+)` | "(?P<double>[^"\r\n]+)" | '(?P<single>[^'\r\n]+)'
               | (?P<bare>(?:[a-z]:)?[^\s`"'<>:：，。！？；、（）【】\[\](),;!?=]+?) )
@@ -22,11 +25,17 @@ fn file_requests(user: &str) -> impl Iterator<Item = Captures<'_>> {
           | (?P<quoted_coordinate>`[^`\r\n]+:[0-9]+(?:[-–—][0-9]+)?`
               | "[^"\r\n]+:[0-9]+(?:[-–—][0-9]+)?" | '[^'\r\n]+:[0-9]+(?:[-–—][0-9]+)?')
         )
-    "#).expect("file and line request pattern")).captures_iter(user).filter(move |m| {
-        let start = m.get(0).expect("full match").start();
-        // Do not restart in the middle of a malformed path such as a drive/URL prefix.
-        !user[..start].ends_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '\\' | ':' | '-'))
-    })
+    "#,
+            )
+            .expect("file and line request pattern")
+        })
+        .captures_iter(user)
+        .filter(move |m| {
+            let start = m.get(0).expect("full match").start();
+            // Do not restart in the middle of a malformed path such as a drive/URL prefix.
+            !user[..start]
+                .ends_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '\\' | ':' | '-'))
+        })
 }
 
 pub fn has_explicit_request(user: &str) -> bool {
@@ -51,11 +60,7 @@ pub fn locate_with_explicit_revisions(
     for m in file_requests(user).take(64) {
         requested = true;
         let field = |name| m.name(name).map(|x| x.as_str());
-        let parse_line = |n: &str| {
-            n.parse::<u32>()
-                .ok()
-                .filter(|n| (1..=1_000_000).contains(n))
-        };
+        let parse_line = |n: &str| n.parse::<u32>().ok().filter(|n| (1..=1_000_000).contains(n));
         let num = |name| field(name).and_then(parse_line);
         let quoted = field("quoted_coordinate").and_then(|q| q[1..q.len() - 1].rsplit_once(':'));
         let path = quoted
@@ -97,9 +102,7 @@ pub fn locate_with_explicit_revisions(
         };
         // Preserve the unique hot-file basename shorthand, but never reinterpret a rejected path.
         if !path.contains(['/', '\\', ':']) && !wp.abs.is_file() {
-            let mut by_name = candidates
-                .iter()
-                .filter(|p| p.rsplit(['/', '\\']).next() == Some(path));
+            let mut by_name = candidates.iter().filter(|p| p.rsplit(['/', '\\']).next() == Some(path));
             if let Some(candidate) = by_name.next() {
                 if by_name.next().is_none() {
                     let Ok(resolved) = resolve_workspace_path(root, candidate) else {
@@ -124,10 +127,7 @@ pub fn locate_with_explicit_revisions(
             continue;
         }
         let (current_blob_hash, _) = compute_blake3(content.as_bytes());
-        revisions.push(HotFile {
-            path: wp.display.clone(),
-            current_blob_hash,
-        });
+        revisions.push(HotFile { path: wp.display.clone(), current_blob_hash });
         explicit.push(SliceCoordinate {
             path: wp.display,
             start_line: start,
@@ -160,16 +160,11 @@ fn locate_definition(root: &Path, candidates: &[String], user: &str) -> Vec<Slic
         };
         let lines: Vec<_> = content.lines().collect();
         for (i, line) in lines.iter().enumerate() {
-            if ["//", "#", "/*", "*"]
-                .iter()
-                .any(|s| line.trim_start().starts_with(s))
-            {
+            if ["//", "#", "/*", "*"].iter().any(|s| line.trim_start().starts_with(s)) {
                 continue;
             }
-            let words: Vec<_> = line
-                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .filter(|s| !s.is_empty())
-                .collect();
+            let words: Vec<_> =
+                line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|s| !s.is_empty()).collect();
             for (at, pair) in words.windows(2).enumerate() {
                 let qualifiers = words[..at].iter().all(|w| {
                     [
@@ -192,11 +187,7 @@ fn locate_definition(root: &Path, candidates: &[String], user: &str) -> Vec<Slic
                 });
                 if qualifiers
                     && !line[..line.find(pair[0]).unwrap_or(0)].contains(['"', '\''])
-                    && [
-                        "fn", "def", "class", "struct", "enum", "trait", "function", "const",
-                        "type",
-                    ]
-                    .contains(&pair[0])
+                    && ["fn", "def", "class", "struct", "enum", "trait", "function", "const", "type"].contains(&pair[0])
                     && terms.iter().any(|t| t.text == pair[1])
                 {
                     definition_hits += 1;
@@ -230,16 +221,9 @@ mod tests {
         std::fs::write(&space_path, "// text\n".repeat(15)).unwrap();
         let quoted = format!("读 \"{}:5-8\"", space_path.display());
         let hit = locate(d.path(), &[], &quoted);
-        assert_eq!(
-            (&*hit[0].path, hit[0].start_line, hit[0].end_line),
-            ("source code.rs", 5, 8)
-        );
+        assert_eq!((&*hit[0].path, hit[0].start_line, hit[0].end_line), ("source code.rs", 5, 8));
         let cases = [
-            (
-                "读一下 crates/server/src/rpc.rs 前 30 行，告诉我第一个 use 语句是什么",
-                1,
-                30,
-            ),
+            ("读一下 crates/server/src/rpc.rs 前 30 行，告诉我第一个 use 语句是什么", 1, 30),
             ("读 crates/server/../server/src/rpc.rs 第 40-60 行", 40, 60),
             ("读 crates/server/src/rpc.rs:80-92", 80, 92),
             (&absolute, 12, 12),
@@ -247,10 +231,7 @@ mod tests {
         for (user, start, end) in cases {
             let (slices, revisions) = locate_with_explicit_revisions(d.path(), &[], user);
             assert_eq!(slices.len(), 1, "{user}: {slices:?}");
-            assert_eq!(
-                (&*slices[0].path, slices[0].start_line, slices[0].end_line),
-                (rel, start, end)
-            );
+            assert_eq!((&*slices[0].path, slices[0].start_line, slices[0].end_line), (rel, start, end));
             assert_eq!(revisions.len(), 1);
             assert_eq!(revisions[0].path, rel);
         }
@@ -264,15 +245,9 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         std::fs::write(&outside, "outside").unwrap();
         std::fs::write(root.join("secret.rs"), "inside").unwrap();
-        let requests = [
-            "读 ../secret.rs:1".to_owned(),
-            format!("读 \"{}\" 前 1 行", outside.display()),
-        ];
+        let requests = ["读 ../secret.rs:1".to_owned(), format!("读 \"{}\" 前 1 行", outside.display())];
         for user in requests {
-            assert!(
-                locate(&root, &["secret.rs".into()], &user).is_empty(),
-                "{user}"
-            );
+            assert!(locate(&root, &["secret.rs".into()], &user).is_empty(), "{user}");
         }
         #[cfg(unix)]
         {
@@ -285,13 +260,7 @@ mod tests {
     fn exact_line_and_definition_not_helper_preview() {
         let d = tempfile::tempdir().unwrap();
         let s = (1..=600)
-            .map(|i| {
-                if i == 480 {
-                    "fn dispatch_exact() {}\n".into()
-                } else {
-                    format!("// helper_{i}\n")
-                }
-            })
+            .map(|i| if i == 480 { "fn dispatch_exact() {}\n".into() } else { format!("// helper_{i}\n") })
             .collect::<String>();
         std::fs::write(d.path().join("scheduler.rs"), s).unwrap();
         let c = vec!["scheduler.rs".into()];
@@ -313,11 +282,7 @@ mod tests {
         }
         assert!(locate(d.path(), &["a.rs".into(), "b.rs".into()], "duplicated").is_empty());
         assert!(locate(d.path(), &["../secret.rs".into()], "secret.rs:1").is_empty());
-        std::fs::write(
-            d.path().join("a.rs"),
-            "fn duplicated() {}\nfn duplicated() {}\n",
-        )
-        .unwrap();
+        std::fs::write(d.path().join("a.rs"), "fn duplicated() {}\nfn duplicated() {}\n").unwrap();
         assert!(locate(d.path(), &["a.rs".into()], "duplicated").is_empty());
     }
 }

@@ -53,12 +53,10 @@ static PATH_WRITE_LOCKS: LazyLock<PathWriteLocks> = LazyLock::new(Mutex::default
 fn canonical_lock_parent(path: &Path) -> io::Result<PathBuf> {
     let path = if path.as_os_str().is_empty() { Path::new(".") } else { path };
     match fs::canonicalize(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            match (path.parent(), path.file_name()) {
-                (Some(parent), Some(leaf)) => Ok(canonical_lock_parent(parent)?.join(leaf)),
-                _ => Err(error),
-            }
-        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => match (path.parent(), path.file_name()) {
+            (Some(parent), Some(leaf)) => Ok(canonical_lock_parent(parent)?.join(leaf)),
+            _ => Err(error),
+        },
         result => result,
     }
 }
@@ -66,17 +64,20 @@ fn canonical_lock_parent(path: &Path) -> io::Result<PathBuf> {
 /// Take this lock across a pathname's revision check and mutation. Do not nest it
 /// around helpers such as atomic_write_bytes_cas that already take the same lock.
 pub fn file_write_lock(path: &Path) -> Result<Arc<Mutex<()>>, ToolsError> {
-    let parent = path.parent().ok_or_else(|| {
-        ToolsError::InvalidArgument(format!("path {} has no parent directory", path.display()))
-    })?;
-    let key = canonical_lock_parent(parent)?.join(path.file_name().ok_or_else(|| {
-        ToolsError::InvalidArgument(format!("path {} has no file name", path.display()))
-    })?);
+    let parent = path
+        .parent()
+        .ok_or_else(|| ToolsError::InvalidArgument(format!("path {} has no parent directory", path.display())))?;
+    let key = canonical_lock_parent(parent)?.join(
+        path.file_name()
+            .ok_or_else(|| ToolsError::InvalidArgument(format!("path {} has no file name", path.display())))?,
+    );
     #[cfg(windows)]
     let key = PathBuf::from(key.to_string_lossy().to_lowercase());
     let mut locks = PATH_WRITE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
     locks.retain(|_, lock| lock.strong_count() != 0);
-    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) { return Ok(lock); }
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+        return Ok(lock);
+    }
     let lock = Arc::new(Mutex::new(()));
     locks.insert(key, Arc::downgrade(&lock));
     Ok(lock)
@@ -142,10 +143,7 @@ fn components_to_steps<'a>(
             }
             Component::ParentDir => steps.push(PathStep::ParentDir),
             Component::RootDir | Component::Prefix(_) => {
-                return Err(ToolsError::PathEscape {
-                    path: raw_path.to_owned(),
-                    root: None,
-                });
+                return Err(ToolsError::PathEscape { path: raw_path.to_owned(), root: None });
             }
         }
     }
@@ -161,11 +159,7 @@ fn strip_root_prefix_preserve_steps(path: &Path, base: &Path) -> Option<Vec<Path
     for (pc, bc) in p_comps.iter().zip(b_comps.iter()) {
         let ps = pc.as_os_str().to_string_lossy();
         let bs = bc.as_os_str().to_string_lossy();
-        let eq = if cfg!(windows) {
-            ps.eq_ignore_ascii_case(&bs)
-        } else {
-            ps == bs
-        };
+        let eq = if cfg!(windows) { ps.eq_ignore_ascii_case(&bs) } else { ps == bs };
         if !eq {
             return None;
         }
@@ -186,15 +180,11 @@ fn strip_root_prefix_preserve_steps(path: &Path, base: &Path) -> Option<Vec<Path
 
 /// 将路径解析并限制在 workspace_root 之内，逐组件与逐跳追踪软链（含多跳悬挂软链与软链前后 '..' 真实解析）。
 /// Resolve user_path inside workspace_root, chasing symlinks (including multi-hop dangling links and physical '..') up to 40 hops.
-pub fn resolve_workspace_path(
-    workspace_root: &Path,
-    user_path: &str,
-) -> Result<WorkspacePath, ToolsError> {
+pub fn resolve_workspace_path(workspace_root: &Path, user_path: &str) -> Result<WorkspacePath, ToolsError> {
     resolve_workspace_path_impl(workspace_root, user_path).map_err(|e| match e {
-        ToolsError::PathEscape { path, root: None } => ToolsError::PathEscape {
-            path,
-            root: Some(strip_verbatim_prefix(workspace_root).display().to_string()),
-        },
+        ToolsError::PathEscape { path, root: None } => {
+            ToolsError::PathEscape { path, root: Some(strip_verbatim_prefix(workspace_root).display().to_string()) }
+        }
         other => other,
     })
 }
@@ -219,16 +209,11 @@ fn cached_workspace_roots(workspace_root: &Path) -> Result<(PathBuf, PathBuf), T
     Ok(pair)
 }
 
-fn resolve_workspace_path_impl(
-    workspace_root: &Path,
-    user_path: &str,
-) -> Result<WorkspacePath, ToolsError> {
+fn resolve_workspace_path_impl(workspace_root: &Path, user_path: &str) -> Result<WorkspacePath, ToolsError> {
     const MAX_SYMLINK_HOPS: usize = 40;
 
     if user_path.is_empty() || user_path.contains('\0') {
-        return Err(ToolsError::InvalidArgument(
-            "path must be non-empty and free of NUL bytes".to_owned(),
-        ));
+        return Err(ToolsError::InvalidArgument("path must be non-empty and free of NUL bytes".to_owned()));
     }
 
     let (root_canon, root_lexical) = cached_workspace_roots(workspace_root)?;
@@ -244,10 +229,7 @@ fn resolve_workspace_path_impl(
             let norm_candidate = strip_verbatim_prefix(&normalize_lexical(candidate));
             let rel = strip_prefix_case_aware(&norm_candidate, &root_canon)
                 .or_else(|()| strip_prefix_case_aware(&norm_candidate, &root_lexical))
-                .map_err(|()| ToolsError::PathEscape {
-                    path: user_path.to_owned(),
-                    root: None,
-                })?;
+                .map_err(|()| ToolsError::PathEscape { path: user_path.to_owned(), root: None })?;
             rel.into_iter().map(PathStep::Segment).collect()
         }
     } else {
@@ -266,10 +248,7 @@ fn resolve_workspace_path_impl(
         match step {
             PathStep::ParentDir => {
                 if cur_rel.pop().is_none() {
-                    return Err(ToolsError::PathEscape {
-                        path: user_path.to_owned(),
-                        root: None,
-                    });
+                    return Err(ToolsError::PathEscape { path: user_path.to_owned(), root: None });
                 }
                 cur.pop();
             }
@@ -286,10 +265,7 @@ fn resolve_workspace_path_impl(
                         if junction || is_reparse_or_symlink(&meta) {
                             symlink_hops += 1;
                             if symlink_hops > MAX_SYMLINK_HOPS {
-                                return Err(ToolsError::PathEscape {
-                                    path: user_path.to_owned(),
-                                    root: None,
-                                });
+                                return Err(ToolsError::PathEscape { path: user_path.to_owned(), root: None });
                             }
                             let link_target = fs::read_link(&cur)?;
                             cur.pop();
@@ -297,33 +273,20 @@ fn resolve_workspace_path_impl(
 
                             if link_target.is_absolute() {
                                 let clean_target = strip_verbatim_prefix(&link_target);
-                                let target_steps =
-                                    strip_root_prefix_preserve_steps(&clean_target, &root_canon)
-                                        .or_else(|| {
-                                            strip_root_prefix_preserve_steps(
-                                                &clean_target,
-                                                &root_lexical,
-                                            )
-                                        })
-                                        .ok_or_else(|| ToolsError::PathEscape {
-                                            path: user_path.to_owned(),
-                                            root: None,
-                                        })?;
+                                let target_steps = strip_root_prefix_preserve_steps(&clean_target, &root_canon)
+                                    .or_else(|| strip_root_prefix_preserve_steps(&clean_target, &root_lexical))
+                                    .ok_or_else(|| ToolsError::PathEscape { path: user_path.to_owned(), root: None })?;
                                 cur = root_canon.clone();
                                 cur_rel.clear();
                                 push_steps_reversed(&mut queue, target_steps);
                             } else {
-                                let target_steps =
-                                    components_to_steps(link_target.components(), user_path)?;
+                                let target_steps = components_to_steps(link_target.components(), user_path)?;
                                 push_steps_reversed(&mut queue, target_steps);
                             }
                         } else {
                             let canon = strip_verbatim_prefix(&fs::canonicalize(&cur)?);
                             let canon_rel = strip_prefix_case_aware(&canon, &root_canon)
-                                .map_err(|()| ToolsError::PathEscape {
-                                    path: user_path.to_owned(),
-                                    root: None,
-                                })?;
+                                .map_err(|()| ToolsError::PathEscape { path: user_path.to_owned(), root: None })?;
                             cur = canon;
                             cur_rel = canon_rel;
                         }
@@ -340,27 +303,12 @@ fn resolve_workspace_path_impl(
     verify_existing_ancestor(&root_canon, &cur, user_path)?;
 
     let final_rel = strip_prefix_case_aware(&strip_verbatim_prefix(&cur), &root_canon)
-        .map_err(|()| ToolsError::PathEscape {
-            path: user_path.to_owned(),
-            root: None,
-        })?;
+        .map_err(|()| ToolsError::PathEscape { path: user_path.to_owned(), root: None })?;
 
-    let display = if final_rel.is_empty() {
-        ".".to_owned()
-    } else {
-        final_rel.join("/")
-    };
-    let key = if cfg!(windows) {
-        display.to_ascii_lowercase()
-    } else {
-        display.clone()
-    };
+    let display = if final_rel.is_empty() { ".".to_owned() } else { final_rel.join("/") };
+    let key = if cfg!(windows) { display.to_ascii_lowercase() } else { display.clone() };
 
-    Ok(WorkspacePath {
-        abs: cur,
-        display,
-        key,
-    })
+    Ok(WorkspacePath { abs: cur, display, key })
 }
 #[cfg(windows)]
 fn is_directory_link(path: &Path, meta: &fs::Metadata) -> bool {
@@ -374,11 +322,7 @@ pub(crate) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-fn verify_existing_ancestor(
-    root_canon: &Path,
-    abs: &Path,
-    raw_user_path: &str,
-) -> Result<(), ToolsError> {
+fn verify_existing_ancestor(root_canon: &Path, abs: &Path, raw_user_path: &str) -> Result<(), ToolsError> {
     let mut probe = abs.to_path_buf();
     let meta = loop {
         match fs::symlink_metadata(&probe) {
@@ -389,26 +333,17 @@ fn verify_existing_ancestor(
                 }
             }
             Err(_) => {
-                return Err(ToolsError::PathEscape {
-                    path: raw_user_path.to_owned(),
-                    root: None,
-                });
+                return Err(ToolsError::PathEscape { path: raw_user_path.to_owned(), root: None });
             }
         }
     };
     if let Some(m) = meta {
         if is_reparse_or_symlink(&m) {
-            return Err(ToolsError::PathEscape {
-                path: raw_user_path.to_owned(),
-                root: None,
-            });
+            return Err(ToolsError::PathEscape { path: raw_user_path.to_owned(), root: None });
         }
         let canon = strip_verbatim_prefix(&fs::canonicalize(&probe)?);
         if strip_prefix_case_aware(&canon, root_canon).is_err() {
-            return Err(ToolsError::PathEscape {
-                path: raw_user_path.to_owned(),
-                root: None,
-            });
+            return Err(ToolsError::PathEscape { path: raw_user_path.to_owned(), root: None });
         }
     }
     Ok(())
@@ -439,11 +374,7 @@ fn strip_prefix_case_aware(path: &Path, base: &Path) -> Result<Vec<String>, ()> 
     for (pc, bc) in p_comps.iter().zip(b_comps.iter()) {
         let ps = pc.as_os_str().to_string_lossy();
         let bs = bc.as_os_str().to_string_lossy();
-        let eq = if cfg!(windows) {
-            ps.eq_ignore_ascii_case(&bs)
-        } else {
-            ps == bs
-        };
+        let eq = if cfg!(windows) { ps.eq_ignore_ascii_case(&bs) } else { ps == bs };
         if !eq {
             return Err(());
         }
@@ -543,11 +474,7 @@ impl Read for HashReader {
 
 /// 读取文件切片或符号大纲，并返回当前磁盘 BLAKE3 修订号。
 /// Read a file line slice or symbol outline along with its disk BLAKE3 revision.
-pub fn read_file(
-    workspace_root: &Path,
-    user_path: &str,
-    opts: ReadOptions,
-) -> Result<ReadResult, ToolsError> {
+pub fn read_file(workspace_root: &Path, user_path: &str, opts: ReadOptions) -> Result<ReadResult, ToolsError> {
     read_file_with_cancel(workspace_root, user_path, opts, None)
 }
 
@@ -681,7 +608,9 @@ fn read_file_inner(
             Some(text) => text,
             None => &mut reader,
         };
-        if input.read_until(b'\n', &mut raw)? == 0 { break; }
+        if input.read_until(b'\n', &mut raw)? == 0 {
+            break;
+        }
         total_lines += 1;
         if total_lines & 0xff == 0 {
             check_cancelled(cancel, "read cancelled during line scan")?;
@@ -696,10 +625,13 @@ fn read_file_inner(
             outline.clear();
             continue;
         };
-        let selected = if opts.outline_only { is_outline_symbol(line.trim()) } else { (start..=end).contains(&total_lines) };
+        let selected =
+            if opts.outline_only { is_outline_symbol(line.trim()) } else { (start..=end).contains(&total_lines) };
         if selected {
             let body = strip_line_ending(line);
-            if numbered { numbered_content.push(b"\n", LIMIT); }
+            if numbered {
+                numbered_content.push(b"\n", LIMIT);
+            }
             numbered = true;
             numbered_content.push(format!("{total_lines}: ").as_bytes(), LIMIT);
             numbered_content.push(body.as_bytes(), LIMIT);
@@ -751,9 +683,13 @@ fn read_file_inner(
     check_cancelled(cancel, "read cancelled after line scan")?;
     if !opts.outline_only && start > total_lines && (total_lines != 0 || opts.start.is_some()) {
         return Err(ToolsError::InvalidArgument(format!(
-            "start line ({start}) is past EOF ({} has {total_lines} lines)", wp.display)));
+            "start line ({start}) is past EOF ({} has {total_lines} lines)",
+            wp.display
+        )));
     }
-    if numbered_content.truncated() { outline.clear(); }
+    if numbered_content.truncated() {
+        outline.clear();
+    }
     let content = String::from_utf8_lossy(&content.finish(LIMIT).0).into_owned();
     let numbered_content = String::from_utf8_lossy(&numbered_content.finish(LIMIT).0).into_owned();
     let reader = reader.into_inner();
@@ -764,7 +700,13 @@ fn read_file_inner(
         blake3,
         bytes: reader.bytes,
         total_lines,
-        start_line: if opts.outline_only { 1 } else if total_lines == 0 { 0 } else { start },
+        start_line: if opts.outline_only {
+            1
+        } else if total_lines == 0 {
+            0
+        } else {
+            start
+        },
         end_line: if opts.outline_only { total_lines } else { end.min(total_lines) },
         content,
         numbered_content,
@@ -872,11 +814,7 @@ pub struct GlobResult {
 }
 
 /// 在工作区内按 glob 模式列举文件 / List workspace files matching a glob pattern.
-pub fn glob_workspace(
-    workspace_root: &Path,
-    pattern: &str,
-    opts: GlobOptions,
-) -> Result<GlobResult, ToolsError> {
+pub fn glob_workspace(workspace_root: &Path, pattern: &str, opts: GlobOptions) -> Result<GlobResult, ToolsError> {
     glob_workspace_with_cancel(workspace_root, pattern, opts, None)
 }
 
@@ -895,9 +833,7 @@ pub fn glob_workspace_with_cancel(
         None => resolve_workspace_path(workspace_root, ".")?,
     };
     if !search_base.abs.exists() {
-        return Err(ToolsError::NotFound {
-            path: search_base.display,
-        });
+        return Err(ToolsError::NotFound { path: search_base.display });
     }
     let root_canon = strip_verbatim_prefix(&fs::canonicalize(workspace_root)?);
     let mut files = Vec::new();
@@ -917,11 +853,7 @@ pub fn glob_workspace_with_cancel(
         }
         matched.push(rel_display);
     }
-    Ok(GlobResult {
-        returned_count: matched.len(),
-        files: matched,
-        truncated,
-    })
+    Ok(GlobResult { returned_count: matched.len(), files: matched, truncated })
 }
 
 /// Keep `max` characters of a longer line, a quarter of them before byte `at`, and count what was cut.
@@ -929,16 +861,8 @@ fn clip_grep_line(text: &str, at: usize, max: Option<usize>) -> String {
     let Some(max) = max.filter(|&n| text.len() > n && text.chars().nth(n).is_some()) else {
         return text.to_owned();
     };
-    let start = text[..at]
-        .char_indices()
-        .rev()
-        .take(max / 4)
-        .last()
-        .map_or(at, |(i, _)| i);
-    let end = text[start..]
-        .char_indices()
-        .nth(max)
-        .map_or(text.len(), |(i, _)| start + i);
+    let start = text[..at].char_indices().rev().take(max / 4).last().map_or(at, |(i, _)| i);
+    let end = text[start..].char_indices().nth(max).map_or(text.len(), |(i, _)| start + i);
     let note = |cut: &str| {
         if cut.is_empty() {
             String::new()
@@ -946,20 +870,11 @@ fn clip_grep_line(text: &str, at: usize, max: Option<usize>) -> String {
             format!("[{} chars cut]", cut.chars().count())
         }
     };
-    format!(
-        "{}{}{}",
-        note(&text[..start]),
-        &text[start..end],
-        note(&text[end..])
-    )
+    format!("{}{}{}", note(&text[..start]), &text[start..end], note(&text[end..]))
 }
 
 /// 在工作区内按正则与 glob 过滤搜索文本行 / Search workspace files with regex and optional glob.
-pub fn grep_workspace(
-    workspace_root: &Path,
-    pattern: &str,
-    opts: GrepOptions,
-) -> Result<GrepResult, ToolsError> {
+pub fn grep_workspace(workspace_root: &Path, pattern: &str, opts: GrepOptions) -> Result<GrepResult, ToolsError> {
     grep_workspace_with_cancel(workspace_root, pattern, opts, None)
 }
 
@@ -972,18 +887,11 @@ pub fn grep_workspace_with_cancel(
 ) -> Result<GrepResult, ToolsError> {
     check_cancelled(cancel, "grep cancelled before execution")?;
     if pattern.is_empty() {
-        return Err(ToolsError::InvalidArgument(
-            "grep pattern must be non-empty".to_owned(),
-        ));
+        return Err(ToolsError::InvalidArgument("grep pattern must be non-empty".to_owned()));
     }
-    let regex = Regex::new(pattern).map_err(|e| {
-        ToolsError::InvalidArgument(format!("invalid regex pattern '{pattern}': {e}"))
-    })?;
-    let glob_pat = opts
-        .glob
-        .as_deref()
-        .map(|g| parse_glob_pattern(workspace_root, g))
-        .transpose()?;
+    let regex = Regex::new(pattern)
+        .map_err(|e| ToolsError::InvalidArgument(format!("invalid regex pattern '{pattern}': {e}")))?;
+    let glob_pat = opts.glob.as_deref().map(|g| parse_glob_pattern(workspace_root, g)).transpose()?;
     let max_matches = opts.max_matches.unwrap_or(200).max(1);
 
     let search_base = match &opts.path {
@@ -991,20 +899,12 @@ pub fn grep_workspace_with_cancel(
         None => resolve_workspace_path(workspace_root, ".")?,
     };
     if !search_base.abs.exists() {
-        return Err(ToolsError::NotFound {
-            path: search_base.display,
-        });
+        return Err(ToolsError::NotFound { path: search_base.display });
     }
 
     let root_canon = strip_verbatim_prefix(&fs::canonicalize(workspace_root)?);
     let mut files = Vec::new();
-    collect_files_with_cancel(
-        &root_canon,
-        &search_base.abs,
-        glob_pat.as_deref(),
-        &mut files,
-        cancel,
-    )?;
+    collect_files_with_cancel(&root_canon, &search_base.abs, glob_pat.as_deref(), &mut files, cancel)?;
     check_cancelled(cancel, "grep cancelled after directory walk")?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -1020,10 +920,18 @@ pub fn grep_workspace_with_cancel(
             continue;
         }
         let scan = (|| -> Result<Result<(Vec<GrepMatch>, bool), &'static str>, ToolsError> {
-            let Ok(meta) = fs::symlink_metadata(&abs_path) else { return Ok(Err("metadata unavailable")); };
-            if is_reparse_or_symlink(&meta) { return Ok(Err("symbolic link or reparse point")); }
-            if !explicit_file && meta.len() > MAX_GREP_FILE_BYTES { return Ok(Err("file exceeds recursive grep size limit")); }
-            let Ok(file) = fs::File::open(&abs_path) else { return Ok(Err("file unreadable")); };
+            let Ok(meta) = fs::symlink_metadata(&abs_path) else {
+                return Ok(Err("metadata unavailable"));
+            };
+            if is_reparse_or_symlink(&meta) {
+                return Ok(Err("symbolic link or reparse point"));
+            }
+            if !explicit_file && meta.len() > MAX_GREP_FILE_BYTES {
+                return Ok(Err("file exceeds recursive grep size limit"));
+            }
+            let Ok(file) = fs::File::open(&abs_path) else {
+                return Ok(Err("file unreadable"));
+            };
             let mut reader = BufReader::with_capacity(64 * 1024, file);
             let mut raw = Vec::new();
             let mut decoded = None;
@@ -1048,10 +956,14 @@ pub fn grep_workspace_with_cancel(
                 }
                 line += 1;
                 let Ok(text) = std::str::from_utf8(&raw) else {
-                    if raw.contains(&0) && !(line == 1 && (raw.starts_with(&[0xff, 0xfe]) || raw.starts_with(&[0xfe, 0xff]))) {
+                    if raw.contains(&0)
+                        && !(line == 1 && (raw.starts_with(&[0xff, 0xfe]) || raw.starts_with(&[0xfe, 0xff])))
+                    {
                         return Ok(Err("binary file"));
                     }
-                    let Ok(text) = decode_plain_again(&mut reader) else { return Ok(Err("unknown text encoding")); };
+                    let Ok(text) = decode_plain_again(&mut reader) else {
+                        return Ok(Err("unknown text encoding"));
+                    };
                     decoded = Some(text);
                     raw.clear();
                     before.clear();
@@ -1061,16 +973,15 @@ pub fn grep_workspace_with_cancel(
                     more = false;
                     continue;
                 };
-                if raw.contains(&0) { return Ok(Err("binary file")); }
+                if raw.contains(&0) {
+                    return Ok(Err("binary file"));
+                }
                 let text = strip_line_ending(text);
                 while pending.front().is_some_and(|&i| line - found[i].line > opts.context_lines) {
                     pending.pop_front();
                 }
                 for &i in &pending {
-                    found[i].after.push(GrepContextLine {
-                        line,
-                        text: clip_grep_line(text, 0, opts.max_line_chars),
-                    });
+                    found[i].after.push(GrepContextLine { line, text: clip_grep_line(text, 0, opts.max_line_chars) });
                 }
                 if !more && regex.is_match(text) {
                     if matches.len() + found.len() >= max_matches {
@@ -1079,11 +990,8 @@ pub fn grep_workspace_with_cancel(
                         if opts.context_lines > 0 {
                             pending.push_back(found.len());
                         }
-                        let at = if opts.max_line_chars.is_some() {
-                            regex.find(text).map_or(0, |m| m.start())
-                        } else {
-                            0
-                        };
+                        let at =
+                            if opts.max_line_chars.is_some() { regex.find(text).map_or(0, |m| m.start()) } else { 0 };
                         found.push(GrepMatch {
                             path: rel_display.clone(),
                             line,
@@ -1098,10 +1006,7 @@ pub fn grep_workspace_with_cancel(
                     if before.len() == opts.context_lines {
                         before.pop_front();
                     }
-                    before.push_back(GrepContextLine {
-                        line,
-                        text: clip_grep_line(text, 0, opts.max_line_chars),
-                    });
+                    before.push_back(GrepContextLine { line, text: clip_grep_line(text, 0, opts.max_line_chars) });
                 }
                 raw.clear();
                 if more && pending.is_empty() {
@@ -1131,7 +1036,10 @@ pub fn grep_workspace_with_cancel(
         match scan {
             Ok((found, more)) => {
                 matches.extend(found);
-                if more { truncated = true; break; }
+                if more {
+                    truncated = true;
+                    break;
+                }
             }
             Err(reason) => skipped.push(SkippedGrepFile { path: rel_display, reason: reason.to_owned() }),
         }
@@ -1307,11 +1215,7 @@ pub fn resolve_edit_args(
     let raw: Vec<Value> = match edits {
         Value::Array(v) => v,
         v @ Value::Object(_) if edit_by_string => vec![v],
-        other => {
-            return Err(ToolsError::InvalidArgument(format!(
-                "edits must be an array of hunks, got {other}"
-            )))
-        }
+        other => return Err(ToolsError::InvalidArgument(format!("edits must be an array of hunks, got {other}"))),
     };
     let is_string_hunk = |h: &Value| h.get("old").is_some() && h.get("start").is_none();
     // 行号块的行号来自模型此前看到的版本，必须由模型给出 expected_rev；
@@ -1354,16 +1258,10 @@ pub fn resolve_edit_args(
         let (hay, needle) = (text.replace("\r\n", "\n"), old.replace("\r\n", "\n"));
         let (count, positions) = anchor_matches(&hay, &needle);
         if count != 1 {
-            let lines: Vec<usize> = positions
-                .iter()
-                .take(5)
-                .map(|&p| hay[..p].matches('\n').count() + 1)
-                .collect();
+            let lines: Vec<usize> = positions.iter().take(5).map(|&p| hay[..p].matches('\n').count() + 1).collect();
             return Err(ToolsError::InvalidArgument(format!(
                 "`old` must occur exactly once in {}, found {} (lines {:?}); add surrounding text to make it unique",
-                wp.display,
-                count,
-                lines
+                wp.display, count, lines
             )));
         }
         let p = positions[0];
@@ -1384,14 +1282,10 @@ pub fn prepare_edit(
     expected_rev: &str,
 ) -> Result<PreparedEdit, ToolsError> {
     if edits.is_empty() {
-        return Err(ToolsError::InvalidArgument(
-            "edits must contain at least one edit hunk".to_owned(),
-        ));
+        return Err(ToolsError::InvalidArgument("edits must contain at least one edit hunk".to_owned()));
     }
     if expected_rev.trim().is_empty() {
-        return Err(ToolsError::InvalidArgument(
-            "expected_rev must be non-empty".to_owned(),
-        ));
+        return Err(ToolsError::InvalidArgument("expected_rev must be non-empty".to_owned()));
     }
 
     let wp = resolve_workspace_path(workspace_root, user_path)?;
@@ -1418,10 +1312,7 @@ pub fn prepare_edit(
         };
         return Err(ToolsError::rejected(
             RejectionCode::StaleRevision,
-            format!(
-                "stale revision on {}: expected {}, actual {}",
-                wp.display, expected_rev, before_rev_short
-            ),
+            format!("stale revision on {}: expected {}, actual {}", wp.display, expected_rev, before_rev_short),
             json!({
                 "path": wp.display,
                 "expected_rev": expected_rev,
@@ -1475,11 +1366,7 @@ pub fn prepare_edit(
             let hint = if nearby_match_lines.is_empty() {
                 "hint: check total_lines and actual_rev_short in error detail".to_owned()
             } else {
-                let joined = nearby_match_lines
-                    .iter()
-                    .map(|n| n.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let joined = nearby_match_lines.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
                 format!("hint: anchor first line found near line(s) [{joined}]")
             };
             return Err(ToolsError::rejected(
@@ -1504,7 +1391,8 @@ pub fn prepare_edit(
         let (match_count, _) = anchor_matches(&range_text, &hunk.old_anchor);
 
         let updated_slice = if match_count == 1 {
-            let new_text = if crlf { hunk.new_text.replace("\r\n", "\n").replace('\n', "\r\n") } else { hunk.new_text.clone() };
+            let new_text =
+                if crlf { hunk.new_text.replace("\r\n", "\n").replace('\n', "\r\n") } else { hunk.new_text.clone() };
             range_text.replacen(&hunk.old_anchor, &new_text, 1)
         } else if match_count == 0 {
             if let Some(fallback_slice) =
@@ -1600,7 +1488,10 @@ pub fn prepare_write(
 }
 
 pub(crate) fn prepare_write_bytes(
-    workspace_root: &Path, user_path: &str, content: &str, opts: WriteOptions,
+    workspace_root: &Path,
+    user_path: &str,
+    content: &str,
+    opts: WriteOptions,
     encoded: Option<Vec<u8>>,
 ) -> Result<PreparedWrite, ToolsError> {
     let wp = resolve_workspace_path(workspace_root, user_path)?;
@@ -1611,14 +1502,12 @@ pub(crate) fn prepare_write_bytes(
         opts.expected_rev = None;
     }
     let mut encoding = crate::text_codec::Encoding::Utf8;
-    let (operation, before_bytes, before_blake3, before_rev_short, before_text) = if wp.abs.exists()
-    {
+    let (operation, before_bytes, before_blake3, before_rev_short, before_text) = if wp.abs.exists() {
         let raw = fs::read(&wp.abs)?;
         let (full, short) = compute_blake3(&raw);
         // Full replacement only requires the raw revision and rollback bytes.
-        let (text, detected) = crate::text_codec::decode(&raw).unwrap_or_else(|_| {
-            (String::from_utf8_lossy(&raw).into_owned(), crate::text_codec::Encoding::Utf8)
-        });
+        let (text, detected) = crate::text_codec::decode(&raw)
+            .unwrap_or_else(|_| (String::from_utf8_lossy(&raw).into_owned(), crate::text_codec::Encoding::Utf8));
         encoding = detected;
         let lines = split_lines_preserve_ending(&text);
         let total_lines = lines.len();
@@ -1627,17 +1516,11 @@ pub(crate) fn prepare_write_bytes(
             Some(exp) => {
                 if exp != short && exp != full && !opts.force {
                     let slice_end = 15.min(total_lines.max(1));
-                    let numbered = if total_lines == 0 {
-                        String::new()
-                    } else {
-                        format_numbered_slice(&lines, 1, slice_end)
-                    };
+                    let numbered =
+                        if total_lines == 0 { String::new() } else { format_numbered_slice(&lines, 1, slice_end) };
                     return Err(ToolsError::rejected(
                         RejectionCode::StaleRevision,
-                        format!(
-                            "stale revision on {}: expected {}, actual {}",
-                            wp.display, exp, short
-                        ),
+                        format!("stale revision on {}: expected {}, actual {}", wp.display, exp, short),
                         json!({
                             "path": wp.display,
                             "expected_rev": exp,
@@ -1656,11 +1539,8 @@ pub(crate) fn prepare_write_bytes(
                 // 目标文件已存在（可能由外部创建或修改）且未提供 expected_rev/force：拒绝盲覆盖。
                 // Target exists without expected_rev or force: reject blind overwrite as STALE_REVISION.
                 let slice_end = 15.min(total_lines.max(1));
-                let numbered = if total_lines == 0 {
-                    String::new()
-                } else {
-                    format_numbered_slice(&lines, 1, slice_end)
-                };
+                let numbered =
+                    if total_lines == 0 { String::new() } else { format_numbered_slice(&lines, 1, slice_end) };
                 return Err(ToolsError::rejected(
                     RejectionCode::StaleRevision,
                     format!(
@@ -1683,22 +1563,13 @@ pub(crate) fn prepare_write_bytes(
             None => {}
         }
 
-        (
-            ChangeOperation::Replace,
-            Some(raw),
-            Some(full),
-            Some(short),
-            text,
-        )
+        (ChangeOperation::Replace, Some(raw), Some(full), Some(short), text)
     } else {
         if let Some(exp) = opts.expected_rev.as_deref() {
             if !opts.force {
                 return Err(ToolsError::rejected(
                     RejectionCode::StaleRevision,
-                    format!(
-                        "stale revision on {}: expected {}, but file does not exist",
-                        wp.display, exp
-                    ),
+                    format!("stale revision on {}: expected {}, but file does not exist", wp.display, exp),
                     json!({
                         "path": wp.display,
                         "expected_rev": exp,
@@ -1782,10 +1653,7 @@ pub fn atomic_write_bytes_cas(
     atomic_write_bytes_inner(abs_path, expected_before_blake3, true, bytes)
 }
 
-fn check_atomic_replacement(
-    abs_path: &Path,
-    expected_blake3: &str,
-) -> Result<fs::Metadata, ToolsError> {
+fn check_atomic_replacement(abs_path: &Path, expected_blake3: &str) -> Result<fs::Metadata, ToolsError> {
     let meta = fs::symlink_metadata(abs_path).map_err(|_| {
         ToolsError::rejected(
             RejectionCode::StaleRevision,
@@ -1796,10 +1664,7 @@ fn check_atomic_replacement(
     if !meta.is_file() || is_reparse_or_symlink(&meta) {
         return Err(ToolsError::rejected(
             RejectionCode::StaleRevision,
-            format!(
-                "target {} is no longer a regular file before rename",
-                abs_path.display()
-            ),
+            format!("target {} is no longer a regular file before rename", abs_path.display()),
             json!({ "path": abs_path.display().to_string(), "expected_blake3": expected_blake3 }),
         ));
     }
@@ -1843,17 +1708,14 @@ fn atomic_write_bytes_inner(
         }
     }
 
-    let parent = abs_path.parent().ok_or_else(|| {
-        ToolsError::InvalidArgument(format!("path {} has no parent directory", abs_path.display()))
-    })?;
+    let parent = abs_path
+        .parent()
+        .ok_or_else(|| ToolsError::InvalidArgument(format!("path {} has no parent directory", abs_path.display())))?;
     fs::create_dir_all(parent)?;
 
     let pid = std::process::id();
     let seq = TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = abs_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
+    let file_name = abs_path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let tmp_path = parent.join(format!(".harness-tmp-{file_name}-{pid}-{seq}"));
     #[cfg(unix)]
     let replacing = expected_before_blake3.is_some()
@@ -1886,10 +1748,7 @@ fn atomic_write_bytes_inner(
                 if fs::symlink_metadata(abs_path).is_ok() {
                     return Err(ToolsError::rejected(
                         RejectionCode::StaleRevision,
-                        format!(
-                            "target {} was created externally before atomic rename",
-                            abs_path.display()
-                        ),
+                        format!("target {} was created externally before atomic rename", abs_path.display()),
                         json!({ "path": abs_path.display().to_string() }),
                     ));
                 }
@@ -1941,12 +1800,14 @@ fn atomic_writes_to_one_path_serialize_revision_check_and_rename() {
         let path = path.clone();
         let rev = rev.clone();
         std::thread::spawn(move || {
-            TEST_CANCEL_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(move |stage| {
-                if stage == "before_atomic_rename" {
-                    held.send(()).unwrap();
-                    let _ = resume.recv_timeout(Duration::from_secs(10));
-                }
-            })));
+            TEST_CANCEL_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |stage| {
+                    if stage == "before_atomic_rename" {
+                        held.send(()).unwrap();
+                        let _ = resume.recv_timeout(Duration::from_secs(10));
+                    }
+                }))
+            });
             atomic_write_bytes_cas(&path, Some(&rev), b"first")
         })
     };
@@ -1955,10 +1816,16 @@ fn atomic_writes_to_one_path_serialize_revision_check_and_rename() {
     let (compared, comparing) = mpsc::channel();
     let alias = dir.path().join(".").join("shared.txt");
     let second = std::thread::spawn(move || {
-        TEST_CANCEL_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(move |stage| {
-            if stage == "before_atomic_path_lock" { attempt.send(()).unwrap(); }
-            if stage == "before_atomic_rename" { compared.send(()).unwrap(); }
-        })));
+        TEST_CANCEL_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |stage| {
+                if stage == "before_atomic_path_lock" {
+                    attempt.send(()).unwrap();
+                }
+                if stage == "before_atomic_rename" {
+                    compared.send(()).unwrap();
+                }
+            }))
+        });
         atomic_write_bytes_cas(&alias, Some(&rev), b"second")
     });
     attempting.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -1988,10 +1855,7 @@ fn unchanged_unix_write_rechecks_revision_without_staging_a_file() {
     });
     let result = atomic_write_bytes_cas(&path, Some(&expected), b"original");
     TEST_CANCEL_HOOK.with(|slot| *slot.borrow_mut() = None);
-    assert_eq!(
-        result.unwrap_err().rejection_code(),
-        Some(RejectionCode::StaleRevision)
-    );
+    assert_eq!(result.unwrap_err().rejection_code(), Some(RejectionCode::StaleRevision));
     assert_eq!(fs::read(&path).unwrap(), b"external");
 }
 
@@ -2010,9 +1874,7 @@ fn unix_replacement_stages_private_file_contents_with_private_permissions() {
                 let temp = fs::read_dir(&root)
                     .unwrap()
                     .map(|entry| entry.unwrap())
-                    .find(|entry| {
-                        entry.file_name().to_string_lossy().starts_with(".harness-tmp-")
-                    })
+                    .find(|entry| entry.file_name().to_string_lossy().starts_with(".harness-tmp-"))
                     .expect("find staged replacement");
                 assert_eq!(temp.metadata().unwrap().permissions().mode() & 0o077, 0);
             }
@@ -2021,10 +1883,7 @@ fn unix_replacement_stages_private_file_contents_with_private_permissions() {
     let result = atomic_write_bytes_cas(&path, Some(&expected), b"changed");
     TEST_CANCEL_HOOK.with(|slot| *slot.borrow_mut() = None);
     result.unwrap();
-    assert_eq!(
-        fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
-        0o600
-    );
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o7777, 0o600);
 }
 
 /// 原子删除磁盘文件（不存在则忽略）/ Remove a file on disk if it exists.
@@ -2037,10 +1896,7 @@ pub fn atomic_remove_file(abs_path: &Path) -> Result<(), ToolsError> {
 }
 
 /// Remove a regular non-symlink file under `file_write_lock` with pre-delete BLAKE3 CAS verification.
-pub(crate) fn atomic_remove_file_cas(
-    abs_path: &Path,
-    expected_before_blake3: &str,
-) -> Result<(), ToolsError> {
+pub(crate) fn atomic_remove_file_cas(abs_path: &Path, expected_before_blake3: &str) -> Result<(), ToolsError> {
     fire_test_cancel_hook("before_atomic_path_lock");
     let lock = file_write_lock(abs_path)?;
     let _path_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2126,11 +1982,7 @@ fn anchor_matches(hay: &str, needle: &str) -> (usize, Vec<usize>) {
     (count, offsets)
 }
 
-fn replace_anchor_with_eol_fallback(
-    range_text: &str,
-    old_anchor: &str,
-    new_text: &str,
-) -> Option<String> {
+fn replace_anchor_with_eol_fallback(range_text: &str, old_anchor: &str, new_text: &str) -> Option<String> {
     if old_anchor.is_empty() {
         return None;
     }
@@ -2153,9 +2005,7 @@ fn replace_anchor_with_eol_fallback(
         new_text.replace("\r\n", "\n")
     };
 
-    let mut out = String::with_capacity(
-        range_text.len() - (orig_end - orig_start) + normalized_new.len(),
-    );
+    let mut out = String::with_capacity(range_text.len() - (orig_end - orig_start) + normalized_new.len());
     out.push_str(&range_text[..orig_start]);
     out.push_str(&normalized_new);
     out.push_str(&range_text[orig_end..]);
@@ -2252,11 +2102,7 @@ fn build_anchor_mismatch_error(
     let hint = if match_count > 1 {
         "hint: narrow [start, end] or include more context lines in old_anchor".to_owned()
     } else if !nearby_match_lines.is_empty() {
-        let joined = nearby_match_lines
-            .iter()
-            .map(|n| n.to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let joined = nearby_match_lines.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
         format!("hint: anchor first line found near line(s) [{joined}]")
     } else {
         "hint: check context_slice and actual_rev_short in error detail".to_owned()
@@ -2321,25 +2167,21 @@ fn anchor_glob(workspace_root: &Path, pat: String) -> Result<String, ToolsError>
     let rel = match path.components().next() {
         Some(Component::Prefix(_) | Component::RootDir) => {
             let (canon, lexical) = cached_workspace_roots(workspace_root)?;
-            strip_prefix_case_aware(path, &canon)
-                .or_else(|()| strip_prefix_case_aware(path, &lexical))
+            strip_prefix_case_aware(path, &canon).or_else(|()| strip_prefix_case_aware(path, &lexical))
         }
         Some(Component::CurDir) => strip_prefix_case_aware(path, Path::new("")),
         _ if path.components().any(|c| c == Component::ParentDir) => Err(()),
         _ => return Ok(pat),
     };
-    rel.map(|parts| format!("./{}", parts.join("/")))
-        .map_err(|()| ToolsError::PathEscape {
-            path: pat,
-            root: Some(strip_verbatim_prefix(workspace_root).display().to_string()),
-        })
+    rel.map(|parts| format!("./{}", parts.join("/"))).map_err(|()| ToolsError::PathEscape {
+        path: pat,
+        root: Some(strip_verbatim_prefix(workspace_root).display().to_string()),
+    })
 }
 
 fn parse_glob_pattern(workspace_root: &Path, glob: &str) -> Result<Vec<String>, ToolsError> {
     if glob.is_empty() {
-        return Err(ToolsError::InvalidArgument(
-            "glob pattern must be non-empty".to_owned(),
-        ));
+        return Err(ToolsError::InvalidArgument("glob pattern must be non-empty".to_owned()));
     }
     let normalized = glob.replace('\\', "/");
     let mut work = vec![normalized];
@@ -2351,9 +2193,7 @@ fn parse_glob_pattern(workspace_root: &Path, glob: &str) -> Result<Vec<String>, 
             let suffix = &pat[close + 1..];
             for alt in pat[open + 1..close].split(',') {
                 if work.len() + expanded.len() >= MAX_GLOB_EXPANSIONS {
-                    return Err(ToolsError::InvalidArgument(
-                        "glob brace expansion exceeded limit".to_owned(),
-                    ));
+                    return Err(ToolsError::InvalidArgument("glob brace expansion exceeded limit".to_owned()));
                 }
                 work.push(format!("{prefix}{alt}{suffix}"));
             }
@@ -2385,10 +2225,7 @@ fn glob_matches(patterns: &[String], path: &str) -> bool {
             let file_name = path.rsplit('/').next().unwrap_or(path);
             wildcard_match(p.as_bytes(), file_name.as_bytes())
         } else {
-            wildcard_match(
-                p.strip_prefix("./").unwrap_or(p).as_bytes(),
-                path.as_bytes(),
-            )
+            wildcard_match(p.strip_prefix("./").unwrap_or(p).as_bytes(), path.as_bytes())
         }
     })
 }
@@ -2460,12 +2297,7 @@ fn wildcard_match(pat: &[u8], text: &[u8]) -> bool {
                 // 保证 '**/' 只匹配完整目录段，不会在文件名中途停下。
                 let mut in_seg = false;
                 for j in (0..=n).rev() {
-                    in_seg = j < n
-                        && if text[j] == b'/' {
-                            next_row[j + 1] || curr_row[j + 1]
-                        } else {
-                            in_seg
-                        };
+                    in_seg = j < n && if text[j] == b'/' { next_row[j + 1] || curr_row[j + 1] } else { in_seg };
                     curr_row[j] = next_row[j] || in_seg;
                 }
             }
@@ -2536,13 +2368,8 @@ mod tests {
         });
         let _reset = HookReset;
 
-        let err = glob_workspace_with_cancel(
-            tmp.path(),
-            "**/*.rs",
-            GlobOptions::default(),
-            Some(&token),
-        )
-        .expect_err("mid-walk cancellation must abort glob");
+        let err = glob_workspace_with_cancel(tmp.path(), "**/*.rs", GlobOptions::default(), Some(&token))
+            .expect_err("mid-walk cancellation must abort glob");
         assert!(matches!(err, ToolsError::Cancelled(_)), "unexpected err: {err:?}");
         assert!(
             visited.load(AtomicOrdering::SeqCst) < 15,
@@ -2599,13 +2426,8 @@ mod tests {
             });
             let _reset = HookReset;
 
-            let err = grep_workspace_with_cancel(
-                tmp.path(),
-                "needle",
-                GrepOptions::default(),
-                Some(&token),
-            )
-            .expect_err("mid-walk cancellation must abort grep");
+            let err = grep_workspace_with_cancel(tmp.path(), "needle", GrepOptions::default(), Some(&token))
+                .expect_err("mid-walk cancellation must abort grep");
             assert!(matches!(err, ToolsError::Cancelled(_)), "unexpected err: {err:?}");
             assert!(walk_hits.load(AtomicOrdering::SeqCst) < 15);
         }
@@ -2625,13 +2447,8 @@ mod tests {
             });
             let _reset = HookReset;
 
-            let err = grep_workspace_with_cancel(
-                tmp.path(),
-                "needle",
-                GrepOptions::default(),
-                Some(&token),
-            )
-            .expect_err("mid-scan cancellation must abort grep");
+            let err = grep_workspace_with_cancel(tmp.path(), "needle", GrepOptions::default(), Some(&token))
+                .expect_err("mid-scan cancellation must abort grep");
             assert!(matches!(err, ToolsError::Cancelled(_)), "unexpected err: {err:?}");
             assert_eq!(scanned.load(AtomicOrdering::SeqCst), 3);
         }
@@ -2658,10 +2475,7 @@ mod tests {
         )
         .expect("CRLF file with LF anchor should succeed via EOL fallback");
 
-        assert_eq!(
-            String::from_utf8(prepared.after_bytes).unwrap(),
-            "alpha\r\nbeta_updated\r\ngamma\r\n"
-        );
+        assert_eq!(String::from_utf8(prepared.after_bytes).unwrap(), "alpha\r\nbeta_updated\r\ngamma\r\n");
     }
 
     #[test]
@@ -2671,41 +2485,69 @@ mod tests {
         let initial: &[u8] = b"a = 1\nb = 2\nc = 3\n";
         fs::write(tmp.path().join("m.py"), initial).unwrap();
         let (_, rev) = compute_blake3(initial);
-        let err = resolve_edit_args(tmp.path(), "m.py", json!([{"old": "a = 1", "new": "z"}, {"old": "nope", "new": "y"}]), None, true).unwrap_err();
+        let err = resolve_edit_args(
+            tmp.path(),
+            "m.py",
+            json!([{"old": "a = 1", "new": "z"}, {"old": "nope", "new": "y"}]),
+            None,
+            true,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("found 0"), "{err}");
-        let bad_line = prepare_edit(tmp.path(), "m.py", vec![
-            EditHunk { start: 1, end: 1, old_anchor: "a = 1".into(), new_text: "z".into() },
-            EditHunk { start: 3, end: 3, old_anchor: "nope".into(), new_text: "y".into() },
-        ], &rev);
+        let bad_line = prepare_edit(
+            tmp.path(),
+            "m.py",
+            vec![
+                EditHunk { start: 1, end: 1, old_anchor: "a = 1".into(), new_text: "z".into() },
+                EditHunk { start: 3, end: 3, old_anchor: "nope".into(), new_text: "y".into() },
+            ],
+            &rev,
+        );
         assert!(bad_line.is_err());
         assert_eq!(fs::read(tmp.path().join("m.py")).unwrap(), initial);
 
         // 2. 同一行两个互不相交的子串：定位成功，但按行区间重叠被拒绝。
         fs::write(tmp.path().join("o.py"), b"x = 1; y = 2\n").unwrap();
-        let (h, r) = resolve_edit_args(tmp.path(), "o.py", json!([{"old": "x = 1", "new": "x = 9"}, {"old": "y = 2", "new": "y = 8"}]), None, true).unwrap();
+        let (h, r) = resolve_edit_args(
+            tmp.path(),
+            "o.py",
+            json!([{"old": "x = 1", "new": "x = 9"}, {"old": "y = 2", "new": "y = 8"}]),
+            None,
+            true,
+        )
+        .unwrap();
         let err = prepare_edit(tmp.path(), "o.py", h, &r).unwrap_err();
         assert!(err.to_string().contains("overlapping"), "{err}");
 
         // 3. 混合 CRLF/LF：只改命中区域，范围外字节原样保留，不整体换行。
         let mixed: &[u8] = b"a\r\nb\nc = 1\r\nd\ne\r\n";
         fs::write(tmp.path().join("e.py"), mixed).unwrap();
-        let (h, r) = resolve_edit_args(tmp.path(), "e.py", json!([{"old": "c = 1", "new": "c = 2"}]), None, true).unwrap();
+        let (h, r) =
+            resolve_edit_args(tmp.path(), "e.py", json!([{"old": "c = 1", "new": "c = 2"}]), None, true).unwrap();
         let out = prepare_edit(tmp.path(), "e.py", h, &r).unwrap().after_bytes;
         assert_eq!(out, b"a\r\nb\nc = 2\r\nd\ne\r\n".to_vec());
         // 跨 LF 与 CRLF 行的多行 old（用 LF 书写）也只影响命中的两行。
-        let (h, r) = resolve_edit_args(tmp.path(), "e.py", json!([{"old": "b\nc = 1\nd", "new": "B\nD"}]), None, true).unwrap();
+        let (h, r) =
+            resolve_edit_args(tmp.path(), "e.py", json!([{"old": "b\nc = 1\nd", "new": "B\nD"}]), None, true).unwrap();
         let out = prepare_edit(tmp.path(), "e.py", h, &r).unwrap().after_bytes;
         assert!(out.starts_with(b"a\r\n") && out.ends_with(b"e\r\n"), "{:?}", String::from_utf8_lossy(&out));
         assert_eq!(fs::read(tmp.path().join("e.py")).unwrap(), mixed);
 
         // 4. old 以多字节字符结尾（中文、全角标点）不能崩，末行仍按最后一个字符所在行算。
         fs::write(tmp.path().join("z.md"), "标题\n第一行。\n第二行”\n尾\n").unwrap();
-        let (h, r) = resolve_edit_args(tmp.path(), "z.md", json!([{"old": "第一行。", "new": "改过。"}]), None, true).unwrap();
+        let (h, r) =
+            resolve_edit_args(tmp.path(), "z.md", json!([{"old": "第一行。", "new": "改过。"}]), None, true).unwrap();
         assert_eq!((h[0].start, h[0].end), (2, 2));
-        assert_eq!(prepare_edit(tmp.path(), "z.md", h, &r).unwrap().after_bytes, "标题\n改过。\n第二行”\n尾\n".as_bytes());
-        let (h, _) = resolve_edit_args(tmp.path(), "z.md", json!([{"old": "第一行。\n第二行”", "new": "x"}]), None, true).unwrap();
+        assert_eq!(
+            prepare_edit(tmp.path(), "z.md", h, &r).unwrap().after_bytes,
+            "标题\n改过。\n第二行”\n尾\n".as_bytes()
+        );
+        let (h, _) =
+            resolve_edit_args(tmp.path(), "z.md", json!([{"old": "第一行。\n第二行”", "new": "x"}]), None, true)
+                .unwrap();
         assert_eq!((h[0].start, h[0].end), (2, 3));
-        let (h, _) = resolve_edit_args(tmp.path(), "z.md", json!([{"old": "第一行。\n", "new": "x\n"}]), None, true).unwrap();
+        let (h, _) =
+            resolve_edit_args(tmp.path(), "z.md", json!([{"old": "第一行。\n", "new": "x\n"}]), None, true).unwrap();
         assert_eq!((h[0].start, h[0].end), (2, 2));
     }
 
@@ -2716,26 +2558,79 @@ mod tests {
         fs::write(tmp.path().join("s.py"), initial).unwrap();
         let (_, rev) = compute_blake3(initial);
         // 关闭时保持原契约：字符串块与缺 rev 都报错。
-        assert!(resolve_edit_args(tmp.path(), "s.py", json!([{"old": "def save():", "new": "x"}]), Some(rev.clone()), false).is_err());
-        assert!(resolve_edit_args(tmp.path(), "s.py", json!([{"start": 1, "end": 1, "old_anchor": "a", "new_text": "b"}]), None, false).is_err());
+        assert!(resolve_edit_args(
+            tmp.path(),
+            "s.py",
+            json!([{"old": "def save():", "new": "x"}]),
+            Some(rev.clone()),
+            false
+        )
+        .is_err());
+        assert!(resolve_edit_args(
+            tmp.path(),
+            "s.py",
+            json!([{"start": 1, "end": 1, "old_anchor": "a", "new_text": "b"}]),
+            None,
+            false
+        )
+        .is_err());
         // 开启：唯一字符串定位到行号，rev 由宿主取；多行 old 用 LF 也能对上 CRLF 文件。
-        let (h, r) = resolve_edit_args(tmp.path(), "s.py", json!({"old": "def save():\n    pass", "new": "def store():\n    return 1"}), None, true).unwrap();
+        let (h, r) = resolve_edit_args(
+            tmp.path(),
+            "s.py",
+            json!({"old": "def save():\n    pass", "new": "def store():\n    return 1"}),
+            None,
+            true,
+        )
+        .unwrap();
         assert_eq!(r, rev);
         assert_eq!((h[0].start, h[0].end), (3, 4));
         let prepared = prepare_edit(tmp.path(), "s.py", h, &r).unwrap();
-        assert_eq!(String::from_utf8(prepared.after_bytes).unwrap(), "a = 1\r\nb = 2\r\ndef store():\r\n    return 1\r\nb = 2\r\n");
+        assert_eq!(
+            String::from_utf8(prepared.after_bytes).unwrap(),
+            "a = 1\r\nb = 2\r\ndef store():\r\n    return 1\r\nb = 2\r\n"
+        );
         // 不唯一时拒绝并给出行号；与行号块混用可行；显式 rev 仍走 CAS。
         let err = resolve_edit_args(tmp.path(), "s.py", json!([{"old": "b = 2", "new": "c"}]), None, true).unwrap_err();
         assert!(err.to_string().contains("found 2"), "{err}");
-        let (h, r2) = resolve_edit_args(tmp.path(), "s.py", json!([{"old": "a = 1", "new": "a = 9"}, {"start": 3, "end": 3, "old_anchor": "save", "new_text": "keep"}]), Some(rev.clone()), true).unwrap();
+        let (h, r2) = resolve_edit_args(
+            tmp.path(),
+            "s.py",
+            json!([{"old": "a = 1", "new": "a = 9"}, {"start": 3, "end": 3, "old_anchor": "save", "new_text": "keep"}]),
+            Some(rev.clone()),
+            true,
+        )
+        .unwrap();
         assert_eq!((h[0].start, h[1].start, r2.as_str()), (1, 3, rev.as_str()));
         // 含行号块却不传 rev：开关开启时也必须拒绝（混用或纯行号都一样）。
-        let mixed = resolve_edit_args(tmp.path(), "s.py", json!([{"old": "a = 1", "new": "a = 9"}, {"start": 3, "end": 3, "old_anchor": "save", "new_text": "keep"}]), None, true).unwrap_err();
+        let mixed = resolve_edit_args(
+            tmp.path(),
+            "s.py",
+            json!([{"old": "a = 1", "new": "a = 9"}, {"start": 3, "end": 3, "old_anchor": "save", "new_text": "keep"}]),
+            None,
+            true,
+        )
+        .unwrap_err();
         assert!(mixed.to_string().contains("expected_rev"), "{mixed}");
-        let line_only = resolve_edit_args(tmp.path(), "s.py", json!([{"start": 3, "end": 3, "old_anchor": "save", "new_text": "keep"}]), None, true).unwrap_err();
+        let line_only = resolve_edit_args(
+            tmp.path(),
+            "s.py",
+            json!([{"start": 3, "end": 3, "old_anchor": "save", "new_text": "keep"}]),
+            None,
+            true,
+        )
+        .unwrap_err();
         assert!(line_only.to_string().contains("expected_rev"), "{line_only}");
-        let (_, r) = resolve_edit_args(tmp.path(), "s.py", json!([{"old": "a = 1", "new": "z"}]), Some("deadbeef".into()), true).unwrap();
-        assert!(prepare_edit(tmp.path(), "s.py", vec![EditHunk { start: 1, end: 1, old_anchor: "a = 1".into(), new_text: "z".into() }], &r).is_err());
+        let (_, r) =
+            resolve_edit_args(tmp.path(), "s.py", json!([{"old": "a = 1", "new": "z"}]), Some("deadbeef".into()), true)
+                .unwrap();
+        assert!(prepare_edit(
+            tmp.path(),
+            "s.py",
+            vec![EditHunk { start: 1, end: 1, old_anchor: "a = 1".into(), new_text: "z".into() }],
+            &r
+        )
+        .is_err());
     }
 
     #[test]
@@ -2749,20 +2644,36 @@ mod tests {
         let prepared = prepare_edit(
             tmp.path(),
             "shift.py",
-            vec![EditHunk { start: 3, end: 3, old_anchor: "def save():".to_owned(), new_text: "def store():".to_owned() }],
+            vec![EditHunk {
+                start: 3,
+                end: 3,
+                old_anchor: "def save():".to_owned(),
+                new_text: "def store():".to_owned(),
+            }],
             &rev,
         )
         .expect("unique anchor outside range should relocate");
-        assert_eq!(String::from_utf8(prepared.after_bytes).unwrap(), "a = 1\r\nb = 2\r\n\r\ndef store():\r\n    pass\r\n");
+        assert_eq!(
+            String::from_utf8(prepared.after_bytes).unwrap(),
+            "a = 1\r\nb = 2\r\n\r\ndef store():\r\n    pass\r\n"
+        );
         // 越界行号同样按唯一锚点定位；多行锚点用 LF 写也能对上 CRLF 文件。
         let prepared = prepare_edit(
             tmp.path(),
             "shift.py",
-            vec![EditHunk { start: 40, end: 41, old_anchor: "def save():\n    pass".to_owned(), new_text: "def save():\n    return 1".to_owned() }],
+            vec![EditHunk {
+                start: 40,
+                end: 41,
+                old_anchor: "def save():\n    pass".to_owned(),
+                new_text: "def save():\n    return 1".to_owned(),
+            }],
             &rev,
         )
         .expect("out-of-bounds range with unique anchor should relocate");
-        assert_eq!(String::from_utf8(prepared.after_bytes).unwrap(), "a = 1\r\nb = 2\r\n\r\ndef save():\r\n    return 1\r\n");
+        assert_eq!(
+            String::from_utf8(prepared.after_bytes).unwrap(),
+            "a = 1\r\nb = 2\r\n\r\ndef save():\r\n    return 1\r\n"
+        );
     }
 
     #[test]
@@ -2779,7 +2690,10 @@ mod tests {
             &rev,
         )
         .expect_err("ambiguous anchor must still be rejected");
-        assert!(format!("{err:?}").contains("AnchorMismatch") || format!("{err}").contains("anchor mismatch"), "{err:?}");
+        assert!(
+            format!("{err:?}").contains("AnchorMismatch") || format!("{err}").contains("anchor mismatch"),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -2794,18 +2708,26 @@ mod tests {
         // "}\n}" 在第 2 行与第 3 行各出现一次（互相重叠），不能当作唯一。
         let err = resolve_edit_args(tmp.path(), "o.rs", json!([{"old": "}\n}", "new": "X"}]), None, true).unwrap_err();
         assert!(err.to_string().contains("found 2"), "{err}");
-        let err = prepare_edit(tmp.path(), "o.rs", vec![
-            EditHunk { start: 2, end: 4, old_anchor: "}\n}".into(), new_text: "X".into() },
-        ], &rev).expect_err("overlapping duplicate anchor must be rejected");
+        let err = prepare_edit(
+            tmp.path(),
+            "o.rs",
+            vec![EditHunk { start: 2, end: 4, old_anchor: "}\n}".into(), new_text: "X".into() }],
+            &rev,
+        )
+        .expect_err("overlapping duplicate anchor must be rejected");
         assert!(is_mismatch(&err), "{err:?}");
         // CRLF 文件 + LF 锚点走换行回退路径，同样拒绝；范围外重定位也不得选中其一。
         let crlf = b"a\r\n}\r\n}\r\n}\r\n";
         fs::write(tmp.path().join("c.rs"), crlf).unwrap();
         let (_, rev) = compute_blake3(crlf);
         for (start, end) in [(2, 4), (1, 1)] {
-            let err = prepare_edit(tmp.path(), "c.rs", vec![
-                EditHunk { start, end, old_anchor: "}\n}".into(), new_text: "X".into() },
-            ], &rev).expect_err("overlapping duplicate anchor must be rejected");
+            let err = prepare_edit(
+                tmp.path(),
+                "c.rs",
+                vec![EditHunk { start, end, old_anchor: "}\n}".into(), new_text: "X".into() }],
+                &rev,
+            )
+            .expect_err("overlapping duplicate anchor must be rejected");
             assert!(is_mismatch(&err), "{err:?}");
         }
         assert_eq!(anchor_matches("\u{e9}\u{e9}\u{e9}", "\u{e9}\u{e9}"), (2, vec![0, 2]));
@@ -2838,10 +2760,7 @@ mod tests {
         )
         .expect("mixed EOL slice with unique normalized match should succeed");
 
-        assert_eq!(
-            String::from_utf8(prepared.after_bytes).unwrap(),
-            "line1\nline2_new\r\nline3_new\r\nline4\n"
-        );
+        assert_eq!(String::from_utf8(prepared.after_bytes).unwrap(), "line1\nline2_new\r\nline3_new\r\nline4\n");
     }
 
     #[test]
@@ -2855,12 +2774,7 @@ mod tests {
         let err = prepare_edit(
             tmp.path(),
             "dup.txt",
-            vec![EditHunk {
-                start: 1,
-                end: 4,
-                old_anchor: "foo\nbar".to_owned(),
-                new_text: "baz\nqux".to_owned(),
-            }],
+            vec![EditHunk { start: 1, end: 4, old_anchor: "foo\nbar".to_owned(), new_text: "baz\nqux".to_owned() }],
             &rev,
         )
         .expect_err("multiple normalized matches in [start, end] must still fail");
@@ -2882,20 +2796,12 @@ mod tests {
         let prepared = prepare_edit(
             tmp.path(),
             "exact.txt",
-            vec![EditHunk {
-                start: 1,
-                end: 3,
-                old_anchor: "target\r\n".to_owned(),
-                new_text: "replaced\n".to_owned(),
-            }],
+            vec![EditHunk { start: 1, end: 3, old_anchor: "target\r\n".to_owned(), new_text: "replaced\n".to_owned() }],
             &rev,
         )
         .expect("exact match should succeed");
 
-        assert_eq!(
-            String::from_utf8(prepared.after_bytes).unwrap(),
-            "head\r\nreplaced\nkeep\n"
-        );
+        assert_eq!(String::from_utf8(prepared.after_bytes).unwrap(), "head\r\nreplaced\nkeep\n");
     }
 
     #[test]
@@ -2961,15 +2867,9 @@ mod tests {
         );
 
         stat_hits.store(0, AtomicOrdering::SeqCst);
-        let grep_res = grep_workspace(
-            tmp.path(),
-            "pub fn",
-            GrepOptions {
-                glob: Some("**/*.rs".into()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let grep_res =
+            grep_workspace(tmp.path(), "pub fn", GrepOptions { glob: Some("**/*.rs".into()), ..Default::default() })
+                .unwrap();
         assert_eq!(grep_res.returned_count, 2);
         assert_eq!(
             stat_hits.load(AtomicOrdering::SeqCst),
@@ -3004,10 +2904,7 @@ mod tests {
         let res = grep_workspace(tmp.path(), "UNIQUE_MATCH_NEEDLE", GrepOptions::default()).unwrap();
         assert_eq!(res.returned_count, 1);
         assert_eq!(res.matches[0].path, "f_04.rs");
-        assert_eq!(
-            res.matches[0].rev_short,
-            compute_blake3(b"line one\nUNIQUE_MATCH_NEEDLE\nline three\n").1
-        );
+        assert_eq!(res.matches[0].rev_short, compute_blake3(b"line one\nUNIQUE_MATCH_NEEDLE\nline three\n").1);
         assert_eq!(
             hash_hits.load(AtomicOrdering::SeqCst),
             1,
@@ -3045,11 +2942,7 @@ mod tests {
         let hashed = read_file_with_cancel(
             tmp.path(),
             "many.txt",
-            ReadOptions {
-                start: Some(2),
-                end: Some(4),
-                outline_only: false,
-            },
+            ReadOptions { start: Some(2), end: Some(4), outline_only: false },
             None,
         )
         .unwrap();
@@ -3064,11 +2957,7 @@ mod tests {
         let fast = read_file_slice_without_hash(
             tmp.path(),
             "many.txt",
-            ReadOptions {
-                start: Some(2),
-                end: Some(4),
-                outline_only: false,
-            },
+            ReadOptions { start: Some(2), end: Some(4), outline_only: false },
             None,
         )
         .unwrap();

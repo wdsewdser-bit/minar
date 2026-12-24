@@ -1,28 +1,28 @@
 //! harness-providers：原生 API Adapters、SSE 流解析、能力表与异步后端 Trait（SPEC 3.2、W07）。
 //! harness-providers: Native API adapters, SSE parser, capability table, and async backend traits (SPEC 3.2, W07).
 
-pub mod prefetch_cost;
 pub mod agy_bridge;
-pub mod agy_gateway_sidecar;
 pub mod agy_fork;
+pub mod agy_gateway_sidecar;
 pub mod agy_usage;
-pub mod claude_bridge;
-pub mod catalog;
-pub mod extra_body;
-pub mod decision;
-mod tool_images;
 pub mod anthropic;
-pub mod capabilities;
 pub mod auto_effort;
+pub mod capabilities;
+pub mod catalog;
 pub mod chat_completions;
 pub mod chatgpt;
+pub mod claude_bridge;
+pub mod decision;
+pub mod extra_body;
 pub mod gemini_native;
-pub mod responses;
-mod response_observation;
 pub mod keeper_http;
-pub mod stream;
+pub mod prefetch_cost;
 pub(crate) mod process_job;
+mod response_observation;
+pub mod responses;
+pub mod stream;
 pub mod tool_activity;
+mod tool_images;
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -31,9 +31,8 @@ use std::sync::Mutex;
 
 use futures_core::Stream;
 use harness_types::{
-    BackendAck, BackendCommand, BackendEvent, BlobRef, Message, ModelEvent, OpenSession,
-    OpenedBackend, PreparedRequest, ProviderError, ProviderId, QuotaBucketId, RequestCapabilities,
-    TokenUsage, WireRequest,
+    BackendAck, BackendCommand, BackendEvent, BlobRef, Message, ModelEvent, OpenSession, OpenedBackend,
+    PreparedRequest, ProviderError, ProviderId, QuotaBucketId, RequestCapabilities, TokenUsage, WireRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -46,45 +45,37 @@ pub(crate) fn cache_cohort(session_id: &str) -> &str {
 }
 
 pub use agy_bridge::{
-    AgyBridge, AgyBridgeConfig, AgyBucketQuota, AgyCommandRunner, AgyMcpSessionEnv,
-    AgyQuotaSnapshot, AgyStreamParser, AgyTurnOptions, QuotaWindow, SpawnedAgyResident,
-    SpawnedAgyTurn, DEFAULT_AGY_MAX_CONCURRENT_TURNS, DEFAULT_TOOL_GRACE_PERIOD,
-    HARNESS_MCP_SERVER_NAME,
-};
-pub use claude_bridge::{
-    ClaudeBridge, ClaudeBridgeConfig, ClaudeBridgeRunner, ClaudeChannel, ClaudeMcpSessionEnv,
-    ClaudeSelfCheckReport, ClaudeSelfCheckWarning, ClaudeStreamParser, ClaudeTailStripResult,
-    ClaudeTurnOptions, SpawnedClaudeBridge, CLAUDE_CACHE_TTL_SECS,
-    CLAUDE_FIRST_TURN_FIXED_PREFIX_TOKENS, CLAUDE_RESUME_FIXED_DELTA_TOKENS,
+    AgyBridge, AgyBridgeConfig, AgyBucketQuota, AgyCommandRunner, AgyMcpSessionEnv, AgyQuotaSnapshot, AgyStreamParser,
+    AgyTurnOptions, QuotaWindow, SpawnedAgyResident, SpawnedAgyTurn, DEFAULT_AGY_MAX_CONCURRENT_TURNS,
+    DEFAULT_TOOL_GRACE_PERIOD, HARNESS_MCP_SERVER_NAME,
 };
 pub use anthropic::{AnthropicConfig, AnthropicProvider, AnthropicStreamDecoder};
 pub use capabilities::{
-    fold_model_id, resolve_openai_reasoning_effort, split_effort_variant,
-    validate_anthropic_effort, AnthropicMaxEffort, AnthropicOffBehavior, AnthropicThinkingMode,
-    CapabilityTable, ChannelTtlConfig, DeepSeekThinkingMode, DynamicModelCapabilities,
-    ModelCapabilityEntry, ModelCapabilityOverride, DEFAULT_UNKNOWN_MAX_OUTPUT_TOKENS, ModelCapabilitySource, OpenAiReasoningMode,
-    ProviderThinkingMode, CLAUDE_FALLBACK, CLAUDE_KNOWN_AVAILABLE, DEEPSEEK_FREE_POOL_MODELS,
-    DEFAULT_NATIVE_CACHE_TTL_SECS,
+    fold_model_id, resolve_openai_reasoning_effort, split_effort_variant, validate_anthropic_effort,
+    AnthropicMaxEffort, AnthropicOffBehavior, AnthropicThinkingMode, CapabilityTable, ChannelTtlConfig,
+    DeepSeekThinkingMode, DynamicModelCapabilities, ModelCapabilityEntry, ModelCapabilityOverride,
+    ModelCapabilitySource, OpenAiReasoningMode, ProviderThinkingMode, CLAUDE_FALLBACK, CLAUDE_KNOWN_AVAILABLE,
+    DEEPSEEK_FREE_POOL_MODELS, DEFAULT_NATIVE_CACHE_TTL_SECS, DEFAULT_UNKNOWN_MAX_OUTPUT_TOKENS,
 };
 pub use chat_completions::{
-    ChatCompletionsConfig, ChatCompletionsDialect, ChatCompletionsProvider,
-    ChatCompletionsStreamDecoder,
+    ChatCompletionsConfig, ChatCompletionsDialect, ChatCompletionsProvider, ChatCompletionsStreamDecoder,
+};
+pub use claude_bridge::{
+    ClaudeBridge, ClaudeBridgeConfig, ClaudeBridgeRunner, ClaudeChannel, ClaudeMcpSessionEnv, ClaudeSelfCheckReport,
+    ClaudeSelfCheckWarning, ClaudeStreamParser, ClaudeTailStripResult, ClaudeTurnOptions, SpawnedClaudeBridge,
+    CLAUDE_CACHE_TTL_SECS, CLAUDE_FIRST_TURN_FIXED_PREFIX_TOKENS, CLAUDE_RESUME_FIXED_DELTA_TOKENS,
 };
 pub mod agy_accounts;
 pub use gemini_native::{
-    GeminiNativeConfig, GeminiNativeProvider, GeminiNativeStreamDecoder,
-    DEFAULT_AGY_GATEWAY_BASE_URL,
+    GeminiNativeConfig, GeminiNativeProvider, GeminiNativeStreamDecoder, DEFAULT_AGY_GATEWAY_BASE_URL,
 };
 mod quota_reset;
-pub use quota_reset::{
-    parse_duration_ms, parse_quota_reset_time, quota_backoff_ms, quota_reset_from_message,
-};
+pub use quota_reset::{parse_duration_ms, parse_quota_reset_time, quota_backoff_ms, quota_reset_from_message};
 pub use responses::{ResponsesConfig, ResponsesProvider, ResponsesStreamDecoder};
 pub use stream::{
     classify_http_failure, parse_retry_after_ms, post_sse_with_retry, sse_bytes_to_model_stream,
-    sse_bytes_to_model_stream_with_idle_timeout,
-    ByteChunkStream, HttpRequestSpec, HttpSseResponse, HttpStatusFailure, HttpTimeoutConfig,
-    HttpTransport, HttpTransportError, ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
+    sse_bytes_to_model_stream_with_idle_timeout, ByteChunkStream, HttpRequestSpec, HttpSseResponse, HttpStatusFailure,
+    HttpTimeoutConfig, HttpTransport, HttpTransportError, ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
     SseParser,
 };
 
@@ -118,11 +109,7 @@ pub trait RequestProvider: Send + Sync + 'static {
     ) -> Result<WireRequest, ProviderError> {
         self.prepare_with_capability_table(request, table)
     }
-    fn start(
-        &self,
-        request: WireRequest,
-        cancel: CancellationToken,
-    ) -> BoxFuture<Result<ModelStream, ProviderError>>;
+    fn start(&self, request: WireRequest, cancel: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>>;
 }
 
 /// 有状态会话后端工厂接口（SPEC 3.2）/ Stateful session backend factory trait (SPEC 3.2).
@@ -219,11 +206,7 @@ impl NormalizedUsage {
     /// 序列化为 `usage.recorded` / `usage` 表口径所需的规范 JSON（含 unknown 语义与 5m/1h 分项）。
     /// Serialize to normalized JSON preserving unknown cache_write semantics and 5m/1h breakdown.
     pub fn to_recorded_value(&self) -> Value {
-        let cache_write_val = if self.cache_write_known {
-            json!(self.cache_write_tokens)
-        } else {
-            Value::Null
-        };
+        let cache_write_val = if self.cache_write_known { json!(self.cache_write_tokens) } else { Value::Null };
         json!({
             "quota_bucket_id": self.quota_bucket_id,
             "source": "reported",
@@ -311,11 +294,7 @@ impl PreparedBucketStore {
     pub(crate) fn lookup(&self, request_key: &str, wire_hash: &str) -> Option<QuotaBucketId> {
         let key = format!("{request_key}|{wire_hash}");
         let guard = self.entries.lock().expect("prepared bucket store poisoned");
-        guard
-            .iter()
-            .rev()
-            .find(|(k, _)| k == &key)
-            .map(|(_, v)| v.clone())
+        guard.iter().rev().find(|(k, _)| k == &key).map(|(_, v)| v.clone())
     }
 }
 
@@ -333,10 +312,7 @@ pub(crate) fn resolve_image_base64(
 ) -> Result<String, ProviderError> {
     let Some(res) = resolver else {
         return Err(ProviderError::CapabilityUnsupported {
-            capability: format!(
-                "vision image blob {} cannot be sent without an ImageResolver",
-                blob.rev_short
-            ),
+            capability: format!("vision image blob {} cannot be sent without an ImageResolver", blob.rev_short),
         });
     };
     let bytes = res.resolve(blob)?;
@@ -391,26 +367,15 @@ pub fn extract_tool_definitions(tools_schema: &Value) -> Vec<ToolDefinition> {
         .iter()
         .filter_map(|item| {
             let obj = item.as_object()?;
-            let target = obj
-                .get("function")
-                .and_then(Value::as_object)
-                .unwrap_or(obj);
+            let target = obj.get("function").and_then(Value::as_object).unwrap_or(obj);
             let name = target.get("name")?.as_str()?.to_owned();
-            let description = target
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
+            let description = target.get("description").and_then(Value::as_str).unwrap_or_default().to_owned();
             let parameters = target
                 .get("parameters")
                 .or_else(|| target.get("input_schema"))
                 .cloned()
                 .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-            Some(ToolDefinition {
-                name,
-                description,
-                parameters,
-            })
+            Some(ToolDefinition { name, description, parameters })
         })
         .collect()
 }
@@ -435,15 +400,28 @@ pub fn resolve_v1_endpoint(base_url: &str, resource: &str) -> String {
 pub fn direct_usage_billing_profile(kind: &str, base_url: &str) -> harness_types::UsageBillingProfile {
     use harness_types::UsageBillingProfile as Profile;
     let (resolved, host, path, profile) = match kind {
-        "responses" => (resolve_v1_endpoint(base_url, "responses"), "api.openai.com", "/v1/responses", Profile::OpenAiApi),
-        "anthropic" => (anthropic::endpoint(base_url, "messages"), "api.anthropic.com", "/v1/messages", Profile::AnthropicApi),
+        "responses" => {
+            (resolve_v1_endpoint(base_url, "responses"), "api.openai.com", "/v1/responses", Profile::OpenAiApi)
+        }
+        "anthropic" => {
+            (anthropic::endpoint(base_url, "messages"), "api.anthropic.com", "/v1/messages", Profile::AnthropicApi)
+        }
         _ => return Profile::Unknown,
     };
     if reqwest::Url::parse(&resolved).is_ok_and(|url| {
-        url.scheme() == "https" && url.host_str() == Some(host) && url.path() == path
-            && url.port().is_none() && url.username().is_empty() && url.password().is_none()
-            && url.query().is_none() && url.fragment().is_none()
-    }) { profile } else { Profile::Unknown }
+        url.scheme() == "https"
+            && url.host_str() == Some(host)
+            && url.path() == path
+            && url.port().is_none()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    }) {
+        profile
+    } else {
+        Profile::Unknown
+    }
 }
 
 #[test]
@@ -466,16 +444,12 @@ fn billing_profile_requires_the_canonical_first_party_endpoint() {
 
 /// 生成确定性请求幂等键 / Build a deterministic request key for a prepared step.
 pub fn build_request_key(req: &PreparedRequest) -> String {
-    format!(
-        "{}:{}:{}:{}",
-        req.session_id, req.run_id, req.step_id, req.provider_id
-    )
+    format!("{}:{}:{}:{}", req.session_id, req.run_id, req.step_id, req.provider_id)
 }
 
 /// 计算线格式 JSON 载荷的 BLAKE3 十六进制摘要 / Compute deterministic BLAKE3 hex hash of wire JSON.
 pub fn compute_wire_hash(payload: &Value) -> Result<String, ProviderError> {
-    let bytes = serde_json::to_vec(payload).map_err(|err| ProviderError::Protocol {
-        message: format!("failed to serialize wire payload: {err}"),
-    })?;
+    let bytes = serde_json::to_vec(payload)
+        .map_err(|err| ProviderError::Protocol { message: format!("failed to serialize wire payload: {err}") })?;
     Ok(blake3::hash(&bytes).to_hex().to_string())
 }

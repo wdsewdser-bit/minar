@@ -22,15 +22,11 @@ impl RuntimeService {
             for entry in all.values().filter(|entry| {
                 entry.resolved_decision.is_none()
                     && entry.expires_at_ms > now
-                    && entry
-                        .waiter
-                        .as_ref()
-                        .is_none_or(|waiter| !waiter.is_closed())
+                    && entry.waiter.as_ref().is_none_or(|waiter| !waiter.is_closed())
             }) {
-                let group = groups.entry(entry.session_id.clone()).or_insert(Waiting {
-                    count: 0,
-                    next_expires_at_ms: entry.expires_at_ms,
-                });
+                let group = groups
+                    .entry(entry.session_id.clone())
+                    .or_insert(Waiting { count: 0, next_expires_at_ms: entry.expires_at_ms });
                 group.count += 1;
                 group.next_expires_at_ms = group.next_expires_at_ms.min(entry.expires_at_ms);
             }
@@ -67,16 +63,12 @@ impl RuntimeService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime_bridge::w11_review_tests::{Fixture, command};
+    use crate::runtime_bridge::w11_review_tests::{command, Fixture};
     use harness_types::DeviceScope::{Approve, Read};
 
     fn session(f: &Fixture, label: &str) -> String {
-        f.service
-            .session_create(
-                &f.admin,
-                command(label, json!({"workspace_id":"isolated", "title":label})),
-            )
-            .unwrap()["session_id"]
+        f.service.session_create(&f.admin, command(label, json!({"workspace_id":"isolated", "title":label}))).unwrap()
+            ["session_id"]
             .as_str()
             .unwrap()
             .to_owned()
@@ -94,24 +86,13 @@ mod tests {
             .write_with({
                 let (child, parent) = (detached.clone(), first.clone());
                 move |tx, _| {
-                    tx.execute(
-                        "UPDATE session SET parent_session_id=?2 WHERE id=?1",
-                        (child, parent),
-                    )?;
+                    tx.execute("UPDATE session SET parent_session_id=?2 WHERE id=?1", (child, parent))?;
                     Ok(())
                 }
             })
             .unwrap();
         let p = &f.service.permissions;
-        let add = |sid| {
-            p.request_permission(
-                sid,
-                "call-raw",
-                "write",
-                json!({"private_payload":"raw-path"}),
-            )
-            .unwrap()
-        };
+        let add = |sid| p.request_permission(sid, "call-raw", "write", json!({"private_payload":"raw-path"})).unwrap();
         let (expired, _rx_expired, _) = add(&second);
         clock.advance_ms(60_000);
         let (id, _rx1, _) = add(&first);
@@ -121,10 +102,7 @@ mod tests {
         let (_, _rx_child, _) = add(&detached);
         drop(add(&second).1); // provider waiter is already gone
         clock.advance_ms(235_000);
-        let both = Device {
-            scopes: vec![Read, Approve],
-            ..f.admin.clone()
-        };
+        let both = Device { scopes: vec![Read, Approve], ..f.admin.clone() };
         let open = || f.service.permission_inbox(&both).unwrap();
         let snapshot = open();
         assert_eq!(snapshot["items"].as_array().unwrap().len(), 2);
@@ -138,23 +116,11 @@ mod tests {
         }
         assert_eq!(snapshot["truncated"], false);
         assert_eq!(
-            f.service
-                .permission_inbox(&Device {
-                    scopes: vec![Read],
-                    ..both.clone()
-                })
-                .unwrap_err()
-                .code,
+            f.service.permission_inbox(&Device { scopes: vec![Read], ..both.clone() }).unwrap_err().code,
             -32002
         );
         assert_eq!(
-            f.service
-                .permission_inbox(&Device {
-                    scopes: vec![Approve],
-                    ..both.clone()
-                })
-                .unwrap_err()
-                .code,
+            f.service.permission_inbox(&Device { scopes: vec![Approve], ..both.clone() }).unwrap_err().code,
             -32002
         );
         assert!(f.events(&first, "permission.resolved").is_empty());

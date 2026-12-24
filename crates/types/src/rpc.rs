@@ -7,9 +7,8 @@ use serde_json::Value;
 use crate::events::{Block, EffectiveAt, InputDeliveryMode, PinTargetKind, QuotaWindow};
 use crate::features::{FeaturePreset, HarnessFeatures, HarnessFeaturesPatch};
 use crate::ids::{
-    CheckpointId, ClientInstanceId, CommandId, DaemonId, DeviceId, EpochId, InputId, JobId,
-    OperationId, PermissionId, PolicyId, ProviderId, QuotaBucketId, ServerInstanceId, SessionId,
-    WorkspaceId,
+    CheckpointId, ClientInstanceId, CommandId, DaemonId, DeviceId, EpochId, InputId, JobId, OperationId, PermissionId,
+    PolicyId, ProviderId, QuotaBucketId, ServerInstanceId, SessionId, WorkspaceId,
 };
 use crate::tiers::{OverrideDuration, ThinkingLevel, Tier, TierBindingTarget, UltraDefaultTiers};
 

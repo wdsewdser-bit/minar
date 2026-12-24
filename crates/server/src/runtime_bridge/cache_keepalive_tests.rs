@@ -8,27 +8,13 @@ async fn shared_settings_persist_and_reject_unknown_fields() {
     let r=f.service.registry.cache_keepalive_set(&f.admin,json!({"config":{"max_idle_keepalives":0,"providers":{"test":3600},"models":{"test":{"one":300}},"model_max_idle_keepalives":{"test":{"one":7}}}})).unwrap();
     assert_eq!(r["config"]["max_idle_keepalives"], 0);
     let restarted = f.restart();
-    assert_eq!(
-        restarted.registry.cache_keepalive_get()["config"]["models"]["test"]["one"],
-        300
-    );
+    assert_eq!(restarted.registry.cache_keepalive_get()["config"]["models"]["test"]["one"], 300);
+    assert!(f.service.registry.cache_keepalive_set(&f.admin, json!({"config":{"garbage":true}})).is_err());
+    assert!(f.service.registry.cache_keepalive_set(&f.admin, json!({"config":{"max_idle_keepalives":-1}})).is_err());
     assert!(f
         .service
         .registry
-        .cache_keepalive_set(&f.admin, json!({"config":{"garbage":true}}))
-        .is_err());
-    assert!(f
-        .service
-        .registry
-        .cache_keepalive_set(&f.admin, json!({"config":{"max_idle_keepalives":-1}}))
-        .is_err());
-    assert!(f
-        .service
-        .registry
-        .cache_keepalive_set(
-            &f.admin,
-            json!({"config":{"provider_max_idle_keepalives":{"test":10001}}})
-        )
+        .cache_keepalive_set(&f.admin, json!({"config":{"provider_max_idle_keepalives":{"test":10001}}}))
         .is_err());
 }
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -38,13 +24,7 @@ async fn keepalive_event_metered_once_not_in_message_history() {
     let before: i64 = f
         .service
         .store
-        .read_with(|c| {
-            Ok(c.query_row(
-                "SELECT count(*) FROM message WHERE session_id=?1",
-                [&sid],
-                |r| r.get(0),
-            )?)
-        })
+        .read_with(|c| Ok(c.query_row("SELECT count(*) FROM message WHERE session_id=?1", [&sid], |r| r.get(0))?))
         .unwrap();
     let p = json!({"request_key":"probe1","provider":"test","model":"one","status":"succeeded","duration_ms":10,"usage":TokenUsage{cache_read_tokens:8000,cache_write_tokens:12,cache_write_known:true,output_tokens:1,..Default::default()},"ttl_secs":300,"ttl_source":"default","cost_usd":0.0001,"cost_basis":"provider_reported"});
     for _ in 0..2 {
@@ -53,14 +33,7 @@ async fn keepalive_event_metered_once_not_in_message_history() {
         f.service
             .store
             .write_with(move |tx, _| {
-                harness_store::metering::project_event_in_tx(
-                    tx,
-                    &sid,
-                    "cache.keepalive",
-                    None,
-                    &p,
-                    10000,
-                )
+                harness_store::metering::project_event_in_tx(tx, &sid, "cache.keepalive", None, &p, 10000)
             })
             .unwrap();
     }
@@ -68,27 +41,16 @@ async fn keepalive_event_metered_once_not_in_message_history() {
         .store
         .read_with(|c| {
             assert_eq!(
-                c.query_row(
-                    "SELECT count(*) FROM usage WHERE purpose='cache_keepalive'",
-                    [],
-                    |r| r.get::<_, i64>(0)
-                )?,
+                c.query_row("SELECT count(*) FROM usage WHERE purpose='cache_keepalive'", [], |r| r.get::<_, i64>(0))?,
                 1
             );
             assert_eq!(
-                c.query_row(
-                    "SELECT cache_read FROM usage WHERE purpose='cache_keepalive'",
-                    [],
-                    |r| r.get::<_, i64>(0)
-                )?,
+                c.query_row("SELECT cache_read FROM usage WHERE purpose='cache_keepalive'", [], |r| r
+                    .get::<_, i64>(0))?,
                 8000
             );
             assert_eq!(
-                c.query_row(
-                    "SELECT count(*) FROM message WHERE session_id=?1",
-                    [sid],
-                    |r| r.get::<_, i64>(0)
-                )?,
+                c.query_row("SELECT count(*) FROM message WHERE session_id=?1", [sid], |r| r.get::<_, i64>(0))?,
                 before
             );
             Ok(())
@@ -114,21 +76,13 @@ async fn child_custom_provider_pauses_when_model_capability_ttl_changes() {
             "account-agy".into(),
             BTreeMap::from([(
                 "4h".into(),
-                harness_providers::ModelCapabilityOverride {
-                    default_cache_ttl_secs: Some(ttl),
-                    ..Default::default()
-                },
+                harness_providers::ModelCapabilityOverride { default_cache_ttl_secs: Some(ttl), ..Default::default() },
             )]),
         )]));
     };
     set_model_ttl(600);
     let child = "test-child";
-    registry
-        .cache_keepalive
-        .child_parents
-        .lock()
-        .unwrap()
-        .insert(child.into(), parent);
+    registry.cache_keepalive.child_parents.lock().unwrap().insert(child.into(), parent);
     registry.child_cache_start(PreparedRequest {
         session_id: SessionId::new(child),
         run_id: RunId::new("r"),
@@ -143,23 +97,14 @@ async fn child_custom_provider_pauses_when_model_capability_ttl_changes() {
         tools_schema: json!({}),
         max_output_tokens: 1,
     });
-    registry.child_cache_usage(
-        child,
-        &TokenUsage {
-            cache_read_tokens: 8000,
-            ..Default::default()
-        },
-    );
+    registry.child_cache_usage(child, &TokenUsage { cache_read_tokens: 8000, ..Default::default() });
     assert!(registry.finish_child_cache(child));
     tokio::task::yield_now().await;
     let status = registry.cache_keepalive.status.lock().unwrap()[child].clone();
     assert!(status["reason"].is_null(), "{status}");
     assert_eq!(status["max_idle_keepalives"], 1);
     assert_eq!(status["ttl_secs"], 600);
-    assert_eq!(
-        status["next_at_ms"],
-        1_000 + harness_runtime::cache_keepalive::threshold_secs(600) * 1_000,
-    );
+    assert_eq!(status["next_at_ms"], 1_000 + harness_runtime::cache_keepalive::threshold_secs(600) * 1_000,);
     set_model_ttl(3600);
     clock.advance_ms(1_000);
     let reason = tokio::time::timeout(Duration::from_secs(5), async {
@@ -206,20 +151,13 @@ async fn agy_is_disabled_and_never_launches_probe_even_when_configured() {
     });
     f.service
         .registry
-        .cache_keepalive_set(
-            &f.admin,
-            json!({"config":{"enabled":true,"providers":{"my-agy":300}}}),
-        )
+        .cache_keepalive_set(&f.admin, json!({"config":{"enabled":true,"providers":{"my-agy":300}}}))
         .unwrap();
     let req = probe_request(&sid, "my-agy");
     let p = f.service.registry.keeper_policy(&req);
     assert!(!p.enabled);
     assert!(p.blocked_reason.as_deref().unwrap().contains("AGY"));
-    let result = f
-        .service
-        .registry
-        .keeper_probe(req, CancellationToken::new())
-        .await;
+    let result = f.service.registry.keeper_probe(req, CancellationToken::new()).await;
     assert!(result.unwrap_err().to_string().contains("已停用保活"));
 }
 struct KeeperRecorder {
@@ -254,13 +192,9 @@ impl RequestProvider for KeeperRecorder {
         &self,
         w: WireRequest,
         _: CancellationToken,
-    ) -> harness_providers::BoxFuture<
-        std::result::Result<harness_providers::ModelStream, ProviderError>,
-    > {
+    ) -> harness_providers::BoxFuture<std::result::Result<harness_providers::ModelStream, ProviderError>> {
         self.sent.lock().unwrap().push(w);
-        let mut events = vec![Ok(ModelEvent::TextDelta {
-            text: "discard me".into(),
-        })];
+        let mut events = vec![Ok(ModelEvent::TextDelta { text: "discard me".into() })];
         if let Some(usage) = self.usage.clone() {
             events.push(Ok(ModelEvent::Usage { usage }));
         }
@@ -270,20 +204,17 @@ impl RequestProvider for KeeperRecorder {
                 retryable: false,
             }));
         }
-        Box::pin(async move {
-            Ok(Box::pin(futures_util::stream::iter(events)) as harness_providers::ModelStream)
-        })
+        Box::pin(async move { Ok(Box::pin(futures_util::stream::iter(events)) as harness_providers::ModelStream) })
     }
 }
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn builtin_chatgpt_replays_complete_prefix_one_token_without_history() {
     let f = Fixture::new();
     let sid = f.create();
-    let recorder = KeeperRecorder::new(Some(TokenUsage {
-        cache_read_tokens: 8000,
-        output_tokens: 1,
-        ..Default::default()
-    }), false);
+    let recorder = KeeperRecorder::new(
+        Some(TokenUsage { cache_read_tokens: 8000, output_tokens: 1, ..Default::default() }),
+        false,
+    );
     f.service.registry.register(ProviderEntry {
         id: "chatgpt".into(),
         kind: "chatgpt".into(),
@@ -309,12 +240,7 @@ async fn builtin_chatgpt_replays_complete_prefix_one_token_without_history() {
     let (_, registration) = registry.provider_registration("chatgpt").unwrap();
     registry.cache_keepalive.remember_native(sid.clone(), registration, wire);
     let before = f.events(&sid, "message.created").len();
-    let probe = f
-        .service
-        .registry
-        .keeper_probe(req, CancellationToken::new())
-        .await
-        .unwrap();
+    let probe = f.service.registry.keeper_probe(req, CancellationToken::new()).await.unwrap();
     assert_eq!(probe.hit, Some(true));
     let sent = recorder.sent.lock().unwrap()[0].payload.clone();
     assert_eq!(sent["max_output_tokens"], 1);
@@ -328,13 +254,15 @@ async fn builtin_chatgpt_replays_complete_prefix_one_token_without_history() {
 }
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cache_keepalive_reports_observed_outcome_without_reinterpreting_legacy_hit() {
-    let reported = |read, write| Some(TokenUsage {
-        cache_read_tokens: read,
-        cache_write_tokens: write,
-        cache_write_known: true,
-        output_tokens: 1,
-        ..Default::default()
-    });
+    let reported = |read, write| {
+        Some(TokenUsage {
+            cache_read_tokens: read,
+            cache_write_tokens: write,
+            cache_write_known: true,
+            output_tokens: 1,
+            ..Default::default()
+        })
+    };
     let cases = [
         ("partial_read", reported(100, 99_900), false, true),
         ("warm_read", reported(100_000, 0), false, true),
@@ -358,7 +286,9 @@ async fn cache_keepalive_reports_observed_outcome_without_reinterpreting_legacy_
             provider: Some(recorder.clone()),
         });
         let (_, registration) = registry.provider_registration("chatgpt").unwrap();
-        registry.cache_keepalive.remember_native(sid.clone(), registration,
+        registry.cache_keepalive.remember_native(
+            sid.clone(),
+            registration,
             WireRequest {
                 request_key: "fake".into(),
                 provider_id: req.provider_id.clone(),
@@ -402,15 +332,16 @@ fn configure_revoke_fixture(f: &Fixture) {
         kind: "anthropic".into(),
         base_url: REVOKE_OLD_URL.into(),
         api_key_env: String::new(),
-        models: vec!["gpt-test".into()], ..Default::default()
+        models: vec!["gpt-test".into()],
+        ..Default::default()
     };
     let path = f._dir.path().join("keeper-revoke.json");
     std::fs::write(&path, json!({"providers":[spec]}).to_string()).unwrap();
     f.service.registry.configure_catalog(path, vec![spec]);
-    f.service.registry.cache_keepalive_set(
-        &f.admin,
-        json!({"config":{"enabled":true,"providers":{(REVOKE_PROVIDER):300}}}),
-    ).unwrap();
+    f.service
+        .registry
+        .cache_keepalive_set(&f.admin, json!({"config":{"enabled":true,"providers":{(REVOKE_PROVIDER):300}}}))
+        .unwrap();
 }
 
 async fn capture_real_wire(registry: &ProviderRegistry, sid: &str, tag: &str) -> PreparedRequest {
@@ -432,7 +363,8 @@ async fn capture_real_wire(registry: &ProviderRegistry, sid: &str, tag: &str) ->
         json!({"run_id":req.run_id,"status":"succeeded"}),
         None,
         auth::now_ms(),
-    ).unwrap();
+    )
+    .unwrap();
     req
 }
 
@@ -450,13 +382,23 @@ async fn provider_delete_revokes_main_and_child_wires_and_unpolled_probes() {
     let f = Fixture::new();
     let registry = &f.service.registry;
     configure_revoke_fixture(&f);
-    let old = KeeperRecorder::new(Some(TokenUsage { cache_read_tokens: 8000, output_tokens: 1, ..Default::default() }), false);
+    let old = KeeperRecorder::new(
+        Some(TokenUsage { cache_read_tokens: 8000, output_tokens: 1, ..Default::default() }),
+        false,
+    );
     register_revoke_fixture(registry, old.clone());
 
     let parent = f.create();
-    let child = f.service.session_create(&f.admin, w11_review_tests::command(
-        "create-keeper-revoke-child", json!({"workspace_id":"isolated"})
-    )).unwrap()["session_id"].as_str().unwrap().to_owned();
+    let child = f
+        .service
+        .session_create(
+            &f.admin,
+            w11_review_tests::command("create-keeper-revoke-child", json!({"workspace_id":"isolated"})),
+        )
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     registry.cache_keepalive.child_parents.lock().unwrap().insert(child.clone(), parent.clone());
     let main_req = capture_real_wire(registry, &parent, "before-delete").await;
     let child_req = capture_real_wire(registry, &child, "before-delete").await;
@@ -472,9 +414,8 @@ async fn provider_delete_revokes_main_and_child_wires_and_unpolled_probes() {
     let queued_child = registry.keeper_probe(child_req.clone(), CancellationToken::new());
     assert_eq!(old.sent.lock().unwrap().len(), 4);
 
-    let result = f.service.provider_delete(
-        &f.admin, json!({"provider_id":REVOKE_PROVIDER, "force":true})
-    ).await.unwrap();
+    let result =
+        f.service.provider_delete(&f.admin, json!({"provider_id":REVOKE_PROVIDER, "force":true})).await.unwrap();
     assert_eq!(result["deleted"], true);
     // A real response finishing after deletion must not reinsert a stale wire.
     registry.cache_keepalive.remember_native(child.clone(), old_registration, admitted_old_wire);
@@ -489,13 +430,19 @@ async fn provider_delete_revokes_main_and_child_wires_and_unpolled_probes() {
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_save_revokes_before_discovery_and_needs_a_fresh_real_wire() {
-    use axum::{routing::{get, post}, Json, Router};
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
     use std::sync::atomic::AtomicUsize;
 
     let f = Fixture::new();
     let registry = &f.service.registry;
     configure_revoke_fixture(&f);
-    let old = KeeperRecorder::new(Some(TokenUsage { cache_read_tokens: 8000, output_tokens: 1, ..Default::default() }), false);
+    let old = KeeperRecorder::new(
+        Some(TokenUsage { cache_read_tokens: 8000, output_tokens: 1, ..Default::default() }),
+        false,
+    );
     register_revoke_fixture(registry, old.clone());
     let sid = f.create();
     let req = capture_real_wire(registry, &sid, "before-save").await;
@@ -526,7 +473,9 @@ async fn provider_save_revokes_before_discovery_and_needs_a_fresh_real_wire() {
     const ENV: &str = "HARNESS_KEEPER_REVOKE_OFFLINE_FIXTURE_KEY";
     struct RemoveFixtureKey;
     impl Drop for RemoveFixtureKey {
-        fn drop(&mut self) { std::env::remove_var(ENV); }
+        fn drop(&mut self) {
+            std::env::remove_var(ENV);
+        }
     }
     std::env::set_var(ENV, "fixture-only");
     let _env = RemoveFixtureKey;
@@ -534,10 +483,15 @@ async fn provider_save_revokes_before_discovery_and_needs_a_fresh_real_wire() {
     let admin = f.admin.clone();
     let the_new_url = url.clone();
     let saved = tokio::spawn(async move {
-        service.provider_save(&admin, json!({"provider":{
-            "id": REVOKE_PROVIDER, "kind": "anthropic", "base_url": the_new_url,
-            "api_key_env": ENV, "models": ["gpt-test"]
-        }})).await
+        service
+            .provider_save(
+                &admin,
+                json!({"provider":{
+                    "id": REVOKE_PROVIDER, "kind": "anthropic", "base_url": the_new_url,
+                    "api_key_env": ENV, "models": ["gpt-test"]
+                }}),
+            )
+            .await
     });
     tokio::time::timeout(Duration::from_secs(10), checking.notified()).await.unwrap();
     // Discovery has not published a replacement yet, but the older adapter is already revoked.
@@ -566,25 +520,16 @@ fn override_defaults_fixed_count() {
     assert_eq!(s.max_idle_keepalives, 1);
     assert_eq!(s.subagent_max_idle_keepalives, 1);
     s.providers.insert("test".into(), 300);
-    s.models
-        .entry("test".into())
-        .or_default()
-        .insert("one".into(), 3600);
+    s.models.entry("test".into()).or_default().insert("one".into(), 3600);
     assert_eq!(s.resolve("test", "one", "responses", None).ttl_secs, 3600);
-    assert_eq!(
-        s.resolve("test", "two", "responses", None).ttl_source,
-        "provider"
-    );
+    assert_eq!(s.resolve("test", "two", "responses", None).ttl_source, "provider");
 }
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keepalive_interval_validation_and_persistence() {
     let f = Fixture::new();
     // Invalid < 30s
-    let err = f
-        .service
-        .registry
-        .cache_keepalive_set(&f.admin, json!({"config":{"keepalive_interval_secs":29}}))
-        .unwrap_err();
+    let err =
+        f.service.registry.cache_keepalive_set(&f.admin, json!({"config":{"keepalive_interval_secs":29}})).unwrap_err();
     assert!(err.message.contains("30"), "unexpected error: {}", err.message);
 
     // Invalid >= provider TTL
@@ -695,9 +640,13 @@ async fn sqlite_cache_keepalive_restart_probe_expiry_and_child_quota() {
     let now = 10_000_000;
     let clock = Arc::new(harness_types::ManualClock::new(now));
     let f = Fixture::with_clock(clock.clone());
-    let create = |id| f.service.session_create(&f.admin,
-        w11_review_tests::command(id, json!({"workspace_id":"isolated"})))
-        .unwrap()["session_id"].as_str().unwrap().to_owned();
+    let create = |id| {
+        f.service.session_create(&f.admin, w11_review_tests::command(id, json!({"workspace_id":"isolated"}))).unwrap()
+            ["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
     let due = create("keeper-due");
     let expired = create("keeper-expired");
     let child = create("keeper-child");
@@ -716,10 +665,18 @@ async fn sqlite_cache_keepalive_restart_probe_expiry_and_child_quota() {
     let profile = f._dir.path().join("claude-profile");
     let registry = &f.service.registry;
     registry.set_claude_bridge(Arc::new(ClaudeBridge::new(harness_providers::ClaudeBridgeConfig {
-        bridge_script: Some(script), claude_config_dir: Some(profile.clone()), ..Default::default()
+        bridge_script: Some(script),
+        claude_config_dir: Some(profile.clone()),
+        ..Default::default()
     })));
-    registry.register(ProviderEntry { id: "test".into(), kind: "claude-bridge".into(), base_url: "cli://fixture".into(),
-        models: vec!["one".into()], has_key: true, provider: None });
+    registry.register(ProviderEntry {
+        id: "test".into(),
+        kind: "claude-bridge".into(),
+        base_url: "cli://fixture".into(),
+        models: vec!["one".into()],
+        has_key: true,
+        provider: None,
+    });
     registry.cache_keepalive_set(&f.admin, json!({"config":{"max_idle_keepalives":2}})).unwrap();
     let parent = due.clone();
     let child_id = child.clone();
@@ -729,43 +686,67 @@ async fn sqlite_cache_keepalive_restart_probe_expiry_and_child_quota() {
             (&child_id, now + 4_000_000))?;
         Ok(())
     }).unwrap();
-    for (sid, native, age, count) in [(&due, "native-due", 3_119_000, 1), (&expired, "native-expired", 3_600_000, 3), (&child, "native-child", 0, 2)] {
-        let session = f.service.store.read_with(|db| harness_store::queries::cache_keeper_session(db, sid, "claude-bridge")).unwrap().unwrap();
+    for (sid, native, age, count) in
+        [(&due, "native-due", 3_119_000, 1), (&expired, "native-expired", 3_600_000, 3), (&child, "native-child", 0, 2)]
+    {
+        let session = f
+            .service
+            .store
+            .read_with(|db| harness_store::queries::cache_keeper_session(db, sid, "claude-bridge"))
+            .unwrap()
+            .unwrap();
         let cwd = std::fs::canonicalize(&session.cwd).unwrap_or(session.cwd);
-        let file = harness_providers::claude_bridge::resolve_claude_transcript_path(native, &cwd, Some(&profile)).unwrap();
+        let file =
+            harness_providers::claude_bridge::resolve_claude_transcript_path(native, &cwd, Some(&profile)).unwrap();
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(file,"fixture only").unwrap();
+        std::fs::write(file, "fixture only").unwrap();
         let raw = json!({"backend":"claude-bridge","provider":"test","model":"one","tier":"med","thinking":"medium",
             "native":{"native_id":native,"channel":"sdk","recipe":{"model":"one","servers":[],"system_digest":"fixture","options_digest":"fixture","transcript_digest":"fixture"}},
             "ttl_secs":3600,"guard":session.guard,"keeper":{"started_ms":now-age,"prefix":8000,"count":count,"failures":0}}).to_string();
         let native_key = format!("provider_resume:claude-bridge:{sid}");
         let baseline_key = format!("cache_keepalive_baseline_v1:{sid}");
-        f.service.store.write_with(move |tx,_| {
-            tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2),(?3,?4)",
-                (native_key,json!({"native_ref":native}).to_string(),baseline_key,raw))?;
-            Ok(())
-        }).unwrap();
+        f.service
+            .store
+            .write_with(move |tx, _| {
+                tx.execute(
+                    "INSERT INTO meta(key,value_json) VALUES (?1,?2),(?3,?4)",
+                    (native_key, json!({"native_ref":native}).to_string(), baseline_key, raw),
+                )?;
+                Ok(())
+            })
+            .unwrap();
     }
     let restarted = f.restart();
     assert!(restarted.sessions.lock().unwrap().contains_key(&due));
     assert!(!restarted.sessions.lock().unwrap().contains_key(&child));
     let status = |id: &str| registry.cache_keepalive.status.lock().unwrap()[id].clone();
-    assert_eq!(status(&due)["count"],1);
-    assert_eq!(status(&due)["next_at_ms"],now+1000,"{}",status(&due));
-    assert_eq!(status(&expired)["reason"],"ttl_expired");
-    assert_eq!(status(&child)["state"],"keeping_alive");
-    assert_eq!(status(&child)["quota_wake_in_secs"],4090);
+    assert_eq!(status(&due)["count"], 1);
+    assert_eq!(status(&due)["next_at_ms"], now + 1000, "{}", status(&due));
+    assert_eq!(status(&expired)["reason"], "ttl_expired");
+    assert_eq!(status(&child)["state"], "keeping_alive");
+    assert_eq!(status(&child)["quota_wake_in_secs"], 4090);
     tokio::task::yield_now().await;
     tokio::time::timeout(Duration::from_secs(10), async {
         while status(&due)["count"] != 2 {
             clock.advance_ms(1000);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.unwrap();
-    assert_eq!(status(&due)["failures"],0);
-    let saved = f.service.store.read_with(|db| Ok(db.query_row("SELECT json_extract(value_json,'$.keeper.count') FROM meta WHERE key=?1",
-        [format!("cache_keepalive_baseline_v1:{due}")], |row| row.get::<_,u32>(0))?)).unwrap();
-    assert_eq!(saved,2);
-    assert_eq!(status(&expired)["count"],3);
+    })
+    .await
+    .unwrap();
+    assert_eq!(status(&due)["failures"], 0);
+    let saved = f
+        .service
+        .store
+        .read_with(|db| {
+            Ok(db.query_row(
+                "SELECT json_extract(value_json,'$.keeper.count') FROM meta WHERE key=?1",
+                [format!("cache_keepalive_baseline_v1:{due}")],
+                |row| row.get::<_, u32>(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(saved, 2);
+    assert_eq!(status(&expired)["count"], 3);
     f.shutdown().await;
 }

@@ -13,24 +13,23 @@ use std::fmt;
 use std::sync::Arc;
 
 use harness_types::{
-    Block, CallId, Message, ModelEvent, NativeItem, PreparedRequest, ProviderError,
-    QuotaBucketId, RequestCapabilities, Role, ThinkingLevel, TokenUsage, WireRequest,
+    Block, CallId, Message, ModelEvent, NativeItem, PreparedRequest, ProviderError, QuotaBucketId, RequestCapabilities,
+    Role, ThinkingLevel, TokenUsage, WireRequest,
 };
 use serde_json::{json, Map, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::capabilities::{
-    validate_anthropic_effort, AnthropicMaxEffort, AnthropicOffBehavior, AnthropicThinkingMode,
-    CapabilityTable, ChannelTtlConfig, ProviderThinkingMode, DEFAULT_NATIVE_CACHE_TTL_SECS,
+    validate_anthropic_effort, AnthropicMaxEffort, AnthropicOffBehavior, AnthropicThinkingMode, CapabilityTable,
+    ChannelTtlConfig, ProviderThinkingMode, DEFAULT_NATIVE_CACHE_TTL_SECS,
 };
 use crate::stream::{
-    open_model_stream, RetrySignal, HttpRequestSpec,
-    HttpTimeoutConfig, HttpTransport, ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
+    open_model_stream, HttpRequestSpec, HttpTimeoutConfig, HttpTransport, ReqwestTransport, RetryPolicy, RetrySignal,
+    SseEvent, SseEventDecoder,
 };
 use crate::{
-    active_turn_start_index, build_request_key, compute_wire_hash, extract_tool_definitions,
-    resolve_image_base64, resolve_quota_bucket, BoxFuture, ImageResolver, ModelStream,
-    PreparedBucketStore, RequestProvider,
+    active_turn_start_index, build_request_key, compute_wire_hash, extract_tool_definitions, resolve_image_base64,
+    resolve_quota_bucket, BoxFuture, ImageResolver, ModelStream, PreparedBucketStore, RequestProvider,
 };
 
 /// Normalize a service root, a version root, or a full Anthropic endpoint.
@@ -38,9 +37,7 @@ pub(crate) fn endpoint(base_url: &str, resource: &str) -> String {
     let base_url = base_url.trim();
     let (base, suffix) = base_url.split_at(base_url.find(['?', '#']).unwrap_or(base_url.len()));
     let base = base.trim_end_matches('/');
-    let path = base.split_once("://").map_or(base, |(_, rest)| {
-        rest.find('/').map_or("", |start| &rest[start..])
-    });
+    let path = base.split_once("://").map_or(base, |(_, rest)| rest.find('/').map_or("", |start| &rest[start..]));
     if path.ends_with("/v1/messages") || path.ends_with("/v1/models") {
         let (version_root, _) = base.rsplit_once('/').expect("endpoint has resource");
         format!("{version_root}/{resource}{suffix}")
@@ -67,12 +64,7 @@ pub struct ThinkingBudgetConfig {
 
 impl Default for ThinkingBudgetConfig {
     fn default() -> Self {
-        Self {
-            low: 2_048,
-            medium: 8_192,
-            high: 16_384,
-            xhigh: 32_768,
-        }
+        Self { low: 2_048, medium: 8_192, high: 16_384, xhigh: 32_768 }
     }
 }
 
@@ -202,23 +194,15 @@ impl AnthropicProvider {
 
     /// 生成含自动去重 `anthropic-beta` 头的请求头列表（A4）/ Build HTTP headers with auto-injected beta (A4).
     pub fn build_headers(&self, payload: &Value) -> Result<Vec<(String, String)>, ProviderError> {
-        let api_key = self
-            .config
-            .api_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| ProviderError::AuthRequired {
-                message: "Anthropic api_key is not configured".to_owned(),
+        let api_key =
+            self.config.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+                ProviderError::AuthRequired { message: "Anthropic api_key is not configured".to_owned() }
             })?;
 
         let mut headers = vec![
             ("content-type".to_owned(), "application/json".to_owned()),
             ("x-api-key".to_owned(), api_key.to_owned()),
-            (
-                "anthropic-version".to_owned(),
-                self.config.anthropic_version.clone(),
-            ),
+            ("anthropic-version".to_owned(), self.config.anthropic_version.clone()),
         ];
 
         let mut betas = Vec::new();
@@ -231,9 +215,7 @@ impl AnthropicProvider {
                 }
             }
         }
-        if payload.get("context_management").is_some()
-            && seen.insert(ANTHROPIC_CONTEXT_MANAGEMENT_BETA.to_owned())
-        {
+        if payload.get("context_management").is_some() && seen.insert(ANTHROPIC_CONTEXT_MANAGEMENT_BETA.to_owned()) {
             betas.push(ANTHROPIC_CONTEXT_MANAGEMENT_BETA.to_owned());
         }
         if !betas.is_empty() {
@@ -262,9 +244,8 @@ impl RequestProvider for AnthropicProvider {
         request: PreparedRequest,
         table: &CapabilityTable,
     ) -> Result<WireRequest, ProviderError> {
-        let payload = build_anthropic_payload_with_options(
-            &request, &self.config, table, self.image_resolver.as_deref(),
-        )?;
+        let payload =
+            build_anthropic_payload_with_options(&request, &self.config, table, self.image_resolver.as_deref())?;
         let request_key = build_request_key(&request);
         let wire_hash = compute_wire_hash(&payload)?;
         let bucket = resolve_quota_bucket(
@@ -283,37 +264,26 @@ impl RequestProvider for AnthropicProvider {
         })
     }
 
-    fn start(
-        &self,
-        request: WireRequest,
-        cancel: CancellationToken,
-    ) -> BoxFuture<Result<ModelStream, ProviderError>> {
+    fn start(&self, request: WireRequest, cancel: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
         let transport = Arc::clone(&self.transport);
         let retry_policy = self.config.retry_policy.clone();
         let http_timeouts = self.config.http_timeouts;
         let idle_timeout = http_timeouts.stream_idle_timeout;
         let url = endpoint(&self.config.base_url, "messages");
         let headers_res = self.build_headers(&request.payload);
-        let bucket = self
-            .buckets
-            .lookup(&request.request_key, &request.wire_hash)
-            .unwrap_or_else(|| {
-                resolve_quota_bucket(
-                    &request.provider_id,
-                    &request.model_id,
-                    None,
-                    Some(&self.config.default_quota_bucket_id),
-                )
-            });
+        let bucket = self.buckets.lookup(&request.request_key, &request.wire_hash).unwrap_or_else(|| {
+            resolve_quota_bucket(
+                &request.provider_id,
+                &request.model_id,
+                None,
+                Some(&self.config.default_quota_bucket_id),
+            )
+        });
         let body = request.payload;
 
         Box::pin(async move {
             let headers = headers_res?;
-            let spec = HttpRequestSpec {
-                url,
-                headers,
-                body,
-            };
+            let spec = HttpRequestSpec { url, headers, body };
             if let Some(ctx) = crate::keeper_http::current_native_stream_context() {
                 return crate::keeper_http::open_keeper_model_stream(
                     ctx,
@@ -322,9 +292,7 @@ impl RequestProvider for AnthropicProvider {
                     idle_timeout,
                     retry_policy,
                     crate::stream::MAX_HEADER_TIMEOUT_RETRY_TOTAL,
-                    crate::keeper_http::NativeDecoderSpec::Anthropic {
-                        quota_bucket_id: bucket.0,
-                    },
+                    crate::keeper_http::NativeDecoderSpec::Anthropic { quota_bucket_id: bucket.0 },
                     crate::stream::current_retry_observer(),
                     cancel,
                 )
@@ -334,17 +302,15 @@ impl RequestProvider for AnthropicProvider {
                 let mut decoder = AnthropicStreamDecoder::new(bucket.clone());
                 decoder.retry_signal = signal;
                 decoder
-            }).await
+            })
+            .await
         })
     }
 }
 
 /// 无图像解析器时的便捷构建函数（主要供无图像单元测试调用）。
 /// Convenience payload builder without image resolver.
-pub fn build_anthropic_payload(
-    req: &PreparedRequest,
-    config: &AnthropicConfig,
-) -> Result<Value, ProviderError> {
+pub fn build_anthropic_payload(req: &PreparedRequest, config: &AnthropicConfig) -> Result<Value, ProviderError> {
     let mut ttl = ChannelTtlConfig::default();
     ttl.anthropic_cache_ttl_secs = config.cache_ttl_secs;
     let table = CapabilityTable::new(ttl);
@@ -368,10 +334,7 @@ pub fn build_anthropic_payload_with_options(
     // A2: 仅在显式开启剥离时使用服务端 clear_thinking_20251015（缓存从被清除的块起失效）；仅在思维实际开启时启用该 Edit，
     // 思维关闭或被夹紧关闭时改走客户端历史剥离，避免向 Anthropic 发送无效的 context_management 编辑。
     let thinking_active = matches!(
-        payload
-            .get("thinking")
-            .and_then(|t| t.get("type"))
-            .and_then(Value::as_str),
+        payload.get("thinking").and_then(|t| t.get("type")).and_then(Value::as_str),
         Some("adaptive" | "enabled")
     );
     let use_server_clear_thinking =
@@ -390,21 +353,28 @@ pub fn build_anthropic_payload_with_options(
             }),
         );
     }
-    let strip_client_before_active =
-        config.strip_historical_thinking && !use_server_clear_thinking;
+    let strip_client_before_active = config.strip_historical_thinking && !use_server_clear_thinking;
 
     // 系统提示 / 交接底座层 / System & handoff layers.
-    let mut system_blocks: Vec<Value> = req
-        .system_layers
-        .iter()
-        .filter(|s| !s.is_empty())
-        .map(|s| json!({ "type": "text", "text": s }))
-        .collect();
+    let mut system_blocks: Vec<Value> =
+        req.system_layers.iter().filter(|s| !s.is_empty()).map(|s| json!({ "type": "text", "text": s })).collect();
 
     let stable_system_len = system_blocks.len();
 
     // 原生系统折叠不能被消息角色过滤丢弃 / Preserve native system squashes before role filtering.
-    system_blocks.extend(req.messages.iter().filter(|m|m.role == Role::System).flat_map(|m|m.blocks.iter().filter_map(|b|match b {Block::Text{text} => Some(text),Block::SystemSquash{summary,..} => Some(summary),_ => None})).map(|text|json!({"type":"text","text":text})));
+    system_blocks.extend(
+        req.messages
+            .iter()
+            .filter(|m| m.role == Role::System)
+            .flat_map(|m| {
+                m.blocks.iter().filter_map(|b| match b {
+                    Block::Text { text } => Some(text),
+                    Block::SystemSquash { summary, .. } => Some(summary),
+                    _ => None,
+                })
+            })
+            .map(|text| json!({"type":"text","text":text})),
+    );
 
     // 工具定义 / Tool definitions.
     let mut tools_arr: Vec<Value> = extract_tool_definitions(&req.tools_schema)
@@ -451,8 +421,10 @@ fn apply_anthropic_thinking_config(
     config: &AnthropicConfig,
     table: &CapabilityTable,
 ) -> Result<(), ProviderError> {
-    if table.get(req.provider_id.as_str(), &req.model_id)
-        .is_some_and(|entry| entry.effort_variants.values().any(|wire| wire == &req.model_id)) {
+    if table
+        .get(req.provider_id.as_str(), &req.model_id)
+        .is_some_and(|entry| entry.effort_variants.values().any(|wire| wire == &req.model_id))
+    {
         return Ok(());
     }
     let entry = table.resolve(req.provider_id.as_str(), "anthropic", &req.model_id);
@@ -476,10 +448,7 @@ fn apply_anthropic_thinking_config(
     };
 
     match mode {
-        AnthropicThinkingMode::Adaptive {
-            off_behavior,
-            max_effort,
-        } => match req.thinking {
+        AnthropicThinkingMode::Adaptive { off_behavior, max_effort } => match req.thinking {
             ThinkingLevel::Off => match off_behavior {
                 AnthropicOffBehavior::Unsupported => {
                     return Err(ProviderError::CapabilityUnsupported {
@@ -509,11 +478,15 @@ fn apply_anthropic_thinking_config(
                 payload.insert("thinking".to_owned(), json!({ "type": "adaptive" }));
                 payload.insert("output_config".to_owned(), json!({ "effort": "high" }));
             }
-            ThinkingLevel::Persistent => return Err(ProviderError::CapabilityUnsupported { capability: "native ChatGPT 6.3 Persistent".into() }),
+            ThinkingLevel::Persistent => {
+                return Err(ProviderError::CapabilityUnsupported { capability: "native ChatGPT 6.3 Persistent".into() })
+            }
             level @ (ThinkingLevel::XHigh | ThinkingLevel::Max) => {
-                let wire_level = entry.and_then(|entry| {
-                    crate::capabilities::advertised_upper_effort(&entry.supported_thinking_levels, level)
-                }).unwrap_or_else(|| crate::capabilities::anthropic_upper_effort(max_effort, level));
+                let wire_level = entry
+                    .and_then(|entry| {
+                        crate::capabilities::advertised_upper_effort(&entry.supported_thinking_levels, level)
+                    })
+                    .unwrap_or_else(|| crate::capabilities::anthropic_upper_effort(max_effort, level));
                 if wire_level == ThinkingLevel::Off {
                     let kind = match off_behavior {
                         AnthropicOffBehavior::BetweenTools => "between_tools",
@@ -545,16 +518,9 @@ fn apply_anthropic_thinking_config(
             level => {
                 if let Some(raw_budget) = config.thinking_budgets.for_level(level) {
                     // Anthropic requires budget_tokens < max_tokens (and >= 1024 when enabled).
-                    let clamped = if req.max_output_tokens > 1 {
-                        raw_budget.min(req.max_output_tokens - 1)
-                    } else {
-                        0
-                    };
+                    let clamped = if req.max_output_tokens > 1 { raw_budget.min(req.max_output_tokens - 1) } else { 0 };
                     if clamped >= 1024 {
-                        payload.insert(
-                            "thinking".to_owned(),
-                            json!({ "type": "enabled", "budget_tokens": clamped }),
-                        );
+                        payload.insert("thinking".to_owned(), json!({ "type": "enabled", "budget_tokens": clamped }));
                     } else if allow_disabled {
                         payload.insert("thinking".to_owned(), json!({ "type": "disabled" }));
                     } else {
@@ -609,11 +575,8 @@ fn convert_anthropic_messages(
                 }
                 match item.kind.as_str() {
                     "thinking" => {
-                        let has_sig = item
-                            .payload
-                            .get("signature")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| !s.is_empty());
+                        let has_sig =
+                            item.payload.get("signature").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
                         if has_sig {
                             let mut obj = item.payload.clone();
                             if let Some(m) = obj.as_object_mut() {
@@ -623,15 +586,14 @@ fn convert_anthropic_messages(
                             replayed_native_thinking = true;
                         }
                     }
-                    "redacted_thinking"
-                        if item.payload.get("data").and_then(Value::as_str).is_some() => {
-                            let mut obj = item.payload.clone();
-                            if let Some(m) = obj.as_object_mut() {
-                                m.insert("type".to_owned(), json!("redacted_thinking"));
-                            }
-                            blocks_out.push(obj);
-                            replayed_native_thinking = true;
+                    "redacted_thinking" if item.payload.get("data").and_then(Value::as_str).is_some() => {
+                        let mut obj = item.payload.clone();
+                        if let Some(m) = obj.as_object_mut() {
+                            m.insert("type".to_owned(), json!("redacted_thinking"));
                         }
+                        blocks_out.push(obj);
+                        replayed_native_thinking = true;
+                    }
                     _ => {}
                 }
             }
@@ -709,16 +671,11 @@ fn convert_anthropic_messages(
         }
 
         // 合并连续同角色消息（如相邻 ToolResult），但真实用户消息各自独立。
-        let can_merge = wire
-            .last()
-            .and_then(|prev| prev.get("role").and_then(Value::as_str))
-            == Some(wire_role)
-            && !is_real_user;
+        let can_merge =
+            wire.last().and_then(|prev| prev.get("role").and_then(Value::as_str)) == Some(wire_role) && !is_real_user;
         if can_merge {
-            if let Some(prev_content) = wire
-                .last_mut()
-                .and_then(|prev| prev.get_mut("content"))
-                .and_then(Value::as_array_mut)
+            if let Some(prev_content) =
+                wire.last_mut().and_then(|prev| prev.get_mut("content")).and_then(Value::as_array_mut)
             {
                 prev_content.extend(blocks_out);
                 continue;
@@ -763,10 +720,7 @@ pub fn count_cache_breakpoints(payload: &Value) -> usize {
     if let Some(msgs) = payload.get("messages").and_then(Value::as_array) {
         for msg in msgs {
             if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
-                count += blocks
-                    .iter()
-                    .filter(|b| b.get("cache_control").is_some())
-                    .count();
+                count += blocks.iter().filter(|b| b.get("cache_control").is_some()).count();
             }
         }
     }
@@ -811,11 +765,7 @@ fn inject_anthropic_cache_breakpoints(
     }
 
     // 2 & 3. 系统提示层边界：仅锚定稳定系统层（排除动态追加的 Role::System / SystemSquash），避免后续折叠破坏缓存前缀。
-    let stable_end = if stable_system_len > 0 {
-        stable_system_len.min(system.len())
-    } else {
-        system.len()
-    };
+    let stable_end = if stable_system_len > 0 { stable_system_len.min(system.len()) } else { system.len() };
     if used < budget && stable_end > 1 {
         if let Some(first_sys) = system.first_mut().and_then(Value::as_object_mut) {
             attach_ephemeral_cache(first_sys, cache_ttl_secs);
@@ -848,17 +798,13 @@ enum ActiveAnthropicBlock {
     Text,
     Thinking { text: String, signature: Option<String> },
     RedactedThinking { data: String },
-    ToolUse {
-        call_id: CallId,
-        name: String,
-        partial_json: String,
-    },
+    ToolUse { call_id: CallId, name: String, partial_json: String },
 }
 
 /// Anthropic SSE 流解码器 / Stateful decoder for Anthropic `/v1/messages` SSE streams.
 pub struct AnthropicStreamDecoder {
     observed_id: Option<String>,
-    counters_seen: [bool;4],
+    counters_seen: [bool; 4],
     quota_bucket_id: QuotaBucketId,
     blocks: BTreeMap<usize, ActiveAnthropicBlock>,
     input_tokens: u64,
@@ -880,7 +826,7 @@ impl AnthropicStreamDecoder {
         Self {
             quota_bucket_id,
             observed_id: None,
-            counters_seen: [false;4],
+            counters_seen: [false; 4],
             blocks: BTreeMap::new(),
             input_tokens: 0,
             output_tokens: 0,
@@ -899,7 +845,10 @@ impl AnthropicStreamDecoder {
 
     fn update_usage(&mut self, usage: &Value) {
         self.saw_usage = true;
-        for (i, key) in ["input_tokens","output_tokens","cache_read_input_tokens","cache_creation_input_tokens"].iter().enumerate() {
+        for (i, key) in ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
+            .iter()
+            .enumerate()
+        {
             self.counters_seen[i] |= usage[*key].is_u64();
         }
         if let Some(v) = usage.get("input_tokens").and_then(Value::as_u64) {
@@ -922,8 +871,7 @@ impl AnthropicStreamDecoder {
                 self.cache_write_1h_tokens = Some(v1);
             }
             if usage.get("cache_creation_input_tokens").is_none() {
-                let sum = self.cache_write_5m_tokens.unwrap_or(0)
-                    + self.cache_write_1h_tokens.unwrap_or(0);
+                let sum = self.cache_write_5m_tokens.unwrap_or(0) + self.cache_write_1h_tokens.unwrap_or(0);
                 if sum > 0 {
                     self.cache_write_tokens = sum;
                 }
@@ -967,16 +915,11 @@ impl SseEventDecoder for AnthropicStreamDecoder {
             return Ok(Vec::new());
         }
 
-        let val: Value = serde_json::from_str(trimmed).map_err(|err| ProviderError::Protocol {
-            message: format!("invalid Anthropic SSE JSON: {err}"),
-        })?;
+        let val: Value = serde_json::from_str(trimmed)
+            .map_err(|err| ProviderError::Protocol { message: format!("invalid Anthropic SSE JSON: {err}") })?;
         self.saw_any_event = true;
 
-        let event_type = val
-            .get("type")
-            .and_then(Value::as_str)
-            .or(event.event.as_deref())
-            .unwrap_or("");
+        let event_type = val.get("type").and_then(Value::as_str).or(event.event.as_deref()).unwrap_or("");
 
         let mut out = Vec::new();
 
@@ -1008,28 +951,18 @@ impl SseEventDecoder for AnthropicStreamDecoder {
                             if !init_text.is_empty() {
                                 out.push(ModelEvent::ReasoningDelta { text: init_text.clone() });
                             }
-                            self.blocks.insert(
-                                index,
-                                ActiveAnthropicBlock::Thinking {
-                                    text: init_text,
-                                    signature: init_sig,
-                                },
-                            );
+                            self.blocks
+                                .insert(index, ActiveAnthropicBlock::Thinking { text: init_text, signature: init_sig });
                         }
                         Some("redacted_thinking") => {
                             let data = cb.get("data").and_then(Value::as_str).unwrap_or("").to_owned();
-                            self.blocks.insert(
-                                index,
-                                ActiveAnthropicBlock::RedactedThinking { data },
-                            );
+                            self.blocks.insert(index, ActiveAnthropicBlock::RedactedThinking { data });
                         }
                         Some("tool_use") => {
                             let id = cb.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
                             let name = cb.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
                             let init_input = match cb.get("input") {
-                                Some(Value::Object(m)) if !m.is_empty() => {
-                                    serde_json::to_string(m).unwrap_or_default()
-                                }
+                                Some(Value::Object(m)) if !m.is_empty() => serde_json::to_string(m).unwrap_or_default(),
                                 _ => String::new(),
                             };
                             self.blocks.insert(
@@ -1062,15 +995,15 @@ impl SseEventDecoder for AnthropicStreamDecoder {
                                     text.push_str(thinking);
                                 }
                                 if !thinking.is_empty() {
-                                    out.push(ModelEvent::ReasoningDelta {
-                                        text: thinking.to_owned(),
-                                    });
+                                    out.push(ModelEvent::ReasoningDelta { text: thinking.to_owned() });
                                 }
                             }
                         }
                         Some("signature_delta") => {
                             if let Some(sig) = delta.get("signature").and_then(Value::as_str) {
-                                if let Some(ActiveAnthropicBlock::Thinking { signature, .. }) = self.blocks.get_mut(&index) {
+                                if let Some(ActiveAnthropicBlock::Thinking { signature, .. }) =
+                                    self.blocks.get_mut(&index)
+                                {
                                     let buf = signature.get_or_insert_with(String::new);
                                     buf.push_str(sig);
                                 }
@@ -1078,7 +1011,9 @@ impl SseEventDecoder for AnthropicStreamDecoder {
                         }
                         Some("input_json_delta") => {
                             if let Some(part) = delta.get("partial_json").and_then(Value::as_str) {
-                                if let Some(ActiveAnthropicBlock::ToolUse { partial_json, .. }) = self.blocks.get_mut(&index) {
+                                if let Some(ActiveAnthropicBlock::ToolUse { partial_json, .. }) =
+                                    self.blocks.get_mut(&index)
+                                {
                                     partial_json.push_str(part);
                                 }
                             }
@@ -1121,11 +1056,7 @@ impl SseEventDecoder for AnthropicStreamDecoder {
                         }
                         ActiveAnthropicBlock::ToolUse { call_id, name, partial_json } => {
                             let input = harness_types::decode_tool_arguments(&partial_json);
-                            out.push(ModelEvent::ToolCall {
-                                call_id,
-                                name,
-                                input,
-                            });
+                            out.push(ModelEvent::ToolCall { call_id, name, input });
                         }
                     }
                 }
@@ -1141,15 +1072,19 @@ impl SseEventDecoder for AnthropicStreamDecoder {
             "message_stop" => {
                 self.saw_message_stop = true;
                 if let Some(id) = self.observed_id.as_deref() {
-                    let [input,output,read,write] = self.counters_seen;
+                    let [input, output, read, write] = self.counters_seen;
                     out.push(crate::response_observation::direct(
-                        "anthropic", id, self.saw_usage.then(||self.build_token_usage()).as_ref(), input, output, read, write,
+                        "anthropic",
+                        id,
+                        self.saw_usage.then(|| self.build_token_usage()).as_ref(),
+                        input,
+                        output,
+                        read,
+                        write,
                     ));
                 }
                 if self.saw_usage {
-                    out.push(ModelEvent::Usage {
-                        usage: self.build_token_usage(),
-                    });
+                    out.push(ModelEvent::Usage { usage: self.build_token_usage() });
                 }
                 if !self.emitted_finished {
                     self.emitted_finished = true;
@@ -1160,14 +1095,11 @@ impl SseEventDecoder for AnthropicStreamDecoder {
                 }
             }
             "error" => {
-                if val["error"]["type"] == "overloaded_error" { self.retry_signal.reject(); }
-                let msg = val
-                    .pointer("/error/message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Anthropic stream error");
-                return Err(ProviderError::Protocol {
-                    message: msg.to_owned(),
-                });
+                if val["error"]["type"] == "overloaded_error" {
+                    self.retry_signal.reject();
+                }
+                let msg = val.pointer("/error/message").and_then(Value::as_str).unwrap_or("Anthropic stream error");
+                return Err(ProviderError::Protocol { message: msg.to_owned() });
             }
             _ => {}
         }
@@ -1247,9 +1179,7 @@ mod anthropic_hardening_tests {
         let mut table = CapabilityTable::default();
         let mut entry = table.get("anthropic", "claude-haiku-5-5").unwrap().clone();
         entry.model_id = "claude-budgeted-test".to_owned();
-        entry.thinking_mode = ProviderThinkingMode::Anthropic(AnthropicThinkingMode::Budgeted {
-            allow_disabled: true,
-        });
+        entry.thinking_mode = ProviderThinkingMode::Anthropic(AnthropicThinkingMode::Budgeted { allow_disabled: true });
         entry.supported_thinking_levels = crate::capabilities::levels_from_thinking_mode(entry.thinking_mode);
         table.register(entry);
         let cfg = AnthropicConfig::default();

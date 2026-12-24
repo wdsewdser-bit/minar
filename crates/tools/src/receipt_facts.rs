@@ -212,10 +212,7 @@ impl WorkspaceTreeSnapshot {
             normalized.insert(normalize_summary_path(&k, None), v);
         }
         let tree_blake3 = compute_tree_blake3(&normalized);
-        Self {
-            tree_blake3,
-            files: normalized,
-        }
+        Self { tree_blake3, files: normalized }
     }
 }
 
@@ -252,10 +249,7 @@ pub fn is_generated_or_env_artifact(path: &str) -> bool {
     }) {
         return true;
     }
-    lower.ends_with(".pyc")
-        || lower.ends_with(".pyo")
-        || lower.ends_with(".tmp")
-        || lower.ends_with(".coverage")
+    lower.ends_with(".pyc") || lower.ends_with(".pyo") || lower.ends_with(".tmp") || lower.ends_with(".coverage")
 }
 
 /// 采集工作区源码树快照（跳过生成物与缓存目录）/ Capture workspace source snapshot.
@@ -286,11 +280,7 @@ fn collect_snapshot_dir(
     for entry in entries {
         let entry = entry?;
         let path = entry.path();
-        let rel = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
         if is_generated_or_env_artifact(&rel) {
             continue;
         }
@@ -319,28 +309,14 @@ fn collect_snapshot_dir(
 /// 敏感环境变量键名判定 / Detect sensitive env var keys.
 fn is_sensitive_env_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
-    [
-        "SECRET",
-        "TOKEN",
-        "KEY",
-        "PASSWORD",
-        "PASSWD",
-        "CREDENTIAL",
-        "AUTH",
-        "COOKIE",
-        "PRIVATE",
-        "CERT",
-    ]
-    .iter()
-    .any(|kw| upper.contains(kw))
+    ["SECRET", "TOKEN", "KEY", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH", "COOKIE", "PRIVATE", "CERT"]
+        .iter()
+        .any(|kw| upper.contains(kw))
 }
 
 fn is_sensitive_env_value(val: &str) -> bool {
     let lower = val.to_ascii_lowercase();
-    lower.starts_with("sk-")
-        || lower.starts_with("ghp_")
-        || lower.starts_with("akia")
-        || lower.starts_with("bearer ")
+    lower.starts_with("sk-") || lower.starts_with("ghp_") || lower.starts_with("akia") || lower.starts_with("bearer ")
 }
 
 /// 敏感环境变量脱敏（案例 E：绝不泄漏明文）/ Sanitize environment overrides.
@@ -467,22 +443,13 @@ pub struct ReceiptRebuildInput {
 pub fn rebuild_receipt_facts(input: &ReceiptRebuildInput) -> ReceiptFacts {
     let mut facts = ReceiptFacts {
         schema_version: RECEIPT_FACTS_SCHEMA_VERSION,
-        workspace_tree_before: input
-            .workspace_before
-            .as_ref()
-            .map(|s| s.tree_blake3.clone()),
-        workspace_tree_after: input
-            .workspace_after
-            .as_ref()
-            .map(|s| s.tree_blake3.clone()),
+        workspace_tree_before: input.workspace_before.as_ref().map(|s| s.tree_blake3.clone()),
+        workspace_tree_after: input.workspace_after.as_ref().map(|s| s.tree_blake3.clone()),
         ..Default::default()
     };
 
-    let mut latest_hashes: BTreeMap<String, String> = input
-        .workspace_before
-        .as_ref()
-        .map(|s| s.files.clone())
-        .unwrap_or_default();
+    let mut latest_hashes: BTreeMap<String, String> =
+        input.workspace_before.as_ref().map(|s| s.files.clone()).unwrap_or_default();
     let mut tracked_changes: BTreeMap<String, FileChangeFact> = BTreeMap::new();
     let mut modified_after_read: BTreeSet<String> = BTreeSet::new();
     let mut unknowns: BTreeSet<String> = BTreeSet::new();
@@ -556,15 +523,13 @@ pub fn rebuild_receipt_facts(input: &ReceiptRebuildInput) -> ReceiptFacts {
                 continue;
             }
             if is_generated_or_env_artifact(path) {
-                tracked_changes
-                    .entry(path.to_owned())
-                    .or_insert_with(|| FileChangeFact {
-                        path: path.to_owned(),
-                        attribution: ChangeAttribution::GeneratedOrIgnored,
-                        before_blake3: b,
-                        after_blake3: a,
-                        certainty: FactCertainty::Observed,
-                    });
+                tracked_changes.entry(path.to_owned()).or_insert_with(|| FileChangeFact {
+                    path: path.to_owned(),
+                    attribution: ChangeAttribution::GeneratedOrIgnored,
+                    before_blake3: b,
+                    after_blake3: a,
+                    certainty: FactCertainty::Observed,
+                });
                 continue;
             }
             if let Some(existing) = tracked_changes.get_mut(path) {
@@ -598,11 +563,8 @@ pub fn rebuild_receipt_facts(input: &ReceiptRebuildInput) -> ReceiptFacts {
     facts.file_changes = tracked_changes.into_values().collect();
 
     // 案例 B：检查先读后写造成的 stale 范围（跨修订比较 BLAKE3）。
-    let final_hashes: &BTreeMap<String, String> = input
-        .workspace_after
-        .as_ref()
-        .map(|s| &s.files)
-        .unwrap_or(&latest_hashes);
+    let final_hashes: &BTreeMap<String, String> =
+        input.workspace_after.as_ref().map(|s| &s.files).unwrap_or(&latest_hashes);
 
     for r in &mut facts.tool_accessed_ranges {
         let hash_changed = match (&r.blake3, final_hashes.get(&r.path)) {
@@ -654,12 +616,8 @@ fn process_single_record(
 ) {
     match rec.tool_name.as_str() {
         "read" | "h.read" => {
-            let raw_path = rec
-                .result
-                .get("path")
-                .or_else(|| rec.args.get("path"))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
+            let raw_path =
+                rec.result.get("path").or_else(|| rec.args.get("path")).and_then(Value::as_str).unwrap_or_default();
             if raw_path.is_empty() {
                 return;
             }
@@ -670,12 +628,8 @@ fn process_single_record(
                 .or_else(|| rec.args.get("start"))
                 .and_then(Value::as_u64)
                 .map(|v| v as usize);
-            let end_line = rec
-                .result
-                .get("end_line")
-                .or_else(|| rec.args.get("end"))
-                .and_then(Value::as_u64)
-                .map(|v| v as usize);
+            let end_line =
+                rec.result.get("end_line").or_else(|| rec.args.get("end")).and_then(Value::as_u64).map(|v| v as usize);
             let blake3 = rec
                 .result
                 .get("blake3")
@@ -688,11 +642,7 @@ fn process_single_record(
                 .and_then(Value::as_str)
                 .map(str::to_owned)
                 .or_else(|| blake3.as_ref().map(|h| h.chars().take(8).collect()));
-            let outline_only = rec
-                .args
-                .get("outline_only")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
+            let outline_only = rec.args.get("outline_only").and_then(Value::as_bool).unwrap_or(false)
                 || rec.result.get("outline").is_some();
 
             if let Some(h) = &blake3 {
@@ -750,12 +700,8 @@ fn process_single_record(
             }
         }
         "edit" | "h.edit" | "write" | "h.write" => {
-            let raw_path = rec
-                .result
-                .get("path")
-                .or_else(|| rec.args.get("path"))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
+            let raw_path =
+                rec.result.get("path").or_else(|| rec.args.get("path")).and_then(Value::as_str).unwrap_or_default();
             if raw_path.is_empty() {
                 return;
             }
@@ -780,68 +726,39 @@ fn process_single_record(
                 modified_after_read.insert(path.clone());
             }
 
-            let entry = tracked_changes
-                .entry(path.clone())
-                .or_insert_with(|| FileChangeFact {
-                    path: path.clone(),
-                    attribution: ChangeAttribution::ToolTracked,
-                    before_blake3: before_blake3.clone(),
-                    after_blake3: after_blake3.clone(),
-                    certainty: FactCertainty::Observed,
-                });
+            let entry = tracked_changes.entry(path.clone()).or_insert_with(|| FileChangeFact {
+                path: path.clone(),
+                attribution: ChangeAttribution::ToolTracked,
+                before_blake3: before_blake3.clone(),
+                after_blake3: after_blake3.clone(),
+                certainty: FactCertainty::Observed,
+            });
             entry.after_blake3 = after_blake3;
             entry.attribution = ChangeAttribution::ToolTracked;
         }
         "bash" | "h.bash" => {
-            let raw_cmd = rec
-                .args
-                .get("command")
-                .or_else(|| rec.result.get("command"))
-                .and_then(Value::as_str);
+            let raw_cmd = rec.args.get("command").or_else(|| rec.result.get("command")).and_then(Value::as_str);
             let sanitized_cmd = raw_cmd.map(sanitize_command);
             let selector_flags = raw_cmd.map(detect_selector_flags).unwrap_or_default();
             let is_scoped_check = !selector_flags.is_empty();
 
-            let exit_code = rec
-                .exit_code
-                .or_else(|| rec.result.get("exit_code").and_then(Value::as_i64).map(|v| v as i32));
+            let exit_code =
+                rec.exit_code.or_else(|| rec.result.get("exit_code").and_then(Value::as_i64).map(|v| v as i32));
             let status = rec
                 .status
                 .clone()
-                .or_else(|| {
-                    rec.result
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
-                .unwrap_or_else(|| {
-                    if exit_code == Some(0) {
-                        "succeeded".to_owned()
-                    } else {
-                        "unknown".to_owned()
-                    }
-                });
+                .or_else(|| rec.result.get("status").and_then(Value::as_str).map(str::to_owned))
+                .unwrap_or_else(|| if exit_code == Some(0) { "succeeded".to_owned() } else { "unknown".to_owned() });
 
-            let evidence_ref = rec
-                .result
-                .get("output_ref")
-                .and_then(|v| BlobRef::deserialize(v).ok());
-            let evidence_handle = rec
-                .result
-                .get("evidence_handle")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+            let evidence_ref = rec.result.get("output_ref").and_then(|v| BlobRef::deserialize(v).ok());
+            let evidence_handle = rec.result.get("evidence_handle").and_then(Value::as_str).map(str::to_owned);
 
             let combined_text = match (
                 rec.result.get("stdout").and_then(Value::as_str),
                 rec.result.get("stderr").and_then(Value::as_str),
             ) {
                 (Some(out), Some(err)) => Some(combine_streams(out, err)),
-                _ => rec
-                    .result
-                    .get("output")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                _ => rec.result.get("output").and_then(Value::as_str).map(str::to_owned),
             };
 
             let mut counts = None;
@@ -894,68 +811,32 @@ fn process_single_record(
                     .map(|p| normalize_summary_path(p, None))
                     .collect(),
                 asserted_targets: rec.asserted_targets.clone(),
-                scope: if is_scoped_check {
-                    "scoped".to_owned()
-                } else {
-                    "unknown".to_owned()
-                },
+                scope: if is_scoped_check { "scoped".to_owned() } else { "unknown".to_owned() },
                 is_full_suite: false,
                 env_conditions,
                 certainty,
             });
         }
         "verify_targets" | "h.verify_targets" => {
-            let status = rec
-                .result
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_owned();
-            let scope = rec
-                .result
-                .get("scope")
-                .and_then(Value::as_str)
-                .unwrap_or("targeted")
-                .to_owned();
-            let is_full_suite = rec
-                .result
-                .get("is_full_suite")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-                && scope == "full";
+            let status = rec.result.get("status").and_then(Value::as_str).unwrap_or("unknown").to_owned();
+            let scope = rec.result.get("scope").and_then(Value::as_str).unwrap_or("targeted").to_owned();
+            let is_full_suite =
+                rec.result.get("is_full_suite").and_then(Value::as_bool).unwrap_or(false) && scope == "full";
 
             let passed_targets: Vec<String> = rec
                 .result
                 .get("passed_targets")
                 .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(|s| normalize_summary_path(s, None))
-                        .collect()
-                })
+                .map(|arr| arr.iter().filter_map(Value::as_str).map(|s| normalize_summary_path(s, None)).collect())
                 .unwrap_or_default();
 
-            let counts = rec
-                .result
-                .get("counts")
-                .and_then(|v| SummaryCounts::deserialize(v).ok());
-            let evidence_ref = rec
-                .result
-                .get("evidence_ref")
-                .and_then(|v| BlobRef::deserialize(v).ok());
-            let evidence_handle = rec
-                .result
-                .get("evidence_handle")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+            let counts = rec.result.get("counts").and_then(|v| SummaryCounts::deserialize(v).ok());
+            let evidence_ref = rec.result.get("evidence_ref").and_then(|v| BlobRef::deserialize(v).ok());
+            let evidence_handle = rec.result.get("evidence_handle").and_then(Value::as_str).map(str::to_owned);
 
             let is_scoped_check = !is_full_suite;
-            let asserted_targets = if !rec.asserted_targets.is_empty() {
-                rec.asserted_targets.clone()
-            } else {
-                Vec::new()
-            };
+            let asserted_targets =
+                if !rec.asserted_targets.is_empty() { rec.asserted_targets.clone() } else { Vec::new() };
 
             let certainty = if status == "passed" && !asserted_targets.is_empty() {
                 FactCertainty::Verified
@@ -1017,24 +898,14 @@ pub fn rebuild_receipt_facts_from_tool_states(
         if state != "completed" && state != "failed" {
             continue;
         }
-        let name = ev
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+        let name = ev.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
         if name.is_empty() {
             continue;
         }
         let meta = ev.get("meta").cloned().unwrap_or(Value::Null);
-        let output_val: Value = ev
-            .get("output")
-            .and_then(Value::as_str)
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or(Value::Null);
-        let output_truncated = ev
-            .get("output_truncated")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let output_val: Value =
+            ev.get("output").and_then(Value::as_str).and_then(|s| serde_json::from_str(s).ok()).unwrap_or(Value::Null);
+        let output_truncated = ev.get("output_truncated").and_then(Value::as_bool).unwrap_or(false);
 
         let mut args = Value::Object(serde_json::Map::new());
         if let Some(path) = meta.get("path").and_then(Value::as_str) {
@@ -1050,11 +921,7 @@ pub fn rebuild_receipt_facts_from_tool_states(
             args["command"] = json!(cmd);
         }
 
-        let result = if output_val.is_object() {
-            output_val
-        } else {
-            meta.clone()
-        };
+        let result = if output_val.is_object() { output_val } else { meta.clone() };
 
         records.push(ReceiptToolRecord {
             tool_name: name.clone(),
@@ -1092,8 +959,16 @@ pub fn project_receipt_facts_for_tool<'a>(
 ) -> Cow<'a, Value> {
     if !matches!(
         tool_name,
-        "bash" | "h.bash" | "verify_targets" | "h.verify_targets" | "patch_proof" | "h.patch_proof"
-            | "edit" | "h.edit" | "write" | "h.write"
+        "bash"
+            | "h.bash"
+            | "verify_targets"
+            | "h.verify_targets"
+            | "patch_proof"
+            | "h.patch_proof"
+            | "edit"
+            | "h.edit"
+            | "write"
+            | "h.write"
     ) {
         return current;
     }
@@ -1105,14 +980,8 @@ pub fn project_receipt_facts_for_tool<'a>(
         tool_name: tool_name.to_owned(),
         args: Value::Null,
         result: raw_value.clone(),
-        exit_code: raw_value
-            .get("exit_code")
-            .and_then(Value::as_i64)
-            .map(|v| v as i32),
-        status: raw_value
-            .get("status")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        exit_code: raw_value.get("exit_code").and_then(Value::as_i64).map(|v| v as i32),
+        status: raw_value.get("status").and_then(Value::as_str).map(str::to_owned),
         is_error: false,
         ..Default::default()
     };
@@ -1183,9 +1052,7 @@ mod tests {
         assert_eq!(mv.visibility, ModelVisibilityStatus::FilteredOrTruncatedInPtc);
         assert_eq!(mv.certainty, FactCertainty::Unknown);
         assert!(mv.start_line.is_none() && mv.end_line.is_none());
-        assert!(facts
-            .unknowns
-            .contains(&"ptc_internal_read_filtered_or_truncated".to_owned()));
+        assert!(facts.unknowns.contains(&"ptc_internal_read_filtered_or_truncated".to_owned()));
     }
 
     #[test]
@@ -1260,19 +1127,14 @@ mod tests {
             .iter()
             .find(|c| c.path == "src/main.py")
             .expect("unattributed src/main.py change must be captured");
-        assert_eq!(
-            main_change.attribution,
-            ChangeAttribution::UnattributedBashOrExternal
-        );
+        assert_eq!(main_change.attribution, ChangeAttribution::UnattributedBashOrExternal);
         let cache_change = facts
             .file_changes
             .iter()
             .find(|c| c.path.contains(".pytest_cache"))
             .expect("generated artifact recorded separately");
         assert_eq!(cache_change.attribution, ChangeAttribution::GeneratedOrIgnored);
-        assert!(facts
-            .unknowns
-            .contains(&"unattributed_workspace_file_change".to_owned()));
+        assert!(facts.unknowns.contains(&"unattributed_workspace_file_change".to_owned()));
     }
 
     #[test]
@@ -1299,10 +1161,7 @@ mod tests {
         assert_eq!(facts.verified_coverage.len(), 1);
         let cov = &facts.verified_coverage[0];
         assert_eq!(cov.selector_passed, vec!["-k test_save_state".to_owned()]);
-        assert_eq!(
-            cov.runtime_touched_files,
-            vec!["src/control_state_store.py".to_owned()]
-        );
+        assert_eq!(cov.runtime_touched_files, vec!["src/control_state_store.py".to_owned()]);
         assert!(cov.asserted_targets.is_empty());
         assert!(!cov.is_full_suite);
         assert_ne!(cov.certainty, FactCertainty::Verified);
@@ -1310,14 +1169,8 @@ mod tests {
 
     #[test]
     fn case_e_env_drift_scoped_check_and_secret_redaction() {
-        let snap_exec = WorkspaceTreeSnapshot::from_files(BTreeMap::from([(
-            "src/a.py".to_owned(),
-            hash_of("v1"),
-        )]));
-        let snap_after = WorkspaceTreeSnapshot::from_files(BTreeMap::from([(
-            "src/a.py".to_owned(),
-            hash_of("v2"),
-        )]));
+        let snap_exec = WorkspaceTreeSnapshot::from_files(BTreeMap::from([("src/a.py".to_owned(), hash_of("v1"))]));
+        let snap_after = WorkspaceTreeSnapshot::from_files(BTreeMap::from([("src/a.py".to_owned(), hash_of("v2"))]));
 
         let mut env = BTreeMap::new();
         env.insert("API_TOKEN".to_owned(), "sk-secret-123456".to_owned());
@@ -1349,10 +1202,7 @@ mod tests {
             Some(REDACTED_VALUE)
         );
         assert_eq!(
-            cov.env_conditions
-                .sanitized_env_overrides
-                .get("PYTEST_DISABLE_PLUGIN_AUTOLOAD")
-                .map(String::as_str),
+            cov.env_conditions.sanitized_env_overrides.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD").map(String::as_str),
             Some("1")
         );
         assert!(!cov.command.as_deref().unwrap().contains("secret123"));

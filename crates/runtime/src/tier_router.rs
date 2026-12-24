@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 
 use harness_types::{
-    ModelPoolItem, ModelSelector, OverrideDuration, PersistentEvent, ProviderId, RejectionCode,
-    RejectionError, RequestCapabilities, SessionId, ThinkingLevel, Tier, TierBindingInfo,
+    ModelPoolItem, ModelSelector, OverrideDuration, PersistentEvent, ProviderId, RejectionCode, RejectionError,
+    RequestCapabilities, SessionId, ThinkingLevel, Tier, TierBindingInfo,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -13,9 +13,7 @@ use thiserror::Error;
 
 use std::sync::Arc;
 
-use crate::cache_guard::{
-    CacheDowngradeEvent, CacheInvalidationGuard, CapabilityDowngradeStore, PersistDowngradeTask,
-};
+use crate::cache_guard::{CacheDowngradeEvent, CacheInvalidationGuard, CapabilityDowngradeStore, PersistDowngradeTask};
 
 /// 大上下文窗口下触发「影子会诊注入」的 Token 阈值（SPEC 0.6）。
 /// Context window token threshold above which cross-model or non-lossless turn overrides
@@ -121,9 +119,9 @@ impl TierRouter {
             tier_bindings.insert(info.tier, info);
         }
 
-        let baseline_binding = tier_bindings.get(&config.baseline_tier).ok_or(
-            TierRouterError::MissingBaselineBinding(config.baseline_tier),
-        )?;
+        let baseline_binding = tier_bindings
+            .get(&config.baseline_tier)
+            .ok_or(TierRouterError::MissingBaselineBinding(config.baseline_tier))?;
 
         let alias = config
             .enabled_pool
@@ -225,8 +223,7 @@ impl TierRouter {
         model_id: &str,
         cache_read_tokens: u64,
     ) -> Option<(CacheDowngradeEvent, Option<PersistDowngradeTask>)> {
-        self.cache_guard
-            .observe_usage_deferred(provider_id, model_id, cache_read_tokens)
+        self.cache_guard.observe_usage_deferred(provider_id, model_id, cache_read_tokens)
     }
 
     /// 观测单步 `usage.cache_read_tokens` 并在命中暴跌 >50% 时动态降级（同步写盘版本）。
@@ -237,8 +234,7 @@ impl TierRouter {
         model_id: &str,
         cache_read_tokens: u64,
     ) -> Option<CacheDowngradeEvent> {
-        self.cache_guard
-            .observe_usage(provider_id, model_id, cache_read_tokens)
+        self.cache_guard.observe_usage(provider_id, model_id, cache_read_tokens)
     }
 
     /// 仅在内存清除指定「模型 + 通道」降级状态并返回持久化清理凭据。
@@ -247,23 +243,16 @@ impl TierRouter {
         provider_id: &ProviderId,
         model_id: &str,
     ) -> Option<(Arc<dyn CapabilityDowngradeStore>, String, i64)> {
-        self.cache_guard
-            .clear_channel_in_memory(provider_id, model_id)
+        self.cache_guard.clear_channel_in_memory(provider_id, model_id)
     }
 
     /// 仅在内存清空全部降级状态并返回持久化存储句柄。
-    pub fn clear_all_capability_downgrades_in_memory(
-        &mut self,
-    ) -> Option<Arc<dyn CapabilityDowngradeStore>> {
+    pub fn clear_all_capability_downgrades_in_memory(&mut self) -> Option<Arc<dyn CapabilityDowngradeStore>> {
         self.cache_guard.clear_all_in_memory()
     }
 
     /// 手动清除指定「模型 + 通道」的能力降级记录 / Manually clear downgrade for a model+channel.
-    pub fn clear_capability_downgrade(
-        &mut self,
-        provider_id: &ProviderId,
-        model_id: &str,
-    ) -> std::io::Result<()> {
+    pub fn clear_capability_downgrade(&mut self, provider_id: &ProviderId, model_id: &str) -> std::io::Result<()> {
         self.cache_guard.clear_channel(provider_id, model_id)
     }
 
@@ -298,8 +287,7 @@ impl TierRouter {
             &target.model_id,
             capabilities.lossless_thinking_switch,
         );
-        let model_changed = target.provider_id != previous.provider_id
-            || target.model_id != previous.model_id;
+        let model_changed = target.provider_id != previous.provider_id || target.model_id != previous.model_id;
         let thinking_changed = target.thinking != previous.thinking;
         let invalidates_cache = model_changed || (thinking_changed && !effective_lossless);
         let routing_mode = match selector.duration {
@@ -319,10 +307,7 @@ impl TierRouter {
             session_id: self.session_id.clone(),
             previous_tier: previous.tier,
             active_tier: target.tier,
-            active_model: target
-                .alias
-                .clone()
-                .unwrap_or_else(|| target.model_id.clone()),
+            active_model: target.alias.clone().unwrap_or_else(|| target.model_id.clone()),
             active_thinking: target.thinking,
             duration: selector.duration,
             reason: "effort_override".to_string(),
@@ -353,9 +338,8 @@ impl TierRouter {
         for info in tier_bindings {
             new_map.insert(info.tier, info);
         }
-        let baseline_binding = new_map
-            .get(&self.baseline.tier)
-            .ok_or(TierRouterError::MissingBaselineBinding(self.baseline.tier))?;
+        let baseline_binding =
+            new_map.get(&self.baseline.tier).ok_or(TierRouterError::MissingBaselineBinding(self.baseline.tier))?;
         let alias = enabled_pool
             .iter()
             .find(|item| {
@@ -382,9 +366,13 @@ impl TierRouter {
         Ok(())
     }
 
-    pub(crate) fn has_explicit_model(&self) -> bool { self.explicit_model }
+    pub(crate) fn has_explicit_model(&self) -> bool {
+        self.explicit_model
+    }
 
-    pub(crate) fn has_explicit_thinking(&self) -> bool { self.explicit_thinking }
+    pub(crate) fn has_explicit_thinking(&self) -> bool {
+        self.explicit_thinking
+    }
 
     fn remember_selection(&mut self, selector: &ModelSelector) {
         if selector.tier.is_some() || selector.explicit_model.is_some() {
@@ -395,10 +383,7 @@ impl TierRouter {
         }
     }
 
-    pub fn update_baseline(
-        &mut self,
-        selector: ModelSelector,
-    ) -> Result<OverrideOutcome, RejectionError> {
+    pub fn update_baseline(&mut self, selector: ModelSelector) -> Result<OverrideOutcome, RejectionError> {
         let new_baseline = self.resolve_selector(&selector, &self.baseline)?;
         let previous = self.baseline.clone();
         self.remember_selection(&selector);
@@ -413,10 +398,7 @@ impl TierRouter {
             session_id: self.session_id.clone(),
             previous_tier: previous.tier,
             active_tier: new_baseline.tier,
-            active_model: new_baseline
-                .alias
-                .clone()
-                .unwrap_or_else(|| new_baseline.model_id.clone()),
+            active_model: new_baseline.alias.clone().unwrap_or_else(|| new_baseline.model_id.clone()),
             active_thinking: new_baseline.thinking,
             duration: OverrideDuration::Pinned,
             reason: "session_baseline_updated".to_string(),
@@ -442,19 +424,35 @@ impl TierRouter {
         capabilities: &RequestCapabilities,
         estimated_window_tokens: u64,
     ) -> Result<OverrideOutcome, RejectionError> {
-        self.apply_override_policy(selector,capabilities,estimated_window_tokens,None)
+        self.apply_override_policy(selector, capabilities, estimated_window_tokens, None)
     }
     /// Auto-selection uses the trusted provider/model cache predicate, not stale capability probes.
-    pub fn apply_auto_selection(&mut self,selector:ModelSelector,capabilities:&RequestCapabilities,tokens:u64,breaks_cache:bool)->Result<OverrideOutcome,RejectionError> {
-        self.apply_override_policy(selector,capabilities,tokens,Some(!breaks_cache))
+    pub fn apply_auto_selection(
+        &mut self,
+        selector: ModelSelector,
+        capabilities: &RequestCapabilities,
+        tokens: u64,
+        breaks_cache: bool,
+    ) -> Result<OverrideOutcome, RejectionError> {
+        self.apply_override_policy(selector, capabilities, tokens, Some(!breaks_cache))
     }
-    fn apply_override_policy(&mut self,selector:ModelSelector,capabilities:&RequestCapabilities,estimated_window_tokens:u64,lossless:Option<bool>)->Result<OverrideOutcome,RejectionError> {
+    fn apply_override_policy(
+        &mut self,
+        selector: ModelSelector,
+        capabilities: &RequestCapabilities,
+        estimated_window_tokens: u64,
+        lossless: Option<bool>,
+    ) -> Result<OverrideOutcome, RejectionError> {
         let target = self.resolve_selector(&selector, &self.active)?;
         let previous = self.active.clone();
-        let effective_lossless = lossless.unwrap_or_else(||self.cache_guard.effective_lossless_thinking_switch(
-            &target.provider_id,&target.model_id,capabilities.lossless_thinking_switch));
-        let model_changed = target.provider_id != previous.provider_id
-            || target.model_id != previous.model_id;
+        let effective_lossless = lossless.unwrap_or_else(|| {
+            self.cache_guard.effective_lossless_thinking_switch(
+                &target.provider_id,
+                &target.model_id,
+                capabilities.lossless_thinking_switch,
+            )
+        });
+        let model_changed = target.provider_id != previous.provider_id || target.model_id != previous.model_id;
         let thinking_changed = target.thinking != previous.thinking;
         let invalidates_cache = model_changed || (thinking_changed && !effective_lossless);
 
@@ -516,10 +514,7 @@ impl TierRouter {
             session_id: self.session_id.clone(),
             previous_tier: previous.tier,
             active_tier: target.tier,
-            active_model: target
-                .alias
-                .clone()
-                .unwrap_or_else(|| target.model_id.clone()),
+            active_model: target.alias.clone().unwrap_or_else(|| target.model_id.clone()),
             active_thinking: target.thinking,
             duration: selector.duration,
             reason: "effort_override".to_string(),
@@ -541,29 +536,18 @@ impl TierRouter {
     /// Called at step completion: reverts `OverrideDuration::Once` back to baseline.
     pub fn on_step_finished(&mut self) -> RevertOutcome {
         if self.active_override_duration == Some(OverrideDuration::Once) {
-            let forward_unconsumed = self
-                .cache_guard
-                .pending_check()
-                .is_some_and(|p| p.is_temporary);
+            let forward_unconsumed = self.cache_guard.pending_check().is_some_and(|p| p.is_temporary);
             self.cache_guard.clear_temporary_pending();
             self.revert_to_baseline("once_override_consumed", !forward_unconsumed)
         } else {
-            RevertOutcome {
-                reverted: false,
-                from: self.active.clone(),
-                to: self.active.clone(),
-                event: None,
-            }
+            RevertOutcome { reverted: false, from: self.active.clone(), to: self.active.clone(), event: None }
         }
     }
 
     /// 回合结束（正常、报错或取消路径均必须调用）时归还临时借调档位至基准档位。
     /// 仅清理临时越级挂起的 `cache_guard` 核验，保留 `Pinned` 跨回合切思考核验。
     pub fn on_turn_finished(&mut self) -> RevertOutcome {
-        let forward_unconsumed = self
-            .cache_guard
-            .pending_check()
-            .is_some_and(|p| p.is_temporary);
+        let forward_unconsumed = self.cache_guard.pending_check().is_some_and(|p| p.is_temporary);
         self.cache_guard.clear_temporary_pending();
         match self.active_override_duration {
             Some(OverrideDuration::Turn) | Some(OverrideDuration::Once) => {
@@ -571,12 +555,7 @@ impl TierRouter {
             }
             Some(OverrideDuration::Pinned) | None => {
                 self.active_override_lossless_in_place = false;
-                RevertOutcome {
-                    reverted: false,
-                    from: self.active.clone(),
-                    to: self.active.clone(),
-                    event: None,
-                }
+                RevertOutcome { reverted: false, from: self.active.clone(), to: self.active.clone(), event: None }
             }
         }
     }
@@ -594,10 +573,7 @@ impl TierRouter {
 
         let previous = self.active.clone();
         let target = if let Some(med_binding) = self.tier_bindings.get(&Tier::Med) {
-            let alias = self.find_alias(
-                &med_binding.primary.provider_id,
-                &med_binding.primary.model_id,
-            );
+            let alias = self.find_alias(&med_binding.primary.provider_id, &med_binding.primary.model_id);
             ResolvedModelTarget {
                 tier: Tier::Med,
                 provider_id: med_binding.primary.provider_id.clone(),
@@ -620,16 +596,14 @@ impl TierRouter {
             &target.model_id,
             capabilities.lossless_thinking_switch,
         );
-        let model_changed =
-            target.provider_id != previous.provider_id || target.model_id != previous.model_id;
+        let model_changed = target.provider_id != previous.provider_id || target.model_id != previous.model_id;
         let thinking_changed = target.thinking != previous.thinking;
         let invalidates_cache = model_changed || (thinking_changed && !effective_lossless);
-        let routing_mode =
-            if invalidates_cache && estimated_window_tokens > SHADOW_CONSULT_WINDOW_THRESHOLD {
-                RoutingMode::ShadowConsultAndInject
-            } else {
-                RoutingMode::InPlace
-            };
+        let routing_mode = if invalidates_cache && estimated_window_tokens > SHADOW_CONSULT_WINDOW_THRESHOLD {
+            RoutingMode::ShadowConsultAndInject
+        } else {
+            RoutingMode::InPlace
+        };
         self.cache_guard.clear_pending();
 
         let had_temp = self.active_override_duration.is_some();
@@ -641,10 +615,7 @@ impl TierRouter {
             session_id: self.session_id.clone(),
             previous_tier: previous.tier,
             active_tier: target.tier,
-            active_model: target
-                .alias
-                .clone()
-                .unwrap_or_else(|| target.model_id.clone()),
+            active_model: target.alias.clone().unwrap_or_else(|| target.model_id.clone()),
             active_thinking: target.thinking,
             duration: OverrideDuration::Turn,
             reason: "SLUMP_GUARD_ESCALATED".to_string(),
@@ -663,10 +634,7 @@ impl TierRouter {
     }
 
     fn revert_to_baseline(&mut self, reason: &str, forward_consumed: bool) -> RevertOutcome {
-        let reverted_duration = self
-            .active_override_duration
-            .take()
-            .unwrap_or(OverrideDuration::Turn);
+        let reverted_duration = self.active_override_duration.take().unwrap_or(OverrideDuration::Turn);
         let was_lossless_in_place = std::mem::take(&mut self.active_override_lossless_in_place);
         let from = self.active.clone();
         let to = self.baseline.clone();
@@ -674,12 +642,7 @@ impl TierRouter {
 
         // 若 active 已等于 baseline（例如 baseline=Med、临时降 Low 后熔断回 Med），不发出虚假归还事件。
         if from == to {
-            return RevertOutcome {
-                reverted: false,
-                from,
-                to,
-                event: None,
-            };
+            return RevertOutcome { reverted: false, from, to, event: None };
         }
 
         // W08: 临时同模型原位切思考完成一次真实请求后弹回 baseline 时，挂起反向切思考缓存核验，
@@ -689,18 +652,9 @@ impl TierRouter {
             && from.provider_id == to.provider_id
             && from.model_id == to.model_id
             && from.thinking != to.thinking
-            && self.cache_guard.effective_lossless_thinking_switch(
-                &to.provider_id,
-                &to.model_id,
-                true,
-            )
+            && self.cache_guard.effective_lossless_thinking_switch(&to.provider_id, &to.model_id, true)
         {
-            self.cache_guard.arm_in_place_thinking_switch_with_kind(
-                &to.provider_id,
-                &to.model_id,
-                true,
-                false,
-            );
+            self.cache_guard.arm_in_place_thinking_switch_with_kind(&to.provider_id, &to.model_id, true, false);
         }
 
         let event = PersistentEvent::EffortChanged {
@@ -714,12 +668,7 @@ impl TierRouter {
             auto_reverted: true,
         };
 
-        RevertOutcome {
-            reverted: true,
-            from,
-            to,
-            event: Some(event),
-        }
+        RevertOutcome { reverted: true, from, to, event: Some(event) }
     }
 
     fn resolve_selector(
@@ -728,27 +677,23 @@ impl TierRouter {
         base_for_thinking_only: &ResolvedModelTarget,
     ) -> Result<ResolvedModelTarget, RejectionError> {
         if let Some(requested_model) = selector.explicit_model.as_deref() {
-            let (pool_item, inferred_variant_thinking) =
-                Self::find_enabled_model(&self.enabled_pool, requested_model)
-                    .ok_or_else(|| {
-                        RejectionError::new(
-                            RejectionCode::UnavailableModelOverride,
-                            format!("请求的模型 '{requested_model}' 不在已启用/已认证的模型池中"),
-                        )
-                        .with_detail(json!({
-                            "requested_model": requested_model,
-                            "available_aliases": self.enabled_aliases(),
-                        }))
-                    })?;
+            let (pool_item, inferred_variant_thinking) = Self::find_enabled_model(&self.enabled_pool, requested_model)
+                .ok_or_else(|| {
+                    RejectionError::new(
+                        RejectionCode::UnavailableModelOverride,
+                        format!("请求的模型 '{requested_model}' 不在已启用/已认证的模型池中"),
+                    )
+                    .with_detail(json!({
+                        "requested_model": requested_model,
+                        "available_aliases": self.enabled_aliases(),
+                    }))
+                })?;
 
             let tier = selector
                 .tier
                 .or_else(|| self.infer_tier(&pool_item.provider_id, &pool_item.model_id))
                 .unwrap_or(self.active.tier);
-            let thinking = selector
-                .thinking
-                .or(inferred_variant_thinking)
-                .unwrap_or(pool_item.default_thinking);
+            let thinking = selector.thinking.or(inferred_variant_thinking).unwrap_or(pool_item.default_thinking);
 
             return Ok(ResolvedModelTarget {
                 tier,
@@ -771,9 +716,7 @@ impl TierRouter {
                 }))
             })?;
             let alias = self.find_alias(&binding.primary.provider_id, &binding.primary.model_id);
-            let thinking = selector
-                .thinking
-                .unwrap_or(binding.primary.default_thinking);
+            let thinking = selector.thinking.unwrap_or(binding.primary.default_thinking);
             return Ok(ResolvedModelTarget {
                 tier,
                 provider_id: binding.primary.provider_id.clone(),
@@ -795,10 +738,13 @@ impl TierRouter {
         pool: &'a [ModelPoolItem],
         requested: &str,
     ) -> Option<(&'a ModelPoolItem, Option<ThinkingLevel>)> {
-        let find = |name: &str| pool.iter().find(|item| {
-            item.alias == name || item.model_id == name
-                || format!("{}/{}", item.provider_id.0, item.model_id) == name
-        });
+        let find = |name: &str| {
+            pool.iter().find(|item| {
+                item.alias == name
+                    || item.model_id == name
+                    || format!("{}/{}", item.provider_id.0, item.model_id) == name
+            })
+        };
         if let Some(item) = find(requested) {
             return Some((item, None));
         }

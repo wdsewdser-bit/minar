@@ -15,9 +15,7 @@ impl Stream for LiveBridgeStream {
         }
         if let Poll::Ready(Some(Ok(mut event))) = poll {
             if let ModelEvent::NativeItemCaptured { item } = &mut event {
-                if matches!(item.backend.as_str(), "claude-bridge" | "native-keeper")
-                    && item.kind == "keeper_fence"
-                {
+                if matches!(item.backend.as_str(), "claude-bridge" | "native-keeper") && item.kind == "keeper_fence" {
                     // A failed commit invalidates this cut, never the running turn.
                     self.flush_parts();
                     if !self.hot_durable {
@@ -121,7 +119,11 @@ impl Stream for LiveBridgeStream {
                 // but do not wait for a commit to deliver this delta.
                 let failure = self.part_failure.get_or_insert_with(Default::default).clone();
                 if let Err(error) = persistence::queue_message_part(
-                    &self.dispatcher, &self.session_id, &self.run_id, payload, failure.clone(),
+                    &self.dispatcher,
+                    &self.session_id,
+                    &self.run_id,
+                    payload,
+                    failure.clone(),
                 ) {
                     *failure.lock().unwrap() = Some(error.to_string());
                 }
@@ -138,7 +140,15 @@ impl Stream for LiveBridgeStream {
             self.pending_event = Some(tokio::task::spawn_blocking(move || {
                 let mut committed = true;
                 if let Some(usage) = usage {
-                    committed &= persistence::append_stream_event(&dispatcher, &sid, "context.usage", &run, usage, at, &stream_open);
+                    committed &= persistence::append_stream_event(
+                        &dispatcher,
+                        &sid,
+                        "context.usage",
+                        &run,
+                        usage,
+                        at,
+                        &stream_open,
+                    );
                 }
                 (event, committed)
             }));
@@ -152,8 +162,8 @@ impl LiveBridgeStream {
     fn flush_parts(&mut self) {
         let Some(failure) = self.part_failure.take() else { return };
         let flush = self.dispatcher.flush_stream_parts();
-        let error = failure.lock().unwrap_or_else(|e| e.into_inner()).take()
-            .or_else(|| flush.err().map(|e| e.to_string()));
+        let error =
+            failure.lock().unwrap_or_else(|e| e.into_inner()).take().or_else(|| flush.err().map(|e| e.to_string()));
         if let Some(error) = error {
             self.hot_durable = false;
             self.live_state.lock().expect("live state").hot_persist_failed = true;
@@ -166,12 +176,20 @@ impl LiveBridgeStream {
         let job = self.pending_event.as_mut().expect("pending stream event");
         let event = std::task::ready!(Pin::new(job).poll(cx));
         self.pending_event = None;
-        Poll::Ready(Some(event.map(|(e, committed)| { self.hot_durable &= committed;
-            if !committed { self.live_state.lock().expect("live state").hot_persist_failed = true; }
-            e }).map_err(|error| ProviderError::Transport {
-            message: format!("live persistence task failed: {error}"),
-            retryable: false,
-        })))
+        Poll::Ready(Some(
+            event
+                .map(|(e, committed)| {
+                    self.hot_durable &= committed;
+                    if !committed {
+                        self.live_state.lock().expect("live state").hot_persist_failed = true;
+                    }
+                    e
+                })
+                .map_err(|error| ProviderError::Transport {
+                    message: format!("live persistence task failed: {error}"),
+                    retryable: false,
+                }),
+        ))
     }
 }
 
@@ -179,7 +197,9 @@ impl Drop for LiveBridgeStream {
     fn drop(&mut self) {
         self.stream_open.store(false, Ordering::Release);
         self.flush_parts();
-        if let Some(job) = &self.pending_event { job.abort(); }
+        if let Some(job) = &self.pending_event {
+            job.abort();
+        }
     }
 }
 
@@ -200,11 +220,7 @@ impl AgyModelStreamAdapter {
     /// 处理 CheckpointCaptured：持久化续接引用，并在后端另起新会话时明确告警。
     /// Handle CheckpointCaptured: persist the resume ref and warn on silent conversation resets.
     fn on_checkpoint(&mut self, raw_ref: &str) {
-        if self
-            .checkpoint_sink
-            .as_ref()
-            .is_some_and(|s| s.backend_kind.starts_with("claude"))
-        {
+        if self.checkpoint_sink.as_ref().is_some_and(|s| s.backend_kind.starts_with("claude")) {
             if let Some(sink) = &self.checkpoint_sink {
                 let key = format!("backend_anchor:{}:{}", self.session_id, self.run_id);
                 let value = json!({"anchor": raw_ref}).to_string();
@@ -254,7 +270,9 @@ impl Stream for AgyModelStreamAdapter {
                     BackendEvent::Model(mut m) => {
                         if let ModelEvent::NativeItemCaptured { item } = &mut m {
                             if item.backend == "claude-bridge" && item.kind == "keeper_fence" {
-                                if !self.checkpoints_committed { continue; }
+                                if !self.checkpoints_committed {
+                                    continue;
+                                }
                                 item.payload["adapter"] = json!({
                                     "expected":self.expected_resume_ref,"persisted":self.persisted_ref,
                                     "warned":self.warned_divergence,"ack":self.pending_context_ack,
@@ -270,16 +288,12 @@ impl Stream for AgyModelStreamAdapter {
                             }
                         }
                         if matches!(m, ModelEvent::Finished { .. }) {
-                            if let (Some(seq), Some(sink)) = (
-                                self.pending_context_ack.take(),
-                                self.checkpoint_sink.as_ref(),
-                            ) {
-                                if let Err(error) = acknowledge_backend_context(
-                                    &sink.store,
-                                    &self.session_id,
-                                    &sink.backend_kind,
-                                    seq,
-                                ) {
+                            if let (Some(seq), Some(sink)) =
+                                (self.pending_context_ack.take(), self.checkpoint_sink.as_ref())
+                            {
+                                if let Err(error) =
+                                    acknowledge_backend_context(&sink.store, &self.session_id, &sink.backend_kind, seq)
+                                {
                                     return Poll::Ready(Some(Err(error)));
                                 }
                             }
@@ -303,9 +317,7 @@ impl Stream for AgyModelStreamAdapter {
                         continue;
                     }
                     BackendEvent::StateChanged { .. } | BackendEvent::AgyUsage { .. } => continue,
-                    BackendEvent::CheckpointCaptured {
-                        backend_checkpoint_ref,
-                    } => {
+                    BackendEvent::CheckpointCaptured { backend_checkpoint_ref } => {
                         self.on_checkpoint(&backend_checkpoint_ref);
                         continue;
                     }

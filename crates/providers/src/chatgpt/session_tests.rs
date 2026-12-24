@@ -16,24 +16,39 @@ mod rotation {
     struct Empty;
     impl futures_core::Stream for Empty {
         type Item = Result<bytes::Bytes, ProviderError>;
-        fn poll_next(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+        fn poll_next(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
             std::task::Poll::Ready(None)
         }
     }
     impl HttpTransport for Upstream {
-        fn post_sse(&self, req: HttpRequestSpec, _: CancellationToken) -> BoxFuture<Result<HttpSseResponse, HttpTransportError>> {
-            let id = req.headers.iter().find(|(k,_)| k == "chatgpt-account-id").unwrap().1.clone();
+        fn post_sse(
+            &self,
+            req: HttpRequestSpec,
+            _: CancellationToken,
+        ) -> BoxFuture<Result<HttpSseResponse, HttpTransportError>> {
+            let id = req.headers.iter().find(|(k, _)| k == "chatgpt-account-id").unwrap().1.clone();
             self.sent.lock().unwrap().push(id.clone());
-            self.lite.lock().unwrap().push(req.headers.iter().any(|(k, v)|
-                k == persistent::LITE_HEADER && v == "true"));
-            self.affinity.lock().unwrap().push(req.headers.iter().filter(|(k, _)|
-                k == persistent::SESSION_HEADER || k == persistent::CONVERSATION_HEADER).cloned().collect());
+            self.lite
+                .lock()
+                .unwrap()
+                .push(req.headers.iter().any(|(k, v)| k == persistent::LITE_HEADER && v == "true"));
+            self.affinity.lock().unwrap().push(
+                req.headers
+                    .iter()
+                    .filter(|(k, _)| k == persistent::SESSION_HEADER || k == persistent::CONVERSATION_HEADER)
+                    .cloned()
+                    .collect(),
+            );
             self.tiers.lock().unwrap().push(req.body["service_tier"].as_str().map(str::to_owned));
             let exhausted = self.fail.contains(&id.as_str());
             Box::pin(async move {
                 if exhausted {
                     Err(HttpTransportError::Status(HttpStatusFailure {
-                        status: 429, retry_after_ms: None,
+                        status: 429,
+                        retry_after_ms: None,
                         body: r#"{"error":{"type":"usage_limit_reached"}}"#.into(),
                     }))
                 } else {
@@ -45,7 +60,11 @@ mod rotation {
 
     async fn fixture(fail: Vec<&'static str>) -> (Arc<ChatGptSession>, Arc<Upstream>) {
         let http = Arc::new(Upstream { fail, ..Default::default() });
-        let session = Arc::new(ChatGptSession { storage: Arc::new(MemoryVault::default()), transport: Some(http.clone()), ..Default::default() });
+        let session = Arc::new(ChatGptSession {
+            storage: Arc::new(MemoryVault::default()),
+            transport: Some(http.clone()),
+            ..Default::default()
+        });
         session.install(tokens("alice"), true).await.unwrap();
         session.install(tokens("bob"), true).await.unwrap();
         (session, http)
@@ -55,10 +74,18 @@ mod rotation {
         use harness_types::*;
         let p = s.provider(None);
         let wire = p.prepare(PreparedRequest {
-            session_id: "s".into(), run_id: "r".into(), step_id: "p".into(), provider_id: "chatgpt".into(),
-            model_id: "synthetic".into(), tier: Tier::Low, thinking: ThinkingLevel::Low,
-            quota_bucket_id: native::QUOTA_BUCKET.into(), system_layers: vec![], messages: vec![],
-            tools_schema: json!([]), max_output_tokens: 16,
+            session_id: "s".into(),
+            run_id: "r".into(),
+            step_id: "p".into(),
+            provider_id: "chatgpt".into(),
+            model_id: "synthetic".into(),
+            tier: Tier::Low,
+            thinking: ThinkingLevel::Low,
+            quota_bucket_id: native::QUOTA_BUCKET.into(),
+            system_layers: vec![],
+            messages: vec![],
+            tools_schema: json!([]),
+            max_output_tokens: 16,
         })?;
         p.start(wire, CancellationToken::new()).await
     }
@@ -82,7 +109,8 @@ mod rotation {
     async fn same_user_can_add_personal_and_team_and_fast_tracks_rotation() {
         let http = Arc::new(Upstream { fail: vec!["plus-workspace"], ..Default::default() });
         let vault = Arc::new(MemoryVault::default());
-        let s = Arc::new(ChatGptSession { storage: vault.clone(), transport: Some(http.clone()), ..Default::default() });
+        let s =
+            Arc::new(ChatGptSession { storage: vault.clone(), transport: Some(http.clone()), ..Default::default() });
         let mut plus = tokens("plus-workspace");
         plus.chatgpt_account_user_id = Some("same-user".into());
         plus.plan_type = Some("plus".into());
@@ -103,7 +131,13 @@ mod rotation {
         s.set_fast_mode(FastMode::All).await.unwrap();
         let reopened = ChatGptSession { storage: vault, ..Default::default() };
         reopened.load().await.unwrap();
-        let mut wire = WireRequest { request_key: "r".into(), provider_id: "chatgpt".into(), model_id: "synthetic".into(), wire_hash: String::new(), payload: json!({}) };
+        let mut wire = WireRequest {
+            request_key: "r".into(),
+            provider_id: "chatgpt".into(),
+            model_id: "synthetic".into(),
+            wire_hash: String::new(),
+            payload: json!({}),
+        };
         let personal = reopened.accounts.lock().unwrap().entries[0].clone();
         reopened.apply_service_tier(&mut wire, &personal).unwrap();
         assert_eq!(wire.payload, json!({"service_tier":"priority"}));
@@ -129,11 +163,8 @@ mod rotation {
         let vault = saved(&["alice", "bob"]).await;
         vault.fail_reads(CURRENT_SLOT, usize::MAX);
         let http = Arc::new(Upstream::default());
-        let s = Arc::new(ChatGptSession {
-            storage: vault.clone(),
-            transport: Some(http.clone()),
-            ..Default::default()
-        });
+        let s =
+            Arc::new(ChatGptSession { storage: vault.clone(), transport: Some(http.clone()), ..Default::default() });
         assert!(start(&s).await.is_ok());
         assert_eq!(*http.sent.lock().unwrap(), ["bob"]);
         assert_eq!(vault.load_index().unwrap().unwrap().accounts.len(), 2);
@@ -159,9 +190,10 @@ mod rotation {
         // A later menu change cannot relabel a response that already started on Bob.
         s.switch_account(&ChatGptSession::key(&tokens("alice"))).await.unwrap();
         let Some(Ok(harness_types::ModelEvent::NativeItemCaptured { item })) =
-            std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await else {
-                panic!("missing local account marker");
-            };
+            std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await
+        else {
+            panic!("missing local account marker");
+        };
         assert_eq!(item.kind, "metering_account");
         let account_ref = metering_account_ref(&ChatGptSession::key(&tokens("bob")));
         assert_eq!(item.payload, json!({"account_ref": account_ref}));
@@ -173,7 +205,9 @@ mod rotation {
     async fn all_cooling_reports_earliest_and_does_not_send_again() {
         let (s, http) = fixture(vec!["alice", "bob"]).await;
         for _ in 0..2 {
-            let Err(ProviderError::RateLimited { message, retry_after_ms: Some(delay) }) = start(&s).await else { panic!("expected cooldown error"); };
+            let Err(ProviderError::RateLimited { message, retry_after_ms: Some(delay) }) = start(&s).await else {
+                panic!("expected cooldown error");
+            };
             assert!(message.contains("earliest recovery") && message.contains("local estimate"));
             assert!((1..=300_000).contains(&delay));
         }
@@ -187,21 +221,30 @@ mod rotation {
 
     #[tokio::test]
     async fn persistent_is_native_and_does_not_rotate_or_replace_max() {
+        use crate::chatgpt::persistent::{Policy, MODEL};
         use harness_types::*;
-        use crate::chatgpt::persistent::{MODEL, Policy};
         let (s, http) = fixture(vec!["alice"]).await;
         let account_key = ChatGptSession::key(&tokens("alice"));
         let p = s.provider(None);
         let mut request = PreparedRequest {
-            session_id: "s".into(), run_id: "r".into(), step_id: "one".into(),
-            provider_id: "chatgpt".into(), model_id: MODEL.into(), tier: Tier::XHigh,
-            thinking: ThinkingLevel::Persistent, quota_bucket_id: native::QUOTA_BUCKET.into(),
-            system_layers: vec![], messages: vec![], tools_schema: json!([]), max_output_tokens: 16,
+            session_id: "s".into(),
+            run_id: "r".into(),
+            step_id: "one".into(),
+            provider_id: "chatgpt".into(),
+            model_id: MODEL.into(),
+            tier: Tier::XHigh,
+            thinking: ThinkingLevel::Persistent,
+            quota_bucket_id: native::QUOTA_BUCKET.into(),
+            system_layers: vec![],
+            messages: vec![],
+            tools_schema: json!([]),
+            max_output_tokens: 16,
         };
         assert!(p.prepare(request.clone()).is_err());
         assert!(http.sent.lock().unwrap().is_empty());
         s.model_capabilities.lock().unwrap().insert(MODEL.into(), json!({"effort_levels":["low","max"]}));
-        *s.persistent_policy.lock().unwrap() = Some((account_key, Policy { budget_seconds:86_400, refresh_seconds:Some(43_200) }));
+        *s.persistent_policy.lock().unwrap() =
+            Some((account_key, Policy { budget_seconds: 86_400, refresh_seconds: Some(43_200) }));
         assert_eq!(s.thinking_capabilities()[MODEL]["native_persistent"], true);
         let first = p.prepare(request.clone()).unwrap();
         assert_eq!(first.payload["reasoning"], json!({"effort":"disabled","context":"all_turns","summary":"auto"}));
@@ -211,15 +254,43 @@ mod rotation {
         // Step 2 appends reasoning/tool history; everything before the trailing deadline must be a byte-stable prefix.
         let mut later = request.clone();
         later.step_id = "three".into();
-        let msg = |role, blocks, native_items| Message { id: "m".into(), seq: 1, role, blocks, extracted_notes: vec![],
-            skeletal_summary: String::new(), canonical_bytes_ref: None, source: Provenance::User { device_id: "d".into() },
-            is_pinned: false, complete: true, native_items };
+        let msg = |role, blocks, native_items| Message {
+            id: "m".into(),
+            seq: 1,
+            role,
+            blocks,
+            extracted_notes: vec![],
+            skeletal_summary: String::new(),
+            canonical_bytes_ref: None,
+            source: Provenance::User { device_id: "d".into() },
+            is_pinned: false,
+            complete: true,
+            native_items,
+        };
         request.messages = vec![msg(Role::User, vec![Block::Text { text: "hi".into() }], vec![])];
-        later.messages = vec![request.messages[0].clone(),
-            msg(Role::Assistant, vec![Block::ToolUse { call_id: "c1".into(), name: "read".into(), input: json!({}), rationale: None }],
-                vec![NativeItem { backend: "responses".into(), kind: "reasoning".into(),
-                    payload: json!({"id":"rs_1","summary":[],"encrypted_content":"AAAA"}) }]),
-            msg(Role::Tool, vec![Block::ToolResult { call_id: "c1".into(), content: "saved".into(), images: vec![], is_error: false, artifact_ref: None }], vec![])];
+        later.messages = vec![
+            request.messages[0].clone(),
+            msg(
+                Role::Assistant,
+                vec![Block::ToolUse { call_id: "c1".into(), name: "read".into(), input: json!({}), rationale: None }],
+                vec![NativeItem {
+                    backend: "responses".into(),
+                    kind: "reasoning".into(),
+                    payload: json!({"id":"rs_1","summary":[],"encrypted_content":"AAAA"}),
+                }],
+            ),
+            msg(
+                Role::Tool,
+                vec![Block::ToolResult {
+                    call_id: "c1".into(),
+                    content: "saved".into(),
+                    images: vec![],
+                    is_error: false,
+                    artifact_ref: None,
+                }],
+                vec![],
+            ),
+        ];
         let (a, b) = (p.prepare(request.clone()).unwrap(), p.prepare(later).unwrap());
         let (ia, ib) = (a.payload["input"].as_array().unwrap(), b.payload["input"].as_array().unwrap());
         assert_eq!(&ia[..ia.len() - 1], &ib[..ia.len() - 1]);
@@ -228,7 +299,10 @@ mod rotation {
         assert!(matches!(p.start(followup, CancellationToken::new()).await, Err(ProviderError::RateLimited { .. })));
         assert_eq!(*http.sent.lock().unwrap(), ["alice"]);
         assert_eq!(*http.lite.lock().unwrap(), [true]);
-        assert_eq!(http.affinity.lock().unwrap()[0], [("session_id".to_string(), "s".to_string()), ("conversation_id".to_string(), "s".to_string())]);
+        assert_eq!(
+            http.affinity.lock().unwrap()[0],
+            [("session_id".to_string(), "s".to_string()), ("conversation_id".to_string(), "s".to_string())]
+        );
         request.thinking = ThinkingLevel::Max;
         assert_eq!(p.prepare(request.clone()).unwrap().payload["reasoning"]["effort"], "max");
         request.thinking = ThinkingLevel::Persistent;
@@ -238,24 +312,36 @@ mod rotation {
 
     #[tokio::test]
     async fn persistent_request_stops_before_sending_once_the_window_is_full() {
+        use crate::chatgpt::persistent::{Policy, MODEL};
         use harness_types::*;
-        use crate::chatgpt::persistent::{MODEL, Policy};
         let (s, http) = fixture(vec!["alice"]).await;
         let account_key = ChatGptSession::key(&tokens("alice"));
         let p = s.provider(None);
         let request = PreparedRequest {
-            session_id: "s".into(), run_id: "r".into(), step_id: "one".into(),
-            provider_id: "chatgpt".into(), model_id: MODEL.into(), tier: Tier::XHigh,
-            thinking: ThinkingLevel::Persistent, quota_bucket_id: native::QUOTA_BUCKET.into(),
-            system_layers: vec![], messages: vec![], tools_schema: json!([]), max_output_tokens: 16,
+            session_id: "s".into(),
+            run_id: "r".into(),
+            step_id: "one".into(),
+            provider_id: "chatgpt".into(),
+            model_id: MODEL.into(),
+            tier: Tier::XHigh,
+            thinking: ThinkingLevel::Persistent,
+            quota_bucket_id: native::QUOTA_BUCKET.into(),
+            system_layers: vec![],
+            messages: vec![],
+            tools_schema: json!([]),
+            max_output_tokens: 16,
         };
         s.model_capabilities.lock().unwrap().insert(MODEL.into(), json!({"effort_levels":["low","max"]}));
-        *s.persistent_policy.lock().unwrap() = Some((account_key, Policy { budget_seconds:86_400, refresh_seconds:Some(43_200) }));
+        *s.persistent_policy.lock().unwrap() =
+            Some((account_key, Policy { budget_seconds: 86_400, refresh_seconds: Some(43_200) }));
         let wire = p.prepare(request).unwrap();
         let entries = s.accounts.lock().unwrap().entries.clone();
         sample_usage(&entries[0], 100, quota_now_ms());
         let Err(ProviderError::RateLimited { message, retry_after_ms: Some(delay) }) =
-            p.start(wire, CancellationToken::new()).await else { panic!("full window must stop the run"); };
+            p.start(wire, CancellationToken::new()).await
+        else {
+            panic!("full window must stop the run");
+        };
         assert!(message.contains("\"quota_exhausted\":true") && message.contains("reset_at_ms"), "{message}");
         assert!(delay > 0);
         assert!(http.sent.lock().unwrap().is_empty());
@@ -273,7 +359,10 @@ mod rotation {
 
     fn observe(s: &ChatGptSession) {
         for (account, used) in s.accounts.lock().unwrap().entries.iter().zip([90, 20]) {
-            account.quota.lock().unwrap().observe_usage(&json!({"rate_limit":{"primary_window":{"used_percent":used,"limit_window_seconds":18000}}}), quota_now_ms());
+            account.quota.lock().unwrap().observe_usage(
+                &json!({"rate_limit":{"primary_window":{"used_percent":used,"limit_window_seconds":18000}}}),
+                quota_now_ms(),
+            );
         }
     }
 
@@ -289,16 +378,24 @@ mod rotation {
 
     #[tokio::test]
     async fn persistent_handoff_starts_a_fresh_lite_run_only_after_confirmed_eligible_reserve() {
-        use harness_types::*;
         use crate::chatgpt::persistent::MODEL;
+        use harness_types::*;
         let (s, http) = fixture(vec!["alice"]).await;
         observe(&s);
         s.discover_with(|_| async { Ok(persistent_catalog()) }).await.unwrap();
         let mut request = PreparedRequest {
-            session_id: "same-session".into(), run_id: "old".into(), step_id: "start".into(),
-            provider_id: "chatgpt".into(), model_id: MODEL.into(), tier: Tier::XHigh,
-            thinking: ThinkingLevel::Persistent, quota_bucket_id: native::QUOTA_BUCKET.into(),
-            system_layers: vec![], messages: vec![], tools_schema: json!([]), max_output_tokens: 16,
+            session_id: "same-session".into(),
+            run_id: "old".into(),
+            step_id: "start".into(),
+            provider_id: "chatgpt".into(),
+            model_id: MODEL.into(),
+            tier: Tier::XHigh,
+            thinking: ThinkingLevel::Persistent,
+            quota_bucket_id: native::QUOTA_BUCKET.into(),
+            system_layers: vec![],
+            messages: vec![],
+            tools_schema: json!([]),
+            max_output_tokens: 16,
         };
         let p = s.provider(None);
         let first = p.prepare(request.clone()).unwrap();
@@ -309,7 +406,10 @@ mod rotation {
         assert_eq!(s.persistent_account_key("old"), Some(old.clone()));
         assert!(s.reserve_with(&old, 90, &blocked, |_| async { Ok(json!({"models":[]})) }).await.is_none());
         assert!(s.reserve_with(&old, 90, &blocked, |_| async { Err(AuthError::Temporary) }).await.is_none());
-        assert!(s.reserve_with(&old, 90, &[new.clone()].into_iter().collect(), |_| async { Ok(persistent_catalog()) }).await.is_none());
+        assert!(s
+            .reserve_with(&old, 90, &[new.clone()].into_iter().collect(), |_| async { Ok(persistent_catalog()) })
+            .await
+            .is_none());
         assert!(s.reserve_with(&old, 20, &blocked, |_| async { Ok(persistent_catalog()) }).await.is_none());
         let reserve = s.reserve_with(&old, 90, &blocked, |_| async { Ok(persistent_catalog()) }).await.unwrap();
         assert_eq!(reserve.target_key(), new);
@@ -325,11 +425,24 @@ mod rotation {
                 "id":role,"seq":0,"role":role,"blocks":[{"type":"text","text":text}],
                 "source":{"kind":"core_synthetic"},"extracted_notes":[],"skeletal_summary":"",
                 "is_pinned":false,"complete":true,"native_items":[{"backend":backend,"kind":kind,"payload":payload}]
-            })).unwrap()
+            }))
+            .unwrap()
         };
         request.messages = vec![
-            message("assistant","progress checkpoint","responses","reasoning",json!({"encrypted_content":"OLD-OPAQUE-ITEM"})),
-            message("user","continue from checkpoint","harness","job_notification",json!({"kind":"quota.resume","persistent_handoff": {"to":format!("gpt:{new}")}})),
+            message(
+                "assistant",
+                "progress checkpoint",
+                "responses",
+                "reasoning",
+                json!({"encrypted_content":"OLD-OPAQUE-ITEM"}),
+            ),
+            message(
+                "user",
+                "continue from checkpoint",
+                "harness",
+                "job_notification",
+                json!({"kind":"quota.resume","persistent_handoff": {"to":format!("gpt:{new}")}}),
+            ),
         ];
         let mut changed = request.clone();
         changed.messages[1].native_items[0].payload["persistent_handoff"]["to"] = json!("gpt:changed");
@@ -367,7 +480,8 @@ mod rotation {
         assert!(s.reserve_with(&old, 90, &blocked, confirm).await.is_none());
         s.set_auto_rotate(true).await.unwrap();
         let reserve = s.reserve_with(&old, 90, &blocked, confirm).await.unwrap();
-        s.accounts.lock().unwrap().entries[1].record.cooldown = Some(Cooldown { until:quota_now_ms()+60_000, estimated:false, attempts:0 });
+        s.accounts.lock().unwrap().entries[1].record.cooldown =
+            Some(Cooldown { until: quota_now_ms() + 60_000, estimated: false, attempts: 0 });
         assert!(!s.activate_persistent_handoff(reserve).unwrap());
         assert_eq!(s.current_account_key(), Some(old));
         assert!(http.sent.lock().unwrap().is_empty());
@@ -411,8 +525,11 @@ mod rotation {
                 release.await.unwrap();
                 Ok(persistent_catalog())
             }));
-            assert!(matches!(std::future::poll_fn(|cx| std::task::Poll::Ready(
-                std::future::Future::poll(pending.as_mut(), cx))).await, std::task::Poll::Pending));
+            assert!(matches!(
+                std::future::poll_fn(|cx| std::task::Poll::Ready(std::future::Future::poll(pending.as_mut(), cx)))
+                    .await,
+                std::task::Poll::Pending
+            ));
             assert!(s.operation.try_lock().is_ok(), "account control held by network I/O");
             if switch {
                 s.switch_account(&ChatGptSession::key(&tokens("bob"))).await.unwrap();
@@ -426,9 +543,12 @@ mod rotation {
     }
 
     fn sample_usage(account: &Account, used: u64, now: i64) {
-        account.quota.lock().unwrap().observe_usage(&json!({"rate_limit":{"primary_window":{
-            "used_percent": used, "limit_window_seconds": 18000, "reset_at": now/1000 + 3600
-        }}}), now);
+        account.quota.lock().unwrap().observe_usage(
+            &json!({"rate_limit":{"primary_window":{
+                "used_percent": used, "limit_window_seconds": 18000, "reset_at": now/1000 + 3600
+            }}}),
+            now,
+        );
     }
 
     #[tokio::test]
@@ -455,7 +575,9 @@ mod rotation {
     async fn full_accounts_do_not_count_as_usable_or_trigger_another_send() {
         let (s, http) = fixture(vec![]).await;
         let entries = s.accounts.lock().unwrap().entries.clone();
-        for account in &entries { sample_usage(account, 100, quota_now_ms()); }
+        for account in &entries {
+            sample_usage(account, 100, quota_now_ms());
+        }
         assert!(!s.has_available_account() && !s.can_rotate_to_another_account());
         assert!(matches!(start(&s).await, Err(ProviderError::RateLimited { .. })));
         assert!(http.sent.lock().unwrap().is_empty());
@@ -473,7 +595,9 @@ mod rotation {
     async fn credits_fallback_off_keeps_full_accounts_stopped() {
         let (s, http) = fixture(vec![]).await;
         let entries = s.accounts.lock().unwrap().entries.clone();
-        for a in &entries { sample_usage(a, 100, quota_now_ms()); }
+        for a in &entries {
+            sample_usage(a, 100, quota_now_ms());
+        }
         sample_credits(&entries[1], json!({"has_credits": true, "unlimited": false, "balance": "12"}));
         assert!(!s.has_available_account());
         assert!(matches!(start(&s).await, Err(ProviderError::RateLimited { .. })));
@@ -485,7 +609,9 @@ mod rotation {
         let (s, http) = fixture(vec![]).await;
         s.set_credits_fallback(true);
         let entries = s.accounts.lock().unwrap().entries.clone();
-        for a in &entries { sample_usage(a, 100, quota_now_ms()); }
+        for a in &entries {
+            sample_usage(a, 100, quota_now_ms());
+        }
         sample_credits(&entries[1], json!({"has_credits": true, "unlimited": false, "balance": "12"}));
         assert!(s.has_available_account());
         assert!(start(&s).await.is_ok());
@@ -510,7 +636,9 @@ mod rotation {
         // Switch off: every account full means no handoff target, as before.
         let (s, _) = fixture(vec![]).await;
         let entries = s.accounts.lock().unwrap().entries.clone();
-        for a in &entries { sample_usage(a, 100, quota_now_ms()); }
+        for a in &entries {
+            sample_usage(a, 100, quota_now_ms());
+        }
         sample_credits(&entries[1], json!({"has_credits": true}));
         let alice = entries[0].record.key.clone();
         let bob = entries[1].record.key.clone();
@@ -537,7 +665,9 @@ mod rotation {
         let (s, http) = fixture(vec![]).await;
         s.set_credits_fallback(true);
         let entries = s.accounts.lock().unwrap().entries.clone();
-        for a in &entries { sample_usage(a, 100, quota_now_ms()); }
+        for a in &entries {
+            sample_usage(a, 100, quota_now_ms());
+        }
         sample_credits(&entries[1], json!({"has_credits": true, "balance": "3"}));
         assert!(s.has_available_account());
         s.deny_credits(&entries[1], "HTTP 429 {\"quota_exhausted\":true}", Some(600_000));
@@ -558,7 +688,9 @@ mod rotation {
         let (s, http) = fixture(vec![]).await;
         s.set_credits_fallback(true);
         let entries = s.accounts.lock().unwrap().entries.clone();
-        for a in &entries { sample_usage(a, 100, quota_now_ms()); }
+        for a in &entries {
+            sample_usage(a, 100, quota_now_ms());
+        }
         // alice: explicitly none; bob: only an unknown flag (balance without has_credits).
         sample_credits(&entries[0], json!({"has_credits": false, "unlimited": false, "balance": "0"}));
         sample_credits(&entries[1], json!({"balance": "7"}));
@@ -607,9 +739,7 @@ mod rotation {
 #[cfg(feature = "chatgpt-experimental")]
 #[tokio::test]
 async fn keepalive_replays_original_account_wire_after_real_request() {
-    use crate::{
-        ByteChunkStream, HttpRequestSpec, HttpSseResponse, HttpTransport, HttpTransportError,
-    };
+    use crate::{ByteChunkStream, HttpRequestSpec, HttpSseResponse, HttpTransport, HttpTransportError};
     use harness_types::*;
     struct BytesOnce(Option<bytes::Bytes>);
     impl futures_core::Stream for BytesOnce {
@@ -634,18 +764,12 @@ async fn keepalive_replays_original_account_wire_after_real_request() {
             })
         }
     }
-    let session = Arc::new(ChatGptSession {
-        storage: Arc::new(MemoryVault::default()),
-        ..Default::default()
-    });
+    let session = Arc::new(ChatGptSession { storage: Arc::new(MemoryVault::default()), ..Default::default() });
     session.install_locked(tokens("alice")).await.unwrap();
     let http = Arc::new(Http(Mutex::new(vec![])));
     let adapter = Arc::new(
         ChatGptProvider::with_transport(
-            ChatGptConfig {
-                enabled: true,
-                responses_url: native::RESPONSES_URL.into(),
-            },
+            ChatGptConfig { enabled: true, responses_url: native::RESPONSES_URL.into() },
             session.auth().unwrap(),
             http.clone(),
         )
@@ -706,22 +830,13 @@ async fn keepalive_replays_original_account_wire_after_real_request() {
     session.logout().await.unwrap();
     assert_eq!(session.current_account_id().as_deref(), Some("alice"));
     session.logout().await.unwrap();
-    assert!(matches!(
-        p.start(wire, CancellationToken::new()).await,
-        Err(ProviderError::AuthRequired { .. })
-    ));
+    assert!(matches!(p.start(wire, CancellationToken::new()).await, Err(ProviderError::AuthRequired { .. })));
 }
 #[derive(Default)]
 struct Memory(Mutex<Option<TokenSet>>, std::sync::atomic::AtomicUsize);
 impl TokenKeyring for Memory {
     fn load(&self) -> Result<Option<TokenSet>, AuthError> {
-        if self
-            .1
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                left.checked_sub(1)
-            })
-            .is_ok()
-        {
+        if self.1.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1)).is_ok() {
             return Err(AuthError::KeyringUnavailable);
         }
         Ok(self.0.lock().unwrap().clone())
@@ -749,13 +864,7 @@ impl MemoryVault {
     }
     /// The next `reads` of this slot fail, until a new login is stored in it.
     fn fail_reads(&self, slot: &str, reads: usize) {
-        self.slots
-            .lock()
-            .unwrap()
-            .entry(slot.into())
-            .or_default()
-            .1
-            .store(reads, Ordering::SeqCst);
+        self.slots.lock().unwrap().entry(slot.into()).or_default().1.store(reads, Ordering::SeqCst);
     }
 }
 impl AccountVault for MemoryVault {
@@ -788,10 +897,7 @@ fn tokens(account: &str) -> TokenSet {
 #[tokio::test]
 async fn logout_deletes_vault_cancels_pending_and_never_resurrects_old_account() {
     let vault = Arc::new(MemoryVault::default());
-    let s = ChatGptSession {
-        storage: vault.clone(),
-        ..Default::default()
-    };
+    let s = ChatGptSession { storage: vault.clone(), ..Default::default() };
     s.install_locked(tokens("alice")).await.unwrap();
     let old = s.auth().unwrap();
     let cancel = CancellationToken::new();
@@ -802,28 +908,19 @@ async fn logout_deletes_vault_cancels_pending_and_never_resurrects_old_account()
     assert!(vault.slot(CURRENT_SLOT).unwrap().load().unwrap().is_none());
     assert_eq!(s.status().await.unwrap()["logged_in"], false);
     assert!(s.models().is_empty());
-    assert_eq!(
-        old.access_token(auth::unix_now()).await.unwrap_err(),
-        AuthError::LoginRequired
-    );
+    assert_eq!(old.access_token(auth::unix_now()).await.unwrap_err(), AuthError::LoginRequired);
     s.finish_login(&cancel, Ok(tokens("bob")), false).await;
     assert!(vault.slot(CURRENT_SLOT).unwrap().load().unwrap().is_none());
 }
 #[tokio::test]
 async fn restart_loads_vault_and_explicit_account_change_invalidates_old_manager() {
     let vault = MemoryVault::current(tokens("alice"));
-    let s = ChatGptSession {
-        storage: vault.clone(),
-        ..Default::default()
-    };
+    let s = ChatGptSession { storage: vault.clone(), ..Default::default() };
     assert_eq!(s.status().await.unwrap()["logged_in"], true);
     let old = s.auth().unwrap();
     s.install_locked(tokens("bob")).await.unwrap();
     assert_eq!(s.auth().unwrap().account_id(), "bob");
-    assert_eq!(
-        old.access_token(auth::unix_now()).await.unwrap_err(),
-        AuthError::LoginRequired
-    );
+    assert_eq!(old.access_token(auth::unix_now()).await.unwrap_err(), AuthError::LoginRequired);
     assert_eq!(vault.slot(CURRENT_SLOT).unwrap().load().unwrap().unwrap().account_id, "bob");
 }
 #[tokio::test]
@@ -848,7 +945,10 @@ async fn multi_account_slots_dedup_switch_and_delete() {
     assert_eq!(index.active.as_deref(), Some(alice_key.as_str()));
     assert_eq!(index.accounts[0].slot, CURRENT_SLOT);
     assert_eq!(index.accounts[1].slot, format!("acct-{bob_key}"));
-    old.quota.lock().unwrap().observe_usage(&json!({"rate_limit":{"primary_window":{"used_percent":34,"limit_window_seconds":18000}}}), 1);
+    old.quota
+        .lock()
+        .unwrap()
+        .observe_usage(&json!({"rate_limit":{"primary_window":{"used_percent":34,"limit_window_seconds":18000}}}), 1);
     s.switch_account(&bob_key).await.unwrap();
     assert_eq!(s.current_account_id().as_deref(), Some("bob"));
     assert!(s.quota_snapshot().windows.is_empty());
@@ -881,7 +981,9 @@ async fn multi_account_slots_dedup_switch_and_delete() {
     #[cfg(not(feature = "chatgpt-experimental"))]
     let _ = prep_res;
     assert_eq!(fresh_after_hot.active().unwrap().record.key, bob_key);
-    for account in &s.accounts.lock().unwrap().entries { account.usage_attempt.store(auth::unix_now(), Ordering::Release); }
+    for account in &s.accounts.lock().unwrap().entries {
+        account.usage_attempt.store(auth::unix_now(), Ordering::Release);
+    }
     let status = s.status().await.unwrap();
     assert_eq!(status["accounts"][0]["quota"]["windows"][0]["used_percent"], 34.0);
     assert_eq!(status["accounts"][1]["active"], true);
@@ -898,10 +1000,7 @@ async fn multi_account_slots_dedup_switch_and_delete() {
 /// A vault with these accounts; the first is active and in the original slot.
 async fn saved(names: &[&str]) -> Arc<MemoryVault> {
     let vault = Arc::new(MemoryVault::default());
-    let s = ChatGptSession {
-        storage: vault.clone(),
-        ..Default::default()
-    };
+    let s = ChatGptSession { storage: vault.clone(), ..Default::default() };
     for name in names {
         s.install(tokens(name), true).await.unwrap();
     }
@@ -909,13 +1008,8 @@ async fn saved(names: &[&str]) -> Arc<MemoryVault> {
 }
 /// A restart over the same vault, without usage requests.
 async fn reopen(vault: &Arc<MemoryVault>) -> ChatGptSession {
-    let s = ChatGptSession {
-        storage: vault.clone(),
-        ..Default::default()
-    };
-    s.load()
-        .await
-        .expect("one unreadable login must not block the others");
+    let s = ChatGptSession { storage: vault.clone(), ..Default::default() };
+    s.load().await.expect("one unreadable login must not block the others");
     for a in &s.accounts.lock().unwrap().entries {
         a.usage_attempt.store(auth::unix_now(), Ordering::Release);
     }
@@ -923,12 +1017,7 @@ async fn reopen(vault: &Arc<MemoryVault>) -> ChatGptSession {
 }
 async fn needs_login(s: &ChatGptSession) -> Vec<bool> {
     let status = s.status().await.unwrap();
-    status["accounts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|a| a["needs_login"] == true)
-        .collect()
+    status["accounts"].as_array().unwrap().iter().map(|a| a["needs_login"] == true).collect()
 }
 #[tokio::test]
 async fn an_unreadable_login_is_marked_and_the_others_stay_usable() {
@@ -945,16 +1034,7 @@ async fn an_unreadable_login_is_marked_and_the_others_stay_usable() {
     // The index was just rewritten. Nothing of the marked account is lost.
     assert_eq!(vault.load_index().unwrap().unwrap().accounts.len(), 2);
     vault.fail_reads(CURRENT_SLOT, 0);
-    assert_eq!(
-        vault
-            .slot(CURRENT_SLOT)
-            .unwrap()
-            .load()
-            .unwrap()
-            .unwrap()
-            .account_id,
-        "alice"
-    );
+    assert_eq!(vault.slot(CURRENT_SLOT).unwrap().load().unwrap().unwrap().account_id, "alice");
     assert_eq!(needs_login(&reopen(&vault).await).await, [false, false]);
 }
 #[tokio::test]
@@ -973,22 +1053,12 @@ async fn a_marked_account_recovers_when_chosen_or_signed_in_again() {
     vault.fail_reads(&slot, usize::MAX);
     let s = reopen(&vault).await;
     // Still unreadable: refuse, and keep the working account active.
-    assert_eq!(
-        s.switch_account(&key).await,
-        Err(AuthError::KeyringUnavailable)
-    );
+    assert_eq!(s.switch_account(&key).await, Err(AuthError::KeyringUnavailable));
     assert_eq!(s.current_account_id().as_deref(), Some("alice"));
     vault.fail_reads(&slot, 0);
     s.switch_account(&key).await.unwrap();
     assert_eq!(needs_login(&s).await, [false, false]);
-    assert_eq!(
-        s.auth()
-            .unwrap()
-            .access_token(auth::unix_now())
-            .await
-            .unwrap(),
-        "synthetic-access"
-    );
+    assert_eq!(s.auth().unwrap().access_token(auth::unix_now()).await.unwrap(), "synthetic-access");
 
     vault.fail_reads(&slot, usize::MAX);
     let s = reopen(&vault).await;
@@ -996,23 +1066,10 @@ async fn a_marked_account_recovers_when_chosen_or_signed_in_again() {
     again.access_token = "new-access".into();
     assert_eq!(s.install(again, true).await, Ok(()));
     assert_eq!(needs_login(&s).await, [false, false]);
-    assert_eq!(
-        s.auth()
-            .unwrap()
-            .access_token(auth::unix_now())
-            .await
-            .unwrap(),
-        "new-access"
-    );
-    assert_eq!(
-        s.install(tokens("bob"), true).await,
-        Err(AuthError::DuplicateAccount)
-    );
+    assert_eq!(s.auth().unwrap().access_token(auth::unix_now()).await.unwrap(), "new-access");
+    assert_eq!(s.install(tokens("bob"), true).await, Err(AuthError::DuplicateAccount));
     // A login the backend rejected is replaced the same way.
-    s.active()
-        .unwrap()
-        .needs_login
-        .store(true, Ordering::Release);
+    s.active().unwrap().needs_login.store(true, Ordering::Release);
     assert_eq!(s.install(tokens("bob"), true).await, Ok(()));
     assert_eq!(needs_login(&s).await, [false, false]);
 
@@ -1032,28 +1089,15 @@ async fn a_hot_candidate_refuses_a_persistent_run_it_cannot_sign_in_for() {
         .unwrap()
     };
     vault.fail_reads(CURRENT_SLOT, usize::MAX);
-    assert!(
-        !reopen(&vault)
-            .await
-            .restore_hot_persistent("run", state())
-            .await
-    );
+    assert!(!reopen(&vault).await.restore_hot_persistent("run", state()).await);
     vault.fail_reads(CURRENT_SLOT, 0);
-    assert!(
-        reopen(&vault)
-            .await
-            .restore_hot_persistent("run", state())
-            .await
-    );
+    assert!(reopen(&vault).await.restore_hot_persistent("run", state()).await);
 }
 #[cfg(feature = "chatgpt-experimental")]
 #[tokio::test]
 async fn prepared_request_cannot_be_sent_as_a_new_account_after_logout() {
     use harness_types::*;
-    let s = Arc::new(ChatGptSession {
-        storage: Arc::new(MemoryVault::default()),
-        ..Default::default()
-    });
+    let s = Arc::new(ChatGptSession { storage: Arc::new(MemoryVault::default()), ..Default::default() });
     s.install_locked(tokens("alice")).await.unwrap();
     let p = s.provider(None);
     let wire = p
@@ -1074,24 +1118,18 @@ async fn prepared_request_cannot_be_sent_as_a_new_account_after_logout() {
         .unwrap();
     s.logout().await.unwrap();
     s.install_locked(tokens("bob")).await.unwrap();
-    assert!(matches!(
-        p.start(wire, CancellationToken::new()).await,
-        Err(ProviderError::AuthRequired { .. })
-    ));
+    assert!(matches!(p.start(wire, CancellationToken::new()).await, Err(ProviderError::AuthRequired { .. })));
 }
 #[cfg(feature = "chatgpt-experimental")]
 #[tokio::test]
 async fn model_catalog_rejects_unadvertised_effort_before_network() {
     use harness_types::*;
-    let s = Arc::new(ChatGptSession {
-        storage: Arc::new(MemoryVault::default()),
-        ..Default::default()
-    });
+    let s = Arc::new(ChatGptSession { storage: Arc::new(MemoryVault::default()), ..Default::default() });
     s.install_locked(tokens("alice")).await.unwrap();
-    s.model_capabilities.lock().unwrap().insert(
-        "synthetic".into(),
-        json!({"effort_levels":["low","medium"],"input_modalities":["text"]}),
-    );
+    s.model_capabilities
+        .lock()
+        .unwrap()
+        .insert("synthetic".into(), json!({"effort_levels":["low","medium"],"input_modalities":["text"]}));
     let p = s.provider(None);
     let mut request = PreparedRequest {
         session_id: "s".into(),
@@ -1107,10 +1145,7 @@ async fn model_catalog_rejects_unadvertised_effort_before_network() {
         tools_schema: json!([]),
         max_output_tokens: 16,
     };
-    assert!(matches!(
-        p.prepare(request.clone()),
-        Err(ProviderError::CapabilityUnsupported { .. })
-    ));
+    assert!(matches!(p.prepare(request.clone()), Err(ProviderError::CapabilityUnsupported { .. })));
     request.thinking = ThinkingLevel::Low;
     assert!(p.prepare(request.clone()).is_ok());
     for (levels, selected, expected) in [
@@ -1170,7 +1205,10 @@ mod image_generation {
     struct Once(Option<bytes::Bytes>);
     impl futures_core::Stream for Once {
         type Item = Result<bytes::Bytes, ProviderError>;
-        fn poll_next(mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
             std::task::Poll::Ready(self.0.take().map(Ok))
         }
     }
@@ -1181,25 +1219,42 @@ mod image_generation {
         fail: Vec<(&'static str, u16, &'static str)>,
     }
     impl HttpTransport for Images {
-        fn post_sse(&self, req: HttpRequestSpec, _: CancellationToken) -> BoxFuture<Result<HttpSseResponse, HttpTransportError>> {
+        fn post_sse(
+            &self,
+            req: HttpRequestSpec,
+            _: CancellationToken,
+        ) -> BoxFuture<Result<HttpSseResponse, HttpTransportError>> {
             let id = req.headers.iter().find(|(k, _)| k == "chatgpt-account-id").unwrap().1.clone();
-            let failure = self.fail.iter().find(|f| f.0 == id).map(|f| HttpStatusFailure { status: f.1, retry_after_ms: None, body: f.2.into() });
+            let failure = self.fail.iter().find(|f| f.0 == id).map(|f| HttpStatusFailure {
+                status: f.1,
+                retry_after_ms: None,
+                body: f.2.into(),
+            });
             self.sent.lock().unwrap().push((id, req.url, req.body));
             Box::pin(async move {
                 match failure {
                     Some(failure) => Err(HttpTransportError::Status(failure)),
-                    None => Ok(HttpSseResponse { status: 200, stream: Box::pin(Once(Some(r#"{"data":[{"b64_json":"aW1n"}],"size":"1024x1024"}"#.into()))) }),
+                    None => Ok(HttpSseResponse {
+                        status: 200,
+                        stream: Box::pin(Once(Some(r#"{"data":[{"b64_json":"aW1n"}],"size":"1024x1024"}"#.into()))),
+                    }),
                 }
             })
         }
     }
     impl Images {
-        fn accounts(&self) -> Vec<String> { self.sent.lock().unwrap().iter().map(|s| s.0.clone()).collect() }
+        fn accounts(&self) -> Vec<String> {
+            self.sent.lock().unwrap().iter().map(|s| s.0.clone()).collect()
+        }
     }
 
     async fn fixture(fail: Vec<(&'static str, u16, &'static str)>) -> (ChatGptSession, Arc<Images>) {
         let http = Arc::new(Images { fail, ..Default::default() });
-        let session = ChatGptSession { storage: Arc::new(MemoryVault::default()), transport: Some(http.clone()), ..Default::default() };
+        let session = ChatGptSession {
+            storage: Arc::new(MemoryVault::default()),
+            transport: Some(http.clone()),
+            ..Default::default()
+        };
         session.install(tokens("alice"), true).await.unwrap();
         session.install(tokens("bob"), true).await.unwrap();
         (session, http)
@@ -1216,26 +1271,41 @@ mod image_generation {
         let (s, http) = fixture(vec![("alice", 429, EXHAUSTED)]).await;
         let active = s.current_account_key();
         let image = generate(&s).await.unwrap();
-        assert_eq!((image.bytes.as_slice(), image.size.as_deref(), image.accounts_tried), (b"img".as_slice(), Some("1024x1024"), 2));
+        assert_eq!(
+            (image.bytes.as_slice(), image.size.as_deref(), image.accounts_tried),
+            (b"img".as_slice(), Some("1024x1024"), 2)
+        );
         // The exhausted account is not asked again before its reset.
         assert_eq!(generate(&s).await.unwrap().accounts_tried, 1);
         assert_eq!(http.accounts(), ["alice", "bob", "bob"]);
         assert_eq!(s.current_account_key(), active);
-        assert!(s.accounts.lock().unwrap().entries.iter().all(|a| a.record.cooldown.is_none() && a.eligible(quota_now_ms())));
+        assert!(s
+            .accounts
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .all(|a| a.record.cooldown.is_none() && a.eligible(quota_now_ms())));
     }
 
     #[tokio::test]
     async fn all_exhausted_reports_every_account_and_the_earliest_reset() {
         let (s, http) = fixture(vec![("alice", 429, EXHAUSTED), ("bob", 403, "{}")]).await;
-        let Err(ProviderError::RateLimited { message, retry_after_ms: Some(wait) }) = generate(&s).await else { panic!("expected a quota error") };
-        assert!(message.contains("account 1: no image quota until") && message.contains("account 2: HTTP 403"), "{message}");
+        let Err(ProviderError::RateLimited { message, retry_after_ms: Some(wait) }) = generate(&s).await else {
+            panic!("expected a quota error")
+        };
+        assert!(
+            message.contains("account 1: no image quota until") && message.contains("account 2: HTTP 403"),
+            "{message}"
+        );
         assert!((7_100_000..=7_200_000).contains(&wait), "{wait}");
         assert_eq!(http.accounts().len(), 2);
     }
 
     #[tokio::test]
     async fn a_rejected_prompt_is_not_repeated_on_other_accounts() {
-        let (s, http) = fixture(vec![("alice", 400, r#"{"error":{"code":"moderation_blocked","message":"secret detail"}}"#)]).await;
+        let (s, http) =
+            fixture(vec![("alice", 400, r#"{"error":{"code":"moderation_blocked","message":"secret detail"}}"#)]).await;
         let error = generate(&s).await.unwrap_err().to_string();
         assert!(error.contains("moderation_blocked") && !error.contains("secret"), "{error}");
         assert_eq!(http.accounts(), ["alice"]);
@@ -1247,10 +1317,13 @@ mod image_generation {
         {
             let accounts = s.accounts.lock().unwrap();
             let now = quota_now_ms();
-            accounts.entries[0].quota.lock().unwrap().observe_usage(&json!({
-                "credits": {"has_credits": true},
-                "rate_limit": {"primary_window": {"used_percent": 100, "limit_window_seconds": 18000}},
-            }), now);
+            accounts.entries[0].quota.lock().unwrap().observe_usage(
+                &json!({
+                    "credits": {"has_credits": true},
+                    "rate_limit": {"primary_window": {"used_percent": 100, "limit_window_seconds": 18000}},
+                }),
+                now,
+            );
         }
         generate(&s).await.unwrap();
         assert_eq!(http.accounts(), ["bob"]);
@@ -1279,29 +1352,59 @@ mod image_generation {
     async fn live_image_probe() {
         struct ReadOnly(Arc<dyn TokenKeyring>);
         impl TokenKeyring for ReadOnly {
-            fn load(&self) -> Result<Option<TokenSet>, AuthError> { self.0.load() }
-            fn store(&self, _: &TokenSet) -> Result<(), AuthError> { Err(AuthError::KeyringUnavailable) }
+            fn load(&self) -> Result<Option<TokenSet>, AuthError> {
+                self.0.load()
+            }
+            fn store(&self, _: &TokenSet) -> Result<(), AuthError> {
+                Err(AuthError::KeyringUnavailable)
+            }
         }
         struct Vault;
         impl AccountVault for Vault {
-            fn slot(&self, name: &str) -> Result<Arc<dyn TokenKeyring>, AuthError> { Ok(Arc::new(ReadOnly(OsAccountVault.slot(name)?))) }
-            fn load_index(&self) -> Result<Option<AccountIndex>, AuthError> { OsAccountVault.load_index() }
-            fn store_index(&self, _: &AccountIndex) -> Result<(), AuthError> { Err(AuthError::KeyringUnavailable) }
+            fn slot(&self, name: &str) -> Result<Arc<dyn TokenKeyring>, AuthError> {
+                Ok(Arc::new(ReadOnly(OsAccountVault.slot(name)?)))
+            }
+            fn load_index(&self) -> Result<Option<AccountIndex>, AuthError> {
+                OsAccountVault.load_index()
+            }
+            fn store_index(&self, _: &AccountIndex) -> Result<(), AuthError> {
+                Err(AuthError::KeyringUnavailable)
+            }
         }
         let out = std::path::PathBuf::from(std::env::var("IMAGE_PROBE_OUT").expect("IMAGE_PROBE_OUT"));
         // An unreachable issuer makes an expired login fail here instead of rotating the stored one.
-        let s = ChatGptSession { storage: Arc::new(Vault), oauth: Arc::new(NativeOAuth::new("http://127.0.0.1:9")), ..Default::default() };
-        let mut request = ImageRequest { prompt: "A lighthouse keeper's desk at dawn, warm painterly illustration, no text".into(), references: vec![] };
+        let s = ChatGptSession {
+            storage: Arc::new(Vault),
+            oauth: Arc::new(NativeOAuth::new("http://127.0.0.1:9")),
+            ..Default::default()
+        };
+        let mut request = ImageRequest {
+            prompt: "A lighthouse keeper's desk at dawn, warm painterly illustration, no text".into(),
+            references: vec![],
+        };
         let started = std::time::Instant::now();
         let first = s.generate_image(&request, &CancellationToken::new()).await.unwrap();
-        eprintln!("generate: {} bytes, size {:?}, accounts tried {}, {:?}", first.bytes.len(), first.size, first.accounts_tried, started.elapsed());
+        eprintln!(
+            "generate: {} bytes, size {:?}, accounts tried {}, {:?}",
+            first.bytes.len(),
+            first.size,
+            first.accounts_tried,
+            started.elapsed()
+        );
         std::fs::write(out.join("probe-1.png"), &first.bytes).unwrap();
         use base64::Engine;
-        request.references = vec![format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&first.bytes))];
+        request.references =
+            vec![format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&first.bytes))];
         request.prompt = "Same picture, but it is night and the lamp on the desk is lit.".into();
         let started = std::time::Instant::now();
         let edit = s.generate_image(&request, &CancellationToken::new()).await.unwrap();
-        eprintln!("edit: {} bytes, size {:?}, accounts tried {}, {:?}", edit.bytes.len(), edit.size, edit.accounts_tried, started.elapsed());
+        eprintln!(
+            "edit: {} bytes, size {:?}, accounts tried {}, {:?}",
+            edit.bytes.len(),
+            edit.size,
+            edit.accounts_tried,
+            started.elapsed()
+        );
         std::fs::write(out.join("probe-2.png"), &edit.bytes).unwrap();
     }
 }

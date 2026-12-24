@@ -66,31 +66,16 @@ fn schemes_credentials_and_domains() {
     let temp = tempfile::tempdir().unwrap();
     let service = BrowserService::new(temp.path().join("profile"), Duration::from_secs(1));
     let disabled = service.session(false);
-    assert!(disabled
-        .call(
-            json!({"steps":[{"action":"open","url":"about:blank"}]}),
-            None,
-            None
-        )
-        .is_err());
+    assert!(disabled.call(json!({"steps":[{"action":"open","url":"about:blank"}]}), None, None).is_err());
     let first = service.session(true);
     let second = service.session(true);
     let args = json!({"steps":[{"action":"open","url":"https://example.test/"}]});
     first.approve(&first.unapproved(&args).unwrap());
     assert!(first.unapproved(&args).unwrap().is_empty());
     assert_eq!(second.unapproved(&args).unwrap(), vec!["example.test"]);
-    assert!(first
-        .call(
-            json!({"steps":[{"action":"open","url":"file:///C:/secret"}]}),
-            None,
-            None
-        )
-        .is_err());
+    assert!(first.call(json!({"steps":[{"action":"open","url":"file:///C:/secret"}]}), None, None).is_err());
     assert_eq!(service.shutdown()["cleanup_complete"], true);
-    assert!(
-        !temp.path().join("profile").exists(),
-        "validation must not launch Edge"
-    );
+    assert!(!temp.path().join("profile").exists(), "validation must not launch Edge");
 }
 
 #[test]
@@ -126,8 +111,7 @@ fn a_page_on_this_machine_is_approved_by_host_and_port_only() {
     let temp = tempfile::tempdir().unwrap();
     let service = BrowserService::new(temp.path().join("profile"), Duration::from_secs(1));
     let session = service.session(true);
-    let unapproved =
-        |url: &str| session.unapproved(&json!({"steps":[{"action":"open","url":url}]}));
+    let unapproved = |url: &str| session.unapproved(&json!({"steps":[{"action":"open","url":url}]}));
 
     for (url, entry) in [
         ("http://localhost:5173/app", "localhost:5173"),
@@ -140,14 +124,8 @@ fn a_page_on_this_machine_is_approved_by_host_and_port_only() {
         assert!(unapproved(url).unwrap().is_empty(), "{url}");
     }
     // Neither another port nor another name for this machine is covered.
-    assert_eq!(
-        unapproved("http://localhost:5174/").unwrap(),
-        ["localhost:5174"]
-    );
-    assert_eq!(
-        unapproved("http://localhost:43210/").unwrap(),
-        ["localhost:43210"]
-    );
+    assert_eq!(unapproved("http://localhost:5174/").unwrap(), ["localhost:5174"]);
+    assert_eq!(unapproved("http://localhost:43210/").unwrap(), ["localhost:43210"]);
     // RFC1918, link-local and cloud metadata are not even offered for approval.
     for blocked in [
         "http://169.254.169.254/latest/meta-data/",
@@ -155,10 +133,7 @@ fn a_page_on_this_machine_is_approved_by_host_and_port_only() {
         "http://0.0.0.0:5173/",
         "http://metadata.google.internal/",
     ] {
-        assert!(
-            unapproved(blocked).is_err(),
-            "{blocked} must remain blocked"
-        );
+        assert!(unapproved(blocked).is_err(), "{blocked} must remain blocked");
     }
     assert_eq!(service.shutdown()["cleanup_complete"], true);
 }

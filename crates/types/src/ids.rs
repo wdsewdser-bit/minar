@@ -1,8 +1,8 @@
 //! 强类型拥有所有权的 Newtype ID（零生命周期参数 'a）。
 //! Strongly-typed owned Newtype IDs (zero lifetime parameters 'a).
 
-use std::fmt;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 
 macro_rules! define_id {
     ($(#[$meta:meta])* $name:ident) => {

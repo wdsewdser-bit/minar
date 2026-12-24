@@ -10,12 +10,8 @@ use crate::{
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Mutex};
 
-const DEVICE_PAIR_CREATE: super::registry::Handler = handler!(|server, device, method, params| {
-    server
-        .rpc
-        .device_commands
-        .mutation(server, device, method, params)
-});
+const DEVICE_PAIR_CREATE: super::registry::Handler =
+    handler!(|server, device, method, params| { server.rpc.device_commands.mutation(server, device, method, params) });
 
 pub(super) const ROUTES: &[Route] = &[
     Route::core(DevicePairCreate, Manage, DEVICE_PAIR_CREATE),
@@ -62,11 +58,7 @@ fn canonical(value: &Value) -> Value {
         Value::Object(map) => {
             let mut keys: Vec<_> = map.keys().collect();
             keys.sort();
-            Value::Object(
-                keys.into_iter()
-                    .map(|k| (k.clone(), canonical(&map[k])))
-                    .collect(),
-            )
+            Value::Object(keys.into_iter().map(|k| (k.clone(), canonical(&map[k]))).collect())
         }
         Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
         _ => value.clone(),
@@ -77,31 +69,20 @@ fn canonical(value: &Value) -> Value {
 pub(super) struct CommandCache(Mutex<HashMap<(String, String), Cached>>);
 
 impl CommandCache {
-    fn mutation(
-        &self,
-        server: &Server,
-        device: &Device,
-        method: &str,
-        params: Value,
-    ) -> Result<Value> {
+    fn mutation(&self, server: &Server, device: &Device, method: &str, params: Value) -> Result<Value> {
         let command = params.get("command").ok_or_else(Error::invalid)?;
         let id = command
             .get("id")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty() && s.len() <= 256)
             .ok_or_else(Error::invalid)?;
-        let at = command
-            .get("created_at_ms")
-            .and_then(Value::as_i64)
-            .ok_or_else(Error::invalid)?;
+        let at = command.get("created_at_ms").and_then(Value::as_i64).ok_or_else(Error::invalid)?;
         let now = auth::now_ms();
         if at > now + 60_000 || at < now - 24 * 3600 * 1000 {
             return Err(Error::rpc(-32010, "COMMAND_EXPIRED"));
         }
         let hash =
-            blake3::hash(serde_json::to_string(&canonical(&json!([method, params])))?.as_bytes())
-                .to_hex()
-                .to_string();
+            blake3::hash(serde_json::to_string(&canonical(&json!([method, params])))?.as_bytes()).to_hex().to_string();
         let key = (device.id.clone(), id.to_owned());
         let mut cache = self.0.lock().expect("RPC commands");
         if let Some(c) = cache.get(&key) {
@@ -110,9 +91,12 @@ impl CommandCache {
             }
             return Ok(c.result.clone());
         }
-        let old=server.auth.store.read_with(|c| {
-            let mut q=c.prepare("SELECT params_hash,accepted_result_json FROM command_dedupe WHERE device_id=?1 AND command_id=?2")?;let mut rows=q.query((&device.id,id))?;
-            Ok(if let Some(r)=rows.next()? {Some((r.get::<_,String>(0)?,r.get::<_,String>(1)?))}else{None})
+        let old = server.auth.store.read_with(|c| {
+            let mut q = c.prepare(
+                "SELECT params_hash,accepted_result_json FROM command_dedupe WHERE device_id=?1 AND command_id=?2",
+            )?;
+            let mut rows = q.query((&device.id, id))?;
+            Ok(if let Some(r) = rows.next()? { Some((r.get::<_, String>(0)?, r.get::<_, String>(1)?)) } else { None })
         })?;
         if let Some((old, result)) = old {
             if old != hash {
@@ -132,28 +116,14 @@ impl CommandCache {
         };
         let result = match method {
             "device.pair.create" => {
-                let scopes = serde_json::from_value(
-                    params.get("scopes").cloned().ok_or_else(Error::invalid)?,
-                )?;
-                let ttl = params
-                    .get("ttl_seconds")
-                    .and_then(Value::as_i64)
-                    .ok_or_else(Error::invalid)?;
-                let (code, expires) = server.auth.create_pair_short_recorded(
-                    device,
-                    scopes,
-                    ttl,
-                    now,
-                    Some(record),
-                )?;
+                let scopes = serde_json::from_value(params.get("scopes").cloned().ok_or_else(Error::invalid)?)?;
+                let ttl = params.get("ttl_seconds").and_then(Value::as_i64).ok_or_else(Error::invalid)?;
+                let (code, expires) = server.auth.create_pair_short_recorded(device, scopes, ttl, now, Some(record))?;
                 // 手输短码 8 位 40 bit，一次性且短期；URL 片段不进请求行与日志 / 8-char one-shot code; the URL fragment never reaches the request line or logs.
                 server.phone_pair_info(&code, expires)
             }
             "device.revoke" => {
-                let id = params
-                    .get("device_id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(Error::invalid)?;
+                let id = params.get("device_id").and_then(Value::as_str).ok_or_else(Error::invalid)?;
                 server.auth.revoke_recorded(device, id, now, Some(record))?;
                 json!({"revoked":true})
             }
@@ -165,14 +135,7 @@ impl CommandCache {
                 cache.remove(&key);
             }
         }
-        cache.insert(
-            key,
-            Cached {
-                hash,
-                result: result.clone(),
-                at: now,
-            },
-        );
+        cache.insert(key, Cached { hash, result: result.clone(), at: now });
         Ok(result)
     }
 }

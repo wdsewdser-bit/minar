@@ -4,11 +4,14 @@ use super::*;
 use harness_types::tiers::UltraDefaultTiers;
 
 pub(super) fn ultra_default_tiers(store: &Store) -> Result<UltraDefaultTiers> {
-    let saved: Option<String> = store.read_with(|c| Ok(c.query_row(
-        "SELECT (SELECT json_extract(body_json, '$.ultra_default_tiers') FROM config_entry
+    let saved: Option<String> = store.read_with(|c| {
+        Ok(c.query_row(
+            "SELECT (SELECT json_extract(body_json, '$.ultra_default_tiers') FROM config_entry
                  WHERE scope='machine' AND owner_id='default')",
-        [], |row| row.get(0),
-    )?))?;
+            [],
+            |row| row.get(0),
+        )?)
+    })?;
     Ok(saved.map(|s| serde_json::from_str(&s)).transpose()?.unwrap_or_default())
 }
 
@@ -49,7 +52,13 @@ impl RuntimeService {
         let catalog_ready = self.registry.catalog_list()["items"]
             .as_array()
             .is_some_and(|items| items.iter().any(|p| p["provider_id"] == "command"));
-        let migrated:bool=self.store.read_with(|c|Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='w16d_machine_tiers' AND value_json='17')",[],|r|r.get(0))?))?;
+        let migrated: bool = self.store.read_with(|c| {
+            Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM meta WHERE key='w16d_machine_tiers' AND value_json='17')",
+                [],
+                |r| r.get(0),
+            )?)
+        })?;
         let migrate = catalog_ready && !migrated;
         if count > 0 && !migrate {
             return Ok(());
@@ -100,41 +109,16 @@ impl RuntimeService {
     ) -> Result<TierRouterConfig> {
         let base_bindings = self.default_bindings.lock().expect("tiers").clone();
         let ws = workspace_id.map(str::to_owned);
-        let rows: Vec<(
-            String,
-            String,
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        )> = self.store.read_with(move |c| {
-            let mut out = Vec::new();
-            let mut q = c.prepare(
-                "SELECT tier, primary_provider_id, primary_model_id, default_thinking,
+        let rows: Vec<(String, String, String, String, Option<String>, Option<String>, Option<String>)> =
+            self.store.read_with(move |c| {
+                let mut out = Vec::new();
+                let mut q = c.prepare(
+                    "SELECT tier, primary_provider_id, primary_model_id, default_thinking,
                         fallback_provider_id, fallback_model_id, fallback_thinking
                  FROM tier_binding WHERE scope='machine' AND owner_id='default'",
-            )?;
-            let mut r = q.query([])?;
-            while let Some(row) = r.next()? {
-                out.push((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                ));
-            }
-            if let Some(ws_id) = ws {
-                let mut qp = c.prepare(
-                    "SELECT tier, primary_provider_id, primary_model_id, default_thinking,
-                            fallback_provider_id, fallback_model_id, fallback_thinking
-                     FROM tier_binding WHERE scope='project' AND owner_id=?1",
                 )?;
-                let mut rp = qp.query([ws_id])?;
-                while let Some(row) = rp.next()? {
+                let mut r = q.query([])?;
+                while let Some(row) = r.next()? {
                     out.push((
                         row.get(0)?,
                         row.get(1)?,
@@ -145,12 +129,29 @@ impl RuntimeService {
                         row.get(6)?,
                     ));
                 }
-            }
-            Ok(out)
-        })?;
+                if let Some(ws_id) = ws {
+                    let mut qp = c.prepare(
+                        "SELECT tier, primary_provider_id, primary_model_id, default_thinking,
+                            fallback_provider_id, fallback_model_id, fallback_thinking
+                     FROM tier_binding WHERE scope='project' AND owner_id=?1",
+                    )?;
+                    let mut rp = qp.query([ws_id])?;
+                    while let Some(row) = rp.next()? {
+                        out.push((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
+                        ));
+                    }
+                }
+                Ok(out)
+            })?;
 
-        let mut map: BTreeMap<Tier, TierBindingInfo> =
-            base_bindings.into_iter().map(|b| (b.tier, b)).collect();
+        let mut map: BTreeMap<Tier, TierBindingInfo> = base_bindings.into_iter().map(|b| (b.tier, b)).collect();
         for row in rows {
             let binding = Self::decode_tier_binding(row)?;
             map.insert(binding.tier, binding);
@@ -168,11 +169,7 @@ impl RuntimeService {
             let s: Option<String> = self.store.read_with(|c| {
                 let mut q = c.prepare("SELECT features_json FROM session WHERE id=?1")?;
                 let mut r = q.query([owner_id])?;
-                Ok(if let Some(row) = r.next()? {
-                    Some(row.get(0)?)
-                } else {
-                    None
-                })
+                Ok(if let Some(row) = r.next()? { Some(row.get(0)?) } else { None })
             })?;
             let json_str = s.ok_or_else(Error::not_found)?;
             let mut features: HarnessFeatures = serde_json::from_str(&json_str)?;
@@ -188,11 +185,7 @@ impl RuntimeService {
                 "SELECT json_extract(body_json, '$.features') FROM config_entry WHERE scope=?1 AND owner_id=?2",
             )?;
             let mut r = q.query((scope, owner_id))?;
-            Ok(if let Some(row) = r.next()? {
-                row.get(0)?
-            } else {
-                None
-            })
+            Ok(if let Some(row) = r.next()? { row.get(0)? } else { None })
         })?;
         match s {
             Some(j) => Ok(serde_json::from_str(&j)?),
@@ -207,11 +200,7 @@ impl RuntimeService {
         patch: Option<&Value>,
     ) -> Result<harness_types::ModelSelector> {
         let settings: String = self.store.read_with(|c| {
-            Ok(c.query_row(
-                "SELECT settings_json FROM session WHERE id=?1",
-                [session_id],
-                |r| r.get(0),
-            )?)
+            Ok(c.query_row("SELECT settings_json FROM session WHERE id=?1", [session_id], |r| r.get(0))?)
         })?;
         let mut settings: Value = serde_json::from_str(&settings)?;
         if let Some(patch) = patch {
@@ -224,7 +213,9 @@ impl RuntimeService {
         parse_session_selector(&settings, tier)
     }
 
-    fn decode_tier_binding(row: (String, String, String, String, Option<String>, Option<String>, Option<String>)) -> Result<TierBindingInfo> {
+    fn decode_tier_binding(
+        row: (String, String, String, String, Option<String>, Option<String>, Option<String>),
+    ) -> Result<TierBindingInfo> {
         let (tier, p_prov, p_mod, p_th, f_prov, f_mod, f_th) = row;
         let primary = TierBindingTarget {
             provider_id: ProviderId::new(p_prov),
@@ -256,12 +247,17 @@ impl RuntimeService {
                             fallback_provider_id, fallback_model_id, fallback_thinking
                      FROM tier_binding WHERE scope='project' AND owner_id=?1 ORDER BY tier",
                 )?;
-                let rows = q.query_map([workspace], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?;
+                let rows = q.query_map([workspace], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+                })?;
                 Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
             })?;
             rows.into_iter().map(Self::decode_tier_binding).collect::<Result<Vec<_>>>()?
-        } else { Vec::new() })?;
-        for tier in tiers.as_array_mut().into_iter().flatten().chain(project_tiers.as_array_mut().into_iter().flatten()) {
+        } else {
+            Vec::new()
+        })?;
+        for tier in tiers.as_array_mut().into_iter().flatten().chain(project_tiers.as_array_mut().into_iter().flatten())
+        {
             for key in ["primary", "fallback"] {
                 if let Some(id) = tier[key]["provider_id"].as_str().map(str::to_owned) {
                     tier[key]["selection_status"] = json!(self.registry.selection_status(&id));
@@ -269,13 +265,12 @@ impl RuntimeService {
             }
         }
         let table = self.registry.capability_table();
-        let available_models: Vec<Value> = cfg
-            .enabled_pool
-            .iter()
-            .map(|m| self.registry.model_pool_item_json(m, &table))
-            .collect();
+        let available_models: Vec<Value> =
+            cfg.enabled_pool.iter().map(|m| self.registry.model_pool_item_json(m, &table)).collect();
         let mut result = json!({"tiers":tiers,"available_models":available_models});
-        if workspace.is_some() { result["project_tiers"] = project_tiers; }
+        if workspace.is_some() {
+            result["project_tiers"] = project_tiers;
+        }
         Ok(result)
     }
 
@@ -303,20 +298,12 @@ impl RuntimeService {
                 .ok_or_else(Error::invalid)?
                 .to_owned()
         };
-        let tier_s = params
-            .get("tier")
-            .and_then(Value::as_str)
-            .ok_or_else(Error::invalid)?
-            .to_owned();
+        let tier_s = params.get("tier").and_then(Value::as_str).ok_or_else(Error::invalid)?.to_owned();
         let _tier = parse_tier(&tier_s)?;
         let primary: TierBindingTarget =
             serde_json::from_value(params.get("primary").cloned().ok_or_else(Error::invalid)?)?;
-        let fallback: Option<TierBindingTarget> = params
-            .get("fallback")
-            .filter(|v| !v.is_null())
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()?;
+        let fallback: Option<TierBindingTarget> =
+            params.get("fallback").filter(|v| !v.is_null()).cloned().map(serde_json::from_value).transpose()?;
 
         for target in std::iter::once(&primary).chain(fallback.iter()) {
             if target.default_thinking == ThinkingLevel::Persistent {
@@ -325,10 +312,7 @@ impl RuntimeService {
             if self.registry.provider_deleted(target.provider_id.as_str()) {
                 return Err(Error::rpc(-32016, "PROVIDER_DELETED_RESELECT"));
             }
-            if !self
-                .registry
-                .model_enabled(target.provider_id.as_str(), &target.model_id)
-            {
+            if !self.registry.model_enabled(target.provider_id.as_str(), &target.model_id) {
                 return Err(Error::rpc(-32017, "MODEL_DISABLED"));
             }
         }
@@ -338,9 +322,7 @@ impl RuntimeService {
         let p_th = thinking_to_str(primary.default_thinking).to_owned();
         let f_prov = fallback.as_ref().map(|f| f.provider_id.as_str().to_owned());
         let f_mod = fallback.as_ref().map(|f| f.model_id.clone());
-        let f_th = fallback
-            .as_ref()
-            .map(|f| thinking_to_str(f.default_thinking).to_owned());
+        let f_th = fallback.as_ref().map(|f| thinking_to_str(f.default_thinking).to_owned());
 
         let acceptance = json!({ "revision": now.to_string() });
         let acceptance_str = serde_json::to_string(&acceptance)?;
@@ -367,15 +349,12 @@ impl RuntimeService {
                     fallback_model_id = excluded.fallback_model_id,
                     fallback_thinking = excluded.fallback_thinking,
                     updated_at_ms = excluded.updated_at_ms",
-                (
-                    &sc, &oid, &tier_col, &p_prov, &p_mod, &p_th, &f_prov, &f_mod, &f_th, now,
-                ),
+                (&sc, &oid, &tier_col, &p_prov, &p_mod, &p_th, &f_prov, &f_mod, &f_th, now),
             )?;
-            let gseq: u64 = tx.query_row(
-                "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)",
-                [],
-                |r| r.get(0),
-            )?;
+            let gseq: u64 =
+                tx.query_row("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)", [], |r| {
+                    r.get(0)
+                })?;
             insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
             Ok(acceptance)
         })?;
@@ -425,10 +404,7 @@ impl RuntimeService {
         let owner_id = if scope == "machine" {
             "default"
         } else {
-            params
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(Error::invalid)?
+            params.get("id").and_then(Value::as_str).ok_or_else(Error::invalid)?
         };
         let features = self.load_features(scope, owner_id)?;
         let active_preset = features.matching_preset();
@@ -480,20 +456,28 @@ impl RuntimeService {
                 .to_owned()
         };
 
-        let makefun = params.get("auto_makefun").map(|value| {
-            if scope != "machine" { return Err(Error::invalid()); }
-            device.require(harness_types::DeviceScope::Send)?;
-            let config=auto_makefun::Settings::parse(value)?;
-            self.validate_makefun(&config)?;
-            Ok(config)
-        }).transpose()?;
+        let makefun = params
+            .get("auto_makefun")
+            .map(|value| {
+                if scope != "machine" {
+                    return Err(Error::invalid());
+                }
+                device.require(harness_types::DeviceScope::Send)?;
+                let config = auto_makefun::Settings::parse(value)?;
+                self.validate_makefun(&config)?;
+                Ok(config)
+            })
+            .transpose()?;
         let makefun_changed = makefun.is_some();
-        let ultra_tiers = params.get("ultra_default_tiers").map(|value| {
-            if scope != "machine" {
-                return Err(Error::invalid());
-            }
-            serde_json::from_value::<UltraDefaultTiers>(value.clone()).map_err(|_| Error::invalid())
-        }).transpose()?;
+        let ultra_tiers = params
+            .get("ultra_default_tiers")
+            .map(|value| {
+                if scope != "machine" {
+                    return Err(Error::invalid());
+                }
+                serde_json::from_value::<UltraDefaultTiers>(value.clone()).map_err(|_| Error::invalid())
+            })
+            .transpose()?;
         let mut features = self.load_features(&scope, &owner_id)?;
         let initial_browser = features.enable_browser;
         let initial = features.clone();
@@ -582,16 +566,10 @@ impl RuntimeService {
                         if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
                             return Ok(prev);
                         }
-                        let current_seq: i64 = tx.query_row(
-                            "SELECT last_seq FROM stream WHERE id = ?1",
-                            [&sid],
-                            |r| r.get(0),
-                        )?;
+                        let current_seq: i64 =
+                            tx.query_row("SELECT last_seq FROM stream WHERE id = ?1", [&sid], |r| r.get(0))?;
                         let next_seq = current_seq + 1;
-                        tx.execute(
-                            "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
-                            (next_seq, &sid),
-                        )?;
+                        tx.execute("UPDATE stream SET last_seq = ?1 WHERE id = ?2", (next_seq, &sid))?;
                         tx.execute(
                             "UPDATE session SET features_json=?1, updated_at_ms=?2 WHERE id=?3",
                             (&f_str, now, &sid),
@@ -727,17 +705,25 @@ impl RuntimeService {
         };
 
         if scope == "machine" {
-            if makefun_changed { self.registry.makefun.wake.notify_one(); }
+            if makefun_changed {
+                self.registry.makefun.wake.notify_one();
+            }
             if features != initial {
-                let live: Vec<(String, HarnessFeatures)> = self.sessions.lock().expect("sessions").iter().map(|(id, st)| {
-                    let mut mine = st.features.lock().expect("features").clone();
-                    if st.session_tool_runner.api_child.is_none() {
-                        mine.follow_machine(&initial, &features);
-                    } else if features.agy_gateway != initial.agy_gateway {
-                        mine.agy_gateway = features.agy_gateway;
-                    }
-                    (id.clone(), mine)
-                }).collect();
+                let live: Vec<(String, HarnessFeatures)> = self
+                    .sessions
+                    .lock()
+                    .expect("sessions")
+                    .iter()
+                    .map(|(id, st)| {
+                        let mut mine = st.features.lock().expect("features").clone();
+                        if st.session_tool_runner.api_child.is_none() {
+                            mine.follow_machine(&initial, &features);
+                        } else if features.agy_gateway != initial.agy_gateway {
+                            mine.agy_gateway = features.agy_gateway;
+                        }
+                        (id.clone(), mine)
+                    })
+                    .collect();
                 for (id, mine) in live {
                     self.apply_live_features(&id, mine).await;
                 }
@@ -786,33 +772,25 @@ impl RuntimeService {
             return Ok(replayed);
         }
 
-        let session_id = params
-            .get("session_id")
-            .and_then(Value::as_str)
-            .ok_or_else(Error::invalid)?
-            .to_owned();
-        let expected_seq = params
-            .get("expected_seq")
-            .and_then(Value::as_str)
-            .map(decimal)
-            .transpose()?
-            .ok_or_else(Error::invalid)?;
+        let session_id = params.get("session_id").and_then(Value::as_str).ok_or_else(Error::invalid)?.to_owned();
+        let expected_seq =
+            params.get("expected_seq").and_then(Value::as_str).map(decimal).transpose()?.ok_or_else(Error::invalid)?;
         self.reject_while_rewinding(&session_id)?;
         let mut patch = params.get("patch").cloned().ok_or_else(Error::invalid)?;
         let patch_obj = patch.as_object().ok_or_else(Error::invalid)?;
-        let constraint_upd = patch_obj.get(session_constraint::KEY).map(|raw| {
-            if patch_obj.len() != 1 {
-                return Err(Error::invalid());
-            }
-            session_constraint::parse_patch(raw)
-        }).transpose()?;
-        let constraint_touched = constraint_upd.is_some();
-        let ultra_upd = patch_obj
-            .get("ultra")
-            .map(|v| v.as_bool().ok_or_else(Error::invalid))
+        let constraint_upd = patch_obj
+            .get(session_constraint::KEY)
+            .map(|raw| {
+                if patch_obj.len() != 1 {
+                    return Err(Error::invalid());
+                }
+                session_constraint::parse_patch(raw)
+            })
             .transpose()?;
-        let selector_patch = ["baseline_tier", "explicit_model", "thinking"]
-            .iter().any(|key| patch_obj.contains_key(*key));
+        let constraint_touched = constraint_upd.is_some();
+        let ultra_upd = patch_obj.get("ultra").map(|v| v.as_bool().ok_or_else(Error::invalid)).transpose()?;
+        let selector_patch =
+            ["baseline_tier", "explicit_model", "thinking"].iter().any(|key| patch_obj.contains_key(*key));
         let (selection_json, selection_changed) = if selector_patch || patch_obj.contains_key("auto_tier_selection") {
             let previous = auto_selection::load(&self.store, &session_id).ok_or_else(Error::not_found)?;
             let mut selection = patch
@@ -866,17 +844,11 @@ impl RuntimeService {
         if sessions::is_child_session(&self.store, &session_id)? {
             return Err(Error::rpc(-32602, "PRIVATE_SUBAGENT_SESSION"));
         }
-        let handle = if selector_patch {
-            Some(self.ensure_session(&session_id)?)
-        } else {
-            self.live_handle(&session_id)
-        };
+        let handle =
+            if selector_patch { Some(self.ensure_session(&session_id)?) } else { self.live_handle(&session_id) };
         let now = auth::now_ms();
 
-        let title_upd = patch_obj
-            .get("title")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let title_upd = patch_obj.get("title").and_then(Value::as_str).map(str::to_owned);
         let tier_upd = patch_obj
             .get("baseline_tier")
             .and_then(Value::as_str)
@@ -892,26 +864,18 @@ impl RuntimeService {
         } else {
             None
         };
-        let policy_upd = patch_obj
-            .get("policy_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let policy_upd = patch_obj.get("policy_id").and_then(Value::as_str).map(str::to_owned);
         require_policy_scope(device, policy_upd.as_deref())?;
         let (selector, model_write, agy_prewarm_model, selector_changed) = if !selector_patch {
             (None, None, None, false)
         } else {
             let (baseline, workspace_id): (String, String) = self.store.read_with(|c| {
-                Ok(c.query_row(
-                    "SELECT baseline_tier, workspace_id FROM session WHERE id=?1",
-                    [&session_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?)
+                Ok(c.query_row("SELECT baseline_tier, workspace_id FROM session WHERE id=?1", [&session_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?)
             })?;
             let previous = self.session_selector(&session_id, parse_tier(&baseline)?, None)?;
-            let tier = tier_upd
-                .as_ref()
-                .map(|(_, t)| *t)
-                .unwrap_or(parse_tier(&baseline)?);
+            let tier = tier_upd.as_ref().map(|(_, t)| *t).unwrap_or(parse_tier(&baseline)?);
             let selector = self.session_selector(&session_id, tier, Some(&patch))?;
             let changed = selector.tier != previous.tier
                 || selector.explicit_model != previous.explicit_model
@@ -919,19 +883,18 @@ impl RuntimeService {
             let mut validation_router =
                 TierRouter::new(self.load_tier_config(&session_id, tier, Some(&workspace_id))?)
                     .map_err(|_| Error::invalid())?;
-            validation_router
-                .update_baseline(selector.clone())
-                .map_err(|_| Error::invalid())?;
+            validation_router.update_baseline(selector.clone()).map_err(|_| Error::invalid())?;
             let settings_str = serde_json::to_string(&selector)?;
             let selected = validation_router.baseline().clone();
             let agy_prewarm_model = (selected.provider_id.as_str() == "agy").then(|| {
-                self.registry.capability_table()
-                    .expand_model(selected.provider_id.as_str(), "agy", &selected.model_id, selected.thinking)
+                self.registry.capability_table().expand_model(
+                    selected.provider_id.as_str(),
+                    "agy",
+                    &selected.model_id,
+                    selected.thinking,
+                )
             });
-            if self
-                .registry
-                .provider_deleted(selected.provider_id.as_str())
-            {
+            if self.registry.provider_deleted(selected.provider_id.as_str()) {
                 return Err(Error::rpc(-32016, "PROVIDER_DELETED_RESELECT"));
             }
             (Some(selector), Some((settings_str, selected)), agy_prewarm_model, changed)
@@ -942,15 +905,7 @@ impl RuntimeService {
         }
         let require_idle = constraint_touched || archived_upd == Some(true);
         if require_idle {
-            if self
-                .pending_submissions
-                .lock()
-                .expect("pending")
-                .get(&session_id)
-                .copied()
-                .unwrap_or(0)
-                > 0
-            {
+            if self.pending_submissions.lock().expect("pending").get(&session_id).copied().unwrap_or(0) > 0 {
                 return Err(Error::rpc(-32006, "SESSION_BUSY"));
             }
             if let Some(handle) = &handle {
@@ -966,10 +921,7 @@ impl RuntimeService {
         let sid = session_id.clone();
         let evt_id = format!("evt_{}", auth::random_secret()?);
         let confirmation_device = constraint_touched.then(|| device.clone());
-        let f_str_opt = features_upd
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()?;
+        let f_str_opt = features_upd.as_ref().map(serde_json::to_string).transpose()?;
         let t_upd_str = tier_upd.as_ref().map(|(s, _)| s.clone());
         let title_clone = title_upd.clone();
         let policy_clone = policy_upd.clone();
@@ -1123,20 +1075,12 @@ impl RuntimeService {
         // 同步更新存活 Actor 状态 / Sync live SessionActor state after CAS commit.
         if let (Some(selector), Some(handle)) = (selector, &handle) {
             if let Err(e) = handle.update_baseline(selector).await {
-                record_runtime_error(
-                    &self.dispatcher,
-                    &session_id,
-                    None,
-                    "session.update.apply",
-                    &e.to_string(),
-                );
+                record_runtime_error(&self.dispatcher, &session_id, None, "session.update.apply", &e.to_string());
                 self.stop_and_drop_session(&session_id).await;
                 return Err(Error::internal());
             }
             if let Some(model) = agy_prewarm_model.as_deref() {
                 if let Some(agy) = self.registry.agy_bridge() {
-
-
                     agy.prewarm_resident_model(&session_id, model);
                 }
             }
@@ -1181,11 +1125,14 @@ impl RuntimeService {
                 claude.close_session(&session_id);
             }
             self.dispatcher.remove_session_live(&session_id);
-            let children: Vec<String> = self.store.read_with(|c| {
-                let mut q = c.prepare("SELECT id FROM session WHERE parent_session_id=?1 AND state<>'deleted'")?;
-                let rows = q.query_map([&session_id], |r| r.get(0))?;
-                Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
-            }).unwrap_or_default();
+            let children: Vec<String> = self
+                .store
+                .read_with(|c| {
+                    let mut q = c.prepare("SELECT id FROM session WHERE parent_session_id=?1 AND state<>'deleted'")?;
+                    let rows = q.query_map([&session_id], |r| r.get(0))?;
+                    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+                })
+                .unwrap_or_default();
             for child in children {
                 self.stop_and_drop_session(&child).await;
                 self.registry.clear_child_cache(&child);
@@ -1210,19 +1157,13 @@ impl RuntimeService {
                         st.workspace_root.clone(),
                         Arc::clone(&st.tool_runner),
                         st.handle.clone(),
-                        st.session_tool_runner
-                            .keeper_bash_enabled
-                            .load(Ordering::Acquire),
+                        st.session_tool_runner.keeper_bash_enabled.load(Ordering::Acquire),
                     )
                 })
             };
             match live {
                 Some((workspace_root, tool_runner, handle, keeper_bash)) => {
-                    self.registry.agy_mcp().register_session(
-                        &session_id,
-                        workspace_root,
-                        tool_runner,
-                    );
+                    self.registry.agy_mcp().register_session(&session_id, workspace_root, tool_runner);
                     self.registry.agy_mcp().attach_actor(&session_id, &handle);
                     let features = self.load_features("session", &session_id)?;
                     self.registry.agy_mcp().set_browser_enabled(&session_id, features.enable_browser);
@@ -1250,10 +1191,7 @@ pub(super) fn require_policy_scope(device: &Device, policy_id: Option<&str>) -> 
     Ok(())
 }
 
-pub(super) fn parse_session_selector(
-    value: &Value,
-    tier: Tier,
-) -> Result<harness_types::ModelSelector> {
+pub(super) fn parse_session_selector(value: &Value, tier: Tier) -> Result<harness_types::ModelSelector> {
     let explicit_model = match value.get("explicit_model") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
@@ -1327,9 +1265,18 @@ mod tests {
     #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn switches_for_a_project_are_refused_because_nothing_reads_them() {
         let f = Fixture::new();
-        let set = f.service.features_set(&f.admin, command("project-switch", json!({
-            "scope": "project", "id": "isolated", "patch": {"enable_browser": false}
-        }))).await;
+        let set = f
+            .service
+            .features_set(
+                &f.admin,
+                command(
+                    "project-switch",
+                    json!({
+                        "scope": "project", "id": "isolated", "patch": {"enable_browser": false}
+                    }),
+                ),
+            )
+            .await;
         assert_eq!(set.unwrap_err().code, Error::invalid().code);
         let get = f.service.features_get(json!({"scope": "project", "id": "isolated"}));
         assert_eq!(get.unwrap_err().code, Error::invalid().code);
@@ -1342,15 +1289,29 @@ mod tests {
         let sid = f.create();
         let mut phone = f.admin.clone();
         phone.scopes.retain(|scope| *scope != harness_types::DeviceScope::Manage);
-        let set = |id: &str, policy: &str| command(id, json!({
-            "session_id": sid, "expected_seq": f.seq(&sid), "patch": {"policy_id": policy}
-        }));
+        let set = |id: &str, policy: &str| {
+            command(
+                id,
+                json!({
+                    "session_id": sid, "expected_seq": f.seq(&sid), "patch": {"policy_id": policy}
+                }),
+            )
+        };
 
         let denied = f.service.session_update(&phone, set("raise-phone", "auto_approve")).await.unwrap_err();
         assert_eq!(denied.code, -32002);
-        let denied = f.service.session_create(&phone, command("create-phone", json!({
-            "workspace_id": "isolated", "policy_id": "auto_approve"
-        }))).unwrap_err();
+        let denied = f
+            .service
+            .session_create(
+                &phone,
+                command(
+                    "create-phone",
+                    json!({
+                        "workspace_id": "isolated", "policy_id": "auto_approve"
+                    }),
+                ),
+            )
+            .unwrap_err();
         assert_eq!(denied.code, -32002);
 
         f.service.session_update(&f.admin, set("raise-admin", "auto_approve")).await.unwrap();
@@ -1375,13 +1336,24 @@ mod tests {
             ("pick", json!({"explicit_model":"test/two","thinking":"high"})),
             ("clear", json!({"explicit_model":null,"thinking":null})),
         ] {
-            f.service.session_update(&f.admin, command(id, json!({
-                "session_id": sid, "expected_seq": f.seq(&sid), "patch": patch
-            }))).await.unwrap();
+            f.service
+                .session_update(
+                    &f.admin,
+                    command(
+                        id,
+                        json!({
+                            "session_id": sid, "expected_seq": f.seq(&sid), "patch": patch
+                        }),
+                    ),
+                )
+                .await
+                .unwrap();
         }
-        let settings: String = f.service.store.read_with(|c| {
-            Ok(c.query_row("SELECT settings_json FROM session WHERE id=?1", [&sid], |r| r.get(0))?)
-        }).unwrap();
+        let settings: String = f
+            .service
+            .store
+            .read_with(|c| Ok(c.query_row("SELECT settings_json FROM session WHERE id=?1", [&sid], |r| r.get(0))?))
+            .unwrap();
         let settings: Value = serde_json::from_str(&settings).unwrap();
         assert_eq!(settings["origin"], "automation");
         assert_eq!(settings["automation_id"], "nightly");
@@ -1400,24 +1372,53 @@ mod tests {
         });
         let before = read(&f.service);
         assert_eq!(before["ultra_default_tiers"], expected);
-        for (role, tier) in [("main","med"), ("lead","xhigh"), ("one_shot","high"),
-                             ("resident","low"), ("review","med")] {
+        for (role, tier) in
+            [("main", "med"), ("lead", "xhigh"), ("one_shot", "high"), ("resident", "low"), ("review", "med")]
+        {
             expected[role] = json!(tier);
-            f.service.features_set(&f.admin, command(role, json!({
-                "scope":"machine", "ultra_default_tiers":expected
-            }))).await.unwrap();
+            f.service
+                .features_set(
+                    &f.admin,
+                    command(
+                        role,
+                        json!({
+                            "scope":"machine", "ultra_default_tiers":expected
+                        }),
+                    ),
+                )
+                .await
+                .unwrap();
             let updated = read(&f.service);
             assert_eq!(updated["ultra_default_tiers"], expected);
             assert_eq!(updated["features"], before["features"]);
         }
         let mut bad = expected.clone();
         bad["review"] = json!("max");
-        assert!(f.service.features_set(&f.admin, command("bad-tier", json!({
-            "scope":"machine", "ultra_default_tiers":bad
-        }))).await.is_err());
-        f.service.features_set(&f.admin, command("preset", json!({
-            "scope":"machine","preset":"balanced"
-        }))).await.unwrap();
+        assert!(f
+            .service
+            .features_set(
+                &f.admin,
+                command(
+                    "bad-tier",
+                    json!({
+                        "scope":"machine", "ultra_default_tiers":bad
+                    })
+                )
+            )
+            .await
+            .is_err());
+        f.service
+            .features_set(
+                &f.admin,
+                command(
+                    "preset",
+                    json!({
+                        "scope":"machine","preset":"balanced"
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
         assert_eq!(read(&f.restart())["ultra_default_tiers"], expected);
     }
 
@@ -1426,8 +1427,7 @@ mod tests {
         let f = Fixture::new();
         let create = |id: &str, mut params: Value| {
             params["workspace_id"] = json!("isolated");
-            f.service.session_create(&f.admin, command(id, params)).unwrap()["session_id"]
-                .as_str().unwrap().to_owned()
+            f.service.session_create(&f.admin, command(id, params)).unwrap()["session_id"].as_str().unwrap().to_owned()
         };
         let tier = |sid: &str| auto_selection::load(&f.service.store, sid).unwrap().baseline_tier;
         create("ordinary-selection", json!({"baseline_tier":"low"}));
@@ -1438,27 +1438,55 @@ mod tests {
 
         let gate = Arc::new(tokio::sync::Notify::new());
         *f.model.pause_after_first.lock().unwrap() = Some(gate);
-        f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text:"working".into() }]);
-        f.service.turn_send(&f.admin, command("run", json!({
-            "session_id":root,"skip_prefetch":true,"content":[{"type":"text","text":"synthetic task"}]
-        }))).await.unwrap();
+        f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "working".into() }]);
+        f.service
+            .turn_send(
+                &f.admin,
+                command(
+                    "run",
+                    json!({
+                        "session_id":root,"skip_prefetch":true,"content":[{"type":"text","text":"synthetic task"}]
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
         let run = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if let Some(id) = f.model.started_requests.lock().unwrap().first().cloned() { break id; }
+                if let Some(id) = f.model.started_requests.lock().unwrap().first().cloned() {
+                    break id;
+                }
                 tokio::task::yield_now().await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let mut changed = UltraDefaultTiers::default();
         changed.main = Tier::XHigh;
-        f.service.features_set(&f.admin, command("change-main", json!({
-            "scope":"machine","ultra_default_tiers":changed
-        }))).await.unwrap();
+        f.service
+            .features_set(
+                &f.admin,
+                command(
+                    "change-main",
+                    json!({
+                        "scope":"machine","ultra_default_tiers":changed
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
         assert_eq!(f.service.ensure_session(&root).unwrap().snapshot().await.unwrap().baseline.tier, Tier::High);
         assert_eq!(tier(&root), Tier::High);
         assert_eq!(tier(&create("future-root", json!({"ultra":true}))), Tier::XHigh);
-        assert_eq!(tier(&create("explicit-root", json!({
-            "ultra":true,"inherit_auto_selection":true,"baseline_tier":"med"
-        }))), Tier::Med);
+        assert_eq!(
+            tier(&create(
+                "explicit-root",
+                json!({
+                    "ultra":true,"inherit_auto_selection":true,"baseline_tier":"med"
+                })
+            )),
+            Tier::Med
+        );
         f.service.turn_interrupt(&f.admin, command("finish", json!({"session_id":root,"run_id":run}))).await.unwrap();
     }
 
@@ -1477,7 +1505,14 @@ mod tests {
             unreachable!("registration disabled")
         }
 
-        fn spawn_turn(&self, _: &Path, _: &[String], _: &Path, _: &str, _: &[(String, String)]) -> std::result::Result<SpawnedAgyTurn, ProviderError> {
+        fn spawn_turn(
+            &self,
+            _: &Path,
+            _: &[String],
+            _: &Path,
+            _: &str,
+            _: &[(String, String)],
+        ) -> std::result::Result<SpawnedAgyTurn, ProviderError> {
             Err(ProviderError::Transport { message: "print path fixture".to_owned(), retryable: false })
         }
     }
@@ -1486,30 +1521,46 @@ mod tests {
     async fn both_committed_session_feature_updates_retire_agy_but_rejected_cas_does_not() {
         let f = Fixture::new();
         let sid = f.create();
-        let bridge = Arc::new(AgyBridge::with_runner(AgyBridgeConfig {
-            agents_dir: None,
-            auto_register_mcp: false,
-            brain_dir: None,
-            ..Default::default()
-        }, Arc::new(PrintOnly)));
+        let bridge = Arc::new(AgyBridge::with_runner(
+            AgyBridgeConfig { agents_dir: None, auto_register_mcp: false, brain_dir: None, ..Default::default() },
+            Arc::new(PrintOnly),
+        ));
         f.service.registry.set_agy_bridge(bridge.clone());
 
         for disable_with_patch in [false, true] {
-            let set = |id: &str, enabled: bool| command(id, json!({
-                "scope": "session", "id": sid, "patch": {"agy_resident": enabled}
-            }));
-            let update = |id: &str, seq: String| command(id, json!({
-                "session_id": sid, "expected_seq": seq,
-                "patch": {"features_patch": {"agy_resident": false}}
-            }));
+            let set = |id: &str, enabled: bool| {
+                command(
+                    id,
+                    json!({
+                        "scope": "session", "id": sid, "patch": {"agy_resident": enabled}
+                    }),
+                )
+            };
+            let update = |id: &str, seq: String| {
+                command(
+                    id,
+                    json!({
+                        "session_id": sid, "expected_seq": seq,
+                        "patch": {"features_patch": {"agy_resident": false}}
+                    }),
+                )
+            };
             // Pass a stale resident=true option deliberately. A committed off
             // setting must still bypass the resident attempt in the provider.
             let attempted_resident = |run: String| async {
-                let mut stream = bridge.run_turn_with_options(
-                    &sid, run, "gemini-4-hydrogen-low", "", vec![], "hi",
-                    AgyTurnOptions { resident: true, ..Default::default() },
-                    CancellationToken::new(),
-                ).await.unwrap();
+                let mut stream = bridge
+                    .run_turn_with_options(
+                        &sid,
+                        run,
+                        "gemini-4-hydrogen-low",
+                        "",
+                        vec![],
+                        "hi",
+                        AgyTurnOptions { resident: true, ..Default::default() },
+                        CancellationToken::new(),
+                    )
+                    .await
+                    .unwrap();
                 let mut attempted = false;
                 while let Some(event) = stream.next().await {
                     attempted |= matches!(event, Ok(BackendEvent::Warning { message }) if message.contains("AGY_RESIDENT_FALLBACK"));
@@ -1518,7 +1569,11 @@ mod tests {
             };
 
             f.service.features_set(&f.admin, set(&format!("enable-{disable_with_patch}"), true)).await.unwrap();
-            assert!(f.service.session_update(&f.admin, update(&format!("stale-{disable_with_patch}"), "0".to_owned())).await.is_err());
+            assert!(f
+                .service
+                .session_update(&f.admin, update(&format!("stale-{disable_with_patch}"), "0".to_owned()))
+                .await
+                .is_err());
             assert!(attempted_resident(format!("after-rejected-{disable_with_patch}")).await);
             if disable_with_patch {
                 f.service.session_update(&f.admin, update("disable-with-patch", f.seq(&sid))).await.unwrap();

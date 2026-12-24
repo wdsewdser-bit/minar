@@ -54,11 +54,9 @@ impl ProviderRegistry {
         self.store()
             .and_then(|s| {
                 s.read_with(|c| {
-                    Ok(c.query_row(
-                        "SELECT value_json FROM meta WHERE key='default_max_output_tokens'",
-                        [],
-                        |r| r.get::<_, String>(0),
-                    )
+                    Ok(c.query_row("SELECT value_json FROM meta WHERE key='default_max_output_tokens'", [], |r| {
+                        r.get::<_, String>(0)
+                    })
                     .ok())
                 })
                 .ok()
@@ -106,7 +104,12 @@ impl ProviderRegistry {
         self.model_max_output_override_for_canonical(provider, model, canonical)
     }
 
-    pub(crate) fn model_max_output_override_for_canonical(&self, provider: &str, model: &str, canonical: &str) -> Option<u64> {
+    pub(crate) fn model_max_output_override_for_canonical(
+        &self,
+        provider: &str,
+        model: &str,
+        canonical: &str,
+    ) -> Option<u64> {
         if provider.is_empty() || model.is_empty() {
             return None;
         }
@@ -118,7 +121,8 @@ impl ProviderRegistry {
                     .filter(|n| *n > 0)
             })
         };
-        pick(&self.meta_model_overrides()).or_else(|| pick(&self.config_model_overrides.lock().expect("config_model_overrides")))
+        pick(&self.meta_model_overrides())
+            .or_else(|| pick(&self.config_model_overrides.lock().expect("config_model_overrides")))
     }
 
     pub(crate) fn global_context_window(&self) -> u64 {
@@ -126,11 +130,9 @@ impl ProviderRegistry {
             .store()
             .and_then(|s| {
                 s.read_with(|c| {
-                    Ok(c.query_row(
-                        "SELECT value_json FROM meta WHERE key='global_context_window'",
-                        [],
-                        |r| r.get::<_, String>(0),
-                    )
+                    Ok(c.query_row("SELECT value_json FROM meta WHERE key='global_context_window'", [], |r| {
+                        r.get::<_, String>(0)
+                    })
                     .ok())
                 })
                 .ok()
@@ -188,20 +190,15 @@ impl ProviderRegistry {
                 if val.is_null() {
                     return None;
                 }
-                if let Some(n) = val
-                    .as_u64()
-                    .filter(|n| (MIN_CONTEXT_WINDOW_TOKENS..=MAX_CONTEXT_WINDOW_TOKENS).contains(n))
+                if let Some(n) =
+                    val.as_u64().filter(|n| (MIN_CONTEXT_WINDOW_TOKENS..=MAX_CONTEXT_WINDOW_TOKENS).contains(n))
                 {
                     return Some(n);
                 }
             }
         }
         let is_agy = provider == "agy"
-            || self
-                .list_entries()
-                .into_iter()
-                .find(|p| p.id == provider)
-                .is_some_and(|p| p.kind == "agy");
+            || self.list_entries().into_iter().find(|p| p.id == provider).is_some_and(|p| p.kind == "agy");
         if is_agy {
             Some(AGY_DEFAULT_CONTEXT_WINDOW_TOKENS)
         } else {
@@ -214,16 +211,8 @@ impl ProviderRegistry {
             return None;
         }
         let table = self.capability_table();
-        let kind = self
-            .list_entries()
-            .into_iter()
-            .find(|p| p.id == provider)
-            .map(|p| p.kind)
-            .unwrap_or_default();
-        let canonical = table
-            .resolve(provider, &kind, model)
-            .map(|e| e.model_id.as_str())
-            .unwrap_or(model);
+        let kind = self.list_entries().into_iter().find(|p| p.id == provider).map(|p| p.kind).unwrap_or_default();
+        let canonical = table.resolve(provider, &kind, model).map(|e| e.model_id.as_str()).unwrap_or(model);
         let meta = self.meta_model_overrides();
         if let Some(map) = meta.get(provider) {
             if let Some(w) = map
@@ -235,11 +224,7 @@ impl ProviderRegistry {
                 return Some(w);
             }
         }
-        let cfg = self
-            .config_model_overrides
-            .lock()
-            .expect("config_model_overrides")
-            .clone();
+        let cfg = self.config_model_overrides.lock().expect("config_model_overrides").clone();
         if let Some(map) = cfg.get(provider) {
             if let Some(w) = map
                 .get(model)
@@ -274,15 +259,8 @@ impl ProviderRegistry {
         if provider.is_empty() || model.is_empty() {
             return None;
         }
-        let kind = self
-            .list_entries()
-            .into_iter()
-            .find(|p| p.id == provider)
-            .map(|p| p.kind)
-            .unwrap_or_default();
-        self.physical_capability_table()
-            .context_window_for(provider, &kind, model)
-            .filter(|&w| w > 0)
+        let kind = self.list_entries().into_iter().find(|p| p.id == provider).map(|p| p.kind).unwrap_or_default();
+        self.physical_capability_table().context_window_for(provider, &kind, model).filter(|&w| w > 0)
     }
 
     /// 唯一的三级上下文窗口解析函数：先按 模型 > 供应商 > 全局 解析设置值，再与已知物理上限取较小值。
@@ -299,12 +277,7 @@ impl ProviderRegistry {
             Some(phys) if configured > phys => (phys, true),
             _ => (configured, false),
         };
-        ResolvedContextWindow {
-            tokens,
-            source,
-            physical_window,
-            clamped,
-        }
+        ResolvedContextWindow { tokens, source, physical_window, clamped }
     }
 
     pub(crate) fn model_window(&self, provider: &str, model: &str) -> Option<u64> {
@@ -376,13 +349,8 @@ pub(super) fn local_context_estimate(
     })?;
     let overhead = match first {
         Some((seq, tokens)) => {
-            let then = harness_runtime::reconstruct_session_context_up_to(
-                store,
-                &SessionId::new(sid),
-                Some(seq),
-                None,
-            )
-            .map_err(runtime_rpc_error)?;
+            let then = harness_runtime::reconstruct_session_context_up_to(store, &SessionId::new(sid), Some(seq), None)
+                .map_err(runtime_rpc_error)?;
             tokens.saturating_sub(window_estimate(&then.window_messages))
         }
         None => 0,

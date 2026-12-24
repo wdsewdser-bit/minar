@@ -11,6 +11,6 @@ pub mod text_decode;
 pub mod web_release;
 
 pub use error::{
-    backend_build_commit, blocking, draining_response, harness_home, set_backend_build_commit,
-    Error, HotPermit, HotWriteGate, Ingress, Result, HOLDS_HOT_PERMIT,
+    backend_build_commit, blocking, draining_response, harness_home, set_backend_build_commit, Error, HotPermit,
+    HotWriteGate, Ingress, Result, HOLDS_HOT_PERMIT,
 };

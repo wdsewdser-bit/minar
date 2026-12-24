@@ -20,10 +20,7 @@ struct Wire {
 impl KeeperProcesses for Wire {
     fn spawn(&self, spec: SpawnProcess) -> io::Result<ProcessStatus> {
         let mut streams = self.streams.lock().unwrap();
-        assert!(
-            !streams.contains_key(&spec.id),
-            "a guest was launched twice"
-        );
+        assert!(!streams.contains_key(&spec.id), "a guest was launched twice");
         let output = if spec.id.ends_with(":node") {
             b"{\"type\":\"ready\"}\n".to_vec()
         } else if spec.id.contains(":verify:") {
@@ -38,13 +35,7 @@ impl KeeperProcesses for Wire {
     fn status(&self, id: &str) -> io::Result<ProcessStatus> {
         let done = self.stopped.lock().unwrap().iter().any(|s| s == id)
             || (id.contains(":verify:") && self.verify_done.load(Ordering::Acquire));
-        Ok(ProcessStatus {
-            pid: 42,
-            running: !done,
-            exit_code: done.then_some(0),
-            timed_out: false,
-            endpoint: None,
-        })
+        Ok(ProcessStatus { pid: 42, running: !done, exit_code: done.then_some(0), timed_out: false, endpoint: None })
     }
 
     fn read(&self, id: &str, pipe: OutputStream, offset: u64) -> io::Result<OutputChunk> {
@@ -53,11 +44,7 @@ impl KeeperProcesses for Wire {
             return Err(io::Error::from_raw_os_error(231)); // all pipe instances are busy
         }
         let streams = self.streams.lock().unwrap();
-        let stream: &[u8] = if matches!(pipe, OutputStream::Stdout) {
-            &streams[id]
-        } else {
-            &[]
-        };
+        let stream: &[u8] = if matches!(pipe, OutputStream::Stdout) { &streams[id] } else { &[] };
         Ok(OutputChunk {
             start: offset,
             end: stream.len() as u64,
@@ -77,12 +64,16 @@ impl KeeperProcesses for Wire {
                     "tool":"h.write", "args":{"path":"approved-once.txt","content":"original"}});
                 stream.extend(format!("{request}\n").as_bytes());
             }
-            "exec" if call == "partial" => stream.extend(br#"{"type":"exec_result","call_id":"partial","ok":true,"duration_ms":300,"value":"before-"#),
+            "exec" if call == "partial" => stream
+                .extend(br#"{"type":"exec_result","call_id":"partial","ok":true,"duration_ms":300,"value":"before-"#),
             "exec" if call == "daemon" || call == "verify" => {
                 let (tool, args) = if call == "verify" {
                     ("h.verify_targets", json!({"targets":["test_ok.py"], "timeout_ms":30000}))
                 } else {
-                    ("h.daemon_start", json!({"id":"web", "cmd":"echo fixture", "port":self.port, "ready_timeout_ms":30000}))
+                    (
+                        "h.daemon_start",
+                        json!({"id":"web", "cmd":"echo fixture", "port":self.port, "ready_timeout_ms":30000}),
+                    )
                 };
                 let request = json!({"type":"rpc_call", "req_id":"1", "call_id":call, "tool":tool, "args":args});
                 stream.extend(format!("{request}\n").as_bytes());
@@ -90,8 +81,12 @@ impl KeeperProcesses for Wire {
             "exec" => (),
             "rpc_result" => {
                 assert_eq!(packet["ok"], true, "{packet}");
-                if call == "daemon" { assert_eq!(packet["value"]["ready"], true, "{packet}"); }
-                if call == "verify" { assert_eq!(packet["value"]["status"], "passed", "{packet}"); }
+                if call == "daemon" {
+                    assert_eq!(packet["value"]["ready"], true, "{packet}");
+                }
+                if call == "verify" {
+                    assert_eq!(packet["value"]["status"], "passed", "{packet}");
+                }
                 self.replies.lock().unwrap().push(call.as_str().unwrap().to_owned());
                 let result = json!({"type":"exec_result", "call_id":call, "ok":true, "value":"complete"});
                 stream.extend(format!("{result}\n").as_bytes());
@@ -112,10 +107,7 @@ impl KeeperProcesses for Wire {
 
 #[test]
 fn an_unanswered_poll_does_not_end_the_script() {
-    let wire = Wire {
-        unanswered: 2.into(),
-        ..Default::default()
-    };
+    let wire = Wire { unanswered: 2.into(), ..Default::default() };
     let ready = b"{\"type\":\"ready\"}\n".to_vec();
     wire.streams.lock().unwrap().insert("guest".into(), ready);
     let mut guest = Guest {
@@ -154,28 +146,13 @@ impl Drop for ResumeOnDrop {
 fn setup(f: &Fixture, wire: &Arc<Wire>) -> (String, Arc<SessionToolRunner>) {
     let old = &f.service;
     old.registry.set_keeper_processes(wire.clone()).unwrap();
-    old.registry
-        .set_claude_bridge(Arc::new(ClaudeBridge::new(Default::default())));
+    old.registry.set_claude_bridge(Arc::new(ClaudeBridge::new(Default::default())));
     let sid = f.create();
     old.ensure_session(&sid).unwrap();
-    let runner = old.sessions.lock().unwrap()[&sid]
-        .session_tool_runner
-        .clone();
+    let runner = old.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
     let run = "original-run";
-    for (event, data) in [
-        ("run.started", json!({"tier":"med"})),
-        ("run.finished", json!({"status":"succeeded"})),
-    ] {
-        append_internal_event(
-            &old.dispatcher,
-            &sid,
-            event,
-            Some(run),
-            data,
-            None,
-            now_ms(),
-        )
-        .unwrap();
+    for (event, data) in [("run.started", json!({"tier":"med"})), ("run.finished", json!({"status":"succeeded"}))] {
+        append_internal_event(&old.dispatcher, &sid, event, Some(run), data, None, now_ms()).unwrap();
     }
     (sid, runner)
 }
@@ -211,11 +188,15 @@ async fn hot_keeper_run_code_unparked_abort_survives_restore_error() {
     let (sid, runner) = setup(&f, &wire);
     let _guard = ResumeOnDrop(runner.clone());
     *runner.policy_id.lock().unwrap() = "default".into();
-    let result = runner.execute_in_turn(
-        &RunId::new("original-run"), CallId::new("approval"), "run_code".into(),
-        json!({"code":"return 1", "rationale":"background approval", "background":true}),
-        CancellationToken::new(),
-    ).await;
+    let result = runner
+        .execute_in_turn(
+            &RunId::new("original-run"),
+            CallId::new("approval"),
+            "run_code".into(),
+            json!({"code":"return 1", "rationale":"background approval", "background":true}),
+            CancellationToken::new(),
+        )
+        .await;
     assert!(!result.is_error, "{}", result.output);
     let receipt: Value = serde_json::from_str(&result.output).unwrap();
     let job = JobId::new(receipt["job_id"].as_str().unwrap());
@@ -243,14 +224,40 @@ readline.createInterface({input:process.stdin}).on('line', line => {
 });
 "#).unwrap();
     let bridge = Arc::new(ClaudeBridge::new(harness_providers::ClaudeBridgeConfig {
-        bridge_script: Some(script), auto_strip_tail_on_idle: false, ..Default::default()
+        bridge_script: Some(script),
+        auto_strip_tail_on_idle: false,
+        ..Default::default()
     }));
     old.registry.set_claude_bridge(bridge.clone());
-    let mut stream = bridge.run_turn(&sid, "sdk-run", "claude-fixture", f._dir.path().to_string_lossy(),
-        vec![], "fixture", None, ThinkingLevel::Off, CancellationToken::new()).await.unwrap();
+    let mut stream = bridge
+        .run_turn(
+            &sid,
+            "sdk-run",
+            "claude-fixture",
+            f._dir.path().to_string_lossy(),
+            vec![],
+            "fixture",
+            None,
+            ThinkingLevel::Off,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
     let cancel = CancellationToken::new();
-    let _cancelling = bridge.run_turn("cancelling", "other-run", "claude-fixture", f._dir.path().to_string_lossy(),
-        vec![], "fixture", None, ThinkingLevel::Off, cancel.clone()).await.unwrap();
+    let _cancelling = bridge
+        .run_turn(
+            "cancelling",
+            "other-run",
+            "claude-fixture",
+            f._dir.path().to_string_lossy(),
+            vec![],
+            "fixture",
+            None,
+            ThinkingLevel::Off,
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
     until(|| bridge.hot_active_turns().len() == 2).await;
     let gate = crate::HotWriteGate::default();
     let reason = old.hot_fence_with_deadline(82, &gate, Duration::from_millis(500)).await.unwrap_err();
@@ -274,10 +281,14 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     assert_eq!(runner.jobs.get(&job).unwrap().state, JobState::Succeeded);
     tokio::time::timeout(Duration::from_secs(3), async {
         while let Some(event) = stream.next().await {
-            if matches!(event.unwrap(), BackendEvent::Model(ModelEvent::TextDelta { text }) if text == "continued") { return; }
+            if matches!(event.unwrap(), BackendEvent::Model(ModelEvent::TextDelta { text }) if text == "continued") {
+                return;
+            }
         }
         panic!("bridge ended without continuing");
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     bridge.shutdown(Duration::from_secs(2)).await;
     f.shutdown().await;
 }
@@ -304,28 +315,15 @@ async fn hot_keeper_run_code_concurrent_cancel_approval_and_deadline() {
             args["background"] = json!(true);
         }
         let result = runner
-            .execute_in_turn(
-                &RunId::new(run),
-                CallId::new(call),
-                "run_code".into(),
-                args,
-                CancellationToken::new(),
-            )
+            .execute_in_turn(&RunId::new(run), CallId::new(call), "run_code".into(), args, CancellationToken::new())
             .await;
         assert!(!result.is_error, "{}", result.output);
         let receipt: Value = serde_json::from_str(&result.output).unwrap();
         assert_eq!(receipt["promoted"], call == "partial");
         ids.insert(call, JobId::new(receipt["job_id"].as_str().unwrap()));
     }
-    until(|| {
-        !f.events(&sid, "permission.requested").is_empty()
-            && runner.keeper_programs(false).len() == 4
-    })
-    .await;
-    let permission = f.events(&sid, "permission.requested")[0]["permission_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    until(|| !f.events(&sid, "permission.requested").is_empty() && runner.keeper_programs(false).len() == 4).await;
+    let permission = f.events(&sid, "permission.requested")[0]["permission_id"].as_str().unwrap().to_owned();
     let gate = crate::HotWriteGate::default();
     old.hot_fence_manifest(80, &gate).await.unwrap();
     old.hot_abort(80, None, "standby refused").await.unwrap();
@@ -343,37 +341,19 @@ async fn hot_keeper_run_code_concurrent_cancel_approval_and_deadline() {
     });
     let manifest = manifest.unwrap();
     let programs = runner.paused_keeper_programs();
-    let saved = |name: &str| {
-        programs
-            .iter()
-            .find(|p| p.cfg.job.record.job_id == ids[name])
-            .unwrap()
-    };
+    let saved = |name: &str| programs.iter().find(|p| p.cfg.job.record.job_id == ids[name]).unwrap();
     assert!(!saved("partial").guest.pending.is_empty());
     assert!(saved("cancel").cfg.job.cancelled);
     old.hot_commit_detach(81, &manifest).await.unwrap();
     let next = successor(&f, &wire);
     next.hot_bind_manifest(&manifest).await.unwrap();
     // A frame can finish and a deadline can pass while no brain owns the pipe.
-    wire.streams
-        .lock()
-        .unwrap()
-        .get_mut(&saved("partial").guest.id)
-        .unwrap()
-        .extend(b"after\"}\n");
-    until(|| {
-        saved("timeout").guest.remaining().is_zero() && saved("partial").guest.remaining().is_zero()
-    })
-    .await;
+    wire.streams.lock().unwrap().get_mut(&saved("partial").guest.id).unwrap().extend(b"after\"}\n");
+    until(|| saved("timeout").guest.remaining().is_zero() && saved("partial").guest.remaining().is_zero()).await;
     assert!(wire.stopped.lock().unwrap().is_empty());
     next.hot_attach_after_go(&manifest).await.unwrap();
-    next.permissions
-        .reply(&f.admin, &permission, PermissionDecisionKind::Once)
-        .unwrap();
-    let jobs = next.sessions.lock().unwrap()[&sid]
-        .session_tool_runner
-        .jobs
-        .clone();
+    next.permissions.reply(&f.admin, &permission, PermissionDecisionKind::Once).unwrap();
+    let jobs = next.sessions.lock().unwrap()[&sid].session_tool_runner.jobs.clone();
     until(|| ids.values().all(|id| jobs.is_settled(id))).await;
     for (name, state) in [
         ("cancel", JobState::Cancelled),
@@ -384,11 +364,7 @@ async fn hot_keeper_run_code_concurrent_cancel_approval_and_deadline() {
         let id = &ids[name];
         let (record, result) = jobs.result(id).unwrap();
         assert_eq!(record.state, state, "{name}: {result:?}");
-        assert!(next
-            .store
-            .get_job_notification(&format!("notif-job-{id}"))
-            .unwrap()
-            .is_some());
+        assert!(next.store.get_job_notification(&format!("notif-job-{id}")).unwrap().is_some());
         if name == "partial" {
             assert!(result.unwrap().contains("before-after"));
         }
@@ -396,10 +372,7 @@ async fn hot_keeper_run_code_concurrent_cancel_approval_and_deadline() {
     assert_eq!(wire.replies.lock().unwrap().as_slice(), ["approval"]);
     assert_eq!(wire.stopped.lock().unwrap().len(), 4);
     assert_eq!(f.events(&sid, "permission.requested").len(), 1);
-    assert_eq!(
-        std::fs::read_to_string(runner.workspace_root.join("approved-once.txt")).unwrap(),
-        "original"
-    );
+    assert_eq!(std::fs::read_to_string(runner.workspace_root.join("approved-once.txt")).unwrap(), "original");
     next.shutdown().await;
 }
 
@@ -407,14 +380,8 @@ async fn hot_keeper_run_code_concurrent_cancel_approval_and_deadline() {
 async fn hot_keeper_run_code_retains_verification_lease_and_daemon_readiness() {
     let f = Fixture::new();
     let old = &f.service;
-    let endpoint = std::net::TcpListener::bind(("127.0.0.1", 0))
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let wire = Arc::new(Wire {
-        port: endpoint.port(),
-        ..Wire::default()
-    });
+    let endpoint = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap();
+    let wire = Arc::new(Wire { port: endpoint.port(), ..Wire::default() });
     let (sid, runner) = setup(&f, &wire);
     let _guard = ResumeOnDrop(runner.clone());
     *runner.policy_id.lock().unwrap() = "auto_approve".into();
@@ -438,30 +405,15 @@ async fn hot_keeper_run_code_retains_verification_lease_and_daemon_readiness() {
         ids.push(JobId::new(receipt["job_id"].as_str().unwrap()));
     }
     until(|| wire.streams.lock().unwrap().len() == 4).await;
-    let manifest = old
-        .hot_fence_manifest(90, &crate::HotWriteGate::default())
-        .await
-        .unwrap();
-    assert_eq!(
-        runner
-            .paused_keeper_programs()
-            .iter()
-            .filter(|p| p.holds_write_lease())
-            .count(),
-        1
-    );
+    let manifest = old.hot_fence_manifest(90, &crate::HotWriteGate::default()).await.unwrap();
+    assert_eq!(runner.paused_keeper_programs().iter().filter(|p| p.holds_write_lease()).count(), 1);
     old.hot_commit_detach(90, &manifest).await.unwrap();
     let next = successor(&f, &wire);
     next.hot_bind_manifest(&manifest).await.unwrap();
     next.hot_attach_after_go(&manifest).await.unwrap();
-    let adopted = next.sessions.lock().unwrap()[&sid]
-        .session_tool_runner
-        .clone();
+    let adopted = next.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
     let lease = adopted.gateway.lock().unwrap().write_lock();
-    assert!(
-        lease.try_lock().is_err(),
-        "GO admitted a write during verification"
-    );
+    assert!(lease.try_lock().is_err(), "GO admitted a write during verification");
     let _listening = std::net::TcpListener::bind(endpoint).unwrap();
     wire.verify_done.store(true, Ordering::Release);
     until(|| ids.iter().all(|id| adopted.jobs.is_settled(id))).await;
@@ -469,11 +421,7 @@ async fn hot_keeper_run_code_retains_verification_lease_and_daemon_readiness() {
     for id in ids {
         assert_eq!(adopted.jobs.get(&id).unwrap().state, JobState::Succeeded);
     }
-    assert_eq!(
-        wire.streams.lock().unwrap().len(),
-        4,
-        "must not relaunch either command"
-    );
+    assert_eq!(wire.streams.lock().unwrap().len(), 4, "must not relaunch either command");
     assert_eq!(wire.replies.lock().unwrap().len(), 2);
     next.shutdown().await;
 }
@@ -490,18 +438,23 @@ async fn hot_drain_moves_foreground_keeper_run_code_to_background() {
     let call = {
         let runner = runner.clone();
         tokio::spawn(async move {
-            runner.execute_in_turn(
-                &RunId::new("original-run"), CallId::new("fg-approval"), "run_code".into(),
-                json!({"code":"return 1", "rationale":"foreground approval"}),
-                CancellationToken::new(),
-            ).await
+            runner
+                .execute_in_turn(
+                    &RunId::new("original-run"),
+                    CallId::new("fg-approval"),
+                    "run_code".into(),
+                    json!({"code":"return 1", "rationale":"foreground approval"}),
+                    CancellationToken::new(),
+                )
+                .await
         })
     };
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!call.is_finished(), "foreground call blocks on approval before the drain");
     f.service.hot_drain.store(true, Ordering::Release);
     f.service.hot_drain_started.notify_waiters();
-    let result = tokio::time::timeout(Duration::from_secs(3), call).await.expect("foreground call yields on drain").unwrap();
+    let result =
+        tokio::time::timeout(Duration::from_secs(3), call).await.expect("foreground call yields on drain").unwrap();
     assert!(!result.is_error, "{}", result.output);
     let receipt: Value = serde_json::from_str(&result.output).unwrap();
     assert_eq!(receipt["detach_reason"], "hot_update", "{receipt}");
@@ -511,10 +464,15 @@ async fn hot_drain_moves_foreground_keeper_run_code_to_background() {
     assert!(runner.jobs.is_bridge_background(&job));
     assert!(!runner.jobs.is_settled(&job), "the job is not cancelled");
     // A foreground call that starts during the drain is moved to the background too.
-    let late = runner.execute_in_turn(
-        &RunId::new("original-run"), CallId::new("fg-late"), "run_code".into(),
-        json!({"code":"return 2", "rationale":"late foreground"}), CancellationToken::new(),
-    ).await;
+    let late = runner
+        .execute_in_turn(
+            &RunId::new("original-run"),
+            CallId::new("fg-late"),
+            "run_code".into(),
+            json!({"code":"return 2", "rationale":"late foreground"}),
+            CancellationToken::new(),
+        )
+        .await;
     let late: Value = serde_json::from_str(&late.output).unwrap();
     assert_eq!(late["detach_reason"], "hot_update", "{late}");
     f.service.hot_drain.store(false, Ordering::Release);

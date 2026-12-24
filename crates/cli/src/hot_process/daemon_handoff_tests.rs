@@ -1,10 +1,7 @@
-use harness_process::keeper::KeeperProcesses;
 use super::ProcessBroker;
+use harness_process::keeper::KeeperProcesses;
 use harness_store::{Store, StoreConfig};
-use harness_tools::{
-    ChangeJournal, DaemonLogsOptions, DaemonManager,
-    DaemonStartOptions, LogStream,
-};
+use harness_tools::{ChangeJournal, DaemonLogsOptions, DaemonManager, DaemonStartOptions, LogStream};
 use harness_types::events::DaemonState;
 use std::{
     fs,
@@ -26,9 +23,7 @@ fn hot_daemon_reconnect_keeps_pid_lines_partial_utf8_and_one_completion() {
     let ws = temp.path().join("ws");
     fs::create_dir(&ws).unwrap();
     let store = Store::open(StoreConfig::new(temp.path().join("database"))).unwrap();
-    let (wid, sid) = ChangeJournal::new(store.clone())
-        .bootstrap_default_session(&ws)
-        .unwrap();
+    let (wid, sid) = ChangeJournal::new(store.clone()).bootstrap_default_session(&ws).unwrap();
     fs::write(
         ws.join("daemon fixture.cjs"),
         r#"
@@ -60,13 +55,7 @@ const timer=setInterval(()=>{
         (m, jobs)
     };
     let (old, old_jobs) = new_manager();
-    let started = old
-        .start(
-            "dev",
-            r#"node "daemon fixture.cjs""#,
-            DaemonStartOptions::default(),
-        )
-        .unwrap();
+    let started = old.start("dev", r#"node "daemon fixture.cjs""#, DaemonStartOptions::default()).unwrap();
     let job = started.job_id.as_deref().expect("keeper launch handle");
     assert_ne!(job, started.daemon_id.as_str());
     let old_changes = old_jobs.keeper_daemon(job).expect("original launch");
@@ -85,27 +74,12 @@ const timer=setInterval(()=>{
     assert_eq!(new.status("dev").unwrap().pid, started.pid);
     until(|| new.logs("dev", Default::default()).unwrap().total_lines == 5);
     let out = new.logs("dev", DaemonLogsOptions { lines: None }).unwrap();
-    let lines = |stream| {
-        out.lines
-            .iter()
-            .filter(|l| l.stream == stream)
-            .map(|l| l.text.as_str())
-            .collect::<Vec<_>>()
-    };
+    let lines = |stream| out.lines.iter().filter(|l| l.stream == stream).map(|l| l.text.as_str()).collect::<Vec<_>>();
     assert_eq!(lines(LogStream::Stdout), ["begin", "界", "after"]);
     assert_eq!(lines(LogStream::Stderr), ["early-err", "unfinished-err"]);
     assert!(out.lines.iter().all(|line| !line.lossy));
-    assert_eq!(
-        out.lines.iter().map(|l| l.seq).collect::<Vec<_>>(),
-        [1, 2, 3, 4, 5]
-    );
-    assert_eq!(
-        fs::read_to_string(ws.join("starts"))
-            .unwrap()
-            .lines()
-            .count(),
-        1
-    );
+    assert_eq!(out.lines.iter().map(|l| l.seq).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
+    assert_eq!(fs::read_to_string(ws.join("starts")).unwrap().lines().count(), 1);
 
     // A natural exit *during* the second gap is delivered by the adopter, without demand polling.
     let second = new.detach_for_handoff().unwrap();
@@ -117,11 +91,9 @@ const timer=setInterval(()=>{
     let notification_count = || {
         store
             .read_with(|db| {
-                Ok(db.query_row(
-                    "SELECT count(*) FROM job_notification WHERE kind='daemon'",
-                    [],
-                    |r| r.get::<_, i64>(0),
-                )?)
+                Ok(db.query_row("SELECT count(*) FROM job_notification WHERE kind='daemon'", [], |r| {
+                    r.get::<_, i64>(0)
+                })?)
             })
             .unwrap()
     };
@@ -131,18 +103,12 @@ const timer=setInterval(()=>{
     until(|| notification_count() == 1);
     let status = last.status("dev").unwrap();
     assert_eq!(*last_jobs.keeper_daemon(job).unwrap().borrow(), status);
-    assert_eq!(
-        (status.state, status.exit_code),
-        (DaemonState::Failed, Some(3))
-    );
+    assert_eq!((status.state, status.exit_code), (DaemonState::Failed, Some(3)));
     let complete = last.detach_for_handoff().unwrap();
     drop(last);
     let (final_manager, final_jobs) = new_manager();
     final_manager.attach_after_go(complete).unwrap();
-    assert_eq!(
-        final_manager.logs("dev", Default::default()).unwrap().lines,
-        out.lines
-    );
+    assert_eq!(final_manager.logs("dev", Default::default()).unwrap().lines, out.lines);
     assert_eq!(notification_count(), 1);
     let replacement = final_manager.start("dev", "echo new", DaemonStartOptions::default()).unwrap();
     let replacement_job = replacement.job_id.unwrap();

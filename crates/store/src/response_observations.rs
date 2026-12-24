@@ -22,15 +22,9 @@ pub enum Class {
 }
 
 fn classify(name: &str) -> Class {
-    match name
-        .rsplit("__")
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "read" | "read_file" | "list_files" | "grep" | "glob" | "search" | "search_files"
-        | "read_history" | "list_dir" => Class::Read,
+    match name.rsplit("__").next().unwrap_or("").to_ascii_lowercase().as_str() {
+        "read" | "read_file" | "list_files" | "grep" | "glob" | "search" | "search_files" | "read_history"
+        | "list_dir" => Class::Read,
         "apply_patch" | "edit" | "edit_file" | "write" | "write_file" | "replace" => Class::Edit,
         "bash" | "run_code" | "shell" | "run_command" => Class::Execute,
         "verify" | "verify_targets" => Class::Verify,
@@ -76,14 +70,7 @@ impl Sample {
         }
         let mut classes = self.calls.values().copied();
         let first = classes.next().unwrap_or(Class::NoTool);
-        Some((
-            if classes.all(|c| c == first) {
-                first
-            } else {
-                Class::Mixed
-            },
-            self.calls.len(),
-        ))
+        Some((if classes.all(|c| c == first) { first } else { Class::Mixed }, self.calls.len()))
     }
 }
 
@@ -108,9 +95,7 @@ impl Observations {
         let Some(id) = marker["id_hash"].as_str().filter(|s| valid_hash(s)) else {
             return;
         };
-        let Some(phase @ ("start" | "assistant" | "delta" | "stop" | "direct")) =
-            marker["phase"].as_str()
-        else {
+        let Some(phase @ ("start" | "assistant" | "delta" | "stop" | "direct")) = marker["phase"].as_str() else {
             return;
         };
         let sample = if let Some(i) = self.samples.iter().rposition(|s| s.key == id) {
@@ -120,10 +105,7 @@ impl Observations {
                 self.truncated = true;
                 return;
             }
-            self.samples.push(Sample {
-                key: id.to_owned(),
-                ..Default::default()
-            });
+            self.samples.push(Sample { key: id.to_owned(), ..Default::default() });
             self.samples.last_mut().unwrap()
         };
         match phase {
@@ -137,9 +119,7 @@ impl Observations {
                 sample.has_content = true;
                 for (id, name) in direct_tools {
                     sample.add_call(
-                        (!id.is_empty())
-                            .then(|| blake3::hash(id.as_bytes()).to_hex().to_string())
-                            .as_deref(),
+                        (!id.is_empty()).then(|| blake3::hash(id.as_bytes()).to_hex().to_string()).as_deref(),
                         name,
                     );
                 }
@@ -207,18 +187,10 @@ mod tests {
             10,
             21,
         );
-        restored.observe(
-            &json!({"id_hash":"e".repeat(64),"phase":"start"}),
-            std::iter::empty(),
-            10,
-            30,
-        );
+        restored.observe(&json!({"id_hash":"e".repeat(64),"phase":"start"}), std::iter::empty(), 10, 30);
         assert_eq!(restored.samples.len(), 2);
         let s = &restored.samples[0];
-        assert_eq!(
-            (s.input, s.output, s.read, s.write),
-            (Some(100), Some(23), Some(0), None)
-        );
+        assert_eq!((s.input, s.output, s.read, s.write), (Some(100), Some(23), Some(0), None));
         assert_eq!(s.summary(), Some((Class::Read, 2)));
         assert_eq!((s.started_at_ms, s.observed_at_ms), (Some(12), Some(21)));
         assert!(restored.samples[1].observed_at_ms.is_none());

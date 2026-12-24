@@ -3,13 +3,7 @@
 use harness_types::{ModelEvent, NativeItem, TokenUsage};
 use serde_json::{json, Value};
 
-pub(super) fn marker(
-    backend: &str,
-    id: &str,
-    phase: &str,
-    counters: Value,
-    tools: Value,
-) -> ModelEvent {
+pub(super) fn marker(backend: &str, id: &str, phase: &str, counters: Value, tools: Value) -> ModelEvent {
     ModelEvent::NativeItemCaptured {
         item: NativeItem {
             backend: backend.into(),
@@ -92,9 +86,7 @@ mod tests {
             &json!({"output_tokens":9, "credentials":"private"}),
             &json!([{"type":"tool_use","name":"bash","id":"private-id","input":"private-content"}]),
         );
-        let ModelEvent::NativeItemCaptured { item } = event else {
-            panic!()
-        };
+        let ModelEvent::NativeItemCaptured { item } = event else { panic!() };
         assert!(!item.payload.to_string().contains("private"));
         assert_eq!(item.payload["counters"]["output"], 9);
         assert!(item.payload["counters"]["read"].is_null());

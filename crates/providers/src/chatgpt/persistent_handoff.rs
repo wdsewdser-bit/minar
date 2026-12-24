@@ -27,55 +27,56 @@ impl PersistentHandoff {
 }
 
 fn below_threshold(account: &Account, now: i64, threshold: u8) -> bool {
-    account.eligible(now)
-        && account
-            .usage_pressure(now)
-            .is_some_and(|used| used < f64::from(threshold))
+    account.eligible(now) && account.usage_pressure(now).is_some_and(|used| used < f64::from(threshold))
 }
 
 impl ChatGptSession {
     pub fn export_hot_persistent(&self, run: &str) -> Option<HotPersistentState> {
         let (account, started_at) = self.persistent_runs.lock().unwrap().get(run)?.clone();
-        if self.current_account_key().as_deref() != Some(account.as_str()) { return None; }
-        let policy = self.persistent_policy.lock().unwrap().as_ref()
-            .filter(|(key, _)| key == &account).map(|(_, p)| p.clone());
+        if self.current_account_key().as_deref() != Some(account.as_str()) {
+            return None;
+        }
+        let policy =
+            self.persistent_policy.lock().unwrap().as_ref().filter(|(key, _)| key == &account).map(|(_, p)| p.clone());
         #[cfg(feature = "test-support")]
-        let policy = policy.or_else(|| self.test_account.lock().unwrap().as_ref().map(|_| persistent::Policy {
-            budget_seconds: 86_400, refresh_seconds: None,
-        }));
+        let policy = policy.or_else(|| {
+            self.test_account
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|_| persistent::Policy { budget_seconds: 86_400, refresh_seconds: None })
+        });
         Some(HotPersistentState { account, started_at_ms: started_at.timestamp_millis(), policy: policy? })
     }
 
     pub async fn restore_hot_persistent(&self, run: &str, state: HotPersistentState) -> bool {
         let _op = self.operation.lock().await;
-        if self.current_account_key().is_none() && self.load().await.is_err() { return false; }
+        if self.current_account_key().is_none() && self.load().await.is_err() {
+            return false;
+        }
         if self.current_account_key().as_deref() != Some(state.account.as_str())
             || self.active().is_ok_and(|a| a.unreadable)
             || !(1..=86_400).contains(&state.policy.budget_seconds)
-            || state.policy.refresh_seconds.is_some_and(|v| !(1..state.policy.budget_seconds).contains(&v)) {
+            || state.policy.refresh_seconds.is_some_and(|v| !(1..state.policy.budget_seconds).contains(&v))
+        {
             return false;
         }
-        let Some(started_at) = chrono::DateTime::from_timestamp_millis(state.started_at_ms) else { return false; };
+        let Some(started_at) = chrono::DateTime::from_timestamp_millis(state.started_at_ms) else {
+            return false;
+        };
         *self.persistent_policy.lock().unwrap() = Some((state.account.clone(), state.policy));
         self.persistent_runs.lock().unwrap().insert(run.to_owned(), (state.account, started_at));
         true
     }
 
     pub fn persistent_account_key(&self, run: &str) -> Option<String> {
-        self.persistent_runs
-            .lock()
-            .unwrap()
-            .get(run)
-            .map(|(key, _)| key.clone())
+        self.persistent_runs.lock().unwrap().get(run).map(|(key, _)| key.clone())
     }
 
     #[cfg(feature = "test-support")]
     pub fn pin_test_persistent_run(&self, run: &str) {
         let key = self.current_account_key().expect("set test account first");
-        self.persistent_runs
-            .lock()
-            .unwrap()
-            .insert(run.to_owned(), (key, chrono::Utc::now()));
+        self.persistent_runs.lock().unwrap().insert(run.to_owned(), (key, chrono::Utc::now()));
     }
 
     pub fn persistent_target_ready(&self, key: &str) -> bool {
@@ -109,19 +110,26 @@ impl ChatGptSession {
                 return None;
             }
             let now = quota_now_ms();
-            accounts.entries.iter().filter(|a| {
-                a.record.key != source && !blocked.contains(&a.record.key)
-                    && a.eligible(now) && a.usage_pressure(now).is_none()
-            }).cloned().collect()
+            accounts
+                .entries
+                .iter()
+                .filter(|a| {
+                    a.record.key != source
+                        && !blocked.contains(&a.record.key)
+                        && a.eligible(now)
+                        && a.usage_pressure(now).is_none()
+                })
+                .cloned()
+                .collect()
         };
         let mut refresh = tokio::task::JoinSet::new();
         for account in unknown {
             refresh.spawn(async move {
                 let now = auth::unix_now();
                 let last = account.usage_attempt.load(Ordering::Acquire);
-                if now.saturating_sub(last) >= 60 && account.usage_attempt.compare_exchange(
-                    last, now, Ordering::AcqRel, Ordering::Acquire,
-                ).is_ok() {
+                if now.saturating_sub(last) >= 60
+                    && account.usage_attempt.compare_exchange(last, now, Ordering::AcqRel, Ordering::Acquire).is_ok()
+                {
                     let _ = Self::refresh_usage(&account).await;
                 } else if now.saturating_sub(account.usage_attempt.load(Ordering::Acquire)) <= 3 {
                     // A regular pool refresh may already hold this slot.
@@ -129,17 +137,15 @@ impl ChatGptSession {
                         while account.usage_pressure(quota_now_ms()).is_none() {
                             tokio::time::sleep(Duration::from_millis(100)).await;
                         }
-                    }).await;
+                    })
+                    .await;
                 }
             });
         }
-        let _ = timeout(Duration::from_secs(3), async {
-            while refresh.join_next().await.is_some() {}
-        }).await;
+        let _ = timeout(Duration::from_secs(3), async { while refresh.join_next().await.is_some() {} }).await;
         // Do not cancel a real sample just because this notice could not wait.
         refresh.detach_all();
-        self.reserve_with(source, threshold, blocked, Self::fetch_models)
-            .await
+        self.reserve_with(source, threshold, blocked, Self::fetch_models).await
     }
 
     pub(super) async fn reserve_with<F, Fut>(
@@ -163,20 +169,22 @@ impl ChatGptSession {
                 .entries
                 .iter()
                 .filter(|a| {
-                    a.record.key != source
-                        && !blocked.contains(&a.record.key)
-                        && below_threshold(a, now, threshold)
+                    a.record.key != source && !blocked.contains(&a.record.key) && below_threshold(a, now, threshold)
                 })
                 .map(|a| (a.usage_pressure(now).unwrap_or(100.0), a.clone()))
                 .collect::<Vec<_>>();
             // Credits only when the source itself cannot continue and no subscription account can take over.
             let mut credits = false;
-            if candidates.is_empty() && accounts.credits_fallback
+            if candidates.is_empty()
+                && accounts.credits_fallback
                 && accounts.entries.iter().find(|a| a.record.key == source).is_some_and(|s| !accounts.usable(s, now))
             {
-                candidates = accounts.entries.iter()
+                candidates = accounts
+                    .entries
+                    .iter()
                     .filter(|a| a.record.key != source && !blocked.contains(&a.record.key) && a.credits_ok(now))
-                    .map(|a| (100.0, a.clone())).collect();
+                    .map(|a| (100.0, a.clone()))
+                    .collect();
                 credits = !candidates.is_empty();
             }
             (candidates, self.discovery_epoch.load(Ordering::Acquire), credits)
@@ -189,17 +197,13 @@ impl ChatGptSession {
             if tokio::time::Instant::now() >= end {
                 break;
             }
-            let Ok(Ok(result)) = tokio::time::timeout_at(deadline, fetch(account.clone())).await
-            else {
+            let Ok(Ok(result)) = tokio::time::timeout_at(deadline, fetch(account.clone())).await else {
                 continue;
             };
             let Some(catalog) = result["models"].as_array() else {
                 continue;
             };
-            if catalog
-                .iter()
-                .any(|m| persistent::Policy::from_model(m).is_some())
-            {
+            if catalog.iter().any(|m| persistent::Policy::from_model(m).is_some()) {
                 return Some(PersistentHandoff {
                     source: source.into(),
                     target: account,
@@ -215,10 +219,7 @@ impl ChatGptSession {
 
     /// Called at an idle boundary, after rechecking the durable wait and session.
     /// No await or network here. Reject even a switch away and back during discovery.
-    pub fn activate_persistent_handoff(
-        &self,
-        reservation: PersistentHandoff,
-    ) -> Result<bool, AuthError> {
+    pub fn activate_persistent_handoff(&self, reservation: PersistentHandoff) -> Result<bool, AuthError> {
         let Ok(_op) = self.operation.try_lock() else {
             return Ok(false);
         };
@@ -229,12 +230,11 @@ impl ChatGptSession {
         {
             return Ok(false);
         }
-        let Some(target) = accounts
-            .entries
-            .iter()
-            .find(|a| Arc::ptr_eq(&a.auth, &reservation.target.auth))
-            .filter(|t| below_threshold(t, quota_now_ms(), reservation.threshold)
-                || (reservation.credits && accounts.credits_fallback && t.credits_ok(quota_now_ms())))
+        let Some(target) =
+            accounts.entries.iter().find(|a| Arc::ptr_eq(&a.auth, &reservation.target.auth)).filter(|t| {
+                below_threshold(t, quota_now_ms(), reservation.threshold)
+                    || (reservation.credits && accounts.credits_fallback && t.credits_ok(quota_now_ms()))
+            })
         else {
             return Ok(false);
         };

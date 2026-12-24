@@ -190,56 +190,22 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
     }
 
     fn read(f: &Fixture, tag: &str) -> Value {
-        serde_json::from_slice(
-            &std::fs::read(f._dir.path().join(format!("catalog-{tag}.json"))).unwrap(),
-        )
-        .unwrap()
+        serde_json::from_slice(&std::fs::read(f._dir.path().join(format!("catalog-{tag}.json"))).unwrap()).unwrap()
     }
-    let named = |snapshot: &Value, tool: &str| {
-        snapshot["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t["name"] == tool)
-    };
-    let child_id = |n: usize| {
-        f.events(&sid, "subagent.started")[n]["child_id"]
-            .as_str()
-            .unwrap()
-            .to_owned()
-    };
+    let named = |snapshot: &Value, tool: &str| snapshot["tools"].as_array().unwrap().iter().any(|t| t["name"] == tool);
+    let child_id = |n: usize| f.events(&sid, "subagent.started")[n]["child_id"].as_str().unwrap().to_owned();
 
     let fork = dispatch(&f, &sid, 1, "NEW_FORK".into(), "FORK_INITIAL").await;
     let parent = read(&f, "PARENT");
     let fork_id = child_id(0);
     assert_eq!(fork["restored"], Value::Null);
     assert_eq!(fork["catalog"], parent["catalog"]);
-    assert_eq!(
-        fork["tools"], parent["tools"],
-        "explicit fork keeps parent bytes"
-    );
+    assert_eq!(fork["tools"], parent["tools"], "explicit fork keeps parent bytes");
     assert!(named(&fork, "subagent"));
-    assert_eq!(
-        fork["nesting"], 400,
-        "advertisement does not permit nesting"
-    );
+    assert_eq!(fork["nesting"], 400, "advertisement does not permit nesting");
 
-    let first = dispatch(
-        &f,
-        &sid,
-        2,
-        format!("RESUME:{fork_id}:FORK_FIRST"),
-        "FORK_FIRST",
-    )
-    .await;
-    let second = dispatch(
-        &f,
-        &sid,
-        3,
-        format!("RESUME:{fork_id}:FORK_SECOND"),
-        "FORK_SECOND",
-    )
-    .await;
+    let first = dispatch(&f, &sid, 2, format!("RESUME:{fork_id}:FORK_FIRST"), "FORK_FIRST").await;
+    let second = dispatch(&f, &sid, 3, format!("RESUME:{fork_id}:FORK_SECOND"), "FORK_SECOND").await;
     for snapshot in [&first, &second] {
         assert_eq!(snapshot["restored"], fork["native"]);
         assert!(!named(snapshot, "subagent"));
@@ -247,48 +213,22 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
         assert_eq!(snapshot["nesting"], 400);
     }
     assert_ne!(first["catalog"], fork["catalog"]);
-    assert_ne!(
-        first["tools"], fork["tools"],
-        "fork adoption and child-local pinning are different surfaces"
-    );
+    assert_ne!(first["tools"], fork["tools"], "fork adoption and child-local pinning are different surfaces");
     assert_eq!(first["catalog"], second["catalog"]);
-    assert_eq!(
-        first["tools"], second["tools"],
-        "equal child policy yields byte-stable definitions and order"
-    );
+    assert_eq!(first["tools"], second["tools"], "equal child policy yields byte-stable definitions and order");
     assert!(f.events(&fork_id, "context.bridge_handoff").is_empty());
 
     let fresh = dispatch(&f, &sid, 4, "NEW_FRESH".into(), "FRESH_INITIAL").await;
     let fresh_id = child_id(3);
-    let fresh_resume = dispatch(
-        &f,
-        &sid,
-        5,
-        format!("RESUME:{fresh_id}:FRESH_FIRST"),
-        "FRESH_FIRST",
-    )
-    .await;
+    let fresh_resume = dispatch(&f, &sid, 5, format!("RESUME:{fresh_id}:FRESH_FIRST"), "FRESH_FIRST").await;
     assert_eq!(fresh_resume["restored"], fresh["native"]);
     assert_eq!(fresh_resume["catalog"], fresh["catalog"]);
-    assert_eq!(
-        fresh_resume["tools"], fresh["tools"],
-        "no drift at unchanged child policy"
-    );
+    assert_eq!(fresh_resume["tools"], fresh["tools"], "no drift at unchanged child policy");
     assert_eq!(first["tools"], fresh["tools"]);
 
-    let readonly = dispatch(
-        &f,
-        &sid,
-        6,
-        format!("RESUME:{fresh_id}:FORCE_READONLY"),
-        "FORCE_READONLY",
-    )
-    .await;
+    let readonly = dispatch(&f, &sid, 6, format!("RESUME:{fresh_id}:FORCE_READONLY"), "FORCE_READONLY").await;
     assert_eq!(readonly["restored"], fresh["native"]);
-    assert_ne!(
-        readonly["catalog"], fresh["catalog"],
-        "a new policy must be reflected"
-    );
+    assert_ne!(readonly["catalog"], fresh["catalog"], "a new policy must be reflected");
     assert!(!named(&readonly, "write") && !named(&readonly, "bash"));
     assert_eq!(readonly["blockedWrite"], 400);
     assert!(!workspace.join("must-not-exist.txt").exists());

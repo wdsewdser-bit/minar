@@ -45,25 +45,17 @@ mod tests {
             INSERT INTO event VALUES ('legacy','message.part',1,'null');",
         )
         .unwrap();
-        let schema = || {
-            db.query_row("PRAGMA main.schema_version", [], |r| r.get::<_, i64>(0))
-                .unwrap()
-        };
+        let schema = || db.query_row("PRAGMA main.schema_version", [], |r| r.get::<_, i64>(0)).unwrap();
         let before = schema();
         install(&db).unwrap();
         assert_eq!(schema(), before);
         assert_eq!(
-            db.query_row(
-                "SELECT payload_json FROM event WHERE event_id='legacy'",
-                [],
-                |r| r.get::<_, String>(0)
-            )
-            .unwrap(),
+            db.query_row("SELECT payload_json FROM event WHERE event_id='legacy'", [], |r| r.get::<_, String>(0))
+                .unwrap(),
             "null"
         );
         for kind in PERSISTENT_EVENT_TYPES.iter().chain(EXTRA_OBJECTS) {
-            let append =
-                |body: &str| db.execute("INSERT INTO event VALUES ('id',?1,1,?2)", (kind, body));
+            let append = |body: &str| db.execute("INSERT INTO event VALUES ('id',?1,1,?2)", (kind, body));
             assert_eq!(append(" \n{}").unwrap(), 1);
             assert!(append("[]").is_err(), "{kind}");
         }

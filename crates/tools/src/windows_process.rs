@@ -3,6 +3,7 @@
 //! Windows process-tree isolation (Job Object + ToolHelp fallback), cancellable pipe I/O,
 //! bounded cleanup with background reaper, lossy raw-byte decoding, and timeout/cancel wait (W10).
 
+use harness_types::{Clock, SystemClock};
 #[cfg(windows)]
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
@@ -12,7 +13,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use harness_types::{Clock, SystemClock};
 use std::time::{Duration, Instant};
 
 use crate::jobs::CancelToken;
@@ -52,7 +52,9 @@ pub fn decode_raw_output(raw: &[u8]) -> DecodedOutput {
             if line.utf8_chunks().all(|chunk| chunk.valid().is_ascii()) {
                 if let Ok(len) = i32::try_from(line.len()) {
                     let mut wide = vec![0; line.len()];
-                    let n = unsafe { MultiByteToWideChar(CP_OEMCP, MB_ERR_INVALID_CHARS, line.as_ptr(), len, wide.as_mut_ptr(), len) };
+                    let n = unsafe {
+                        MultiByteToWideChar(CP_OEMCP, MB_ERR_INVALID_CHARS, line.as_ptr(), len, wide.as_mut_ptr(), len)
+                    };
                     if n > 0 {
                         if let Ok(valid) = String::from_utf16(&wide[..n as usize]) {
                             text.push_str(&valid);
@@ -67,16 +69,8 @@ pub fn decode_raw_output(raw: &[u8]) -> DecodedOutput {
         return DecodedOutput { text, lossy, raw: raw.to_vec() };
     }
     match std::str::from_utf8(raw) {
-        Ok(valid) => DecodedOutput {
-            text: valid.to_owned(),
-            lossy: false,
-            raw: raw.to_vec(),
-        },
-        Err(_) => DecodedOutput {
-            text: String::from_utf8_lossy(raw).into_owned(),
-            lossy: true,
-            raw: raw.to_vec(),
-        },
+        Ok(valid) => DecodedOutput { text: valid.to_owned(), lossy: false, raw: raw.to_vec() },
+        Err(_) => DecodedOutput { text: String::from_utf8_lossy(raw).into_owned(), lossy: true, raw: raw.to_vec() },
     }
 }
 
@@ -135,14 +129,8 @@ impl std::fmt::Debug for ProcessControlHooks {
 /// 进程树启动结果：正常绑入 Job Object，或降级为 ToolHelp 按父 PID 递归管理并附带告警。
 /// Result of spawning a child into a process-tree supervisor (Job Object or ToolHelp fallback).
 pub enum SpawnTreeOutcome {
-    InJob {
-        child: Child,
-        job: Arc<JobObject>,
-    },
-    DegradedToolHelp {
-        child: Child,
-        warning: String,
-    },
+    InJob { child: Child, job: Arc<JobObject> },
+    DegradedToolHelp { child: Child, warning: String },
 }
 
 /// 进程树执行结束状态 / Terminal execution status of a managed process tree.
@@ -214,7 +202,9 @@ pub(crate) fn read_pipe_bounded_with_cancel<R: Read>(
         match pipe.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if let Some(tail) = &progress { tail.push(&buf[..n]); }
+                if let Some(tail) = &progress {
+                    tail.push(&buf[..n]);
+                }
                 capture.lock().unwrap().push(&buf[..n], max_bytes);
             }
             Err(_) => break,
@@ -236,26 +226,24 @@ mod win_impl {
     use std::ptr;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_MORE_DATA, FALSE, HANDLE, INVALID_HANDLE_VALUE,
-        STILL_ACTIVE, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        CloseHandle, GetLastError, ERROR_MORE_DATA, FALSE, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE, TRUE,
+        WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, Thread32First, Thread32Next,
-        PROCESSENTRY32W, TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32,
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, Thread32First, Thread32Next, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32,
     };
-    use windows_sys::Win32::System::IO::CancelIoEx;
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicProcessIdList,
-        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
-        TerminateJobObject, JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
+        QueryInformationJobObject, SetInformationJobObject, TerminateJobObject, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateEventW, GetExitCodeProcess, OpenProcess, OpenThread, ResumeThread, SetEvent,
-        TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
-        CREATE_SUSPENDED, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-        PROCESS_TERMINATE, THREAD_SUSPEND_RESUME,
+        CreateEventW, GetExitCodeProcess, OpenProcess, OpenThread, ResumeThread, SetEvent, TerminateProcess,
+        WaitForMultipleObjects, WaitForSingleObject, CREATE_SUSPENDED, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, THREAD_SUSPEND_RESUME,
     };
+    use windows_sys::Win32::System::IO::CancelIoEx;
 
     /// Windows Job Object RAII 封装：开启 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE，
     /// 保证超时、取消或宿主退出时整棵父/子/孙进程树全部终止。
@@ -296,7 +284,10 @@ mod win_impl {
         pub fn retention_candidate() -> io::Result<Self> {
             let mut bytes = [0u8; 20];
             getrandom::getrandom(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
-            Self::create(Some(format!("Local\\Minar.Background.{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())))
+            Self::create(Some(format!(
+                "Local\\Minar.Background.{}",
+                bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            )))
         }
 
         fn create(retention_name: Option<String>) -> io::Result<Self> {
@@ -307,7 +298,9 @@ mod win_impl {
                 return Err(io::Error::last_os_error());
             }
             if retention_name.is_some() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-                unsafe { CloseHandle(handle); }
+                unsafe {
+                    CloseHandle(handle);
+                }
                 return Err(io::Error::from(io::ErrorKind::AlreadyExists));
             }
             let job = Self { handle, retention_name };
@@ -329,7 +322,9 @@ mod win_impl {
             // Access masks in winnt.h; windows-sys does not expose these two constants.
             const JOB_OBJECT_QUERY: u32 = 0x0004;
             const JOB_OBJECT_TERMINATE: u32 = 0x0008;
-            let handle = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE, FALSE, Self::wide_name(name).as_ptr()) };
+            let handle = unsafe {
+                OpenJobObjectW(JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE, FALSE, Self::wide_name(name).as_ptr())
+            };
             if handle.is_null() {
                 let error = io::Error::last_os_error();
                 return if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) { Ok(None) } else { Err(error) };
@@ -339,12 +334,18 @@ mod win_impl {
 
         pub(crate) fn matches_member_start(&self, pid: u32, created: u64) -> io::Result<Option<bool>> {
             use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
-            use windows_sys::Win32::System::{JobObjects::IsProcessInJob, Threading::PROCESS_QUERY_LIMITED_INFORMATION};
+            use windows_sys::Win32::System::{
+                JobObjects::IsProcessInJob, Threading::PROCESS_QUERY_LIMITED_INFORMATION,
+            };
             let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) };
             if handle.is_null() {
                 let error = io::Error::last_os_error();
                 // The root shell may already be gone. Check the recorded descendants too.
-                return if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) { Ok(None) } else { Err(error) };
+                return if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                    Ok(None)
+                } else {
+                    Err(error)
+                };
             }
             let mut member = FALSE;
             let result = if unsafe { IsProcessInJob(handle, self.handle, &mut member) } == 0 {
@@ -354,34 +355,47 @@ mod win_impl {
             } else {
                 process_creation_time(handle as usize).map(|actual| Some(actual == created))
             };
-            unsafe { CloseHandle(handle); }
+            unsafe {
+                CloseHandle(handle);
+            }
             result
         }
 
         /// A temporary Windows object loses its name when the last handle closes.
         /// Give only verified members query-only handles so a later serve can reopen it.
         /// Those in `pinned_before` already hold one.
-        pub(crate) fn pin_to_members(
-            &self,
-            pinned_before: &[(u32, u64)],
-        ) -> io::Result<Vec<(u32, u64)>> {
+        pub(crate) fn pin_to_members(&self, pinned_before: &[(u32, u64)]) -> io::Result<Vec<(u32, u64)>> {
             use windows_sys::Win32::Foundation::DuplicateHandle;
-            use windows_sys::Win32::System::{JobObjects::IsProcessInJob, Threading::{GetCurrentProcess, PROCESS_DUP_HANDLE}};
+            use windows_sys::Win32::System::{
+                JobObjects::IsProcessInJob,
+                Threading::{GetCurrentProcess, PROCESS_DUP_HANDLE},
+            };
             let mut buf = [0usize; 128];
             let ok = unsafe {
-                QueryInformationJobObject(self.handle, JobObjectBasicProcessIdList, buf.as_mut_ptr().cast(),
-                    size_of::<[usize; 128]>() as u32, ptr::null_mut())
+                QueryInformationJobObject(
+                    self.handle,
+                    JobObjectBasicProcessIdList,
+                    buf.as_mut_ptr().cast(),
+                    size_of::<[usize; 128]>() as u32,
+                    ptr::null_mut(),
+                )
             };
-            if ok == 0 && unsafe { GetLastError() } != ERROR_MORE_DATA { return Err(io::Error::last_os_error()); }
+            if ok == 0 && unsafe { GetLastError() } != ERROR_MORE_DATA {
+                return Err(io::Error::last_os_error());
+            }
             let list = unsafe { &*buf.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() };
             let offset = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList) / size_of::<usize>();
             let count = (list.NumberOfProcessIdsInList as usize).min(buf.len() - offset);
             let mut pinned = Vec::new();
             for &pid in &buf[offset..offset + count] {
                 let Ok(pid) = u32::try_from(pid) else { continue };
-                if pid == 0 { continue; }
+                if pid == 0 {
+                    continue;
+                }
                 let member = unsafe { OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) };
-                if member.is_null() { continue; }
+                if member.is_null() {
+                    continue;
+                }
                 let mut belongs = FALSE;
                 if unsafe { IsProcessInJob(member, self.handle, &mut belongs) } != 0 && belongs != FALSE {
                     if let Ok(created) = process_creation_time(member as usize) {
@@ -389,22 +403,16 @@ mod win_impl {
                         // The Job does not permit breakaway: ordinary inheritance stays in this Job.
                         if pinned_before.contains(&(pid, created))
                             || unsafe {
-                                DuplicateHandle(
-                                    GetCurrentProcess(),
-                                    self.handle,
-                                    member,
-                                    &mut remote,
-                                    0x0004,
-                                    TRUE,
-                                    0,
-                                )
+                                DuplicateHandle(GetCurrentProcess(), self.handle, member, &mut remote, 0x0004, TRUE, 0)
                             } != 0
                         {
                             pinned.push((pid, created));
                         }
                     }
                 }
-                unsafe { CloseHandle(member); }
+                unsafe {
+                    CloseHandle(member);
+                }
             }
             Ok(pinned)
         }
@@ -413,11 +421,17 @@ mod win_impl {
         pub(crate) fn kill_on_close(&self) -> io::Result<bool> {
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
             let ok = unsafe {
-                QueryInformationJobObject(self.handle, JobObjectExtendedLimitInformation,
+                QueryInformationJobObject(
+                    self.handle,
+                    JobObjectExtendedLimitInformation,
                     (&mut info as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32, ptr::null_mut())
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    ptr::null_mut(),
+                )
             };
-            if ok == 0 { return Err(io::Error::last_os_error()); }
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
             Ok(info.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE != 0)
         }
 
@@ -437,7 +451,11 @@ mod win_impl {
                     size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
                 )
             };
-            if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+            if ok == 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
         }
 
         /// Assign a process handle into this Job Object (all descendants inherit membership).
@@ -600,11 +618,7 @@ mod win_impl {
                         }
                     } else {
                         let prev_count = unsafe { ResumeThread(th) };
-                        let resume_err = if prev_count == u32::MAX {
-                            Some(io::Error::last_os_error())
-                        } else {
-                            None
-                        };
+                        let resume_err = if prev_count == u32::MAX { Some(io::Error::last_os_error()) } else { None };
                         unsafe {
                             CloseHandle(th);
                         }
@@ -629,11 +643,9 @@ mod win_impl {
         }
 
         if resumed == 0 {
-            return Err(first_err.unwrap_or_else(|| {
-                io::Error::other(
-                    format!("no threads found for suspended process {pid}"),
-                )
-            }));
+            return Err(
+                first_err.unwrap_or_else(|| io::Error::other(format!("no threads found for suspended process {pid}")))
+            );
         }
         Ok(())
     }
@@ -660,10 +672,7 @@ mod win_impl {
             if unsafe { Process32FirstW(snap, &mut pe) } != 0 {
                 loop {
                     alive_set.insert(pe.th32ProcessID);
-                    children_map
-                        .entry(pe.th32ParentProcessID)
-                        .or_default()
-                        .push(pe.th32ProcessID);
+                    children_map.entry(pe.th32ParentProcessID).or_default().push(pe.th32ProcessID);
                     pe.dwSize = size_of::<PROCESSENTRY32W>() as u32;
                     if unsafe { Process32NextW(snap, &mut pe) } == 0 {
                         break;
@@ -700,11 +709,7 @@ mod win_impl {
                 }
                 newly_targeted += 1;
                 let h = unsafe {
-                    OpenProcess(
-                        PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
-                        FALSE,
-                        pid,
-                    )
+                    OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)
                 };
                 if !h.is_null() {
                     unsafe {
@@ -720,10 +725,7 @@ mod win_impl {
 
         let mut all_gone = true;
         for h in waited_handles {
-            let rem_ms = deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis()
-                .min(u32::MAX as u128) as u32;
+            let rem_ms = deadline.saturating_duration_since(Instant::now()).as_millis().min(u32::MAX as u128) as u32;
             let res = unsafe { WaitForSingleObject(h, rem_ms) };
             if res != WAIT_OBJECT_0 {
                 all_gone = false;
@@ -738,10 +740,7 @@ mod win_impl {
     /// 有限等待 Child 进程退出（绝不无期限阻塞 child.wait()）/ Bounded wait for Child exit.
     pub(crate) fn bounded_wait_child(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
         let h = child.as_raw_handle() as HANDLE;
-        let rem_ms = deadline
-            .saturating_duration_since(Instant::now())
-            .as_millis()
-            .min(u32::MAX as u128) as u32;
+        let rem_ms = deadline.saturating_duration_since(Instant::now()).as_millis().min(u32::MAX as u128) as u32;
         let wait_res = unsafe { WaitForSingleObject(h, rem_ms) };
         if wait_res == WAIT_OBJECT_0 {
             child.wait().ok()
@@ -779,19 +778,21 @@ mod win_impl {
             let slot = Arc::clone(&handle_slot);
             let join = std::thread::spawn(move || {
                 if poll {
-                    read_pipe_bounded_with_cancel(PollPipe(pipe, c_flag.clone()), max_bytes, &c_flag, &slot, progress, &sink)
+                    read_pipe_bounded_with_cancel(
+                        PollPipe(pipe, c_flag.clone()),
+                        max_bytes,
+                        &c_flag,
+                        &slot,
+                        progress,
+                        &sink,
+                    )
                 } else {
                     read_pipe_bounded_with_cancel(pipe, max_bytes, &c_flag, &slot, progress, &sink)
                 };
                 let _ = tx.send(());
             });
 
-            Self {
-                rx, capture, cap: max_bytes,
-                join: Some(join),
-                cancelled,
-                handle_slot,
-            }
+            Self { rx, capture, cap: max_bytes, join: Some(join), cancelled, handle_slot }
         }
 
         pub(crate) fn cancel_io(&self) {
@@ -809,10 +810,7 @@ mod win_impl {
             std::mem::take(&mut *self.capture.lock().unwrap()).finish(self.cap)
         }
 
-        pub(crate) fn collect_until(
-            mut self,
-            deadline: Instant,
-        ) -> Result<(Vec<u8>, bool), Self> {
+        pub(crate) fn collect_until(mut self, deadline: Instant) -> Result<(Vec<u8>, bool), Self> {
             let rem = deadline.saturating_duration_since(Instant::now());
             if let Ok(()) = self.rx.recv_timeout(rem) {
                 if let Some(j) = self.join.take() {
@@ -847,19 +845,37 @@ mod win_impl {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn PeekNamedPipe(pipe: HANDLE, buffer: *mut std::ffi::c_void, size: u32,
-            read: *mut u32, available: *mut u32, left: *mut u32) -> i32;
+        fn PeekNamedPipe(
+            pipe: HANDLE,
+            buffer: *mut std::ffi::c_void,
+            size: u32,
+            read: *mut u32,
+            available: *mut u32,
+            left: *mut u32,
+        ) -> i32;
     }
 
     /// A polled read permits initially inherited pipes to be closed without killing writers.
     pub fn read_available(pipe: &mut (impl Read + AsRawHandle), buf: &mut [u8]) -> io::Result<Option<usize>> {
         let mut available = 0;
-        if unsafe { PeekNamedPipe(pipe.as_raw_handle() as HANDLE, ptr::null_mut(), 0, ptr::null_mut(), &mut available, ptr::null_mut()) } == 0 {
+        if unsafe {
+            PeekNamedPipe(
+                pipe.as_raw_handle() as HANDLE,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                &mut available,
+                ptr::null_mut(),
+            )
+        } == 0
+        {
             let err = io::Error::last_os_error();
             return if err.kind() == io::ErrorKind::BrokenPipe { Ok(Some(0)) } else { Err(err) };
         }
         let len = buf.len().min(available as usize);
-        if len == 0 { return Ok(None); }
+        if len == 0 {
+            return Ok(None);
+        }
         pipe.read(&mut buf[..len]).map(Some)
     }
 
@@ -867,7 +883,9 @@ mod win_impl {
     impl<R: Read + AsRawHandle> Read for PollPipe<R> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             while !self.1.load(Ordering::Acquire) {
-                if let Some(n) = read_available(&mut self.0, buf)? { return Ok(n); }
+                if let Some(n) = read_available(&mut self.0, buf)? {
+                    return Ok(n);
+                }
                 std::thread::sleep(Duration::from_millis(5));
             }
             Ok(0)
@@ -877,14 +895,16 @@ mod win_impl {
     /// 带可注入钩子的安全派生：先挂起创建 -> 尝试绑入 Job（失败则降级 ToolHelp + 告警，不致命退出）
     /// -> 恢复线程（严格校验 ResumeThread != u32::MAX，失败立即终止回收并返回 Err）。
     /// Spawn suspended -> try Job assignment (degrades to ToolHelp with warning on failure) -> resume threads.
-    pub fn spawn_tree_with_hooks(
-        cmd: &mut Command,
-        hooks: &ProcessControlHooks,
-    ) -> io::Result<SpawnTreeOutcome> {
+    pub fn spawn_tree_with_hooks(cmd: &mut Command, hooks: &ProcessControlHooks) -> io::Result<SpawnTreeOutcome> {
         spawn_tree(cmd, hooks, Arc::new(JobObject::new()?), false)
     }
 
-    fn spawn_tree(cmd: &mut Command, hooks: &ProcessControlHooks, job: Arc<JobObject>, breakaway: bool) -> io::Result<SpawnTreeOutcome> {
+    fn spawn_tree(
+        cmd: &mut Command,
+        hooks: &ProcessControlHooks,
+        job: Arc<JobObject>,
+        breakaway: bool,
+    ) -> io::Result<SpawnTreeOutcome> {
         set_spawn_flags(cmd, breakaway);
         let mut child = cmd.spawn()?;
         let pid = child.id();
@@ -909,7 +929,13 @@ mod win_impl {
             }
             let _ = child.kill();
             if bounded_wait_child(&mut child, deadline).is_none() {
-                spawn_reaper_thread(Some(child), if degraded_warning.is_none() { Some(job) } else { None }, None, None, pid);
+                spawn_reaper_thread(
+                    Some(child),
+                    if degraded_warning.is_none() { Some(job) } else { None },
+                    None,
+                    None,
+                    pid,
+                );
             }
             return Err(err);
         }
@@ -930,10 +956,17 @@ mod win_impl {
 
     fn set_spawn_flags(cmd: &mut Command, breakaway: bool) {
         use windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB;
-        harness_process::set_windows_flags(cmd, CREATE_SUSPENDED | if breakaway { CREATE_BREAKAWAY_FROM_JOB } else { 0 });
+        harness_process::set_windows_flags(
+            cmd,
+            CREATE_SUSPENDED | if breakaway { CREATE_BREAKAWAY_FROM_JOB } else { 0 },
+        );
     }
 
-    pub(crate) fn spawn_in_job_with_breakaway(cmd: &mut Command, job: &JobObject, breakaway: bool) -> io::Result<Child> {
+    pub(crate) fn spawn_in_job_with_breakaway(
+        cmd: &mut Command,
+        job: &JobObject,
+        breakaway: bool,
+    ) -> io::Result<Child> {
         set_spawn_flags(cmd, breakaway);
         let mut child = cmd.spawn()?;
         let pid = child.id();
@@ -962,37 +995,31 @@ mod win_impl {
         stderr_pipe: Option<PipeReaderHandle>,
         root_pid: u32,
     ) {
-        let _ = std::thread::Builder::new()
-            .name("harness-process-reaper".to_owned())
-            .spawn(move || {
-                if let Some(j) = job.as_ref() {
-                    let _ = j.terminate(1);
-                    let _ = j.wait_until_empty(Duration::from_secs(5));
-                } else if root_pid != 0 {
-                    let _ = terminate_process_tree_toolhelp(
-                        root_pid,
-                        1,
-                        Instant::now() + Duration::from_secs(5),
-                    );
+        let _ = std::thread::Builder::new().name("harness-process-reaper".to_owned()).spawn(move || {
+            if let Some(j) = job.as_ref() {
+                let _ = j.terminate(1);
+                let _ = j.wait_until_empty(Duration::from_secs(5));
+            } else if root_pid != 0 {
+                let _ = terminate_process_tree_toolhelp(root_pid, 1, Instant::now() + Duration::from_secs(5));
+            }
+            if let Some(mut c) = child.take() {
+                let _ = c.kill();
+                let _ = bounded_wait_child(&mut c, Instant::now() + Duration::from_secs(5));
+            }
+            drop(job);
+            if let Some(p) = stdout_pipe {
+                p.cancel_io();
+                if let Some(j) = p.join {
+                    let _ = j.join();
                 }
-                if let Some(mut c) = child.take() {
-                    let _ = c.kill();
-                    let _ = bounded_wait_child(&mut c, Instant::now() + Duration::from_secs(5));
+            }
+            if let Some(p) = stderr_pipe {
+                p.cancel_io();
+                if let Some(j) = p.join {
+                    let _ = j.join();
                 }
-                drop(job);
-                if let Some(p) = stdout_pipe {
-                    p.cancel_io();
-                    if let Some(j) = p.join {
-                        let _ = j.join();
-                    }
-                }
-                if let Some(p) = stderr_pipe {
-                    p.cancel_io();
-                    if let Some(j) = p.join {
-                        let _ = j.join();
-                    }
-                }
-            });
+            }
+        });
     }
 
     /// 打开一个独立等待句柄供守护进程退出监视线程使用（WaitForMultipleObjects）。
@@ -1000,13 +1027,7 @@ mod win_impl {
         if pid == 0 {
             return None;
         }
-        let h = unsafe {
-            OpenProcess(
-                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
-                FALSE,
-                pid,
-            )
-        };
+        let h = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) };
         if h.is_null() {
             None
         } else {
@@ -1063,17 +1084,13 @@ mod win_impl {
         let manual_clock = clock.is_manual();
         let started = Instant::now();
         let started_mono_ms = clock.monotonic_ms();
-        let deadline = config
-            .deadline
-            .unwrap_or_else(|| started + config.timeout);
+        let deadline = config.deadline.unwrap_or_else(|| started + config.timeout);
         let _job_execution = cancel.start_job_execution(deadline);
-        let deadline_mono_ms = started_mono_ms.saturating_add(
-            if config.deadline.is_some() {
-                deadline.saturating_duration_since(started).as_millis() as u64
-            } else {
-                config.timeout.as_millis() as u64
-            },
-        );
+        let deadline_mono_ms = started_mono_ms.saturating_add(if config.deadline.is_some() {
+            deadline.saturating_duration_since(started).as_millis() as u64
+        } else {
+            config.timeout.as_millis() as u64
+        });
 
         if cancel.is_cancelled() {
             return Ok(ProcessTreeOutcome {
@@ -1090,11 +1107,8 @@ mod win_impl {
                 root_pid: 0,
             });
         }
-        let initial_expired = if manual_clock {
-            clock.monotonic_ms() >= deadline_mono_ms
-        } else {
-            Instant::now() >= deadline
-        };
+        let initial_expired =
+            if manual_clock { clock.monotonic_ms() >= deadline_mono_ms } else { Instant::now() >= deadline };
         if initial_expired {
             return Ok(ProcessTreeOutcome {
                 status: ProcessTreeStatus::TimedOut,
@@ -1111,11 +1125,7 @@ mod win_impl {
             });
         }
 
-        let clock_ev = if manual_clock {
-            Some(Arc::new(WinEvent::new_auto_reset()?))
-        } else {
-            None
-        };
+        let clock_ev = if manual_clock { Some(Arc::new(WinEvent::new_auto_reset()?)) } else { None };
         if config.stdin_bytes.is_some() {
             cmd.stdin(Stdio::piped());
         } else {
@@ -1131,9 +1141,7 @@ mod win_impl {
         };
         let (mut child, mut job, mut warnings) = match tree {
             SpawnTreeOutcome::InJob { child, job } => (child, Some(job), Vec::new()),
-            SpawnTreeOutcome::DegradedToolHelp { child, warning } => {
-                (child, None, vec![warning])
-            }
+            SpawnTreeOutcome::DegradedToolHelp { child, warning } => (child, None, vec![warning]),
         };
 
         let root_pid = child.id();
@@ -1169,11 +1177,7 @@ mod win_impl {
                 if let Some(j) = job_hook {
                     let _ = j.terminate(1);
                 } else {
-                    let _ = terminate_process_tree_toolhelp(
-                        root_pid,
-                        1,
-                        Instant::now() + Duration::from_millis(500),
-                    );
+                    let _ = terminate_process_tree_toolhelp(root_pid, 1, Instant::now() + Duration::from_millis(500));
                 }
                 ev_hook.signal();
             })
@@ -1238,9 +1242,12 @@ mod win_impl {
 
         // 统一有界清理阶段：绝不无限 wait/join。
         let degraded_toolhelp = job.is_none();
-        let cleanup_deadline = Instant::now() + if config.background.is_some() && outcome_status == ProcessTreeStatus::Completed {
-            config.cleanup_timeout.min(Duration::from_millis(150))
-        } else { config.cleanup_timeout };
+        let cleanup_deadline = Instant::now()
+            + if config.background.is_some() && outcome_status == ProcessTreeStatus::Completed {
+                config.cleanup_timeout.min(Duration::from_millis(150))
+            } else {
+                config.cleanup_timeout
+            };
         let mut cleanup_incomplete = false;
         let mut reaper_needed = false;
         let exit_status;
@@ -1321,23 +1328,27 @@ mod win_impl {
         if outcome_status == ProcessTreeStatus::Completed {
             if let (Some(owner), Some(group), Some(created)) = (config.background.as_ref(), job.as_ref(), created) {
                 match created.and_then(|created| owner.retain(group, root_pid, created)) {
-                    Ok(()) => { job.take(); }
+                    Ok(()) => {
+                        job.take();
+                    }
                     Err(error) => warnings.push(format!("background group could not be retained: {error}")),
                 }
             }
         }
 
         if reaper_needed {
-            warnings.push(
-                "process-tree cleanup incomplete before deadline; handed off to background reaper"
-                    .to_owned(),
-            );
+            warnings
+                .push("process-tree cleanup incomplete before deadline; handed off to background reaper".to_owned());
             spawn_reaper_thread(
                 if exit_status.is_none() { Some(child) } else { None },
                 job,
                 leftover_stdout,
                 leftover_stderr,
-                if outcome_status == ProcessTreeStatus::Completed && config.background.is_some() { 0 } else { root_pid },
+                if outcome_status == ProcessTreeStatus::Completed && config.background.is_some() {
+                    0
+                } else {
+                    root_pid
+                },
             );
         } else {
             drop(job);
@@ -1347,10 +1358,7 @@ mod win_impl {
             // ToolHelp 快照无法追踪已断链的孙进程，降级模式终止后不得报告清理完成。
             // ToolHelp snapshots cannot track detached grandchildren; never report clean completion in fallback mode.
             cleanup_incomplete = true;
-            warnings.push(
-                "ToolHelp fallback cannot track detached descendants (降级模式进程树追踪不完整)"
-                    .to_owned(),
-            );
+            warnings.push("ToolHelp fallback cannot track detached descendants (降级模式进程树追踪不完整)".to_owned());
         }
 
         let exit_status = if outcome_status == ProcessTreeStatus::Completed { exit_status } else { None };
@@ -1426,12 +1434,18 @@ mod unix_impl {
 
         // Transfer ownership only once the durable receipt has been written.
         #[cfg(target_os = "linux")]
-        pub(crate) fn register_background(&self, pid: u32, register: impl FnOnce(u64) -> io::Result<()>) -> io::Result<()> {
+        pub(crate) fn register_background(
+            &self,
+            pid: u32,
+            register: impl FnOnce(u64) -> io::Result<()>,
+        ) -> io::Result<()> {
             let mut group = self.0.lock().unwrap_or_else(|e| e.into_inner());
             if group.terminated || group.retained {
                 return Ok(());
             }
-            let start = group.leader_start.filter(|_| group.pgid == i32::try_from(pid).ok())
+            let start = group
+                .leader_start
+                .filter(|_| group.pgid == i32::try_from(pid).ok())
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing background group identity"))?;
             register(start)?;
             group.retained = true;
@@ -1469,7 +1483,9 @@ mod unix_impl {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn kill_background_group(pgid: u32) -> io::Result<()> {
-        let pgid = i32::try_from(pgid).ok().filter(|&id| id > 1)
+        let pgid = i32::try_from(pgid)
+            .ok()
+            .filter(|&id| id > 1)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid background group ID"))?;
         signal_group(pgid, SIGKILL)
     }
@@ -1493,11 +1509,17 @@ mod unix_impl {
     pub fn read_available(pipe: &mut (impl Read + std::os::fd::AsRawFd), buf: &mut [u8]) -> io::Result<Option<usize>> {
         use std::os::raw::{c_short, c_ulong};
         #[repr(C)]
-        struct PollFd { fd: c_int, events: c_short, revents: c_short }
-        extern "C" { fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int; }
+        struct PollFd {
+            fd: c_int,
+            events: c_short,
+            revents: c_short,
+        }
+        extern "C" {
+            fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+        }
         let mut fd = PollFd { fd: pipe.as_raw_fd(), events: 1, revents: 0 }; // POLLIN
-        // SAFETY: fd is a valid pollfd for the duration of this call. With a single reader,
-        // readiness (including HUP) cannot be consumed by another read on this pipe.
+                                                                             // SAFETY: fd is a valid pollfd for the duration of this call. With a single reader,
+                                                                             // readiness (including HUP) cannot be consumed by another read on this pipe.
         match unsafe { poll(&mut fd, 1, 0) } {
             0 => Ok(None),
             -1 => match io::Error::last_os_error() {
@@ -1576,21 +1598,19 @@ mod unix_impl {
         _stderr_pipe: Option<JoinHandle<()>>,
         root_pid: u32,
     ) {
-        let _ = std::thread::Builder::new()
-            .name("harness-process-reaper".to_owned())
-            .spawn(move || {
-                if let Some(job) = job {
-                    let _ = job.terminate(1);
-                } else if let Ok(pgid) = c_int::try_from(root_pid) {
-                    if pgid > 0 {
-                        let _ = signal_group(pgid, SIGKILL);
-                    }
+        let _ = std::thread::Builder::new().name("harness-process-reaper".to_owned()).spawn(move || {
+            if let Some(job) = job {
+                let _ = job.terminate(1);
+            } else if let Ok(pgid) = c_int::try_from(root_pid) {
+                if pgid > 0 {
+                    let _ = signal_group(pgid, SIGKILL);
                 }
-                if let Some(mut child) = child {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-            });
+            }
+            if let Some(mut child) = child {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        });
     }
 
     impl JobAssigner for SystemJobAssigner {
@@ -1613,9 +1633,7 @@ mod unix_impl {
         #[cfg(unix)]
         // SAFETY: this child-side hook only invokes the async-signal-safe setsid and checks errno.
         unsafe {
-            cmd.pre_exec(|| {
-                if setsid() == -1 { Err(io::Error::last_os_error()) } else { Ok(()) }
-            });
+            cmd.pre_exec(|| if setsid() == -1 { Err(io::Error::last_os_error()) } else { Ok(()) });
         }
         let child = cmd.spawn()?;
         group.pgid = Some(child.id() as c_int);
@@ -1627,10 +1645,7 @@ mod unix_impl {
         Ok(child)
     }
 
-    pub fn spawn_tree_with_hooks(
-        cmd: &mut Command,
-        _hooks: &ProcessControlHooks,
-    ) -> io::Result<SpawnTreeOutcome> {
+    pub fn spawn_tree_with_hooks(cmd: &mut Command, _hooks: &ProcessControlHooks) -> io::Result<SpawnTreeOutcome> {
         let job = Arc::new(JobObject::new()?);
         let child = spawn_in_job(cmd, &job)?;
         Ok(SpawnTreeOutcome::InJob { child, job })
@@ -1646,7 +1661,9 @@ mod unix_impl {
         return crate::background::read_stat(pid).is_ok_and(|stat| stat.live);
         #[cfg(all(unix, not(target_os = "linux")))]
         {
-            extern "C" { fn kill(pid: c_int, sig: c_int) -> c_int; }
+            extern "C" {
+                fn kill(pid: c_int, sig: c_int) -> c_int;
+            }
             let Ok(pid) = c_int::try_from(pid) else { return false };
             // SAFETY: signal zero only checks existence; never query a group here.
             pid > 0 && (unsafe { kill(pid, 0) } == 0 || io::Error::last_os_error().raw_os_error() != Some(ESRCH))
@@ -1734,7 +1751,14 @@ mod unix_impl {
             std::thread::spawn(move || {
                 #[cfg(target_os = "linux")]
                 if background {
-                    return read_pipe_bounded_with_cancel(CancellablePipe(pipe, &c), max_bytes, &c, &s, progress, &sink);
+                    return read_pipe_bounded_with_cancel(
+                        CancellablePipe(pipe, &c),
+                        max_bytes,
+                        &c,
+                        &s,
+                        progress,
+                        &sink,
+                    );
                 }
                 let _ = background;
                 read_pipe_bounded_with_cancel(pipe, max_bytes, &c, &s, progress, &sink)
@@ -1750,7 +1774,14 @@ mod unix_impl {
             std::thread::spawn(move || {
                 #[cfg(target_os = "linux")]
                 if background {
-                    return read_pipe_bounded_with_cancel(CancellablePipe(pipe, &c), max_bytes, &c, &s, progress, &sink);
+                    return read_pipe_bounded_with_cancel(
+                        CancellablePipe(pipe, &c),
+                        max_bytes,
+                        &c,
+                        &s,
+                        progress,
+                        &sink,
+                    );
                 }
                 let _ = background;
                 read_pipe_bounded_with_cancel(pipe, max_bytes, &c, &s, progress, &sink)
@@ -1770,10 +1801,10 @@ mod unix_impl {
                 Err(_) => break (ProcessTreeStatus::TimedOut, None),
             }
         };
-        let keeping = cfg!(target_os = "linux") && config.background.is_some() && status == ProcessTreeStatus::Completed;
-        let mut cleanup_deadline = Instant::now() + if keeping {
-            config.cleanup_timeout.min(Duration::from_millis(150))
-        } else { config.cleanup_timeout };
+        let keeping =
+            cfg!(target_os = "linux") && config.background.is_some() && status == ProcessTreeStatus::Completed;
+        let mut cleanup_deadline = Instant::now()
+            + if keeping { config.cleanup_timeout.min(Duration::from_millis(150)) } else { config.cleanup_timeout };
         let mut cleanup_incomplete = !keeping && job.terminate(1).is_err();
         if exit_status.is_none() {
             let _ = child.kill();
@@ -1785,8 +1816,10 @@ mod unix_impl {
 
         if keeping {
             // Stop reading without killing descendants that still have the write ends open.
-            let pending = || stdout_handle.as_ref().is_some_and(|h| !h.is_finished())
-                || stderr_handle.as_ref().is_some_and(|h| !h.is_finished());
+            let pending = || {
+                stdout_handle.as_ref().is_some_and(|h| !h.is_finished())
+                    || stderr_handle.as_ref().is_some_and(|h| !h.is_finished())
+            };
             while pending() && !cancel.is_cancelled() && Instant::now() < cleanup_deadline {
                 std::thread::sleep(WAIT_POLL.min(cleanup_deadline.saturating_duration_since(Instant::now())));
             }
@@ -1849,28 +1882,27 @@ mod unix_impl {
 #[cfg(windows)]
 pub use win_impl::read_available;
 #[cfg(windows)]
-pub(crate) use win_impl::{process_creation_time, spawn_in_job_with_breakaway};
-#[cfg(windows)]
 pub use win_impl::{
-    is_process_alive, resume_process_threads, run_command_in_job, spawn_in_job,
-    spawn_tree_with_hooks, terminate_process_tree_toolhelp, JobObject,
+    is_process_alive, resume_process_threads, run_command_in_job, spawn_in_job, spawn_tree_with_hooks,
+    terminate_process_tree_toolhelp, JobObject,
 };
+#[cfg(windows)]
+pub(crate) use win_impl::{process_creation_time, spawn_in_job_with_breakaway};
 
 #[cfg(windows)]
 pub(crate) use win_impl::{
-    bounded_wait_child, open_process_sync_handle, spawn_reaper_thread,
-    wait_process_or_stop_event, WinEvent,
+    bounded_wait_child, open_process_sync_handle, spawn_reaper_thread, wait_process_or_stop_event, WinEvent,
 };
 
-#[cfg(not(windows))]
-pub(crate) use unix_impl::{bounded_wait_child, join_until, spawn_reaper_thread};
 #[cfg(target_os = "linux")]
 pub(crate) use unix_impl::kill_background_group;
 #[cfg(target_os = "linux")]
 pub use unix_impl::read_available;
+#[cfg(not(windows))]
+pub(crate) use unix_impl::{bounded_wait_child, join_until, spawn_reaper_thread};
 
 #[cfg(not(windows))]
 pub use unix_impl::{
-    is_process_alive, run_command_in_job, spawn_in_job, spawn_tree_with_hooks,
-    terminate_process_tree_toolhelp, JobObject,
+    is_process_alive, run_command_in_job, spawn_in_job, spawn_tree_with_hooks, terminate_process_tree_toolhelp,
+    JobObject,
 };

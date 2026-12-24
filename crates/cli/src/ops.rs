@@ -39,9 +39,14 @@ pub(super) fn entry(args: Vec<String>) -> CliResult {
             continue;
         }
         let value = args.next().ok_or(HELP)?;
-        if value.starts_with('-') { return Err(HELP.into()); }
+        if value.starts_with('-') {
+            return Err(HELP.into());
+        }
         let flag = match key.as_str() {
-            "--repo" => { repo = PathBuf::from(value); continue; }
+            "--repo" => {
+                repo = PathBuf::from(value);
+                continue;
+            }
             "--home" => "-HarnessHome",
             "--port" => "-Port",
             "--keep" if !rollback => "-KeepLatest",
@@ -53,14 +58,22 @@ pub(super) fn entry(args: Vec<String>) -> CliResult {
     }
     if action == "clean" {
         flags.push("-Clean".into());
-        if !yes { flags.push("-WhatIf".into()); }
+        if !yes {
+            flags.push("-WhatIf".into());
+        }
     }
     let script = repo.join("scripts").join(script);
-    if !script.is_file() { return Err("Run in the minar checkout or pass --repo PATH".into()); }
+    if !script.is_file() {
+        return Err("Run in the minar checkout or pass --repo PATH".into());
+    }
     // Inherit the console; capturing deploy.ps1 output can wait on the service forever.
     let status = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
-        .arg(script).args(flags).status()?;
-    if !status.success() { return Err(format!("ops {action} failed: {status}").into()); }
+        .arg(script)
+        .args(flags)
+        .status()?;
+    if !status.success() {
+        return Err(format!("ops {action} failed: {status}").into());
+    }
     Ok(())
 }

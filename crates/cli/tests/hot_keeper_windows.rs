@@ -11,9 +11,7 @@ use tokio::{
 
 async fn open(endpoint: &str, command: Value) -> io::Result<(BufReader<NamedPipeClient>, Value)> {
     let mut pipe = BufReader::new(ClientOptions::new().open(endpoint)?);
-    pipe.get_mut()
-        .write_all(format!("{command}\n").as_bytes())
-        .await?;
+    pipe.get_mut().write_all(format!("{command}\n").as_bytes()).await?;
     let mut line = String::new();
     pipe.read_line(&mut line).await?;
     Ok((pipe, serde_json::from_str(&line)?))
@@ -32,12 +30,7 @@ async fn ready(endpoint: &str) {
 
 async fn attach(endpoint: &str) -> BufReader<NamedPipeClient> {
     loop {
-        if let Ok((pipe, result)) = open(
-            endpoint,
-            json!({"op":"bridge_attach","bridge_id":"fixture"}),
-        )
-        .await
-        {
+        if let Ok((pipe, result)) = open(endpoint, json!({"op":"bridge_attach","bridge_id":"fixture"})).await {
             if result["ok"] == true {
                 return pipe;
             }
@@ -54,18 +47,22 @@ async fn hot_keeper_named_pipe_reconnect_preserves_pid_and_job_kills_on_keeper_e
         std::fs::write(
             &fixture,
             b"require('node:readline').createInterface({input:process.stdin}).on('line',()=>console.log(process.pid));",
-        ).unwrap();
+        )
+        .unwrap();
         let endpoint = format!(r"\\.\pipe\minar-keeper-process-test-{}", std::process::id());
         let mut keeper = Command::new(env!("CARGO_BIN_EXE_harness"))
             .args(["keeper", "run", &endpoint])
             .kill_on_drop(true)
-            .spawn().unwrap();
+            .spawn()
+            .unwrap();
         ready(&endpoint).await;
         let (_, spawned) = open(
             &endpoint,
             json!({"op":"bridge_spawn","bridge_id":"fixture","node_bin":"node",
                 "script_path":fixture,"cwd":dir.path(),"env_vars":[]}),
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         assert_eq!(spawned["ok"], true, "{spawned}");
         let mut pid = 0;
         for _ in 0..2 {
@@ -93,7 +90,9 @@ async fn hot_keeper_named_pipe_reconnect_preserves_pid_and_job_kills_on_keeper_e
         unsafe { CloseHandle(process) };
         result.unwrap();
         assert_eq!(ended, WAIT_OBJECT_0, "closing keeper Job should terminate Node");
-    }).await.expect("keeper pipe fixture exceeded 30s");
+    })
+    .await
+    .expect("keeper pipe fixture exceeded 30s");
 }
 
 #[tokio::test]
@@ -101,11 +100,7 @@ async fn hot_keeper_cold_brain_loss_reaps_node_before_replacement() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let dir = tempfile::tempdir().unwrap();
         let fixture = dir.path().join("owner.cjs");
-        std::fs::write(
-            &fixture,
-            b"console.log(process.pid);process.stdin.resume();",
-        )
-        .unwrap();
+        std::fs::write(&fixture, b"console.log(process.pid);process.stdin.resume();").unwrap();
         let endpoint = format!(r"\\.\pipe\minar-keeper-cold-owner-{}", std::process::id());
         let mut keeper = Command::new(env!("CARGO_BIN_EXE_harness"))
             .args(["keeper", "run", &endpoint])
@@ -113,9 +108,7 @@ async fn hot_keeper_cold_brain_loss_reaps_node_before_replacement() {
             .spawn()
             .unwrap();
         ready(&endpoint).await;
-        let (old, registered) = open(&endpoint, json!({"op":"brain_register_cold"}))
-            .await
-            .unwrap();
+        let (old, registered) = open(&endpoint, json!({"op":"brain_register_cold"})).await.unwrap();
         assert_eq!(registered["ok"], true);
         let (_, spawned) = open(
             &endpoint,
@@ -134,15 +127,13 @@ async fn hot_keeper_cold_brain_loss_reaps_node_before_replacement() {
         };
         let node = unsafe { OpenProcess(0x0010_0000, 0, pid.trim().parse().unwrap()) };
         assert!(!node.is_null());
-        let (_, refused) = open(&endpoint, json!({"op":"brain_register_cold"}))
-            .await
-            .unwrap();
+        let (_, refused) = open(&endpoint, json!({"op":"brain_register_cold"})).await.unwrap();
         assert_eq!(refused["ok"], false);
         assert_eq!(unsafe { WaitForSingleObject(node, 0) }, WAIT_TIMEOUT);
         drop(old); // Simulate a cold brain disappearing while its bridge is still live.
-        // Mio cancels the named-pipe client's pending overlapped read on drop.
-        // Let Tokio service that IOCP completion, which relinquishes the last
-        // pipe handle, while we wait for the keeper to observe EOF and stop Node.
+                   // Mio cancels the named-pipe client's pending overlapped read on drop.
+                   // Let Tokio service that IOCP completion, which relinquishes the last
+                   // pipe handle, while we wait for the keeper to observe EOF and stop Node.
         let node = node as usize;
         let ended = tokio::task::spawn_blocking(move || {
             let ended = unsafe { WaitForSingleObject(node as _, 5_000) };
@@ -154,20 +145,14 @@ async fn hot_keeper_cold_brain_loss_reaps_node_before_replacement() {
         assert_eq!(ended, WAIT_OBJECT_0, "cold owner disconnect should terminate Node");
         drop(pipe);
         let _replacement = loop {
-            if let Ok((owner, result)) = open(&endpoint, json!({"op":"brain_register_cold"})).await
-            {
+            if let Ok((owner, result)) = open(&endpoint, json!({"op":"brain_register_cold"})).await {
                 if result["ok"] == true {
                     break owner;
                 }
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
-        let (_, gone) = open(
-            &endpoint,
-            json!({"op":"bridge_attach","bridge_id":"fixture"}),
-        )
-        .await
-        .unwrap();
+        let (_, gone) = open(&endpoint, json!({"op":"bridge_attach","bridge_id":"fixture"})).await.unwrap();
         assert_eq!(gone["ok"], false);
         assert_eq!(gone["error"], "unknown bridge");
         keeper.kill().await.unwrap();

@@ -6,8 +6,7 @@ use crate::{hot, hot_ipc};
 use harness_providers::{
     agy_gateway_sidecar::KeeperAgyGatewayPool,
     keeper_http::{
-        HttpStreamHub, KeeperAgyGatewayClient, KeeperAgyGatewayInfo, KeeperHttpClient,
-        KeeperHttpFrame, KeeperHttpOpen,
+        HttpStreamHub, KeeperAgyGatewayClient, KeeperAgyGatewayInfo, KeeperHttpClient, KeeperHttpFrame, KeeperHttpOpen,
     },
     BoxFuture,
 };
@@ -49,22 +48,15 @@ impl HttpBroker {
         self.hub.cancel_all();
     }
 
-    pub(crate) async fn serve(
-        &self,
-        msg: Value,
-        mut link: BufReader<hot_ipc::Stream>,
-    ) -> io::Result<()> {
+    pub(crate) async fn serve(&self, msg: Value, mut link: BufReader<hot_ipc::Stream>) -> io::Result<()> {
         let op = msg["op"].as_str().unwrap_or("");
         match op {
             "http_open" => {
                 let req: KeeperHttpOpen = match serde_json::from_value(msg["req"].clone()) {
                     Ok(r) => r,
                     Err(e) => {
-                        return write_json(
-                            &mut link,
-                            json!({"ok":false,"error":format!("invalid http_open: {e}")}),
-                        )
-                        .await;
+                        return write_json(&mut link, json!({"ok":false,"error":format!("invalid http_open: {e}")}))
+                            .await;
                     }
                 };
                 let stream_id = self.hub.open_stream(req);
@@ -72,11 +64,7 @@ impl HttpBroker {
             }
             "http_reopen" => {
                 let Some(prev) = msg["prev_stream_id"].as_str() else {
-                    return write_json(
-                        &mut link,
-                        json!({"ok":false,"error":"missing prev_stream_id"}),
-                    )
-                    .await;
+                    return write_json(&mut link, json!({"ok":false,"error":"missing prev_stream_id"})).await;
                 };
                 let resp = match self.hub.reopen_stream(prev) {
                     Ok(stream_id) => json!({"ok":true,"stream_id":stream_id}),
@@ -85,14 +73,8 @@ impl HttpBroker {
                 write_json(&mut link, resp).await
             }
             "http_fence" => {
-                let (Some(stream_id), Some(deploy_id)) =
-                    (msg["stream_id"].as_str(), msg["deploy_id"].as_u64())
-                else {
-                    return write_json(
-                        &mut link,
-                        json!({"ok":false,"error":"missing stream_id or deploy_id"}),
-                    )
-                    .await;
+                let (Some(stream_id), Some(deploy_id)) = (msg["stream_id"].as_str(), msg["deploy_id"].as_u64()) else {
+                    return write_json(&mut link, json!({"ok":false,"error":"missing stream_id or deploy_id"})).await;
                 };
                 let resp = match self.hub.fence_stream(stream_id, deploy_id) {
                     Ok(fenced) => json!({"ok":true,"fenced":fenced}),
@@ -101,41 +83,28 @@ impl HttpBroker {
                 write_json(&mut link, resp).await
             }
             "http_resume" => {
-                let (Some(stream_id), Some(deploy_id)) =
-                    (msg["stream_id"].as_str(), msg["deploy_id"].as_u64())
-                else {
-                    return write_json(
-                        &mut link,
-                        json!({"ok":false,"error":"missing stream_id or deploy_id"}),
-                    )
-                    .await;
+                let (Some(stream_id), Some(deploy_id)) = (msg["stream_id"].as_str(), msg["deploy_id"].as_u64()) else {
+                    return write_json(&mut link, json!({"ok":false,"error":"missing stream_id or deploy_id"})).await;
                 };
                 self.hub.resume_stream(stream_id, deploy_id);
                 write_json(&mut link, json!({"ok":true})).await
             }
             "http_cancel" => {
                 let Some(stream_id) = msg["stream_id"].as_str() else {
-                    return write_json(&mut link, json!({"ok":false,"error":"missing stream_id"}))
-                        .await;
+                    return write_json(&mut link, json!({"ok":false,"error":"missing stream_id"})).await;
                 };
                 self.hub.cancel_stream(stream_id);
                 write_json(&mut link, json!({"ok":true})).await
             }
             "http_attach" => {
-                let (Some(stream_id), Some(from_offset)) =
-                    (msg["stream_id"].as_str(), msg["from_offset"].as_u64())
+                let (Some(stream_id), Some(from_offset)) = (msg["stream_id"].as_str(), msg["from_offset"].as_u64())
                 else {
-                    return write_json(
-                        &mut link,
-                        json!({"ok":false,"error":"missing stream_id or from_offset"}),
-                    )
-                    .await;
+                    return write_json(&mut link, json!({"ok":false,"error":"missing stream_id or from_offset"})).await;
                 };
                 let mut rx = match self.hub.attach_stream(stream_id, from_offset) {
                     Ok(rx) => rx,
                     Err(e) => {
-                        return write_json(&mut link, json!({"ok":false,"error":e.to_string()}))
-                            .await;
+                        return write_json(&mut link, json!({"ok":false,"error":e.to_string()})).await;
                     }
                 };
                 write_json(&mut link, json!({"ok":true})).await?;
@@ -151,32 +120,16 @@ impl HttpBroker {
             }
             "agy_gateway_ensure" => {
                 let Some(dir) = msg["gateway_dir"].as_str() else {
-                    return write_json(
-                        &mut link,
-                        json!({"ok":false,"error":"missing gateway_dir"}),
-                    )
-                    .await;
+                    return write_json(&mut link, json!({"ok":false,"error":"missing gateway_dir"})).await;
                 };
-                let preferred_port = msg["preferred_port"]
-                    .as_u64()
-                    .and_then(|p| u16::try_from(p).ok());
-                let resp = match self
-                    .agy_gateways
-                    .ensure_gateway(PathBuf::from(dir), preferred_port)
-                    .await
-                {
+                let preferred_port = msg["preferred_port"].as_u64().and_then(|p| u16::try_from(p).ok());
+                let resp = match self.agy_gateways.ensure_gateway(PathBuf::from(dir), preferred_port).await {
                     Ok(info) => json!({"ok":true,"info":info}),
                     Err(e) => json!({"ok":false,"error":e.to_string()}),
                 };
                 write_json(&mut link, resp).await
             }
-            _ => {
-                write_json(
-                    &mut link,
-                    json!({"ok":false,"error":format!("unknown http op: {op}")}),
-                )
-                .await
-            }
+            _ => write_json(&mut link, json!({"ok":false,"error":format!("unknown http op: {op}")})).await,
         }
     }
 }
@@ -189,10 +142,7 @@ async fn write_json(link: &mut BufReader<hot_ipc::Stream>, value: Value) -> io::
 }
 
 fn ipc_err(context: &str, err: io::Error) -> ProviderError {
-    ProviderError::Transport {
-        message: format!("keeper {context}: {err}"),
-        retryable: false,
-    }
+    ProviderError::Transport { message: format!("keeper {context}: {err}"), retryable: false }
 }
 
 #[derive(Clone)]
@@ -205,30 +155,21 @@ impl KeeperHttpClient for HttpClient {
             let reply = hot::request(&endpoint, &json!({"op":"http_open","req":req}))
                 .await
                 .map_err(|e| ipc_err("http_open", e))?;
-            reply["stream_id"]
-                .as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| ProviderError::Protocol {
-                    message: "keeper http_open reply missing stream_id".to_owned(),
-                })
+            reply["stream_id"].as_str().map(str::to_owned).ok_or_else(|| ProviderError::Protocol {
+                message: "keeper http_open reply missing stream_id".to_owned(),
+            })
         })
     }
 
     fn reopen(&self, prev_stream_id: String) -> BoxFuture<Result<String, ProviderError>> {
         let endpoint = self.0.clone();
         Box::pin(async move {
-            let reply = hot::request(
-                &endpoint,
-                &json!({"op":"http_reopen","prev_stream_id":prev_stream_id}),
-            )
-            .await
-            .map_err(|e| ipc_err("http_reopen", e))?;
-            reply["stream_id"]
-                .as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| ProviderError::Protocol {
-                    message: "keeper http_reopen reply missing stream_id".to_owned(),
-                })
+            let reply = hot::request(&endpoint, &json!({"op":"http_reopen","prev_stream_id":prev_stream_id}))
+                .await
+                .map_err(|e| ipc_err("http_reopen", e))?;
+            reply["stream_id"].as_str().map(str::to_owned).ok_or_else(|| ProviderError::Protocol {
+                message: "keeper http_reopen reply missing stream_id".to_owned(),
+            })
         })
     }
 
@@ -250,11 +191,7 @@ impl KeeperHttpClient for HttpClient {
                 link.read_line(&mut line).await?;
                 let reply: Value = serde_json::from_str(&line).map_err(io::Error::other)?;
                 if reply["ok"] != true {
-                    return Err(io::Error::other(
-                        reply["error"]
-                            .as_str()
-                            .unwrap_or("keeper rejected http_attach"),
-                    ));
+                    return Err(io::Error::other(reply["error"].as_str().unwrap_or("keeper rejected http_attach")));
                 }
                 Ok::<_, io::Error>(link)
             })
@@ -290,12 +227,10 @@ impl KeeperHttpClient for HttpClient {
     fn fence(&self, stream_id: String, deploy_id: u64) -> BoxFuture<Result<bool, ProviderError>> {
         let endpoint = self.0.clone();
         Box::pin(async move {
-            let reply = hot::request(
-                &endpoint,
-                &json!({"op":"http_fence","stream_id":stream_id,"deploy_id":deploy_id}),
-            )
-            .await
-            .map_err(|e| ipc_err("http_fence", e))?;
+            let reply =
+                hot::request(&endpoint, &json!({"op":"http_fence","stream_id":stream_id,"deploy_id":deploy_id}))
+                    .await
+                    .map_err(|e| ipc_err("http_fence", e))?;
             Ok(reply["fenced"] == true)
         })
     }
@@ -303,12 +238,9 @@ impl KeeperHttpClient for HttpClient {
     fn resume(&self, stream_id: String, deploy_id: u64) -> BoxFuture<Result<(), ProviderError>> {
         let endpoint = self.0.clone();
         Box::pin(async move {
-            hot::request(
-                &endpoint,
-                &json!({"op":"http_resume","stream_id":stream_id,"deploy_id":deploy_id}),
-            )
-            .await
-            .map_err(|e| ipc_err("http_resume", e))?;
+            hot::request(&endpoint, &json!({"op":"http_resume","stream_id":stream_id,"deploy_id":deploy_id}))
+                .await
+                .map_err(|e| ipc_err("http_resume", e))?;
             Ok(())
         })
     }
@@ -340,20 +272,15 @@ impl KeeperAgyGatewayClient for AgyGatewayClient {
                 "gateway_dir": gateway_dir.to_string_lossy(),
                 "preferred_port": preferred_port,
             });
-            let reply = tokio::time::timeout(
-                AGY_GATEWAY_IPC_TIMEOUT,
-                hot::request_inner(&endpoint, &cmd),
-            )
-            .await
-            .map_err(|_| ProviderError::Transport {
-                message: "keeper agy_gateway_ensure response deadline".to_owned(),
-                retryable: false,
-            })?
-            .map_err(|e| ipc_err("agy_gateway_ensure", e))?;
-            serde_json::from_value::<KeeperAgyGatewayInfo>(reply["info"].clone()).map_err(|e| {
-                ProviderError::Protocol {
-                    message: format!("invalid keeper agy_gateway_ensure info: {e}"),
-                }
+            let reply = tokio::time::timeout(AGY_GATEWAY_IPC_TIMEOUT, hot::request_inner(&endpoint, &cmd))
+                .await
+                .map_err(|_| ProviderError::Transport {
+                    message: "keeper agy_gateway_ensure response deadline".to_owned(),
+                    retryable: false,
+                })?
+                .map_err(|e| ipc_err("agy_gateway_ensure", e))?;
+            serde_json::from_value::<KeeperAgyGatewayInfo>(reply["info"].clone()).map_err(|e| ProviderError::Protocol {
+                message: format!("invalid keeper agy_gateway_ensure info: {e}"),
             })
         })
     }
@@ -364,8 +291,8 @@ mod tests {
     use super::*;
     use futures_util::StreamExt;
     use harness_providers::keeper_http::{
-        open_keeper_model_stream, resume_keeper_model_stream, NativeDecoderSpec,
-        NativeStreamContext, NativeStreamHandoff, NativeStreamTracker,
+        open_keeper_model_stream, resume_keeper_model_stream, NativeDecoderSpec, NativeStreamContext,
+        NativeStreamHandoff, NativeStreamTracker,
     };
     use harness_providers::stream::{HttpRequestSpec, HttpTimeoutConfig, RetryPolicy};
     use harness_types::ModelEvent;
@@ -399,20 +326,14 @@ mod tests {
             format!(
                 r"\\.\pipe\harness-http-test-{}-{}",
                 std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
             )
         } else {
             std::env::temp_dir()
                 .join(format!(
                     "harness-http-test-{}-{}.sock",
                     std::process::id(),
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_nanos()
+                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
                 ))
                 .to_string_lossy()
                 .into_owned()
@@ -458,9 +379,7 @@ mod tests {
             Duration::from_secs(30),
             RetryPolicy::default(),
             Duration::from_secs(200),
-            NativeDecoderSpec::GeminiNative {
-                quota_bucket_id: "gemini".into(),
-            },
+            NativeDecoderSpec::GeminiNative { quota_bucket_id: "gemini".into() },
             None,
             CancellationToken::new(),
         )

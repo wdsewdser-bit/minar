@@ -14,12 +14,7 @@ pub(super) fn normalize_candidate_path(path: &str) -> String {
 }
 
 fn collect_git_tracked_files(workspace_root: &Path, limit: usize) -> Option<Vec<String>> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(workspace_root)
-        .args(["ls-files", "-z"])
-        .output()
-        .ok()?;
+    let out = std::process::Command::new("git").arg("-C").arg(workspace_root).args(["ls-files", "-z"]).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -78,13 +73,11 @@ fn walk_workspace_recursive(root: &Path, dir: &Path, out: &mut Vec<String>, limi
 }
 
 fn collect_tracked_paths(workspace_root: &Path, scan_cap: usize) -> Vec<String> {
-    collect_git_tracked_files(workspace_root, scan_cap)
-        .filter(|list| !list.is_empty())
-        .unwrap_or_else(|| {
-            let mut walked = Vec::new();
-            walk_workspace_recursive(workspace_root, workspace_root, &mut walked, scan_cap);
-            walked
-        })
+    collect_git_tracked_files(workspace_root, scan_cap).filter(|list| !list.is_empty()).unwrap_or_else(|| {
+        let mut walked = Vec::new();
+        walk_workspace_recursive(workspace_root, workspace_root, &mut walked, scan_cap);
+        walked
+    })
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -130,26 +123,19 @@ fn collect_prefetch_candidates_from_tracked(
         let Ok(meta) = std::fs::symlink_metadata(&wp.abs) else {
             continue;
         };
-        if !meta.is_file()
-            || meta.file_type().is_symlink()
-            || meta.len() > MAX_PREFETCH_CANDIDATE_BYTES
-        {
+        if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_PREFETCH_CANDIDATE_BYTES {
             continue;
         }
         let read_bounded = || -> std::io::Result<Vec<u8>> {
             let file = std::fs::File::open(&wp.abs)?;
             let mut bytes = Vec::new();
-            file.take(MAX_PREFETCH_CANDIDATE_BYTES + 1)
-                .read_to_end(&mut bytes)?;
+            file.take(MAX_PREFETCH_CANDIDATE_BYTES + 1).read_to_end(&mut bytes)?;
             Ok(bytes)
         };
         if let Ok(bytes) = read_bounded() {
             if bytes.len() as u64 <= MAX_PREFETCH_CANDIDATE_BYTES {
                 let hash = blake3::hash(&bytes).to_hex().to_string();
-                hot_files.push(HotFile {
-                    path: wp.key,
-                    current_blob_hash: hash,
-                });
+                hot_files.push(HotFile { path: wp.key, current_blob_hash: hash });
             }
         }
     }
@@ -198,10 +184,8 @@ pub(super) fn query_session_logs(
                 continue;
             }
         }
-        let summary_output = payload
-            .get("output")
-            .and_then(Value::as_str)
-            .map(|s| s.chars().take(1500).collect::<String>());
+        let summary_output =
+            payload.get("output").and_then(Value::as_str).map(|s| s.chars().take(1500).collect::<String>());
         out.push(json!({
             "seq": seq,
             "type": ev_type,
@@ -281,11 +265,7 @@ pub(super) fn prefetch_output_excerpt(output: &str) -> String {
     if let Ok(value) = serde_json::from_str::<Value>(output) {
         flatten(&value, &mut parts, 0);
     }
-    let decoded = if parts.is_empty() {
-        output.to_owned()
-    } else {
-        parts.join("\n")
-    };
+    let decoded = if parts.is_empty() { output.to_owned() } else { parts.join("\n") };
     let chars: Vec<char> = decoded.chars().collect();
     if chars.len() <= 8000 {
         return decoded;
@@ -298,9 +278,7 @@ pub(super) fn prefetch_output_excerpt(output: &str) -> String {
 }
 
 pub(super) fn prefetch_recent_turns(window: &[Message]) -> Vec<String> {
-    window[window.len().saturating_sub(4)..].iter()
-        .map(|m| format!("{:?}: {}", m.role, message_text(m)))
-        .collect()
+    window[window.len().saturating_sub(4)..].iter().map(|m| format!("{:?}: {}", m.role, message_text(m))).collect()
 }
 
 pub(super) fn collect_prefetch_context(
@@ -313,43 +291,32 @@ pub(super) fn collect_prefetch_context(
 ) -> (Vec<HotFile>, String, Vec<String>, Vec<String>, u64, u64) {
     // 并发执行工作区文件扫描（git ls-files / walk）与 SQLite 历史查询，缩短准备耗时。
     let scan_cap = MAX_PREFETCH_CANDIDATES.saturating_mul(8).max(256);
-    let (tracked, ((ledger_text, db_files, tool_logs), db_ms), scan_ms) =
-        std::thread::scope(|s| {
-            let fs_handle = s.spawn(|| {
-                let t0 = std::time::Instant::now();
-                let paths = collect_tracked_paths(workspace_root, scan_cap);
-                (paths, t0.elapsed().as_millis() as u64)
-            });
-            let db_res = collect_prefetch_db(store, session_id);
-            let (tracked, scan_ms) = fs_handle.join().unwrap_or_default();
-            (tracked, db_res, scan_ms)
+    let (tracked, ((ledger_text, db_files, tool_logs), db_ms), scan_ms) = std::thread::scope(|s| {
+        let fs_handle = s.spawn(|| {
+            let t0 = std::time::Instant::now();
+            let paths = collect_tracked_paths(workspace_root, scan_cap);
+            (paths, t0.elapsed().as_millis() as u64)
         });
+        let db_res = collect_prefetch_db(store, session_id);
+        let (tracked, scan_ms) = fs_handle.join().unwrap_or_default();
+        (tracked, db_res, scan_ms)
+    });
     let hash_start = std::time::Instant::now();
     let mut session_files = touched_files.to_vec();
     session_files.extend(db_files);
     // Repository paths expand a working set, but cannot create one on their own.
     // Keep the index for explicit lookups and traceback frames on a fresh session.
-    let hot_files = if session_files.is_empty() && !explicit_request
-        && prefetch_stack_seeds(&tool_logs, &tracked).is_empty() {
-        Vec::new()
-    } else {
-        collect_prefetch_candidates_from_tracked(workspace_root, &session_files, tracked, MAX_PREFETCH_CANDIDATES)
-    };
+    let hot_files =
+        if session_files.is_empty() && !explicit_request && prefetch_stack_seeds(&tool_logs, &tracked).is_empty() {
+            Vec::new()
+        } else {
+            collect_prefetch_candidates_from_tracked(workspace_root, &session_files, tracked, MAX_PREFETCH_CANDIDATES)
+        };
     let fs_ms = scan_ms.saturating_add(hash_start.elapsed().as_millis() as u64);
-    (
-        hot_files,
-        ledger_text,
-        recent_turns,
-        tool_logs,
-        fs_ms,
-        db_ms,
-    )
+    (hot_files, ledger_text, recent_turns, tool_logs, fs_ms, db_ms)
 }
 
-fn collect_prefetch_db(
-    store: &Store,
-    session_id: &str,
-) -> ((String, Vec<String>, Vec<String>), u64) {
+fn collect_prefetch_db(store: &Store, session_id: &str) -> ((String, Vec<String>, Vec<String>), u64) {
     let db_start = std::time::Instant::now();
     let sid = session_id.to_owned();
     let (ledger_text, db_files, tool_logs): (String, Vec<String>, Vec<String>) = store
@@ -419,9 +386,7 @@ pub(super) fn write_prefetch_outcome(
     reads: &[crate::prefetch_outcome::ObservedRead],
     signals: crate::prefetch_outcome::TurnSignals<'_>,
 ) {
-    write_prefetch_outcome_with_meta(
-        dispatcher, stream_id, input_id, run_id, status, slices, reads, signals, None,
-    );
+    write_prefetch_outcome_with_meta(dispatcher, stream_id, input_id, run_id, status, slices, reads, signals, None);
 }
 
 pub(super) fn write_prefetch_outcome_with_meta(

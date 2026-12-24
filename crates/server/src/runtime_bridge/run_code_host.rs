@@ -111,11 +111,7 @@ pub(super) fn extract_read_hot_file(val: &Value) -> Option<(&str, &str)> {
         .get("rev_short")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            val.get("blake3")
-                .and_then(Value::as_str)
-                .map(|h| &h[..h.len().min(8)])
-        })
+        .or_else(|| val.get("blake3").and_then(Value::as_str).map(|h| &h[..h.len().min(8)]))
         .unwrap_or("");
     Some((path, rev_short))
 }
@@ -138,7 +134,7 @@ pub(super) struct HSummaryTracker {
 }
 
 mod ranges {
-    use serde::{Serialize, Deserialize, Serializer, Deserializer};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use std::collections::HashMap;
     type Reads = HashMap<(String, String), Vec<(usize, usize)>>;
     pub(super) fn serialize<S: Serializer>(m: &Reads, s: S) -> Result<S::Ok, S::Error> {
@@ -157,12 +153,16 @@ pub(super) fn read_fingerprint(tool: &str, value: &Value) -> Option<String> {
     match tool {
         "read" => {
             let (path, rev) = extract_read_hot_file(value)?;
-            if rev.is_empty() { return None; }
+            if rev.is_empty() {
+                return None;
+            }
             serde_json::to_writer(&mut digest, &(path, rev, &value["start_line"], &value["end_line"])).ok()?;
         }
         "grep" | "glob" => {
             let hits = value[if tool == "grep" { "matches" } else { "files" }].as_array()?;
-            if hits.is_empty() { return None; }
+            if hits.is_empty() {
+                return None;
+            }
             serde_json::to_writer(&mut digest, hits).ok()?;
         }
         _ => return None,
@@ -197,59 +197,33 @@ impl HSummaryTracker {
     fn extract_meta(canonical: &str, args: &Value) -> CallMeta {
         CallMeta {
             command_fingerprint: (canonical == "bash").then(|| command_fingerprint(args)),
-            fallback_path: args
-                .get("path")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
+            fallback_path: args.get("path").and_then(Value::as_str).unwrap_or_default().to_owned(),
             read_outline_only: canonical == "read"
-                && args
-                    .get("outline_only")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
+                && args.get("outline_only").and_then(Value::as_bool).unwrap_or(false),
             read_has_range: canonical == "read"
-                && (args.get("start").is_some_and(|v| !v.is_null())
-                    || args.get("end").is_some_and(|v| !v.is_null())),
+                && (args.get("start").is_some_and(|v| !v.is_null()) || args.get("end").is_some_and(|v| !v.is_null())),
             grep_has_context_lines: canonical == "grep"
-                && args
-                    .get("context_lines")
-                    .and_then(Value::as_u64)
-                    .is_some_and(|n| n > 0),
+                && args.get("context_lines").and_then(Value::as_u64).is_some_and(|n| n > 0),
             edit_hunks: if canonical == "edit" {
                 args.get("edits").and_then(Value::as_array).map_or(0, Vec::len)
             } else {
                 0
             },
             edit_has_expected_rev: canonical == "edit"
-                && args
-                    .get("expected_rev")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty()),
+                && args.get("expected_rev").and_then(Value::as_str).is_some_and(|s| !s.is_empty()),
             edit_object_overload: canonical == "edit"
-                && args
-                    .get("_object_overload")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
+                && args.get("_object_overload").and_then(Value::as_bool).unwrap_or(false),
             write_has_expected_rev: canonical == "write"
-                && args
-                    .get("expected_rev")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty()),
-            write_force: canonical == "write"
-                && args.get("force").and_then(Value::as_bool).unwrap_or(false),
+                && args.get("expected_rev").and_then(Value::as_str).is_some_and(|s| !s.is_empty()),
+            write_force: canonical == "write" && args.get("force").and_then(Value::as_bool).unwrap_or(false),
         }
     }
 
-    fn record_call(
-        &mut self,
-        canonical: &str,
-        meta: &CallMeta,
-        res: std::result::Result<&Value, &ToolsError>,
-    ) {
+    fn record_call(&mut self, canonical: &str, meta: &CallMeta, res: std::result::Result<&Value, &ToolsError>) {
         if let Ok(value) = res {
-            if let Some(key) = read_fingerprint(canonical, value).or_else(||
-                meta.command_fingerprint.clone().filter(|_| value["status"] == "succeeded")
-            ) {
+            if let Some(key) = read_fingerprint(canonical, value)
+                .or_else(|| meta.command_fingerprint.clone().filter(|_| value["status"] == "succeeded"))
+            {
                 self.summary.read_fingerprints.push(key);
             }
         }
@@ -265,25 +239,22 @@ impl HSummaryTracker {
                 }
                 if let Ok(val) = res {
                     if let Some(matches) = val.get("matches").and_then(Value::as_array) {
-                        if matches.iter().any(|m| {
-                            m.get("rev_short")
-                                .and_then(Value::as_str)
-                                .is_some_and(|s| !s.is_empty())
-                        }) {
+                        if matches
+                            .iter()
+                            .any(|m| m.get("rev_short").and_then(Value::as_str).is_some_and(|s| !s.is_empty()))
+                        {
                             self.summary.grep.rev_short_calls += 1;
                         }
-                        if matches.iter().any(|m| {
-                            m.get("before")
-                                .and_then(Value::as_array)
-                                .is_some_and(|a| !a.is_empty())
-                        }) {
+                        if matches
+                            .iter()
+                            .any(|m| m.get("before").and_then(Value::as_array).is_some_and(|a| !a.is_empty()))
+                        {
                             self.summary.grep.before_calls += 1;
                         }
-                        if matches.iter().any(|m| {
-                            m.get("after")
-                                .and_then(Value::as_array)
-                                .is_some_and(|a| !a.is_empty())
-                        }) {
+                        if matches
+                            .iter()
+                            .any(|m| m.get("after").and_then(Value::as_array).is_some_and(|a| !a.is_empty()))
+                        {
                             self.summary.grep.after_calls += 1;
                         }
                     }
@@ -334,10 +305,7 @@ impl HSummaryTracker {
                         }
                     }
                     if !meta.read_outline_only {
-                        let path = val
-                            .get("path")
-                            .and_then(Value::as_str)
-                            .unwrap_or(&meta.fallback_path);
+                        let path = val.get("path").and_then(Value::as_str).unwrap_or(&meta.fallback_path);
                         let rev = val
                             .get("rev_short")
                             .and_then(Value::as_str)
@@ -350,10 +318,7 @@ impl HSummaryTracker {
                             self.summary.read.total_lines_read += end - start + 1;
                         }
                         if !path.is_empty() && !rev.is_empty() {
-                            let ranges = self
-                                .seen_reads
-                                .entry((path.to_owned(), rev.to_owned()))
-                                .or_default();
+                            let ranges = self.seen_reads.entry((path.to_owned(), rev.to_owned())).or_default();
                             if ranges.iter().any(|&(ps, pe)| ps <= end && start <= pe) {
                                 self.summary.read.overlap_calls += 1;
                             }
@@ -387,7 +352,9 @@ impl HSummaryTracker {
         // Coarse file clocks may lag slightly behind the wall clock.
         let since = std::time::UNIX_EPOCH + Duration::from_millis(since.saturating_sub(50));
         for found in harness_tools::broken_json_since(root, since) {
-            if !report.diagnostics.iter().any(|d| d.path == found.path) { report.diagnostics.push(found); }
+            if !report.diagnostics.iter().any(|d| d.path == found.path) {
+                report.diagnostics.push(found);
+            }
         }
     }
 
@@ -401,9 +368,7 @@ impl HSummaryTracker {
 
     pub(super) fn finish(mut self, logs: &[String], value: Option<&Value>) -> HSummary {
         self.summary.logs_bytes = logs.iter().map(String::len).sum();
-        self.summary.value_bytes = value
-            .and_then(|v| serde_json::to_string(v).ok())
-            .map_or(0, |s| s.len());
+        self.summary.value_bytes = value.and_then(|v| serde_json::to_string(v).ok()).map_or(0, |s| s.len());
         self.summary
     }
 }
@@ -421,7 +386,10 @@ impl RunCodeHost for SessionRunCodeHost {
 
 impl SessionRunCodeHost {
     pub(super) fn call_tool_with_keeper(
-        &mut self, tool: &str, mut args: Value, cancel: Option<CancelToken>,
+        &mut self,
+        tool: &str,
+        mut args: Value,
+        cancel: Option<CancelToken>,
         keeper: Option<&keeper_run_code::KeeperCallback<'_>>,
     ) -> std::result::Result<Value, ToolsError> {
         let canonical = tool.strip_prefix("h.").unwrap_or(tool);
@@ -446,7 +414,9 @@ impl SessionRunCodeHost {
             self.h_summary.record_call(canonical, &meta, batch.as_ref());
             return batch;
         }
-        if canonical == "bash" { self.h_summary.note_shell_json(&args); }
+        if canonical == "bash" {
+            self.h_summary.note_shell_json(&args);
+        }
         let written = if canonical == "write" {
             // Resolve the handle first: approval, journal and audit must all see the real content.
             if let Err(err) = self.resolve_kept_write(&mut args) {
@@ -454,7 +424,9 @@ impl SessionRunCodeHost {
                 return Err(err);
             }
             args["path"].as_str().zip(args["content"].as_str()).map(|(p, c)| (p.to_owned(), c.to_owned()))
-        } else { None };
+        } else {
+            None
+        };
         let mut res = self.call_tool_inner(tool, args, cancel, keeper);
         if let (Some((path, content)), Err(ToolsError::Rejection(rejection))) = (written, &mut res) {
             if rejection.code == harness_types::RejectionCode::StaleRevision {
@@ -466,7 +438,9 @@ impl SessionRunCodeHost {
     }
 
     fn resolve_kept_write(&self, args: &mut Value) -> std::result::Result<(), ToolsError> {
-        let Some(kept) = args.as_object_mut().and_then(|o| o.remove("kept")).filter(|v| !v.is_null()) else { return Ok(()) };
+        let Some(kept) = args.as_object_mut().and_then(|o| o.remove("kept")).filter(|v| !v.is_null()) else {
+            return Ok(());
+        };
         let path = args["path"].as_str().unwrap_or_default();
         let content = kept.as_str()
             .and_then(|id| self.gateway.lock().expect("gateway").kept_write(path, id))
@@ -480,11 +454,17 @@ impl SessionRunCodeHost {
     /// The overwrite check stays: this only saves resending; the write must still match the current revision.
     fn offer_kept_write(&self, rejection: &mut harness_types::RejectionError, path: &str, content: &str) {
         let Some(id) = self.gateway.lock().expect("gateway").keep_refused_write(path, content) else { return };
-        let rev = rejection.detail.as_ref().and_then(|d| d["actual_rev_short"].as_str())
-            .map(|rev| format!(", expected_rev: \"{rev}\"")).unwrap_or_default();
+        let rev = rejection
+            .detail
+            .as_ref()
+            .and_then(|d| d["actual_rev_short"].as_str())
+            .map(|rev| format!(", expected_rev: \"{rev}\""))
+            .unwrap_or_default();
         rejection.message.push_str(&format!(
             ". Your content is kept: if replacing the current file is right, do not resend it, call h.write({}, null, {{kept: \"{id}\"{rev}}})", json!(path)));
-        if let Some(detail) = rejection.detail.as_mut() { detail["kept"] = json!(id); }
+        if let Some(detail) = rejection.detail.as_mut() {
+            detail["kept"] = json!(id);
+        }
     }
 }
 
@@ -496,12 +476,8 @@ impl SessionRunCodeHost {
         cancel: Option<CancelToken>,
         keeper: Option<&keeper_run_code::KeeperCallback<'_>>,
     ) -> std::result::Result<Value, ToolsError> {
-        if self.async_cancel.is_cancelled()
-            || cancel.as_ref().is_some_and(CancelToken::is_cancelled)
-        {
-            return Err(ToolsError::Cancelled(
-                "CANCELLED: run_code call already cancelled or timed out".to_owned(),
-            ));
+        if self.async_cancel.is_cancelled() || cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+            return Err(ToolsError::Cancelled("CANCELLED: run_code call already cancelled or timed out".to_owned()));
         }
 
         // read_many is private to run_code and can only issue ordinary checked reads.
@@ -541,7 +517,8 @@ impl SessionRunCodeHost {
             return Ok(values);
         }
         if name == "subagent_wait" {
-            let runner = self.child_runner.as_ref().ok_or_else(|| ToolsError::PermissionDenied("subagents disabled".into()))?;
+            let runner =
+                self.child_runner.as_ref().ok_or_else(|| ToolsError::PermissionDenied("subagents disabled".into()))?;
             let mut input = args;
             input["action"] = json!("wait");
             let wait = self.async_cancel.child_token();
@@ -550,14 +527,18 @@ impl SessionRunCodeHost {
                 c.register_abort_hook(move || wait.cancel())
             });
             let _guard = RpcCancelHookGuard { cancel, hook_id };
-            let (value, changes) = self.tokio_handle.block_on(runner.child_results(&input, &wait, keeper.map(|k| (k, &*self))))
+            let (value, changes) = self
+                .tokio_handle
+                .block_on(runner.child_results(&input, &wait, keeper.map(|k| (k, &*self))))
                 .map_err(ToolsError::InvalidArgument)?;
             self.h_summary.child_changes += changes;
             return Ok(value);
         }
         if name == "session_logs" {
             if self.readonly_tool_access != Some(true) {
-                return Err(ToolsError::PermissionDenied("PERMISSION_DENIED: session_logs is not enabled for this session".to_owned()));
+                return Err(ToolsError::PermissionDenied(
+                    "PERMISSION_DENIED: session_logs is not enabled for this session".to_owned(),
+                ));
             }
             return Ok(session_logs_result(&self.store, &self.session_id, &args));
         }
@@ -569,12 +550,16 @@ impl SessionRunCodeHost {
             if let Some(execution) = &self.job_execution {
                 execution.block_steer();
                 if execution.was_steered() {
-                    return Err(ToolsError::PermissionDenied("PERMISSION_DENIED: a steered job cannot enter the browser approval flow".into()));
+                    return Err(ToolsError::PermissionDenied(
+                        "PERMISSION_DENIED: a steered job cannot enter the browser approval flow".into(),
+                    ));
                 }
             }
             return browser::call_sync(self, args, cancel, keeper);
         }
-        if matches!(tool, "bash" | "h.bash") && (args.get("background").is_some_and(|value| value != false) || args.get("foreground_wait_ms").is_some()) {
+        if matches!(tool, "bash" | "h.bash")
+            && (args.get("background").is_some_and(|value| value != false) || args.get("foreground_wait_ms").is_some())
+        {
             return Err(ToolsError::InvalidArgument("Nested h.bash cannot use background or foreground_wait_ms; omit both options and split longer work into shorter foreground calls".to_owned()));
         }
         if !is_supported_gateway_tool(tool) {
@@ -611,23 +596,30 @@ impl SessionRunCodeHost {
             // script that has changed something stay steerable; otherwise it keeps the foreground
             // and finishes, instead of stopping halfway at a later step that would have to ask.
             let unapproved_when_detached = self.pinned_policy.as_deref() == Some("auto_approve");
-            if is_mutating_tool(tool) && name != "bash" && !unapproved_when_detached { execution.block_steer(); }
+            if is_mutating_tool(tool) && name != "bash" && !unapproved_when_detached {
+                execution.block_steer();
+            }
         }
         if is_mutating_tool(tool) && !keeper.is_some_and(|k| k.already_launched()) {
             let detached = execution.is_some_and(|e| e.was_steered());
             let action = canonical_permission_action(tool);
             let ws_root = self.gateway.lock().expect("gateway").workspace_root().to_owned();
             let resources = permissions::approval_resources_in_workspace(&args, Some(&ws_root));
-            let always = !detached && self.permissions.always_allows(&self.permission_session, &[tool, action], &resources);
-            let policy = if detached { self.pinned_policy.clone().unwrap_or_else(|| "deny_unapproved".into()) }
-                else { self.policy.lock().expect("policy").clone() };
+            let always =
+                !detached && self.permissions.always_allows(&self.permission_session, &[tool, action], &resources);
+            let policy = if detached {
+                self.pinned_policy.clone().unwrap_or_else(|| "deny_unapproved".into())
+            } else {
+                self.policy.lock().expect("policy").clone()
+            };
             let resuming = keeper.is_some_and(|k| k.resuming_approval(tool));
-            if resuming || (policy != "auto_approve"
-                && !(policy == "auto_edits" && is_file_write_tool(tool))
-                && !always)
+            if resuming
+                || (policy != "auto_approve" && !(policy == "auto_edits" && is_file_write_tool(tool)) && !always)
             {
                 if detached {
-                    return Err(ToolsError::PermissionDenied("PERMISSION_DENIED: a steered job cannot acquire new foreground approval".into()));
+                    return Err(ToolsError::PermissionDenied(
+                        "PERMISSION_DENIED: a steered job cannot acquire new foreground approval".into(),
+                    ));
                 }
                 if !resuming && policy == "deny_unapproved" {
                     return Err(ToolsError::PermissionDenied(format!(
@@ -641,14 +633,17 @@ impl SessionRunCodeHost {
                     let ac = rpc_async_cancel.clone();
                     c.register_abort_hook(move || ac.cancel())
                 });
-                let _hook_guard = RpcCancelHookGuard {
-                    cancel: cancel.clone(),
-                    hook_id,
-                };
+                let _hook_guard = RpcCancelHookGuard { cancel: cancel.clone(), hook_id };
 
                 let decision = if let Some(k) = keeper {
-                    self.tokio_handle.block_on(k.permission(self, tool, resources, tool_permission_preview(&ws_root, tool, &args),
-                        &self.async_cancel, Some(&rpc_async_cancel)))?
+                    self.tokio_handle.block_on(k.permission(
+                        self,
+                        tool,
+                        resources,
+                        tool_permission_preview(&ws_root, tool, &args),
+                        &self.async_cancel,
+                        Some(&rpc_async_cancel),
+                    ))?
                 } else {
                     let (perm_id, rx, deadline) = self
                         .permissions
@@ -667,33 +662,35 @@ impl SessionRunCodeHost {
                     let permissions = Arc::clone(&self.permissions);
                     let async_cancel = self.async_cancel.clone();
                     self.tokio_handle.block_on(async move {
-                        permissions.await_decision(&perm_id, rx, deadline, &async_cancel, Some(&rpc_async_cancel)).await.map_err(|extra| {
-                            ToolsError::Cancelled(if extra {
-                                "CANCELLED: run_code call timed out or cancelled while awaiting permission".to_owned()
-                            } else {
-                                "CANCELLED: tool call cancelled while awaiting permission".to_owned()
+                        permissions
+                            .await_decision(&perm_id, rx, deadline, &async_cancel, Some(&rpc_async_cancel))
+                            .await
+                            .map_err(|extra| {
+                                ToolsError::Cancelled(if extra {
+                                    "CANCELLED: run_code call timed out or cancelled while awaiting permission"
+                                        .to_owned()
+                                } else {
+                                    "CANCELLED: tool call cancelled while awaiting permission".to_owned()
+                                })
                             })
-                        })
                     })?
                 };
 
                 if decision == PermissionDecisionKind::Reject {
-                    return Err(ToolsError::PermissionDenied(format!(
-                        "PERMISSION_DENIED: '{tool}' was not approved"
-                    )));
+                    return Err(ToolsError::PermissionDenied(format!("PERMISSION_DENIED: '{tool}' was not approved")));
                 }
             }
         }
 
-        if self.async_cancel.is_cancelled()
-            || cancel.as_ref().is_some_and(CancelToken::is_cancelled)
-        {
+        if self.async_cancel.is_cancelled() || cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
             return Err(ToolsError::Cancelled(
                 "CANCELLED: run_code call expired or cancelled before gateway execution".to_owned(),
             ));
         }
 
-        if name == "bash" { steer_fence = None; }
+        if name == "bash" {
+            steer_fence = None;
+        }
         if name == "image_gen" {
             let root = self.gateway.lock().expect("gateway").workspace_root().to_owned();
             let wait = self.async_cancel.child_token();
@@ -702,8 +699,11 @@ impl SessionRunCodeHost {
                 c.register_abort_hook(move || wait.cancel())
             });
             let _guard = RpcCancelHookGuard { cancel, hook_id };
-            let result = self.tokio_handle.block_on(image_gen::generate(&root, self.chatgpt.as_deref(), &args, &wait))?;
-            if let Some(job) = &self.h_summary.receipt_job { job.record_write()?; }
+            let result =
+                self.tokio_handle.block_on(image_gen::generate(&root, self.chatgpt.as_deref(), &args, &wait))?;
+            if let Some(job) = &self.h_summary.receipt_job {
+                job.record_write()?;
+            }
             return Ok(result);
         }
         if name == "makefun_deliver" {
@@ -724,15 +724,24 @@ impl SessionRunCodeHost {
             cfg.sessions = Some(
                 self.store
                     .read_with(move |c| {
-                        let mut plan = makefun_deliver::plan_sessions(c, &data_root, &sid, claude_dir.as_deref(), Some(repo_for_plan.as_path()));
+                        let mut plan = makefun_deliver::plan_sessions(
+                            c,
+                            &data_root,
+                            &sid,
+                            claude_dir.as_deref(),
+                            Some(repo_for_plan.as_path()),
+                        );
                         plan.mcp_server = mcp_server;
                         Ok(plan)
                     })
-                    .map_err(|e| ToolsError::InvalidArgument(format!("makefun_deliver: cannot read session family: {e}")))?,
+                    .map_err(|e| {
+                        ToolsError::InvalidArgument(format!("makefun_deliver: cannot read session family: {e}"))
+                    })?,
             );
             let token = cancel.clone();
             let async_cancel = self.async_cancel.clone();
-            let cancelled = move || async_cancel.is_cancelled() || token.as_ref().is_some_and(CancelToken::is_cancelled);
+            let cancelled =
+                move || async_cancel.is_cancelled() || token.as_ref().is_some_and(CancelToken::is_cancelled);
             let result = makefun_deliver::deliver(&args, &cfg, &cancelled)?;
             if result.get("session_notice").is_some() {
                 let slug = args["competition"].as_str().unwrap_or("?");
@@ -763,10 +772,11 @@ impl SessionRunCodeHost {
                     let gw = self.gateway.lock().expect("gateway");
                     (gw.features().clone(), gw.workspace_root().to_owned(), gw.prepare_bash_call(args, cancel)?)
                 };
-                let result = team_receipts::bash(self.h_summary.receipt_job.as_ref(), &root, &recorded_args, execute).and_then(|mut output| {
-                    self.gateway.lock().expect("gateway").finish_bash(&mut output);
-                    Ok((serde_json::to_value(output)?, Vec::new()))
-                });
+                let result = team_receipts::bash(self.h_summary.receipt_job.as_ref(), &root, &recorded_args, execute)
+                    .and_then(|mut output| {
+                        self.gateway.lock().expect("gateway").finish_bash(&mut output);
+                        Ok((serde_json::to_value(output)?, Vec::new()))
+                    });
                 (feat, root, result)
             } else if let Some(k) = keeper.filter(|_| matches!(name, "read" | "grep" | "glob")) {
                 let result = k.scan(self, cancel.as_ref().unwrap(), |token| {
@@ -777,7 +787,10 @@ impl SessionRunCodeHost {
             } else if let Some(k) = keeper.filter(|_| name == "daemon_start") {
                 let result = k.daemon_start(self, args, cancel);
                 return self.observe_callback(tool, &recorded_args, result);
-            } else if matches!(tool.strip_prefix("h.").unwrap_or(tool), "grep" | "glob" | "daemon_start" | "daemon_stop" | "daemon_logs") {
+            } else if matches!(
+                tool.strip_prefix("h.").unwrap_or(tool),
+                "grep" | "glob" | "daemon_start" | "daemon_stop" | "daemon_logs"
+            ) {
                 let (feat, root, execute) = {
                     let gw = self.gateway.lock().expect("gateway");
                     (gw.features().clone(), gw.workspace_root().to_owned(), gw.independent_call(tool, args, cancel))
@@ -788,14 +801,15 @@ impl SessionRunCodeHost {
                     let gw = self.gateway.lock().expect("gateway");
                     (gw.features().clone(), gw.workspace_root().to_owned())
                 };
-                let result = team_receipts::exact_verify(self.h_summary.receipt_job.as_ref(), &root, &recorded_args, || {
-                    let res = if let Some(k) = keeper {
-                        k.verify(self, &args, cancel.as_ref().unwrap())?
-                    } else {
-                        ToolGateway::verify_targets_shared(&self.gateway, &args, cancel)?
-                    };
-                    Ok((serde_json::to_value(res)?, Vec::new()))
-                });
+                let result =
+                    team_receipts::exact_verify(self.h_summary.receipt_job.as_ref(), &root, &recorded_args, || {
+                        let res = if let Some(k) = keeper {
+                            k.verify(self, &args, cancel.as_ref().unwrap())?
+                        } else {
+                            ToolGateway::verify_targets_shared(&self.gateway, &args, cancel)?
+                        };
+                        Ok((serde_json::to_value(res)?, Vec::new()))
+                    });
                 (feat, root, result)
             } else {
                 let mut gw = self.gateway.lock().expect("gateway");
@@ -805,13 +819,17 @@ impl SessionRunCodeHost {
                 if let Some(job) = &self.h_summary.receipt_job {
                     match &result {
                         Ok((value, _)) => {
-                            if is_file_write_tool(tool) && value["after_blake3"].as_str().is_some()
-                                && value["after_blake3"] != value["before_blake3"] {
+                            if is_file_write_tool(tool)
+                                && value["after_blake3"].as_str().is_some()
+                                && value["after_blake3"] != value["before_blake3"]
+                            {
                                 job.record_write()?;
                             }
-                            if tool == "h.apply_patch" && value.as_array().is_some_and(|files| {
-                                files.iter().any(|f| f["after_blake3"] != f["before_blake3"])
-                            }) {
+                            if tool == "h.apply_patch"
+                                && value
+                                    .as_array()
+                                    .is_some_and(|files| files.iter().any(|f| f["after_blake3"] != f["before_blake3"]))
+                            {
                                 job.record_write()?;
                             }
                         }
@@ -831,30 +849,27 @@ impl SessionRunCodeHost {
                 (gw.features().clone(), gw.workspace_root().to_owned(), result)
             };
             result.map(|(value, images)| {
-                    self.images.extend(images);
-                    if feat.compact_edit_ack && is_file_write_tool(tool) {
-                        harness_tools::project_file_mutation_ack(tool, &value).into_owned()
-                    } else if (feat.trace_bundling || feat.receipt_facts)
-                        && matches!(tool, "bash" | "h.bash" | "verify_targets" | "h.verify_targets")
-                    {
-                        harness_tools::project_tool_result_js_additive(
-                            tool,
-                            &value,
-                            &feat,
-                            Some(&root),
-                        )
-                        .into_owned()
-                    } else {
-                        value
-                    }
-                })
+                self.images.extend(images);
+                if feat.compact_edit_ack && is_file_write_tool(tool) {
+                    harness_tools::project_file_mutation_ack(tool, &value).into_owned()
+                } else if (feat.trace_bundling || feat.receipt_facts)
+                    && matches!(tool, "bash" | "h.bash" | "verify_targets" | "h.verify_targets")
+                {
+                    harness_tools::project_tool_result_js_additive(tool, &value, &feat, Some(&root)).into_owned()
+                } else {
+                    value
+                }
+            })
         };
         drop(steer_fence);
         self.observe_callback(tool, &recorded_args, result)
     }
 
     fn observe_callback(
-        &mut self, tool: &str, recorded_args: &Value, result: std::result::Result<Value, ToolsError>,
+        &mut self,
+        tool: &str,
+        recorded_args: &Value,
+        result: std::result::Result<Value, ToolsError>,
     ) -> std::result::Result<Value, ToolsError> {
         let signal = gateway_slump_signal(tool, result.as_ref());
         if let Some(signal) = signal {
@@ -876,33 +891,39 @@ impl SessionRunCodeHost {
         }
         Ok(val)
     }
-    pub(super) fn finish_keeper_bash(&self, mut output: harness_tools::BashResult, tool: &str) -> std::result::Result<Value, ToolsError> {
+    pub(super) fn finish_keeper_bash(
+        &self,
+        mut output: harness_tools::BashResult,
+        tool: &str,
+    ) -> std::result::Result<Value, ToolsError> {
         let gateway = self.gateway.lock().unwrap();
         gateway.finish_bash(&mut output);
         let value = serde_json::to_value(output)?;
         let features = gateway.features();
         Ok(if features.trace_bundling || features.receipt_facts {
-            harness_tools::project_tool_result_js_additive(tool, &value, features, Some(gateway.workspace_root())).into_owned()
-        } else { value })
+            harness_tools::project_tool_result_js_additive(tool, &value, features, Some(gateway.workspace_root()))
+                .into_owned()
+        } else {
+            value
+        })
     }
 
     pub(super) fn observe_resumed_bash(
-        &mut self, tool: &str, args: &Value, result: std::result::Result<Value, ToolsError>,
+        &mut self,
+        tool: &str,
+        args: &Value,
+        result: std::result::Result<Value, ToolsError>,
     ) -> std::result::Result<Value, ToolsError> {
         let result = self.observe_callback(tool, args, result);
         self.h_summary.record_call("bash", &HSummaryTracker::extract_meta("bash", args), result.as_ref());
         result
     }
-
 }
 
 /// applied_changes 的模型视图：去掉 unified_diff 全文和 blake3（模型刚写过这些改动，回显全文是重复上下文），
 /// 只留路径、操作、版本与改动行范围；界面/事件仍用完整结构。
 /// Model view of applied_changes: drop the full unified_diff and blake3 hashes, keep path/op/revs and hunk ranges.
-pub(super) fn model_view_applied_changes(
-    changes: &[harness_tools::FileMutationResult],
-    compact: bool,
-) -> Value {
+pub(super) fn model_view_applied_changes(changes: &[harness_tools::FileMutationResult], compact: bool) -> Value {
     Value::Array(
         changes
             .iter()
@@ -910,9 +931,8 @@ pub(super) fn model_view_applied_changes(
                 // 内容未变时显式标出，免得模型把"执行成功"当成"改到了"。
                 // Flag no-op mutations so the model cannot mistake success for an actual change.
                 if compact {
-                    let mut ack = harness_tools::compact_file_mutation_ack(
-                        &c.path, Some(&c.after_rev_short), &c.unified_diff,
-                    );
+                    let mut ack =
+                        harness_tools::compact_file_mutation_ack(&c.path, Some(&c.after_rev_short), &c.unified_diff);
                     if c.is_unchanged() {
                         ack["unchanged"] = json!(true);
                     }
@@ -1012,10 +1032,7 @@ pub(super) fn format_run_code_failure_json(
     if let Some((report, summary)) = batch {
         summary.attach_receipt(&mut out_obj);
         if !report.changes.is_empty() {
-            out_obj.insert(
-                "applied_changes".to_owned(),
-                model_view_applied_changes(&report.changes, compact_edit_ack),
-            );
+            out_obj.insert("applied_changes".to_owned(), model_view_applied_changes(&report.changes, compact_edit_ack));
             out_obj.insert("applied_writes_retained".to_owned(), Value::Bool(true));
             let applied = report.changes.iter().filter(|c| !c.is_unchanged()).count();
             out_obj.insert(
@@ -1054,16 +1071,19 @@ pub(super) fn dedup_preflight_diagnostics(obj: &mut serde_json::Map<String, Valu
     // A skipped status is already explicit. Keep actionable diagnostics and the raw event.
     if obj.get("preflight").and_then(|p| p.get("status")).and_then(Value::as_str) == Some("skipped") {
         for key in ["diagnostics", "preflight"] {
-            let Some(value) = obj.get_mut(key) else { continue; };
+            let Some(value) = obj.get_mut(key) else {
+                continue;
+            };
             let diagnostics = if key == "preflight" { value.get_mut("diagnostics") } else { Some(value) };
             if let Some(items) = diagnostics.and_then(Value::as_array_mut) {
                 items.retain(|d| !d["message"].as_str().is_some_and(|m| m.starts_with("PRECHECK_SKIPPED:")));
             }
         }
     }
-    if obj.get("diagnostics").is_some_and(|d| {
-        d.is_array() && obj.get("preflight").and_then(|p| p.get("diagnostics")) == Some(d)
-    }) {
+    if obj
+        .get("diagnostics")
+        .is_some_and(|d| d.is_array() && obj.get("preflight").and_then(|p| p.get("diagnostics")) == Some(d))
+    {
         if let Some(pf) = obj.get_mut("preflight").and_then(Value::as_object_mut) {
             pf.remove("diagnostics");
         }
@@ -1074,33 +1094,33 @@ const DEFAULT_OUTPUT_CHARS: usize = 8_000;
 
 /// 读取 maxChars 并夹到 1000..=50000 / Read maxChars, clamped to 1000..=50000.
 pub(super) fn output_cap(input: &Value) -> usize {
-    input
-        .get("maxChars")
-        .and_then(Value::as_u64)
-        .map_or(DEFAULT_OUTPUT_CHARS, |n| n.clamp(1_000, 50_000) as usize)
+    input.get("maxChars").and_then(Value::as_u64).map_or(DEFAULT_OUTPUT_CHARS, |n| n.clamp(1_000, 50_000) as usize)
 }
 
 /// Bound the entire serialized model response. Keep structural fields where possible
 /// and save the full omitted body (including oversized metadata) under a handle.
-pub(super) fn cap_model_output(
-    store: &Store,
-    session_id: &str,
-    out: String,
-    cap: usize,
-) -> String {
+pub(super) fn cap_model_output(store: &Store, session_id: &str, out: String, cap: usize) -> String {
     let out = if out.contains("error_context") {
         // The JS program keeps the raw BashResult. Only its direct return is a model view.
         if let Ok(mut response) = serde_json::from_str::<Value>(&out) {
             if let Some(bash) = response.get_mut("value").and_then(Value::as_object_mut) {
-                if bash.get("status").is_some_and(|s| s == "failed") && bash.contains_key("job_id")
-                    && bash.contains_key("stderr") && bash.contains_key("stdout") && bash.contains_key("error_context") {
+                if bash.get("status").is_some_and(|s| s == "failed")
+                    && bash.contains_key("job_id")
+                    && bash.contains_key("stderr")
+                    && bash.contains_key("stdout")
+                    && bash.contains_key("error_context")
+                {
                     bash.remove("error_context");
                     bash.remove("output");
                 }
             }
             response.to_string()
-        } else { out }
-    } else { out };
+        } else {
+            out
+        }
+    } else {
+        out
+    };
     if out.chars().count() <= cap {
         return out;
     }
@@ -1114,10 +1134,9 @@ pub(super) fn cap_model_output(
     match obj.remove("value") {
         None | Some(Value::Null) => {}
         Some(Value::String(s)) => parts.push(format!("return: {s}")),
-        Some(v) => parts.push(format!(
-            "return: {}",
-            serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
-        )),
+        Some(v) => {
+            parts.push(format!("return: {}", serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())))
+        }
     }
     // Charge every field, including diagnostics, stacks, diffs and receipts.
     let mut overhead = Value::Object(obj.clone()).to_string().chars().count();
@@ -1146,7 +1165,9 @@ pub(super) fn cap_model_output(
             }
         }
         std::mem::swap(&mut obj, &mut overflow);
-        if !overflow.is_empty() { parts.push(Value::Object(overflow).to_string()); }
+        if !overflow.is_empty() {
+            parts.push(Value::Object(overflow).to_string());
+        }
         overhead = used;
     }
     let full = parts.join("\n");
@@ -1178,7 +1199,9 @@ pub(super) fn cap_model_output(
         obj.insert("output".to_owned(), Value::String(text));
         let serialized = serde_json::to_string(&obj).unwrap();
         let len = serialized.chars().count();
-        if len <= cap || budget == 0 { return serialized; }
+        if len <= cap || budget == 0 {
+            return serialized;
+        }
         // Escape expansion in JSON (especially control characters) counts, too.
         budget = budget.saturating_mul(cap.saturating_sub(overhead + 220)) / (len - overhead).max(1);
     }
@@ -1196,15 +1219,26 @@ mod tests {
         let sid = f.create();
         let root = f.service.resolve_workspace_path("isolated").unwrap();
         let runner = SessionToolRunner::new(
-            sid.clone(), "isolated".into(), root, f.service.store.clone(),
+            sid.clone(),
+            "isolated".into(),
+            root,
+            f.service.store.clone(),
             Arc::new(Mutex::new(HarnessFeatures::ultra_saver())),
             Arc::new(Mutex::new("auto_approve".into())),
-            f.service.dispatcher.clone(), f.service.permissions.clone(),
+            f.service.dispatcher.clone(),
+            f.service.permissions.clone(),
         );
         let run = async |id: &str, code: &str| {
-            runner.execute(CallId::new(id), "run_code".into(), json!({
-                "code": code, "rationale": "Exercise the model view of a finished script."
-            }), CancellationToken::new()).await
+            runner
+                .execute(
+                    CallId::new(id),
+                    "run_code".into(),
+                    json!({
+                        "code": code, "rationale": "Exercise the model view of a finished script."
+                    }),
+                    CancellationToken::new(),
+                )
+                .await
         };
         let text = |res: &ToolExecResult| harness_tools::run_code_model_text(&res.output);
 
@@ -1302,17 +1336,12 @@ mod tests {
         tracker.record_call("edit", &me, Ok(&re));
 
         // 9) h.write CAS ok
-        let mw1 = HSummaryTracker::extract_meta(
-            "write",
-            &json!({ "path": "c.rs", "content": "x", "expected_rev": "rev0" }),
-        );
+        let mw1 =
+            HSummaryTracker::extract_meta("write", &json!({ "path": "c.rs", "content": "x", "expected_rev": "rev0" }));
         tracker.record_call("write", &mw1, Ok(&json!({ "path": "c.rs" })));
 
         // 10) h.write error (simulating caught JS error)
-        let mw2 = HSummaryTracker::extract_meta(
-            "write",
-            &json!({ "path": "c.rs", "content": "x", "force": true }),
-        );
+        let mw2 = HSummaryTracker::extract_meta("write", &json!({ "path": "c.rs", "content": "x", "force": true }));
         let err = ToolsError::PermissionDenied("PERMISSION_DENIED: denied".to_owned());
         tracker.record_call("write", &mw2, Err(&err));
 
@@ -1381,24 +1410,35 @@ mod tests {
         std::fs::write(root.join("a"), "one\ntwo\n").unwrap();
         std::fs::write(root.join("b"), "other\n").unwrap();
         let mut runner = SessionToolRunner::new(
-            sid.clone(), "isolated".into(), root.clone(), f.service.store.clone(),
+            sid.clone(),
+            "isolated".into(),
+            root.clone(),
+            f.service.store.clone(),
             Arc::new(Mutex::new(HarnessFeatures::ultra_saver())),
             Arc::new(Mutex::new("deny_unapproved".into())),
-            f.service.dispatcher.clone(), f.service.permissions.clone(),
+            f.service.dispatcher.clone(),
+            f.service.permissions.clone(),
         );
         runner.readonly_tool_access = Some(false);
         let code = r#"
             const rows = await h.read_many(['b',{path:'a',start:2,end:2}]);
             return rows.map(r=>r.content);
         "#;
-        let res = runner.execute(CallId::new("rc-many"), "run_code".into(), json!({
-            "code": code, "rationale": "Read two independent excerpts without changing files."
-        }), CancellationToken::new()).await;
+        let res = runner
+            .execute(
+                CallId::new("rc-many"),
+                "run_code".into(),
+                json!({
+                    "code": code, "rationale": "Read two independent excerpts without changing files."
+                }),
+                CancellationToken::new(),
+            )
+            .await;
         assert!(!res.is_error, "{}", res.output);
         let result: Value = serde_json::from_str(&res.output).unwrap();
         assert_eq!(result["value"], json!(["other\n", "two\n"]));
         let events = f.events(&sid, "tool.state");
-        let event = events.iter().find(|e| e["call_id"]=="rc-many" && e["state"]=="completed").unwrap();
+        let event = events.iter().find(|e| e["call_id"] == "rc-many" && e["state"] == "completed").unwrap();
         assert_eq!(event["h_summary"]["by_tool"]["read"], 2);
         assert_eq!(event["h_summary"]["read"]["ranged_calls"], 1);
         assert_eq!(res.applied_file_changes, 0);
@@ -1410,8 +1450,14 @@ mod tests {
         let f = Fixture::new();
         let sid = f.create();
         let root = f.service.resolve_workspace_path("isolated").unwrap();
-        let lines: String = (1..=20).map(|i| format!("line_{i}
-")).collect();
+        let lines: String = (1..=20)
+            .map(|i| {
+                format!(
+                    "line_{i}
+"
+                )
+            })
+            .collect();
         std::fs::write(root.join("sample.txt"), &lines).unwrap();
 
         let runner = SessionToolRunner::new(
@@ -1419,7 +1465,11 @@ mod tests {
             "isolated".into(),
             root.clone(),
             f.service.store.clone(),
-            Arc::new(Mutex::new(HarnessFeatures { compact_edit_ack: true, object_object_hint: true, ..HarnessFeatures::ultra_saver() })),
+            Arc::new(Mutex::new(HarnessFeatures {
+                compact_edit_ack: true,
+                object_object_hint: true,
+                ..HarnessFeatures::ultra_saver()
+            })),
             Arc::new(Mutex::new("auto_approve".into())),
             f.service.dispatcher.clone(),
             f.service.permissions.clone(),
@@ -1490,10 +1540,7 @@ mod tests {
         assert_eq!(hs["edit"]["object_overload_calls"], 1);
         assert_eq!(hs["write"]["cas_calls"], 1);
         assert_eq!(hs["logs_bytes"], "log_entry".len());
-        assert_eq!(
-            hs["value_bytes"],
-            serde_json::to_string(&parsed["value"]).unwrap().len()
-        );
+        assert_eq!(hs["value_bytes"], serde_json::to_string(&parsed["value"]).unwrap().len());
 
         // Also verify failed run_code + >16k output truncation independence
         let big_code = r#"
@@ -1565,7 +1612,10 @@ mod model_view_changes_tests {
     #[test]
     fn object_hint_appends_only_to_model_logs_when_enabled() {
         let raw = vec!["[object Object]\n[object Object]\n[object Object]".to_owned()];
-        assert!(matches!(model_view_run_code_logs(&raw, &HarnessFeatures::default(), None, None, None), std::borrow::Cow::Borrowed(_)));
+        assert!(matches!(
+            model_view_run_code_logs(&raw, &HarnessFeatures::default(), None, None, None),
+            std::borrow::Cow::Borrowed(_)
+        ));
         let features = HarnessFeatures { object_object_hint: true, ..HarnessFeatures::default() };
         let projected = model_view_run_code_logs(&raw, &features, None, None, None);
         assert_eq!(&projected[..raw.len()], raw.as_slice());
@@ -1598,19 +1648,10 @@ mod model_view_changes_tests {
             model_view_run_code_logs(&raw, &HarnessFeatures::default(), Some(false), Some(0), Some(0)),
             std::borrow::Cow::Borrowed(_)
         ));
-        let projected = model_view_run_code_logs(
-            &raw,
-            &HarnessFeatures::default(),
-            Some(true),
-            Some(3),
-            Some(1),
-        );
+        let projected = model_view_run_code_logs(&raw, &HarnessFeatures::default(), Some(true), Some(3), Some(1));
         assert_eq!(
             projected.as_ref(),
-            &[
-                "ok".to_owned(),
-                "[logs truncated: 3 console calls dropped, including 1 console.error]".to_owned()
-            ]
+            &["ok".to_owned(), "[logs truncated: 3 console calls dropped, including 1 console.error]".to_owned()]
         );
     }
 
@@ -1621,7 +1662,8 @@ mod model_view_changes_tests {
                 "change_id": "c", "path": "a.py", "operation": "replace",
                 "before_rev_short": before.map(|_| "r0"), "before_blake3": before,
                 "after_rev_short": "r0", "after_blake3": after, "unified_diff": ""
-            })).unwrap()
+            }))
+            .unwrap()
         };
         let noop = mk(Some("same"), "same");
         let changed = mk(Some("b0"), "b1");
@@ -1641,12 +1683,16 @@ mod model_view_changes_tests {
             "before_rev_short": "r0", "before_blake3": "b0",
             "after_rev_short": "r1", "after_blake3": "b1",
             "unified_diff": "--- a/a.py\n+++ b/a.py\n@@ -3,2 +3,3 @@\n x\n-y\n+y2\n+z\n"
-        })).unwrap();
+        }))
+        .unwrap();
         let changes = [c];
         let v = model_view_applied_changes(&changes, false);
-        assert_eq!(model_view_applied_changes(&changes, true), json!([
-            {"path":"a.py", "ok":true, "after_rev_short":"r1", "line_range":[4,5]}
-        ]));
+        assert_eq!(
+            model_view_applied_changes(&changes, true),
+            json!([
+                {"path":"a.py", "ok":true, "after_rev_short":"r1", "line_range":[4,5]}
+            ])
+        );
         let o = &v[0];
         assert!(o.get("unified_diff").is_none() && o.get("after_blake3").is_none());
         assert_eq!(o["after_rev_short"], "r1");

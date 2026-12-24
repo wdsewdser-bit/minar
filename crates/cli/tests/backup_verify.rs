@@ -25,10 +25,15 @@ fn snapshot(n: usize, alter: impl FnOnce(&Store)) -> Snapshot {
     let mut cfg = StoreConfig::new(&data);
     cfg.simulated_free_bytes = Some(10 * 1024 * 1024 * 1024);
     let store = Store::open(cfg).unwrap();
-    store.write_with(|tx,_|{
-        tx.execute("INSERT INTO workspace(id,path_display,path_key,created_at_ms) VALUES('ws','private-path','key',1)",[])?;
-        Ok(())
-    }).unwrap();
+    store
+        .write_with(|tx, _| {
+            tx.execute(
+                "INSERT INTO workspace(id,path_display,path_key,created_at_ms) VALUES('ws','private-path','key',1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     let features = HarnessFeatures::default();
     let mut paths = Vec::new();
     for (sid, letter) in [(SID, b'x'), (OTHER, b'y')] {
@@ -49,14 +54,7 @@ fn snapshot(n: usize, alter: impl FnOnce(&Store)) -> Snapshot {
             })
             .unwrap();
         let a = store
-            .put_attachment(
-                sid,
-                &format!("att_{letter}"),
-                "private.txt",
-                "text/plain",
-                &vec![letter; 40_000],
-                1,
-            )
+            .put_attachment(sid, &format!("att_{letter}"), "private.txt", "text/plain", &vec![letter; 40_000], 1)
             .unwrap();
         paths.push(data.join("blobs").join(a.blob.blake3));
     }
@@ -76,22 +74,14 @@ fn snapshot(n: usize, alter: impl FnOnce(&Store)) -> Snapshot {
     alter(&store);
     store.shutdown().unwrap();
     drop(store);
-    Snapshot {
-        db: data.join("database.sqlite"),
-        own: paths[0].clone(),
-        other: paths[1].clone(),
-        _dir: dir,
-    }
+    Snapshot { db: data.join("database.sqlite"), own: paths[0].clone(), other: paths[1].clone(), _dir: dir }
 }
 
 fn invoke(db: &Path, sid: &str) -> Value {
     let dir = db.parent().unwrap();
     let before = fs::read(db).unwrap();
     let entries = || {
-        let mut list: Vec<_> = fs::read_dir(dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
+        let mut list: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name()).collect();
         list.sort();
         list
     };
@@ -103,25 +93,13 @@ fn invoke(db: &Path, sid: &str) -> Value {
         .env("HARNESS_HOME", dir.join("absent-private-home"))
         .output()
         .unwrap();
-    assert!(
-        out.stderr.is_empty(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(
-        out.status.success(),
-        result["status"] == "verified",
-        "{result}"
-    );
+    assert_eq!(out.status.success(), result["status"] == "verified", "{result}");
     assert!(!result.to_string().contains("private"));
     assert!(!result.to_string().contains("私有"));
     assert_eq!(before, fs::read(db).unwrap());
-    assert_eq!(
-        names,
-        entries(),
-        "must not create WAL, auth, config or a new home"
-    );
+    assert_eq!(names, entries(), "must not create WAL, auth, config or a new home");
     result
 }
 #[test]
@@ -175,10 +153,7 @@ fn unknown_schema_incomplete_and_live_copies_are_not_opened_for_repair() {
     let f = snapshot(1, |store| {
         store
             .write_with(|tx, _| {
-                tx.execute(
-                    "UPDATE schema_migration SET checksum='private-unknown' WHERE version=1",
-                    [],
-                )?;
+                tx.execute("UPDATE schema_migration SET checksum='private-unknown' WHERE version=1", [])?;
                 Ok(())
             })
             .unwrap();
@@ -186,10 +161,7 @@ fn unknown_schema_incomplete_and_live_copies_are_not_opened_for_repair() {
     assert_eq!(invoke(&f.db, SID)["reason"], "unknown_schema");
     fs::write(f.db.with_extension("sqlite-wal"), b"private-uncheckpointed").unwrap();
     assert_eq!(invoke(&f.db, SID)["status"], "unreadable");
-    let output = harness_process::command(env!("CARGO_BIN_EXE_harness"))
-        .args(["backup", "restore"])
-        .output()
-        .unwrap();
+    let output = harness_process::command(env!("CARGO_BIN_EXE_harness")).args(["backup", "restore"]).output().unwrap();
     assert!(!output.status.success());
 }
 #[cfg(unix)]
@@ -228,10 +200,7 @@ fn message(store: &Store, bytes: Vec<u8>) {
     .to_string();
     store
         .write_with(move |tx, _| {
-            tx.execute(
-                "UPDATE event SET payload_json=?1 WHERE event_id='private-event'",
-                [body],
-            )?;
+            tx.execute("UPDATE event SET payload_json=?1 WHERE event_id='private-event'", [body])?;
             Ok(())
         })
         .unwrap();
@@ -240,40 +209,23 @@ fn message(store: &Store, bytes: Vec<u8>) {
 fn nested_refs_and_malformed_canonical_messages_are_not_silent_fallbacks() {
     let f = snapshot(1, |store| {
         let image = harness_types::BlobRef::from_bytes(b"private-not-in-store", "image/png");
-        message(
-            store,
-            serde_json::to_vec(&json!([{"type":"image","blob":image}])).unwrap(),
-        );
+        message(store, serde_json::to_vec(&json!([{"type":"image","blob":image}])).unwrap());
     });
     let result = invoke(&f.db, SID);
     assert_eq!(result["status"], "partial", "{result}");
     assert_eq!(result["checked"]["missing"], 1);
     let f = snapshot(1, |store| message(store, b"not valid JSON".to_vec()));
     assert_eq!(invoke(&f.db, SID)["reason"], "invalid_message");
-    let f = snapshot(1, |store| {
-        message(
-            store,
-            br#"[{"type":"text","text":"private-message"}]"#.to_vec(),
-        )
-    });
+    let f = snapshot(1, |store| message(store, br#"[{"type":"text","text":"private-message"}]"#.to_vec()));
     assert_eq!(invoke(&f.db, SID)["status"], "verified");
 }
 
 #[test]
 fn explicit_limits_stream_gaps_and_inline_corruption_fail_closed() {
     for (sql, reason) in [
-        (
-            "UPDATE stream SET last_seq=250001 WHERE id='private-session'",
-            "budget",
-        ),
-        (
-            "UPDATE stream SET last_seq=last_seq+1 WHERE id='private-session'",
-            "event_sequence",
-        ),
-        (
-            "UPDATE blob SET inline_data=zeroblob(byte_len) WHERE storage='inline'",
-            "blobs",
-        ),
+        ("UPDATE stream SET last_seq=250001 WHERE id='private-session'", "budget"),
+        ("UPDATE stream SET last_seq=last_seq+1 WHERE id='private-session'", "event_sequence"),
+        ("UPDATE blob SET inline_data=zeroblob(byte_len) WHERE storage='inline'", "blobs"),
     ] {
         let f = snapshot(1, |store| {
             store

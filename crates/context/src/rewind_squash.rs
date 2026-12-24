@@ -28,8 +28,7 @@ pub fn should_mark_tx_start(
     if current_tx_start.is_some() {
         return None;
     }
-    if exploration_output_tokens.saturating_add(thinking_tokens) <= DEFAULT_TX_START_THRESHOLD_TOKENS
-    {
+    if exploration_output_tokens.saturating_add(thinking_tokens) <= DEFAULT_TX_START_THRESHOLD_TOKENS {
         return None;
     }
     latest_sealed_checkpoint_id.cloned()
@@ -164,12 +163,15 @@ pub fn assemble_rewind_squash(input: &RewindSquashInput) -> SquashOutcome {
     // 3. Three-track execution & explicit degradation warning when rewind is unavailable.
     if input.capabilities.squash_strategy == SquashStrategy::MicroWindowRebuild {
         return SquashOutcome::DegradeToHandoffOnly {
-            warning: "agy-bridge does not support in-window Rewind-Squash; degrading to skeletal handoff compaction".to_string(),
+            warning: "agy-bridge does not support in-window Rewind-Squash; degrading to skeletal handoff compaction"
+                .to_string(),
         };
     }
     if !input.capabilities.rewind_available {
         return SquashOutcome::DegradeToHandoffOnly {
-            warning: "backend rewind_available is false after self-check; degrading Rewind-Squash to handoff-only compaction".to_string(),
+            warning:
+                "backend rewind_available is false after self-check; degrading Rewind-Squash to handoff-only compaction"
+                    .to_string(),
         };
     }
 
@@ -204,9 +206,7 @@ pub fn assemble_rewind_squash(input: &RewindSquashInput) -> SquashOutcome {
             None => true,
         }
     };
-    let is_in_interval = |m: &Message| -> bool {
-        !is_in_prefix(m) && !is_in_suffix(m)
-    };
+    let is_in_interval = |m: &Message| -> bool { !is_in_prefix(m) && !is_in_suffix(m) };
 
     // 5. 确定区间内必须保留的消息（Pin 永驻消息、用户说过的每句话、最后一条 Role::User、以及与保留消息配对的工具消息）
     // 5. Preserve pinned messages, everything the user said, the last user-role message, and call_id pairing partners.
@@ -215,10 +215,7 @@ pub fn assemble_rewind_squash(input: &RewindSquashInput) -> SquashOutcome {
         .map(|m| is_in_prefix(m) || is_in_suffix(m) || m.is_pinned || m.is_real_user_input())
         .collect();
 
-    if let Some(last_user_idx) = normalized_msgs
-        .iter()
-        .rposition(|m| is_in_interval(m) && m.role == Role::User)
-    {
+    if let Some(last_user_idx) = normalized_msgs.iter().rposition(|m| is_in_interval(m) && m.role == Role::User) {
         keep_flags[last_user_idx] = true;
     }
 
@@ -244,10 +241,7 @@ pub fn assemble_rewind_squash(input: &RewindSquashInput) -> SquashOutcome {
             }
         }
 
-        let unmatched: BTreeSet<String> = kept_uses
-            .symmetric_difference(&kept_results)
-            .cloned()
-            .collect();
+        let unmatched: BTreeSet<String> = kept_uses.symmetric_difference(&kept_results).cloned().collect();
         if unmatched.is_empty() {
             break;
         }
@@ -258,9 +252,7 @@ pub fn assemble_rewind_squash(input: &RewindSquashInput) -> SquashOutcome {
                 continue;
             }
             let carries_partner = m.blocks.iter().any(|b| match b {
-                Block::ToolUse { call_id, .. } | Block::ToolResult { call_id, .. } => {
-                    unmatched.contains(&call_id.0)
-                }
+                Block::ToolUse { call_id, .. } | Block::ToolResult { call_id, .. } => unmatched.contains(&call_id.0),
                 _ => false,
             });
             if carries_partner {
@@ -297,16 +289,9 @@ pub fn assemble_rewind_squash(input: &RewindSquashInput) -> SquashOutcome {
     // 7. 确定性生成 system_squash 折叠文本（DESIGN 5.6 标准格式 + 笔记结晶）
     // 7. Deterministically format system_squash summary.
     let squash_seq = effective_through_seq.max(input.from_seq.min(effective_through_seq));
-    let summary = format_system_squash_summary(
-        input,
-        effective_through_seq,
-        preflight_skipped_timeout,
-        &squashed_notes,
-    );
-    let system_squash_block = Block::SystemSquash {
-        summary: summary.clone(),
-        squashed_through_seq: squash_seq,
-    };
+    let summary =
+        format_system_squash_summary(input, effective_through_seq, preflight_skipped_timeout, &squashed_notes);
+    let system_squash_block = Block::SystemSquash { summary: summary.clone(), squashed_through_seq: squash_seq };
 
     let command = BackendCommand::RewindTo {
         checkpoint_id: checkpoint_id.clone(),
@@ -372,21 +357,12 @@ pub fn assemble_rewind_squash(input: &RewindSquashInput) -> SquashOutcome {
         }
     }
 
-    SquashOutcome::Executed {
-        command,
-        system_squash_block,
-        summary,
-        rewound_messages,
-        preflight_skipped_timeout,
-    }
+    SquashOutcome::Executed { command, system_squash_block, summary, rewound_messages, preflight_skipped_timeout }
 }
 
 /// 计算不破坏 `ToolUse` / `ToolResult` 配对的后置截断 seq；返回 `None` 表示全部消息均归入后缀。
 /// Find largest `t <= initial_through_seq` such that no message in `<= t` pairs with `> t`.
-fn compute_pairing_safe_suffix_cut(
-    messages: &[Message],
-    initial_through_seq: u64,
-) -> Option<u64> {
+fn compute_pairing_safe_suffix_cut(messages: &[Message], initial_through_seq: u64) -> Option<u64> {
     let mut through = Some(initial_through_seq);
     while let Some(t) = through {
         let mut pre_uses: BTreeSet<String> = BTreeSet::new();
@@ -421,11 +397,8 @@ fn compute_pairing_safe_suffix_cut(
             }
         }
 
-        let split_ids: BTreeSet<String> = pre_uses
-            .intersection(&suffix_results)
-            .chain(pre_results.intersection(&suffix_uses))
-            .cloned()
-            .collect();
+        let split_ids: BTreeSet<String> =
+            pre_uses.intersection(&suffix_results).chain(pre_results.intersection(&suffix_uses)).cloned().collect();
 
         if split_ids.is_empty() {
             return Some(t);
@@ -455,11 +428,7 @@ fn compute_pairing_safe_suffix_cut(
 
 /// 计算不破坏 `ToolUse` / `ToolResult` 配对的前置截断 seq；返回 `None` 表示前缀需为空（全部入折叠区间配对处理）。
 /// Find largest `cut <= initial_cut` such that no ToolUse/ToolResult in `<= cut` has its partner in `(cut, through_seq]`.
-fn compute_pairing_safe_prefix_cut(
-    messages: &[Message],
-    initial_cut: u64,
-    through_seq: u64,
-) -> Option<u64> {
+fn compute_pairing_safe_prefix_cut(messages: &[Message], initial_cut: u64, through_seq: u64) -> Option<u64> {
     let mut cut = Some(initial_cut);
     while let Some(c) = cut {
         let mut prefix_uses: BTreeSet<String> = BTreeSet::new();
@@ -536,17 +505,18 @@ fn note_priority(n: &NoteTag) -> u8 {
 
 fn collect_squash_rationales(input: &RewindSquashInput) -> Vec<String> {
     let assistant_blocks = || {
-        input.window_messages.iter()
+        input
+            .window_messages
+            .iter()
             .filter(|msg| {
-                msg.role == Role::Assistant
-                    && msg.seq > input.tx_start_through_seq
-                    && msg.seq <= input.through_seq
+                msg.role == Role::Assistant && msg.seq > input.tx_start_through_seq && msg.seq <= input.through_seq
             })
             .flat_map(|msg| &msg.blocks)
     };
     let mut rationales: Vec<_> = assistant_blocks()
         .filter_map(|block| match block {
-            Block::ToolUse { rationale, input, .. } => rationale.as_deref()
+            Block::ToolUse { rationale, input, .. } => rationale
+                .as_deref()
                 .filter(|r| !r.trim().is_empty())
                 .or_else(|| input.get("rationale").and_then(serde_json::Value::as_str)),
             _ => None,
@@ -572,10 +542,7 @@ fn format_system_squash_summary(
     squashed_notes: &[NoteTag],
 ) -> String {
     let mut lines = Vec::new();
-    lines.push(format!(
-        "已完成微事务 [#{}~#{}]:",
-        input.from_seq, effective_through_seq
-    ));
+    lines.push(format!("已完成微事务 [#{}~#{}]:", input.from_seq, effective_through_seq));
 
     let norm_rationales = collect_squash_rationales(input);
     let rationale_text = if norm_rationales.is_empty() {
@@ -597,10 +564,7 @@ fn format_system_squash_summary(
     };
 
     if input.file_diffs.is_empty() {
-        lines.push(format!(
-            "- 快照变更摘要 (Snapshot Diff): 无文件写入 ({})",
-            preflight_tag
-        ));
+        lines.push(format!("- 快照变更摘要 (Snapshot Diff): 无文件写入 ({})", preflight_tag));
     } else {
         let mut sorted_diffs: Vec<SquashedFileDiff> = input
             .file_diffs
@@ -631,20 +595,9 @@ fn format_system_squash_summary(
 
     let notes_start = lines.len();
     for note in squashed_notes {
-        let task = note
-            .task_key
-            .as_deref()
-            .map(|t| format!(" task={}", t))
-            .unwrap_or_default();
-        let status = note
-            .status
-            .as_deref()
-            .map(|s| format!(" status={}", s))
-            .unwrap_or_default();
-        let ev = note
-            .evidence_seq
-            .map(|e| format!(" evidence=#{}", e))
-            .unwrap_or_default();
+        let task = note.task_key.as_deref().map(|t| format!(" task={}", t)).unwrap_or_default();
+        let status = note.status.as_deref().map(|s| format!(" status={}", s)).unwrap_or_default();
+        let ev = note.evidence_seq.map(|e| format!(" evidence=#{}", e)).unwrap_or_default();
         lines.push(format!(
             "- 事务笔记 (<note:{}{}{}{}>): {}",
             crate::skeletal_tower::note_display_kind(&note.kind),
@@ -661,7 +614,11 @@ fn format_system_squash_summary(
     let notes_chars: usize = notes.iter().map(|n| n.chars().count() + 1).sum();
     let head_budget = SQUASH_SUMMARY_MAX_CHARS.saturating_sub(notes_chars).max(1_000);
     if head.chars().count() > head_budget {
-        head = format!("{}\n…(摘要超出 {} 字符上限，已截断)", head.chars().take(head_budget).collect::<String>(), SQUASH_SUMMARY_MAX_CHARS);
+        head = format!(
+            "{}\n…(摘要超出 {} 字符上限，已截断)",
+            head.chars().take(head_budget).collect::<String>(),
+            SQUASH_SUMMARY_MAX_CHARS
+        );
     }
     std::iter::once(head).chain(notes).collect::<Vec<_>>().join("\n")
 }
@@ -695,10 +652,7 @@ fn split_excerpt(e: &str) -> Option<(String, String)> {
     let norm = normalize_newlines(e);
     if let Some(rest) = norm.strip_prefix(EXCERPT_BEFORE_MARK) {
         if let Some(idx) = rest.find(EXCERPT_AFTER_MARK) {
-            return Some((
-                rest[..idx].to_string(),
-                rest[idx + EXCERPT_AFTER_MARK.len()..].to_string(),
-            ));
+            return Some((rest[..idx].to_string(), rest[idx + EXCERPT_AFTER_MARK.len()..].to_string()));
         }
     }
     let mut lines = norm.lines();
@@ -744,9 +698,8 @@ fn chain_order(group: Vec<SquashedFileDiff>) -> Vec<SquashedFileDiff> {
     let n = group.len();
     let mut used = vec![false; n];
     let mut out = Vec::with_capacity(n);
-    let start = (0..n)
-        .find(|&i| !(0..n).any(|j| j != i && group[j].post_rev_short == group[i].pre_rev_short))
-        .unwrap_or(0);
+    let start =
+        (0..n).find(|&i| !(0..n).any(|j| j != i && group[j].post_rev_short == group[i].pre_rev_short)).unwrap_or(0);
     let mut cur = start;
     loop {
         used[cur] = true;
@@ -822,9 +775,17 @@ fn format_file_diff_lines(sorted_diffs: Vec<SquashedFileDiff>, preflight_tag: &s
         let times = if count > 1 { format!(", {} 次变更", count) } else { String::new() };
         let head = format!(
             "- 快照变更摘要 (Snapshot Diff): {} {} (+{}/-{}, pre_rev: {} -> post_rev: {}{}, {})",
-            d.operation, clip_chars(&d.path, 300), d.lines_added, d.lines_removed, d.pre_rev_short, d.post_rev_short, times, preflight_tag
+            d.operation,
+            clip_chars(&d.path, 300),
+            d.lines_added,
+            d.lines_removed,
+            d.pre_rev_short,
+            d.post_rev_short,
+            times,
+            preflight_tag
         );
-        let diff = if d.unified_diff_excerpt.is_empty() { None } else { Some(format!("  diff: {}", d.unified_diff_excerpt)) };
+        let diff =
+            if d.unified_diff_excerpt.is_empty() { None } else { Some(format!("  diff: {}", d.unified_diff_excerpt)) };
         let head_len = head.chars().count() + 1;
         let diff_len = diff.as_ref().map_or(0, |s| s.chars().count() + 1);
         if used_chars + head_len > SQUASH_FILE_SECTION_MAX_CHARS {

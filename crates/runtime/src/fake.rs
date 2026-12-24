@@ -8,9 +8,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures_core::Stream;
-use harness_types::{
-    CallId, ModelEvent, PreparedRequest, ProviderError, RequestCapabilities, TokenUsage,
-};
+use harness_types::{CallId, ModelEvent, PreparedRequest, ProviderError, RequestCapabilities, TokenUsage};
 use serde_json::Value;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -34,13 +32,8 @@ impl FakeStepScript {
     pub fn text(content: impl Into<String>) -> Self {
         Self {
             events: vec![
-                Ok(ModelEvent::TextDelta {
-                    text: content.into(),
-                }),
-                Ok(ModelEvent::Finished {
-                    finish_reason: "stop".to_string(),
-                    native_finish_reason: None,
-                }),
+                Ok(ModelEvent::TextDelta { text: content.into() }),
+                Ok(ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None }),
             ],
             delay: None,
             on_start: None,
@@ -52,9 +45,7 @@ impl FakeStepScript {
     pub fn text_with_cache_read(content: impl Into<String>, cache_read_tokens: u64) -> Self {
         Self {
             events: vec![
-                Ok(ModelEvent::TextDelta {
-                    text: content.into(),
-                }),
+                Ok(ModelEvent::TextDelta { text: content.into() }),
                 Ok(ModelEvent::Usage {
                     usage: TokenUsage {
                         input_tokens: cache_read_tokens + 200,
@@ -65,10 +56,7 @@ impl FakeStepScript {
                         ..TokenUsage::default()
                     },
                 }),
-                Ok(ModelEvent::Finished {
-                    finish_reason: "stop".to_string(),
-                    native_finish_reason: None,
-                }),
+                Ok(ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None }),
             ],
             delay: None,
             on_start: None,
@@ -79,10 +67,7 @@ impl FakeStepScript {
     /// 返回空回合（无文本、无工具调用、直接结束）/ Emit an empty model turn.
     pub fn empty() -> Self {
         Self {
-            events: vec![Ok(ModelEvent::Finished {
-                finish_reason: "stop".to_string(),
-                native_finish_reason: None,
-            })],
+            events: vec![Ok(ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None })],
             delay: None,
             on_start: None,
             wait_for_release: None,
@@ -91,44 +76,19 @@ impl FakeStepScript {
 
     /// 发射工具调用并结束本步 / Emit one or more tool calls and finish this step.
     pub fn tool_calls(calls: Vec<(CallId, String, Value)>) -> Self {
-        let mut events: Vec<Result<ModelEvent, ProviderError>> = calls
-            .into_iter()
-            .map(|(call_id, name, input)| {
-                Ok(ModelEvent::ToolCall {
-                    call_id,
-                    name,
-                    input,
-                })
-            })
-            .collect();
-        events.push(Ok(ModelEvent::Finished {
-            finish_reason: "tool_calls".to_string(),
-            native_finish_reason: None,
-        }));
-        Self {
-            events,
-            delay: None,
-            on_start: None,
-            wait_for_release: None,
-        }
+        let mut events: Vec<Result<ModelEvent, ProviderError>> =
+            calls.into_iter().map(|(call_id, name, input)| Ok(ModelEvent::ToolCall { call_id, name, input })).collect();
+        events.push(Ok(ModelEvent::Finished { finish_reason: "tool_calls".to_string(), native_finish_reason: None }));
+        Self { events, delay: None, on_start: None, wait_for_release: None }
     }
 
     /// 模拟流中返回供应商错误 / Fail the step with a `ProviderError`.
     pub fn error(err: ProviderError) -> Self {
-        Self {
-            events: vec![Err(err)],
-            delay: None,
-            on_start: None,
-            wait_for_release: None,
-        }
+        Self { events: vec![Err(err)], delay: None, on_start: None, wait_for_release: None }
     }
 
     /// 附加确定性栅栏（用于测试运行中取消与并发串行化）/ Attach start/release barriers.
-    pub fn with_barriers(
-        mut self,
-        on_start: Arc<Notify>,
-        wait_for_release: Arc<Notify>,
-    ) -> Self {
+    pub fn with_barriers(mut self, on_start: Arc<Notify>, wait_for_release: Arc<Notify>) -> Self {
         self.on_start = Some(on_start);
         self.wait_for_release = Some(wait_for_release);
         self
@@ -142,12 +102,7 @@ impl FakeStepScript {
 
     /// 使用自定义事件序列构建脚本（如流式多条 Usage）/ Construct a script with custom events.
     pub fn from_events(events: Vec<Result<ModelEvent, ProviderError>>) -> Self {
-        Self {
-            events,
-            delay: None,
-            on_start: None,
-            wait_for_release: None,
-        }
+        Self { events, delay: None, on_start: None, wait_for_release: None }
     }
 }
 
@@ -225,14 +180,28 @@ impl RuntimeBackend for FakeBackend {
         true
     }
 
-    fn input_boundary(&self, _session: &harness_types::SessionId, _provider: &harness_types::ProviderId, _run: &harness_types::RunId) -> crate::InputBoundary {
+    fn input_boundary(
+        &self,
+        _session: &harness_types::SessionId,
+        _provider: &harness_types::ProviderId,
+        _run: &harness_types::RunId,
+    ) -> crate::InputBoundary {
         self.input_boundary
     }
 
-    fn run_step_with_dispatch(&self, request: PreparedRequest, cancel: CancellationToken, dispatch: Option<Arc<crate::StepDispatch>>, input_control: Arc<crate::TurnInputControl>, _stable_prefix: Option<harness_types::backend::StableDeveloperPrefix>) -> BoxFuture<Result<ModelStream, ProviderError>> {
+    fn run_step_with_dispatch(
+        &self,
+        request: PreparedRequest,
+        cancel: CancellationToken,
+        dispatch: Option<Arc<crate::StepDispatch>>,
+        input_control: Arc<crate::TurnInputControl>,
+        _stable_prefix: Option<harness_types::backend::StableDeveloperPrefix>,
+    ) -> BoxFuture<Result<ModelStream, ProviderError>> {
         self.input_controls.lock().expect("controls lock").push(input_control);
         if let Some(dispatch) = dispatch {
-            if let Err(error) = dispatch.begin() { return Box::pin(async { Err(error) }); }
+            if let Err(error) = dispatch.begin() {
+                return Box::pin(async { Err(error) });
+            }
         }
         self.run_step(request, cancel)
     }
@@ -242,16 +211,8 @@ impl RuntimeBackend for FakeBackend {
         request: PreparedRequest,
         cancel: CancellationToken,
     ) -> BoxFuture<Result<ModelStream, ProviderError>> {
-        self.recorded_requests
-            .lock()
-            .expect("requests lock")
-            .push(request);
-        let script = self
-            .scripts
-            .lock()
-            .expect("scripts lock")
-            .pop_front()
-            .unwrap_or_else(FakeStepScript::empty);
+        self.recorded_requests.lock().expect("requests lock").push(request);
+        let script = self.scripts.lock().expect("scripts lock").pop_front().unwrap_or_else(FakeStepScript::empty);
 
         Box::pin(async move {
             if let Some(notify) = script.on_start {
@@ -272,9 +233,7 @@ impl RuntimeBackend for FakeBackend {
             if cancel.is_cancelled() {
                 return Err(ProviderError::Cancelled);
             }
-            let stream = VecStream {
-                items: VecDeque::from(script.events),
-            };
+            let stream = VecStream { items: VecDeque::from(script.events) };
             Ok(Box::pin(stream) as ModelStream)
         })
     }
@@ -306,7 +265,6 @@ pub struct FakeToolRunner {
     executed_calls: Arc<Mutex<Vec<(CallId, String, Value)>>>,
 }
 
-
 impl FakeToolRunner {
     pub fn new() -> Self {
         Self::default()
@@ -314,26 +272,17 @@ impl FakeToolRunner {
 
     /// 入队一个工具执行结果 / Push a scripted `ToolExecResult`.
     pub fn push_result(&self, result: ToolExecResult) {
-        self.scripted
-            .lock()
-            .expect("scripted lock")
-            .push_back(FakeToolAction::Return(result));
+        self.scripted.lock().expect("scripted lock").push_back(FakeToolAction::Return(result));
     }
 
     /// 批量入队工具执行结果 / Push multiple scripted `ToolExecResult`s.
     pub fn push_results(&self, results: impl IntoIterator<Item = ToolExecResult>) {
-        self.scripted
-            .lock()
-            .expect("scripted lock")
-            .extend(results.into_iter().map(FakeToolAction::Return));
+        self.scripted.lock().expect("scripted lock").extend(results.into_iter().map(FakeToolAction::Return));
     }
 
     /// 入队一次模拟工具执行 panic（用于边界恢复测试）/ Push a simulated tool panic.
     pub fn push_panic(&self, message: impl Into<String>) {
-        self.scripted
-            .lock()
-            .expect("scripted lock")
-            .push_back(FakeToolAction::Panic(message.into()));
+        self.scripted.lock().expect("scripted lock").push_back(FakeToolAction::Panic(message.into()));
     }
 
     /// 返回实际执行过的工具调用记录 / Return recorded tool invocations.
@@ -350,10 +299,7 @@ impl ToolRunner for FakeToolRunner {
         input: Value,
         cancel: CancellationToken,
     ) -> BoxFuture<ToolExecResult> {
-        self.executed_calls
-            .lock()
-            .expect("calls lock")
-            .push((call_id, name.clone(), input));
+        self.executed_calls.lock().expect("calls lock").push((call_id, name.clone(), input));
         let scripted = self.scripted.lock().expect("scripted lock").pop_front();
         Box::pin(async move {
             if cancel.is_cancelled() {
@@ -367,7 +313,8 @@ impl ToolRunner for FakeToolRunner {
                     preflight_status: None,
                     slump_signal: None,
                     slump_outcomes: Vec::new(),
-                    harness_notes: Vec::new(), hot_files: Vec::new(),
+                    harness_notes: Vec::new(),
+                    hot_files: Vec::new(),
                 };
             }
             match scripted {

@@ -2,9 +2,7 @@
 //! Runtime policies: readonly exploration squash guard and capability trimming policies (SPEC 1.8 & 4.4).
 
 use harness_types::events::PreflightCompileStatus;
-use harness_types::{
-    HarnessFeatures, RejectionCode, RejectionError, RequestCapabilities, SquashStrategy,
-};
+use harness_types::{HarnessFeatures, RejectionCode, RejectionError, RequestCapabilities, SquashStrategy};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -89,9 +87,7 @@ pub fn evaluate_idle_squash_policy(ctx: &IdleSquashContext) -> SquashDecision {
         };
     }
 
-    if ctx.capabilities.squash_strategy == SquashStrategy::MicroWindowRebuild
-        || !ctx.capabilities.rewind_available
-    {
+    if ctx.capabilities.squash_strategy == SquashStrategy::MicroWindowRebuild || !ctx.capabilities.rewind_available {
         return SquashDecision::Skip {
             reason: SquashSkipReason::BackendUnsupported,
             keep_hot_cache: true,
@@ -118,9 +114,7 @@ pub fn evaluate_idle_squash_policy(ctx: &IdleSquashContext) -> SquashDecision {
         };
     }
 
-    if ctx.features.enable_silent_preflight
-        && ctx.preflight_status == Some(PreflightCompileStatus::Failed)
-    {
+    if ctx.features.enable_silent_preflight && ctx.preflight_status == Some(PreflightCompileStatus::Failed) {
         let rejection = RejectionError::new(
             RejectionCode::PreflightFailedNoSquash,
             "批次静默预检未通过：保留文件写入与热缓存，禁止触发 Rewind-Squash",
@@ -145,7 +139,5 @@ pub fn evaluate_idle_squash_policy(ctx: &IdleSquashContext) -> SquashDecision {
         };
     }
 
-    SquashDecision::ExecuteSquash {
-        keep_hot_cache: false,
-    }
+    SquashDecision::ExecuteSquash { keep_hot_cache: false }
 }

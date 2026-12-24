@@ -99,35 +99,13 @@ pub(crate) enum Action {
 }
 
 #[derive(Deserialize)]
-#[serde(
-    tag = "type",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
+#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
 enum Event {
-    Capability {
-        model: String,
-        effort: String,
-        transport: String,
-        auth: String,
-    },
-    Thread {
-        thread_id: String,
-    },
-    Started {
-        thread_id: String,
-        turn_id: String,
-    },
-    TextDelta {
-        thread_id: String,
-        turn_id: String,
-        text: String,
-    },
-    Finished {
-        thread_id: String,
-        turn_id: Option<String>,
-        status: Status,
-    },
+    Capability { model: String, effort: String, transport: String, auth: String },
+    Thread { thread_id: String },
+    Started { thread_id: String, turn_id: String },
+    TextDelta { thread_id: String, turn_id: String, text: String },
+    Finished { thread_id: String, turn_id: Option<String>, status: Status },
     CancelledBeforeSend,
 }
 
@@ -139,20 +117,12 @@ impl Event {
 }
 
 fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 impl Companion {
     pub(crate) fn new(home: &Path, script: PathBuf) -> Self {
-        Self {
-            config_file: home.join(PROFILE),
-            script,
-            state: Arc::default(),
-        }
+        Self { config_file: home.join(PROFILE), script, state: Arc::default() }
     }
 
     fn config(&self) -> Option<Config> {
@@ -160,21 +130,13 @@ impl Companion {
             return None;
         }
         let mut bytes = Vec::new();
-        std::fs::File::open(&self.config_file)
-            .ok()?
-            .take(8193)
-            .read_to_end(&mut bytes)
-            .ok()?;
+        std::fs::File::open(&self.config_file).ok()?.take(8193).read_to_end(&mut bytes).ok()?;
         if bytes.len() > 8192 {
             return None;
         }
         let owner: OwnerConfig = serde_json::from_slice(&bytes).ok()?;
-        (owner.enabled && owner.codex_bin.is_absolute() && owner.codex_home.is_absolute()).then(
-            || Config {
-                owner,
-                fingerprint: blake3::hash(&bytes),
-            },
-        )
+        (owner.enabled && owner.codex_bin.is_absolute() && owner.codex_home.is_absolute())
+            .then(|| Config { owner, fingerprint: blake3::hash(&bytes) })
     }
 
     fn snapshot(&self, config: Option<&Config>, instance_id: &str) -> Value {
@@ -223,10 +185,7 @@ impl Companion {
         state.checked = None;
         let service = self.clone();
         tokio::spawn(async move {
-            let result = tokio::time::timeout(CONTROL, service.verify(&config))
-                .await
-                .ok()
-                .unwrap_or(false);
+            let result = tokio::time::timeout(CONTROL, service.verify(&config)).await.ok().unwrap_or(false);
             let mut state = service.state.lock().expect("companion state");
             state.checking = false;
             state.checked = Some((config.fingerprint, Instant::now(), result));
@@ -306,13 +265,7 @@ impl Companion {
         Ok(())
     }
 
-    async fn run(
-        &self,
-        config: &Config,
-        id: &str,
-        prompt: String,
-        cancel: CancellationToken,
-    ) -> Status {
+    async fn run(&self, config: &Config, id: &str, prompt: String, cancel: CancellationToken) -> Status {
         if cancel.is_cancelled() {
             return Status::Interrupted;
         }
@@ -329,11 +282,7 @@ impl Companion {
         let mut reader = BufReader::new(stdout);
         // Even a private-pipe write failure may have handed off the prompt.
         if !matches!(
-            tokio::time::timeout(
-                control_pipe_timeout(),
-                stdin.write_all((input + "\n").as_bytes())
-            )
-            .await,
+            tokio::time::timeout(control_pipe_timeout(), stdin.write_all((input + "\n").as_bytes())).await,
             Ok(Ok(()))
         ) {
             return Status::Unknown;
@@ -369,9 +318,7 @@ impl Companion {
                 break Status::Unknown;
             };
             match event {
-                Event::Thread { thread_id } if capable && valid_id(&thread_id) => {
-                    run.thread_id = Some(thread_id)
-                }
+                Event::Thread { thread_id } if capable && valid_id(&thread_id) => run.thread_id = Some(thread_id),
                 Event::Started { thread_id, turn_id }
                     if capable
                         && !started
@@ -384,14 +331,11 @@ impl Companion {
                         run.status = Status::Running;
                     }
                 }
-                Event::TextDelta {
-                    thread_id,
-                    turn_id,
-                    text,
-                } if started
-                    && run.thread_id.as_deref() == Some(thread_id.as_str())
-                    && run.turn_id.as_deref() == Some(turn_id.as_str())
-                    && !cancel.is_cancelled() =>
+                Event::TextDelta { thread_id, turn_id, text }
+                    if started
+                        && run.thread_id.as_deref() == Some(thread_id.as_str())
+                        && run.turn_id.as_deref() == Some(turn_id.as_str())
+                        && !cancel.is_cancelled() =>
                 {
                     let room = TEXT_LIMIT.saturating_sub(run.text.len());
                     let mut end = room.min(text.len());
@@ -401,24 +345,15 @@ impl Companion {
                     run.truncated |= end != text.len();
                     run.text.push_str(&text[..end]);
                 }
-                Event::Finished {
-                    thread_id,
-                    turn_id,
-                    status,
-                } if capable
-                    && run.thread_id.as_deref() == Some(thread_id.as_str())
-                    && run.turn_id == turn_id =>
+                Event::Finished { thread_id, turn_id, status }
+                    if capable && run.thread_id.as_deref() == Some(thread_id.as_str()) && run.turn_id == turn_id =>
                 {
                     break match status {
-                        Status::Completed | Status::Interrupted | Status::Failed if started => {
-                            status
-                        }
+                        Status::Completed | Status::Interrupted | Status::Failed if started => status,
                         _ => Status::Unknown,
                     };
                 }
-                Event::CancelledBeforeSend if cancel.is_cancelled() && !started => {
-                    break Status::Interrupted
-                }
+                Event::CancelledBeforeSend if cancel.is_cancelled() && !started => break Status::Interrupted,
                 _ => {}
             }
         };
@@ -494,7 +429,13 @@ pub(crate) async fn handle(
     let stop_or_status = matches!(action, Action::Status | Action::Stop { .. });
     // Self-admitted (see lib.rs self_admitted): the middleware does not hold a permit for this route.
     let _admission = match &server.hot_ingress {
-        Some(gate) => Some(gate.admit(format!("POST /api/local/codex-persistent {}", if stop_or_status {"stop/status"} else {"write"})).await?),
+        Some(gate) => Some(
+            gate.admit(format!(
+                "POST /api/local/codex-persistent {}",
+                if stop_or_status { "stop/status" } else { "write" }
+            ))
+            .await?,
+        ),
         None => None,
     };
     let readable = companion.clone();
@@ -502,18 +443,14 @@ pub(crate) async fn handle(
     match action {
         Action::Status => {}
         Action::Check => companion.check(config.take().ok_or_else(Error::forbidden)?)?,
-        Action::Start { prompt, request_id } => companion.start(
-            config.take().ok_or_else(Error::forbidden)?,
-            prompt,
-            request_id,
-        )?,
+        Action::Start { prompt, request_id } => {
+            companion.start(config.take().ok_or_else(Error::forbidden)?, prompt, request_id)?
+        }
         Action::Stop { run_id } => companion.stop(&run_id)?,
     }
     if !stop_or_status {
         let readable = companion.clone();
         config = crate::blocking(move || Ok(readable.config())).await?;
     }
-    Ok(Json(
-        companion.snapshot(config.as_ref(), &server.rpc.instance_id),
-    ))
+    Ok(Json(companion.snapshot(config.as_ref(), &server.rpc.instance_id)))
 }

@@ -23,13 +23,17 @@ pub struct EarlyStopDecision {
 mod tests {
     use super::*;
 
-#[test]
-fn probability_gate_is_fail_closed() {
-    for p in [None, Some(f64::NAN), Some(-0.1), Some(1.1), Some(0.49)] {
-        assert!(!EarlyStopDecision { probability:p,reason:String::new(),duration_ms:0 }.should_resume(0.9));
+    #[test]
+    fn probability_gate_is_fail_closed() {
+        for p in [None, Some(f64::NAN), Some(-0.1), Some(1.1), Some(0.49)] {
+            assert!(!EarlyStopDecision { probability: p, reason: String::new(), duration_ms: 0 }.should_resume(0.9));
+        }
+        for p in [0.9, 1.0] {
+            assert!(
+                EarlyStopDecision { probability: Some(p), reason: String::new(), duration_ms: 0 }.should_resume(0.9)
+            );
+        }
     }
-    for p in [0.9, 1.0] { assert!(EarlyStopDecision { probability:Some(p),reason:String::new(),duration_ms:0 }.should_resume(0.9)); }
-}
 }
 
 impl EarlyStopDecision {

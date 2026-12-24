@@ -1,8 +1,8 @@
 //! 协议错误码（1.7）与反向拒绝机器码（1.8）。
 //! Protocol JSON-RPC error codes (1.7) and deterministic rejection codes (1.8).
 
-use std::fmt;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use thiserror::Error;
 
 /// JSON-RPC 2.0 标准与业务错误码（对应 SPEC 1.7）。
@@ -269,11 +269,7 @@ pub struct RejectionError {
 impl RejectionError {
     /// 构造无附加细节的拒绝错误 / Create a rejection error without extra detail.
     pub fn new(code: RejectionCode, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-            detail: None,
-        }
+        Self { code, message: message.into(), detail: None }
     }
 
     /// 附带结构化调试/恢复信息 / Attach structured diagnostic detail.
@@ -297,11 +293,6 @@ pub struct RpcErrorPayload {
 impl RpcErrorPayload {
     /// 从 RpcErrorCode 构造载荷 / Build a payload from an RpcErrorCode.
     pub fn new(code: RpcErrorCode, message: impl Into<String>) -> Self {
-        Self {
-            code: code.code(),
-            code_name: code,
-            message: message.into(),
-            data: None,
-        }
+        Self { code: code.code(), code_name: code, message: message.into(), data: None }
     }
 }

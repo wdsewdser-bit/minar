@@ -73,25 +73,15 @@ pub(crate) fn resolve_live_cache_status(
     if let Some(record) = meta_record.filter(|r| {
         projection_last_activity_ms.is_some()
             && r["at_ms"].as_i64() == projection_last_activity_ms
-            && r["expires_at_ms"]
-                .as_i64()
-                .zip(r["at_ms"].as_i64())
-                .is_some_and(|(exp, at)| exp > at)
+            && r["expires_at_ms"].as_i64().zip(r["at_ms"].as_i64()).is_some_and(|(exp, at)| exp > at)
     }) {
-        consider(
-            record["at_ms"].as_i64(),
-            record["expires_at_ms"].as_i64(),
-            record["provider_id"].as_str(),
-        );
+        consider(record["at_ms"].as_i64(), record["expires_at_ms"].as_i64(), record["provider_id"].as_str());
     }
 
     // 2. Live in-memory keeper status published by the SessionActor.
     if let Some(status) = live_status {
-        let status_ttl_ms = status["ttl_secs"]
-            .as_u64()
-            .filter(|&s| s > 0)
-            .map(|s| (s as i64).saturating_mul(1000))
-            .unwrap_or(ttl_ms);
+        let status_ttl_ms =
+            status["ttl_secs"].as_u64().filter(|&s| s > 0).map(|s| (s as i64).saturating_mul(1000)).unwrap_or(ttl_ms);
         let status_last = status["last_activity_ms"].as_i64();
         let status_exp = status["expires_at_ms"].as_i64();
         let derived_last = status_last.or_else(|| status_exp.map(|e| e.saturating_sub(status_ttl_ms)));
@@ -112,14 +102,10 @@ pub(crate) fn resolve_live_cache_status(
     }
 
     if turn_running {
-        let has_in_turn_activity = best_last
-            .is_some_and(|at| active_run_started_ms.is_none_or(|start| at >= start));
+        let has_in_turn_activity = best_last.is_some_and(|at| active_run_started_ms.is_none_or(|start| at >= start));
         let prior_still_warm = best_expires.is_some_and(|exp| exp > now_ms);
         let (expires_at_ms, remaining_ms) = if has_in_turn_activity || prior_still_warm {
-            (
-                best_expires,
-                best_expires.map(|exp| exp.saturating_sub(now_ms).max(0)),
-            )
+            (best_expires, best_expires.map(|exp| exp.saturating_sub(now_ms).max(0)))
         } else {
             // Prior pre-turn baseline already expired (or absent) and this turn's first step
             // has not emitted usage yet: never emit stale `0` (which signals expired).
@@ -128,11 +114,7 @@ pub(crate) fn resolve_live_cache_status(
         ResolvedCacheStatus {
             turn_running: true,
             cache_status: "active_turn",
-            last_activity_ms: if has_in_turn_activity || prior_still_warm {
-                best_last
-            } else {
-                None
-            },
+            last_activity_ms: if has_in_turn_activity || prior_still_warm { best_last } else { None },
             ttl_secs,
             ttl_ms,
             expires_at_ms,
@@ -162,17 +144,24 @@ pub(crate) fn resolve_live_cache_status(
 impl RuntimeService {
     fn session_usage_projection(&self, sid: &str) -> Result<UsageProjection> {
         let (revision, provider, model): (i64, String, String) = self.store.read_with(|c| {
-            let mut q = c.prepare("SELECT st.last_seq, s.backend_id, s.model_id FROM session s
-                JOIN stream st ON st.id=s.id WHERE s.id=?1 AND s.state<>'deleted'")?;
+            let mut q = c.prepare(
+                "SELECT st.last_seq, s.backend_id, s.model_id FROM session s
+                JOIN stream st ON st.id=s.id WHERE s.id=?1 AND s.state<>'deleted'",
+            )?;
             let mut rows = q.query([sid])?;
-            let row = rows.next()?.ok_or_else(|| harness_store::StoreError::NotFound {
-                entity: "session", id: sid.to_owned(),
-            })?;
+            let row = rows
+                .next()?
+                .ok_or_else(|| harness_store::StoreError::NotFound { entity: "session", id: sid.to_owned() })?;
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?;
         let revision = revision.to_string();
-        if let Some(hit) = self.usage_projections.lock().expect("usage projections").get(sid)
-            .filter(|p| p.revision == revision && p.provider == provider && p.model == model).cloned()
+        if let Some(hit) = self
+            .usage_projections
+            .lock()
+            .expect("usage projections")
+            .get(sid)
+            .filter(|p| p.revision == revision && p.provider == provider && p.model == model)
+            .cloned()
         {
             return Ok(hit);
         }
@@ -188,7 +177,9 @@ impl RuntimeService {
             last_cache_activity_ms,
         };
         let mut cache = self.usage_projections.lock().expect("usage projections");
-        if cache.len() >= 128 && !cache.contains_key(sid) { cache.clear(); }
+        if cache.len() >= 128 && !cache.contains_key(sid) {
+            cache.clear();
+        }
         cache.insert(sid.to_owned(), projection.clone());
         Ok(projection)
     }
@@ -279,18 +270,11 @@ impl RuntimeService {
         result["turn_running"] = json!(false);
         result["cache_status"] = json!("unknown");
 
-        let live_status = params["session_id"].as_str().and_then(|sid| {
-            self.registry
-                .cache_keepalive
-                .status
-                .lock()
-                .expect("cache status")
-                .get(sid)
-                .cloned()
-        });
-        result["cache_keepalive"] = live_status
-            .clone()
-            .unwrap_or_else(|| json!({"state":"stopped","reason":"awaiting_baseline"}));
+        let live_status = params["session_id"]
+            .as_str()
+            .and_then(|sid| self.registry.cache_keepalive.status.lock().expect("cache status").get(sid).cloned());
+        result["cache_keepalive"] =
+            live_status.clone().unwrap_or_else(|| json!({"state":"stopped","reason":"awaiting_baseline"}));
 
         if let Some(sid) = params["session_id"].as_str() {
             if let Some(quota) = turn_quota::recent(&self.store, sid) {
@@ -314,13 +298,8 @@ impl RuntimeService {
             let projection = self.session_usage_projection(sid)?;
             let provider = projection.provider.as_str();
             let last_cache_activity_ms = projection.last_cache_activity_ms;
-            let kind = self
-                .registry
-                .list_entries()
-                .into_iter()
-                .find(|p| p.id == provider)
-                .map(|p| p.kind)
-                .unwrap_or_default();
+            let kind =
+                self.registry.list_entries().into_iter().find(|p| p.id == provider).map(|p| p.kind).unwrap_or_default();
             let class = crate::usage::provider_class(&kind);
 
             let ttl_secs = live_status
@@ -330,23 +309,12 @@ impl RuntimeService {
                 .unwrap_or_else(|| self.registry.effective_cache_ttl_secs(provider, &projection.model));
 
             let db_snap = self.load_live_cache_db(sid, provider)?;
-            let pending_sub = self
-                .pending_submissions
-                .lock()
-                .expect("pending")
-                .get(sid)
-                .copied()
-                .unwrap_or(0)
-                > 0;
-            let status_says_running = live_status
-                .as_ref()
-                .is_some_and(|s| s["turn_running"] == true || s["reason"] == "turn_running");
+            let pending_sub = self.pending_submissions.lock().expect("pending").get(sid).copied().unwrap_or(0) > 0;
+            let status_says_running =
+                live_status.as_ref().is_some_and(|s| s["turn_running"] == true || s["reason"] == "turn_running");
             let turn_running = db_snap.active_run.is_some() || pending_sub || status_says_running;
 
-            let parsed_meta = db_snap
-                .meta_record
-                .as_deref()
-                .and_then(|r| serde_json::from_str::<Value>(r).ok());
+            let parsed_meta = db_snap.meta_record.as_deref().and_then(|r| serde_json::from_str::<Value>(r).ok());
 
             let resolved = resolve_live_cache_status(
                 auth::now_ms(),
@@ -395,9 +363,7 @@ impl RuntimeService {
 
             // Enrich `cache_keepalive` and top-level usage fields consistently.
             if let Some(ka) = result["cache_keepalive"].as_object_mut() {
-                if resolved.turn_running
-                    && ka.get("reason").and_then(Value::as_str) == Some("awaiting_baseline")
-                {
+                if resolved.turn_running && ka.get("reason").and_then(Value::as_str) == Some("awaiting_baseline") {
                     ka.insert("reason".into(), json!("turn_running"));
                 }
                 ka.insert("turn_running".into(), json!(resolved.turn_running));
@@ -441,7 +407,9 @@ impl RuntimeService {
             result["current_provider"] = json!({"provider_id":provider,"provider_class":class,"quota_bucket_ids":buckets,"selection_status":self.registry.selection_status(provider),"cache_only":class=="custom_api"});
             // Window limits and provider availability are live settings, not part of the cached history projection.
             result["context_usage"] = match projection.tokens {
-                Some(tokens) => self.registry.context_usage_value(provider, &projection.model, tokens, &projection.source),
+                Some(tokens) => {
+                    self.registry.context_usage_value(provider, &projection.model, tokens, &projection.source)
+                }
                 None => self.registry.empty_context_usage_value(provider, &projection.model),
             };
             result["context_usage"]["observed_at_ms"] = projection.observed_at_ms;
@@ -579,24 +547,17 @@ mod active_cache_tests {
         struct ZeroCacheTtlProvider;
         impl RequestProvider for ZeroCacheTtlProvider {
             fn capabilities(&self) -> RequestCapabilities {
-                RequestCapabilities {
-                    cache_ttl_secs: 0,
-                    ..Default::default()
-                }
+                RequestCapabilities { cache_ttl_secs: 0, ..Default::default() }
             }
-            fn prepare(
-                &self,
-                _req: PreparedRequest,
-            ) -> std::result::Result<harness_types::WireRequest, ProviderError> {
+            fn prepare(&self, _req: PreparedRequest) -> std::result::Result<harness_types::WireRequest, ProviderError> {
                 unreachable!()
             }
             fn start(
                 &self,
                 _wire: harness_types::WireRequest,
                 _cancel: CancellationToken,
-            ) -> harness_providers::BoxFuture<
-                std::result::Result<harness_providers::ModelStream, ProviderError>,
-            > {
+            ) -> harness_providers::BoxFuture<std::result::Result<harness_providers::ModelStream, ProviderError>>
+            {
                 unreachable!()
             }
         }
@@ -611,12 +572,7 @@ mod active_cache_tests {
             has_key: true,
             provider: Some(Arc::new(ZeroCacheTtlProvider)),
         });
-        assert_eq!(
-            f.service
-                .registry
-                .effective_cache_ttl_secs("chatgpt-zero-cap", "gpt-6.3-astra"),
-            3600
-        );
+        assert_eq!(f.service.registry.effective_cache_ttl_secs("chatgpt-zero-cap", "gpt-6.3-astra"), 3600);
 
         // Seed an expired pre-turn cache_activity row from 2 hours ago, then start an active turn
         // that pauses mid-stream so we can inspect live `usage.get`.
@@ -652,11 +608,7 @@ mod active_cache_tests {
 
         let gate = Arc::new(tokio::sync::Notify::new());
         *f.model.pause_after_first.lock().unwrap() = Some(gate.clone());
-        f.model.scripts.lock().unwrap().push_back(vec![
-            ModelEvent::TextDelta {
-                text: "streaming".into(),
-            },
-        ]);
+        f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "streaming".into() }]);
         f.service
             .turn_send(
                 &f.admin,
@@ -758,23 +710,16 @@ mod active_cache_tests {
         auth::Allowlist::add_loopback(8787, &mut hosts, &mut origins);
         let allowlist = auth::Allowlist::new(hosts, origins).unwrap();
 
-        let bare_server =
-            crate::Server::new(f.service.store.clone(), allowlist.clone()).unwrap();
-        let bare_health = crate::rpc::dispatch(&bare_server, &f.admin, "system.health", json!({}))
-            .await
-            .unwrap();
+        let bare_server = crate::Server::new(f.service.store.clone(), allowlist.clone()).unwrap();
+        let bare_health = crate::rpc::dispatch(&bare_server, &f.admin, "system.health", json!({})).await.unwrap();
         assert_eq!(bare_health["ok"], true);
         assert_eq!(bare_health["database"]["schema_version"], 35);
         assert_eq!(bare_health["database"]["read_pool_size"], 8);
         assert!(bare_health["database"]["db_bytes"].as_u64().unwrap() > 0);
         assert_eq!(bare_health["hot_deploy_ready"], true);
 
-        let server = crate::Server::new(f.service.store.clone(), allowlist)
-            .unwrap()
-            .with_runtime(f.service.clone());
-        let health = crate::rpc::dispatch(&server, &f.admin, "system.health", json!({}))
-            .await
-            .unwrap();
+        let server = crate::Server::new(f.service.store.clone(), allowlist).unwrap().with_runtime(f.service.clone());
+        let health = crate::rpc::dispatch(&server, &f.admin, "system.health", json!({})).await.unwrap();
         assert_eq!(health["ok"], true);
         assert_eq!(health["database"]["schema_version"], 35);
         assert_eq!(health["database"]["read_pool_size"], 8);
@@ -786,10 +731,7 @@ mod active_cache_tests {
         assert_eq!(health["running_daemons"], 0);
         assert_eq!(health["running_subagents"], 0);
         assert!(!health["disks"]["volumes"].as_array().unwrap().is_empty());
-        assert_eq!(
-            health["disks"]["warn_threshold_bytes"],
-            harness_store::writer::WARN_FREE_BYTES_DEFAULT
-        );
+        assert_eq!(health["disks"]["warn_threshold_bytes"], harness_store::writer::WARN_FREE_BYTES_DEFAULT);
         assert_eq!(
             health["disks"]["fail_closed_threshold_bytes"],
             harness_store::writer::FAIL_CLOSED_FREE_BYTES_DEFAULT

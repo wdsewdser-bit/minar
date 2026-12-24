@@ -23,7 +23,10 @@ impl Drop for Lock {
 
 #[cfg(windows)]
 fn process_start(pid: u32) -> std::io::Result<Option<String>> {
-    use windows_sys::Win32::{Foundation::{CloseHandle, FILETIME}, System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION}};
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, FILETIME},
+        System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
@@ -34,17 +37,24 @@ fn process_start(pid: u32) -> std::io::Result<Option<String>> {
         let ok = GetProcessTimes(handle, &mut start, &mut exit, &mut kernel, &mut user);
         let err = std::io::Error::last_os_error();
         CloseHandle(handle);
-        if ok == 0 { return Err(err); }
-        if exit.dwLowDateTime != 0 || exit.dwHighDateTime != 0 { return Ok(None); }
+        if ok == 0 {
+            return Err(err);
+        }
+        if exit.dwLowDateTime != 0 || exit.dwHighDateTime != 0 {
+            return Ok(None);
+        }
         Ok(Some(((u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime)).to_string()))
     }
 }
 
 #[cfg(not(windows))]
 fn process_start(pid: u32) -> std::io::Result<Option<String>> {
-    let result = std::process::Command::new("ps").env("LC_ALL", "C")
-        .args(["-o", "lstart=", "-p", &pid.to_string()]).output()?;
-    Ok(result.status.success().then(|| String::from_utf8_lossy(&result.stdout).split_whitespace().collect::<Vec<_>>().join("_")))
+    let result =
+        std::process::Command::new("ps").env("LC_ALL", "C").args(["-o", "lstart=", "-p", &pid.to_string()]).output()?;
+    Ok(result
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&result.stdout).split_whitespace().collect::<Vec<_>>().join("_")))
 }
 
 fn try_start_lock(path: &std::path::Path) -> std::io::Result<Option<Lock>> {
@@ -72,14 +82,16 @@ fn try_start_lock(path: &std::path::Path) -> std::io::Result<Option<Lock>> {
         Ok(raw) => {
             let fields = raw.split_whitespace().collect::<Vec<_>>();
             let active = match fields.as_slice() {
-                ["v1", "cli" | "deploy", pid, start] => pid.parse::<u32>().ok()
-                    .map(process_start).transpose()?.flatten().as_deref() == Some(*start),
-                ["deploy", pid] => pid.parse::<u32>().ok()
-                    .map(process_start).transpose()?.flatten().is_some(),
+                ["v1", "cli" | "deploy", pid, start] => {
+                    pid.parse::<u32>().ok().map(process_start).transpose()?.flatten().as_deref() == Some(*start)
+                }
+                ["deploy", pid] => pid.parse::<u32>().ok().map(process_start).transpose()?.flatten().is_some(),
                 // Old CLIs create an empty marker; give their startup time to finish.
                 _ => fs::metadata(path)?.modified()?.elapsed().unwrap_or_default() < Duration::from_secs(60),
             };
-            if active { return Ok(None); }
+            if active {
+                return Ok(None);
+            }
             match fs::remove_file(path) {
                 Ok(()) => {}
                 Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -114,12 +126,9 @@ pub async fn ensure_server(url: &str, no_autostart: bool) -> Result<()> {
         return Ok(());
     }
     // Probe IPv4 because serve's existing loopback listener is IPv4 (localhost may resolve ::1 first).
-    if tokio::time::timeout(
-        Duration::from_secs(2),
-        TcpStream::connect(("127.0.0.1", port)),
-    )
-    .await
-    .is_ok_and(|r| r.is_ok())
+    if tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(("127.0.0.1", port)))
+        .await
+        .is_ok_and(|r| r.is_ok())
     {
         return Ok(());
     }
@@ -136,11 +145,7 @@ pub async fn ensure_server(url: &str, no_autostart: bool) -> Result<()> {
         .map_err(|_| Error::client("HTTP initialization failed"))?;
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        if let Ok(response) = client
-            .get(format!("http://127.0.0.1:{port}/healthz"))
-            .send()
-            .await
-        {
+        if let Ok(response) = client.get(format!("http://127.0.0.1:{port}/healthz")).send().await {
             if response.status().is_success() {
                 if let Ok(body) = response.text().await {
                     if serde_json::from_str::<serde_json::Value>(&body)
@@ -157,14 +162,8 @@ pub async fn ensure_server(url: &str, no_autostart: bool) -> Result<()> {
                 guard = Some(lock);
                 // A concurrent client may have finished while we acquired the start lock.
                 if TcpStream::connect(("127.0.0.1", port)).await.is_err() {
-                    let out = fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(home.join("logs/cli-serve.out"))?;
-                    let err = fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(home.join("logs/cli-serve.err"))?;
+                    let out = fs::OpenOptions::new().create(true).append(true).open(home.join("logs/cli-serve.out"))?;
+                    let err = fs::OpenOptions::new().create(true).append(true).open(home.join("logs/cli-serve.err"))?;
                     // 部署脚本管理的端口：按部署记录启动当前正式版本（含 LAN 地址），而不是本 CLI 自己的二进制。
                     // Port managed by deploy.ps1: relaunch the recorded release with its own arguments.
                     let deployed = deployed_launch(&home, port);
@@ -189,10 +188,7 @@ pub async fn ensure_server(url: &str, no_autostart: bool) -> Result<()> {
                             c
                         }
                     };
-                    command
-                        .stdin(Stdio::null())
-                        .stdout(out)
-                        .stderr(err);
+                    command.stdin(Stdio::null()).stdout(out).stderr(err);
                     #[cfg(windows)]
                     {
                         harness_process::set_windows_flags(&mut command, harness_process::CREATE_NEW_PROCESS_GROUP);
@@ -203,13 +199,13 @@ pub async fn ensure_server(url: &str, no_autostart: bool) -> Result<()> {
                         command.process_group(0);
                     }
                     let process = command.spawn()?;
-                    fs::write(
-                        home.join(format!("logs/cli-serve-{port}.pid")),
-                        process.id().to_string(),
-                    )?;
+                    fs::write(home.join(format!("logs/cli-serve-{port}.pid")), process.id().to_string())?;
                     eprintln!(
                         "Starting local Harness{} (PID {}); logs: {}",
-                        deployed.as_ref().map(|d| format!(" from deployed release {}", d.exe.display())).unwrap_or_default(),
+                        deployed
+                            .as_ref()
+                            .map(|d| format!(" from deployed release {}", d.exe.display()))
+                            .unwrap_or_default(),
                         process.id(),
                         home.join("logs/cli-serve.err").display()
                     );
@@ -217,16 +213,13 @@ pub async fn ensure_server(url: &str, no_autostart: bool) -> Result<()> {
                 }
             }
         }
-        if child
-            .as_mut()
-            .is_some_and(|p| p.try_wait().ok().flatten().is_some())
-        {
-            return Err(Error::client(
-                "Local serve exited; inspect logs/cli-serve.err",
-            ));
+        if child.as_mut().is_some_and(|p| p.try_wait().ok().flatten().is_some()) {
+            return Err(Error::client("Local serve exited; inspect logs/cli-serve.err"));
         }
         if Instant::now() >= deadline {
-            return Err(Error::client("Local serve startup timed out; inspect logs/cli-serve.err (or stale cli-start lock)"));
+            return Err(Error::client(
+                "Local serve startup timed out; inspect logs/cli-serve.err (or stale cli-start lock)",
+            ));
         }
         tokio::select! {
             _=tokio::time::sleep(Duration::from_millis(100))=>{},
@@ -307,11 +300,7 @@ mod tests {
     }
     #[test]
     fn local_hosts_only() {
-        for u in [
-            "http://127.0.0.1:8787",
-            "http://localhost:8787",
-            "http://[::1]:8787",
-        ] {
+        for u in ["http://127.0.0.1:8787", "http://localhost:8787", "http://[::1]:8787"] {
             assert!(auth::is_loopback(u));
         }
         for u in ["http://localhost.evil:8787", "http://192.168.1.1:8787"] {

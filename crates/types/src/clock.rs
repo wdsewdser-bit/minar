@@ -41,10 +41,7 @@ pub struct SystemClock;
 
 impl Clock for SystemClock {
     fn now_ms(&self) -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0)
+        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
     }
 
     fn monotonic_ms(&self) -> u64 {
@@ -78,10 +75,7 @@ impl ManualClock {
         Self {
             now_ms: AtomicI64::new(now_ms),
             mono_ms: AtomicU64::new(0),
-            wakers: Mutex::new(ManualInner {
-                next_id: 1,
-                wakers: Vec::new(),
-            }),
+            wakers: Mutex::new(ManualInner { next_id: 1, wakers: Vec::new() }),
         }
     }
 

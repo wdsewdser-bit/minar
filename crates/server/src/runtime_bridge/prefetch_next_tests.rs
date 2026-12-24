@@ -1,15 +1,30 @@
 use super::w11_review_tests::{command, Fixture};
 use super::*;
 async fn decision_mock(multi: f64, pass: bool) -> (String, tokio::task::JoinHandle<()>) {
-    let app=axum::Router::new().route("/v1beta/decisions",axum::routing::post(move |axum::Json(body):axum::Json<Value>|async move {
-  let answers:serde_json::Map<String,Value>=body["questions"].as_object().unwrap().iter().map(|(id,q)|(id.clone(),if q["type"]=="noul"{json!({"type":"noul","noul":if id=="multi_hop"{multi}else if pass{0.01}else{0.95}})}else{json!({"type":"score","score":2.0})})).collect();axum::Json(json!({"answers":answers}))
- }));
+    let app = axum::Router::new().route(
+        "/v1beta/decisions",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
+            let answers: serde_json::Map<String, Value> = body["questions"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(id, q)| {
+                    (
+                        id.clone(),
+                        if q["type"] == "noul" {
+                            json!({"type":"noul","noul":if id=="multi_hop"{multi}else if pass{0.01}else{0.95}})
+                        } else {
+                            json!({"type":"score","score":2.0})
+                        },
+                    )
+                })
+                .collect();
+            axum::Json(json!({"answers":answers}))
+        }),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1beta/decisions", listener.local_addr().unwrap());
-    (
-        url,
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }),
-    )
+    (url, tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }))
 }
 fn model(f: &Fixture, sid: &str, root: PathBuf, main: &str) -> ProviderPrefetchModel {
     let features = HarnessFeatures::ultra_saver();
@@ -37,18 +52,14 @@ fn model(f: &Fixture, sid: &str, root: PathBuf, main: &str) -> ProviderPrefetchM
     }
 }
 fn prompt(f: &Fixture, sid: &str, user: &str, outputs: Vec<String>) -> PrefetchPrompt {
-    let router =
-        TierRouter::new(f.service.load_tier_config(sid, Tier::Low, None).unwrap()).unwrap();
+    let router = TierRouter::new(f.service.load_tier_config(sid, Tier::Low, None).unwrap()).unwrap();
     PrefetchPrompt {
         target: router.active().clone(),
         user_text: user.into(),
         ledger_and_notes: String::new(),
         recent_text_turns: vec![],
         recent_tool_outputs: outputs,
-        hot_files: vec![HotFile {
-            path: "source.rs".into(),
-            current_blob_hash: "a".repeat(64),
-        }],
+        hot_files: vec![HotFile { path: "source.rs".into(), current_blob_hash: "a".repeat(64) }],
     }
 }
 fn configure(f: &Fixture, url: String, gate: bool, timeout: u64) {
@@ -58,18 +69,14 @@ fn configure(f: &Fixture, url: String, gate: bool, timeout: u64) {
     c.prefetch_subagent_timeout_ms = timeout;
     c.prefetch_prices.insert(
         "test/one".into(),
-        harness_providers::prefetch_cost::default_prices()["claude-bridge/claude-haiku-5-5"]
-            .clone(),
+        harness_providers::prefetch_cost::default_prices()["claude-bridge/claude-haiku-5-5"].clone(),
     );
     f.service.registry.configure_decision(c);
 }
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn precise_traceback_line_and_definition_skip_child_even_for_opus() {
     for (user, outputs) in [
-        (
-            "为什么崩溃了",
-            vec!["Traceback:\n File \"source.rs\", line 480, in dispatch".to_owned()],
-        ),
+        ("为什么崩溃了", vec!["Traceback:\n File \"source.rs\", line 480, in dispatch".to_owned()]),
         ("source.rs:480 解释", vec![]),
         ("查 dispatch_exact", vec![]),
     ] {
@@ -79,13 +86,15 @@ async fn precise_traceback_line_and_definition_skip_child_even_for_opus() {
         std::fs::write(
             root.join("source.rs"),
             (1..=600)
-                .map(|i| {
-                    if i == 480 {
-                        "fn dispatch_exact() { panic!(); }\n".into()
-                    } else {
-                        format!("// helper_{i}\n")
-                    }
-                })
+                .map(
+                    |i| {
+                        if i == 480 {
+                            "fn dispatch_exact() { panic!(); }\n".into()
+                        } else {
+                            format!("// helper_{i}\n")
+                        }
+                    },
+                )
                 .collect::<String>(),
         )
         .unwrap();
@@ -130,14 +139,14 @@ async fn same_price_multi_hop_no_code_and_missing_api_never_spend_child_tokens()
             assert_eq!(last["phase"], "agent");
             assert_eq!(last["state"], "skipped");
             assert_eq!(last["input_id"], "next");
-            assert_eq!(last["stages"], json!({"exact_slices":0,"ranked_slices":0,"subagent_cost_reason":"main_not_dearer"}));
+            assert_eq!(
+                last["stages"],
+                json!({"exact_slices":0,"ranked_slices":0,"subagent_cost_reason":"main_not_dearer"})
+            );
             let completed = f.events(&sid, "prefetch.completed");
             assert_eq!(completed[0]["stages"], last["stages"]);
             assert_eq!(completed[0]["reason_code"], "no_evidence");
-            assert_eq!(
-                f.events(&sid, "prefetch.cost_estimate")[0]["estimate"]["reason"],
-                "main_not_dearer"
-            );
+            assert_eq!(f.events(&sid, "prefetch.cost_estimate")[0]["estimate"]["reason"], "main_not_dearer");
         }
         task.abort();
         let _ = task.await;
@@ -153,18 +162,23 @@ async fn run_and_commit(
     let timings = m.timings.clone();
     let router = TierRouter::new(f.service.load_tier_config(sid, Tier::Low, None).unwrap()).unwrap();
     let mut out = SmartSlicePrefetcher::new(Arc::new(m), Arc::new(NoopPrefetchEvents))
-        .run(&HarnessFeatures { enable_prefetch: true, ..HarnessFeatures::ultra_saver() }, &router, PrefetchInput {
-            input_id: InputId::new("next"),
-            skip_prefetch: false,
-            workspace_root,
-            user_text: prompt.user_text,
-            ledger_and_notes: prompt.ledger_and_notes,
-            recent_text_turns: prompt.recent_text_turns,
-            recent_tool_outputs: prompt.recent_tool_outputs,
-            hot_files: prompt.hot_files,
-            screenshots: vec![],
-            main_supports_vision: true,
-        }).await;
+        .run(
+            &HarnessFeatures { enable_prefetch: true, ..HarnessFeatures::ultra_saver() },
+            &router,
+            PrefetchInput {
+                input_id: InputId::new("next"),
+                skip_prefetch: false,
+                workspace_root,
+                user_text: prompt.user_text,
+                ledger_and_notes: prompt.ledger_and_notes,
+                recent_text_turns: prompt.recent_text_turns,
+                recent_tool_outputs: prompt.recent_tool_outputs,
+                hot_files: prompt.hot_files,
+                screenshots: vec![],
+                main_supports_vision: true,
+            },
+        )
+        .await;
     prefetch_next::annotate_completion(&timings, &mut out.event);
     commit_persistent_event(&f.service.dispatcher, sid, None, &out.event).unwrap();
     out
@@ -213,10 +227,13 @@ async fn cost_gate_injects_only_ranked_anchor_hits_within_max_files() {
         ("head.rs", "// no match\n".repeat(500)),
         ("hit.rs", format!("{}needle_call();\n", "// filler\n".repeat(400))),
         ("excluded.rs", "needle_call();\n".to_owned()),
-    ].into_iter().map(|(path, body)| {
+    ]
+    .into_iter()
+    .map(|(path, body)| {
         std::fs::write(root.join(path), &body).unwrap();
         HotFile { path: path.into(), current_blob_hash: harness_tools::files::compute_blake3(body.as_bytes()).0 }
-    }).collect();
+    })
+    .collect();
     let out = run_and_commit(&f, &sid, model(&f, &sid, root, "test/one"), request).await;
     assert!(out.harness_notes[0].1.contains("401: needle_call();"));
     assert_eq!(out.outcome_slices.len(), 1);
@@ -247,67 +264,52 @@ async fn positive_net_multi_hop_dispatches_and_timeout_continues() {
         .scripts
         .lock()
         .unwrap()
-        .push_back(vec![ModelEvent::TextDelta {
-            text: "source.rs:1 判断：需查调用链".into(),
-        }]);
+        .push_back(vec![ModelEvent::TextDelta { text: "source.rs:1 判断：需查调用链".into() }]);
     *f.model.pause_after_first.lock().unwrap() = Some(Arc::new(tokio::sync::Notify::new()));
     let m = model(&f, &sid, root, "claude-bridge/claude-opus-5-5");
-    let r = m
-        .decide(prompt(&f, &sid, "trace callers", vec![]))
-        .await
-        .unwrap();
+    let r = m.decide(prompt(&f, &sid, "trace callers", vec![])).await.unwrap();
     assert!(matches!(r,PrefetchDecision::AgentNote(ref a) if a.timed_out));
     assert_eq!(f.events(&sid, "subagent.started").len(), 1);
-    assert_eq!(
-        f.events(&sid, "prefetch.progress").last().unwrap()["reason"],
-        "timeout"
-    );
+    assert_eq!(f.events(&sid, "prefetch.progress").last().unwrap()["reason"], "timeout");
     task.abort();
     let _ = task.await;
 }
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn skip_is_scoped_idempotent_and_does_not_cancel_main() {
-    assert!(harness_types::rpc::RpcMethod::ALL.iter().any(|m|m.as_str()=="prefetch.skip"));
+    assert!(harness_types::rpc::RpcMethod::ALL.iter().any(|m| m.as_str() == "prefetch.skip"));
     let f = Fixture::new();
-    let allow=auth::Allowlist::new(vec!["127.0.0.1:18821".into()],vec!["http://127.0.0.1:18821".into()]).unwrap();
-    let rpc_server=crate::Server::new(f.service.store.clone(),allow).unwrap().with_runtime(f.service.clone());
+    let allow = auth::Allowlist::new(vec!["127.0.0.1:18821".into()], vec!["http://127.0.0.1:18821".into()]).unwrap();
+    let rpc_server = crate::Server::new(f.service.store.clone(), allow).unwrap().with_runtime(f.service.clone());
     let sid = f.create();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
     let m = model(&f, &sid, root, "test/one");
     let mut p = prefetch_next::Progress::new(&m);
     p.agent();
-    let call = f.events(&sid, "prefetch.progress").last().unwrap()["call_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let call = f.events(&sid, "prefetch.progress").last().unwrap()["call_id"].as_str().unwrap().to_owned();
     assert_eq!(
-        f.service
-            .prefetch_skip(
-                &f.admin,
-                command("wrong", json!({"session_id":"other","call_id":call}))
-            )
-            .unwrap()["skipped"],
+        f.service.prefetch_skip(&f.admin, command("wrong", json!({"session_id":"other","call_id":call}))).unwrap()
+            ["skipped"],
         false
     );
     assert!(!p.cancel.is_cancelled());
     let params = command("skip", json!({"session_id":sid,"call_id":call}));
     assert_eq!(
-        crate::rpc::dispatch(&rpc_server,&f.admin,"prefetch.skip",params.clone()).await.unwrap()["skipped"],
+        crate::rpc::dispatch(&rpc_server, &f.admin, "prefetch.skip", params.clone()).await.unwrap()["skipped"],
         true
     );
     assert!(p.cancel.is_cancelled());
     p.finish("skipped", "user");
-    assert_eq!(
-        f.service.prefetch_skip(&f.admin, params).unwrap()["skipped"],
-        true
-    );
-    f.model
-        .scripts
-        .lock()
-        .unwrap()
-        .push_back(vec![ModelEvent::TextDelta {
-            text: "continued".into(),
-        }]);
-    f.service.turn_send(&f.admin,command("continue",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"continue"}]}))).await.unwrap();
+    assert_eq!(f.service.prefetch_skip(&f.admin, params).unwrap()["skipped"], true);
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "continued".into() }]);
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "continue",
+                json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"continue"}]}),
+            ),
+        )
+        .await
+        .unwrap();
     assert_eq!(f.finalized(&sid).await["text"], "continued");
 }

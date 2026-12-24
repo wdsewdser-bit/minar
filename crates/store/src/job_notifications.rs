@@ -25,7 +25,11 @@ pub fn job_wakes_paused(conn: &rusqlite::Connection, sid: &str) -> Result<bool, 
 /// A failed-wake pause that a later typed quota rejection handed to quota recovery (value "quota").
 /// Only quota.* notifications may wake the session then; job/daemon wakes stay paused.
 pub fn job_wake_pause_quota_owned(conn: &rusqlite::Connection, sid: &str) -> Result<bool, StoreError> {
-    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='job_wake_paused:'||?1 AND value_json=json_quote('quota'))", [sid], |r| r.get(0))?)
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM meta WHERE key='job_wake_paused:'||?1 AND value_json=json_quote('quota'))",
+        [sid],
+        |r| r.get(0),
+    )?)
 }
 
 /// Pause check for quota automation: a quota-owned pause does not block quota recovery.
@@ -33,22 +37,34 @@ pub fn job_wakes_paused_for_quota(conn: &rusqlite::Connection, sid: &str) -> Res
     Ok(job_wakes_paused(conn, sid)? && !job_wake_pause_quota_owned(conn, sid)?)
 }
 
-pub fn pending_receipt_indices(conn:&rusqlite::Connection, sid:&str, ids:&[String]) -> Result<Vec<usize>,StoreError> {
+pub fn pending_receipt_indices(
+    conn: &rusqlite::Connection,
+    sid: &str,
+    ids: &[String],
+) -> Result<Vec<usize>, StoreError> {
     let mut query=conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM job_notification WHERE session_id=?1 AND id=?2 AND delivered_at IS NULL AND NOT COALESCE(json_extract(payload,'$.deferred_until_user'),0))")?;
-    let mut keep=Vec::new();
-    for (index,id) in ids.iter().enumerate() {
-        if query.query_row((sid,id),|r|r.get::<_,bool>(0))? {keep.push(index);}
+    let mut keep = Vec::new();
+    for (index, id) in ids.iter().enumerate() {
+        if query.query_row((sid, id), |r| r.get::<_, bool>(0))? {
+            keep.push(index);
+        }
     }
     Ok(keep)
 }
 
 /// Check durable eligibility both when admitting and when starting a queued notification.
 pub fn job_wake_allowed(
-    conn: &rusqlite::Connection, sid: &str, ids: &[String], route: Option<(&str, &str, &str)>,
-    is_resume: bool, now: i64,
+    conn: &rusqlite::Connection,
+    sid: &str,
+    ids: &[String],
+    route: Option<(&str, &str, &str)>,
+    is_resume: bool,
+    now: i64,
 ) -> Result<bool, StoreError> {
     let quota_only = job_wakes_paused(conn, sid)?;
-    if quota_only && !job_wake_pause_quota_owned(conn, sid)? { return Ok(false); }
+    if quota_only && !job_wake_pause_quota_owned(conn, sid)? {
+        return Ok(false);
+    }
     // Receipt-only turns must not spend the old account between a native
     // Persistent wrap and its durable resume. The same check runs again at
     // actor start, including for receipts queued before the pause.
@@ -57,13 +73,18 @@ pub fn job_wake_allowed(
         WHERE id=?1 AND session_id=?2 AND delivered_at IS NULL AND NOT COALESCE(json_extract(payload,'$.deferred_until_user'),0)")?;
     for id in ids {
         let kind: Option<String> = pending.query_row((id, sid), |r| r.get(0)).optional()?;
-        let Some(kind) = kind else { return Ok(false); };
-        if quota_only && !kind.starts_with("quota.") { return Ok(false); }
+        let Some(kind) = kind else {
+            return Ok(false);
+        };
+        if quota_only && !kind.starts_with("quota.") {
+            return Ok(false);
+        }
         receipt |= kind == "daemon" || kind.starts_with("job.");
     }
     // route = (account, provider, model). A session's own rejection covers its account; a peer's only the same model.
     if let Some((account, provider, model)) = route {
-        let blocked: bool = conn.query_row("SELECT COALESCE((SELECT json_extract(value_json,'$.enabled')
+        let blocked: bool = conn.query_row(
+            "SELECT COALESCE((SELECT json_extract(value_json,'$.enabled')
             FROM meta WHERE key='quota_automation_settings'),1) AND (
             EXISTS(SELECT 1 FROM quota_wait WHERE account=?2 AND rejected=1 AND (session_id=?1
                 OR (provider_id=?5 AND model_id=?6 AND reset_at_ms>?3)))
@@ -77,8 +98,12 @@ pub fn job_wake_allowed(
                 WHERE w.session_id=?1 AND w.account=?2 AND w.provider_id=?5 AND w.model_id=?6
                   AND w.rejected=0 AND w.reset_at_ms>?3 AND s.parent_session_id IS NULL
                   AND s.backend_id=?5 AND s.model_id=?6 AND s.current_thinking='persistent'))) ",
-            (sid, account, now, is_resume, provider, model, receipt), |r| r.get(0))?;
-        if blocked { return Ok(false); }
+            (sid, account, now, is_resume, provider, model, receipt),
+            |r| r.get(0),
+        )?;
+        if blocked {
+            return Ok(false);
+        }
     }
     Ok(true)
 }
@@ -86,21 +111,34 @@ pub fn job_wake_allowed(
 /// A quota.resume whose input already opened a run has been consumed, even if that run
 /// failed and left it unacknowledged. Settle it so it no longer pends.
 pub fn settle_consumed_quota_resumes_in_tx(tx: &Transaction<'_>, sid: &str, at_ms: i64) -> Result<usize, StoreError> {
-    Ok(tx.execute("UPDATE job_notification AS n SET delivered_at=?2
+    Ok(tx.execute(
+        "UPDATE job_notification AS n SET delivered_at=?2
         WHERE n.session_id=?1 AND n.kind='quota.resume' AND n.delivered_at IS NULL
           AND EXISTS(SELECT 1 FROM event e WHERE e.stream_id=?1 AND e.type='run.started'
             AND EXISTS(SELECT 1 FROM json_each(e.payload_json,'$.input_ids') WHERE value='jinp_'||n.id))",
-        params![sid, at_ms])?)
+        params![sid, at_ms],
+    )?)
 }
 
 /// Keep old receipts in the inbox after a user stop without allowing them to open a turn.
 /// The sequence fences durable work; the timestamp covers jobs without a run or dispatch ID.
-pub fn fence_stopped_job_wakes_in_tx(tx: &Transaction<'_>, sid: &str, run_id: &str, at_ms: i64) -> Result<(), StoreError> {
-    tx.execute("INSERT INTO meta(key,value_json)
+pub fn fence_stopped_job_wakes_in_tx(
+    tx: &Transaction<'_>,
+    sid: &str,
+    run_id: &str,
+    at_ms: i64,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO meta(key,value_json)
         SELECT 'job_stop_fence:'||id,json_object('through_seq',last_seq,'run_id',?2,'at_ms',?3) FROM stream WHERE id=?1
-        ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json", (sid, run_id, at_ms))?;
-    tx.execute("UPDATE job_notification SET payload=json_set(payload,'$.deferred_until_user',json('true'))
-        WHERE session_id=?1 AND delivered_at IS NULL AND (kind LIKE 'job.%' OR kind='daemon')", [sid])?;
+        ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+        (sid, run_id, at_ms),
+    )?;
+    tx.execute(
+        "UPDATE job_notification SET payload=json_set(payload,'$.deferred_until_user',json('true'))
+        WHERE session_id=?1 AND delivered_at IS NULL AND (kind LIKE 'job.%' OR kind='daemon')",
+        [sid],
+    )?;
     Ok(())
 }
 
@@ -163,47 +201,74 @@ fn supersede_subagent_notifications(tx: &Transaction<'_>, sid: &str, at_ms: i64)
 
 fn notification_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobNotificationRecord> {
     Ok(JobNotificationRecord {
-        id: row.get(0)?, session_id: row.get(1)?, kind: row.get(2)?, payload: row.get(3)?,
-        created_at: row.get(4)?, delivered_at: row.get(5)?,
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        kind: row.get(2)?,
+        payload: row.get(3)?,
+        created_at: row.get(4)?,
+        delivered_at: row.get(5)?,
     })
 }
 
 /// Record which user message actually received the deferred result.
 pub fn mark_deferred_job_notification_delivered(
-    tx: &Transaction<'_>, sid: &str, id: &str, delivered_at: i64, message_id: &str,
+    tx: &Transaction<'_>,
+    sid: &str,
+    id: &str,
+    delivered_at: i64,
+    message_id: &str,
 ) -> Result<(), StoreError> {
-    tx.execute("UPDATE job_notification SET delivered_at=?3,
+    tx.execute(
+        "UPDATE job_notification SET delivered_at=?3,
         payload=json_set(json_remove(payload,'$.deferred_rewind_message_id'),'$.deferred_delivery_message_id',?4)
-        WHERE session_id=?1 AND id=?2 AND delivered_at IS NULL", params![sid,id,delivered_at,message_id])?;
+        WHERE session_id=?1 AND id=?2 AND delivered_at IS NULL",
+        params![sid, id, delivered_at, message_id],
+    )?;
     Ok(())
 }
 
 /// Reopen deferred deliveries discarded by this context cut, then withdraw invalid origins.
 /// Rows without delivery provenance (including automatic wakes) are deliberately not reopened.
-pub fn rewind_deferred_job_notifications(tx: &Transaction<'_>, sid: &str, cutoff: u64, at: i64) -> Result<(), StoreError> {
-    tx.execute("UPDATE job_notification SET delivered_at=NULL,
+pub fn rewind_deferred_job_notifications(
+    tx: &Transaction<'_>,
+    sid: &str,
+    cutoff: u64,
+    at: i64,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE job_notification SET delivered_at=NULL,
         payload=json_set(json_remove(payload,'$.deferred_delivery_message_id'),'$.deferred_until_user',json('true'),
                          '$.deferred_rewind_message_id',json_extract(payload,'$.deferred_delivery_message_id'))
         WHERE session_id=?1 AND delivered_at IS NOT NULL AND NOT COALESCE(json_extract(payload,'$.withdrawn'),0)
           AND EXISTS(SELECT 1 FROM message m WHERE m.session_id=?1
               AND m.id=json_extract(job_notification.payload,'$.deferred_delivery_message_id')
-              AND m.finalized_seq>?2 AND m.is_squashed=1)", params![sid,cutoff])?;
+              AND m.finalized_seq>?2 AND m.is_squashed=1)",
+        params![sid, cutoff],
+    )?;
     withdraw_reverted_job_notifications(tx, sid, cutoff, at)
 }
 
 /// Undoing a context rewind can put the original recipient back before another real turn.
 pub fn restore_deferred_job_deliveries(tx: &Transaction<'_>, sid: &str, at: i64) -> Result<(), StoreError> {
-    tx.execute("UPDATE job_notification SET delivered_at=?2,
+    tx.execute(
+        "UPDATE job_notification SET delivered_at=?2,
         payload=json_set(json_remove(payload,'$.deferred_rewind_message_id'),
                          '$.deferred_delivery_message_id',json_extract(payload,'$.deferred_rewind_message_id'))
         WHERE session_id=?1 AND delivered_at IS NULL
           AND EXISTS(SELECT 1 FROM message m WHERE m.session_id=?1 AND m.is_squashed=0
-              AND m.id=json_extract(job_notification.payload,'$.deferred_rewind_message_id'))", params![sid,at])?;
+              AND m.id=json_extract(job_notification.payload,'$.deferred_rewind_message_id'))",
+        params![sid, at],
+    )?;
     Ok(())
 }
 
 /// Prevent replay of notifications from turns removed by a committed context rewind.
-pub fn withdraw_reverted_job_notifications(tx: &Transaction<'_>, sid: &str, cutoff: u64, at: i64) -> Result<(), StoreError> {
+pub fn withdraw_reverted_job_notifications(
+    tx: &Transaction<'_>,
+    sid: &str,
+    cutoff: u64,
+    at: i64,
+) -> Result<(), StoreError> {
     tx.execute("UPDATE job SET spec_json=json_set(spec_json,'$.rollback_cancel',json('true')) WHERE session_id=?1 AND parent_run_id IN
         (SELECT run_id FROM event WHERE stream_id=?1 AND type='run.started' AND seq>?2)", params![sid,cutoff])?;
     tx.execute("UPDATE job_notification SET delivered_at=?3,payload=json_set(payload,'$.withdrawn',json('true')) WHERE session_id=?1 AND delivered_at IS NULL AND kind='job.bridge' AND
@@ -211,10 +276,18 @@ pub fn withdraw_reverted_job_notifications(tx: &Transaction<'_>, sid: &str, cuto
     withdraw_reverted_subagent_notifications(tx, sid, cutoff, at)
 }
 
-fn withdraw_reverted_subagent_notifications(tx: &Transaction<'_>, sid: &str, cutoff: u64, at: i64) -> Result<(), StoreError> {
-    tx.execute("UPDATE job SET spec_json=json_set(spec_json,'$.rollback_cancel',json('true')),
+fn withdraw_reverted_subagent_notifications(
+    tx: &Transaction<'_>,
+    sid: &str,
+    cutoff: u64,
+    at: i64,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE job SET spec_json=json_set(spec_json,'$.rollback_cancel',json('true')),
         state=CASE WHEN state='running' THEN 'cancelled' ELSE state END,updated_at_ms=?3
-        WHERE session_id=?1 AND kind='subagent' AND json_extract(spec_json,'$.dispatch_seq')>?2", params![sid,cutoff,at])?;
+        WHERE session_id=?1 AND kind='subagent' AND json_extract(spec_json,'$.dispatch_seq')>?2",
+        params![sid, cutoff, at],
+    )?;
     tx.execute("UPDATE job_notification SET delivered_at=?3,payload=json_set(payload,'$.withdrawn',json('true'))
         WHERE session_id=?1 AND delivered_at IS NULL AND kind='job.subagent' AND json_extract(payload,'$.dispatch_seq')>?2", params![sid,cutoff,at])?;
     Ok(())
@@ -237,24 +310,36 @@ impl BackgroundSubagentJob {
         self.insert_with_kind(tx, now, crate::team::TeamKind::default())
     }
 
-    pub fn insert_with_kind(&self, tx: &Transaction<'_>, now: i64, kind: crate::team::TeamKind) -> Result<u64, StoreError> {
+    pub fn insert_with_kind(
+        &self,
+        tx: &Transaction<'_>,
+        now: i64,
+        kind: crate::team::TeamKind,
+    ) -> Result<u64, StoreError> {
         // Check before inserting a running member job: that row itself would
         // make the owner look like it has unprocessed work and mask acceptance.
         if self.team.is_none() && crate::team::resident_phase(tx, &self.child)?.as_deref() == Some("released") {
             return Err(StoreError::InvalidArgument(
-                "This resident was released when its lead was accepted or stopped; dispatch a fresh resident".into()));
+                "This resident was released when its lead was accepted or stopped; dispatch a fresh resident".into(),
+            ));
         }
         let seq: u64 = tx.query_row("SELECT last_seq FROM stream WHERE id=?1", [&self.parent], |r| r.get(0))?;
         // The turn is authoritative even if its metering row has not been projected yet.
-        let spec = json!({"child_id":self.child,"call_id":self.call,"dispatch_seq":seq,"origin_run_id":self.origin_run});
-        tx.execute("INSERT INTO job(id,session_id,parent_run_id,kind,state,spec_json,created_at_ms,updated_at_ms)
+        let spec =
+            json!({"child_id":self.child,"call_id":self.call,"dispatch_seq":seq,"origin_run_id":self.origin_run});
+        tx.execute(
+            "INSERT INTO job(id,session_id,parent_run_id,kind,state,spec_json,created_at_ms,updated_at_ms)
                     VALUES (?1,?2,(SELECT id FROM run WHERE id=?3 AND session_id=?2),'subagent','running',?4,?5,?5)",
-            (&self.id, &self.parent, &self.origin_run, spec.to_string(), now))?;
+            (&self.id, &self.parent, &self.origin_run, spec.to_string(), now),
+        )?;
         // Session admission has just written the effective selector. Preserve it before another
         // resume updates that mutable row; settings edits must never rewrite an old job's route.
-        tx.execute("UPDATE job SET spec_json=json_set(spec_json,'$.tier',s.active_tier,
+        tx.execute(
+            "UPDATE job SET spec_json=json_set(spec_json,'$.tier',s.active_tier,
             '$.provider_id',s.backend_id,'$.model_id',s.model_id,'$.thinking',s.current_thinking)
-            FROM session s WHERE job.id=?1 AND s.id=?2", (&self.id, &self.child))?;
+            FROM session s WHERE job.id=?1 AND s.id=?2",
+            (&self.id, &self.child),
+        )?;
         if let Some(card) = &self.team {
             crate::team::bind(tx, self, card, kind)?;
         } else {
@@ -262,10 +347,16 @@ impl BackgroundSubagentJob {
         }
         Ok(seq)
     }
-
 }
 
-pub fn settle_background_subagent_in_tx(tx: &Transaction<'_>, job: &BackgroundSubagentJob, status: &str, mut event: Value, mut payload: Value, now: i64) -> Result<bool, StoreError> {
+pub fn settle_background_subagent_in_tx(
+    tx: &Transaction<'_>,
+    job: &BackgroundSubagentJob,
+    status: &str,
+    mut event: Value,
+    mut payload: Value,
+    now: i64,
+) -> Result<bool, StoreError> {
     let state = match status {
         "succeeded" | "cancelled" => status,
         "interrupted" => "uncertain",
@@ -282,17 +373,35 @@ pub fn settle_background_subagent_in_tx(tx: &Transaction<'_>, job: &BackgroundSu
     drop(stmt);
     crate::team::add_owner_notice(tx, &job.id, &mut payload)?;
     payload["dispatch_seq"] = json!(dispatch_seq);
-    enqueue_job_notification_in_tx(tx, &format!("notif-subagent-{}",job.id), &job.parent, "job.subagent", &payload.to_string(), now)?;
+    enqueue_job_notification_in_tx(
+        tx,
+        &format!("notif-subagent-{}", job.id),
+        &job.parent,
+        "job.subagent",
+        &payload.to_string(),
+        now,
+    )?;
     let event_type = if state == "succeeded" { "subagent.completed" } else { "subagent.failed" };
-    let display_state = if state == "succeeded" { "completed" } else if matches!(status, "cancelled" | "interrupted" | "paused") { status } else { "failed" };
+    let display_state = if state == "succeeded" {
+        "completed"
+    } else if matches!(status, "cancelled" | "interrupted" | "paused") {
+        status
+    } else {
+        "failed"
+    };
     event["state"] = json!(display_state);
     event["background"] = json!(true);
     event["child_id"] = json!(job.child);
     event["child_session"] = json!(true);
-    let seq: i64 = tx.query_row("UPDATE stream SET last_seq=last_seq+1 WHERE id=?1 RETURNING last_seq", [&job.parent], |r| r.get(0))?;
-    tx.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json)
+    let seq: i64 =
+        tx.query_row("UPDATE stream SET last_seq=last_seq+1 WHERE id=?1 RETURNING last_seq", [&job.parent], |r| {
+            r.get(0)
+        })?;
+    tx.execute(
+        "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json)
         VALUES (?1,?2,?3,?4,1,?5,?6,?7)",
-        (format!("evt_subagent_{}",job.id), &job.parent, seq, event_type, now, &job.origin_run, event.to_string()))?;
+        (format!("evt_subagent_{}", job.id), &job.parent, seq, event_type, now, &job.origin_run, event.to_string()),
+    )?;
     crate::metering::project_event_in_tx(tx, &job.parent, event_type, Some(&job.origin_run), &event, now)?;
     Ok(true)
 }
@@ -312,9 +421,7 @@ impl Store {
         let session_id = session_id.to_owned();
         let kind = kind.to_owned();
         let payload = payload.to_owned();
-        self.write_with(move |tx, _| {
-            enqueue_job_notification_in_tx(tx, &id, &session_id, &kind, &payload, created_at)
-        })
+        self.write_with(move |tx, _| enqueue_job_notification_in_tx(tx, &id, &session_id, &kind, &payload, created_at))
     }
 
     /// 列出尚未送达的通知（按 created_at 升序）。
@@ -346,40 +453,50 @@ impl Store {
     }
 
     /// Snapshot one autonomous subagent batch after retiring superseded results.
-    pub fn pending_subagent_notifications(&self, session_id: &str, at_ms: i64) -> Result<Vec<JobNotificationRecord>, StoreError> {
+    pub fn pending_subagent_notifications(
+        &self,
+        session_id: &str,
+        at_ms: i64,
+    ) -> Result<Vec<JobNotificationRecord>, StoreError> {
         let sid = session_id.to_owned();
         self.write_with(move |tx, _| {
             supersede_subagent_notifications(tx, &sid, at_ms)?;
-            let mut q = tx.prepare("SELECT id,session_id,kind,payload,created_at,delivered_at
+            let mut q = tx.prepare(
+                "SELECT id,session_id,kind,payload,created_at,delivered_at
                 FROM job_notification WHERE session_id=?1 AND kind='job.subagent' AND delivered_at IS NULL
                   AND NOT COALESCE(json_extract(payload,'$.deferred_until_user'),0)
-                ORDER BY created_at,rowid")?;
+                ORDER BY created_at,rowid",
+            )?;
             let rows = q.query_map([&sid], notification_record)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
         })
     }
 
     /// Parked results, plus all pending results while autonomous wakes are paused.
-    pub fn deferred_job_notifications(&self, session_id: &str, limit: u32, at_ms: i64) -> Result<Vec<JobNotificationRecord>, StoreError> {
+    pub fn deferred_job_notifications(
+        &self,
+        session_id: &str,
+        limit: u32,
+        at_ms: i64,
+    ) -> Result<Vec<JobNotificationRecord>, StoreError> {
         let sid = session_id.to_owned();
         self.write_with(move |tx, _| {
             supersede_subagent_notifications(tx, &sid, at_ms)?;
-            let mut q = tx.prepare("SELECT id,session_id,kind,payload,created_at,delivered_at
+            let mut q = tx.prepare(
+                "SELECT id,session_id,kind,payload,created_at,delivered_at
                 FROM job_notification WHERE session_id=?1 AND delivered_at IS NULL AND kind NOT LIKE 'quota.%'
                   AND kind<>'context.auto_handoff'
                   AND (json_extract(payload,'$.deferred_until_user')=1 OR
                        EXISTS(SELECT 1 FROM meta WHERE key='job_wake_paused:'||?1))
-                ORDER BY created_at,rowid LIMIT ?2")?;
+                ORDER BY created_at,rowid LIMIT ?2",
+            )?;
             let rows = q.query_map((&sid, limit), notification_record)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
         })
     }
 
     /// 按主键查询单条通知记录 / Fetch a single job notification record by id.
-    pub fn get_job_notification(
-        &self,
-        id: &str,
-    ) -> Result<Option<JobNotificationRecord>, StoreError> {
+    pub fn get_job_notification(&self, id: &str) -> Result<Option<JobNotificationRecord>, StoreError> {
         let id = id.to_owned();
         self.read_with(move |conn| {
             conn.query_row(
@@ -402,7 +519,6 @@ impl Store {
             .map_err(StoreError::from)
         })
     }
-
 }
 
 #[cfg(test)]
@@ -418,12 +534,20 @@ mod resume_tests {
 
     fn seed(db: &rusqlite::Connection, started: bool) {
         db.execute("INSERT INTO stream(id,kind,last_seq) VALUES ('s','session',1)", []).unwrap();
-        db.execute("INSERT INTO job_notification(id,session_id,kind,payload,created_at) VALUES
+        db.execute(
+            "INSERT INTO job_notification(id,session_id,kind,payload,created_at) VALUES
             ('res','s','quota.resume','{\"quota_account\":\"gpt:new\"}',1),
-            ('dc','s','deploy.continue','{}',2)", []).unwrap();
+            ('dc','s','deploy.continue','{}',2)",
+            [],
+        )
+        .unwrap();
         if started {
-            db.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json)
-                VALUES ('e1','s',1,'run.started',1,3,'r1','{\"input_ids\":[\"jinp_res\"]}')", []).unwrap();
+            db.execute(
+                "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json)
+                VALUES ('e1','s',1,'run.started',1,3,'r1','{\"input_ids\":[\"jinp_res\"]}')",
+                [],
+            )
+            .unwrap();
         }
     }
 
@@ -446,7 +570,8 @@ mod resume_tests {
         let tx = db.transaction().unwrap();
         assert_eq!(settle_consumed_quota_resumes_in_tx(&tx, "s", 20).unwrap(), 1);
         tx.commit().unwrap();
-        let at: Option<i64> = db.query_row("SELECT delivered_at FROM job_notification WHERE id='res'", [], |r| r.get(0)).unwrap();
+        let at: Option<i64> =
+            db.query_row("SELECT delivered_at FROM job_notification WHERE id='res'", [], |r| r.get(0)).unwrap();
         assert_eq!(at, Some(20));
     }
 }

@@ -55,10 +55,7 @@ impl RuleId {
 
     pub fn default_policy(&self) -> RulePolicy {
         match self {
-            Self::MicroHintOnly => RulePolicy {
-                allow_soft_reject: false,
-                ..RulePolicy::default()
-            },
+            Self::MicroHintOnly => RulePolicy { allow_soft_reject: false, ..RulePolicy::default() },
             _ => RulePolicy::default(),
         }
     }
@@ -113,14 +110,8 @@ pub struct ActionSignature {
 }
 
 impl ActionSignature {
-    pub fn new(
-        logical_category: impl Into<String>,
-        controlled_params_key: impl Into<String>,
-    ) -> Self {
-        Self {
-            logical_category: logical_category.into(),
-            controlled_params_key: controlled_params_key.into(),
-        }
+    pub fn new(logical_category: impl Into<String>, controlled_params_key: impl Into<String>) -> Self {
+        Self { logical_category: logical_category.into(), controlled_params_key: controlled_params_key.into() }
     }
 
     /// 同类逻辑操作且受控目标在路径/命令分隔符边界兼容即可匹配，允许模型补充/修正参数，
@@ -230,10 +221,7 @@ pub enum PreExecDecision {
     /// 参数结构校验未通过：绝不提前消耗重试凭证。
     BlockedByParamsOrRationale,
     /// 放行执行（可能原子消费了一次性重试凭证，或附带后置提示）。
-    Allow {
-        consumed_retry_grant: bool,
-        pending_hint: Option<SoftGateHint>,
-    },
+    Allow { consumed_retry_grant: bool, pending_hint: Option<SoftGateHint> },
     /// 顶层执行前软拒绝一次，无任何工具副作用。
     BehaviorSoftReject(BehaviorSoftReject),
 }
@@ -284,14 +272,21 @@ pub(crate) struct HotGateState {
 
 impl BehaviorGate {
     pub(crate) fn hot_state(&self) -> HotGateState {
-        HotGateState { states: self.states.clone().into_iter().collect(),
-            policies: self.policies.clone().into_iter().collect(), next_grant_id: self.next_grant_id,
-            no_write_streak: self.no_write_streak.clone(), seen_since_write: self.seen_since_write.clone(),
-            responses: self.responses.clone(), windows: self.windows.clone() }
+        HotGateState {
+            states: self.states.clone().into_iter().collect(),
+            policies: self.policies.clone().into_iter().collect(),
+            next_grant_id: self.next_grant_id,
+            no_write_streak: self.no_write_streak.clone(),
+            seen_since_write: self.seen_since_write.clone(),
+            responses: self.responses.clone(),
+            windows: self.windows.clone(),
+        }
     }
     pub(crate) fn restore_hot(&mut self, s: HotGateState) {
-        self.states = s.states.into_iter().collect(); self.policies = s.policies.into_iter().collect();
-        self.next_grant_id = s.next_grant_id; self.no_write_streak = s.no_write_streak;
+        self.states = s.states.into_iter().collect();
+        self.policies = s.policies.into_iter().collect();
+        self.next_grant_id = s.next_grant_id;
+        self.no_write_streak = s.no_write_streak;
         self.seen_since_write = s.seen_since_write;
         self.responses = s.responses;
         self.windows = s.windows;
@@ -307,10 +302,7 @@ impl BehaviorGate {
     }
 
     pub fn policy_for(&self, rule_id: &RuleId) -> RulePolicy {
-        self.policies
-            .get(rule_id)
-            .cloned()
-            .unwrap_or_else(|| rule_id.default_policy())
+        self.policies.get(rule_id).cloned().unwrap_or_else(|| rule_id.default_policy())
     }
 
     pub fn state(&self, session_id: &str, rule_id: &RuleId) -> Option<&RuleState> {
@@ -341,10 +333,7 @@ impl BehaviorGate {
         }
         // §23.6：禁止在 compact_2 run_code 内部 h.* 中途发生行为软拒绝
         if ctx.in_ptc_inner {
-            return PreExecDecision::Allow {
-                consumed_retry_grant: false,
-                pending_hint: None,
-            };
+            return PreExecDecision::Allow { consumed_retry_grant: false, pending_hint: None };
         }
 
         let policy = self.policy_for(&rule_id);
@@ -382,16 +371,10 @@ impl BehaviorGate {
                     state.grace_until_ms = Some(ctx.now_ms.saturating_add(policy.grace_duration_ms));
                     state.streak = 0;
                     state.recent_hits.clear();
-                    return PreExecDecision::Allow {
-                        consumed_retry_grant: true,
-                        pending_hint: None,
-                    };
+                    return PreExecDecision::Allow { consumed_retry_grant: true, pending_hint: None };
                 } else {
                     // 无关调用或并发读取先执行：保留 pending_retry，直接放行
-                    return PreExecDecision::Allow {
-                        consumed_retry_grant: false,
-                        pending_hint: None,
-                    };
+                    return PreExecDecision::Allow { consumed_retry_grant: false, pending_hint: None };
                 }
             } else {
                 state.phase = GatePhase::Warned;
@@ -400,25 +383,16 @@ impl BehaviorGate {
 
         // 尊重用户明确不委派要求
         if ctx.user_forbids_delegation && rule_id == RuleId::SubagentDelegation {
-            return PreExecDecision::Allow {
-                consumed_retry_grant: false,
-                pending_hint: None,
-            };
+            return PreExecDecision::Allow { consumed_retry_grant: false, pending_hint: None };
         }
 
         // 只读会话没有可写的目标，“连续未写入”不是空转
         if ctx.user_readonly_intent && rule_id == RuleId::HighContextStall {
-            return PreExecDecision::Allow {
-                consumed_retry_grant: false,
-                pending_hint: None,
-            };
+            return PreExecDecision::Allow { consumed_retry_grant: false, pending_hint: None };
         }
 
         if !hit_detected {
-            return PreExecDecision::Allow {
-                consumed_retry_grant: false,
-                pending_hint: None,
-            };
+            return PreExecDecision::Allow { consumed_retry_grant: false, pending_hint: None };
         }
 
         // 裁剪滚动窗口并记录本次命中
@@ -447,9 +421,7 @@ impl BehaviorGate {
         };
 
         let take_hint_slot = |rule: &RuleId, st: &mut RuleState| -> bool {
-            if *rule == RuleId::MicroHintOnly
-                && st.hint_emit_count >= MICRO_HINT_MAX_PER_SESSION
-            {
+            if *rule == RuleId::MicroHintOnly && st.hint_emit_count >= MICRO_HINT_MAX_PER_SESSION {
                 return false;
             }
             st.hint_emit_count = st.hint_emit_count.saturating_add(1);
@@ -459,28 +431,18 @@ impl BehaviorGate {
         match state.phase {
             GatePhase::Grace => {
                 // 30 分钟宽限期内允许提示，绝不触发同规则再次软拒绝
-                let pending_hint = take_hint_slot(&rule_id, state)
-                    .then(|| make_hint(GatePhase::Grace));
-                PreExecDecision::Allow {
-                    consumed_retry_grant: false,
-                    pending_hint,
-                }
+                let pending_hint = take_hint_slot(&rule_id, state).then(|| make_hint(GatePhase::Grace));
+                PreExecDecision::Allow { consumed_retry_grant: false, pending_hint }
             }
             GatePhase::Normal => {
                 // Normal -> Warned：首次命中正常执行并附带简短可操作提示
                 state.phase = GatePhase::Warned;
                 state.last_warned_ms = Some(ctx.now_ms);
-                let pending_hint = take_hint_slot(&rule_id, state)
-                    .then(|| make_hint(GatePhase::Warned));
-                PreExecDecision::Allow {
-                    consumed_retry_grant: false,
-                    pending_hint,
-                }
+                let pending_hint = take_hint_slot(&rule_id, state).then(|| make_hint(GatePhase::Warned));
+                PreExecDecision::Allow { consumed_retry_grant: false, pending_hint }
             }
             GatePhase::Warned => {
-                let in_backoff = state
-                    .short_backoff_until_ms
-                    .is_some_and(|until| ctx.now_ms < until);
+                let in_backoff = state.short_backoff_until_ms.is_some_and(|until| ctx.now_ms < until);
                 if policy.allow_soft_reject
                     && !in_backoff
                     && state.streak >= policy.hit_threshold
@@ -507,12 +469,8 @@ impl BehaviorGate {
                         grant_id,
                     })
                 } else {
-                    let pending_hint = take_hint_slot(&rule_id, state)
-                        .then(|| make_hint(GatePhase::Warned));
-                    PreExecDecision::Allow {
-                        consumed_retry_grant: false,
-                        pending_hint,
-                    }
+                    let pending_hint = take_hint_slot(&rule_id, state).then(|| make_hint(GatePhase::Warned));
+                    PreExecDecision::Allow { consumed_retry_grant: false, pending_hint }
                 }
             }
             GatePhase::PendingRetry => unreachable!("handled above"),
@@ -521,20 +479,14 @@ impl BehaviorGate {
 
     /// 正向替代采纳：清理对应规则的 streak（不永久关闭规则）。
     pub fn record_positive_adoption(&mut self, session_id: &str, rule_id: &RuleId) {
-        if let Some(state) = self
-            .states
-            .get_mut(&(session_id.to_owned(), rule_id.clone()))
-        {
+        if let Some(state) = self.states.get_mut(&(session_id.to_owned(), rule_id.clone())) {
             state.streak = 0;
         }
     }
 
     /// 用户取消、权限变更或切换明显替代方案时失效待消费放行凭证。
     pub fn invalidate_pending_retry(&mut self, session_id: &str, rule_id: &RuleId) {
-        if let Some(state) = self
-            .states
-            .get_mut(&(session_id.to_owned(), rule_id.clone()))
-        {
+        if let Some(state) = self.states.get_mut(&(session_id.to_owned(), rule_id.clone())) {
             state.pending_retry = None;
             if state.phase == GatePhase::PendingRetry {
                 state.phase = GatePhase::Warned;
@@ -555,18 +507,23 @@ impl BehaviorGate {
     }
 
     fn open_response(&mut self, session: &str, context_window: Option<u64>) {
-        self.responses.insert(session.to_owned(), ResponseProgress {
-            context_window: context_window.filter(|w| *w > 0),
-            preceding_steps: self.no_write_streak(session),
-            ..Default::default()
-        });
+        self.responses.insert(
+            session.to_owned(),
+            ResponseProgress {
+                context_window: context_window.filter(|w| *w > 0),
+                preceding_steps: self.no_write_streak(session),
+                ..Default::default()
+            },
+        );
     }
 
     /// A single SDK step may contain multiple model messages. Use the identity
     /// observed by the bridge, not tool call IDs or changes in token counts.
     pub fn observe_sdk_batch(&mut self, session: &str, batch: &(String, String)) {
         let Some(progress) = self.responses.get(session) else { return };
-        if progress.sdk_batch.as_ref() == Some(batch) { return; }
+        if progress.sdk_batch.as_ref() == Some(batch) {
+            return;
+        }
         let window = progress.context_window;
         let state = self.windows.entry(session.to_owned()).or_default();
         if state.sdk_native.as_ref() != Some(&batch.0) {
@@ -591,9 +548,10 @@ impl BehaviorGate {
         };
         let response = self.responses.get(session);
         let previous = response.map_or_else(|| self.no_write_streak(session), |r| r.preceding_steps);
-        previous >= steps && response.and_then(|r| r.context_window).map_or(
-            context >= fallback, |limit| u128::from(context) * 100 >= u128::from(limit) * percent,
-        )
+        previous >= steps
+            && response
+                .and_then(|r| r.context_window)
+                .map_or(context >= fallback, |limit| u128::from(context) * 100 >= u128::from(limit) * percent)
     }
 
     /// Permit at most one macro reminder per decision, not one per parallel
@@ -601,11 +559,15 @@ impl BehaviorGate {
     pub fn claim_advisory(&mut self, session: &str, rule: &RuleId, now_ms: u64) -> bool {
         if self.state(session, rule).is_some_and(|state| {
             state.phase == GatePhase::Grace && state.grace_until_ms.is_some_and(|until| now_ms < until)
-        }) { return false; }
+        }) {
+            return false;
+        }
         let Some(response) = self.responses.get_mut(session) else { return true };
-        if response.advised { return false; }
-        if *rule == RuleId::HighContextStall && self.windows.get_mut(session)
-            .is_some_and(|w| std::mem::replace(&mut w.stall_advised, true))
+        if response.advised {
+            return false;
+        }
+        if *rule == RuleId::HighContextStall
+            && self.windows.get_mut(session).is_some_and(|w| std::mem::replace(&mut w.stall_advised, true))
         {
             return false;
         }
@@ -617,9 +579,7 @@ impl BehaviorGate {
     /// Use a separate key namespace so observation cannot grant tool retries.
     pub fn record_read_progress(&mut self, session: &str, fingerprint: &str) {
         let Some(response) = self.responses.get_mut(session) else { return };
-        if self.seen_since_write.entry(session.to_owned()).or_default()
-            .insert(format!("observed:{fingerprint}"))
-        {
+        if self.seen_since_write.entry(session.to_owned()).or_default().insert(format!("observed:{fingerprint}")) {
             response.preceding_steps = 0;
             let streak = self.no_write_streak.entry(session.to_owned()).or_default();
             *streak = (*streak).min(u32::from(response.counted));
@@ -658,17 +618,12 @@ impl BehaviorGate {
 
     /// 判断逻辑键自上次有效文件修改以来是否已经执行过（只读判定，不记录）。
     pub fn check_repeat_since_write(&self, session_id: &str, key: &str) -> bool {
-        self.seen_since_write
-            .get(session_id)
-            .is_some_and(|set| set.contains(key))
+        self.seen_since_write.get(session_id).is_some_and(|set| set.contains(key))
     }
 
     /// 在确认允许执行后记录已执行的逻辑键（软拒绝时不调用，避免污染重复计数）。
     pub fn record_executed_key(&mut self, session_id: &str, key: String) {
-        self.seen_since_write
-            .entry(session_id.to_owned())
-            .or_default()
-            .insert(key);
+        self.seen_since_write.entry(session_id.to_owned()).or_default().insert(key);
     }
 
     /// 查找是否存在匹配当前动作签名的未过期一次性放行凭证。
@@ -709,16 +664,7 @@ impl BehaviorGate {
             self.record_positive_adoption(session_id, &rule_id);
             return None;
         }
-        match self.evaluate_pre_exec(
-            features,
-            session_id,
-            rule_id,
-            signature,
-            true,
-            hint_message,
-            suggested_api,
-            ctx,
-        ) {
+        match self.evaluate_pre_exec(features, session_id, rule_id, signature, true, hint_message, suggested_api, ctx) {
             PreExecDecision::Allow { pending_hint, .. } => pending_hint,
             _ => None,
         }

@@ -13,8 +13,8 @@ use serde_json::json;
 use crate::files::resolve_workspace_path;
 use crate::jobs::{CancelToken, JobKind, JobRegistry, JobState};
 use crate::windows_process::{
-    run_command_in_job, ProcessControlHooks, ProcessTreeRunConfig, ProcessTreeStatus,
-    DEFAULT_CLEANUP_TIMEOUT, DEFAULT_MAX_CAPTURE_BYTES,
+    run_command_in_job, ProcessControlHooks, ProcessTreeRunConfig, ProcessTreeStatus, DEFAULT_CLEANUP_TIMEOUT,
+    DEFAULT_MAX_CAPTURE_BYTES,
 };
 use crate::ToolsError;
 
@@ -39,11 +39,7 @@ pub struct BashCompressConfig {
 
 impl Default for BashCompressConfig {
     fn default() -> Self {
-        Self {
-            min_lines: 6,
-            min_bytes: 512,
-            tail_lines: 3,
-        }
+        Self { min_lines: 6, min_bytes: 512, tail_lines: 3 }
     }
 }
 
@@ -174,16 +170,11 @@ pub struct BashResult {
 }
 
 /// 校验并将 cwd 解析为工作区内存在的目录 / Validate and resolve cwd inside workspace_root.
-pub(crate) fn resolve_workspace_cwd(
-    workspace_root: &Path,
-    cwd: Option<&str>,
-) -> Result<PathBuf, ToolsError> {
+pub(crate) fn resolve_workspace_cwd(workspace_root: &Path, cwd: Option<&str>) -> Result<PathBuf, ToolsError> {
     let target = match cwd {
         Some(raw) => {
             if raw.trim().is_empty() {
-                return Err(ToolsError::InvalidArgument(
-                    "cwd must not be empty when provided".to_owned(),
-                ));
+                return Err(ToolsError::InvalidArgument("cwd must not be empty when provided".to_owned()));
             }
             let wp = resolve_workspace_path(workspace_root, raw)?;
             wp.abs
@@ -192,48 +183,31 @@ pub(crate) fn resolve_workspace_cwd(
     };
 
     if !target.exists() {
-        return Err(ToolsError::NotFound {
-            path: target.display().to_string(),
-        });
+        return Err(ToolsError::NotFound { path: target.display().to_string() });
     }
     if !target.is_dir() {
-        return Err(ToolsError::InvalidArgument(format!(
-            "cwd is not a directory: {}",
-            target.display()
-        )));
+        return Err(ToolsError::InvalidArgument(format!("cwd is not a directory: {}", target.display())));
     }
     Ok(target)
 }
 
 /// 构造受控子进程 Command（共用于 h.bash 与 daemon_start）/ Build a shell Command for Windows/Unix.
-pub(crate) fn build_shell_command(
-    cmd_str: &str,
-    cwd: &Path,
-    shell: BashShell,
-) -> Result<Command, ToolsError> {
+pub(crate) fn build_shell_command(cmd_str: &str, cwd: &Path, shell: BashShell) -> Result<Command, ToolsError> {
     shell_command(cmd_str, cwd, shell, false)
 }
 
-fn shell_command(
-    cmd_str: &str,
-    cwd: &Path,
-    shell: BashShell,
-    pipefail: bool,
-) -> Result<Command, ToolsError> {
+fn shell_command(cmd_str: &str, cwd: &Path, shell: BashShell, pipefail: bool) -> Result<Command, ToolsError> {
     if pipefail && (cfg!(windows) || shell != BashShell::Auto) {
         return Err(ToolsError::InvalidArgument(
-            "pipefail requires the default Unix Bash shell; otherwise run the check directly and inspect exit_code".into(),
+            "pipefail requires the default Unix Bash shell; otherwise run the check directly and inspect exit_code"
+                .into(),
         ));
     }
     if cmd_str.trim().is_empty() {
-        return Err(ToolsError::InvalidArgument(
-            "command must not be empty".to_owned(),
-        ));
+        return Err(ToolsError::InvalidArgument("command must not be empty".to_owned()));
     }
     if cmd_str.contains('\0') {
-        return Err(ToolsError::InvalidArgument(
-            "command must not contain NUL bytes".to_owned(),
-        ));
+        return Err(ToolsError::InvalidArgument("command must not contain NUL bytes".to_owned()));
     }
 
     let resolved = match shell {
@@ -248,7 +222,8 @@ fn shell_command(
                 use std::os::windows::process::CommandExt;
                 if cmd_str.contains('\n') || cmd_str.contains('\r') {
                     return Err(ToolsError::InvalidArgument(
-                        "cmd.exe single-line command cannot contain raw newlines; use PowerShell shell or && chaining".to_owned(),
+                        "cmd.exe single-line command cannot contain raw newlines; use PowerShell shell or && chaining"
+                            .to_owned(),
                     ));
                 }
                 let mut c = harness_process::command("cmd.exe");
@@ -258,17 +233,11 @@ fn shell_command(
             #[cfg(not(windows))]
             {
                 let _ = cmd_str;
-                return Err(ToolsError::InvalidArgument(
-                    "cmd.exe shell is only available on Windows".to_owned(),
-                ));
+                return Err(ToolsError::InvalidArgument("cmd.exe shell is only available on Windows".to_owned()));
             }
         }
         BashShell::PowerShell => {
-            let mut c = harness_process::command(if cfg!(windows) {
-                "powershell.exe"
-            } else {
-                "pwsh"
-            });
+            let mut c = harness_process::command(if cfg!(windows) { "powershell.exe" } else { "pwsh" });
             let script = format!("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; {cmd_str}");
             c.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
             c
@@ -313,11 +282,7 @@ pub fn fold_exit_zero_output(text: &str, config: &BashCompressConfig) -> (String
 
     let keep = config.tail_lines.min(total_lines);
     let omitted_lines = total_lines.saturating_sub(keep);
-    let tail_slice = if keep > 0 {
-        lines[total_lines - keep..].join("\n")
-    } else {
-        String::new()
-    };
+    let tail_slice = if keep > 0 { lines[total_lines - keep..].join("\n") } else { String::new() };
 
     let summary = if tail_slice.is_empty() {
         format!("[bash exit 0 compressed: {total_lines} lines ({total_bytes} bytes) omitted]")
@@ -440,12 +405,7 @@ pub fn extract_error_context(text: &str, radius: usize) -> ErrorExtract {
         }
         let snippet_text = lines[s..e].join("\n");
         rendered_parts.push(snippet_text.clone());
-        snippets.push(ErrorSnippet {
-            start_line: s + 1,
-            end_line: e,
-            match_lines: matches,
-            text: snippet_text,
-        });
+        snippets.push(ErrorSnippet { start_line: s + 1, end_line: e, match_lines: matches, text: snippet_text });
         prev_end = e;
     }
 
@@ -453,19 +413,11 @@ pub fn extract_error_context(text: &str, radius: usize) -> ErrorExtract {
         rendered_parts.push(format!("... [omitted {} lines] ...", total_lines - prev_end));
     }
 
-    ErrorExtract {
-        rendered: rendered_parts.join("\n"),
-        snippets,
-        total_lines,
-        error_lines_detected,
-    }
+    ErrorExtract { rendered: rendered_parts.join("\n"), snippets, total_lines, error_lines_detected }
 }
 
 pub(crate) fn combine_streams(stdout: &str, stderr: &str) -> String {
-    match (
-        stdout.trim_end_matches(&['\r', '\n'][..]),
-        stderr.trim_end_matches(&['\r', '\n'][..]),
-    ) {
+    match (stdout.trim_end_matches(&['\r', '\n'][..]), stderr.trim_end_matches(&['\r', '\n'][..])) {
         ("", "") => String::new(),
         (out, "") => out.to_owned(),
         ("", err) => err.to_owned(),
@@ -481,22 +433,20 @@ pub fn execute_bash(
     store: Option<&Store>,
 ) -> Result<BashResult, ToolsError> {
     if opts.timeout_ms == Some(0) {
-        return Err(ToolsError::InvalidArgument(
-            "timeout_ms must be >= 1".to_owned(),
-        ));
+        return Err(ToolsError::InvalidArgument("timeout_ms must be >= 1".to_owned()));
     }
     let cwd = resolve_workspace_cwd(workspace_root, opts.cwd.as_deref())?;
     let command = shell_command(cmd_str, &cwd, opts.shell, opts.pipefail)?;
 
-    let timeout = opts
-        .timeout_ms
-        .map(Duration::from_millis)
-        .unwrap_or(DEFAULT_BASH_TIMEOUT);
+    let timeout = opts.timeout_ms.map(Duration::from_millis).unwrap_or(DEFAULT_BASH_TIMEOUT);
     let cancel = opts.cancel.clone().unwrap_or_default();
     let max_capture_bytes = opts.max_capture_bytes.unwrap_or(DEFAULT_MAX_CAPTURE_BYTES);
 
     let owns_job = cancel.managed_bash.is_none();
-    let job_id = cancel.managed_bash.clone().unwrap_or_else(|| jobs.register_foreground_job(JobKind::Exec, cmd_str, cancel.clone()));
+    let job_id = cancel
+        .managed_bash
+        .clone()
+        .unwrap_or_else(|| jobs.register_foreground_job(JobKind::Exec, cmd_str, cancel.clone()));
     let job_id_for_pid = job_id.clone();
     let on_pid = move |pid: u32| {
         jobs.set_pid(&job_id_for_pid, pid);
@@ -519,7 +469,8 @@ pub fn execute_bash(
             },
             &cancel,
             Some(&on_pid),
-        ).map_err(ToolsError::Io)
+        )
+        .map_err(ToolsError::Io)
     }
     .inspect_err(|err| {
         if owns_job {
@@ -594,9 +545,7 @@ fn render_bash(
         }
     }
 
-    let compress_enabled = opts
-        .compress_override
-        .unwrap_or(features.enable_bash_compress);
+    let compress_enabled = opts.compress_override.unwrap_or(features.enable_bash_compress);
     let compress_cfg = opts.compress_config.unwrap_or_default();
 
     let (mut output, compressed, error_context) = match status {
@@ -612,15 +561,13 @@ fn render_bash(
             let extract = extract_error_context(&combined, DEFAULT_ERROR_CONTEXT_RADIUS);
             let rendered = if extract.rendered.is_empty() {
                 match status {
-                    ExecStatus::TimedOut => format!(
-                        "[bash timed out after {} ms with no captured output]",
-                        outcome.duration_ms
-                    ),
+                    ExecStatus::TimedOut => {
+                        format!("[bash timed out after {} ms with no captured output]", outcome.duration_ms)
+                    }
                     ExecStatus::Cancelled => "[bash cancelled with no captured output]".to_owned(),
-                    ExecStatus::Failed => format!(
-                        "[bash exited with code {:?} and no captured output]",
-                        outcome.exit_code
-                    ),
+                    ExecStatus::Failed => {
+                        format!("[bash exited with code {:?} and no captured output]", outcome.exit_code)
+                    }
                     ExecStatus::Succeeded => unreachable!(),
                 }
             } else {
@@ -631,11 +578,7 @@ fn render_bash(
     };
 
     if !warnings.is_empty() {
-        let notice = warnings
-            .iter()
-            .map(|w| format!("[warning: {w}]"))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let notice = warnings.iter().map(|w| format!("[warning: {w}]")).collect::<Vec<_>>().join("\n");
         if output.is_empty() {
             output = notice;
         } else {
@@ -672,7 +615,9 @@ fn render_bash(
     if let Some(m) = &output_meta_ref {
         refs.push(m.clone());
     }
-    if owns_job { jobs.finish_job(&job_id, job_state, outcome.exit_code, refs, job_err); }
+    if owns_job {
+        jobs.finish_job(&job_id, job_state, outcome.exit_code, refs, job_err);
+    }
 
     BashResult {
         file_changes: Vec::new(),

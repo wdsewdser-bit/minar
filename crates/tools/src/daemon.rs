@@ -15,9 +15,7 @@ use std::time::{Duration, Instant};
 
 use harness_store::{AppendEventRequest, IdempotentCommand, Store};
 use harness_types::events::{DaemonState, JobNotificationPayload, PersistentEvent};
-use harness_types::{
-    CommandId, DaemonId, DeviceId, EventId, SessionId, StreamId, WorkspaceId,
-};
+use harness_types::{CommandId, DaemonId, DeviceId, EventId, SessionId, StreamId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -25,23 +23,20 @@ use crate::exec::{build_shell_command, resolve_workspace_cwd, BashShell};
 use crate::files::compute_blake3;
 use crate::jobs::now_unix_ms;
 use crate::windows_process::{
-    decode_raw_output, spawn_tree_with_hooks, JobObject,
-    ProcessControlHooks, SpawnTreeOutcome, DEFAULT_CLEANUP_TIMEOUT,
+    decode_raw_output, spawn_tree_with_hooks, JobObject, ProcessControlHooks, SpawnTreeOutcome, DEFAULT_CLEANUP_TIMEOUT,
 };
 use crate::ToolsError;
 
 mod keeper;
-pub use keeper::{DaemonHandoff, KeeperDaemonJobs};
-use keeper::KeeperDaemons;
 use harness_process::keeper::KeeperProcesses;
+use keeper::KeeperDaemons;
+pub use keeper::{DaemonHandoff, KeeperDaemonJobs};
 
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
 
 #[cfg(windows)]
-use crate::windows_process::{
-    open_process_sync_handle, wait_process_or_stop_event, WinEvent,
-};
+use crate::windows_process::{open_process_sync_handle, wait_process_or_stop_event, WinEvent};
 
 static DAEMON_EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
 static DAEMON_GEN_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -94,9 +89,7 @@ impl LogRingBuffer {
     /// 创建指定行数上限的环形缓冲 / Create a bounded ring buffer with max line capacity.
     pub fn new(capacity: usize) -> Result<Self, ToolsError> {
         if capacity == 0 {
-            return Err(ToolsError::InvalidArgument(
-                "max_log_lines must be >= 1".to_owned(),
-            ));
+            return Err(ToolsError::InvalidArgument("max_log_lines must be >= 1".to_owned()));
         }
         Ok(Self {
             inner: Arc::new(Mutex::new(RingBufferInner {
@@ -353,8 +346,7 @@ struct DaemonPipeTask {
 #[cfg(windows)]
 impl DaemonPipeTask {
     fn cancel_io(&self) {
-        self.cancelled
-            .store(true, Ordering::Release);
+        self.cancelled.store(true, Ordering::Release);
         if let Ok(guard) = self.handle_slot.lock() {
             if let Some(raw) = *guard {
                 unsafe {
@@ -472,23 +464,19 @@ fn teardown_daemon_runtime(mut rt: DaemonRuntime, exit_code_for_job: u32) -> Tea
             deadline_overrun = true;
             if let Some(t) = leftover_out {
                 t.cancel_io();
-                let _ = std::thread::Builder::new()
-                    .name("harness-daemon-pipe-reaper".to_owned())
-                    .spawn(move || {
-                        if let Some(j) = t.join {
-                            let _ = j.join();
-                        }
-                    });
+                let _ = std::thread::Builder::new().name("harness-daemon-pipe-reaper".to_owned()).spawn(move || {
+                    if let Some(j) = t.join {
+                        let _ = j.join();
+                    }
+                });
             }
             if let Some(t) = leftover_err {
                 t.cancel_io();
-                let _ = std::thread::Builder::new()
-                    .name("harness-daemon-pipe-reaper".to_owned())
-                    .spawn(move || {
-                        if let Some(j) = t.join {
-                            let _ = j.join();
-                        }
-                    });
+                let _ = std::thread::Builder::new().name("harness-daemon-pipe-reaper".to_owned()).spawn(move || {
+                    if let Some(j) = t.join {
+                        let _ = j.join();
+                    }
+                });
             }
         }
     }
@@ -507,11 +495,7 @@ fn teardown_daemon_runtime(mut rt: DaemonRuntime, exit_code_for_job: u32) -> Tea
     }
 
     drop(rt.job);
-    TeardownReport {
-        cleanup_incomplete: deadline_overrun || degraded_toolhelp,
-        deadline_overrun,
-        degraded_toolhelp,
-    }
+    TeardownReport { cleanup_incomplete: deadline_overrun || degraded_toolhelp, deadline_overrun, degraded_toolhelp }
 }
 
 struct StartingReservation<'a> {
@@ -548,11 +532,7 @@ impl DaemonManagerShared {
         let Some(store) = &self.store else {
             return;
         };
-        let ctx = self
-            .session_ctx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let ctx = self.session_ctx.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let Some(ctx) = ctx else {
             return;
         };
@@ -572,10 +552,7 @@ impl DaemonManagerShared {
             cmd: status.cmd.clone(),
         };
         let payload_json = match serde_json::to_value(&ev) {
-            Ok(mut v) => v
-                .as_object_mut()
-                .and_then(|obj| obj.remove("data"))
-                .unwrap_or(Value::Null),
+            Ok(mut v) => v.as_object_mut().and_then(|obj| obj.remove("data")).unwrap_or(Value::Null),
             Err(_) => json!({
                 "daemon_id": status.daemon_id,
                 "state": status.state,
@@ -586,20 +563,20 @@ impl DaemonManagerShared {
         let _ = store.append_event_idempotent(
             IdempotentCommand {
                 device_id,
-                command_id: CommandId::new(crate::journal::persistent_id(&format!(
-                    "cmd-daemon-{}-{seq}",
-                    status.daemon_id.as_str()
-                ),seq)),
+                command_id: CommandId::new(crate::journal::persistent_id(
+                    &format!("cmd-daemon-{}-{seq}", status.daemon_id.as_str()),
+                    seq,
+                )),
                 method: "daemon.changed".to_owned(),
                 params_hash,
                 expected_seq: None,
                 created_at_ms: now_ms,
             },
             AppendEventRequest {
-                event_id: EventId::new(crate::journal::persistent_id(&format!(
-                    "ev-daemon-{}-{seq}",
-                    status.daemon_id.as_str()
-                ),seq)),
+                event_id: EventId::new(crate::journal::persistent_id(
+                    &format!("ev-daemon-{}-{seq}", status.daemon_id.as_str()),
+                    seq,
+                )),
                 stream_id: StreamId::new(ctx.session_id.as_str()),
                 event_type: "daemon.changed".to_owned(),
                 event_version: 1,
@@ -613,12 +590,10 @@ impl DaemonManagerShared {
 
     fn enqueue_completion_notification(&self, status: &DaemonStatus, notif_id: &str) -> bool {
         let now_ms = status.stopped_at_ms.unwrap_or_else(now_unix_ms);
-        let Some(store) = &self.store else { return false; };
-        let ctx = self
-            .session_ctx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let Some(store) = &self.store else {
+            return false;
+        };
+        let ctx = self.session_ctx.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let Some(ctx) = ctx else {
             return false;
         };
@@ -631,10 +606,7 @@ impl DaemonManagerShared {
             "后台守护命令 {} 已结束，状态：{}{}。",
             status.daemon_id.as_str(),
             status_str,
-            status
-                .exit_code
-                .map(|c| format!("，退出码 {c}"))
-                .unwrap_or_default()
+            status.exit_code.map(|c| format!("，退出码 {c}")).unwrap_or_default()
         );
         let payload = JobNotificationPayload {
             version: 1,
@@ -645,11 +617,7 @@ impl DaemonManagerShared {
             exit_code: status.exit_code,
             summary: Some(summary),
             error: if status.state == DaemonState::Failed {
-                Some(format!(
-                    "daemon '{}' exited with code {:?}",
-                    status.daemon_id.as_str(),
-                    status.exit_code
-                ))
+                Some(format!("daemon '{}' exited with code {:?}", status.daemon_id.as_str(), status.exit_code))
             } else {
                 None
             },
@@ -660,13 +628,7 @@ impl DaemonManagerShared {
         let mut payload = json!(payload);
         payload["origin_started_at_ms"] = json!(status.started_at_ms);
         let payload_json = payload.to_string();
-        match store.enqueue_job_notification(
-            notif_id,
-            ctx.session_id.as_str(),
-            "daemon",
-            &payload_json,
-            now_ms,
-        ) {
+        match store.enqueue_job_notification(notif_id, ctx.session_id.as_str(), "daemon", &payload_json, now_ms) {
             Ok(inserted) => inserted,
             Err(error) => {
                 eprintln!("could not persist completion {notif_id}: {error}");
@@ -713,9 +675,7 @@ impl DaemonManager {
                 session_ctx: Mutex::new(None),
                 #[cfg(any(windows, target_os = "linux"))]
                 watched: Mutex::default(),
-                registry: Mutex::new(DaemonRegistryInner {
-                    slots: HashMap::new(),
-                }),
+                registry: Mutex::new(DaemonRegistryInner { slots: HashMap::new() }),
                 wake_notify: Mutex::new(None),
             }),
         }
@@ -729,19 +689,30 @@ impl DaemonManager {
     fn persistent_owner(&self) -> Option<crate::BackgroundOwner> {
         let owner = crate::BackgroundOwner {
             root: self.shared.store.as_ref()?.root_dir().to_owned(),
-            session: self.shared.session_ctx.lock().unwrap().as_ref().map(|ctx| ctx.session_id.to_string()).unwrap_or_default(),
+            session: self
+                .shared
+                .session_ctx
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|ctx| ctx.session_id.to_string())
+                .unwrap_or_default(),
             policy: crate::BackgroundOnSessionEnd::Keep,
             breakaway: self.background_breakaway.load(Ordering::Acquire),
         };
         #[cfg(target_os = "linux")]
-        if owner.session.trim().is_empty() { return None; }
+        if owner.session.trim().is_empty() {
+            return None;
+        }
         Some(owner)
     }
 
     /// Set before this gateway is used. The default path keeps its existing local manager.
     pub fn set_keeper(&self, processes: Arc<dyn KeeperProcesses>) -> KeeperDaemonJobs {
-        assert!(self.keeper.set(KeeperDaemons::new(processes, Arc::clone(&self.shared))).is_ok(),
-                "daemon keeper must be set only once");
+        assert!(
+            self.keeper.set(KeeperDaemons::new(processes, Arc::clone(&self.shared))).is_ok(),
+            "daemon keeper must be set only once"
+        );
         self.keeper.get().unwrap().job_source()
     }
 
@@ -776,9 +747,7 @@ impl DaemonManager {
     /// 配置默认日志环形缓冲行数上限 / Override default max ring-buffer lines for new daemons.
     pub fn with_default_max_log_lines(mut self, max_lines: usize) -> Result<Self, ToolsError> {
         if max_lines == 0 {
-            return Err(ToolsError::InvalidArgument(
-                "max_log_lines must be >= 1".to_owned(),
-            ));
+            return Err(ToolsError::InvalidArgument("max_log_lines must be >= 1".to_owned()));
         }
         Arc::get_mut(&mut self.shared)
             .expect("DaemonManager shared uniquely owned during builder")
@@ -787,22 +756,9 @@ impl DaemonManager {
     }
 
     /// 绑定会话上下文以同步写入 daemon.changed 持久化事件 / Attach workspace/session for daemon.changed events.
-    pub fn attach_session(
-        &self,
-        workspace_id: WorkspaceId,
-        session_id: SessionId,
-        device_id: Option<DeviceId>,
-    ) {
-        let mut ctx = self
-            .shared
-            .session_ctx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *ctx = Some(DaemonSessionContext {
-            workspace_id,
-            session_id,
-            device_id,
-        });
+    pub fn attach_session(&self, workspace_id: WorkspaceId, session_id: SessionId, device_id: Option<DeviceId>) {
+        let mut ctx = self.shared.session_ctx.lock().unwrap_or_else(|e| e.into_inner());
+        *ctx = Some(DaemonSessionContext { workspace_id, session_id, device_id });
         drop(ctx);
         #[cfg(any(windows, target_os = "linux"))]
         if let Some(owner) = self.persistent_owner() {
@@ -828,11 +784,19 @@ impl DaemonManager {
             let mut path = None;
             let mut refresh = 0;
             loop {
-                let Some(shared) = weak.upgrade() else { return; };
-                if shared.watched.lock().unwrap().get(&name) != Some(&key) { return; }
+                let Some(shared) = weak.upgrade() else {
+                    return;
+                };
+                if shared.watched.lock().unwrap().get(&name) != Some(&key) {
+                    return;
+                }
                 if refresh == 0 {
-                    let Ok(Some((current, log))) = owner.daemon(&name, false) else { break; };
-                    if current.started_at_ms != key.1 { break; }
+                    let Ok(Some((current, log))) = owner.daemon(&name, false) else {
+                        break;
+                    };
+                    if current.started_at_ms != key.1 {
+                        break;
+                    }
                     if current.state != DaemonState::Running {
                         let _ = crate::process_guard::trim_log_tail(&log, 8 * 1024 * 1024, 128 * 1024);
                         shared.emit_daemon_changed(&current);
@@ -849,27 +813,20 @@ impl DaemonManager {
             }
             if let Some(shared) = weak.upgrade() {
                 let mut watched = shared.watched.lock().unwrap();
-                if watched.get(&name) == Some(&key) { watched.remove(&name); }
+                if watched.get(&name) == Some(&key) {
+                    watched.remove(&name);
+                }
             }
         });
     }
 
     /// h.daemon_start：启动前按 ID 原子登记 Starting 占位，并发同名立即拒绝；失败回滚占位。
     /// h.daemon_start: atomically reserve Starting slot before spawning, rejecting concurrent duplicates.
-    pub fn start(
-        &self,
-        id: &str,
-        cmd_str: &str,
-        opts: DaemonStartOptions,
-    ) -> Result<DaemonStatus, ToolsError> {
+    pub fn start(&self, id: &str, cmd_str: &str, opts: DaemonStartOptions) -> Result<DaemonStatus, ToolsError> {
         if id.trim().is_empty() || id.contains('\0') {
-            return Err(ToolsError::InvalidArgument(
-                "daemon id must be non-empty and free of NUL bytes".to_owned(),
-            ));
+            return Err(ToolsError::InvalidArgument("daemon id must be non-empty and free of NUL bytes".to_owned()));
         }
-        let capacity = opts
-            .max_log_lines
-            .unwrap_or(self.shared.default_max_log_lines);
+        let capacity = opts.max_log_lines.unwrap_or(self.shared.default_max_log_lines);
         let ring = LogRingBuffer::new(capacity)?;
         // A session and an explicit persistent launch use different registries.
         // Reserve one name across both paths without locking across process I/O.
@@ -885,10 +842,14 @@ impl DaemonManager {
                 return Err(ToolsError::DaemonAlreadyRunning { id: id.into() });
             }
             Some(Starting(self, id))
-        } else { None };
+        } else {
+            None
+        };
         #[cfg(not(any(windows, target_os = "linux")))]
         if opts.persist {
-            return Err(ToolsError::CapabilityUnsupported("persistent daemons require Windows Job Objects or Linux with GNU timeout".into()));
+            return Err(ToolsError::CapabilityUnsupported(
+                "persistent daemons require Windows Job Objects or Linux with GNU timeout".into(),
+            ));
         }
         #[cfg(any(windows, target_os = "linux"))]
         if let Some(owner) = self.persistent_owner() {
@@ -908,28 +869,21 @@ impl DaemonManager {
             }
         } else if opts.persist {
             #[cfg(target_os = "linux")]
-            return Err(ToolsError::CapabilityUnsupported("persistent daemons require a data store and attached session".into()));
+            return Err(ToolsError::CapabilityUnsupported(
+                "persistent daemons require a data store and attached session".into(),
+            ));
             #[cfg(not(target_os = "linux"))]
             return Err(ToolsError::CapabilityUnsupported("persistent daemons require a data store".into()));
         }
         if let Some(keeper) = self.keeper.get() {
             return keeper.start(id, cmd_str, opts, ring);
         }
-        let max_line_bytes = opts
-            .max_line_bytes
-            .unwrap_or(DEFAULT_DAEMON_MAX_LINE_BYTES)
-            .max(4);
-        let cleanup_timeout = opts
-            .cleanup_timeout
-            .unwrap_or(self.shared.default_cleanup_timeout);
+        let max_line_bytes = opts.max_line_bytes.unwrap_or(DEFAULT_DAEMON_MAX_LINE_BYTES).max(4);
+        let cleanup_timeout = opts.cleanup_timeout.unwrap_or(self.shared.default_cleanup_timeout);
 
         // 1. 原子占位 Starting：防止两个并发请求同时启动并各自执行一次命令。
         let old_runtime_to_clean = {
-            let mut inner = self
-                .shared
-                .registry
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.shared.registry.lock().unwrap_or_else(|e| e.into_inner());
             match inner.slots.get_mut(id) {
                 Some(DaemonSlot::Starting) => {
                     return Err(ToolsError::DaemonAlreadyRunning { id: id.to_owned() });
@@ -943,11 +897,8 @@ impl DaemonManager {
                             .and_then(|rt| rt.child.as_mut())
                             .and_then(|c| c.try_wait().ok().flatten());
                         if let Some(exit) = exited_now {
-                            existing.status.state = if exit.success() {
-                                DaemonState::Stopped
-                            } else {
-                                DaemonState::Failed
-                            };
+                            existing.status.state =
+                                if exit.success() { DaemonState::Stopped } else { DaemonState::Failed };
                             existing.status.exit_code = exit.code();
                             existing.status.pid = None;
                             existing.status.stopped_at_ms = Some(now_unix_ms());
@@ -970,11 +921,7 @@ impl DaemonManager {
             }
         };
 
-        let mut reservation = StartingReservation {
-            shared: &self.shared,
-            id,
-            committed: false,
-        };
+        let mut reservation = StartingReservation { shared: &self.shared, id, committed: false };
 
         if let Some(old_rt) = old_runtime_to_clean {
             let _ = teardown_daemon_runtime(old_rt, 0);
@@ -983,18 +930,12 @@ impl DaemonManager {
         // 2. 校验工作目录并构造命令（失败时 Drop StartingReservation 自动回滚占位）。
         let cwd = resolve_workspace_cwd(&self.shared.workspace_root, opts.cwd.as_deref())?;
         let mut command = build_shell_command(cmd_str, &cwd, opts.shell)?;
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
 
-        let (mut child, job, warnings) =
-            match spawn_tree_with_hooks(&mut command, &opts.hooks)? {
-                SpawnTreeOutcome::InJob { child, job } => (child, Some(job), Vec::new()),
-                SpawnTreeOutcome::DegradedToolHelp { child, warning } => {
-                    (child, None, vec![warning])
-                }
-            };
+        let (mut child, job, warnings) = match spawn_tree_with_hooks(&mut command, &opts.hooks)? {
+            SpawnTreeOutcome::InJob { child, job } => (child, Some(job), Vec::new()),
+            SpawnTreeOutcome::DegradedToolHelp { child, warning } => (child, None, vec![warning]),
+        };
         let pid = child.id();
         let generation = DAEMON_GEN_SEQ.fetch_add(1, Ordering::Relaxed);
 
@@ -1009,22 +950,10 @@ impl DaemonManager {
                 let c_flag = Arc::clone(&cancelled);
                 let h_slot = Arc::clone(&slot);
                 let join = std::thread::spawn(move || {
-                    pump_stream_to_ring(
-                        pipe,
-                        LogStream::Stdout,
-                        r,
-                        max_line_bytes,
-                        Some(c_flag),
-                        Some(h_slot),
-                    );
+                    pump_stream_to_ring(pipe, LogStream::Stdout, r, max_line_bytes, Some(c_flag), Some(h_slot));
                     let _ = tx.send(());
                 });
-                DaemonPipeTask {
-                    rx,
-                    join: Some(join),
-                    cancelled,
-                    handle_slot: slot,
-                }
+                DaemonPipeTask { rx, join: Some(join), cancelled, handle_slot: slot }
             }
             #[cfg(not(windows))]
             {
@@ -1045,22 +974,10 @@ impl DaemonManager {
                 let c_flag = Arc::clone(&cancelled);
                 let h_slot = Arc::clone(&slot);
                 let join = std::thread::spawn(move || {
-                    pump_stream_to_ring(
-                        pipe,
-                        LogStream::Stderr,
-                        r,
-                        max_line_bytes,
-                        Some(c_flag),
-                        Some(h_slot),
-                    );
+                    pump_stream_to_ring(pipe, LogStream::Stderr, r, max_line_bytes, Some(c_flag), Some(h_slot));
                     let _ = tx.send(());
                 });
-                DaemonPipeTask {
-                    rx,
-                    join: Some(join),
-                    cancelled,
-                    handle_slot: slot,
-                }
+                DaemonPipeTask { rx, join: Some(join), cancelled, handle_slot: slot }
             }
             #[cfg(not(windows))]
             {
@@ -1096,10 +1013,8 @@ impl DaemonManager {
                             let _ = done_tx.send(());
                             return;
                         }
-                        let code_opt = wait_process_or_stop_event(
-                            proc_h_addr as windows_sys::Win32::Foundation::HANDLE,
-                            &ev,
-                        );
+                        let code_opt =
+                            wait_process_or_stop_event(proc_h_addr as windows_sys::Win32::Foundation::HANDLE, &ev);
                         let _ = done_tx.send(());
                         if let Some(exit_code) = code_opt {
                             on_daemon_process_exited(&shared, &daemon_id, generation, exit_code);
@@ -1126,14 +1041,22 @@ impl DaemonManager {
             let shared = self.shared.clone();
             let name = id.to_owned();
             let handle = std::thread::spawn(move || {
-                if ready_rx.recv().is_err() { return; }
+                if ready_rx.recv().is_err() {
+                    return;
+                }
                 loop {
                     // stop takes runtime out of the registry before waiting for us.
                     let exit = {
                         let mut registry = shared.registry.lock().unwrap_or_else(|e| e.into_inner());
-                        let Some(DaemonSlot::Managed(entry)) = registry.slots.get_mut(&name) else { return; };
-                        if entry.generation != generation { return; }
-                        let Some(child) = entry.runtime.as_mut().and_then(|rt| rt.child.as_mut()) else { return; };
+                        let Some(DaemonSlot::Managed(entry)) = registry.slots.get_mut(&name) else {
+                            return;
+                        };
+                        if entry.generation != generation {
+                            return;
+                        }
+                        let Some(child) = entry.runtime.as_mut().and_then(|rt| rt.child.as_mut()) else {
+                            return;
+                        };
                         child.try_wait()
                     };
                     match exit {
@@ -1177,11 +1100,7 @@ impl DaemonManager {
         };
 
         {
-            let mut inner = self
-                .shared
-                .registry
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.shared.registry.lock().unwrap_or_else(|e| e.into_inner());
             inner.slots.insert(
                 id.to_owned(),
                 DaemonSlot::Managed(ManagedDaemon {
@@ -1205,9 +1124,7 @@ impl DaemonManager {
     /// h.daemon_logs：从环形缓冲拉取守护进程末尾日志 / Fetch trailing logs from a daemon's ring buffer.
     pub fn logs(&self, id: &str, opts: DaemonLogsOptions) -> Result<DaemonLogs, ToolsError> {
         if id.trim().is_empty() {
-            return Err(ToolsError::InvalidArgument(
-                "daemon id must not be empty".to_owned(),
-            ));
+            return Err(ToolsError::InvalidArgument("daemon id must not be empty".to_owned()));
         }
 
         #[cfg(any(windows, target_os = "linux"))]
@@ -1228,36 +1145,34 @@ impl DaemonManager {
                 }
                 let (lines, total_lines, dropped_lines, truncated) = ring.tail(opts.lines);
                 let text = lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n");
-                return Ok(DaemonLogs { daemon_id: status.daemon_id, state: status.state, pid: status.pid,
-                    lines, text, total_lines, dropped_lines, truncated: truncated || start > 0 });
+                return Ok(DaemonLogs {
+                    daemon_id: status.daemon_id,
+                    state: status.state,
+                    pid: status.pid,
+                    lines,
+                    text,
+                    total_lines,
+                    dropped_lines,
+                    truncated: truncated || start > 0,
+                });
             }
         }
         if let Some(keeper) = self.keeper.get() {
             return keeper.logs(id, opts);
         }
         let (status, ring) = {
-            let inner = self
-                .shared
-                .registry
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let inner = self.shared.registry.lock().unwrap_or_else(|e| e.into_inner());
             match inner.slots.get(id) {
                 Some(DaemonSlot::Managed(entry)) => (entry.status.clone(), entry.ring.clone()),
                 Some(DaemonSlot::Starting) => {
-                    return Err(ToolsError::InvalidArgument(format!(
-                        "daemon '{id}' is still starting"
-                    )));
+                    return Err(ToolsError::InvalidArgument(format!("daemon '{id}' is still starting")));
                 }
                 None => return Err(ToolsError::DaemonNotFound { id: id.to_owned() }),
             }
         };
 
         let (lines, total_lines, dropped_lines, truncated) = ring.tail(opts.lines);
-        let text = lines
-            .iter()
-            .map(|l| l.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let text = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
 
         Ok(DaemonLogs {
             daemon_id: status.daemon_id,
@@ -1275,9 +1190,7 @@ impl DaemonManager {
     /// h.daemon_stop: bounded lock-free process-tree termination and transition to Stopped.
     pub fn stop(&self, id: &str) -> Result<DaemonStatus, ToolsError> {
         if id.trim().is_empty() {
-            return Err(ToolsError::InvalidArgument(
-                "daemon id must not be empty".to_owned(),
-            ));
+            return Err(ToolsError::InvalidArgument("daemon id must not be empty".to_owned()));
         }
 
         #[cfg(any(windows, target_os = "linux"))]
@@ -1292,11 +1205,7 @@ impl DaemonManager {
         }
         // 1. 仅在持锁瞬间提取运行时句柄并标记状态，绝不持全局锁等待！
         let (rt_opt, gen_tag, snapshot_if_already_stopped) = {
-            let mut inner = self
-                .shared
-                .registry
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.shared.registry.lock().unwrap_or_else(|e| e.into_inner());
             match inner.slots.get_mut(id) {
                 Some(DaemonSlot::Managed(entry)) => {
                     let rt = entry.runtime.take();
@@ -1307,9 +1216,7 @@ impl DaemonManager {
                     }
                 }
                 Some(DaemonSlot::Starting) => {
-                    return Err(ToolsError::InvalidArgument(format!(
-                        "daemon '{id}' is currently starting"
-                    )));
+                    return Err(ToolsError::InvalidArgument(format!("daemon '{id}' is currently starting")));
                 }
                 None => return Err(ToolsError::DaemonNotFound { id: id.to_owned() }),
             }
@@ -1324,11 +1231,7 @@ impl DaemonManager {
 
         // 3. 重新加锁更新终态（校验 generation 防止覆盖同名重启实例）。
         let final_status = {
-            let mut inner = self
-                .shared
-                .registry
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.shared.registry.lock().unwrap_or_else(|e| e.into_inner());
             match inner.slots.get_mut(id) {
                 Some(DaemonSlot::Managed(entry)) if entry.generation == gen_tag => {
                     entry.status.state = DaemonState::Stopped;
@@ -1340,8 +1243,7 @@ impl DaemonManager {
                         }
                         if rep.deadline_overrun {
                             entry.status.warnings.push(
-                                "daemon cleanup incomplete before deadline; background reaper continuing"
-                                    .to_owned(),
+                                "daemon cleanup incomplete before deadline; background reaper continuing".to_owned(),
                             );
                         }
                         if rep.degraded_toolhelp {
@@ -1371,19 +1273,19 @@ impl DaemonManager {
     pub fn status(&self, id: &str) -> Result<DaemonStatus, ToolsError> {
         #[cfg(any(windows, target_os = "linux"))]
         if let Some(owner) = self.persistent_owner() {
-            if let Some((status, _)) = owner.daemon(id, false)? { return Ok(status); }
+            if let Some((status, _)) = owner.daemon(id, false)? {
+                return Ok(status);
+            }
         }
-        if let Some(keeper) = self.keeper.get() { return keeper.status(id); }
-        let inner = self
-            .shared
-            .registry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        if let Some(keeper) = self.keeper.get() {
+            return keeper.status(id);
+        }
+        let inner = self.shared.registry.lock().unwrap_or_else(|e| e.into_inner());
         match inner.slots.get(id) {
             Some(DaemonSlot::Managed(entry)) => Ok(entry.status.clone()),
-            Some(DaemonSlot::Starting) => Err(ToolsError::InvalidArgument(format!(
-                "daemon '{id}' is currently starting"
-            ))),
+            Some(DaemonSlot::Starting) => {
+                Err(ToolsError::InvalidArgument(format!("daemon '{id}' is currently starting")))
+            }
             None => Err(ToolsError::DaemonNotFound { id: id.to_owned() }),
         }
     }
@@ -1410,12 +1312,10 @@ impl DaemonManager {
     }
 
     pub fn list_session_daemons(&self) -> Vec<DaemonStatus> {
-        if let Some(keeper) = self.keeper.get() { return keeper.list(); }
-        let inner = self
-            .shared
-            .registry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        if let Some(keeper) = self.keeper.get() {
+            return keeper.list();
+        }
+        let inner = self.shared.registry.lock().unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<DaemonStatus> = inner
             .slots
             .values()
@@ -1430,13 +1330,12 @@ impl DaemonManager {
 
     /// 停止并清理全部正在运行的守护进程树（锁外逐个有界回收）/ Stop all running daemons without holding global lock.
     pub fn stop_all(&self) {
-        if let Some(keeper) = self.keeper.get() { keeper.stop_all(); return; }
+        if let Some(keeper) = self.keeper.get() {
+            keeper.stop_all();
+            return;
+        }
         let pending: Vec<(String, u64, DaemonRuntime)> = {
-            let mut inner = self
-                .shared
-                .registry
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.shared.registry.lock().unwrap_or_else(|e| e.into_inner());
             let mut list = Vec::new();
             for (id, slot) in inner.slots.iter_mut() {
                 if let DaemonSlot::Managed(entry) = slot {
@@ -1451,11 +1350,7 @@ impl DaemonManager {
         let mut emitted = Vec::with_capacity(pending.len());
         for (id, gen_tag, rt) in pending {
             let rep = teardown_daemon_runtime(rt, 1);
-            let mut inner = self
-                .shared
-                .registry
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.shared.registry.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(DaemonSlot::Managed(entry)) = inner.slots.get_mut(&id) {
                 if entry.generation == gen_tag {
                     entry.status.state = DaemonState::Stopped;
@@ -1466,8 +1361,7 @@ impl DaemonManager {
                     }
                     if rep.degraded_toolhelp {
                         entry.status.warnings.push(
-                            "ToolHelp fallback cannot track detached descendants (降级模式进程树追踪不完整)"
-                                .to_owned(),
+                            "ToolHelp fallback cannot track detached descendants (降级模式进程树追踪不完整)".to_owned(),
                         );
                     }
                     emitted.push(entry.status.clone());
@@ -1481,12 +1375,7 @@ impl DaemonManager {
 }
 
 /// 独立退出监视回调：根进程意外或自然退出后主动清理残余树、更新状态并发布 daemon.changed 终态事件。
-fn on_daemon_process_exited(
-    shared: &Arc<DaemonManagerShared>,
-    id: &str,
-    generation: u64,
-    exit_code: i32,
-) {
+fn on_daemon_process_exited(shared: &Arc<DaemonManagerShared>, id: &str, generation: u64, exit_code: i32) {
     let rt_opt = {
         let mut inner = shared.registry.lock().unwrap_or_else(|e| e.into_inner());
         match inner.slots.get_mut(id) {
@@ -1515,11 +1404,7 @@ fn on_daemon_process_exited(
         let mut inner = shared.registry.lock().unwrap_or_else(|e| e.into_inner());
         match inner.slots.get_mut(id) {
             Some(DaemonSlot::Managed(entry)) if entry.generation == generation => {
-                entry.status.state = if exit_code == 0 {
-                    DaemonState::Stopped
-                } else {
-                    DaemonState::Failed
-                };
+                entry.status.state = if exit_code == 0 { DaemonState::Stopped } else { DaemonState::Failed };
                 entry.status.exit_code = Some(exit_code);
                 entry.status.pid = None;
                 entry.status.stopped_at_ms = Some(now_unix_ms());
@@ -1528,14 +1413,12 @@ fn on_daemon_process_exited(
                 }
                 if rep.deadline_overrun {
                     entry.status.warnings.push(
-                        "daemon residual cleanup incomplete before deadline; background reaper continuing"
-                            .to_owned(),
+                        "daemon residual cleanup incomplete before deadline; background reaper continuing".to_owned(),
                     );
                 }
                 if rep.degraded_toolhelp {
                     entry.status.warnings.push(
-                        "ToolHelp fallback cannot track detached descendants (降级模式进程树追踪不完整)"
-                            .to_owned(),
+                        "ToolHelp fallback cannot track detached descendants (降级模式进程树追踪不完整)".to_owned(),
                     );
                 }
                 Some((entry.status.clone(), entry.notification_id.clone()))
@@ -1551,7 +1434,9 @@ fn on_daemon_process_exited(
 
 impl Drop for DaemonManager {
     fn drop(&mut self) {
-        if self.keeper.get().is_some_and(|keeper| keeper.on_drop()) { return; }
+        if self.keeper.get().is_some_and(|keeper| keeper.on_drop()) {
+            return;
+        }
         self.stop_all();
     }
 }

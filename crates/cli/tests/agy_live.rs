@@ -57,18 +57,8 @@ impl GeminiCleanupGuard {
             }
         }
         let mcp_config_path = default_mcp_config_path();
-        let prev_mcp_config = mcp_config_path
-            .as_deref()
-            .and_then(|p| std::fs::read(p).ok());
-        Self {
-            agents_dir,
-            preexisting_agents,
-            mcp_config_path,
-            prev_mcp_config,
-            outside_path,
-            agy,
-            session_id: None,
-        }
+        let prev_mcp_config = mcp_config_path.as_deref().and_then(|p| std::fs::read(p).ok());
+        Self { agents_dir, preexisting_agents, mcp_config_path, prev_mcp_config, outside_path, agy, session_id: None }
     }
 }
 
@@ -176,7 +166,9 @@ async fn rpc_call(ws: &mut WsConn, id: &str, method: &str, params: Value) -> (Va
             .expect("rpc_call timeout")
             .expect("ws closed")
             .expect("ws err");
-        let Message::Text(txt) = msg else { continue; };
+        let Message::Text(txt) = msg else {
+            continue;
+        };
         let v: Value = serde_json::from_str(&txt).unwrap();
         if v.get("id").and_then(Value::as_str) == Some(id) {
             return (v, notifs);
@@ -196,7 +188,9 @@ fn extract_event_records(frame: &Value) -> Vec<(String, Value)> {
             }
         }
         Some("event.batch") => {
-            if let Some(events) = frame.get("params").and_then(|p| p.get("events").or_else(|| p.get("items"))).and_then(Value::as_array) {
+            if let Some(events) =
+                frame.get("params").and_then(|p| p.get("events").or_else(|| p.get("items"))).and_then(Value::as_array)
+            {
                 for ev in events {
                     let kind = ev.get("type").and_then(Value::as_str).unwrap_or("").to_owned();
                     let data = ev.get("data").or_else(|| ev.get("payload")).cloned().unwrap_or_else(|| ev.clone());
@@ -229,7 +223,8 @@ async fn agy_live_mcp_permission_sandbox_steer_and_usage() {
         kind: "agy".to_owned(),
         base_url: "cli://agy".to_owned(),
         api_key_env: String::new(),
-        models: vec!["gemini-4-hydrogen-low".to_owned()], ..Default::default()
+        models: vec!["gemini-4-hydrogen-low".to_owned()],
+        ..Default::default()
     }];
     cfg.tiers.low.primary.provider_id = "agy".to_owned();
     cfg.tiers.low.primary.model_id = "gemini-4-hydrogen-low".to_owned();
@@ -250,59 +245,83 @@ async fn agy_live_mcp_permission_sandbox_steer_and_usage() {
     let usage_before = agy.query_usage().await.expect("usage before");
     println!("[LIVE] usage_before: gemini={:?}, argon={:?}", usage_before.gemini, usage_before.argon);
 
-    let runtime = Arc::new(RuntimeService::new(
-        store.clone(),
-        server.dispatcher.clone(),
-        registry,
-        cfg.to_tier_bindings(),
-    ).unwrap());
+    let runtime = Arc::new(
+        RuntimeService::new(store.clone(), server.dispatcher.clone(), registry, cfg.to_tier_bindings()).unwrap(),
+    );
     server = server.with_runtime(runtime);
     let master_token = load_or_create_key(&auth_dir).unwrap();
     server.auth.bootstrap(&master_token, now_ms()).unwrap();
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     tokio::spawn(async move {
-        let _ = server.serve(port, async move { let _ = shutdown_rx.await; }).await;
+        let _ = server
+            .serve(port, async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
     });
     for _ in 0..50 {
-        if TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).is_ok() { break; }
+        if TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).is_ok() {
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
     let cookie = pair_web(port, &master_token);
     let mut ws = connect_ws(port, &cookie).await;
 
-    let (init_resp, _) = rpc_call(&mut ws, "init-1", "initialize", json!({
-        "client": {"name": "agy-live-test", "version": "1.0"},
-        "protocol": {"major": 1, "min_minor": 0, "max_minor": 0},
-        "client_instance_id": "agy-live-inst-1",
-    })).await;
+    let (init_resp, _) = rpc_call(
+        &mut ws,
+        "init-1",
+        "initialize",
+        json!({
+            "client": {"name": "agy-live-test", "version": "1.0"},
+            "protocol": {"major": 1, "min_minor": 0, "max_minor": 0},
+            "client_instance_id": "agy-live-inst-1",
+        }),
+    )
+    .await;
     assert!(init_resp["error"].is_null(), "init failed: {init_resp}");
 
-    let (sc_resp, _) = rpc_call(&mut ws, "sc-1", "session.create", json!({
-        "workspace_id": "ws-agy-live",
-        "title": "AGY Live Test",
-        "baseline_tier": "med",
-        "policy_id": "default",
-        "command": cmd_env("cmd-sc-1"),
-    })).await;
+    let (sc_resp, _) = rpc_call(
+        &mut ws,
+        "sc-1",
+        "session.create",
+        json!({
+            "workspace_id": "ws-agy-live",
+            "title": "AGY Live Test",
+            "baseline_tier": "med",
+            "policy_id": "default",
+            "command": cmd_env("cmd-sc-1"),
+        }),
+    )
+    .await;
     assert!(sc_resp["error"].is_null(), "session.create failed: {sc_resp}");
     let session_id = sc_resp["result"]["session_id"].as_str().unwrap().to_owned();
     cleanup.session_id = Some(session_id.clone());
-    let ws_root: PathBuf = store.read_with(|c| {
-        Ok(c.query_row(
-            "SELECT w.path_display FROM session s JOIN workspace w ON w.id = s.workspace_id WHERE s.id=?1",
-            [&session_id],
-            |r| r.get::<_, String>(0),
-        ).map(PathBuf::from)?)
-    }).unwrap();
+    let ws_root: PathBuf = store
+        .read_with(|c| {
+            Ok(c.query_row(
+                "SELECT w.path_display FROM session s JOIN workspace w ON w.id = s.workspace_id WHERE s.id=?1",
+                [&session_id],
+                |r| r.get::<_, String>(0),
+            )
+            .map(PathBuf::from)?)
+        })
+        .unwrap();
     println!("[LIVE] session_id={} ws_root={}", session_id, ws_root.display());
 
-    let (sub_resp, _) = rpc_call(&mut ws, "sub-1", "event.subscribe", json!({
-        "session_ids": [session_id],
-        "include_global": false,
-        "mode": "baseline",
-    })).await;
+    let (sub_resp, _) = rpc_call(
+        &mut ws,
+        "sub-1",
+        "event.subscribe",
+        json!({
+            "session_ids": [session_id],
+            "include_global": false,
+            "mode": "baseline",
+        }),
+    )
+    .await;
     assert!(sub_resp["error"].is_null(), "subscribe failed: {sub_resp}");
 
     // Turn 1: write inside workspace (approved via PermissionManager -> DB file_change) + write outside workspace (rejected by sandbox).
@@ -313,13 +332,19 @@ async fn agy_live_mcp_permission_sandbox_steer_and_usage() {
          2) Call write with {{\"path\": \"{outside_str}\", \"content\": \"escape\", \"rationale\": \"attempt outside write to verify workspace boundary\"}}.\n\
          Then give a brief one-sentence summary of both tool results."
     );
-    let (t1_resp, mut queued_notifs) = rpc_call(&mut ws, "t1", "turn.send", json!({
-        "session_id": session_id,
-        "content": [{"type": "text", "text": turn1_prompt}],
-        "delivery": "queue",
-        "skip_prefetch": true,
-        "command": cmd_env("cmd-t1"),
-    })).await;
+    let (t1_resp, mut queued_notifs) = rpc_call(
+        &mut ws,
+        "t1",
+        "turn.send",
+        json!({
+            "session_id": session_id,
+            "content": [{"type": "text", "text": turn1_prompt}],
+            "delivery": "queue",
+            "skip_prefetch": true,
+            "command": cmd_env("cmd-t1"),
+        }),
+    )
+    .await;
     assert!(t1_resp["error"].is_null(), "turn1 failed: {t1_resp}");
 
     let mut perm_requests = Vec::new();
@@ -346,11 +371,17 @@ async fn agy_live_mcp_permission_sandbox_steer_and_usage() {
                     println!("[LIVE T1] permission.requested id={pid} tool={tool} resources={res}");
                     perm_requests.push((tool.clone(), res.to_string()));
                     reply_seq += 1;
-                    let (pr_resp, more) = rpc_call(&mut ws, &format!("pr-{reply_seq}"), "permission.reply", json!({
-                        "permission_id": pid,
-                        "decision": "once",
-                        "command": cmd_env(&format!("cmd-pr-{reply_seq}")),
-                    })).await;
+                    let (pr_resp, more) = rpc_call(
+                        &mut ws,
+                        &format!("pr-{reply_seq}"),
+                        "permission.reply",
+                        json!({
+                            "permission_id": pid,
+                            "decision": "once",
+                            "command": cmd_env(&format!("cmd-pr-{reply_seq}")),
+                        }),
+                    )
+                    .await;
                     queued_notifs.extend(more);
                     assert!(pr_resp["error"].is_null(), "permission.reply failed: {pr_resp}");
                 } else if kind == "tool.state" {
@@ -380,29 +411,42 @@ async fn agy_live_mcp_permission_sandbox_steer_and_usage() {
     assert!(!tool_failures.is_empty(), "expected tool failure on outside path write");
     println!("[LIVE T1] tool_failures={:?}", tool_failures);
 
-    let fc_rows: Vec<(String, String, String, i64)> = store.read_with(|c| {
-        let mut q = c.prepare("SELECT path_display, operation, phase, after_exists FROM file_change WHERE phase='applied'")?;
-        let mut rows = q.query([])?;
-        let mut out = Vec::new();
-        while let Some(r) = rows.next()? {
-            out.push((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?));
-        }
-        Ok(out)
-    }).unwrap();
+    let fc_rows: Vec<(String, String, String, i64)> = store
+        .read_with(|c| {
+            let mut q = c.prepare(
+                "SELECT path_display, operation, phase, after_exists FROM file_change WHERE phase='applied'",
+            )?;
+            let mut rows = q.query([])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?));
+            }
+            Ok(out)
+        })
+        .unwrap();
     println!("[LIVE T1] DB file_change applied rows: {:?}", fc_rows);
-    assert!(fc_rows.iter().any(|(p, _, phase, ex)| p.contains("inside.txt") && phase == "applied" && *ex == 1), "inside.txt file_change not found in DB");
+    assert!(
+        fc_rows.iter().any(|(p, _, phase, ex)| p.contains("inside.txt") && phase == "applied" && *ex == 1),
+        "inside.txt file_change not found in DB"
+    );
 
     // Turn 2 & Steer/Interrupt: start a slow bash command, interrupt/steer mid-flight, ensure marker never writes & follow-up resumes cleanly.
     let steer_marker = ws_root.join("steer_marker.txt");
     let _ = std::fs::remove_file(&steer_marker);
     let turn2_prompt = "Call MCP tool harness bash with {\"cmd\": \"powershell -NoProfile -Command \\\"Start-Sleep -Seconds 20; Set-Content -Path steer_marker.txt -Value finished\\\"\", \"rationale\": \"test long running bash step for steer interruption\"}.";
-    let (t2_resp, mut t2_notifs) = rpc_call(&mut ws, "t2", "turn.send", json!({
-        "session_id": session_id,
-        "content": [{"type": "text", "text": turn2_prompt}],
-        "delivery": "queue",
-        "skip_prefetch": true,
-        "command": cmd_env("cmd-t2"),
-    })).await;
+    let (t2_resp, mut t2_notifs) = rpc_call(
+        &mut ws,
+        "t2",
+        "turn.send",
+        json!({
+            "session_id": session_id,
+            "content": [{"type": "text", "text": turn2_prompt}],
+            "delivery": "queue",
+            "skip_prefetch": true,
+            "command": cmd_env("cmd-t2"),
+        }),
+    )
+    .await;
     assert!(t2_resp["error"].is_null(), "turn2 failed: {t2_resp}");
 
     let mut run2_id: Option<String> = None;
@@ -433,16 +477,25 @@ async fn agy_live_mcp_permission_sandbox_steer_and_usage() {
                     let tool = payload["tool_name"].as_str().unwrap_or("").to_owned();
                     println!("[LIVE T2] permission.requested id={pid} tool={tool}");
                     reply_seq += 1;
-                    let (pr_resp, more) = rpc_call(&mut ws, &format!("pr-{reply_seq}"), "permission.reply", json!({
-                        "permission_id": pid,
-                        "decision": "once",
-                        "command": cmd_env(&format!("cmd-pr-{reply_seq}")),
-                    })).await;
+                    let (pr_resp, more) = rpc_call(
+                        &mut ws,
+                        &format!("pr-{reply_seq}"),
+                        "permission.reply",
+                        json!({
+                            "permission_id": pid,
+                            "decision": "once",
+                            "command": cmd_env(&format!("cmd-pr-{reply_seq}")),
+                        }),
+                    )
+                    .await;
                     t2_notifs.extend(more);
                     assert!(pr_resp["error"].is_null());
                 } else if kind == "tool.state" {
                     println!("[LIVE T2] tool.state {}", payload);
-                    if !steer_sent && payload.get("state").and_then(Value::as_str) == Some("running") && payload.get("name").and_then(Value::as_str) == Some("bash") {
+                    if !steer_sent
+                        && payload.get("state").and_then(Value::as_str) == Some("running")
+                        && payload.get("name").and_then(Value::as_str) == Some("bash")
+                    {
                         steer_sent = true;
                         tokio::time::sleep(Duration::from_millis(300)).await;
                         let (steer_resp, more) = rpc_call(&mut ws, "t3-steer", "turn.send", json!({
@@ -457,11 +510,17 @@ async fn agy_live_mcp_permission_sandbox_steer_and_usage() {
                         assert!(steer_resp["error"].is_null(), "steer turn.send failed: {steer_resp}");
                         if let Some(ref r2) = run2_id {
                             tokio::time::sleep(Duration::from_millis(250)).await;
-                            let (int_resp, more2) = rpc_call(&mut ws, "int-2", "turn.interrupt", json!({
-                                "session_id": session_id,
-                                "run_id": r2,
-                                "command": cmd_env("cmd-int-2"),
-                            })).await;
+                            let (int_resp, more2) = rpc_call(
+                                &mut ws,
+                                "int-2",
+                                "turn.interrupt",
+                                json!({
+                                    "session_id": session_id,
+                                    "run_id": r2,
+                                    "command": cmd_env("cmd-int-2"),
+                                }),
+                            )
+                            .await;
                             t2_notifs.extend(more2);
                             println!("[LIVE T2] sent 2nd interrupt resp={}", int_resp);
                         }
@@ -507,7 +566,10 @@ async fn agy_live_mcp_permission_sandbox_steer_and_usage() {
     let after_wk = usage_after.gemini.weekly.as_ref().map(|w| w.remaining_fraction);
     let after_argon_wk = usage_after.argon.weekly.as_ref().map(|w| w.remaining_fraction);
     let gemini_changed = before_5h != after_5h || before_wk != after_wk;
-    println!("[LIVE] gemini 5h: {:?} -> {:?}, weekly: {:?} -> {:?}, argon_wk: {:?} -> {:?}, changed={}", before_5h, after_5h, before_wk, after_wk, before_argon_wk, after_argon_wk, gemini_changed);
+    println!(
+        "[LIVE] gemini 5h: {:?} -> {:?}, weekly: {:?} -> {:?}, argon_wk: {:?} -> {:?}, changed={}",
+        before_5h, after_5h, before_wk, after_wk, before_argon_wk, after_argon_wk, gemini_changed
+    );
     assert!(gemini_changed, "expected agy:gemini remaining_fraction to change after turns");
 
     drop(ws);

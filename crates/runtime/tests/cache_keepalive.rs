@@ -130,11 +130,7 @@ impl RuntimeBackend for Mock {
     fn capabilities(&self) -> RequestCapabilities {
         self.fake.capabilities()
     }
-    fn run_step(
-        &self,
-        r: PreparedRequest,
-        c: CancellationToken,
-    ) -> BoxFuture<Result<ModelStream, ProviderError>> {
+    fn run_step(&self, r: PreparedRequest, c: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
         self.fake.run_step(r, c)
     }
     fn cache_keepalive_policy(&self, _: &PreparedRequest) -> Option<Policy> {
@@ -156,11 +152,7 @@ impl RuntimeBackend for Mock {
         *self.status.lock().unwrap() = status;
         self.status_updates.fetch_add(1, Ordering::SeqCst);
     }
-    fn cache_keepalive(
-        &self,
-        _: PreparedRequest,
-        _: CancellationToken,
-    ) -> BoxFuture<Result<Probe, ProviderError>> {
+    fn cache_keepalive(&self, _: PreparedRequest, _: CancellationToken) -> BoxFuture<Result<Probe, ProviderError>> {
         let n = self.probes.clone();
         let g = self.gate.clone();
         let started = self.started.clone();
@@ -175,10 +167,7 @@ impl RuntimeBackend for Mock {
             if let Some(error) = probe_errors.lock().unwrap().pop_front() {
                 return Err(error);
             }
-            Ok(Probe {
-                hit: Some(true),
-                ..Default::default()
-            })
+            Ok(Probe { hit: Some(true), ..Default::default() })
         })
     }
 }
@@ -191,7 +180,8 @@ fn spawn_with_clock(b: Arc<Mock>, clock: Arc<dyn Clock>) -> SessionActorHandle {
             SessionId::new("cache-test"),
             HarnessFeatures::ultra_saver(),
             test_router_config(Tier::Low),
-        ).with_clock(clock),
+        )
+        .with_clock(clock),
         b,
         Arc::new(FakeToolRunner::new()),
     )
@@ -290,10 +280,10 @@ async fn cache_keepalive_429_retries_on_actor_path_only_after_cooldown() {
 async fn cache_keepalive_cooldown_does_not_block_foreground_turn() {
     let clock = Arc::new(ManualClock::new(100_000));
     let b = Arc::new(Mock::new(3));
-    b.probe_errors.lock().unwrap().push_back(ProviderError::RateLimited {
-        message: "HTTP 429".into(),
-        retry_after_ms: Some(600_000),
-    });
+    b.probe_errors
+        .lock()
+        .unwrap()
+        .push_back(ProviderError::RateLimited { message: "HTTP 429".into(), retry_after_ms: Some(600_000) });
     b.fake.push_scripts([
         FakeStepScript::text_with_cache_read("initial", 8000),
         FakeStepScript::text_with_cache_read("resumed", 8000),
@@ -316,8 +306,7 @@ async fn cache_keepalive_cooldown_does_not_block_foreground_turn() {
 #[tokio::test(start_paused = true)]
 async fn actor_threshold_limit_reset_and_compaction() {
     let b = Arc::new(Mock::new(1));
-    b.fake
-        .push_scripts((0..3).map(|_| FakeStepScript::text_with_cache_read("OK", 8000)));
+    b.fake.push_scripts((0..3).map(|_| FakeStepScript::text_with_cache_read("OK", 8000)));
     let a = spawn(b.clone());
     a.submit_turn(TurnRequest::new("real")).await.unwrap();
     advance(&a, 244).await;
@@ -339,15 +328,10 @@ async fn no_probe_during_turn_or_after_ttl() {
     let b = Arc::new(Mock::new(3));
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
-    b.fake.push_script(
-        FakeStepScript::text_with_cache_read("OK", 8000)
-            .with_barriers(entered.clone(), release.clone()),
-    );
+    b.fake
+        .push_script(FakeStepScript::text_with_cache_read("OK", 8000).with_barriers(entered.clone(), release.clone()));
     let a = spawn(b.clone());
-    let done = a
-        .submit_turn_channel(TurnRequest::new("running"))
-        .await
-        .unwrap();
+    let done = a.submit_turn_channel(TurnRequest::new("running")).await.unwrap();
     entered.notified().await;
     advance(&a, 301).await;
     assert_eq!(b.probes.load(Ordering::SeqCst), 0);
@@ -361,8 +345,7 @@ async fn no_probe_during_turn_or_after_ttl() {
 async fn real_request_cancels_probe_instead_of_waiting() {
     let b = Arc::new(Mock::new(3));
     b.hold.store(true, Ordering::SeqCst);
-    b.fake
-        .push_scripts((0..2).map(|_| FakeStepScript::text_with_cache_read("OK", 8000)));
+    b.fake.push_scripts((0..2).map(|_| FakeStepScript::text_with_cache_read("OK", 8000)));
     let clock = Arc::new(ManualClock::new(1_000));
     let a = spawn_with_clock(b.clone(), clock.clone());
     a.submit_turn(TurnRequest::new("real")).await.unwrap();
@@ -422,8 +405,7 @@ async fn settings_changed_before_the_first_turn_still_build_a_baseline() {
 #[tokio::test(start_paused = true)]
 async fn zero_never_sends() {
     let b = Arc::new(Mock::new(0));
-    b.fake
-        .push_script(FakeStepScript::text_with_cache_read("OK", 8000));
+    b.fake.push_script(FakeStepScript::text_with_cache_read("OK", 8000));
     let a = spawn(b.clone());
     a.submit_turn(TurnRequest::new("real")).await.unwrap();
     advance(&a, 245).await;
@@ -520,10 +502,7 @@ async fn active_turn_after_expiry_never_reports_expired_and_refreshes_on_step_us
                 name: "slow_tool".into(),
                 input: serde_json::json!({}),
             }),
-            Ok(ModelEvent::Finished {
-                finish_reason: "tool_calls".into(),
-                native_finish_reason: None,
-            }),
+            Ok(ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None }),
         ])
         .with_barriers(step1_entered.clone(), step1_release.clone()),
         // Turn 2 step 2: runs after tool completes.
@@ -531,10 +510,7 @@ async fn active_turn_after_expiry_never_reports_expired_and_refreshes_on_step_us
             .with_barriers(step2_entered.clone(), step2_release.clone()),
     ]);
 
-    let tools = Arc::new(BarrierToolRunner {
-        entered: tool_entered.clone(),
-        release: tool_release.clone(),
-    });
+    let tools = Arc::new(BarrierToolRunner { entered: tool_entered.clone(), release: tool_release.clone() });
     let actor = SessionActorHandle::spawn(
         SessionActorConfig::new(
             SessionId::new("cache-active-fresh"),
@@ -560,10 +536,7 @@ async fn active_turn_after_expiry_never_reports_expired_and_refreshes_on_step_us
     }
 
     // Start turn 2 at t=500_000ms. Before step 1 emits usage, status MUST NOT report expired!
-    let done = actor
-        .submit_turn_channel(TurnRequest::new("turn 2"))
-        .await
-        .unwrap();
+    let done = actor.submit_turn_channel(TurnRequest::new("turn 2")).await.unwrap();
     step1_entered.notified().await;
     actor.snapshot().await.unwrap();
     {
@@ -575,10 +548,7 @@ async fn active_turn_after_expiry_never_reports_expired_and_refreshes_on_step_us
             st["expires_at_ms"].is_null(),
             "stale expired pre-turn expires_at_ms must be suppressed during active turn: {st}"
         );
-        assert!(
-            st["remaining_ms"].is_null(),
-            "stale expired remaining_ms must be suppressed during active turn: {st}"
-        );
+        assert!(st["remaining_ms"].is_null(), "stale expired remaining_ms must be suppressed during active turn: {st}");
     }
 
     // Release step 1 so it emits Usage + enters RunningTools.
@@ -623,13 +593,8 @@ async fn request_cache_usage_refreshes_last_activity_mid_turn_without_aggregate_
     // Step starts at t=100_000, advances clock to 140_000 before RequestCacheUsage is emitted.
     b.fake.push_script(
         FakeStepScript::from_events(vec![
-            Ok(ModelEvent::RequestCacheUsage {
-                cache_read_tokens: 88_000,
-                cache_write_tokens: 500,
-            }),
-            Ok(ModelEvent::TextDelta {
-                text: "bridge reply".into(),
-            }),
+            Ok(ModelEvent::RequestCacheUsage { cache_read_tokens: 88_000, cache_write_tokens: 500 }),
+            Ok(ModelEvent::TextDelta { text: "bridge reply".into() }),
             Ok(ModelEvent::Usage {
                 usage: TokenUsage {
                     input_tokens: 180_000,
@@ -639,19 +604,13 @@ async fn request_cache_usage_refreshes_last_activity_mid_turn_without_aggregate_
                     ..TokenUsage::default()
                 },
             }),
-            Ok(ModelEvent::Finished {
-                finish_reason: "stop".into(),
-                native_finish_reason: None,
-            }),
+            Ok(ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None }),
         ])
         .with_barriers(entered.clone(), release.clone()),
     );
 
     let actor = spawn_with_clock(b.clone(), clock.clone());
-    let done = actor
-        .submit_turn_channel(TurnRequest::new("bridge turn"))
-        .await
-        .unwrap();
+    let done = actor.submit_turn_channel(TurnRequest::new("bridge turn")).await.unwrap();
     entered.notified().await;
     clock.advance_ms(40_000);
     release.notify_one();

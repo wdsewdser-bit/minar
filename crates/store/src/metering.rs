@@ -2,8 +2,8 @@
 use crate::{Store, StoreError};
 use harness_types::{PreparedRequest, TokenUsage, UsageBillingProfile};
 use rusqlite::OptionalExtension;
-use serde::{Deserialize, Serialize};
 use rusqlite::{params, Transaction};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -33,21 +33,8 @@ pub fn record_usage_in_tx(
     usage: Option<&TokenUsage>,
     at: i64,
 ) -> Result<(), StoreError> {
-    let native_json =
-        json!({"usage":usage,"provider":provider,"model":model,"purpose":purpose}).to_string();
-    upsert_usage_in_tx(
-        tx,
-        run,
-        key,
-        purpose,
-        provider,
-        model,
-        quota,
-        usage,
-        at,
-        &native_json,
-        false,
-    )
+    let native_json = json!({"usage":usage,"provider":provider,"model":model,"purpose":purpose}).to_string();
+    upsert_usage_in_tx(tx, run, key, purpose, provider, model, quota, usage, at, &native_json, false)
 }
 
 fn upsert_usage_in_tx(
@@ -141,17 +128,18 @@ pub fn project_event_in_tx(
 ) -> Result<(), StoreError> {
     if kind == "run.started" {
         let Some(rid) = run.or_else(|| p["run_id"].as_str()) else {
-            eprintln!(
-                "metering legacy run.started for {sid} has no run id; cannot attribute usage"
-            );
+            eprintln!("metering legacy run.started for {sid} has no run id; cannot attribute usage");
             return Ok(());
         };
         tx.execute("INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms)
             SELECT ?1,id,epoch_no,COALESCE(?3,active_tier),COALESCE(?4,backend_id),COALESCE(?5,model_id),COALESCE(?6,'off'),'running',?7,?8,?9 FROM session WHERE id=?2
             ON CONFLICT(id) DO NOTHING",
             params![rid,sid,p["tier"].as_str(),p["backend"].as_str(),p["model"].as_str(),p["thinking"].as_str(),p["budget_ref"].to_string(),p["authorization_ref"].to_string(),at])?;
-        tx.execute("UPDATE job SET parent_run_id=?1 WHERE session_id=?2 AND kind='subagent' AND parent_run_id IS NULL
-            AND json_extract(spec_json,'$.origin_run_id')=?1", (rid, sid))?;
+        tx.execute(
+            "UPDATE job SET parent_run_id=?1 WHERE session_id=?2 AND kind='subagent' AND parent_run_id IS NULL
+            AND json_extract(spec_json,'$.origin_run_id')=?1",
+            (rid, sid),
+        )?;
     } else if kind == "run.finished" {
         if let Some(rid) = run.or_else(|| p["run_id"].as_str()) {
             tx.execute(
@@ -162,34 +150,34 @@ pub fn project_event_in_tx(
             let identity: Option<(String, String)> = {
                 let mut q=tx.prepare("SELECT backend_id,model_id FROM run WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM usage WHERE run_id=?1) AND NOT EXISTS(SELECT 1 FROM session WHERE id=run.session_id AND parent_session_id IS NOT NULL)")?;
                 let mut rows = q.query([rid])?;
-                rows.next()?
-                    .map(|r| Ok::<_, rusqlite::Error>((r.get(0)?, r.get(1)?)))
-                    .transpose()?
+                rows.next()?.map(|r| Ok::<_, rusqlite::Error>((r.get(0)?, r.get(1)?))).transpose()?
             };
             if let Some((provider, model)) = identity {
-                record_usage_in_tx(
-                    tx,
-                    rid,
-                    "unstarted",
-                    "main",
-                    &provider,
-                    &model,
-                    "unknown",
-                    None,
-                    at,
-                )?;
+                record_usage_in_tx(tx, rid, "unstarted", "main", &provider, &model, "unknown", None, at)?;
             }
         }
-    } else if kind=="cache.keepalive" {
-        let key=p["request_key"].as_str().ok_or_else(||StoreError::InvalidArgument("keepalive missing key".into()))?;
-        let rid=format!("{sid}:keepalive:{key}");
-        let provider=p["provider"].as_str().unwrap_or("unknown");let model=p["model"].as_str().unwrap_or("unknown");
-        let usage=if p["usage"].is_null(){None}else{Some(serde_json::from_value::<TokenUsage>(p["usage"].clone())?)};
+    } else if kind == "cache.keepalive" {
+        let key =
+            p["request_key"].as_str().ok_or_else(|| StoreError::InvalidArgument("keepalive missing key".into()))?;
+        let rid = format!("{sid}:keepalive:{key}");
+        let provider = p["provider"].as_str().unwrap_or("unknown");
+        let model = p["model"].as_str().unwrap_or("unknown");
+        let usage =
+            if p["usage"].is_null() { None } else { Some(serde_json::from_value::<TokenUsage>(p["usage"].clone())?) };
         tx.execute("INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms,ended_at_ms) SELECT ?1,id,epoch_no,active_tier,?3,?4,?8,?5,'{}','{}',?6,?7 FROM session WHERE id=?2 ON CONFLICT(id) DO NOTHING",params![rid,sid,provider,model,p["status"].as_str().unwrap_or("failed"),at-p["duration_ms"].as_i64().unwrap_or(0),at,p["thinking"].as_str().unwrap_or("off")])?;
-        record_usage_in_tx(tx,&rid,key,"cache_keepalive",provider,model,"unknown",usage.as_ref(),at)?;
-        tx.execute("UPDATE usage SET native_json=?3,cost_policy_json=?4 WHERE run_id=?1 AND request_key=?2",params![rid,key,p.to_string(),json!({"cost_usd":p["cost_usd"],"basis":p["cost_basis"]}).to_string()])?;
+        record_usage_in_tx(tx, &rid, key, "cache_keepalive", provider, model, "unknown", usage.as_ref(), at)?;
+        tx.execute(
+            "UPDATE usage SET native_json=?3,cost_policy_json=?4 WHERE run_id=?1 AND request_key=?2",
+            params![rid, key, p.to_string(), json!({"cost_usd":p["cost_usd"],"basis":p["cost_basis"]}).to_string()],
+        )?;
     } else if matches!(kind, "subagent.completed" | "subagent.failed") {
-        project_subagent_usage_in_tx(tx, sid, p, at, Some(if kind == "subagent.completed" { "succeeded" } else { "failed" }))?;
+        project_subagent_usage_in_tx(
+            tx,
+            sid,
+            p,
+            at,
+            Some(if kind == "subagent.completed" { "succeeded" } else { "failed" }),
+        )?;
     }
     Ok(())
 }
@@ -197,7 +185,11 @@ pub fn project_event_in_tx(
 /// A private child has one aggregate ledger row on its parent's stream. Live
 /// snapshots and the terminal event must use the same key, including on restart.
 pub fn project_subagent_usage_in_tx(
-    tx: &Transaction<'_>, sid: &str, p: &Value, at: i64, terminal_state: Option<&str>,
+    tx: &Transaction<'_>,
+    sid: &str,
+    p: &Value,
+    at: i64,
+    terminal_state: Option<&str>,
 ) -> Result<(), StoreError> {
     let call = p["call_id"].as_str().ok_or_else(|| StoreError::InvalidArgument("subagent missing call_id".into()))?;
     let key = p["usage_request_key"].as_str().unwrap_or(call);
@@ -205,7 +197,8 @@ pub fn project_subagent_usage_in_tx(
     let purpose = if p["trigger"] == "prefetch" { "prefetch" } else { "subagent" };
     let provider = p["provider"].as_str().unwrap_or("unknown");
     let model = p["actual_model"].as_str().or_else(|| p["model"].as_str()).unwrap_or("unknown");
-    let usage = if p["usage"].is_null() { None } else { Some(serde_json::from_value::<TokenUsage>(p["usage"].clone())?) };
+    let usage =
+        if p["usage"].is_null() { None } else { Some(serde_json::from_value::<TokenUsage>(p["usage"].clone())?) };
     // This aggregate is not an active parent turn. Until settlement (or a
     // restart with no job to settle) its outcome is unknown.
     let changed = tx.execute("INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms,ended_at_ms)
@@ -217,10 +210,13 @@ pub fn project_subagent_usage_in_tx(
         return Ok(()); // Never reopen a settled dispatch with a late live sample.
     }
     // Crash recovery has no fresh counters; retain the last reported snapshot.
-    if usage.is_none() && tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM usage WHERE run_id=?1 AND request_key=?2 AND source='reported')",
-        params![rid,key], |r| r.get::<_, bool>(0),
-    )? {
+    if usage.is_none()
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM usage WHERE run_id=?1 AND request_key=?2 AND source='reported')",
+            params![rid, key],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
         return Ok(());
     }
     record_usage_in_tx(tx, &rid, key, purpose, provider, model, "subagent", usage.as_ref(), at)?;
@@ -232,10 +228,26 @@ pub fn project_subagent_usage_in_tx(
 
 fn request_purpose(store: Option<&Store>, session: &str) -> &'static str {
     use rusqlite::OptionalExtension;
-    if session.contains("-subagent-") && store.is_some_and(|store| store.read_with(|db| Ok(db.query_row(
-        "SELECT parent_session_id FROM session WHERE id=?1", [session],
-        |row| row.get::<_, Option<String>>(0),
-    ).optional()?)).ok().flatten().flatten().is_some()) { "subagent" } else { "main" }
+    if session.contains("-subagent-")
+        && store.is_some_and(|store| {
+            store
+                .read_with(|db| {
+                    Ok(db
+                        .query_row("SELECT parent_session_id FROM session WHERE id=?1", [session], |row| {
+                            row.get::<_, Option<String>>(0)
+                        })
+                        .optional()?)
+                })
+                .ok()
+                .flatten()
+                .flatten()
+                .is_some()
+        })
+    {
+        "subagent"
+    } else {
+        "main"
+    }
 }
 
 /// Owns the request snapshot even if the stream errors, is cancelled, or its future is dropped.
@@ -271,11 +283,7 @@ pub struct RequestMeter {
     pub requested_service_tier: Option<String>,
 }
 impl RequestMeter {
-    pub fn new(
-        store: Option<std::sync::Arc<Store>>,
-        request: &PreparedRequest,
-        epoch: u64,
-    ) -> Self {
+    pub fn new(store: Option<std::sync::Arc<Store>>, request: &PreparedRequest, epoch: u64) -> Self {
         let purpose = request_purpose(store.as_deref(), request.session_id.as_str());
         let meter = Self {
             dispatch_ms: now_ms(),
@@ -295,12 +303,32 @@ impl RequestMeter {
         };
         if let Some(store) = &meter.store {
             let req = request.clone();
-            if let Err(e)=store.write_with(move |tx,_| {
-                let p=json!({"tier":req.tier,"backend":req.provider_id,"model":req.model_id,"thinking":req.thinking});
-                project_event_in_tx(tx,req.session_id.as_str(),"run.started",Some(req.run_id.as_str()),&p,now_ms())?;
-                tx.execute("UPDATE run SET epoch_no=?2 WHERE id=?1",params![req.run_id.as_str(),epoch as i64])?;
-                record_usage_in_tx(tx,req.run_id.as_str(),req.step_id.as_str(),purpose,req.provider_id.as_str(),&req.model_id,req.quota_bucket_id.as_str(),None,now_ms())
-            }) {meter.write_failed.set(true); eprintln!("metering request start failed for {}: {e}",request.run_id.as_str());}
+            if let Err(e) = store.write_with(move |tx, _| {
+                let p = json!({"tier":req.tier,"backend":req.provider_id,"model":req.model_id,"thinking":req.thinking});
+                project_event_in_tx(
+                    tx,
+                    req.session_id.as_str(),
+                    "run.started",
+                    Some(req.run_id.as_str()),
+                    &p,
+                    now_ms(),
+                )?;
+                tx.execute("UPDATE run SET epoch_no=?2 WHERE id=?1", params![req.run_id.as_str(), epoch as i64])?;
+                record_usage_in_tx(
+                    tx,
+                    req.run_id.as_str(),
+                    req.step_id.as_str(),
+                    purpose,
+                    req.provider_id.as_str(),
+                    &req.model_id,
+                    req.quota_bucket_id.as_str(),
+                    None,
+                    now_ms(),
+                )
+            }) {
+                meter.write_failed.set(true);
+                eprintln!("metering request start failed for {}: {e}", request.run_id.as_str());
+            }
         }
         meter
     }
@@ -324,32 +352,60 @@ impl RequestMeter {
     pub fn handoff_identity(&self) -> PreparedRequest {
         let r = &self.request;
         PreparedRequest {
-            session_id: r.session_id.clone(), run_id: r.run_id.clone(), step_id: r.step_id.clone(),
-            provider_id: r.provider_id.clone(), model_id: r.model_id.clone(), tier: r.tier,
-            thinking: r.thinking, quota_bucket_id: r.quota_bucket_id.clone(),
-            system_layers: vec![], messages: vec![], tools_schema: Value::Null,
+            session_id: r.session_id.clone(),
+            run_id: r.run_id.clone(),
+            step_id: r.step_id.clone(),
+            provider_id: r.provider_id.clone(),
+            model_id: r.model_id.clone(),
+            tier: r.tier,
+            thinking: r.thinking,
+            quota_bucket_id: r.quota_bucket_id.clone(),
+            system_layers: vec![],
+            messages: vec![],
+            tools_schema: Value::Null,
             max_output_tokens: r.max_output_tokens,
         }
     }
 
     /// Rebind an existing metered request without recording another request start.
-    pub fn attach_existing(store: Option<std::sync::Arc<Store>>, request: PreparedRequest,
-        usage: Option<TokenUsage>, usage_is_partial: bool, actual_model: Option<String>) -> Self {
+    pub fn attach_existing(
+        store: Option<std::sync::Arc<Store>>,
+        request: PreparedRequest,
+        usage: Option<TokenUsage>,
+        usage_is_partial: bool,
+        actual_model: Option<String>,
+    ) -> Self {
         // The retiring meter checkpointed this exact row before handing off.
         // Use the stored provenance so an older manifest also remains readable.
-        let saved = store.as_ref().and_then(|store| {
-            store.read_with(|c| Ok(c.query_row(
-                "SELECT native_json FROM usage WHERE run_id=?1 AND request_key=?2",
-                (request.run_id.as_str(), request.step_id.as_str()),
-                |row| row.get::<_, String>(0),
-            ).optional()?)).ok().flatten()
-        }).and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).unwrap_or_default();
+        let saved = store
+            .as_ref()
+            .and_then(|store| {
+                store
+                    .read_with(|c| {
+                        Ok(c.query_row(
+                            "SELECT native_json FROM usage WHERE run_id=?1 AND request_key=?2",
+                            (request.run_id.as_str(), request.step_id.as_str()),
+                            |row| row.get::<_, String>(0),
+                        )
+                        .optional()?)
+                    })
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .unwrap_or_default();
         let purpose = request_purpose(store.as_deref(), request.session_id.as_str());
         Self {
             dispatch_ms: saved["dispatch_ms"].as_i64().unwrap_or_else(now_ms),
             responses: serde_json::from_value(saved["response_samples"].clone()).unwrap_or_default(),
-            shadow_started_at: None, write_failed: false.into(), store, request, purpose, usage,
-            usage_is_partial, actual_model,
+            shadow_started_at: None,
+            write_failed: false.into(),
+            store,
+            request,
+            purpose,
+            usage,
+            usage_is_partial,
+            actual_model,
             effective_route: serde_json::from_value(saved["effective_route"].clone()).ok(),
             effective_account_ref: opaque_account_ref(saved["effective_account_ref"].as_str()),
             service_tier: saved["service_tier"].as_str().map(str::to_owned),
@@ -357,17 +413,27 @@ impl RequestMeter {
         }
     }
 
-    pub fn observe_response<'a>(&mut self, marker: &Value, tools: impl Iterator<Item=(&'a str,&'a str)>) {
+    pub fn observe_response<'a>(&mut self, marker: &Value, tools: impl Iterator<Item = (&'a str, &'a str)>) {
         self.responses.observe(marker, tools, self.dispatch_ms, now_ms());
     }
 
     /// Called on the host-produced request_backend event, before any usage.
     pub fn observe_effective_route(&mut self, identity: &Value) {
-        let Some(provider) = identity["provider_id"].as_str().filter(|s| !s.is_empty()) else { return; };
-        let Some(model) = identity["effective_model_id"].as_str().or_else(|| identity["model_id"].as_str()).filter(|s| !s.is_empty()) else { return; };
-        let Some(kind) = identity["kind"].as_str() else { return; };
+        let Some(provider) = identity["provider_id"].as_str().filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let Some(model) =
+            identity["effective_model_id"].as_str().or_else(|| identity["model_id"].as_str()).filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let Some(kind) = identity["kind"].as_str() else {
+            return;
+        };
         self.effective_route = Some(EffectiveUsageRoute {
-            provider_id: provider.into(), model_id: model.into(), kind: kind.into(),
+            provider_id: provider.into(),
+            model_id: model.into(),
+            kind: kind.into(),
             route: identity["route"].as_str().unwrap_or("unknown").into(),
             billing_profile: serde_json::from_value(identity["billing_profile"].clone()).unwrap_or_default(),
             quota_bucket_id: identity["quota_bucket_id"].as_str().map(str::to_owned),
@@ -398,15 +464,17 @@ impl RequestMeter {
         Ok(())
     }
 
-    pub fn resume_after_fence(&mut self, store: Option<std::sync::Arc<Store>>) { self.store = store; }
+    pub fn resume_after_fence(&mut self, store: Option<std::sync::Arc<Store>>) {
+        self.store = store;
+    }
 
     fn persist(&self, publish: bool) -> Result<(), StoreError> {
         if let Some(store) = &self.store {
             let shadow_started_at = self.shadow_started_at;
             // Linear in the number of distinct responses, once at settlement
             // or a hot-handoff fence. No per-frame writes or new usage rows.
-            let response_facts = (!publish && !self.responses.samples.is_empty())
-                .then(|| (self.dispatch_ms, json!(&self.responses)));
+            let response_facts =
+                (!publish && !self.responses.samples.is_empty()).then(|| (self.dispatch_ms, json!(&self.responses)));
             let req = self.request.clone();
             let purpose = self.purpose;
             let mut usage = self.usage.clone();
@@ -480,17 +548,14 @@ impl RequestMeter {
             // Adapters can echo the original logical bucket. A genuinely
             // distinct reported bucket remains more informative.
             if effective_provider != req.provider_id.as_str() {
-                if let Some(observed) = usage
-                    .as_mut()
-                    .filter(|u| u.quota_bucket_id.as_ref() == Some(&req.quota_bucket_id))
+                if let Some(observed) =
+                    usage.as_mut().filter(|u| u.quota_bucket_id.as_ref() == Some(&req.quota_bucket_id))
                 {
-                    observed.quota_bucket_id =
-                        Some(harness_types::QuotaBucketId::new(effective_bucket.clone()));
+                    observed.quota_bucket_id = Some(harness_types::QuotaBucketId::new(effective_bucket.clone()));
                 }
             }
 
-            let requested_route =
-                json!({"provider_id": req.provider_id, "model_id": req.model_id});
+            let requested_route = json!({"provider_id": req.provider_id, "model_id": req.model_id});
             let mut native_obj = serde_json::Map::new();
             native_obj.insert("usage".into(), json!(&usage));
             native_obj.insert("provider".into(), json!(&effective_provider));
@@ -508,20 +573,14 @@ impl RequestMeter {
             }
             if service_tier.is_some() || requested_service_tier.is_some() {
                 native_obj.insert("service_tier".into(), json!(&service_tier));
-                native_obj.insert(
-                    "requested_service_tier".into(),
-                    json!(&requested_service_tier),
-                );
+                native_obj.insert("requested_service_tier".into(), json!(&requested_service_tier));
             }
             let native_json = Value::Object(native_obj).to_string();
 
             let published_payload = usage.as_ref().filter(|_| publish).map(|usage| {
                 let run = req.run_id.as_str();
                 let key = req.step_id.as_str();
-                let quota = usage
-                    .quota_bucket_id
-                    .as_ref()
-                    .map_or(effective_bucket.as_str(), |q| q.as_str());
+                let quota = usage.quota_bucket_id.as_ref().map_or(effective_bucket.as_str(), |q| q.as_str());
                 json!({
                     "usage_id": format!("usage:{run}:{key}"),
                     "run_id": run,
@@ -650,18 +709,9 @@ fn summarize_main_usage(
     runs: &str,
     id: &str,
 ) -> Result<Option<harness_types::TurnUsageSummary>, StoreError> {
-    let (reported_rows, uncached, output, cache_read, known_write_rows, cache_write): (
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-    ) = conn
-        .prepare_cached(&main_usage_sql(runs))?
-        .query_row([id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
-        })?;
+    let (reported_rows, uncached, output, cache_read, known_write_rows, cache_write): (i64, i64, i64, i64, i64, i64) =
+        conn.prepare_cached(&main_usage_sql(runs))?
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?;
     if reported_rows == 0 {
         return Ok(None);
     }

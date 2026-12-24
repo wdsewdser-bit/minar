@@ -68,19 +68,12 @@ impl AgyGatewaySidecar {
         }
     }
 
-    pub fn set_keeper_client(
-        &self,
-        client: Arc<dyn crate::keeper_http::KeeperAgyGatewayClient>,
-    ) {
+    pub fn set_keeper_client(&self, client: Arc<dyn crate::keeper_http::KeeperAgyGatewayClient>) {
         *self.keeper_client.write().unwrap() = Some(client);
     }
 
     #[cfg(test)]
-    pub(crate) async fn ensure_ready(
-        &self,
-        base_url: &str,
-        cancel: &CancellationToken,
-    ) -> Result<(), ProviderError> {
+    pub(crate) async fn ensure_ready(&self, base_url: &str, cancel: &CancellationToken) -> Result<(), ProviderError> {
         let _ = self.ensure_ready_resolved(base_url, cancel).await?;
         Ok(())
     }
@@ -140,19 +133,11 @@ impl AgyGatewaySidecar {
         result
     }
 
-    async fn ensure_locked(
-        &self,
-        port: u16,
-        owned: &mut Option<ManagedChild>,
-    ) -> Result<(), ProviderError> {
+    async fn ensure_locked(&self, port: u16, owned: &mut Option<ManagedChild>) -> Result<(), ProviderError> {
         // Keep an unready child local so dropping a cancelled startup also drops the
         // process-tree guard. The registry retains only a child that became ready.
         if let Some(child) = owned.as_mut() {
-            if child
-                .status()
-                .map_err(|e| gateway_error(e.to_string()))?
-                .is_some()
-            {
+            if child.status().map_err(|e| gateway_error(e.to_string()))?.is_some() {
                 *owned = None;
             }
         }
@@ -168,11 +153,7 @@ impl AgyGatewaySidecar {
             )));
         }
         if matches!(
-            timeout(
-                PROBE_TIMEOUT,
-                tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
-            )
-            .await,
+            timeout(PROBE_TIMEOUT, tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))).await,
             Ok(Ok(_))
         ) {
             return Err(gateway_error(format!(
@@ -200,27 +181,16 @@ impl AgyGatewaySidecar {
                 return Ok(());
             }
             Ok(Err(reason)) => reason,
-            Err(_) => format!(
-                "timed out after {:?} waiting for /health",
-                self.startup_timeout
-            ),
+            Err(_) => format!("timed out after {:?} waiting for /health", self.startup_timeout),
         };
         child.stop(Duration::from_millis(500)).await;
         child.drain_logs().await;
-        Err(gateway_error(format!(
-            "{reason} on 127.0.0.1:{port}{}",
-            child.log_tail()
-        )))
+        Err(gateway_error(format!("{reason} on 127.0.0.1:{port}{}", child.log_tail())))
     }
 
     async fn healthy(&self, port: u16, owner_pid: Option<u32>) -> bool {
         async {
-            let mut response = self
-                .client
-                .get(format!("http://127.0.0.1:{port}/health"))
-                .send()
-                .await
-                .ok()?;
+            let mut response = self.client.get(format!("http://127.0.0.1:{port}/health")).send().await.ok()?;
             if !response.status().is_success() {
                 return None;
             }
@@ -266,16 +236,11 @@ fn managed_port(base_url: &str) -> Option<u16> {
 
 /// Whether a gateway that exited early blamed a taken (or, on Windows, reserved) port.
 fn is_port_conflict(log_tail: &str) -> bool {
-    ["already in use", "listen EACCES", "bind:"]
-        .iter()
-        .any(|needle| log_tail.contains(needle))
+    ["already in use", "listen EACCES", "bind:"].iter().any(|needle| log_tail.contains(needle))
 }
 
 fn gateway_error(message: String) -> ProviderError {
-    ProviderError::Transport {
-        message: format!("AGY gateway startup/readiness: {message}"),
-        retryable: false,
-    }
+    ProviderError::Transport { message: format!("AGY gateway startup/readiness: {message}"), retryable: false }
 }
 
 fn gateway_dir(exe: &Path, repo: &Path) -> PathBuf {
@@ -290,12 +255,7 @@ fn gateway_dir(exe: &Path, repo: &Path) -> PathBuf {
 
 pub fn resolve_current_gateway_dir() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("locating Harness executable: {e}"))?;
-    Ok(gateway_dir(
-        &exe,
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .as_path(),
-    ))
+    Ok(gateway_dir(&exe, Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").as_path()))
 }
 
 fn rewrite_base_url_origin(base_url: &str, new_origin: &str) -> String {
@@ -362,10 +322,7 @@ fn launch_from_dir_with_ports(
 fn spawn_gateway(command: &mut Command) -> Result<ManagedChild, String> {
     ManagedChild::spawn(command).map_err(|e| {
         let script = command.get_args().next().unwrap_or_default();
-        format!(
-            "could not start Node.js (node on PATH) for {}: {e}",
-            Path::new(script).display()
-        )
+        format!("could not start Node.js (node on PATH) for {}: {e}", Path::new(script).display())
     })
 }
 
@@ -382,16 +339,10 @@ fn gateway_command(
     let dir = harness_process::path_for_node(dir);
     let script = dir.join("server.mjs");
     if !script.is_file() {
-        return Err(format!(
-            "sidecar entry point not found: {}",
-            script.display()
-        ));
+        return Err(format!("sidecar entry point not found: {}", script.display()));
     }
     let mut command = harness_process::command("node");
-    command
-        .arg(&script)
-        .arg("--harness-managed")
-        .env("AGY_GW_PORT", port.to_string());
+    command.arg(&script).arg("--harness-managed").env("AGY_GW_PORT", port.to_string());
     if let Some(p) = proxy_port {
         command.env("AGY_GW_PROXY_PORT", p.to_string());
     }
@@ -410,10 +361,7 @@ fn gateway_command(
     }
     if std::env::var_os("AGY_GW_ACCOUNTS_ROOT").is_none() {
         if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
-            command.env(
-                "AGY_GW_ACCOUNTS_ROOT",
-                Path::new(&home).join(".harness").join("agy-accounts"),
-            );
+            command.env("AGY_GW_ACCOUNTS_ROOT", Path::new(&home).join(".harness").join("agy-accounts"));
         }
     }
     if std::env::var_os("AGY_GW_BIN").is_none() {
@@ -435,26 +383,14 @@ struct ManagedChild {
 impl ManagedChild {
     fn spawn(command: &mut Command) -> io::Result<Self> {
         let job = harness_tools::JobObject::new()?;
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let child = harness_tools::spawn_in_job(command, &job)?;
-        let mut owned = Self {
-            child,
-            job,
-            stdout: Default::default(),
-            stderr: Default::default(),
-            readers: Vec::new(),
-        };
+        let mut owned =
+            Self { child, job, stdout: Default::default(), stderr: Default::default(), readers: Vec::new() };
         let stdout = tokio::process::ChildStdout::from_std(owned.child.stdout.take().unwrap())?;
         let stderr = tokio::process::ChildStderr::from_std(owned.child.stderr.take().unwrap())?;
-        owned
-            .readers
-            .push(tokio::spawn(read_log(stdout, Arc::clone(&owned.stdout))));
-        owned
-            .readers
-            .push(tokio::spawn(read_log(stderr, Arc::clone(&owned.stderr))));
+        owned.readers.push(tokio::spawn(read_log(stdout, Arc::clone(&owned.stdout))));
+        owned.readers.push(tokio::spawn(read_log(stderr, Arc::clone(&owned.stderr))));
         Ok(owned)
     }
 
@@ -496,15 +432,9 @@ impl ManagedChild {
         for (name, log) in [("stdout", &self.stdout), ("stderr", &self.stderr)] {
             let log = log.lock().unwrap();
             let text = String::from_utf8_lossy(&log);
-            let lines: Vec<_> = text
-                .lines()
-                .filter(|line| !line.trim().is_empty())
-                .collect();
+            let lines: Vec<_> = text.lines().filter(|line| !line.trim().is_empty()).collect();
             if !lines.is_empty() {
-                tail.push_str(&format!(
-                    "\n{name} (tail):\n{}",
-                    lines[lines.len().saturating_sub(6)..].join("\n")
-                ));
+                tail.push_str(&format!("\n{name} (tail):\n{}", lines[lines.len().saturating_sub(6)..].join("\n")));
             }
         }
         if tail.is_empty() {
@@ -571,10 +501,7 @@ impl Default for KeeperAgyGatewayPool {
 impl KeeperAgyGatewayPool {
     pub fn new() -> Self {
         let env_port = |names: &[&str], default: u16| {
-            names
-                .iter()
-                .find_map(|name| std::env::var(name).ok()?.parse::<u16>().ok())
-                .unwrap_or(default)
+            names.iter().find_map(|name| std::env::var(name).ok()?.parse::<u16>().ok()).unwrap_or(default)
         };
         Self {
             client: reqwest::Client::builder()
@@ -593,10 +520,7 @@ impl KeeperAgyGatewayPool {
             }),
             internal_ports: (
                 env_port(&["AGY_GW_PROXY_PORT"], DEFAULT_PROXY_PORT),
-                env_port(
-                    &["AGY_GW_FORWARD_PORT", "AGY_GW_UPSTREAM_PORT"],
-                    DEFAULT_UPSTREAM_PORT,
-                ),
+                env_port(&["AGY_GW_FORWARD_PORT", "AGY_GW_UPSTREAM_PORT"], DEFAULT_UPSTREAM_PORT),
             ),
         }
     }
@@ -684,12 +608,7 @@ impl KeeperAgyGatewayPool {
 
     async fn healthy(&self, port: u16, owner_pid: Option<u32>) -> bool {
         async {
-            let mut response = self
-                .client
-                .get(format!("http://127.0.0.1:{port}/health"))
-                .send()
-                .await
-                .ok()?;
+            let mut response = self.client.get(format!("http://127.0.0.1:{port}/health")).send().await.ok()?;
             if !response.status().is_success() {
                 return None;
             }
@@ -718,9 +637,7 @@ impl KeeperAgyGatewayPool {
         let canonical_dir = std::fs::canonicalize(&gateway_dir).unwrap_or(gateway_dir);
         let preferred = preferred_port.unwrap_or(8790);
         if preferred < 1024 || [8766, 18766, 18767, 8787, 8788].contains(&preferred) {
-            return Err(gateway_error(format!(
-                "port {preferred} is reserved or invalid"
-            )));
+            return Err(gateway_error(format!("port {preferred} is reserved or invalid")));
         }
 
         // Fast path: check cached healthy generation without holding the mutex across HTTP I/O.
@@ -728,18 +645,13 @@ impl KeeperAgyGatewayPool {
             let mut gens = self.generations.lock().await;
             let dead_ids: Vec<String> = gens
                 .iter_mut()
-                .filter_map(|(id, g)| {
-                    matches!(g.child.status(), Ok(Some(_))).then(|| id.clone())
-                })
+                .filter_map(|(id, g)| matches!(g.child.status(), Ok(Some(_))).then(|| id.clone()))
                 .collect();
             for id in dead_ids {
                 gens.remove(&id);
                 self.draining_gens.lock().unwrap().remove(&id);
             }
-            if let Some(g) = gens
-                .values()
-                .find(|g| !g.draining && g.gateway_dir == canonical_dir)
-            {
+            if let Some(g) = gens.values().find(|g| !g.draining && g.gateway_dir == canonical_dir) {
                 if g.last_healthy_at.elapsed() < HEALTH_CACHE_TTL {
                     return Ok(crate::keeper_http::KeeperAgyGatewayInfo {
                         url: format!("http://127.0.0.1:{}", g.port),
@@ -789,22 +701,15 @@ impl KeeperAgyGatewayPool {
         let mut gens = self.generations.lock().await;
 
         // Reap any dead generations first.
-        let dead_ids: Vec<String> = gens
-            .iter_mut()
-            .filter_map(|(id, g)| {
-                matches!(g.child.status(), Ok(Some(_))).then(|| id.clone())
-            })
-            .collect();
+        let dead_ids: Vec<String> =
+            gens.iter_mut().filter_map(|(id, g)| matches!(g.child.status(), Ok(Some(_))).then(|| id.clone())).collect();
         for id in dead_ids {
             gens.remove(&id);
             self.draining_gens.lock().unwrap().remove(&id);
         }
 
         // Another concurrent caller may have just spawned a healthy generation while we waited.
-        if let Some(g) = gens
-            .values()
-            .find(|g| !g.draining && g.gateway_dir == canonical_dir)
-        {
+        if let Some(g) = gens.values().find(|g| !g.draining && g.gateway_dir == canonical_dir) {
             if g.last_healthy_at.elapsed() < HEALTH_CACHE_TTL {
                 return Ok(crate::keeper_http::KeeperAgyGatewayInfo {
                     url: format!("http://127.0.0.1:{}", g.port),
@@ -844,21 +749,15 @@ impl KeeperAgyGatewayPool {
         }
 
         // Ports of our own live generations, plus those a failed attempt found taken.
-        let mut used_ports: std::collections::HashSet<u16> = gens
-            .values()
-            .flat_map(|g| [g.port, g.proxy_port, g.upstream_port])
-            .collect();
+        let mut used_ports: std::collections::HashSet<u16> =
+            gens.values().flat_map(|g| [g.port, g.proxy_port, g.upstream_port]).collect();
         let mut attempt = 1;
         loop {
             // Pick preferred_port if free; otherwise pick a fresh free loopback port so the new
             // generation runs alongside draining generations without port collision.
             let preferred_busy = used_ports.contains(&preferred)
                 || matches!(
-                    timeout(
-                        PROBE_TIMEOUT,
-                        tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, preferred))
-                    )
-                    .await,
+                    timeout(PROBE_TIMEOUT, tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, preferred))).await,
                     Ok(Ok(_))
                 );
             let port = if !preferred_busy {
@@ -866,10 +765,8 @@ impl KeeperAgyGatewayPool {
             } else {
                 let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
                     .map_err(|e| gateway_error(format!("allocating loopback port: {e}")))?;
-                let free = listener
-                    .local_addr()
-                    .map_err(|e| gateway_error(format!("reading loopback port: {e}")))?
-                    .port();
+                let free =
+                    listener.local_addr().map_err(|e| gateway_error(format!("reading loopback port: {e}")))?.port();
                 drop(listener);
                 free
             };
@@ -878,18 +775,14 @@ impl KeeperAgyGatewayPool {
             // active generations never collide on default ports 18877/18878.
             used_ports.insert(port);
             let (pref_proxy, pref_upstream) = self.internal_ports;
-            let (proxy_port, upstream_port) =
-                allocate_internal_ports(&used_ports, pref_proxy, pref_upstream)?;
+            let (proxy_port, upstream_port) = allocate_internal_ports(&used_ports, pref_proxy, pref_upstream)?;
 
             let deadline = Instant::now() + self.startup_timeout;
-            let mut child = (self.launcher)(&canonical_dir, port, proxy_port, upstream_port)
-                .map_err(gateway_error)?;
+            let mut child = (self.launcher)(&canonical_dir, port, proxy_port, upstream_port).map_err(gateway_error)?;
             let pid = child.child.id();
             let wait = async {
                 loop {
-                    if let Some(status) =
-                        child.status().map_err(|e| format!("checking child: {e}"))?
-                    {
+                    if let Some(status) = child.status().map_err(|e| format!("checking child: {e}"))? {
                         return Err(format!("sidecar exited before readiness ({status})"));
                     }
                     if self.healthy(port, Some(pid)).await {
@@ -921,10 +814,7 @@ impl KeeperAgyGatewayPool {
                     });
                 }
                 Ok(Err(reason)) => reason,
-                Err(_) => format!(
-                    "timed out after {:?} waiting for /health",
-                    self.startup_timeout
-                ),
+                Err(_) => format!("timed out after {:?} waiting for /health", self.startup_timeout),
             };
             child.stop(Duration::from_millis(500)).await;
             child.drain_logs().await;
@@ -999,31 +889,21 @@ mod tests {
             } else {
                 format!(r#"{{"ok":true,"pid":{}}}"#, std::process::id())
             };
-            let _ = write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
+            let _ =
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
         }
     }
 
     fn fake(port: u16, mode: &str) -> ManagedChild {
         let mut command = harness_process::command(std::env::current_exe().unwrap());
         command
-            .args([
-                "--exact",
-                "agy_gateway_sidecar::tests::fake_sidecar_child",
-                "--nocapture",
-            ])
+            .args(["--exact", "agy_gateway_sidecar::tests::fake_sidecar_child", "--nocapture"])
             .env(FAKE_MODE, mode)
             .env(FAKE_PORT, port.to_string());
         ManagedChild::spawn(&mut command).unwrap()
     }
 
-    fn manager(
-        mode: &'static str,
-        startup_timeout: Duration,
-    ) -> (AgyGatewaySidecar, Arc<AtomicUsize>) {
+    fn manager(mode: &'static str, startup_timeout: Duration) -> (AgyGatewaySidecar, Arc<AtomicUsize>) {
         let starts = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&starts);
         let manager = AgyGatewaySidecar::new(
@@ -1037,11 +917,7 @@ mod tests {
     }
 
     fn free_port() -> u16 {
-        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port()
     }
 
     fn url(port: u16) -> String {
@@ -1055,10 +931,7 @@ mod tests {
         let (manager, starts) = manager("ready", TEST_WAIT);
         let port = free_port();
         assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
-        manager
-            .ensure_ready(&url(port), &CancellationToken::new())
-            .await
-            .unwrap();
+        manager.ensure_ready(&url(port), &CancellationToken::new()).await.unwrap();
         assert_eq!(starts.load(Ordering::SeqCst), 1);
         manager.shutdown(TEST_WAIT).await;
         assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
@@ -1076,10 +949,7 @@ mod tests {
         })
         .await
         .unwrap();
-        manager
-            .ensure_ready(&url(port), &CancellationToken::new())
-            .await
-            .unwrap();
+        manager.ensure_ready(&url(port), &CancellationToken::new()).await.unwrap();
         manager.shutdown(TEST_WAIT).await;
         assert_eq!(starts.load(Ordering::SeqCst), 0);
         assert!(manager.healthy(port, None).await);
@@ -1108,10 +978,7 @@ mod tests {
         let (manager, starts) = manager("fail", TEST_WAIT);
         let addr = url(free_port());
         let cancel = CancellationToken::new();
-        let (a, b) = tokio::join!(
-            manager.ensure_ready(&addr, &cancel),
-            manager.ensure_ready(&addr, &cancel)
-        );
+        let (a, b) = tokio::join!(manager.ensure_ready(&addr, &cancel), manager.ensure_ready(&addr, &cancel));
         assert_eq!(a.unwrap_err(), b.unwrap_err());
         assert_eq!(starts.load(Ordering::SeqCst), 1);
         assert!(manager.ensure_ready(&addr, &cancel).await.is_err());
@@ -1121,34 +988,17 @@ mod tests {
     #[tokio::test]
     async fn early_exit_reports_reason_and_bounded_output_tail() {
         let (manager, _) = manager("fail", TEST_WAIT);
-        let err = manager
-            .ensure_ready(&url(free_port()), &CancellationToken::new())
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("exited before readiness") && err.contains("17"),
-            "{err}"
-        );
-        assert!(
-            err.contains("missing fake forwarder executable") && err.contains("startup log 10"),
-            "{err}"
-        );
+        let err = manager.ensure_ready(&url(free_port()), &CancellationToken::new()).await.unwrap_err().to_string();
+        assert!(err.contains("exited before readiness") && err.contains("17"), "{err}");
+        assert!(err.contains("missing fake forwarder executable") && err.contains("startup log 10"), "{err}");
         assert!(!err.contains("startup log 2"), "{err}");
     }
 
     #[tokio::test]
     async fn timeout_reports_reason_and_output() {
         let (manager, _) = manager("hang", Duration::from_secs(1));
-        let err = manager
-            .ensure_ready(&url(free_port()), &CancellationToken::new())
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("timed out") && err.contains("fake is not going to listen"),
-            "{err}"
-        );
+        let err = manager.ensure_ready(&url(free_port()), &CancellationToken::new()).await.unwrap_err().to_string();
+        assert!(err.contains("timed out") && err.contains("fake is not going to listen"), "{err}");
     }
 
     #[tokio::test]
@@ -1156,10 +1006,7 @@ mod tests {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let (manager, starts) = manager("ready", TEST_WAIT);
         let err = manager
-            .ensure_ready(
-                &url(listener.local_addr().unwrap().port()),
-                &CancellationToken::new(),
-            )
+            .ensure_ready(&url(listener.local_addr().unwrap().port()), &CancellationToken::new())
             .await
             .unwrap_err()
             .to_string();
@@ -1192,8 +1039,7 @@ mod tests {
         let mut reserved = std::collections::HashSet::new();
         reserved.insert(DEFAULT_PROXY_PORT);
         reserved.insert(DEFAULT_UPSTREAM_PORT);
-        let (p1, u1) =
-            allocate_internal_ports(&reserved, DEFAULT_PROXY_PORT, DEFAULT_UPSTREAM_PORT).unwrap();
+        let (p1, u1) = allocate_internal_ports(&reserved, DEFAULT_PROXY_PORT, DEFAULT_UPSTREAM_PORT).unwrap();
         assert_ne!(p1, DEFAULT_PROXY_PORT);
         assert_ne!(u1, DEFAULT_UPSTREAM_PORT);
         assert_ne!(p1, u1);
@@ -1213,8 +1059,7 @@ mod tests {
     #[cfg(windows)]
     impl RealGateways {
         fn new(tag: &str) -> Self {
-            let root =
-                std::env::temp_dir().join(format!("harness-agy-pool-{}-{tag}", std::process::id()));
+            let root = std::env::temp_dir().join(format!("harness-agy-pool-{}-{tag}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(root.join("state/tls")).unwrap();
             std::fs::create_dir_all(root.join("accounts")).unwrap();
@@ -1236,10 +1081,7 @@ mod tests {
                 .status()
                 .unwrap();
             assert!(built.success());
-            Self {
-                root,
-                ports: Default::default(),
-            }
+            Self { root, ports: Default::default() }
         }
 
         /// A release dir: `old` is the gateway of 8c4c4eae as shipped, otherwise the current one.
@@ -1259,10 +1101,7 @@ mod tests {
         }
 
         /// `tweak` sees the finished production command and the forwarder port it was given.
-        fn pool(
-            &self,
-            tweak: impl Fn(&mut Command, u16) + Send + Sync + 'static,
-        ) -> Arc<KeeperAgyGatewayPool> {
+        fn pool(&self, tweak: impl Fn(&mut Command, u16) + Send + Sync + 'static) -> Arc<KeeperAgyGatewayPool> {
             let root = self.root.clone();
             let ports = Arc::clone(&self.ports);
             Arc::new(KeeperAgyGatewayPool {
@@ -1308,10 +1147,7 @@ mod tests {
         let preferred = free_port();
 
         // A stream still running on the old release keeps its gateway while the new one starts.
-        let first = pool
-            .ensure_gateway(old.clone(), Some(preferred))
-            .await
-            .unwrap();
+        let first = pool.ensure_gateway(old.clone(), Some(preferred)).await.unwrap();
         pool.acquire_gen(&first.gen_id);
         let second = pool.ensure_gateway(new, Some(preferred)).await.unwrap();
         pool.acquire_gen(&second.gen_id);
@@ -1360,15 +1196,9 @@ mod tests {
             .unwrap();
         assert!(built.success());
         let pool = fixture.pool(|_, _| {});
-        let gateway = pool
-            .ensure_gateway(fixture.release("new", false), Some(free_port()))
-            .await
-            .unwrap();
+        let gateway = pool.ensure_gateway(fixture.release("new", false), Some(free_port())).await.unwrap();
         let answer = reqwest::Client::new()
-            .post(format!(
-                "{}/v1beta/models/gemini-4-hydrogen-low:generateContent",
-                url(gateway.port)
-            ))
+            .post(format!("{}/v1beta/models/gemini-4-hydrogen-low:generateContent", url(gateway.port)))
             .body(r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#)
             .send()
             .await
@@ -1390,15 +1220,9 @@ mod tests {
             command.env_remove("AGY_GW_FORWARD_PORT");
         });
         let preferred = free_port();
-        let first = pool
-            .ensure_gateway(fixture.release("a", false), Some(preferred))
-            .await
-            .unwrap();
+        let first = pool.ensure_gateway(fixture.release("a", false), Some(preferred)).await.unwrap();
         pool.acquire_gen(&first.gen_id);
-        let second = pool
-            .ensure_gateway(fixture.release("b", false), Some(preferred))
-            .await
-            .unwrap();
+        let second = pool.ensure_gateway(fixture.release("b", false), Some(preferred)).await.unwrap();
         assert!(pool.healthy(first.port, None).await);
         assert!(pool.healthy(second.port, None).await);
         let forwarders = fixture.forwarder_ports();

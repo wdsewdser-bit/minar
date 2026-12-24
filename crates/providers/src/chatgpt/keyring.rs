@@ -41,8 +41,7 @@ mod chunks {
     }
 
     fn count(text: &str) -> Result<usize, AuthError> {
-        text.parse::<usize>().ok().filter(|n| (1..=MAX_CHUNKS).contains(n))
-            .ok_or(AuthError::KeyringUnavailable)
+        text.parse::<usize>().ok().filter(|n| (1..=MAX_CHUNKS).contains(n)).ok_or(AuthError::KeyringUnavailable)
     }
 
     fn head(raw: &[u8]) -> Result<Head<'_>, AuthError> {
@@ -72,7 +71,9 @@ mod chunks {
         let Head::Chunks { generation, count } = head else { return Ok(()) };
         let mut result = Ok(());
         for i in 0..count {
-            if let Err(e) = db.remove(&part(generation, i)) { result = Err(e); }
+            if let Err(e) = db.remove(&part(generation, i)) {
+                result = Err(e);
+            }
         }
         result
     }
@@ -96,7 +97,9 @@ mod chunks {
         let old = db.read("")?;
         let text = serde_json::to_string(value).map_err(|_| AuthError::KeyringUnavailable)?;
         let parts = split_chunks(&text);
-        if parts.len() > MAX_CHUNKS { return Err(AuthError::KeyringUnavailable); }
+        if parts.len() > MAX_CHUNKS {
+            return Err(AuthError::KeyringUnavailable);
+        }
         let mut random = [0u8; 16];
         getrandom::getrandom(&mut random).map_err(|_| AuthError::KeyringUnavailable)?;
         let hex = blake3::hash(&random).to_hex();
@@ -164,7 +167,9 @@ pub(super) struct Cooldown {
     pub attempts: u8,
 }
 
-pub(super) fn rotation_default() -> bool { true }
+pub(super) fn rotation_default() -> bool {
+    true
+}
 
 #[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -205,7 +210,10 @@ impl AccountVault for OsAccountVault {
             chunks::load(&entry)
         }
         #[cfg(not(all(windows, feature = "chatgpt-experimental")))]
-        { let _ = entry; Err(AuthError::Disabled) }
+        {
+            let _ = entry;
+            Err(AuthError::Disabled)
+        }
     }
 
     fn store_index(&self, index: &AccountIndex) -> Result<(), AuthError> {
@@ -216,7 +224,10 @@ impl AccountVault for OsAccountVault {
             chunks::store(&entry, index)
         }
         #[cfg(not(all(windows, feature = "chatgpt-experimental")))]
-        { let _ = (entry, index); Err(AuthError::Disabled) }
+        {
+            let _ = (entry, index);
+            Err(AuthError::Disabled)
+        }
     }
 }
 
@@ -240,7 +251,9 @@ impl ProviderKeySlot {
             chunks::load(&self.0)
         }
         #[cfg(not(all(windows, feature = "chatgpt-experimental")))]
-        { Err(AuthError::Disabled) }
+        {
+            Err(AuthError::Disabled)
+        }
     }
 
     pub fn update(&self, value: Option<&str>) -> Result<(), AuthError> {
@@ -253,7 +266,10 @@ impl ProviderKeySlot {
             }
         }
         #[cfg(not(all(windows, feature = "chatgpt-experimental")))]
-        { let _ = (&self.0, value); Err(AuthError::Disabled) }
+        {
+            let _ = (&self.0, value);
+            Err(AuthError::Disabled)
+        }
     }
 }
 
@@ -282,8 +298,7 @@ impl OsTokenKeyring {
 
     #[cfg(all(windows, feature = "chatgpt-experimental"))]
     fn entry(&self, suffix: &str) -> Result<keyring::Entry, AuthError> {
-        keyring::Entry::new(SERVICE, &format!("{}{suffix}", self.account))
-            .map_err(|_| AuthError::KeyringUnavailable)
+        keyring::Entry::new(SERVICE, &format!("{}{suffix}", self.account)).map_err(|_| AuthError::KeyringUnavailable)
     }
 }
 
@@ -354,9 +369,12 @@ impl TokenKeyring for OsTokenKeyring {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::chunks::{split_chunks, CHUNK_BYTES};
-    use std::{cell::{Cell, RefCell}, collections::BTreeMap};
+    use super::*;
+    use std::{
+        cell::{Cell, RefCell},
+        collections::BTreeMap,
+    };
 
     #[derive(Default)]
     struct MemoryCredentials {
@@ -376,7 +394,9 @@ mod tests {
         fn write(&self, suffix: &str, value: &[u8]) -> Result<(), AuthError> {
             let i = self.writes.get();
             self.writes.set(i + 1);
-            if Some(i) == self.fail_write.get() { return Err(AuthError::KeyringUnavailable); }
+            if Some(i) == self.fail_write.get() {
+                return Err(AuthError::KeyringUnavailable);
+            }
             self.entries.borrow_mut().insert(suffix.to_owned(), value.to_vec());
             Ok(())
         }
@@ -390,7 +410,8 @@ mod tests {
         serde_json::from_value(serde_json::json!({
             "issuer": "test", "account_id": "test", "access_token": byte.repeat(20),
             "refresh_token": byte.repeat(len), "expires_at_secs": 1
-        })).unwrap()
+        }))
+        .unwrap()
     }
 
     #[test]
@@ -458,13 +479,15 @@ mod tests {
         let tokens: TokenSet = serde_json::from_value(serde_json::json!({
             "issuer": "https://auth.openai.com", "account_id": "acct-test",
             "access_token": "a".repeat(3_000), "refresh_token": "r".repeat(400), "expires_at_secs": 1
-        })).unwrap();
+        }))
+        .unwrap();
         kr.store(&tokens).unwrap();
         let back = kr.load().unwrap().expect("stored");
         assert_eq!(back.access_token.len(), 3_000);
         let small: TokenSet = serde_json::from_value(serde_json::json!({
             "issuer": "i", "account_id": "a", "access_token": "t", "refresh_token": "r", "expires_at_secs": 1
-        })).unwrap();
+        }))
+        .unwrap();
         kr.store(&small).unwrap();
         assert_eq!(kr.load().unwrap().unwrap().access_token, "t");
         kr.delete().unwrap();

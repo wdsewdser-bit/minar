@@ -1,8 +1,8 @@
 //! 四档抽象模型池与思考强度选择类型（SPEC 3.1）。
 //! Four-tier abstract model pool and thinking-level selector types (SPEC 3.1).
 
-use serde::{Deserialize, Serialize};
 use crate::ids::ProviderId;
+use serde::{Deserialize, Serialize};
 
 /// 四档抽象能力模型池 / Four abstract model capability tiers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -31,13 +31,7 @@ pub struct UltraDefaultTiers {
 
 impl Default for UltraDefaultTiers {
     fn default() -> Self {
-        Self {
-            main: Tier::High,
-            lead: Tier::Med,
-            one_shot: Tier::Low,
-            resident: Tier::Med,
-            review: Tier::High,
-        }
+        Self { main: Tier::High, lead: Tier::Med, one_shot: Tier::Low, resident: Tier::Med, review: Tier::High }
     }
 }
 

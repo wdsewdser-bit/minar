@@ -8,23 +8,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures_core::Stream;
-use harness_providers::anthropic::{
-    count_cache_breakpoints, ANTHROPIC_CONTEXT_MANAGEMENT_BETA,
-};
+use harness_providers::anthropic::{count_cache_breakpoints, ANTHROPIC_CONTEXT_MANAGEMENT_BETA};
 use harness_providers::{
     parse_retry_after_ms, resolve_quota_bucket, resolve_v1_endpoint, sse_bytes_to_model_stream,
-    sse_bytes_to_model_stream_with_idle_timeout, validate_anthropic_effort, AnthropicConfig,
-    AnthropicMaxEffort, AnthropicProvider, AnthropicStreamDecoder, BoxFuture, CapabilityTable,
-    ChannelTtlConfig, ChatCompletionsConfig, ChatCompletionsProvider, HttpRequestSpec,
-    HttpSseResponse, HttpStatusFailure, HttpTimeoutConfig, HttpTransport, HttpTransportError,
-    ImageResolver, ModelStream, NormalizedUsage, RequestProvider, ResponsesConfig,
-    ReqwestTransport, ResponsesProvider, RetryPolicy, SseEventDecoder, SseParser,
+    sse_bytes_to_model_stream_with_idle_timeout, validate_anthropic_effort, AnthropicConfig, AnthropicMaxEffort,
+    AnthropicProvider, AnthropicStreamDecoder, BoxFuture, CapabilityTable, ChannelTtlConfig, ChatCompletionsConfig,
+    ChatCompletionsProvider, HttpRequestSpec, HttpSseResponse, HttpStatusFailure, HttpTimeoutConfig, HttpTransport,
+    HttpTransportError, ImageResolver, ModelStream, NormalizedUsage, RequestProvider, ReqwestTransport,
+    ResponsesConfig, ResponsesProvider, RetryPolicy, SseEventDecoder, SseParser,
 };
 use harness_types::features::tool_surface;
 use harness_types::{
-    BlobRef, Block, CallId, DeviceId, Message, MessageId, ModelEvent, NativeItem, PreparedRequest,
-    Provenance, ProviderError, ProviderId, QuotaBucketId, Role, RunId, SessionId, StepId,
-    ThinkingLevel, Tier, ToolSurfaceMode,
+    BlobRef, Block, CallId, DeviceId, Message, MessageId, ModelEvent, NativeItem, PreparedRequest, Provenance,
+    ProviderError, ProviderId, QuotaBucketId, Role, RunId, SessionId, StepId, ThinkingLevel, Tier, ToolSurfaceMode,
 };
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
@@ -32,22 +28,13 @@ use tokio_util::sync::CancellationToken;
 const DUMMY_TEST_KEY: &str = "sk-test-dummy-000000";
 
 fn fixture_bytes(name: &str) -> Vec<u8> {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join(name);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join(name);
     std::fs::read(&path).expect("fixture file should exist")
 }
 
-fn chunked_byte_stream(
-    bytes: Vec<u8>,
-    chunk_size: usize,
-) -> harness_providers::ByteChunkStream {
+fn chunked_byte_stream(bytes: Vec<u8>, chunk_size: usize) -> harness_providers::ByteChunkStream {
     let size = chunk_size.max(1);
-    let chunks: Vec<Result<Bytes, ProviderError>> = bytes
-        .chunks(size)
-        .map(|c| Ok(Bytes::copy_from_slice(c)))
-        .collect();
+    let chunks: Vec<Result<Bytes, ProviderError>> = bytes.chunks(size).map(|c| Ok(Bytes::copy_from_slice(c))).collect();
     Box::pin(VecStream { items: chunks.into() })
 }
 
@@ -58,10 +45,7 @@ struct VecStream {
 impl Stream for VecStream {
     type Item = Result<Bytes, ProviderError>;
 
-    fn poll_next(
-        mut self: std::pin::Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-    ) -> Poll<Option<Self::Item>> {
+    fn poll_next(mut self: std::pin::Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         Poll::Ready(self.items.pop_front())
     }
 }
@@ -71,17 +55,12 @@ struct NeverReadyStream;
 impl Stream for NeverReadyStream {
     type Item = Result<Bytes, ProviderError>;
 
-    fn poll_next(
-        self: std::pin::Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-    ) -> Poll<Option<Self::Item>> {
+    fn poll_next(self: std::pin::Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         Poll::Pending
     }
 }
 
-async fn collect_model_events(
-    mut stream: ModelStream,
-) -> Vec<Result<ModelEvent, ProviderError>> {
+async fn collect_model_events(mut stream: ModelStream) -> Vec<Result<ModelEvent, ProviderError>> {
     let mut out = Vec::new();
     while let Some(item) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
         out.push(item);
@@ -102,10 +81,7 @@ struct MockTransport {
 
 impl MockTransport {
     fn with_outcomes(outcomes: Vec<MockOutcome>) -> Arc<Self> {
-        Arc::new(Self {
-            outcomes: Mutex::new(outcomes.into()),
-            seen_requests: Mutex::new(Vec::new()),
-        })
+        Arc::new(Self { outcomes: Mutex::new(outcomes.into()), seen_requests: Mutex::new(Vec::new()) })
     }
 
     fn single_stream(bytes: Vec<u8>, chunk_size: usize) -> Arc<Self> {
@@ -130,19 +106,14 @@ impl HttpTransport for MockTransport {
                 return Err(HttpTransportError::Cancelled);
             }
             match next {
-                Some(MockOutcome::StreamChunks { bytes, chunk_size }) => Ok(HttpSseResponse {
-                    status: 200,
-                    stream: chunked_byte_stream(bytes, chunk_size),
-                }),
-                Some(MockOutcome::PendingForever) => Ok(HttpSseResponse {
-                    status: 200,
-                    stream: Box::pin(NeverReadyStream),
-                }),
+                Some(MockOutcome::StreamChunks { bytes, chunk_size }) => {
+                    Ok(HttpSseResponse { status: 200, stream: chunked_byte_stream(bytes, chunk_size) })
+                }
+                Some(MockOutcome::PendingForever) => {
+                    Ok(HttpSseResponse { status: 200, stream: Box::pin(NeverReadyStream) })
+                }
                 Some(MockOutcome::Error(err)) => Err(err),
-                None => Err(HttpTransportError::Transport {
-                    message: "mock exhausted".to_owned(),
-                    retryable: false,
-                }),
+                None => Err(HttpTransportError::Transport { message: "mock exhausted".to_owned(), retryable: false }),
             }
         })
     }
@@ -162,12 +133,9 @@ impl MapImageResolver {
 
 impl ImageResolver for MapImageResolver {
     fn resolve(&self, blob: &BlobRef) -> Result<Vec<u8>, ProviderError> {
-        self.blobs
-            .get(&blob.blake3)
-            .cloned()
-            .ok_or_else(|| ProviderError::CapabilityUnsupported {
-                capability: format!("image blob {} missing", blob.rev_short),
-            })
+        self.blobs.get(&blob.blake3).cloned().ok_or_else(|| ProviderError::CapabilityUnsupported {
+            capability: format!("image blob {} missing", blob.rev_short),
+        })
     }
 }
 
@@ -195,14 +163,7 @@ fn deepseek_chat_test_config() -> ChatCompletionsConfig {
     cfg
 }
 
-fn sample_message(
-    id: &str,
-    seq: u64,
-    role: Role,
-    blocks: Vec<Block>,
-    complete: bool,
-    is_pinned: bool,
-) -> Message {
+fn sample_message(id: &str, seq: u64, role: Role, blocks: Vec<Block>, complete: bool, is_pinned: bool) -> Message {
     Message {
         id: MessageId::new(id),
         seq,
@@ -212,9 +173,7 @@ fn sample_message(
         skeletal_summary: String::new(),
         canonical_bytes_ref: None,
         source: match role {
-            Role::User | Role::Tool => Provenance::User {
-                device_id: DeviceId::new("dev_local"),
-            },
+            Role::User | Role::Tool => Provenance::User { device_id: DeviceId::new("dev_local") },
             Role::Assistant => Provenance::Model {
                 provider_id: ProviderId::new("anthropic"),
                 model_id: "claude-opus-5-5".to_owned(),
@@ -231,20 +190,29 @@ fn sample_message(
 // 所有原生 API 都须保留系统折叠前缀 / Every native API must retain system squash prefixes.
 #[test]
 fn w17_system_squash_is_present_in_all_native_wire_prefixes() {
-    let marker="W17_NATIVE_SNAPSHOT_DIFF";
-    let mut request=base_prepared_request("openai","gpt-4o");
-    request.thinking=ThinkingLevel::Off;
-    let mut squash=request.messages[0].clone();
-    squash.role=Role::System;
-    squash.blocks=vec![Block::SystemSquash{summary:marker.into(),squashed_through_seq:42}];
-    request.messages.insert(0,squash);
-    let responses=ResponsesProvider::new(ResponsesConfig::default()).build_payload(&request).unwrap();
+    let marker = "W17_NATIVE_SNAPSHOT_DIFF";
+    let mut request = base_prepared_request("openai", "gpt-4o");
+    request.thinking = ThinkingLevel::Off;
+    let mut squash = request.messages[0].clone();
+    squash.role = Role::System;
+    squash.blocks = vec![Block::SystemSquash { summary: marker.into(), squashed_through_seq: 42 }];
+    request.messages.insert(0, squash);
+    let responses = ResponsesProvider::new(ResponsesConfig::default()).build_payload(&request).unwrap();
     assert!(responses["instructions"].as_str().unwrap().contains(marker));
-    let chat=ChatCompletionsProvider::new(ChatCompletionsConfig::default()).build_payload(&request).unwrap();
-    assert!(chat["messages"].as_array().unwrap().iter().any(|m|m["role"]=="system" && m["content"].as_str().is_some_and(|t|t.contains(marker))));
-    request.provider_id=ProviderId::new("anthropic");request.model_id="claude-haiku-4-5".into();
-    let anthropic=AnthropicProvider::new(anthropic_test_config()).build_payload(&request).unwrap();
-    assert!(anthropic["system"].as_array().unwrap().iter().any(|b|b["text"].as_str().is_some_and(|t|t.contains(marker))));
+    let chat = ChatCompletionsProvider::new(ChatCompletionsConfig::default()).build_payload(&request).unwrap();
+    assert!(chat["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["role"] == "system" && m["content"].as_str().is_some_and(|t| t.contains(marker))));
+    request.provider_id = ProviderId::new("anthropic");
+    request.model_id = "claude-haiku-4-5".into();
+    let anthropic = AnthropicProvider::new(anthropic_test_config()).build_payload(&request).unwrap();
+    assert!(anthropic["system"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|b| b["text"].as_str().is_some_and(|t| t.contains(marker))));
 }
 
 #[test]
@@ -287,9 +255,7 @@ fn base_prepared_request(provider: &str, model: &str) -> PreparedRequest {
                 "m1",
                 1,
                 Role::User,
-                vec![Block::Text {
-                    text: "Inspect Cargo.toml".to_owned(),
-                }],
+                vec![Block::Text { text: "Inspect Cargo.toml".to_owned() }],
                 true,
                 false,
             ),
@@ -298,27 +264,13 @@ fn base_prepared_request(provider: &str, model: &str) -> PreparedRequest {
                 2,
                 Role::Assistant,
                 vec![
-                    Block::Reasoning {
-                        text: "historical thought".to_owned(),
-                        signature: Some("sig_hist".to_owned()),
-                    },
-                    Block::Text {
-                        text: "Reading Cargo.toml".to_owned(),
-                    },
+                    Block::Reasoning { text: "historical thought".to_owned(), signature: Some("sig_hist".to_owned()) },
+                    Block::Text { text: "Reading Cargo.toml".to_owned() },
                 ],
                 true,
                 false,
             ),
-            sample_message(
-                "m3",
-                3,
-                Role::User,
-                vec![Block::Text {
-                    text: "Continue".to_owned(),
-                }],
-                false,
-                false,
-            ),
+            sample_message("m3", 3, Role::User, vec![Block::Text { text: "Continue".to_owned() }], false, false),
         ],
         tools_schema: tool_surface(ToolSurfaceMode::Compact2),
         max_output_tokens: 32_000,
@@ -372,16 +324,11 @@ async fn offline_verification_wire_preserves_verdicts_and_call_ids() {
             }),
         );
         frame(&mut sse, "message_stop", json!({}));
-        MockOutcome::StreamChunks {
-            bytes: sse.into_bytes(),
-            chunk_size: 17,
-        }
+        MockOutcome::StreamChunks { bytes: sse.into_bytes(), chunk_size: 17 }
     }
 
-    let cases: Vec<Value> = serde_json::from_str(include_str!(
-        "../../../bridge/mcp/fixtures/verification-wire.json"
-    ))
-    .unwrap();
+    let cases: Vec<Value> =
+        serde_json::from_str(include_str!("../../../bridge/mcp/fixtures/verification-wire.json")).unwrap();
     let transport = MockTransport::with_outcomes(vec![
         reply("msg_offline_actions", &cases, "tool_use"),
         reply("msg_offline_done", &[], "end_turn"),
@@ -393,49 +340,24 @@ async fn offline_verification_wire_preserves_verdicts_and_call_ids() {
     features.proof_carrying_patch = true;
     request.tools_schema = tool_surface_for_features(&features);
     request.messages.truncate(1);
-    let stream = provider
-        .start(
-            provider.prepare(request.clone()).unwrap(),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-    let events = collect_model_events(stream)
-        .await
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+    let stream = provider.start(provider.prepare(request.clone()).unwrap(), CancellationToken::new()).await.unwrap();
+    let events = collect_model_events(stream).await.into_iter().collect::<Result<Vec<_>, _>>().unwrap();
     assert!(matches!(
         events.last(), Some(ModelEvent::Finished { finish_reason, .. }) if finish_reason == "tool_calls"
     ));
     let calls: Vec<_> = events
         .into_iter()
         .filter_map(|event| match event {
-            ModelEvent::ToolCall {
-                call_id,
-                name,
-                input,
-            } => Some(Block::ToolUse {
-                call_id,
-                name,
-                input,
-                rationale: None,
-            }),
+            ModelEvent::ToolCall { call_id, name, input } => {
+                Some(Block::ToolUse { call_id, name, input, rationale: None })
+            }
             _ => None,
         })
         .collect();
     assert_eq!(calls.len(), cases.len());
     let mut results = Vec::new();
     for (call, case) in calls.iter().zip(&cases) {
-        let Block::ToolUse {
-            call_id,
-            name,
-            input,
-            ..
-        } = call
-        else {
-            unreachable!()
-        };
+        let Block::ToolUse { call_id, name, input, .. } = call else { unreachable!() };
         assert_eq!(call_id.as_str(), case["id"].as_str().unwrap());
         assert_eq!(name, "run_code");
         assert_eq!(input, &case["input"]);
@@ -453,15 +375,8 @@ async fn offline_verification_wire_preserves_verdicts_and_call_ids() {
         sample_message("offline_results", 3, Role::Tool, results, true, false),
     ]);
     request.step_id = StepId::new("step_02");
-    let stream = provider
-        .start(provider.prepare(request).unwrap(), CancellationToken::new())
-        .await
-        .unwrap();
-    let events = collect_model_events(stream)
-        .await
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+    let stream = provider.start(provider.prepare(request).unwrap(), CancellationToken::new()).await.unwrap();
+    let events = collect_model_events(stream).await.into_iter().collect::<Result<Vec<_>, _>>().unwrap();
     assert!(matches!(
         events.last(), Some(ModelEvent::Finished { native_finish_reason: Some(reason), .. }) if reason == "end_turn"
     ));
@@ -472,12 +387,8 @@ async fn offline_verification_wire_preserves_verdicts_and_call_ids() {
     let after = &seen[1].body;
     assert_eq!(before["system"], after["system"]);
     assert_eq!(before["tools"], after["tools"]);
-    let description = before["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|tool| tool["name"] == "run_code")
-        .unwrap()["description"]
+    let description = before["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == "run_code").unwrap()
+        ["description"]
         .as_str()
         .unwrap();
     assert!(description.contains("require_exact") && description.contains("proof_paths"));
@@ -487,19 +398,14 @@ async fn offline_verification_wire_preserves_verdicts_and_call_ids() {
             .unwrap()
             .iter()
             .flat_map(|msg| {
-                msg["content"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter(|block| block["type"] == "tool_result")
-                    .map(|block| {
-                        (
-                            msg["role"].clone(),
-                            block["tool_use_id"].clone(),
-                            block["is_error"].clone(),
-                            block["content"].clone(),
-                        )
-                    })
+                msg["content"].as_array().unwrap().iter().filter(|block| block["type"] == "tool_result").map(|block| {
+                    (
+                        msg["role"].clone(),
+                        block["tool_use_id"].clone(),
+                        block["is_error"].clone(),
+                        block["content"].clone(),
+                    )
+                })
             })
             .collect()
     };
@@ -527,7 +433,8 @@ async fn transient_stream_rejections_retry_only_before_content() {
             data.push_str("data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"first\"}}\n\n");
         }
         data.push_str("data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n");
-        let transport = MockTransport::with_outcomes(vec![chunk(data.into_bytes()), chunk(fixture_bytes("anthropic_stream.sse"))]);
+        let transport =
+            MockTransport::with_outcomes(vec![chunk(data.into_bytes()), chunk(fixture_bytes("anthropic_stream.sse"))]);
         let mut config = anthropic_test_config();
         config.retry_policy.initial_backoff_ms = 0;
         config.retry_policy.max_retries = 1;
@@ -538,25 +445,16 @@ async fn transient_stream_rejections_retry_only_before_content() {
         assert_eq!(transport.request_count(), if partial { 1 } else { 2 });
     }
     for code in ["server_error", "server_is_overloaded", "slow_down"] {
-        let error = format!("data: {{\"type\":\"response.failed\",\"response\":{{\"error\":{{\"code\":\"{code}\"}}}}}}\n\n");
-        let transport = MockTransport::with_outcomes(vec![
-            chunk(error.into_bytes()),
-            chunk(fixture_bytes("responses_stream.sse")),
-        ]);
+        let error =
+            format!("data: {{\"type\":\"response.failed\",\"response\":{{\"error\":{{\"code\":\"{code}\"}}}}}}\n\n");
+        let transport =
+            MockTransport::with_outcomes(vec![chunk(error.into_bytes()), chunk(fixture_bytes("responses_stream.sse"))]);
         let mut config = responses_test_config();
         config.retry_policy.initial_backoff_ms = 0;
         config.retry_policy.max_retries = 1;
         let provider = ResponsesProvider::with_transport(config, transport.clone());
-        let wire = provider
-            .prepare(base_prepared_request("openai", "gpt-6-sol"))
-            .unwrap();
-        let events = collect_model_events(
-            provider
-                .start(wire, CancellationToken::new())
-                .await
-                .unwrap(),
-        )
-        .await;
+        let wire = provider.prepare(base_prepared_request("openai", "gpt-6-sol")).unwrap();
+        let events = collect_model_events(provider.start(wire, CancellationToken::new()).await.unwrap()).await;
         assert!(events.iter().all(Result::is_ok), "{code}");
         assert_eq!(transport.request_count(), 2);
     }
@@ -570,20 +468,12 @@ async fn anthropic_recorded_stream_parses_thinking_native_item_tool_and_usage() 
 
     let req = base_prepared_request("anthropic", "claude-opus-5-5");
     let wire = provider.prepare(req).expect("prepare succeeds");
-    let stream = provider
-        .start(wire, CancellationToken::new())
-        .await
-        .expect("stream starts");
-    let events: Vec<ModelEvent> = collect_model_events(stream)
-        .await
-        .into_iter()
-        .map(|r| r.expect("no stream error"))
-        .collect();
+    let stream = provider.start(wire, CancellationToken::new()).await.expect("stream starts");
+    let events: Vec<ModelEvent> =
+        collect_model_events(stream).await.into_iter().map(|r| r.expect("no stream error")).collect();
 
     assert_eq!(events.first(), Some(&ModelEvent::ContextSnapshot { input_tokens: 2260 }));
-    assert!(events.contains(&ModelEvent::ReasoningDelta {
-        text: "先检查边界条件，再调用工具。".to_owned()
-    }));
+    assert!(events.contains(&ModelEvent::ReasoningDelta { text: "先检查边界条件，再调用工具。".to_owned() }));
     assert!(events.contains(&ModelEvent::NativeItemCaptured {
         item: NativeItem {
             backend: "anthropic".to_owned(),
@@ -595,9 +485,7 @@ async fn anthropic_recorded_stream_parses_thinking_native_item_tool_and_usage() 
             }),
         }
     }));
-    assert!(events.contains(&ModelEvent::TextDelta {
-        text: "中文测试 🚀 café".to_owned()
-    }));
+    assert!(events.contains(&ModelEvent::TextDelta { text: "中文测试 🚀 café".to_owned() }));
     assert!(events.contains(&ModelEvent::ToolCall {
         call_id: CallId::new("toolu_01"),
         name: "run_code".to_owned(),
@@ -699,10 +587,7 @@ fn anthropic_a2_turn_and_tool_loop_thinking_retention_and_clear_thinking() {
         4,
         Role::Assistant,
         vec![
-            Block::Reasoning {
-                text: "active tool loop thought".to_owned(),
-                signature: Some("sig_active".to_owned()),
-            },
+            Block::Reasoning { text: "active tool loop thought".to_owned(), signature: Some("sig_active".to_owned()) },
             Block::ToolUse {
                 call_id: CallId::new("c1"),
                 name: "read".to_owned(),
@@ -732,7 +617,10 @@ fn anthropic_a2_turn_and_tool_loop_thinking_retention_and_clear_thinking() {
     let provider = AnthropicProvider::new(anthropic_test_config());
     let p_default = provider.build_payload(&req).unwrap();
     assert!(p_default.get("context_management").is_none());
-    assert!(p_default["messages"][1]["content"].as_array().unwrap().iter()
+    assert!(p_default["messages"][1]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
         .any(|b| b["type"] == "thinking" && b["signature"] == "sig_hist"));
     assert!(!provider.capabilities().can_strip_thinking_in_window);
 
@@ -741,10 +629,7 @@ fn anthropic_a2_turn_and_tool_loop_thinking_retention_and_clear_thinking() {
     cfg_server.strip_historical_thinking = true;
     cfg_server.emit_clear_thinking_edit = true;
     let p_server = AnthropicProvider::new(cfg_server).build_payload(&req).unwrap();
-    assert_eq!(
-        p_server["context_management"]["edits"][0]["type"],
-        "clear_thinking_20251015"
-    );
+    assert_eq!(p_server["context_management"]["edits"][0]["type"], "clear_thinking_20251015");
     let m2_blocks = p_server["messages"][1]["content"].as_array().unwrap();
     assert!(m2_blocks.iter().any(|b| b["type"] == "thinking" && b["signature"] == "sig_hist"));
     let m4_blocks = p_server["messages"][3]["content"].as_array().unwrap();
@@ -814,10 +699,7 @@ fn anthropic_a3_redacted_thinking_replay_and_no_unsigned_forgery() {
         3,
         Role::Assistant,
         vec![
-            Block::Reasoning {
-                text: "unsigned thought must not be forged".to_owned(),
-                signature: None,
-            },
+            Block::Reasoning { text: "unsigned thought must not be forged".to_owned(), signature: None },
             Block::Text { text: "plain text".to_owned() },
         ],
         true,
@@ -875,33 +757,16 @@ fn anthropic_a5_cache_breakpoints_never_placed_on_thinking_blocks() {
     let provider = AnthropicProvider::new(cfg);
     let mut req = base_prepared_request("anthropic", "claude-opus-5-5");
     req.messages = vec![
-        sample_message(
-            "u1",
-            1,
-            Role::User,
-            vec![Block::Text { text: "first user".into() }],
-            true,
-            false,
-        ),
+        sample_message("u1", 1, Role::User, vec![Block::Text { text: "first user".into() }], true, false),
         sample_message(
             "a1",
             2,
             Role::Assistant,
-            vec![Block::Reasoning {
-                text: "thought only".into(),
-                signature: Some("sig_only".into()),
-            }],
+            vec![Block::Reasoning { text: "thought only".into(), signature: Some("sig_only".into()) }],
             true,
             false,
         ),
-        sample_message(
-            "u2",
-            3,
-            Role::User,
-            vec![Block::Text { text: "second user".into() }],
-            false,
-            false,
-        ),
+        sample_message("u2", 3, Role::User, vec![Block::Text { text: "second user".into() }], false, false),
     ];
     let payload = provider.build_payload(&req).unwrap();
     assert!(count_cache_breakpoints(&payload) <= 4);
@@ -972,10 +837,14 @@ fn anthropic_a6_tail_breakpoint_lets_each_step_read_the_previous_one() {
     let without_markers = |payload: &Value| {
         let mut payload = payload.clone();
         for key in ["tools", "system"] {
-            for block in payload[key].as_array_mut().unwrap() { block.as_object_mut().unwrap().remove("cache_control"); }
+            for block in payload[key].as_array_mut().unwrap() {
+                block.as_object_mut().unwrap().remove("cache_control");
+            }
         }
         for message in payload["messages"].as_array_mut().unwrap() {
-            for block in message["content"].as_array_mut().unwrap() { block.as_object_mut().unwrap().remove("cache_control"); }
+            for block in message["content"].as_array_mut().unwrap() {
+                block.as_object_mut().unwrap().remove("cache_control");
+            }
         }
         payload
     };
@@ -985,8 +854,22 @@ fn anthropic_a6_tail_breakpoint_lets_each_step_read_the_previous_one() {
 
     // 再追加新用户消息 U3 后，最后一个断点仍跟随尾部
     let mut r3 = r1;
-    r3.messages.push(sample_message("a2", 4, Role::Assistant, vec![Block::Text { text: "reply2".into() }], true, false));
-    r3.messages.push(sample_message("u3", 5, Role::User, vec![Block::Text { text: "turn3 user".into() }], false, false));
+    r3.messages.push(sample_message(
+        "a2",
+        4,
+        Role::Assistant,
+        vec![Block::Text { text: "reply2".into() }],
+        true,
+        false,
+    ));
+    r3.messages.push(sample_message(
+        "u3",
+        5,
+        Role::User,
+        vec![Block::Text { text: "turn3 user".into() }],
+        false,
+        false,
+    ));
     let p3 = provider.build_payload(&r3).unwrap();
     assert!(count_cache_breakpoints(&p3) <= 4);
     assert!(p3["messages"][2]["content"][0].get("cache_control").is_none());
@@ -997,8 +880,11 @@ fn anthropic_a6_tail_breakpoint_lets_each_step_read_the_previous_one() {
 fn folded_variant_wire_payload_uses_only_the_advertised_model_id() {
     let mut table = CapabilityTable::default();
     table.register_or_fold_provider_models(
-        "fixture", "responses", &["example-low".into(), "example-high".into()],
-        &Default::default(), None,
+        "fixture",
+        "responses",
+        &["example-low".into(), "example-high".into()],
+        &Default::default(),
+        None,
     );
     let wire_model = table.expand_model("fixture", "responses", "example", ThinkingLevel::High);
     let mut req = base_prepared_request("fixture", &wire_model);
@@ -1023,16 +909,23 @@ fn folded_variant_wire_payload_uses_only_the_advertised_model_id() {
 #[test]
 fn responses_strips_native_reasoning_from_every_tool_step_by_default() {
     let mut req = base_prepared_request("openai", "gpt-6-sol");
-    let user = |seq| sample_message("user", seq, Role::User,
-        vec![Block::Text { text: format!("turn {seq}") }], true, false);
+    let user =
+        |seq| sample_message("user", seq, Role::User, vec![Block::Text { text: format!("turn {seq}") }], true, false);
     let assistant = |seq| {
         let rationale = format!("tool rationale {seq}");
-        let mut msg = sample_message("assistant", seq, Role::Assistant, vec![Block::ToolUse {
-            call_id: CallId::new(format!("call-{seq}")),
-            name: "run_code".into(),
-            input: json!({"rationale": rationale}),
-            rationale: Some(rationale),
-        }], true, false);
+        let mut msg = sample_message(
+            "assistant",
+            seq,
+            Role::Assistant,
+            vec![Block::ToolUse {
+                call_id: CallId::new(format!("call-{seq}")),
+                name: "run_code".into(),
+                input: json!({"rationale": rationale}),
+                rationale: Some(rationale),
+            }],
+            true,
+            false,
+        );
         msg.native_items.push(NativeItem {
             backend: "responses".into(),
             kind: "reasoning".into(),
@@ -1040,27 +933,50 @@ fn responses_strips_native_reasoning_from_every_tool_step_by_default() {
         });
         msg
     };
-    let result = |seq, role| sample_message("result", seq, role, vec![Block::ToolResult {
-        call_id: CallId::new(format!("call-{}", seq - 1)),
-        content: "ok".into(),
-        is_error: false,
-        images: Vec::new(),
-        artifact_ref: None,
-    }], true, false);
+    let result = |seq, role| {
+        sample_message(
+            "result",
+            seq,
+            role,
+            vec![Block::ToolResult {
+                call_id: CallId::new(format!("call-{}", seq - 1)),
+                content: "ok".into(),
+                is_error: false,
+                images: Vec::new(),
+                artifact_ref: None,
+            }],
+            true,
+            false,
+        )
+    };
     // Sandwich/actor may append a synthetic User message during a tool loop.
     let mut synthetic = user(9);
     synthetic.source = Provenance::CoreSynthetic;
-    req.messages = vec![user(1), assistant(2), result(3, Role::Tool), user(4),
-        assistant(5), result(6, Role::User), assistant(7), result(8, Role::User), synthetic];
+    req.messages = vec![
+        user(1),
+        assistant(2),
+        result(3, Role::Tool),
+        user(4),
+        assistant(5),
+        result(6, Role::User),
+        assistant(7),
+        result(8, Role::User),
+        synthetic,
+    ];
     let provider = ResponsesProvider::new(responses_test_config());
     assert!(provider.capabilities().can_strip_thinking_mid_tool_loop);
     let payload = provider.build_payload(&req).unwrap();
     let items = payload["input"].as_array().unwrap();
     assert!(items.iter().all(|item| item["type"] != "reasoning"));
-    let results: Vec<_> = items.iter().filter(|item| item["type"] == "function_call_output")
-        .map(|item| item["call_id"].as_str().unwrap()).collect();
+    let results: Vec<_> = items
+        .iter()
+        .filter(|item| item["type"] == "function_call_output")
+        .map(|item| item["call_id"].as_str().unwrap())
+        .collect();
     assert_eq!(results, ["call-2", "call-5", "call-7"]);
-    let rationales: Vec<_> = items.iter().filter(|item| item["type"] == "function_call")
+    let rationales: Vec<_> = items
+        .iter()
+        .filter(|item| item["type"] == "function_call")
         .map(|item| serde_json::from_str::<Value>(item["arguments"].as_str().unwrap()).unwrap()["rationale"].clone())
         .collect();
     assert_eq!(rationales, ["tool rationale 2", "tool rationale 5", "tool rationale 7"]);
@@ -1099,11 +1015,23 @@ async fn responses_reasoning_summary_parts_are_separated() {
     let provider = ResponsesProvider::with_transport(responses_test_config(), transport);
     let wire = provider.prepare(base_prepared_request("openai", "gpt-6-sol")).expect("prepare");
     let events: Vec<ModelEvent> = collect_model_events(provider.start(wire, CancellationToken::new()).await.unwrap())
-        .await.into_iter().map(Result::unwrap).collect();
-    let text: String = events.iter().filter_map(|e| match e { ModelEvent::ReasoningDelta { text } => Some(text.as_str()), _ => None }).collect();
-    assert_eq!(text, "**A**
+        .await
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    let text: String = events
+        .iter()
+        .filter_map(|e| match e {
+            ModelEvent::ReasoningDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        text,
+        "**A**
 
-**B**");
+**B**"
+    );
 }
 
 #[tokio::test]
@@ -1128,13 +1056,11 @@ async fn responses_b2_b3_u1_u3_stream_capture_replay_and_validation() {
     assert_eq!(wire.payload["reasoning"]["summary"], "auto");
     assert_eq!(wire.payload["include"], json!(["reasoning.encrypted_content"]));
 
-    let events: Vec<ModelEvent> = collect_model_events(
-        provider.start(wire, CancellationToken::new()).await.unwrap(),
-    )
-    .await
-    .into_iter()
-    .map(Result::unwrap)
-    .collect();
+    let events: Vec<ModelEvent> = collect_model_events(provider.start(wire, CancellationToken::new()).await.unwrap())
+        .await
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
 
     let captured = events
         .iter()
@@ -1164,14 +1090,8 @@ async fn responses_b2_b3_u1_u3_stream_capture_replay_and_validation() {
 
     // 显式关闭摘除才重放 native_items；仅含 Block::Reasoning 绝不伪造 reasoning item。
     let mut replay_req = req.clone();
-    let mut asst_with_native = sample_message(
-        "a_nat",
-        2,
-        Role::Assistant,
-        vec![Block::Text { text: "after".into() }],
-        false,
-        false,
-    );
+    let mut asst_with_native =
+        sample_message("a_nat", 2, Role::Assistant, vec![Block::Text { text: "after".into() }], false, false);
     asst_with_native.native_items.push(captured);
     let asst_summary_only = sample_message(
         "a_sum",
@@ -1195,10 +1115,8 @@ async fn responses_b2_b3_u1_u3_stream_capture_replay_and_validation() {
     assert!(!preserve.capabilities().can_strip_thinking_mid_tool_loop);
     let replay_payload = preserve.build_payload(&replay_req).unwrap();
     let input_items = replay_payload["input"].as_array().unwrap();
-    let reasoning_items: Vec<&Value> = input_items
-        .iter()
-        .filter(|it| it.get("type").and_then(Value::as_str) == Some("reasoning"))
-        .collect();
+    let reasoning_items: Vec<&Value> =
+        input_items.iter().filter(|it| it.get("type").and_then(Value::as_str) == Some("reasoning")).collect();
     assert_eq!(reasoning_items.len(), 1, "only captured native reasoning item may be replayed");
     assert_eq!(reasoning_items[0]["encrypted_content"], "enc_blob_123");
 
@@ -1211,10 +1129,7 @@ async fn responses_b2_b3_u1_u3_stream_capture_replay_and_validation() {
 
     let mut o3_off = base_prepared_request("openai", "o3");
     o3_off.thinking = ThinkingLevel::Off;
-    assert!(matches!(
-        provider.build_payload(&o3_off),
-        Err(ProviderError::CapabilityUnsupported { .. })
-    ));
+    assert!(matches!(provider.build_payload(&o3_off), Err(ProviderError::CapabilityUnsupported { .. })));
 
     for (model, expected) in [("gpt-6-sol", "max"), ("gpt-5", "high"), ("o3", "high"), ("custom-model", "xhigh")] {
         let mut request = base_prepared_request("openai", model);
@@ -1227,21 +1142,32 @@ async fn responses_b2_b3_u1_u3_stream_capture_replay_and_validation() {
 
     let mut gpt5_xhigh = base_prepared_request("openai", "gpt-5");
     gpt5_xhigh.thinking = ThinkingLevel::XHigh;
-    assert!(matches!(
-        provider.build_payload(&gpt5_xhigh),
-        Err(ProviderError::CapabilityUnsupported { .. })
-    ));
+    assert!(matches!(provider.build_payload(&gpt5_xhigh), Err(ProviderError::CapabilityUnsupported { .. })));
 }
 
 #[test]
 fn refusal_streams_emit_each_part_once_and_keep_final_only_refusals() {
-    use harness_providers::{chat_completions::ChatCompletionsStreamDecoder, responses::ResponsesStreamDecoder, stream::{SseEvent, SseEventDecoder}};
+    use harness_providers::{
+        chat_completions::ChatCompletionsStreamDecoder,
+        responses::ResponsesStreamDecoder,
+        stream::{SseEvent, SseEventDecoder},
+    };
     fn collect(decoder: &mut impl SseEventDecoder, frames: &[Value]) -> String {
-        frames.iter().flat_map(|v| decoder.on_sse_event(SseEvent { event: None, data: v.to_string(), id: None, retry_ms: None }).unwrap())
-            .filter_map(|e| match e { ModelEvent::TextDelta { text } => Some(text), _ => None }).collect::<Vec<_>>().concat()
+        frames
+            .iter()
+            .flat_map(|v| {
+                decoder.on_sse_event(SseEvent { event: None, data: v.to_string(), id: None, retry_ms: None }).unwrap()
+            })
+            .filter_map(|e| match e {
+                ModelEvent::TextDelta { text } => Some(text),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .concat()
     }
     let bucket = QuotaBucketId::new("fixture");
-    let item = json!({"type":"message","content":[{"type":"refusal","refusal":"not today"},{"type":"refusal","refusal":"!"}]});
+    let item =
+        json!({"type":"message","content":[{"type":"refusal","refusal":"not today"},{"type":"refusal","refusal":"!"}]});
     let response_frames = [
         json!({"type":"response.refusal.delta","output_index":0,"content_index":0,"delta":"not "}),
         json!({"type":"response.refusal.done","output_index":0,"content_index":0,"refusal":"not today"}),
@@ -1277,21 +1203,17 @@ async fn chat_completions_b1_b3_u1_u2_u3_dialect_tool_loop_and_buckets() {
 
     let mut oai_req = base_prepared_request("openai", "gpt-5");
     oai_req.thinking = ThinkingLevel::Off;
-    assert!(matches!(
-        oai.prepare(oai_req.clone()),
-        Err(ProviderError::CapabilityUnsupported { .. })
-    ));
+    assert!(matches!(oai.prepare(oai_req.clone()), Err(ProviderError::CapabilityUnsupported { .. })));
 
     oai_req.thinking = ThinkingLevel::High;
     let oai_high = oai.prepare(oai_req).unwrap();
     assert_eq!(oai_high.payload["reasoning_effort"], "high");
-    let oai_events: Vec<ModelEvent> = collect_model_events(
-        oai.start(oai_high, CancellationToken::new()).await.unwrap(),
-    )
-    .await
-    .into_iter()
-    .map(Result::unwrap)
-    .collect();
+    let oai_events: Vec<ModelEvent> =
+        collect_model_events(oai.start(oai_high, CancellationToken::new()).await.unwrap())
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
     let oai_usage = oai_events
         .iter()
         .find_map(|e| match e {
@@ -1304,20 +1226,30 @@ async fn chat_completions_b1_b3_u1_u2_u3_dialect_tool_loop_and_buckets() {
 
     // 2. DeepSeek 方言：默认通道桶为 deepseek:api，仅白名单模型进 deepseek:free_daily；
     //    deepseek-reasoner 拒绝 Off；默认仅活跃工具循环回传 reasoning_content
+    assert_eq!(ChatCompletionsConfig::deepseek().default_quota_bucket_id, QuotaBucketId::new("deepseek:api"));
     assert_eq!(
-        ChatCompletionsConfig::deepseek().default_quota_bucket_id,
-        QuotaBucketId::new("deepseek:api")
-    );
-    assert_eq!(
-        resolve_quota_bucket(&ProviderId::new("deepseek"), "deepseek-chat", None, Some(&QuotaBucketId::new("deepseek:api"))).as_str(),
+        resolve_quota_bucket(
+            &ProviderId::new("deepseek"),
+            "deepseek-chat",
+            None,
+            Some(&QuotaBucketId::new("deepseek:api"))
+        )
+        .as_str(),
         "deepseek:api"
     );
     assert_eq!(
-        resolve_quota_bucket(&ProviderId::new("deepseek"), "my-free-flash-clone", None, Some(&QuotaBucketId::new("deepseek:api"))).as_str(),
+        resolve_quota_bucket(
+            &ProviderId::new("deepseek"),
+            "my-free-flash-clone",
+            None,
+            Some(&QuotaBucketId::new("deepseek:api"))
+        )
+        .as_str(),
         "deepseek:api"
     );
     assert_eq!(
-        resolve_quota_bucket(&ProviderId::new("deepseek"), "ds4.1f", None, Some(&QuotaBucketId::new("deepseek:api"))).as_str(),
+        resolve_quota_bucket(&ProviderId::new("deepseek"), "ds4.1f", None, Some(&QuotaBucketId::new("deepseek:api")))
+            .as_str(),
         "deepseek:free_daily"
     );
 
@@ -1327,10 +1259,7 @@ async fn chat_completions_b1_b3_u1_u2_u3_dialect_tool_loop_and_buckets() {
     );
     let mut ds_reasoner_off = base_prepared_request("deepseek", "deepseek-reasoner");
     ds_reasoner_off.thinking = ThinkingLevel::Off;
-    assert!(matches!(
-        ds.build_payload(&ds_reasoner_off),
-        Err(ProviderError::CapabilityUnsupported { .. })
-    ));
+    assert!(matches!(ds.build_payload(&ds_reasoner_off), Err(ProviderError::CapabilityUnsupported { .. })));
 
     let mut ds_req = base_prepared_request("deepseek", "ds4.1f");
     ds_req.messages.push(sample_message(
@@ -1348,7 +1277,13 @@ async fn chat_completions_b1_b3_u1_u2_u3_dialect_tool_loop_and_buckets() {
         "m5_ds",
         5,
         Role::Tool,
-        vec![Block::ToolResult { call_id: CallId::new("ds_c1"), content: "ok".into(), is_error: false, images: Vec::new(), artifact_ref: None }],
+        vec![Block::ToolResult {
+            call_id: CallId::new("ds_c1"),
+            content: "ok".into(),
+            is_error: false,
+            images: Vec::new(),
+            artifact_ref: None,
+        }],
         true,
         false,
     ));
@@ -1366,13 +1301,11 @@ async fn chat_completions_b1_b3_u1_u2_u3_dialect_tool_loop_and_buckets() {
     assert_eq!(ds_msgs[4]["tool_calls"][0]["id"], "ds_c1");
     assert_eq!(ds_msgs[5]["tool_call_id"], "ds_c1");
 
-    let ds_events: Vec<ModelEvent> = collect_model_events(
-        ds.start(ds_wire, CancellationToken::new()).await.unwrap(),
-    )
-    .await
-    .into_iter()
-    .map(Result::unwrap)
-    .collect();
+    let ds_events: Vec<ModelEvent> = collect_model_events(ds.start(ds_wire, CancellationToken::new()).await.unwrap())
+        .await
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
     let ds_usage = ds_events
         .iter()
         .find_map(|e| match e {
@@ -1404,10 +1337,7 @@ async fn u1_and_u3_quota_bucket_roundtrip_and_anthropic_5m_1h_breakdown() {
             _ => None,
         })
         .unwrap();
-    assert_eq!(
-        usage.quota_bucket_id,
-        Some(QuotaBucketId::new("anthropic:enterprise_pool"))
-    );
+    assert_eq!(usage.quota_bucket_id, Some(QuotaBucketId::new("anthropic:enterprise_pool")));
 
     // U3: Anthropic 5m / 1h 分项与 cache_write_known = true
     let mut dec = AnthropicStreamDecoder::new(QuotaBucketId::new("anthropic:api"));
@@ -1455,9 +1385,7 @@ fn sse_split_multibyte_utf8_and_cross_chunk_json_reassembly() {
     for ev in parser.finish().expect("finish") {
         decoded.extend(decoder.on_sse_event(ev).expect("valid"));
     }
-    assert!(decoded.contains(&ModelEvent::TextDelta {
-        text: "中文测试 🚀 café".to_owned()
-    }));
+    assert!(decoded.contains(&ModelEvent::TextDelta { text: "中文测试 🚀 café".to_owned() }));
     assert!(decoded.contains(&ModelEvent::ToolCall {
         call_id: CallId::new("toolu_01"),
         name: "run_code".to_owned(),
@@ -1471,9 +1399,7 @@ async fn s1_cancel_wakes_idle_pending_stream_immediately() {
         anthropic_test_config(),
         MockTransport::with_outcomes(vec![MockOutcome::PendingForever]),
     );
-    let wire = prov
-        .prepare(base_prepared_request("anthropic", "claude-opus-5-5"))
-        .unwrap();
+    let wire = prov.prepare(base_prepared_request("anthropic", "claude-opus-5-5")).unwrap();
     let cancel = CancellationToken::new();
     let stream = prov.start(wire, cancel.clone()).await.unwrap();
 
@@ -1501,15 +1427,26 @@ async fn cut_off_tool_arguments_in_a_finished_stream_become_a_marked_call() {
     );
     let quota = || QuotaBucketId::new("openai:api");
     let events = [
-        collect_model_events(sse_bytes_to_model_stream(chunked_byte_stream(responses.as_bytes().to_vec(), 8),
-            harness_providers::ResponsesStreamDecoder::new(quota()), CancellationToken::new())).await,
-        collect_model_events(sse_bytes_to_model_stream(chunked_byte_stream(chat.as_bytes().to_vec(), 8),
-            harness_providers::ChatCompletionsStreamDecoder::new(quota()), CancellationToken::new())).await,
+        collect_model_events(sse_bytes_to_model_stream(
+            chunked_byte_stream(responses.as_bytes().to_vec(), 8),
+            harness_providers::ResponsesStreamDecoder::new(quota()),
+            CancellationToken::new(),
+        ))
+        .await,
+        collect_model_events(sse_bytes_to_model_stream(
+            chunked_byte_stream(chat.as_bytes().to_vec(), 8),
+            harness_providers::ChatCompletionsStreamDecoder::new(quota()),
+            CancellationToken::new(),
+        ))
+        .await,
     ];
     for events in events {
         assert!(events.iter().all(Result::is_ok), "{events:?}");
-        assert!(events.iter().any(|e| matches!(e, Ok(ModelEvent::ToolCall { input, .. })
-            if harness_types::invalid_tool_arguments(input).is_some())), "{events:?}");
+        assert!(
+            events.iter().any(|e| matches!(e, Ok(ModelEvent::ToolCall { input, .. })
+            if harness_types::invalid_tool_arguments(input).is_some())),
+            "{events:?}"
+        );
     }
 }
 
@@ -1638,10 +1575,7 @@ async fn sec2_configurable_stream_idle_timeout_triggers_retryable_transport_erro
     tokio::time::advance(Duration::from_millis(60)).await;
     let events = handle.await.unwrap();
     assert_eq!(events.len(), 1);
-    assert!(matches!(
-        &events[0],
-        Err(ProviderError::Transport { retryable: true, .. })
-    ));
+    assert!(matches!(&events[0], Err(ProviderError::Transport { retryable: true, .. })));
 }
 
 #[test]
@@ -1702,9 +1636,7 @@ fn o1_image_resolver_native_blocks_and_explicit_errors() {
     req_ds.provider_id = ProviderId::new("deepseek");
     req_ds.model_id = "ds4.1f".to_owned();
     assert!(matches!(
-        ChatCompletionsProvider::new(deepseek_chat_test_config())
-            .with_image_resolver(resolver)
-            .build_payload(&req_ds),
+        ChatCompletionsProvider::new(deepseek_chat_test_config()).with_image_resolver(resolver).build_payload(&req_ds),
         Err(ProviderError::CapabilityUnsupported { .. })
     ));
 }
@@ -1745,28 +1677,17 @@ async fn retry_429_with_and_without_retry_after_and_529_backoff() {
             retry_after_ms: Some(5_000),
             body: "rate limit".to_owned(),
         })),
-        MockOutcome::StreamChunks {
-            bytes: ok_sse.clone(),
-            chunk_size: 64,
-        },
+        MockOutcome::StreamChunks { bytes: ok_sse.clone(), chunk_size: 64 },
     ]);
     let mut retry_cfg = cfg.clone();
-    retry_cfg.retry_policy = RetryPolicy {
-        max_retries: 2,
-        initial_backoff_ms: 500,
-        max_backoff_ms: 30_000,
-        multiplier: 2.0,
-    };
+    retry_cfg.retry_policy =
+        RetryPolicy { max_retries: 2, initial_backoff_ms: 500, max_backoff_ms: 30_000, multiplier: 2.0 };
     let provider_ra = AnthropicProvider::with_transport(retry_cfg.clone(), transport_ra.clone());
-    let wire = provider_ra
-        .prepare(base_prepared_request("anthropic", "claude-opus-5-5"))
-        .unwrap();
+    let wire = provider_ra.prepare(base_prepared_request("anthropic", "claude-opus-5-5")).unwrap();
 
     let t0 = tokio::time::Instant::now();
-    let stream = provider_ra
-        .start(wire.clone(), CancellationToken::new())
-        .await
-        .expect("retry with retry-after succeeds");
+    let stream =
+        provider_ra.start(wire.clone(), CancellationToken::new()).await.expect("retry with retry-after succeeds");
     assert!(t0.elapsed() >= Duration::from_millis(5_000));
     assert_eq!(transport_ra.request_count(), 2);
     assert!(!collect_model_events(stream).await.is_empty());
@@ -1782,10 +1703,7 @@ async fn retry_429_with_and_without_retry_after_and_529_backoff() {
             retry_after_ms: None,
             body: "slow down again".to_owned(),
         })),
-        MockOutcome::StreamChunks {
-            bytes: ok_sse,
-            chunk_size: 64,
-        },
+        MockOutcome::StreamChunks { bytes: ok_sse, chunk_size: 64 },
     ]);
     let provider_no_ra = AnthropicProvider::with_transport(retry_cfg.clone(), transport_no_ra.clone());
     let t1 = tokio::time::Instant::now();
@@ -1822,13 +1740,12 @@ async fn retry_429_with_and_without_retry_after_and_529_backoff() {
     assert_eq!(transport_529.request_count(), 3);
     assert!(matches!(err_529, ProviderError::Transport { retryable: true, .. }));
 
-    let transport_401 = MockTransport::with_outcomes(vec![MockOutcome::Error(
-        HttpTransportError::Status(HttpStatusFailure {
+    let transport_401 =
+        MockTransport::with_outcomes(vec![MockOutcome::Error(HttpTransportError::Status(HttpStatusFailure {
             status: 401,
             retry_after_ms: None,
             body: "invalid key".to_owned(),
-        }),
-    )]);
+        }))]);
     let provider_401 = AnthropicProvider::with_transport(retry_cfg, transport_401.clone());
     let err_401 = match provider_401.start(wire, CancellationToken::new()).await {
         Ok(_) => panic!("expected AuthRequired"),
@@ -1852,12 +1769,7 @@ fn capability_table_models_and_channel_cache_ttl() {
         deepseek_cache_ttl_secs: 600,
     });
 
-    for model_id in [
-        "claude-fable-5-2",
-        "claude-opus-5-6",
-        "claude-sonnet-5-6",
-        "claude-haiku-5-5",
-    ] {
+    for model_id in ["claude-fable-5-2", "claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"] {
         let entry = table.get("anthropic", model_id).unwrap();
         assert_eq!(entry.capabilities.cache_ttl_secs, 300);
         assert!(entry.capabilities.supports_explicit_cache_breakpoints);
@@ -1876,26 +1788,21 @@ fn capability_table_models_and_channel_cache_ttl() {
 
 #[tokio::test]
 async fn cancel_during_retry_backoff_returns_cancelled_immediately() {
-    let transport = MockTransport::with_outcomes(vec![MockOutcome::Error(
-        HttpTransportError::Status(HttpStatusFailure {
+    let transport =
+        MockTransport::with_outcomes(vec![MockOutcome::Error(HttpTransportError::Status(HttpStatusFailure {
             status: 429,
             retry_after_ms: Some(60_000),
             body: "long wait".to_owned(),
-        }),
-    )]);
+        }))]);
     let mut cfg = anthropic_test_config();
     cfg.cache_ttl_secs = 900;
-    cfg.http_timeouts = HttpTimeoutConfig {
-        connect_timeout: Duration::from_secs(5),
-        stream_idle_timeout: Duration::from_secs(15),
-    };
+    cfg.http_timeouts =
+        HttpTimeoutConfig { connect_timeout: Duration::from_secs(5), stream_idle_timeout: Duration::from_secs(15) };
     let provider = AnthropicProvider::with_transport(cfg, transport);
     assert_eq!(provider.capabilities().cache_ttl_secs, 900);
     assert!(!provider.capabilities().lossless_thinking_switch);
 
-    let wire = provider
-        .prepare(base_prepared_request("anthropic", "claude-opus-5-5"))
-        .unwrap();
+    let wire = provider.prepare(base_prepared_request("anthropic", "claude-opus-5-5")).unwrap();
     let cancel = CancellationToken::new();
     let cancel_clone = cancel.clone();
     tokio::spawn(async move {
@@ -1950,14 +1857,8 @@ fn n2_anthropic_cache_control_ttl_1h_vs_default_5m() {
     let req = base_prepared_request("anthropic", "claude-opus-5-5");
     let p_5m = prov_5m.build_payload(&req).unwrap();
     assert_eq!(prov_5m.capabilities().cache_ttl_secs, 300);
-    assert_eq!(
-        p_5m["tools"].as_array().unwrap().last().unwrap()["cache_control"],
-        json!({"type": "ephemeral"})
-    );
-    assert_eq!(
-        p_5m["system"][0]["cache_control"],
-        json!({"type": "ephemeral"})
-    );
+    assert_eq!(p_5m["tools"].as_array().unwrap().last().unwrap()["cache_control"], json!({"type": "ephemeral"}));
+    assert_eq!(p_5m["system"][0]["cache_control"], json!({"type": "ephemeral"}));
 
     // cache_ttl_secs = 3600 (1h): 所有断点均带 "ttl": "1h"
     let mut cfg_1h = anthropic_test_config();
@@ -1966,10 +1867,7 @@ fn n2_anthropic_cache_control_ttl_1h_vs_default_5m() {
     assert_eq!(prov_1h.capabilities().cache_ttl_secs, 3600);
     let p_1h = prov_1h.build_payload(&req).unwrap();
     let expected_1h = json!({"type": "ephemeral", "ttl": "1h"});
-    assert_eq!(
-        p_1h["tools"].as_array().unwrap().last().unwrap()["cache_control"],
-        expected_1h
-    );
+    assert_eq!(p_1h["tools"].as_array().unwrap().last().unwrap()["cache_control"], expected_1h);
     assert_eq!(p_1h["system"][0]["cache_control"], expected_1h);
     let tail = p_1h["messages"].as_array().unwrap().last().unwrap()["content"].as_array().unwrap().last().unwrap();
     assert_eq!(tail["cache_control"], expected_1h);
@@ -1995,16 +1893,8 @@ async fn n3_base_url_endpoint_joining_supports_root_v1_and_full_url() {
     );
 
     for (base_url, expected_chat_url, expected_resp_url) in [
-        (
-            "https://api.openai.com",
-            "https://api.openai.com/v1/chat/completions",
-            "https://api.openai.com/v1/responses",
-        ),
-        (
-            "http://127.0.0.1:8317/v1",
-            "http://127.0.0.1:8317/v1/chat/completions",
-            "http://127.0.0.1:8317/v1/responses",
-        ),
+        ("https://api.openai.com", "https://api.openai.com/v1/chat/completions", "https://api.openai.com/v1/responses"),
+        ("http://127.0.0.1:8317/v1", "http://127.0.0.1:8317/v1/chat/completions", "http://127.0.0.1:8317/v1/responses"),
         (
             "http://127.0.0.1:8317/v1/chat/completions",
             "http://127.0.0.1:8317/v1/chat/completions",
@@ -2017,10 +1907,7 @@ async fn n3_base_url_endpoint_joining_supports_root_v1_and_full_url() {
         let chat = ChatCompletionsProvider::with_transport(chat_cfg, chat_transport.clone());
         let chat_wire = chat.prepare(base_prepared_request("openai", "gpt-5")).unwrap();
         let _ = chat.start(chat_wire, CancellationToken::new()).await.unwrap();
-        assert_eq!(
-            chat_transport.seen_requests.lock().unwrap()[0].url,
-            expected_chat_url
-        );
+        assert_eq!(chat_transport.seen_requests.lock().unwrap()[0].url, expected_chat_url);
 
         let mut resp_cfg = responses_test_config();
         resp_cfg.base_url = if base_url.ends_with("/chat/completions") {
@@ -2032,23 +1919,23 @@ async fn n3_base_url_endpoint_joining_supports_root_v1_and_full_url() {
         let resp = ResponsesProvider::with_transport(resp_cfg, resp_transport.clone());
         let resp_wire = resp.prepare(base_prepared_request("openai", "gpt-6-sol")).unwrap();
         let _ = resp.start(resp_wire, CancellationToken::new()).await.unwrap();
-        assert_eq!(
-            resp_transport.seen_requests.lock().unwrap()[0].url,
-            expected_resp_url
-        );
+        assert_eq!(resp_transport.seen_requests.lock().unwrap()[0].url, expected_resp_url);
     }
 }
 
 #[test]
 fn deepseek_effort_metadata_and_compatible_wire_protocols() {
-    use ThinkingLevel::{Off, Low, Medium, High, Max};
+    use ThinkingLevel::{High, Low, Max, Medium, Off};
     let caps = harness_providers::catalog::extract_api_model_capabilities(&json!([{
         "id":"deepseek-flash", "effort":{"supported_levels":["low","high","max"],"default_level":"high"}
     }]));
     assert_eq!(caps["deepseek-flash"].supported_thinking_levels, Some(vec![Off, Low, High, Max]));
     assert_eq!(caps["deepseek-flash"].default_thinking, Some(High));
     let table = CapabilityTable::default();
-    assert_eq!(table.get("deepseek", "deepseek-flash").unwrap().supported_thinking_levels, vec![Off, Low, Medium, High, Max]);
+    assert_eq!(
+        table.get("deepseek", "deepseek-flash").unwrap().supported_thinking_levels,
+        vec![Off, Low, Medium, High, Max]
+    );
     let anthropic = AnthropicProvider::new(anthropic_test_config());
     let responses = ResponsesProvider::new(responses_test_config());
     for level in [Off, Low, Medium, High, Max] {
@@ -2076,10 +1963,15 @@ async fn anthropic_compatible_directory_falls_back_without_changing_messages_url
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        for (i, path) in ["GET /anthropic/v1/models", "GET /v1/models", "GET /models", "POST /anthropic/v1/messages"].iter().enumerate() {
+        for (i, path) in ["GET /anthropic/v1/models", "GET /v1/models", "GET /models", "POST /anthropic/v1/messages"]
+            .iter()
+            .enumerate()
+        {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut headers = Vec::new();
-            while !headers.ends_with(b"\r\n\r\n") { headers.push(stream.read_u8().await.unwrap()); }
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(stream.read_u8().await.unwrap());
+            }
             let headers = String::from_utf8(headers).unwrap();
             assert!(headers.starts_with(&format!("{path} ")));
             assert!(headers.contains("x-api-key: sk-fixture"));
@@ -2100,8 +1992,16 @@ async fn anthropic_compatible_directory_falls_back_without_changing_messages_url
             stream.write_all(&body).await.unwrap();
         }
     });
-    let p = ProviderConfig { id: "anthropic".into(), kind: "anthropic".into(), base_url: format!("http://{addr}/anthropic/"), api_key_env: String::new(), models: vec![], ..Default::default() };
-    let state = inspect_with_key(&p, &harness_types::SystemClock, false, Default::default(), Some("sk-fixture".into())).await;
+    let p = ProviderConfig {
+        id: "anthropic".into(),
+        kind: "anthropic".into(),
+        base_url: format!("http://{addr}/anthropic/"),
+        api_key_env: String::new(),
+        models: vec![],
+        ..Default::default()
+    };
+    let state =
+        inspect_with_key(&p, &harness_types::SystemClock, false, Default::default(), Some("sk-fixture".into())).await;
     assert_eq!(state["models"], json!(["deepseek-flash"]));
     let cap = &state["model_capabilities"]["deepseek-flash"];
     assert_eq!(cap["context_window"], 1_048_576);
@@ -2130,8 +2030,12 @@ async fn anthropic_discovery_and_messages_share_normalized_endpoints() {
         ("https://example.test/proxy/v1/models", "https://example.test/proxy/v1"),
     ] {
         let catalog = ProviderConfig {
-            id: "anthropic".into(), kind: "anthropic".into(), base_url: base.into(),
-            api_key_env: String::new(), models: vec![], ..Default::default()
+            id: "anthropic".into(),
+            kind: "anthropic".into(),
+            base_url: base.into(),
+            api_key_env: String::new(),
+            models: vec![],
+            ..Default::default()
         };
         assert_eq!(models_url(&catalog), format!("{version_root}/models"), "{base}");
         let mut config = anthropic_test_config();
@@ -2231,11 +2135,8 @@ fn d4_native_history_restore_stable_after_soft_reject_and_hint() {
     let mut tool_result_ids = Vec::new();
     for (idx, msg) in msgs.iter().enumerate() {
         let blocks = msg["content"].as_array().unwrap();
-        let uses: Vec<&str> = blocks
-            .iter()
-            .filter(|b| b["type"] == "tool_use")
-            .filter_map(|b| b["id"].as_str())
-            .collect();
+        let uses: Vec<&str> =
+            blocks.iter().filter(|b| b["type"] == "tool_use").filter_map(|b| b["id"].as_str()).collect();
         if !uses.is_empty() {
             assert_eq!(msg["role"], "assistant");
             let next_blocks = msgs[idx + 1]["content"].as_array().unwrap();
@@ -2296,7 +2197,10 @@ async fn responses_error_events_report_the_message_and_code() {
         failure("event: error\ndata: {\"type\":\"error\",\"code\":\"invalid_prompt\",\"message\":\"invalid_prompt: empty input\",\"sequence_number\":1}\n\n").await,
         "invalid_prompt: empty input",
     );
-    assert_eq!(failure("event: error\ndata: {\"type\":\"error\",\"code\":null,\"sequence_number\":1}\n\n").await, "Responses stream error");
+    assert_eq!(
+        failure("event: error\ndata: {\"type\":\"error\",\"code\":null,\"sequence_number\":1}\n\n").await,
+        "Responses stream error"
+    );
 }
 
 /// A peer that accepts the connection and then stops answering must not hold a request forever:
@@ -2322,8 +2226,8 @@ async fn p1_transport_gives_up_on_missing_headers_and_on_a_stalled_error_body() 
         tokio::time::sleep(Duration::from_secs(60)).await;
         drop((silent, stalled));
     });
-    let transport = ReqwestTransport::new()
-        .with_response_timeouts(Duration::from_millis(200), Duration::from_millis(200));
+    let transport =
+        ReqwestTransport::new().with_response_timeouts(Duration::from_millis(200), Duration::from_millis(200));
     let spec = || HttpRequestSpec { url: format!("http://{addr}/v1/messages"), headers: Vec::new(), body: json!({}) };
     let started = std::time::Instant::now();
 
@@ -2381,24 +2285,56 @@ async fn stable_developer_prefix_preserves_literal_guidance_and_history() {
     req.system_layers = vec!["保留原文\r\n".into(), "".into(), "Check evidence.".into()];
     let stable = StableDeveloperPrefix::capture(&req.system_layers).unwrap();
     req.system_layers.push("Run A: keep short.".into());
-    req.messages.push(sample_message("call", 4, Role::Assistant, vec![Block::ToolUse {
-        call_id: CallId::new("call-stable"), name: "read".into(), input: json!({"path":"fixture"}),
-        rationale: None,
-    }], true, false));
-    req.messages.push(sample_message("result", 5, Role::Tool, vec![Block::ToolResult {
-        call_id: CallId::new("call-stable"), content: "fixture output".into(),
-        is_error: false, images: vec![], artifact_ref: None,
-    }], true, false));
-    req.messages.push(sample_message("system", 6, Role::System, vec![
-        Block::Text { text: "Late system annotation.".into() },
-        Block::SystemSquash { summary: "Squash summary.".into(), squashed_through_seq: 3 },
-    ], true, false));
+    req.messages.push(sample_message(
+        "call",
+        4,
+        Role::Assistant,
+        vec![Block::ToolUse {
+            call_id: CallId::new("call-stable"),
+            name: "read".into(),
+            input: json!({"path":"fixture"}),
+            rationale: None,
+        }],
+        true,
+        false,
+    ));
+    req.messages.push(sample_message(
+        "result",
+        5,
+        Role::Tool,
+        vec![Block::ToolResult {
+            call_id: CallId::new("call-stable"),
+            content: "fixture output".into(),
+            is_error: false,
+            images: vec![],
+            artifact_ref: None,
+        }],
+        true,
+        false,
+    ));
+    req.messages.push(sample_message(
+        "system",
+        6,
+        Role::System,
+        vec![
+            Block::Text { text: "Late system annotation.".into() },
+            Block::SystemSquash { summary: "Squash summary.".into(), squashed_through_seq: 3 },
+        ],
+        true,
+        false,
+    ));
 
     let legacy = provider.prepare(req.clone()).unwrap();
     let first = provider.prepare_with_stable_developer_prefix(req.clone(), &table, &stable).unwrap();
     req.system_layers[3] = "Run B: show work.".into();
-    req.messages.push(sample_message("new-user", 7, Role::User,
-        vec![Block::Text { text: "New user content.".into() }], false, false));
+    req.messages.push(sample_message(
+        "new-user",
+        7,
+        Role::User,
+        vec![Block::Text { text: "New user content.".into() }],
+        false,
+        false,
+    ));
     let second = provider.prepare_with_stable_developer_prefix(req.clone(), &table, &stable).unwrap();
     assert_eq!(provider.prepare_with_stable_developer_prefix(req, &table, &stable).unwrap(), second);
 
@@ -2422,16 +2358,15 @@ async fn stable_developer_prefix_preserves_literal_guidance_and_history() {
         assert_eq!(captured.body["reasoning"], legacy.payload["reasoning"]);
         assert_eq!(captured.body["tools"], legacy.payload["tools"]);
     }
-    assert_eq!(
-        &first.payload["input"].as_array().unwrap()[1..],
-        legacy.payload["input"].as_array().unwrap(),
-    );
+    assert_eq!(&first.payload["input"].as_array().unwrap()[1..], legacy.payload["input"].as_array().unwrap(),);
     assert_eq!(second.payload["input"].as_array().unwrap().last().unwrap()["role"], "user");
     assert_eq!(first.payload["instructions"], "Run A: keep short.\n\nLate system annotation.\n\nSquash summary.");
     assert_eq!(second.payload["instructions"], "Run B: show work.\n\nLate system annotation.\n\nSquash summary.");
-    let restored = format!("{}\n\n{}",
+    let restored = format!(
+        "{}\n\n{}",
         first.payload["input"][0]["content"][0]["text"].as_str().unwrap(),
-        first.payload["instructions"].as_str().unwrap());
+        first.payload["instructions"].as_str().unwrap()
+    );
     assert_eq!(legacy.payload["instructions"], restored);
     assert_ne!(legacy.wire_hash, first.wire_hash);
 }
@@ -2456,9 +2391,10 @@ fn stable_developer_prefix_is_gated_by_opt_in_endpoint_wire_model_and_verified_b
         (true, "https://api.openai.com", "openai", "gpt-6.3-astra-relay", false, false),
         (true, "https://api.openai.com", "openai", "gpt-6.3-astra", true, false),
     ] {
-        let provider = ResponsesProvider::with_transport(ResponsesConfig {
-            base_url: base.into(), stable_developer_prefix: flag, ..responses_test_config()
-        }, MockTransport::with_outcomes(vec![]));
+        let provider = ResponsesProvider::with_transport(
+            ResponsesConfig { base_url: base.into(), stable_developer_prefix: flag, ..responses_test_config() },
+            MockTransport::with_outcomes(vec![]),
+        );
         let mut req = base_prepared_request(id, model);
         let hint = StableDeveloperPrefix::capture(&req.system_layers).unwrap();
         if mutate {
@@ -2479,14 +2415,26 @@ fn stable_developer_prefix_is_gated_by_opt_in_endpoint_wire_model_and_verified_b
 
 fn custom_body_set() -> harness_providers::extra_body::ExtraBody {
     harness_providers::extra_body::ExtraBody::new(
-        Some(json!({"provider":{"order":["fireworks"],"allow_fallbacks":false},"service_tier":"flex","temperature":0.2,"model":"evil","stream":false,"messages":[],"tools":[],"stream_options":{"include_usage":false}})),
-        [("deepseek/deepseek-v4:floor".to_owned(), json!({"provider":{"allow_fallbacks":true,"sort":"price"},"service_tier":"spot"}))].into(),
+        Some(
+            json!({"provider":{"order":["fireworks"],"allow_fallbacks":false},"service_tier":"flex","temperature":0.2,"model":"evil","stream":false,"messages":[],"tools":[],"stream_options":{"include_usage":false}}),
+        ),
+        [(
+            "deepseek/deepseek-v4:floor".to_owned(),
+            json!({"provider":{"allow_fallbacks":true,"sort":"price"},"service_tier":"spot"}),
+        )]
+        .into(),
     )
 }
 
 fn usage_debug(events: Vec<Result<ModelEvent, ProviderError>>) -> (String, usize) {
     let events: Vec<ModelEvent> = events.into_iter().map(Result::unwrap).collect();
-    let usage = events.iter().find_map(|e| match e { ModelEvent::Usage { usage } => Some(format!("{usage:?}")), _ => None }).unwrap();
+    let usage = events
+        .iter()
+        .find_map(|e| match e {
+            ModelEvent::Usage { usage } => Some(format!("{usage:?}")),
+            _ => None,
+        })
+        .unwrap();
     (usage, events.len())
 }
 
@@ -2495,8 +2443,14 @@ async fn custom_extra_body_merges_into_chat_payload_and_stream_still_parses() {
     let model = "deepseek/deepseek-v4:floor";
     let mut cfg = openai_chat_test_config();
     cfg.extra_body = custom_body_set();
-    let custom = ChatCompletionsProvider::with_transport(cfg, MockTransport::single_stream(fixture_bytes("chat_completions_openai.sse"), 6));
-    let plain = ChatCompletionsProvider::with_transport(openai_chat_test_config(), MockTransport::single_stream(fixture_bytes("chat_completions_openai.sse"), 6));
+    let custom = ChatCompletionsProvider::with_transport(
+        cfg,
+        MockTransport::single_stream(fixture_bytes("chat_completions_openai.sse"), 6),
+    );
+    let plain = ChatCompletionsProvider::with_transport(
+        openai_chat_test_config(),
+        MockTransport::single_stream(fixture_bytes("chat_completions_openai.sse"), 6),
+    );
     let mut req = base_prepared_request("openai", "gpt-5");
     req.model_id = model.to_owned();
     let wire = custom.prepare(req.clone()).unwrap();
@@ -2520,8 +2474,12 @@ async fn custom_extra_body_merges_into_chat_payload_and_stream_still_parses() {
 async fn custom_extra_body_merges_into_responses_payload_and_stream_still_parses() {
     let mut cfg = responses_test_config();
     cfg.extra_body = custom_body_set();
-    let custom = ResponsesProvider::with_transport(cfg, MockTransport::single_stream(fixture_bytes("responses_stream.sse"), 64));
-    let plain = ResponsesProvider::with_transport(responses_test_config(), MockTransport::single_stream(fixture_bytes("responses_stream.sse"), 64));
+    let custom =
+        ResponsesProvider::with_transport(cfg, MockTransport::single_stream(fixture_bytes("responses_stream.sse"), 64));
+    let plain = ResponsesProvider::with_transport(
+        responses_test_config(),
+        MockTransport::single_stream(fixture_bytes("responses_stream.sse"), 64),
+    );
     let mut req = base_prepared_request("custom", "gpt-6.3-astra");
     let wire = custom.prepare(req.clone()).unwrap();
     let plain_wire = plain.prepare(req.clone()).unwrap();

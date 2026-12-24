@@ -20,28 +20,15 @@ impl RuntimeBackend for B {
     fn capabilities(&self) -> RequestCapabilities {
         self.fake.capabilities()
     }
-    fn run_step(
-        &self,
-        r: PreparedRequest,
-        c: CancellationToken,
-    ) -> BoxFuture<Result<ModelStream, ProviderError>> {
+    fn run_step(&self, r: PreparedRequest, c: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
         self.fake.run_step(r, c)
     }
     fn cache_keepalive_policy(&self, _: &PreparedRequest) -> Option<Policy> {
         Some(Settings::default().resolve("p", "m", "anthropic", None))
     }
-    fn cache_keepalive(
-        &self,
-        _: PreparedRequest,
-        _: CancellationToken,
-    ) -> BoxFuture<Result<Probe, ProviderError>> {
+    fn cache_keepalive(&self, _: PreparedRequest, _: CancellationToken) -> BoxFuture<Result<Probe, ProviderError>> {
         self.n.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async {
-            Ok(Probe {
-                hit: Some(true),
-                ..Default::default()
-            })
-        })
+        Box::pin(async { Ok(Probe { hit: Some(true), ..Default::default() }) })
     }
 }
 #[tokio::test(start_paused = true)]
@@ -63,21 +50,14 @@ async fn model_change_waits_for_real_cache_hit() {
         session_id: SessionId::new("model-test"),
         enabled_pool: vec![],
     };
-    let b = Arc::new(B {
-        fake: FakeBackend::default(),
-        n: Arc::new(AtomicUsize::new(0)),
-    });
+    let b = Arc::new(B { fake: FakeBackend::default(), n: Arc::new(AtomicUsize::new(0)) });
     b.fake.push_scripts([
         FakeStepScript::text_with_cache_read("OK", 8000),
         FakeStepScript::text_with_cache_read("miss", 0),
         FakeStepScript::text_with_cache_read("hit", 8000),
     ]);
     let a = SessionActorHandle::spawn(
-        SessionActorConfig::new(
-            SessionId::new("model-test"),
-            HarnessFeatures::ultra_saver(),
-            config,
-        ),
+        SessionActorConfig::new(SessionId::new("model-test"), HarnessFeatures::ultra_saver(), config),
         b.clone(),
         Arc::new(FakeToolRunner::new()),
     )
@@ -94,15 +74,11 @@ async fn model_change_waits_for_real_cache_hit() {
     tokio::time::advance(Duration::from_secs(245)).await;
     a.snapshot().await.unwrap();
     assert_eq!(b.n.load(Ordering::SeqCst), 0);
-    a.submit_turn(TurnRequest::new("miss baseline"))
-        .await
-        .unwrap();
+    a.submit_turn(TurnRequest::new("miss baseline")).await.unwrap();
     tokio::time::advance(Duration::from_secs(245)).await;
     a.snapshot().await.unwrap();
     assert_eq!(b.n.load(Ordering::SeqCst), 0);
-    a.submit_turn(TurnRequest::new("hit baseline"))
-        .await
-        .unwrap();
+    a.submit_turn(TurnRequest::new("hit baseline")).await.unwrap();
     tokio::time::advance(Duration::from_secs(245)).await;
     tokio::task::yield_now().await;
     a.snapshot().await.unwrap();

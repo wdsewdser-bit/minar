@@ -3,9 +3,7 @@
 use harness_types::DeviceScope::Read;
 
 use super::registry::ExtRoute;
-use crate::system_health::{
-    collect_system_health, read_frontend_commit_sync, RuntimeHealthSnapshot,
-};
+use crate::system_health::{collect_system_health, read_frontend_commit_sync, RuntimeHealthSnapshot};
 
 pub(super) const EXT_ROUTES: &[ExtRoute] = &[ExtRoute::always(
     "system.health",
@@ -13,10 +11,7 @@ pub(super) const EXT_ROUTES: &[ExtRoute] = &[ExtRoute::always(
     handler!(|server, _, _, _| {
         let runtime = match &server.runtime {
             Some(rt) => rt.hot_deploy_health(),
-            None => RuntimeHealthSnapshot {
-                hot_deploy_ready: true,
-                ..Default::default()
-            },
+            None => RuntimeHealthSnapshot { hot_deploy_ready: true, ..Default::default() },
         };
         let frontend_commit = server
             .web_overlay
@@ -32,12 +27,7 @@ pub(super) const EXT_ROUTES: &[ExtRoute] = &[ExtRoute::always(
                 }
                 None
             })
-            .or_else(|| {
-                server
-                    .web_dist
-                    .as_deref()
-                    .and_then(read_frontend_commit_sync)
-            });
+            .or_else(|| server.web_dist.as_deref().and_then(read_frontend_commit_sync));
         collect_system_health(
             &server.store,
             &server.rpc.instance_id,
@@ -56,4 +46,3 @@ mod tests {
         assert!(crate::rpc::registry::advertised_methods(false).contains(&"system.health"));
     }
 }
-

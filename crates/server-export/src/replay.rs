@@ -3,7 +3,10 @@ use harness_server_core::{
     auth::{random_secret, Device},
     message_projection, prefetch_contract, text_decode, Error, Result,
 };
-use harness_store::{part_compaction::{self, coalesce_part, slice_event, EventBounds}, Store};
+use harness_store::{
+    part_compaction::{self, coalesce_part, slice_event, EventBounds},
+    Store,
+};
 pub use harness_types::events::LiveBlock;
 use harness_types::DeviceScope;
 use serde::{Deserialize, Serialize};
@@ -81,14 +84,18 @@ struct LiveFrame {
 
 impl std::ops::Deref for LiveFrame {
     type Target = LiveBlock;
-    fn deref(&self) -> &LiveBlock { &self.block }
+    fn deref(&self) -> &LiveBlock {
+        &self.block
+    }
 }
 
 impl LiveFrame {
     fn delta(&self, base: &LiveBase) -> Option<harness_types::events::LiveBlockDelta> {
         use harness_types::events::{LiveBlockDelta, LiveFieldChange};
         let rev = decimal(&base.rev).ok()?;
-        if rev >= decimal(&self.rev).ok()? { return None; }
+        if rev >= decimal(&self.rev).ok()? {
+            return None;
+        }
         let field = |value: &str, offset: usize| {
             if rev < self.append_since {
                 return Some(LiveFieldChange::Replace(value.to_owned()));
@@ -96,13 +103,14 @@ impl LiveFrame {
             value.get(offset..).filter(|s| !s.is_empty()).map(|s| LiveFieldChange::Append(s.to_owned()))
         };
         Some(LiveBlockDelta {
-            session_id: self.session_id.clone(), message_id: self.message_id.clone(),
-            base_rev: base.rev.clone(), rev: self.rev.clone(),
-            text: field(&self.text, base.text), reasoning: field(&self.reasoning, base.reasoning),
-            thinking_tokens: (self.thinking_tokens != base.thinking_tokens)
-                .then(|| self.thinking_tokens.unwrap_or(0)),
-            updated_at_ms: (self.updated_at_ms != base.updated_at_ms)
-                .then(|| self.updated_at_ms.unwrap_or(0)),
+            session_id: self.session_id.clone(),
+            message_id: self.message_id.clone(),
+            base_rev: base.rev.clone(),
+            rev: self.rev.clone(),
+            text: field(&self.text, base.text),
+            reasoning: field(&self.reasoning, base.reasoning),
+            thinking_tokens: (self.thinking_tokens != base.thinking_tokens).then(|| self.thinking_tokens.unwrap_or(0)),
+            updated_at_ms: (self.updated_at_ms != base.updated_at_ms).then(|| self.updated_at_ms.unwrap_or(0)),
         })
     }
 }
@@ -159,17 +167,29 @@ impl BaselineParts {
     fn compact(&mut self, events: &mut [Value]) {
         for event in events {
             let kind = event["type"].as_str().unwrap_or_default();
-            if !matches!(kind, "message.part" | "message.finalized") { continue; }
-            let (Some(stream), Some(message)) = (event["stream_id"].as_str(), event["data"]["message_id"].as_str()) else { continue; };
+            if !matches!(kind, "message.part" | "message.finalized") {
+                continue;
+            }
+            let (Some(stream), Some(message)) = (event["stream_id"].as_str(), event["data"]["message_id"].as_str())
+            else {
+                continue;
+            };
             if kind == "message.part" {
-                let (Some(field @ ("text" | "reasoning")), Some(gseq), Some(text)) = (
-                    event["data"]["kind"].as_str(), event["gseq"].as_str(), event["data"]["text"].as_str(),
-                ) else { continue; };
+                let (Some(field @ ("text" | "reasoning")), Some(gseq), Some(text)) =
+                    (event["data"]["kind"].as_str(), event["gseq"].as_str(), event["data"]["text"].as_str())
+                else {
+                    continue;
+                };
                 let key = (stream.to_owned(), message.to_owned(), field.to_owned());
-                if self.0.len() >= 32 && !self.0.contains_key(&key) { self.0.clear(); }
+                if self.0.len() >= 32 && !self.0.contains_key(&key) {
+                    self.0.clear();
+                }
                 let (_, body) = self.0.entry(key.clone()).or_insert_with(|| (gseq.to_owned(), String::new()));
-                if body.len().saturating_add(text.len()) <= 64 * 1024 { body.push_str(text); }
-                else { self.0.remove(&key); }
+                if body.len().saturating_add(text.len()) <= 64 * 1024 {
+                    body.push_str(text);
+                } else {
+                    self.0.remove(&key);
+                }
                 continue;
             }
             let mut references = serde_json::Map::new();
@@ -181,7 +201,9 @@ impl BaselineParts {
                 }
             }
             if let Some(data) = event["data"].as_object_mut().filter(|_| !references.is_empty()) {
-                for field in references.keys() { data.remove(field); }
+                for field in references.keys() {
+                    data.remove(field);
+                }
                 data.insert("baseline_from_parts".into(), Value::Object(references));
             }
         }
@@ -244,16 +266,24 @@ pub fn bound_message(event: &mut Value) -> Result<()> {
         return Ok(());
     }
     for (field, flag) in [("reasoning", "reasoning_deferred"), ("text", "content_deferred")] {
-        if serde_json::to_vec(event)?.len() <= LIMIT { return Ok(()); }
+        if serde_json::to_vec(event)?.len() <= LIMIT {
+            return Ok(());
+        }
         let Some(full) = event["data"][field].as_str() else { continue };
-        if full.chars().nth(PREVIEW_CHARS).is_none() { continue; }
+        if full.chars().nth(PREVIEW_CHARS).is_none() {
+            continue;
+        }
         let preview: String = full.chars().take(PREVIEW_CHARS).collect();
         event["data"][field] = json!(preview);
         event["data"][flag] = json!(true);
     }
     for field in ["note_diagnostics", "note_attribute_diagnostics", "parts", "notification", "attachments"] {
-        if serde_json::to_vec(event)?.len() <= LIMIT { break; }
-        if let Some(data) = event["data"].as_object_mut() { data.remove(field); }
+        if serde_json::to_vec(event)?.len() <= LIMIT {
+            break;
+        }
+        if let Some(data) = event["data"].as_object_mut() {
+            data.remove(field);
+        }
     }
     Ok(())
 }
@@ -270,11 +300,9 @@ pub fn project_run_quota_end(store: &Store, event: &mut Value) {
     };
     let raw: Option<String> = store
         .read_with(|c| {
-            Ok(c.query_row(
-                "SELECT data_json FROM run_quota_end WHERE session_id=?1 AND run_id=?2",
-                (sid, run),
-                |r| r.get(0),
-            )
+            Ok(c.query_row("SELECT data_json FROM run_quota_end WHERE session_id=?1 AND run_id=?2", (sid, run), |r| {
+                r.get(0)
+            })
             .ok())
         })
         .ok()
@@ -285,8 +313,7 @@ pub fn project_run_quota_end(store: &Store, event: &mut Value) {
 }
 
 pub fn decimal(s: &str) -> Result<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
-    {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0')) {
         return Err(Error::invalid());
     }
     s.parse().map_err(|_| Error::invalid())
@@ -296,10 +323,16 @@ impl Subscription {
         self.sessions.contains(&b.session_id)
     }
     fn remember_live(&mut self, frame: Arc<LiveFrame>) {
-        self.live_bases.insert(frame.message_id.clone(), LiveBase {
-            rev: frame.rev.clone(), text: frame.text.len(), reasoning: frame.reasoning.len(),
-            thinking_tokens: frame.thinking_tokens, updated_at_ms: frame.updated_at_ms,
-        });
+        self.live_bases.insert(
+            frame.message_id.clone(),
+            LiveBase {
+                rev: frame.rev.clone(),
+                text: frame.text.len(),
+                reasoning: frame.reasoning.len(),
+                thinking_tokens: frame.thinking_tokens,
+                updated_at_ms: frame.updated_at_ms,
+            },
+        );
     }
     pub fn replay_pending(&self) -> bool {
         self.pending.is_some()
@@ -313,11 +346,7 @@ impl Dispatcher {
                 "INSERT OR IGNORE INTO meta(key,value_json) VALUES ('log_epoch',?1)",
                 [serde_json::to_string(&epoch)?],
             )?;
-            let s: String = tx.query_row(
-                "SELECT value_json FROM meta WHERE key='log_epoch'",
-                [],
-                |r| r.get(0),
-            )?;
+            let s: String = tx.query_row("SELECT value_json FROM meta WHERE key='log_epoch'", [], |r| r.get(0))?;
             Ok(serde_json::from_str(&s)?)
         })?;
         Self::with_log_epoch(store, log_epoch)
@@ -326,7 +355,7 @@ impl Dispatcher {
     /// Hot generations reuse the existing epoch without a write transaction.
     pub fn new_hot(store: Store) -> Result<Self> {
         let log_epoch = store.read_with(|c| {
-            let raw: String = c.query_row("SELECT value_json FROM meta WHERE key='log_epoch'", [], |r|r.get(0))?;
+            let raw: String = c.query_row("SELECT value_json FROM meta WHERE key='log_epoch'", [], |r| r.get(0))?;
             Ok(serde_json::from_str(&raw)?)
         })?;
         Self::with_log_epoch(store, log_epoch)
@@ -337,10 +366,7 @@ impl Dispatcher {
         Ok(Self {
             store,
             content_cursor: Arc::default(),
-            state: Arc::new(Mutex::new(State {
-                live: BTreeMap::new(),
-                cut: None,
-            })),
+            state: Arc::new(Mutex::new(State { live: BTreeMap::new(), cut: None })),
             log_epoch,
             baseline_signing_key: blake3::derive_key("minar baseline resume v1", random_secret()?.as_bytes()),
             changes,
@@ -376,9 +402,7 @@ impl Dispatcher {
 
     // Only the bridge calls this with append-only, consecutive turn state.
     // A reader still holding a frozen page gets its own immutable revision.
-    pub fn append_live(
-        &self, session: &str, id: &str, rev: u64, text: &str, reasoning: &str,
-    ) -> Result<()> {
+    pub fn append_live(&self, session: &str, id: &str, rev: u64, text: &str, reasoning: &str) -> Result<()> {
         self.append_live_with_meta(session, id, rev, text, reasoning, None, None)
     }
 
@@ -408,13 +432,17 @@ impl Dispatcher {
             let added = text.get(frame.text.len()..).ok_or_else(Error::invalid)?;
             let thought = reasoning.get(frame.reasoning.len()..).ok_or_else(Error::invalid)?;
             let next = rev.to_string();
-            let old_meta = opt_u64_len(15, frame.block.thinking_tokens)
-                + opt_i64_len(13, frame.block.updated_at_ms);
-            let new_meta = opt_u64_len(15, thinking_tokens)
-                + opt_i64_len(13, updated_at_ms);
-            let encoded = frame.encoded - frame.rev.len() - old_meta + next.len() + new_meta
-                + serde_json::to_vec(added)?.len() + serde_json::to_vec(thought)?.len() - 4;
-            if encoded > ROW_BYTES { return Err(budget()); }
+            let old_meta = opt_u64_len(15, frame.block.thinking_tokens) + opt_i64_len(13, frame.block.updated_at_ms);
+            let new_meta = opt_u64_len(15, thinking_tokens) + opt_i64_len(13, updated_at_ms);
+            let encoded = frame.encoded - frame.rev.len() - old_meta
+                + next.len()
+                + new_meta
+                + serde_json::to_vec(added)?.len()
+                + serde_json::to_vec(thought)?.len()
+                - 4;
+            if encoded > ROW_BYTES {
+                return Err(budget());
+            }
             let frame = Arc::make_mut(frame);
             frame.block.text.push_str(added);
             frame.block.reasoning.push_str(thought);
@@ -439,14 +467,13 @@ impl Dispatcher {
     }
 
     pub fn set_live(&self, block: LiveBlock) -> Result<()> {
-        if block.message_id.is_empty()
-            || block.session_id.is_empty()
-            || block.session_id == "global"
-        {
+        if block.message_id.is_empty() || block.session_id.is_empty() || block.session_id == "global" {
             return Err(Error::invalid());
         }
         let encoded = serde_json::to_vec(&block)?.len();
-        if encoded > ROW_BYTES { return Err(budget()); }
+        if encoded > ROW_BYTES {
+            return Err(budget());
+        }
         let rev = decimal(&block.rev)?;
         {
             let state = self.state.lock().expect("dispatcher");
@@ -566,11 +593,7 @@ impl Dispatcher {
                     return Ok((high, floor));
                 }
             }
-            state
-                .live
-                .values()
-                .map(|b| (b.session_id.clone(), b.message_id.clone()))
-                .collect()
+            state.live.values().map(|b| (b.session_id.clone(), b.message_id.clone())).collect()
         };
         // Read-only consistent snapshot runs completely outside Dispatcher::state lock.
         let (h, floor, retired) = self.store.read_with(move |c| {
@@ -599,11 +622,7 @@ impl Dispatcher {
         state.cut = Some((generation, std::time::Instant::now(), h, floor));
         Ok((h, floor))
     }
-    fn freeze_live(
-        state: &State,
-        subscription: &Subscription,
-        changed: bool,
-    ) -> Result<VecDeque<Arc<LiveFrame>>> {
+    fn freeze_live(state: &State, subscription: &Subscription, changed: bool) -> Result<VecDeque<Arc<LiveFrame>>> {
         let mut out = VecDeque::new();
         for b in state.live.values().filter(|b| subscription.sees_live(b)) {
             if changed
@@ -622,26 +641,21 @@ impl Dispatcher {
         self.begin_with_live_deltas(device, request, false)
     }
 
-    pub fn begin_with_live_deltas(
-        &self,
-        device: &Device,
-        request: Subscribe,
-        live_deltas: bool,
-    ) -> Result<Replay> {
+    pub fn begin_with_live_deltas(&self, device: &Device, request: Subscribe, live_deltas: bool) -> Result<Replay> {
         self.begin_with_timeline(device, request, live_deltas, false, false, None)
     }
 
     pub fn begin_with_timeline(
-        &self, device: &Device, request: Subscribe, live_deltas: bool, timeline_v1: bool,
-        compact_baseline: bool, baseline_resume: Option<BaselineResume>,
+        &self,
+        device: &Device,
+        request: Subscribe,
+        live_deltas: bool,
+        timeline_v1: bool,
+        compact_baseline: bool,
+        baseline_resume: Option<BaselineResume>,
     ) -> Result<Replay> {
         device.require(DeviceScope::Read)?;
-        if request.session_ids.len() > 500
-            || request
-                .session_ids
-                .iter()
-                .any(|s| s.is_empty() || s == "global")
-        {
+        if request.session_ids.len() > 500 || request.session_ids.iter().any(|s| s.is_empty() || s == "global") {
             return Err(Error::invalid());
         }
         let sessions: BTreeSet<String> = request.session_ids.into_iter().collect();
@@ -692,11 +706,15 @@ impl Dispatcher {
                         return Err(Error::rpc(-32012, "CURSOR_EXPIRED"));
                     }
                     cp.after
-                } else { 0 };
+                } else {
+                    0
+                };
                 (Mode::Baseline, after)
             }
             "resume" => {
-                if continuation.is_some() { return Err(Error::invalid()); }
+                if continuation.is_some() {
+                    return Err(Error::invalid());
+                }
                 let c = request.cursor.ok_or_else(Error::invalid)?;
                 if c.subscription_key != key || c.log_epoch != self.log_epoch {
                     return Err(Error::rpc(-32011, "RESET_REQUIRED"));
@@ -712,11 +730,14 @@ impl Dispatcher {
             }
             _ => return Err(Error::invalid()),
         };
-        let window = if let Some(cp) = &continuation { cp.window }
-        else if timeline_v1 && mode == Mode::Baseline && subscription.sessions.len() == 1 {
+        let window = if let Some(cp) = &continuation {
+            cp.window
+        } else if timeline_v1 && mode == Mode::Baseline && subscription.sessions.len() == 1 {
             let session = subscription.sessions.first().expect("one session");
             self.store.read_with(|c| part_compaction::recent_window(c, session, h, true, RECENT_TURNS))?
-        } else { None };
+        } else {
+            None
+        };
         subscription.through = after;
         // Retain the durable cut, but refresh ephemeral live snapshots on a new socket.
         let live = {
@@ -753,23 +774,35 @@ impl Dispatcher {
         let sid = params["session_id"].as_str().ok_or_else(Error::invalid)?;
         let id = params["message_id"].as_str().ok_or_else(Error::invalid)?;
         let offset = params.get("offset").map(|v| v.as_u64().ok_or_else(Error::invalid)).transpose()?.unwrap_or(0);
-        let limit = params.get("limit").map(|v| v.as_u64().ok_or_else(Error::invalid)).transpose()?.unwrap_or(32768).clamp(1, 32768);
+        let limit = params
+            .get("limit")
+            .map(|v| v.as_u64().ok_or_else(Error::invalid))
+            .transpose()?
+            .unwrap_or(32768)
+            .clamp(1, 32768);
         let field = match params.get("field") {
             None => "text",
             Some(value) => value.as_str().filter(|f| matches!(*f, "text" | "reasoning")).ok_or_else(Error::invalid)?,
         };
-        let cached = self.content_cursor.lock().expect("content cursor").take_if(|c| {
-            c.sid == sid && c.id == id && c.field == field && c.offset == offset
-        });
+        let cached = self
+            .content_cursor
+            .lock()
+            .expect("content cursor")
+            .take_if(|c| c.sid == sid && c.id == id && c.field == field && c.offset == offset);
         if let Some(cursor) = cached {
             // Never serve after removal/replacement. Any new event on this
             // stream also invalidates display metadata (e.g. accepted input).
-            let current: bool = self.store.read_with(|c| Ok(c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM event e JOIN stream s ON s.id=e.stream_id
+            let current: bool = self.store.read_with(|c| {
+                Ok(c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM event e JOIN stream s ON s.id=e.stream_id
                  WHERE e.event_id=?1 AND e.stream_id=?2 AND s.last_seq=?3)",
-                (&cursor.event_id, sid, cursor.last_seq), |r| r.get(0),
-            )?))?;
-            if current { return Ok(self.content_page(cursor, limit as usize)); }
+                    (&cursor.event_id, sid, cursor.last_seq),
+                    |r| r.get(0),
+                )?)
+            })?;
+            if current {
+                return Ok(self.content_page(cursor, limit as usize));
+            }
         }
         let raw: Option<(String,u64,String,u64)> = self.store.read_with(|c| {
             // 去重清理把重复消息的事件改写成了规范 id；客户端旧缓存里可能还拿着重复 id / Cleanup rewrote duplicates to the canonical id; stale client caches may still hold the duplicate.
@@ -783,22 +816,35 @@ impl Dispatcher {
             let mut rows = q.query((sid,id))?;
             Ok(if let Some(row) = rows.next()? { Some((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)) } else { None })
         })?;
-        let (raw,seq,event_id,last_seq) = raw.ok_or_else(Error::not_found)?;
+        let (raw, seq, event_id, last_seq) = raw.ok_or_else(Error::not_found)?;
         let mut data: Value = serde_json::from_str(&raw)?;
-        if data.get("input_id").is_some() && !data["role"].is_string() {data["role"]=json!("user");}
+        if data.get("input_id").is_some() && !data["role"].is_string() {
+            data["role"] = json!("user");
+        }
         let mut event = json!({"type":"message.finalized","stream_id":sid,"seq":seq.to_string(),"data":data});
         self.project_event(&mut event)?;
         let Value::String(text) = event["data"].get_mut(field).map(Value::take).unwrap_or_default() else {
             return Err(Error::not_found());
         };
-        let byte = if offset == 0 { 0 } else {
-            let previous = usize::try_from(offset-1).map_err(|_| Error::invalid())?;
-            text.char_indices().nth(previous).map(|(i,c)| i + c.len_utf8()).ok_or_else(Error::invalid)?
+        let byte = if offset == 0 {
+            0
+        } else {
+            let previous = usize::try_from(offset - 1).map_err(|_| Error::invalid())?;
+            text.char_indices().nth(previous).map(|(i, c)| i + c.len_utf8()).ok_or_else(Error::invalid)?
         };
-        Ok(self.content_page(ContentCursor {
-            sid: sid.to_owned(), id: id.to_owned(), field: field.to_owned(),
-            event_id, last_seq, offset, byte, text,
-        }, limit as usize))
+        Ok(self.content_page(
+            ContentCursor {
+                sid: sid.to_owned(),
+                id: id.to_owned(),
+                field: field.to_owned(),
+                event_id,
+                last_seq,
+                offset,
+                byte,
+                text,
+            },
+            limit as usize,
+        ))
     }
 
     fn content_page(&self, mut cursor: ContentCursor, limit: usize) -> Value {
@@ -820,17 +866,19 @@ impl Dispatcher {
     /// 与直接按 through 读出来的集合相同：各行覆盖的序号区间互不重叠且按序排列。
     /// The session's logical seqs up to `through`. The cache holds the whole stream; its part at
     /// or below `through` equals a direct read, because rows cover disjoint, ordered seq ranges.
-    fn note_seqs(&self,cache:&mut Option<NoteSeqs>,sid:&str,through:u64)->Result<BTreeSet<u64>> {
-        if !cache.as_ref().is_some_and(|c|c.sid==sid&&c.through>=through) {
-            let all=self.store.read_with(|c| part_compaction::session_seqs(c,sid,u64::MAX))?;
-            let covered=all.last().copied().unwrap_or(0);
-            if covered<through { return Ok(self.store.read_with(|c| part_compaction::session_seqs(c,sid,through))?); }
-            *cache=Some(NoteSeqs{sid:sid.to_owned(),through:covered,all});
+    fn note_seqs(&self, cache: &mut Option<NoteSeqs>, sid: &str, through: u64) -> Result<BTreeSet<u64>> {
+        if !cache.as_ref().is_some_and(|c| c.sid == sid && c.through >= through) {
+            let all = self.store.read_with(|c| part_compaction::session_seqs(c, sid, u64::MAX))?;
+            let covered = all.last().copied().unwrap_or(0);
+            if covered < through {
+                return Ok(self.store.read_with(|c| part_compaction::session_seqs(c, sid, through))?);
+            }
+            *cache = Some(NoteSeqs { sid: sid.to_owned(), through: covered, all });
         }
         Ok(cache.as_ref().expect("note seqs cached").all.range(..=through).copied().collect())
     }
-    pub fn project_event(&self,event:&mut Value)->Result<()> {
-        self.project_event_with(event,&mut None, None)
+    pub fn project_event(&self, event: &mut Value) -> Result<()> {
+        self.project_event_with(event, &mut None, None)
     }
     fn project_event_with(
         &self,
@@ -838,113 +886,191 @@ impl Dispatcher {
         note_seqs: &mut Option<NoteSeqs>,
         mut batch_cache: Option<&mut message_projection::ProjectionBatchCache>,
     ) -> Result<()> {
-            let kind = event["type"].as_str().unwrap_or("").to_owned();
-            prefetch_contract::project(&kind,&mut event["data"]);
-            if kind=="session.created" && event["data"]["backend"]=="claude-bridge" {
-                if let Some(id)=event["data"]["model"].as_str() {event["data"]["model"]=json!(harness_providers::claude_bridge::normalize_claude_model(id));}
+        let kind = event["type"].as_str().unwrap_or("").to_owned();
+        prefetch_contract::project(&kind, &mut event["data"]);
+        if kind == "session.created" && event["data"]["backend"] == "claude-bridge" {
+            if let Some(id) = event["data"]["model"].as_str() {
+                event["data"]["model"] = json!(harness_providers::claude_bridge::normalize_claude_model(id));
             }
-            for pointer in ["/data/explicit_model","/data/patch/explicit_model"] {
-                if let Some(id)=event.pointer(pointer).and_then(Value::as_str).and_then(|id|id.strip_prefix("claude-bridge/")) {
-                    let canonical=format!("claude-bridge/{}",harness_providers::claude_bridge::normalize_claude_model(id));
-                    if let Some(value)=event.pointer_mut(pointer){*value=json!(canonical);}
+        }
+        for pointer in ["/data/explicit_model", "/data/patch/explicit_model"] {
+            if let Some(id) =
+                event.pointer(pointer).and_then(Value::as_str).and_then(|id| id.strip_prefix("claude-bridge/"))
+            {
+                let canonical =
+                    format!("claude-bridge/{}", harness_providers::claude_bridge::normalize_claude_model(id));
+                if let Some(value) = event.pointer_mut(pointer) {
+                    *value = json!(canonical);
                 }
             }
-            if let Some(id) = event["data"]["message_id"].as_str() {
-                let canonical: Option<String> = match batch_cache.as_deref_mut() {
-                    Some(cache) => cache.resolve_alias(&self.store, id)?,
-                    None => self.store.read_with(|c| {
-                        let mut q=c.prepare_cached("SELECT canonical_id FROM message_alias WHERE duplicate_id=?1")?;
-                        let mut rows=q.query([id])?;
-                        Ok(if let Some(r)=rows.next()? {Some(r.get(0)?)} else {None})
-                    })?,
-                };
-                if let Some(id)=canonical { event["data"]["message_id"]=json!(id); }
+        }
+        if let Some(id) = event["data"]["message_id"].as_str() {
+            let canonical: Option<String> = match batch_cache.as_deref_mut() {
+                Some(cache) => cache.resolve_alias(&self.store, id)?,
+                None => self.store.read_with(|c| {
+                    let mut q = c.prepare_cached("SELECT canonical_id FROM message_alias WHERE duplicate_id=?1")?;
+                    let mut rows = q.query([id])?;
+                    Ok(if let Some(r) = rows.next()? { Some(r.get(0)?) } else { None })
+                })?,
+            };
+            if let Some(id) = canonical {
+                event["data"]["message_id"] = json!(id);
             }
-            if kind == "input.enqueued" {
-                message_projection::project_input(&self.store,&mut event["data"])?;
-            }
-            if kind == "run.finished" {
-                project_run_quota_end(&self.store, event);
-            }
-            if kind == "message.finalized" {
-                if let Some(hash) = event["data"]["content_ref"]["blake3"].as_str() {
-                    if let Some(bytes) = self.store.get_blob(hash)? {
-                        if let Ok(message) = serde_json::from_slice::<harness_types::Message>(&bytes) {
-                            if let Some(usage)=message.native_items.iter().rev().find(|i|i.kind=="token_usage") {
-                                event["data"]["raw_thinking_tokens"]=usage.payload["reasoning_tokens"].clone();
-                                event["data"]["backend"]=json!(usage.backend);
-                            }
-                            event["data"]["reasoning"] = json!(message.blocks.iter().filter_map(|b|if let harness_types::Block::Reasoning{text,..}=b {Some(text.as_str())}else{None}).collect::<Vec<_>>().join("\n"));
-                            if let harness_types::Provenance::Model{model_id,..}=&message.source {event["data"]["selected_model"]=json!(model_id);}
-                            if let Some(model)=message.native_items.iter().rev().find(|i|i.kind=="actual_model").and_then(|i|i.payload["model"].as_str()) {event["data"]["actual_model"]=json!(model);}
-                            if let Some(item) = message.native_items.iter().rev().find(|i| i.kind == "job_notification") {
-                                event["data"]["role"] = json!("system_notification");
-                                event["data"]["notification"] = item.payload.clone();
-                            } else if message.source == harness_types::Provenance::CoreSynthetic && !message.blocks.is_empty() && message.blocks.iter().all(|b| matches!(b, harness_types::Block::HarnessNote { .. })) {
-                                event["data"]["role"] = json!("harness_note");
-                            }
-                            let text = message.blocks.iter().filter_map(|b| match b { harness_types::Block::Text {text} => Some(text.as_str()), harness_types::Block::SystemSquash {summary,..} => Some(summary.as_str()), _ => None }).collect::<Vec<_>>().join("\n");
-                            if message.role == harness_types::Role::Assistant && !message.extracted_notes.is_empty() {
-                                let sid=event["stream_id"].as_str().unwrap_or("");
-                                let through=event["seq"].as_str().and_then(|s|s.parse::<u64>().ok()).unwrap_or(0);
-                                let valid = self.note_seqs(note_seqs,sid,through)?;
-                                let parsed=harness_context::extract_notes_with_seqs(&text,&harness_types::HarnessFeatures::ultra_saver(),&valid);
-                                event["data"]["text"]=json!(parsed.cleaned_text);
-                                event["data"]["note_diagnostics"]=json!(parsed.diagnostics);
-                                let mut attrs=Vec::new();
-                                for note in parsed.notes {
-                                    if !matches!(note.kind.as_str(),"decision"|"progress"|"constraint"|"reasoning"|"pinned_slice") {attrs.push("INVALID_NOTE_KIND");}
-                                    if note.status.as_deref()==Some("completed") {attrs.push("NORMALIZED_NOTE_STATUS");}
-                                    else if note.status.as_deref().is_some_and(|s|!matches!(s,"todo"|"active"|"done"|"blocked"|"revoked"|"unverified_evidence")) {attrs.push("INVALID_NOTE_STATUS");}
-                                }
-                                event["data"]["note_attribute_diagnostics"]=json!(attrs);
-                            } else { event["data"]["text"] = json!(text); }
-                        } else {
-                            event["data"]["text"] = json!(text_decode::decode_text(&bytes));
+        }
+        if kind == "input.enqueued" {
+            message_projection::project_input(&self.store, &mut event["data"])?;
+        }
+        if kind == "run.finished" {
+            project_run_quota_end(&self.store, event);
+        }
+        if kind == "message.finalized" {
+            if let Some(hash) = event["data"]["content_ref"]["blake3"].as_str() {
+                if let Some(bytes) = self.store.get_blob(hash)? {
+                    if let Ok(message) = serde_json::from_slice::<harness_types::Message>(&bytes) {
+                        if let Some(usage) = message.native_items.iter().rev().find(|i| i.kind == "token_usage") {
+                            event["data"]["raw_thinking_tokens"] = usage.payload["reasoning_tokens"].clone();
+                            event["data"]["backend"] = json!(usage.backend);
                         }
+                        event["data"]["reasoning"] = json!(message
+                            .blocks
+                            .iter()
+                            .filter_map(|b| if let harness_types::Block::Reasoning { text, .. } = b {
+                                Some(text.as_str())
+                            } else {
+                                None
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n"));
+                        if let harness_types::Provenance::Model { model_id, .. } = &message.source {
+                            event["data"]["selected_model"] = json!(model_id);
+                        }
+                        if let Some(model) = message
+                            .native_items
+                            .iter()
+                            .rev()
+                            .find(|i| i.kind == "actual_model")
+                            .and_then(|i| i.payload["model"].as_str())
+                        {
+                            event["data"]["actual_model"] = json!(model);
+                        }
+                        if let Some(item) = message.native_items.iter().rev().find(|i| i.kind == "job_notification") {
+                            event["data"]["role"] = json!("system_notification");
+                            event["data"]["notification"] = item.payload.clone();
+                        } else if message.source == harness_types::Provenance::CoreSynthetic
+                            && !message.blocks.is_empty()
+                            && message.blocks.iter().all(|b| matches!(b, harness_types::Block::HarnessNote { .. }))
+                        {
+                            event["data"]["role"] = json!("harness_note");
+                        }
+                        let text = message
+                            .blocks
+                            .iter()
+                            .filter_map(|b| match b {
+                                harness_types::Block::Text { text } => Some(text.as_str()),
+                                harness_types::Block::SystemSquash { summary, .. } => Some(summary.as_str()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if message.role == harness_types::Role::Assistant && !message.extracted_notes.is_empty() {
+                            let sid = event["stream_id"].as_str().unwrap_or("");
+                            let through = event["seq"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                            let valid = self.note_seqs(note_seqs, sid, through)?;
+                            let parsed = harness_context::extract_notes_with_seqs(
+                                &text,
+                                &harness_types::HarnessFeatures::ultra_saver(),
+                                &valid,
+                            );
+                            event["data"]["text"] = json!(parsed.cleaned_text);
+                            event["data"]["note_diagnostics"] = json!(parsed.diagnostics);
+                            let mut attrs = Vec::new();
+                            for note in parsed.notes {
+                                if !matches!(
+                                    note.kind.as_str(),
+                                    "decision" | "progress" | "constraint" | "reasoning" | "pinned_slice"
+                                ) {
+                                    attrs.push("INVALID_NOTE_KIND");
+                                }
+                                if note.status.as_deref() == Some("completed") {
+                                    attrs.push("NORMALIZED_NOTE_STATUS");
+                                } else if note.status.as_deref().is_some_and(|s| {
+                                    !matches!(
+                                        s,
+                                        "todo" | "active" | "done" | "blocked" | "revoked" | "unverified_evidence"
+                                    )
+                                }) {
+                                    attrs.push("INVALID_NOTE_STATUS");
+                                }
+                            }
+                            event["data"]["note_attribute_diagnostics"] = json!(attrs);
+                        } else {
+                            event["data"]["text"] = json!(text);
+                        }
+                    } else {
+                        event["data"]["text"] = json!(text_decode::decode_text(&bytes));
                     }
                 }
             }
-            if kind=="message.finalized" {
-                let sid=event["stream_id"].as_str().unwrap_or("").to_owned();
-                match batch_cache {
-                    Some(cache) => message_projection::project_message_cached(&self.store,&sid,&mut event["data"],cache)?,
-                    None => message_projection::project_message(&self.store,&sid,&mut event["data"])?,
+        }
+        if kind == "message.finalized" {
+            let sid = event["stream_id"].as_str().unwrap_or("").to_owned();
+            match batch_cache {
+                Some(cache) => {
+                    message_projection::project_message_cached(&self.store, &sid, &mut event["data"], cache)?
                 }
+                None => message_projection::project_message(&self.store, &sid, &mut event["data"])?,
             }
-            if kind == "context.activated" {
-                if let Some(hash) = event["data"]["context_spec_ref"]["blake3"].as_str() {
-                    if let Some(bytes) = self.store.get_blob(hash)? {
-                        let spec: harness_runtime::ContextSpecPayload = serde_json::from_slice(&bytes)?;
-                        event["data"]["active_message_ids"] = json!(spec.active_messages.iter().map(|m|m.id.as_str()).collect::<Vec<_>>());
-                        if let Some(seq) = spec.through_seq { event["data"]["through_seq"] = json!(seq.to_string()); }
+        }
+        if kind == "context.activated" {
+            if let Some(hash) = event["data"]["context_spec_ref"]["blake3"].as_str() {
+                if let Some(bytes) = self.store.get_blob(hash)? {
+                    let spec: harness_runtime::ContextSpecPayload = serde_json::from_slice(&bytes)?;
+                    event["data"]["active_message_ids"] =
+                        json!(spec.active_messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>());
+                    if let Some(seq) = spec.through_seq {
+                        event["data"]["through_seq"] = json!(seq.to_string());
                     }
                 }
             }
+        }
         Ok(())
     }
 
     pub fn tool_content(&self, params: Value) -> Result<Value> {
-        let session = params["session_id"].as_str().filter(|sid| !sid.is_empty() && *sid != "global").ok_or_else(Error::invalid)?;
+        let session = params["session_id"]
+            .as_str()
+            .filter(|sid| !sid.is_empty() && *sid != "global")
+            .ok_or_else(Error::invalid)?;
         let seq = decimal(params["seq"].as_str().ok_or_else(Error::invalid)?)?;
         let offset = params.get("offset").map(|v| v.as_u64().ok_or_else(Error::invalid)).transpose()?.unwrap_or(0);
-        let raw = self.store.read_with(|c| {
-            let mut q = c.prepare_cached("SELECT payload_json FROM event WHERE stream_id=?1 AND seq=?2 AND type='tool.state'")?;
-            let mut rows = q.query((session, seq))?;
-            Ok(rows.next()?.map(|r| r.get::<_, String>(0)).transpose()?)
-        })?.ok_or_else(Error::not_found)?;
+        let raw = self
+            .store
+            .read_with(|c| {
+                let mut q = c.prepare_cached(
+                    "SELECT payload_json FROM event WHERE stream_id=?1 AND seq=?2 AND type='tool.state'",
+                )?;
+                let mut rows = q.query((session, seq))?;
+                Ok(rows.next()?.map(|r| r.get::<_, String>(0)).transpose()?)
+            })?
+            .ok_or_else(Error::not_found)?;
         let mut data: Value = serde_json::from_str(&raw)?;
         let data = data.as_object_mut().ok_or_else(Error::not_found)?;
         let mut fields = serde_json::Map::new();
         for name in ["output", "display", "error"] {
-            if let Some(value) = data.remove(name) { fields.insert(name.into(), value); }
+            if let Some(value) = data.remove(name) {
+                fields.insert(name.into(), value);
+            }
         }
         let text = serde_json::to_string(&fields)?;
         // Byte offsets at UTF-8 boundaries avoid rescanning from the beginning on each page.
         let offset = usize::try_from(offset).map_err(|_| Error::invalid())?;
-        if !text.is_char_boundary(offset) { return Err(Error::invalid()); }
+        if !text.is_char_boundary(offset) {
+            return Err(Error::invalid());
+        }
         let mut end = text.len().min(offset.saturating_add(32768));
-        while !text.is_char_boundary(end) { end -= 1; }
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
         Ok(json!({"text": &text[offset..end], "next_offset": (end < text.len()).then_some(end)}))
     }
 
@@ -963,14 +1089,29 @@ impl Dispatcher {
         recent: bool,
         child_view: bool,
     ) -> Result<Value> {
-        let (through, after, cut, earlier) = self.store.read_with(|c| {
-            let snapshot = c.unchecked_transaction()?;
-            let Some(through) = harness_store::queries::get_stream_last_seq(&snapshot, session)? else { return Ok(None); };
-            let cut = part_compaction::gseq_at_seq(&snapshot, session, before.map_or(through, |n| n.saturating_sub(1)))?;
-            let window = if recent { part_compaction::recent_window(&snapshot, session, cut, false, RECENT_TURNS)? } else { None };
-            let after = window.map_or(after, |(seq, _)| seq - 1);
-            Ok(Some((through, part_compaction::gseq_at_seq(&snapshot, session, after)?, cut, window.map(|(seq, _)| seq))))
-        })?.ok_or_else(Error::not_found)?;
+        let (through, after, cut, earlier) = self
+            .store
+            .read_with(|c| {
+                let snapshot = c.unchecked_transaction()?;
+                let Some(through) = harness_store::queries::get_stream_last_seq(&snapshot, session)? else {
+                    return Ok(None);
+                };
+                let cut =
+                    part_compaction::gseq_at_seq(&snapshot, session, before.map_or(through, |n| n.saturating_sub(1)))?;
+                let window = if recent {
+                    part_compaction::recent_window(&snapshot, session, cut, false, RECENT_TURNS)?
+                } else {
+                    None
+                };
+                let after = window.map_or(after, |(seq, _)| seq - 1);
+                Ok(Some((
+                    through,
+                    part_compaction::gseq_at_seq(&snapshot, session, after)?,
+                    cut,
+                    window.map(|(seq, _)| seq),
+                )))
+            })?
+            .ok_or_else(Error::not_found)?;
         let mut sub = Subscription {
             sessions: BTreeSet::from([session.to_owned()]),
             global: false,
@@ -1000,13 +1141,11 @@ impl Dispatcher {
             continued_baseline: false,
         };
         let events = self.page(&mut sub, &mut page, limit.min(HISTORY_PAGE_ROWS))?;
-        let next = if page.events_done {
-            None
-        } else {
-            events.last().and_then(|e| e.get("seq"))
-        };
+        let next = if page.events_done { None } else { events.last().and_then(|e| e.get("seq")) };
         let mut result = json!({"events": events, "through_seq": through.to_string(), "next_cursor": next});
-        if recent { result["history_before_seq"] = json!(earlier.map(|seq| seq.to_string())); }
+        if recent {
+            result["history_before_seq"] = json!(earlier.map(|seq| seq.to_string()));
+        }
         Ok(result)
     }
 
@@ -1150,9 +1289,13 @@ impl Dispatcher {
             // 大正文和长思考通过有界分块 RPC 按需读取，引用仍保留 / Defer oversized text and reasoning to bounded content chunks, retaining the blob reference.
             bound_message(&mut event)?;
             let size = serde_json::to_vec(&event)?.len() + 1;
-            if size > PAGE_BYTES - 1024 { return Err(budget()); }
+            if size > PAGE_BYTES - 1024 {
+                return Err(budget());
+            }
             // 首条事件必须放行：上面已保证单条不超限，空页会让游标原地不动、回放卡死 / Always admit the first event; an empty page would never advance the cursor.
-            if !events.is_empty() && projected_bytes + size > PAGE_BYTES - 1024 { break; }
+            if !events.is_empty() && projected_bytes + size > PAGE_BYTES - 1024 {
+                break;
+            }
             projected_bytes += size;
             delivered = event["gseq"].as_str().ok_or_else(Error::internal)?.parse().map_err(|_| Error::internal())?;
             events.push(event);
@@ -1170,7 +1313,9 @@ impl Dispatcher {
             return Ok(Vec::new());
         };
         let mut events = self.page(sub, &mut pending, PAGE_ROWS)?;
-        if let Some(parts) = sub.baseline_parts.as_mut() { parts.compact(&mut events); }
+        if let Some(parts) = sub.baseline_parts.as_mut() {
+            parts.compact(&mut events);
+        }
         let mut out = Vec::new();
         let mut bytes = 0;
         if pending.mode == Mode::Baseline {
@@ -1196,9 +1341,17 @@ impl Dispatcher {
                 || (pending.events_done && pending.live.is_empty())
             {
                 let mut chunk = json!({"subscription_key":sub.key,"cut_gseq":pending.cut.to_string(),"chunk_index":pending.part.to_string(),"complete":pending.events_done&&pending.live.is_empty(),"timeline":events,"live_blocks":live});
-                if let Some((seq, _)) = pending.window { chunk["history_before_seq"] = json!(seq.to_string()); }
+                if let Some((seq, _)) = pending.window {
+                    chunk["history_before_seq"] = json!(seq.to_string());
+                }
                 if checkpointable {
-                    let mut cp = BaselineCheckpoint { cut: pending.cut, after: pending.after, next_part: pending.part + 1, window: pending.window, proof: String::new() };
+                    let mut cp = BaselineCheckpoint {
+                        cut: pending.cut,
+                        after: pending.after,
+                        next_part: pending.part + 1,
+                        window: pending.window,
+                        proof: String::new(),
+                    };
                     cp.proof = self.sign_baseline(&sub.key, &cp).to_hex().to_string();
                     // Echo an opaque string: JS Numbers cannot represent all sequence numbers.
                     chunk["baseline_checkpoint"] = json!(serde_json::to_string(&cp)?);
@@ -1219,7 +1372,9 @@ impl Dispatcher {
                 while let Some(block) = pending.live.front() {
                     let delta = if sub.live_deltas && pending.mode == Mode::Tail {
                         sub.live_bases.get(&block.message_id).and_then(|base| block.delta(base))
-                    } else { None };
+                    } else {
+                        None
+                    };
                     let message = if let Some(delta) = delta {
                         notify("stream.delta", serde_json::to_value(delta)?)
                     } else {
@@ -1242,11 +1397,17 @@ impl Dispatcher {
                 sub.live_bases.retain(|id, _| state.live.contains_key(id));
             }
             if pending.mode != Mode::Tail {
-                let m = notify("subscription.synced",json!({"subscription_key":sub.key,"gseq":pending.cut.to_string(),"log_epoch":self.log_epoch}));
+                let m = notify(
+                    "subscription.synced",
+                    json!({"subscription_key":sub.key,"gseq":pending.cut.to_string(),"log_epoch":self.log_epoch}),
+                );
                 bytes += m.to_string().len();
                 out.push(m);
             } else if pending.cut != sub.through {
-                let m = notify("subscription.watermark",json!({"subscription_key":sub.key,"gseq":pending.cut.to_string(),"log_epoch":self.log_epoch}));
+                let m = notify(
+                    "subscription.watermark",
+                    json!({"subscription_key":sub.key,"gseq":pending.cut.to_string(),"log_epoch":self.log_epoch}),
+                );
                 bytes += m.to_string().len();
                 out.push(m);
             }
