@@ -266,7 +266,7 @@ impl ClaudeBridge {
             };
             let result =
                 tokio::select! { biased; _ = cancel.cancelled() => Err(ProviderError::Cancelled), res = work => res };
-            client.kill();
+            client.kill().await;
             result
         })
     }
