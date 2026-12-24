@@ -25,13 +25,15 @@ Two lines decide when it happens:
 | Line | Claude | Other channels | What happens there |
 |---|---|---|---|
 | `换窗软提醒阈值（%）` (soft) | 75 % | 65 % | The assistant is asked to write down its progress and to change windows at the next good moment |
-| `自动换窗阈值（%）` (upper) | 90 % | 75 % | Minar changes the window at the next safe point |
+| `自动换窗阈值（%）` (upper) | 90 % | 75 % | Minar changes the window at the next safe point. While Claude is working on a turn, it asks Claude to do so, and does it itself only when the window is full |
 
 You can change both [in the settings](configuration.md#feature-switches). Lower values make each step cheaper, but the assistant has to look up details
 more often. The tab `上下文` of the inspector (`Ctrl+J`) shows how full the window is.
 
 You can also ask for it: "Write down your progress and continue in a new window." This makes sense when one part of the work is done and the next part
 needs little of what was said before. On AGY and with the interactive Claude CLI the assistant cannot do this itself.
+
+[Window design](development/window-design.md) describes the exact rules.
 
 The switch `长对话自动换窗与历史压缩` (`enable_skeletal_handoff`) turns all of this off. Then a conversation can become too long for the model.
 
