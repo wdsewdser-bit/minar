@@ -28,7 +28,7 @@ const { FeaturesSection } = await load("/src/features/settings/sections/Features
 const { CommandPalette } = await load("/src/app/CommandPalette.tsx");
 const { SessionPanel } = await load("/src/features/sessions/Sidebar.tsx");
 const { ChatImageThumbs, sessionImages } = await load("/src/features/attachments/ChatImagePreview.tsx");
-const { MessageList } = await load("/src/features/timeline/Messages.tsx");
+const { MessageList } = await load("/src/features/timeline/MessageList.tsx");
 const { RpcError: PageRpcError, RpcUnconfirmedError: PageUnconfirmedError } = await load("/src/rpc/codec.ts");
 
 /** Runs in a reactive root and always disposes it, so a failed assertion cannot leave timers behind. */

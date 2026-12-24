@@ -39,3 +39,7 @@ export const TIER_LABELS: Record<Tier, string> = {
   high: "旗舰 (high)",
   xhigh: "极限 (xhigh)",
 };
+
+const ROLE_LABELS: Record<string, string> = { user: "你", assistant: "助手", system: "系统", tool: "工具" };
+
+export const roleLabel = (role: string | undefined) => ROLE_LABELS[role ?? "assistant"] ?? role ?? "助手";

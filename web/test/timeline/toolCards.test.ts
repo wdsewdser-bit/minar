@@ -5,7 +5,7 @@ import { findAll, type MountedNode, mountServer, mountWith, stubPage, textOf } f
 const { load, nodes } = await mountServer();
 const { createSignal } = await load("solid-js");
 const { ToolActivity } = await load("/src/features/timeline/ToolActivity.tsx");
-const { ToolGroup } = await load("/src/features/timeline/Messages.tsx");
+const { ToolGroup } = await load("/src/features/timeline/ToolGroup.tsx");
 
 const call = (id: string, data: object = {}) => ({
   type: "tool.state",

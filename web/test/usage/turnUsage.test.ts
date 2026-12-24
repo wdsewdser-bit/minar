@@ -24,7 +24,7 @@ test("Fast reflects the latest Codex request tier, regardless of the response ti
 });
 
 const { load } = await ssrServer();
-const { MessageList } = await load("/src/features/timeline/Messages.tsx");
+const { MessageList } = await load("/src/features/timeline/MessageList.tsx");
 
 const visible = (html: string) =>
   html

@@ -17,7 +17,7 @@ import { htmlOf } from "./helpers/html.ts";
 import { ssrServer } from "./helpers/viteServer.ts";
 
 const { load } = await ssrServer();
-const { MessageList } = await load("/src/features/timeline/Messages.tsx");
+const { MessageList } = await load("/src/features/timeline/MessageList.tsx");
 const { SubagentButtons } = await load("/src/features/subagents/SubagentButton.tsx");
 const { Thinking } = await load("/src/features/timeline/Thinking.tsx");
 
