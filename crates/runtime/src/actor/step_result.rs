@@ -206,10 +206,10 @@ where
                             output.last_usage.as_ref().map(|usage| (usage.cache_read_tokens, usage.cache_read_tokens))
                         };
                         if let Some((first, last)) = reads {
-                            let alert =
-                                self.tier_router.observe_usage(&turn.step_provider_id, &turn.step_model_id, first);
+                            let guard = self.tier_router.cache_guard_mut();
+                            let alert = guard.observe_usage(&turn.step_provider_id, &turn.step_model_id, first);
                             if last != first {
-                                self.tier_router.observe_usage(&turn.step_provider_id, &turn.step_model_id, last);
+                                guard.observe_usage(&turn.step_provider_id, &turn.step_model_id, last);
                             }
                             if let Some(alert) = alert {
                                 let record = alert.record(self.clock.now_ms());

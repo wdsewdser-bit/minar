@@ -1666,7 +1666,7 @@ fn cache_guard_isolates_opus_downgrade_from_haiku_and_other_backend_same_model()
     let bedrock = ProviderId("bedrock".into());
 
     // 预热 claude/opus 后切思考并发生 60% 暴跌，仅降级 ("claude", "opus")。
-    assert!(router.observe_usage(&claude, "opus", 10_000).is_none());
+    assert!(router.cache_guard_mut().observe_usage(&claude, "opus", 10_000).is_none());
     let ov1 = router
         .apply_override(
             ModelSelector {
@@ -1680,13 +1680,13 @@ fn cache_guard_isolates_opus_downgrade_from_haiku_and_other_backend_same_model()
         )
         .expect("ov1");
     assert_eq!(ov1.routing_mode, RoutingMode::InPlace);
-    let alert = router.observe_usage(&claude, "opus", 4_000);
+    let alert = router.cache_guard_mut().observe_usage(&claude, "opus", 4_000);
     assert!(alert.is_some());
     let _ = router.on_turn_finished();
 
-    assert!(!router.effective_lossless_thinking_switch(&claude, "opus", &caps));
-    assert!(router.effective_lossless_thinking_switch(&claude, "haiku", &caps));
-    assert!(router.effective_lossless_thinking_switch(&bedrock, "opus", &caps));
+    assert!(!router.cache_guard().effective_lossless_thinking_switch(&claude, "opus", true));
+    assert!(router.cache_guard().effective_lossless_thinking_switch(&claude, "haiku", true));
+    assert!(router.cache_guard().effective_lossless_thinking_switch(&bedrock, "opus", true));
 
     // claude/opus 再次切思考走路径 B。
     let opus_again = router
@@ -3477,7 +3477,6 @@ async fn auto_tier_runs_only_at_boundary_persists_and_respects_user_override() {
 #[test]
 fn auto_subscription_thinking_cache_zero_uses_existing_durable_warning() {
     let mut router = TierRouter::new(test_router_config(Tier::High)).unwrap();
-    let caps = RequestCapabilities::claude_subscription();
     let provider = ProviderId::new("claude");
     router.cache_guard_mut().observe_usage(&provider, "opus", 10000);
     router
@@ -3488,7 +3487,6 @@ fn auto_subscription_thinking_cache_zero_uses_existing_durable_warning() {
                 thinking: Some(ThinkingLevel::Low),
                 duration: OverrideDuration::Pinned,
             },
-            &caps,
             100,
             false,
         )

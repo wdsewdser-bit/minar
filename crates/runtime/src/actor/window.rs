@@ -119,7 +119,7 @@ where
         self.window_usage_source = WindowUsageSource::LocalEstimated;
         self.last_assembled = None;
         self.hot_cache_preserved = false;
-        self.tier_router.notify_all_context_compacted();
+        self.tier_router.cache_guard_mut().on_all_context_compacted();
     }
 
     /// The window after a squash. The provider has not counted it yet, and after a restart nothing would be known

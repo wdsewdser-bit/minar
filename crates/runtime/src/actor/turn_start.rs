@@ -233,12 +233,7 @@ where
             let result = if let Some(d) =
                 tier_decision.as_ref().filter(|d| !d.advice.shadow && d.reason != "explicit_selection")
             {
-                self.tier_router.apply_auto_selection(
-                    selector,
-                    &caps,
-                    self.estimated_window_tokens,
-                    d.switch_breaks_cache,
-                )
+                self.tier_router.apply_auto_selection(selector, self.estimated_window_tokens, d.switch_breaks_cache)
             } else {
                 let caps = self.switch_capabilities(&selector);
                 self.tier_router.apply_override(selector, &caps, self.estimated_window_tokens)

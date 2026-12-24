@@ -1037,7 +1037,7 @@ fn tier_router_arms_reverse_thinking_switch_check_on_revert_and_compares_against
 
     // Establish warm cache baseline on baseline target (claude/opus, High thinking).
     let claude = ProviderId::new("claude");
-    assert!(router.observe_usage(&claude, "opus", 20_000).is_none());
+    assert!(router.cache_guard_mut().observe_usage(&claude, "opus", 20_000).is_none());
 
     // Temporary Turn override on the same model changing thinking High -> XHigh.
     let sel = ModelSelector {
@@ -1051,7 +1051,7 @@ fn tier_router_arms_reverse_thinking_switch_check_on_revert_and_compares_against
     assert!(router.cache_guard().pending_check().is_some());
 
     // Forward step succeeds with warm cache (consumes forward check).
-    assert!(router.observe_usage(&claude, "opus", 20_000).is_none());
+    assert!(router.cache_guard_mut().observe_usage(&claude, "opus", 20_000).is_none());
     assert!(router.cache_guard().pending_check().is_none());
 
     // Turn finishes and reverts XHigh -> High: W08 must arm reverse thinking-switch check!
@@ -1063,7 +1063,7 @@ fn tier_router_arms_reverse_thinking_switch_check_on_revert_and_compares_against
     );
 
     // If cache drops >50% on the return leg back at baseline thinking, downgrade triggers!
-    let alert = router.observe_usage(&claude, "opus", 2_000);
+    let alert = router.cache_guard_mut().observe_usage(&claude, "opus", 2_000);
     assert!(alert.is_some(), "reverse thinking-switch cache drop must trigger dynamic capability downgrade");
 }
 
