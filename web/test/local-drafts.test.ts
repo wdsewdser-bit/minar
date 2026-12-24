@@ -45,6 +45,19 @@ test("text persistence is opt-in, bound to device + log + session, excluding hom
   assert.equal(tab().recoverLocal("x"), false);
 });
 
+test("drafts of a release before 1.0 move to the new name and leave no copy behind", () => {
+  const { tab, data } = browser();
+  const rows = JSON.stringify([{ session: "s", text: "from the old release", at: Date.now() }]);
+  data.set('harness.localDrafts.v1.["one","a"]', rows);
+  const drafts = tab();
+  assert.equal(drafts.localEnabled(), true);
+  assert.equal(drafts.recoverLocal("s"), true);
+  assert.equal(drafts.get("s"), "from the old release");
+  assert.deepEqual([...data.keys()], ['minar.localDrafts.v1.["one","a"]']);
+  drafts.enableLocal(false);
+  assert.equal(data.size, 0);
+});
+
 test("a pending send is not restored; definitive reject restores; a stale ACK never clears a later edit", () => {
   const { tab, data } = browser();
   const a = tab();

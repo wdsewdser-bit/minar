@@ -148,10 +148,10 @@ test("notifyPref defaults to false and persists changes to localStorage", () => 
   try {
     setNotifyPref(true);
     assert.equal(notifyPref(), true);
-    assert.equal(store.get("harness.notify"), "true");
+    assert.equal(store.get("minar.notify"), "true");
     setNotifyPref(false);
     assert.equal(notifyPref(), false);
-    assert.equal(store.get("harness.notify"), "false");
+    assert.equal(store.get("minar.notify"), "false");
   } finally {
     if (prev) Object.defineProperty(globalThis, "localStorage", prev);
     else delete (globalThis as { localStorage?: unknown }).localStorage;

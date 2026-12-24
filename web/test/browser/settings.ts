@@ -158,7 +158,7 @@ test("the settings page", { timeout: SCENARIO_MS }, async (t) => {
       const appearance = () =>
         evaluate(`[
           document.documentElement.dataset.theme, document.documentElement.dataset.accent,
-          localStorage.getItem("harness.theme"), localStorage.getItem("harness.accent"),
+          localStorage.getItem("minar.theme"), localStorage.getItem("minar.accent"),
         ]`);
       const choose = async () => {
         await click("document.querySelector('[aria-label=主题] button:nth-child(2)')");

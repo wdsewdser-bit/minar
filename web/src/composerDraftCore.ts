@@ -35,7 +35,7 @@ export class ComposerDrafts {
     this.onError = onError;
     this.storage = storage && epoch && device ? new LocalDrafts(storage, epoch, device) : undefined;
     this.enabled[1](false);
-    this.withStore((db) => this.enabled[1](db.enabled()));
+    this.withStore((db) => this.enabled[1](db.open()));
   }
 
   clearOwner() {

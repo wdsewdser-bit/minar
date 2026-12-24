@@ -428,8 +428,8 @@ test("appearance preview does not persist; discard restores both saved choices",
   prefs.setAccentPref(draft.accent);
   prefs.previewAppearance();
   assert.deepEqual(dataset, draft);
-  assert.equal(writes.get("harness.theme"), draft.theme);
-  assert.equal(writes.get("harness.accent"), draft.accent);
+  assert.equal(writes.get("minar.theme"), draft.theme);
+  assert.equal(writes.get("minar.accent"), draft.accent);
 });
 
 // ---- 5. 离线可读 / Offline browsing

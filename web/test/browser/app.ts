@@ -33,7 +33,7 @@ test("the App in a browser", { timeout: SCENARIO_MS }, async (t) => {
     await t.test("a click on a desktop notification opens its session", async () => {
       await tab.resize(1440, 900);
       await start(`
-        localStorage.setItem("harness.notify", "true");
+        localStorage.setItem("minar.notify", "true");
         window.notifications = [];
         window.Notification = class {
           static permission = "granted";

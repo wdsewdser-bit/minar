@@ -1,12 +1,13 @@
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { KeyedFor } from "./components/KeyedFor.tsx";
 import { formatTime } from "./lib/format/time.ts";
+import { readStored, writeStored } from "./lib/stored.ts";
 import { type ChildNoticeState, currentQuotaWarning, type QuotaWarning, quotaWarningPlan } from "./quotaWarning.ts";
 import type { CurrentProvider, QuotaBucketStatus } from "./types.ts";
 import { Icon } from "./ui.tsx";
 import { quotaWindowName } from "./usageCore.ts";
 
-const CLOSED_KEY = "harness.closedQuotaWarnings";
+const CLOSED = "closedQuotaWarnings";
 
 const CHILD_LINES: [ChildNoticeState, string][] = [
   ["told", "已通知子代理"],
@@ -16,7 +17,7 @@ const CHILD_LINES: [ChildNoticeState, string][] = [
 
 function readClosed(): string[] {
   try {
-    const ids: unknown = JSON.parse(globalThis.localStorage?.getItem(CLOSED_KEY) ?? "[]");
+    const ids: unknown = JSON.parse(readStored(CLOSED) ?? "[]");
     return Array.isArray(ids) ? ids.map(String) : [];
   } catch {
     return [];
@@ -28,11 +29,7 @@ const [closed, setClosed] = createSignal(readClosed());
 
 function close(id: string) {
   setClosed((ids) => [...ids, id].slice(-20));
-  try {
-    globalThis.localStorage?.setItem(CLOSED_KEY, JSON.stringify(closed()));
-  } catch {
-    // Without storage the warning is closed until the next reload.
-  }
+  writeStored(CLOSED, JSON.stringify(closed()));
 }
 
 /** Warnings about a nearly used up quota. They stay above the timeline, because their place in a running turn is out of view. */
