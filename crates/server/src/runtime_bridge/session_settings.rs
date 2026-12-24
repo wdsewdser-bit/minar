@@ -166,13 +166,8 @@ impl RuntimeService {
 
     pub(super) fn load_features(&self, scope: &str, owner_id: &str) -> Result<HarnessFeatures> {
         if scope == "session" {
-            let s: Option<String> = self.store.read_with(|c| {
-                let mut q = c.prepare("SELECT features_json FROM session WHERE id=?1")?;
-                let mut r = q.query([owner_id])?;
-                Ok(if let Some(row) = r.next()? { Some(row.get(0)?) } else { None })
-            })?;
-            let json_str = s.ok_or_else(Error::not_found)?;
-            let mut features: HarnessFeatures = serde_json::from_str(&json_str)?;
+            let mut features =
+                stored_settings::session_features(&self.store, owner_id)?.ok_or_else(Error::not_found)?;
             let machine = self.load_features("machine", "default")?;
             // `enable_mistake_notes` is a single universal global switch across all sessions/channels.
             features.enable_mistake_notes = machine.enable_mistake_notes;

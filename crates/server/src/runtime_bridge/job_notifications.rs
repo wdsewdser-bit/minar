@@ -3,7 +3,7 @@
 use super::*;
 use crate::agy_mcp::window::{AutoHandoff, AUTO_WAKE_KIND, AUTO_WAKE_PROMPT, AUTO_WAKE_VALID};
 use harness_store::event_log::{append_in_tx, NewEvent};
-use harness_store::JobNotificationRecord;
+use harness_store::{meta, JobNotificationRecord};
 use harness_types::{
     tiers::{ModelSelector, OverrideDuration},
     JobNotificationPayload, MessageId,
@@ -664,11 +664,8 @@ pub(super) fn recover_bridge_jobs(store: &Store, dispatcher: &Dispatcher) -> Res
     // so large databases never scan all historical job.changed events on every startup.
     const RECONCILE_WATERMARK_KEY: &str = "bridge_job_reconciled_at_ms";
     let (missing, max_seen_ms) = store.read_with(move |conn| {
-        let watermark: i64 = conn
-            .query_row("SELECT CAST(value_json AS INTEGER) FROM meta WHERE key=?1", [RECONCILE_WATERMARK_KEY], |r| {
-                r.get(0)
-            })
-            .unwrap_or(i64::MIN);
+        // Without a readable mark every job is compared again.
+        let watermark: i64 = meta::get(conn, RECONCILE_WATERMARK_KEY).ok().flatten().unwrap_or(i64::MIN);
         let mut query = conn.prepare(
             "SELECT j.id,j.session_id,j.parent_run_id,j.kind,j.result_json,j.updated_at_ms
              FROM job j JOIN session s ON s.id=j.session_id
@@ -741,14 +738,7 @@ pub(super) fn recover_bridge_jobs(store: &Store, dispatcher: &Dispatcher) -> Res
     }
     if max_seen_ms > i64::MIN {
         let next_watermark = max_seen_ms.saturating_add(1);
-        let _ = store.write_with(move |tx, _| {
-            tx.execute(
-                "INSERT INTO meta(key,value_json) VALUES(?1,?2)
-                 ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
-                (RECONCILE_WATERMARK_KEY, next_watermark.to_string()),
-            )?;
-            Ok(())
-        });
+        let _ = store.write_with(move |tx, _| meta::set(tx, RECONCILE_WATERMARK_KEY, &next_watermark));
     }
     Ok(())
 }

@@ -124,6 +124,7 @@ use sessions::derive_session_title;
 use sessions::is_placeholder_session_title;
 mod session_constraint;
 mod session_settings;
+mod stored_settings;
 use session_settings::parse_session_selector;
 use session_settings::parse_thinking;
 use session_settings::parse_tier;
