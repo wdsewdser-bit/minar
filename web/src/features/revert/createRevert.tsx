@@ -1,5 +1,5 @@
 import { createMemo, createSignal, For, Show } from "solid-js";
-import { Dialog } from "../../components/ui.tsx";
+import { Dialog } from "../../components/Dialog.tsx";
 import { explainError } from "../../lib/errors.ts";
 import { compareSeq } from "../../lib/seq.ts";
 import type { HarnessRpcClient } from "../../rpc/client.ts";

@@ -1,4 +1,4 @@
-import { LogoutButton } from "../features/sessions/Sidebar.tsx";
+import { LogoutButton } from "../features/auth/LogoutButton.tsx";
 import { Settings } from "../features/settings/Settings.tsx";
 import { zhReason } from "../lib/text.ts";
 import { buildTierSetParams } from "../state/features.ts";

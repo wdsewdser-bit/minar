@@ -16,9 +16,11 @@ import type { DurableEvent, SubagentItem } from "../../src/types.ts";
 import { ssrServer } from "../helpers/viteServer.ts";
 
 const { load, openTools } = await ssrServer();
-const { ChildSessionOpener, ToolActivity, ToolCard, toolActivity, cleanRationale } = await load(
-  "/src/features/timeline/ToolActivity.tsx",
-);
+const { ChildSessionOpener } = await load("/src/features/timeline/toolContext.ts");
+const { ToolActivity } = await load("/src/features/timeline/ToolActivity.tsx");
+const { ToolCard } = await load("/src/features/timeline/ToolCard.tsx");
+const { toolActivity } = await load("/src/features/timeline/toolCalls.ts");
+const { cleanRationale } = await load("/src/features/timeline/toolText.ts");
 
 test("tool summary separates the state and cleans the rationale without changing the body text", () => {
   assert.equal(cleanRationale("  操作说明 : 检查目录\n保留下一行"), "检查目录");

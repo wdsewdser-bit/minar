@@ -1,5 +1,6 @@
 import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
-import { Dialog, Icon } from "../../components/ui.tsx";
+import { Dialog } from "../../components/Dialog.tsx";
+import { Icon } from "../../components/Icon.tsx";
 import { errorText } from "../../lib/errors.ts";
 import { formatTime } from "../../lib/format/time.ts";
 import type { HarnessRpcClient } from "../../rpc/client.ts";

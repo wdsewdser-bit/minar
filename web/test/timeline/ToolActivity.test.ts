@@ -7,7 +7,8 @@ import { visibleText } from "../helpers/html.ts";
 import { ssrServer } from "../helpers/viteServer.ts";
 
 const { load, openTools } = await ssrServer();
-const { ToolActivity, toolActivity } = await load("/src/features/timeline/ToolActivity.tsx");
+const { ToolActivity } = await load("/src/features/timeline/ToolActivity.tsx");
+const { toolActivity } = await load("/src/features/timeline/toolCalls.ts");
 /** The cards of these events after a click on each. */
 const openHtml = (events: { type: string; data: Record<string, unknown> }[]) => {
   openTools(events);

@@ -1,7 +1,8 @@
 import { Show } from "solid-js";
 import { LoadError } from "../../../components/LoadError.tsx";
+import { Select } from "../../../components/Select.tsx";
 import { NumberRow, SettingsRow } from "../../../components/SettingsCard.tsx";
-import { Select, Toggle } from "../../../components/ui.tsx";
+import { Toggle } from "../../../components/Toggle.tsx";
 import type { DecisionSettings } from "../../../rpc/wire.ts";
 import type { DecisionDraft } from "../drafts/createDecisionDraft.ts";
 import { DecisionAdvanced } from "./DecisionAdvanced.tsx";

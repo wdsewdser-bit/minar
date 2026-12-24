@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { ComposerDrafts } from "../src/features/composer/composerDrafts.ts";
 import { HarnessRpcClient } from "../src/rpc/client.ts";
@@ -21,13 +22,14 @@ const { createSessionCrud } = await load("/src/features/sessions/createSessionCr
 const { createComposerSubmit, UNCONFIRMED_SEND_HINT } = await load("/src/features/composer/createComposerSubmit.ts");
 const { createInspectorData } = await load("/src/features/inspector/createInspectorData.ts");
 const { Markdown } = await load("/src/components/Markdown.tsx");
-const { ApprovalCards } = await load("/src/features/composer/Composer.tsx");
+const { ApprovalCards } = await load("/src/features/approvals/ApprovalCards.tsx");
 const { ContextTab } = await load("/src/features/inspector/ContextTab.tsx");
 const { DiffTab } = await load("/src/features/inspector/DiffTab.tsx");
 const { FeaturesSection } = await load("/src/features/settings/sections/FeaturesSection.tsx");
 const { CommandPalette } = await load("/src/app/CommandPalette.tsx");
-const { SessionPanel } = await load("/src/features/sessions/Sidebar.tsx");
-const { ChatImageThumbs, sessionImages } = await load("/src/features/attachments/ChatImagePreview.tsx");
+const { SessionPanel } = await load("/src/features/sessions/SessionPanel.tsx");
+const { ChatImageThumbs } = await load("/src/features/attachments/ChatImageThumbs.tsx");
+const { sessionImages } = await load("/src/features/attachments/gallery.ts");
 const { MessageList } = await load("/src/features/timeline/MessageList.tsx");
 const { RpcError: PageRpcError, RpcUnconfirmedError: PageUnconfirmedError } = await load("/src/rpc/codec.ts");
 
@@ -1013,12 +1015,20 @@ test("C20. the first download leaves out what is opened later", async () => {
   };
   await visit("/src/app/App.tsx");
   assert.ok(
-    eager.has("/src/features/sessions/Sidebar.tsx") && eager.has("/src/features/timeline/projection.ts"),
+    eager.has("/src/features/sessions/SessionPanel.tsx") && eager.has("/src/features/timeline/projection.ts"),
     "the walk follows static imports",
   );
-  const later = ["Settings", "InspectorContent", "SubagentPanel", "Ledger", "AutomationList", "RunReceipt"];
+  const later = [
+    "app/InspectorContent.tsx",
+    "features/automations/AutomationList.tsx",
+    "features/ledger/LedgerPanel.tsx",
+    "features/runs/RunReceiptDialog.tsx",
+    "features/settings/Settings.tsx",
+    "features/subagents/SubagentList.tsx",
+  ].map((file) => `/src/${file}`);
+  for (const url of later) assert.ok(existsSync(new URL(`..${url}`, import.meta.url)), `${url} is a file`);
   assert.deepEqual(
-    [...eager].filter((url) => later.some((name) => url.endsWith(`/${name}.tsx`))),
+    later.filter((url) => eager.has(url)),
     [],
   );
 });

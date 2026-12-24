@@ -1,13 +1,15 @@
 import { For, Show } from "solid-js";
+import { Icon } from "../../../components/Icon.tsx";
 import { LoadError } from "../../../components/LoadError.tsx";
+import { Select } from "../../../components/Select.tsx";
 import { SettingsCard, SettingsRow } from "../../../components/SettingsCard.tsx";
-import { Icon, Select } from "../../../components/ui.tsx";
 import type { FieldDrafts } from "../../../lib/fieldDrafts.ts";
 import { TIER_LABELS } from "../../../lib/labels.ts";
 import type { ProviderStatus } from "../../../rpc/wire.ts";
 import { setUltraRoleTier } from "../../../state/features.ts";
 import type { ModelListResponse, ModelPoolItem, Tier, TierBindingInfo } from "../../../types.ts";
-import { ModelChoice, thinkingLabel } from "../../models/ModelChoice.tsx";
+import { ModelChoice } from "../../models/ModelChoice.tsx";
+import { thinkingLabel } from "../../models/modelLabels.ts";
 import type { KeepaliveDraft } from "../drafts/createKeepaliveDraft.ts";
 import type { TierDraft, TierScope } from "../drafts/createTierDraft.ts";
 import type { UltraDraft } from "../drafts/createUltraDraft.ts";

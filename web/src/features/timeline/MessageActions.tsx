@@ -1,5 +1,6 @@
 import { Index, Show } from "solid-js";
-import { Icon, type MenuItem, MoreMenu } from "../../components/ui.tsx";
+import { Icon } from "../../components/Icon.tsx";
+import { type MenuItem, MoreMenu } from "../../components/MoreMenu.tsx";
 import { showTimePref } from "../../lib/prefs.ts";
 import type { TimelineMessage } from "../../types.ts";
 import type { MessageCommands } from "./commands.ts";

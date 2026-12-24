@@ -32,7 +32,7 @@ const ev = (seq: number, type: string, data: Record<string, unknown>, run_id = "
 
 const { load } = await ssrServer();
 const { ReplayTimeline } = await load("/test/replay/ReplayTimeline.tsx");
-const { SessionPanel } = await load("/src/features/sessions/Sidebar.tsx");
+const { SessionPanel } = await load("/src/features/sessions/SessionPanel.tsx");
 const { SETTINGS_SECTIONS } = await load("/src/features/settings/settingsIndex.ts");
 
 const session = (
@@ -556,7 +556,7 @@ test("settings: the basic tier is exactly presets, models, providers, devices an
 
 // ---- 没有会话也能先选附件 / Attachments before the first session exists
 test("attachments picked before a session exist are staged locally and uploaded once the first send creates one", async () => {
-  const { createAttachmentDrafts } = await load("/src/features/attachments/AttachmentPicker.tsx");
+  const { createAttachmentDrafts } = await load("/src/features/attachments/createAttachmentDrafts.ts");
   const opened: string[] = [];
   class FakeXhr {
     status = 200;

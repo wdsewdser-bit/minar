@@ -1,5 +1,5 @@
 import { Show } from "solid-js";
-import { Icon } from "../components/ui.tsx";
+import { Icon } from "../components/Icon.tsx";
 import { inspectorOpenPref, inspectorTabPref } from "../lib/prefs.ts";
 import { useApp } from "./context.ts";
 

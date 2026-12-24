@@ -1,4 +1,4 @@
-import type { ProviderSave } from "../../rpc/wire.ts";
+import type { ProviderSave, ProviderStatus } from "../../rpc/wire.ts";
 
 export interface ProviderDraft {
   id: string;
@@ -161,3 +161,24 @@ export function validateProviderDraft(d: ProviderDraft): string | null {
     return "密钥环境变量名只能包含字母、数字和下划线（填变量名，不是密钥值）";
   return null;
 }
+
+export const KIND_OPTIONS = [
+  { value: "chat_completions", label: "OpenAI chat" },
+  { value: "responses", label: "OpenAI responses" },
+  { value: "deepseek", label: "DeepSeek" },
+  { value: "anthropic", label: "Anthropic" },
+];
+
+/** 保存时只回传自动拉取的模型；手动模型单独保存，避免删除后残留 / Send only discovered models; manual ones travel separately. */
+export function discoveredModels(p: ProviderStatus | undefined): string[] {
+  const custom = new Set(p?.custom_models ?? []);
+  return (p?.models ?? []).filter((m) => !custom.has(m));
+}
+
+export const EMPTY_PROVIDER_DRAFT: ProviderDraft = {
+  id: "",
+  url: "",
+  keyEnv: "",
+  keyMode: "direct",
+  kind: "chat_completions",
+};

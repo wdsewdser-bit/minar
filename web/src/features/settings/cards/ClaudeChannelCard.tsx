@@ -15,7 +15,7 @@ const channels: { id: ClaudeChannel; label: string; detail: string }[] = [
   },
 ];
 
-export function ClaudeChannelSettings(props: {
+export function ClaudeChannelCard(props: {
   state: ReturnType<typeof createChannelDraft>;
   canManage: boolean;
   saving: boolean;

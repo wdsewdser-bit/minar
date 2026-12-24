@@ -1,6 +1,6 @@
 import { Show } from "solid-js";
 import { NumberRow, SettingsRow, TextRow } from "../../../components/SettingsCard.tsx";
-import { Toggle } from "../../../components/ui.tsx";
+import { Toggle } from "../../../components/Toggle.tsx";
 import type { McpDraft } from "../drafts/createMcpDraft.ts";
 import { formatMcpStatusText, parseCommaList } from "./mcp.ts";
 

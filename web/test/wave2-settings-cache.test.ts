@@ -14,7 +14,8 @@ import { ssrServer } from "./helpers/viteServer.ts";
 
 const { load } = await ssrServer();
 
-const { QuotaIndicator, QuotaDetails } = await load("/src/features/usage/TopBar.tsx");
+const { QuotaIndicator } = await load("/src/features/usage/QuotaIndicator.tsx");
+const { QuotaDetails } = await load("/src/features/usage/QuotaDetails.tsx");
 const { ContextTab } = await load("/src/features/inspector/ContextTab.tsx");
 const { Settings } = await load("/src/features/settings/Settings.tsx");
 

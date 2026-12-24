@@ -1,5 +1,5 @@
 import type { createComposerSubmit } from "../features/composer/createComposerSubmit.ts";
-import { thinkingLabel } from "../features/models/ModelChoice.tsx";
+import { thinkingLabel } from "../features/models/modelLabels.ts";
 import { displayTarget, modelLabel, restoreThinking } from "../features/providers/providerStatus.ts";
 import type { createSessionCrud } from "../features/sessions/createSessionCrud.ts";
 import type { SettingsSection } from "../features/settings/settingsIndex.ts";

@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, onCleanup, onMount, untrack } from "solid-js";
 import { createApprovalBadge } from "../features/approvals/createApprovalBadge.ts";
-import { setChatImagePreviewOn } from "../features/attachments/ChatImagePreview.tsx";
+import { setChatImagePreviewOn } from "../features/attachments/gallery.ts";
 import { createAuth } from "../features/auth/createAuth.ts";
 import { isLanEntry, watchLoginFragments } from "../features/auth/pairing.ts";
 import { createAutomations } from "../features/automations/createAutomations.ts";

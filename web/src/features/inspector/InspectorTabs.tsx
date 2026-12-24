@@ -1,6 +1,6 @@
 import { Show } from "solid-js";
 import { Tabs } from "../../components/Choices.tsx";
-import { Icon } from "../../components/ui.tsx";
+import { Icon } from "../../components/Icon.tsx";
 import { shortcut } from "../../lib/shortcut.ts";
 import type { WorkbenchTab } from "./types.ts";
 

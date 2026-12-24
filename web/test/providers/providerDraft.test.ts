@@ -4,7 +4,7 @@ import { button, click, findAll, labelled, mountServer, mountWith, textOf, type 
 
 const { load, nodes } = await mountServer();
 const { createSignal } = await load("solid-js");
-const { ProvidersSection } = await load("/src/features/providers/Providers.tsx");
+const { ProviderList } = await load("/src/features/providers/ProviderList.tsx");
 const { ConfirmHost } = await load("/src/components/ConfirmDialog.tsx");
 
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -23,7 +23,7 @@ const provider = (id: string) => ({
 test("an edited provider form survives a refresh of the list and its own save", async (t) => {
   const [items, setItems] = createSignal([provider("one"), provider("two")]);
   let saved: (text: string) => void = () => {};
-  const { root, dispose } = mountWith(nodes, ProvidersSection, {
+  const { root, dispose } = mountWith(nodes, ProviderList, {
     get items() {
       return items();
     },
@@ -47,7 +47,7 @@ test("an edited provider form survives a refresh of the list and its own save", 
 });
 
 test("another provider card opens over an edited form only when the user agrees", async (t) => {
-  const { root, dispose } = mountWith(nodes, ProvidersSection, {
+  const { root, dispose } = mountWith(nodes, ProviderList, {
     items: [provider("one"), provider("two")],
     busyId: "",
     canManage: true,

@@ -2,10 +2,10 @@ import { Show } from "solid-js";
 import { SettingsCard } from "../../../components/SettingsCard.tsx";
 import type { ProviderStatus } from "../../../rpc/wire.ts";
 import type { ModelPoolItem } from "../../../types.ts";
-import { AutomationsCard } from "../../automations/AutomationList.tsx";
+import { AutomationsCard } from "../../automations/AutomationsCard.tsx";
 import type { Automations } from "../../automations/createAutomations.ts";
 import { DecisionCard } from "../cards/DecisionCard.tsx";
-import { QuotaAutomationSettings } from "../cards/QuotaAutomationCard.tsx";
+import { QuotaAutomationCard } from "../cards/QuotaAutomationCard.tsx";
 import type { DecisionDraft } from "../drafts/createDecisionDraft.ts";
 import type { QuotaDraft } from "../drafts/createQuotaDraft.ts";
 
@@ -38,7 +38,7 @@ export function AutomationSection(props: {
       </Show>
       <Show when={props.quota.available()}>
         <section class="sv2-card sv2-card-embed">
-          <QuotaAutomationSettings state={props.quota} saving={props.saving} />
+          <QuotaAutomationCard state={props.quota} saving={props.saving} />
         </section>
       </Show>
       <SettingsCard

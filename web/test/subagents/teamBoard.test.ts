@@ -6,7 +6,8 @@ import { htmlOf } from "../helpers/html.ts";
 import { ssrServer } from "../helpers/viteServer.ts";
 
 const { load } = await ssrServer();
-const { SubagentList, TeamCards } = await load("/src/features/subagents/SubagentPanel.tsx");
+const { SubagentList } = await load("/src/features/subagents/SubagentList.tsx");
+const { TeamCards } = await load("/src/features/subagents/TeamCards.tsx");
 const renderTeam = (board?: TeamBoard) => htmlOf(() => TeamCards({ sessionId: "root", board }));
 const renderAgents = (board?: TeamBoard) =>
   htmlOf(() =>

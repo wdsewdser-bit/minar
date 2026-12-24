@@ -1,7 +1,7 @@
 import { For, Show } from "solid-js";
 import { Choices } from "../../../components/Choices.tsx";
 import { SettingsCard, SettingsRow } from "../../../components/SettingsCard.tsx";
-import { Toggle } from "../../../components/ui.tsx";
+import { Toggle } from "../../../components/Toggle.tsx";
 import { ACCENTS, type ThemePref } from "../../../lib/prefs.ts";
 import type { AppearanceDraft } from "../drafts/createAppearanceDraft.ts";
 

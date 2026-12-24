@@ -1,9 +1,10 @@
 import { Show } from "solid-js";
-import { Icon } from "../components/ui.tsx";
+import { Icon } from "../components/Icon.tsx";
 import { isLanEntry } from "../features/auth/pairing.ts";
 import { PersistentCompanion } from "../features/companion/PersistentCompanion.tsx";
-import { SubagentButtons } from "../features/subagents/SubagentButton.tsx";
-import { connectionLabel, TitleButton } from "../features/usage/TopBar.tsx";
+import { TitleButton } from "../features/sessions/TitleButton.tsx";
+import { SubagentButtons } from "../features/subagents/SubagentButtons.tsx";
+import { connectionLabel } from "../lib/labels.ts";
 import {
   inspectorOpenPref,
   inspectorTabPref,

@@ -72,23 +72,23 @@ const cards: Record<string, { mount: () => Promise<any>; loaded: RegExp }> = {
     loaded: /开启空闲保活/,
     mount: async () => {
       const { createKeepaliveDraft } = await load("/src/features/settings/drafts/createKeepaliveDraft.ts");
-      const { CacheKeepaliveSettings } = await load("/src/features/settings/cards/CacheKeepaliveCard.tsx");
+      const { CacheKeepaliveCard } = await load("/src/features/settings/cards/CacheKeepaliveCard.tsx");
       const source = { loadCacheKeepalive: flaky(keepalive), saveCacheKeepalive: async (config: object) => config };
       const state = owned(() => createKeepaliveDraft(source));
-      return mountWith(nodes, CacheKeepaliveSettings, { state, saving: false });
+      return mountWith(nodes, CacheKeepaliveCard, { state, saving: false });
     },
   },
   "quota automation": {
     loaded: /开启额度自动化/,
     mount: async () => {
       const { createQuotaDraft } = await load("/src/features/settings/drafts/createQuotaDraft.ts");
-      const { QuotaAutomationSettings } = await load("/src/features/settings/cards/QuotaAutomationCard.tsx");
+      const { QuotaAutomationCard } = await load("/src/features/settings/cards/QuotaAutomationCard.tsx");
       const source = {
         loadQuotaAutomation: flaky({ enabled: true, threshold_percent: 90, credits_fallback: false }),
         saveQuotaAutomation: async (config: object) => config,
       };
       const state = owned(() => createQuotaDraft(source));
-      return mountWith(nodes, QuotaAutomationSettings, { state, saving: false });
+      return mountWith(nodes, QuotaAutomationCard, { state, saving: false });
     },
   },
   "decision service": {
@@ -115,14 +115,14 @@ for (const [name, card] of Object.entries(cards)) {
 
 test("the Claude channel can be chosen after a failed first load", async (t) => {
   const { createChannelDraft } = await load("/src/features/settings/drafts/createChannelDraft.ts");
-  const { ClaudeChannelSettings } = await load("/src/features/settings/cards/ClaudeChannelCard.tsx");
+  const { ClaudeChannelCard } = await load("/src/features/settings/cards/ClaudeChannelCard.tsx");
   const state = owned(() =>
     createChannelDraft({
       loadClaudeChannel: flaky("sdk_harness"),
       saveClaudeChannel: async (channel: string) => channel,
     }),
   );
-  const { root, dispose } = mountWith(nodes, ClaudeChannelSettings, { state, canManage: true, saving: false });
+  const { root, dispose } = mountWith(nodes, ClaudeChannelCard, { state, canManage: true, saving: false });
   t.after(dispose);
   await settle();
   const radios = () => findAll(root, (node) => node.props.type === "radio");

@@ -3,7 +3,7 @@ import { Fold } from "../../components/Fold.tsx";
 import { Markdown } from "../../components/Markdown.tsx";
 import { copyText } from "../../lib/clipboard.ts";
 import type { TimelineMessage, TurnUsageSummary } from "../../types.ts";
-import { MessageAttachments } from "../attachments/AttachmentPicker.tsx";
+import { MessageAttachments } from "../attachments/MessageAttachments.tsx";
 import { AssistantMessage } from "./AssistantMessage.tsx";
 import type { MessageCommands } from "./commands.ts";
 import { copyMessageText } from "./copyMessage.ts";

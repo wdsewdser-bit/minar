@@ -1,24 +1,25 @@
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import { confirmDialog } from "../../components/ConfirmDialog.tsx";
+import { Dialog } from "../../components/Dialog.tsx";
 import { RawText } from "../../components/Fold.tsx";
-import { Dialog, Icon, Select } from "../../components/ui.tsx";
-import { errorText } from "../../lib/errors.ts";
+import { Icon } from "../../components/Icon.tsx";
 import { formatTime } from "../../lib/format/time.ts";
 import { zhOnly, zhReason } from "../../lib/text.ts";
 import type { ProviderSave, ProviderStatus } from "../../rpc/wire.ts";
 import type { ProviderDeleteResult } from "../../types.ts";
+import { ProviderForm } from "./ProviderForm.tsx";
 import {
-  addCustomModel,
   customDraftFields,
-  looksLikeKey,
+  discoveredModels,
+  EMPTY_PROVIDER_DRAFT,
+  KIND_OPTIONS,
   type ProviderDraft,
   providerPayload,
-  validateProviderDraft,
-  withPastedKey,
 } from "./providerDraft.ts";
-import { providerAvailability, unavailableProviderLabel } from "./providerStatus.ts";
+import { providerAvailability, providerDeleteError, unavailableProviderLabel } from "./providerStatus.ts";
 
 const CONNECTIVITY: Record<string, string> = { unchecked: "未检测", reachable: "可连通", unreachable: "不可连通" };
+
 const CONVERSATION: Record<string, string> = {
   unverified: "待验证",
   checking: "检测中",
@@ -27,6 +28,7 @@ const CONVERSATION: Record<string, string> = {
   auth_invalid: "认证无效",
   unavailable: "不可用",
 };
+
 const SOURCE: Record<string, string> = {
   fallback: "回退列表",
   discovered: "已发现",
@@ -34,286 +36,12 @@ const SOURCE: Record<string, string> = {
   config: "配置",
   api: "接口拉取",
 };
-const KIND_OPTIONS = [
-  { value: "chat_completions", label: "OpenAI chat" },
-  { value: "responses", label: "OpenAI responses" },
-  { value: "deepseek", label: "DeepSeek" },
-  { value: "anthropic", label: "Anthropic" },
-];
-
-/** 保存时只回传自动拉取的模型；手动模型单独保存，避免删除后残留 / Send only discovered models; manual ones travel separately. */
-export function discoveredModels(p: ProviderStatus | undefined): string[] {
-  const custom = new Set(p?.custom_models ?? []);
-  return (p?.models ?? []).filter((m) => !custom.has(m));
-}
-
-export const EMPTY_PROVIDER_DRAFT: ProviderDraft = {
-  id: "",
-  url: "",
-  keyEnv: "",
-  keyMode: "direct",
-  kind: "chat_completions",
-};
-
-/** 删除接口的错误码转中文 / Chinese text for provider.delete errors. */
-export function providerDeleteError(err: unknown): string {
-  const raw = errorText(err);
-  const code = (err as { codeName?: string } | null)?.codeName ?? raw;
-  if (/PROVIDER_BUSY/.test(code + raw)) return "有回合正在运行或待提交，等回合完成后再删除";
-  if (/BUILTIN_CHATGPT/.test(code + raw)) return "ChatGPT 是内置供应商，不能删除；可在上方管理订阅账号";
-  if (/KEY_DELETE_FAILED/.test(code + raw)) return "本地密钥清理失败，供应商未删除";
-  if (/FORBIDDEN/.test(raw)) return "当前设备没有管理权限";
-  return "删除失败：" + raw.split(/\r?\n/)[0];
-}
-
-/** 可编辑的原生 API 表单：卡片内展开，有明确的“保存并检测” / Inline native API form with an explicit save-and-check. */
-function ProviderForm(props: {
-  initial: ProviderDraft;
-  idLocked?: boolean;
-  onSave: (d: ProviderDraft) => Promise<string>;
-  onCancel?: () => void;
-  onDirtyChange?: (dirty: boolean) => void;
-  submitLabel?: string;
-}) {
-  const [baseline, setBaseline] = createSignal<ProviderDraft>({ ...props.initial });
-  const [d, setD] = createSignal<ProviderDraft>({ ...props.initial });
-  const [busy, setBusy] = createSignal(false);
-  const [newModel, setNewModel] = createSignal("");
-  const [modelErr, setModelErr] = createSignal("");
-  createEffect(() => {
-    const dirty = JSON.stringify(d()) !== JSON.stringify(baseline()) || newModel().trim().length > 0;
-    props.onDirtyChange?.(dirty);
-  });
-  onCleanup(() => props.onDirtyChange?.(false));
-  const addModel = () => {
-    const r = addCustomModel(d().customModels ?? [], newModel());
-    if (r.error) {
-      setModelErr(r.error);
-      return;
-    }
-    setD({ ...d(), customModels: r.list });
-    setNewModel("");
-    setModelErr("");
-  };
-  const [msg, setMsg] = createSignal<{ ok: boolean; text: string } | null>(null);
-  const submit = async (e: Event) => {
-    e.preventDefault();
-    const invalid = validateProviderDraft(d());
-    if (invalid) {
-      setMsg({ ok: false, text: invalid });
-      return;
-    }
-    setBusy(true);
-    setMsg(null);
-    try {
-      const saved = d();
-      const text = zhOnly(await props.onSave(saved));
-      const clean = { ...saved, key: "", keepKey: saved.keyMode === "direct" };
-      setBaseline(clean);
-      // Keep what was typed while the request was on its way.
-      setD((current) => (current === saved ? clean : current));
-      setMsg({ ok: true, text });
-    } catch (err) {
-      setMsg({ ok: false, text: "保存失败：" + errorText(err) });
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <form class="provider-form" onSubmit={(e) => void submit(e)}>
-      <label class="field">
-        <span>供应商 ID</span>
-        <input
-          aria-label="供应商 ID"
-          value={d().id}
-          disabled={props.idLocked}
-          placeholder="字母、数字、下划线或连字符"
-          onInput={(e) => setD({ ...d(), id: e.currentTarget.value })}
-        />
-      </label>
-      <label class="field">
-        <span>地址</span>
-        <input
-          aria-label="供应商地址"
-          type="url"
-          placeholder="https://api.example.com/v1"
-          value={d().url}
-          onInput={(e) => setD({ ...d(), url: e.currentTarget.value })}
-        />
-      </label>
-      <div class="field">
-        <span>密钥来源</span>
-        <Select
-          ariaLabel="密钥来源"
-          value={d().keyMode ?? "env"}
-          options={[
-            { value: "direct", label: "直接填写密钥" },
-            { value: "env", label: "使用环境变量名" },
-          ]}
-          onChange={(v) => {
-            setD({ ...d(), keyMode: v === "direct" ? "direct" : "env", key: "" });
-            setMsg(null);
-          }}
-        />
-      </div>
-      <Show
-        when={d().keyMode === "direct"}
-        fallback={
-          <>
-            <label class="field">
-              <span>密钥环境变量名</span>
-              <input
-                aria-label="密钥环境变量名"
-                autocomplete="off"
-                type={looksLikeKey(d().keyEnv) ? "password" : "text"}
-                placeholder="MY_API_KEY"
-                value={d().keyEnv}
-                onInput={(e) => setD({ ...d(), keyEnv: e.currentTarget.value })}
-              />
-            </label>
-            <Show when={looksLikeKey(d().keyEnv)}>
-              <p class="inline-alert" role="status">
-                粘贴的内容像密钥，不是环境变量名。
-                <button
-                  type="button"
-                  class="btn-secondary btn-sm"
-                  onClick={() => {
-                    setD(withPastedKey(d()));
-                    setMsg(null);
-                  }}
-                >
-                  改用直接填写密钥
-                </button>
-              </p>
-            </Show>
-          </>
-        }
-      >
-        <label class="field">
-          <span>密钥{d().keepKey ? "（留空保持不变）" : ""}</span>
-          <input
-            aria-label="密钥"
-            type="password"
-            autocomplete="new-password"
-            value={d().key ?? ""}
-            onInput={(e) => setD({ ...d(), key: e.currentTarget.value })}
-          />
-        </label>
-      </Show>
-      <div class="field">
-        <span>协议</span>
-        <Select ariaLabel="协议" value={d().kind} options={KIND_OPTIONS} onChange={(v) => setD({ ...d(), kind: v })} />
-      </div>
-      <label class="field row">
-        <input
-          type="checkbox"
-          aria-label="自动获取模型列表"
-          checked={d().discoverModels !== false}
-          onChange={(e) => setD({ ...d(), discoverModels: e.currentTarget.checked })}
-        />
-        <span>自动获取模型列表</span>
-        <small class="muted">
-          {d().discoverModels === false
-            ? "已关闭：不再请求 /models，自动拉取的模型不显示，只使用下面手动添加的模型。"
-            : "开启时从上游 /models 拉取模型，并与手动添加的模型并存。"}
-        </small>
-      </label>
-      <fieldset class="field custom-models">
-        <legend>手动添加模型 ID</legend>
-        <div class="row">
-          <input
-            aria-label="手动模型 ID"
-            value={newModel()}
-            placeholder="如 @preset/dsk 或 deepseek/deepseek-v4:floor"
-            onInput={(e) => {
-              setNewModel(e.currentTarget.value);
-              setModelErr("");
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                e.preventDefault();
-                addModel();
-              }
-            }}
-          />
-          <button type="button" class="btn-secondary btn-sm" onClick={addModel}>
-            添加
-          </button>
-        </div>
-        <Show when={modelErr()}>
-          <p class="inline-alert" role="alert">
-            {modelErr()}
-          </p>
-        </Show>
-        <ul class="ref-list">
-          <For each={d().customModels ?? []}>
-            {(m) => (
-              <li>
-                <code>{m}</code> <small class="menu-hint">自定义</small>
-                <button
-                  type="button"
-                  class="btn-ghost btn-sm"
-                  aria-label={"删除模型 " + m}
-                  onClick={() => setD({ ...d(), customModels: (d().customModels ?? []).filter((x) => x !== m) })}
-                >
-                  删除
-                </button>
-              </li>
-            )}
-          </For>
-        </ul>
-        <small class="muted">与自动拉取的模型并存，重新检测不会删除；不要求出现在上游 /models 列表中。</small>
-      </fieldset>
-      <label class="field">
-        <span>自定义请求参数（JSON，渠道级）</span>
-        <textarea
-          aria-label="渠道级自定义请求参数"
-          rows="4"
-          spellcheck={false}
-          placeholder={'{"provider":{"order":["fireworks"],"allow_fallbacks":false}}'}
-          value={d().extraBodyText ?? ""}
-          onInput={(e) => setD({ ...d(), extraBodyText: e.currentTarget.value })}
-        />
-      </label>
-      <label class="field">
-        <span>自定义请求参数（JSON，模型级，优先于渠道级）</span>
-        <textarea
-          aria-label="模型级自定义请求参数"
-          rows="4"
-          spellcheck={false}
-          placeholder={'{"模型ID":{"service_tier":"flex"}}'}
-          value={d().modelExtraText ?? ""}
-          onInput={(e) => setD({ ...d(), modelExtraText: e.currentTarget.value })}
-        />
-      </label>
-      <small class="muted">
-        深度合并进请求体。model、messages、input、tools、stream、stream_options、tool_choice
-        由系统管理，不能覆盖。请勿在此填写密钥。
-      </small>
-      <Show when={msg()}>
-        <p class={msg()!.ok ? "form-msg ok" : "inline-alert"} role="status">
-          {msg()!.text}
-        </p>
-      </Show>
-      <div class="form-actions">
-        <Show when={props.onCancel}>
-          <button type="button" class="btn-secondary btn-sm" disabled={busy()} onClick={props.onCancel}>
-            取消
-          </button>
-        </Show>
-        <button type="submit" class="btn-primary btn-sm" disabled={busy()}>
-          {busy() ? "保存并检测中…" : (props.submitLabel ?? "保存并检测")}
-        </button>
-      </div>
-    </form>
-  );
-}
 
 /**
  * 供应商分区：状态卡可重检、在卡内编辑（保存并检测）、删除（先列出引用再确认）/
  * Provider cards: recheck, inline edit with save-and-check, and delete with a reference confirmation.
  */
-export function ProvidersSection(props: {
+export function ProviderList(props: {
   items: ProviderStatus[];
   onRecheck: (id: string) => void;
   busyId: string;

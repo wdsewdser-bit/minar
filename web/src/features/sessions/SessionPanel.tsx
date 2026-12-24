@@ -1,10 +1,8 @@
-import { createMemo, createSignal, For, type JSX, Show } from "solid-js";
+import { createMemo, createSignal, For, Show } from "solid-js";
 import { Choices } from "../../components/Choices.tsx";
-import { confirmDialog } from "../../components/ConfirmDialog.tsx";
+import { Icon } from "../../components/Icon.tsx";
+import { type MenuItem, MoreMenu } from "../../components/MoreMenu.tsx";
 import { StatusDot } from "../../components/StatusDot.tsx";
-import { ThemeSwitcher } from "../../components/ThemeSwitcher.tsx";
-import { Icon, type MenuItem, MoreMenu } from "../../components/ui.tsx";
-import { errorText } from "../../lib/errors.ts";
 import { formatExactTime, relativeTime } from "../../lib/format/time.ts";
 import { sessionGroupPref, setSessionGroupPref } from "../../lib/prefs.ts";
 import { sameList } from "../../lib/sameList.ts";
@@ -39,6 +37,7 @@ export interface SessionPanelProps {
  * 行按 session_id 渲染，流式事件更新时不重建节点，菜单不会被关掉 / Rows are keyed by id.
  */
 const OFFLINE_HINT = "连接已断开：已加载的会话仍可浏览，恢复连接后再操作";
+
 const projectOf = (s: SessionView | undefined) =>
   s?.workspaceId && s.workspaceId !== "default" ? shortWorkspaceLabel(s.workspacePath ?? s.workspaceId) : "默认目录";
 
@@ -48,10 +47,15 @@ const PILL_EMPTY = {
   attn: "没有等你批准的会话",
   auto: "没有自动化创建的会话",
 };
+
 type Pill = keyof typeof PILL_EMPTY;
+
 const PILLS = Object.keys(PILL_EMPTY) as Pill[];
+
 const META_ATTN = "等你批准";
+
 const META_RUN = "运行中";
+
 const metaClass = (part: string) => (part === META_ATTN ? "attn" : part === META_RUN ? "run" : undefined);
 
 export function SessionPanel(props: SessionPanelProps) {
@@ -269,89 +273,5 @@ export function SessionPanel(props: SessionPanelProps) {
         </Show>
       </div>
     </div>
-  );
-}
-
-/** 侧栏底部：宿主健康条、额度条、设置入口和三主题快速切换器 / Sidebar foot: health dock, quota card, Settings, and 3-theme switcher. */
-export function GlobalActions(props: {
-  quota?: JSX.Element;
-  health?: import("../usage/systemHealth.ts").SystemHealthInfo | null;
-  onOpenHealth?: () => void;
-  settingsActive?: boolean;
-  onSettings: () => void;
-}) {
-  return (
-    <nav class="global-actions" aria-label="全局">
-      <Show when={props.health}>
-        {(h) => (
-          <button
-            type="button"
-            class={`health-dock severity-${h().dockSeverity}`}
-            title={h().blockingReason ?? "点击在右侧检查器查看磁盘与数据库详情"}
-            onClick={() => props.onOpenHealth?.()}
-          >
-            <span class={`health-dot ${h().dockSeverity}`} aria-hidden="true" />
-            <span class="truncate mono">{h().dockSummary}</span>
-          </button>
-        )}
-      </Show>
-      {props.quota}
-      <div class="foot-bar">
-        <button
-          type="button"
-          class={props.settingsActive ? "nav-item foot-btn on" : "nav-item foot-btn"}
-          aria-current={props.settingsActive ? "page" : undefined}
-          onClick={props.onSettings}
-        >
-          <Icon name="gear" size={15} />
-          <span>设置</span>
-        </button>
-        <ThemeSwitcher />
-      </div>
-    </nav>
-  );
-}
-
-/** 注销当前设备：在「设置 › 设备与配对」里 / Sign this device out; lives under Settings › Devices. */
-export function LogoutButton(props: { ready: boolean; unsaved: boolean; onLogout: () => Promise<void> | void }) {
-  const [busy, setBusy] = createSignal(false);
-  const [error, setError] = createSignal("");
-  const logout = async () => {
-    setError("");
-    const yes = await confirmDialog({
-      title: "确认注销？",
-      text: `注销会撤销当前设备的登录凭据并断开连接。再次使用需要重新登录或配对。${
-        props.unsaved ? "设置里未保存的改动也会丢弃。" : ""
-      }`,
-      confirm: "确认注销",
-    });
-    if (!yes) return;
-    setBusy(true);
-    try {
-      await props.onLogout();
-    } catch (err) {
-      setError(errorText(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <>
-      <button
-        type="button"
-        class="btn-danger-ghost btn-sm"
-        disabled={!props.ready || busy()}
-        title={!props.ready ? "先配对或等待重新连接" : "注销并断开连接"}
-        onClick={() => void logout()}
-      >
-        <Icon name="logout" size={15} />
-        <span>{busy() ? "注销中…" : "注销这台设备"}</span>
-      </button>
-      <Show when={error()}>
-        <p class="inline-alert" role="alert">
-          {error()}
-        </p>
-      </Show>
-    </>
   );
 }
