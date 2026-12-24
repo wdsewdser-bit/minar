@@ -237,40 +237,59 @@ impl Execution {
     }
 }
 
+/// What a child starts with, the same for a child with an actor and for one on the AGY command line.
 pub(super) struct Dispatch<'a> {
-    pub registry: Arc<ProviderRegistry>,
-    pub child_id: String,
+    pub plan: &'a Plan,
+    pub route: Route,
     /// The number of this run of the child: 1 for a fresh child.
     pub run_seq: u64,
-    pub call_id: &'a CallId,
-    pub usage_request_key: &'a str,
-    pub done_when: Option<&'a str>,
-    pub provider_id: String,
-    pub model_id: String,
-    pub thinking: ThinkingLevel,
-    pub tier: Tier,
-    pub brief: String,
-    pub task: &'a str,
-    pub task_summary: &'a str,
-    pub name_base: &'a str,
-    pub child_name: &'a mut String,
-    pub fork_prefix: Option<(Vec<String>, Value)>,
-    pub fork_catalog: Option<crate::agy_mcp::PinnedBridgeCatalog>,
-    pub readonly: bool,
-    pub max_rollovers: Option<&'a Value>,
-    pub timeout: Duration,
+    pub terminal: &'a mut Terminal,
     pub cancel: CancellationToken,
     pub background: Option<&'a mut BackgroundDispatch>,
     pub approvals: Option<Arc<PermissionManager>>,
-    pub automatic: bool,
-    pub trigger: &'a str,
-    pub trigger_reason: Option<&'a str>,
-    pub context: &'a str,
-    pub context_fallback_reason: Option<&'a str>,
-    pub is_resume: bool,
-    pub team_kind: Option<TeamKind>,
-    pub insert_row: bool,
-    pub legacy_events: Vec<(String, String, i64)>,
+}
+
+impl Dispatch<'_> {
+    /// The card of the child in its parent, as soon as the child has a name.
+    pub fn started_event(&self) -> Value {
+        let (plan, route) = (self.plan, &self.route);
+        json!({
+            "call_id": self.terminal.call_id,
+            "child_id": plan.child_id,
+            "child_session": true,
+            "tier": route.tier,
+            "provider": route.provider_id,
+            "model": route.model_id,
+            "thinking": route.thinking,
+            "readonly": plan.readonly,
+            "automatic": plan.request.automatic,
+            "trigger": plan.trigger,
+            "trigger_reason": plan.trigger_reason,
+            "brief": bounded(&plan.request.task, 12000),
+            "subagent_name": self.terminal.child_name,
+            "task_summary": plan.request.task_summary,
+            "state": "running",
+            "context": route.context,
+            "context_fallback_reason": route.context_fallback_reason,
+            "resumed": plan.resumes(),
+            "background": self.background.is_some(),
+        })
+    }
+
+    /// What the session row of a new child remembers about its dispatch.
+    pub fn session_meta(&self) -> sessions::ChildSessionMeta<'_> {
+        let plan = self.plan;
+        sessions::ChildSessionMeta {
+            call_id: self.terminal.call_id.as_str(),
+            trigger: &plan.trigger,
+            trigger_reason: plan.trigger_reason.as_deref(),
+            brief: &plan.request.task,
+            readonly: plan.readonly,
+            automatic: plan.request.automatic,
+            name_base: &plan.name,
+            task_summary: &plan.request.task_summary,
+        }
+    }
 }
 
 pub(super) struct Report {
@@ -289,7 +308,7 @@ pub(super) struct Report {
 }
 
 impl Report {
-    fn error(error: impl ToString) -> Self {
+    pub fn error(error: impl ToString) -> Self {
         Self {
             output: Err(error.to_string()),
             changes: 0,
@@ -315,28 +334,29 @@ fn uncollected_changes(registry: &ProviderRegistry, child: &str, claude: bool) -
 
 impl SessionToolRunner {
     pub(super) async fn run_api_child(&self, mut dispatch: Dispatch<'_>) -> Report {
-        let max_rollovers = match dispatch.max_rollovers.filter(|v| !v.is_null()) {
+        let plan = dispatch.plan;
+        let max_rollovers = match plan.request.input.get("max_rollovers").filter(|v| !v.is_null()) {
             None => crate::agy_mcp::DEFAULT_SUBAGENT_MAX_ROLLOVERS,
             Some(value) => match value.as_u64() {
                 Some(limit) => limit,
                 None => return Report::error("max_rollovers must be a non-negative integer"),
             },
         };
-        let child_id = &dispatch.child_id;
-        let registry = &dispatch.registry;
+        let child_id = &plan.child_id;
+        let registry = &dispatch.route.registry;
         let is_claude = registry
-            .get_provider(&dispatch.provider_id)
+            .get_provider(&dispatch.route.provider_id)
             .is_some_and(|entry| matches!(entry.kind.as_str(), "claude" | "claude-bridge"));
         let has_native_resume = is_claude
-            && registry.get_provider(&dispatch.provider_id).is_some_and(|entry| {
+            && registry.get_provider(&dispatch.route.provider_id).is_some_and(|entry| {
                 registry.claude_bridge().and_then(|bridge| bridge.claude_session_id(child_id)).is_some()
                     // A failed read is not a missing conversation: the step that resumes it reports the error.
                     || !matches!(load_backend_resume(&self.store, &entry.kind, child_id), Ok(None))
             });
-        if dispatch.is_resume && dispatch.team_kind == Some(TeamKind::Resident) && is_claude && !has_native_resume {
+        if plan.resumes() && dispatch.route.team_kind == Some(TeamKind::Resident) && is_claude && !has_native_resume {
             return Report::error("The resident's native Claude session is unavailable; dispatch a fresh resident instead of silently resetting it");
         }
-        let settings = ChildSettings { readonly: dispatch.readonly, max_rollovers, native_claude: is_claude };
+        let settings = ChildSettings { readonly: plan.readonly, max_rollovers, native_claude: is_claude };
         let Some(submissions) = registry.pending_submissions.lock().expect("pending submissions host").upgrade() else {
             return Report::error("subagent session host unavailable");
         };
@@ -352,8 +372,8 @@ impl SessionToolRunner {
             features.enable_thinking_tail_strip = false;
             features.enable_browser &= self.browser.enabled();
         }
-        if dispatch.provider_id == "agy"
-            || registry.get_provider(&dispatch.provider_id).is_some_and(|e| e.kind == "agy")
+        if dispatch.route.provider_id == "agy"
+            || registry.get_provider(&dispatch.route.provider_id).is_some_and(|e| e.kind == "agy")
         {
             features.agy_gateway = true;
         }
@@ -364,66 +384,57 @@ impl SessionToolRunner {
                 team.acceptance.as_ref(),
                 Some(harness_store::team::TeamAcceptance::NamedTest { exact_pytest: Some(_), .. })
             )
-        }) || (dispatch.is_resume
+        }) || (plan.resumes()
             && self.store.read_with(|db| harness_store::team::needs_exact_pytest(db, child_id)).unwrap_or(false));
         if exact_pytest && !settings.readonly {
             features.targeted_verify = true;
         }
         // Native residents can also span several real requests per resume;
         // reuse the same live snapshot and final overwrite as the Claude path.
-        let meter = (is_claude || dispatch.team_kind == Some(TeamKind::Resident)).then(|| {
+        let meter = (is_claude || dispatch.route.team_kind == Some(TeamKind::Resident)).then(|| {
             ChildUsageMeter::new(
                 self.store.clone(),
                 self.session_id.clone(),
                 job.as_ref().map(|job| job.id.clone()),
-                json!({"call_id":dispatch.call_id,"usage_request_key":dispatch.usage_request_key,
-                    "trigger":dispatch.trigger,"tier":dispatch.tier,"provider":dispatch.provider_id,"model":dispatch.model_id}),
+                json!({"call_id":dispatch.terminal.call_id,"usage_request_key":dispatch.terminal.usage_request_key,
+                    "trigger":plan.trigger,"tier":dispatch.route.tier,"provider":dispatch.route.provider_id,"model":dispatch.route.model_id}),
                 auth::now_ms(),
             )
         });
-        let prep = if dispatch.insert_row {
+        let prep = if plan.insert_row {
             sessions::insert_api_child_session(
                 &self.dispatcher,
                 &self.session_id,
                 child_id,
-                &dispatch.provider_id,
-                &dispatch.model_id,
-                dispatch.tier,
-                dispatch.thinking,
+                &dispatch.route.provider_id,
+                &dispatch.route.model_id,
+                dispatch.route.tier,
+                dispatch.route.thinking,
                 &features,
                 settings,
-                sessions::ChildSessionMeta {
-                    call_id: dispatch.call_id.as_str(),
-                    trigger: dispatch.trigger,
-                    trigger_reason: dispatch.trigger_reason,
-                    brief: dispatch.task,
-                    readonly: dispatch.readonly,
-                    automatic: dispatch.automatic,
-                    name_base: dispatch.name_base,
-                    task_summary: dispatch.task_summary,
-                },
+                dispatch.session_meta(),
                 job,
-                dispatch.team_kind,
+                dispatch.route.team_kind,
             )
         } else {
             sessions::touch_resumed_child_session(
                 &self.dispatcher,
                 child_id,
-                &dispatch.provider_id,
-                &dispatch.model_id,
-                dispatch.tier,
-                dispatch.thinking,
+                &dispatch.route.provider_id,
+                &dispatch.route.model_id,
+                dispatch.route.tier,
+                dispatch.route.thinking,
                 &features,
-                dispatch.readonly,
+                plan.readonly,
                 Some(settings),
-                dispatch.task,
-                dispatch.task_summary,
+                &plan.request.task,
+                &plan.request.task_summary,
                 job,
             )
         };
         match prep {
             Ok((seq, name)) => {
-                *dispatch.child_name = name;
+                dispatch.terminal.child_name = name;
                 set_dispatch_seq(registry, child_id, seq);
             }
             Err(error) => return Report::error(error),
@@ -434,8 +445,8 @@ impl SessionToolRunner {
         let team = team_job.is_some();
         // A closed lead can still read its members' reports on an explicit resume. Only its
         // currently bound team job can admit another member; see dispatch_subagent.
-        let team_lead = dispatch.team_kind == Some(TeamKind::Lead);
-        if team_lead && team && dispatch.is_resume {
+        let team_lead = dispatch.route.team_kind == Some(TeamKind::Lead);
+        if team_lead && team && plan.resumes() {
             // An explicit resume, unlike a member completion, can retry a failed
             // notification turn. Keep the open receipt and use the same next wake.
             let key = format!("job_wake_paused:{child_id}");
@@ -446,27 +457,19 @@ impl SessionToolRunner {
                 return Report::error(error);
             }
         }
-        let info = json!({
-            "call_id": dispatch.call_id, "child_id": child_id, "child_session": true,
-            "tier": dispatch.tier, "provider": dispatch.provider_id, "model": dispatch.model_id,
-            "thinking": dispatch.thinking, "readonly": dispatch.readonly, "automatic": dispatch.automatic,
-            "trigger": dispatch.trigger, "trigger_reason": dispatch.trigger_reason,
-            "brief": bounded(dispatch.task, 12000),
-            "subagent_name": dispatch.child_name.as_str(), "task_summary": dispatch.task_summary, "state": "running",
-            "context": dispatch.context, "context_fallback_reason": dispatch.context_fallback_reason,
-            "resumed": dispatch.is_resume, "background": dispatch.background.is_some(),
-        });
+        let info = dispatch.started_event();
         let now = auth::now_ms();
         append_observed_event(&self.dispatcher, &self.session_id, "subagent.started", None, info, None, now);
-        if dispatch.team_kind == Some(TeamKind::Resident) {
+        if dispatch.route.team_kind == Some(TeamKind::Resident) {
             self.resident_board_changed();
         }
         if let Some(bg) = dispatch.background.as_deref_mut() {
-            bg.admit(dispatch.child_name, dispatch.task_summary, self.makefun_receipt(dispatch.context));
+            let receipt = self.makefun_receipt(dispatch.route.context);
+            bg.admit(&dispatch.terminal.child_name, &plan.request.task_summary, receipt);
         }
         let mut resume_fallback_reason: Option<String> = None;
-        let mut effective_brief = dispatch.brief.clone();
-        let reconstructed = if dispatch.is_resume && !dispatch.insert_row {
+        let mut effective_brief = dispatch.route.brief.clone();
+        let reconstructed = if plan.resumes() && !plan.insert_row {
             match reconstruct_session_context_from_events(&self.store, &SessionId::new(child_id)) {
                 Ok(ctx) => Some(ctx),
                 Err(error) => return Report::error(error),
@@ -477,15 +480,21 @@ impl SessionToolRunner {
         // Rebuilt Harness messages are supplied directly to API providers. An
         // SDK turn without a native session sends only the latest user prompt,
         // so it still needs the public history fallback even if replay succeeded.
-        let needs_fallback = dispatch.is_resume
+        let needs_fallback = plan.resumes()
             && !has_native_resume
             && (is_claude
                 || reconstructed.as_ref().is_none_or(|c| c.window_messages.is_empty() && c.completed_turns == 0));
         if needs_fallback {
-            let summary = build_child_history_fallback_summary(&self.store, child_id, &dispatch.legacy_events);
+            let summary = build_child_history_fallback_summary(
+                &self.store,
+                child_id,
+                plan.resumed.as_ref().map_or(&[][..], |child| &child.legacy_events),
+            );
             if !summary.is_empty() {
-                effective_brief =
-                    format!("[Resumed Subagent Context Fallback]\n{summary}\n\n[Follow-up Task]\n{}", dispatch.brief,);
+                effective_brief = format!(
+                    "[Resumed Subagent Context Fallback]\n{summary}\n\n[Follow-up Task]\n{}",
+                    dispatch.route.brief,
+                );
             }
             resume_fallback_reason = Some(
                 if is_claude {
@@ -496,38 +505,40 @@ impl SessionToolRunner {
                 .to_owned(),
             );
         }
-        let window = registry.resolve_context_window(&dispatch.provider_id, &dispatch.model_id).tokens;
+        let window = registry.resolve_context_window(&dispatch.route.provider_id, &dispatch.route.model_id).tokens;
         let mut tools = settings.schema_with_mcp(&features, &self.mcp_tools_schema());
         if team_lead {
             let mut dispatch_tool = harness_types::features::subagent_tool_schema();
             harness_types::features::apply_rationale_schema(&mut dispatch_tool);
             tools["tools"].as_array_mut().expect("child tool schema").push(dispatch_tool);
         }
+        let (fork_prefix, fork_catalog) =
+            dispatch.route.fork.take().map_or((None, None), |fork| (Some(fork.prefix), fork.catalog));
         let recipe = ActorRecipe {
-            provider_id: dispatch.provider_id.clone(),
-            model_id: dispatch.model_id.clone(),
-            thinking: dispatch.thinking,
-            tier: dispatch.tier,
+            provider_id: dispatch.route.provider_id.clone(),
+            model_id: dispatch.route.model_id.clone(),
+            thinking: dispatch.route.thinking,
+            tier: dispatch.route.tier,
             features: features.clone(),
             settings,
             window,
-            fork_prefix: dispatch.fork_prefix.take(),
+            fork_prefix,
             tools,
             team_job: team_job.clone(),
             team_lead,
-            team_resume: team && dispatch.is_resume && dispatch.team_kind == Some(TeamKind::Resident),
+            team_resume: team && plan.resumes() && dispatch.route.team_kind == Some(TeamKind::Resident),
             parent_browser_enabled: self.browser.enabled(),
-            fork_catalog: dispatch.fork_catalog.as_ref().map(|c| (c.id.clone(), c.tools.to_vec())),
+            fork_catalog: fork_catalog.as_ref().map(|c| (c.id.clone(), c.tools.to_vec())),
         };
         let execution = Arc::new(Execution {
             native_team: team && !is_claude,
-            resident: dispatch.team_kind == Some(TeamKind::Resident),
+            resident: dispatch.route.team_kind == Some(TeamKind::Resident),
             team_lead,
             claude: is_claude.then(|| ClaudeChild {
                 team,
-                team_resume: team && dispatch.is_resume && dispatch.team_kind == Some(TeamKind::Resident),
+                team_resume: team && plan.resumes() && dispatch.route.team_kind == Some(TeamKind::Resident),
                 max_rollovers,
-                fork_catalog: dispatch.fork_catalog.take(),
+                fork_catalog,
                 readonly: settings.readonly,
                 parent_browser_enabled: self.browser.enabled(),
             }),
@@ -577,51 +588,34 @@ impl SessionToolRunner {
         } else {
             effective_brief
         };
-        let mut request = TurnRequest::new(if is_claude && dispatch.is_resume {
+        let mut request = TurnRequest::new(if is_claude && plan.resumes() {
             effective_brief
         } else {
             format!("{effective_brief}\n\n{guidance}{progress_rule}")
         });
         request.max_output_tokens = registry
-            .get_provider(&dispatch.provider_id)
+            .get_provider(&dispatch.route.provider_id)
             .and_then(|e| {
                 registry
                     .capability_table()
-                    .resolve(&dispatch.provider_id, &e.kind, &dispatch.model_id)
+                    .resolve(&dispatch.route.provider_id, &e.kind, &dispatch.route.model_id)
                     .map(|cap| cap.max_output_tokens)
             })
             .filter(|&n| n > 0)
             .unwrap_or(8_192)
             .min((window / 4).clamp(1, 16_384));
-        let timeout_ms = dispatch.timeout.as_millis() as u64;
-        let terminal = Terminal {
-            call_id: dispatch.call_id.clone(),
-            resolved_tier: dispatch.tier,
-            resolved_provider: Some(dispatch.provider_id.clone()),
-            resolved_model: Some(dispatch.model_id.clone()),
-            readonly: settings.readonly,
-            automatic: dispatch.automatic,
-            trigger: dispatch.trigger.into(),
-            trigger_reason: dispatch.trigger_reason.map(str::to_owned),
-            actual_context: dispatch.context.into(),
-            context_fallback_reason: dispatch.context_fallback_reason.map(str::to_owned),
-            child_name: dispatch.child_name.clone(),
-            task_summary: dispatch.task_summary.into(),
-            usage_request_key: dispatch.usage_request_key.into(),
-            dispatched_child: Some(child_id.clone()),
-            done_when: dispatch.done_when.map(str::to_owned),
-        };
+        let timeout_ms = plan.timeout.as_millis() as u64;
         let saved = HotChild {
             child_id: child_id.clone(),
             parent_id: self.session_id.clone(),
             recipe,
-            terminal,
+            terminal: dispatch.terminal.clone(),
             job: dispatch
                 .background
                 .as_ref()
                 .and_then(|b| b.job.as_ref())
                 .map(|j| (j.id.clone(), j.origin_run.clone())),
-            resident: dispatch.team_kind == Some(TeamKind::Resident),
+            resident: dispatch.route.team_kind == Some(TeamKind::Resident),
             timeout_ms,
             started_at: execution.meter.as_ref().map_or(now, |m| m.started_at),
             resume_fallback_reason,
@@ -647,12 +641,12 @@ impl SessionToolRunner {
             && dispatch.background.is_some()
             && team_job.is_none()
             && !team_lead
-            && dispatch.team_kind != Some(TeamKind::Resident);
+            && dispatch.route.team_kind != Some(TeamKind::Resident);
         if native_background
             || (is_claude
                 && registry.manages_child_handoffs()
                 && (dispatch.background.is_some()
-                    || self.hot_child_replies.lock().unwrap().contains_key(dispatch.call_id.as_str())))
+                    || self.hot_child_replies.lock().unwrap().contains_key(dispatch.terminal.call_id.as_str())))
         {
             if let Some(slot) = registry.subagent_runs.lock().unwrap().get_mut(child_id) {
                 slot.hot = Some(state.clone());
