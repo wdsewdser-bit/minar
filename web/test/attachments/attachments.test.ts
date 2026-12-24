@@ -4,6 +4,9 @@ import { attachmentUrl, fileError, visionNotice } from "../../src/features/attac
 import { sendComposerDraft } from "../../src/rpc/turn.ts";
 import { reduceState } from "../../src/state/reducer.ts";
 import { createInitialState } from "../../src/state/selectors.ts";
+import { ssrServer } from "../helpers/viteServer.ts";
+
+const { load } = await ssrServer();
 
 test("image-only send references uploaded IDs, never base64", async () => {
   let called: any;
@@ -24,6 +27,7 @@ test("image-only send references uploaded IDs, never base64", async () => {
   assert.deepEqual(called.params.attachments, ["att_a"]);
   assert.equal(cleared, true);
 });
+
 test("unsupported vision blocks before send; AGY warns only when gateway is off", () => {
   assert.match(visionNotice("deepseek", "deepseek-flash", false)!, /不支持看图/);
   assert.match(visionNotice("agy", "gemini", true)!, /图片未送达/);
@@ -32,6 +36,7 @@ test("unsupported vision blocks before send; AGY warns only when gateway is off"
   assert.match(visionNotice("agy", "gemini-4-neon", false, true)!, /不支持看图/);
   assert.equal(visionNotice("claude-bridge", "claude-haiku-5-5", true), undefined);
 });
+
 test("limits and unsupported image formats are actionable", () => {
   assert.match(fileError({ size: 6 * 1024 * 1024, type: "image/png", name: "a.png" })!, /5 MiB/);
   assert.match(fileError({ size: 1, type: "image/svg+xml", name: "a.svg" })!, /仅支持/);
@@ -47,6 +52,7 @@ test("limits and unsupported image formats are actionable", () => {
     "/api/sessions/s/attachments/att_a",
   );
 });
+
 test("AGY skipped badge and attachment preview survive revert/reactivation and replay", () => {
   const a = {
     id: "att_a",
@@ -89,6 +95,7 @@ test("AGY skipped badge and attachment preview survive revert/reactivation and r
   assert.equal(state.sessions.s.messages[0].attachmentDelivery, "skipped");
   assert.equal(state.sessions.s.messages[0].role, "user");
 });
+
 test("failed send preserves attachments and text for retry", async () => {
   let cleared = false;
   const client = {
@@ -149,6 +156,7 @@ test("turn.send retries DRAINING with the same command id, then succeeds", async
   assert.equal(waits, 2);
   assert.equal(cleared, true);
 });
+
 test("turn.send gives up after the retry budget and keeps the draft", async () => {
   const { RpcError } = await import("../../src/rpc/codec.ts");
   let cleared = false;
@@ -169,4 +177,60 @@ test("turn.send gives up after the retry budget and keeps the draft", async () =
     ),
   );
   assert.equal(cleared, false);
+});
+
+// ---- 没有会话也能先选附件 / Attachments before the first session exists
+test("files picked before a session exists are uploaded with the first message", async () => {
+  const { createAttachmentDrafts } = await load("/src/features/attachments/createAttachmentDrafts.ts");
+  const opened: string[] = [];
+  class FakeXhr {
+    status = 200;
+    responseText = "";
+    withCredentials = false;
+    upload: { onprogress?: unknown } = {};
+    onload?: () => void;
+    onerror?: () => void;
+    onabort?: () => void;
+    url = "";
+    open(_method: string, url: string) {
+      this.url = url;
+      opened.push(url);
+    }
+    setRequestHeader() {}
+    abort() {}
+    send(file: File) {
+      this.responseText = JSON.stringify({
+        id: "att-" + file.name,
+        session_id: "s-new",
+        name: file.name,
+        blob: { blake3: "x", bytes: 1, media_type: "text/plain" },
+      });
+      queueMicrotask(() => this.onload?.());
+    }
+  }
+  const original = (globalThis as Record<string, unknown>).XMLHttpRequest;
+  (globalThis as Record<string, unknown>).XMLHttpRequest = FakeXhr;
+  try {
+    let sid: string | undefined;
+    const notices: string[] = [];
+    const drafts = createAttachmentDrafts(
+      () => sid,
+      () => "csrf",
+      (n: string) => notices.push(n),
+    );
+    drafts.add([new File(["a"], "plan.txt", { type: "text/plain" })]);
+    assert.deepEqual(notices, [], "no longer asks to create a session first");
+    assert.equal(drafts.items().length, 1);
+    assert.equal(drafts.items()[0].status, "staged");
+    assert.equal(drafts.ready(), true, "staged files do not block the first send");
+    assert.equal(opened.length, 0, "nothing uploads without a session");
+    sid = "s-new";
+    const ids = await drafts.adopt("s-new");
+    assert.deepEqual(ids, ["att-plan.txt"]);
+    assert.equal(opened.length, 1);
+    assert.match(opened[0], /\/api\/sessions\/s-new\/attachments\/upload\/plan\.txt$/);
+    assert.equal(drafts.items()[0].status, "ready");
+  } finally {
+    (globalThis as Record<string, unknown>).XMLHttpRequest = original;
+  }
 });

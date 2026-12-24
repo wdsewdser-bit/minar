@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { interruptTurn } from "../../src/rpc/turn.ts";
 import { reactiveServer } from "../helpers/viteServer.ts";
 
 const { load } = await reactiveServer();
+
 const { createRoot, createSignal } = await load("solid-js");
+
 const { createSafeRpc } = await load("/src/rpc/safeRpc.ts");
+
 const { createRunStop } = await load("/src/features/runs/createRunStop.ts");
 
 test("stopping says what became of the request and is sent once", async (t) => {
@@ -43,4 +47,41 @@ test("stopping says what became of the request and is sent once", async (t) => {
   assert.deepEqual(await stop(() => Response.json({ status: "already_terminal" })), ["回合已结束，等待同步", 1]);
   assert.deepEqual(await stop(() => new Response("no", { status: 403 })), ["未能确认停止，请重试", 0]);
   assert.deepEqual(await stop(requested, ""), ["回合已结束", 0]);
+});
+
+test("a stop retries a lost answer with the same command, without a socket", async () => {
+  const attempts: RequestInit[] = [];
+  const submit: typeof fetch = async (url, options) => {
+    assert.equal(url, "/api/turn/interrupt");
+    attempts.push(options!);
+    if (attempts.length === 1) throw new TypeError("response lost");
+    return Response.json({ status: "requested" });
+  };
+  assert.deepEqual(await interruptTurn("session", "run", "csrf", submit), { status: "requested" });
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[0].body, attempts[1].body);
+  assert.equal(new Headers(attempts[0].headers).get("x-harness-csrf"), "csrf");
+  assert.equal(attempts[0].credentials, "same-origin");
+  const sent = JSON.parse(String(attempts[0].body));
+  assert.deepEqual([sent.session_id, sent.run_id, sent.reason], ["session", "run", "user_stop"]);
+  assert.ok(sent.command.id);
+});
+
+test("a stop keeps its command id while the server hands over", async () => {
+  const seenCommandIds: string[] = [];
+  let attempt = 0;
+  const fakeFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    attempt++;
+    const body = JSON.parse(String(init?.body ?? "{}")) as { command?: { id?: string } };
+    if (body.command?.id) seenCommandIds.push(body.command.id);
+    if (attempt < 3) {
+      return new Response(JSON.stringify({ code: -32006, message: "hot_deploy_draining" }), { status: 503 });
+    }
+    return new Response(JSON.stringify({ status: "requested" }), { status: 200 });
+  }) as typeof fetch;
+
+  const res = await interruptTurn("s1", "r1", "csrf-tok", fakeFetch);
+  assert.equal(res.status, "requested");
+  assert.equal(seenCommandIds.length, 3);
+  assert.equal(new Set(seenCommandIds).size, 1, "all draining retries must share one command.id");
 });

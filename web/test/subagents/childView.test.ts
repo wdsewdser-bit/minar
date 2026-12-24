@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { test } from "node:test";
 import { createComponent, renderToString } from "solid-js/web";
 import {
   applyChildMessageContent,
   applyChildToolContent,
   buildChildSessionView,
   carryLoadedChildContent,
+  childViewLoadFailed,
+  childViewOpening,
   mergeChildEvents,
   restartChildPollOnDispatch,
 } from "../../src/features/subagents/childView.ts";
@@ -13,14 +15,22 @@ import { mergeSubagentItems } from "../../src/features/subagents/subagentPoll.ts
 import { turnFlow } from "../../src/features/timeline/turnFlow.ts";
 import { stateLabel } from "../../src/lib/labels.ts";
 import type { DurableEvent, SubagentItem } from "../../src/types.ts";
+import { event } from "../helpers/events.ts";
 import { ssrServer } from "../helpers/viteServer.ts";
 
 const { load, openTools } = await ssrServer();
+
 const { ChildSessionOpener } = await load("/src/features/timeline/toolContext.ts");
+
 const { ToolActivity } = await load("/src/features/timeline/ToolActivity.tsx");
+
 const { ToolCard } = await load("/src/features/timeline/ToolCard.tsx");
+
 const { toolActivity } = await load("/src/features/timeline/toolCalls.ts");
+
 const { cleanRationale } = await load("/src/features/timeline/toolText.ts");
+
+const finalized = (seq: string) => event(seq, "message.finalized");
 
 test("tool summary separates the state and cleans the rationale without changing the body text", () => {
   assert.equal(cleanRationale("  操作说明 : 检查目录\n保留下一行"), "检查目录");
@@ -613,4 +623,27 @@ test("a successful child run does not surface its finish reason as an error", ()
     ]);
   assert.equal(view("succeeded", "succeeded").terminalReason, undefined);
   assert.equal(view("cancelled", "宿主重启中断，可重试").terminalReason, "宿主重启中断，可重试");
+});
+
+test("a failed older page keeps what the log already shows", () => {
+  const shown = { id: "c1", parentId: "p", loading: false, events: [finalized("8"), finalized("9")] };
+  const failed = childViewLoadFailed(shown, "c1", "p", "boom");
+  assert.deepEqual(failed.events, shown.events);
+  assert.equal(failed.error, "boom");
+  assert.equal(failed.loading, false);
+  const again = childViewOpening(failed, "c1", "p");
+  assert.equal(again.loading, false);
+  assert.equal(again.loadingMore, true);
+  assert.equal(again.error, undefined);
+  assert.deepEqual(again.events, shown.events);
+  assert.deepEqual(childViewOpening(undefined, "c1", "p"), { id: "c1", parentId: "p", loading: true, events: [] });
+  assert.deepEqual(childViewOpening(shown, "c2", "p"), { id: "c2", parentId: "p", loading: true, events: [] });
+  assert.deepEqual(childViewLoadFailed(undefined, "c1", "p", "boom"), {
+    id: "c1",
+    parentId: "p",
+    loading: false,
+    events: [],
+    error: "boom",
+  });
+  assert.deepEqual(childViewLoadFailed(shown, "c2", "p", "boom").events, []);
 });

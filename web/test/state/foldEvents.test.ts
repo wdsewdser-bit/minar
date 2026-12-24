@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { test } from "node:test";
 import { turnParts } from "../../src/features/timeline/turnParts.ts";
 import { createFoldCache, foldEvents } from "../../src/state/foldEvents.ts";
 import type { DurableEvent } from "../../src/types.ts";
-import { event } from "../helpers/events.ts";
+import { baselineCommit, event, s1Event } from "../helpers/events.ts";
+import { mountServer } from "../helpers/mountNodes.ts";
 
 const toolEvent = (seq: number, data: Record<string, unknown> = {}, type = "tool.state") => event(seq, type, data);
 
@@ -28,6 +29,14 @@ function recorder(restarts?: (seen: string[], event: DurableEvent) => boolean) {
     );
   return { fold, counted };
 }
+
+const { load, solid } = await mountServer();
+
+const { createAppStore, createLogMemo } = await load("/src/state/store.ts");
+
+const { unwrap } = await load("solid-js/store");
+
+const live = (id: string, text: string) => ({ session_id: "s1", message_id: id, rev: "1", text, role: "assistant" });
 
 test("a new event costs one step", () => {
   const { fold, counted } = recorder();
@@ -86,4 +95,28 @@ test("a tool result that was left out at first replaces the short one in its tur
   assert.deepEqual(turnParts([start, short, reply]).byCall.get("tool"), [short]);
   assert.deepEqual(turnParts([start, full, reply]).byCall.get("tool"), [full]);
   assert.equal(turnParts([start, full, reply]).hasReply, true);
+});
+
+test("a memo over the log gives the plain list and wakes its readers when the log changes", () => {
+  const { state, dispatch } = createAppStore();
+  const start = s1Event(1, "session.created", { session_id: "s1", title: "t" });
+  dispatch(baselineCommit([start]));
+  const sizes: number[] = [];
+  const { log, dispose } = solid.createRoot((dispose: () => void) => {
+    const log = createLogMemo(() => state().sessions.s1.events);
+    solid.createMemo(() => {
+      sizes.push(log().length);
+    });
+    return { log, dispose };
+  });
+  assert.ok(
+    log() === unwrap(state().sessions.s1.events),
+    "a scan of thousands of events must not go through the store proxy",
+  );
+  dispatch({ type: "stream.snapshot", block: live("m1", "正在输出") });
+  assert.deepEqual(sizes, [1], "streamed text is not a log change");
+  dispatch({ type: "event.received", event: s1Event(2, "session.changed", {}) });
+  dispatch(baselineCommit([start, s1Event(2, "session.changed", {}), s1Event(3, "session.changed", {})]));
+  assert.deepEqual(sizes, [1, 2, 3], "an append and a replacement each wake the readers once");
+  dispose();
 });

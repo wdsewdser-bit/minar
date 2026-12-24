@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { test } from "node:test";
 import { normalizeThinking, thinkingBlocks, thinkingPreview } from "../../src/features/timeline/thinkingText.ts";
+import { reduceState } from "../../src/state/reducer.ts";
+import { createInitialState } from "../../src/state/selectors.ts";
 
 // 线上：推理摘要各段首尾相连，标题挤成一行且粗体标记原样露出 / Live bug: summary parts ran together with raw bold markers.
 const glued = "**正在检查工作区****我先检查工作区****Removing key**";
@@ -52,4 +54,18 @@ test("preview shows the first title when done and the latest title while streami
     "After second tool: streaming reasoning.",
   );
   assert.equal(thinkingPreview("x".repeat(100)).length, 81);
+});
+
+test("live text and thinking stay apart", () => {
+  let s = createInitialState();
+  s = reduceState(s, {
+    type: "stream.snapshot",
+    block: { session_id: "s", message_id: "m", rev: "1", text: "", reasoning: "first" },
+  });
+  s = reduceState(s, {
+    type: "stream.snapshot",
+    block: { session_id: "s", message_id: "m", rev: "2", text: "answer", reasoning: "first second" },
+  });
+  assert.equal(s.sessions.s.liveBlocks.m.reasoning, "first second");
+  assert.equal(s.sessions.s.liveBlocks.m.text, "answer");
 });

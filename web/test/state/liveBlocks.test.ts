@@ -1,15 +1,17 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { test } from "node:test";
 import { reduceState } from "../../src/state/reducer.ts";
 import { createInitialState, latestLiveBlockSeq, runPhaseLabel } from "../../src/state/selectors.ts";
 import type { AppState, DurableEvent, LiveBlock } from "../../src/types.ts";
-import { event } from "../helpers/events.ts";
+import { baselineCommit, event, s1Event } from "../helpers/events.ts";
 import { mountServer } from "../helpers/mountNodes.ts";
 
 const { load } = await mountServer();
+
 const { createAppStore } = await load("/src/state/store.ts");
 
 const ev = (seq: number, type: string, data?: Record<string, unknown>) => event(seq, type, data, { run_id: "r" });
+
 const live = (rev: string, fields: Partial<LiveBlock> = {}): LiveBlock => ({
   session_id: "s",
   message_id: "m",
@@ -20,7 +22,9 @@ const live = (rev: string, fields: Partial<LiveBlock> = {}): LiveBlock => ({
 });
 
 type Step = DurableEvent | LiveBlock;
+
 type Page = { name: string; feed: (...steps: Step[]) => void; state: () => AppState };
+
 const action = (step: Step) =>
   "event_id" in step
     ? { type: "event.received" as const, event: step }
@@ -47,12 +51,40 @@ function pages(): Page[] {
     },
   ];
 }
+
 const block = (page: Page) => page.state().sessions.s.liveBlocks.m;
+
 const phase = (page: Page) => {
   const session = page.state().sessions.s;
   const blocks = Object.values(session.liveBlocks);
   return runPhaseLabel(session.events, "r", blocks.length > 0, latestLiveBlockSeq(blocks));
 };
+
+const liveText = (id: string, text: string) => ({
+  session_id: "s1",
+  message_id: id,
+  rev: "1",
+  text,
+  role: "assistant",
+});
+
+test("finished live text leaves the state", () => {
+  const { state, dispatch } = createAppStore();
+  const ids = () => Object.keys(state().sessions.s1.liveBlocks);
+  dispatch(baselineCommit([s1Event(1, "session.created", { session_id: "s1", title: "t" })]));
+  dispatch({ type: "stream.snapshot", block: liveText("m1", "第 1 轮的完整回答") });
+  assert.deepEqual(ids(), ["m1"]);
+  dispatch({
+    type: "event.received",
+    event: s1Event(2, "message.finalized", { message_id: "m1", role: "assistant", text: "第 1 轮的完整回答" }),
+  });
+  assert.deepEqual(ids(), [], "a finalized answer must not keep its live copy");
+
+  // The window slid past m2 while another session was open: the new baseline no longer mentions it.
+  dispatch({ type: "stream.snapshot", block: liveText("m2", "第 2 轮的回答") });
+  dispatch(baselineCommit([s1Event(9, "session.changed", {})]));
+  assert.deepEqual(ids(), []);
+});
 
 for (const page of pages()) {
   test(`thinking that streams only a token count ends the retry state: ${page.name}`, () => {

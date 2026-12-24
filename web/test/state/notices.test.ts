@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { test } from "node:test";
 import { explainError } from "../../src/lib/errors.ts";
-import { backendNotices, runPhaseLabel } from "../../src/state/selectors.ts";
+import { reduceState } from "../../src/state/reducer.ts";
+import { backendNotices, createInitialState, NOTICE_LIMIT, runPhaseLabel } from "../../src/state/selectors.ts";
 import { event } from "../helpers/events.ts";
 
 const ev = (seq: string, type: string, data: Record<string, unknown>, run_id = "run-2") =>
@@ -122,4 +123,71 @@ test("正常换窗重建上下文、路由切换、跳过自动挤压不进底�
 test("未知错误显示具体原因而非通用文案 / unknown errors show the concrete reason", () => {
   assert.equal(explainError("upstream said: model overloaded\nstack..."), "upstream said: model overloaded");
   assert.match(explainError(""), /请检查供应商状态/);
+});
+
+test("the same notice is shown once", () => {
+  let state = createInitialState();
+  for (let i = 0; i < 20; i++) state = reduceState(state, { type: "notice.push", message: "WebSocket closed" });
+  state = reduceState(state, { type: "notice.push", message: "other" });
+  assert.deepEqual(state.notices, ["WebSocket closed", "other"]);
+  state = reduceState(state, { type: "notice.clear", index: 0 });
+  state = reduceState(state, { type: "notice.push", message: "WebSocket closed" });
+  assert.deepEqual(state.notices, ["other", "WebSocket closed"]);
+});
+
+test("warnings from the log appear once and stay few on replay", () => {
+  const warn = (id: number, message: string) => event(id, "provider.warning", { message });
+  assert.deepEqual(backendNotices([warn(1, "same"), warn(2, "same")]), ["same"]);
+  assert.deepEqual(backendNotices(Array.from({ length: 10 }, (_, i) => warn(i, String(i)))), ["5", "6", "7", "8", "9"]);
+});
+
+test("every way to a notice drops repeats and keeps the latest few", () => {
+  let s = createInitialState();
+  for (let i = 0; i < NOTICE_LIMIT * 2; i++) s = reduceState(s, { type: "notice.push", message: String(i) });
+  for (let i = 0; i < 2; i++) {
+    s = reduceState(s, { type: "permission.expired", permissionId: "expired" });
+    s = reduceState(s, { type: "capability.unsupported", method: "unknown", message: "不可用" });
+  }
+  assert.equal(s.notices.length, NOTICE_LIMIT);
+  assert.deepEqual(s.notices.slice(-2), ["这个审批已失效", "不可用"]);
+  assert.ok(!s.notices.includes("0"));
+});
+
+test("an unsupported quota stays silent, another unsupported command is told", () => {
+  const initial = createInitialState();
+  const next = reduceState(initial, { type: "capability.unsupported", method: "usage.get" });
+  assert.deepEqual(next.notices, initial.notices);
+  assert.equal(next.connection.unsupportedMethods["usage.get"], true);
+  const other = reduceState(initial, { type: "capability.unsupported", method: "turn.send" });
+  assert.equal(other.notices.length, initial.notices.length + 1);
+  const unknown = reduceState(initial, {
+    type: "usage.updated",
+    quotaBuckets: [{ quota_bucket_id: "agy:gemini", provider_id: "agy", label: "AGY", windows: [] }],
+    cacheTtlRemainingMs: null,
+    observedAtMs: 1,
+  });
+  assert.deepEqual(unknown.notices, initial.notices);
+  assert.deepEqual(unknown.quotaBuckets["agy:gemini"].windows, []);
+});
+
+test("advice for the model is no warning for the user", () => {
+  const events = ["hint", "urge", "force"].map((level, i) => ({
+    event_id: String(i),
+    stream_id: "session",
+    seq: String(i + 1),
+    gseq: String(i + 1),
+    type: "context.handoff_advised",
+    event_version: 1,
+    at_ms: i,
+    data: {
+      level,
+      source: "claude_sdk",
+      message: "handoff " + level,
+      current_usage_tokens: 503752,
+      effective_limit: 256000,
+    },
+  }));
+  assert.deepEqual(backendNotices(events), []);
+  const runtime = events.map((e) => ({ ...e, data: { ...e.data, source: undefined } }));
+  assert.deepEqual(backendNotices(runtime), ["handoff hint", "handoff urge", "handoff force"]);
 });

@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import { type TestContext, test } from "node:test";
+import { getSessionTimelineProjection } from "../../src/features/timeline/projection.ts";
+import { callInBackground, callRunEnded } from "../../src/features/timeline/turnFlow.ts";
+import type { DurableEvent } from "../../src/types.ts";
+import { nextEvent, restartEvents } from "../helpers/events.ts";
 import {
   button,
   click,
@@ -10,18 +14,26 @@ import {
   stubPage,
   textOf,
 } from "../helpers/mountNodes.ts";
+import { sessionHtml } from "../helpers/timeline.ts";
+import { ssrServer } from "../helpers/viteServer.ts";
 
 const { load, nodes } = await mountServer();
+
 const { createSignal } = await load("solid-js");
+
 const { ToolActivity } = await load("/src/features/timeline/ToolActivity.tsx");
+
 const { ToolGroup } = await load("/src/features/timeline/ToolGroup.tsx");
+
 const { ChildSessionOpener, SubagentLive, ToolContentReader } = await load("/src/features/timeline/toolContext.ts");
+
 const { setFoldOpen } = await load("/src/lib/foldState.ts");
 
 const call = (id: string, data: object = {}) => ({
   type: "tool.state",
   data: { call_id: id, name: "read", state: "completed", ...data },
 });
+
 const cards = (root: MountedNode) =>
   findAll(root, (node) => node.tag === "details" && String(node.props.class).includes("tool-card"));
 
@@ -37,6 +49,7 @@ const within = (t: TestContext, context: { Provider: unknown }, value: unknown, 
       });
     },
   });
+
 const settled = () => new Promise(setImmediate);
 
 /** Mounts a component on a visible page and ends it before the page goes away. */
@@ -49,6 +62,13 @@ function mounted(t: TestContext, component: unknown, props: object) {
   dispose = view.dispose;
   return view.root;
 }
+
+const dispatch = (callId: string, data: object = {}) =>
+  call(callId, { name: "subagent", state: "running", child_id: "c1", child_session: true, ...data });
+
+const { load: loadHtml } = await ssrServer();
+
+const { MessageList } = await loadHtml("/src/features/timeline/MessageList.tsx");
 
 test("a new event leaves the cards of the other calls in place", (t) => {
   const history = [call("a"), call("b", { state: "running" })];
@@ -156,9 +176,6 @@ test("a prefetch offers to be skipped while it runs, and says when that failed",
   assert.doesNotMatch(textOf(root), /跳过失败/);
 });
 
-const dispatch = (callId: string, data: object = {}) =>
-  call(callId, { name: "subagent", state: "running", child_id: "c1", child_session: true, ...data });
-
 test("the row of a subagent shows its name, its last report and its time", (t) => {
   const [events, setEvents] = createSignal<object[]>([dispatch("d1")]);
   const item = {
@@ -193,4 +210,154 @@ test("the button of a subagent row opens its session", (t) => {
   );
   click(findAll(root, (node) => node.props.class === "sa-open")[0]);
   assert.deepEqual(opened, ["c1"]);
+});
+
+// 线上：部署重启打断了回合，工具没收到结束事件；会话随后开始新回合，历史里那个工具一直转圈。
+test("a tool that an interrupted run left running stops once another run starts", () => {
+  restartEvents();
+  const events = [
+    nextEvent("input.enqueued", { message_id: "u1", input_id: "i1", text: "q1" }),
+    nextEvent("run.started", { input_ids: ["i1"] }, "r1"),
+    nextEvent("tool.state", { call_id: "old", name: "run_code", state: "running" }),
+    nextEvent("run.finished", { status: "interrupted" }, "r1"),
+    nextEvent("input.enqueued", { message_id: "u2", input_id: "i2", text: "q2" }),
+    nextEvent("run.started", { input_ids: ["i2"] }, "r2"),
+    nextEvent("tool.state", { call_id: "new", name: "run_code", state: "running" }),
+  ];
+  const calls = getSessionTimelineProjection(events).callRuns;
+  assert.equal(calls.get("old"), "r1");
+  assert.equal(calls.get("new"), "r2");
+  assert.equal(callRunEnded(calls, "old", "r2"), true);
+  assert.equal(callRunEnded(calls, "new", "r2"), false);
+  assert.equal(callRunEnded(calls, "new", null), true, "an idle session has nothing running");
+  assert.equal(callRunEnded(calls, "never-seen", "r2"), false, "a call with no known run is left alone");
+  const html = sessionHtml(MessageList, events, "r2");
+  const next = html.indexOf('data-message-id="u2"');
+  assert.ok(next > 0);
+  assert.ok(
+    !/tool-card[^"]*is-running/.test(html.slice(0, next)),
+    "the interrupted run's tool must not show a running dot",
+  );
+  assert.match(html.slice(0, next), /已中断/);
+  assert.ok(/tool-card[^"]*is-running/.test(html.slice(next)), "the running run's tool still shows a running dot");
+});
+
+test("a tool that went to the background runs there and is not interrupted", () => {
+  restartEvents();
+  const events = [
+    nextEvent("input.enqueued", { message_id: "u1", input_id: "i1", text: "q1" }),
+    nextEvent("run.started", { input_ids: ["i1"] }, "r1"),
+    nextEvent("tool.state", { call_id: "long", name: "run_code", state: "running" }),
+    nextEvent("job.changed", {
+      job_id: "j1",
+      kind: "run_code",
+      state: "running",
+      background: true,
+      call_id: "long",
+      origin_run_id: "r1",
+    }),
+    nextEvent("run.finished", { status: "succeeded" }, "r1"),
+    nextEvent("input.enqueued", { message_id: "u2", input_id: "i2", text: "插话" }),
+    nextEvent("run.started", { input_ids: ["i2"] }, "r2"),
+  ];
+  assert.equal(callInBackground(getSessionTimelineProjection(events).backgroundCalls, "long"), true);
+  const html = sessionHtml(MessageList, events, "r2");
+  assert.doesNotMatch(html, /已中断/);
+  assert.match(html, /后台运行中/);
+  // 会话空闲时也一样：作业还在跑。 / The same while the session is idle: the job is still running.
+  const idle = sessionHtml(MessageList, [...events, nextEvent("run.finished", { status: "succeeded" }, "r2")], null);
+  assert.doesNotMatch(idle, /已中断/);
+  assert.match(idle, /后台运行中/);
+  // 作业没等到结果就没了（比如服务重启）：回到“已中断”。 / The job is gone without a result, as after a restart: interrupted again.
+  const lost = [
+    ...events,
+    nextEvent("job.changed", {
+      job_id: "j1",
+      kind: "run_code",
+      state: "interrupted",
+      background: true,
+      call_id: "long",
+    }),
+  ];
+  assert.equal(callInBackground(getSessionTimelineProjection(lost).backgroundCalls, "long"), false);
+  assert.match(sessionHtml(MessageList, lost, "r2"), /已中断/);
+  // 作业跑完，工具拿到结果。 / The job finishes and the tool gets its result.
+  const done = [
+    ...events,
+    nextEvent("tool.state", { call_id: "long", name: "run_code", state: "completed" }),
+    nextEvent("job.changed", { job_id: "j1", kind: "run_code", state: "succeeded", background: true, call_id: "long" }),
+  ];
+  const finished = sessionHtml(MessageList, done, "r2");
+  assert.doesNotMatch(finished, /已中断|后台运行中/);
+  // 结果在下一回合进行中才到：仍记在原来那次调用上，下一回合结束后也不会变回“已中断”。
+  // The result lands while the next run is open: it stays on the original call, and the tool is not interrupted once that run ends.
+  const toolStates = (owner: string, list: DurableEvent[]) =>
+    (getSessionTimelineProjection(list).byAnchor.get(owner) ?? []).filter((e) => e.type === "tool.state").length;
+  assert.equal(toolStates("u1", done), 2);
+  assert.equal(toolStates("u2", done), 0);
+  assert.equal(getSessionTimelineProjection(done).callRuns.get("long"), "r1");
+  assert.doesNotMatch(
+    sessionHtml(MessageList, [...done, nextEvent("run.finished", { status: "succeeded" }, "r2")], null),
+    /已中断|后台运行中/,
+  );
+});
+
+test("the result of a job without a call id still reaches its call", () => {
+  restartEvents();
+  const events = [
+    nextEvent("input.enqueued", { message_id: "u1", input_id: "i1", text: "q1" }),
+    nextEvent("run.started", { input_ids: ["i1"] }, "r1"),
+    nextEvent("tool.state", { call_id: "long", name: "run_code", state: "running" }),
+    nextEvent("job.changed", {
+      job_id: "j1",
+      kind: "run_code",
+      state: "running",
+      background: true,
+      origin_run_id: "r1",
+    }),
+    nextEvent("run.finished", { status: "succeeded" }, "r1"),
+    nextEvent("input.enqueued", { message_id: "u2", input_id: "i2", text: "插话" }),
+    nextEvent("run.started", { input_ids: ["i2"] }, "r2"),
+    nextEvent("tool.state", { call_id: "long", name: "run_code", state: "completed" }),
+    nextEvent("job.changed", {
+      job_id: "j1",
+      kind: "run_code",
+      state: "succeeded",
+      background: true,
+      origin_run_id: "r1",
+    }),
+    nextEvent("run.finished", { status: "succeeded" }, "r2"),
+  ];
+  const toolStates = (owner: string, list: DurableEvent[]) =>
+    (getSessionTimelineProjection(list).byAnchor.get(owner) ?? []).filter((e) => e.type === "tool.state").length;
+  assert.equal(toolStates("u1", events), 2);
+  assert.equal(toolStates("u2", events), 0);
+  assert.doesNotMatch(sessionHtml(MessageList, events, null), /已中断/);
+  // 下一回合里重新开始的同名调用是新的一次调用，留在下一回合。 / A call that starts again under the same id in the next run is a new call and stays there.
+  const reused = [
+    ...events.slice(0, 7),
+    nextEvent("tool.state", { call_id: "long", name: "run_code", state: "running" }),
+    nextEvent("tool.state", { call_id: "long", name: "run_code", state: "completed" }),
+  ];
+  assert.equal(toolStates("u1", reused), 1);
+  assert.equal(toolStates("u2", reused), 2);
+});
+
+test("a message during a run does not interrupt its earlier tool", () => {
+  restartEvents();
+  const events = [
+    nextEvent("input.enqueued", { message_id: "u1", input_id: "i1", text: "q1" }),
+    nextEvent("run.started", { input_ids: ["i1"] }, "r1"),
+    nextEvent("tool.state", { call_id: "long", name: "run_code", state: "running" }),
+    nextEvent("input.enqueued", { message_id: "u2", input_id: "i2", text: "还有一件事" }),
+    nextEvent("tool.state", { call_id: "after", name: "run_code", state: "running" }),
+  ];
+  const calls = getSessionTimelineProjection(events).callRuns;
+  assert.equal(calls.get("long"), "r1");
+  assert.equal(calls.get("after"), "r1");
+  assert.equal(callRunEnded(calls, "long", "r1"), false);
+  const html = sessionHtml(MessageList, events, "r1");
+  const next = html.indexOf('data-message-id="u2"');
+  assert.ok(next > 0);
+  assert.ok(/tool-card[^"]*is-running/.test(html.slice(0, next)), "the first block's tool is still running");
 });

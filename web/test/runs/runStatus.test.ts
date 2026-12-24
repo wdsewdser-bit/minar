@@ -1,42 +1,28 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { test } from "node:test";
 import {
   formatThinkingTokensHint,
+  idleBackgroundNote,
   liveThinkingProgress,
   runActivity,
   waitingSinceMs,
 } from "../../src/features/runs/runStatus.ts";
+import { mergeSubagentItems } from "../../src/features/subagents/subagentPoll.ts";
+import { splitSubagents } from "../../src/features/subagents/subagents.ts";
 import { explainError } from "../../src/lib/errors.ts";
+import { formatElapsed } from "../../src/lib/format/time.ts";
 import { reduceState } from "../../src/state/reducer.ts";
 import { backendNotices, createInitialState, latestLiveBlockSeq, runPhaseLabel } from "../../src/state/selectors.ts";
-import { event } from "../helpers/events.ts";
+import type { SubagentItem } from "../../src/types.ts";
+import { event, nextEvent, restartEvents } from "../helpers/events.ts";
+import { htmlOf } from "../helpers/html.ts";
+import { ssrServer } from "../helpers/viteServer.ts";
 
 const ev = (seq: number, type: string, data: Record<string, unknown>) => event(seq, type, data, { run_id: "r" });
-for (const late of [false, true])
-  test("only the last reply shows the run failure; out of order " + late, () => {
-    let s = createInitialState();
-    const input = ev(1, "message.finalized", { message_id: "u", role: "user", text: "run commands" });
-    const earlier = ev(2, "message.finalized", { message_id: "a1", role: "assistant", text: "trying" });
-    const reply = ev(3, "message.finalized", {
-      message_id: "a2",
-      role: "assistant",
-      text: "exit code 3",
-      complete: false,
-    });
-    const reason = "transport error reasoning_extraction";
-    const finish = ev(4, "run.finished", { status: "failed", reason });
-    for (const event of late ? [input, finish, reply, earlier] : [input, earlier, reply, finish]) {
-      s = reduceState(s, { type: "event.received", event });
-    }
-    const messages = s.sessions.s.messages;
-    assert.deepEqual(
-      messages
-        .filter((m) => m.status === "failed" || m.status === "partial" || m.failureReason)
-        .map((m) => [m.message_id, m.status, m.failureReason]),
-      [["a2", "partial", reason]],
-    );
-    assert.doesNotMatch(explainError(reason), /连接中断或超时/);
-  });
+
+const { load } = await ssrServer();
+
+const { MessageList } = await load("/src/features/timeline/MessageList.tsx");
 
 test("only the user's message is marked failed when no reply was delivered", () => {
   let s = createInitialState();
@@ -54,6 +40,7 @@ test("only the user's message is marked failed when no reply was delivered", () 
     [["u", "failed", reason]],
   );
 });
+
 test("queued and failed borrowed turn reasons remain visible", () => {
   const events = [
     ev(1, "provider.warning", { code: "SLUMP_GUARD_QUEUED", message: "下一完整回合" }),
@@ -61,6 +48,7 @@ test("queued and failed borrowed turn reasons remain visible", () => {
   ];
   assert.deepEqual(backendNotices(events), ["下一完整回合", "恢复原档，原因"]);
 });
+
 test("provider retry phase is visible mid-turn, excluded from alert banner, and clears on live or durable output", () => {
   const retryMsg = "上游响应超时，正在重试（第 1/2 次） / Retrying (1/2)";
   const retry2Msg = "上游响应超时，正在重试（第 2/2 次） / Retrying (2/2)";
@@ -184,3 +172,91 @@ test("live thinking_tokens updates status hint, heartbeat timestamp, and clears 
   const live2 = Object.values(s.sessions.s.liveBlocks);
   assert.deepEqual(liveThinkingProgress(live2), { thinkingTokens: null, lastLiveAtMs: 6000 });
 });
+
+test("tools without a run id count for the run that started", () => {
+  restartEvents();
+  const base = [nextEvent("run.started", { input_ids: [] }, "r1", 100)];
+  const tool = nextEvent("tool.state", { call_id: "c1", name: "run_code", state: "running" }, undefined, 200);
+  assert.match(runActivity([...base, tool], "r1").activity, /^执行工具（/);
+  const sub = nextEvent("tool.state", { call_id: "c2", name: "subagent", state: "running" }, undefined, 210);
+  assert.equal(runActivity([...base, sub], "r1").activity, "等待子代理");
+  const settled = nextEvent("tool.state", { call_id: "c1", name: "run_code", state: "completed" }, undefined, 300);
+  const think = nextEvent("message.part", { message_id: "m", kind: "reasoning", text: "嗯" }, "r1", 400);
+  const r = runActivity([...base, tool, settled, think], "r1");
+  assert.equal(r.activity, "思考中");
+  assert.equal(r.lastOutputAtMs, 400);
+  assert.equal(runActivity([...base, tool, settled], "r1", 3).activity, "等待3 个子代理");
+  assert.equal(runActivity([], "r1").lastOutputAtMs, null);
+  assert.equal(formatElapsed(1705), "28 分 25 秒");
+  assert.equal(idleBackgroundNote(false, 9), "空闲 · 9 个子代理在后台运行");
+  assert.equal(idleBackgroundNote(true, 9), null);
+});
+
+test("keepalive and usage events do not count as output", () => {
+  restartEvents();
+  const events = [
+    nextEvent("run.started", { input_ids: [] }, "r-wait", 100),
+    nextEvent("message.part", { message_id: "m", kind: "text", text: "等到点" }, "r-wait", 200),
+    nextEvent("cache.keepalive", { child_session_id: "s-subagent-1" }, undefined, 900),
+    nextEvent("usage.recorded", {}, undefined, 950),
+    nextEvent("context.usage", {}, "r-wait", 960),
+  ];
+  assert.equal(runActivity(events, "r-wait").lastOutputAtMs, 200);
+  const next = nextEvent("tool.state", { call_id: "c1", name: "run_code", state: "running" }, undefined, 1000);
+  assert.equal(runActivity([...events, next], "r-wait").lastOutputAtMs, 1000);
+});
+
+test("subagents in the background count while the session is idle", () => {
+  const items = mergeSubagentItems(
+    [{ child_id: "c1", call_id: "k1", state: "running", background: true, child_session: true } as SubagentItem],
+    [],
+    true,
+  );
+  assert.equal(splitSubagents(items).running.length, 1);
+});
+
+test("an idle session with subagents in the background says so", () => {
+  const html = htmlOf(() =>
+    MessageList({
+      session: null,
+      live: [],
+      noProvider: false,
+      waiting: null,
+      idleNote: "空闲 · 9 个子代理在后台运行",
+      unsupported: () => false,
+      onConfigure() {},
+      onPin() {},
+      onRevert() {},
+      onLoadFull() {},
+      onSkipPrefetch: async () => {},
+      onFeedback() {},
+    }),
+  );
+  assert.match(html, /空闲 · 9 个子代理在后台运行/);
+});
+
+for (const late of [false, true])
+  test("only the last reply shows the run failure; out of order " + late, () => {
+    let s = createInitialState();
+    const input = ev(1, "message.finalized", { message_id: "u", role: "user", text: "run commands" });
+    const earlier = ev(2, "message.finalized", { message_id: "a1", role: "assistant", text: "trying" });
+    const reply = ev(3, "message.finalized", {
+      message_id: "a2",
+      role: "assistant",
+      text: "exit code 3",
+      complete: false,
+    });
+    const reason = "transport error reasoning_extraction";
+    const finish = ev(4, "run.finished", { status: "failed", reason });
+    for (const event of late ? [input, finish, reply, earlier] : [input, earlier, reply, finish]) {
+      s = reduceState(s, { type: "event.received", event });
+    }
+    const messages = s.sessions.s.messages;
+    assert.deepEqual(
+      messages
+        .filter((m) => m.status === "failed" || m.status === "partial" || m.failureReason)
+        .map((m) => [m.message_id, m.status, m.failureReason]),
+      [["a2", "partial", reason]],
+    );
+    assert.doesNotMatch(explainError(reason), /连接中断或超时/);
+  });
