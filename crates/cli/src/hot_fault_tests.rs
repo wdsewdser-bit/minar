@@ -283,9 +283,12 @@ async fn hot_late_confirmation_allows_next_deployment() {
     .unwrap();
 }
 
+#[path = "../tests/support/free_port.rs"]
+mod free_port;
+
 /// Nothing listens: connections are refused, like a brain that never bound its port.
 fn dead_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    free_port::free_port()
 }
 
 /// A listener that really answers /healthz with 200.

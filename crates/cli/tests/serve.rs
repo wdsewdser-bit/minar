@@ -1,7 +1,11 @@
 //! 使用临时目录验证真实二进制入口 / Exercise the real binary exclusively with temporary directories.
+#[path = "support/free_port.rs"]
+mod free_port;
+
+use free_port::free_port;
 use std::{
     io::{Read, Write},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     process::{Child, Stdio},
     time::{Duration, Instant},
 };
@@ -18,7 +22,7 @@ fn serve_binds_loopback_and_uses_supplied_directories() {
     let dir = tempfile::tempdir().unwrap();
     let auth = dir.path().join("auth");
     let data = dir.path().join("data");
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = free_port();
     let mut child = ChildGuard(
         harness_process::command(env!("CARGO_BIN_EXE_harness"))
             .args(["serve", "--no-open", "--port", &port.to_string(), "--auth-dir"])
@@ -55,7 +59,7 @@ fn serve_binds_loopback_and_uses_supplied_directories() {
 fn saved_lan_without_cli_override_and_no_open_survives_missing_interface() {
     let dir = tempfile::tempdir().unwrap();
     let auth = dir.path().join("auth");
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = free_port();
     harness_cli::config::AppConfig::save_lan(&auth.join("config.json"), &["10.255.255.254".parse().unwrap()]).unwrap();
     let log_path = dir.path().join("serve.log");
     let log = std::fs::File::create(&log_path).unwrap();
