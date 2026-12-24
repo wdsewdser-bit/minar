@@ -118,7 +118,12 @@ render(
               scopes: [],
               createPair: async () => {
                 probe.pairRequests++;
-                throw new Error("mock pairing");
+                return {
+                  code: "ABCD1234",
+                  pair_url: null,
+                  phone_entry_ready: false,
+                  expires_at_ms: Date.now() + 120_000,
+                };
               },
               listDevices: async () => {
                 probe.deviceReads++;

@@ -230,9 +230,12 @@
 .settings .row .select-trigger {
   max-width: 100%;
 }
+/* A long text may wrap at the edge of the card, but a neighbour in the row must not squeeze it. */
 .settings .btn-primary,
 .settings .btn-secondary,
 .settings .btn-ghost {
+  flex: none;
+  max-width: 100%;
   white-space: normal;
 }
 .advanced {
@@ -301,13 +304,6 @@
   gap: 4px;
 }
 .tier-v .mc {
-  width: 100%;
-}
-.tier-v .mc-model {
-  flex: 1;
-  min-width: 0;
-}
-.tier-v .mc-model select {
   width: 100%;
 }
 .section-tools {

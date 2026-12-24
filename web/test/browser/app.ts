@@ -146,6 +146,16 @@ test("the App in a browser", { timeout: SCENARIO_MS }, async (t) => {
       );
     });
 
+    await t.test("the buttons beside the name fit into the narrow sidebar of a tablet", async () => {
+      await tab.resize(1024, 768);
+      await start('backend.addSession("one", "Session")');
+      assert.deepEqual(
+        await evaluate(`[...document.querySelectorAll(".brand button")].map((button) =>
+          button.getBoundingClientRect().right <= document.querySelector(".sidebar").getBoundingClientRect().right)`),
+        [true, true],
+      );
+    });
+
     await t.test("the inspector opens from the bottom bar while the session list closes", async () => {
       await tab.resize(390, 844);
       await start('backend.addSession("one", "Kept session")');
@@ -294,7 +304,7 @@ test("the App in a browser", { timeout: SCENARIO_MS }, async (t) => {
       await evaluate(`
         backend.emit("one", "run.started", { input_ids: [] }, "r1");
         backend.emit("one", "permission.requested", {
-          permission_id: "p1", call_id: "c1", action: "bash", resource: "npm test",
+          permission_id: "p1", call_id: "c1", action: "bash", resources: ["npm test"],
         }, "r1"); undefined`);
       const notice = "document.querySelector('.insp-approvals button')";
       await seen(`${notice}?.innerText.includes("1 个待审批")`, "the notice");

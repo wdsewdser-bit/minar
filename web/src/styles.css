@@ -3312,6 +3312,9 @@ details.nested > summary {
   :root {
     --sidebar-w: 232px;
   }
+  .brand-ver {
+    display: none;
+  }
 }
 
 [hidden] {
@@ -3423,9 +3426,9 @@ details.nested > summary {
   border-color: var(--line);
   background: var(--panel);
 }
-.tier-v .mc .mc-model {
-  flex: 1;
-  min-width: 0;
+/* The name of the model needs the room; the thinking level goes to the next line when there is too little. */
+.tier-v .mc-model {
+  flex: 1 1 190px;
 }
 .sheet .select-trigger {
   min-height: 44px;

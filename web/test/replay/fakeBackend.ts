@@ -3,7 +3,7 @@ import type { DurableEvent, SessionDirectoryItem } from "../../src/types.ts";
 /** Every method has its own parameters. */
 type Params = Record<string, any>;
 
-const DEVICE = { id: "device", scopes: ["read", "send", "write", "approve", "manage"] };
+const DEVICE = { id: "device", scopes: ["read", "send", "approve", "manage", "exec"] };
 
 /** A server inside the page. It answers the login requests and the RPC socket, so a test can run the real App. */
 export class FakeBackend {

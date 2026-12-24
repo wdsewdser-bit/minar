@@ -152,6 +152,21 @@ test("the settings page", { timeout: SCENARIO_MS }, async (t) => {
       ]);
     });
 
+    await t.test("the model of a tier can be read at every width", async () => {
+      await restart();
+      await section("tiers");
+      const names = "[...document.querySelectorAll('.tier-v .mc-model .select-v')]";
+      await seen(`${names}.length === 4`, "the tiers");
+      for (const width of [390, 1024, 1440]) {
+        await tab.resize(width, 900);
+        assert.equal(
+          await evaluate(`${names}.every((e) => e.clientWidth && e.scrollWidth <= e.clientWidth)`),
+          true,
+          `${width}`,
+        );
+      }
+    });
+
     await t.test("a key that could not be saved stays in its field", async () => {
       await restart();
       await section("decision");
@@ -174,6 +189,14 @@ test("the settings page", { timeout: SCENARIO_MS }, async (t) => {
       assert.deepEqual(await evaluate("[probe.deviceReads, probe.pairRequests]"), [1, 0]);
       await click(button("生成配对码"));
       await seen("probe.pairRequests === 1", "the request");
+      await seen("document.querySelector('.pair-code')", "the code");
+      assert.equal(
+        await evaluate("document.querySelector('.device-panel').innerText.split('手机入口未就绪').length - 1"),
+        1,
+      );
+      await tab.resize(390, 844);
+      assert.ok((await evaluate(`${button("重新生成")}.offsetWidth`)) > 60, "the button keeps its text in one line");
+      await tab.resize(1440, 900);
       await section("advanced");
       await section("devices");
       await seen(button("生成配对码"), "the devices again");

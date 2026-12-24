@@ -189,7 +189,7 @@ export function Devices(props: DevicesProps) {
                     ? absolutePairUrl(info().pair_url!, window.location.origin)
                     : ""}
                 </div>
-                <Show when={info().lan_url} fallback={<div class="inline-alert">{lanHint}</div>}>
+                <Show when={info().lan_url}>
                   <div class="muted">
                     局域网：<span class="mono">{info().lan_url}</span>
                   </div>
