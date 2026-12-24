@@ -46,11 +46,10 @@ async fn a_result_read_by_job_wait_is_not_delivered_mid_run() {
         first.events
     );
     wait_round(&mut rounds, 1).await;
-    let requests = f.model.requests.lock().unwrap();
+    let requests = f.model.requests.lock().unwrap().clone();
     assert_eq!(requests.len(), 2, "the first run went on to its next step; the read result gets no turn of its own");
     assert!(!serde_json::to_string(&requests[1].messages).unwrap().contains("READ_COMMAND_OUTPUT"));
-    drop(requests);
-    // 没有文件改动要记：空闲后直接结清，不再补发。 / No file changes to checkpoint: settled once idle, not delivered again.
+    // No file changes to checkpoint: settled once idle, not delivered again.
     assert!(f.service.store.get_job_notification(&format!("notif-job-{id}")).unwrap().unwrap().delivered_at.is_some());
     assert!(f.events(&sid, "input.enqueued").iter().all(|event| event["role"] != "system_notification"));
     f.shutdown().await;

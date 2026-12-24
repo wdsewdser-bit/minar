@@ -150,7 +150,6 @@ async fn bridge_recovery_reconciles_notification_and_terminal_event_failpoints()
     f.shutdown().await;
 }
 
-/// 让一个通知回合的收尾写库失败，会话的执行体随之退出；期间排了一条用户消息。
 /// Fails the terminal commit of a notification turn, which ends the actor, with one user message queued.
 async fn session_whose_actor_exited(f: &Fixture) -> (String, String) {
     let sid = f.create();
@@ -206,7 +205,6 @@ fn plain_message(id: &str, sid: &str, text: &str) -> Value {
     )
 }
 
-/// 以前执行体退出后，这个会话的每次发送都报内部错误，只能重启服务。
 /// Every send to a session whose actor had exited used to fail until the server restarted.
 #[harness_fixture_test::test]
 async fn sending_to_a_session_whose_actor_exited_rebuilds_it_and_loses_nothing() {
@@ -260,7 +258,6 @@ async fn stop_ends_the_run_left_open_by_an_exited_actor() {
         .unwrap();
     let ended = f.events(&sid, "run.finished");
     assert_eq!((ended.len(), &ended[0]["run_id"], &ended[0]["status"]), (1, &json!(lost), &json!("cancelled")));
-    // 热部署排空前也要先重建，否则已退出的执行体会让每次切换都失败。
     // A hot switch rebuilds it first; an actor that never answers would fail every switch.
     assert!(f.service.live_handle(&sid).is_none());
     f.service.rebuild_exited_sessions();

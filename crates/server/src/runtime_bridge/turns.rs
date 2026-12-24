@@ -52,7 +52,6 @@ impl Drop for UserSupervisorGuard<'_> {
     }
 }
 
-// 预取期间的已接收输入也阻止回退，Drop 在所有失败路径归还计数。
 // Accepted inputs awaiting prefetch also block rewinds; Drop releases every failure path.
 pub(super) struct PendingSubmission {
     counts: Arc<Mutex<HashMap<String, usize>>>,
@@ -142,7 +141,6 @@ impl RuntimeService {
             model_ov,
             thinking_ov,
         ) = crate::blocking(move || {
-            // 已归档会话不接收新输入，也不为它启动执行体；取消归档由用户显式操作。
             // An archived session takes no new input and gets no actor; unarchiving stays an explicit user action.
             if sessions::is_archived(&service.store, &sid)? {
                 return Err(Error::rpc(-32019, "SESSION_ARCHIVED"));
@@ -208,7 +206,6 @@ impl RuntimeService {
             let evt_id = format!("evt_{}", auth::random_secret()?);
             let user_msg_id = format!("umsg_{}", auth::random_secret()?);
 
-            // 在单写事务中写入 input.enqueued、user message 与 command_dedupe（含完整 acceptance）
             // Commit input.enqueued, user message row, and full acceptance in command_dedupe atomically.
             let sid_tx = session_id.clone();
             let inp_tx = input_id.clone();
@@ -285,7 +282,6 @@ impl RuntimeService {
                              ) VALUES (?1, ?2, NULL, 'user', ?3, ?4, ?5, 0, 1, ?6)",
                             (&user_msg_id, &sid_tx, enqueued.seq as i64, &body_hash, &u_summary, &evt_id),
                         )?;
-                        // 首条用户消息把占位标题固化为规范标题；标题只由服务端决定。
                         // The first user message replaces a placeholder title; only the server decides titles.
                         let prev_title: String =
                             tx.query_row("SELECT title FROM session WHERE id=?1", [&sid_tx], |r| r.get(0))?;
@@ -441,7 +437,6 @@ impl RuntimeService {
                     return;
                 }
             }
-            // 1. 真实预取决策与上下文采集（热文件、账本、近期消息）
             // 1. Real prefetch decision with workspace hot files, ledger notes, and recent turns.
             let snapshot = match handle.snapshot().await {
                 Ok(snapshot) => snapshot,
@@ -689,7 +684,6 @@ impl RuntimeService {
             if let Some(sel) = override_sel {
                 req = req.with_override(sel);
             }
-            // 保留本回合实际注入的切片，回合结束时与读取观察对照。
             // Keep this turn's injected slices for the outcome comparison at turn end.
             req.prefetched_slices = prefetched_slices.clone();
             if let Some(text) = ledger_reminder {
@@ -699,7 +693,6 @@ impl RuntimeService {
                 req = req.with_harness_notes(prefetch_harness_notes);
             }
 
-            // 2. 向 SessionActor 提交回合，若 QueueFull 或关闭则显式落盘终态 input.cancelled
             // 2. Submit turn to SessionActor; commit terminal input.cancelled if QueueFull/closed.
             let user = Arc::new(UserEpilogue {
                 input_id: inp_id,
@@ -1161,7 +1154,6 @@ pub(super) fn finalize_turn_outcome(
         }
     }
 
-    // 这一轮没写进库，只留在当前进程里，重启后模型会忘记，要让用户知道。
     // The turn could not be stored and lives only in this process; the user must know a restart drops it.
     for warning in &outcome.warnings {
         if let harness_types::events::EphemeralNotification::ServerWarning { code, message } = warning {

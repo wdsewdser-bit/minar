@@ -439,7 +439,7 @@ impl RuntimeService {
         deadline: Duration,
     ) -> Hot<Vec<u8>> {
         let bridge = self.registry.claude_bridge().ok_or("Claude SDK unavailable")?;
-        // 执行体已退出的会话不会再回应，留着会让每次热部署都失败 / An exited actor never answers and would fail every switch.
+        // An exited actor never answers and would fail every switch.
         let service = self.clone();
         crate::blocking(move || {
             service.rebuild_exited_sessions();

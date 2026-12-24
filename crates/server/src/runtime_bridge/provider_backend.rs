@@ -142,7 +142,6 @@ fn prepare_native_tools(request: &mut PreparedRequest, jobs_available: bool) {
     }
 }
 
-/// 按会话开关把 Ultra 编排规则放在系统层末尾；可重复调用，续用的原生会话前缀里已有的规则先去掉。
 /// Puts the session's Ultra rules last in the system layers. Safe to repeat: a copy inside a resumed prefix is removed first.
 pub(super) fn append_ultra_rules(request: &mut PreparedRequest, store: Option<&Store>) -> bool {
     use harness_context::sandwich::{ultra_system_suffix, ULTRA_ORCHESTRATION_RULES};
@@ -504,7 +503,7 @@ impl RuntimeBackend for SessionBackend {
     }
     fn max_output_for(&self, provider: &ProviderId, model: &str) -> Option<u64> {
         let entry = self.registry.get_provider(provider.as_str())?;
-        // Claude 通道由 SDK 自己管理输出上限 / The Claude bridge manages its own output limit.
+        // The Claude bridge manages its own output limit.
         if is_claude_kind(&entry.kind) {
             return None;
         }
@@ -947,7 +946,7 @@ impl ProviderRegistry {
                         .or_insert_with(|| Arc::new(Mutex::new(TurnLiveState::new(&session_id, message_id)))),
                 )
             };
-            // 回合开始时读一次 agy_gateway 开关并锁死在 TurnLiveState 中，整轮工具循环保持路由不变。
+            // The agy_gateway switch is read once when the turn starts, so a tool loop never changes its route.
             let (agy_gateway_enabled, emit_started) = {
                 let mut st = live_state.lock().expect("live_state");
                 let pinned_gw = if is_agy_kind(&entry.kind) {
@@ -1097,7 +1096,7 @@ impl ProviderRegistry {
                         || message.native_items.iter().any(|item| item.kind == "job_notification")
                 });
                 let user_turn = origin.is_some_and(|message| matches!(message.source, Provenance::User { .. }));
-                // 通知唤醒的回合同样会跑很久，一样要有回合内换窗 / Notification wakes run long too and need the window controller.
+                // Notification wakes run long too and need the window controller.
                 let agent_turn = origin.is_some();
                 if let Some(store) = resume_store.as_ref().filter(|_| user_turn) {
                     turn_quota::on_claude_route(&dispatcher, store, &session_id, &run_id_ev, &claude).await;
@@ -1244,7 +1243,7 @@ impl ProviderRegistry {
                     ..Default::default()
                 };
                 let mut user_prompt = native_user_text(&request.messages);
-                // 重启续接：从 store 读回该会话的 claude_session_id 并传入本回合初始化。
+                // After a restart the Claude conversation of the session goes on: its id comes from the store.
                 let resume_ref = resume_store
                     .as_ref()
                     .map(|store| load_backend_resume(store, &entry.kind, &session_id))
@@ -1289,7 +1288,7 @@ impl ProviderRegistry {
                             Ok((anchor, delta))
                         })();
                         if let Err(reason) = prepared {
-                            // 只恢复已持久接受的激活，不放宽 RPC 锚点校验 / Recover accepted activations only; keep RPC anchor validation.
+                            // Recover accepted activations only; keep RPC anchor validation.
                             claude.close_session(&session_id);
                             reset = true;
                             user_prompt = format!(
@@ -1537,7 +1536,7 @@ impl ProviderRegistry {
                 let wire = provider.prepare_with_capability_table(request, &cap_table)?;
                 let sent_prompt = wire_system_prompt(&wire.payload);
                 // AGY explicitly disallows cache keepalive, including on this gateway.
-                // 开关打开时网关失败必须直接报错，严禁静默回退到原生 AGY。
+                // With the switch on, a gateway failure is an error. It never falls back to native AGY silently.
                 if let Some(dispatch) = &dispatch {
                     dispatch.begin()?;
                 }
@@ -1588,7 +1587,6 @@ impl ProviderRegistry {
                 let run_cb = run_id_ev.clone();
                 let turn_cancel_cb = cancel.clone();
                 let input_control_cb = input_control.clone();
-                // 每回合按思考档位展开模型 ID 传给 --model；实测续接 --conversation 时采用新档位，故可下发 effort。
                 // Each turn passes the level-expanded model ID; resumed conversations honor it (verified 2026-11-18).
                 let catalog = agy_mcp
                     .pin_turn_tools(&session_id, &request.tools_schema, true)
@@ -1628,8 +1626,8 @@ impl ProviderRegistry {
                 let last_route = load_agy_last_route(resume_store.as_ref(), &session_id, &request.messages)
                     .map_err(checkpoints::store_error)?;
                 let switched_from_gateway = last_route.route == Some("agy_gateway");
-                // 重启续接：从 store 读回该会话的 AGY conversation_id 并注入会话状态；
-                // 若刚从 agy_gateway 切回原生 AGY（开→关），必须丢弃旧 CLI conversation 并附带网关阶段摘要新开会话。
+                // After a restart the AGY conversation of the session goes on: its id comes from the store.
+                // A switch from the gateway back to native AGY starts a new conversation with a summary of the gateway turns.
                 let mut resume_ref = resume_store
                     .as_ref()
                     .map(|store| load_backend_resume(store, &entry.kind, &session_id))
@@ -2003,7 +2001,7 @@ pub(super) fn message_text(m: &Message) -> String {
         .join("\n")
 }
 
-/// 本回合用户消息的起点 / Where the current group of user messages starts.
+/// Where the current group of user messages starts.
 fn current_turn_start(messages: &[Message]) -> usize {
     messages.iter().rposition(|m| m.role == Role::User).map_or(messages.len(), |mut first| {
         while first > 0 && messages[first - 1].role == Role::User {
@@ -2013,8 +2011,6 @@ fn current_turn_start(messages: &[Message]) -> usize {
     })
 }
 
-/// 原生会话还没见过的历史：起点和正文。新会话缺全部；续接的会话缺别的后端回答的那几轮；
-/// 刚按持久激活重建的会话（`handed_over`）只缺激活之后的消息。
 /// Earlier messages a native conversation has not seen: where they start, and their text. A new one has seen
 /// nothing, a resumed one missed the turns another backend answered since its own last answer, and one rebuilt
 /// from an accepted activation (`handed_over`) only what came after it.
@@ -2063,7 +2059,6 @@ async fn note_context_rebuilt(dispatcher: &Dispatcher, session_id: &str, run_id:
     warn(dispatcher, session_id, run_id, json!({"code":"MODEL_SWITCH_CONTEXT_REBUILT","message":message})).await;
 }
 
-/// 历史消息写成提示正文：保留角色，工具往来各压成一行；超过窗口一半时省略最旧的并写明。
 /// Earlier messages as prompt text. Roles stay and tool traffic becomes one line each; beyond half of the
 /// context window the oldest messages are left out, and the text says so.
 fn conversation_text<'a>(

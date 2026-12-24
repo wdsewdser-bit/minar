@@ -2,10 +2,6 @@
 use super::*;
 use harness_store::event_log::{append_projected_in_tx, NewEvent};
 
-// 恢复语句在唯一的写线程里执行，期间所有会话的写入都在排队。全库版本只在启动时跑一次；
-// 运行中只恢复单个会话，必须用按会话走 event_stream_type_seq 索引的版本。写成
-// `?1 IS NULL OR stream_id=?1` 时规划器用不上索引，一次要扫完整张事件表（线上库实测 3–4 秒）。
-// 计划由 recovery_tests::session_recovery_statements_use_the_stream_index 守住。
 // Recovery statements run on the single writer thread while every session's writes queue behind
 // them. The store-wide forms run once at startup; a running host recovers one session and must use
 // the forms that go through event_stream_type_seq. Written as `?1 IS NULL OR stream_id=?1` the
@@ -48,8 +44,6 @@ pub(super) const SESSION_OPEN_INPUTS_SQL: &str = "WITH terminal AS MATERIALIZED 
     WHERE e.stream_id=?1 AND e.type='input.dispatching'
       AND (json_extract(e.payload_json,'$.input_id') IS NULL OR json_extract(e.payload_json,'$.input_id') NOT IN (SELECT id FROM terminal WHERE id IS NOT NULL))";
 
-// 热切接管时在 keeper 的 30 秒时限内跑，必须按会话走索引。原写法扫整张事件表，线上库冷缓存实测 28 秒，
-// 超时后两个版本都没人接管。计划由 recovery_tests::pending_input_restore_seeks_the_stream_index 守住。
 // Runs inside the keeper's 30 s serving deadline during a hot switch, so it must seek by session.
 // The previous form scanned the whole event table (28 s with a cold cache on the live database) and
 // the switch ended with no serving brain.
@@ -89,7 +83,7 @@ impl RuntimeService {
         Ok(())
     }
 
-    /// 已接收但还没开始执行的输入，不给会话就查全部 / Accepted inputs that never started, for one session or all.
+    /// Accepted inputs that never started, for one session or all.
     pub(super) fn pending_inputs(&self, session: Option<&str>) -> Result<Vec<(String, String)>> {
         Ok(self.store.read_with(|db| {
             let mut q = db.prepare(PENDING_INPUTS_SQL)?;

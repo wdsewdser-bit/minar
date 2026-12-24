@@ -30,12 +30,11 @@ async fn long_turn_coalesces_fresh_subagent_results_and_skips_superseded_failure
     let inputs = f.events(&sid, "input.enqueued");
     assert_eq!(inputs.len(), 1);
     assert_eq!(inputs[0]["notification"]["jobs"].as_array().unwrap().len(), 2);
-    let requests = f.model.requests.lock().unwrap();
+    let requests = f.model.requests.lock().unwrap().clone();
     assert_eq!(requests.len(), 2);
     let blocks = serde_json::to_string(&requests[1].messages).unwrap();
     assert!(blocks.contains("FRESH_B") && blocks.contains("FRESH_C"));
     assert!(!blocks.contains("STALE_403"));
-    drop(requests);
     let old = f.service.store.get_job_notification("notif-subagent-old").unwrap().unwrap();
     assert!(old.delivered_at.is_some());
     assert_eq!(serde_json::from_str::<Value>(&old.payload).unwrap()["superseded"], true);
