@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { HarnessRpcClient, RPC_SUBPROTOCOL, type RpcNotification, type WsConstructor } from "../src/rpcCore.ts";
 import type { DurableEvent, LiveBlock } from "../src/types.ts";
+import { freePort } from "./freePort.ts";
 
 /** Only a server that hangs may run into this: on a busy machine a single turn takes many seconds. */
 const STEP_MS = 60_000;
@@ -22,23 +22,6 @@ const HARNESS_BIN =
     "debug",
     process.platform === "win32" ? "harness.exe" : "harness",
   );
-
-function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.unref();
-    srv.on("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      if (!addr || typeof addr === "string") {
-        srv.close(() => reject(new Error("failed to allocate port")));
-        return;
-      }
-      const port = addr.port;
-      srv.close((err) => (err ? reject(err) : resolve(port)));
-    });
-  });
-}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -353,7 +336,7 @@ test("W11 e2e: harness serve + mock provider SSE + rpcCore streaming & resume", 
   fs.mkdirSync(dataDir, { recursive: true });
 
   const provider = await startMockProvider();
-  const port = await getFreePort();
+  const port = await freePort();
   const origin = `http://127.0.0.1:${port}`;
 
   const configJson = {
@@ -629,7 +612,7 @@ test("W11 e2e: real tool execution and permission/sandbox gate via harness serve
   const configPath = path.join(tmpRoot, "config.json");
 
   const provider = await startMockProvider();
-  const port = await getFreePort();
+  const port = await freePort();
   const origin = `http://127.0.0.1:${port}`;
 
   const capturedToolMessages: Array<{ tool_call_id?: string; content?: string }> = [];
@@ -883,7 +866,7 @@ test("W12 e2e: persistent run_code h.read and vm.createContext isolation via har
   const configPath = path.join(tmpRoot, "config.json");
 
   const provider = await startMockProvider();
-  const port = await getFreePort();
+  const port = await freePort();
   const origin = `http://127.0.0.1:${port}`;
 
   const capturedToolMessages: Array<{ tool_call_id: string; content: unknown }> = [];
