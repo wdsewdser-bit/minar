@@ -264,6 +264,25 @@ pub struct EffectiveUsageRoute {
     pub quota_bucket_id: Option<String>,
 }
 
+/// `request` without its prompt. A meter needs only the ids, writes them often and outlives the
+/// step, while the prompt can be megabytes.
+fn identity_of(request: &PreparedRequest) -> PreparedRequest {
+    PreparedRequest {
+        session_id: request.session_id.clone(),
+        run_id: request.run_id.clone(),
+        step_id: request.step_id.clone(),
+        provider_id: request.provider_id.clone(),
+        model_id: request.model_id.clone(),
+        tier: request.tier,
+        thinking: request.thinking,
+        quota_bucket_id: request.quota_bucket_id.clone(),
+        system_layers: vec![],
+        messages: vec![],
+        tools_schema: Value::Null,
+        max_output_tokens: request.max_output_tokens,
+    }
+}
+
 /// An unknown row is inserted before launch; Drop finalizes the latest observed counters.
 pub struct RequestMeter {
     dispatch_ms: i64,
@@ -291,7 +310,7 @@ impl RequestMeter {
             shadow_started_at: None,
             write_failed: false.into(),
             store,
-            request: request.clone(),
+            request: identity_of(request),
             purpose,
             usage: None,
             usage_is_partial: false,
@@ -302,7 +321,7 @@ impl RequestMeter {
             requested_service_tier: None,
         };
         if let Some(store) = &meter.store {
-            let req = request.clone();
+            let req = meter.request.clone();
             if let Err(e) = store.write_with(move |tx, _| {
                 let p = json!({"tier":req.tier,"backend":req.provider_id,"model":req.model_id,"thinking":req.thinking});
                 project_event_in_tx(
@@ -334,7 +353,7 @@ impl RequestMeter {
     }
     /// Auxiliary usage uses the existing prefetch bucket without publishing main usage events.
     pub fn shadow_consult(store: Option<std::sync::Arc<Store>>, request: &PreparedRequest) -> Self {
-        let mut meter = Self::attach_existing(store, request.clone(), None, false, None);
+        let mut meter = Self::attach_existing(store, identity_of(request), None, false, None);
         meter.shadow_started_at = Some(now_ms());
         meter
     }
@@ -350,21 +369,7 @@ impl RequestMeter {
     /// Identity for a replacement meter. The native SDK still owns the prompt; the
     /// actor must never submit this request or copy the prompt into its handoff.
     pub fn handoff_identity(&self) -> PreparedRequest {
-        let r = &self.request;
-        PreparedRequest {
-            session_id: r.session_id.clone(),
-            run_id: r.run_id.clone(),
-            step_id: r.step_id.clone(),
-            provider_id: r.provider_id.clone(),
-            model_id: r.model_id.clone(),
-            tier: r.tier,
-            thinking: r.thinking,
-            quota_bucket_id: r.quota_bucket_id.clone(),
-            system_layers: vec![],
-            messages: vec![],
-            tools_schema: Value::Null,
-            max_output_tokens: r.max_output_tokens,
-        }
+        identity_of(&self.request)
     }
 
     /// Rebind an existing metered request without recording another request start.
