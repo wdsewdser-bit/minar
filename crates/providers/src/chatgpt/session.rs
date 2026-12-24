@@ -1403,14 +1403,7 @@ impl ChatGptSession {
         let this = self.clone();
         let prompt_code = code.clone();
         tokio::spawn(async move {
-            let work = async {
-                loop {
-                    tokio::time::sleep(Duration::from_secs(interval + 3)).await;
-                    if let Some(tokens) = this.oauth.device_poll(&id, &code).await? {
-                        break Ok(tokens);
-                    }
-                }
-            };
+            let work = this.oauth.device_approval(&id, &code, Duration::from_secs(interval + 3));
             let result = tokio::select! {_ = cancel.cancelled()=>return,r=timeout(Duration::from_secs(900),work)=>r.unwrap_or(Err(AuthError::ExpiredAttempt))};
             this.finish_login(&cancel, result, add).await;
         });
