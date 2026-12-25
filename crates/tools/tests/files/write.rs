@@ -1,7 +1,6 @@
 //! h.write and h.edit: what they change, and what they refuse because the file is not what the caller has seen.
 
 use std::fs;
-use std::time::Duration;
 
 use harness_tools::files::atomic_write_bytes_cas;
 use harness_tools::{
@@ -274,7 +273,7 @@ fn a_file_that_another_program_holds_open_is_written_once_it_is_free_and_left_al
     let written = (0..20).any(|_| {
         let holder = hold();
         let release = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(std::time::Duration::from_millis(50));
             drop(holder);
         });
         let result = gw.write("held.txt", "new", force());
