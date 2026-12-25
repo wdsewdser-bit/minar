@@ -59,6 +59,8 @@ export class InteractiveTurn {
   #promptId;
   #lastEventAt = 0;
   #stopped;
+  /** The event that the CLI asks something on its screen, which nobody sees. */
+  #question;
   #transcript;
 
   constructor(host, text, plan, files, limits) {
@@ -85,6 +87,12 @@ export class InteractiveTurn {
       }
       if (this.#stopped && this.#transcript.isComplete(this.#stopped.textHash)) {
         yield this.#transcript.result();
+        return true;
+      }
+      if (this.#question) {
+        if (!this.#question.refused)
+          throw ptyError("PTY_QUESTION", "Claude CLI asks something in its terminal, where nobody can answer");
+        yield this.#transcript.refusal();
         return true;
       }
       this.#checkLimits(Date.now());
@@ -124,6 +132,7 @@ export class InteractiveTurn {
         "Claude CLI StopFailure: " + row.kind,
       );
     if (row.event === "stop") this.#stopped ??= { at: Date.now(), textHash: row.text_hash };
+    if (row.event === "notice" && row.asks) this.#question ??= row;
     if (row.event === "status" && Object.keys(row.usage?.rate_limits ?? {}).length) this.quota = row.usage;
   }
 

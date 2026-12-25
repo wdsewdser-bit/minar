@@ -10,6 +10,7 @@ import { spawnHidden } from "./child-process.mjs";
 import { interactiveEnv, ptyError, resolvePtyPython } from "./interactive-env.mjs";
 import { checkTranscript } from "./interactive-transcript.mjs";
 import { InteractiveTurn } from "./interactive-turn.mjs";
+import { LEAN_SDK_BASELINE } from "./launch-options.mjs";
 import { PtyHost } from "./pty-host.mjs";
 
 const HOST = fileURLToPath(new URL("./pty-host.py", import.meta.url));
@@ -29,11 +30,13 @@ const LIMITS = {
 const command = (name) => `"$HARNESS_PTY_NODE" "$HARNESS_PTY_HOOK" ${name}`;
 const hook = (name) => [{ hooks: [{ type: "command", command: command(name), timeout: 3 }] }];
 const SETTINGS = {
+  ...LEAN_SDK_BASELINE.settings,
   hooks: {
     SessionStart: hook("start"),
     UserPromptSubmit: hook("prompt"),
     Stop: hook("stop"),
     StopFailure: hook("failure"),
+    Notification: hook("notice"),
   },
   statusLine: { type: "command", command: command("status") },
 };
