@@ -640,6 +640,8 @@ fn nested_bash_keeps_its_own_hard_limit_and_returns_a_command_result() {
 fn overall_timeout_aborts_inflight_bash_job_and_prevents_late_write() {
     let (_dir, ws, mut gw) = new_gateway_harness();
     let mut runner = RunCodeRunner::new(RunCodeConfig::default());
+    // Starting the runner alone can take over a second while other tests run; time only the abort.
+    assert!(runner.exec("to-warm", "return 1;", None, None, &mut gw).unwrap().ok);
 
     let start = std::time::Instant::now();
     let (command, shell) = if cfg!(windows) {

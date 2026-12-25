@@ -56,7 +56,10 @@ impl Fixture {
                     Ok((mut s, _)) => {
                         let root = root.clone();
                         workers.push(std::thread::spawn(move||{
-                        let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
+                        // Windows hands the listener's non-blocking mode to the connection; without this
+                        // a request that arrives a moment later is dropped.
+                        s.set_nonblocking(false).unwrap();
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
                         let mut b = [0; 8192];
                         let mut n = 0;
                         while n < b.len() && !b[..n].windows(4).any(|w| w == b"\r\n\r\n") {

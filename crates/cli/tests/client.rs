@@ -64,6 +64,8 @@ impl Drop for Provider {
     }
 }
 fn serve_provider(mut stream: TcpStream, disconnect_gate: &std::sync::mpsc::Receiver<()>) {
+    // Windows hands the listener's non-blocking mode to the connection.
+    stream.set_nonblocking(false).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
