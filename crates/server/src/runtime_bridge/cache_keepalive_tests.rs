@@ -564,6 +564,21 @@ async fn keepalive_interval_validation_and_persistence() {
     assert_eq!(cfg["config"]["provider_keepalive_intervals"]["test"], 90);
     assert_eq!(cfg["config"]["model_keepalive_intervals"]["test"]["one"], 45);
 }
+/// The view of a finished child shows why its keeper stopped. That must not grow with every child there ever was.
+#[harness_fixture_test::test]
+async fn the_states_of_stopped_keepers_do_not_pile_up() {
+    let f = Fixture::new();
+    let registry = &f.service.registry;
+    let publish = |id: &str, state: &str| registry.keeper_status(&SessionId::new(id), json!({"state":state}));
+    publish("alive", "keeping_alive");
+    for n in 0..5_000 {
+        publish(&format!("child-{n}"), "stopped");
+    }
+    let states = registry.cache_keepalive.status.lock().unwrap();
+    assert!(states.len() <= 1_000, "{} states", states.len());
+    assert!(states.contains_key("alive") && states.contains_key("child-4999"));
+}
+
 #[harness_fixture_test::test(start_paused = true)]
 async fn subagent_keeper_uses_custom_interval() {
     let clock = Arc::new(harness_types::ManualClock::new(1_000));

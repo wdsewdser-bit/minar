@@ -898,8 +898,14 @@ impl ProviderRegistry {
         }
         p
     }
+    /// The view of a finished child shows why its keeper stopped. That answer goes when there are too many of them.
     pub(crate) fn keeper_status(&self, session: &SessionId, status: Value) {
-        self.cache_keepalive.status.lock().expect("cache status").insert(session.as_str().into(), status);
+        const KEPT: usize = 1_000;
+        let mut states = self.cache_keepalive.status.lock().expect("cache status");
+        if states.len() >= KEPT {
+            states.retain(|_, state| state["state"] != "stopped");
+        }
+        states.insert(session.as_str().into(), status);
     }
     /// 订阅通道且会话有待唤醒 quota_wait 时，返回距唤醒（重置+90s）的秒数；按量通道恒为 None。
     /// Seconds until the session's pending subscription quota wake; always None for metered API providers.
