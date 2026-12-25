@@ -1127,10 +1127,8 @@ impl ToolGateway {
         operation: ChangeOperation,
         before: Option<&[u8]>,
     ) -> Result<usize, ToolsError> {
-        let (batch_id, origin) =
-            self.active_batch.as_ref().map(|b| (b.batch_id, b.bridge_origin.clone())).unzip();
-        let entry_idx =
-            self.journal.prepare_change_with_origin(batch_id, wp, operation, before, origin.flatten())?;
+        let (batch_id, origin) = self.active_batch.as_ref().map(|b| (b.batch_id, b.bridge_origin.clone())).unzip();
+        let entry_idx = self.journal.prepare_change_with_origin(batch_id, wp, operation, before, origin.flatten())?;
         if let Some(batch) = self.active_batch.as_mut() {
             batch.entry_indices.push(entry_idx);
         }
