@@ -1,3 +1,4 @@
+import { t } from "../../i18n/translate.ts";
 /** 800, 12.3k, 126k, 1.2M: one decimal below 100k and 10M, none above. */
 export function formatTokens(n: number): string {
   if (!Number.isFinite(n)) return "—";
@@ -23,10 +24,15 @@ function parseTokenInput(
   const text = raw.trim();
   if (!text) return { ok: true, value: null };
   const match = /^([0-9]+(?:\.[0-9]+)?)\s*(k)?$/i.exec(text);
-  if (!match) return { ok: false, error: `请输入正整数或带 k 后缀的数值（如 ${example}）` };
+  if (!match)
+    return {
+      ok: false,
+      error: t("Enter a whole number, or one with k for thousands (for example {example})", { example }),
+    };
   const value = Number(match[1]) * (match[2] ? 1000 : 1);
-  if (!Number.isInteger(value)) return { ok: false, error: "换算后的 token 数必须是整数" };
-  if (value < min || value > max) return { ok: false, error: `范围需在 ${min} ~ ${max} token 之间` };
+  if (!Number.isInteger(value)) return { ok: false, error: t("The number of tokens must be a whole number") };
+  if (value < min || value > max)
+    return { ok: false, error: t("It must be between {min} and {max} tokens", { min, max }) };
   return { ok: true, value };
 }
 

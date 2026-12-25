@@ -44,10 +44,10 @@ render(
   () => (
     <div class="app view-settings">
       <fieldset class="auth-controls" data-region="sidebar">
-        <aside class="sidebar">设置测试</aside>
+        <aside class="sidebar">Test of the settings</aside>
       </fieldset>
       <fieldset class="auth-controls" data-region="main">
-        <header class="topbar">设置</header>
+        <header class="topbar">Settings</header>
         <fieldset class="auth-controls" data-region="settings">
           <Settings
             section={section()}

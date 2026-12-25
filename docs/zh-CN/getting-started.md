@@ -1,4 +1,4 @@
-<!-- source: docs/getting-started.md 1629d72cd14b -->
+<!-- source: docs/getting-started.md c5fba66879bf -->
 
 [English](../getting-started.md)
 

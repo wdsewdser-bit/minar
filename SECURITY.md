@@ -47,7 +47,7 @@ is not a service for several people who do not trust each other.
 
 - Never forward a port from the internet to Minar. To reach it from outside, use a VPN. If you must use a tunnel, let it end at the network address that
   asks for a pairing code, never at `127.0.0.1`: there every request counts as yours.
-- Use `全部允许` (allow everything) only with projects and models you trust.
+- Use `Allow everything` only with projects and models you trust.
 - Run Minar in a virtual machine or under a user account of its own if you work with code, tools or MCP servers you do not trust. Give it only the files,
   keys and network access it needs there.
 - Keep [backups](docs/operations/backup.md) as safe as the originals: they contain your conversations and your sign-ins.

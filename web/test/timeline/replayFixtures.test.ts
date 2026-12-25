@@ -36,7 +36,7 @@ test("legacy and current MCP tool events render the same canonical card label", 
     "mcp__harness__mcp__anode__seat_status",
   ]) {
     const html = renderToString(() => ToolCard({ now: 0, tool: { name, call_id: "legacy", state: "completed" } }));
-    assert.match(html, /class="k" title="mcp__anode__seat_status">工具<\/span>/, name);
+    assert.match(html, /class="k" title="mcp__anode__seat_status">Tool<\/span>/, name);
   }
 });
 
@@ -87,7 +87,7 @@ test("job-notification: the unique system card owns its model reply and per-turn
   const html = render("job-notification");
   assert.match(
     html,
-    /<article\b[^>]*class="msg job-notification"[^>]*>[\s\S]*?系统通知[\s\S]*?后台作业 build 已结束。<\/div><\/article>[\s\S]*?构建成功。/,
+    /<article\b[^>]*class="msg job-notification"[^>]*>[\s\S]*?System notice[\s\S]*?后台作业 build 已结束。<\/div><\/article>[\s\S]*?构建成功。/,
   );
   assert.equal(html.match(/class="msg msg-user/g)?.length, 1);
   assert.equal(html.match(/class="msg job-notification/g)?.length, 1);
@@ -101,7 +101,7 @@ test("job-notification: the unique system card owns its model reply and per-turn
   for (const view of [html, withoutAssistant]) {
     assert.equal(view.match(/class="turn-usage/g)?.length, 1);
     assert.equal(view.match(/class="msg msg-user/g)?.length, 1);
-    assert.match(visibleText(view), /系统通知[\s\S]*输入 128 · 缓存读 25% · 输出 17/);
+    assert.match(visibleText(view), /System notice[\s\S]*Input 128 · Cache read 25% · Output 17/);
   }
 });
 
@@ -115,7 +115,7 @@ test("read-rpc: renders numbered source, not raw JSON", () => {
   // Protect the negative control from a fixture edited into already-formatted text.
   assert.ok(raw.includes("blake3") && raw.includes("\\r\\n"), "expected the real JSON wire shape");
   const read = cards(render("read-rpc"), "tool-card").find((card) =>
-    /<span class="k" title="read">读取<\/span>/.test(card),
+    /<span class="k" title="read">Read<\/span>/.test(card),
   );
   assert.ok(read, "read card not rendered");
   const pre = /<pre\b[^>]*>([\s\S]*?)<\/pre>/.exec(read)?.[1];
@@ -155,9 +155,9 @@ test("prefetch-local: one card retains outcome, timings and each source slice", 
   const prefetch = cards(render("prefetch-local"), "prefetch-card");
   assert.equal(prefetch.length, 1);
   const text = visibleText(prefetch[0]);
-  assert.match(text, /已注入 2 段代码/);
+  assert.match(text, /2 pieces of code added/);
   assert.match(text, /890 ms/);
-  assert.match(text, /结论 已注入 2 段代码/);
+  assert.match(text, /Result 2 pieces of code added/);
   // Legacy timing events lack input_id/call_id. Don't invent an association:
   // current cards show total runtime, not the unlinked historical API timing.
   assert.ok(
@@ -165,38 +165,41 @@ test("prefetch-local: one card retains outcome, timings and each source slice", 
       (e) => e.type === "prefetch.timing" && e.data.decision_api_ms === 885 && !e.data.input_id,
     ),
   );
-  assert.match(text, /scheduler\.rs 第 440–520 行/);
-  assert.match(text, /scheduler\.rs 第 1–99 行/);
+  assert.match(text, /scheduler\.rs lines 440–520/);
+  assert.match(text, /scheduler\.rs lines 1–99/);
 });
 
 test("read-rpc: pass card retains phase, reason, timing and path without merging turns", () => {
   const prefetch = cards(render("read-rpc"), "prefetch-card");
   assert.equal(prefetch.length, 3);
   const text = visibleText(prefetch[0]);
-  assert.match(text, /预取 未注入预取证据 · 决策 1772ms 77 ms/);
-  assert.match(text, /精确定位 未命中/);
-  assert.match(text, /子代理 因成本跳过（主模型不比子代理贵，预取不省钱）/);
-  assert.match(text, /结论 未注入预取证据/);
-  assert.match(text, /路径 未注入/);
-  assert.doesNotMatch(text, /已跳过|不需要/);
-  assert.match(text, /成本判断 主模型不比子代理贵，预取不省钱/);
-  assert.match(text, /决策耗时 1772 ms/);
+  assert.match(text, /Prefetch No evidence was added · decision 1772 ms 77 ms/);
+  assert.match(text, /Exact places nothing found/);
+  assert.match(
+    text,
+    /Subagent skipped because of the cost \(The main model costs no more than the subagent, so a prefetch saves nothing\)/,
+  );
+  assert.match(text, /Result No evidence was added/);
+  assert.match(text, /Path Nothing added/);
+  assert.doesNotMatch(text, /Skipped|Not needed/);
+  assert.match(text, /Cost The main model costs no more than the subagent, so a prefetch saves nothing/);
+  assert.match(text, /Decision time 1772 ms/);
 });
 
 test("prefetch-subagent: renders the actual subagent and its injected slice", () => {
   const html = render("prefetch-subagent");
   assert.equal(cards(html, "subagent-card").length, 1);
-  assert.match(visibleText(html), /子代理结论/);
-  assert.match(visibleText(html), /src\/scheduler\.rs 第 440–440 行/);
+  assert.match(visibleText(html), /Result of the subagent/);
+  assert.match(visibleText(html), /src\/scheduler\.rs lines 440–440/);
 });
 
 test("bash-failure: two failed calls retain diagnostic output and the last call succeeds", () => {
   const bash = cards(render("bash-failure"), "tool-card").filter((card) =>
-    /<span class="k" title="bash">运行<\/span>/.test(card),
+    /<span class="k" title="bash">Shell<\/span>/.test(card),
   );
   assert.equal(bash.length, 3);
   assert.ok(bash.slice(0, 2).every((card) => /is-failed/.test(card) && /<pre\b[^>]*>[^<]+/.test(card)));
-  assert.match(visibleText(bash[2]), /运行 完成/);
+  assert.match(visibleText(bash[2]), /Shell Finished/);
 });
 
 test("attachments: the actual image and text metadata produce separate attachment UI", () => {
@@ -214,36 +217,36 @@ test("read-rpc: legacy tool.state without display falls back cleanly to toolOutp
   const legacySession = replaySession(cloned);
   openTools(legacySession.events);
   const html = htmlOf(() => ReplayTimeline({ session: legacySession }));
-  const read = cards(html, "tool-card").find((card) => /<span class="k" title="read">读取<\/span>/.test(card));
+  const read = cards(html, "tool-card").find((card) => /<span class="k" title="read">Read<\/span>/.test(card));
   assert.ok(read);
   const pre = /<pre\b[^>]*>([\s\S]*?)<\/pre>/.exec(read)?.[1];
   assert.ok(pre);
-  assert.match(pre, /rpc\.rs · 第 1–30 行/);
+  assert.match(pre, /rpc\.rs · lines 1–30/);
   assert.ok(!pre.includes("blake3") && !pre.includes("\\r\\n"));
 });
 
 test("read-rpc and prefetch-subagent: render per-turn usage lines and server-formatted grep display", () => {
   const readHtml = render("read-rpc");
-  assert.match(visibleText(readHtml), /输入 10\.3k · 缓存读 98% · 写 0 · 输出 412/);
-  assert.match(visibleText(readHtml), /输入 6k · 缓存读 97% · 写 0 · 输出 320/);
+  assert.match(visibleText(readHtml), /Input 10\.3k · Cache read 98% · write 0 · Output 412/);
+  assert.match(visibleText(readHtml), /Input 6k · Cache read 97% · write 0 · Output 320/);
 
   const subHtml = render("prefetch-subagent");
-  const grepCard = cards(subHtml, "tool-card").find((card) => /<span class="k" title="grep">搜索<\/span>/.test(card));
+  const grepCard = cards(subHtml, "tool-card").find((card) => /<span class="k" title="grep">Search<\/span>/.test(card));
   assert.ok(grepCard);
   assert.match(grepCard, /data-tool-kind="grep"/);
   assert.match(grepCard, /命中 1 处/);
   assert.match(grepCard, /480: pub fn settle_timeout_window/);
   assert.ok(!grepCard.includes("9a68979c"));
   assert.match(subHtml, /class="turn-usage is-cache-miss"/);
-  assert.match(visibleText(subHtml), /输入 1\.8k · 缓存读 0% · 写 1\.6k · 输出 260/);
+  assert.match(visibleText(subHtml), /Input 1\.8k · Cache read 0% · write 1\.6k · Output 260/);
 });
 
 test("job.bridge: render a typed, collapsed result, without changing delivery or quota text", () => {
   const { fixture } = get("job-notification");
   for (const [kind, job_kind, status, label] of [
-    ["job.bridge", "run_code", "succeeded", "脚本 · 执行成功"],
-    ["job.bridge", "exec", "failed", "命令 · 执行失败"],
-    ["job.bridge", "exec", "cancelled", "命令 · 已取消"],
+    ["job.bridge", "run_code", "succeeded", "Script · Succeeded"],
+    ["job.bridge", "exec", "failed", "Command · Ended with an error"],
+    ["job.bridge", "exec", "cancelled", "Command · Cancelled"],
     ["quota.wrap", "quota.wrap", "ready", ""],
   ]) {
     const raw = label ? '{"logs":["large raw output"],"ok":false}' : "额度提醒";
@@ -261,13 +264,13 @@ test("job.bridge: render a typed, collapsed result, without changing delivery or
     assert.equal(html.match(/class="msg job-notification/g)?.length, 1);
     assert.equal(html.match(/class="turn-usage/g)?.length, 1);
     if (label) {
-      assert.match(html, /后台任务/);
+      assert.match(html, /Background job/);
       assert.ok(html.includes(label));
-      assert.match(html, /<details[^>]*class="raw"><summary[^>]*>查看原始输出/);
+      assert.match(html, /<details[^>]*class="raw"><summary[^>]*>Raw output/);
       assert.doesNotMatch(html, /large raw output/);
     } else {
-      assert.match(html, /系统通知[\s\S]*额度提醒/);
-      assert.doesNotMatch(html, /查看原始输出/);
+      assert.match(html, /System notice[\s\S]*额度提醒/);
+      assert.doesNotMatch(html, /Raw output/);
     }
   }
 });
@@ -300,10 +303,10 @@ test("the card of a background job says what the job was for", () => {
     return visibleText(html.match(/<article\b[^>]*job-notification[\s\S]*?<\/article>/)?.[0] ?? "");
   };
   const code = "const r = await h.sh('npm test');";
-  assert.match(card("run_code", code, "构建并测试"), /构建并测试 · 执行成功/);
-  assert.match(card("run_code", code), /脚本 · 执行成功/);
-  assert.match(card("exec", "npm run build\nnpm test"), /npm run build · 执行成功/);
-  assert.match(card("exec"), /命令 · 执行成功/);
+  assert.match(card("run_code", code, "构建并测试"), /构建并测试 · Succeeded/);
+  assert.match(card("run_code", code), /Script · Succeeded/);
+  assert.match(card("exec", "npm run build\nnpm test"), /npm run build · Succeeded/);
+  assert.match(card("exec"), /Command · Succeeded/);
 });
 
 test("failed plain input may be restored, not resent; uncertain, attached, partial or busy have no retry action", async () => {
@@ -331,8 +334,12 @@ test("failed plain input may be restored, not resent; uncertain, attached, parti
         onRestoreFailed: () => restored++,
       }),
     );
-    assert.equal(html.includes("恢复到草稿后重试"), variant === "failed", variant);
-    assert.doesNotMatch(html, /钉住/);
+    assert.equal(
+      html.includes("Put it back into the draft to try again (it is not sent by itself)"),
+      variant === "failed",
+      variant,
+    );
+    assert.doesNotMatch(html, /Pin/);
     assert.equal(restored, 0);
   }
 });

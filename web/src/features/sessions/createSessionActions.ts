@@ -1,4 +1,5 @@
 import { createMemo, createSignal } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import type { Can } from "../../rpc/can.ts";
 import type { HarnessRpcClient } from "../../rpc/client.ts";
 import type { SafeRpc } from "../../rpc/safeRpc.ts";
@@ -29,7 +30,7 @@ export function createSessionActions(deps: {
   const archive = async (sess: SessionView, archived: boolean) => {
     if (archivingId()) return;
     if (archived && sess.activeRunId) {
-      setActionFeedback("该会话正在运行回合，请先停止后再归档");
+      setActionFeedback(t("A turn is running in this session. Stop it before you archive the session"));
       return;
     }
     setArchivingId(sess.session_id);
@@ -44,7 +45,9 @@ export function createSessionActions(deps: {
         if (next) dispatch({ type: "session.select", sessionId: next.session_id });
       }
       void deps.refreshSessionDirectory();
-      setActionFeedback(archived ? "会话已归档，可在“已归档”筛选里找到" : "会话已取消归档");
+      setActionFeedback(
+        archived ? t("Archived. The filter “Archived” shows it") : t("The session is out of the archive"),
+      );
     } finally {
       setArchivingId(null);
     }
@@ -56,13 +59,14 @@ export function createSessionActions(deps: {
     const s = activeSession();
     if (!s || forking()) return;
     if (!canFork()) {
-      setActionFeedback("当前服务暂未开启会话分支功能");
+      setActionFeedback(t("This server cannot fork sessions"));
       return;
     }
     setForking(true);
     try {
-      const baseTitle = (s.title || "会话").replace(/^⑂\s*分支：/, "");
-      const title = `⑂ 分支：${baseTitle}${label ? ` (${label})` : ""}`;
+      // The title of a fork begins with "⑂ <word>:" in the language it was made in.
+      const baseTitle = (s.title || t("Session")).replace(/^⑂\s*[^\s:：]+[:：]\s*/, "");
+      const title = t("⑂ Fork: {title}{label}", { title: baseTitle, label: label ? ` (${label})` : "" });
       const res = await safeRpc(() =>
         client.mutate("session.fork", {
           session_id: s.session_id,
@@ -76,7 +80,7 @@ export function createSessionActions(deps: {
         dispatch({ type: "session.select", sessionId: res.value.session_id, title: forkTitle });
         deps.leaveSettings();
         void deps.refreshSessionDirectory();
-        setActionFeedback(`已创建独立分支「${forkTitle}」（共享 KV-Cache 前缀）`);
+        setActionFeedback(t("The fork “{title}” is ready (it shares the prompt cache)", { title: forkTitle }));
       }
     } finally {
       setForking(false);

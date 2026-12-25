@@ -4,6 +4,7 @@ import { createDocked } from "../features/inspector/InspectorShell.tsx";
 import type { WorkbenchTab } from "../features/inspector/types.ts";
 import type { SettingsSection } from "../features/settings/settingsIndex.ts";
 import type { createSubagentSync } from "../features/subagents/createSubagentSync.ts";
+import { t } from "../i18n/translate.ts";
 import { inspectorOpenPref, inspectorTabPref, setInspectorOpenPref, setInspectorTabPref } from "../lib/prefs.ts";
 
 /** Which page, sheet and inspector tab is shown, and the ways between them. */
@@ -31,9 +32,9 @@ export function createNavigation(deps: {
     };
     if (!settingsDirty()) return leave();
     void confirmDialog({
-      title: "放弃未保存的设置？",
-      text: "设置里有未保存的改动，离开会丢弃这些草稿。",
-      confirm: "放弃并离开",
+      title: t("Leave without saving?"),
+      text: t("The settings have changes that are not saved. If you leave, they are lost."),
+      confirm: t("Leave without saving"),
     }).then((yes) => yes && leave());
   };
 

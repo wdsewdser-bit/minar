@@ -1,4 +1,5 @@
 import { createSignal, type JSX, onCleanup, Show } from "solid-js";
+import { t } from "../i18n/translate.ts";
 import { errorText } from "../lib/errors.ts";
 import { Dialog } from "./Dialog.tsx";
 
@@ -35,19 +36,23 @@ function Waiting(props: { name: string; page: Page<object> }) {
       fallback={
         <div class="empty-state" role="status">
           <span class="spinner" aria-hidden="true" />
-          <p class="muted">正在加载{props.name}…</p>
+          <p class="muted">{t("Loading {page}…", { page: props.name })}</p>
         </div>
       }
     >
       <div class="empty-state" role="alert">
-        <p class="empty-title">{props.name}没有加载出来</p>
-        <p>可能是网络断了，或服务刚更新过。先重试，不行再刷新页面。</p>
+        <p class="empty-title">{t("{page} did not load", { page: props.name })}</p>
+        <p>
+          {t(
+            "The network may be down, or the server was just updated. Try again first. If that does not help, reload the page.",
+          )}
+        </p>
         <p class="muted">{props.page.error()}</p>
         <button type="button" class="btn-primary" onClick={() => void props.page.start()}>
-          重试
+          {t("Try again")}
         </button>
         <button type="button" class="btn-link" onClick={() => window.location.reload()}>
-          刷新页面
+          {t("Reload this page")}
         </button>
       </div>
     </Show>

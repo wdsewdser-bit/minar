@@ -1,3 +1,4 @@
+import { t } from "../../i18n/translate.ts";
 import { formatBytes } from "../../lib/format/bytes.ts";
 import type { SystemHealthResponse } from "../../rpc/wire.ts";
 
@@ -10,13 +11,13 @@ export interface SystemHealthVolumeView {
 }
 
 const ROLE_LABELS: Record<string, string> = {
-  data: "数据盘",
-  release: "程序盘",
-  workspace: "工作区",
+  data: t("Data"),
+  release: t("Program"),
+  workspace: t("Workspace"),
 };
 
 function formatRoleLabel(role: string): string {
-  if (!role) return "磁盘";
+  if (!role) return t("Disk");
   return role
     .split("+")
     .map((part) => ROLE_LABELS[part.trim()] ?? part.trim())
@@ -70,13 +71,13 @@ export function normalizeSystemHealth(raw: SystemHealthResponse | null | undefin
   const hotDraining = Boolean(raw.hot_draining);
   const hotDeployReady = raw.hot_deploy_ready !== false && !hotDraining && hotDeployBlockers.length === 0;
   const blockingReason = hotDraining
-    ? "服务正在热切换排空，稍后自动恢复"
+    ? t("The server is changing to a new version and will be back in a moment")
     : hotDeployBlockers.length > 0
-      ? `热更新等待：${hotDeployBlockers.join("、")}`
+      ? t("The update is waiting for: {reasons}", { reasons: hotDeployBlockers.join(t(", ")) })
       : failClosed
-        ? "磁盘剩余空间已触发保护阈值，请尽快清理空间"
+        ? t("The disk is almost full, so nothing more is saved. Free some space now.")
         : warningBelowThreshold
-          ? "磁盘剩余空间偏低，建议及时清理"
+          ? t("The disk is getting full. Free some space soon.")
           : null;
 
   const dockSeverity: "ok" | "warn" | "critical" = failClosed
@@ -86,10 +87,12 @@ export function normalizeSystemHealth(raw: SystemHealthResponse | null | undefin
       : "ok";
 
   const primaryVol = volumes[0];
-  const volPart = primaryVol ? `${primaryVol.label.split(" ")[0]} 剩 ${primaryVol.freeLabel}` : "";
+  const volPart = primaryVol
+    ? t("{disk} {free} free", { disk: primaryVol.label.split(" ")[0], free: primaryVol.freeLabel })
+    : "";
   const schemaPart = schemaVersion ? `v${schemaVersion}` : "";
-  const hotPart = hotDeployReady ? "就绪" : hotDraining ? "切换中" : "等待中";
-  const dockSummary = [volPart, schemaPart, hotPart].filter(Boolean).join(" · ") || "系统状态正常";
+  const hotPart = hotDeployReady ? t("Ready") : hotDraining ? t("Switching") : t("Waiting");
+  const dockSummary = [volPart, schemaPart, hotPart].filter(Boolean).join(" · ") || t("The system is fine");
 
   return {
     backendCommit: typeof raw.backend_commit === "string" && raw.backend_commit ? raw.backend_commit : null,

@@ -1,4 +1,4 @@
-<!-- source: docs/operations/storage.md e2ab69cc3c83 -->
+<!-- source: docs/operations/storage.md c0dbdccbce11 -->
 
 [English](../../operations/storage.md)
 

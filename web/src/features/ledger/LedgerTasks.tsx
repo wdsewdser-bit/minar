@@ -1,5 +1,6 @@
 import { createMemo, For, Show } from "solid-js";
 import { Fold } from "../../components/Fold.tsx";
+import { count, t } from "../../i18n/translate.ts";
 import { Evidence } from "./Evidence.tsx";
 import { LedgerTaskCard } from "./LedgerTaskCard.tsx";
 import { LongText } from "./LongText.tsx";
@@ -8,11 +9,11 @@ import { NoteActionButtons, type NoteActions, PinButton, type PinControl } from 
 import { Flags, StatusChip } from "./NoteMarks.tsx";
 
 const NOTE_KINDS: Record<string, string> = {
-  note: "笔记",
-  progress: "进展",
-  decision: "决定",
-  constraint: "约束",
-  reasoning: "推理",
+  note: t("Note"),
+  progress: t("Progress"),
+  decision: t("Decision"),
+  constraint: t("Rule"),
+  reasoning: t("Explanation"),
 };
 
 function formatLooseText(record: LedgerRecord): string {
@@ -65,10 +66,10 @@ export function LedgerTasks(props: {
       <Show when={openIds().length || closedIds().length}>
         <section class="lg-sec">
           <div class="sec-head">
-            <h4>任务</h4>
-            <span class="count">{openIds().length} 个未结束</span>
+            <h4>{t("Tasks")}</h4>
+            <span class="count">{t("{n} open", { n: openIds().length })}</span>
           </div>
-          <For each={openIds()} fallback={<p class="empty-hint">没有进行中的任务</p>}>
+          <For each={openIds()} fallback={<p class="empty-hint">{t("No task is in progress")}</p>}>
             {(id) => <Card id={id} />}
           </For>
           <Show when={closedIds().length}>
@@ -78,7 +79,7 @@ export function LedgerTasks(props: {
               summary={
                 <>
                   <span class="chev" aria-hidden="true" />
-                  已结束 {closedIds().length} 个任务
+                  {count(closedIds().length, "{n} finished task", "{n} finished tasks")}
                 </>
               }
             >
@@ -90,7 +91,7 @@ export function LedgerTasks(props: {
       <Show when={props.model.loose.length}>
         <section class="lg-sec">
           <div class="sec-head">
-            <h4>其他笔记</h4>
+            <h4>{t("Other notes")}</h4>
             <span class="count">{props.model.loose.length}</span>
           </div>
           <ul class="lg-loose">

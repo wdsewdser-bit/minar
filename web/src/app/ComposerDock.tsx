@@ -8,6 +8,7 @@ import { constraintPatch } from "../features/composer/sessionConstraint.ts";
 import { ModelThinkingPill } from "../features/models/ModelThinkingPill.tsx";
 import { ContextMeter } from "../features/usage/ContextMeter.tsx";
 import { QuotaExpiry } from "../features/usage/QuotaExpiry.tsx";
+import { count, t } from "../i18n/translate.ts";
 import { shortcut } from "../lib/shortcut.ts";
 import { useApp } from "./context.ts";
 
@@ -58,14 +59,14 @@ export function ComposerDock() {
     <div class="composer-dock col">
       <Show when={revert.canUndo()}>
         <div class="revert-undo" role="status">
-          <span>已回退对话上下文，发送下一条消息前可以撤销。</span>
+          <span>{t("The conversation went back. You can undo this until you send the next message.")}</span>
           <button
             type="button"
             class="btn-secondary"
             disabled={!ready() || revert.reverting()}
             onClick={() => void revert.undo()}
           >
-            {revert.reverting() ? "撤销中…" : "撤销回退"}
+            {revert.reverting() ? t("Undoing…") : t("Undo going back")}
           </button>
         </div>
       </Show>
@@ -205,16 +206,18 @@ export function ComposerDock() {
             type="button"
             class="status-link"
             aria-pressed={subagentListOpen()}
-            title={`打开子代理面板（${shortcut("Ctrl+J")}）`}
+            title={t("Open the subagents ({key})", { key: shortcut("Ctrl+J") })}
             onClick={toggleSubagentList}
           >
-            {subagents.runningSubagents() > 0 ? `${subagents.runningSubagents()} 个子代理运行中` : "子代理"}
+            {subagents.runningSubagents() > 0
+              ? count(subagents.runningSubagents(), "{n} subagent running", "{n} subagents running")
+              : t("Subagents")}
           </button>
         </Show>
         <span class="spacer" />
         <Show when={expiringQuota()}>{(ex) => <QuotaExpiry expiring={ex()} nowMs={usage.nowMs()} />}</Show>
         <button type="button" class="status-link mobile-only" onClick={() => setSheet("quota")}>
-          额度
+          {t("Quota")}
         </button>
       </div>
     </div>

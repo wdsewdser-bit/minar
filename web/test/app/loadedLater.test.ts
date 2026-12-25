@@ -43,21 +43,21 @@ test("a page that loads on first use says so, explains a failure, retries, and o
       }),
   );
   const open = () =>
-    mountWith(nodes, LazyPage, { name: "设置", page, children: (module: { body: string }) => module.body });
+    mountWith(nodes, LazyPage, { name: "Settings", page, children: (module: { body: string }) => module.body });
   const settle = () => new Promise((resolve) => setImmediate(resolve));
 
   const left = open();
-  assert.equal(textOf(left.root), "正在加载设置…");
+  assert.equal(textOf(left.root), "Loading Settings…");
   left.dispose();
   const { root, dispose } = open();
   assert.equal(fetches.length, 1, "coming back while it is on its way does not fetch it twice");
   fetches[0].fail(new Error("Failed to fetch dynamically imported module"));
   await settle();
   const button = (label: string) => findAll(root, (node) => node.tag === "button" && textOf(node) === label)[0];
-  assert.match(textOf(root), /^设置没有加载出来.*Failed to fetch dynamically imported module/);
-  assert.ok(button("刷新页面"), "after a release the old file is gone and only a reload helps");
-  button("重试").props.onClick();
-  assert.equal(textOf(root), "正在加载设置…");
+  assert.match(textOf(root), /^Settings did not load.*Failed to fetch dynamically imported module/);
+  assert.ok(button("Reload this page"), "after a release the old file is gone and only a reload helps");
+  button("Try again").props.onClick();
+  assert.equal(textOf(root), "Loading Settings…");
   fetches[1].arrive({ body: "设置内容" });
   await settle();
   assert.equal(textOf(root), "设置内容");

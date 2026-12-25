@@ -1,3 +1,4 @@
+import { t } from "../../i18n/translate.ts";
 import { toolDisplayName } from "../../lib/toolNames.ts";
 
 const normalizeLines = (text: string) => text.replace(/\r\n/g, "\n");
@@ -109,7 +110,9 @@ export function formatToolOutput(raw: unknown, name?: string): string {
         b = o.end_line;
       const head = [
         path ? String(path) : "",
-        typeof a === "number" || typeof b === "number" ? `第 ${a ?? 1}–${b ?? "?"} 行` : "",
+        typeof a === "number" || typeof b === "number"
+          ? t("lines {from}–{to}", { from: String(a ?? 1), to: String(b ?? "?") })
+          : "",
       ]
         .filter(Boolean)
         .join(" · ");

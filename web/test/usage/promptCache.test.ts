@@ -16,9 +16,9 @@ function shown(input: Partial<ResolvePromptCacheInput>) {
   });
   return [status, remainingMs === null ? null : remainingMs / 1000, detailLabel, shortLabel];
 }
-const UNKNOWN = ["unknown", null, "暂不可用：尚无缓存活动", "—"];
-const EXPIRED = ["expired", 0, "缓存已过期", "已过期"];
-const IN_USE = ["active_turn", null, "回合维持中", "维持中"];
+const UNKNOWN = ["unknown", null, "Not available: the cache has not been used yet", "—"];
+const EXPIRED = ["expired", 0, "Cache expired", "expired"];
+const IN_USE = ["active_turn", null, "Kept warm by the turn", "in use"];
 
 test("the longest time that a source knows counts, and the countdown runs since the answer", () => {
   assert.deepEqual(shown({}), UNKNOWN);
@@ -45,7 +45,7 @@ test("the cache is in use while a turn runs, whatever an older answer says", () 
   assert.deepEqual(shown({ ...stale, events: [event("context.usage", 15)], serverTtlMs: HOUR }), [
     "active_turn",
     3585,
-    "59:45 · 回合维持中",
+    "59:45 · kept warm by the turn",
     "59:45",
   ]);
   for (const said of [
@@ -65,7 +65,7 @@ test("a running turn keeps the cache with its own steps, its tools and its text"
 });
 
 test("nothing left does not mean expired without a TTL, or when the server does not know the cache", () => {
-  const noTtl = ["unknown", null, "暂不可用：缓存 TTL 未启用", "—"];
+  const noTtl = ["unknown", null, "Not available: the cache has no TTL", "—"];
   assert.deepEqual(shown({ serverRemainingMs: 0, serverTtlMs: 0 }), noTtl);
   assert.deepEqual(shown({ serverRemainingMs: 0, cacheKeepalive: { ttl_secs: 0, cache_status: "unknown" } }), noTtl);
   assert.deepEqual(shown({ serverRemainingMs: 0, serverCacheStatus: "unknown" }), UNKNOWN);

@@ -1,6 +1,7 @@
 import { createMemo, For, onCleanup, Show } from "solid-js";
 import { Fold } from "../../components/Fold.tsx";
 import { KeyedFor } from "../../components/KeyedFor.tsx";
+import { count, t } from "../../i18n/translate.ts";
 import { isFoldOpen } from "../../lib/foldState.ts";
 import { formatDuration } from "../../lib/format/time.ts";
 import { toolDisplayName } from "../../lib/toolNames.ts";
@@ -91,7 +92,7 @@ function GroupSummary(props: { tools: ToolData[]; running: ToolData[]; failed: n
     return (
       cleanRationale(tool?.rationale) ||
       firstLine(tool?.command_summary) ||
-      (tool?.name ? toolDisplayName(String(tool.name)) : "工具调用")
+      (tool?.name ? toolDisplayName(String(tool.name)) : t("Tool calls"))
     );
   };
   return (
@@ -101,13 +102,13 @@ function GroupSummary(props: { tools: ToolData[]; running: ToolData[]; failed: n
         aria-hidden="true"
       />
       <span class="chev" aria-hidden="true" />
-      <span class="k">{`${props.tools.length} 次操作`}</span>
+      <span class="k">{count(props.tools.length, "{n} action", "{n} actions")}</span>
       <span class="s">{action()}</span>
       <Show when={agents() > 0}>
-        <span class="t group-agents">{`${agents()} 个子代理运行中`}</span>
+        <span class="t group-agents">{count(agents(), "{n} subagent running", "{n} subagents running")}</span>
       </Show>
       <Show when={props.failed > 0}>
-        <span class="t group-fail-badge">{`${props.failed} 项失败`}</span>
+        <span class="t group-fail-badge">{t("{n} failed", { n: props.failed })}</span>
       </Show>
       <span class="tl-strip" aria-hidden="true">
         <Show when={timeline().more > 0}>

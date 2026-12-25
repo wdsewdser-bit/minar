@@ -1,4 +1,5 @@
 import { Show } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import { formatTime } from "../../lib/format/time.ts";
 import type { HistorySearchHit } from "../../rpc/wire.ts";
 import { historyHitText, type ScopedHit } from "./searchQuery.ts";
@@ -7,8 +8,8 @@ import { historyHitText, type ScopedHit } from "./searchQuery.ts";
 export function HitSource(props: { hit: ScopedHit; withSession: boolean }) {
   return (
     <>
-      {props.withSession && (props.hit.target.title || "未命名会话") + " · "}
-      {props.hit.role === "user" ? "你" : "助手"} · {formatTime(props.hit.at_ms)}
+      {props.withSession && (props.hit.target.title || t("Untitled session")) + " · "}
+      {props.hit.role === "user" ? t("You") : t("Assistant")} · {formatTime(props.hit.at_ms)}
     </>
   );
 }

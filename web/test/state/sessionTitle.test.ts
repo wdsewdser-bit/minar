@@ -19,12 +19,12 @@ function directoryItem(title: string, lastEventGseq: string) {
 
 function sessionWithCreated() {
   let state = createInitialState();
-  state = reduceState(state, { type: "session.select", sessionId: "s1", title: "会话 1" });
+  state = reduceState(state, { type: "session.select", sessionId: "s1", title: "Session 1" });
   state = reduceState(state, {
     type: "event.received",
     event: streamEvent(1, "s1", "session.created", {
       session_id: "s1",
-      title: "会话 1",
+      title: "Session 1",
       baseline_tier: "med",
       active_tier: "med",
     }),
@@ -34,12 +34,12 @@ function sessionWithCreated() {
 
 test("create timing keeps the server placeholder title before and after directory sync", () => {
   let state = sessionWithCreated();
-  assert.equal(state.sessions.s1.title, "会话 1");
+  assert.equal(state.sessions.s1.title, "Session 1");
   state = reduceState(state, {
     type: "session.directory_synced",
-    items: [directoryItem("会话 1", "1")],
+    items: [directoryItem("Session 1", "1")],
   });
-  assert.equal(state.sessions.s1.title, "会话 1");
+  assert.equal(state.sessions.s1.title, "Session 1");
   // An unloaded session has no client-invented title (no session id leak).
   assert.equal(createEmptySession("ses_abc").title, "");
 });
@@ -53,7 +53,7 @@ test("first message timing: input.enqueued never derives a title; session.change
       text: "Explain the deployment failure in the long log",
     }),
   });
-  assert.equal(state.sessions.s1.title, "会话 1");
+  assert.equal(state.sessions.s1.title, "Session 1");
   // The server folds the first line into the canonical title and emits session.changed.
   state = reduceState(state, {
     type: "event.received",
@@ -77,7 +77,7 @@ test("reconnect timing: baseline replay settles the title and stale directory sn
   const timeline = [
     streamEvent(1, "s1", "session.created", {
       session_id: "s1",
-      title: "会话 1",
+      title: "Session 1",
       baseline_tier: "med",
       active_tier: "med",
     }),
@@ -98,7 +98,7 @@ test("reconnect timing: baseline replay settles the title and stale directory sn
   // A directory response computed before the first message arrives late; it must not win.
   state = reduceState(state, {
     type: "session.directory_synced",
-    items: [directoryItem("会话 1", "1")],
+    items: [directoryItem("Session 1", "1")],
   });
   assert.equal(state.sessions.s1.title, "Fix the deploy script");
 

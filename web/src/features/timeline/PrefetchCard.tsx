@@ -1,4 +1,5 @@
 import { createSignal, Show } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import { PrefetchBody } from "./PrefetchBody.tsx";
 import { prefetchSummary } from "./prefetch.ts";
 import { ToolRow } from "./ToolRow.tsx";
@@ -15,8 +16,8 @@ export function PrefetchCard(props: { tool: ToolData; now: number; onSkip?: (cal
       <ToolRow
         tool={props.tool}
         class={final()?.action === "pass" ? "prefetch-card prefetch-pass" : "prefetch-card"}
-        verb="预取"
-        label="预取"
+        verb={t("Prefetch")}
+        label={t("Prefetch")}
         text={<span class="s">{prefetchSummary(props.tool)}</span>}
         time={toolTime(props.tool, props.now)}
       >
@@ -28,11 +29,11 @@ export function PrefetchCard(props: { tool: ToolData; now: number; onSkip?: (cal
           class="btn-secondary btn-sm fold-action"
           onClick={() => void props.onSkip!(String(props.tool.call_id)).catch(() => setSkipFailed(true))}
         >
-          跳过调查，继续本轮
+          {t("Skip the search and go on")}
         </button>
         <Show when={skipFailed()}>
           <p role="alert" class="warn-text">
-            跳过失败，请重试
+            {t("Could not be skipped. Try again")}
           </p>
         </Show>
       </Show>

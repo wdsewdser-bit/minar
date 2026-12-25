@@ -1,4 +1,5 @@
 import { For, Show } from "solid-js";
+import { count, t } from "../../i18n/translate.ts";
 import type { SessionView } from "../../types.ts";
 import type { DiffFileSummary } from "./types.ts";
 
@@ -12,15 +13,16 @@ export function DiffTab(props: {
   onOpenRevertPreview?: () => void;
   revertPreviewAvailable: boolean;
 }) {
+  const ready = () => props.revertPreviewAvailable && !!props.session?.checkpoints.length;
   const revertState = () =>
-    !props.revertPreviewAvailable ? "当前服务不支持" : props.session?.checkpoints.length ? "就绪" : "还没有检查点";
+    ready() ? t("Ready") : props.revertPreviewAvailable ? t("No checkpoint yet") : t("Not supported by this server");
   return (
     <>
       <div class="sec-head">
-        <span>改动的文件 ({props.files.length})</span>
+        <span>{t("Changed files ({total})", { total: props.files.length })}</span>
         <Show when={props.onOpenRevertPreview}>
           <button type="button" class="usage-link warn" onClick={() => props.onOpenRevertPreview?.()}>
-            预览回退
+            {t("See what going back changes")}
           </button>
         </Show>
       </div>
@@ -30,7 +32,9 @@ export function DiffTab(props: {
         fallback={
           <div class="panel-card">
             <div class="muted" style={{ "font-size": "12.5px" }}>
-              这个会话还没有改动文件。助手改动文件后，这里会列出每个文件和改动的行。
+              {t(
+                "No files changed in this session yet. When the assistant changes files, each file and its changed lines are listed here.",
+              )}
             </div>
           </div>
         }
@@ -69,7 +73,7 @@ export function DiffTab(props: {
                 when={cur().lines.length > 0}
                 fallback={
                   <div class="diff-empty">
-                    已记录变更（+{cur().add} / -{cur().del} 行）
+                    {t("Recorded changes (+{added} / -{removed} lines)", { added: cur().add, removed: cur().del })}
                   </div>
                 }
               >
@@ -84,7 +88,9 @@ export function DiffTab(props: {
                     )}
                   </For>
                   <Show when={cur().hiddenLines > 0}>
-                    <div class="diff-empty">还有 {cur().hiddenLines} 行未显示</div>
+                    <div class="diff-empty">
+                      {count(cur().hiddenLines, "{n} more line not shown", "{n} more lines not shown")}
+                    </div>
                   </Show>
                 </div>
               </Show>
@@ -95,19 +101,19 @@ export function DiffTab(props: {
 
       <div class="panel-card">
         <div class="sec-head">
-          <span>回退</span>
-          <span class={`micro-badge${revertState() === "就绪" ? " ok" : ""}`}>{revertState()}</span>
+          <span>{t("Go back")}</span>
+          <span class={`micro-badge${ready() ? " ok" : ""}`}>{revertState()}</span>
         </div>
         <div class="kv-row">
-          <span class="k">检查点</span>
+          <span class="k">{t("Checkpoint")}</span>
           <span class="v mono">{props.session?.checkpoints.length ?? 0}</span>
         </div>
         <div class="kv-row">
-          <span class="k">最近检查点</span>
+          <span class="k">{t("Latest checkpoint")}</span>
           <span class="v mono">{props.session?.checkpoints.at(-1)?.slice(0, 14) ?? "—"}</span>
         </div>
         <div class="kv-row">
-          <span class="k">工作区路径</span>
+          <span class="k">{t("Workspace path")}</span>
           <span class="v mono truncate" title={props.session?.workspacePath ?? props.session?.workspaceId}>
             {props.session?.workspacePath ?? props.session?.workspaceId ?? "default"}
           </span>

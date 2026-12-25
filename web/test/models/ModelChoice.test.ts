@@ -27,7 +27,7 @@ function modelList(t: Parameters<typeof stubPage>[0], props: object) {
     ...props,
   });
   t.after(dispose);
-  click(labelled(root, "模型"));
+  click(labelled(root, "Model"));
   return options(root).map(textOf);
 }
 
@@ -43,8 +43,8 @@ test("the model list names models known without discovery, and keeps an old save
     ],
   });
   assert.deepEqual(texts, [
-    "Opus 4.6 (claude-opus-4-6) · 当前保存值",
-    "Fable 5.2 (claude-fable-5-2) · 列表未收录，按已知可用加入",
+    "Opus 4.6 (claude-opus-4-6) · the saved choice",
+    "Fable 5.2 (claude-fable-5-2) · not in the list, added because it is known to work",
     "Opus 5.5 (claude-opus-5-5)",
     "custom-version",
   ]);
@@ -59,5 +59,5 @@ test("the model list shows the enabled models of the pool and marks a saved one 
       { provider_id: "x", model_id: "b", enabled: false },
     ],
   });
-  assert.deepEqual(texts, ["c · 当前保存值", "a"]);
+  assert.deepEqual(texts, ["c · the saved choice", "a"]);
 });

@@ -1,4 +1,5 @@
 import { createMemo, createSignal } from "solid-js";
+import { t } from "../../../i18n/translate.ts";
 import { type TokenInput, tokenInput } from "../../../lib/format/tokens.ts";
 
 /** The text field of a limit that counts for all models, such as "256k". */
@@ -31,7 +32,7 @@ export function createTokenLimitDraft(options: {
     const run = async () => {
       if (!input.ok) throw new Error(input.error);
       const save = options.save();
-      if (!save) throw new Error(`当前连接无法保存${options.label}`);
+      if (!save) throw new Error(t("This connection cannot save: {name}", { name: options.label }));
       await save(input.value);
       // Keep what was typed while the request was on its way.
       setText((current) => (current === submitted ? undefined : current));

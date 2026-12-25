@@ -1,14 +1,15 @@
 import { createSignal } from "solid-js";
+import { LANGUAGES, type Language, t } from "../i18n/translate.ts";
 import { storedSignal } from "./stored.ts";
 
 const THEMES = ["dark", "light", "charcoal", "system"] as const;
 export type ThemePref = (typeof THEMES)[number];
 
 export const ACCENTS = [
-  ["teal", "青"],
-  ["indigo", "靛蓝"],
-  ["terra", "陶土"],
-  ["graphite", "石墨"],
+  ["teal", t("Teal")],
+  ["indigo", t("Indigo")],
+  ["terra", t("Terracotta")],
+  ["graphite", t("Graphite")],
 ] as const;
 export type AccentPref = (typeof ACCENTS)[number][0];
 
@@ -26,7 +27,9 @@ export const PANEL_DOCK_QUERY = "(min-width: 1180px)";
 // A drawer covers the chat, so without a saved choice the inspector starts open only where it stands beside it.
 const canDock = () => typeof matchMedia !== "function" || matchMedia(PANEL_DOCK_QUERY).matches;
 
-// The page changes before the settings script runs: public/theme-init.js reads these two names as well.
+// The page changes before the settings script runs: public/theme-init.js reads these three names as well.
+/** The language from the next start of the page on. The present one is `language` in i18n/translate.ts. */
+export const [languagePref, setLanguagePref] = storedSignal<Language>("language", LANGUAGES, "en");
 const [themePref, saveTheme] = storedSignal<ThemePref>("theme", THEMES, "dark");
 const [accentPref, saveAccent] = storedSignal<AccentPref>(
   "accent",

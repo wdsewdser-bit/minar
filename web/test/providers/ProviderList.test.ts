@@ -33,18 +33,18 @@ test("an edited provider form survives a refresh of the list and its own save", 
     onSave: () => new Promise<string>((resolve) => (saved = resolve)),
   });
   t.after(dispose);
-  click(button(root, "编辑"));
-  const url = () => labelled(root, "供应商地址").props.value;
-  type(labelled(root, "供应商地址"), "https://new.example/v1");
+  click(button(root, "Edit"));
+  const url = () => labelled(root, "Address of the provider").props.value;
+  type(labelled(root, "Address of the provider"), "https://new.example/v1");
   setItems([provider("one"), provider("two")]);
   assert.equal(url(), "https://new.example/v1", "after a refresh");
 
   findAll(root, (node) => node.tag === "form")[0].props.onSubmit({ preventDefault() {} });
-  type(labelled(root, "供应商地址"), "https://newer.example/v1");
-  saved("已保存");
+  type(labelled(root, "Address of the provider"), "https://newer.example/v1");
+  saved("Saved.");
   await settle();
   assert.equal(url(), "https://newer.example/v1", "text typed during the save");
-  assert.match(textOf(root), /已保存/);
+  assert.match(textOf(root), /Saved\./);
 });
 
 test("another provider card opens over an edited form only when the user agrees", async (t) => {
@@ -56,17 +56,17 @@ test("another provider card opens over an edited form only when the user agrees"
   t.after(dispose);
   const question = mountWith(nodes, ConfirmHost, {});
   t.after(question.dispose);
-  const open = () => labelled(root, "供应商 ID").props.value;
-  click(button(root, "编辑"));
-  click(button(root, "编辑"));
+  const open = () => labelled(root, "ID of the provider").props.value;
+  click(button(root, "Edit"));
+  click(button(root, "Edit"));
   assert.equal(open(), "two", "an untouched form needs no question");
-  type(labelled(root, "供应商地址"), "https://new.example/v1");
-  click(button(root, "编辑"));
-  click(button(question.root, "取消"));
+  type(labelled(root, "Address of the provider"), "https://new.example/v1");
+  click(button(root, "Edit"));
+  click(button(question.root, "Cancel"));
   await settle();
   assert.equal(open(), "two");
-  click(button(root, "编辑"));
-  click(button(question.root, "放弃并收起"));
+  click(button(root, "Edit"));
+  click(button(question.root, "Discard and hide"));
   await settle();
   assert.equal(open(), "one");
 });
@@ -91,17 +91,20 @@ test("a provider in use is deleted on a second yes, and an error leaves with its
   });
   t.after(dispose);
   const dialog = () => textOf(findAll(root, (node) => node.props.role === "dialog")[0]);
-  click(button(root, "删除"));
-  click(button(root, "确认删除"));
+  click(button(root, "Delete"));
+  click(button(root, "Delete it"));
   await settle();
-  assert.match(dialog(), /有回合正在运行/);
-  click(button(root, "确认删除"));
+  assert.match(dialog(), /A turn is running or waiting\. Delete it after that/);
+  click(button(root, "Delete it"));
   await settle();
-  assert.match(dialog(), /仍引用它.*会话「Port the parser」/);
-  assert.doesNotMatch(dialog(), /有回合正在运行/);
-  click(button(root, "仍然删除"));
+  assert.match(
+    dialog(),
+    /These tiers and sessions still use it\. Afterwards they show “no longer available” and need another model before anything can be sent\. No other provider takes over by itself:.*Session “Port the parser”/,
+  );
+  assert.doesNotMatch(dialog(), /A turn is running or waiting\. Delete it after that/);
+  click(button(root, "Delete anyway"));
   await settle();
-  assert.match(dialog(), /供应商已删除.*已失效.*会话「Port the parser」/);
+  assert.match(dialog(), /Provider deleted.*no longer available.*Session “Port the parser”/);
   assert.deepEqual(asked, [
     ["one", false],
     ["one", false],
@@ -138,7 +141,13 @@ test("a provider needs a URL, and a variable name instead of a key", () => {
   assert.equal(validateProviderDraft({ ...empty, keepKey: true }), null);
   assert.ok(!("api_key" in providerPayload(empty, [])));
   assert.ok(!("api_key" in providerPayload({ ...direct, keyMode: "env", keyEnv: "MY_KEY" }, [])));
-  assert.match(validateProviderDraft({ id: "bad id", url: "https://x", keyEnv: "K", kind: "x" })!, /供应商 ID/);
+  assert.match(
+    validateProviderDraft({ id: "bad id", url: "https://x", keyEnv: "K", kind: "x" })!,
+    /The ID of a provider/,
+  );
   assert.match(validateProviderDraft({ id: "a", url: "not a url", keyEnv: "K", kind: "x" })!, /URL/);
-  assert.match(validateProviderDraft({ id: "a", url: "https://x", keyEnv: "sk-live-123", kind: "x" })!, /变量名/);
+  assert.match(
+    validateProviderDraft({ id: "a", url: "https://x", keyEnv: "sk-live-123", kind: "x" })!,
+    /This field needs the name of an environment variable\. To enter a key, choose “Type the key”/,
+  );
 });

@@ -1,6 +1,7 @@
 import { createMemo, createUniqueId, type JSX, onCleanup, onMount, Show } from "solid-js";
 import { Tabs } from "../../components/Choices.tsx";
 import { Icon } from "../../components/Icon.tsx";
+import { rich, t } from "../../i18n/translate.ts";
 import type { SubagentItem } from "../../types.ts";
 import { LedgerTasks } from "../ledger/LedgerTasks.tsx";
 import { ledgerTaskActive } from "../ledger/ledgerGroups.ts";
@@ -68,33 +69,38 @@ export function SubagentDetail(props: {
         />
         <div class="agent-tabs-row">
           <Tabs
-            label="子代理会话详情"
+            label={t("Session of the subagent")}
             class="cs-tabs"
             options={["log", "ledger"]}
             value={props.tab}
             onChange={props.onTab}
             attrs={(name) => ({ id: `${id}-${name}`, "aria-controls": `${id}-${name}-panel` })}
           >
-            {(name) => (name === "log" ? "记录" : `账本 ${ledger().open.length + ledger().closed.length}`)}
+            {(name) =>
+              name === "log" ? t("Conversation") : t("Ledger {n}", { n: ledger().open.length + ledger().closed.length })
+            }
           </Tabs>
           <span class="spacer" />
           <Show when={props.onShowAll}>
             <button type="button" class="btn-ghost btn-sm agent-all" onClick={() => props.onShowAll?.()}>
-              全部子代理
+              {t("All subagents")}
               <Icon name="chevron" size={13} />
             </button>
           </Show>
         </div>
       </div>
       <div class="panel-scroll agent-scroll" data-agent-scroll ref={scroller}>
-        <Show when={!props.view.loading} fallback={<p class="muted">正在读取…</p>}>
+        <Show when={!props.view.loading} fallback={<p class="muted">{t("Reading…")}</p>}>
           <Show
             when={!(props.view.error && !props.view.events.length)}
             fallback={<p role="alert">{props.view.error}</p>}
           >
             <Show when={props.view.error}>
               <p class="inline-alert" role="alert">
-                更早的内容没有读完（{props.view.error}）。下面是已读到的部分，点“刷新”重试。
+                {rich(
+                  "The earlier part could not be read to the end ({error}). Below is what arrived. Press “Refresh” to try again.",
+                  { error: props.view.error },
+                )}
               </p>
             </Show>
             <div id={id + "-log-panel"} role="tabpanel" aria-labelledby={id + "-log"} hidden={props.tab !== "log"}>
@@ -109,7 +115,11 @@ export function SubagentDetail(props: {
               hidden={props.tab !== "ledger"}
             >
               <div class="cs-ledger ledger">
-                <LedgerTasks model={ledger()} foldPrefix={"child-ledger:" + props.view.id} emptyText="暂无账本记录。" />
+                <LedgerTasks
+                  model={ledger()}
+                  foldPrefix={"child-ledger:" + props.view.id}
+                  emptyText={t("No entries in the ledger.")}
+                />
               </div>
             </div>
           </Show>
@@ -118,7 +128,7 @@ export function SubagentDetail(props: {
       <div class="panel-foot">
         <Show when={props.tab === "log" && props.showLatest}>
           <button type="button" class="btn-secondary btn-sm cs-latest" onClick={props.onLatest}>
-            ↓ 最新进展
+            {t("↓ Latest")}
           </button>
         </Show>
         <span class="spacer" />

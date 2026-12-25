@@ -2,6 +2,7 @@ import { createMemo, Show } from "solid-js";
 import { createLazyPage, LazyPage } from "../components/LazyPage.tsx";
 import { InspectorShell } from "../features/inspector/InspectorShell.tsx";
 import { isActiveJob } from "../features/inspector/jobs.ts";
+import { t } from "../i18n/translate.ts";
 import { inspectorOpenPref, inspectorTabPref } from "../lib/prefs.ts";
 import { useApp } from "./context.ts";
 
@@ -43,7 +44,7 @@ export function InspectorDock() {
           return true;
         }}
       >
-        <LazyPage name="检查器" page={content}>
+        <LazyPage name={t("Inspector")} page={content}>
           {({ InspectorContent }) => <InspectorContent />}
         </LazyPage>
       </InspectorShell>

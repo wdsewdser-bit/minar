@@ -16,7 +16,7 @@ test("empty thresholds are shown per channel as the server fills them in", () =>
   assert.deepEqual(effectiveHandoffPercent(null, 70, true), { urge: 60, force: 70 });
   assert.deepEqual(effectiveHandoffPercent(null, 15, true), { urge: 10, force: 15 });
   const { root, dispose } = mountWith(nodes, FeaturesSection, {
-    query: "换窗阈值",
+    query: "Limits for a new window",
     features: {
       current: () => applyPreset("balanced"),
       activePreset: () => "balanced",
@@ -26,8 +26,14 @@ test("empty thresholds are shown per channel as the server fills them in", () =>
     keepalive: { available: () => false },
   });
   const text = textOf(root);
-  assert.match(text, /Claude 75%，其他通道 65%/);
-  assert.match(text, /Claude 90%，其他通道 75%/);
+  assert.match(
+    text,
+    /When the context is this full, the assistant is told between two turns to get ready for a new window \(10–95\)\. Empty = the channel decides: 75% for Claude, 65% for the others\./,
+  );
+  assert.match(
+    text,
+    /When the context is this full, the ledger must be brought up to date and a new window starts \(15–99, above the reminder\)\. Empty = the channel decides: 90% for Claude, 75% for the others\./,
+  );
   dispose();
 });
 

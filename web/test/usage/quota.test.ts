@@ -35,8 +35,8 @@ test("the quota of another provider is not taken for the AGY one", () => {
 });
 
 test("an unavailable quota gives its reason, and an unknown cache is not 00:00", () => {
-  assert.match(cacheCountdown(null), /暂不可用/);
-  assert.equal(cacheCountdown(0), "缓存已过期");
+  assert.match(cacheCountdown(null), /Not available: the cache has not been used yet/);
+  assert.equal(cacheCountdown(0), "Cache expired");
   assert.equal(cacheCountdown(61000), "01:01");
   const qb = {
     quota_bucket_id: "agy:gemini",
@@ -45,5 +45,5 @@ test("an unavailable quota gives its reason, and an unknown cache is not 00:00",
     windows: [],
     unavailable_reason: "额度查询超时",
   };
-  assert.equal(formatQuotaPool(qb), "额度暂不可用（不代表无法对话）：额度查询超时");
+  assert.equal(formatQuotaPool(qb), "The quota is not known (you can still chat): 额度查询超时");
 });

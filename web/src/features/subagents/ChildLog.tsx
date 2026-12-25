@@ -2,6 +2,7 @@ import { createMemo, createSignal, For, Show } from "solid-js";
 import { Fold } from "../../components/Fold.tsx";
 import { Icon } from "../../components/Icon.tsx";
 import { Markdown } from "../../components/Markdown.tsx";
+import { count, t } from "../../i18n/translate.ts";
 import { errorText } from "../../lib/errors.ts";
 import { stateLabel, stateMark } from "../../lib/labels.ts";
 import { ToolActivity } from "../timeline/ToolActivity.tsx";
@@ -35,15 +36,15 @@ function FullTextOffer(props: { read?: () => Promise<void> }) {
   };
   return (
     <>
-      <span class="muted">正文可能不完整。</span>{" "}
+      <span class="muted">{t("The text may be incomplete.")}</span>{" "}
       <Show when={props.read}>
         <button type="button" class="btn-secondary btn-sm" disabled={loading()} onClick={() => void load()}>
-          {loading() ? "正在加载…" : error() ? "重试加载完整正文" : "加载完整正文"}
+          {loading() ? t("Loading…") : error() ? t("Try to load the full text again") : t("Load the full text")}
         </button>
       </Show>
       <Show when={error()}>
         <p class="inline-alert" role="alert">
-          正文加载失败：{error()}
+          {t("The text could not be loaded: {error}", { error: error() })}
         </p>
       </Show>
     </>
@@ -60,10 +61,11 @@ function EarlierRound(props: { round: ChildSessionViewData; number: number; read
       summary={
         <>
           <span class={"act-dot is-" + stateMark(outcome())} aria-hidden="true" />
-          <span class="k">第 {props.number} 轮</span>
+          <span class="k">{t("Turn {n}", { n: props.number })}</span>
           <span class="s">
-            {props.round.question ? "以提问结束" : stateLabel(outcome())} · {childProcessCounts(props.round).count}{" "}
-            次工具
+            {count(childProcessCounts(props.round).count, "{state} · {n} tool call", "{state} · {n} tool calls", {
+              state: props.round.question ? t("ended with a question") : stateLabel(outcome()),
+            })}
           </span>
           <span class="chev" aria-hidden="true" />
         </>
@@ -109,7 +111,7 @@ export function ChildLog(props: {
       {/* What was opened in one round is not open in the next. */}
       <Show when={props.data.taskText ? number() : undefined} keyed>
         <section class="cs-task">
-          <strong>任务</strong>
+          <strong>{t("Task")}</strong>
           <ChildTaskText text={props.data.taskText} />
         </section>
       </Show>
@@ -120,14 +122,14 @@ export function ChildLog(props: {
       </Show>
       <Show when={answered()}>
         <section class="cs-result">
-          <strong class="cs-result-title">{props.running ? "正在输出" : "子代理结论"}</strong>
+          <strong class="cs-result-title">{props.running ? t("Writing") : t("Result of the subagent")}</strong>
           <RoundAnswer round={props.data} readMessage={props.readMessage} />
         </section>
       </Show>
       <Show when={props.data.question}>
         {(question) => (
           <section class="cs-result">
-            <strong class="cs-result-title">子代理的问题</strong>
+            <strong class="cs-result-title">{t("Question of the subagent")}</strong>
             <Markdown text={question()} />
           </section>
         )}
@@ -139,7 +141,7 @@ export function ChildLog(props: {
         </div>
       </Show>
       <Show when={empty()}>
-        <p class="muted">{props.running ? "等待子代理产生输出…" : "暂无已保存内容。"}</p>
+        <p class="muted">{props.running ? t("Waiting for the first output…") : t("Nothing saved yet.")}</p>
       </Show>
     </div>
   );

@@ -30,7 +30,12 @@ test("a warning stands in the turn it belongs to", () => {
       "r2",
     ),
     runEvent(7, "run.finished", { status: "succeeded" }, "r2"),
-    runEvent(8, "context.bridge_auto_handoff_planned", { message: "将自动换窗；5 秒内发送消息可取消。" }, ""),
+    runEvent(
+      8,
+      "context.bridge_auto_handoff_planned",
+      { message: "A new window starts. A message within 5 seconds stops it." },
+      "",
+    ),
   ];
   const messages = [
     { message_id: "u1", role: "user", text: "第一问", created_at_ms: 100 },
@@ -44,7 +49,7 @@ test("a warning stands in the turn it belongs to", () => {
   const iQ2 = html.indexOf("第二问");
   const iWarn = html.indexOf("BACKEND_CONTEXT_RESET: 期望续接旧会话");
   const iA2 = html.indexOf("第二答");
-  const iUnscoped = html.indexOf("将自动换窗");
+  const iUnscoped = html.indexOf("A new window starts. A message within 5 seconds stops it.");
   assert.ok(iQ1 >= 0 && iA1 > iQ1 && iQ2 > iA1 && iA2 > iQ2);
   assert.ok(iWarn > iQ2 && iWarn < iA2, "turn-scoped warning should render inside turn 2, not above history");
   assert.ok(iUnscoped > iA2, "unscoped notice should render at bottom after messages, not above history");
@@ -54,14 +59,14 @@ test("a warning stands in the turn it belongs to", () => {
 test("the reason of a failed turn is shown once", () => {
   const reason = "protocol error: HTTP 400 INVALID_ARGUMENT";
   const events: DurableEvent[] = [
-    runEvent(1, "input.enqueued", { input_id: "i1", message_id: "u1", role: "user", text: "提问" }, ""),
+    runEvent(1, "input.enqueued", { input_id: "i1", message_id: "u1", role: "user", text: "the question" }, ""),
     runEvent(2, "run.started", { input_ids: ["i1"] }, "r1"),
     runEvent(3, "run.finished", { status: "failed", reason }, "r1"),
   ];
   const withFailureMsg = renderToString(() =>
     ReplayTimeline({
       session: sessionWith(events, [
-        { message_id: "u1", role: "user", text: "提问", created_at_ms: 100 },
+        { message_id: "u1", role: "user", text: "the question", created_at_ms: 100 },
         {
           message_id: "a1",
           role: "assistant",
@@ -75,16 +80,16 @@ test("the reason of a failed turn is shown once", () => {
     }),
   );
   assert.equal((withFailureMsg.match(/class="inline-alert"/g) ?? []).length, 1);
-  assert.doesNotMatch(withFailureMsg, /<summary>原始信息<\/summary>/);
-  assert.ok(withFailureMsg.indexOf("提问") < withFailureMsg.indexOf(reason));
+  assert.doesNotMatch(withFailureMsg, /<summary>Original message<\/summary>/);
+  assert.ok(withFailureMsg.indexOf("the question") < withFailureMsg.indexOf(reason));
 
   const withoutFailureMsg = renderToString(() =>
     ReplayTimeline({
-      session: sessionWith(events, [{ message_id: "u1", role: "user", text: "提问", created_at_ms: 100 }]),
+      session: sessionWith(events, [{ message_id: "u1", role: "user", text: "the question", created_at_ms: 100 }]),
     }),
   );
   assert.equal((withoutFailureMsg.match(/class="inline-alert"/g) ?? []).length, 1);
-  assert.ok(withoutFailureMsg.indexOf("提问") < withoutFailureMsg.indexOf(reason));
+  assert.ok(withoutFailureMsg.indexOf("the question") < withoutFailureMsg.indexOf(reason));
 });
 
 test("a warning stands above the steps of its turn, a failure below", () => {
@@ -140,7 +145,7 @@ test("a turn that was cut off offers to continue", () => {
   ];
   const html = renderToString(() => ReplayTimeline({ session: sessionWith(events) }));
   assert.match(html, /class="turn-truncated"/);
-  assert.match(html, /回答到达输出上限被截断/);
+  assert.match(html, /The answer was cut at the output limit/);
 });
 
 test("a blocker that the model reports is a state, not a failed message", () => {
@@ -170,9 +175,12 @@ test("a blocker that the model reports is a state, not a failed message", () => 
       onFeedback() {},
     }),
   );
-  assert.match(html, /class="inline-note" role="status">需要人工介入：缺少签名密钥；已检查环境。/);
-  assert.equal(html.match(/需要人工介入/g)?.length, 1);
-  assert.doesNotMatch(html, /发送失败|后续步骤失败|needs_human/);
+  assert.match(html, /class="inline-note" role="status">Needs your help: 缺少签名密钥；已检查环境。/);
+  assert.equal(html.match(/Needs your help: /g)?.length, 1);
+  assert.doesNotMatch(
+    html,
+    /Not sent\. See the error and try again|The answer arrived, but a later step failed: |needs_human/,
+  );
 });
 
 test("safety retries and a confirmed block are notes in the timeline", () => {
@@ -213,8 +221,11 @@ test("safety retries and a confirmed block are notes in the timeline", () => {
   );
   assert.match(html, /回复被安全分类器拦截，正在自动重试（第 1 次）/);
   assert.match(html, /回复被安全分类器拦截，正在自动重试（第 2 次）/);
-  assert.match(html, /class="inline-note" role="status">模型确认拦截：请求涉及窃取凭据。/);
-  assert.doesNotMatch(html, /发送失败|后续步骤失败|safety_block/);
+  assert.match(html, /class="inline-note" role="status">Blocked, and the model confirms it: 请求涉及窃取凭据。/);
+  assert.doesNotMatch(
+    html,
+    /Not sent\. See the error and try again|The answer arrived, but a later step failed: |safety_block/,
+  );
 });
 
 test("safety retries that are used up show that the turn stopped", () => {
@@ -271,18 +282,18 @@ test("a report that failed says when it is tried again, until the next run start
   ];
   const waiting = sessionHtml(MessageList, failed, null);
   assert.match(waiting, /connection reset/);
-  assert.match(waiting, /05:38 自动重试/);
+  assert.match(waiting, /Tries again at .*05:38/);
 
   const nextTry = nextEvent("run.started", { input_ids: ["notice"] }, "r2");
   const retried = sessionHtml(MessageList, [...failed, nextTry], "r2");
   assert.match(retried, /tests passed/);
-  assert.doesNotMatch(retried, /connection reset|自动重试/, "the next try takes the place of the first");
+  assert.doesNotMatch(retried, /connection reset|Tries again at /, "the next try takes the place of the first");
 
   const question = nextEvent("input.enqueued", { message_id: "u1", input_id: "i1", text: "Are you there?" });
   const byUser = nextEvent("run.started", { input_ids: ["i1"] }, "r3");
   const answered = sessionHtml(MessageList, [...failed, question, byUser], "r3");
   assert.match(answered, /connection reset/, "the run of another message does not hide what failed");
-  assert.doesNotMatch(answered, /自动重试/);
+  assert.doesNotMatch(answered, /Tries again at /);
 });
 
 test("the end of the quota is one note and does not stop background output", () => {
@@ -315,12 +326,12 @@ test("the end of the quota is one note and does not stop background output", () 
     }),
   ];
   const html = sessionHtml(MessageList, events, null);
-  assert.equal(html.match(/旧回合已因额度收尾/g)?.length, 1);
-  assert.equal(html.match(/已中断/g)?.length, 1, "only the manual stop retains its interruption badge");
-  assert.match(html, /后台运行中/);
+  assert.equal(html.match(/The earlier turn wrapped up because of the quota/g)?.length, 1);
+  assert.equal(html.match(/Interrupted/g)?.length, 1, "only the manual stop retains its interruption badge");
+  assert.match(html, /Running in the background/);
   assert.match(html, /daemon failed, exit code 1/);
   assert.match(html, /first fragment/);
   assert.match(html, /second fragment/);
   const pausedWithoutOutput = sessionHtml(MessageList, events.slice(0, 2).concat(events[6]!), null);
-  assert.match(pausedWithoutOutput, /旧回合已因额度收尾/);
+  assert.match(pausedWithoutOutput, /The earlier turn wrapped up because of the quota/);
 });

@@ -1,5 +1,6 @@
 import { createSignal, type JSX, Show } from "solid-js";
 import { Select } from "../../components/Select.tsx";
+import { count, t } from "../../i18n/translate.ts";
 import type { AutomationInput, AutomationRecord, AutomationSchedule, ProviderStatus } from "../../rpc/wire.ts";
 import type { ModelPoolItem, ThinkingLevel, TierBindingTarget } from "../../types.ts";
 import { ModelChoice } from "../models/ModelChoice.tsx";
@@ -7,14 +8,14 @@ import { displayAutomationName } from "./automationName.ts";
 import type { Automations } from "./createAutomations.ts";
 
 const SCHEDULE_OPTIONS = [
-  { value: "hourly", label: "每小时整点" },
-  { value: "interval", label: "固定间隔（分钟）" },
-  { value: "cron", label: "Cron 表达式" },
-  { value: "manual", label: "仅手动运行" },
+  { value: "hourly", label: t("Every full hour") },
+  { value: "interval", label: t("At an interval (minutes)") },
+  { value: "cron", label: t("Cron expression") },
+  { value: "manual", label: t("Only by hand") },
 ];
 
-const countOptions = (max: number, unit: string) =>
-  Array.from({ length: max }, (_, i) => ({ value: String(i + 1), label: `${i + 1} ${unit}` }));
+const countOptions = (max: number, label: (n: number) => string) =>
+  Array.from({ length: max }, (_, i) => ({ value: String(i + 1), label: label(i + 1) }));
 
 export interface ModelSource {
   providers: ProviderStatus[];
@@ -82,27 +83,27 @@ export function AutomationEditor(
         .map((marker) => marker.trim())
         .filter(Boolean),
     };
-    if (!task.name) return setProblem("请填写任务名称");
-    if (!task.prompt_template && task.template === "generic") return setProblem("请填写任务提示词模板");
+    if (!task.name) return setProblem(t("Give the task a name"));
+    if (!task.prompt_template && task.template === "generic") return setProblem(t("Write the prompt of the task"));
     if (await props.tasks.save(task)) props.onClose();
   };
 
   return (
     <form class="auto-editor" onSubmit={(event) => void submit(event)}>
-      <div class="settings-subblock-h">{initial.id ? "编辑定时任务" : "新建定时任务"}</div>
+      <div class="settings-subblock-h">{initial.id ? t("Edit the scheduled task") : t("New scheduled task")}</div>
       <div class="auto-grid">
         <label class="field">
-          <span>任务名称</span>
+          <span>{t("Name of the task")}</span>
           <input
             type="text"
-            placeholder="例如：夜间回归巡检、定时文档整理"
+            placeholder={t("For example: nightly test run, tidy up the docs")}
             value={draft().name}
             onInput={(e) => change({ name: e.currentTarget.value })}
           />
         </label>
-        <Field label="触发计划">
+        <Field label={t("Schedule")}>
           <Select
-            ariaLabel="触发计划"
+            ariaLabel={t("Schedule")}
             value={draft().schedule.kind}
             options={SCHEDULE_OPTIONS}
             onChange={(kind) => change({ schedule: { kind: kind as AutomationSchedule["kind"] } })}
@@ -110,7 +111,7 @@ export function AutomationEditor(
         </Field>
         <Show when={draft().schedule.kind === "interval"}>
           <label class="field">
-            <span>间隔分钟数</span>
+            <span>{t("Minutes between two runs")}</span>
             <input
               type="number"
               min="1"
@@ -122,7 +123,7 @@ export function AutomationEditor(
         </Show>
         <Show when={draft().schedule.kind === "cron"}>
           <label class="field">
-            <span>Cron 表达式（分 时 日 月 周）</span>
+            <span>{t("Cron expression (minute, hour, day, month, weekday)")}</span>
             <input
               type="text"
               class="mono"
@@ -132,72 +133,76 @@ export function AutomationEditor(
             />
           </label>
         </Show>
-        <Field label="并发上限（1–10）">
+        <Field label={t("Sessions at the same time (1–10)")}>
           <Select
-            ariaLabel="并发上限"
+            ariaLabel={t("Sessions at the same time")}
             value={String(draft().concurrency_limit)}
-            options={countOptions(10, "个并发会话")}
+            options={countOptions(10, (n) => t("{n} at the same time", { n }))}
             onChange={(count) => change({ concurrency_limit: Number(count) })}
           />
         </Field>
-        <Field label="单会话子代理槽位（1–8）">
+        <Field label={t("Subagents per session (1–8)")}>
           <Select
-            ariaLabel="子代理槽位"
+            ariaLabel={t("Subagents per session")}
             value={String(draft().subagent_slots ?? 2)}
-            options={countOptions(8, "个子代理")}
+            options={countOptions(8, (n) => count(n, "{n} subagent", "{n} subagents"))}
             onChange={(count) => change({ subagent_slots: Number(count) })}
           />
         </Field>
       </div>
 
       <label class="field">
-        <span>工作目录（可选，填服务端绝对路径；留空使用任务默认目录）</span>
+        <span>
+          {t("Working directory (optional, a full path on the server; empty: the default directory of the task)")}
+        </span>
         <input
           type="text"
           autocomplete="off"
           spellcheck={false}
-          placeholder="留空使用默认工作目录"
+          placeholder={t("Empty: the default working directory")}
           value={draft().workspace_root ?? ""}
           onInput={(e) => change({ workspace_root: e.currentTarget.value })}
         />
       </label>
 
       <div class="auto-grid">
-        <Field label="主会话模型与思考强度">
+        <Field label={t("Model and effort of the session")}>
           <TaskModel
             {...props}
             model={draft().main_model}
             effort={draft().main_effort}
-            inherit="沿用新建会话默认模型"
+            inherit={t("The default model of new sessions")}
             onChange={(main_model, main_effort) => change({ main_model, main_effort })}
           />
         </Field>
-        <Field label="子代理模型与思考强度">
+        <Field label={t("Model and effort of the subagents")}>
           <TaskModel
             {...props}
             model={draft().subagent_model}
             effort={draft().subagent_effort}
-            inherit="沿用主会话设置"
+            inherit={t("The same as the session")}
             onChange={(subagent_model, subagent_effort) => change({ subagent_model, subagent_effort })}
           />
         </Field>
       </div>
 
       <label class="field">
-        <span>任务提示词模板</span>
+        <span>{t("Prompt of the task")}</span>
         <Show when={props.task?.prompt_file}>
-          {(path) => <span class="row-d mono">已同步本地文件：{path()}（保存后将直接更新该文件）</span>}
+          {(path) => (
+            <span class="row-d mono">{t("Kept in the file {path}. Saving changes that file", { path: path() })}</span>
+          )}
         </Show>
         <textarea
           rows={props.task?.prompt_file || initial.prompt_template.length > 300 ? 12 : 5}
-          placeholder="触发时自动创建会话并发送给助手的执行指令…"
+          placeholder={t("What the assistant gets to do when the task starts a session…")}
           value={draft().prompt_template}
           onInput={(e) => change({ prompt_template: e.currentTarget.value })}
         />
       </label>
 
       <label class="field">
-        <span>完成自动归档标记（逗号分隔，可选）</span>
+        <span>{t("Marks in the last answer that archive the session (separated by commas, optional)")}</span>
         <input
           type="text"
           class="mono"
@@ -215,10 +220,10 @@ export function AutomationEditor(
 
       <div class="auto-editor-actions">
         <button type="button" class="btn-secondary btn-sm" onClick={() => props.onClose()}>
-          取消
+          {t("Cancel")}
         </button>
         <button type="submit" class="btn-primary btn-sm" disabled={props.tasks.busy() !== ""}>
-          {saving() ? "保存中…" : "保存任务"}
+          {saving() ? t("Saving…") : t("Save the task")}
         </button>
       </div>
     </form>

@@ -1,4 +1,5 @@
 import { batch, createSignal, onCleanup } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import { errorText } from "../../lib/errors.ts";
 import { type HistoryClient, type HistoryTarget, type ScopedHit, searchHistoryBatch } from "./searchQuery.ts";
 
@@ -36,7 +37,7 @@ export function createHistorySearch(options: {
   /** The sessions to look through, this one first. */
   const targets = (): HistoryTarget[] => {
     const id = options.sessionId();
-    const here = options.sessions().find((s) => s.session_id === id) ?? { session_id: id, title: "当前会话" };
+    const here = options.sessions().find((s) => s.session_id === id) ?? { session_id: id, title: t("This session") };
     return cross() ? [here, ...options.sessions().filter((s) => s.session_id !== id)] : [here];
   };
   const run = async (from: HistoryTarget[]) => {

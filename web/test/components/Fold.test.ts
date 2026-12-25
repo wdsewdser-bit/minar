@@ -41,11 +41,11 @@ function mountFold(props: { id?: string; initial?: boolean }) {
   const made: string[] = [];
   const body = () => {
     made.push("body");
-    return "正文";
+    return " and body";
   };
   const { root, dispose } = mountWith(nodes, Fold, {
     class: "raw",
-    summary: "标题",
+    summary: "Head",
     ...props,
     get children() {
       return body();
@@ -63,29 +63,29 @@ function mountFold(props: { id?: string; initial?: boolean }) {
 
 test("a fold builds its body on the first look and keeps its state for a row that comes back", () => {
   const first = mountFold({ id: "row" });
-  assert.deepEqual([first.text(), first.made.length, first.open()], ["标题", 0, false]);
+  assert.deepEqual([first.text(), first.made.length, first.open()], ["Head", 0, false]);
   first.toggle(true);
-  assert.deepEqual([first.text(), first.open()], ["标题正文", true]);
+  assert.deepEqual([first.text(), first.open()], ["Head and body", true]);
   first.dispose();
   const again = mountFold({ id: "row" });
-  assert.equal(again.text(), "标题正文");
+  assert.equal(again.text(), "Head and body");
   again.toggle(false);
-  assert.equal(again.text(), "标题");
+  assert.equal(again.text(), "Head");
 });
 
 test("a fold without an id forgets its state with its row", () => {
   const first = mountFold({});
   first.toggle(true);
-  assert.equal(first.text(), "标题正文");
+  assert.equal(first.text(), "Head and body");
   first.dispose();
-  assert.equal(mountFold({}).text(), "标题");
+  assert.equal(mountFold({}).text(), "Head");
 });
 
 test("what the page opens by itself is no choice of the user", () => {
   const fold = mountFold({ id: "task", initial: true });
-  assert.equal(fold.text(), "标题正文");
+  assert.equal(fold.text(), "Head and body");
   fold.toggle(true);
   assert.equal(isFoldOpen("task"), false, "nothing was stored, so a task that ends later closes by itself");
   fold.toggle(false);
-  assert.equal(mountFold({ id: "task", initial: true }).text(), "标题");
+  assert.equal(mountFold({ id: "task", initial: true }).text(), "Head");
 });

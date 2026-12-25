@@ -3,6 +3,7 @@ import { confirmDialog } from "../../components/ConfirmDialog.tsx";
 import { KeyedFor } from "../../components/KeyedFor.tsx";
 import { LoadError } from "../../components/LoadError.tsx";
 import { SettingsCard, SettingsRow } from "../../components/SettingsCard.tsx";
+import { count, t } from "../../i18n/translate.ts";
 import { errorText } from "../../lib/errors.ts";
 import type { FieldDrafts } from "../../lib/fieldDrafts.ts";
 import { formatTime } from "../../lib/format/time.ts";
@@ -45,7 +46,8 @@ const ACCOUNTS_POLL_MS = 15_000;
 /** The login page of a channel. The server names it, but only the real issuer is ever opened. */
 export function authorizationUrl(value: unknown, origin: string): string {
   const parsed = typeof value === "string" ? new URL(value) : undefined;
-  if (parsed?.origin !== origin || parsed.username || parsed.password) throw new Error("授权地址无效");
+  if (parsed?.origin !== origin || parsed.username || parsed.password)
+    throw new Error(t("The address for the login is not valid"));
   return parsed.href;
 }
 
@@ -156,27 +158,49 @@ export function AccountPool<A extends PoolAccount>(props: {
   const editRotation = (saved: boolean, enabled: boolean) => {
     // The save can run after the card has left the page: a disposed <Show> no longer gives out the action.
     const { action } = props.card;
-    props.card.fields.edit(rotationKey, `${props.name} 自动轮换`, saved, enabled, () =>
+    props.card.fields.edit(rotationKey, t("Automatic rotation of {name}", { name: props.name }), saved, enabled, () =>
       action(`${pool.channel}.set_auto_rotate`, { enabled }),
     );
   };
   const remove = async (account: A, name: string) => {
-    const confirmed = await confirmDialog({ title: `删除 ${props.name} 账号 ${name}？`, confirm: "删除" });
+    const confirmed = await confirmDialog({
+      title: t("Delete the {provider} account {name}?", { provider: props.name, name }),
+      confirm: t("Delete"),
+    });
     if (confirmed) await pool.run(async (call) => void (await call("delete", { key: account.key })));
   };
   return (
     <SettingsCard title={props.title} sub={props.sub} aria-label={props["aria-label"]}>
-      <Show when={props.card.canManage} fallback={<p class="muted">需要管理权限才能登录或管理账号。</p>}>
-        <Show when={pool.loadError()} fallback={pool.status() ? undefined : <p class="muted">正在读取账号…</p>}>
+      <Show
+        when={props.card.canManage}
+        fallback={
+          <p class="muted">{t("This device needs the right to manage before it can log in or manage accounts.")}</p>
+        }
+      >
+        <Show
+          when={pool.loadError()}
+          fallback={pool.status() ? undefined : <p class="muted">{t("Reading the accounts…")}</p>}
+        >
           {(reason) => (
-            <LoadError message={`${props.name} 账号读取失败：${reason()}`} onRetry={() => void pool.refresh()} />
+            <LoadError
+              message={t("The {provider} accounts could not be read: {error}", {
+                provider: props.name,
+                error: reason(),
+              })}
+              onRetry={() => void pool.refresh()}
+            />
           )}
         </Show>
         <Show when={pool.status()}>
           {(status) => (
             <div class="settings-card-body">
               <SettingsRow
-                title={`已配置 ${status().accounts.length} 个 ${props.name} 账号`}
+                title={count(
+                  status().accounts.length,
+                  "{n} {provider} account is set up",
+                  "{n} {provider} accounts are set up",
+                  { provider: props.name },
+                )}
                 desc={<span role="status">{pool.notice() || props.state}</span>}
                 note={
                   <Show when={pool.error()}>
@@ -192,11 +216,11 @@ export function AccountPool<A extends PoolAccount>(props: {
                   disabled={pool.busy()}
                   onClick={() => void pool.refresh()}
                 >
-                  刷新
+                  {t("Refresh")}
                 </button>
               </SettingsRow>
               <SettingsRow
-                title="自动轮换账号"
+                title={t("Rotate the accounts automatically")}
                 desc={props.rotation}
                 field={(id) => (
                   <input
@@ -213,27 +237,29 @@ export function AccountPool<A extends PoolAccount>(props: {
                 {(account) => {
                   const name = () =>
                     props.nameOf(account()) ||
-                    `账号 ${status().accounts.findIndex(({ key }) => key === account().key) + 1}`;
+                    t("Account {n}", { n: status().accounts.findIndex(({ key }) => key === account().key) + 1 });
                   const settled = () => account().active && !account().cooldown_until && !account().needs_login;
                   return (
                     <SettingsRow
                       title={
                         <>
                           {name()}
-                          {account().active ? " · 当前账号" : ""}
+                          {account().active ? t(" · in use") : ""}
                         </>
                       }
                       note={
                         <>
                           {props.details(account)}
                           <Show when={account().needs_login}>
-                            <div class="row-d">此账号需要重新登录，暂不作为自动轮换目标。</div>
+                            <div class="row-d">
+                              {t("This account needs a new login. Until then the rotation leaves it out.")}
+                            </div>
                           </Show>
                           <Show when={account().cooldown_until}>
                             {(until) => (
                               <div class="row-d">
-                                冷却至 {formatTime(until())}
-                                {account().cooldown_estimated ? "（本地估计）" : ""}
+                                {t("Paused until {time}", { time: formatTime(until()) })}
+                                {account().cooldown_estimated ? t(" (local estimate)") : ""}
                               </div>
                             )}
                           </Show>
@@ -249,7 +275,7 @@ export function AccountPool<A extends PoolAccount>(props: {
                             void pool.run(async (call) => void (await call("switch", { key: account().key })))
                           }
                         >
-                          切换
+                          {t("Use this account")}
                         </button>
                         <button
                           type="button"
@@ -257,7 +283,7 @@ export function AccountPool<A extends PoolAccount>(props: {
                           disabled={pool.busy()}
                           onClick={() => void remove(account(), name())}
                         >
-                          删除
+                          {t("Delete")}
                         </button>
                       </div>
                     </SettingsRow>

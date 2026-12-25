@@ -13,9 +13,12 @@ import { ComposerDrafts } from "../../src/features/composer/composerDrafts.ts";
 test("matching builds are silent; mismatched and unmarked builds warn clearly", () => {
   assert.equal(buildWarning("abc", "abc"), "");
   assert.equal(buildWarning("dev", "abc"), "", "dev server page is never the backend build");
-  assert.match(buildWarning("abc", "def"), /版本不一致/);
-  assert.match(buildWarning("abc", undefined), /无法核对/);
-  assert.match(buildWarning("abc-dirty", "abc-dirty"), /未提交/);
+  assert.match(buildWarning("abc", "def"), /This page is .*, but the server is .*\. Reload the page/);
+  assert.match(buildWarning("abc", undefined), /The version of this page cannot be checked\. Reload it to be sure/);
+  assert.match(
+    buildWarning("abc-dirty", "abc-dirty"),
+    /The page or the server has changes that are not committed, so their versions cannot be compared/,
+  );
 });
 
 test("reconnect discovers the deployed build, even if the initial check responds last", async () => {
@@ -38,7 +41,7 @@ test("reconnect discovers the deployed build, even if the initial check responds
   requests[0].resolve(Response.json({ backend_commit: "abc" }));
   await first;
   assert.equal(warnings.length, 1);
-  assert.match(warnings[0], /版本不一致.*def/);
+  assert.match(warnings[0], /This page is abc, but the server is def\. Reload the page/);
   const rolledBack = check.check();
   requests[2].resolve(Response.json({ backend_commit: "abc" }));
   await rolledBack;
@@ -57,7 +60,7 @@ test("auto reload requires a verified clean mismatch, not just a warning", async
     async () => Response.json({ backend_commit: backend }),
   );
   await check.check();
-  assert.match(results.at(-1)?.[0] ?? "", /版本不一致/);
+  assert.match(results.at(-1)?.[0] ?? "", /This page is .*, but the server is .*\. Reload the page/);
   assert.equal(results.at(-1)?.[1], newCommit);
   for (const value of [oldCommit, undefined, "unknown", newCommit + "-dirty", "not-a-commit"]) {
     backend = value;

@@ -58,7 +58,7 @@ test("the quota of the current provider is shown, and only the cache for a custo
     ),
   );
   assert(!/\d+%/.test(custom));
-  assert.match(custom, /缓存/);
+  assert.match(custom, /Cache/);
   const details = visibleText(
     renderToString(() =>
       QuotaDetails({
@@ -73,9 +73,9 @@ test("the quota of the current provider is shown, and only the cache for a custo
       }),
     ),
   );
-  assert.match(details, /只显示缓存状态/);
-  assert.match(details, /查看全部额度/);
-  assert.equal(quotaWindowLabel({ id: "five_hour" } as never), "5 小时");
+  assert.match(details, / has no subscription quota, so only the cache is shown/);
+  assert.match(details, /Show every quota/);
+  assert.equal(quotaWindowLabel({ id: "five_hour" } as never), "5 hours");
   // Only the AGY reading can be probed on demand.
   const withRefresh = (provider: string, bucket: string, refreshing = false) =>
     visibleText(
@@ -94,9 +94,9 @@ test("the quota of the current provider is shown, and only the cache for a custo
         }),
       ),
     );
-  assert.match(withRefresh("agy", "agy:gemini"), /刷新额度/);
-  assert.match(withRefresh("agy", "agy:gemini", true), /正在读取/);
-  assert.doesNotMatch(withRefresh("claude-bridge", "claude:weekly"), /刷新额度/);
+  assert.match(withRefresh("agy", "agy:gemini"), /Refresh the quota/);
+  assert.match(withRefresh("agy", "agy:gemini", true), /Reading…/);
+  assert.doesNotMatch(withRefresh("claude-bridge", "claude:weekly"), /Refresh the quota/);
 });
 
 test("the fullest pool is shown, never a sum, and unknown stays unknown", () => {

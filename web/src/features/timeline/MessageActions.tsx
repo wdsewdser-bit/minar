@@ -1,17 +1,14 @@
 import { Index, Show } from "solid-js";
 import { Icon } from "../../components/Icon.tsx";
 import { type MenuItem, MoreMenu } from "../../components/MoreMenu.tsx";
+import { rich, t } from "../../i18n/translate.ts";
 import { showTimePref } from "../../lib/prefs.ts";
 import type { TimelineMessage } from "../../types.ts";
 import type { MessageCommands } from "./commands.ts";
 import { MessageTime } from "./MessageTime.tsx";
 
 export function PinnedMark() {
-  return (
-    <span class="ac-text">
-      <Icon name="pin" size={12} /> 已钉住
-    </span>
-  );
+  return <span class="ac-text">{rich("{icon} Pinned", { icon: <Icon name="pin" size={12} /> })}</span>;
 }
 
 /** What can be done with a message: a row of buttons on hover, a menu on touch. */
@@ -28,26 +25,26 @@ export function MessageActions(props: {
   const isUser = () => m().role === "user";
   const revertReason = () =>
     props.commands.unsupported("session.revert")
-      ? "当前服务不支持回退"
+      ? t("This server cannot go back")
       : props.running
-        ? "回合运行中，请先停止"
+        ? t("A turn is running. Stop it first")
         : undefined;
   const actions = (): MenuItem[] => {
     const { commands, pinned, turn } = props;
-    const items: MenuItem[] = [{ label: "复制", icon: "copy", onSelect: props.onCopy }];
+    const items: MenuItem[] = [{ label: t("Copy"), icon: "copy", onSelect: props.onCopy }];
     if (!commands.unsupported("pin.toggle")) {
       items.push({
-        label: pinned ? "取消钉住" : "钉住",
+        label: pinned ? t("Unpin") : t("Pin"),
         icon: "pin",
         onSelect: () => commands.onPin(m().message_id, !pinned),
       });
     }
     if (commands.onFork && !commands.unsupported("session.fork")) {
-      items.push({ label: "从此节点 Fork 分支", icon: "fork", onSelect: () => commands.onFork?.(m()) });
+      items.push({ label: t("Fork from this point"), icon: "fork", onSelect: () => commands.onFork?.(m()) });
     }
     if (isUser() && turn) {
       items.push({
-        label: "回退到此轮之前…",
+        label: t("Go back to before this turn…"),
         icon: "undo",
         disabled: !!revertReason(),
         hint: revertReason(),
@@ -61,7 +58,7 @@ export function MessageActions(props: {
       <Show when={props.footer && (m().actualModel || props.pinned || (showTimePref() && m().at_ms))}>
         <span class="msg-foot-meta">
           <Show when={m().actualModel}>
-            <span title="实际响应的模型">{m().actualModel}</span>
+            <span title={t("Model that answered")}>{m().actualModel}</span>
           </Show>
           <MessageTime at={m().at_ms} />
           <Show when={props.pinned}>
@@ -69,7 +66,7 @@ export function MessageActions(props: {
           </Show>
         </span>
       </Show>
-      <div class="hover-ops" role="toolbar" aria-label="消息操作">
+      <div class="hover-ops" role="toolbar" aria-label={t("Message actions")}>
         {/* actions() builds new objects each time; reusing the buttons by position keeps the row while text streams in. */}
         <Index each={actions()}>
           {(a) => (
@@ -90,7 +87,7 @@ export function MessageActions(props: {
         <MessageTime at={m().at_ms} />
       </Show>
       <MoreMenu
-        ariaLabel="消息操作"
+        ariaLabel={t("Message actions")}
         triggerClass="icon-btn more-btn touch-ops"
         placement={isUser() ? "bottom-end" : "bottom-start"}
         items={actions()}

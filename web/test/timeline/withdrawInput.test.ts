@@ -52,7 +52,7 @@ test("only certified pending user text is cancelable, until its claim/start or t
   assert.equal(delivery(events).get("m")?.cancelInputId, "i");
   for (const id of ["legacy", "insert", "sys"]) assert.equal(delivery(events).get(id)?.cancelInputId, undefined);
   const dispatch = event(6, "input.dispatching", { input_id: "i", message_id: "m" });
-  assert.deepEqual(delivery([...events, dispatch]).get("m"), { label: "正在投递 · 不可撤回" });
+  assert.deepEqual(delivery([...events, dispatch]).get("m"), { label: "Being delivered · cannot be withdrawn" });
   const start = event(7, "run.started", { input_ids: ["i"], run_id: "run" });
   assert.equal(delivery([...events, start]).get("m"), undefined);
   const cancelled = event(8, "input.cancelled", {
@@ -61,6 +61,6 @@ test("only certified pending user text is cancelable, until its claim/start or t
     reason: "user_cancelled_before_delivery",
   });
   const projected = delivery([...events, cancelled]);
-  assert.deepEqual(projected.get("m"), { label: "已撤回 · 未投递" });
+  assert.deepEqual(projected.get("m"), { label: "Withdrawn · not delivered" });
   assert.equal(projected.get("m2")?.cancelInputId, "i2");
 });

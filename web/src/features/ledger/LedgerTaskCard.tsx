@@ -1,6 +1,7 @@
 import { For, Show } from "solid-js";
 import { Fold } from "../../components/Fold.tsx";
 import { Icon } from "../../components/Icon.tsx";
+import { count, t } from "../../i18n/translate.ts";
 import { Evidence } from "./Evidence.tsx";
 import { LongText } from "./LongText.tsx";
 import { isClosedStatus, type LedgerCard, type LedgerRecord, recordLine } from "./ledgerView.ts";
@@ -38,7 +39,7 @@ function HistoryEntry(props: { record: LedgerRecord; foldId: string; pin?: PinCo
         <LongText text={props.record.text || props.record.content} foldId={props.foldId + ":text"} limit={600} />
         <Show when={props.record.entry?.next_step}>
           <p class="lg-entry-next">
-            <b class="lg-label">下一步：</b>
+            <b class="lg-label">{t("Next step:")}</b>
             {props.record.entry?.next_step}
           </p>
         </Show>
@@ -79,12 +80,12 @@ export function LedgerTaskCard(props: {
               <StatusChip status={card().status} />
               <span class="lg-id mono">{card().id}</span>
               <Show when={card().history.length}>
-                <span>{card().history.length + 1} 条记录</span>
+                <span>{count(card().history.length + 1, "{n} ledger entry", "{n} ledger entries")}</span>
               </Show>
               <Show when={card().latest.unverified}>
                 <span class="lg-warn">
                   <Icon name="alert" size={12} />
-                  证据未验证
+                  {t("Evidence not checked")}
                 </span>
               </Show>
             </span>
@@ -98,7 +99,7 @@ export function LedgerTaskCard(props: {
         </Show>
         <Show when={nextStep()}>
           <div class="lg-next">
-            <b>下一步</b>
+            <b>{t("Next step")}</b>
             <LongText text={nextStep()} foldId={key("next")} limit={160} />
           </div>
         </Show>
@@ -109,7 +110,7 @@ export function LedgerTaskCard(props: {
             summary={
               <>
                 <span class="chev" aria-hidden="true" />
-                硬性约束（跨换窗永驻）
+                {t("Standing rules, kept in every window")}
               </>
             }
           >
@@ -125,7 +126,7 @@ export function LedgerTaskCard(props: {
             summary={
               <>
                 <span class="chev" aria-hidden="true" />
-                工作习惯与经验（跨换窗）
+                {t("Ways of working, kept in every window")}
               </>
             }
           >
@@ -136,7 +137,7 @@ export function LedgerTaskCard(props: {
         </Show>
         <Show when={card().decisions.length}>
           <div class="lg-kept">
-            <h5>此前的决定</h5>
+            <h5>{t("Earlier decisions")}</h5>
             <ul>
               <For each={card().decisions}>
                 {(record) => <KeptRecord record={record} foldId={key("kept:" + record.seq)} pin={props.pin} />}
@@ -146,7 +147,7 @@ export function LedgerTaskCard(props: {
         </Show>
         <Show when={card().flagged.length}>
           <div class="lg-kept">
-            <h5>已钉住或待核实</h5>
+            <h5>{t("Pinned or still to be checked")}</h5>
             <ul>
               <For each={card().flagged}>
                 {(record) => <KeptRecord record={record} foldId={key("kept:" + record.seq)} pin={props.pin} />}
@@ -156,7 +157,7 @@ export function LedgerTaskCard(props: {
         </Show>
         <Show when={entry()?.anchors.length}>
           <div class="lg-anchors">
-            <span class="lg-k">定位</span>
+            <span class="lg-k">{t("Places")}</span>
             <For each={entry()!.anchors}>
               {(anchor) => (
                 <span
@@ -174,7 +175,7 @@ export function LedgerTaskCard(props: {
           <Show when={card().latest.pinned}>
             <span class="lg-pinned">
               <Icon name="pin" size={12} />
-              已钉住
+              {t("Pinned")}
             </span>
           </Show>
           <span class="spacer" />
@@ -182,7 +183,11 @@ export function LedgerTaskCard(props: {
           <NoteActionButtons record={card().latest} actions={props.noteActions} />
         </div>
         <Show when={card().history.length}>
-          <Fold class="lg-history" id={key("history")} summary={<>历史 {card().history.length} 条</>}>
+          <Fold
+            class="lg-history"
+            id={key("history")}
+            summary={count(card().history.length, "{n} earlier entry", "{n} earlier entries")}
+          >
             <ol>
               <For each={card().history}>
                 {(record) => <HistoryEntry record={record} foldId={key("entry:" + record.seq)} pin={props.pin} />}

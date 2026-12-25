@@ -21,11 +21,11 @@ test("nested layers of a page", { timeout: SCENARIO_MS }, async (t) => {
         await tab.resize(width, 844);
         await visit();
         await open("background", 1);
-        await until(async () => (await focused()) === "关闭", "the focus moves into the sheet");
+        await until(async () => (await focused()) === "Close", "the focus moves into the sheet");
         await keyboard.press("Tab", { shift: true });
         await until(async () => (await focused()) === "logout", "from the first control to the last");
         await keyboard.press("Tab");
-        await until(async () => (await focused()) === "关闭", "and back");
+        await until(async () => (await focused()) === "Close", "and back");
 
         await open("logout", 2);
         await until(async () => (await focused()) === "confirm", "the focus moves into the dialog");
@@ -107,7 +107,7 @@ test("nested layers of a page", { timeout: SCENARIO_MS }, async (t) => {
       await visit();
       await evaluate("usage.focus()");
       assert.equal(await evaluate("usage.click(), document.querySelector('[role=dialog]')"), null, "no flash");
-      await until(async () => /正在加载用量明细/.test(await dialogText()), "the dialog that waits");
+      await until(async () => /Loading Usage details/.test(await dialogText()), "the dialog that waits");
       await evaluate("download.finish()");
       await until(async () => (await focused()) === "copy", "the focus moves into the real dialog");
       assert.equal(await layers(), 1);
@@ -136,9 +136,9 @@ test("nested layers of a page", { timeout: SCENARIO_MS }, async (t) => {
       await visit();
       await open("usage", 1);
       await evaluate("download.fail()");
-      await until(async () => /用量明细没有加载出来.*offline/s.test(await dialogText()), "the reason");
+      await until(async () => /Usage details did not load.*offline/s.test(await dialogText()), "the reason");
       await evaluate(
-        "[...document.querySelectorAll('[role=dialog] button')].find((b) => b.innerText === '重试').click()",
+        "[...document.querySelectorAll('[role=dialog] button')].find((b) => b.innerText === 'Try again').click()",
       );
       await evaluate("download.finish()");
       await until(async () => (await focused()) === "copy", "the real dialog");

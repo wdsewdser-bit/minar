@@ -1,3 +1,4 @@
+import { t } from "../../i18n/translate.ts";
 import { formatTokens } from "../../lib/format/tokens.ts";
 import type { TurnUsageSummary } from "../../types.ts";
 
@@ -33,11 +34,14 @@ export interface TurnUsageView {
 }
 
 export function formatTurnUsage(usage: TurnUsageSummary): TurnUsageView {
-  const inputText = `输入 ${formatTokens(usage.input_tokens)}`;
+  const inputText = t("Input {tokens}", { tokens: formatTokens(usage.input_tokens) });
   const hitPct = Math.round(Math.max(0, Math.min(1, usage.cache_hit_rate)) * 100);
   const writeTokens = typeof usage.cache_write_tokens === "number" ? usage.cache_write_tokens : null;
-  const cacheText = writeTokens !== null ? `缓存读 ${hitPct}% · 写 ${formatTokens(writeTokens)}` : `缓存读 ${hitPct}%`;
-  const outputText = `输出 ${formatTokens(usage.output_tokens)}`;
+  const cacheText =
+    writeTokens !== null
+      ? t("Cache read {percent}% · write {tokens}", { percent: hitPct, tokens: formatTokens(writeTokens) })
+      : t("Cache read {percent}%", { percent: hitPct });
+  const outputText = t("Output {tokens}", { tokens: formatTokens(usage.output_tokens) });
   const cacheInvalidated = usage.cache_read_tokens === 0 && (writeTokens ?? 0) >= CACHE_INVALIDATION_WRITE_THRESHOLD;
   return {
     text: `${inputText} · ${cacheText} · ${outputText}`,

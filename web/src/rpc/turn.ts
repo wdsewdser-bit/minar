@@ -1,3 +1,4 @@
+import { t } from "../i18n/translate.ts";
 import { randomUuid } from "../lib/uuid.ts";
 import type { HarnessRpcClient } from "./client.ts";
 import { RpcError, RpcUnconfirmedError } from "./codec.ts";
@@ -115,7 +116,7 @@ async function interruptTurnOnce(
     if (!response.ok) {
       const text = await response.text().catch(() => "");
       if (isDrainingStatus(response.status, text)) throw new HotDrainingError();
-      throw new Error("停止请求失败（HTTP " + response.status + "）");
+      throw new Error(t("The turn could not be stopped (HTTP {status})", { status: response.status }));
     }
     return await response.json();
   }

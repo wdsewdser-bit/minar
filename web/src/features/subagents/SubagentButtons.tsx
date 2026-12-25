@@ -1,12 +1,13 @@
 import { Show } from "solid-js";
 import { Icon } from "../../components/Icon.tsx";
+import { t } from "../../i18n/translate.ts";
 
 /**
  * Top-bar entry; the badge counts running children only and hides at zero so it always matches the list's
  * "running" group.
  */
 export function SubagentButtons(props: { running: number; total: number; active?: boolean; onOpen: () => void }) {
-  const label = () => `子代理：${props.running} 个运行中，共 ${props.total} 个`;
+  const label = () => t("Subagents: {running} running, {total} in all", { running: props.running, total: props.total });
   return (
     <>
       <button
@@ -18,7 +19,7 @@ export function SubagentButtons(props: { running: number; total: number; active?
         onClick={() => props.onOpen()}
       >
         <Icon name="agents" />
-        <span>子代理</span>
+        <span>{t("Subagents")}</span>
         <Show when={props.running > 0}>
           <span class="count">{props.running}</span>
         </Show>

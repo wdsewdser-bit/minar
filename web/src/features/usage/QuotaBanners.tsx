@@ -1,6 +1,7 @@
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { Icon } from "../../components/Icon.tsx";
 import { KeyedFor } from "../../components/KeyedFor.tsx";
+import { t } from "../../i18n/translate.ts";
 import { formatTime } from "../../lib/format/time.ts";
 import { readStored, writeStored } from "../../lib/stored.ts";
 import type { QuotaBucketStatus } from "../../types.ts";
@@ -10,9 +11,9 @@ import { type ChildNoticeState, currentQuotaWarning, type QuotaWarning, quotaWar
 const CLOSED = "closedQuotaWarnings";
 
 const CHILD_LINES: [ChildNoticeState, string][] = [
-  ["told", "已通知子代理"],
-  ["not_reached", "没有通知到的子代理"],
-  ["overdue", "收到通知后仍未结束的子代理"],
+  ["told", t("Subagents that were told")],
+  ["not_reached", t("Subagents that could not be told")],
+  ["overdue", t("Subagents still running after the notice")],
 ];
 
 function readClosed(): string[] {
@@ -47,7 +48,7 @@ export function QuotaBanners(props: {
           warning()
             .children.filter((child) => child.state === state)
             .map((child) => child.name)
-            .join("、");
+            .join(t(", "));
         return (
           <Show when={now()}>
             {(state) => (
@@ -55,8 +56,12 @@ export function QuotaBanners(props: {
                 <Icon name="alert" size={15} />
                 <div class="banner-text">
                   <strong>
-                    {state().label} {quotaWindowName(warning().window)}额度已用 {Math.round(state().usedPercent)}%，
-                    {formatTime(warning().resetAtMs, props.nowMs)} 重置
+                    {t("{label} · {window}: {percent}% used, ", {
+                      label: state().label,
+                      window: quotaWindowName(warning().window),
+                      percent: Math.round(state().usedPercent),
+                    })}
+                    {t("resets {time}", { time: formatTime(warning().resetAtMs, props.nowMs) })}
                   </strong>
                   <Show when={plan()}>
                     <div>{plan()}</div>
@@ -64,14 +69,17 @@ export function QuotaBanners(props: {
                   <For each={CHILD_LINES}>
                     {([state, label]) => (
                       <Show when={names(state)}>
-                        <div>
-                          {label}：{names(state)}
-                        </div>
+                        <div>{t("{title}: {text}", { title: label, text: names(state) })}</div>
                       </Show>
                     )}
                   </For>
                 </div>
-                <button type="button" class="icon-btn" aria-label="关闭此提示" onClick={() => close(warning().id)}>
+                <button
+                  type="button"
+                  class="icon-btn"
+                  aria-label={t("Close this notice")}
+                  onClick={() => close(warning().id)}
+                >
                   <Icon name="close" size={14} />
                 </button>
               </div>

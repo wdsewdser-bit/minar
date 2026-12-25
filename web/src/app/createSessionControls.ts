@@ -4,6 +4,7 @@ import { displayTarget, modelLabel, restoreThinking } from "../features/provider
 import type { createSessionChoice } from "../features/sessions/createSessionChoice.ts";
 import type { SettingsSection } from "../features/settings/settingsIndex.ts";
 import type { createUsagePolling } from "../features/usage/createUsagePolling.ts";
+import { t } from "../i18n/translate.ts";
 import type { HarnessRpcClient } from "../rpc/client.ts";
 import type { SafeRpc } from "../rpc/safeRpc.ts";
 import type { AppState, SessionView, ThinkingLevel, Tier, TierBindingTarget } from "../types.ts";
@@ -47,13 +48,20 @@ export function createSessionControls(deps: {
     };
   const mobileSummary = () => {
     const s = activeSession();
-    if (!s) return "未选择会话";
-    const t = choice.currentTarget();
+    if (!s) return t("No session chosen");
+    const target = choice.currentTarget();
     const tier =
       bootstrap.autoConfig()?.auto_tier && bootstrap.autoConfig()?.auto_tier_mode === "tier" && selection().tier_auto
-        ? "自动"
+        ? t("Automatic")
         : s.baselineTier;
-    return `${tier} · ${t.model_id ? shortModel(t.model_id) : "未选模型"} · 思考：${selection().effort_auto && bootstrap.autoConfig()?.auto_tier ? "自动" : thinkingLabel(t.default_thinking)}`;
+    return t("{tier} · {model} · effort: {effort}", {
+      tier,
+      model: target.model_id ? shortModel(target.model_id) : t("no model chosen"),
+      effort:
+        selection().effort_auto && bootstrap.autoConfig()?.auto_tier
+          ? t("Automatic")
+          : thinkingLabel(target.default_thinking),
+    });
   };
 
   const tierAutoMode = () => !!bootstrap.autoConfig()?.auto_tier && bootstrap.autoConfig()?.auto_tier_mode === "tier";

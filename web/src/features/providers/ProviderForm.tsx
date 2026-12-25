@@ -1,7 +1,8 @@
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import { Select } from "../../components/Select.tsx";
+import { t } from "../../i18n/translate.ts";
 import { errorText } from "../../lib/errors.ts";
-import { zhOnly } from "../../lib/text.ts";
+import { oneLanguage } from "../../lib/text.ts";
 import {
   addCustomModel,
   KIND_OPTIONS,
@@ -18,13 +19,13 @@ function KeyFields(props: { draft: ProviderDraft; onEdit: EditDraft; onSwitch: E
   return (
     <>
       <div class="field">
-        <span>密钥来源</span>
+        <span>{t("Where the key comes from")}</span>
         <Select
-          ariaLabel="密钥来源"
+          ariaLabel={t("Where the key comes from")}
           value={props.draft.keyMode ?? "env"}
           options={[
-            { value: "direct", label: "直接填写密钥" },
-            { value: "env", label: "使用环境变量名" },
+            { value: "direct", label: t("Type the key") },
+            { value: "env", label: t("Name an environment variable") },
           ]}
           onChange={(v) => props.onSwitch({ keyMode: v === "direct" ? "direct" : "env", key: "" })}
         />
@@ -34,9 +35,9 @@ function KeyFields(props: { draft: ProviderDraft; onEdit: EditDraft; onSwitch: E
         fallback={
           <>
             <label class="field">
-              <span>密钥环境变量名</span>
+              <span>{t("Environment variable with the key")}</span>
               <input
-                aria-label="密钥环境变量名"
+                aria-label={t("Environment variable with the key")}
                 autocomplete="off"
                 type={looksLikeKey(props.draft.keyEnv) ? "password" : "text"}
                 placeholder="MY_API_KEY"
@@ -46,13 +47,13 @@ function KeyFields(props: { draft: ProviderDraft; onEdit: EditDraft; onSwitch: E
             </label>
             <Show when={looksLikeKey(props.draft.keyEnv)}>
               <p class="inline-alert" role="status">
-                粘贴的内容像密钥，不是环境变量名。
+                {t("This looks like a key, not like the name of a variable. ")}
                 <button
                   type="button"
                   class="btn-secondary btn-sm"
                   onClick={() => props.onSwitch(withPastedKey(props.draft))}
                 >
-                  改用直接填写密钥
+                  {t("Use it as the key")}
                 </button>
               </p>
             </Show>
@@ -60,9 +61,9 @@ function KeyFields(props: { draft: ProviderDraft; onEdit: EditDraft; onSwitch: E
         }
       >
         <label class="field">
-          <span>密钥{props.draft.keepKey ? "（留空保持不变）" : ""}</span>
+          <span>{t("Key{keep}", { keep: props.draft.keepKey ? t(" (leave it empty to keep the old one)") : "" })}</span>
           <input
-            aria-label="密钥"
+            aria-label={t("Key")}
             type="password"
             autocomplete="new-password"
             value={props.draft.key ?? ""}
@@ -92,12 +93,12 @@ function CustomModels(props: {
   };
   return (
     <fieldset class="field custom-models">
-      <legend>手动添加模型 ID</legend>
+      <legend>{t("Add a model ID by hand")}</legend>
       <div class="row">
         <input
-          aria-label="手动模型 ID"
+          aria-label={t("Model ID")}
           value={props.typed}
-          placeholder="如 @preset/dsk 或 deepseek/deepseek-v4:floor"
+          placeholder={t("For example @preset/dsk or deepseek/deepseek-v4:floor")}
           onInput={(e) => {
             props.onType(e.currentTarget.value);
             setError("");
@@ -110,7 +111,7 @@ function CustomModels(props: {
           }}
         />
         <button type="button" class="btn-secondary btn-sm" onClick={add}>
-          添加
+          {t("Add")}
         </button>
       </div>
       <Show when={error()}>
@@ -122,20 +123,24 @@ function CustomModels(props: {
         <For each={props.models}>
           {(m) => (
             <li>
-              <code>{m}</code> <small class="menu-hint">自定义</small>
+              <code>{m}</code> <small class="menu-hint">{t("custom")}</small>
               <button
                 type="button"
                 class="btn-ghost btn-sm"
-                aria-label={"删除模型 " + m}
+                aria-label={t("Delete the model {model}", { model: m })}
                 onClick={() => props.onChange(props.models.filter((x) => x !== m))}
               >
-                删除
+                {t("Delete")}
               </button>
             </li>
           )}
         </For>
       </ul>
-      <small class="muted">与自动拉取的模型并存，重新检测不会删除；不要求出现在上游 /models 列表中。</small>
+      <small class="muted">
+        {t(
+          "They stay next to the fetched models, also after a new check. They need not be in the /models list of the provider.",
+        )}
+      </small>
     </fieldset>
   );
 }
@@ -145,9 +150,9 @@ function RequestParameters(props: { draft: ProviderDraft; onEdit: EditDraft }) {
   return (
     <>
       <label class="field">
-        <span>自定义请求参数（JSON，渠道级）</span>
+        <span>{t("Extra request parameters for all models (JSON)")}</span>
         <textarea
-          aria-label="渠道级自定义请求参数"
+          aria-label={t("Extra request parameters for all models")}
           rows="4"
           spellcheck={false}
           placeholder={'{"provider":{"order":["fireworks"],"allow_fallbacks":false}}'}
@@ -156,19 +161,20 @@ function RequestParameters(props: { draft: ProviderDraft; onEdit: EditDraft }) {
         />
       </label>
       <label class="field">
-        <span>自定义请求参数（JSON，模型级，优先于渠道级）</span>
+        <span>{t("Extra request parameters for single models (JSON, they win over the ones above)")}</span>
         <textarea
-          aria-label="模型级自定义请求参数"
+          aria-label={t("Extra request parameters for single models")}
           rows="4"
           spellcheck={false}
-          placeholder={'{"模型ID":{"service_tier":"flex"}}'}
+          placeholder={`{"${t("model ID")}":{"service_tier":"flex"}}`}
           value={props.draft.modelExtraText ?? ""}
           onInput={(e) => props.onEdit({ modelExtraText: e.currentTarget.value })}
         />
       </label>
       <small class="muted">
-        深度合并进请求体。model、messages、input、tools、stream、stream_options、tool_choice
-        由系统管理，不能覆盖。请勿在此填写密钥。
+        {t(
+          "They are merged into the request. model, messages, input, tools, stream, stream_options and tool_choice belong to Minar and cannot be changed. Do not enter a key here.",
+        )}
       </small>
     </>
   );
@@ -209,14 +215,14 @@ export function ProviderForm(props: {
     setMsg(null);
     try {
       const saved = d();
-      const text = zhOnly(await props.onSave(saved));
+      const text = oneLanguage(await props.onSave(saved));
       const clean = { ...saved, key: "", keepKey: saved.keyMode === "direct" };
       setBaseline(clean);
       // Keep what was typed while the request was on its way.
       setD((current) => (current === saved ? clean : current));
       setMsg({ ok: true, text });
     } catch (err) {
-      setMsg({ ok: false, text: "保存失败：" + errorText(err) });
+      setMsg({ ok: false, text: t("Saving failed: {error}", { error: errorText(err) }) });
     } finally {
       setBusy(false);
     }
@@ -224,19 +230,19 @@ export function ProviderForm(props: {
   return (
     <form class="provider-form" onSubmit={(e) => void submit(e)}>
       <label class="field">
-        <span>供应商 ID</span>
+        <span>{t("ID of the provider")}</span>
         <input
-          aria-label="供应商 ID"
+          aria-label={t("ID of the provider")}
           value={d().id}
           disabled={props.idLocked}
-          placeholder="字母、数字、下划线或连字符"
+          placeholder={t("Letters, digits, _ or -")}
           onInput={(e) => edit({ id: e.currentTarget.value })}
         />
       </label>
       <label class="field">
-        <span>地址</span>
+        <span>{t("Address")}</span>
         <input
-          aria-label="供应商地址"
+          aria-label={t("Address of the provider")}
           type="url"
           placeholder="https://api.example.com/v1"
           value={d().url}
@@ -245,21 +251,21 @@ export function ProviderForm(props: {
       </label>
       <KeyFields draft={d()} onEdit={edit} onSwitch={switchKey} />
       <div class="field">
-        <span>协议</span>
-        <Select ariaLabel="协议" value={d().kind} options={KIND_OPTIONS} onChange={(kind) => edit({ kind })} />
+        <span>{t("Protocol")}</span>
+        <Select ariaLabel={t("Protocol")} value={d().kind} options={KIND_OPTIONS} onChange={(kind) => edit({ kind })} />
       </div>
       <label class="field row">
         <input
           type="checkbox"
-          aria-label="自动获取模型列表"
+          aria-label={t("Fetch the list of models")}
           checked={d().discoverModels !== false}
           onChange={(e) => edit({ discoverModels: e.currentTarget.checked })}
         />
-        <span>自动获取模型列表</span>
+        <span>{t("Fetch the list of models")}</span>
         <small class="muted">
           {d().discoverModels === false
-            ? "已关闭：不再请求 /models，自动拉取的模型不显示，只使用下面手动添加的模型。"
-            : "开启时从上游 /models 拉取模型，并与手动添加的模型并存。"}
+            ? t("Off: /models is not asked, fetched models are not shown, only the models added below are used.")
+            : t("On: the models come from /models of the provider, next to the ones added by hand.")}
         </small>
       </label>
       <CustomModels
@@ -277,11 +283,11 @@ export function ProviderForm(props: {
       <div class="form-actions">
         <Show when={props.onCancel}>
           <button type="button" class="btn-secondary btn-sm" disabled={busy()} onClick={props.onCancel}>
-            取消
+            {t("Cancel")}
           </button>
         </Show>
         <button type="submit" class="btn-primary btn-sm" disabled={busy()}>
-          {busy() ? "保存并检测中…" : (props.submitLabel ?? "保存并检测")}
+          {busy() ? t("Saving and checking…") : (props.submitLabel ?? t("Save and check"))}
         </button>
       </div>
     </form>

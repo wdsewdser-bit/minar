@@ -3,6 +3,7 @@ import { LoadError } from "../../../components/LoadError.tsx";
 import { Select } from "../../../components/Select.tsx";
 import { NumberRow, SettingsCard, SettingsRow } from "../../../components/SettingsCard.tsx";
 import { Toggle } from "../../../components/Toggle.tsx";
+import { t } from "../../../i18n/translate.ts";
 import { validateHandoffThresholds } from "../../../state/features.ts";
 import type { HarnessFeatures } from "../../../types.ts";
 import { CacheKeepaliveCard } from "../cards/CacheKeepaliveCard.tsx";
@@ -59,21 +60,21 @@ function FlagRows(props: CardProps & { category: FeatureCategory }) {
         <SettingsRow
           title={
             <span class="settings-row-title">
-              <span>{flag.zh}</span>
+              <span>{flag.name}</span>
               <Show when={flag.group === "experimental"}>
-                <span class="micro-badge">实验</span>
+                <span class="micro-badge">{t("experiment")}</span>
               </Show>
             </span>
           }
-          desc={flag.descZh}
+          desc={flag.about}
           note={
             <Show when={flag.key === "enable_tier2_preflight" && !props.features.current().enable_silent_preflight}>
-              <div class="row-d warn-text">需先开启上方的「文件写入静默语法预检」才会生效。</div>
+              <div class="row-d warn-text">{t("Works only when “Silent syntax check after writing” above is on.")}</div>
             </Show>
           }
         >
           <Toggle
-            label={flag.zh}
+            label={flag.name}
             disabled={props.features.unsupported()}
             checked={Boolean(props.features.current()[flag.key])}
             onChange={(v) => props.features.edit({ [flag.key]: v })}
@@ -132,7 +133,7 @@ function PercentRow(props: {
           max={props.max}
           step="1"
           aria-label={props.title}
-          placeholder="自动"
+          placeholder={t("Automatic")}
           disabled={props.features.unsupported()}
           value={value() ?? ""}
           onInput={(e) => props.features.edit({ [props.feature]: read(e.currentTarget.value) })}
@@ -144,7 +145,7 @@ function PercentRow(props: {
             disabled={props.features.unsupported()}
             onClick={() => props.features.edit({ [props.feature]: null })}
           >
-            自动
+            {t("Automatic")}
           </button>
         </Show>
       </div>
@@ -163,16 +164,20 @@ function ContextCard(props: FeaturesSectionProps) {
       <Show when={showsRow(props.query, "global_context_window")}>
         <TokenLimitRow
           limit={props.contextWindow}
-          desc="未单独配置供应商或模型上限时的兜底值（支持 k 后缀，留空恢复 256k）。"
-          placeholder="默认 256k"
+          desc={t(
+            "Counts where neither the provider nor the model has a limit of its own. A k at the end is fine, empty = 256k.",
+          )}
+          placeholder={t("256k by default")}
           disabled={locked()}
         />
       </Show>
       <Show when={props.maxOutput.available() && showsRow(props.query, "default_max_output_tokens")}>
         <TokenLimitRow
           limit={props.maxOutput}
-          desc="模型未声明输出上限时的单次回复上限（支持 k 后缀，留空恢复系统默认）。"
-          placeholder="自动默认"
+          desc={t(
+            "Longest answer of a model that does not name its own limit. A k at the end is fine, empty = the standard of the system.",
+          )}
+          placeholder={t("automatic")}
           disabled={locked()}
         />
       </Show>
@@ -180,16 +185,20 @@ function ContextCard(props: FeaturesSectionProps) {
         <PercentRow
           features={props.features}
           feature="handoff_soft_remind_percent"
-          title="换窗软提醒阈值（%）"
-          desc="上下文用量达到该比例时在回合间隙提示准备换窗（10–95）。留空按通道自动：Claude 75%，其他通道 65%。"
+          title={t("Reminder before a new window (%)")}
+          desc={t(
+            "When the context is this full, the assistant is told between two turns to get ready for a new window (10–95). Empty = the channel decides: 75% for Claude, 65% for the others.",
+          )}
           min={10}
           max={95}
         />
         <PercentRow
           features={props.features}
           feature="handoff_force_percent"
-          title="自动换窗阈值（%）"
-          desc="上下文用量达到该比例时要求补账并触发换窗（15–99，须高于软提醒阈值）。留空按通道自动：Claude 90%，其他通道 75%。"
+          title={t("Automatic new window (%)")}
+          desc={t(
+            "When the context is this full, the ledger must be brought up to date and a new window starts (15–99, above the reminder). Empty = the channel decides: 90% for Claude, 75% for the others.",
+          )}
           min={15}
           max={99}
           note={
@@ -205,8 +214,10 @@ function ContextCard(props: FeaturesSectionProps) {
       </Show>
       <Show when={showsRow(props.query, "image_ttl_turns")}>
         <NumberRow
-          title="历史图片跨窗留存轮数"
-          desc="非钉住图片在换窗与历史压缩时最多保留的最近用户轮数（默认 3，0 表示换窗时全部折叠）；不会修改活跃窗口前缀以保护 KV-Cache。"
+          title={t("Turns whose images are kept")}
+          desc={t(
+            "How many of the last turns keep their images in a new window or when the history is shortened, except pinned ones. 3 by default, 0 folds them all in a new window. The running window does not change, so the prompt cache stays valid.",
+          )}
           min={0}
           max={50}
           disabled={locked()}
@@ -224,19 +235,21 @@ function ToolingCard(props: CardProps) {
     <FeatureCard category="tooling" query={props.query}>
       <Show when={showsRow(props.query, "tool_surface_mode")}>
         <SettingsRow
-          title="工具面模式"
-          desc="精简入口只暴露 run_code 与调档工具以大幅减少工具描述开销；传统工具集逐个展开读写与命令工具。"
+          title={t("Tool surface")}
+          desc={t(
+            "The small entry offers only run_code and the tool for the tier, which keeps the descriptions of the tools short. The classic set lists every tool for reading, writing and commands.",
+          )}
         >
           <div title={props.features.current().tool_surface_mode}>
             <Select
-              ariaLabel="工具面模式"
+              ariaLabel={t("Tool surface")}
               placement="bottom-end"
               disabled={props.features.unsupported()}
               value={props.features.current().tool_surface_mode}
               onChange={(v) => props.features.edit({ tool_surface_mode: v as HarnessFeatures["tool_surface_mode"] })}
               options={[
-                { value: "compact_2", label: "精简工具入口 (run_code)" },
-                { value: "classic_tools", label: "传统独立工具集" },
+                { value: "compact_2", label: t("Small entry (run_code)") },
+                { value: "classic_tools", label: t("Classic tools, one by one") },
               ]}
             />
           </div>
@@ -253,19 +266,21 @@ function RoutingCard(props: CardProps) {
       <FlagRows {...props} category="routing" />
       <Show when={showsRow(props.query, "anti_slump_mode")}>
         <SettingsRow
-          title="防滑坡接手方式"
-          desc="轻量档触发防滑坡保护后，选择派主力档子代理协助还是下一轮临时借用主力档。"
+          title={t("How the low tier gets help")}
+          desc={t(
+            "When the low tier is stuck: a subagent of the med tier helps, or the next turn runs on the med tier.",
+          )}
         >
           <Select
-            ariaLabel="防滑坡模式"
+            ariaLabel={t("Kind of help")}
             placement="bottom-end"
             width={260}
             disabled={props.features.unsupported() || !props.features.current().enable_anti_slump}
             value={props.features.current().anti_slump_mode ?? "subagent"}
             onChange={(v) => props.features.edit({ anti_slump_mode: v as HarnessFeatures["anti_slump_mode"] })}
             options={[
-              { value: "subagent", label: "派主力档子代理支援" },
-              { value: "borrow", label: "下一轮临时借用主力档" },
+              { value: "subagent", label: t("A subagent of the med tier helps") },
+              { value: "borrow", label: t("The next turn runs on the med tier") },
             ]}
           />
         </SettingsRow>
@@ -279,18 +294,21 @@ function SessionOverrides(props: { overrides: SessionOverrideDraft; locked: bool
   return (
     <div class="settings-subblock">
       <div class="settings-subblock-h">
-        当前会话单独覆盖
+        {t("Only for this session")}
         <Show when={session()?.title}>{(title) => <span class="muted"> · {title()}</span>}</Show>
       </div>
       <Show
         when={session()}
-        fallback={<p class="row-d">打开或选中一个活跃会话后，可在此单独覆盖该会话的子代理开关。</p>}
+        fallback={<p class="row-d">{t("Open a session to set here whether it may use subagents.")}</p>}
       >
         {(open) => (
           <>
-            <SettingsRow title="当前会话允许子代理" desc="只影响这个会话，不影响全局设置。">
+            <SettingsRow
+              title={t("Subagents in this session")}
+              desc={t("Only for this session, the global setting stays.")}
+            >
               <Toggle
-                label="当前会话允许子代理"
+                label={t("Subagents in this session")}
                 checked={flags()?.enable_subagents ?? false}
                 disabled={props.locked || !open().editable || !flags()}
                 onChange={(v) => edit({ enable_subagents: v })}
@@ -298,11 +316,11 @@ function SessionOverrides(props: { overrides: SessionOverrideDraft; locked: bool
             </SettingsRow>
             <Show when={loading()}>
               <p class="row-d" role="status">
-                正在读取会话设置…
+                {t("Reading the settings of the session…")}
               </p>
             </Show>
             <Show when={failed()}>
-              <LoadError message="未能读取会话设置。" onRetry={retry} />
+              <LoadError message={t("The settings of the session could not be read.")} onRetry={retry} />
             </Show>
           </>
         )}
@@ -316,7 +334,7 @@ function FeatureFacts(props: { features: FeatureDraft }) {
   const features = () => props.features.current();
   return (
     <details class="advanced">
-      <summary>查看内部特性标志（只读）</summary>
+      <summary>{t("Show the internal feature flags (read only)")}</summary>
       <dl class="facts mono">
         <For each={FEATURE_FLAGS_META}>
           {(flag) => (
@@ -350,10 +368,12 @@ export function FeaturesSection(props: FeaturesSectionProps) {
   return (
     <div class="settings-stack">
       <Show when={props.features.unsupported()}>
-        <p class="inline-alert">当前服务不支持修改功能开关（features.set 不可用）</p>
+        <p class="inline-alert">{t("This server cannot change the features (features.set is missing)")}</p>
       </Show>
       <Show when={!found()}>
-        <div class="settings-empty-search">未找到与「{props.query.trim()}」匹配的功能或选项。</div>
+        <div class="settings-empty-search">
+          {t("No feature or setting matches “{query}”.", { query: props.query.trim() })}
+        </div>
       </Show>
       <ContextCard {...props} />
       <ToolingCard {...props} />

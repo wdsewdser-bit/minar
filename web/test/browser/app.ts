@@ -12,11 +12,11 @@ test("the App in a browser", { timeout: SCENARIO_MS }, async (t) => {
         window.setTimeout = (run, ms, ...args) => later(run, ms >= 5000 ? 2 ** 31 - 1 : ms, ...args);
         backend.online = false;
         backend.addSession("one", "Kept session")`,
-        "document.body.innerText.includes('尚未登录')",
+        "document.body.innerText.includes('Not signed in')",
       );
       await evaluate("backend.online = true; dispatchEvent(new Event('online')); undefined");
       await seen("document.body.innerText.includes('Kept session')", "the session list");
-      assert.equal(await evaluate("document.body.innerText.includes('尚未登录')"), false);
+      assert.equal(await evaluate("document.body.innerText.includes('Not signed in')"), false);
     });
 
     await t.test("a click on a desktop notification opens its session", async () => {
@@ -90,7 +90,7 @@ test("the App in a browser", { timeout: SCENARIO_MS }, async (t) => {
           input.files = files.files;
           input.dispatchEvent(new Event("change", { bubbles: true }));
         })(document.querySelector(".composer input[type=file]"), new DataTransfer())`);
-      const field = "document.querySelector('[aria-label=消息输入框]')";
+      const field = "document.querySelector('[aria-label=\"Message box\"]')";
       const write = (text: string) =>
         evaluate(`${field}.value = "${text}"; ${field}.dispatchEvent(new Event("input", { bubbles: true }))`);
       const submit = () => evaluate("document.querySelector('form.composer').requestSubmit()");
@@ -160,10 +160,10 @@ test("the App in a browser", { timeout: SCENARIO_MS }, async (t) => {
       await start('backend.addSession("one", "Kept session")');
       const item = (name: string) =>
         `[...document.querySelectorAll('.bottom-nav-item')].find((b) => b.innerText.trim() === '${name}')`;
-      await seen(item("会话"), "the bottom bar");
-      await evaluate(`${item("会话")}.click()`);
+      await seen(item("Sessions"), "the bottom bar");
+      await evaluate(`${item("Sessions")}.click()`);
       await seen("document.querySelector('.sheet')", "the session list");
-      await evaluate(`${item("检查器")}.click()`);
+      await evaluate(`${item("Inspector")}.click()`);
       await seen("!document.querySelector('.sheet')", "the list closes");
       // The list steps back in the history a moment later, which must not close the inspector.
       await evaluate("new Promise((done) => setTimeout(done, 300))");
@@ -236,24 +236,26 @@ test("the App in a browser", { timeout: SCENARIO_MS }, async (t) => {
 
       await evaluate("document.querySelector('.search input').focus()");
       await keyboard.press("Tab");
-      assert.equal(await focused(), "全部 (on)");
+      assert.equal(await focused(), "All (on)");
       await keyboard.press("ArrowRight");
-      assert.equal(await focused(), "运行 (on)");
+      assert.equal(await focused(), "Active (on)");
       await keyboard.press("End");
-      assert.equal(await focused(), "自动 (on)");
+      assert.equal(await focused(), "Automatic (on)");
       await keyboard.press("ArrowRight");
-      assert.equal(await focused(), "全部 (on)", "from the last choice to the first");
+      assert.equal(await focused(), "All (on)", "from the last choice to the first");
       await keyboard.press("Tab");
-      assert.equal(await focused(), "按时间 (on)", "Tab leaves the group");
+      assert.equal(await focused(), "By time (on)", "Tab leaves the group");
 
       // A change of the thinking level goes to the server, so passing over a level must not choose it.
       const updates = "backend.calls.filter((call) => call.method === 'session.update').length";
       await evaluate("document.querySelector('.mt-pill').click()");
       await seen(
-        "document.querySelector('.mt-panel [aria-label=\"思考强度\"] [aria-checked=true]')",
+        "document.querySelector('.mt-panel [aria-label=\"Thinking effort\"] [aria-checked=true]')",
         "the thinking levels",
       );
-      await evaluate("document.querySelector('.mt-panel [aria-label=\"思考强度\"] [aria-checked=true]').focus()");
+      await evaluate(
+        "document.querySelector('.mt-panel [aria-label=\"Thinking effort\"] [aria-checked=true]').focus()",
+      );
       const before = await focused();
       await keyboard.press("ArrowRight");
       const next = await focused();
@@ -305,7 +307,7 @@ test("the App in a browser", { timeout: SCENARIO_MS }, async (t) => {
           permission_id: "p1", call_id: "c1", action: "bash", resources: ["npm test"],
         }, "r1"); undefined`);
       const notice = "document.querySelector('.insp-approvals button')";
-      await seen(`${notice}?.innerText.includes("1 个待审批")`, "the notice");
+      await seen(`${notice}?.innerText.includes("1 waiting for approval")`, "the notice");
       await evaluate(`${notice}.focus(); ${notice}.click()`);
       await seen("document.activeElement.matches('.approvals')", "the focus is on the request");
       assert.equal(await evaluate("!document.querySelector('.wb-inspector')"), true, "the drawer is closed");
@@ -335,7 +337,7 @@ test("the App in a browser", { timeout: SCENARIO_MS }, async (t) => {
             const { left, top, right, bottom } = banner.getBoundingClientRect();
             const inside = left >= 0 && top >= 0 && right <= innerWidth && bottom <= innerHeight;
             return inside && banner.contains(document.elementFromPoint((left + right) / 2, (top + bottom) / 2));
-          }).map((banner) => banner.innerText).filter((text) => text.includes("额度已用"))`;
+          }).map((banner) => banner.innerText).filter((text) => text.includes("% used"))`;
 
         await warn("five_hour", 3_600_000);
         await warn("seven_day", 3_600_000);
@@ -343,21 +345,21 @@ test("the App in a browser", { timeout: SCENARIO_MS }, async (t) => {
           const texts = await evaluate(visible);
           return texts.length === 2 && texts;
         }, "both warnings");
-        assert.match(both[0], /5 小时额度已用 90%，(\d+月\d+日 )?\d\d:\d\d 重置/);
-        assert.match(both[1], /7 天额度已用 90%/);
+        assert.match(both[0], / · 5 hours: 90% used, resets (\w+ \d+ )?\d\d:\d\d/);
+        assert.match(both[1], / · 7 days: 90% used/);
         await warn("seven_day", 100);
         await seen(`${visible}.length === 1`, "the end of the window that was reset");
-        assert.match((await evaluate(visible))[0], /5 小时/);
+        assert.match((await evaluate(visible))[0], /5 hours/);
 
         await evaluate(`backend.emit("one", "provider.warning", {
           code: "QUOTA_CHILD_NOTICE", state: "told", provider_id: "claude-bridge", quota_bucket_id: "claude:weekly",
           child_id: "c1", child_name: "docs", message: "told",
           window: "five_hour", used_percent: 90.4, reset_at_ms: Date.now() + 3_600_000,
         }); undefined`);
-        await seen(`${visible}.join().includes("已通知子代理：docs")`, "the subagent that was told");
+        await seen(`${visible}.join().includes("Subagents that were told: docs")`, "the subagent that was told");
         assert.equal((await evaluate(visible)).length, 1, "the notice joins the warning of its window");
 
-        await evaluate(`document.querySelector(".banner [aria-label='关闭此提示']").click()`);
+        await evaluate(`document.querySelector(".banner [aria-label='Close this notice']").click()`);
         assert.deepEqual(await evaluate(visible), [], "closed by the user");
       });
     }

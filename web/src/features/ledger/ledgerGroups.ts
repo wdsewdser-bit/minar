@@ -1,3 +1,4 @@
+import { count, locale, t } from "../../i18n/translate.ts";
 import { compareSeq } from "../../lib/seq.ts";
 import type { ChildNote } from "../../types.ts";
 
@@ -47,14 +48,14 @@ export function parseLedgerEntry(content: string): LedgerEntry | null {
 }
 
 const LEDGER_STATUS = new Map([
-  ["in_progress", "进行中"],
-  ["active", "进行中"],
-  ["blocked", "受阻"],
-  ["unverified_evidence", "证据未核实"],
-  ["todo", "待办"],
-  ["done", "完成"],
-  ["superseded", "已取代"],
-  ["revoked", "已撤销"],
+  ["in_progress", t("In progress")],
+  ["active", t("In progress")],
+  ["blocked", t("Blocked")],
+  ["unverified_evidence", t("Evidence not confirmed")],
+  ["todo", t("To do")],
+  ["done", t("Finished")],
+  ["superseded", t("Replaced")],
+  ["revoked", t("Revoked")],
 ]);
 
 const LEDGER_ORDER = [
@@ -102,7 +103,7 @@ export function groupLedger<T extends ChildNote>(notes: T[]): LedgerTask<T>[] {
   }
   return Array.from(groups, ([id, group]) => {
     group.sort((a, b) => compareSeq(a.seq, b.seq));
-    const title = [...group].reverse().find((note) => note.entry)?.entry?.title ?? id ?? "其他记录";
+    const title = [...group].reverse().find((note) => note.entry)?.entry?.title ?? id ?? t("Other entries");
     const latest = group.pop()!;
     return { id, title, latest, history: group };
   }).sort(
@@ -126,29 +127,34 @@ export interface TowerDigest {
 /** Digest uses only fields actually present; the raw snapshot stays available read-only. */
 export function towerDigest(raw: unknown): TowerDigest {
   if (!raw || typeof raw !== "object") return { rows: [], summary: "" };
-  const t = raw as Record<string, unknown>;
+  const tower = raw as Record<string, unknown>;
   const rows: TowerDigestRow[] = [];
-  const count = (key: string, label: string) => {
-    if (Array.isArray(t[key])) rows.push({ label, value: `${(t[key] as unknown[]).length} 条` });
+  const list = (key: string, label: string) => {
+    if (Array.isArray(tower[key]))
+      rows.push({ label, value: count((tower[key] as unknown[]).length, "{n} entry", "{n} entries") });
   };
-  if (typeof t.epoch_no === "number") rows.push({ label: "纪元", value: `#${t.epoch_no}` });
-  count("chapter_cards", "章节卡");
-  count("hot_files", "热文件");
-  count("notes", "笔记");
-  count("pinned_items", "已钉住");
-  count("recent_skeletal_history", "骨架历史");
-  if (typeof t.handoff_advice_level === "number" && t.handoff_advice_level > 0) {
-    rows.push({ label: "换窗提示级别", value: String(t.handoff_advice_level) });
+  if (typeof tower.epoch_no === "number") rows.push({ label: t("Epoch"), value: `#${tower.epoch_no}` });
+  list("chapter_cards", t("Chapter cards"));
+  list("hot_files", t("Hot files"));
+  list("notes", t("Notes"));
+  list("pinned_items", t("Pinned"));
+  list("recent_skeletal_history", t("History in outline"));
+  if (typeof tower.handoff_advice_level === "number" && tower.handoff_advice_level > 0) {
+    rows.push({ label: t("How strongly a new window is advised"), value: String(tower.handoff_advice_level) });
   }
-  const budget = t.budget;
+  const budget = tower.budget;
   if (budget && typeof budget === "object") {
     for (const [key, value] of Object.entries(budget as Record<string, unknown>)) {
-      if (typeof value === "number") rows.push({ label: `预算 · ${key}`, value: value.toLocaleString("zh-CN") });
+      if (typeof value === "number")
+        rows.push({ label: t("Budget · {key}", { key }), value: value.toLocaleString(locale) });
     }
   }
-  if (typeof t.projection === "string" && t.projection) {
-    rows.push({ label: "投影长度", value: `${t.projection.length.toLocaleString("zh-CN")} 字符` });
+  if (typeof tower.projection === "string" && tower.projection) {
+    rows.push({
+      label: t("Length of the projection"),
+      value: t("{size} characters", { size: tower.projection.length.toLocaleString(locale) }),
+    });
   }
-  const summary = typeof t.core_ledger_summary === "string" ? t.core_ledger_summary.trim() : "";
+  const summary = typeof tower.core_ledger_summary === "string" ? tower.core_ledger_summary.trim() : "";
   return { rows, summary };
 }

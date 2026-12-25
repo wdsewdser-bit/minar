@@ -1,5 +1,6 @@
 import { createSignal, onCleanup, Show } from "solid-js";
 import { Dialog } from "../../components/Dialog.tsx";
+import { t } from "../../i18n/translate.ts";
 import { explainError } from "../../lib/errors.ts";
 import { formatTime } from "../../lib/format/time.ts";
 import {
@@ -39,7 +40,7 @@ export function SessionConstraintCard(props: {
       const view = readConstraintView(await props.load());
       if (ticket !== generation) return;
       if (!view) {
-        setError("服务端未提供可用的任务约束信息。");
+        setError(t("The server gave no usable answer about the task rules."));
         return;
       }
       setView(view);
@@ -61,8 +62,10 @@ export function SessionConstraintCard(props: {
   const supported = () => route() === "supported";
   const routeNote = () =>
     route() === "unknown"
-      ? "当前通道尚未确认，暂不能启用或替换约束。"
-      : "当前所选通道不接收任务约束。已保存的约束仍可查看或停用，切到兼容通道后才会生效。";
+      ? t("The channel is not known yet, so the rules cannot be set or replaced.")
+      : t(
+          "The chosen channel takes no task rules. Saved rules can still be read or switched off. They apply again on a channel that takes them.",
+        );
   const editReady = () => props.canManage && props.canEdit && !!view() && !loading() && !saving();
   const save = async (text: string | null) => {
     const before = view();
@@ -81,7 +84,7 @@ export function SessionConstraintCard(props: {
       // Use the revision the person actually reviewed, not a later optimistic revision.
       await props.save(before.revision, text);
       if (ticket !== generation) return;
-      setFeedback(text === null ? "已停用" : "已保存");
+      setFeedback(text === null ? t("Switched off.") : t("Saved."));
       await load(ticket);
     } catch (e) {
       if (ticket === generation) setError(explainError(e));
@@ -102,20 +105,20 @@ export function SessionConstraintCard(props: {
             setFeedback("");
             void load();
           }}
-          title="仅对兼容的原生 API 主模型生效"
+          title={t("Only for a main model that is reached through its API")}
         >
-          任务约束
+          {t("Task rules")}
         </button>
       </Show>
       <Show when={open()}>
         <Dialog
-          title="会话任务约束"
+          title={t("Task rules of the session")}
           onClose={close}
           busy={saving()}
           footer={
             <>
               <button type="button" class="btn-secondary" onClick={close} disabled={saving()}>
-                关闭
+                {t("Close")}
               </button>
               <Show when={view()?.constraint && props.canManage}>
                 <button
@@ -127,7 +130,7 @@ export function SessionConstraintCard(props: {
                     else setRevoke(true);
                   }}
                 >
-                  {revoke() ? "确认停用" : "停用约束"}
+                  {revoke() ? t("Yes, switch off") : t("Switch off")}
                 </button>
               </Show>
               <Show when={view() && supported() && props.canManage && !revoke()}>
@@ -137,7 +140,7 @@ export function SessionConstraintCard(props: {
                   disabled={!editReady() || !validConstraint(draft()) || draft() === view()?.constraint?.text}
                   onClick={() => void save(draft())}
                 >
-                  {view()?.constraint ? "确认替换" : "确认启用"}
+                  {view()?.constraint ? t("Replace") : t("Switch on")}
                 </button>
               </Show>
             </>
@@ -149,34 +152,44 @@ export function SessionConstraintCard(props: {
             </p>
           </Show>
           <p class="muted">
-            从下一次请求起，只发给本会话直接走接口的主模型（包括 ChatGPT 账号），不发给 Claude、AGY
-            通道，也不发给子代理和后台保活。它不是工具权限设置。
+            {t(
+              "From the next request on, they go only to the main model of this session, and only when it is reached directly through its API (also with a ChatGPT account). They do not go to the Claude and AGY channels, to subagents or to the requests that keep the cache warm. They are not permissions for tools.",
+            )}
           </p>
           <Show when={loading()}>
             <p class="muted" role="status">
-              正在读取任务约束…
+              {t("Reading the task rules…")}
             </p>
           </Show>
           <Show when={view()} keyed>
             {(current) => (
               <>
-                <Show when={current.constraint} keyed fallback={<p class="muted">尚未启用任务约束。</p>}>
+                <Show when={current.constraint} keyed fallback={<p class="muted">{t("No task rules yet.")}</p>}>
                   {(card) => (
                     <p class="muted" title={card.source.device_id}>
-                      来源：{card.source.device_label || "管理设备"}确认 · 修订 {card.source.seq} ·{" "}
+                      {t("Set by {device} · revision {revision} · ", {
+                        device: card.source.device_label || t("a managing device"),
+                        revision: card.source.seq,
+                      })}
                       {formatTime(card.source.at_ms)}
                     </p>
                   )}
                 </Show>
                 <Show when={!props.canManage}>
-                  <p class="muted">当前设备只能查看；启用、替换和停用需要管理和发送权限。</p>
+                  <p class="muted">
+                    {t(
+                      "This device can only read them. To set, replace or switch them off, it needs the rights to manage and to send.",
+                    )}
+                  </p>
                 </Show>
                 <Show when={props.canManage && !props.canEdit}>
-                  <p class="muted">仅可在会话空闲、未归档且已连接时修改。</p>
+                  <p class="muted">
+                    {t("They can be changed only while the session is connected, idle and not archived.")}
+                  </p>
                 </Show>
                 <Show when={(props.canManage && supported()) || current.constraint}>
                   <label class="field">
-                    <span>约束原文</span>
+                    <span>{t("Text of the rules")}</span>
                     <textarea
                       class="code-input session-constraint-text"
                       rows={4}
@@ -191,11 +204,11 @@ export function SessionConstraintCard(props: {
                 </Show>
                 <Show when={props.canManage && supported()}>
                   <p class="muted">
-                    {constraintBytes(draft())} / {CONSTRAINT_MAX_BYTES} 字节
+                    {t("{bytes} / {limit} bytes", { bytes: constraintBytes(draft()), limit: CONSTRAINT_MAX_BYTES })}
                   </p>
                 </Show>
                 <Show when={revoke()}>
-                  <p>停用只停止今后附带这条约束，不删除已有会话记录。</p>
+                  <p>{t("Switching off only stops sending them from now on. Nothing of the session is deleted.")}</p>
                 </Show>
               </>
             )}
@@ -208,7 +221,7 @@ export function SessionConstraintCard(props: {
               {error()}
             </p>
             <button type="button" class="btn-secondary" disabled={saving() || loading()} onClick={() => void load()}>
-              重新读取（放弃草稿）
+              {t("Read again (drops the draft)")}
             </button>
           </Show>
         </Dialog>

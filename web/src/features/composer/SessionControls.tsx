@@ -1,5 +1,6 @@
 import { type JSX, Show } from "solid-js";
 import { Select } from "../../components/Select.tsx";
+import { t } from "../../i18n/translate.ts";
 import type { DecisionSettings, ProviderStatus } from "../../rpc/wire.ts";
 import type { AutoTierSelection, ModelPoolItem, TierBindingInfo, TierBindingTarget } from "../../types.ts";
 import { POLICY_OPTIONS } from "../approvals/approvals.ts";
@@ -52,27 +53,29 @@ export function SessionControls(props: SessionControlsProps) {
     <>
       <Show when={props.hasSession}>
         {row(
-          "档位",
+          t("Tier"),
           <Select
-            ariaLabel="会话档位"
+            ariaLabel={t("Tier for this session")}
             placement="bottom-end"
             width={220}
             disabled={props.updating || props.running}
             value={tierValue()}
             onChange={props.onTier}
             options={[
-              ...(tierMode() ? [{ value: "auto", label: `自动（基准 ${props.selection.baseline_tier}）` }] : []),
-              ...props.tiers.map((t) => ({
-                value: t.tier,
-                label: t.tier,
-                hint: props.tierReady(t.tier) ? t.primary.model_id : "未配置",
-                disabled: !props.tierReady(t.tier),
+              ...(tierMode()
+                ? [{ value: "auto", label: t("Automatic (base {tier})", { tier: props.selection.baseline_tier }) }]
+                : []),
+              ...props.tiers.map(({ tier, primary }) => ({
+                value: tier,
+                label: tier,
+                hint: props.tierReady(tier) ? primary.model_id : t("Not set up"),
+                disabled: !props.tierReady(tier),
               })),
             ]}
           />,
         )}
         <div class="sheet-row stack">
-          <span class="sheet-k">模型与思考</span>
+          <span class="sheet-k">{t("Model and effort")}</span>
           <div class="sheet-v wrap-v">
             <ModelChoice
               target={props.target}
@@ -91,9 +94,9 @@ export function SessionControls(props: SessionControlsProps) {
         </div>
         <Show when={props.autoConfig?.auto_tier && (props.selection.effort_auto || props.selection.tier_auto)}>
           {row(
-            "自动回退基准",
+            t("Base tier of Automatic"),
             <Select
-              ariaLabel="自动回退基准"
+              ariaLabel={t("Base tier of Automatic")}
               placement="bottom-end"
               width={200}
               value={tierMode() ? props.selection.baseline_tier : props.selection.baseline_effort}
@@ -105,9 +108,9 @@ export function SessionControls(props: SessionControlsProps) {
           )}
         </Show>
         {row(
-          "权限",
+          t("Permissions"),
           <Select
-            ariaLabel="权限模式"
+            ariaLabel={t("Permission mode")}
             placement="bottom-end"
             width={260}
             disabled={props.updating}
@@ -118,16 +121,20 @@ export function SessionControls(props: SessionControlsProps) {
         )}
       </Show>
       {row(
-        "运行中发送",
+        t("While a turn runs"),
         <Select
-          ariaLabel="运行中发送方式"
+          ariaLabel={t("How to send while a turn runs")}
           placement="bottom-end"
           width={240}
           value={props.delivery}
           onChange={(v) => props.onDelivery(v as "queue" | "steer")}
           options={[
-            { value: "queue", label: "排队", hint: "等当前工具结束后送达" },
-            { value: "steer", label: "插话", hint: "打断当前输出立即送达，运行中的工具转入后台" },
+            { value: "queue", label: t("Queue"), hint: t("Delivered after the tool that runs now") },
+            {
+              value: "steer",
+              label: t("Message"),
+              hint: t("Stops the output and is delivered at once, running tools go on in the background"),
+            },
           ]}
         />,
       )}

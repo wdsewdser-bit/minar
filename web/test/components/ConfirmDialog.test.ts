@@ -16,16 +16,16 @@ const mountHost = (t: { after: (fn: () => void) => void }) => {
 
 test("only the confirm button is a yes, and a second question ends the first one with a no", async (t) => {
   const host = mountHost(t);
-  const ask = (title: string) => confirmDialog({ title, confirm: "删除" });
+  const ask = (title: string) => confirmDialog({ title, confirm: "Delete" });
   const first = ask("first?");
   const second = ask("second?");
   assert.equal(await first, false);
   assert.match(textOf(host), /second\?/);
-  click(button(host, "取消"));
+  click(button(host, "Cancel"));
   assert.equal(await second, false);
   assert.equal(textOf(host), "");
   const third = ask("third?");
-  click(button(host, "删除"));
+  click(button(host, "Delete"));
   assert.equal(await third, true);
 });
 
@@ -41,13 +41,13 @@ test("logging out asks once, names unsaved settings and says why it failed", asy
     },
   });
   t.after(dispose);
-  click(button(root, "注销这台设备"));
-  assert.match(textOf(host), /设置里未保存的改动也会丢弃/);
-  click(button(host, "取消"));
+  click(button(root, "Log this device out"));
+  assert.match(textOf(host), / Unsaved changes in the settings are lost too\./);
+  click(button(host, "Cancel"));
   await settle();
   assert.equal(calls, 0);
-  click(button(root, "注销这台设备"));
-  click(button(host, "确认注销"));
+  click(button(root, "Log this device out"));
+  click(button(host, "Log out"));
   await settle();
   assert.equal(calls, 1);
   assert.match(textOf(root), /server busy/);
@@ -67,13 +67,13 @@ test("a paired device is revoked only after a yes", async (t) => {
   });
   t.after(dispose);
   await settle();
-  click(button(root, "撤销"));
-  assert.match(textOf(host), /撤销设备「Phone」/);
-  click(button(host, "取消"));
+  click(button(root, "Revoke"));
+  assert.match(textOf(host), /Revoke the access of “Phone”\?/);
+  click(button(host, "Cancel"));
   await settle();
   assert.deepEqual(revoked, []);
-  click(button(root, "撤销"));
-  click(button(host, "撤销"));
+  click(button(root, "Revoke"));
+  click(button(host, "Revoke"));
   await settle();
   assert.deepEqual(revoked, ["phone-1"]);
 });

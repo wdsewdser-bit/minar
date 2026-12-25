@@ -110,7 +110,7 @@ test("only a missing method is marked, a refused request keeps the feature and t
   const reason = "当前模型不支持看图，请更换模型 / MODEL_VISION_UNSUPPORTED";
   const send = client.mutate("turn.send", {
     session_id: "s1",
-    content: [{ type: "text", text: "看图" }],
+    content: [{ type: "text", text: "What is in this picture?" }],
     delivery: "queue",
   });
   ws.fail(1, -32007, reason);

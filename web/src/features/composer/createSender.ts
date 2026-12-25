@@ -1,4 +1,5 @@
 import { batch } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import { ARCHIVED_SEND_HINT } from "../../lib/errors.ts";
 import { randomUuid } from "../../lib/uuid.ts";
 import type { HarnessRpcClient } from "../../rpc/client.ts";
@@ -7,12 +8,15 @@ import { type ComposerSendParams, isTransientDisconnectError, sendComposerDraft 
 import type { StateAction } from "../../state/actions.ts";
 import type { SessionRevisions } from "../../state/revisions.ts";
 import type { AppState, AuthSessionInfo, SessionView } from "../../types.ts";
+import { PICTURES_LEFT_OUT } from "../attachments/attachments.ts";
 import type { createAttachmentDrafts } from "../attachments/createAttachmentDrafts.ts";
 import type { ComposerDrafts, SubmittedDraft } from "./composerDrafts.ts";
 import { ROUTE_CHECKING_HINT, type SendChecks } from "./createSendChecks.ts";
 import type { PendingSend, SendState } from "./createSendState.ts";
 
-const SLOW_SEND_HINT = "正在等待服务端确认发送（若正在同步历史会稍候），请勿重复提交…";
+const SLOW_SEND_HINT = t(
+  "Waiting for the server to confirm the message (longer while the history is loading). Do not send it twice…",
+);
 const SLOW_SEND_MS = 3000;
 
 /** A message between the click and the answer of the server. */
@@ -72,14 +76,16 @@ export function createSender(
       const attachments = attachmentDrafts.items();
       if (checks.routeChecking()) return ROUTE_CHECKING_HINT;
       if (activeSession()?.archived) return ARCHIVED_SEND_HINT;
-      if (!composerDrafts.get(draftSession()).trim() && !attachments.length) return "请输入消息或添加附件后再发送";
-      if (!attachmentDrafts.ready()) return "请等待上传完成，或重试失败的附件";
+      if (!composerDrafts.get(draftSession()).trim() && !attachments.length)
+        return t("Write a message or add an attachment first");
+      if (!attachmentDrafts.ready()) return t("Wait for the uploads, or try the failed ones again");
       const notice = attachments.some((a) => a.file.type.startsWith("image/")) && checks.imageNotice();
-      if (notice && !notice.startsWith("图片未送达")) return notice;
+      if (notice && notice !== PICTURES_LEFT_OUT) return notice;
     }
     const device = client.initResult?.device.id;
-    if (!device || device !== deps.authSession()?.device_id) return "登录状态已变化，消息未发出。请重新连接。";
-    if (!activeSession() && deps.creating()) return "正在创建会话，请等待完成后再发送。";
+    if (!device || device !== deps.authSession()?.device_id)
+      return t("The sign-in has changed, so the message was not sent. Connect again.");
+    if (!activeSession() && deps.creating()) return t("The session is being created. Send when it is there.");
   };
 
   /** Makes a session for the first message and moves the message there. False when it cannot go on; the page says why. */
@@ -89,7 +95,7 @@ export function createSender(
     const created = await deps.createDefaultSession(connection.device.id);
     if (!created) return false;
     if (owner !== deps.getDraftOwner() || connection.device.id !== deps.authSession()?.device_id) {
-      setActionFeedback("登录设备已变化，未继续发送。");
+      setActionFeedback(t("The signed-in device has changed, so nothing more was sent."));
       return false;
     }
     const { sessionId, title } = created;
@@ -107,7 +113,11 @@ export function createSender(
     });
     if (!canContinue || connection !== client.initResult || !deps.ready()) {
       void attachmentDrafts.adopt(sessionId).catch(() => {});
-      setActionFeedback(`已创建「${title}」，消息未发出，请回到该会话核对草稿后发送。`);
+      setActionFeedback(
+        t("“{title}” was created, but the message was not sent. Go to that session, check the draft and send it.", {
+          title,
+        }),
+      );
       if (deps.ready()) void deps.refreshSessionDirectory();
       return false;
     }
@@ -117,7 +127,12 @@ export function createSender(
       message.attachmentIds.push(...(await attachmentDrafts.adopt(sessionId)));
       return true;
     } catch {
-      setActionFeedback(`已创建「${title}」，但附件上传失败，消息未发出；在附件上点“重试”后再发送。`);
+      setActionFeedback(
+        t(
+          "“{title}” was created, but an attachment could not be uploaded, so the message was not sent. Press “Try again” at the attachment, then send.",
+          { title },
+        ),
+      );
       return false;
     }
   };
@@ -131,7 +146,8 @@ export function createSender(
     composerDrafts.submitting(draft);
     try {
       await sendComposerDraft(client, params, () => sameOwner() && deps.onConfirmed(draft), attempt.commandId, {
-        onWaiting: () => sameOwner() && setActionFeedback("部署切换中，稍后自动发送"),
+        onWaiting: () =>
+          sameOwner() && setActionFeedback(t("A new version is starting. The message is sent afterwards")),
       });
       if (!sameOwner()) return;
       sends.forgetUnconfirmed(sid);
@@ -148,7 +164,11 @@ export function createSender(
       composerDrafts.notSent(draft);
       if (!(refused && err.isCapabilityUnsupported))
         deps.dispatch({ type: "notice.push", message: refused ? `${err.method}: ${err.message}` : String(err) });
-      setActionFeedback(isRetry ? "无法确认上一条消息，请查看错误提示" : "发送失败，请查看错误提示后重试");
+      setActionFeedback(
+        isRetry
+          ? t("It is not known whether the last message arrived. See the error")
+          : t("Not sent. See the error and try again"),
+      );
     }
   };
 

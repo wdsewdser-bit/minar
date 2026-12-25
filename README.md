@@ -47,7 +47,7 @@ You need [Node.js](https://nodejs.org) 22.18 or later.
    harness serve
    ```
 
-3. Open the settings (`设置`), then `供应商与账户` (providers and accounts), and connect a model.
+3. Open `Settings`, then `Providers and accounts`, and connect a model.
 
 [Getting started](docs/getting-started.md) goes through the first session step by step. It also describes the installation by hand, the build from source,
 the phone, updates and the removal.

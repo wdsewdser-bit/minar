@@ -1,6 +1,9 @@
+import { t } from "../../i18n/translate.ts";
+
 // Local text only. One browser origin can serve different databases and devices.
 type Row = { session: string; text: string; at: number };
 type StorageLike = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+export const DRAFT_TOO_LONG = t("The draft is longer than 32,000 characters, so it is kept only on this page.");
 const MAX_TEXT = 32_000,
   MAX_ROWS = 12,
   MAX_AGE = 7 * 24 * 60 * 60 * 1000;
@@ -63,6 +66,6 @@ export class LocalDrafts {
     const next = rows.filter((r) => r.session !== session);
     if (text && text.length <= MAX_TEXT) next.push({ session, text, at: Date.now() });
     this.storage.setItem(this.key, JSON.stringify(next.slice(-MAX_ROWS)));
-    if (text.length > MAX_TEXT) throw new Error("草稿超过 32,000 个字符，仅保留在当前页面。");
+    if (text.length > MAX_TEXT) throw new Error(DRAFT_TOO_LONG);
   }
 }

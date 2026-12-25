@@ -1,6 +1,7 @@
 import { For, onMount, Show } from "solid-js";
 import { LoadError } from "../../../components/LoadError.tsx";
 import { SettingsRow } from "../../../components/SettingsCard.tsx";
+import { rich, t } from "../../../i18n/translate.ts";
 import type { McpDraft } from "../drafts/createMcpDraft.ts";
 import { McpServerCard } from "./McpServerCard.tsx";
 import { McpServerForm } from "./McpServerForm.tsx";
@@ -18,9 +19,18 @@ export function McpCard(props: { mcp: McpDraft; saving: boolean }) {
   const waiting = () => (
     <Show
       when={mcp.error()}
-      fallback={<p class="muted">{mcp.available() ? "正在读取 MCP 配置…" : "当前连接不支持 MCP 管理"}</p>}
+      fallback={
+        <p class="muted">
+          {mcp.available() ? t("Reading the MCP settings…") : t("MCP cannot be managed over this connection")}
+        </p>
+      }
     >
-      {(text) => <LoadError message={`MCP 配置读取失败：${text()}`} onRetry={() => void mcp.refresh()} />}
+      {(text) => (
+        <LoadError
+          message={t("The MCP settings could not be read: {error}", { error: text() })}
+          onRetry={() => void mcp.refresh()}
+        />
+      )}
     </Show>
   );
   return (
@@ -38,23 +48,24 @@ export function McpCard(props: { mcp: McpDraft; saving: boolean }) {
       <Show when={mcp.state()?.config_error}>
         {(reason) => (
           <p class="inline-alert" role="alert">
-            已保存的 MCP 配置读不出来，所以没有启动任何 MCP 服务器（{reason()}）。保存新配置后，旧内容会另存在数据库里。
+            {t(
+              "The saved MCP settings cannot be read, so no MCP server was started ({reason}). When you save new ones, the old content is kept in the database.",
+              { reason: reason() },
+            )}
           </p>
         )}
       </Show>
       <Show when={mcp.state()?.runtime} fallback={waiting()}>
         {(runtime) => (
           <>
-            <h3 class="group-h">工具目录</h3>
+            <h3 class="group-h">{t("Tool catalog")}</h3>
             <div class="settings-group">
               <SettingsRow
-                title="工具目录指纹（缓存稳定校验）"
-                desc={
-                  <>
-                    <code>{runtime().catalog_fingerprint.slice(0, 16)}…</code> · 已注入 {runtime().tools.length} 个 MCP
-                    工具
-                  </>
-                }
+                title={t("Fingerprint of the tool catalog (checks that the cache stays valid)")}
+                desc={rich("{code} · MCP tools offered: {n}", {
+                  code: <code>{runtime().catalog_fingerprint.slice(0, 16)}…</code>,
+                  n: runtime().tools.length,
+                })}
               >
                 <div class="settings-actions">
                   <button
@@ -63,17 +74,19 @@ export function McpCard(props: { mcp: McpDraft; saving: boolean }) {
                     disabled={locked()}
                     onClick={() => void mcp.reconnect()}
                   >
-                    全部重连
+                    {t("Reconnect all")}
                   </button>
                 </div>
               </SettingsRow>
             </div>
 
-            <h3 class="group-h">已配置服务器</h3>
-            <p class="row-d">修改服务器参数后，用底部的「保存」提交 MCP 草稿。</p>
+            <h3 class="group-h">{t("Servers that are set up")}</h3>
+            <p class="row-d">
+              {t("After changing a server, save the draft of the MCP settings with “Save” at the bottom.")}
+            </p>
             <For each={names()}>{(name) => <McpServerCard mcp={mcp} name={name} locked={locked()} />}</For>
 
-            <h3 class="group-h">添加 stdio MCP 服务器</h3>
+            <h3 class="group-h">{t("Add an MCP server (stdio)")}</h3>
             <McpServerForm mcp={mcp} locked={locked()} />
           </>
         )}

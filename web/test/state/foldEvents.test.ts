@@ -113,7 +113,7 @@ test("a memo over the log gives the plain list and wakes its readers when the lo
     log() === unwrap(state().sessions.s1.events),
     "a scan of thousands of events must not go through the store proxy",
   );
-  dispatch({ type: "stream.snapshot", block: live("m1", "正在输出") });
+  dispatch({ type: "stream.snapshot", block: live("m1", "Writing") });
   assert.deepEqual(sizes, [1], "streamed text is not a log change");
   dispatch({ type: "event.received", event: s1Event(2, "session.changed", {}) });
   dispatch(baselineCommit([start, s1Event(2, "session.changed", {}), s1Event(3, "session.changed", {})]));

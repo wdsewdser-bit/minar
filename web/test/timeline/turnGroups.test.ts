@@ -92,8 +92,8 @@ test("renders report outside group as progress text (not tool card), and old ses
   const eventsWithReport = [
     runEvent(1, "input.enqueued", { message_id: "u1", input_id: "i1" }),
     runEvent(2, "run.started", { input_ids: ["i1"] }),
-    runEvent(3, "message.part", { message_id: "m1", kind: "reasoning", text: "思考中" }),
-    runEvent(4, "tool.state", { call_id: "c1", name: "read", state: "completed", rationale: "读取文件 A" }),
+    runEvent(3, "message.part", { message_id: "m1", kind: "reasoning", text: "Thinking" }),
+    runEvent(4, "tool.state", { call_id: "c1", name: "read", state: "completed", rationale: "Read a file A" }),
     runEvent(5, "tool.state", { call_id: "c2", name: "grep", state: "completed", rationale: "搜索符号 B" }),
     runEvent(6, "tool.state", {
       call_id: "rep1",
@@ -107,7 +107,7 @@ test("renders report outside group as progress text (not tool card), and old ses
   openTools(eventsWithReport);
   const html = renderToString(() => ReplayTimeline({ session: makeSession(eventsWithReport) }));
   assert.match(html, /class="fold act flow-group"/);
-  assert.match(html, /2 次操作/);
+  assert.match(html, /2 actions/);
   assert.match(html, /搜索符号 B/);
   assert.match(html, /class="flow-report"[^>]*>[\s\S]*?已找到问题根因，接下来运行测试。/);
   assert.ok(!/<span class="k" title="report">/.test(html), "report must not render as a tool-card");
@@ -119,11 +119,11 @@ test("renders report outside group as progress text (not tool card), and old ses
     runEvent(3, "message.part", { message_id: "m1", kind: "reasoning", text: "旧会话思考" }),
     runEvent(4, "tool.state", { call_id: "old1", name: "read", state: "completed", rationale: "旧会话读文件" }),
     runEvent(5, "tool.state", { call_id: "old2", name: "edit", state: "completed", rationale: "旧会话改代码" }),
-    runEvent(6, "message.part", { message_id: "m1", kind: "text", text: "完成。" }),
+    runEvent(6, "message.part", { message_id: "m1", kind: "text", text: "Finished." }),
   ];
   const legacyHtml = renderToString(() => ReplayTimeline({ session: makeSession(legacyEvents) }));
   assert.match(legacyHtml, /class="fold act flow-group"/);
-  assert.match(legacyHtml, /2 次操作/);
+  assert.match(legacyHtml, /2 actions/);
   assert.match(legacyHtml, /旧会话改代码/);
 });
 
@@ -143,7 +143,7 @@ test("failed tools mark group header and interactive tools stay visible outside 
   ];
   const html = renderToString(() => ReplayTimeline({ session: makeSession(events) }));
   assert.match(html, /class="fold act flow-group is-failed"/);
-  assert.match(html, /1 项失败/);
+  assert.match(html, /1 failed/);
   assert.match(html, /class="flow-group-alerts"[\s\S]*?等待用户确认修改/);
 });
 
@@ -164,7 +164,7 @@ test("resolveGroupFoldKey preserves group key when earlier tool is prepended dur
 test("turnFlow with isPinnedOutside keeps standalone-expanded item outside group while keeping in-group items inside", () => {
   const events = [
     runEvent(1, "message.part", { message_id: "m1", kind: "reasoning", text: "独立思考" }),
-    runEvent(2, "tool.state", { call_id: "c1", name: "read", state: "completed", rationale: "读 A" }),
+    runEvent(2, "tool.state", { call_id: "c1", name: "read", state: "completed", rationale: "read A" }),
     runEvent(3, "tool.state", { call_id: "c2", name: "grep", state: "completed", rationale: "搜 B" }),
     runEvent(4, "message.part", { message_id: "m1", kind: "reasoning", text: "组内思考" }),
     runEvent(5, "tool.state", { call_id: "c3", name: "edit", state: "completed", rationale: "改 C" }),
@@ -207,8 +207,11 @@ test("an input during a turn belongs to that turn once", () => {
   });
   const history = [delivered, queued, first, steer, started];
   const { inputDelivery, runIdsByUserTurn } = getSessionTimelineProjection(history);
-  assert.deepEqual(inputDelivery.get("u2"), { label: "已注入当前回合", runId: "run" });
-  assert.match(inputDelivery.get("u3")!.label, /打断当前输出后送达/);
+  assert.deepEqual(inputDelivery.get("u2"), { label: "Added to the running turn", runId: "run" });
+  assert.match(
+    inputDelivery.get("u3")!.label,
+    /Interrupt · delivered as soon as the output has stopped, running tools go on in the background/,
+  );
   assert.deepEqual([...runIdsByUserTurn], [["u1", "run"]]);
 });
 

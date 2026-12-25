@@ -52,7 +52,7 @@ test("formatTurnUsage matches prompt format and detects cache invalidation", () 
     cache_write_tokens: 1200,
     cache_hit_rate: 0.8987,
   });
-  assert.equal(normal.text, "输入 12.3k · 缓存读 90% · 写 1.2k · 输出 800");
+  assert.equal(normal.text, "Input 12.3k · Cache read 90% · write 1.2k · Output 800");
   assert.equal(normal.cacheInvalidated, false);
 
   const invalidated = formatTurnUsage({
@@ -63,7 +63,7 @@ test("formatTurnUsage matches prompt format and detects cache invalidation", () 
     cache_write_tokens: 12000,
     cache_hit_rate: 0,
   });
-  assert.equal(invalidated.text, "输入 12.3k · 缓存读 0% · 写 12k · 输出 500");
+  assert.equal(invalidated.text, "Input 12.3k · Cache read 0% · write 12k · Output 500");
   assert.equal(invalidated.cacheInvalidated, true);
 
   const unknownWrite = formatTurnUsage({
@@ -74,7 +74,7 @@ test("formatTurnUsage matches prompt format and detects cache invalidation", () 
     cache_write_tokens: null,
     cache_hit_rate: 0.8,
   });
-  assert.equal(unknownWrite.text, "输入 5k · 缓存读 80% · 输出 400");
+  assert.equal(unknownWrite.text, "Input 5k · Cache read 80% · Output 400");
   assert.equal(unknownWrite.cacheInvalidated, false);
 });
 
@@ -145,17 +145,17 @@ test("MessageList renders per-turn usage footer, highlights cache invalidation, 
 
   assert.equal(html.match(/class="turn-usage/g)?.length, 1);
   assert.match(html, /class="turn-usage is-cache-miss"/);
-  assert.match(html, /<span class="ac-text">缓存读 0% · 写 12k<\/span>/);
-  assert.match(visible(html), /输入 12.3k · 缓存读 0% · 写 12k · 输出 420/);
+  assert.match(html, /<span class="ac-text">Cache read 0% · write 12k<\/span>/);
+  assert.match(visible(html), /Input 12.3k · Cache read 0% · write 12k · Output 420/);
   assert(!html.includes("ka1"));
-  assert.doesNotMatch(html, /用量明细/);
-  assert.equal(render(session, true).match(/用量明细/g)?.length, 1);
+  assert.doesNotMatch(html, /Usage details/);
+  assert.equal(render(session, true).match(/Usage details/g)?.length, 1);
 
   const withoutAssistant = render({ ...session, messages: session.messages.filter((m) => m.role === "user") });
   assert.equal(withoutAssistant.match(/class="turn-usage/g)?.length, 1);
-  assert.match(visible(withoutAssistant), /输入 12.3k · 缓存读 0% · 写 12k · 输出 420/);
+  assert.match(visible(withoutAssistant), /Input 12.3k · Cache read 0% · write 12k · Output 420/);
   assert.equal(
-    render({ ...session, messages: session.messages.filter((m) => m.role === "user") }, true).match(/用量明细/g)
+    render({ ...session, messages: session.messages.filter((m) => m.role === "user") }, true).match(/Usage details/g)
       ?.length,
     1,
   );
@@ -206,11 +206,14 @@ test("quota-only footer survives replay of a cancelled run; the setting hides it
     );
   };
   const html = render(true, replayed);
-  assert.match(html, /5 小时额度已用 12%→15%（[+]3）/);
-  assert.match(html, /周额度已用 25%→2%（窗口已重置）/);
-  assert.match(html, /Opus 周额度已用 —→2%（读数已过期）/);
-  assert.match(html, /账号级读数，包含同时段其他会话的消耗/);
-  assert.match(render(true, events), /5 小时额度已用 12%→—（缺少读数）/);
-  assert.match(render(true, events, true), /5 小时额度已用 12%→15%（[+]3）/);
-  assert.doesNotMatch(render(false, replayed), /5 小时额度/);
+  assert.match(html, /5-hour quota used 12%→15% \([+]3\)/);
+  assert.match(html, /Weekly quota used 25%→2% \(window was reset\)/);
+  assert.match(html, /Weekly Opus quota used —→2% \(reading is out of date\)/);
+  assert.match(
+    html,
+    /This is the reading of the whole account\. It includes other sessions of the same time and is not what this turn alone has used\./,
+  );
+  assert.match(render(true, events), /5-hour quota used 12%→— \(no reading\)/);
+  assert.match(render(true, events, true), /5-hour quota used 12%→15% \([+]3\)/);
+  assert.doesNotMatch(render(false, replayed), /5-hour quota/);
 });

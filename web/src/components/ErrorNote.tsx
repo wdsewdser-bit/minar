@@ -1,4 +1,5 @@
 import { type JSX, Show } from "solid-js";
+import { t } from "../i18n/translate.ts";
 import { explainError } from "../lib/errors.ts";
 import { RawText } from "./Fold.tsx";
 import { Icon } from "./Icon.tsx";
@@ -9,7 +10,7 @@ export function ErrorText(props: { message: string; label?: string }) {
     <>
       {explainError(props.message)}
       <Show when={props.message}>
-        <RawText label={props.label ?? "原始信息"} text={props.message} />
+        <RawText label={props.label ?? t("Original message")} text={props.message} />
       </Show>
     </>
   );

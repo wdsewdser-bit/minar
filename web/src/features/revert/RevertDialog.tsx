@@ -1,13 +1,24 @@
 import { For, Show } from "solid-js";
 import { Dialog } from "../../components/Dialog.tsx";
+import { t } from "../../i18n/translate.ts";
 import type { RevertMode } from "../../types.ts";
 import type { Revert } from "./createRevert.ts";
 import { RevertPreviewPanel } from "./RevertPreviewPanel.tsx";
 
 const MODES: Array<[mode: RevertMode, label: string, text: string]> = [
-  ["context_only", "仅上下文", "撤回这条消息之后的对话上下文，不修改文件。发送下一条消息前可撤销。"],
-  ["files_only", "仅文件", "把文件恢复到这一轮之前的检查点，对话上下文不变。"],
-  ["both", "上下文和文件", "同时回退对话上下文和文件。"],
+  [
+    "context_only",
+    t("Conversation only"),
+    t(
+      "The conversation goes back to before this message, files stay as they are. You can undo it until you send the next message.",
+    ),
+  ],
+  [
+    "files_only",
+    t("Files only"),
+    t("The files go back to the checkpoint before this turn, the conversation stays as it is."),
+  ],
+  ["both", t("Conversation and files"), t("Both the conversation and the files go back.")],
 ];
 
 /** Asks what to take back and shows the server's plan. The dialog is the confirmation, there is no second question. */
@@ -16,13 +27,13 @@ export function RevertDialog(props: { revert: Revert }) {
     <Show when={props.revert.target()}>
       {(target) => (
         <Dialog
-          title={`回退到第 ${target().turn} 轮之前`}
+          title={t("Go back to before turn {turn}", { turn: target().turn })}
           wide
           busy={props.revert.reverting()}
           onClose={props.revert.close}
           footer={<RevertButtons revert={props.revert} />}
         >
-          <p class="row-d">目标：撤销这条消息及之后的回合。</p>
+          <p class="row-d">{t("This message and the turns after it are undone.")}</p>
           <blockquote class="quote">
             {target().text.length > 160 ? target().text.slice(0, 160) + "…" : target().text}
           </blockquote>
@@ -35,14 +46,16 @@ export function RevertDialog(props: { revert: Revert }) {
             </p>
           </Show>
           <Show when={props.revert.running()}>
-            <p class="inline-alert">回合运行中，请先停止再回退。</p>
+            <p class="inline-alert">{t("A turn is running. Stop it before you go back.")}</p>
           </Show>
           <Show when={!props.revert.supported()}>
-            <p class="inline-alert">当前服务不支持回退。</p>
+            <p class="inline-alert">{t("This server cannot go back.")}</p>
           </Show>
           <Show when={!props.revert.allowed("both")}>
             <p class="inline-alert">
-              当前配对设备没有文件恢复（exec）权限，只能回退上下文。文件恢复需在电脑本机用管理员登录。
+              {t(
+                "This device may not restore files (right “exec”), so only the conversation can go back. To restore files, sign in as administrator on the computer itself.",
+              )}
             </p>
           </Show>
           <ModeChoice revert={props.revert} />
@@ -56,7 +69,7 @@ function RevertButtons(props: { revert: Revert }) {
   return (
     <>
       <button type="button" class="btn-secondary" disabled={props.revert.reverting()} onClick={props.revert.close}>
-        取消
+        {t("Cancel")}
       </button>
       <Show when={props.revert.previewSupported()}>
         <button
@@ -65,7 +78,11 @@ function RevertButtons(props: { revert: Revert }) {
           disabled={!props.revert.canPreview()}
           onClick={() => void props.revert.preview()}
         >
-          {props.revert.reading() ? "预览中…" : props.revert.reviewed() ? "重新预览" : "预览影响"}
+          {props.revert.reading()
+            ? t("Preparing the preview…")
+            : props.revert.reviewed()
+              ? t("Preview again")
+              : t("Preview the changes")}
         </button>
       </Show>
       <button
@@ -74,7 +91,7 @@ function RevertButtons(props: { revert: Revert }) {
         disabled={!props.revert.canConfirm()}
         onClick={() => void props.revert.confirm()}
       >
-        {props.revert.reverting() ? "回退中…" : "确认回退"}
+        {props.revert.reverting() ? t("Going back…") : t("Go back now")}
       </button>
     </>
   );
@@ -82,7 +99,7 @@ function RevertButtons(props: { revert: Revert }) {
 
 function ModeChoice(props: { revert: Revert }) {
   return (
-    <div class="choice-list" role="radiogroup" aria-label="回退方式">
+    <div class="choice-list" role="radiogroup" aria-label={t("What goes back")}>
       <For each={MODES}>
         {([mode, label, text]) => {
           const blocked = () => !props.revert.allowed(mode);
@@ -99,7 +116,7 @@ function ModeChoice(props: { revert: Revert }) {
               />
               <span>
                 <b>{label}</b>
-                <small>{blocked() ? "需要文件恢复权限" : text}</small>
+                <small>{blocked() ? t("Needs the right to restore files") : text}</small>
               </span>
             </label>
           );

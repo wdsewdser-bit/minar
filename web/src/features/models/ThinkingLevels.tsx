@@ -1,5 +1,6 @@
 import { Show } from "solid-js";
 import { Choices } from "../../components/Choices.tsx";
+import { t } from "../../i18n/translate.ts";
 import type { ProviderStatus } from "../../rpc/wire.ts";
 import type { ModelPoolItem, ThinkingLevel, TierBindingTarget } from "../../types.ts";
 import { autoThinkingReason, displayTarget, sessionThinkingChoices } from "../providers/providerStatus.ts";
@@ -29,15 +30,15 @@ export function ThinkingLevels(props: ThinkingLevelsProps) {
   return (
     <div class="mt-sec">
       <div class="mt-h">
-        <span>思考强度</span>
+        <span>{t("Thinking effort")}</span>
         <span class="muted">
           {props.target.model_id
             ? shortModelLabel(props.target.model_id, props.pool, props.target.provider_id, props.selected)
-            : "未选模型"}
+            : t("no model chosen")}
         </span>
       </div>
       <Choices
-        label="思考强度"
+        label={t("Thinking effort")}
         class="mt-levels"
         manual
         options={choices()}
@@ -48,19 +49,26 @@ export function ThinkingLevels(props: ThinkingLevelsProps) {
           (id === "auto" ? !!autoReason() || target().default_thinking === "persistent" : !props.selected?.available)
         }
         attrs={(id) => ({
-          title: id === "auto" ? (autoReason() ?? `自动（基准 ${thinkingLabel(props.thinkingBaseline)}）`) : undefined,
+          title:
+            id === "auto"
+              ? (autoReason() ?? t("Automatic (normally {level})", { level: thinkingLabel(props.thinkingBaseline) }))
+              : undefined,
         })}
       >
-        {(id) => (id === "auto" ? "自动" : THINKING_LABELS[id])}
+        {(id) => (id === "auto" ? t("Automatic") : THINKING_LABELS[id])}
       </Choices>
       <Show when={levels().length <= 1}>
         <p class="mt-note">
-          此模型不支持调节思考强度
-          {!levels().includes(saved()) && saved() ? `（已保存“${thinkingLabel(saved())}”，对此模型不生效）` : ""}
+          {t("The effort of this model cannot be changed")}
+          {!levels().includes(saved()) && saved()
+            ? t(" (saved: “{level}”, it has no effect here)", { level: thinkingLabel(saved()) })
+            : ""}
         </p>
       </Show>
       <Show when={!levels().includes(saved()) && levels().length > 1}>
-        <p class="mt-note">当前保存值“{thinkingLabel(saved())}”不在此模型支持范围内</p>
+        <p class="mt-note">
+          {t("This model does not support the saved effort “{level}”", { level: thinkingLabel(saved()) })}
+        </p>
       </Show>
     </div>
   );

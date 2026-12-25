@@ -1,6 +1,7 @@
 import { For, Show } from "solid-js";
 import { Icon } from "../../components/Icon.tsx";
 import { Popover } from "../../components/Popover.tsx";
+import { t } from "../../i18n/translate.ts";
 import { POLICY_OPTIONS, policyLabel } from "./approvals.ts";
 
 /** Permission tag at the composer's bottom-left. */
@@ -9,7 +10,7 @@ export function PermissionTag(props: { policyId?: string; disabled?: boolean; on
   return (
     <Popover
       role="menu"
-      ariaLabel="权限模式"
+      ariaLabel={t("Permission mode")}
       value={policyLabel(id())}
       title={POLICY_OPTIONS.find((p) => p[0] === id())?.[2]}
       triggerClass={`perm-tag${id() === "auto_approve" ? " danger" : ""}`}
@@ -25,7 +26,7 @@ export function PermissionTag(props: { policyId?: string; disabled?: boolean; on
       }
     >
       {(close) => (
-        <div class="menu" role="menu" aria-label="权限模式">
+        <div class="menu" role="menu" aria-label={t("Permission mode")}>
           <For each={POLICY_OPTIONS}>
             {([pid, label, desc]) => (
               <button

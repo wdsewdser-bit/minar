@@ -68,11 +68,11 @@ test("tasks group by id; open ones stay visible with their older decisions and f
   const model = buildLedgerModel(
     ledgerItems([
       note(1, { task_key: "t1", status: "active", content: "Decision: 用方案甲。" }),
-      note(2, { task_key: "t2", status: "active", content: "开始" }),
+      note(2, { task_key: "t2", status: "active", content: "started" }),
       note(3, { task_key: "t1", status: "active", content: "钉住的进展", is_pinned: true }),
       note(4, { content: "零散一" }),
-      note(5, { task_key: "t1", status: "blocked", content: "待核实", evidence_status: "unverified" }),
-      note(6, { task_key: "t2", status: "done", content: "完成" }),
+      note(5, { task_key: "t1", status: "blocked", content: "to be checked", evidence_status: "unverified" }),
+      note(6, { task_key: "t2", status: "done", content: "done" }),
       note(7, {
         task_key: "t1",
         status: "active",
@@ -80,7 +80,7 @@ test("tasks group by id; open ones stay visible with their older decisions and f
           task_id: "t1",
           title: "任务一",
           status: "active",
-          text: "最新",
+          text: "newest",
           next_step: "跑测试",
         }),
       }),
@@ -98,7 +98,7 @@ test("tasks group by id; open ones stay visible with their older decisions and f
   const [task] = model.open;
   assert.equal(task.title, "任务一");
   assert.equal(task.status, "active");
-  assert.equal(task.latest.text, "最新");
+  assert.equal(task.latest.text, "newest");
   assert.equal(task.latest.entry?.next_step, "跑测试");
   assert.deepEqual(
     task.history.map((record) => record.noteId),
@@ -117,7 +117,7 @@ test("tasks group by id; open ones stay visible with their older decisions and f
     ["n8", "n4"],
     "notes without a task are listed one by one",
   );
-  assert.equal(recordLine(task.decisions[0]), "决定：用方案甲。");
+  assert.equal(recordLine(task.decisions[0]), "Decision: 用方案甲。");
 });
 
 test("collapsed long text shows about the requested amount", () => {

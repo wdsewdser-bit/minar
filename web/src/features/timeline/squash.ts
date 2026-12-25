@@ -1,3 +1,5 @@
+import { count, t } from "../../i18n/translate.ts";
+
 /** Detect system summaries produced by rewind_squash. */
 export interface SquashInfo {
   from: string;
@@ -20,7 +22,8 @@ export function squashInfo(msg: { role?: string; message_id?: string; text?: str
   return { from, through, steps: Number.isSafeInteger(span) && span > 0 ? span : undefined };
 }
 
-export function squashLabel(info: SquashInfo): string {
-  const steps = info.steps === undefined ? "" : ` ${info.steps} 步操作`;
-  return `已折叠 #${info.from}~#${info.through} 的${steps || "操作"}`;
+export function squashLabel({ from, through, steps }: SquashInfo): string {
+  const range = `#${from}~#${through}`;
+  if (steps === undefined) return t("Folded steps {range}", { range });
+  return count(steps, "{n} folded step {range}", "{n} folded steps {range}", { range });
 }

@@ -1,15 +1,16 @@
+import { t } from "../../i18n/translate.ts";
 import type { ProviderStatus } from "../../rpc/wire.ts";
 import type { ModelPoolItem, ThinkingLevel } from "../../types.ts";
 import { modelChoices, modelLabel } from "../providers/providerStatus.ts";
 
 export const THINKING_LABELS: Record<ThinkingLevel, string> = {
-  off: "关闭",
-  low: "低",
-  medium: "中",
-  high: "高",
-  xhigh: "极高",
-  max: "最高",
-  persistent: "∞ 持久",
+  off: t("Off"),
+  low: t("Low"),
+  medium: t("Medium"),
+  high: t("High"),
+  xhigh: t("Very high"),
+  max: t("Max"),
+  persistent: t("∞ Persistent"),
 };
 
 export const thinkingLabel = (level: string | undefined) =>

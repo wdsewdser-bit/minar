@@ -41,7 +41,7 @@ test("a change of a server is a draft until it is saved, and can be taken back",
   const { mcp, saved, save } = await openDraft(t);
   assert.deepEqual([mcp.dirtyLabels(), mcp.saveItems()], [[], []]);
   mcp.enable("tools", false);
-  assert.deepEqual(mcp.dirtyLabels(), ["MCP 服务器"]);
+  assert.deepEqual(mcp.dirtyLabels(), ["MCP servers"]);
   assert.equal(mcp.state().config.servers.tools.enabled, true, "the saved state stays");
   mcp.discard();
   assert.equal(mcp.dirty(), false);
@@ -56,7 +56,7 @@ test("arguments that cannot be read stay as typed and are not saved", async (t) 
   mcp.editText("tools", "args", '["server.mjs", ');
   assert.equal(mcp.typed().tools.args, '["server.mjs", ');
   assert.ok(mcp.error());
-  await assert.rejects(save(), /tools 参数无效/);
+  await assert.rejects(save(), /The arguments of tools are not valid: /);
   mcp.editText("tools", "args", '["server.mjs", "--all"]');
   assert.equal(mcp.error(), "");
   await save();
@@ -70,9 +70,9 @@ test("a server that is still being filled in stops the save until it is added", 
   const { mcp, saved, save } = await openDraft(t);
   mcp.editNewServer({ name: "more" });
   assert.equal(mcp.dirty(), true);
-  await assert.rejects(save(), /请先添加或清空正在填写的 MCP 服务器/);
+  await assert.rejects(save(), /Add the MCP server you are filling in first, or clear the form/);
   mcp.addServer();
-  assert.equal(mcp.error(), "启动命令不能为空");
+  assert.equal(mcp.error(), "The start command is missing");
   mcp.editNewServer({ command: "npx" });
   mcp.addServer();
   assert.deepEqual([mcp.error(), mcp.newServer().name], ["", ""]);

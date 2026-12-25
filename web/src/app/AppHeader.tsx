@@ -4,6 +4,7 @@ import { isLanEntry } from "../features/auth/pairing.ts";
 import { PersistentCompanion } from "../features/companion/PersistentCompanion.tsx";
 import { TitleButton } from "../features/sessions/TitleButton.tsx";
 import { SubagentButtons } from "../features/subagents/SubagentButtons.tsx";
+import { rich, t } from "../i18n/translate.ts";
 import { connectionLabel } from "../lib/labels.ts";
 import {
   inspectorOpenPref,
@@ -43,13 +44,13 @@ export function AppHeader() {
     view,
   } = app;
   const topTitle = () =>
-    view() === "settings" ? "设置" : activeSession() ? activeSession()!.title || "未命名会话" : "Minar";
+    view() === "settings" ? t("Settings") : activeSession() ? activeSession()!.title || t("Untitled session") : "Minar";
   return (
     <header class="topbar">
       <button
         type="button"
         class="icon-btn touch mobile-only"
-        aria-label={view() === "settings" ? "返回对话" : "会话列表"}
+        aria-label={view() === "settings" ? t("Back to the conversation") : t("List of sessions")}
         onClick={() => (view() === "settings" ? leaveSettings() : setSheet("sessions"))}
       >
         <Icon name={view() === "settings" ? "back" : "menu"} size={20} />
@@ -58,8 +59,8 @@ export function AppHeader() {
         <button
           type="button"
           class="icon-btn desktop-only side-expand"
-          aria-label="展开侧栏"
-          title={`展开侧栏（${shortcut("Ctrl+B")}）`}
+          aria-label={t("Show the sidebar")}
+          title={t("Show the sidebar ({key})", { key: shortcut("Ctrl+B") })}
           onClick={() => setSidebarCollapsed(false)}
         >
           <Icon name="sidebar" />
@@ -68,7 +69,7 @@ export function AppHeader() {
       <span
         class={`status-dot status-${state().connection.status} mobile-only`}
         role="img"
-        aria-label={`连接：${connectionLabel(state().connection.status)}`}
+        aria-label={t("Connection: {state}", { state: connectionLabel(state().connection.status) })}
       />
       <Show when={view() === "chat" && activeSession()}>
         <span
@@ -85,7 +86,7 @@ export function AppHeader() {
       <Show when={view() === "chat" && running()}>
         <span class="live-chip desktop-only">
           <span class="s-dot run-dot dot-live" aria-hidden="true" />
-          <span>运行中</span>
+          <span>{t("Running")}</span>
         </span>
       </Show>
       <span class="spacer" />
@@ -93,8 +94,10 @@ export function AppHeader() {
         <button
           type="button"
           class="icon-btn touch approval-inbox-trigger"
-          aria-label={`跨会话待审批${pendingBadge() ? " " + pendingBadge() + " 项" : ""}`}
-          title="跨会话待审批"
+          aria-label={t("Waiting for approval in all sessions{number}", {
+            number: pendingBadge() ? t(": {n}", { n: pendingBadge() }) : "",
+          })}
+          title={t("Waiting for approval in all sessions")}
           onClick={() => {
             setSheet(null);
             setApprovalInboxOpen(true);
@@ -124,7 +127,12 @@ export function AppHeader() {
         >
           <span class="s-dot" aria-hidden="true" />
           <span class="truncate">
-            {pendingPermissions().length > 0 ? `${pendingPermissions().length} 项等你批准` : "会话运行中"} · 回到对话
+            {t("{what} · back to the conversation", {
+              what:
+                pendingPermissions().length > 0
+                  ? t("{n} waiting for your approval", { n: pendingPermissions().length })
+                  : t("The session is running"),
+            })}
           </span>
         </button>
         <Show when={running()}>
@@ -137,14 +145,17 @@ export function AppHeader() {
         <button
           type="button"
           class="top-pill desktop-only"
-          title={`全局命令面板（${shortcut("Ctrl+K")}）`}
+          title={t("Command palette ({key})", { key: shortcut("Ctrl+K") })}
           onClick={() => setCmdOpen(true)}
         >
           <span>
-            <span class="mono" style={{ "font-size": "11px" }}>
-              {shortcut("Ctrl+K")}
-            </span>{" "}
-            命令
+            {rich("{key} Commands", {
+              key: (
+                <span class="mono" style={{ "font-size": "11px" }}>
+                  {shortcut("Ctrl+K")}
+                </span>
+              ),
+            })}
           </span>
         </button>
         <Show when={activeSession()}>
@@ -152,19 +163,19 @@ export function AppHeader() {
             type="button"
             class="top-pill desktop-only"
             disabled={!ready() || sessionActions.forking()}
-            title="从当前节点创建分支，共享 KV-Cache 前缀"
-            onClick={() => void sessionActions.fork(undefined, "当前节点")}
+            title={t("Fork from here. The fork shares the prompt cache.")}
+            onClick={() => void sessionActions.fork(undefined, t("this point"))}
           >
             <Icon name="fork" size={13} />
-            <span>{sessionActions.forking() ? "分支中…" : "Fork"}</span>
+            <span>{sessionActions.forking() ? t("Forking…") : "Fork"}</span>
           </button>
         </Show>
         <Show when={historySearchAvailable()}>
           <button
             type="button"
             class="icon-btn touch"
-            aria-label="搜索会话历史"
-            title={`搜索会话历史（${shortcut("Ctrl+Shift+F")}）`}
+            aria-label={t("Search the history")}
+            title={t("Search the history ({key})", { key: shortcut("Ctrl+Shift+F") })}
             aria-keyshortcuts="Control+Shift+F Meta+Shift+F"
             disabled={!ready()}
             onClick={openHistorySearch}
@@ -184,8 +195,8 @@ export function AppHeader() {
           type="button"
           class={`top-pill desktop-only insp-toggle${inspectorOpenPref() ? " active" : ""}`}
           aria-pressed={inspectorOpenPref()}
-          aria-label="切换右侧工作台检查器"
-          title={`工作台检查器：变更 / 上下文 / 作业 / 账本 / 自动化（${shortcut("Ctrl+J")}）`}
+          aria-label={t("Show or hide the inspector")}
+          title={t("Inspector: changes, context, jobs, ledger, automation ({key})", { key: shortcut("Ctrl+J") })}
           onClick={() => setInspectorOpenPref(!inspectorOpenPref())}
         >
           <Show when={inspectorData.totalDiffStats().count > 0}>
@@ -197,7 +208,7 @@ export function AppHeader() {
         <button
           type="button"
           class="icon-btn touch mobile-only"
-          aria-label="会话选项"
+          aria-label={t("Session options")}
           onClick={() => setSheet("controls")}
         >
           <Icon name="more" size={20} />

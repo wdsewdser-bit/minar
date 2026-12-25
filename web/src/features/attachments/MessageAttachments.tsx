@@ -1,5 +1,6 @@
 import { For, Show } from "solid-js";
 import { Icon } from "../../components/Icon.tsx";
+import { t } from "../../i18n/translate.ts";
 import { formatBytes } from "../../lib/format/bytes.ts";
 import type { UploadedAttachment } from "../../types.ts";
 import { attachmentUrl } from "./attachments.ts";
@@ -36,7 +37,7 @@ export function MessageAttachments(props: { items?: UploadedAttachment[]; delive
                 </span>
               </span>
               <Show when={a.blob.media_type.startsWith("image/") && props.delivery === "skipped"}>
-                <span class="attachment-notice">图片未送达</span>
+                <span class="attachment-notice">{t("Picture not delivered")}</span>
               </Show>
             </a>
           )}

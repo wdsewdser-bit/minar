@@ -1,6 +1,7 @@
 import { createSignal, Show } from "solid-js";
 import { confirmDialog } from "../../components/ConfirmDialog.tsx";
 import { Icon } from "../../components/Icon.tsx";
+import { t } from "../../i18n/translate.ts";
 import { errorText } from "../../lib/errors.ts";
 
 /** Sign this device out; lives under Settings › Devices. */
@@ -10,11 +11,12 @@ export function LogoutButton(props: { ready: boolean; unsaved: boolean; onLogout
   const logout = async () => {
     setError("");
     const yes = await confirmDialog({
-      title: "确认注销？",
-      text: `注销会撤销当前设备的登录凭据并断开连接。再次使用需要重新登录或配对。${
-        props.unsaved ? "设置里未保存的改动也会丢弃。" : ""
-      }`,
-      confirm: "确认注销",
+      title: t("Log this device out?"),
+      text: t(
+        "This revokes the login of this device and disconnects it. To use it again, log in or pair it again.{unsaved}",
+        { unsaved: props.unsaved ? t(" Unsaved changes in the settings are lost too.") : "" },
+      ),
+      confirm: t("Log out"),
     });
     if (!yes) return;
     setBusy(true);
@@ -32,11 +34,11 @@ export function LogoutButton(props: { ready: boolean; unsaved: boolean; onLogout
         type="button"
         class="btn-danger-ghost btn-sm"
         disabled={!props.ready || busy()}
-        title={!props.ready ? "先配对或等待重新连接" : "注销并断开连接"}
+        title={!props.ready ? t("Pair this device first, or wait for the connection") : t("Log out and disconnect")}
         onClick={() => void logout()}
       >
         <Icon name="logout" size={15} />
-        <span>{busy() ? "注销中…" : "注销这台设备"}</span>
+        <span>{busy() ? t("Logging out…") : t("Log this device out")}</span>
       </button>
       <Show when={error()}>
         <p class="inline-alert" role="alert">

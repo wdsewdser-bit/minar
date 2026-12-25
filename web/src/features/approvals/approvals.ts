@@ -1,3 +1,4 @@
+import { t } from "../../i18n/translate.ts";
 import type { HarnessRpcClient } from "../../rpc/client.ts";
 import type { ApprovalInboxSnapshot } from "../../rpc/wire.ts";
 import type { PermissionRule } from "../../types.ts";
@@ -19,7 +20,7 @@ export async function readApprovalInbox(client: Pick<HarnessRpcClient, "call">):
         !Number.isFinite(item.next_expires_at_ms),
     )
   ) {
-    throw new Error("待审批列表格式不匹配");
+    throw new Error(t("The list of approvals has an unknown format"));
   }
   return result;
 }
@@ -32,34 +33,37 @@ export function approvalBadge(snapshot: ApprovalInboxSnapshot): string {
 }
 
 export function permissionReplyFeedback(decision: string) {
-  return decision === "reject" ? "拒绝已提交" : "批准已提交；若再次出现，请核对新请求 ID 和文件内容";
+  return decision === "reject"
+    ? t("Your rejection was sent")
+    : t("Your approval was sent. If the request comes again, check its new ID and the content of the file");
 }
 
 export const POLICY_OPTIONS: Array<[string, string, string]> = [
-  ["default", "每次询问", "每个需要权限的操作都弹出审批"],
-  ["auto_edits", "自动允许编辑", "文件编辑自动通过，其他操作仍需审批"],
-  ["auto_approve", "全部允许", "高风险：所有操作自动通过，不再审批"],
+  ["default", t("Ask every time"), t("Every action that needs a permission asks for your approval")],
+  ["auto_edits", t("Allow edits"), t("Edits of files are allowed, everything else still asks")],
+  ["auto_approve", t("Allow everything"), t("High risk: every action is allowed without asking")],
 ];
 
 export const policyLabel = (id: string | undefined) =>
-  POLICY_OPTIONS.find((p) => p[0] === (id ?? "default"))?.[1] ?? id ?? "每次询问";
+  POLICY_OPTIONS.find((p) => p[0] === (id ?? "default"))?.[1] ?? id ?? t("Ask every time");
 
 /** Plain-language names for permission actions. */
 const ACTION_LABELS: Record<string, string> = {
-  bash: "运行命令",
-  write: "写文件",
-  edit: "修改文件",
-  apply_patch: "修改文件",
-  read: "读取文件",
-  browser: "使用浏览器",
-  run_code: "运行代码",
-  subagent: "派发子代理",
+  bash: t("Run a command"),
+  write: t("Write a file"),
+  edit: t("Change a file"),
+  apply_patch: t("Change a file"),
+  read: t("Read a file"),
+  browser: t("Use the browser"),
+  run_code: t("Run code"),
+  subagent: t("Start a subagent"),
 };
 
 export const permissionActionLabel = (action: string) => {
   const name = action.replace(/^h\./, ""); // h.bash in a script is the bash tool.
   return (
-    ACTION_LABELS[name] ?? (name.startsWith("mcp__") ? `调用 MCP 工具 ${name.split("__").slice(1).join(" · ")}` : name)
+    ACTION_LABELS[name] ??
+    (name.startsWith("mcp__") ? t("Call the MCP tool {name}", { name: name.split("__").slice(1).join(" · ") }) : name)
   );
 };
 
@@ -67,12 +71,18 @@ export const permissionActionLabel = (action: string) => {
 export const ruleLabel = (rule: PermissionRule, action: string) => {
   if (rule.command_prefix)
     return {
-      text: `总是允许 ${rule.command_prefix}`,
-      title: `本会话里，以“${rule.command_prefix}”开头的命令不再询问；和别的命令连写时仍会询问`,
+      text: t("Always allow {command}", { command: rule.command_prefix }),
+      title: t(
+        "In this session, commands that start with “{command}” are not asked about again. Combined with another command they still are",
+        { command: rule.command_prefix },
+      ),
     };
   const folder = rule.directory ?? "";
   return {
-    text: `总是允许改 …${folder.match(/[\\/][^\\/]+(?=[\\/]*$)/)?.[0] ?? folder}`,
-    title: `本会话里，在 ${folder} 里“${permissionActionLabel(action)}”不再询问`,
+    text: t("Always allow changes in …{folder}", { folder: folder.match(/[\\/][^\\/]+(?=[\\/]*$)/)?.[0] ?? folder }),
+    title: t("In this session, “{action}” in {folder} is not asked about again", {
+      folder,
+      action: permissionActionLabel(action),
+    }),
   };
 };

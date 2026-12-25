@@ -1,4 +1,5 @@
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { t } from "../../../i18n/translate.ts";
 import type { SaveItem } from "../../../lib/fieldDrafts.ts";
 import { TIER_LABELS } from "../../../lib/labels.ts";
 import { updateTierBinding } from "../../../state/features.ts";
@@ -21,12 +22,12 @@ export interface TierSource {
 type Bindings = Partial<Record<Tier, TierBindingInfo>>;
 
 const SCOPES = [
-  ["machine", "本机"],
-  ["project", "项目"],
+  ["machine", t("this computer")],
+  ["project", t("project")],
 ] as const;
 const ROLES = [
-  ["primary", "主模型"],
-  ["fallback", "备选模型"],
+  ["primary", t("main model")],
+  ["fallback", t("second model")],
 ] as const;
 const NO_MODEL: TierBindingTarget = { provider_id: "", model_id: "", default_thinking: "off" };
 
@@ -79,7 +80,7 @@ export function createTierDraft(props: TierSource) {
             const before = saved(where, tier);
             const labels = ROLES.filter(
               ([role]) => next && JSON.stringify(next[role] ?? null) !== JSON.stringify(before[role] ?? null),
-            ).map(([, role]) => `${TIER_LABELS[tier]}（${name}） ${role}`);
+            ).map(([, role]) => t("{tier} ({where}): {role}", { tier: TIER_LABELS[tier], where: name, role }));
             return next && labels.length ? [{ where, tier, next, labels }] : [];
           }),
     ),
@@ -92,7 +93,7 @@ export function createTierDraft(props: TierSource) {
     if (unsupported()) return [];
     return changes().map(({ where, tier, next, labels }) => ({
       key: `tier:${where}:${tier}`,
-      label: labels.join("、"),
+      label: labels.join(t(", ")),
       run: async () => {
         await props.onSaveTier(where, next, workspaceId);
         if (where === "project" && workspaceId)

@@ -1,3 +1,4 @@
+import { t } from "../../i18n/translate.ts";
 /** Reader-facing ledger model: grouped by task, long text segmented. */
 
 import type { ChildNote, LedgerNote } from "../../types.ts";
@@ -159,5 +160,5 @@ export function previewCount(blocks: readonly TextBlock[], limit: number): numbe
 /** One line for history rows and pinned entries. */
 export function recordLine(record: LedgerRecord): string {
   const text = (record.text || record.entry?.next_step || record.content).replace(/\s+/g, " ").trim();
-  return text.replace(/^Decision\s*[:：]\s*/i, "决定：");
+  return text.replace(/^Decision\s*[:：]\s*/i, t("Decision: "));
 }

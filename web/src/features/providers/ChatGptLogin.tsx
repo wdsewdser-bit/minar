@@ -1,5 +1,6 @@
 import { createEffect, createSignal, on, Show } from "solid-js";
 import { SettingsRow } from "../../components/SettingsCard.tsx";
+import { rich, t } from "../../i18n/translate.ts";
 import { formatTime } from "../../lib/format/time.ts";
 import {
   type AccountCardProps,
@@ -25,20 +26,20 @@ interface ChatGptStatus extends PoolStatus<ChatGptAccount> {
 }
 
 function windowLabel(account: ChatGptAccount, minutes: 300 | 10080): string {
-  const label = minutes === 300 ? "5 小时" : "周额度";
+  const label = minutes === 300 ? t("5 hours") : t("Weekly quota");
   const window = account.quota.windows.find((w) => w.limit_id === "codex" && w.window_minutes === minutes);
-  if (!window) return `${label}：暂无数据`;
-  const reset = window.reset_at_ms ? `（${formatTime(window.reset_at_ms)} 重置）` : "";
-  return `${label}：剩余 ${Math.round(100 - window.used_percent)}%${reset}`;
+  if (!window) return t("{label}: no data yet", { label });
+  const reset = window.reset_at_ms ? t(" (resets {time})", { time: formatTime(window.reset_at_ms) }) : "";
+  return t("{label}: {percent}% left{reset}", { label, percent: Math.round(100 - window.used_percent), reset });
 }
 
 const FAST_KEY = "chatgpt.fast_mode";
 const LOGIN_STATE: Record<string, string> = {
-  complete: "ChatGPT 已登录；模型从订阅端点获取。",
-  pending_browser: "等待浏览器授权…",
-  pending_device: "等待浏览器授权…",
+  complete: t("Logged in to ChatGPT. The models come from the subscription."),
+  pending_browser: t("Waiting for the login in the browser…"),
+  pending_device: t("Waiting for the login in the browser…"),
 };
-const SPACE = { team: "Team", personal: "个人", unknown: "空间类型未知" };
+const SPACE = { team: "Team", personal: t("Personal"), unknown: t("Kind of workspace unknown") };
 
 export function ChatGptLogin(props: AccountCardProps) {
   const pool = createAccountPool<ChatGptStatus>("chatgpt", props);
@@ -48,7 +49,8 @@ export function ChatGptLogin(props: AccountCardProps) {
 
   const state = () => {
     const status = pool.status();
-    if (!status || status.login_state === "idle") return status?.logged_in ? "ChatGPT 已登录" : "尚未登录";
+    if (!status || status.login_state === "idle")
+      return status?.logged_in ? t("Logged in to ChatGPT") : t("Not logged in yet");
     return LOGIN_STATE[status.login_state] ?? status.login_state;
   };
   const add = (method: "browser" | "device") =>
@@ -69,13 +71,15 @@ export function ChatGptLogin(props: AccountCardProps) {
   return (
     <AccountPool
       title="ChatGPT Plus / Pro"
-      sub="直接使用本人的订阅，不经过 CLI 或 CPA。非公开接口可能失效；届时请手动改用 CPA 或 API key。"
-      aria-label="ChatGPT 订阅登录"
+      sub={t(
+        "Uses your own subscription directly, without a CLI or CPA. The interface is not public and can stop working. Then switch to CPA or an API key yourself.",
+      )}
+      aria-label={t("ChatGPT subscription login")}
       name="ChatGPT"
       pool={pool}
       card={props}
       state={state()}
-      rotation="遇到 429 限额或登录失效时，自动切换到下一个可用账号。"
+      rotation={t("When an account reaches its limit (429) or its login ends, the next one goes on.")}
       nameOf={(account) => account.display_name || account.email}
       details={(account) => (
         <>
@@ -87,7 +91,7 @@ export function ChatGptLogin(props: AccountCardProps) {
             <div class="row-d">{account().email}</div>
           </Show>
           <Show when={account().using_credits}>
-            <div class="row-d">订阅额度已用尽，当前正在使用积分</div>
+            <div class="row-d">{t("The quota of the subscription is used up, credits are being used now")}</div>
           </Show>
           <div class="row-d chatgpt-quota-windows">
             <span>{windowLabel(account(), 300)}</span>
@@ -98,7 +102,9 @@ export function ChatGptLogin(props: AccountCardProps) {
       settings={
         <SettingsRow
           title="Fast"
-          desc="Fast 约 1.5 倍速，约 2 倍消耗；Team 空间本月使用 Fast 不额外消耗额度，Plus 个人空间会额外消耗。"
+          desc={t(
+            "Fast is about 1.5 times as fast and uses about twice the quota. This month Team workspaces use no extra quota for it, personal Plus accounts do.",
+          )}
           field={(id) => (
             <select
               id={id}
@@ -106,30 +112,30 @@ export function ChatGptLogin(props: AccountCardProps) {
               disabled={pool.busy()}
               onChange={(event) => editFast(event.currentTarget.value)}
             >
-              <option value="off">关</option>
-              <option value="team_only">仅 Team 号</option>
-              <option value="all">所有号</option>
+              <option value="off">{t("Never")}</option>
+              <option value="team_only">{t("Team accounts only")}</option>
+              <option value="all">{t("All accounts")}</option>
             </select>
           )}
         />
       }
     >
       <SettingsRow
-        title="订阅登录"
-        desc="本机使用浏览器登录；远程终端使用设备码。导入只读 ~/.codex/auth.json，与 Codex 共用刷新令牌可能冲突，建议独立登录。"
+        title={t("Log in to the subscription")}
+        desc={t(
+          "Use the browser on this computer, or a device code on a remote terminal. The import only reads ~/.codex/auth.json. Sharing its refresh token with Codex can cause conflicts, so a login of its own is better.",
+        )}
         note={
           <Show when={login()}>
             {(open) => (
               <>
                 <p>
                   <a href={open().url} target="_blank" rel="noopener noreferrer">
-                    打开授权页（弹窗被拦截时点此）
+                    {t("Open the login page (if the browser blocked it)")}
                   </a>
                 </p>
                 <Show when={open().code}>
-                  <p>
-                    设备码：<strong class="mono">{open().code}</strong>
-                  </p>
+                  <p>{rich("Device code: {code}", { code: <strong class="mono">{open().code}</strong> })}</p>
                 </Show>
               </>
             )}
@@ -138,10 +144,10 @@ export function ChatGptLogin(props: AccountCardProps) {
       >
         <div class="settings-actions">
           <button type="button" class="btn-primary btn-sm" disabled={pool.busy()} onClick={() => void add("browser")}>
-            用浏览器添加账号
+            {t("Add an account with the browser")}
           </button>
           <button type="button" class="btn-secondary btn-sm" disabled={pool.busy()} onClick={() => void add("device")}>
-            用设备码添加账号
+            {t("Add an account with a device code")}
           </button>
           <button
             type="button"
@@ -149,7 +155,7 @@ export function ChatGptLogin(props: AccountCardProps) {
             disabled={pool.busy()}
             onClick={() => void pool.run(async (call) => void (await call("import")))}
           >
-            从 Codex 导入
+            {t("Import from Codex")}
           </button>
         </div>
       </SettingsRow>

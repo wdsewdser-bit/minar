@@ -16,7 +16,7 @@ test("reverting a conversation", { timeout: SCENARIO_MS }, async (t) => {
     const reverts = () =>
       evaluate(`backend.calls.filter((call) => call.method === "session.revert")
         .map(({ params: { command, ...request } }) => request)`);
-    const field = "document.querySelector('[aria-label=消息输入框]')";
+    const field = "document.querySelector('[aria-label=\"Message box\"]')";
     /** One finished turn, a server that plans every revert the same way, and the open dialog. */
     const open = async (prepare = "") => {
       await tab.resize(1440, 900);
@@ -32,47 +32,47 @@ test("reverting a conversation", { timeout: SCENARIO_MS }, async (t) => {
         backend.emit("one", "run.started", { input_ids: ["i1"] }, "r1");
         backend.emit("one", "run.finished", { reason: "completed" }, "r1");
         ${prepare}`);
-      await press("回退到此轮之前");
+      await press("Go back to before this turn");
       await seen(dialog, "the dialog");
     };
 
     await t.test("what was previewed is what is reverted, and it can be undone", async () => {
       await open();
-      assert.equal(await evaluate(enabled("确认回退")), false, "nothing was reviewed yet");
-      await press("预览影响");
-      await press("确认回退");
+      assert.equal(await evaluate(enabled("Go back now")), false, "nothing was reviewed yet");
+      await press("Preview the changes");
+      await press("Go back now");
       await seen(`!${dialog}`, "the closed dialog");
       const scope = { session_id: "one", expected_seq: "4", mode: "context_only" };
       assert.deepEqual(await reverts(), [{ ...scope, before_message_id: "u1", reviewed_fingerprint: "a".repeat(64) }]);
-      await says("回退已完成：仅上下文");
+      await says("Went back: Conversation only");
       assert.equal(await evaluate(`${field}.value`), "Look", "the message can be written again");
 
       await evaluate(`backend.emit("one", "context.activated", { reason: "revert" }, undefined, "op"); undefined`);
-      await press("撤销回退");
-      await says("已撤销回退");
+      await press("Undo going back");
+      await says("Undone: the conversation is as it was before going back");
       assert.deepEqual((await reverts()).at(-1), { ...scope, expected_seq: "5", undo: true });
       assert.equal(await evaluate(`${field}.value`), "", "the text that came back is gone with the revert");
     });
 
     await t.test("another choice, a refusal and a closed dialog all need a new preview", async () => {
       await open(`backend.replies["session.revert"] = () => { throw new Error("REVISION_CONFLICT"); };`);
-      await press("预览影响");
-      await seen(enabled("确认回退"), "the reviewed revert");
+      await press("Preview the changes");
+      await seen(enabled("Go back now"), "the reviewed revert");
       await evaluate("document.querySelector('input[value=both]').click()");
-      await seen(`!${enabled("确认回退")}`, "a choice that was not reviewed");
-      await press("预览影响");
-      await press("确认回退");
-      await says("回退范围已变化，请重新预览。");
-      assert.equal(await evaluate(enabled("确认回退")), false);
+      await seen(`!${enabled("Go back now")}`, "a choice that was not reviewed");
+      await press("Preview the changes");
+      await press("Go back now");
+      await says("What goes back has changed. Preview again.");
+      assert.equal(await evaluate(enabled("Go back now")), false);
 
       await evaluate(`
         answers = [];
         backend.replies["session.revert.preview"] = () => new Promise((_, refuse) => answers.push(refuse)); undefined`);
-      await press("预览影响");
+      await press("Preview the changes");
       await seen("answers.length", "the request");
-      await press("取消");
+      await press("Cancel");
       await seen(`!${dialog}`, "the closed dialog");
-      await press("回退到此轮之前");
+      await press("Go back to before this turn");
       await evaluate("answers[0](new Error('too late')); new Promise((done) => setTimeout(done, 100))");
       assert.equal(await evaluate(`${dialog}.innerText.includes("too late")`), false);
       assert.equal(await evaluate("document.querySelector('input[value=context_only]').checked"), true);

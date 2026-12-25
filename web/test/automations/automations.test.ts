@@ -124,20 +124,24 @@ test("a failed read is reported above the rows that are still there, and a retry
   const { server, mount } = start(t);
   server.failing.add("automation.list");
   const root = await mount(AutomationsCard);
-  assert.match(alerts(root).join("|"), /^自动化任务读取失败：连接断开.*重试$/);
-  assert.doesNotMatch(textOf(root), /暂无定时自动化任务/, "a failed read does not say that there are no tasks");
+  assert.match(alerts(root).join("|"), /^The scheduled tasks could not be read: 连接断开.*Try again$/);
+  assert.doesNotMatch(
+    textOf(root),
+    /No scheduled tasks yet\. “New” makes one\./,
+    "a failed read does not say that there are no tasks",
+  );
 
   server.failing.clear();
-  click(button(root, "重试"));
+  click(button(root, "Try again"));
   await settle();
   assert.deepEqual(alerts(root), []);
   assert.match(textOf(root), /夜间巡检/);
 
   server.failing.add("automation.list");
-  click(button(root, "刷新"));
+  click(button(root, "Refresh"));
   await settle();
   assert.match(textOf(root), /夜间巡检/);
-  assert.match(alerts(root).join("|"), /^自动化任务读取失败/);
+  assert.match(alerts(root).join("|"), /^The scheduled tasks could not be read/);
 });
 
 test("the number of the tasks is there when the inspector opens, before anybody opens their tab", async (t) => {
@@ -196,23 +200,26 @@ test("a switch whose save failed goes back, and one that saved stays", async (t)
   const { server, mount, notices } = start(t);
   const root = await mount(AutomationsCard);
   server.failing.add("automation.save");
-  assert.equal(await flip(root, "启用 夜间巡检"), true, "still enabled on the server, so shown as enabled");
+  assert.equal(await flip(root, "Turn on 夜间巡检"), true, "still enabled on the server, so shown as enabled");
   assert.deepEqual(notices, ["连接断开"]);
   server.failing.clear();
-  assert.equal(await flip(root, "启用 夜间巡检"), false);
+  assert.equal(await flip(root, "Turn on 夜间巡检"), false);
   assert.equal(server.tasks[0].enabled, false);
-  assert.match(textOf(root), /已暂停/);
+  assert.match(textOf(root), /Paused/);
 });
 
 test("the form keeps what is typed while the list is read, and sends the whole task", async (t) => {
   const { server, tasks, mount, feedback } = start(t);
   const root = await mount(AutomationsCard);
-  click(button(root, "编辑配置"));
-  type(field(root, "任务名称"), " 每晚巡检 ");
-  type(field(root, "完成自动归档标记"), "[done], , [none]");
+  click(button(root, "Edit the task"));
+  type(field(root, "Name of the task"), " 每晚巡检 ");
+  type(
+    field(root, "Marks in the last answer that archive the session (separated by commas, optional)"),
+    "[done], , [none]",
+  );
   server.tasks = [{ ...nightly, status: { running: 1 } }, weekly];
   await tasks.refresh();
-  assert.equal(field(root, "任务名称").props.value, " 每晚巡检 ");
+  assert.equal(field(root, "Name of the task").props.value, " 每晚巡检 ");
 
   await submit(root);
   assert.deepEqual(server.sent, [
@@ -228,7 +235,7 @@ test("the form keeps what is typed while the list is read, and sends the whole t
       },
     ],
   ]);
-  assert.deepEqual(feedback, ["自动化「每晚巡检」已保存"]);
+  assert.deepEqual(feedback, ["The task “每晚巡检” is saved"]);
   assert.equal(findAll(root, (node) => node.tag === "form").length, 0, "the form is closed");
   assert.match(textOf(root), /每晚巡检/);
 });
@@ -236,21 +243,21 @@ test("the form keeps what is typed while the list is read, and sends the whole t
 test("a new task needs a name and a prompt, and a failed save keeps the form", async (t) => {
   const { server, mount, notices } = start(t);
   const root = await mount(AutomationsTab);
-  click(button(root, "+ 新建"));
-  assert.equal(field(root, "工作目录").props.value, "D:/work");
+  click(button(root, "+ New"));
+  assert.equal(field(root, "Working directory").props.value, "D:/work");
   await submit(root);
-  assert.deepEqual(alerts(root), ["请填写任务名称"]);
-  type(field(root, "任务名称"), "清理缓存");
+  assert.deepEqual(alerts(root), ["Give the task a name"]);
+  type(field(root, "Name of the task"), "清理缓存");
   assert.deepEqual(alerts(root), []);
   await submit(root);
-  assert.deepEqual(alerts(root), ["请填写任务提示词模板"]);
+  assert.deepEqual(alerts(root), ["Write the prompt of the task"]);
   assert.deepEqual(server.sent, []);
 
-  type(field(root, "任务提示词模板"), "删除旧缓存");
+  type(field(root, "Prompt of the task"), "删除旧缓存");
   server.failing.add("automation.save");
   await submit(root);
   assert.deepEqual(notices, ["连接断开"]);
-  assert.equal(field(root, "任务名称").props.value, "清理缓存");
+  assert.equal(field(root, "Name of the task").props.value, "清理缓存");
   server.failing.clear();
   await submit(root);
   assert.equal(findAll(root, (node) => node.tag === "form").length, 0);
@@ -269,20 +276,20 @@ test("each kind of schedule sends only its own fields", async (t) => {
   stubPage(t);
   const saved = async () => {
     await submit(root);
-    click(button(root, "编辑配置"));
+    click(button(root, "Edit the task"));
     return server.tasks[0].schedule;
   };
-  click(button(root, "编辑配置"));
-  choose(root, "触发计划", "固定间隔（分钟）");
-  type(field(root, "间隔分钟数"), "99999");
+  click(button(root, "Edit the task"));
+  choose(root, "Schedule", "At an interval (minutes)");
+  type(field(root, "Minutes between two runs"), "99999");
   assert.deepEqual(await saved(), { kind: "interval", minutes: 10080 });
-  type(field(root, "间隔分钟数"), "");
+  type(field(root, "Minutes between two runs"), "");
   assert.deepEqual(await saved(), { kind: "interval", minutes: 60 });
-  choose(root, "触发计划", "Cron 表达式");
-  type(field(root, "Cron 表达式"), " 30 4 * * 1 ");
+  choose(root, "Schedule", "Cron expression");
+  type(field(root, "Cron expression"), " 30 4 * * 1 ");
   assert.deepEqual(await saved(), { kind: "cron", expr: "30 4 * * 1" });
-  assert.equal(field(root, "Cron 表达式").props.value, "30 4 * * 1");
-  choose(root, "触发计划", "仅手动运行");
+  assert.equal(field(root, "Cron expression").props.value, "30 4 * * 1");
+  choose(root, "Schedule", "Only by hand");
   assert.deepEqual(await saved(), { kind: "manual" });
 });
 
@@ -292,13 +299,13 @@ test("deleting asks first, in the inspector as well", async (t) => {
   const { server, mount } = start(t);
   server.tasks = [nightly, weekly];
   const root = await mount(AutomationsTab);
-  click(button(root, "删除"));
-  assert.match(textOf(host), /删除定时任务「夜间巡检」？/);
-  click(button(host, "取消"));
+  click(button(root, "Delete"));
+  assert.match(textOf(host), /Delete the scheduled task “夜间巡检”\?/);
+  click(button(host, "Cancel"));
   await settle();
   assert.deepEqual(server.sent, []);
-  click(button(root, "删除"));
-  click(button(host, "删除"));
+  click(button(root, "Delete"));
+  click(button(host, "Delete"));
   await settle();
   assert.deepEqual(server.sent, [["automation.delete", { id: "a1" }]]);
   assert.doesNotMatch(textOf(root), /夜间巡检/);
@@ -309,14 +316,14 @@ test("a run names its button, stops the others and reads the sessions again", as
   const { server, mount, feedback, sessionsRead } = start(t);
   server.tasks = [nightly, weekly];
   const root = await mount(AutomationsCard);
-  const [first, second] = findAll(root, (node) => node.tag === "button" && textOf(node) === "立即运行");
+  const [first, second] = findAll(root, (node) => node.tag === "button" && textOf(node) === "Run now");
   click(first);
-  assert.equal(textOf(first), "触发中…");
+  assert.equal(textOf(first), "Starting…");
   assert.equal(second.props.disabled, true);
   await settle();
-  assert.equal(textOf(first), "立即运行");
+  assert.equal(textOf(first), "Run now");
   assert.equal(second.props.disabled, false);
-  assert.deepEqual(feedback, ["已触发自动化任务（会话 01234567）"]);
+  assert.deepEqual(feedback, ["The task has started (session 01234567)"]);
   assert.equal(sessionsRead(), 1);
 });
 
@@ -324,7 +331,8 @@ test("a server without the methods shows no buttons for them", async (t) => {
   const { mount } = start(t, { methods: ["list"] });
   const root = await mount(AutomationsCard);
   assert.match(textOf(root), /夜间巡检/);
-  assert.match(textOf(root), /当前连接暂不支持在线保存定时自动化任务/);
-  assert.equal(labelled(root, "启用 夜间巡检").props.disabled, true);
-  for (const text of ["新建任务", "立即运行", "编辑配置", "删除"]) assert.equal(button(root, text), undefined, text);
+  assert.match(textOf(root), /This connection cannot save scheduled tasks\./);
+  assert.equal(labelled(root, "Turn on 夜间巡检").props.disabled, true);
+  for (const text of ["New task", "Run now", "Edit the task", "Delete"])
+    assert.equal(button(root, text), undefined, text);
 });

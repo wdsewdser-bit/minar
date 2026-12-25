@@ -1,3 +1,4 @@
+import { t } from "../../i18n/translate.ts";
 /** Stale cookie probes must not overwrite a newer login attempt. */
 export class AuthGeneration {
   private version = 0;
@@ -14,6 +15,10 @@ export class AuthGeneration {
 
 export function requireCookie<T>(session: T | null): T {
   if (!session)
-    throw new Error("配对凭据已提交，但登录 Cookie 未生效。请确认使用同一地址并允许本站 Cookie，再重新配对");
+    throw new Error(
+      t(
+        "The pairing was accepted, but the browser did not keep the login cookie. Use the same address, allow cookies for this site, then pair again",
+      ),
+    );
   return session;
 }

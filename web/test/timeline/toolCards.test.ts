@@ -88,10 +88,10 @@ test("a new event leaves the cards of the other calls in place", (t) => {
     cards(root).map((card) => [first, second].indexOf(card)),
     [0, 1, -1],
   );
-  assert.doesNotMatch(textOf(second), /完成/);
+  assert.doesNotMatch(textOf(second), /Finished/);
   setEvents([...history, call("c"), call("b", { duration_ms: 1500 })]);
   assert.ok(cards(root)[1] === second, "the card of the call that went on is the same one");
-  assert.match(textOf(second), /完成.*1\.5/);
+  assert.match(textOf(second), /Finished.*1\.5/);
 });
 
 test("a call that waits for the user under a closed group keeps its card while other steps go on", (t) => {
@@ -137,22 +137,22 @@ test("output that a replay left out is read when its card opens, and again on re
     reads.map((r) => r.of),
     ["s1/7"],
   );
-  assert.match(textOf(root), /正在加载完整工具输出/);
+  assert.match(textOf(root), /Loading the full output of the tool…/);
   setEvents([deferred, call("next")]);
   assert.equal(reads.length, 1, "another event of the turn does not read the same output again");
 
   reads[0].fail(new Error("offline"));
   await settled();
-  assert.match(textOf(root), /完整工具输出尚未加载/);
-  click(button(root, "重试"));
+  assert.match(textOf(root), /The full output of the tool is not loaded/);
+  click(button(root, "Try again"));
   assert.equal(reads.length, 2);
-  assert.equal(button(root, "重试"), undefined);
+  assert.equal(button(root, "Try again"), undefined);
 
   setEvents([deferred, { ...call("late", { replay_content_deferred: false, output: "line one" }), seq: "7" }]);
   reads[1].done();
   await settled();
   assert.match(textOf(root), /line one/);
-  assert.doesNotMatch(textOf(root), /完整工具输出/);
+  assert.doesNotMatch(textOf(root), /Loading the full output of the tool…/);
 });
 
 test("a prefetch offers to be skipped while it runs, and says when that failed", async (t) => {
@@ -171,13 +171,13 @@ test("a prefetch offers to be skipped while it runs, and says when that failed",
       throw new Error("offline");
     },
   });
-  click(button(root, "跳过调查，继续本轮"));
+  click(button(root, "Skip the search and go on"));
   await settled();
   assert.deepEqual(skipped, ["p1"]);
-  assert.match(textOf(root), /跳过失败，请重试/);
+  assert.match(textOf(root), /Could not be skipped\. Try again/);
   setEvents([running, { type: "prefetch.completed", data: { input_id: "i1", action: "skipped" } }]);
-  assert.equal(button(root, "跳过调查，继续本轮"), undefined);
-  assert.doesNotMatch(textOf(root), /跳过失败/);
+  assert.equal(button(root, "Skip the search and go on"), undefined);
+  assert.doesNotMatch(textOf(root), /Could not be skipped\. Try again/);
 });
 
 test("the row of a subagent shows its name, its last report and its time", (t) => {
@@ -193,10 +193,10 @@ test("the row of a subagent shows its name, its last report and its time", (t) =
   const live = { lookup: (childId?: string) => (childId === "c1" ? item : undefined), now: () => Date.now() };
   const root = within(t, SubagentLive, live, events);
   const row = () => textOf(cards(root)[0]);
-  assert.match(row(), /派发.*worker.*half of the files are done.*已 2 分/s);
+  assert.match(row(), /Dispatch.*worker.*half of the files are done.*for 2 min/s);
 
   setEvents([dispatch("d1", { state: "completed", summary: "parser is fine", duration_ms: 90_000 })]);
-  assert.match(row(), /worker.*parser is fine.*1 分 30 秒/s);
+  assert.match(row(), /worker.*parser is fine.*1 min 30 s/s);
 
   // The child went on with a new task: an earlier dispatch keeps its own words.
   setEvents([dispatch("d0", { state: "completed", task_summary: "first task" })]);
@@ -231,19 +231,19 @@ test("a call about subagents at work names them, and says what came of each", (t
     },
   });
   const card = () => textOf(cards(root)[0]);
-  assert.match(card(), /等待.*进行中.*scan/s);
+  assert.match(card(), /Wait.*In progress.*scan/s);
 
   setFoldOpen("tool:w1", true);
   setEvents([started, ended(JSON.stringify(answer))]);
-  assert.match(card(), /scan、build.*scan · 完成.*The parser drops.*build · 失败.*no space left/s);
+  assert.match(card(), /scan, build.*scan · Finished.*The parser drops.*build · Failed.*no space left/s);
   assert.doesNotMatch(card(), /child_id/);
 
   // An answer that was cut is no JSON any more: it is shown as far as it goes.
   setEvents([started, ended(JSON.stringify(answer).slice(0, -9))]);
-  assert.match(card(), /scan · 完成.*build · 失败.*child_id/s);
+  assert.match(card(), /scan · Finished.*build · Failed.*child_id/s);
 
   setEvents([started, call("w1", { name: "subagent", state: "failed", children: null, error: "unknown child scan" })]);
-  assert.match(card(), /等待.*失败.*unknown child scan/s);
+  assert.match(card(), /Wait.*Failed.*unknown child scan/s);
 });
 
 test("a message that a subagent has not read yet says so until its outcome is known", (t) => {
@@ -263,27 +263,27 @@ test("a message that a subagent has not read yet says so until its outcome is kn
   });
   setFoldOpen("tool:m1", true);
   const card = () => textOf(cards(root)[0]);
-  assert.match(card(), /插话.*排队中.*scan · Leave the README alone\..*The rest as planned\..*scan · 排队中/s);
+  assert.match(card(), /Message.*Queued.*scan · Leave the README alone\..*The rest as planned\..*scan · Queued/s);
   assert.doesNotMatch(card(), /in the middle of a step/, "the note is for the model");
 
   setEvents([...sent, outcome("ended")]);
-  assert.match(card(), /插话.*未读到.*scan · 未读到/s);
+  assert.match(card(), /Message.*Not read.*scan · Not read/s);
   setEvents([...sent, outcome("failed", "the bridge is closed")]);
-  assert.match(card(), /未送达.*the bridge is closed/s);
+  assert.match(card(), /Did not arrive.*the bridge is closed/s);
   setEvents([...sent, outcome("delivered")]);
-  assert.match(card(), /scan · 已送达/);
-  assert.doesNotMatch(card(), /排队中/);
+  assert.match(card(), /scan · Delivered/);
+  assert.doesNotMatch(card(), /Queued/);
   assert.equal(cards(root).length, 1, "the outcome has no row of its own");
 
   // The turn was stopped while the call waited: there is no answer, but the message went its way.
   setEvents([sending, outcome("ended")]);
-  assert.match(card(), /scan · 未读到/);
+  assert.match(card(), /scan · Not read/);
 });
 
 test("a message to a subagent that has ended is its next task, and shows as a dispatch", (t) => {
   const started = { type: "subagent.started", data: { call_id: "m1", child_id: "c1", child_session: true } };
   const root = mounted(t, ToolActivity, { events: [action("m1", "send", { state: "running" }), started] });
-  assert.match(textOf(cards(root)[0]), /派发/);
+  assert.match(textOf(cards(root)[0]), /Dispatch/);
 });
 
 test("the question of a subagent is open until the subagent goes on", (t) => {
@@ -293,9 +293,9 @@ test("the question of a subagent is open until the subagent goes on", (t) => {
   const root = within(t, SubagentLive, live, () => [asks]);
   setFoldOpen("tool:d1", true);
   const card = () => textOf(cards(root)[0]);
-  assert.match(card(), /等待回复.*子代理的问题.*Which branch\?/s);
+  assert.match(card(), /Waits for an answer.*Question of the subagent.*Which branch\?/s);
   setItem({ call_id: "d2" });
-  assert.match(card(), /已回复/);
+  assert.match(card(), /Answered/);
 });
 
 test("what a subagent tells the main session is a line in the log of either", (t) => {
@@ -316,8 +316,8 @@ test("what a subagent tells the main session is a line in the log of either", (t
   setFoldOpen("tool:a2", true);
   const own = cards(root).map(textOf);
   assert.equal(own.length, 2);
-  assert.match(own[0], /上报.*The port is taken\./s);
-  assert.match(own[1], /上报.*未送达.*its parent has ended/s);
+  assert.match(own[0], /Report.*The port is taken\./s);
+  assert.match(own[1], /Report.*Did not arrive.*its parent has ended/s);
 
   // The main session has ended its turn. The message stands below it.
   restartEvents();
@@ -327,7 +327,7 @@ test("what a subagent tells the main session is a line in the log of either", (t
     nextEvent("run.finished", { status: "succeeded" }, "r1"),
     nextEvent("subagent.message", told),
   ];
-  assert.match(sessionHtml(MessageList, events, null), /上报.*scan：The port is taken\./s);
+  assert.match(sessionHtml(MessageList, events, null), /Report.*scan: The port is taken\./s);
 });
 
 test("a group counts the subagents at work, not the calls that wait for them", (t) => {
@@ -344,7 +344,7 @@ test("a group counts the subagents at work, not the calls that wait for them", (
     layoutOrder: [],
     reasoningFoldId: () => "",
   });
-  assert.match(textOf(root), /1 个子代理运行中/);
+  assert.match(textOf(root), /1 subagent running/);
 });
 
 test("the outcome of a message to a subagent reaches the call that sent it, also in a later run", () => {
@@ -361,10 +361,10 @@ test("the outcome of a message to a subagent reaches the call that sent it, also
     nextEvent("run.started", { input_ids: ["i2"] }, "r2"),
     nextEvent("subagent.message", { message_id: "msg-1", call_id: "m1", child_id: "c1", state: "ended" }),
   ];
-  assert.match(sessionHtml(MessageList, events.slice(0, -1), "r2"), /排队中/);
+  assert.match(sessionHtml(MessageList, events.slice(0, -1), "r2"), /Queued/);
   const html = sessionHtml(MessageList, events, "r2");
-  assert.match(html, /未读到/);
-  assert.doesNotMatch(html, /排队中/);
+  assert.match(html, /Not read/);
+  assert.doesNotMatch(html, /Queued/);
 });
 
 // Seen live: a restart cut the turn off, the tool never got its last event, and in the history it kept spinning
@@ -394,7 +394,7 @@ test("a tool that an interrupted run left running stops once another run starts"
     !/tool-card[^"]*is-running/.test(html.slice(0, next)),
     "the interrupted run's tool must not show a running dot",
   );
-  assert.match(html.slice(0, next), /已中断/);
+  assert.match(html.slice(0, next), /Interrupted/);
   assert.ok(/tool-card[^"]*is-running/.test(html.slice(next)), "the running run's tool still shows a running dot");
 });
 
@@ -413,17 +413,17 @@ test("a tool that went to the background runs there and is not interrupted", () 
       origin_run_id: "r1",
     }),
     nextEvent("run.finished", { status: "succeeded" }, "r1"),
-    nextEvent("input.enqueued", { message_id: "u2", input_id: "i2", text: "插话" }),
+    nextEvent("input.enqueued", { message_id: "u2", input_id: "i2", text: "Message" }),
     nextEvent("run.started", { input_ids: ["i2"] }, "r2"),
   ];
   assert.equal(callInBackground(getSessionTimelineProjection(events).backgroundCalls, "long"), true);
   const html = sessionHtml(MessageList, events, "r2");
-  assert.doesNotMatch(html, /已中断/);
-  assert.match(html, /后台运行中/);
+  assert.doesNotMatch(html, /Interrupted/);
+  assert.match(html, /Running in the background/);
   // The same while the session is idle: the job is still running.
   const idle = sessionHtml(MessageList, [...events, nextEvent("run.finished", { status: "succeeded" }, "r2")], null);
-  assert.doesNotMatch(idle, /已中断/);
-  assert.match(idle, /后台运行中/);
+  assert.doesNotMatch(idle, /Interrupted/);
+  assert.match(idle, /Running in the background/);
   // The job is gone without a result, as after a restart: interrupted again.
   const lost = [
     ...events,
@@ -436,7 +436,7 @@ test("a tool that went to the background runs there and is not interrupted", () 
     }),
   ];
   assert.equal(callInBackground(getSessionTimelineProjection(lost).backgroundCalls, "long"), false);
-  assert.match(sessionHtml(MessageList, lost, "r2"), /已中断/);
+  assert.match(sessionHtml(MessageList, lost, "r2"), /Interrupted/);
   // The job finishes and the tool gets its result.
   const done = [
     ...events,
@@ -444,7 +444,7 @@ test("a tool that went to the background runs there and is not interrupted", () 
     nextEvent("job.changed", { job_id: "j1", kind: "run_code", state: "succeeded", background: true, call_id: "long" }),
   ];
   const finished = sessionHtml(MessageList, done, "r2");
-  assert.doesNotMatch(finished, /已中断|后台运行中/);
+  assert.doesNotMatch(finished, /Interrupted|Running in the background/);
   // The result lands while the next run is open: it stays on the original call, and the tool is not interrupted
   // once that run ends.
   const toolStates = (owner: string, list: DurableEvent[]) =>
@@ -454,7 +454,7 @@ test("a tool that went to the background runs there and is not interrupted", () 
   assert.equal(getSessionTimelineProjection(done).callRuns.get("long"), "r1");
   assert.doesNotMatch(
     sessionHtml(MessageList, [...done, nextEvent("run.finished", { status: "succeeded" }, "r2")], null),
-    /已中断|后台运行中/,
+    /Interrupted|Running in the background/,
   );
 });
 
@@ -472,7 +472,7 @@ test("the result of a job without a call id still reaches its call", () => {
       origin_run_id: "r1",
     }),
     nextEvent("run.finished", { status: "succeeded" }, "r1"),
-    nextEvent("input.enqueued", { message_id: "u2", input_id: "i2", text: "插话" }),
+    nextEvent("input.enqueued", { message_id: "u2", input_id: "i2", text: "Message" }),
     nextEvent("run.started", { input_ids: ["i2"] }, "r2"),
     nextEvent("tool.state", { call_id: "long", name: "run_code", state: "completed" }),
     nextEvent("job.changed", {
@@ -488,7 +488,7 @@ test("the result of a job without a call id still reaches its call", () => {
     (getSessionTimelineProjection(list).byAnchor.get(owner) ?? []).filter((e) => e.type === "tool.state").length;
   assert.equal(toolStates("u1", events), 2);
   assert.equal(toolStates("u2", events), 0);
-  assert.doesNotMatch(sessionHtml(MessageList, events, null), /已中断/);
+  assert.doesNotMatch(sessionHtml(MessageList, events, null), /Interrupted/);
   // A call that starts again under the same id in the next run is a new call and stays there.
   const reused = [
     ...events.slice(0, 7),

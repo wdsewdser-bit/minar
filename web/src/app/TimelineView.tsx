@@ -4,6 +4,7 @@ import { providerAvailability } from "../features/providers/providerStatus.ts";
 import { idleBackgroundNote } from "../features/runs/runStatus.ts";
 import { MessageList } from "../features/timeline/MessageList.tsx";
 import { ChildSessionOpener, SubagentLive, ToolContentReader } from "../features/timeline/toolContext.ts";
+import { t } from "../i18n/translate.ts";
 import { stateLabel } from "../lib/labels.ts";
 import { workspaceOptionLabel } from "../state/selectors.ts";
 import { useApp } from "./context.ts";
@@ -54,7 +55,7 @@ export function TimelineView() {
             disabled={!ready() || bootstrap.olderLoading()}
             onClick={() => void bootstrap.loadOlderHistory()}
           >
-            {bootstrap.olderLoading() ? "正在加载更早的回合…" : "加载更早的回合"}
+            {bootstrap.olderLoading() ? t("Loading earlier turns…") : t("Load earlier turns")}
           </button>
         </Show>
         <ToolContentReader.Provider value={loadToolContent}>
@@ -66,11 +67,13 @@ export function TimelineView() {
                 session={activeSession()}
                 home={
                   <div class="home">
-                    <p class="home-title">今天做点什么？</p>
-                    <p class="muted">选好工作目录，直接在下面说要做的事，发送后自动新建会话。</p>
+                    <p class="home-title">{t("What shall we do today?")}</p>
+                    <p class="muted">
+                      {t("Choose a working directory and write below what to do. Sending it starts a new session.")}
+                    </p>
                     <div class="home-row">
                       <Select
-                        ariaLabel="工作目录"
+                        ariaLabel={t("Working directory")}
                         width={360}
                         value={newSession.homeWorkspace()}
                         onChange={newSession.setHomeWorkspacePick}
@@ -85,7 +88,7 @@ export function TimelineView() {
                         disabled={!ready() || newSession.creating() || isUnsupported("session.create")}
                         onClick={newSession.openDialog}
                       >
-                        填标题或其他目录…
+                        {t("Add a title or choose another directory…")}
                       </button>
                     </div>
                   </div>
@@ -136,13 +139,13 @@ export function TimelineView() {
           </ChildSessionOpener.Provider>
         </ToolContentReader.Provider>
         <Show when={runningBackgroundJobs().length > 0}>
-          <details class="fold" aria-label="后台作业">
-            <summary>后台作业（{runningBackgroundJobs().length} 个正在运行）</summary>
+          <details class="fold" aria-label={t("Background jobs")}>
+            <summary>{t("Background jobs ({running} running)", { running: runningBackgroundJobs().length })}</summary>
             <ul>
               <For each={runningBackgroundJobs()}>
                 {(job) => (
                   <li>
-                    <strong>{String(job.command_summary ?? job.kind ?? "作业")}</strong> ·{" "}
+                    <strong>{String(job.command_summary ?? job.kind ?? t("Jobs"))}</strong> ·{" "}
                     {stateLabel(String(job.state))}
                     <code> {String(job.job_id)}</code>
                     <Show when={typeof job.output_summary === "string" && job.output_summary}>

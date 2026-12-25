@@ -1,7 +1,8 @@
 import { Show } from "solid-js";
+import { rich, t } from "../../i18n/translate.ts";
 import { formatElapsed } from "../../lib/format/time.ts";
-import { zhOnly } from "../../lib/text.ts";
-import { formatThinkingTokensHint } from "../runs/runStatus.ts";
+import { oneLanguage } from "../../lib/text.ts";
+import { formatThinkingTokensHint, THINKING } from "../runs/runStatus.ts";
 
 export interface RunWait {
   seconds: number;
@@ -20,13 +21,15 @@ export function RunStatus(props: { waiting: RunWait | null; idleNote?: string | 
           <div class="run-status">
             <span class="act-dot is-running" aria-hidden="true" />
             <span role="status" class="run-activity">
-              {w().activity ?? "思考中"}
-              {formatThinkingTokensHint(w().activity ?? "思考中", w().thinkingTokens)}
-              {w().phase ? ` · ${zhOnly(w().phase!)}` : ""}
+              {w().activity ?? THINKING}
+              {formatThinkingTokensHint(w().activity ?? THINKING, w().thinkingTokens)}
+              {w().phase ? ` · ${oneLanguage(w().phase!)}` : ""}
             </span>
-            <span class="run-elapsed">回合已运行 {formatElapsed(w().seconds)}</span>
+            <span class="run-elapsed">
+              {t("The turn has been running for {time}", { time: formatElapsed(w().seconds) })}
+            </span>
             <Show when={typeof w().lastOutputSeconds === "number"}>
-              <span class="t run-last">最后输出 {w().lastOutputSeconds} 秒前</span>
+              <span class="t run-last">{rich("last output {seconds} s ago", { seconds: w().lastOutputSeconds })}</span>
             </Show>
           </div>
         )}

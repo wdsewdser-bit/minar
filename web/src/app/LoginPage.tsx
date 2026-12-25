@@ -1,6 +1,7 @@
 import { Show } from "solid-js";
 import { isLanEntry } from "../features/auth/pairing.ts";
-import { zhOnly } from "../lib/text.ts";
+import { t } from "../i18n/translate.ts";
+import { oneLanguage } from "../lib/text.ts";
 import { Banners } from "./Banners.tsx";
 import { useApp } from "./context.ts";
 
@@ -17,11 +18,15 @@ export function LoginPage() {
           </span>
           Minar
         </div>
-        <h1>连接到 Minar</h1>
-        <p class="muted">手机请扫电脑“手机配对”页上的二维码，配对一次即可；也可以在这里输入配对码。</p>
+        <h1>{t("Connect to Minar")}</h1>
+        <p class="muted">
+          {t(
+            "On the phone, scan the QR code that the computer shows under Devices and pairing. Once is enough. You can also enter the pairing code here.",
+          )}
+        </p>
         <Show when={pairError()}>
           <p role="alert" class="pair-error">
-            {zhOnly(pairError())}
+            {oneLanguage(pairError())}
           </p>
         </Show>
         <input
@@ -30,17 +35,17 @@ export function LoginPage() {
           autocapitalize="characters"
           autocomplete="one-time-code"
           spellcheck={false}
-          aria-label="配对码"
-          placeholder={isLanEntry(currentHostname()) ? "手机配对码 XXXX-XXXX" : "电脑主密钥或配对码"}
+          aria-label={t("Pairing code")}
+          placeholder={isLanEntry(currentHostname()) ? t("Pairing code XXXX-XXXX") : t("Master key or pairing code")}
           value={pairCode()}
           onInput={(e) => setPairCode(e.currentTarget.value)}
         />
         <button type="submit" class="btn-primary" disabled={pairBusy()}>
-          {pairBusy() ? "正在配对…" : "配对并连接"}
+          {pairBusy() ? t("Pairing…") : t("Pair and connect")}
         </button>
         <Show when={actionFeedback()}>
           <p role="status" class="muted">
-            {zhOnly(actionFeedback())}
+            {oneLanguage(actionFeedback())}
           </p>
         </Show>
       </form>

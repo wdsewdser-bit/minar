@@ -216,8 +216,8 @@ test("a fresh list keeps the rows on the page, so a focused button stays focused
       return daemons();
     },
   });
-  const stop = button(root, "停止");
-  const logs = button(root, "日志");
+  const stop = button(root, "Stop");
+  const logs = button(root, "Log");
   setJobs([
     { job_id: "j0", kind: "bash", state: "running" },
     { job_id: "j1", kind: "bash", state: "running" },
@@ -227,7 +227,7 @@ test("a fresh list keeps the rows on the page, so a focused button stays focused
   const buttons = findAll(root, (node) => node.tag === "button");
   assert.ok(buttons.includes(stop), "the button of j1");
   assert.ok(buttons.includes(logs), "the button of the daemon");
-  assert.ok(badge(root, /失败/), "the row of j2 shows its new state");
+  assert.ok(badge(root, /Failed/), "the row of j2 shows its new state");
   assert.ok(badge(root, /:5174/), "the daemon row shows its new port");
   setJobs([]);
   assert.equal(findAll(root, (node) => textOf(node) === "j1").length, 0);
@@ -237,7 +237,7 @@ test("the badge of a daemon has the colour of its state", (t) => {
   const daemon = (state: string) => ({ daemon_id: state, cmd: "node server.mjs", state });
   const root = jobsPanel(t, { jobs: [], daemons: ["running", "failed", "stopped"].map(daemon) });
   assert.deepEqual(
-    [/运行中/, /失败/, /已停止/].map((state) => badge(root, state).props.class.trim()),
+    [/Running/, /Failed/, /Stopped/].map((state) => badge(root, state).props.class.trim()),
     ["micro-badge ok", "micro-badge warn", "micro-badge"],
   );
 });

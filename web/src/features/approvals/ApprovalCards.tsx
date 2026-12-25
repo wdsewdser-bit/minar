@@ -1,5 +1,6 @@
 import { Show } from "solid-js";
 import { Icon } from "../../components/Icon.tsx";
+import { count, t } from "../../i18n/translate.ts";
 import { formatCountdown } from "../../lib/format/time.ts";
 import type { PendingPermission, PermissionDecision, PermissionRule } from "../../types.ts";
 import { permissionActionLabel, ruleLabel } from "./approvals.ts";
@@ -21,7 +22,7 @@ export function ApprovalCards(props: {
   const busy = (perm: PendingPermission) => props.unsupported || !!props.submitting[perm.permission_id];
   const expiresIn = (perm: PendingPermission) => {
     if (!props.nowMs || !perm.expires_at_ms) return "";
-    return `${formatCountdown(perm.expires_at_ms - props.nowMs)} 后过期`;
+    return t("expires in {time}", { time: formatCountdown(perm.expires_at_ms - props.nowMs) });
   };
   return (
     <Show when={props.items[0]}>
@@ -30,7 +31,11 @@ export function ApprovalCards(props: {
           class="approvals"
           role="group"
           tabindex={-1}
-          aria-label={`${props.items.length} 项等你批准`}
+          aria-label={count(
+            props.items.length,
+            "{n} request waits for your approval",
+            "{n} requests wait for your approval",
+          )}
           onKeyDown={(e) => {
             // A held key counts once, or it would answer the queued cards too.
             if (e.repeat && (e.key === "Enter" || e.key === "Escape")) {
@@ -52,13 +57,19 @@ export function ApprovalCards(props: {
         >
           {/* Read out once per request; the card around it changes with every second of its deadline. */}
           <p class="sr-only" role="alert">
-            需要你批准{permissionActionLabel(perm().action)}：{perm().resources.join(", ")}
+            {t("Your approval is needed. {action}: {resources}", {
+              action: permissionActionLabel(perm().action),
+              resources: perm().resources.join(", "),
+            })}
           </p>
           <div class="approval">
             <div class="approval-head">
               <Icon name="shield" size={15} />
-              <strong>需要你批准</strong>
-              <span class="approval-kind" title={`${perm().action} · 请求 ${perm().permission_id}`}>
+              <strong>{t("Your approval is needed")}</strong>
+              <span
+                class="approval-kind"
+                title={t("{action} · request {id}", { action: perm().action, id: perm().permission_id })}
+              >
                 {permissionActionLabel(perm().action)}
               </span>
               <span class="spacer" />
@@ -66,7 +77,10 @@ export function ApprovalCards(props: {
                 <span class="approval-timer">{expiresIn(perm())}</span>
               </Show>
               <Show when={props.items.length > 1}>
-                <span class="approval-count" title={`还有 ${props.items.length - 1} 项排在后面`}>
+                <span
+                  class="approval-count"
+                  title={count(props.items.length - 1, "{n} more request waits", "{n} more requests wait")}
+                >
                   1 / {props.items.length}
                 </span>
               </Show>
@@ -86,7 +100,7 @@ export function ApprovalCards(props: {
                 disabled={busy(perm())}
                 onClick={() => props.onReply(perm().permission_id, "once")}
               >
-                允许一次
+                {t("Allow once")}
               </button>
               <Show when={props.canManage}>
                 <Show when={perm().suggested_rule}>
@@ -106,10 +120,12 @@ export function ApprovalCards(props: {
                   type="button"
                   class="btn-secondary btn-sm"
                   disabled={busy(perm())}
-                  title="本会话里同类操作不再询问"
+                  title={t("Actions of this kind are not asked about again in this session")}
                   onClick={() => props.onReply(perm().permission_id, "always")}
                 >
-                  {perm().suggested_rule ? `总是允许${permissionActionLabel(perm().action)}` : "本会话总是允许"}
+                  {perm().suggested_rule
+                    ? t("Always allow: {action}", { action: permissionActionLabel(perm().action) })
+                    : t("Always allow in this session")}
                 </button>
               </Show>
               <button
@@ -118,7 +134,7 @@ export function ApprovalCards(props: {
                 disabled={busy(perm())}
                 onClick={() => props.onReply(perm().permission_id, "reject")}
               >
-                拒绝
+                {t("Reject")}
               </button>
             </div>
           </div>

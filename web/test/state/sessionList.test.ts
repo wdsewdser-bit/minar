@@ -295,8 +295,11 @@ test("archive, unarchive, and delete partition and clean up sessions cleanly", (
   assert.equal(state.sessions.s2, undefined);
   assert.equal(state.activeSessionId, "s1");
 
-  assert.match(explainError("SESSION_BUSY"), /先停止/);
-  assert.match(explainError("turn.send: SESSION_ARCHIVED"), /取消归档/);
+  assert.match(
+    explainError("SESSION_BUSY"),
+    /The session is still running\. Stop it, wait until it has ended, then try again/,
+  );
+  assert.match(explainError("turn.send: SESSION_ARCHIVED"), /Take it out of the archive/);
 });
 
 import { buildCreateSessionParams, shortWorkspaceLabel, workspaceOptionLabel } from "../../src/state/selectors.ts";
@@ -307,14 +310,14 @@ test("buildCreateSessionParams supports existing workspace selection and manual 
     selectedWorkspaceId: "default",
     customWorkspacePath: "",
     title: "",
-    defaultTitle: "会话 1",
+    defaultTitle: "Session 1",
     baselineTier: "med",
   });
   assert.equal(existing.ok, true);
   if (existing.ok) {
     assert.equal(existing.params.workspace_id, "default");
     assert.equal(existing.params.workspace_path, undefined);
-    assert.equal(existing.params.title, "会话 1");
+    assert.equal(existing.params.title, "Session 1");
   }
 
   const emptyCustom = buildCreateSessionParams({
@@ -322,7 +325,7 @@ test("buildCreateSessionParams supports existing workspace selection and manual 
     selectedWorkspaceId: "default",
     customWorkspacePath: "   ",
     title: "My Repo",
-    defaultTitle: "会话 2",
+    defaultTitle: "Session 2",
     baselineTier: "med",
   });
   assert.equal(emptyCustom.ok, false);
@@ -332,7 +335,7 @@ test("buildCreateSessionParams supports existing workspace selection and manual 
     selectedWorkspaceId: "default",
     customWorkspacePath: " D:/Projects/repo ",
     title: "My Repo",
-    defaultTitle: "会话 2",
+    defaultTitle: "Session 2",
     baselineTier: "low",
   });
   assert.equal(validCustom.ok, true);
@@ -344,18 +347,24 @@ test("buildCreateSessionParams supports existing workspace selection and manual 
 
   assert.equal(shortWorkspaceLabel("D:\\Projects\\my-app\\"), "my-app");
   assert.equal(shortWorkspaceLabel("default"), "default");
-  assert.match(explainError("session.create: WORKSPACE_PATH_INVALID"), /工作目录不存在/);
+  assert.match(
+    explainError("session.create: WORKSPACE_PATH_INVALID"),
+    /The working directory does not exist or is not a folder\. Check the path, then try again/,
+  );
 });
 
 test("workspaceOptionLabel marks missing directories instead of hiding them", () => {
-  assert.equal(workspaceOptionLabel({ workspace_id: "default", path_display: "default" }), "default（默认工作区）");
+  assert.equal(
+    workspaceOptionLabel({ workspace_id: "default", path_display: "default" }),
+    "default (the default directory)",
+  );
   assert.equal(
     workspaceOptionLabel({ workspace_id: "D:/Projects/repo", path_display: "D:/Projects/repo", exists: true }),
     "D:/Projects/repo",
   );
   assert.equal(
     workspaceOptionLabel({ workspace_id: "D:/Gone", path_display: "D:/Gone", exists: false }),
-    "D:/Gone（目录不存在）",
+    "D:/Gone (does not exist)",
   );
 });
 

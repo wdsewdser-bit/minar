@@ -1,10 +1,14 @@
 import { createEffect, createSignal, onCleanup } from "solid-js";
+import type { Language } from "../../../i18n/translate.ts";
+import { t } from "../../../i18n/translate.ts";
 import {
   type AccentPref,
   accentPref,
+  languagePref,
   notifyPref,
   previewAppearance,
   setAccentPref,
+  setLanguagePref,
   setNotifyPref,
   setShowTimePref,
   setThemePref,
@@ -14,6 +18,7 @@ import {
 } from "../../../lib/prefs.ts";
 
 export interface AppearanceState {
+  language: Language;
   theme: ThemePref;
   accent: AccentPref;
   time: boolean;
@@ -31,6 +36,7 @@ const readPermission = () => (typeof Notification === "undefined" ? "unsupported
 /** How the page looks and notifies on this device. The look is a preview until it is saved. */
 export function createAppearanceDraft(props: AppearanceSource) {
   const saved = (): AppearanceState => ({
+    language: languagePref(),
     theme: themePref(),
     accent: accentPref(),
     time: showTimePref(),
@@ -57,6 +63,7 @@ export function createAppearanceDraft(props: AppearanceSource) {
     const next = draft();
     if (!next || !dirty()) return [];
     const run = async () => {
+      setLanguagePref(next.language);
       setThemePref(next.theme);
       setAccentPref(next.accent);
       setShowTimePref(next.time);
@@ -66,7 +73,7 @@ export function createAppearanceDraft(props: AppearanceSource) {
       if (ask) await askPermission();
       setDraft((now) => (now === next ? undefined : now));
     };
-    return [{ key: "appearance", label: "外观与通知", run }];
+    return [{ key: "appearance", label: t("Appearance and notifications"), run }];
   };
   return {
     current,
@@ -74,7 +81,7 @@ export function createAppearanceDraft(props: AppearanceSource) {
     /** Whether the browser lets this page notify. */
     permission,
     canKeepDrafts: () => !!props.localDrafts,
-    dirtyLabels: () => (dirty() ? ["外观与通知"] : []),
+    dirtyLabels: () => (dirty() ? [t("Appearance and notifications")] : []),
     saveItems,
     discard: () => setDraft(undefined),
   };

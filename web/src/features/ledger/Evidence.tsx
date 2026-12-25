@@ -1,4 +1,5 @@
 import { createContext, createEffect, createMemo, createSignal, For, on, onCleanup, Show, useContext } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import { citations, type EvidenceView, evidenceViewer, type ReadEvidence } from "./ledgerEvidence.ts";
 import type { LedgerRecord } from "./ledgerView.ts";
 
@@ -22,14 +23,14 @@ export function Evidence(props: { record: LedgerRecord }) {
   return (
     <Show when={refs().length}>
       <span class="lg-citations">
-        证据{" "}
+        {t("Evidence")}
         <For each={refs()}>
           {(ref) => (
             <Show when={ref.readable && context?.()} fallback={<span>#{ref.seq}</span>}>
               <button
                 type="button"
                 class="btn-link"
-                aria-label={"查看证据 #" + ref.seq}
+                aria-label={t("Show evidence #{seq}", { seq: ref.seq })}
                 aria-expanded={current()?.seq === ref.seq}
                 onClick={() => toggle(ref.seq)}
               >
@@ -48,7 +49,7 @@ export function Evidence(props: { record: LedgerRecord }) {
               </b>
               <span class="spacer" />
               <button type="button" class="btn-ghost btn-sm" onClick={viewer.close}>
-                收起
+                {t("Hide")}
               </button>
             </div>
             <Show when={view().meta}>

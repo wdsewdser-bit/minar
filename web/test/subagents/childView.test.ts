@@ -50,7 +50,7 @@ test("tool summary separates the state and cleans the rationale without changing
       now: 0,
     }),
   );
-  assert.match(html, /class="st st-completed has-rest">完成<\/span>/);
+  assert.match(html, /class="st st-completed has-rest">Finished<\/span>/);
   assert.match(html, /class="s">检查目录<\/span>/);
   assert.match(html, /保留下一行/);
   assert.doesNotMatch(html, /操作说明/);
@@ -193,9 +193,9 @@ test("running subagent card with child_session exposes clickable button while ru
       },
     }),
   );
-  assert.match(html, /查看子会话/);
+  assert.match(html, /Open its session/);
   assert.match(html, /is-running/);
-  assert(!/disabled/.test(html.match(/<button[^>]*>查看子会话<\/button>/)?.[0] ?? ""));
+  assert(!/disabled/.test(html.match(/<button[^>]*>Open its session<\/button>/)?.[0] ?? ""));
 });
 
 test("background dispatch acknowledgments never settle the child card or list", () => {
@@ -330,7 +330,7 @@ test("mergeSubagentItems merges earlier server items with live events and marks 
 
   const idleMerged = mergeSubagentItems(serverItems, liveEvents, true);
   assert.equal(idleMerged[0].state, "interrupted");
-  assert.equal(stateLabel(idleMerged[0].state), "已中断");
+  assert.equal(stateLabel(idleMerged[0].state), "Interrupted");
 });
 
 test("a call that waits for subagents is not in the list of subagents, a message that became a task is", () => {
@@ -545,7 +545,7 @@ test("what the main session tells a child at work is a line of its log, not a ne
   assert.equal(view.taskText, "You are a subagent.\ncheck the parser");
   assert.equal(childProcessCounts(view).count, 1, "a message is no tool");
   const html = renderToString(() => createComponent(ToolActivity, { events: view.toolEvents }));
-  assert.match(html, /插话.*skip the tests.*插话.*未读到.*one more/s);
+  assert.match(html, /Message.*skip the tests.*Message.*Not read.*one more/s);
 });
 
 test("a round that ends with a question is no failure, and shows the question until the subagent goes on", () => {
@@ -565,9 +565,9 @@ test("a round that ends with a question is no failure, and shows the question un
   assert.deepEqual([view.terminalStatus, view.question, view.terminalReason], ["waiting", text, undefined]);
   const log = (data: object) =>
     renderToString(() => createComponent(ChildLog, { sessionId: "c1", data, running: false }));
-  assert.match(log(view), /子代理的问题.*Which branch\?.*Both of them build\./s);
+  assert.match(log(view), /Question of the subagent.*Which branch\?.*Both of them build\./s);
   const work = renderToString(() => createComponent(ToolActivity, { events: view.toolEvents }));
-  assert.match(work, /请示.*Which branch\?/s);
+  assert.match(work, /Question.*Which branch\?/s);
   assert.doesNotMatch(log(view), /role="alert"/);
 
   const next = buildChildSessionView([
@@ -576,8 +576,8 @@ test("a round that ends with a question is no failure, and shows the question un
     event(6, "run.started"),
   ]);
   assert.equal(next.question, undefined);
-  assert.match(log(next), /第.*1.*轮.*以提问结束/s);
-  assert.doesNotMatch(log(next), /子代理的问题/);
+  assert.match(log(next), /Turn 1.*ended with a question/s);
+  assert.doesNotMatch(log(next), /Question of the subagent/);
 });
 
 test("tools left running by a finished child run show as interrupted", () => {

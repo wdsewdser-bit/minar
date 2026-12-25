@@ -83,7 +83,7 @@ const choose = (root: MountedNode, group: string, text: string) =>
 
 /** Opens the menu of a session and returns what it offers. */
 function menu(root: MountedNode, title: string) {
-  click(labelled(root, `会话操作：${title}`));
+  click(labelled(root, `Actions for ${title}`));
   return findAll(root, (node) => node.props.role === "menuitem");
 }
 
@@ -95,11 +95,11 @@ test("sessions stand under the day they were used or under their project", (t) =
     session("c", { lastUserAtMs: NOW - DAY }),
     session("d", { ...alpha, lastUserAtMs: NOW - 9 * DAY }),
   ]);
-  t.after(() => choose(root, "会话分组方式", "按时间"));
-  assert.deepEqual(outline(root), ["# 今天", "a", "b", "# 昨天", "c", "# 更早", "d"]);
+  t.after(() => choose(root, "Grouping of the sessions", "By time"));
+  assert.deepEqual(outline(root), ["# Today", "a", "b", "# Yesterday", "c", "# Earlier", "d"]);
   assert.match(textOf(rows(root)[1]), /alpha/, "the row names the project");
-  choose(root, "会话分组方式", "按项目");
-  assert.deepEqual(outline(root), ["# 默认目录", "a", "c", "# alpha", "b", "d"]);
+  choose(root, "Grouping of the sessions", "By project");
+  assert.deepEqual(outline(root), ["# Default folder", "a", "c", "# alpha", "b", "d"]);
   assert.doesNotMatch(textOf(rows(root)[2]), /alpha/, "the heading does");
 });
 
@@ -107,7 +107,7 @@ test("a session that changes keeps its row, and the others too", (t) => {
   const { root, set } = openPanel(t, [session("a"), session("b")]);
   const before = rows(root);
   set("parts", "active", [session("a", { activeRunId: "r1", title: "New title" }), session("b")]);
-  assert.match(textOf(before[0]), /New title.*运行中/);
+  assert.match(textOf(before[0]), /New title.*Running/);
   assert.ok(rows(root).every((row, i) => row === before[i]));
   set("parts", "active", [session("b"), session("a")]);
   assert.ok(rows(root)[0] === before[1] && rows(root)[1] === before[0], "a new order moves the rows");
@@ -118,15 +118,13 @@ test("a session that waits for an answer says so, even while it runs", (t) => {
     session("a", { activeRunId: "r1", pendingPermissions: [{}] }),
     session("b", { activeRunId: "r2", subagentCount: 2 }),
   ]);
-  assert.match(textOf(rows(root)[0]), /等你批准/);
-  assert.match(textOf(rows(root)[1]), /运行中 · 2 个子代理/);
-  assert.deepEqual(findAll(labelled(root, "会话筛选"), (node) => node.props.role === "radio").map(textOf), [
-    "全部",
-    "运行 2",
-    "待批 1",
-    "自动",
-  ]);
-  choose(root, "会话筛选", "待批 1");
+  assert.match(textOf(rows(root)[0]), /Needs your approval/);
+  assert.match(textOf(rows(root)[1]), /Running · 2 subagents/);
+  assert.deepEqual(
+    findAll(labelled(root, "Filter of the sessions"), (node) => node.props.role === "radio").map(textOf),
+    ["All", "Active 2", "To approve 1", "Automatic"],
+  );
+  choose(root, "Filter of the sessions", "To approve 1");
   assert.deepEqual(ids(root), ["a"]);
 });
 
@@ -135,26 +133,26 @@ test("the search looks at titles and folders", (t) => {
     session("a", { title: "写周报" }),
     session("b", { workspaceId: "w1", workspacePath: "/home/x/Reports" }),
   ]);
-  const search = (text: string) => type(labelled(root, "搜索会话"), text);
+  const search = (text: string) => type(labelled(root, "Search sessions"), text);
   search(" 周报 ");
   assert.deepEqual(ids(root), ["a"]);
   search("reports");
   assert.deepEqual(ids(root), ["b"]);
   search("nothing");
-  assert.match(textOf(root), /没有匹配“nothing”的会话/);
+  assert.match(textOf(root), /No session matches “nothing”/);
 });
 
 test("an empty list says what is missing", (t) => {
   const { root } = openPanel(t, [session("a")]);
   const missing = (pill: string) => {
-    choose(root, "会话筛选", pill);
+    choose(root, "Filter of the sessions", pill);
     return textOf(findAll(root, (node) => node.props.class === "empty-hint")[0]);
   };
-  assert.equal(missing("运行"), "没有运行中的会话");
-  assert.equal(missing("待批"), "没有等你批准的会话");
-  assert.equal(missing("自动"), "没有自动化创建的会话");
+  assert.equal(missing("Active"), "No session is running");
+  assert.equal(missing("To approve"), "No session needs your approval");
+  assert.equal(missing("Automatic"), "No session comes from an automation");
   const { root: fresh } = openPanel(t, []);
-  assert.match(textOf(fresh), /还没有会话，点上方“新建会话”开始/);
+  assert.match(textOf(fresh), /No sessions yet\. Press “New session” above/);
 });
 
 test("a running session can be renamed, but not archived or deleted", (t) => {
@@ -162,9 +160,9 @@ test("a running session can be renamed, but not archived or deleted", (t) => {
   for (const item of menu(root, "Session b")) if (!item.props.disabled) click(item);
   assert.deepEqual(calls, [["rename", "b"]]);
   const [, archive, remove] = menu(root, "Session b");
-  assert.match(textOf(archive), /请先停止再归档/);
-  assert.match(textOf(remove), /请先停止再删除/);
-  click(labelled(root, "会话操作：Session b"));
+  assert.match(textOf(archive), /Stop the session first, then archive it/);
+  assert.match(textOf(remove), /Stop the session first, then delete it/);
+  click(labelled(root, "Actions for Session b"));
   click(menu(root, "Session a")[1]);
   click(menu(root, "Session a")[2]);
   assert.deepEqual(calls.slice(1), [
@@ -176,8 +174,8 @@ test("a running session can be renamed, but not archived or deleted", (t) => {
 test("without a connection the list can be read and searched, but nothing can be changed", (t) => {
   const { root, set, calls } = openPanel(t, [session("a")], { offline: true });
   const create = findAll(root, (node) => node.props.class === "new-session")[0];
-  assert.deepEqual([create.props.disabled, labelled(root, "搜索会话").props.disabled], [true, undefined]);
-  assert.match(create.props.title, /连接已断开：已加载的会话仍可浏览/);
+  assert.deepEqual([create.props.disabled, labelled(root, "Search sessions").props.disabled], [true, undefined]);
+  assert.match(create.props.title, /No connection: the loaded sessions can be read, everything else has to wait/);
   assert.ok(menu(root, "Session a").every((item) => item.props.disabled));
   click(findAll(root, (node) => node.props.class === "session-main")[0]);
   assert.deepEqual(calls, [["select", "a"]]);

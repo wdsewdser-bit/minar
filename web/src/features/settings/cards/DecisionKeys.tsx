@@ -2,6 +2,7 @@ import { createSignal, For, Show } from "solid-js";
 import { confirmDialog } from "../../../components/ConfirmDialog.tsx";
 import { Icon } from "../../../components/Icon.tsx";
 import { SettingsRow } from "../../../components/SettingsCard.tsx";
+import { t } from "../../../i18n/translate.ts";
 import { errorText } from "../../../lib/errors.ts";
 import { formatTime } from "../../../lib/format/time.ts";
 import type { DecisionSettings } from "../../../rpc/wire.ts";
@@ -14,9 +15,11 @@ export function DecisionKeys(props: { decision: DecisionDraft; settings: Decisio
   const [error, setError] = createSignal("");
   const remove = async (keyId: string, label: string) => {
     const yes = await confirmDialog({
-      title: `删除 ${label}？`,
-      text: "保存态密钥会从本机加密存储中移除，环境变量引用会尝试删除本机用户环境变量，不会撤销远端密钥。",
-      confirm: "删除",
+      title: t("Delete {label}?", { label }),
+      text: t(
+        "A saved key is removed from the encrypted storage of this computer. For an environment variable, the variable of the user is deleted if possible. The key stays valid at the provider.",
+      ),
+      confirm: t("Delete"),
     });
     if (!yes) return;
     setDeleting(keyId);
@@ -24,7 +27,7 @@ export function DecisionKeys(props: { decision: DecisionDraft; settings: Decisio
     try {
       await deleteKey(keyId);
     } catch (reason) {
-      setError(`删除失败：${errorText(reason)}`);
+      setError(t("Not deleted: {error}", { error: errorText(reason) }));
     } finally {
       setDeleting("");
     }
@@ -39,33 +42,39 @@ export function DecisionKeys(props: { decision: DecisionDraft; settings: Decisio
         onClick={() => void remove(button.keyId, button.label)}
       >
         <Icon name="trash" size={14} />
-        {deleting() === button.keyId ? "删除中…" : "删除"}
+        {deleting() === button.keyId ? t("Deleting…") : t("Delete")}
       </button>
     </Show>
   );
   return (
     <>
-      <h3 class="group-h">决策 API 密钥</h3>
+      <h3 class="group-h">{t("Keys of the decision API")}</h3>
       <div class="settings-group">
-        <SettingsRow title="密钥状态" desc="不回显明文">
+        <SettingsRow title={t("State of the keys")} desc={t("Keys are never shown")}>
           <span class={props.settings.configured ? "tag ok" : "tag warn"}>
-            {props.settings.configured ? "已配置" : "未配置"}
+            {props.settings.configured ? t("Set up") : t("Not set up")}
           </span>
         </SettingsRow>
         <SettingsRow
-          title="环境变量名"
-          desc="读取 Windows 用户环境变量 GEMINI_API_KEY、GEMINI_API_KEY_2 等，跳过空值。每日限额在太平洋时间零点恢复。"
+          title={t("Name of the environment variable")}
+          desc={t(
+            "Reads the Windows user variables GEMINI_API_KEY, GEMINI_API_KEY_2 and so on, and skips empty ones. The daily limits start again at midnight Pacific time.",
+          )}
         >
           <input
-            aria-label="决策密钥环境变量"
+            aria-label={t("Environment variable of the decision key")}
             value={props.settings.api_key_env}
             placeholder="GEMINI_API_KEY"
             onInput={(e) => edit({ api_key_env: e.currentTarget.value })}
           />
         </SettingsRow>
-        <SettingsRow title="或设置多个新 key" desc="每行一个，仅加密保存；保存后不回显" stack>
+        <SettingsRow
+          title={t("Or add several new keys")}
+          desc={t("One per line. They are saved encrypted and never shown again.")}
+          stack
+        >
           <textarea
-            aria-label="决策 API 新密钥"
+            aria-label={t("New keys for the decision API")}
             class="secret"
             autocomplete="off"
             spellcheck={false}
@@ -80,21 +89,25 @@ export function DecisionKeys(props: { decision: DecisionDraft; settings: Decisio
         </Show>
         <For each={props.settings.saved_keys ?? []}>
           {(key) => (
-            <SettingsRow title="已保存的密钥" desc={<>…{key.suffix}</>} mono>
+            <SettingsRow title={t("Saved keys")} desc={<>…{key.suffix}</>} mono>
               <span class="muted">
                 {props.settings.keys?.find((known) => known.suffix === key.suffix)?.status ?? ""}
               </span>
-              <DeleteButton keyId={key.key_id} label={`密钥 …${key.suffix}`} ariaLabel={`删除密钥 …${key.suffix}`} />
+              <DeleteButton
+                keyId={key.key_id}
+                label={t("Key …{end}", { end: key.suffix })}
+                ariaLabel={t("Delete the key …{end}", { end: key.suffix })}
+              />
             </SettingsRow>
           )}
         </For>
         <For each={props.settings.environment_keys ?? []}>
           {(key) => (
-            <SettingsRow title="环境变量" desc={key.name} mono>
+            <SettingsRow title={t("Environment variables")} desc={key.name} mono>
               <DeleteButton
                 keyId={key.key_id}
-                label={`环境变量 ${key.name}`}
-                ariaLabel={`删除环境变量引用 ${key.name}`}
+                label={t("Environment variable {name}", { name: key.name })}
+                ariaLabel={t("Delete the use of the environment variable {name}", { name: key.name })}
               />
             </SettingsRow>
           )}
@@ -106,7 +119,9 @@ export function DecisionKeys(props: { decision: DecisionDraft; settings: Decisio
               <SettingsRow title={<>Key {key.index}</>} desc={<>…{key.suffix}</>} mono>
                 <span class="muted">
                   {key.status}
-                  <Show when={key.cooldown_until_ms > Date.now()}> · 冷却至 {formatTime(key.cooldown_until_ms)}</Show>
+                  <Show when={key.cooldown_until_ms > Date.now()}>
+                    {t(" · paused until {time}", { time: formatTime(key.cooldown_until_ms) })}
+                  </Show>
                 </span>
               </SettingsRow>
             )}

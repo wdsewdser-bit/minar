@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { formatToolDisplay, formatToolOutput } from "../../src/features/timeline/toolOutput.ts";
 import { toolVerb } from "../../src/lib/toolNames.ts";
 
-test("read 结果只显示带行号正文", () => {
+test("the result of read shows only the numbered text", () => {
   const raw = JSON.stringify({
     blake3: "x",
     bytes: 10,
@@ -14,36 +14,36 @@ test("read 结果只显示带行号正文", () => {
     numbered_content: "1: a\r\n2: b",
   });
   const out = formatToolOutput(raw);
-  assert.equal(out, "src/a.rs · 第 1–2 行\n\n1: a\n2: b");
+  assert.equal(out, "src/a.rs · lines 1–2\n\n1: a\n2: b");
   assert.ok(!out.includes("blake3"));
 });
-test("普通 JSON 缩进显示，纯文本原样", () => {
+test("JSON is indented, plain text stays as it is", () => {
   assert.equal(formatToolOutput('{"ok":true}'), '{\n  "ok": true\n}');
   assert.equal(formatToolOutput("hello"), "hello");
 });
 
-test("截断的读文件 JSON 优先恢复带行号正文，包括未闭合的字符串", () => {
+test("a cut result of read gives back its numbered text, also from a string that was not closed", () => {
   const raw = JSON.stringify({ content: "plain", numbered_content: '1: a\r\n2: "b"\n3: \\n literal' }).slice(0, -2);
   assert.equal(formatToolOutput(raw), '1: a\n2: "b"\n3: \\n literal');
   assert.equal(formatToolOutput('{"content":"one\\r\\ntwo","start_line":'), "one\ntwo");
 });
 
-test("无法提取正文字段时，截断 JSON 仍反转义换行与引号", () => {
+test("cut JSON without a field for the text still gets its line breaks and quotes back", () => {
   const raw = '{"message":"one\\r\\n\\"two\\"\\n\\"content\\":\\"fake';
   assert.equal(formatToolOutput(raw), '{"message":"one\n"two"\n"content":"fake');
 });
 
-test("formatToolDisplay 优先渲染服务端下发的摘要与正文，缺失时返回 null 以便回退", () => {
+test("formatToolDisplay takes the summary and the text from the server, and returns null without them", () => {
   assert.equal(formatToolDisplay(undefined), null);
   assert.equal(formatToolDisplay(null), null);
   assert.equal(
-    formatToolDisplay({ summary: "src/a.rs · 第 1–2 行", body: "1: a\r\n2: b", kind: "rust" }),
-    "src/a.rs · 第 1–2 行\n\n1: a\n2: b",
+    formatToolDisplay({ summary: "src/a.rs · lines 1–2", body: "1: a\r\n2: b", kind: "rust" }),
+    "src/a.rs · lines 1–2\n\n1: a\n2: b",
   );
   assert.equal(formatToolDisplay({ summary: "hello", body: "hello", kind: "text" }), "hello");
 });
 
-test("MCP 卡片优先展开服务端 display 中的文本块，并美化其中的 JSON", () => {
+test("an MCP card shows the text blocks that the server prepared, and indents JSON in them", () => {
   const content = [
     { type: "text", text: "座位状态\r\n当前可用" },
     { type: "image", data: "encoded" },
@@ -56,7 +56,7 @@ test("MCP 卡片优先展开服务端 display 中的文本块，并美化其中�
   );
 });
 
-test("MCP 卡片兼容裸 content 数组、纯文本及无文本块的结果", () => {
+test("an MCP card also takes a bare content array, plain text and a result without text", () => {
   const tool = "mcp__fixture__result";
   assert.equal(formatToolOutput([{ type: "text", text: "[1,2]" }], tool), "[\n  1,\n  2\n]");
   assert.equal(formatToolOutput('[{"type":"text","text":"42"}]', tool), "42");
@@ -70,16 +70,16 @@ test("MCP 卡片兼容裸 content 数组、纯文本及无文本块的结果", (
 });
 
 test("activity rows lead with a two-character verb and keep unknown tools generic", () => {
-  assert.equal(toolVerb("read"), "读取");
-  assert.equal(toolVerb("bash"), "运行");
-  assert.equal(toolVerb("run_code"), "运行");
-  assert.equal(toolVerb("edit"), "编辑");
-  assert.equal(toolVerb("apply_patch"), "编辑");
-  assert.equal(toolVerb("write"), "写入");
-  assert.equal(toolVerb("grep"), "搜索");
-  assert.equal(toolVerb("glob"), "搜索");
-  assert.equal(toolVerb("web_fetch"), "联网");
-  assert.equal(toolVerb("mcp__anode_seat_status"), "工具");
-  assert.equal(toolVerb("thread_read_all"), "读取");
-  assert.equal(toolVerb("spreadsheet"), "工具");
+  assert.equal(toolVerb("read"), "Read");
+  assert.equal(toolVerb("bash"), "Shell");
+  assert.equal(toolVerb("run_code"), "Shell");
+  assert.equal(toolVerb("edit"), "Edit");
+  assert.equal(toolVerb("apply_patch"), "Edit");
+  assert.equal(toolVerb("write"), "Write");
+  assert.equal(toolVerb("grep"), "Search");
+  assert.equal(toolVerb("glob"), "Search");
+  assert.equal(toolVerb("web_fetch"), "Web");
+  assert.equal(toolVerb("mcp__anode_seat_status"), "Tool");
+  assert.equal(toolVerb("thread_read_all"), "Read");
+  assert.equal(toolVerb("spreadsheet"), "Tool");
 });

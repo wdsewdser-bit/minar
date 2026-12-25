@@ -18,10 +18,10 @@ const alerts = (root: any) => findAll(root, (node) => node.props.role === "alert
 /** Mounts the card, expects one alert with a retry and no text that claims to be reading, and retries. */
 async function recovers(root: any, loaded: RegExp) {
   await settle();
-  assert.match(alerts(root).join("|"), /^[^|]*连接断开[^|]*重试$/);
-  assert.doesNotMatch(textOf(root), /正在读取/);
+  assert.match(alerts(root).join("|"), /^[^|]*连接断开[^|]*Try again$/);
+  assert.doesNotMatch(textOf(root), /Reading…/);
   assert.doesNotMatch(textOf(root), loaded);
-  click(button(root, "重试"));
+  click(button(root, "Try again"));
   await settle();
   assert.match(textOf(root), loaded);
   assert.deepEqual(alerts(root), []);
@@ -43,21 +43,21 @@ const keepalive = {
 
 const cards: Record<string, { mount: () => Promise<any>; loaded: RegExp }> = {
   "AGY accounts": {
-    loaded: /已配置 0 个 AGY 账号/,
+    loaded: /0 AGY accounts are set up/,
     mount: async () => {
       const { AgyLogin } = await load("/src/features/providers/AgyLogin.tsx");
       return mountWith(nodes, AgyLogin, { action: flaky({ accounts: [] }), canManage: true, fields });
     },
   },
   "ChatGPT accounts": {
-    loaded: /已配置 0 个 ChatGPT 账号/,
+    loaded: /0 ChatGPT accounts are set up/,
     mount: async () => {
       const { ChatGptLogin } = await load("/src/features/providers/ChatGptLogin.tsx");
       return mountWith(nodes, ChatGptLogin, { action: flaky({ accounts: [] }), canManage: true, fields });
     },
   },
   "MCP servers": {
-    loaded: /已配置服务器/,
+    loaded: /Servers that are set up/,
     mount: async () => {
       const { createMcpDraft } = await load("/src/features/settings/drafts/createMcpDraft.ts");
       const { McpCard } = await load("/src/features/settings/cards/McpCard.tsx");
@@ -69,7 +69,7 @@ const cards: Record<string, { mount: () => Promise<any>; loaded: RegExp }> = {
     },
   },
   "cache keepalive": {
-    loaded: /开启空闲保活/,
+    loaded: /Keep warm while idle/,
     mount: async () => {
       const { createKeepaliveDraft } = await load("/src/features/settings/drafts/createKeepaliveDraft.ts");
       const { CacheKeepaliveCard } = await load("/src/features/settings/cards/CacheKeepaliveCard.tsx");
@@ -79,7 +79,7 @@ const cards: Record<string, { mount: () => Promise<any>; loaded: RegExp }> = {
     },
   },
   "quota automation": {
-    loaded: /开启额度自动化/,
+    loaded: /Use the quota automation/,
     mount: async () => {
       const { createQuotaDraft } = await load("/src/features/settings/drafts/createQuotaDraft.ts");
       const { QuotaAutomationCard } = await load("/src/features/settings/cards/QuotaAutomationCard.tsx");
@@ -92,7 +92,7 @@ const cards: Record<string, { mount: () => Promise<any>; loaded: RegExp }> = {
     },
   },
   "decision service": {
-    loaded: /自动选档/,
+    loaded: /Automatic tier/,
     mount: () =>
       mountDecision({ loadDecision: flaky({ prefetch_backend: "low", api_key_env: "", configured: false }) }),
   },
@@ -127,7 +127,7 @@ test("the Claude channel can be chosen after a failed first load", async (t) => 
   await settle();
   const radios = () => findAll(root, (node) => node.props.type === "radio");
   assert.ok(radios().every((radio) => radio.props.disabled));
-  click(button(root, "重试"));
+  click(button(root, "Try again"));
   await settle();
   assert.deepEqual(
     radios().map((radio) => [radio.props.disabled, radio.props.checked]),
@@ -149,5 +149,5 @@ test("the decision settings tell an old server from a lost connection", async (t
   });
   t.after(dispose);
   await settle();
-  assert.match(alerts(root).join("|"), /当前服务暂不支持智能选档决策设置/);
+  assert.match(alerts(root).join("|"), /This server has no settings for automatic decisions/);
 });

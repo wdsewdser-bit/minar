@@ -1,4 +1,5 @@
 import { createMemo, createSignal } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import type { AuthSessionInfo, SessionView, TimelineMessage } from "../../types.ts";
 import { createAttachmentDrafts } from "../attachments/createAttachmentDrafts.ts";
 import type { ComposerDrafts, SubmittedDraft } from "./composerDrafts.ts";
@@ -60,7 +61,9 @@ export function createComposerSubmit(deps: ComposerDeps) {
       message.contentDeferred ||
       message.attachments?.length
     ) {
-      setActionFeedback("当前无法恢复这条消息，请切回原会话并检查正文或附件。");
+      setActionFeedback(
+        t("This message cannot be put back here. Go to its session and check the text and the attachments."),
+      );
       return;
     }
     if (
@@ -70,10 +73,10 @@ export function createComposerSubmit(deps: ComposerDeps) {
       attachmentDrafts.items().length ||
       !composerDrafts.restoreEmpty(sid, message.text)
     ) {
-      setActionFeedback("当前有草稿或发送操作，未覆盖。可以复制原文。");
+      setActionFeedback(t("There is a draft or a message on its way, so nothing was replaced. You can copy the text."));
       return;
     }
-    setActionFeedback("已恢复到草稿，未发送");
+    setActionFeedback(t("Back in the draft, not sent"));
   };
 
   const resetAllDraftState = () => {

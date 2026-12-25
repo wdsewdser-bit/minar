@@ -8,6 +8,7 @@ import { RevertDialog } from "../features/revert/RevertDialog.tsx";
 import { CreateSessionDialog } from "../features/sessions/CreateSessionDialog.tsx";
 import { DeleteSessionDialog } from "../features/sessions/DeleteSessionDialog.tsx";
 import { RenameSessionDialog } from "../features/sessions/RenameSessionDialog.tsx";
+import { t } from "../i18n/translate.ts";
 import { CommandPalette } from "./CommandPalette.tsx";
 import { commandItems } from "./commands.ts";
 import { useApp } from "./context.ts";
@@ -48,13 +49,13 @@ export function Overlays() {
         <div class="drop-overlay" aria-hidden="true">
           <div class="drop-card">
             <Icon name="plus" size={20} />
-            <span>松开即可添加为附件</span>
+            <span>{t("Drop to attach")}</span>
           </div>
         </div>
       </Show>
       <Show when={shownReceipt()} keyed>
         {(shown) => (
-          <LazyDialog name="本轮用量明细" page={receiptDialog} onClose={closeReceipt}>
+          <LazyDialog name={t("Usage of this turn")} page={receiptDialog} onClose={closeReceipt}>
             {({ RunReceiptDialog }) => (
               <RunReceiptDialog
                 sessionId={shown.sessionId}
@@ -75,8 +76,8 @@ export function Overlays() {
         />
       </Show>
       <Show when={authSession() && !ready() && running()}>
-        <div class="reconnect-stop" role="group" aria-label="断线停止">
-          <span>消息连接正在恢复，仍可停止当前回合</span>
+        <div class="reconnect-stop" role="group" aria-label={t("Stop while offline")}>
+          <span>{t("The connection is coming back. You can already stop the turn")}</span>
           <StopButton offline />
         </div>
       </Show>

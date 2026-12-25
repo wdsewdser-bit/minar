@@ -3,6 +3,7 @@ import { Icon } from "../../components/Icon.tsx";
 import { KeyedFor } from "../../components/KeyedFor.tsx";
 import { LoadError } from "../../components/LoadError.tsx";
 import { Popover } from "../../components/Popover.tsx";
+import { t } from "../../i18n/translate.ts";
 import { formatTokens } from "../../lib/format/tokens.ts";
 import { createModelPool, type ModelPoolSource, type ModelPoolState } from "./createModelPool.ts";
 import { ModelPoolGroup } from "./ModelPoolGroup.tsx";
@@ -15,19 +16,21 @@ export function ModelPool(props: ModelPoolSource) {
   const pool = createModelPool(props);
   const summary = () => {
     const items = pool.items();
-    if (!items) return pool.loadError() ? "模型读取失败" : "正在读取模型…";
-    return `已启用 ${items.filter(pool.isEnabled).length} / ${items.length} 个模型`;
+    if (!items) return pool.loadError() ? t("The models could not be read") : t("Reading the models…");
+    return t("{on} of {all} models are on", { on: items.filter(pool.isEnabled).length, all: items.length });
   };
   return (
     <div class="pool-row">
       <div class="row-l">
-        <div>可用模型</div>
+        <div>{t("Available models")}</div>
         <div class="row-d">
-          关闭的模型会从聊天和档位的备选列表隐藏，不会删除历史记录。设置存在服务端，命令行与网页共用。
+          {t(
+            "A model that is off is hidden from the chat and from the second models of the tiers. The history is kept. The server stores this, for the command line and this page alike.",
+          )}
         </div>
       </div>
       <Popover
-        ariaLabel="管理可用模型"
+        ariaLabel={t("Manage available models")}
         value={summary()}
         triggerClass="select-trigger pool-trigger"
         panelClass="pool-popover"
@@ -56,14 +59,16 @@ function PoolPanel(props: { pool: ModelPoolState }) {
       <input
         class="mt-search"
         type="search"
-        aria-label="搜索模型"
-        placeholder="搜索模型或供应商"
+        aria-label={t("Search models")}
+        placeholder={t("Search for a model or a provider")}
         value={query()}
         onInput={(e) => setQuery(e.currentTarget.value)}
       />
       <p class="pool-foot muted">
-        没有已知输出上限的模型使用全局默认 {formatTokens(globalOutput())}
-        ，在「功能与上下文」中修改。优先级：模型单独设置 &gt; 已知能力 &gt; 全局默认
+        {t(
+          "Models without a known output limit use the global default, {limit}. Change it in “Features and context”. What counts first: the setting of the model, then its known limit, then the global default.",
+          { limit: formatTokens(globalOutput()) },
+        )}
       </p>
       <Show when={error()}>
         <p class="inline-alert" role="alert">
@@ -72,7 +77,7 @@ function PoolPanel(props: { pool: ModelPoolState }) {
         </p>
       </Show>
       <Show when={loadError()}>
-        <LoadError message={`读取失败：${loadError()}`} onRetry={() => void reload()} />
+        <LoadError message={t("Could not be read: {error}", { error: loadError() })} onRetry={() => void reload()} />
       </Show>
       <div class="pool-list">
         <KeyedFor
@@ -80,7 +85,7 @@ function PoolPanel(props: { pool: ModelPoolState }) {
           by={([provider]) => provider}
           fallback={
             <Show when={items() || !loadError()}>
-              <p class="empty-hint">{items() ? "没有匹配的模型" : "正在读取…"}</p>
+              <p class="empty-hint">{items() ? t("No models match") : t("Reading…")}</p>
             </Show>
           }
         >
@@ -88,9 +93,9 @@ function PoolPanel(props: { pool: ModelPoolState }) {
         </KeyedFor>
       </div>
       <p class="pool-foot muted">
-        被档位绑定的模型不能关闭，先在下方改绑定。缓存时间支持 5m / 1h / 秒数（0=关闭），留空=继承；保活间隔需 ≥30s
-        且小于缓存时间。注：Claude / Anthropic 通道 wire 上仅支持 5m（300s）和
-        1h（3600s），填其它值会阻止保活并回退默认请求 TTL；其它通道仅影响保活计时。
+        {t(
+          "A model that a tier uses cannot be switched off. Choose another model for the tier below first. Cache lifetime: 5m, 1h or seconds, 0 = off, empty = inherited. Keep-warm interval: at least 30 s and shorter than the cache lifetime. The Claude and Anthropic channels only know 5m (300 s) and 1h (3600 s): any other value stops keeping warm there, and requests use the standard lifetime. On the other channels it only sets the timing.",
+        )}
       </p>
     </div>
   );

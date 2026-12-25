@@ -8,7 +8,7 @@ const joined = (tokens: Token[]) => tokens.map((t) => t.text).join("");
 /** The colour of every character, however the text is cut into pieces. */
 const colours = (tokens: Token[]) => tokens.flatMap((t) => [...t.text].map((char) => [char, t.kind]));
 
-test("片段拼回去等于原文，不认识的语言和没有语言都原样返回", () => {
+test("the pieces make the original text again; an unknown or a missing language returns it as it is", () => {
   const samples: [string, string][] = [
     // biome-ignore lint/suspicious/noTemplateCurlyInString: the sample is source text
     ["ts", "const a = `tpl ${x}`; // c\n/* b */ let s = 'it\\'s';"],
@@ -28,7 +28,7 @@ test("片段拼回去等于原文，不认识的语言和没有语言都原样�
   assert.deepEqual(highlight("x = 1", ""), [{ text: "x = 1" }]);
 });
 
-test("关键字、字符串、注释、数字各归各类", () => {
+test("keywords, strings, comments and numbers get their own classes", () => {
   const ts = highlight('const n = 42; // why\nreturn "a // b";', "ts");
   assert.deepEqual(kinds(ts, "kw"), ["const", "return"]);
   assert.deepEqual(kinds(ts, "num"), ["42"]);
@@ -41,7 +41,7 @@ test("关键字、字符串、注释、数字各归各类", () => {
   assert.deepEqual(kinds(highlight("select a from t", "sql"), "kw"), ["select", "from"]);
 });
 
-test("Rust 的生命周期不是字符串，shell 里的撇号不会把后面整块染色", () => {
+test("a lifetime in Rust is no string, and an apostrophe in a shell command does not colour the rest", () => {
   const rust = highlight("fn f<'a>(x: &'a str) -> char { 'x' }", "rust");
   assert.deepEqual(kinds(rust, "str"), ["'x'"]);
   const sh = highlight("echo don't stop\nif true; then ls; fi", "bash");
@@ -51,7 +51,7 @@ test("Rust 的生命周期不是字符串，shell 里的撇号不会把后面整
   assert.deepEqual(kinds(highlight("url: http://x/#frag # real", "yaml"), "com"), ["# real"]);
 });
 
-test("JSON 的键和值分开，差异按行分增删", () => {
+test("keys and values of JSON differ, and a diff is coloured line by line", () => {
   const json = highlight('{"a": "b", "n": 1.5, "t": true}', "json");
   assert.deepEqual(kinds(json, "kw"), ['"a"', '"n"', '"t"', "true"]);
   assert.deepEqual(kinds(json, "str"), ['"b"']);
@@ -62,7 +62,7 @@ test("JSON 的键和值分开，差异按行分增删", () => {
   assert.deepEqual(kinds(diff, "add"), ["+new\n"]);
 });
 
-test("过长的代码不着色，围栏信息只取第一个词", () => {
+test("very long code gets no colours, and only the first word after the fence counts", () => {
   const long = "const x = 1;\n".repeat(Math.ceil(MAX_HIGHLIGHT_CHARS / 13) + 1);
   assert.equal(highlight(long, "ts").length, 1);
   assert.equal(fenceLanguage(' TypeScript title="a.ts"'), "typescript");

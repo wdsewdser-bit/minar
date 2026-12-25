@@ -1,4 +1,5 @@
 import { createSignal } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import { omitKey } from "../../lib/record.ts";
 import type { HarnessRpcClient } from "../../rpc/client.ts";
 import { RpcError } from "../../rpc/codec.ts";
@@ -32,7 +33,7 @@ export function createPermissionReplies(deps: {
             if (err instanceof RpcError && err.codeName === "NOT_FOUND") {
               expired = true;
               dispatch({ type: "permission.expired", permissionId });
-              setActionFeedback("这个审批已失效");
+              setActionFeedback(t("This request is no longer waiting"));
               return;
             }
             throw err;

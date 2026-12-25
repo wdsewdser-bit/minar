@@ -1,3 +1,4 @@
+import { t } from "../../i18n/translate.ts";
 import { errorText } from "../../lib/errors.ts";
 import type { ProviderModelCapability, ProviderStatus } from "../../rpc/wire.ts";
 import type { ModelPoolItem, ThinkingLevel, TierBindingTarget } from "../../types.ts";
@@ -12,7 +13,11 @@ export function providerAvailability(p: ProviderStatus | undefined): "ready" | "
 
 export const unavailableProviderLabel = (p: ProviderStatus): string => {
   const availability = providerAvailability(p);
-  return availability === "checking" ? "检测中" : availability === "unknown" ? "未确认" : "不可用";
+  return availability === "checking"
+    ? t("checking")
+    : availability === "unknown"
+      ? t("Not confirmed")
+      : t("not available");
 };
 
 const ALL_LEVELS: ThinkingLevel[] = ["off", "low", "medium", "high", "xhigh", "max"];
@@ -91,7 +96,7 @@ export function modelChoices(p?: ProviderStatus, showSonnet = false): string[] {
 export function modelOptionLabel(id: string, p?: ProviderStatus, pool?: ModelPoolItem[]): string {
   return (
     modelLabel(id, pool, p?.provider_id, p) +
-    (p?.models_supplemental?.includes(id) ? " · 列表未收录，按已知可用加入" : "")
+    (p?.models_supplemental?.includes(id) ? t(" · not in the list, added because it is known to work") : "")
   );
 }
 
@@ -145,13 +150,13 @@ export function autoThinkingReason(
   model: string,
   pool?: ModelPoolItem[],
 ): string | null {
-  if (!p?.available) return "供应商不可用";
-  if (p.kind === "agy") return "AGY 当前协议不能独立调强度而保持模型不变";
+  if (!p?.available) return t("The provider is not available");
+  if (p.kind === "agy") return t("AGY cannot change the effort without changing the model");
   if (p.kind === "claude" || p.kind === "claude-bridge")
     return p.thinking_capabilities?.[model]?.supports_effort === true
       ? null
-      : "SDK 未确认当前模型支持 effort，请重新检测";
-  return thinkingChoices(p, model, pool).length > 1 ? null : "当前模型不支持可调思考强度";
+      : t("The SDK did not confirm that this model has an effort setting. Check again");
+  return thinkingChoices(p, model, pool).length > 1 ? null : t("This model has no effort setting");
 }
 
 export function thinkingChoices(p: ProviderStatus | undefined, model: string, pool?: ModelPoolItem[]): ThinkingLevel[] {
@@ -245,9 +250,11 @@ export function restoreThinking(
 export function providerDeleteError(err: unknown): string {
   const raw = errorText(err);
   const code = (err as { codeName?: string } | null)?.codeName ?? raw;
-  if (/PROVIDER_BUSY/.test(code + raw)) return "有回合正在运行或待提交，等回合完成后再删除";
-  if (/BUILTIN_CHATGPT/.test(code + raw)) return "ChatGPT 是内置供应商，不能删除；可在上方管理订阅账号";
-  if (/KEY_DELETE_FAILED/.test(code + raw)) return "本地密钥清理失败，供应商未删除";
-  if (/FORBIDDEN/.test(raw)) return "当前设备没有管理权限";
-  return "删除失败：" + raw.split(/\r?\n/)[0];
+  if (/PROVIDER_BUSY/.test(code + raw)) return t("A turn is running or waiting. Delete it after that");
+  if (/BUILTIN_CHATGPT/.test(code + raw))
+    return t("ChatGPT is built in and cannot be deleted. Its accounts are managed above");
+  if (/KEY_DELETE_FAILED/.test(code + raw))
+    return t("The saved key could not be removed, so the provider was not deleted");
+  if (/FORBIDDEN/.test(raw)) return t("This device does not have the right to manage");
+  return t("Not deleted: {error}", { error: raw.split(/\r?\n/)[0] });
 }

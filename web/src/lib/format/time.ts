@@ -1,12 +1,13 @@
+import { locale, t } from "../../i18n/translate.ts";
 import type { SubagentItem } from "../../types.ts";
 
-/** 45 秒, 28 分 25 秒, 2 小时 3 分. */
+/** 45 s, 28 min 25 s, 2 h 3 min. */
 export function formatElapsed(seconds: number): string {
   const sec = Math.max(0, Math.floor(seconds));
-  if (sec < 60) return `${sec} 秒`;
+  if (sec < 60) return t("{sec} s", { sec });
   const min = Math.floor(sec / 60);
-  if (min < 60) return `${min} 分 ${sec % 60} 秒`;
-  return `${Math.floor(min / 60)} 小时 ${min % 60} 分`;
+  if (min < 60) return t("{min} min {sec} s", { min, sec: sec % 60 });
+  return t("{hours} h {min} min", { hours: Math.floor(min / 60), min: min % 60 });
 }
 
 /** 42 ms, 1.2 s, and from one minute on as `formatElapsed`. */
@@ -26,24 +27,26 @@ export function formatTime(ms: number | null | undefined, now: number = Date.now
   if (!ms) return "—";
   const at = new Date(ms);
   const today = new Date(now);
-  const time = at.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  const time = at.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
   if (at.toDateString() === today.toDateString()) return time;
-  const year = at.getFullYear() === today.getFullYear() ? "" : at.getFullYear() + "年";
-  return `${year}${at.getMonth() + 1}月${at.getDate()}日 ${time}`;
+  return `${formatDate(at, at.getFullYear() !== today.getFullYear())} ${time}`;
 }
 
-/** Date and time with seconds, for a tooltip. */
-export const formatExactTime = (ms: number) => new Date(ms).toLocaleString("zh-CN", { hourCycle: "h23" });
+const formatDate = (at: Date, withYear = false) =>
+  at.toLocaleDateString(locale, { month: "short", day: "numeric", ...(withYear && { year: "numeric" }) });
 
-/** 刚刚, 5 分钟前, 3 小时前, then the date: short enough for a list row. */
+/** Date and time with seconds, for a tooltip. */
+export const formatExactTime = (ms: number) =>
+  new Date(ms).toLocaleString(locale, { dateStyle: "medium", timeStyle: "medium", hourCycle: "h23" });
+
+/** just now, 5 min ago, 3 h ago, then the date: short enough for a list row. */
 export function relativeTime(atMs: number | undefined, nowMs: number): string {
   if (!atMs) return "";
   const sec = Math.max(0, Math.round((nowMs - atMs) / 1000));
-  if (sec < 60) return "刚刚";
-  if (sec < 3600) return `${Math.floor(sec / 60)} 分钟前`;
-  if (sec < 86_400) return `${Math.floor(sec / 3600)} 小时前`;
-  const d = new Date(atMs);
-  return `${d.getMonth() + 1}月${d.getDate()}日`;
+  if (sec < 60) return t("just now");
+  if (sec < 3600) return t("{n} min ago", { n: Math.floor(sec / 60) });
+  if (sec < 86_400) return t("{n} h ago", { n: Math.floor(sec / 3600) });
+  return formatDate(new Date(atMs));
 }
 
 export function formatSubagentDuration(
@@ -52,7 +55,7 @@ export function formatSubagentDuration(
 ): string {
   if (item.state === "running" && typeof item.started_at_ms === "number") {
     const ms = Math.max(Number(item.duration_ms ?? 0), now - item.started_at_ms);
-    return "已 " + formatElapsed(ms / 1000);
+    return t("for {time}", { time: formatElapsed(ms / 1000) });
   }
   return typeof item.duration_ms === "number" ? formatDuration(item.duration_ms) : "";
 }

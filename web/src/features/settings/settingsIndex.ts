@@ -1,3 +1,4 @@
+import { t } from "../../i18n/translate.ts";
 import { FEATURE_FLAGS_META, type FeatureFlagMeta } from "./featureMeta.ts";
 
 export type SettingsSection =
@@ -20,75 +21,89 @@ interface SectionInfo {
 export const SETTINGS_SECTIONS: readonly SectionInfo[] = [
   {
     id: "features",
-    title: "预设",
-    lead: "一键选择工作模式预设，并实时查看磁盘、数据库与热更新健康状态。",
-    contents: "工作模式预设（节省上下文 / 均衡 / 原生经典）",
-    words: "preset ultra_saver balanced vanilla 预设 磁盘 健康",
+    title: t("Presets"),
+    lead: t("Choose a preset for the way of working, and see the state of the disk, the database and hot updates."),
+    contents: t("Ways of working (save context / balanced / classic)"),
+    words: t("preset ultra_saver balanced vanilla disk health"),
   },
   {
     id: "tiers",
-    title: "模型与档位",
-    lead: "管理共享模型池、四档位主备模型绑定与 Ultra 协作角色默认档位。",
-    contents: "共享模型池与四档位绑定（low / med / high / xhigh）",
-    words: "model pool tier ultra 模型 档位 输出上限",
+    title: t("Models and tiers"),
+    lead: t(
+      "The shared model pool, the main and second models of the four tiers, and the default tiers of the Ultra roles.",
+    ),
+    contents: t("Shared model pool and the models of the four tiers (low / med / high / xhigh)"),
+    words: t("model pool tier ultra output limit"),
   },
   {
     id: "providers",
-    title: "供应商与账户",
-    lead: "连接模型供应商、管理订阅登录与本机凭据。",
-    contents: "供应商连接、ChatGPT 登录与 Claude 通道",
-    words: "provider api key chatgpt claude 供应商 密钥 账户",
+    title: t("Providers and accounts"),
+    lead: t("Connect model providers, and manage logins and the credentials on this computer."),
+    contents: t("Connections to providers, the ChatGPT login and the Claude channel"),
+    words: t("provider api key chatgpt claude account"),
   },
   {
     id: "devices",
-    title: "设备与配对",
-    lead: "查看本设备授权状态、生成手机配对码或撤销已配对设备。",
-    contents: "设备配对二维码、授权范围与注销",
-    words: "device pair qr logout 设备 配对 注销",
+    title: t("Devices and pairing"),
+    lead: t("See the rights of this device, create pairing codes for phones and revoke paired devices."),
+    contents: t("QR code for pairing, rights and logging out"),
+    words: t("device pair qr logout phone"),
   },
   {
     id: "appearance",
-    title: "外观与通用",
-    lead: "实时预览曜石暗 / 暖炭暗 / 纸白亮三套主题、强调色与本机消息偏好。",
-    contents: "三套主题（曜石暗 / 暖炭暗 / 纸白亮）、强调色与通知",
-    words: "theme accent dark light charcoal notify draft 主题 外观 通知 草稿",
+    title: t("Appearance and general"),
+    lead: t(
+      "Try the three themes Obsidian Dark, Charcoal Dark and Ivory Light, the accent color and the settings for messages.",
+    ),
+    contents: t("Three themes (Obsidian Dark / Charcoal Dark / Ivory Light), accent color and notifications"),
+    words: t("theme accent dark light charcoal color notify notification draft"),
   },
   {
     id: "advanced",
-    title: "功能与上下文",
-    lead: "按类别微调上下文上限、换窗阈值、图片留存、安全预检、防滑坡、子代理、缓存保活与实验开关。",
+    title: t("Features and context"),
+    lead: t(
+      "The context limit, limits for new windows, old images, checks, help for the low tier, subagents, keeping the cache warm and experiments.",
+    ),
     advanced: true,
-    contents: "上下文上限、换窗阈值、图片留存与提示缓存保活",
-    words: "context window handoff image_ttl_turns cache keepalive 上下文 换窗 缓存 保活 预检",
+    contents: t("Context limit, limits for new windows, old images and keeping the cache warm"),
+    words: t("context window handoff image_ttl_turns cache keepalive keep warm preflight check"),
   },
   {
     id: "decision",
-    title: "自动化",
-    lead: "统一管理定时自动化任务、订阅额度收尾唤醒、自动选档与提前停止续跑。",
+    title: t("Automation"),
+    lead: t(
+      "Scheduled tasks, wrapping up and waking up with the quota, the automatic tier and going on after an early stop.",
+    ),
     advanced: true,
-    contents: "定时自动化任务、额度收尾唤醒与自动选档",
-    words: "automation schedule cron interval quota decision 定时 自动化 额度 续跑 选档",
+    contents: t("Scheduled tasks, waking up with the quota and the automatic tier"),
+    words: t("automation schedule cron interval quota decision continue tier"),
   },
   {
     id: "mcp",
-    title: "MCP 服务器",
-    lead: "连接外部 MCP 服务器并管理可用工具集。",
+    title: t("MCP servers"),
+    lead: t("Connect outside MCP servers and manage their tools."),
     advanced: true,
-    contents: "外部 MCP 服务器与重连",
-    words: "mcp server tools 服务器 工具",
+    contents: t("Outside MCP servers and reconnecting"),
+    words: t("mcp server tools"),
   },
 ];
 
 /** The rows of the section "advanced" that are not a feature flag, with more words that find them. */
 const ROWS = {
-  global_context_window: ["全局默认上下文上限", "context_window 256k 上下文上限"],
-  default_max_output_tokens: ["全局默认最大输出上限", "default_max_output_tokens max_output 输出上限"],
-  handoff_percent: ["换窗阈值", "软提醒 自动换窗 handoff_soft_remind_percent handoff_force_percent"],
-  image_ttl_turns: ["图片跨窗留存轮数", "image_ttl_turns 图片 TTL"],
-  tool_surface_mode: ["工具面模式", "tool_surface_mode compact_2 classic_tools run_code"],
-  anti_slump_mode: ["防滑坡接手方式", "防滑坡模式 anti_slump_mode subagent borrow"],
-  session_subagents: ["当前会话允许子代理", "enable_subagents"],
-  cache_keepalive: ["提示缓存保活", "cache keepalive TTL 空闲保活"],
+  global_context_window: [t("Global default of the context limit"), t("context_window 256k context limit")],
+  default_max_output_tokens: [
+    t("Global default of the output limit"),
+    t("default_max_output_tokens max_output output limit"),
+  ],
+  handoff_percent: [
+    t("Limits for a new window"),
+    t("reminder automatic handoff_soft_remind_percent handoff_force_percent"),
+  ],
+  image_ttl_turns: [t("Turns that keep their images"), t("image_ttl_turns images TTL")],
+  tool_surface_mode: [t("Tool surface"), "tool_surface_mode compact_2 classic_tools run_code"],
+  anti_slump_mode: [t("How the low tier gets help"), t("anti-slump anti_slump_mode subagent borrow")],
+  session_subagents: [t("Subagents in this session"), "enable_subagents"],
+  cache_keepalive: [t("Keep the prompt cache warm"), t("cache keepalive TTL idle keep warm")],
 } as const;
 export type SettingsRowId = keyof typeof ROWS;
 
@@ -97,8 +112,7 @@ const contains = (query: string, ...texts: string[]) =>
 
 /** Whether the search leaves a row on the page. An empty query leaves all of them. */
 export const showsRow = (query: string, row: SettingsRowId) => contains(query, ...ROWS[row]);
-export const showsFlag = (query: string, flag: FeatureFlagMeta) =>
-  contains(query, flag.zh, flag.en, flag.descZh, flag.key);
+export const showsFlag = (query: string, flag: FeatureFlagMeta) => contains(query, flag.name, flag.about, flag.key);
 
 export interface SettingsHit {
   section: SettingsSection;
@@ -111,7 +125,7 @@ const MAX_HITS = 8;
 /** The places in the settings that a query finds, whole sections first. */
 export function searchSettings(query: string): SettingsHit[] {
   if (!query.trim()) return [];
-  const advanced = (label: string): SettingsHit => ({ section: "advanced", label, sub: "功能与上下文" });
+  const advanced = (label: string): SettingsHit => ({ section: "advanced", label, sub: t("Features and context") });
   return [
     ...SETTINGS_SECTIONS.filter((section) => contains(query, section.contents, section.words)).map((section) => ({
       section: section.id,
@@ -121,6 +135,6 @@ export function searchSettings(query: string): SettingsHit[] {
     ...Object.values(ROWS)
       .filter((texts) => contains(query, ...texts))
       .map(([title]) => advanced(title)),
-    ...FEATURE_FLAGS_META.filter((flag) => showsFlag(query, flag)).map((flag) => advanced(flag.zh)),
+    ...FEATURE_FLAGS_META.filter((flag) => showsFlag(query, flag)).map((flag) => advanced(flag.name)),
   ].slice(0, MAX_HITS);
 }

@@ -1,5 +1,6 @@
 import { For, Show } from "solid-js";
 import { Icon } from "../../components/Icon.tsx";
+import { t } from "../../i18n/translate.ts";
 import { formatBytes } from "../../lib/format/bytes.ts";
 import { DRAINING_NOTICE } from "../../rpc/hotRetry.ts";
 import type { AttachmentDraft } from "./attachments.ts";
@@ -19,8 +20,8 @@ export function AttachmentPicker(props: {
       <button
         class="attachment-add icon-btn"
         type="button"
-        aria-label="添加图片或文件"
-        title="添加图片或文件（也可粘贴或拖入）"
+        aria-label={t("Add a picture or a file")}
+        title={t("Add a picture or a file (pasting and dropping work as well)")}
         onClick={() => input?.click()}
       >
         <Icon name="plus" size={16} />
@@ -30,7 +31,7 @@ export function AttachmentPicker(props: {
         hidden
         type="file"
         multiple
-        aria-label="选择图片或文件"
+        aria-label={t("Choose pictures or files")}
         onChange={(e) => {
           props.onFiles(Array.from(e.currentTarget.files ?? []));
           e.currentTarget.value = "";
@@ -66,22 +67,24 @@ export function AttachmentPicker(props: {
                     </Show>
                     <Show when={a.status === "uploading" && !a.waiting}>
                       <progress max="100" value={a.progress} />
-                      <span>上传中 {a.progress}%</span>
+                      <span>{t("Uploading {percent}%", { percent: a.progress })}</span>
                     </Show>
                     <Show when={a.status === "staged"}>
                       <Icon name="clock" size={12} />
-                      <span>发送时上传 · {formatBytes(a.file.size)}</span>
+                      <span>{t("Uploaded when you send · {size}", { size: formatBytes(a.file.size) })}</span>
                     </Show>
                     <Show when={a.status === "ready"}>
                       <Icon name="check" size={12} />
-                      <span>已上传 · {formatBytes(a.file.size)}</span>
+                      <span>{t("Uploaded · {size}", { size: formatBytes(a.file.size) })}</span>
                     </Show>
                     <Show when={a.status === "failed"}>
                       <span role="alert" class="warn-text">
-                        {a.error?.startsWith("上传失败") ? a.error : `上传失败：${a.error}`}
+                        {a.error?.startsWith(t("Not uploaded"))
+                          ? a.error
+                          : t("Not uploaded: {error}", { error: a.error ?? "" })}
                       </span>
                       <button type="button" class="btn-link" onClick={() => props.onRetry(a)}>
-                        重试
+                        {t("Try again")}
                       </button>
                     </Show>
                   </span>
@@ -89,7 +92,7 @@ export function AttachmentPicker(props: {
                 <button
                   type="button"
                   class="icon-btn attachment-remove"
-                  aria-label={"移除 " + a.file.name}
+                  aria-label={t("Remove {name}", { name: a.file.name })}
                   onClick={() => props.onRemove(a.key)}
                 >
                   <Icon name="close" size={13} />

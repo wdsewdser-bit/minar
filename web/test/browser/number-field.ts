@@ -8,7 +8,7 @@ test("a number field keeps what is typed and reports only finished numbers", { t
     const edit = (label: string) => evaluate(`(${field(label)}.focus(), ${field(label)}.select())`);
     const shown = (label: string) => evaluate(`${field(label)}.value`);
     const stored = (key: string) => evaluate(`window.settings().${key}`);
-    const threshold = "自动续跑概率阈值";
+    const threshold = "Probability needed for going on";
 
     await edit(threshold);
     await keyboard.type("0.95");
@@ -32,7 +32,7 @@ test("a number field keeps what is typed and reports only finished numbers", { t
     assert.equal(await stored("early_stop_threshold"), 0.85);
 
     // Whole numbers: the first digits are below the minimum of 100 ms.
-    const timeout = "回合末决策超时";
+    const timeout = "Time limit for the decision at the end of a turn";
     await edit(timeout);
     await keyboard.type("2500");
     assert.equal(await shown(timeout), "2500");

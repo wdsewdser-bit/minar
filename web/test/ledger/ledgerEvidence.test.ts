@@ -7,7 +7,11 @@ import { htmlOf } from "../helpers/html.ts";
 import { ssrServer } from "../helpers/viteServer.ts";
 
 test("only attested primary and bridge references become clickable, never list indices or child notes", () => {
-  const content = JSON.stringify({ task_id: "t", title: "决定", evidence: [7, 8, 8, 0, "09", 9223372036854770000] });
+  const content = JSON.stringify({
+    task_id: "t",
+    title: "A decision",
+    evidence: [7, 8, 8, 0, "09", 9223372036854770000],
+  });
   const main = ledgerItems([
     {
       note_id: "inline",
@@ -41,7 +45,7 @@ test("only attested primary and bridge references become clickable, never list i
     { seq: "7", readable: false },
     { seq: "8", readable: false },
   ]);
-  const [loose] = buildLedgerModel([{ seq: "12", content: "决定", noteId: "real", evidenceSeq: "99" }]).loose;
+  const [loose] = buildLedgerModel([{ seq: "12", content: "A decision", noteId: "real", evidenceSeq: "99" }]).loose;
   assert.deepEqual(citations(loose), [{ seq: "99", readable: true }]);
   assert.deepEqual(citations({ ...loose, evidenceSeq: undefined }), []);
 });
@@ -70,13 +74,13 @@ test("receipt shows provenance and folded status, never a body or an error dump"
     };
   }, address);
   assert.equal(calls, 1);
-  assert.match(current!.title, /run_code · 已完成/);
-  assert.match(current!.meta!, /已折叠或回退/);
+  assert.match(current!.title, /run_code · Done/);
+  assert.match(current!.meta!, /Folded or taken back/);
   assert.doesNotMatch(JSON.stringify(current), /private/);
   await viewer.open(async () => {
     throw new Error("private");
   }, address);
-  assert.match(current!.title, /读取失败/);
+  assert.match(current!.title, /It could not be read\. Check the connection and the right to read\./);
   assert.doesNotMatch(JSON.stringify(current), /private/);
 });
 
@@ -86,16 +90,16 @@ test("shows truncated source and separate unavailable states; rejects mismatched
     current = view;
   });
   await viewer.open(
-    async () => ({ ...response, kind: "user", text: "决定", display_seq: "1", truncated: true }),
+    async () => ({ ...response, kind: "user", text: "A decision", display_seq: "1", truncated: true }),
     address,
   );
-  assert.equal(current?.text, "决定");
-  assert.match(current!.meta!, /原始输入 #1.*仅显示开头/);
+  assert.equal(current?.text, "A decision");
+  assert.match(current!.meta!, /original input #1.*only the start is shown/);
   for (const [status, label] of [
-    ["missing", "找不到"],
-    ["evicted", "已清理"],
-    ["unsupported", "安全"],
-    ["unverified", "无法核实"],
+    ["missing", "The original entry was not found."],
+    ["evicted", "The original text has been cleaned up and cannot be shown."],
+    ["unsupported", "This entry has nothing that can be shown safely."],
+    ["unverified", "This reference could not be checked."],
   ]) {
     await viewer.open(async () => ({ ...response, status, text: "private" }), address);
     assert.ok(current!.title.includes(label));
@@ -152,11 +156,11 @@ test("the rendered main ledger advertises evidence on demand only; older servers
       {
         ...note,
         note_id: "bridge-ledger-a",
-        content: JSON.stringify({ task_id: "t", title: "任务", text: "最新", evidence: [7, 8] }),
+        content: JSON.stringify({ task_id: "t", title: "A task", text: "newest", evidence: [7, 8] }),
         evidence_seq: "7",
         source: "user_rpc",
       },
-      { ...note, note_id: "loose", task_key: undefined, content: "其他笔记", evidence_seq: "12" },
+      { ...note, note_id: "loose", task_key: undefined, content: "Other notes", evidence_seq: "12" },
     ],
   };
   let calls = 0;
@@ -164,9 +168,9 @@ test("the rendered main ledger advertises evidence on demand only; older servers
     calls++;
   };
   const html = renderToString(() => LedgerPanel({ session, readEvidence }));
-  for (const seq of ["2", "7", "8", "12"]) assert.ok(html.includes('aria-label="查看证据 #' + seq + '"'), html);
+  for (const seq of ["2", "7", "8", "12"]) assert.ok(html.includes('aria-label="Show evidence #' + seq + '"'), html);
   assert.equal(calls, 0);
   const old = htmlOf(() => LedgerPanel({ session }));
   assert.match(old, /#8/);
-  assert.doesNotMatch(old, /查看证据/);
+  assert.doesNotMatch(old, /Show evidence #/);
 });

@@ -21,15 +21,15 @@ test("copying a message that is not loaded yet reads its full text first", async
         return writeOk;
       },
     });
-  assert.match(await run(false, true), /没有读到/);
+  assert.match(await run(false, true), /Not copied: the full text could not be read\. Try again later/);
   assert.deepEqual(written, []);
-  assert.match(await run(true, false), /再点一次/);
+  assert.match(await run(true, false), /The full text is loaded\. Press “Copy” once more/);
   assert.deepEqual(written, ["full text"]);
-  assert.equal(await run(true, true), "已复制到剪贴板");
+  assert.equal(await run(true, true), "Copied to the clipboard");
   deferred = true;
   text = "preview";
-  assert.equal(await run(true, true), "已复制完整正文到剪贴板");
+  assert.equal(await run(true, true), "The full text is on the clipboard");
   assert.equal(written.at(-1), "full text");
   deferred = false;
-  assert.match(await run(true, false), /^复制失败/);
+  assert.match(await run(true, false), /^Not copied/);
 });
