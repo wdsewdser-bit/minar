@@ -1788,6 +1788,48 @@ async fn experimental_cost_advice_is_once_at_an_eligible_checkpoint_never_a_swit
     assert!(reopened.state.lock().await.window.cost_hint_sent);
 }
 
+/// The page shows the advice of an API window and hides the one of a Claude window, which the bridge shows itself.
+#[tokio::test]
+async fn the_events_of_a_window_name_the_channel_they_come_from() {
+    for (in_turn, source) in [(true, "api"), (false, "claude_sdk")] {
+        let (_dir, mut turn) = fixture();
+        turn.in_turn = in_turn;
+        turn.limit = 256_000;
+        turn.cost_hint_tokens = 100_000;
+        let window = Window { native: "new".into(), tokens: 130_000, requests: 1, ..Window::default() };
+        let mut state = State { window: window.clone(), ..State::default() };
+        turn.cost_advice(&mut state).unwrap();
+        turn.event(SWITCH, json!({"new_native_session":"new"})).unwrap();
+        turn.event("context.bridge_ledger", json!({"native":"new"})).unwrap();
+        assert!(turn.voluntary(&window, true).unwrap().unwrap().contains("cooldown"));
+        let sources = turn
+            .store
+            .read_with(|c| {
+                let mut rows = c.prepare("SELECT type,json_extract(payload_json,'$.source') FROM event WHERE type LIKE 'context.handoff_%' ORDER BY seq")?;
+                let rows = rows.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            })
+            .unwrap();
+        let expected =
+            ["context.handoff_advised", "context.handoff_rejected"].map(|kind| (kind.to_owned(), source.to_owned()));
+        assert_eq!(sources, expected);
+    }
+}
+
+/// The limit of the model can change within a turn while a tool call is still busy with the old controller.
+#[tokio::test]
+async fn a_rebuilt_controller_keeps_the_counters_that_a_tool_call_holds() {
+    let (_dir, previous) = fixture();
+    let (_other_dir, next) = fixture();
+    let mut held = previous.state.lock().await;
+    held.window.requests = 7;
+    let next = next.inherit(&previous);
+    held.rollovers = 2;
+    drop(held);
+    let state = next.state.lock().await;
+    assert_eq!((state.window.requests, state.rollovers), (7, 2));
+}
+
 #[tokio::test]
 async fn explicit_checkpoint_never_overrides_a_decision_pause_or_no_progress() {
     use harness_types::events::RunStatus;
