@@ -17,7 +17,7 @@ use harness_tools::{
     SyntaxCheck, SyntaxPreflightChecker, SyntaxToolOutcome, SyntaxToolRunner, SystemSyntaxToolRunner, TierCheckResult,
     TierLimit, ToolGateway, ToolsError, TouchedFile, WriteOptions,
 };
-use harness_types::{HarnessFeatures, RejectionCode, RevertMode, SessionId, WorkspaceId};
+use harness_types::{BlobRef, HarnessFeatures, RejectionCode, RevertMode, SessionId, WorkspaceId};
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -307,6 +307,26 @@ fn write_new_file_with_blank_expected_rev_creates_and_blank_on_existing_is_rejec
         .expect_err("blank expected_rev must not blind-overwrite existing file");
     assert_eq!(err.rejection_code(), Some(RejectionCode::StaleRevision));
     assert_eq!(fx.read_disk("fresh.txt"), b"hello\n");
+}
+
+/// With a session the record of a change takes the bytes in, without one the journal does.
+#[test]
+fn both_sides_of_a_change_are_kept_in_the_store() {
+    for with_session in [true, false] {
+        let fx = TestFixture::new();
+        fx.seed_file("a.txt", b"old\n");
+        let store = fx.open_store();
+        let mut gw = ToolGateway::new(&fx.workspace_root, store.clone(), HarnessFeatures::balanced());
+        if with_session {
+            gw.bootstrap_session().unwrap();
+        }
+        gw.write("a.txt", "new\n", WriteOptions { expected_rev: None, force: true }).unwrap();
+        for content in [b"old\n", b"new\n"] {
+            let hash = BlobRef::from_bytes(content, "text/plain").blake3;
+            let kept = store.get_blob(&hash).unwrap();
+            assert_eq!(kept.as_deref(), Some(content.as_slice()), "with a session: {with_session}");
+        }
+    }
 }
 
 #[test]

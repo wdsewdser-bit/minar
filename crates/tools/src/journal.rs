@@ -267,6 +267,16 @@ impl ChangeJournal {
         self.entries = entries;
     }
 
+    /// Keeps one side of a change. With a session the store takes the bytes in with the record of the change, so here
+    /// they are only named.
+    fn snapshot(&self, bytes: Option<&[u8]>) -> Result<Option<BlobRef>, ToolsError> {
+        const MEDIA_TYPE: &str = "application/octet-stream";
+        Ok(match bytes {
+            Some(bytes) if self.session_ctx.is_none() => Some(self.store.put_blob(bytes, MEDIA_TYPE)?),
+            bytes => bytes.map(|bytes| BlobRef::from_bytes(bytes, MEDIA_TYPE)),
+        })
+    }
+
     /// Phase 1: stores the content before the write as a snapshot and, with a session, records the change as 'prepared',
     /// before anything on the disk of the workspace changes.
     pub fn prepare_change(
@@ -277,10 +287,7 @@ impl ChangeJournal {
         before_bytes: Option<&[u8]>,
         bridge_origin: Option<(JobId, RunId)>,
     ) -> Result<usize, ToolsError> {
-        let before_blob = match before_bytes {
-            Some(bytes) => Some(self.store.put_blob(bytes, "application/octet-stream")?),
-            None => None,
-        };
+        let before_blob = self.snapshot(before_bytes)?;
         let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
         let change_id = ChangeId::new(persistent_id(&format!("chg-{seq}")));
 
@@ -350,49 +357,45 @@ impl ChangeJournal {
         after_bytes: Option<&[u8]>,
         unified_diff: &str,
     ) -> Result<(), ToolsError> {
-        if let Some(bytes) = after_bytes {
-            self.store.put_blob(bytes, "application/octet-stream")?;
+        let Some(ctx) = &self.session_ctx else {
+            self.snapshot(after_bytes)?;
+            return Ok(());
+        };
+        let entry = &self.entries[entry_idx];
+        let ev_seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let event_id = EventId::new(persistent_id(&format!("ev-fc-{ev_seq}")));
+        let at_ms = now_ms();
+        let completed = self.store.complete_prepared_file_change(CompletePreparedFileChangeRequest {
+            change_id: entry.change_id.clone(),
+            session_id: ctx.session_id.clone(),
+            after_bytes: after_bytes.map(|b| b.to_vec()),
+            unified_diff: unified_diff.to_owned(),
+            event_id: event_id.clone(),
+            at_ms,
+        });
+        if matches!(completed, Err(StoreError::NotFound { entity: "file_change", .. })) {
+            self.store.record_file_change_with_origin(
+                RecordFileChangeRequest {
+                    change_id: entry.change_id.clone(),
+                    workspace_id: ctx.workspace_id.clone(),
+                    session_id: ctx.session_id.clone(),
+                    call_id: None,
+                    source_checkpoint_id: None,
+                    path_display: entry.path_display.clone(),
+                    path_key: entry.path_key.clone(),
+                    operation: entry.operation.as_str().to_owned(),
+                    before_bytes: before_bytes.map(|b| b.to_vec()),
+                    after_bytes: after_bytes.map(|b| b.to_vec()),
+                    unified_diff: unified_diff.to_owned(),
+                    phase: ChangePhase::Applied.as_str().to_owned(),
+                    event_id,
+                    at_ms,
+                },
+                entry.bridge_origin.clone(),
+            )?;
+            return Ok(());
         }
-
-        if let Some(ctx) = &self.session_ctx {
-            let entry = &self.entries[entry_idx];
-            let ev_seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
-            let event_id = EventId::new(persistent_id(&format!("ev-fc-{ev_seq}")));
-            let now_ms = now_ms();
-            match self.store.complete_prepared_file_change(CompletePreparedFileChangeRequest {
-                change_id: entry.change_id.clone(),
-                session_id: ctx.session_id.clone(),
-                after_bytes: after_bytes.map(|b| b.to_vec()),
-                unified_diff: unified_diff.to_owned(),
-                event_id: event_id.clone(),
-                at_ms: now_ms,
-            }) {
-                Ok(_) => {}
-                Err(StoreError::NotFound { entity: "file_change", .. }) => {
-                    self.store.record_file_change_with_origin(
-                        RecordFileChangeRequest {
-                            change_id: entry.change_id.clone(),
-                            workspace_id: ctx.workspace_id.clone(),
-                            session_id: ctx.session_id.clone(),
-                            call_id: None,
-                            source_checkpoint_id: None,
-                            path_display: entry.path_display.clone(),
-                            path_key: entry.path_key.clone(),
-                            operation: entry.operation.as_str().to_owned(),
-                            before_bytes: before_bytes.map(|b| b.to_vec()),
-                            after_bytes: after_bytes.map(|b| b.to_vec()),
-                            unified_diff: unified_diff.to_owned(),
-                            phase: ChangePhase::Applied.as_str().to_owned(),
-                            event_id,
-                            at_ms: now_ms,
-                        },
-                        entry.bridge_origin.clone(),
-                    )?;
-                }
-                Err(err) => return Err(ToolsError::Store(err)),
-            }
-        }
-
+        completed?;
         Ok(())
     }
 
