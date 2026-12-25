@@ -14,6 +14,7 @@ use tokio::time::{sleep_until, Instant};
 
 use super::{RateLimited, RunningTurn};
 use crate::agy_bridge::encode_stdin_user_message;
+use crate::agy_bridge::protocol::turn_usage;
 use crate::agy_bridge::resident::{Ready, Resident, ResidentLaunch, Slot};
 use crate::quota_reset::is_rate_limit_text;
 use crate::AgyStreamParser;
@@ -199,9 +200,8 @@ impl ResidentTurn<'_> {
         if result["status"] != "SUCCESS" {
             let message = result["error"].as_str().unwrap_or("AGY resident returned an error").to_owned();
             let usage = self.parser.result_usage(result).filter(|_| self.confirmed);
-            let usage = usage.map(|usage| self.parser.usage_event(usage, true));
             if !is_rate_limit_text(&message) {
-                self.run.events.send_all(usage.map(Ok));
+                self.run.events.send_all(usage.map(turn_usage));
                 return Err(Failure::NotReplayed(message));
             }
             return Err(Failure::RateLimited(RateLimited {

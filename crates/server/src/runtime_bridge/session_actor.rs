@@ -369,13 +369,15 @@ pub(super) struct StoredSession {
     pub(super) child: Option<(String, subagent::api::ChildSettings)>,
 }
 
-/// A child opened as a session of its own. Only one that runs through an actor here can be.
+/// The settings of a child that is opened as a session: for its processes after a hot switch, as the lead of a member, or
+/// for what the page shows of it. That needs an actor of its own, and a child whose program calls the tools itself has
+/// none. The user writes to no child on any channel: `sessions::is_child_session` refuses that before.
 fn api_child_settings(settings_json: &str) -> Result<subagent::api::ChildSettings> {
     let settings: Value = serde_json::from_str(settings_json)?;
     let private = || Error::rpc(-32602, "PRIVATE_SUBAGENT_SESSION");
     let child = settings.get("api_child").filter(|child| !child.is_null()).ok_or_else(private)?;
     let child: subagent::api::ChildSettings = serde_json::from_value(child.clone())?;
-    if child.native_claude {
+    if child.calls_tools_itself() {
         return Err(private());
     }
     Ok(child)

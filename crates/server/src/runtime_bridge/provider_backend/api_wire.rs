@@ -67,24 +67,10 @@ fn sync_native_tool_surface(request: &mut PreparedRequest, stable_prefix: &mut O
 }
 
 fn prepare_native_tools(request: &mut PreparedRequest, jobs_available: bool) {
-    let classic = request.tools_schema["mode"] == "classic_tools";
-    if let Some(tools) = request.tools_schema["tools"].as_array_mut() {
-        if classic {
-            // Drop legacy stubs; the session window installs the executable history schema below.
-            tools.retain(|tool| {
-                tool["name"].as_str().is_some_and(|name| {
-                    matches!(
-                        name,
-                        "effort" | "subagent" | "report" | "report_blocker" | "report_safety_block" | "ask_parent"
-                    ) || is_supported_gateway_tool(name)
-                        || harness_tools::mcp::is_mcp_tool_name(name)
-                })
-            });
-        }
-        crate::bridge_mcp::advertise_subagent_rollover_budget(tools, "parameters");
-        if jobs_available {
-            crate::bridge_mcp::jobs::extend_catalog(tools, "parameters");
-        }
+    let Some(tools) = request.tools_schema["tools"].as_array_mut() else { return };
+    crate::bridge_mcp::advertise_subagent_rollover_budget(tools, "parameters");
+    if jobs_available {
+        crate::bridge_mcp::jobs::extend_catalog(tools, "parameters");
     }
 }
 

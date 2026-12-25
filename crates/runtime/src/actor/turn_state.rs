@@ -18,12 +18,13 @@ pub(super) struct StepFailure {
     pub(super) error: ProviderError,
     pub(super) text: String,
     pub(super) reasoning_text: String,
+    pub(super) native_items: Vec<harness_types::NativeItem>,
     pub(super) had_calls: bool,
 }
 
 impl From<ProviderError> for StepFailure {
     fn from(error: ProviderError) -> Self {
-        Self { error, text: String::new(), reasoning_text: String::new(), had_calls: false }
+        Self { error, text: String::new(), reasoning_text: String::new(), native_items: Vec::new(), had_calls: false }
     }
 }
 

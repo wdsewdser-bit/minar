@@ -120,6 +120,9 @@ pub fn conversation_data_bytes(root: &Path) -> u64 {
 pub struct AgyMcpSessionEnv {
     pub catalog_id: Option<String>,
     pub tool_definitions: Arc<[Value]>,
+    /// Writes the agent file without the descriptions of the tools, as an older version did when it began the
+    /// conversation. The file is the start of every request, so another text would cost the cache of all of it.
+    pub signatures_only: bool,
     pub endpoint: String,
     pub token: String,
     /// Cancels the running tool, but only when the process tree is really killed, not during the grace period.
@@ -299,7 +302,9 @@ fn signature_fields(schema: &Value, typed: bool) -> String {
         .iter()
         .map(|(name, field)| {
             let suffix = if required.contains(&name.as_str()) { "" } else { "?" };
-            if typed || field.get("enum").is_some() || matches!(field["type"].as_str(), Some("array" | "object")) {
+            let tells_more = ["enum", "const", "oneOf", "anyOf"].iter().any(|key| field.get(key).is_some())
+                || matches!(field["type"].as_str(), Some("array" | "object"));
+            if typed || tells_more {
                 format!("{name}{suffix}: {}", signature_type(field))
             } else {
                 format!("{name}{suffix}")
@@ -310,28 +315,81 @@ fn signature_fields(schema: &Value, typed: bool) -> String {
 }
 
 fn signature_type(schema: &Value) -> String {
-    if let Some(values) = schema["enum"].as_array() {
-        return values
-            .iter()
-            .map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string()))
-            .collect::<Vec<_>>()
-            .join("|");
+    let word = |value: &Value| value.as_str().map_or_else(|| value.to_string(), str::to_owned);
+    // The type can be a list as well.
+    if let Some(values) = schema["enum"].as_array().or_else(|| schema["type"].as_array()) {
+        return values.iter().map(word).collect::<Vec<_>>().join("|");
+    }
+    if let Some(value) = schema.get("const") {
+        return word(value);
     }
     match schema["type"].as_str() {
         Some("array") => format!("[{}]", signature_type(&schema["items"])),
         Some("object") if schema["properties"].is_object() => format!("{{{}}}", signature_fields(schema, false)),
         Some(kind) => kind.to_owned(),
-        None => "any".to_owned(),
+        None => match variants(schema) {
+            [] => "any".to_owned(),
+            variants => variants.iter().map(signature_type).collect::<Vec<_>>().join(" | "),
+        },
     }
 }
 
-/// The `agent.md` of a session: no built-in components, the harness tools as signatures. It never lists `tools` or
-/// `mcpServers`, those would override the global registration.
+fn variants(schema: &Value) -> &[Value] {
+    schema["oneOf"].as_array().or_else(|| schema["anyOf"].as_array()).map_or(&[], Vec::as_slice)
+}
+
+/// What a tool does, and a line for each parameter that has a text. This follows the signature of the tool.
+fn tool_texts(tool: &Value) -> String {
+    let mut out = String::new();
+    // The text of run_code has its own paragraph below the list.
+    if let Some(text) =
+        tool["description"].as_str().filter(|text| !text.trim().is_empty() && tool["name"] != "run_code")
+    {
+        out.push_str(": ");
+        out.push_str(&continued(text, 4));
+    }
+    // The program gets no answer to this call. If it runs the calls of a reply one by one, those after it never start.
+    let actions = tool["inputSchema"]["properties"]["action"]["enum"].as_array();
+    if tool["name"] == "context" && actions.is_some_and(|actions| actions.iter().any(|action| action == "new")) {
+        out.push_str(" Make this the last call of a reply when you ask for a new window: a call after it may not run.");
+    }
+    field_texts(&tool["inputSchema"], "", &mut out);
+    out
+}
+
+fn field_texts(schema: &Value, path: &str, out: &mut String) {
+    for (name, field) in schema["properties"].as_object().into_iter().flatten() {
+        let path = if path.is_empty() { name.clone() } else { format!("{path}.{name}") };
+        if let Some(text) = field["description"].as_str().filter(|text| !text.trim().is_empty()) {
+            out.push_str(&format!("\n    - `{path}`: {}", continued(text, 6)));
+        }
+        field_texts(field, &path, out);
+    }
+    if schema["items"].is_object() {
+        field_texts(&schema["items"], &format!("{path}[]"), out);
+    }
+    for variant in variants(schema) {
+        field_texts(variant, path, out);
+    }
+}
+
+/// A text of several lines as one item of a list.
+fn continued(text: &str, indent: usize) -> String {
+    let margin = " ".repeat(indent);
+    let mut lines = text.trim().lines().map(str::trim_end);
+    let first = lines.next().unwrap_or_default().to_owned();
+    lines.fold(first, |text, line| if line.is_empty() { text + "\n" } else { text + "\n" + &margin + line })
+}
+
+/// The `agent.md` of a session: no built-in components, and the harness tools. The model of AGY sees nothing of what the
+/// MCP server says about a tool, so their descriptions are here, unless the conversation began without them
+/// (`signatures_only`). The file never lists `tools` or `mcpServers`, those would override the global registration.
 pub(super) fn build_agent_markdown(
     agent_name: &str,
     system_layers: &[String],
     workspace_root: &str,
     tools: &[Value],
+    signatures_only: bool,
 ) -> String {
     let mut out = String::new();
     out.push_str("---\n");
@@ -349,10 +407,11 @@ pub(super) fn build_agent_markdown(
     out.push_str("- `ToolName` and `Arguments`: use the names and parameter signatures below.\n");
     for tool in tools {
         let Some(name) = tool["name"].as_str() else { continue };
-        if harness_tools::mcp::is_mcp_tool_name(name) {
+        if signatures_only && harness_tools::mcp::is_mcp_tool_name(name) {
             continue;
         }
-        out.push_str(&format!("  - `{name}({})`\n", signature_fields(&tool["inputSchema"], true)));
+        let texts = if signatures_only { String::new() } else { tool_texts(tool) };
+        out.push_str(&format!("  - `{name}({})`{texts}\n", signature_fields(&tool["inputSchema"], true)));
     }
     if let Some(run_code) = tools.iter().find(|tool| tool["name"] == "run_code") {
         out.push_str("\nHarness `run_code` uses the `h.*` API. A separately configured `ptc/run_code` uses `tools.*`; do not mix their APIs.\n\n");

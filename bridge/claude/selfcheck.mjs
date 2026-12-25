@@ -433,7 +433,7 @@ async function probe(options) {
           code: cli.code ?? "INTERACTIVE_CLI_DEGRADED",
           message:
             cli.error ??
-            "Interactive CLI: Harness tools only; no images, steer, rewind, fork, keepalive, or in-turn handoff.",
+            "Interactive CLI: Harness tools only; no images, steer, rewind, fork, or keepalive.",
         },
       ],
     };

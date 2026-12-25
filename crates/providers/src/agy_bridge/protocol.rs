@@ -36,6 +36,11 @@ pub(super) fn tail_utf8_bytes(text: &str, max_bytes: usize) -> &str {
     &text[text.ceil_char_boundary(text.len().saturating_sub(max_bytes))..]
 }
 
+/// The total of a turn. It replaces the partial sums that came with its requests.
+pub(super) fn turn_usage(usage: TokenUsage) -> Result<BackendEvent, ProviderError> {
+    Ok(BackendEvent::Model(ModelEvent::Usage { usage }))
+}
+
 /// A read of the transcript in the background. It has the reader until it is finished.
 pub(super) type ThinkingPoll = tokio::task::JoinHandle<IncrementalTranscriptReader>;
 
@@ -59,7 +64,6 @@ pub struct AgyStreamParser {
     pub rate_limited_message: Option<String>,
     /// None while the transcript is being read, and for good if the read was lost.
     thinking_reader: Option<IncrementalTranscriptReader>,
-    pub(super) scoped_usage: bool,
     pub(super) rate_limited_summary: Option<TokenUsage>,
     step_usage_sum: Option<TokenUsage>,
     seen_usage_steps: HashSet<u64>,
@@ -85,7 +89,6 @@ impl AgyStreamParser {
             denied_actions: Vec::new(),
             rate_limited_message: None,
             thinking_reader: Some(IncrementalTranscriptReader::default()),
-            scoped_usage: false,
             rate_limited_summary: None,
             step_usage_sum: None,
             seen_usage_steps: HashSet::new(),
@@ -249,15 +252,6 @@ impl AgyStreamParser {
         }
     }
 
-    pub(super) fn usage_event(&self, usage: TokenUsage, turn_total: bool) -> BackendEvent {
-        if self.scoped_usage {
-            BackendEvent::AgyUsage { usage, turn_total }
-        } else {
-            // Preserve the existing turn-total usage stream for main sessions.
-            BackendEvent::Model(ModelEvent::Usage { usage })
-        }
-    }
-
     fn emit_step_usage(
         &mut self,
         step_index: Option<u64>,
@@ -286,10 +280,6 @@ impl AgyStreamParser {
                 acc.clone()
             }
         };
-        if self.scoped_usage {
-            out.push(Ok(BackendEvent::AgyUsage { usage: step_u, turn_total: false }));
-            return;
-        }
         // Per-request context snapshot must precede RequestCacheUsage and PartialUsage so
         // terminal cumulative `result.usage` never overwrites true window occupancy.
         let context_tokens = step_u.total_input_tokens();
@@ -321,7 +311,7 @@ impl AgyStreamParser {
             }
         }
         if let Some(usage) = summary_usage {
-            out.push(Ok(self.usage_event(usage, true)));
+            out.push(turn_usage(usage));
         }
         out.push(Ok(BackendEvent::Model(ModelEvent::Finished {
             finish_reason: "stop".to_owned(),
@@ -342,7 +332,7 @@ impl AgyStreamParser {
             // The runner settles this summary only if there is no replacement attempt.
             self.rate_limited_summary = summary_usage;
         } else if let Some(usage) = summary_usage {
-            out.push(Ok(self.usage_event(usage, true)));
+            out.push(turn_usage(usage));
         }
         out.push(Err(ProviderError::Protocol { message: format!("agy turn failed (status={status}): {err_msg}") }));
     }
@@ -433,7 +423,7 @@ impl AgyStreamParser {
                         message: format!("DENIED_ACTIONS: [{}]{cmd_hint}", summary.join(", ")),
                     }));
                     if let Some(usage) = summary_usage {
-                        out.push(Ok(self.usage_event(usage, true)));
+                        out.push(turn_usage(usage));
                     }
                     out.push(Ok(BackendEvent::Model(ModelEvent::Finished {
                         finish_reason: "denied".to_owned(),

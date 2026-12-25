@@ -117,8 +117,9 @@ impl TurnTools {
             (Some(parent), _) => bridge_mcp.adopt_catalog(sid, parent).map(|()| parent.clone()),
             (None, Some(_)) => bridge_mcp.pin_tools(sid, schema),
             (None, None) => {
-                let effort = plan.claude_supports_effort;
-                bridge_mcp.pin_catalog(sid, schema, CatalogOptions { effort, jobs: true, claude_sdk: !interactive })
+                let (effort, sdk) = (plan.claude_supports_effort, !interactive);
+                let options = CatalogOptions { effort, jobs: true, child_budget: sdk, claude_sdk: sdk };
+                bridge_mcp.pin_catalog(sid, schema, options)
             }
         }
         .map_err(protocol_error)?;
@@ -128,15 +129,14 @@ impl TurnTools {
             None => None,
         };
         let mistake_notes = step.store().is_some_and(machine_mistake_notes_enabled);
-        let hands_over = features.as_ref().filter(|features| {
-            !interactive
-                && features.enable_claude_in_turn_handoff
-                && features.enable_skeletal_handoff
-                && (agent_turn || plan.auto_handoff.is_some())
-        });
-        let pinned = hands_over.and_then(|features| {
+        let in_turn = features
+            .as_ref()
+            .filter(|features| features.changes_window_in_turn() && (agent_turn || plan.auto_handoff.is_some()));
+        // The bridge of the SDK opens the new window itself. The step of the command line ends for one.
+        let (by_bridge, by_actor) = if interactive { (None, in_turn) } else { (in_turn, None) };
+        let pinned = by_bridge.and_then(|features| {
             let (tools, mistake_trial) =
-                bridge_mcp.pin_window_tools(sid, &catalog, plan.channel.window_mode(), mistake_notes)?;
+                bridge_mcp.pin_window_tools(sid, &catalog, plan.channel.window_mode(true), mistake_notes)?;
             Some((features, tools, mistake_trial))
         });
         let mut window_catalog = None;
@@ -167,7 +167,7 @@ impl TurnTools {
             }
             None => {
                 let window;
-                (catalog, window) = step.window_of_client(catalog, None).await;
+                (catalog, window) = step.window_of_client(catalog, by_actor).await;
                 window
             }
         };
@@ -410,7 +410,12 @@ async fn turn_options(
     options.capture_cache_baseline = plan.keeper_policy.enabled && plan.keeper_policy.blocked_reason.is_none();
     options.cache_ttl_secs = Some(plan.keeper_policy.ttl_secs).filter(|ttl| matches!(ttl, 300 | 3600));
     let unseen = &request.messages[course.first_unseen.unwrap_or(0)..];
-    options.image_content = native_user_prompt(step.store(), unseen, course.first_unseen.is_some())?;
+    let images = native_user_prompt(step.store(), unseen, course.first_unseen.is_some())?;
+    if plan.channel.image_delivery() == ImageDelivery::Everywhere {
+        options.image_content = images;
+    } else if !images.is_empty() {
+        step.warn(json!({"code":"CLAUDE_IMAGES_SKIPPED", "message":"图片未送达：Claude 命令行通道不支持图片 / Images skipped: the command line of Claude takes none"})).await;
+    }
     // Idle transcript stripping must not rewrite a window owned by handoff or squash.
     options.enable_thinking_tail_strip = tools.features.as_ref().map(|features| {
         features.enable_thinking_tail_strip && !features.enable_skeletal_handoff && !features.enable_rewind_squash

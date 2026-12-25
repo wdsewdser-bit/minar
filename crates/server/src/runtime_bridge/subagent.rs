@@ -1,5 +1,4 @@
 //! Subagent dispatch. API and Claude delegations own durable sessions.
-mod agy_child;
 mod anti_slump;
 #[path = "subagent_api.rs"]
 pub(super) mod api;
@@ -55,23 +54,7 @@ pub(in crate::runtime_bridge) fn build_writable_subagent_schema(
 ) -> Value {
     let mut schema = tool_surface_for_features(features);
     if let Some(tools) = schema["tools"].as_array_mut() {
-        tools.retain(|t| {
-            t["name"].as_str().is_some_and(|n| {
-                (matches!(n, "report" | "report_blocker" | "report_safety_block" | "ask_parent")
-                    || is_supported_gateway_tool(n))
-                    && !matches!(n, "subagent" | "effort")
-            })
-        });
-        if !tools.iter().any(|t| t["name"] == "run_code") {
-            let mut rc = harness_types::features::run_code_tool_schema();
-            let notes = harness_types::features::run_code_feature_notes(features);
-            if !notes.is_empty() {
-                let base = rc["description"].as_str().unwrap_or_default().to_owned();
-                rc["description"] = json!(format!("{base}{notes}"));
-            }
-            harness_types::features::apply_rationale_schema(&mut rc);
-            tools.push(rc);
-        }
+        tools.retain(|tool| !matches!(tool["name"].as_str(), Some("subagent" | "effort")));
         tools.extend(external_mcp_tools.iter().cloned());
     }
     schema
@@ -107,11 +90,6 @@ fn bounded(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
-/// The last `n` characters.
-fn bounded_tail(s: &str, n: usize) -> &str {
-    s.char_indices().rev().take(n).last().map_or("", |(start, _)| &s[start..])
-}
-
 /// The newest of `parts` that fit into `max` characters together, in their own order. The newest one is always there, cut at its end if it has to be.
 fn newest_within<'a>(parts: impl DoubleEndedIterator<Item = &'a str>, separator: &str, max: usize) -> String {
     let mut kept = Vec::new();
@@ -126,18 +104,6 @@ fn newest_within<'a>(parts: impl DoubleEndedIterator<Item = &'a str>, separator:
     }
     kept.reverse();
     bounded(&kept.join(separator), max)
-}
-
-async fn subagent_timeout(
-    activity: &harness_providers::tool_activity::ToolActivity,
-    timeout: Duration,
-    automatic: bool,
-) {
-    if automatic {
-        tokio::time::sleep(timeout).await;
-    } else {
-        activity.wait_idle_timeout(timeout).await;
-    }
 }
 
 fn dispatch_identity(name: &str, child_id: &str, task_summary: &str) -> Value {
@@ -253,7 +219,9 @@ impl SessionToolRunner {
             return subagent_error(error);
         }
         if input.get("team_card").is_some() && input["background"] == false {
-            return subagent_error("Team cards require a background fresh SDK or native API child");
+            return subagent_error(
+                "Team cards require a background fresh child on the Claude SDK, AGY or a native API",
+            );
         }
         match input.get("background") {
             Some(Value::Bool(false)) => {
@@ -436,7 +404,6 @@ impl SessionToolRunner {
                 readonly: plan.readonly,
                 hot: None,
                 started_ms: auth::now_ms(),
-                next_turn: None,
             });
         }
         let run_seq = match plan.resumes().then(|| session_actor::next_run_seq(&self.store, child)).transpose() {
@@ -475,13 +442,7 @@ impl SessionToolRunner {
             resident: route.team_kind == Some(TeamKind::Resident),
         }));
         terminal.dispatched_child = Some(child.clone());
-        let has_actor = registry
-            .channel(&route.provider_id, Some(&self.session_id))
-            .is_some_and(|channel| channel != harness_types::ChannelKind::AgyCli);
         let dispatch = api::Dispatch { plan, route, run_seq, terminal: &mut *terminal, cancel, background, approvals };
-        if !has_actor {
-            return self.run_agy_child(dispatch).await;
-        }
         let mut report = self.run_api_child(dispatch).await;
         report.child_session |= !terminal.child_name.is_empty();
         report

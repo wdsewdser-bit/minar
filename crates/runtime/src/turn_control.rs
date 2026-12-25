@@ -9,6 +9,10 @@ pub struct TurnInputState {
     #[serde(default)]
     pub user_waiting: bool,
     pub steer: bool,
+    /// The next step of this turn takes the input, but the command line client of the model reads one only when it
+    /// starts. So its running step has to end, between two tool calls.
+    #[serde(default)]
+    pub step_ends: bool,
     pub hard_stopped: bool,
 }
 
@@ -98,11 +102,20 @@ impl TurnInputControl {
             }
         });
     }
+    pub(crate) fn end_step(&self, ends: bool) {
+        self.state.send_if_modified(|state| std::mem::replace(&mut state.step_ends, ends) != ends);
+    }
     /// Resolves once a message from the user, queued or steering, is waiting for this turn.
     pub async fn user_input_arrived(&self) {
-        let mut events = self.subscribe();
+        self.reaches(|state| state.steer || state.user_waiting).await;
+    }
+    /// Resolves once the step of a command line client has to end, see `TurnInputState::step_ends`.
+    pub async fn step_has_to_end(&self) {
+        self.reaches(|state| state.step_ends).await;
+    }
+    async fn reaches(&self, goal: impl Fn(&TurnInputState) -> bool) {
         // The sender lives in `self`, so the wait cannot fail while this future is borrowed from it.
-        if events.wait_for(|state| state.steer || state.user_waiting).await.is_err() {
+        if self.subscribe().wait_for(goal).await.is_err() {
             std::future::pending::<()>().await;
         }
     }

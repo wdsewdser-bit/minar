@@ -32,8 +32,8 @@ use timing::*;
 
 pub(crate) use auto_wake::{AutoHandoff, AUTO_WAKE_DELAY, AUTO_WAKE_KIND, AUTO_WAKE_PROMPT, AUTO_WAKE_VALID};
 pub(super) use handoff::handle;
-pub(crate) use ledger::ledger_evidence;
 pub(super) use ledger::MISTAKE_TOOL;
+pub(crate) use ledger::{ledger_evidence, ledger_text};
 pub(crate) use schema::tool;
 #[cfg(test)]
 mod tests;
@@ -280,17 +280,6 @@ impl WindowTurn {
 
     pub(super) fn same_api_turn(&self, next: &Self) -> bool {
         self.run == next.run && self.limit == next.limit && self.mistake_trial == next.mistake_trial
-    }
-
-    // Actor windows seal the same ledger notes in Layer 3. Standalone AGY children
-    // have no tower, so rebuild the continuation from their own durable stream.
-    pub(crate) fn child_resume_prompt(&self, brief: &str, summary: &str) -> Result<Option<String>, String> {
-        let entries = self.entries(None)?;
-        if entries.is_empty() {
-            return Ok(None);
-        }
-        let ledger = self.handoff_ledger(entries, false)?;
-        Ok(Some(prepare_prompt([brief, "", &ledger, "[]", "[]"], Some(summary), 3).0))
     }
 
     pub(crate) fn new(

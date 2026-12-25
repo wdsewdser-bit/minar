@@ -3,16 +3,17 @@
 use super::*;
 
 /// Longer than the pause that ends a reply of the model.
-const NEXT_REPLY: Duration = Duration::from_millis(700);
+pub(super) const NEXT_REPLY: Duration = Duration::from_millis(700);
 
-struct Session {
-    f: Fixture,
-    mock: Arc<AgyMock>,
-    sid: String,
+/// A session whose model is on the command line.
+pub(super) struct Session {
+    pub(super) f: Fixture,
+    pub(super) mock: Arc<AgyMock>,
+    pub(super) sid: String,
 }
 
 /// A process that says `text` in one request of `tokens`, and then waits for its tools until somebody ends it.
-fn waits(conversation: &str, text: &str, tokens: u64) -> (Vec<String>, Duration) {
+pub(super) fn waits(conversation: &str, text: &str, tokens: u64) -> (Vec<String>, Duration) {
     let step = json!({"event":"step_update", "step_update":{
         "step_type":"agent_response", "state":"DONE", "step_index":0, "text_delta":text,
         "usage":{"input_tokens":tokens, "output_tokens":3, "cache_read_tokens":0, "thinking_tokens":1}
@@ -20,8 +21,16 @@ fn waits(conversation: &str, text: &str, tokens: u64) -> (Vec<String>, Duration)
     (vec![agy_init_line(conversation), step.to_string()], Duration::from_secs(120))
 }
 
-fn answers(conversation: &str, text: &str) -> (Vec<String>, Duration) {
+pub(super) fn answers(conversation: &str, text: &str) -> (Vec<String>, Duration) {
     (vec![agy_init_line(conversation), agy_result_line(conversation, text)], Duration::ZERO)
+}
+
+/// A process that says `text`, and whose request is then refused.
+fn is_refused(conversation: &str, text: &str) -> (Vec<String>, Duration) {
+    let (mut lines, _) = waits(conversation, text, 90);
+    let result = json!({"conversation_id":conversation, "status":"ERROR", "error":"safeguards flagged this message"});
+    lines.push(json!({"event":"result", "result":result}).to_string());
+    (lines, Duration::ZERO)
 }
 
 fn progress(next_step: &str) -> Value {
@@ -29,7 +38,7 @@ fn progress(next_step: &str) -> Value {
 }
 
 impl Session {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let f = Fixture::new();
         let mock = Arc::new(AgyMock::new());
         install_agy(&f.service.registry, mock.clone());
@@ -37,7 +46,7 @@ impl Session {
         Self { f, mock, sid }
     }
 
-    async fn send(&self, id: &str, text: &str, processes: Vec<(Vec<String>, Duration)>) {
+    pub(super) async fn send(&self, id: &str, text: &str, processes: Vec<(Vec<String>, Duration)>) {
         for (lines, hold) in processes {
             self.mock.push(lines, hold);
         }
@@ -46,17 +55,23 @@ impl Session {
     }
 
     /// Waits until the model has sent `requests` requests since the session was created.
-    async fn asked(&self, requests: usize) {
+    pub(super) async fn asked(&self, requests: usize) {
         self.f.until("a request of the model", || self.f.events(&self.sid, "context.usage").len() >= requests).await;
     }
 
-    async fn call(&self, tool: &str, arguments: Value) -> Value {
-        let env = self.mock.env.lock().unwrap().last().cloned().unwrap();
+    pub(super) async fn call(&self, tool: &str, arguments: Value) -> Value {
+        let last = self.mock.call_count() - 1;
+        self.call_from(last, tool, arguments).await
+    }
+
+    /// Calls a tool as the `process`th process does.
+    pub(super) async fn call_from(&self, process: usize, tool: &str, arguments: Value) -> Value {
+        let env = self.mock.env.lock().unwrap()[process].clone();
         call_tool(&env, tool, arguments).await
     }
 
     /// Ends the turn as the user does.
-    async fn stop(&self) {
+    pub(super) async fn stop(&self) {
         let run = self.f.events(&self.sid, "run.started")[0]["run_id"].clone();
         let stop = json!({"session_id": self.sid, "run_id": run});
         self.f.service.turn_interrupt(&self.f.admin, command("stop", stop)).await.unwrap();
@@ -175,4 +190,19 @@ async fn a_user_who_stops_the_turn_gets_no_new_window() {
     });
     assert_eq!(s.f.events(&s.sid, "run.finished")[0]["status"], "cancelled");
     assert_eq!((s.mock.call_count(), s.said()), (1, vec![json!("Looking.")]));
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_request_goes_on_in_a_new_conversation() {
+    let s = Session::new().await;
+    s.send("go", "Fix the parser", vec![is_refused("first", "Looking."), answers("second", "Done.")]).await;
+    s.f.runs_finish(&s.sid, 1).await;
+    assert_eq!(s.f.events(&s.sid, "run.finished")[0]["status"], "succeeded");
+    assert_eq!(s.mock.call_count(), 2);
+    assert!(!s.mock.last_argv().contains("--conversation"), "{}", s.mock.last_argv());
+    let prompt = s.mock.stdin.lock().unwrap()[1].clone();
+    assert!(prompt.contains("Fix the parser") && !prompt.contains("Looking."), "{prompt}");
+    assert_eq!(s.said(), ["Done."]);
+    let warnings = s.f.events(&s.sid, "provider.warning");
+    assert_eq!(warnings.iter().filter(|w| w["code"] == "SAFETY_BLOCK_RETRY").count(), 1, "{warnings:?}");
 }

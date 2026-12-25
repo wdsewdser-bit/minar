@@ -235,8 +235,8 @@ impl StepCollector {
     }
 
     fn fail(self, error: ProviderError) -> StepFailure {
-        let StepModelOutput { text, reasoning_text, tool_calls, .. } = self.output;
-        StepFailure { error, text, reasoning_text, had_calls: !tool_calls.is_empty() }
+        let StepModelOutput { text, reasoning_text, native_items, tool_calls, .. } = self.output;
+        StepFailure { error, text, reasoning_text, native_items, had_calls: !tool_calls.is_empty() }
     }
 
     fn finish(mut self) -> StepModelOutput {

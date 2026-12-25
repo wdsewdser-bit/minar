@@ -1,6 +1,7 @@
 //! A finished child goes on with a new task.
 
 use super::*;
+use crate::runtime_bridge::test_support::OldChild;
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subagent_resume_claude_native_restart_and_legacy_fallback() {
@@ -195,7 +196,6 @@ async function turn(p, env) {
     // api_child settings, and ordinary message/run events on their own stream.
     for (idx, native) in [(4, Some("old-direct-native-ref")), (5, None)] {
         let old_id = format!("{sid}-subagent-old-direct-{idx}");
-        let old_run = format!("{old_id}-run-1");
         let settings = || {
             f.service
                 .store
@@ -207,79 +207,10 @@ async function turn(p, env) {
                 .map(|raw| serde_json::from_str::<Value>(&raw).unwrap())
                 .unwrap()
         };
-        let run = sessions::ChildRun {
-            provider: "cb",
-            model: "claude-med",
-            tier: Tier::Med,
-            thinking: ThinkingLevel::Medium,
-            features: &HarnessFeatures::default(),
-            api: None,
-            job: None,
-        };
-        sessions::insert_child_session(
-            &f.service.dispatcher,
-            &sid,
-            &old_id,
-            run,
-            sessions::ChildSessionMeta {
-                name_base: "old-bridge",
-                task_summary: "Old direct body",
-                call_id: "old-direct-call",
-                trigger: "manual",
-                trigger_reason: None,
-                brief: "OLD_DIRECT_BRIEF",
-                readonly: true,
-                automatic: false,
-            },
-            None,
-        )
-        .unwrap();
-        assert_eq!(settings()["child_mode"], "bridge");
+        let (brief, report) = ("OLD_DIRECT_BRIEF", "OLD_DIRECT_REPORT");
+        let old = OldChild { provider: "cb", kind: "claude-bridge", model: "claude-med", brief, report, native };
+        old.insert(&f, &sid, &old_id).await;
         assert!(settings().get("api_child").is_none());
-        for (role, text, run) in
-            [("user", "OLD_DIRECT_BRIEF", None), ("assistant", "OLD_DIRECT_REPORT", Some(old_run.as_str()))]
-        {
-            if run.is_some() {
-                commit_event(
-                    &f.service.dispatcher,
-                    &old_id,
-                    "run.started",
-                    run,
-                    json!({"run_id":old_run,"tier":"med","backend":"cb","model":"claude-med","thinking":"medium"}),
-                    None,
-                    now,
-                )
-                .unwrap();
-            }
-            let blob = f.service.store.put_blob(text.as_bytes(), "text/plain").unwrap();
-            commit_event(
-                &f.service.dispatcher,
-                &old_id,
-                "message.finalized",
-                run,
-                json!({"message_id":format!("{old_id}-{role}"),"role":role,"content_ref":blob,"text":text,
-                    "extracted_notes":[],"finish":"stop","complete":true}),
-                None,
-                now,
-            )
-            .unwrap();
-        }
-        persistence::commit_run_finished(
-            &f.service.dispatcher,
-            &old_id,
-            &old_run,
-            json!({"run_id":old_run,"status":"succeeded","reason":"completed","pending_input_ids":[]}),
-            now,
-        )
-        .unwrap();
-        let replay = reconstruct_session_context_from_events(&f.service.store, &SessionId::new(&old_id)).unwrap();
-        assert!(
-            replay.completed_turns > 0 || !replay.window_messages.is_empty(),
-            "must exercise old rows with recoverable events"
-        );
-        if let Some(native) = native {
-            checkpoints::persist_backend_resume(&f.service.store, "claude-bridge", &old_id, native, &old_run);
-        }
         service2.turn_send(&f.admin, command(&format!("res-old-direct-{idx}"), json!({
             "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":format!("RESUME:{old_id}:FOLLOWUP_OLD_DIRECT")}]
         }))).await.unwrap();
@@ -317,6 +248,7 @@ async function turn(p, env) {
             assert!(text.contains("native_claude_session_unavailable_reconstructed_from_history"));
         }
         assert_eq!(settings()["api_child"]["native_claude"], true);
+        assert_eq!(settings()["api_child"]["channel"], "claude_sdk");
         assert_eq!(f.events(&old_id, "run.finished").len(), 2);
     }
 

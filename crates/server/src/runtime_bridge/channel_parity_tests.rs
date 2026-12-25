@@ -8,8 +8,11 @@ use super::*;
 use harness_providers::{ClaudeBridgeConfig, ClaudeChannel};
 use harness_types::features::ToolSurfaceMode;
 use std::collections::BTreeMap;
+use std::path::Path;
 
+mod images;
 mod ledger;
+mod new_window;
 mod windows;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -42,16 +45,8 @@ impl Case {
         true
     }
 
-    fn classic(&self) -> bool {
-        self.features.tool_surface_mode == ToolSurfaceMode::ClassicTools
-    }
-
-    fn compact(&self) -> bool {
-        !self.classic()
-    }
-
     fn switches_inside_a_turn(&self) -> bool {
-        self.features.enable_skeletal_handoff && self.features.enable_claude_in_turn_handoff
+        self.features.changes_window_in_turn()
     }
 
     fn switches_only_between_turns(&self) -> bool {
@@ -88,20 +83,8 @@ const ALLOWED: &[Allowed] = &[
         reason: "only the Claude SDK has a switch that keeps a turn in its window",
     },
     Allowed {
-        channels: &[ClaudeInteractive],
-        when: Case::switches_inside_a_turn,
-        differences: &["context: /properties/action/enum differs", "context: description differs"],
-        reason: "the command line of Claude cannot change its window inside a turn",
-    },
-    Allowed {
         channels: API,
-        when: Case::classic,
-        differences: &["deploy_hot is missing", "run_code is missing"],
-        reason: "the classic tools are listed twice, and only the list for the bridges has these",
-    },
-    Allowed {
-        channels: API,
-        when: Case::compact,
+        when: Case::any,
         differences: &["deploy_hot: description differs"],
         reason: "the tool is defined twice",
     },
@@ -118,13 +101,13 @@ const ALLOWED: &[Allowed] = &[
         reason: "it was added for the Claude SDK only",
     },
     Allowed {
-        channels: &[ClaudeInteractive, AgyCli],
+        channels: &[ClaudeInteractive],
         when: Case::has_children,
         differences: &["subagent: /properties/done_when is missing", "subagent: /properties/max_rollovers is missing"],
-        reason: "they were added for the Claude SDK and the API only",
+        reason: "they were added for the other channels only",
     },
     Allowed {
-        channels: &[ClaudeInteractive, AgyCli, AgyGateway],
+        channels: &[ClaudeInteractive, AgyGateway],
         when: Case::is_ultra,
         differences: &[
             "subagent: /properties/kind is missing",
@@ -244,6 +227,29 @@ impl Channels {
         });
         bridge.set_channel(claude_channel(channel));
         self.f.service.registry.set_claude_bridge(Arc::new(bridge));
+    }
+
+    /// Claude on this channel with a bridge that runs `script`, in a directory of its own.
+    fn use_script(&self, channel: Channel, dir: &Path, script: &str) -> Arc<ClaudeBridge> {
+        std::fs::create_dir_all(dir).unwrap();
+        let file = dir.join("model.mjs");
+        std::fs::write(&file, script).unwrap();
+        let bridge = Arc::new(ClaudeBridge::new(ClaudeBridgeConfig {
+            bridge_script: Some(file),
+            auto_strip_tail_on_idle: false,
+            ..Default::default()
+        }));
+        bridge.set_channel(claude_channel(channel));
+        self.f.service.registry.set_claude_bridge(bridge.clone());
+        bridge
+    }
+
+    /// A new session that lets its window change inside a turn, or only between two.
+    async fn open_with(&self, channel: Channel, name: &str, in_turn: bool) -> String {
+        let sid = self.open(channel, name, false).await;
+        let switch = json!({"scope": "session", "id": sid, "patch": {"enable_claude_in_turn_handoff": in_turn}});
+        self.f.service.features_set(&self.f.admin, command(&format!("{sid}-switch"), switch)).await.unwrap();
+        sid
     }
 
     /// A new session on this channel. It takes the switches of the machine.

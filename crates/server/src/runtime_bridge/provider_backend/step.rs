@@ -86,7 +86,6 @@ impl Step {
             sealed_at_ms: auth::now_ms(),
             supports_fork: no_fork.is_none(),
             fallback_reason: no_fork.map(str::to_owned),
-            supports_effort: self.plan.claude_supports_effort,
             catalog,
         };
         self.plan.keeper.parents.lock().expect("cache parents").insert(self.ids.session.clone(), snapshot);
@@ -121,6 +120,20 @@ impl Step {
         (catalog, Some(Arc::new(window)))
     }
 
+    /// Notes, when it is called, that the model has begun to work on these messages.
+    pub(super) fn reads(&self, messages: &[Message]) -> impl FnOnce() + Send + 'static {
+        let (live, last) = (Arc::clone(&self.live_state), messages.last().map(|message| message.id.clone()));
+        move || live.lock().expect("live_state").read = last
+    }
+
+    /// What the user part of the prompt is for a conversation that goes on inside a turn: only what came after the
+    /// messages that its model has read. `None` in the first step, and when a step only runs again.
+    pub(super) fn unread_text(&self, messages: &[Message]) -> Option<String> {
+        let read = self.live_state.lock().expect("live_state").read.clone()?;
+        let at = messages.iter().rposition(|message| message.id == read)?;
+        Some(native_user_text(&messages[at + 1..])).filter(|text| !text.is_empty())
+    }
+
     /// The answer as the actor reads it: who answers comes first and is stored with the message. The live message
     /// grows on the way.
     pub(super) fn into_events(self, answer: ModelStream) -> ModelStream {
@@ -134,16 +147,11 @@ impl Step {
         Box::pin(identity.chain(live.into_stream()))
     }
 
-    /// Images go only to a model and a channel that can see them. Elsewhere a line of text stands for each.
+    /// The images of tools go only to a model and a channel that can see them. Elsewhere a line of text stands for each.
     fn place_images(&self, request: &mut PreparedRequest) {
         let plan = &self.plan;
-        let model_sees = match plan.channel {
-            ChannelKind::AgyGateway => plan.store.is_some(),
-            channel => tool_images::visible_with_table(&plan.cap_table, &plan.entry, channel, &request.model_id),
-        };
-        let bridge_sees = self.child.as_ref().is_none_or(|child| child.claude.is_none())
-            || plan.claude_bridge.as_ref().is_none_or(|bridge| bridge.capabilities().supports_vision);
-        let visible = model_sees && bridge_sees;
+        let delivery = tool_images::delivery(&plan.cap_table, &plan.entry, plan.channel, &request.model_id);
+        let visible = delivery != ImageDelivery::Nowhere;
         if !visible {
             tool_images::downgrade(request);
         }
@@ -194,8 +202,9 @@ impl Step {
     }
 
     /// Inputs that arrived at a tool boundary of this turn: an API request carries them, a CLI must not get them twice.
+    /// For a child on a CLI this step starts because of them.
     fn place_inputs(&self, dispatch: &StepDispatch, request: &mut PreparedRequest) {
-        if self.plan.channel.calls_tools_itself() {
+        if self.plan.channel.calls_tools_itself() && self.child.is_none() {
             dispatch.remove_planned_messages(&mut request.messages);
             return;
         }
