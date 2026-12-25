@@ -103,22 +103,176 @@ pub(crate) fn ledger_evidence(content: &str) -> Option<Vec<u64>> {
     (entry.evidence.len() <= 12).then_some(entry.evidence)
 }
 
+/// The entries of one task, the newest first, or the latest entry of every task.
+pub(super) fn ledger_entries(store: &Store, session: &str, task: Option<&str>) -> Result<Vec<Value>, String> {
+    store.read_with(|db| {
+        let Some(task) = task else {
+            return harness_store::queries::latest_bridge_ledger(db, session, None);
+        };
+        let mut stmt = db.prepare("SELECT n.content FROM ledger_note n JOIN event e ON e.event_id=n.source_event_id WHERE n.session_id=?1 AND n.id LIKE 'bridge-ledger-%' AND n.task_key=?2 ORDER BY e.seq DESC LIMIT 100")?;
+        let mut rows = stmt.query((session, task))?;
+        let mut output = Vec::new();
+        while let Some(row) = rows.next()? {
+            let Ok(value) = serde_json::from_str::<Value>(&row.get::<_, String>(0)?) else { continue };
+            output.push(value);
+            if output.len() == 25 { break; }
+        }
+        Ok(output)
+    }).map_err(|e| e.to_string())
+}
+
+/// Takes a switch of the call out of the entry: it says how to store, it is not stored.
+fn take_flag(input: &mut Value, name: &str) -> Result<bool, String> {
+    let Some(value) = input.as_object_mut().and_then(|m| m.remove(name)) else { return Ok(false) };
+    value.as_bool().ok_or_else(|| format!("{name} must be a boolean"))
+}
+
 impl WindowTurn {
     pub(super) fn entries(&self, task: Option<&str>) -> Result<Vec<Value>, String> {
-        self.store.read_with(|db| {
-            let Some(task) = task else {
-                return harness_store::queries::latest_bridge_ledger(db, &self.session, None);
-            };
-            let mut stmt = db.prepare("SELECT n.content FROM ledger_note n JOIN event e ON e.event_id=n.source_event_id WHERE n.session_id=?1 AND n.id LIKE 'bridge-ledger-%' AND n.task_key=?2 ORDER BY e.seq DESC LIMIT 100")?;
-            let mut rows = stmt.query((&self.session, task))?;
-            let mut output = Vec::new();
-            while let Some(row) = rows.next()? {
-                let Ok(value) = serde_json::from_str::<Value>(&row.get::<_, String>(0)?) else { continue };
-                output.push(value);
-                if output.len() == 25 { break; }
+        ledger_entries(&self.store, &self.session, task)
+    }
+
+    /// ledger_append: completes the entry from the one before, checks what it claims, stores it and says what follows from it.
+    pub(super) async fn append_entry(
+        &self,
+        reg: &SessionMcpRegistration,
+        state: &mut State,
+        mut input: Value,
+    ) -> Result<Value, String> {
+        // This is a one-turn control, not project memory and not a
+        // durable instruction to every reader of this task ledger.
+        let asked = take_flag(&mut input, "continue_after_turn")?;
+        let add = take_flag(&mut input, "add")?;
+        let mut entry: Entry = serde_json::from_value(input).map_err(|e| e.to_string())?;
+        // Checked before adding, so that a missing new text is not hidden by the stored one.
+        entry.validate()?;
+        let standing_removed = self.complete_entry(&mut entry, add)?;
+        self.check_claims(&entry, asked)?;
+        let may_retry = !state.voluntary_retry_used
+            && state.failed_requested_native.as_deref() == Some(state.window.native.as_str());
+        let advances = (self.rollover_budget.is_some() || may_retry) && self.advances_ledger(&entry)?;
+        let id = self.store_entry(reg, &entry).await?;
+        let seq = self.event(
+            "context.bridge_ledger",
+            json!({"note_id":id,"native":state.window.native,"task_id":entry.task_id}),
+        )?;
+        // Same test plan_auto_handoff applies at turn end: a wake that
+        // would be dropped there must not be promised here.
+        let armed = asked && self.level(state.window.tokens) != 0;
+        state.continue_after_turn = armed;
+        // Only a durable, meaningful change can re-arm an explicit retry.
+        // A duplicate note or a failed write must not create a retry loop.
+        if advances && may_retry {
+            state.voluntary_retry_used = true;
+            state.failed_requested_native = None;
+        }
+        if self.rollover_budget.is_some() && advances && !state.window.progressed {
+            state.window.progressed = true;
+            self.persist(&state.window)?;
+        }
+        let mut result = json!({"recorded":true,"seq":seq,"note_id":id});
+        if add {
+            result["stored_bytes"] = json!({
+                "text": format!("{}/{TEXT_MAX_BYTES}", entry.text.len()),
+                "work_style": format!("{}/{NEXT_STEP_MAX_BYTES}", entry.work_style.len()),
+                "standing": format!("{}/{STANDING_MAX_BYTES}", entry.standing.len()),
+            });
+        }
+        if !standing_removed.is_empty() {
+            result["standing_removed"] = json!(standing_removed);
+            result["standing_note"] = json!("Items from your previous standing are missing from the new value. If this was not intentional, rewrite standing with them restored.");
+        }
+        if asked {
+            result["continue_after_turn_requested"] = json!(armed);
+            if !armed {
+                result["continue_after_turn_note"] = json!("Not armed: context is not high, so no automatic continuation will follow this turn. Keep working on next_step in this turn; do not stop early.");
             }
-            Ok(output)
-        }).map_err(|e| e.to_string())
+        } else if entry.status == "in_progress" {
+            if let Some(hint) = self.cost_advice(state) {
+                result["cost_hint"] = json!(hint);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Only the model writes these fields: one that is left out keeps the stored value, add appends the new lines, anything else
+    /// replaces it. Returns the items that a new standing drops.
+    fn complete_entry(&self, entry: &mut Entry, add: bool) -> Result<Vec<String>, String> {
+        let previous = self.entries(Some(&entry.task_id))?;
+        let prior = |field: &str| {
+            previous.iter().find_map(|e| e[field].as_str().filter(|s| !s.trim().is_empty())).unwrap_or_default()
+        };
+        if add {
+            let old = previous.first().and_then(|e| e["text"].as_str()).unwrap_or_default();
+            // A decision is classified by its prefix, so it stays an entry of its own.
+            if ![old, entry.text.as_str()].iter().any(|t| t.trim_start().starts_with("Decision:")) {
+                entry.text = add_lines(old, &entry.text);
+            }
+            entry.standing = add_lines(prior("standing"), &entry.standing);
+            entry.work_style = add_lines(prior("work_style"), &entry.work_style);
+            entry.validate().map_err(|e| {
+                format!("With the stored lines, {e}. Nothing was saved. Send that field condensed in full, without add")
+            })?;
+        }
+        if entry.work_style.trim().is_empty() {
+            entry.work_style = prior("work_style").to_owned();
+        }
+        if entry.standing.trim().is_empty() {
+            entry.standing = prior("standing").to_owned();
+            return Ok(Vec::new());
+        }
+        Ok(removed_standing(prior("standing"), &entry.standing))
+    }
+
+    /// What an entry claims has to be in the records of this session.
+    fn check_claims(&self, entry: &Entry, continue_after_turn: bool) -> Result<(), String> {
+        if continue_after_turn && self.is_automatic() {
+            return Err("continue_after_turn requires Claude SDK".into());
+        }
+        if continue_after_turn && (entry.status != "in_progress" || self.rollover_budget.is_some()) {
+            return Err("continue_after_turn requires a main-session in_progress entry".into());
+        }
+        if let Some(seq) = entry.progress_seq {
+            if entry.status != "in_progress" || self.progress_snapshot(&self.run, seq)?.is_none() {
+                return Err("progress_seq must refer to a current, successful, non-mutating progress check in this run for an in_progress task".into());
+            }
+        }
+        for seq in &entry.evidence {
+            if !self.successful_evidence(*seq)? {
+                return Err(format!("Evidence #{seq} is not a successful tool result in this session"));
+            }
+        }
+        Ok(())
+    }
+
+    async fn store_entry(&self, reg: &SessionMcpRegistration, entry: &Entry) -> Result<String, String> {
+        let id = format!("bridge-ledger-{}", auth::random_secret().map_err(|e| e.to_string())?);
+        let status = match entry.status.as_str() {
+            "in_progress" => "active",
+            "superseded" => "revoked",
+            s => s,
+        };
+        let kind = if entry.text.trim_start().starts_with("Decision:") { "decision" } else { "progress" };
+        let note = LedgerNoteEntry {
+            id: id.clone(),
+            kind: kind.into(),
+            task_key: Some(entry.task_id.clone()),
+            status: Some(status.into()),
+            content: serde_json::to_string_pretty(entry).map_err(|e| e.to_string())?,
+            evidence_seq: entry.evidence.first().copied(),
+            is_pinned: false,
+        };
+        if let Some(actor) = &reg.actor {
+            actor.upgrade().ok_or("No session actor")?.record_note(note).await.map_err(|e| e.to_string())?;
+        } else if self.is_automatic() && reg.is_subagent && !self.catalog.is_empty() {
+            // Standalone AGY children have their own stream but no in-memory tower.
+            let session = harness_types::SessionId::new(&self.session);
+            harness_runtime::rewind::execute_store_record_note(&self.store, &session, &note)
+                .map_err(|e| e.to_string())?;
+        } else {
+            return Err("No session actor".into());
+        }
+        Ok(id)
     }
 
     /// 与已记账目比较：新任务、状态或 next_step 变化、新证据才算推进 / Only a new task, status, next_step or evidence advances.

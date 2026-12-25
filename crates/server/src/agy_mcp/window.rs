@@ -51,7 +51,7 @@ struct Window {
     requests: u64,
     notified: u8,
     force_asked: bool,
-    /// 子代理：本窗口是否有进展、此前连续无进展数 / Child: progress in this window and stalled windows before it.
+    /// Child: progress in this window and stalled windows before it.
     run: String,
     progressed: bool,
     stalled: u64,
@@ -513,220 +513,33 @@ impl WindowTurn {
                 if self.is_automatic() { "No active context window" } else { "No active Claude SDK window" }.into()
             );
         }
+        if matches!(name, "history" | "ledger_read") {
+            // Both only read the store. A long search must not hold up what the other tools of the turn record here.
+            drop(state);
+            let history = self.history();
+            let search = name == "history";
+            return tokio::task::spawn_blocking(move || {
+                if search {
+                    return history.answer(&input);
+                }
+                let entries = ledger_entries(&history.store, &history.session, input["task_id"].as_str())?;
+                Ok(json!({"entries":entries}))
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        }
         if self.in_turn {
             self.refresh_api(&mut state.window);
         }
         match name {
-            "context" => {
-                let action = required(&input, "action", 10)?;
-                if self.is_automatic() && !self.in_turn {
-                    if action != "status" {
-                        return Err("Window switches are automatic; use context(action:status)".into());
-                    }
-                    let tokens = self.last_context_tokens()?;
-                    return Ok(json!({"enabled":true,"automatic":true,"input_tokens":tokens,
-                        "limit":self.limit,"level":self.level(tokens)}));
-                }
-                if action == "new" {
-                    if state.batch_ledger_failed {
-                        return Err(LEDGER_BATCH_FAILED.into());
-                    }
-                    if self.rollover_budget.is_some_and(|limit| state.rollovers >= limit) {
-                        return Err(self.pause_message(state.rollovers));
-                    }
-                    if self.child_must_stop(&state) {
-                        // 还能补记进展后换窗，不让子代理以为已被中断 / Recoverable: record progress, then ask again.
-                        return Err("This window and the previous one record no progress yet. Record what changed with ledger_append (new next_step, status or evidence), then call context(action:new) again.".into());
-                    }
-                    if state.failed_hard_native.as_deref() == Some(state.window.native.as_str()) {
-                        return Err(
-                            "The hard-limit handoff failed in this window; no further attempts this run.".into()
-                        );
-                    }
-                    if state.failed_requested_native.as_deref() == Some(state.window.native.as_str()) {
-                        return Err(if state.voluntary_retry_used {
-                            "The voluntary handoff retry failed; no more voluntary retries in this window this run."
-                        } else {
-                            "Handoff failed. After new progress (changed next_step, task status or evidence), update the ledger before retrying once."
-                        }.into());
-                    }
-                    if let Some(reason) = self.voluntary(&state.window, true)? {
-                        return Err(reason);
-                    }
-                    // A rejected tool call must not veto a later after-turn handoff.
-                    state.model_requested = true;
-                    state.requested = true;
-                    Ok(
-                        json!({"requested":true,"message":"Switch requested, not yet approved. It will be decided after the complete tool batch; do not repeat completed work."}),
-                    )
-                } else if action == "status" {
-                    let mut status = json!({"enabled":true,"input_tokens":state.window.tokens,"limit":self.limit,
-                        "level":self.level(state.window.tokens),"requests_in_window":state.window.requests,
-                        "ledger_fresh":self.fresh(&state.window.native)?});
-                    if let Some(limit) = self.rollover_budget {
-                        if limit.saturating_sub(state.rollovers) <= 2 {
-                            status["rollovers"] = json!(state.rollovers);
-                            status["max_rollovers"] = json!(limit);
-                        }
-                        if let Some(warning) = self.child_rollover_warning(state.rollovers, &state.window) {
-                            status["warning"] = json!(warning);
-                        }
-                    } else {
-                        let switched = self.was_switched(&state.window.native)?;
-                        let (tokens, requests) = self.cooldown_left(&state.window, switched, true);
-                        status["cooldown_requests"] = json!(self.cooldown);
-                        status["cooldown_tokens"] = json!(self.cooldown_tokens);
-                        status["cooldown_remaining_tokens"] = json!(tokens);
-                        status["cooldown_remaining_requests"] = json!(requests);
-                    }
-                    Ok(status)
-                } else {
-                    Err("Expected action status or new".into())
-                }
-            }
+            "context" => self.context_tool(&mut state, &input),
             "ledger_append" => {
-                let result = async {
-                    // This is a one-turn control, not project memory and not a
-                    // durable instruction to every reader of this task ledger.
-                    let mut input = input;
-                    let armed = match input.as_object_mut().and_then(|m| m.remove("continue_after_turn")) {
-                        Some(value) => value.as_bool().ok_or("continue_after_turn must be a boolean")?,
-                        None => false,
-                    };
-                    let add = match input.as_object_mut().and_then(|m| m.remove("add")) {
-                        Some(value) => value.as_bool().ok_or("add must be a boolean")?,
-                        None => false,
-                    };
-                    let mut entry: Entry = serde_json::from_value(input).map_err(|e| e.to_string())?;
-                    // Checked before adding, so that a missing new text is not hidden by the stored one.
-                    entry.validate()?;
-                    let previous = self.entries(Some(&entry.task_id))?;
-                    let prior = |field: &str| previous.iter()
-                        .find_map(|e| e[field].as_str().filter(|s| !s.trim().is_empty()))
-                        .unwrap_or_default().to_owned();
-                    // Sticky, model-written only: omitted keeps the stored value, add appends the
-                    // model's new lines, anything else replaces it.
-                    let prior_standing = prior("standing");
-                    if add {
-                        let old = previous.first().and_then(|e| e["text"].as_str()).unwrap_or_default();
-                        // A decision is classified by its prefix, so it stays an entry of its own.
-                        if ![old, entry.text.as_str()].iter().any(|t| t.trim_start().starts_with("Decision:")) {
-                            entry.text = add_lines(old, &entry.text);
-                        }
-                        entry.standing = add_lines(&prior_standing, &entry.standing);
-                        entry.work_style = add_lines(&prior("work_style"), &entry.work_style);
-                        entry.validate().map_err(|e| format!("With the stored lines, {e}. Nothing was saved. Send that field condensed in full, without add"))?;
-                    }
-                    if entry.work_style.trim().is_empty() { entry.work_style = prior("work_style"); }
-                    if armed && self.is_automatic() { return Err("continue_after_turn requires Claude SDK".into()); }
-                    if armed && (entry.status != "in_progress" || self.rollover_budget.is_some()) {
-                        return Err("continue_after_turn requires a main-session in_progress entry".into());
-                    }
-                    if let Some(seq) = entry.progress_seq {
-                        if entry.status != "in_progress" || self.progress_snapshot(&self.run, seq)?.is_none() {
-                            return Err("progress_seq must refer to a current, successful, non-mutating progress check in this run for an in_progress task".into());
-                        }
-                    }
-                    for seq in &entry.evidence {
-                        if !self.successful_evidence(*seq)? {
-                            return Err(format!(
-                                "Evidence #{seq} is not a successful tool result in this session"
-                            ));
-                        }
-                    }
-
-                    // Old and new are compared just to flag dropped items.
-                    let mut standing_removed = Vec::new();
-                    if entry.standing.trim().is_empty() {
-                        entry.standing = prior_standing;
-                    } else {
-                        standing_removed = removed_standing(&prior_standing, &entry.standing);
-                    }
-                    let may_retry = !state.voluntary_retry_used &&
-                        state.failed_requested_native.as_deref() == Some(state.window.native.as_str());
-                    let advances = (self.rollover_budget.is_some() || may_retry) && self.advances_ledger(&entry)?;
-                    let id = format!(
-                        "bridge-ledger-{}",
-                        auth::random_secret().map_err(|e| e.to_string())?
-                    );
-                    let status = match entry.status.as_str() {
-                        "in_progress" => "active",
-                        "superseded" => "revoked",
-                        s => s,
-                    };
-                    let content = serde_json::to_string_pretty(&entry).map_err(|e| e.to_string())?;
-                    let note = LedgerNoteEntry {
-                        id: id.clone(),
-                        kind: if entry.text.trim_start().starts_with("Decision:") {
-                            "decision"
-                        } else {
-                            "progress"
-                        }
-                        .into(),
-                        task_key: Some(entry.task_id.clone()),
-                        status: Some(status.into()),
-                        content,
-                        evidence_seq: entry.evidence.first().copied(),
-                        is_pinned: false,
-                    };
-                    if let Some(actor) = &reg.actor {
-                        actor.upgrade().ok_or("No session actor")?.record_note(note).await.map_err(|e| e.to_string())?;
-                    } else if self.is_automatic() && reg.is_subagent && !self.catalog.is_empty() {
-                        // Standalone AGY children have their own stream but no in-memory tower.
-                        harness_runtime::rewind::execute_store_record_note(&self.store,
-                            &harness_types::SessionId::new(&self.session), &note).map_err(|e| e.to_string())?;
-                    } else { return Err("No session actor".into()); }
-                    let seq = self.event(
-                        "context.bridge_ledger",
-                        json!({"note_id":id,"native":state.window.native,"task_id":entry.task_id}),
-                    )?;
-                    // Same test plan_auto_handoff applies at turn end: a wake that
-                    // would be dropped there must not be promised here.
-                    let requested = armed;
-                    let armed = armed && self.level(state.window.tokens) != 0;
-                    state.continue_after_turn = armed;
-                    // Only a durable, meaningful change can re-arm an explicit retry.
-                    // A duplicate note or a failed write must not create a retry loop.
-                    if advances && may_retry {
-                        state.voluntary_retry_used = true;
-                        state.failed_requested_native = None;
-                    }
-                    if self.rollover_budget.is_some() && advances && !state.window.progressed {
-                        state.window.progressed = true;
-                        self.persist(&state.window)?;
-                    }
-                    let mut result = json!({"recorded":true,"seq":seq,"note_id":id});
-                    if add {
-                        result["stored_bytes"] = json!({
-                            "text": format!("{}/{TEXT_MAX_BYTES}", entry.text.len()),
-                            "work_style": format!("{}/{NEXT_STEP_MAX_BYTES}", entry.work_style.len()),
-                            "standing": format!("{}/{STANDING_MAX_BYTES}", entry.standing.len()),
-                        });
-                    }
-                    if !standing_removed.is_empty() {
-                        result["standing_removed"] = json!(standing_removed);
-                        result["standing_note"] = json!("Items from your previous standing are missing from the new value. If this was not intentional, rewrite standing with them restored.");
-                    }
-                    if armed {
-                        result["continue_after_turn_requested"] = json!(true);
-                    } else if requested {
-                        result["continue_after_turn_requested"] = json!(false);
-                        result["continue_after_turn_note"] = json!("Not armed: context is not high, so no automatic continuation will follow this turn. Keep working on next_step in this turn; do not stop early.");
-                    } else if entry.status == "in_progress" {
-                        if let Some(hint) = self.cost_advice(&mut state) { result["cost_hint"] = json!(hint); }
-                    }
-                    Ok(result)
-                }.await;
+                let result = self.append_entry(reg, &mut state, input).await;
                 if result.is_err() {
                     state.batch_ledger_failed = true;
                 }
                 result
             }
-            "ledger_read" => {
-                let task = input["task_id"].as_str();
-                Ok(json!({"entries":self.entries(task)?}))
-            }
-            "history" => self.history(&input),
             MISTAKE_TOOL if reg.mistake_trial_allowed(self.mistake_trial()) => {
                 self.record_mistake_with_actor(reg, input).await
             }

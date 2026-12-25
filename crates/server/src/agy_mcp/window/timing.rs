@@ -30,6 +30,79 @@ pub(super) fn cheaper_to_rebuild(tokens: u64, prompt: &str) -> bool {
 }
 
 impl WindowTurn {
+    /// The context tool: how full the window is, or the request for a new one.
+    pub(super) fn context_tool(&self, state: &mut State, input: &Value) -> Result<Value, String> {
+        let action = required(input, "action", 10)?;
+        if self.is_automatic() && !self.in_turn {
+            if action != "status" {
+                return Err("Window switches are automatic; use context(action:status)".into());
+            }
+            let tokens = self.last_context_tokens()?;
+            return Ok(json!({"enabled":true,"automatic":true,"input_tokens":tokens,
+                "limit":self.limit,"level":self.level(tokens)}));
+        }
+        match action {
+            "new" => self.request_window(state),
+            "status" => self.window_status(state),
+            _ => Err("Expected action status or new".into()),
+        }
+    }
+
+    fn request_window(&self, state: &mut State) -> Result<Value, String> {
+        if state.batch_ledger_failed {
+            return Err(LEDGER_BATCH_FAILED.into());
+        }
+        if self.rollover_budget.is_some_and(|limit| state.rollovers >= limit) {
+            return Err(self.pause_message(state.rollovers));
+        }
+        if self.child_must_stop(state) {
+            // Recoverable: record progress, then ask again.
+            return Err("This window and the previous one record no progress yet. Record what changed with ledger_append (new next_step, status or evidence), then call context(action:new) again.".into());
+        }
+        if state.failed_hard_native.as_deref() == Some(state.window.native.as_str()) {
+            return Err("The hard-limit handoff failed in this window; no further attempts this run.".into());
+        }
+        if state.failed_requested_native.as_deref() == Some(state.window.native.as_str()) {
+            return Err(if state.voluntary_retry_used {
+                "The voluntary handoff retry failed; no more voluntary retries in this window this run."
+            } else {
+                "Handoff failed. After new progress (changed next_step, task status or evidence), update the ledger before retrying once."
+            }.into());
+        }
+        if let Some(reason) = self.voluntary(&state.window, true)? {
+            return Err(reason);
+        }
+        // A rejected tool call must not veto a later after-turn handoff.
+        state.model_requested = true;
+        state.requested = true;
+        Ok(
+            json!({"requested":true,"message":"Switch requested, not yet approved. It will be decided after the complete tool batch; do not repeat completed work."}),
+        )
+    }
+
+    fn window_status(&self, state: &State) -> Result<Value, String> {
+        let mut status = json!({"enabled":true,"input_tokens":state.window.tokens,"limit":self.limit,
+            "level":self.level(state.window.tokens),"requests_in_window":state.window.requests,
+            "ledger_fresh":self.fresh(&state.window.native)?});
+        if let Some(limit) = self.rollover_budget {
+            if limit.saturating_sub(state.rollovers) <= 2 {
+                status["rollovers"] = json!(state.rollovers);
+                status["max_rollovers"] = json!(limit);
+            }
+            if let Some(warning) = self.child_rollover_warning(state.rollovers, &state.window) {
+                status["warning"] = json!(warning);
+            }
+        } else {
+            let switched = self.was_switched(&state.window.native)?;
+            let (tokens, requests) = self.cooldown_left(&state.window, switched, true);
+            status["cooldown_requests"] = json!(self.cooldown);
+            status["cooldown_tokens"] = json!(self.cooldown_tokens);
+            status["cooldown_remaining_tokens"] = json!(tokens);
+            status["cooldown_remaining_requests"] = json!(requests);
+        }
+        Ok(status)
+    }
+
     /// Latest reported input size in the current native API window.
     pub(super) fn api_tokens(&self) -> Result<u64, String> {
         self.store

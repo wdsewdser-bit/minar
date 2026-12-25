@@ -27,6 +27,46 @@ pub(super) fn unsafe_boundary_reason(reg: &SessionMcpRegistration) -> Option<Str
     reg.tool_runner.window_handoff_block_reason()
 }
 
+/// A switch that the gate let through.
+struct Candidate {
+    /// The window that is left.
+    old: String,
+    /// The turn after this one, which nobody started by hand.
+    automatic: bool,
+    /// A child goes on after it was stopped.
+    resume: bool,
+    /// The old window cannot go on: the hard limit, a resumed child, or a refusal by the safety check of the provider.
+    forced: bool,
+    /// The model asked for it.
+    asked: bool,
+    /// Nobody asked, but a new window costs less than to go on.
+    economic: bool,
+}
+
+enum Gate {
+    Stay(Value),
+    Go(Candidate),
+}
+
+struct Packet {
+    standing: String,
+    ledger: String,
+    snippets: String,
+    actions: Value,
+}
+
+/// Images go along when the next step needs them, or when no ledger says what the next step is.
+fn needs_images(entries: &[Value]) -> bool {
+    entries.is_empty()
+        || entries.iter().any(|e| {
+            let step = e["next_step"].as_str().unwrap_or_default().to_lowercase();
+            matches!(e["status"].as_str(), Some("in_progress" | "blocked"))
+                && ["image", "screenshot", "photo", "图片", "截图", "图像", "附图", "看图"]
+                    .iter()
+                    .any(|word| step.contains(word))
+        })
+}
+
 impl WindowTurn {
     /// The end of one complete tool batch on a native API window.
     pub(in crate::agy_mcp) async fn boundary(
@@ -111,16 +151,9 @@ impl WindowTurn {
         reg: &SessionMcpRegistration,
         retained: &[(String, Value)],
     ) -> Result<String, String> {
-        let entries = self.entries(None)?;
-        let workspace = reg.workspace_root.clone();
-        let snapshot = entries.clone();
-        let snippets =
-            tokio::task::spawn_blocking(move || snippets(&workspace, &snapshot)).await.map_err(|e| e.to_string())?;
-        let progress_seq = entries
-            .first()
-            .filter(|entry| entry["status"] == "in_progress")
-            .and_then(|entry| entry["progress_seq"].as_u64());
-        let mut actions = self.recent_actions(&self.run, progress_seq)?;
+        // Mistake notes already travel in the system memory tower.
+        let Packet { mut standing, ledger, snippets, mut actions } =
+            self.packet(reg, &self.run, self.entries(None)?, false).await?;
         // Calls still present as retained messages are not sent twice.
         if let Some(actions) = actions.as_array_mut() {
             actions.retain(|action| {
@@ -131,7 +164,6 @@ impl WindowTurn {
                 })
             });
         }
-        let mut standing = standing_text(&entries);
         if !standing.is_empty()
             && retained.iter().any(|(name, input)| {
                 name.ends_with("ledger_append") && input["standing"].as_str() == Some(standing.as_str())
@@ -139,17 +171,6 @@ impl WindowTurn {
         {
             standing = "(the standing field of your ledger_append call above)".into();
         }
-        let entries: Vec<Value> = entries
-            .into_iter()
-            .map(|mut e| {
-                if let Some(o) = e.as_object_mut() {
-                    o.remove("standing");
-                }
-                e
-            })
-            .collect();
-        // Mistake notes already travel in the system memory tower.
-        let ledger = self.handoff_ledger(entries, false)?;
         Ok(prepare_prompt_with_standing(
             [
                 "(the request kept in the messages above)",
@@ -165,7 +186,6 @@ impl WindowTurn {
         .0)
     }
 
-    /// 没有换窗，并说明原因（不放编号或数字，服务端按错误文字归类）。
     /// No switch, and why. Keep ids and counts out: the host classifies errors by their text.
     pub(super) fn declined(reason: &str) -> Value {
         json!({"switch":false,"reason":reason})
@@ -177,7 +197,58 @@ impl WindowTurn {
         Ok(json!({"switch":false,"switch_rejected":message}))
     }
 
+    /// Leaves the window when that is possible now: checks, collects the first message of the next one, and waits for the commit.
     pub(super) async fn prepare(&self, reg: &SessionMcpRegistration, args: &Value) -> Result<Value, String> {
+        let mut state = self.state.lock().await;
+        let candidate = match self.gate(reg, &mut state, args)? {
+            Gate::Stay(answer) => return Ok(answer),
+            Gate::Go(candidate) => candidate,
+        };
+        let actor = reg.actor.as_ref().and_then(|actor| actor.upgrade()).ok_or("No session actor")?;
+        let preview = actor.bridge_handoff(self.run.clone(), None, None).await.map_err(|e| e.to_string())?;
+        let entries = self.entries(None)?;
+        if candidate.economic
+            && !entries
+                .iter()
+                .any(|e| e["status"] == "in_progress" && e["next_step"].as_str().is_some_and(|s| !s.trim().is_empty()))
+        {
+            return Ok(json!({"switch":false}));
+        }
+        let include_images = candidate.resume || (!candidate.automatic && needs_images(&entries));
+        let epoch = required(&preview, "epoch_id", 120)?.to_owned();
+        let (prompt, first_sdk_request) = self.first_message(reg, &candidate, &preview, entries).await?;
+        if candidate.economic && !cheaper_to_rebuild(state.window.tokens, &prompt) {
+            return Ok(json!({"switch":false}));
+        }
+        self.keep_old_reference(&candidate.old)?;
+        if candidate.economic {
+            self.event(
+                "context.economic_handoff",
+                json!({"reason":"cheaper_to_rebuild",
+                "window_tokens":state.window.tokens,"prompt_tokens":harness_context::estimate_tokens(&prompt)}),
+            )?;
+        }
+        if candidate.asked {
+            state.model_requested = true;
+        }
+        let token = auth::random_secret().map_err(|e| e.to_string())?;
+        state.requested = false;
+        state.pending = Some(Pending {
+            token: token.clone(),
+            epoch,
+            old: candidate.old.clone(),
+            forced: candidate.forced,
+            resume: candidate.resume,
+            tokens: state.window.tokens,
+            first_sdk_request,
+        });
+        Ok(
+            json!({"switch":true,"token":token,"prompt":prompt,"include_images":include_images,"limit_tokens":self.limit,"old":candidate.old}),
+        )
+    }
+
+    /// Whether the window may be left now. Every "no" is an answer that the host of the bridge knows.
+    fn gate(&self, reg: &SessionMcpRegistration, state: &mut State, args: &Value) -> Result<Gate, String> {
         let automatic = args["op"] == "prepare_auto";
         let old = if automatic {
             &self.after_turn.as_ref().ok_or("No authorized automatic handoff")?.native
@@ -188,41 +259,24 @@ impl WindowTurn {
         // The provider's safety classifier rejected the old window's context: switch unconditionally,
         // skipping the budget, level and ledger-freshness gates (the old window can no longer be used).
         let safety = args["op"] == "prepare_safety";
-        let mut state = self.state.lock().await;
         if safety {
             if state.pending.is_some() {
-                return Ok(Self::declined("another window switch is already in progress"));
+                return Ok(Gate::Stay(Self::declined("another window switch is already in progress")));
             }
             if state.window.native != old {
                 state.window = Window { native: old.into(), ..Window::default() };
             }
             self.persist(&state.window)?;
         }
-        if resume {
-            // A resumed child can carry an old window already past the force line (its budget ran out,
-            // the limit was lowered, or it predates rollover). Switch before the first request so that
-            // context is not written to the cache again in full.
-            // Without budget left the run continues in the old window; this is not an exhaustion stop.
-            if self.rollover_budget.is_none_or(|limit| state.rollovers >= limit) || state.pending.is_some() {
-                return Ok(json!({"switch":false}));
-            }
-            let recorded = if state.window.native == old { state.window.tokens } else { self.last_context_tokens()? };
-            let tokens = if recorded > 0 { recorded } else { args["tokens"].as_u64().unwrap_or(0) };
-            if self.level(tokens) < 3 {
-                return Ok(json!({"switch":false}));
-            }
-            if state.window.native != old {
-                state.window = Window { native: old.into(), ..Window::default() };
-            }
-            state.window.tokens = tokens;
-            self.persist(&state.window)?;
+        if resume && !self.resume_past_the_force_line(state, old, args)? {
+            return Ok(Gate::Stay(json!({"switch":false})));
         }
         if state.window.native != old || state.pending.is_some() {
-            return Ok(Self::declined(if state.pending.is_some() {
+            return Ok(Gate::Stay(Self::declined(if state.pending.is_some() {
                 "another window switch is already in progress"
             } else {
                 "the request came from a window that is no longer current"
-            }));
+            })));
         }
         // A request belongs to one tool batch. Don't silently switch on a later batch.
         let explicit = !automatic && !resume && !safety && std::mem::take(&mut state.requested);
@@ -232,42 +286,32 @@ impl WindowTurn {
         }
         if let Some(reason) = unsafe_boundary_reason(reg) {
             if explicit && !ledger_rejected {
-                return self.reject_at_boundary(old, &reason);
+                return self.reject_at_boundary(old, &reason).map(Gate::Stay);
             }
-            return Ok(if ledger_rejected {
+            return Ok(Gate::Stay(if ledger_rejected {
                 json!({"switch":false,"ledger_rejected":LEDGER_BATCH_FAILED})
             } else {
                 Self::declined(&reason)
-            });
+            }));
         }
-        if automatic
-            && (!self
-                .store
-                .read_with(|db| {
-                    let wake = self.after_turn.as_ref().expect("automatic wake");
-                    Ok(db.query_row(AUTO_WAKE_VALID, wake.guard_params(&self.session, Some(&self.run)), |row| {
-                        row.get::<_, bool>(0)
-                    })?)
-                })
-                .map_err(|e| e.to_string())?)
-        {
-            return Ok(Self::declined("a new message arrived, or the session changed after the last turn"));
+        if automatic && !self.wake_is_valid(self.after_turn.as_ref().expect("automatic wake"))? {
+            return Ok(Gate::Stay(Self::declined("a new message arrived, or the session changed after the last turn")));
         }
         let hard = !automatic && !resume && !safety && state.window.tokens >= self.limit;
         if hard && state.failed_hard_native.as_deref() == Some(old) {
-            return Ok(json!({"switch":false}));
+            return Ok(Gate::Stay(json!({"switch":false})));
         }
         let level = self.level(state.window.tokens);
         let rejected = if explicit && !ledger_rejected { self.voluntary(&state.window, true)? } else { None };
         let requested = automatic || (explicit && !ledger_rejected && rejected.is_none());
         if let Some(limit) = self.rollover_budget.filter(|_| !safety) {
-            if self.child_must_stop(&state) {
+            if self.child_must_stop(state) {
                 if level == 3 {
-                    // 停滞判定前先给一次记账机会 / Let a stalled window record its progress before judging it.
+                    // Let a stalled window record its progress before judging it.
                     if state.rollovers < limit && !state.window.force_asked && !self.fresh(old)? {
                         state.window.force_asked = true;
                         self.persist(&state.window)?;
-                        return Ok(json!({"switch":false,"need_ledger":true}));
+                        return Ok(Gate::Stay(json!({"switch":false,"need_ledger":true})));
                     }
                     self.exhausted_rollovers.store(state.rollovers, Ordering::Relaxed);
                     if !self.budget_exhausted.swap(true, Ordering::Relaxed) {
@@ -281,28 +325,28 @@ impl WindowTurn {
                             eprintln!("could not record Claude rollover budget exhaustion: {error}");
                         }
                     }
-                    return Ok(json!({"switch":false,"budget_exhausted":true}));
+                    return Ok(Gate::Stay(json!({"switch":false,"budget_exhausted":true})));
                 }
-                return Ok(json!({"switch":false}));
+                return Ok(Gate::Stay(json!({"switch":false})));
             }
         }
         let forced = hard || resume || safety;
         if ledger_rejected && !forced {
-            return Ok(json!({"switch":false,"ledger_rejected":LEDGER_BATCH_FAILED}));
+            return Ok(Gate::Stay(json!({"switch":false,"ledger_rejected":LEDGER_BATCH_FAILED})));
         }
         if let Some(reason) = rejected.filter(|_| !forced) {
-            return self.reject_at_boundary(old, &reason);
+            return self.reject_at_boundary(old, &reason).map(Gate::Stay);
         }
         if !forced && !requested && level == 3 && !state.window.force_asked && !self.fresh(old)? {
             state.window.force_asked = true;
             self.persist(&state.window)?;
-            return Ok(json!({"switch":false,"need_ledger":true}));
+            return Ok(Gate::Stay(json!({"switch":false,"need_ledger":true})));
         }
         // Only act at a fresh authorized checkpoint. A cost switch is voluntary:
         // never spend a child's finite rollover budget or replay a failed attempt.
         let economic = !forced && !requested;
         if economic && !economic_handoff_enabled() {
-            return Ok(json!({"switch":false}));
+            return Ok(Gate::Stay(json!({"switch":false})));
         }
         if economic
             && (self.rollover_budget.is_some()
@@ -312,23 +356,87 @@ impl WindowTurn {
                 || !cheaper_to_rebuild(state.window.tokens, "")
                 || self.voluntary(&state.window, false)?.is_some())
         {
-            return Ok(json!({"switch":false}));
+            return Ok(Gate::Stay(json!({"switch":false})));
         }
-        let actor = reg.actor.as_ref().and_then(|actor| actor.upgrade()).ok_or("No session actor")?;
-        let preview = actor.bridge_handoff(self.run.clone(), None, None).await.map_err(|e| e.to_string())?;
-        let entries = self.entries(None)?;
-        if economic
-            && !entries
-                .iter()
-                .any(|e| e["status"] == "in_progress" && e["next_step"].as_str().is_some_and(|s| !s.trim().is_empty()))
-        {
-            return Ok(json!({"switch":false}));
+        Ok(Gate::Go(Candidate { old: old.into(), automatic, resume, forced, asked: explicit && requested, economic }))
+    }
+
+    /// A resumed child can carry an old window already past the force line (its budget ran out,
+    /// the limit was lowered, or it predates rollover). Switch before the first request so that
+    /// context is not written to the cache again in full.
+    /// Without budget left the run continues in the old window; this is not an exhaustion stop.
+    fn resume_past_the_force_line(&self, state: &mut State, old: &str, args: &Value) -> Result<bool, String> {
+        if self.rollover_budget.is_none_or(|limit| state.rollovers >= limit) || state.pending.is_some() {
+            return Ok(false);
         }
+        let recorded = if state.window.native == old { state.window.tokens } else { self.last_context_tokens()? };
+        let tokens = if recorded > 0 { recorded } else { args["tokens"].as_u64().unwrap_or(0) };
+        if self.level(tokens) < 3 {
+            return Ok(false);
+        }
+        if state.window.native != old {
+            state.window = Window { native: old.into(), ..Window::default() };
+        }
+        state.window.tokens = tokens;
+        self.persist(&state.window)?;
+        Ok(true)
+    }
+
+    /// No new message came and the session did not change since the turn that asked for a continuation.
+    fn wake_is_valid(&self, wake: &AutoHandoff) -> Result<bool, String> {
+        self.store
+            .read_with(|db| {
+                Ok(db.query_row(AUTO_WAKE_VALID, wake.guard_params(&self.session, Some(&self.run)), |row| row.get(0))?)
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    /// The first message of the next window, with the sizes that the bridge confirms after it has sent it.
+    async fn first_message(
+        &self,
+        reg: &SessionMcpRegistration,
+        candidate: &Candidate,
+        preview: &Value,
+        entries: Vec<Value>,
+    ) -> Result<(String, Option<BridgeFirstRequestMetrics>), String> {
+        let Candidate { automatic, resume, forced, .. } = *candidate;
+        let run = self.after_turn.as_ref().filter(|_| automatic).map_or(&self.run, |wake| &wake.origin_run);
+        let original = if automatic { AUTO_WAKE_PROMPT } else { preview["user_request"].as_str().unwrap_or("") };
+        // A resumed child is receiving a new instruction, not a repeat. For an
+        // ordinary continuation link to the exact accepted input (not a later steer).
+        let input_seq = if resume || automatic { None } else { self.accepted_input(run)? };
+        let request = continuation_request(original, input_seq);
+        let tower = dedupe_tower(preview["tower"].as_str().unwrap_or(""));
+        let packet = self.packet(reg, run, entries, self.mistake_trial() && !automatic && !resume).await?;
+        // The old window may have no ledger at all, so carry the public history too.
+        let history = resume
+            .then(|| crate::runtime_bridge::build_child_history_fallback_summary(&self.store, &self.session, &[]));
+        let switch_mode = match (automatic, resume, forced) {
+            (true, ..) => 2,
+            (_, true, _) => 3,
+            (.., true) => 1,
+            _ => 0,
+        };
+        Ok(prepare_prompt_with_standing(
+            [&request, &tower, &packet.ledger, &packet.snippets, &packet.actions.to_string()],
+            &packet.standing,
+            history.as_deref(),
+            switch_mode,
+        ))
+    }
+
+    /// What both kinds of a switch take from the store and the workspace.
+    async fn packet(
+        &self,
+        reg: &SessionMcpRegistration,
+        run: &str,
+        mut entries: Vec<Value>,
+        include_mistakes: bool,
+    ) -> Result<Packet, String> {
         let workspace = reg.workspace_root.clone();
         let snapshot = entries.clone();
         let snippets =
             tokio::task::spawn_blocking(move || snippets(&workspace, &snapshot)).await.map_err(|e| e.to_string())?;
-        let run = self.after_turn.as_ref().filter(|_| automatic).map_or(&self.run, |wake| &wake.origin_run);
         // One opt-in excerpt at most, from the newest active task. A
         // reference is never a command and must not cause work at handoff.
         let progress_seq = entries
@@ -336,105 +444,41 @@ impl WindowTurn {
             .filter(|entry| entry["status"] == "in_progress")
             .and_then(|entry| entry["progress_seq"].as_u64());
         let actions = self.recent_actions(run, progress_seq)?;
-        let token = auth::random_secret().map_err(|e| e.to_string())?;
-        let epoch = required(&preview, "epoch_id", 120)?.to_owned();
-        let original = if automatic { AUTO_WAKE_PROMPT } else { preview["user_request"].as_str().unwrap_or("") };
-        // A resumed child is receiving a new instruction, not a repeat. For an
-        // ordinary continuation link to the exact accepted input (not a later steer).
-        let input_seq = if resume || automatic {
-            None
-        } else {
-            self.store
-                .read_with(|db| {
-                    Ok(db.query_row(
-                        "SELECT MAX(i.seq) FROM event r JOIN json_each(r.payload_json,'$.input_ids') a
-                 JOIN event i ON i.stream_id=r.stream_id AND i.seq<r.seq AND i.type='input.enqueued'
-                    AND json_extract(i.payload_json,'$.input_id')=a.value
-                 JOIN message m ON m.session_id=i.stream_id AND m.source_event_id=i.event_id
-                 WHERE r.stream_id=?1 AND r.run_id=?2 AND r.type='run.started'",
-                        (&self.session, run),
-                        |r| r.get::<_, Option<u64>>(0),
-                    )?)
-                })
-                .map_err(|e| e.to_string())?
-        };
-        let request = continuation_request(original, input_seq);
-        let include_images = resume
-            || (!automatic
-                && (entries.is_empty()
-                    || entries.iter().any(|e| {
-                        let step = e["next_step"].as_str().unwrap_or_default().to_lowercase();
-                        matches!(e["status"].as_str(), Some("in_progress" | "blocked"))
-                            && ["image", "screenshot", "photo", "图片", "截图", "图像", "附图", "看图"]
-                                .iter()
-                                .any(|word| step.contains(word))
-                    })));
-        let tower = dedupe_tower(preview["tower"].as_str().unwrap_or(""));
         let standing = standing_text(&entries);
-        let entries: Vec<Value> = entries
-            .into_iter()
-            .map(|mut e| {
-                if let Some(o) = e.as_object_mut() {
-                    o.remove("standing");
-                }
-                e
-            })
-            .collect();
-        let ledger = self.handoff_ledger(entries, self.mistake_trial() && !automatic && !resume)?;
-        let actions = actions.to_string();
-        // The old window may have no ledger at all, so carry the public history too.
-        let history = resume
-            .then(|| crate::runtime_bridge::build_child_history_fallback_summary(&self.store, &self.session, &[]));
-        let switch_mode = if automatic {
-            2
-        } else if resume {
-            3
-        } else if forced {
-            1
-        } else {
-            0
-        };
-        let (prompt, first_sdk_request) = prepare_prompt_with_standing(
-            [&request, &tower, &ledger, &snippets, &actions],
-            &standing,
-            history.as_deref(),
-            switch_mode,
-        );
-        if economic && !cheaper_to_rebuild(state.window.tokens, &prompt) {
-            return Ok(json!({"switch":false}));
+        for entry in entries.iter_mut().filter_map(Value::as_object_mut) {
+            entry.remove("standing");
         }
-        // The old native result is already closed at this SDK boundary. Keep its reference
-        // durable if the host exits before the candidate's atomic activation.
+        let ledger = self.handoff_ledger(entries, include_mistakes)?;
+        Ok(Packet { standing, ledger, snippets, actions })
+    }
+
+    /// The number of the message that the run answers.
+    fn accepted_input(&self, run: &str) -> Result<Option<u64>, String> {
+        self.store
+            .read_with(|db| {
+                Ok(db.query_row(
+                    "SELECT MAX(i.seq) FROM event r JOIN json_each(r.payload_json,'$.input_ids') a
+             JOIN event i ON i.stream_id=r.stream_id AND i.seq<r.seq AND i.type='input.enqueued'
+                AND json_extract(i.payload_json,'$.input_id')=a.value
+             JOIN message m ON m.session_id=i.stream_id AND m.source_event_id=i.event_id
+             WHERE r.stream_id=?1 AND r.run_id=?2 AND r.type='run.started'",
+                    (&self.session, run),
+                    |r| r.get::<_, Option<u64>>(0),
+                )?)
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    /// The old native result is already closed at this SDK boundary. Keep its reference
+    /// durable if the host exits before the candidate's atomic activation.
+    fn keep_old_reference(&self, old: &str) -> Result<(), String> {
         let key = format!("provider_resume:{}:{}", self.backend, self.session);
         let value = json!({"native_ref":old}).to_string();
         self.store.write_with(move |tx,_| {
             tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json
                 WHERE json_extract(meta.value_json,'$.native_ref') IS NOT json_extract(excluded.value_json,'$.native_ref')",(key,value))?;
             Ok(())
-        }).map_err(|e|e.to_string())?;
-        if economic {
-            self.event(
-                "context.economic_handoff",
-                json!({"reason":"cheaper_to_rebuild",
-                "window_tokens":state.window.tokens,"prompt_tokens":harness_context::estimate_tokens(&prompt)}),
-            )?;
-        }
-        if explicit && requested {
-            state.model_requested = true;
-        }
-        state.pending = Some(Pending {
-            token: token.clone(),
-            epoch,
-            old: old.into(),
-            forced,
-            resume,
-            tokens: state.window.tokens,
-            first_sdk_request,
-        });
-        state.requested = false;
-        Ok(
-            json!({"switch":true,"token":token,"prompt":prompt,"include_images":include_images,"limit_tokens":self.limit,"old":old}),
-        )
+        }).map_err(|e|e.to_string())
     }
 
     pub(super) async fn commit(&self, reg: &SessionMcpRegistration, args: &Value) -> Result<Value, String> {
@@ -454,16 +498,7 @@ impl WindowTurn {
             return Err(format!("Cannot commit window switch at unsafe boundary: {reason}"));
         }
         if let Some(wake) = &self.after_turn {
-            if pending.old == wake.native
-                && (!self
-                    .store
-                    .read_with(|db| {
-                        Ok(db.query_row(AUTO_WAKE_VALID, wake.guard_params(&self.session, Some(&self.run)), |row| {
-                            row.get::<_, bool>(0)
-                        })?)
-                    })
-                    .map_err(|e| e.to_string())?)
-            {
+            if pending.old == wake.native && !self.wake_is_valid(wake)? {
                 return Err("Automatic handoff is no longer safe".into());
             }
         }

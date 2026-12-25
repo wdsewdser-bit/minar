@@ -32,9 +32,9 @@ async fn history_evidence_and_freshness_use_durable_session_numbers() {
     assert!(!turn.successful_evidence(seq + 1).unwrap());
     let failed = turn.event(ACTION, json!({"is_error":true})).unwrap();
     assert!(!turn.successful_evidence(failed).unwrap());
-    let value = turn.history(&json!({"action":"read","seq":seq})).unwrap();
+    let value = turn.history().answer(&json!({"action":"read","seq":seq})).unwrap();
     assert_eq!(value["records"][0]["original"]["output"], "exact original");
-    assert_eq!(turn.history(&json!({"action":"search","query":"EXACT"})).unwrap()["records"][0]["seq"], seq);
+    assert_eq!(turn.history().answer(&json!({"action":"search","query":"EXACT"})).unwrap()["records"][0]["seq"], seq);
     turn.event("context.bridge_ledger", json!({"native":"old"})).unwrap();
     assert!(turn.fresh("old").unwrap());
     assert!(!turn.fresh("fresh").unwrap());
@@ -53,11 +53,14 @@ fn history_empty_page_has_cursor_to_older_match() {
     for _ in 0..HISTORY_SCAN_LIMIT {
         turn.event(ACTION, json!({"output":"unrelated"})).unwrap();
     }
-    let page = turn.history(&json!({"action":"search","query":"unique"})).unwrap();
+    let page = turn.history().answer(&json!({"action":"search","query":"unique"})).unwrap();
     assert_eq!(page["records"], json!([]));
     assert_eq!(page["search_truncated"], true);
     assert!(page.get("hint").is_none(), "do not suggest changing a query mid-scan");
-    let last = turn.history(&json!({"action":"search","query":"unique","before_seq":page["next_before_seq"]})).unwrap();
+    let last = turn
+        .history()
+        .answer(&json!({"action":"search","query":"unique","before_seq":page["next_before_seq"]}))
+        .unwrap();
     assert_eq!(last["records"][0]["seq"], old);
     assert_eq!(last["search_truncated"], false);
     assert!(last.get("next_before_seq").is_none());
@@ -86,17 +89,17 @@ fn history_original_offsets_survive_unicode_lowercasing_and_round_trip_pages() {
         })
         .unwrap()
         .seq;
-    let full = turn.history(&json!({"action":"read","seq":seq})).unwrap();
+    let full = turn.history().answer(&json!({"action":"read","seq":seq})).unwrap();
     assert_eq!(
         full,
         json!({"records":[{"seq":seq,"kind":"message.finalized","original":body}],"search_truncated":false})
     );
-    let search = turn.history(&json!({"action":"search","query":"needle.[5]"})).unwrap();
+    let search = turn.history().answer(&json!({"action":"search","query":"needle.[5]"})).unwrap();
     let hit = &search["records"][0];
     assert_eq!(hit["seq"], seq);
     assert_eq!(hit["offset_bytes"], prefix.len());
     assert_eq!(hit["total_bytes"], body.len());
-    let near = turn.history(&json!({"action":"read","seq":seq,"offset_bytes":hit["offset_bytes"]})).unwrap();
+    let near = turn.history().answer(&json!({"action":"read","seq":seq,"offset_bytes":hit["offset_bytes"]})).unwrap();
     let excerpt = near["records"][0]["excerpt"].as_str().unwrap();
     assert!(excerpt.starts_with(hit["snippet"].as_str().unwrap()) && excerpt.contains("NeEdLe.[5]"));
     assert!(excerpt.len() <= HISTORY_PAGE_BYTES && near["records"][0].get("original").is_none());
@@ -104,7 +107,7 @@ fn history_original_offsets_survive_unicode_lowercasing_and_round_trip_pages() {
     let mut assembled = String::new();
     let mut args = json!({"action":"read","seq":seq,"max_bytes":257});
     loop {
-        let page = turn.history(&args).unwrap();
+        let page = turn.history().answer(&args).unwrap();
         let record = &page["records"][0];
         assert_eq!(record["offset_bytes"], assembled.len());
         let text = record["excerpt"].as_str().unwrap();
@@ -118,11 +121,16 @@ fn history_original_offsets_survive_unicode_lowercasing_and_round_trip_pages() {
         args["offset_bytes"] = record["next_offset_bytes"].clone();
     }
     assert_eq!(assembled, body);
-    assert!(turn.history(&json!({"action":"read","seq":seq,"offset_bytes":1})).unwrap_err().contains("UTF-8 boundary"));
-    let eof = turn.history(&json!({"action":"read","seq":seq,"offset_bytes":body.len()})).unwrap();
+    assert!(turn
+        .history()
+        .answer(&json!({"action":"read","seq":seq,"offset_bytes":1}))
+        .unwrap_err()
+        .contains("UTF-8 boundary"));
+    let eof = turn.history().answer(&json!({"action":"read","seq":seq,"offset_bytes":body.len()})).unwrap();
     assert_eq!(eof["records"][0]["excerpt"], "");
     assert!(eof["records"][0]["next_offset_bytes"].is_null());
-    let emoji = turn.history(&json!({"action":"read","seq":seq,"offset_bytes":"İK".len(),"max_bytes":4})).unwrap();
+    let emoji =
+        turn.history().answer(&json!({"action":"read","seq":seq,"offset_bytes":"İK".len(),"max_bytes":4})).unwrap();
     assert_eq!(emoji["records"][0]["excerpt"], "🪐");
 }
 
@@ -203,15 +211,19 @@ fn history_page_schema_and_errors_do_not_fall_back_to_unbounded_reads() {
         json!({"action":"read","seq":u64::MAX}),
         json!({"action":"search","query":"字".repeat(67)}),
     ] {
-        assert!(turn.history(&args).is_err(), "{args}");
+        assert!(turn.history().answer(&args).is_err(), "{args}");
     }
     // Strict-schema models send every declared field; the other action's fields are ignored.
     let filled = turn
-        .history(&json!({"action":"read","seq":seq,"query":"","before_seq":seq+1,"max_bytes":4096,"offset_bytes":0}))
+        .history()
+        .answer(&json!({"action":"read","seq":seq,"query":"","before_seq":seq+1,"max_bytes":4096,"offset_bytes":0}))
         .unwrap();
     assert_eq!(filled["records"][0]["seq"], seq);
-    assert!(turn.history(&json!({"action":"search","query":"a b","seq":seq,"max_bytes":4,"offset_bytes":0})).is_ok());
-    let empty = turn.history(&json!({"action":"search","query":"a.*c"})).unwrap();
+    assert!(turn
+        .history()
+        .answer(&json!({"action":"search","query":"a b","seq":seq,"max_bytes":4,"offset_bytes":0}))
+        .is_ok());
+    let empty = turn.history().answer(&json!({"action":"search","query":"a.*c"})).unwrap();
     assert_eq!(empty["records"], json!([]));
     assert!(empty["hint"].as_str().unwrap().contains("shorter"));
 }

@@ -4,7 +4,8 @@ use super::*;
 
 pub(crate) const AUTO_WAKE_KIND: &str = "context.auto_handoff";
 pub(crate) const AUTO_WAKE_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
-pub(crate) const AUTO_WAKE_PROMPT: &str = "已换窗。请读账本，只做最近一条进行中台账记录里的 next_step；如果没有 next_step，就停下并汇报。不要重做已完成的工作，也不要开始其他任务。";
+/// The input of a turn that nobody typed.
+pub(crate) const AUTO_WAKE_PROMPT: &str = "The window was switched. Read the ledger and do only the next_step of its latest entry in progress; without a next_step, stop and report. Do not repeat finished work and do not start other tasks.";
 // An unattended chain must have a finite budget even if a model keeps inventing next steps.
 pub(super) const AUTO_WAKE_MAX_DEPTH: u8 = 3;
 pub(super) const AUTO_WAKE_SUMMARY: &str = "自动换窗：读账本，继续下一步";

@@ -278,8 +278,7 @@ impl Trajectory {
         }
         let blocks = blocks_of(&row.body);
         let (reasoning, text) = (join_text(&blocks, &["reasoning", "thinking"]), join_text(&blocks, &["text"]));
-        let calls: Vec<Value> =
-            blocks.iter().filter(|block| block["type"] == "tool_use").map(|block| tool_call(block)).collect();
+        let calls: Vec<Value> = blocks.iter().filter(|block| block["type"] == "tool_use").map(tool_call).collect();
         if reasoning.is_empty() && text.is_empty() && calls.is_empty() {
             return;
         }
