@@ -9,15 +9,7 @@ import { claudeChannel, INTERACTIVE } from "./channel.mjs";
 import { terminateChild } from "./child-process.mjs";
 import { runCliTurn, spawnCli } from "./cli-turn.mjs";
 import { BridgeError } from "./errors.mjs";
-import {
-  addUsage,
-  declineReason,
-  handoffPrompt,
-  requestSample,
-  transcriptTokens,
-  WindowRejected,
-  windowClient,
-} from "./handoff.mjs";
+import { windowClient } from "./handoff.mjs";
 import { HotGate } from "./hot-gate.mjs";
 import { createInteractiveQuery, preparePtyPrompt } from "./interactive-query.mjs";
 import {
@@ -28,57 +20,21 @@ import {
   LEAN_CLI_BASELINE,
   LEAN_ENV,
   LEAN_SDK_BASELINE,
-  queryEnv,
 } from "./launch-options.mjs";
-import { AsyncInputQueue, BackgroundTasks, PendingRequestTracker, ToolGateTracker, TurnTracker } from "./pending.mjs";
-import { quotaSampleOrder, usageWindows } from "./quota.mjs";
+import { BackgroundTasks, PendingRequestTracker, ToolGateTracker, TurnTracker } from "./pending.mjs";
 import { QuotaSampler, UNKNOWN_QUOTA } from "./quota-sampler.mjs";
+import { SdkSegment } from "./sdk-segment.mjs";
 import { runSelfCheck, safeResolveClaudeExecutable } from "./selfcheck.mjs";
 import { ALLOWED_TRANSITIONS, InvalidStateTransitionError, SessionState } from "./states.mjs";
 import { StreamEvents } from "./stream-events.mjs";
 import { TailStrip } from "./tail-strip.mjs";
-import { teamUpdates } from "./team-updates.mjs";
-import { hasRewindAnchor, waitForToolResults } from "./transcript.mjs";
+import { hasRewindAnchor } from "./transcript.mjs";
 import { validPrompt } from "./user-content.mjs";
-
-// Rust 按错误文字分类，任何 “429” 都会被当成限额；作业 UUID 可能含 429，所以完整原因只放 details。
-// The host classifies this text and reads any "429" as a rate limit, so random job ids stay in details only.
-function declinedSwitch(code, message, plan) {
-  const reason = declineReason(plan);
-  const shown = reason?.replace(/-?[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/gi, "") ?? "not reported by the Harness";
-  return new BridgeError(code, `${message} Reason: ${shown}.`, { reason });
-}
+import { WindowedTurn } from "./window-switch.mjs";
 
 async function defaultSdkQueryLoader() {
   const mod = await import("@anthropic-ai/claude-agent-sdk");
   return mod.query;
-}
-
-// Called once at candidate SDK submit, before any follow-up or steer enters the queue.
-function firstRequestSize(prompt, teamBytes) {
-  try {
-    if (typeof prompt === "string") return { text_utf8_bytes: Buffer.byteLength(prompt), image_count: 0 };
-    if (!Array.isArray(prompt)) return undefined;
-    let bytes = 0,
-      images = 0,
-      referenceBytes = 0;
-    for (const [i, block] of prompt.entries()) {
-      if (block?.type === "text" && typeof block.text === "string") {
-        const size = Buffer.byteLength(block.text);
-        bytes += size;
-        // Image origins/references sit between the prepared text and the optional team tail.
-        if (i > 0 && !(teamBytes && i === prompt.length - 1)) referenceBytes += size;
-      } else if (block?.type === "image") images++;
-      else return undefined;
-    }
-    return {
-      text_utf8_bytes: bytes,
-      image_count: images,
-      ...(referenceBytes ? { image_reference_bytes: referenceBytes } : {}),
-    };
-  } catch {
-    return undefined;
-  }
 }
 
 export class ClaudeBridgeSession {
@@ -532,10 +488,8 @@ export class ClaudeBridgeSession {
     let retainChild = false;
 
     try {
-      if (this.channel === INTERACTIVE) {
-        await this.#executeSdkSegment(turnParams, isCurrent, null);
-      } else if (turnParams.transport === "sdk") {
-        await this.#executeSdkTurn(turnParams, isCurrent);
+      if (this.channel === INTERACTIVE || turnParams.transport === "sdk") {
+        await this.#runSdkTurn(turnParams, isCurrent);
       } else if (turnParams.transport === "cli") {
         const window = windowClient(turnParams.contextHandoff, turnParams.mcpServers);
         if (window) {
@@ -640,603 +594,33 @@ export class ClaudeBridgeSession {
     }
   }
 
-  async #executeSdkTurn(p, isCurrent) {
-    const window = windowClient(p.contextHandoff, p.mcpServers, (work) => this.hot.hostCall(work));
-    if (!window) {
-      if (p.contextHandoff?.after_turn) {
-        throw new BridgeError(
-          "AUTO_HANDOFF_UNAVAILABLE",
-          "Automatic context handoff requires a Harness window controller.",
-        );
-      }
-      if (p.contextHandoff?.safety_switch) {
-        throw new BridgeError(
-          "SAFETY_HANDOFF_UNAVAILABLE",
-          "Safety context handoff requires a Harness window controller.",
-        );
-      }
-      return this.#executeSdkSegment(p, isCurrent, null);
-    }
-    await window.call("enabled").catch(() => {});
-    let next = { ...p, mcpServers: window.servers };
-    let candidate = null;
-    let priorUsage = null;
-    let hasWindowUsage = false;
-    const active = () => isCurrent() && this.activeTurn && !this.activeTurn.interrupted;
-    const fresh = (plan) => {
-      const prompt = plan.include_images === false ? plan.prompt : handoffPrompt(plan.prompt, p.prompt);
-      return {
-        ...p,
-        mcpServers: window.servers,
-        sessionId: null,
-        resumeSessionAt: null,
-        prompt,
-        streamingInput: true,
-      };
-    };
-    if (p.contextHandoff.after_turn && active()) {
-      const plan = await window.call("prepare_auto");
-      if (!active()) return;
-      if (!plan.switch)
-        throw declinedSwitch(
-          "AUTO_HANDOFF_SKIPPED",
-          "Automatic context handoff is no longer safe; the old window was not resumed.",
-          plan,
-        );
-      candidate = { ...plan, automatic: true };
-      this.activeTurn.windowTransition = true;
-      next = fresh(candidate);
-    } else if (p.contextHandoff.safety_switch && p.sessionId && active()) {
-      // The provider's safety classifier rejected this window's context; retrying in it cannot succeed.
-      // Never fall back to the old window: a failed switch must surface as an error.
-      const plan = await window.call("prepare_safety", { native: p.sessionId });
-      if (!active()) return;
-      if (!plan.switch)
-        throw declinedSwitch(
-          "SAFETY_HANDOFF_UNAVAILABLE",
-          "Could not open a new window after a safety block; the old window was not resumed.",
-          plan,
-        );
-      candidate = { ...plan, safety: true };
-      this.activeTurn.windowTransition = true;
-      next = fresh(candidate);
-    } else if (p.contextHandoff.on_resume && p.sessionId && !p.resumeSessionAt && active()) {
-      // A resumed child whose old window is already past the force line switches before its first request.
-      // Hosts may supply the stored request size for this resume; only legacy/missing usage needs the transcript.
-      let tokens = p.contextHandoff.resume_input_tokens;
-      if (!Number.isSafeInteger(tokens) || tokens < 0) {
-        const file =
-          this.transcriptResolver?.(p.sessionId, this.cwd) ??
-          (p.sessionId === this.sessionId && this.transcriptPath?.endsWith(p.sessionId + ".jsonl")
-            ? this.transcriptPath
-            : null);
-        tokens = await transcriptTokens(p.sessionId, { ...this.env, ...p.env }, this.cwd, file);
-      }
-      if (!active()) return;
-      const plan = await window.call("prepare_resume", { native: p.sessionId, tokens }).catch(async (error) => {
-        await window.call("failed", { message: error.message, continuing_old_window: true }).catch(() => {});
-        return null;
+  async #runSdkTurn(p, isCurrent) {
+    const runSegment = (params, control) =>
+      new SdkSegment(this, params, {
+        run: this.#run,
+        isCurrent,
+        control,
+        quota: this.#quota,
+        tasks: this.#tasks,
+        onMessage: (msg) => this.#events.take(msg),
+      }).execute({
+        loadQuery: () => this.#loadSdkQuery(),
+        executable: () => (this.channel === INTERACTIVE ? this.cliExecutable : this.#resolvedSdkExecutable()),
       });
-      if (!active()) return;
-      if (plan?.switch) {
-        candidate = { ...plan, resume: true };
-        this.activeTurn.windowTransition = true;
-        next = fresh(candidate);
-      }
-    }
-    while (active()) {
-      let proposal = null;
-      let budgetExhausted = false;
-      let committed = !candidate;
-      let ambiguous = false;
-      let observed = Promise.resolve();
-      let request = null;
-      let failed = null;
-      let candidateUsage = null;
-      let firstSdkRequest;
-      let readyResolve;
-      const ready = candidate
-        ? new Promise((resolve) => {
-            readyResolve = resolve;
-          })
-        : Promise.resolve(true);
-      const seen = new Set();
-      const update = (frame) => {
-        const sample = requestSample(frame);
-        if (!sample || seen.has(sample.request)) return;
-        seen.add(sample.request);
-        request = sample;
-        observed = observed.then(() => window.call("observe", sample)).catch(() => {});
-      };
-      const hooks = {
-        PreToolUse: [
-          {
-            timeout: 100,
-            onFailure: "block",
-            hooks: [
-              async () => {
-                // Candidate tools must not execute unless the actor committed both the epoch and native ref.
-                if (!(await ready) || !active())
-                  return {
-                    hookSpecificOutput: {
-                      hookEventName: "PreToolUse",
-                      permissionDecision: "deny",
-                      permissionDecisionReason: "Candidate context has not been activated",
-                    },
-                  };
-                await observed;
-                return {};
-              },
-            ],
-          },
-        ],
-        PostToolBatch: [
-          {
-            hooks: [
-              async (input) => {
-                if (!active() || this.activeTurn.windowSteered || !request || input.session_id !== request.native)
-                  return {};
-                await observed;
-                try {
-                  const plan = await window.call("prepare", { native: request.native });
-                  if (plan.budget_exhausted && active() && !this.activeTurn.windowSteered) {
-                    budgetExhausted = true;
-                    return { continue: false, stopReason: "Harness delegation rollover budget exhausted" };
-                  }
-                  if (plan.switch && active() && !this.activeTurn.windowSteered) {
-                    proposal = { ...plan, old: request.native };
-                    this.activeTurn.windowTransition = true;
-                    return { continue: false, stopReason: "Harness context handoff at a completed tool batch" };
-                  }
-                  if (plan.switch)
-                    await window.call("failed", {
-                      message: "A steer or cancellation arrived before the boundary",
-                      continuing_old_window: active(),
-                    });
-                  const rejected = plan.ledger_rejected || plan.switch_rejected;
-                  if (rejected)
-                    return { hookSpecificOutput: { hookEventName: "PostToolBatch", additionalContext: rejected } };
-                  if (plan.need_ledger)
-                    return {
-                      hookSpecificOutput: {
-                        hookEventName: "PostToolBatch",
-                        additionalContext:
-                          "Ledger is stale. Call ledger_append with the latest progress, next_step and edit anchors, then immediately call context(action:new) yourself. Do not leave the switch for the user to confirm.",
-                      },
-                    };
-                } catch (error) {
-                  await window.call("failed", { message: error.message, continuing_old_window: true }).catch(() => {});
-                }
-                return {};
-              },
-            ],
-          },
-        ],
-      };
-      const control = {
-        hooks,
-        candidate: Boolean(candidate),
-        budgetExhausted: () => budgetExhausted,
-        captureFirstRequest: candidate
-          ? (prompt, teamBytes) => {
-              firstSdkRequest = firstRequestSize(prompt, teamBytes);
-              if (firstSdkRequest && teamBytes) firstSdkRequest.team_bytes = teamBytes;
-            }
-          : undefined,
-        frame: async (msg, confirmFirstTeamOffer) => {
-          if (!committed) {
-            const sample = requestSample(msg);
-            if (sample) candidateUsage = msg.message?.usage ?? msg.event?.message?.usage;
-            if (!sample || !active()) {
-              if (msg.type === "result")
-                failed = new Error(msg.result || msg.errors?.join("; ") || "Candidate ended before a model response");
-              return false;
-            }
-            if (sample.tokens >= candidate.limit_tokens) {
-              throw new BridgeError(
-                "HANDOFF_PREFIX_TOO_LARGE",
-                "The first request in the candidate context already uses " +
-                  sample.tokens +
-                  " / " +
-                  candidate.limit_tokens +
-                  " input tokens. Shorten the continuation context before retrying.",
-              );
-            }
-            // A real model request in the fresh conversation answered; release no tools before commit.
-            for (let attempt = 0; attempt < 3; ++attempt) {
-              try {
-                const reply = await window.call("commit", {
-                  native: sample.native,
-                  token: candidate.token,
-                  system_prompt: next.systemPrompt ?? null,
-                  first_sdk_request: firstSdkRequest,
-                });
-                if (!reply.committed) throw new Error("Missing commit acknowledgment");
-                committed = true;
-                ambiguous = false;
-                break;
-              } catch (error) {
-                failed = error;
-                ambiguous = !(error instanceof WindowRejected);
-                if (!ambiguous) break;
-              }
-            }
-            if (!committed) {
-              readyResolve(false);
-              throw failed;
-            }
-            // The new native model answered, and its window was activated. Confirm the
-            // offered prefix before releasing candidate tools (including the next batch).
-            await confirmFirstTeamOffer?.();
-            this.activeTurn?.beginNativeWindow();
-            if (this.activeTurn) this.activeTurn.windowTransition = false;
-            this.emit("window_handoff", { session_id: sample.native, previous_session_id: candidate.old });
-          }
-          update(msg);
-          readyResolve?.(true);
-          if (msg.type === "result") {
-            if (proposal && !msg.is_error && msg.stop_reason === "tool_use") {
-              hasWindowUsage = true;
-              priorUsage = addUsage(priorUsage, msg.usage);
-              this.emit("window_usage", { usage: msg.usage ?? null });
-              return false; // This result ends only the native window, never the Harness run.
-            }
-            if (proposal) {
-              await window
-                .call("failed", {
-                  message: "Claude did not stop successfully at the tool boundary",
-                  continuing_old_window: false,
-                })
-                .catch(() => {});
-              proposal = null;
-            }
-            await observed;
-            const normal =
-              msg.is_error === false &&
-              (["end_turn", "stop", "stop_sequence"].includes(msg.stop_reason) ||
-                (msg.stop_reason == null && msg.subtype === "success"));
-            await window.call("complete", { normal }).catch(() => {});
-            if (hasWindowUsage) {
-              // Keep the legacy aggregate on the result and expose its final segment separately
-              // so the host can distinguish a reported result from a lower bound.
-              msg.harness_window_result_usage = msg.usage ?? null;
-              if (priorUsage && msg.usage) msg.usage = addUsage(priorUsage, msg.usage);
-            }
-          }
-          return true;
-        },
-      };
-      try {
-        await this.#executeSdkSegment(next, isCurrent, control);
-        await observed;
-      } catch (error) {
-        failed = error;
-        if (committed || !active()) throw error;
-      } finally {
-        readyResolve?.(false);
-      }
-      if (candidate && !committed && candidateUsage && isCurrent()) {
-        // Activation gates tools and text, not billing. A rejected candidate may already have called the model.
-        hasWindowUsage = true;
-        priorUsage = addUsage(priorUsage, candidateUsage);
-        this.emit("window_usage", { usage: candidateUsage, rejected_candidate: true });
-      }
-      if (!active()) return;
-      if (candidate && !committed) {
-        const reason = failed?.message || "Candidate did not report a native model request";
-        const tooLarge = failed?.code === "HANDOFF_PREFIX_TOO_LARGE";
-        const noFallback = Boolean(candidate.automatic || candidate.safety);
-        await window
-          .call("failed", {
-            message: reason,
-            code: failed?.code,
-            continuing_old_window: !noFallback && !ambiguous && !tooLarge,
-          })
-          .catch(() => {});
-        if (tooLarge) throw failed;
-        if (ambiguous) throw new BridgeError("HANDOFF_COMMIT_UNCERTAIN", reason);
-        if (candidate.safety) throw new BridgeError("SAFETY_HANDOFF_FAILED", reason);
-        if (candidate.automatic) throw new BridgeError("AUTO_HANDOFF_FAILED", reason);
-        // A failed resume switch has not delivered the new request yet, so send the original turn.
-        next = candidate.resume
-          ? { ...p, mcpServers: window.servers }
-          : {
-              ...p,
-              mcpServers: window.servers,
-              sessionId: candidate.old,
-              resumeSessionAt: null,
-              prompt:
-                "Harness could not open a new context window. Continue the previous task in this window from the completed tool results. Do not repeat those calls.",
-            };
-        candidate = null;
-        this.activeTurn.windowTransition = false;
-        continue;
-      }
-      if (!proposal) return;
-      candidate = proposal;
-      next = fresh(candidate);
-    }
-  }
-
-  async #executeSdkSegment(p, isCurrent, control) {
-    const interactive = this.channel === INTERACTIVE;
-    const queryFn = interactive ? this.interactiveQuery : await this.#loadSdkQuery();
-    // await loader 返回后立刻检查代际：若已过期绝不启动或发布新句柄
-    if (!isCurrent()) {
-      return;
-    }
-
-    const abortController = new AbortController();
-    const team =
-      !interactive &&
-      teamUpdates(
-        p.teamUpdatesEndpoint,
-        p.mcpServers?.harness?.env?.HARNESS_MCP_TOKEN,
-        (code, text) => this.emitWarning(code, text),
-        (work) => this.hot.hostCall(work),
+    if (this.channel === INTERACTIVE) return runSegment(p);
+    const window = windowClient(p.contextHandoff, p.mcpServers, (work) => this.hot.hostCall(work));
+    if (window) return new WindowedTurn(this, p, { window, isCurrent, runSegment }).run();
+    if (p.contextHandoff?.after_turn)
+      throw new BridgeError(
+        "AUTO_HANDOFF_UNAVAILABLE",
+        "Automatic context handoff requires a Harness window controller.",
       );
-    let initialPrompt = p.prompt;
-    let teamTail = "",
-      confirmFirstTeamOffer;
-    if ((control?.candidate || p.teamResume || p.teamRoot) && team) {
-      const update = await team.offer("offer_window");
-      if (!isCurrent() || this.activeTurn?.interrupted) return;
-      if (update) {
-        teamTail = "\n\n" + update.text;
-        initialPrompt = Array.isArray(p.prompt) ? [...p.prompt, { type: "text", text: teamTail }] : p.prompt + teamTail;
-        confirmFirstTeamOffer = () => team.sent(update.through);
-      }
-    }
-    const inputQueue = new AsyncInputQueue(initialPrompt, p.sessionId || "");
-    const startupTimer = control?.candidate ? setTimeout(() => abortController.abort(), 90_000) : null;
-    let detached = false;
-
-    const resolvedCli = interactive ? this.cliExecutable : this.#resolvedSdkExecutable();
-
-    const hooks = control?.hooks ?? {};
-    const windowBatch = hooks.PostToolBatch?.[0];
-    let requestedStop = false;
-    let stoppedBatch = null;
-    const tryBatchStop = async () => {
-      const turn = this.activeTurn;
-      const active = () =>
-        isCurrent() && turn && turn === this.activeTurn && !turn.interrupted && !turn.windowTransition;
-      if (!active()) return false;
-      let waiting = false;
-      const token = p.mcpServers?.harness?.env?.HARNESS_MCP_TOKEN;
-      if (p.inputBoundaryEndpoint && token) {
-        try {
-          const res = await fetch(p.inputBoundaryEndpoint, {
-            headers: { "x-harness-mcp-token": token },
-            signal: AbortSignal.timeout(1000),
-          });
-          waiting = res.ok && (await res.json()).waiting === true;
-        } catch {
-          /* If the host cannot confirm, keep normal next-turn delivery. */
-        }
-      }
-      if (!waiting || !active()) return false;
-      requestedStop = true;
-      return true;
-    };
-    const stop = { continue: false, stopReason: "Harness user input waiting at a completed tool batch" };
-    const batchHook = async (...args) => {
-      // A subagent's completed batch is not the parent SDK turn's boundary.
-      if (args[0]?.agent_id) return {};
-      // A double-failed deployment has no brain to answer window/team/input callbacks.
-      if (this.activeTurn?.hotVerdict?.terminate) return this.hot.holdBatch(this.activeTurn, {});
-      if (await tryBatchStop()) {
-        stoppedBatch = args[0] ?? {};
-        return stop;
-      }
-      let decision = (await windowBatch?.hooks[0](...args)) ?? {};
-      if (decision.continue === false && control?.budgetExhausted?.()) {
-        requestedStop = true;
-        stoppedBatch = args[0] ?? {};
-      }
-      if (windowBatch && decision.continue !== false && (await tryBatchStop())) {
-        stoppedBatch = args[0] ?? {};
-        return stop;
-      }
-      if (team && decision.continue !== false && isCurrent() && !this.activeTurn?.interrupted) {
-        decision = await team.append(decision, args[0]);
-      }
-      const turn = this.activeTurn;
-      if (
-        (turn?.hotGate || turn?.hotVerdict) &&
-        isCurrent() &&
-        !turn.interrupted &&
-        !turn.windowTransition &&
-        decision.continue !== false
-      ) {
-        return this.hot.holdBatch(turn, decision);
-      }
-      return decision;
-    };
-    const sdkOptions = buildSdkOptions({
-      cwd: this.cwd,
-      model: p.model,
-      systemPrompt: p.systemPrompt,
-      mcpServers: p.mcpServers,
-      effort: p.effort,
-      maxThinkingTokens: p.maxThinkingTokens,
-      resume: p.sessionId || undefined,
-      resumeSessionAt: p.resumeSessionAt || undefined,
-      pathToClaudeCodeExecutable: resolvedCli,
-      allowedTools: p.allowedTools,
-      env: queryEnv(this.env, p.env, control),
-      channel: this.channel,
-      abortController,
-      ...(!interactive ? { hooks: { ...hooks, PostToolBatch: [{ ...windowBatch, hooks: [batchHook] }] } } : {}),
-      stderr: (chunk) => {
-        if (!detached && chunk && chunk.trim()) {
-          this.emit("stderr", { text: chunk });
-        }
-      },
-    });
-
-    // Keep the exact options produced by the real-turn builder, including MCP and thinking.
-    const { hooks: _turnHooks, ...cacheOptions } = sdkOptions;
-    if (!interactive) this.cache.remember(cacheOptions);
-    const promptArg = !interactive && (p.streamingInput || p.quotaRunId) ? inputQueue : initialPrompt;
-    if (!interactive) control?.captureFirstRequest?.(initialPrompt, Buffer.byteLength(teamTail));
-    const q = queryFn({ prompt: promptArg, options: sdkOptions });
-
-    // 若调用同步期内状态已被 stop() 推进，立刻关闭并丢弃，禁止写入成员句柄
-    if (!isCurrent()) {
-      inputQueue.end();
-      try {
-        abortController.abort();
-        q?.close?.();
-      } catch {
-        /* ignore */
-      }
-      return;
-    }
-
-    this.#run.abort = abortController;
-    this.#run.input = inputQueue;
-    this.#run.query = q;
-
-    let receivedResult = false;
-    let cutAtStop = false;
-    try {
-      // Returning from for-await would close the SDK transport before the
-      // detached result sample had settled.
-      const frames = q[Symbol.asyncIterator]();
-      while (true) {
-        const { value, done } = await frames.next().catch((error) => {
-          if (cutAtStop) return { done: true }; // The SDK throws the error result settled below once more.
-          throw error;
-        });
-        if (done || !isCurrent()) break;
-        // Our hook stopped the CLI after a finished tool batch, but the connection had dropped behind
-        // that batch. The CLI flags the result as an error although every tool result is recorded.
-        cutAtStop =
-          value?.type === "result" &&
-          value.subtype === "success" &&
-          value.is_error === true &&
-          value.stop_reason === "tool_use" &&
-          value.terminal_reason === "hook_stopped";
-        const msg = cutAtStop ? { ...value, is_error: false, result: "" } : value;
-        if (!interactive) this.#tasks.observe(msg);
-        const resultAt = msg?.type === "result" ? Date.now() : null;
-        if (interactive && resultAt !== null) {
-          const order = quotaSampleOrder();
-          const rate = await q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET?.();
-          const windows = usageWindows(rate, resultAt);
-          const reading = { windows, observed_at_ms: windows.length ? resultAt : null, stale: !windows.length };
-          if (windows.length) this.#quota.publish(reading, order);
-          if (p.quotaRunId) {
-            this.#quota.remember(p.quotaRunId, {
-              ...reading,
-              sample_order: order.toString(),
-              run_id: p.quotaRunId,
-              boundary_at_ms: resultAt,
-            });
-          }
-        } else if (!interactive && p.pollQuota && msg?.type === "system" && msg.subtype === "init") {
-          void this.queryUsage();
-        }
-        const accepted = !control || (await control.frame(msg, confirmFirstTeamOffer));
-        if (!isCurrent()) break;
-        if (accepted) {
-          const start = msg?.type === "stream_event" && msg.event?.type === "message_start" && msg.event.message;
-          if (
-            !control?.candidate &&
-            confirmFirstTeamOffer &&
-            !msg.parent_tool_use_id &&
-            start?.id &&
-            start.model !== "<synthetic>" &&
-            msg.session_id &&
-            (!p.sessionId || msg.session_id === p.sessionId)
-          ) {
-            const confirm = confirmFirstTeamOffer;
-            confirmFirstTeamOffer = undefined;
-            await confirm();
-            if (!isCurrent()) break;
-          }
-          const recording = team?.frame(msg);
-          if (recording) {
-            await recording;
-            if (!isCurrent()) break;
-          }
-          if (startupTimer) clearTimeout(startupTimer);
-          // The batch hook is a dispatch barrier, not a transcript commit. Report
-          // a boundary end only on the matching successful SDK result.
-          const boundaryEnd =
-            resultAt !== null &&
-            requestedStop &&
-            !this.activeTurn?.interrupted &&
-            msg.subtype === "success" &&
-            msg.is_error === false &&
-            msg.stop_reason === "tool_use";
-          // The next turn resumes this native session: wait until the stopped
-          // batch's tool results are on disk, or say explicitly that they are not.
-          if (boundaryEnd && !(await this.#batchIsRecorded(stoppedBatch))) {
-            this.emit("warning", {
-              code: "BATCH_TRANSCRIPT_UNCONFIRMED",
-              message: "Stopped tool batch was not confirmed in the native transcript before resume",
-              details: { timeout_ms: this.batchTranscriptTimeoutMs },
-            });
-          }
-          if (!isCurrent()) break;
-          this.#events.take(boundaryEnd ? { ...msg, harness_batch_boundary_end: true } : msg);
-        }
-        if (resultAt !== null) {
-          receivedResult = true;
-          this.cache.recordResult(msg);
-          if (!interactive && accepted && p.quotaRunId) {
-            detached = true;
-            this.#quota.sampleAtEnd(p.quotaRunId, resultAt, {
-              query: q,
-              frames,
-              input: inputQueue,
-              abortController,
-              onFrame: (frame) => this.#tasks.observe(frame),
-            });
-            return;
-          }
-          inputQueue.end();
-        }
-      }
-    } catch (error) {
-      abortController.abort();
-      try {
-        const closing = q.close?.();
-        if (interactive) await closing;
-      } catch {
-        /* preserve original error */
-      }
-      throw error;
-    } finally {
-      if (startupTimer) clearTimeout(startupTimer);
-      if (!detached) inputQueue.end();
-    }
-
-    if (!isCurrent()) {
-      return;
-    }
-    if (
-      !receivedResult &&
-      !this.activeTurn?.resultEvent &&
-      this.state !== SessionState.STOPPING &&
-      !this.activeTurn?.interrupted
-    ) {
-      if (interactive)
-        throw new BridgeError("PTY_EOF_WITHOUT_RESULT", "Interactive Claude CLI ended without a result event");
-      throw new BridgeError("SDK_EOF_WITHOUT_RESULT", "Agent SDK stream ended without a result event");
-    }
-  }
-
-  /** Whether the transcript has every result of the stopped batch. */
-  #batchIsRecorded(batch) {
-    const file =
-      batch?.transcript_path ||
-      this.transcriptPath ||
-      this.transcriptResolver?.(batch?.session_id || this.sessionId, this.cwd);
-    const ids = (batch?.tool_calls ?? []).map((call) => call?.tool_use_id).filter(Boolean);
-    return waitForToolResults(file, ids, this.batchTranscriptTimeoutMs);
+    if (p.contextHandoff?.safety_switch)
+      throw new BridgeError(
+        "SAFETY_HANDOFF_UNAVAILABLE",
+        "Safety context handoff requires a Harness window controller.",
+      );
+    return runSegment(p);
   }
 
   async steer(content) {
