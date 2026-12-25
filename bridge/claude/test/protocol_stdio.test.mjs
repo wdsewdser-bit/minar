@@ -9,7 +9,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { readMessages, startNode } from "../../test/child.mjs";
 import { createBridgeServer } from "../main.mjs";
-import { ClaudeBridgeSession, SessionState } from "../session.mjs";
+import { ClaudeBridgeSession } from "../session.mjs";
+import { SessionState } from "../states.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SANITIZED_DIR = path.resolve(HERE, "..", "fixtures", "sanitized");

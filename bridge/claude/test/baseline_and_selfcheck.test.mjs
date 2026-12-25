@@ -21,8 +21,8 @@ import {
   LEAN_CLI_BASELINE,
   LEAN_ENV,
   LEAN_SDK_BASELINE,
-  SessionState,
 } from "../session.mjs";
+import { SessionState } from "../states.mjs";
 
 test("an inherited MCP_TOOL_TIMEOUT cannot cut a Harness tool call short", (t) => {
   const inherited = process.env.MCP_TOOL_TIMEOUT;

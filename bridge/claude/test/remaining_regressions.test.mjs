@@ -9,7 +9,8 @@ import test from "node:test";
 import { startNode } from "../../test/child.mjs";
 import { stripTailFile } from "../jsonl_strip.mjs";
 import { createBridgeServer, finishBridgeOnEof } from "../main.mjs";
-import { ClaudeBridgeSession, SessionState } from "../session.mjs";
+import { ClaudeBridgeSession } from "../session.mjs";
+import { SessionState } from "../states.mjs";
 import { writeRewindFixture } from "./rewind_fixture.mjs";
 
 const selfCheckFn = async () => ({

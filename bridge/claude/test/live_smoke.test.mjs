@@ -7,7 +7,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { ClaudeBridgeSession, SessionState } from "../session.mjs";
+import { ClaudeBridgeSession } from "../session.mjs";
+import { SessionState } from "../states.mjs";
 
 import { createSmokeCleanup, withDefaultClaudeLogin } from "./live_smoke_helpers.mjs";
 

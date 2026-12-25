@@ -8,7 +8,8 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { ClaudeBridgeSession, SessionState } from "../session.mjs";
+import { ClaudeBridgeSession } from "../session.mjs";
+import { SessionState } from "../states.mjs";
 import { writeRewindFixture } from "./rewind_fixture.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));

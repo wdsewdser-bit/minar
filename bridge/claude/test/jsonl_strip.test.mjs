@@ -17,7 +17,8 @@ import {
   stripTailFromEntries,
   verifyPostStripCacheHit,
 } from "../jsonl_strip.mjs";
-import { ClaudeBridgeSession, SessionState } from "../session.mjs";
+import { ClaudeBridgeSession } from "../session.mjs";
+import { SessionState } from "../states.mjs";
 
 const OK_SELFCHECK = async () => ({
   checked_at: Date.now(),

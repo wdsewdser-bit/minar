@@ -3,7 +3,8 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { isMain } from "../is-main.mjs";
-import { BridgeError, ClaudeBridgeSession } from "./session.mjs";
+import { BridgeError } from "./errors.mjs";
+import { ClaudeBridgeSession } from "./session.mjs";
 import { sweepTokenFiles } from "./temp-files.mjs";
 
 const protocol = JSON.parse(readFileSync(new URL("./protocol.json", import.meta.url), "utf8"));

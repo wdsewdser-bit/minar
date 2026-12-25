@@ -5,7 +5,8 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import test from "node:test";
-import { ALLOWED_TRANSITIONS, ClaudeBridgeSession, InvalidStateTransitionError, SessionState } from "../session.mjs";
+import { ClaudeBridgeSession } from "../session.mjs";
+import { ALLOWED_TRANSITIONS, InvalidStateTransitionError, SessionState } from "../states.mjs";
 
 const OK_SELFCHECK = async () => ({
   checked_at: Date.now(),

@@ -16,6 +16,16 @@ import {
 } from "./cache-baseline.mjs";
 import { claudeChannel, claudeProcessEnv, INTERACTIVE } from "./channel.mjs";
 import { processesBelow, spawnHidden } from "./child-process.mjs";
+import { BridgeError } from "./errors.mjs";
+import {
+  addUsage,
+  declineReason,
+  handoffPrompt,
+  requestSample,
+  transcriptTokens,
+  WindowRejected,
+  windowClient,
+} from "./handoff.mjs";
 import { createInteractiveQuery, preparePtyPrompt } from "./interactive-query.mjs";
 import {
   StripConcurrentWriteError,
@@ -27,89 +37,9 @@ import {
 import { AsyncInputQueue, PendingRequestTracker, ToolGateTracker, TurnTracker } from "./pending.mjs";
 import { mergeWindows, quotaSampleOrder, rateLimitWindow, usageWindows } from "./quota.mjs";
 import { assertDirectExecutable, runSelfCheck, safeResolveClaudeExecutable } from "./selfcheck.mjs";
-import { validPrompt } from "./user-content.mjs";
-
-export const SessionState = Object.freeze({
-  CLOSED: "Closed",
-  STARTING: "Starting",
-  IDLE: "Idle",
-  REQUESTING: "Requesting",
-  GATED: "Gated",
-  DRAINING: "Draining",
-  STOPPING: "Stopping",
-  FAILED: "Failed",
-  UNCERTAIN: "Uncertain",
-});
-
-export const ALLOWED_TRANSITIONS = Object.freeze({
-  [SessionState.CLOSED]: Object.freeze([SessionState.STARTING]),
-  [SessionState.STARTING]: Object.freeze([
-    SessionState.IDLE,
-    SessionState.STOPPING,
-    SessionState.FAILED,
-    SessionState.UNCERTAIN,
-  ]),
-  [SessionState.IDLE]: Object.freeze([
-    SessionState.REQUESTING,
-    SessionState.STOPPING,
-    SessionState.FAILED,
-    SessionState.UNCERTAIN,
-  ]),
-  [SessionState.REQUESTING]: Object.freeze([
-    SessionState.GATED,
-    SessionState.DRAINING,
-    SessionState.STOPPING,
-    SessionState.FAILED,
-    SessionState.UNCERTAIN,
-  ]),
-  [SessionState.GATED]: Object.freeze([
-    SessionState.REQUESTING,
-    SessionState.DRAINING,
-    SessionState.STOPPING,
-    SessionState.FAILED,
-    SessionState.UNCERTAIN,
-  ]),
-  [SessionState.DRAINING]: Object.freeze([
-    SessionState.IDLE,
-    SessionState.STOPPING,
-    SessionState.FAILED,
-    SessionState.UNCERTAIN,
-  ]),
-  [SessionState.STOPPING]: Object.freeze([SessionState.CLOSED, SessionState.FAILED, SessionState.UNCERTAIN]),
-  [SessionState.FAILED]: Object.freeze([SessionState.STOPPING, SessionState.CLOSED]),
-  [SessionState.UNCERTAIN]: Object.freeze([SessionState.STOPPING, SessionState.CLOSED]),
-});
-
-export class InvalidStateTransitionError extends Error {
-  constructor(from, to, reason = "") {
-    super(`Illegal state transition: ${from} -> ${to}${reason ? ` (${reason})` : ""}`);
-    this.name = "InvalidStateTransitionError";
-    this.code = "INVALID_STATE_TRANSITION";
-    this.from = from;
-    this.to = to;
-    this.reason = reason;
-  }
-}
-
-import {
-  addUsage,
-  declineReason,
-  handoffPrompt,
-  requestSample,
-  transcriptTokens,
-  WindowRejected,
-  windowClient,
-} from "./handoff.mjs";
+import { ALLOWED_TRANSITIONS, InvalidStateTransitionError, SessionState } from "./states.mjs";
 import { teamUpdates } from "./team-updates.mjs";
-
-export class BridgeError extends Error {
-  constructor(code, message, details = {}) {
-    super(message);
-    this.name = "BridgeError";
-    this.code = code;
-    this.details = details;
-  }
-}
+import { validPrompt } from "./user-content.mjs";
 
 // Rust 按错误文字分类，任何 “429” 都会被当成限额；作业 UUID 可能含 429，所以完整原因只放 details。
 // The host classifies this text and reads any "429" as a rate limit, so random job ids stay in details only.
