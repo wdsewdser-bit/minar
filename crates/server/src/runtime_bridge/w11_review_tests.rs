@@ -3051,6 +3051,7 @@ async fn agy_cancel_handoff_during_actor_await_does_not_cancel_replacement() {
             .run_turn(sid, "A", "gemini-4-hydrogen-low", ".", vec![], "A", None, CancellationToken::new())
             .await
             .unwrap();
+        a.next().await.expect("the program of A runs").unwrap();
         assert_eq!(bridge.active_turn_run_id(sid).as_deref(), Some("A"));
         let (entered_tx, entered_rx) = oneshot::channel();
         let (resume_tx, resume_rx) = oneshot::channel();
@@ -3081,6 +3082,7 @@ async fn agy_cancel_handoff_during_actor_await_does_not_cancel_replacement() {
         assert!(!bridge.is_turn_cancelling(sid));
         assert_eq!(mock.killed_count(), kills);
         assert_eq!(bridge.active_turn_run_id(sid).as_deref(), Some("B"));
+        b.next().await.expect("the program of B runs").unwrap();
         let current = cancel_with_agy_fallback(Some(&bridge), sid, Some("B"), false, async { Ok::<_, Error>(false) })
             .await
             .unwrap();
