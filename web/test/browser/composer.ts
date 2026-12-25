@@ -92,7 +92,7 @@ test("the composer", { timeout: SCENARIO_MS }, async (t) => {
           evaluate(`[...document.querySelectorAll(".composer-status .status-link")].filter((link) => link.offsetWidth)
             .map((link) => [link.innerText, Math.ceil(link.getBoundingClientRect().right) <= innerWidth])`);
         await seen("document.querySelector('.composer-status .status-link[title*=子代理]')", "the children below");
-        const children = [running ? "1 个子代理运行中" : "1 个子代理", true];
+        const children = [running ? "1 个子代理运行中" : "子代理", true];
         assert.deepEqual(await links(), [children, ["额度", true]]);
         // Even a text that fills the row on its own leaves the quota where it is.
         await evaluate(

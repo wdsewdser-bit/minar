@@ -260,6 +260,56 @@ async fn steer_hands_off_a_script_that_already_wrote_a_file() {
     assert!(!root.join("post.txt").exists(), "the write made after the steer is reverted with the job");
 }
 
+/// Not only a shell command takes long. Here the call waits for a port that opens when the test says so.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steer_hands_off_a_script_in_the_middle_of_another_long_call() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    let allow = json!({"session_id":sid,"expected_seq":f.seq(&sid),"patch":{"policy_id":"auto_approve"}});
+    f.service.session_update(&f.admin, command("allow-exec", allow)).await.unwrap();
+    // Bound, so that nobody else gets it, and not listening yet.
+    let port = tokio::net::TcpSocket::new_v4().unwrap();
+    port.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let (shell, service) = barrier_script();
+    let options = json!({"shell":shell,"port":port.local_addr().unwrap().port(),"ready_timeout_ms":120000});
+    let code = format!(
+        "const service = await h.daemon_start('service', {}, {options}); await h.daemon_stop('service'); return service.ready;",
+        json!(service)
+    );
+    f.model.scripts.lock().unwrap().extend([
+        vec![ModelEvent::ToolCall {
+            call_id: CallId::new("script"),
+            name: "run_code".into(),
+            input: json!({"code":code,"timeout_ms":300000,"rationale":"Wait for a service for the handover test"}),
+        }],
+        vec![ModelEvent::TextDelta { text: "replacement finished".into() }],
+        vec![ModelEvent::TextDelta { text: "job result noted".into() }],
+        vec![ModelEvent::TextDelta { text: "end of the service noted".into() }],
+    ]);
+    f.service.turn_send(&f.admin, input(&sid, "initial", "start script", "queue")).await.unwrap();
+    f.until("the process of the service", || root.join("started.pid").exists().then_some(())).await;
+    f.service.turn_send(&f.admin, input(&sid, "interrupt-input", "follow-up", "steer")).await.unwrap();
+    f.runs_finish(&sid, 2).await;
+    assert_first_run_was_steered(&f, &sid);
+    let jobs = steered_jobs(&f, &sid);
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+
+    let _listening = port.listen(1).unwrap();
+    f.until("the notice of the job", || {
+        f.service.store.get_job_notification(&format!("notif-job-{}", jobs[0])).unwrap()
+    })
+    .await;
+    let state = f
+        .service
+        .store
+        .read_with(|c| {
+            Ok(c.query_row("SELECT result_json FROM job WHERE id=?1", [&jobs[0]], |r| r.get::<_, String>(0))?)
+        })
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&state).unwrap()["status"], "succeeded", "{state}");
+}
+
 /// A steer that lands while the script waits for an approval cannot hand it off at that
 /// moment. It is tried again, so the script moves to the background once its command runs.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]

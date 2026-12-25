@@ -55,8 +55,8 @@ use self::tool_runner::ReportedStop;
 use self::turn_seal::compute_exploration_tokens;
 use self::turn_state::{
     parse_tool_loop_diagnosis, render_deferred_job, reply_closed_to_command, AbortOnDrop, ActiveProgress, ActiveTurn,
-    CacheProbe, CacheRequestObservation, CollectedToolCall, InFlightDone, InFlightPhase, QueuedTurn, SessionActor,
-    StepFailure, StepModelOutput, StreakAction, ToolFailureStreak, DEFERRED_JOB_BATCH_BYTES, DEFERRED_JOB_BATCH_ROWS,
+    CacheProbe, CacheRequestObservation, CollectedToolCall, InFlightDone, InFlightPhase, SessionActor, StepFailure,
+    StepModelOutput, StreakAction, ToolFailureStreak, DEFERRED_JOB_BATCH_BYTES, DEFERRED_JOB_BATCH_ROWS,
     DEFERRED_JOB_NOTE_OVERHEAD, TOOL_LOOP_DEFAULT_HINT, TOOL_LOOP_NUDGE,
 };
 use self::window_size::{estimate_local_window_tokens, estimate_serialized_window_bytes};
@@ -131,6 +131,7 @@ pub use self::finish_reason::{
 pub use self::handle::{SessionActorHandle, WeakSessionActorHandle};
 pub use self::hot::ActorHandoff;
 pub use self::tool_runner::{ToolExecResult, ToolOutputRecord, ToolRunner, WindowBoundary, WindowVerdict};
+pub(crate) use self::turn_state::QueuedTurn;
 
 /// What the transcript carries to the model for a finished tool call.
 fn model_tool_text(name: &str, output: String) -> String {

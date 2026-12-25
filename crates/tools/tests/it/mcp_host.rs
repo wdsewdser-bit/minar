@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use harness_store::{Store, StoreConfig};
 use harness_tools::jobs::CancelToken;
@@ -32,13 +33,32 @@ fn make_server(tag: &str, srv_arg: &str, state_file: Option<&Path>) -> McpServer
 }
 
 #[test]
-fn a_server_that_is_switched_off_needs_no_command() {
-    let config = |enabled: bool| -> McpConfig {
-        serde_json::from_value(json!({"servers": {"docs": {"enabled": enabled, "command": ""}}})).unwrap()
+fn a_configuration_with_a_mistake_is_refused() {
+    let check = |name: &str, server: serde_json::Value| {
+        validate_mcp_config(&serde_json::from_value(json!({ "servers": { name: server } })).unwrap())
     };
-    assert_eq!(config(false).servers["docs"].timeout_secs, 120);
-    assert!(validate_mcp_config(&config(false)).is_ok());
-    assert!(validate_mcp_config(&config(true)).is_err());
+    let ok = json!({ "enabled": true, "command": "docs" });
+    for (name, server, mistake) in [
+        ("", ok.clone(), "MCP server name must not be empty"),
+        ("a__b", ok.clone(), "MCP server name 'a__b' must not contain '__'"),
+        ("a b", ok.clone(), "MCP server name 'a b' may only contain ASCII letters, digits, '_' or '-'"),
+        ("docs", json!({ "enabled": true, "command": " " }), "enabled MCP server 'docs' must specify a command"),
+        (
+            "docs",
+            json!({ "command": "", "timeout_secs": 0 }),
+            "MCP server 'docs' timeout_secs must be between 1 and 3600",
+        ),
+        (
+            "docs",
+            json!({ "command": "", "timeout_secs": 3601 }),
+            "MCP server 'docs' timeout_secs must be between 1 and 3600",
+        ),
+    ] {
+        assert_eq!(check(name, server).unwrap_err(), mistake);
+    }
+    check("my-docs_2", ok).unwrap();
+    check("docs", json!({ "command": "", "timeout_secs": 3600 }))
+        .expect("a server that is switched off needs no command");
 }
 
 /// A server with one tool, "demo". `on_message` handles everything but the start.
@@ -72,35 +92,66 @@ fn only(server: McpServerConfig) -> McpConfig {
     McpConfig { servers: [("fixture".into(), server)].into() }
 }
 
+/// Waits until the server has logged this and nothing else.
+async fn logged(dir: &Path, expected: &str) {
+    let started = Instant::now();
+    loop {
+        let log = std::fs::read_to_string(dir.join("calls.log")).unwrap_or_default();
+        if log == expected {
+            return;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "{log:?} instead of {expected:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 #[tokio::test]
-async fn timed_out_mcp_call_sends_cancellation_without_retry() {
+async fn a_call_that_is_given_up_is_cancelled_at_the_server_and_not_sent_again() {
     let dir = tempfile::tempdir().unwrap();
-    let server = demo_server(
+    let mut server = demo_server(
         dir.path(),
-        1,
+        60,
         "  if (method === 'tools/call') { current = id; log('call'); }
-  if (method === 'notifications/cancelled') log(params.requestId === current && params.reason === 'timeout' ? 'cancelled' : 'invalid');",
+  if (method === 'notifications/cancelled') log(params.requestId === current ? params.reason : 'another call');",
     );
     let host = McpHost::new();
+    assert_eq!(host.apply_config_sync(only(server.clone())).tools.len(), 1);
+    let cancel = CancelToken::new();
+    let call = host.call_tool("fixture", "demo", json!({}), None, cancel.clone());
+    let stop = async {
+        logged(dir.path(), "call\n").await;
+        cancel.cancel();
+    };
+    assert_eq!(tokio::join!(call, stop).0.unwrap_err(), "CANCELLED: MCP tool call cancelled");
+    logged(dir.path(), "call\ncancelled\n").await;
+    let late = host.call_tool("fixture", "demo", json!({}), None, cancel).await;
+    assert_eq!(late.unwrap_err(), "CANCELLED: MCP tool call cancelled");
+
+    server.timeout_secs = 1;
     // The one second is also the limit for the start of node, which a busy machine can miss.
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     while host.apply_config_sync(only(server.clone())).tools.is_empty() {
-        assert!(started.elapsed() < std::time::Duration::from_secs(60), "{}", host.status_json());
+        assert!(started.elapsed() < Duration::from_secs(60), "{}", host.status_json());
     }
     let err = host.call_tool("fixture", "demo", json!({}), None, CancelToken::new()).await.unwrap_err();
-    assert!(err.contains("outcome unknown, not retried"), "{err}");
-    let log = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        loop {
-            let log = std::fs::read_to_string(dir.path().join("calls.log")).unwrap_or_default();
-            if log.lines().count() >= 2 {
-                break log;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(log, "call\ncancelled\n");
+    assert_eq!(err, "MCP tool 'fixture/demo' timed out after 1s; outcome unknown, not retried");
+    logged(dir.path(), "call\ncancelled\ncall\ntimeout\n").await;
+    host.shutdown();
+}
+
+#[tokio::test]
+async fn a_call_ends_when_its_server_is_started_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = McpHost::new();
+    host.apply_config_sync(only(demo_server(dir.path(), 60, "  if (method === 'tools/call') log('call');")));
+    let call = tokio::spawn({
+        let host = host.clone();
+        async move { host.call_tool("fixture", "demo", json!({}), None, CancelToken::new()).await }
+    });
+    logged(dir.path(), "call\n").await;
+    host.reconnect_server_sync(Some("fixture")).unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(30), call).await.expect("nobody answers this call any more");
+    assert_eq!(ended.unwrap().unwrap_err(), "MCP server 'fixture' disconnected during tool call: MCP server shut down");
     host.shutdown();
 }
 
@@ -111,7 +162,8 @@ async fn the_last_words_of_a_crashed_server_reach_the_model() {
     let host = McpHost::new();
     assert_eq!(host.apply_config_sync(only(demo_server(dir.path(), 60, crash))).tools.len(), 1);
     let err = host.call_tool("fixture", "demo", json!({}), None, CancelToken::new()).await.unwrap_err();
-    assert!(err.contains("disconnected during tool call") && err.contains("no such table: users"), "{err}");
+    let reason = "MCP server 'fixture' disconnected during tool call: stdout EOF; stderr: ";
+    assert!(err.starts_with(reason) && err.contains("no such table: users"), "{err}");
 
     // The same for a server that never gets up.
     let mut server = demo_server(dir.path(), 60, "");
@@ -123,7 +175,7 @@ async fn the_last_words_of_a_crashed_server_reach_the_model() {
 }
 
 #[tokio::test]
-async fn e2e_fake_node_mcp_list_call_reconnect_and_byte_stability() {
+async fn the_list_of_tools_keeps_its_bytes_until_a_server_has_other_tools() {
     let dir = tempfile::tempdir().unwrap();
     let state_file = dir.path().join("state.json");
     std::fs::write(&state_file, r#"{"reverseOrder":false,"extraTool":false}"#).unwrap();
@@ -179,7 +231,6 @@ async fn e2e_fake_node_mcp_list_call_reconnect_and_byte_stability() {
     // Force disconnect by crashing server "a", verify status shows Disconnected, then reconnect.
     let crash_res = host.call_tool("a", "crash", json!({}), Some(&store), CancelToken::new()).await;
     assert!(crash_res.is_err(), "mid-call crash must fail without replay");
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
     let st_after_crash = host.statuses();
     let st_a = st_after_crash.iter().find(|s| s.name == "a").unwrap();
     assert_eq!(st_a.state, McpConnectionState::Disconnected);
@@ -195,11 +246,18 @@ async fn e2e_fake_node_mcp_list_call_reconnect_and_byte_stability() {
     assert_ne!(bytes1, bytes3, "tool table must change when server tool list changes");
     assert!(snap3.tools.iter().any(|tool| tool.qualified_name == qualify_mcp_tool_name("a", "extra_op")));
 
+    assert_eq!(host.tool_info("mcp__a__ping").unwrap().read_only_hint, Some(true));
+    assert!(host.tool_info("mcp__a__pin").is_none());
+
     let pid_a_now = host.statuses().iter().find(|s| s.name == "a").unwrap().pid.unwrap();
+    let mut config = host.config();
+    config.servers.get_mut("a").unwrap().enabled = false;
+    host.apply_config_sync(config);
+    assert!(!is_process_alive(pid_a_now));
+    let err = host.call_tool("a", "ping", json!({}), None, CancelToken::new()).await.unwrap_err();
+    assert_eq!(err, "MCP server 'a' is disabled");
 
     // Shutdown must terminate all child processes.
     host.shutdown();
-    drop(store);
-    assert!(!is_process_alive(pid_a_now));
     assert!(!is_process_alive(pid_ab_1));
 }

@@ -375,7 +375,7 @@ impl DaemonManager {
             let teardown = runtime.teardown(0);
             // This stays under the name if the new daemon does not start.
             if let Some(entry) = self.shared.registry().get_mut(id) {
-                entry.finish(Some(exit.code().unwrap_or(-1)), teardown);
+                entry.finish(Some(harness_process::exit_code(exit).unwrap_or(-1)), teardown);
             }
         }
         self.start_here(id, cmd_str, opts, ring)

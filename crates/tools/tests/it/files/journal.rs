@@ -36,6 +36,10 @@ fn a_batch_whose_store_is_full_is_undone_and_the_error_names_the_full_disk() {
     assert_eq!(fx.read_disk("src/small.rs"), b"orig");
     let events = gw.journal().store().list_events(session.as_str(), 0, 100).unwrap();
     assert!(events.iter().any(|event| event.event_id.as_str().starts_with("ev-fc-prep-")));
+    // A write of its own is undone in the same way.
+    let error = gw.write("src/small.rs", &long, forced()).unwrap_err();
+    assert!(matches!(error, ToolsError::Store(_)), "{error:?}");
+    assert_eq!(fx.read_disk("src/small.rs"), b"orig");
 }
 
 #[test]
@@ -95,6 +99,24 @@ fn undoing_a_batch_restores_its_files_except_those_that_somebody_else_has_change
     assert_eq!(fx.read_disk("src/ours.rs"), text(0).as_bytes());
     assert_eq!(fx.read_disk("src/edited.rs"), b"of the user\n");
     assert!(replaced.is_dir());
+    let phases: Vec<_> = gw.journal().entries().iter().map(|entry| entry.phase).collect();
+    assert_eq!(phases, [ChangePhase::Restored, ChangePhase::Restored, ChangePhase::Applied, ChangePhase::Applied]);
+}
+
+#[test]
+fn undoing_a_batch_brings_back_a_deleted_file_also_if_a_later_write_failed() {
+    let fx = TestFixture::new();
+    fx.seed_file("src/old.txt", b"text\r\n");
+    let mut gw = fx.gateway();
+    gw.begin_batch(BatchOptions::default()).unwrap();
+    let second = gw.begin_batch(BatchOptions::default()).unwrap_err();
+    assert!(second.to_string().contains("a batch is already active"), "{second}");
+    gw.apply_patch("*** Begin Patch\n*** Delete File: src/old.txt\n*** End Patch").unwrap();
+    gw.write("src/new.txt", "x", WriteOptions::default()).unwrap();
+    gw.write("src/new.txt/below.txt", "x", WriteOptions::default()).unwrap_err();
+    assert!(gw.rollback_batch().unwrap().all_restored);
+    assert_eq!(fx.read_disk("src/old.txt"), b"text\r\n");
+    assert!(!fx.workspace_root.join("src/new.txt").exists());
 }
 
 #[test]
@@ -219,7 +241,7 @@ fn no_id_is_used_a_second_time_after_a_restart_an_undo_or_deleted_rows() {
     for round in 0..4 {
         // A fresh process opens and closes the very same database on every allocation.
         let output = harness_process::command(std::env::current_exe().unwrap())
-            .args(["--exact", "journal::one_write_in_a_process_of_its_own", "--nocapture"])
+            .args(["--exact", "files::journal::one_write_in_a_process_of_its_own", "--nocapture"])
             .env("HARNESS_TEST_CHILD_ROOT", f._tmp.path())
             .env("HARNESS_TEST_CHILD_WORKSPACE", ws.as_str())
             .env("HARNESS_TEST_CHILD_SESSION", sid.as_str())
@@ -314,10 +336,12 @@ fn keeper_run_code_restores_beside_live_batch_and_shares_write_lease() {
 #[test]
 fn hot_run_code_handoff_requires_an_empty_non_squash_batch() {
     let fx = TestFixture::new();
+    fx.seed_file("src/file", b"a file has no children");
     let store = fx.open_store();
     let mut old = ToolGateway::new(&fx.workspace_root, store.clone(), HarnessFeatures::default());
     let empty = old.begin_batch(BatchOptions { squash_transaction: false, ..BatchOptions::with_two_tier() }).unwrap();
-    assert_eq!(old.hot_empty_batch(), Some(empty));
+    old.write("src/file/child.rs", "x", WriteOptions::default()).unwrap_err();
+    assert_eq!(old.hot_empty_batch(), Some(empty), "a write that failed leaves nothing to settle");
     old.write("src/new.rs", "fn example() {}\n", WriteOptions::default()).unwrap();
     assert_eq!(old.hot_empty_batch(), None, "even a completed write is pending batch settlement");
     old.rollback_batch().unwrap();

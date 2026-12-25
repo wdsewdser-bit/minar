@@ -94,7 +94,10 @@ fn a_cancelled_call_starts_nothing() {
     cancel.cancel();
     let options = BashOptions { cancel: Some(cancel), ..BashOptions::default() };
     let result = commands.gateway.bash("echo started> started", options).unwrap();
-    assert_eq!((result.status, result.stdout.as_str()), (ExecStatus::Cancelled, ""));
+    let nothing = "[bash cancelled with no captured output]";
+    assert_eq!((result.status, result.output.as_str()), (ExecStatus::Cancelled, nothing));
+    assert!(!result.cleanup_incomplete);
+    assert_eq!(commands.gateway.jobs().get(&result.job_id).unwrap().pid, None);
     assert!(!commands.workspace.join("started").exists());
 }
 
@@ -152,8 +155,14 @@ fn a_command_that_makes_no_sense_or_comes_while_a_file_is_written_is_refused() {
         let refused = commands.gateway.bash(command, options);
         assert!(matches!(refused, Err(ToolsError::InvalidArgument(_))), "{command:?}: {refused:?}");
     }
-    let outside = BashOptions { cwd: Some("../outside".into()), ..BashOptions::default() };
-    assert!(matches!(commands.gateway.bash("echo hi", outside), Err(ToolsError::PathEscape { .. })));
+    let mut within = |cwd: &str| {
+        let options = BashOptions { cwd: Some(cwd.into()), ..BashOptions::default() };
+        commands.gateway.bash("echo hi", options).unwrap_err()
+    };
+    assert!(matches!(within("../outside"), ToolsError::PathEscape { .. }));
+    assert!(matches!(within("missing"), ToolsError::NotFound { .. }));
+    assert!(matches!(within(" "), ToolsError::InvalidArgument(_)));
+    assert!(matches!(within("tree.cjs"), ToolsError::InvalidArgument(_)));
     let lock = commands.gateway.write_lock();
     let _held = lock.try_lock().unwrap();
     let refused = commands.gateway.bash("echo hi", BashOptions::default()).unwrap_err();
@@ -163,6 +172,7 @@ fn a_command_that_makes_no_sense_or_comes_while_a_file_is_written_is_refused() {
 #[test]
 fn a_result_tells_what_is_missing_from_the_output_and_what_was_no_text() {
     let mut commands = Commands::new();
+    let (_, session) = commands.gateway.bootstrap_session().unwrap();
     // Behind a character of several bytes a wrong byte is never read as one of an old code page.
     let program =
         "process.stdout.write(Buffer.from([0xe4, 0xb8, 0xad, 0xff, 0x0a])); process.stderr.write('e'.repeat(200));";
@@ -172,11 +182,36 @@ fn a_result_tells_what_is_missing_from_the_output_and_what_was_no_text() {
     assert_eq!((result.stdout.as_str(), result.stdout_lossy, result.stdout_truncated), ("中\u{fffd}\n", true, false));
     assert!(!result.stderr_lossy && result.stderr_truncated && result.stderr.len() <= 32, "{result:?}");
     assert!(result.output.contains("(stdout_truncated=false, stderr_truncated=true)"), "{}", result.output);
+    let events = commands.store.list_events(session.as_str(), 0, 100).unwrap();
+    let ended = events.iter().rfind(|event| event.event_type == "job.changed").unwrap();
+    assert_eq!(ended.payload_json["output_refs"], json!([result.output_ref, result.output_meta_ref]));
     let meta = commands.store.get_blob(&result.output_meta_ref.unwrap().blake3).unwrap().unwrap();
     let meta: Value = serde_json::from_slice(&meta).unwrap();
     let told = ["stdout_lossy", "stdout_truncated", "stderr_lossy", "stderr_truncated", "max_capture_bytes"];
     assert_eq!(json!(told.map(|name| &meta[name])), json!([true, false, false, true, 32]));
 
-    let clean = commands.bash("echo short");
+    // With no room at all only the note is left.
+    let options = BashOptions { max_capture_bytes: Some(0), ..BashOptions::default() };
+    let note = "[warning: output truncated at max_capture_bytes=0 (stdout_truncated=true, stderr_truncated=false)]";
+    assert_eq!(commands.gateway.bash("echo short", options).unwrap().output, note);
+
+    // Python writes UTF-8 to a pipe only when it is told to.
+    let settings =
+        if cfg!(windows) { "echo %PYTHONIOENCODING% %PYTHONUTF8%" } else { "echo $PYTHONIOENCODING $PYTHONUTF8" };
+    let clean = commands.bash(settings);
+    assert_eq!(clean.output, "utf-8 1");
     assert!(clean.output_ref.is_some() && clean.output_meta_ref.is_none(), "there is nothing to tell: {clean:?}");
+    assert!(clean.evidence_handle.is_some());
+}
+
+#[test]
+fn long_output_of_a_success_is_folded_unless_the_caller_wants_all_of_it() {
+    let mut commands = Commands::new();
+    let count = if cfg!(windows) { "for /L %i in (1,1,30) do @echo %i" } else { "seq 30" };
+    for (compress_override, lines) in [(None, 4), (Some(true), 4), (Some(false), 30)] {
+        let options = BashOptions { compress_override, ..BashOptions::default() };
+        let result = commands.gateway.bash(count, options).unwrap();
+        assert_eq!((result.compressed, result.output.lines().count()), (lines == 4, lines), "{result:?}");
+        assert_eq!(result.stdout.lines().count(), 30);
+    }
 }

@@ -175,6 +175,11 @@ fn a_group_over_the_limit_is_refused_and_ended() {
     assert!(error.to_string().contains("limit"), "{error}");
     assert!(refused.ends() && first.runs());
     assert_eq!(data.records().len(), MAX_GROUPS);
+
+    first.0.kill().unwrap();
+    assert!(first.ends());
+    data.owner("b").start_daemon("web", "", &options(true), runs_a_minute()).expect("what has ended takes no room");
+    assert_eq!(data.records().len(), 1);
 }
 
 #[test]
@@ -270,6 +275,9 @@ fn a_service_outlives_its_manager_belongs_to_its_session_and_starts_once() {
     let owner = BackgroundOwner { policy: BackgroundOnSessionEnd::Stop, ..all.data.owner("own") };
     owner.close().unwrap();
     assert!(is_process_alive(pid));
+    // Two servers on one data directory know of each other's services only by the registry.
+    let again = owner.start_daemon(name, "exit 1", &options(true), runs_a_minute());
+    assert!(matches!(again, Err(ToolsError::DaemonAlreadyRunning { .. })), "{again:?}");
 
     let stranger = all.manager(Some("other"));
     assert!(stranger.list().is_empty());
@@ -283,6 +291,7 @@ fn a_service_outlives_its_manager_belongs_to_its_session_and_starts_once() {
     let path = owner.daemon(name, false).unwrap().unwrap().1;
     let stopped = next.stop(name).unwrap();
     assert!(stopped.state == DaemonState::Stopped && !stopped.cleanup_incomplete, "{stopped:?}");
+    assert!(stopped.stopped_at_ms.is_some());
     assert!(!is_process_alive(pid));
     assert_eq!(next.status(name).unwrap(), stopped);
     assert!(log().contains("ready"), "the log stays until the name is used again");

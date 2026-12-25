@@ -113,13 +113,18 @@ pub fn kill_process_tree(pid: u32) {
 /// Not with the program `kill`: small container images have none.
 #[cfg(not(windows))]
 pub fn kill_process_tree(pid: u32) {
-    use rustix::process::{kill_process_group, Pid, Signal};
-    let group = i32::try_from(pid).ok().and_then(Pid::from_raw);
-    // The group of process 1 would be every process that we may signal.
-    if let Some(group) = group.filter(|group| *group != Pid::INIT) {
+    use rustix::process::{kill_process_group, Signal};
+    if let Some(group) = group_to_kill(pid) {
         // It fails when the group has ended already.
         let _ = kill_process_group(group, Signal::KILL);
     }
+}
+
+/// The group that `pid` leads. Not that of process 1: it would be every process that we may signal.
+#[cfg(not(windows))]
+fn group_to_kill(pid: u32) -> Option<rustix::process::Pid> {
+    use rustix::process::Pid;
+    i32::try_from(pid).ok().and_then(Pid::from_raw).filter(|group| *group != Pid::INIT)
 }
 
 /// Set additional Windows flags without overwriting the no-window policy.
@@ -137,10 +142,55 @@ fn windows_flags(additional: u32) -> u32 {
     CREATE_NO_WINDOW | additional
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::System::{Console::GetConsoleWindow, Threading::CREATE_SUSPENDED};
+    use std::{
+        io::{BufRead, BufReader, Read},
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn a_killed_tree_has_no_process_left() {
+        // Two processes that last for a minute and hold the pipe.
+        #[cfg(windows)]
+        let (mut parent, killed) = (command("cmd"), 1);
+        #[cfg(windows)]
+        parent.args(["/c", "echo started& ping -n 61 127.0.0.1"]);
+        #[cfg(unix)]
+        let (mut parent, killed) = (command("sh"), 128 + 9);
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut parent, 0).args(["-c", "sleep 60 & echo started; wait"]);
+
+        let mut child = parent.stdout(Stdio::piped()).spawn().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        output.read_until(b'\n', &mut Vec::new()).unwrap();
+        let start = Instant::now();
+        kill_process_tree(child.id());
+        // The pipe ends with the last process that holds it.
+        output.read_to_end(&mut Vec::new()).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(30));
+        assert_eq!(exit_code(child.wait().unwrap()), Some(killed));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_number_stands_for_every_process() {
+        for pid in [0, 1, u32::MAX] {
+            assert_eq!(group_to_kill(pid), None, "{pid}");
+        }
+        assert!(group_to_kill(2).is_some());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use windows_sys::Win32::System::{
+        Console::{GetConsoleProcessList, GetConsoleWindow},
+        Threading::CREATE_SUSPENDED,
+    };
 
     const CHILD: &str = "HARNESS_TEST_WINDOWLESS_CHILD";
 
@@ -200,42 +250,15 @@ mod tests {
     fn child_has_no_console_window() {
         if std::env::var_os(CHILD).is_some() {
             assert!(unsafe { GetConsoleWindow() }.is_null());
+            // It does not share a console either: that one may have no window by chance.
+            assert_eq!(unsafe { GetConsoleProcessList([0; 2].as_mut_ptr(), 2) }, 1);
             return;
         }
         let output = command(std::env::current_exe().unwrap())
-            .args(["--exact", "tests::child_has_no_console_window"])
+            .args(["--exact", "windows_tests::child_has_no_console_window"])
             .env(CHILD, "1")
             .output()
             .unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
-    }
-}
-
-#[cfg(all(test, not(windows)))]
-mod tests {
-    use std::{
-        io::{BufRead, BufReader, Read},
-        os::unix::process::{CommandExt, ExitStatusExt},
-        process::Stdio,
-        time::{Duration, Instant},
-    };
-
-    #[test]
-    fn a_killed_tree_has_no_process_left() {
-        let mut child = super::command("sh")
-            .args(["-c", "sleep 60 & echo started; wait"])
-            .process_group(0)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut output = BufReader::new(child.stdout.take().unwrap());
-        let mut line = String::new();
-        output.read_line(&mut line).unwrap();
-        let killed = Instant::now();
-        super::kill_process_tree(child.id());
-        // Both processes hold the pipe, so it ends with the last of them.
-        assert_eq!(output.read_to_string(&mut line).unwrap(), 0);
-        assert!(killed.elapsed() < Duration::from_secs(30));
-        assert_eq!(child.wait().unwrap().signal(), Some(9));
     }
 }

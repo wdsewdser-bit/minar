@@ -15,6 +15,8 @@ const TIERS: [(&str, &str, &str); 4] = [
 /// Model and thinking of the only request of a turn.
 async fn asked(server: &TestServer, chat: &mut Chat, options: Value) -> (String, String) {
     server.model.take_requests();
+    // This answer reports a small window. A large one would keep its model and ask the other one for advice only.
+    server.model.push_text(&["done"]);
     chat.send_with("short", options).await;
     chat.finish("once").await;
     let requests = server.model.take_requests();

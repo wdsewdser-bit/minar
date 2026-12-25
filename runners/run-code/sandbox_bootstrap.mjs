@@ -15,8 +15,8 @@ const GUEST_FILES = [
   "path",
   "url",
   "text",
-  "clone",
   "crypto",
+  "clone",
   "install",
 ];
 

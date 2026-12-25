@@ -1,91 +1,53 @@
-// Answers of the host as values of the sandbox, and bytes as base64: the bridge carries only text.
-function throwHostMappedError(info) {
-  const msg = info?.message || "host operation failed";
-  const name = info?.name || "Error";
-  let err;
-  if (name === "TypeError") err = new _TypeError(msg);
-  else if (name === "RangeError") err = new _RangeError(msg);
-  else if (name === "SyntaxError") err = new _SyntaxError(msg);
-  else if (name === "ReferenceError") err = new _ReferenceError(msg);
-  else if (name === "URIError") err = new _URIError(msg);
-  else {
-    err = new _Error(msg);
-    err.name = name;
-  }
-  if (info?.code !== undefined) {
-    err.code = info.code;
-  }
-  throw err;
+// Answers of the host as values of the sandbox, and bytes as base64: the bridge carries only text, numbers and booleans.
+
+/** What the host answers at once: the fields of the result, or its error as one of the sandbox. */
+function ask(operation, ...args) {
+  const answer = _JSON_parse(bridge(operation, ...args));
+  if (!answer.ok) throw errorNamed(answer.name, answer.message, answer.code);
+  return answer;
 }
 
-function unwrapBridgeJson(rawJson) {
-  const parsed = _JSON_parse(rawJson);
-  if (!parsed?.ok) {
-    throwHostMappedError(parsed);
-  }
-  return parsed;
-}
+const textsOf = (values) => values.map((value) => `${value}`);
+
+/** What may cross to the host of any argument. An object stays here: null stands for it, and is refused like it. */
+const primitiveOf = (value) => (value === _Object(value) ? null : value);
 
 const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const B64_LOOKUP = new _Uint8Array(256);
-B64_LOOKUP.fill(255);
+const B64_LOOKUP = new _Uint8Array(128);
 for (let i = 0; i < B64_CHARS.length; i++) {
   B64_LOOKUP[B64_CHARS.charCodeAt(i)] = i;
 }
 
-function bytesToBase64(u8) {
-  const len = u8.length;
-  if (len === 0) return "";
+function bytesToBase64(bytes) {
   let out = "";
-  let i = 0;
-  for (; i + 2 < len; i += 3) {
-    const n = (u8[i] << 16) | (u8[i + 1] << 8) | u8[i + 2];
-    out += B64_CHARS[(n >>> 18) & 63] + B64_CHARS[(n >>> 12) & 63] + B64_CHARS[(n >>> 6) & 63] + B64_CHARS[n & 63];
+  for (let i = 0; i < bytes.length; i += 3) {
+    // What is not there counts as 0.
+    const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+    out += B64_CHARS[n >>> 18] + B64_CHARS[(n >>> 12) & 63] + B64_CHARS[(n >>> 6) & 63] + B64_CHARS[n & 63];
   }
-  if (i < len) {
-    const rem = len - i;
-    if (rem === 1) {
-      const n = u8[i];
-      out += B64_CHARS[(n >>> 2) & 63] + B64_CHARS[(n << 4) & 63] + "==";
-    } else {
-      const n = (u8[i] << 8) | u8[i + 1];
-      out += B64_CHARS[(n >>> 10) & 63] + B64_CHARS[(n >>> 4) & 63] + B64_CHARS[(n << 2) & 63] + "=";
-    }
-  }
-  return out;
+  const missing = (3 - (bytes.length % 3)) % 3;
+  return missing === 0 ? out : out.slice(0, -missing) + "=".repeat(missing);
 }
 
 function base64ToBytes(b64) {
-  const len = b64.length;
-  if (len === 0) return new _Uint8Array(0);
-  let pad = 0;
-  if (b64[len - 1] === "=") pad++;
-  if (len > 1 && b64[len - 2] === "=") pad++;
-  const outLen = ((len * 3) >> 2) - pad;
-  const out = new _Uint8Array(outLen);
-  let j = 0;
-  for (let i = 0; i < len; i += 4) {
-    const c0 = B64_LOOKUP[b64.charCodeAt(i)];
-    const c1 = B64_LOOKUP[b64.charCodeAt(i + 1)];
-    const c2 = B64_LOOKUP[b64.charCodeAt(i + 2)];
-    const c3 = B64_LOOKUP[b64.charCodeAt(i + 3)];
-    const n = (c0 << 18) | (c1 << 12) | ((c2 === 255 ? 0 : c2) << 6) | (c3 === 255 ? 0 : c3);
-    out[j++] = (n >>> 16) & 0xff;
-    if (j < outLen) out[j++] = (n >>> 8) & 0xff;
-    if (j < outLen) out[j++] = n & 0xff;
+  const missing = b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0;
+  const bytes = new _Uint8Array((b64.length / 4) * 3 - missing);
+  for (let i = 0, at = 0; i < b64.length; i += 4) {
+    let n = 0;
+    for (let j = i; j < i + 4; j++) n = (n << 6) | B64_LOOKUP[b64.charCodeAt(j)];
+    // The bytes that "=" stands for lie behind the end, where nothing is stored.
+    bytes[at++] = n >>> 16;
+    bytes[at++] = n >>> 8;
+    bytes[at++] = n;
   }
-  return out;
+  return bytes;
 }
 
-function viewToBytes(viewOrBuf) {
-  if (viewOrBuf instanceof _Uint8Array) {
-    return viewOrBuf;
-  }
-  if (_ArrayBuffer.isView(viewOrBuf)) {
-    return new _Uint8Array(viewOrBuf.buffer, viewOrBuf.byteOffset, viewOrBuf.byteLength);
-  }
-  if (viewOrBuf instanceof _ArrayBuffer || (_SharedArrayBuffer && viewOrBuf instanceof _SharedArrayBuffer)) {
-    return new _Uint8Array(viewOrBuf);
-  }
+const isAnyArrayBuffer = (value) => value instanceof _ArrayBuffer || value instanceof _SharedArrayBuffer;
+
+/** The bytes of a view or of a buffer, not a copy of them. */
+function viewToBytes(value) {
+  if (_ArrayBuffer.isView(value)) return new _Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  if (isAnyArrayBuffer(value)) return new _Uint8Array(value);
   throw new _TypeError("Expected ArrayBuffer or ArrayBufferView");
 }

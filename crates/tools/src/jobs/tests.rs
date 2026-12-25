@@ -2,10 +2,9 @@
 
 use super::*;
 
-#[test]
-fn durable_job_releases_large_text_but_wait_can_reload_it() {
-    let temp = tempfile::tempdir().unwrap();
-    let store = Store::open(harness_store::StoreConfig::new(temp.path())).unwrap();
+/// A store with the session "jobs", and a registry for its run "test".
+fn jobs_of_a_run(dir: &std::path::Path) -> (Store, JobRegistry) {
+    let store = Store::open(harness_store::StoreConfig::new(dir)).unwrap();
     store.write_with(|tx, _| {
             tx.execute_batch("INSERT INTO workspace(id,path_display,path_key,created_at_ms) VALUES('work','.','.',0);
                 INSERT INTO stream(id,kind) VALUES('jobs','session');
@@ -15,8 +14,48 @@ fn durable_job_releases_large_text_but_wait_can_reload_it() {
                     VALUES('test','jobs',1,'med','test','m','medium','succeeded','{}','{}',0);")?;
         Ok(())
     }).unwrap();
-    let registry = JobRegistry::new(Some(store));
+    let registry = JobRegistry::new(Some(store.clone()));
     registry.attach_session(SessionId::new("jobs"), None);
+    (store, registry)
+}
+
+/// The page shows the call of a job in the background as running, and any other call without a result as interrupted.
+#[test]
+fn a_job_names_its_call_once_it_runs_in_the_background() {
+    let temp = tempfile::tempdir().unwrap();
+    let (store, registry) = jobs_of_a_run(temp.path());
+    let call = CallId::new("call");
+    let told = |promoted: bool| {
+        let job = registry
+            .register_job_with_mode(JobKind::RunCode, "script", CancelToken::new(), false, Some("test"), Some(&call))
+            .unwrap();
+        assert!(!promoted || registry.promote(&job).unwrap());
+        registry.finish_job(&job, JobState::Succeeded, None, vec![], None);
+        let events = store.list_events("jobs", 0, 100).unwrap();
+        let data = events.iter().map(|event| &event.payload_json).filter(|data| data["job_id"] == json!(job));
+        data.map(|data| json!([data["state"], data["call_id"]])).collect::<Vec<_>>()
+    };
+    assert_eq!(told(false), [json!(["running", null]), json!(["succeeded", null])]);
+    assert_eq!(told(true), [json!(["running", null]), json!(["running", "call"]), json!(["succeeded", "call"])]);
+}
+
+/// This is what the end of a session does.
+#[test]
+fn all_jobs_that_still_run_are_cancelled_together() {
+    let registry = JobRegistry::new(None);
+    let tokens = [CancelToken::new(), CancelToken::new(), CancelToken::new()];
+    let [done, ..] =
+        tokens.each_ref().map(|token| registry.register_foreground_job(JobKind::Exec, "work", token.clone()));
+    registry.finish_job(&done, JobState::Succeeded, None, vec![], None);
+    registry.cancel_all();
+    assert!(!registry.cancel(&done), "nothing is left of it to cancel");
+    assert_eq!(tokens.map(|token| token.is_cancelled()), [false, true, true]);
+}
+
+#[test]
+fn durable_job_releases_large_text_but_wait_can_reload_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_store, registry) = jobs_of_a_run(temp.path());
     let execution = JobExecution::default();
     let slot = Arc::new(tokio::sync::Mutex::new(()));
     let _foreground = execution.hold_slot(slot.clone().try_lock_owned().unwrap());
@@ -47,17 +86,18 @@ fn durable_job_releases_large_text_but_wait_can_reload_it() {
     }
     assert_eq!(registry.result(&id).unwrap().1.as_deref(), Some(output.as_str()));
 
-    // A hard deadline can win even while the worker has not yet reported a
-    // terminal result (for example while a child process tree is cleaning up).
-    let execution = JobExecution::default();
-    let cancel = CancelToken::new().with_job_execution(execution);
-    let raced = registry.register_bridge_job(JobKind::RunCode, "hard deadline".into(), cancel.clone(), "test");
-    let running = cancel.start_job_execution(Instant::now());
-    assert!(!registry.promote(&raced).unwrap());
-    drop(running);
-    registry.finish_job(&raced, JobState::TimedOut, None, vec![], None);
-    assert!(!registry.promote(&raced).unwrap());
-    assert!(registry.get(&raced).is_none());
+    // After its deadline or its end nothing can be promoted, also while the worker has not yet reported a result (for
+    // example while a child process tree is cleaning up).
+    for (left, ended) in [(Duration::ZERO, false), (Duration::from_secs(60), true)] {
+        let cancel = CancelToken::new().with_job_execution(JobExecution::default());
+        let late = registry.register_bridge_job(JobKind::RunCode, "late".into(), cancel.clone(), "test");
+        let running = (!ended).then_some(cancel.start_job_execution(Instant::now() + left));
+        assert!(!registry.promote(&late).unwrap());
+        drop(running);
+        registry.finish_job(&late, JobState::TimedOut, None, vec![], None);
+        assert!(!registry.promote(&late).unwrap());
+        assert!(registry.get(&late).is_none());
+    }
 
     // Promotion wins before successful completion; a later foreground interrupt
     // or a repeated terminal callback must not alter that result.
@@ -69,6 +109,21 @@ fn durable_job_releases_large_text_but_wait_can_reload_it() {
     registry.finish_job(&raced, JobState::Succeeded, None, vec![], None);
     registry.finish_job(&raced, JobState::Cancelled, None, vec![], None);
     assert_eq!(registry.get(&raced).unwrap().state, JobState::Succeeded);
+}
+
+#[test]
+fn a_hook_goes_away_with_its_own_guard_only() {
+    let (token, ran) = (CancelToken::new(), Arc::new(Mutex::new(Vec::new())));
+    let hook = |name: &'static str| {
+        let ran = Arc::clone(&ran);
+        move || ran.lock().unwrap().push(name)
+    };
+    let gone = token.on_cancel(hook("gone"));
+    let _kept = token.on_cancel(hook("kept"));
+    drop(gone);
+    token.cancel();
+    let _late = token.on_cancel(hook("late"));
+    assert_eq!(*ran.lock().unwrap(), ["kept", "late"]);
 }
 
 #[test]

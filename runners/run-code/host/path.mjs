@@ -2,16 +2,12 @@
 import path from "node:path";
 import { answering } from "./answer.mjs";
 
-const infoOf = ({ sep, delimiter, matchesGlob }) => ({
-  sep,
-  delimiter,
-  hasMatchesGlob: typeof matchesGlob === "function",
-});
+const functions = Object.keys(path).filter((name) => typeof path[name] === "function");
 
 export const pathOperations = {
-  pathInfo: () => JSON.stringify({ ...infoOf(path), posix: infoOf(path.posix), win32: infoOf(path.win32) }),
-  pathCall: answering((_state, flavor, method, args) => {
-    const target = flavor === "posix" ? path.posix : flavor === "win32" ? path.win32 : path;
-    return { value: target[method](...JSON.parse(args || "[]")) };
-  }),
+  pathInfo: () => JSON.stringify({ native: path === path.win32 ? "win32" : "posix", functions }),
+  // Each argument is a list of its own, empty for undefined.
+  pathCall: answering((_state, flavor, name, args) => ({
+    value: path[flavor][name](...JSON.parse(args).map(([arg]) => arg)),
+  })),
 };

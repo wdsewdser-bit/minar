@@ -137,72 +137,71 @@ fn grep_regex_avoids_exponential_backtracking_and_supports_class_escapes_and_bou
 }
 
 #[test]
-fn glob_star_respects_directory_boundaries_and_expands_multiple_braces() {
+fn a_pattern_of_paths_finds_what_a_shell_would_find() {
     let fx = TestFixture::new();
-    fx.seed_file("src/a.rs", b"pub fn ghit() {}\n");
-    fx.seed_file("src/b.ts", b"export function ghit() {}\n");
-    fx.seed_file("src/nested/deep/a.rs", b"pub fn ghit() {}\n");
-    fx.seed_file("tests/helper.rs", b"pub fn ghit() {}\n");
-    fx.seed_file("test_top.rs", b"pub fn ghit() {}\n");
-
-    let gw = fx.gateway();
-
-    let single_star = gw
-        .grep("ghit", GrepOptions { glob: Some("src/*.rs".to_owned()), ..GrepOptions::default() })
-        .expect("src/*.rs grep");
-    let paths: Vec<_> = single_star.matches.iter().map(|m| m.path.as_str()).collect();
-    assert_eq!(paths, vec!["src/a.rs"]);
-
-    let q_mark = gw
-        .grep("ghit", GrepOptions { glob: Some("src?a.rs".to_owned()), ..GrepOptions::default() })
-        .expect("src?a.rs grep");
-    assert!(q_mark.matches.is_empty(), "? must never match /");
-
-    let no_slash = gw
-        .grep("ghit", GrepOptions { glob: Some("test*.rs".to_owned()), ..GrepOptions::default() })
-        .expect("test*.rs grep");
-    let no_slash_paths: Vec<_> = no_slash.matches.iter().map(|m| m.path.as_str()).collect();
-    assert_eq!(no_slash_paths, vec!["test_top.rs"]);
-
-    let multi_brace = gw
-        .grep("ghit", GrepOptions { glob: Some("src/{a,b}.{rs,ts}".to_owned()), ..GrepOptions::default() })
-        .expect("multi brace grep");
-    let mut brace_paths: Vec<_> = multi_brace.matches.iter().map(|m| m.path.as_str()).collect();
-    brace_paths.sort();
-    assert_eq!(brace_paths, vec!["src/a.rs", "src/b.ts"]);
-}
-
-#[test]
-fn glob_patterns_may_start_with_dot_slash_or_the_workspace_path() {
-    let fx = TestFixture::new();
-    for rel in ["top.rs", "src/a.rs", "src/nested/b.rs", "tests/c.rs"] {
-        fx.seed_file(rel, b"pub fn ghit() {}\n");
+    let all = ["src/a.rs", "src/b.ts", "src/nested/deep/a.rs", "test_top.rs", "tests/helper.rs"];
+    for path in all {
+        fx.seed_file(path, b"pub fn hit() {}\n");
     }
     let gw = fx.gateway();
     let glob = |pat: &str| gw.glob(pat, GlobOptions::default()).map(|r| r.files);
     let root = fx.workspace_root.display().to_string();
-
-    assert_eq!(glob("./src/**/*.rs").unwrap(), ["src/a.rs", "src/nested/b.rs"]);
-    assert_eq!(glob(r".\src\*.rs").unwrap(), ["src/a.rs"]);
-    assert_eq!(glob(&format!("{root}/src/*.rs")).unwrap(), ["src/a.rs"]);
-    assert_eq!(glob(&format!("{{{root}/src,./tests}}/*.rs")).unwrap(), ["src/a.rs", "tests/c.rs"]);
-    #[cfg(windows)]
-    assert_eq!(glob(&format!(r"{}\src\*.rs", root.to_ascii_uppercase())).unwrap(), ["src/a.rs"]);
-
-    // A bare name still matches in every directory; written from the root it means the root only.
-    assert_eq!(glob("*.rs").unwrap().len(), 4);
-    assert_eq!(glob("./*.rs").unwrap(), ["top.rs"]);
-    assert_eq!(glob(&format!("{root}/*.rs")).unwrap(), ["top.rs"]);
-
-    let hits = gw.grep("ghit", GrepOptions { glob: Some("./src/*.rs".to_owned()), ..GrepOptions::default() }).unwrap();
-    assert_eq!(hits.matches.iter().map(|m| m.path.as_str()).collect::<Vec<_>>(), ["src/a.rs"]);
-
-    // Patterns that can never match say so instead of reporting no files.
-    let outside = fx.workspace_root.with_file_name("elsewhere").display().to_string();
-    for pat in [format!("{outside}/*.rs"), "../elsewhere/*.rs".to_owned(), "/src/*.rs".to_owned()] {
-        let got = glob(&pat);
-        assert!(matches!(got, Err(ToolsError::PathEscape { .. })), "{pat}: {got:?}");
+    let mut cases = vec![
+        // '*' and '?' stay within one name; '**' goes through folders, whole names only.
+        ("src/*.rs".to_owned(), vec!["src/a.rs"]),
+        ("src?a.rs".into(), vec![]),
+        ("src/?.?s".into(), vec!["src/a.rs", "src/b.ts"]),
+        ("src/**".into(), vec!["src/a.rs", "src/b.ts", "src/nested/deep/a.rs"]),
+        ("src/**.rs".into(), vec!["src/a.rs", "src/nested/deep/a.rs"]),
+        ("**/deep/*".into(), vec!["src/nested/deep/a.rs"]),
+        ("**/eep/*".into(), vec![]),
+        ("src/{a,b}.{rs,ts}".into(), vec!["src/a.rs", "src/b.ts"]),
+        // A bare name matches in every folder; written from the root it means the root only.
+        ("*.rs".into(), vec!["src/a.rs", "src/nested/deep/a.rs", "test_top.rs", "tests/helper.rs"]),
+        ("test*.rs".into(), vec!["test_top.rs"]),
+        ("./*.rs".into(), vec!["test_top.rs"]),
+        (format!("{root}/*.rs"), vec!["test_top.rs"]),
+        // The workspace may be named in any form.
+        (r".\src\*.rs".into(), vec!["src/a.rs"]),
+        (format!("{root}/src/*.rs"), vec!["src/a.rs"]),
+        (format!("{{{root}/src,./tests}}/*.rs"), vec!["src/a.rs", "tests/helper.rs"]),
+    ];
+    if cfg!(windows) {
+        cases.push((format!(r"{}\src\*.rs", root.to_ascii_uppercase()), vec!["src/a.rs"]));
     }
+    for (pattern, files) in cases {
+        assert_eq!(glob(&pattern).unwrap(), files, "{pattern}");
+        // A search takes the same patterns.
+        let hits = gw.grep("hit", GrepOptions { glob: Some(pattern.clone()), ..Default::default() }).unwrap();
+        assert_eq!(hits.matches.iter().map(|m| m.path.as_str()).collect::<Vec<_>>(), files, "{pattern}");
+    }
+
+    // A pattern that can never match says so instead of reporting no files.
+    let outside = fx.workspace_root.with_file_name("elsewhere").display().to_string();
+    for pattern in [format!("{outside}/*.rs"), "../elsewhere/*.rs".to_owned(), "/src/*.rs".to_owned()] {
+        let got = glob(&pattern);
+        assert!(matches!(got, Err(ToolsError::PathEscape { .. })), "{pattern}: {got:?}");
+    }
+    for (pattern, reason) in
+        [("", "glob pattern must be non-empty"), (&*"{a,b}".repeat(9), "glob brace expansion exceeded limit")]
+    {
+        assert!(glob(pattern).unwrap_err().to_string().contains(reason), "{pattern}");
+    }
+    assert_eq!(glob(&"{a,b}".repeat(7)).unwrap(), [""; 0]);
+}
+
+#[test]
+fn a_search_that_cannot_work_says_why() {
+    let fx = TestFixture::new();
+    fx.seed_file("one-line.txt", &b"x".repeat(2 * 1024 * 1024 + 1));
+    let gw = fx.gateway();
+    for (pattern, reason) in [("", "grep pattern must be non-empty"), ("a(", "invalid regex pattern 'a('")] {
+        let error = gw.grep(pattern, GrepOptions::default()).unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
+    }
+    // A file named by the caller may have any size, but not a line of it.
+    let found = gw.grep("x", GrepOptions { path: Some("one-line.txt".into()), ..Default::default() }).unwrap();
+    assert_eq!((found.returned_count, found.skipped[0].reason.as_str()), (0, "line exceeds grep size limit"));
 }
 
 #[test]

@@ -98,11 +98,14 @@ test("only results of the host are shortened, also when they come in parallel", 
 test("a failed, cut or compressed command keeps the streams the summary leaves out", async (t) => {
   const results = {
     failed: bashResult({ status: "failed", exit_code: 1, output: "err summary" }),
+    silent: bashResult({ status: "failed", exit_code: 1, stdout: "", stderr: "", output: "exit code 1" }),
     timedOut: bashResult({ status: "timed_out", timed_out: true }),
     cancelled: bashResult({ status: "cancelled", cancelled: true }),
     truncated: bashResult({ stdout_truncated: true }),
     lossy: bashResult({ stderr_lossy: true }),
     compressed: bashResult({ compressed: true, output: "build [folded]" }),
+    onlyOutput: bashResult({ stderr: "", output: "build complete" }),
+    onlyErrors: bashResult({ stdout: "", output: "lint notice" }),
   };
   const runner = await startRunner(t, ({ args }) => {
     if (args.cmd === "denied") throw toolError("PERMISSION_DENIED", "command denied");
@@ -116,11 +119,14 @@ test("a failed, cut or compressed command keeps the streams the summary leaves o
   const keys = (view) => Object.keys(view).filter((key) => !["job_id", "status", "exit_code"].includes(key));
   assert.deepEqual(Object.fromEntries(Object.entries(value).map(([cmd, view]) => [cmd, keys(view)])), {
     failed: ["stdout", "stderr"],
+    silent: ["stdout", "stderr", "output"],
     timedOut: ["timed_out", "stdout", "stderr"],
     cancelled: ["cancelled", "stdout", "stderr"],
     truncated: ["stdout_truncated", "output"],
     lossy: ["stderr_lossy", "output"],
     compressed: ["compressed", "stdout", "stderr", "output"],
+    onlyOutput: ["output"],
+    onlyErrors: ["output"],
   });
   await runner.fails("PERMISSION_DENIED", 'await h.bash("denied");');
 });
@@ -152,13 +158,14 @@ test("what a script changed in a result is shown", async (t) => {
   );
 });
 
-test("a result that contains itself can be logged but not returned", async (t) => {
+test("what cannot be JSON can be logged but not returned", async (t) => {
   const runner = await startRunner(t, () => readResult());
   const { logs, error } = await runner.fails(
     "SERIALIZATION_ERROR",
-    'const r = await h.read("sample.rs"); r.self = r; console.log(r); return r;',
+    `const r = await h.read("sample.rs"); r.self = r; console.log(r);
+     const no = () => { throw 1; }; console.log({ toJSON: no, toString: no }); return r;`,
   );
-  assert.deepEqual(logs, ["[object Object]"]);
+  assert.deepEqual(logs, ["[object Object]", "[Unformattable]"]);
   assert.match(error.message, /circular structure[\s\S]*'self'/);
 });
 
@@ -190,7 +197,11 @@ test("a read leaves out an outline that repeats the lines, and the long form of 
     return ["content", "outline", "blake3"].filter((key) => key in view);
   };
   assert.deepEqual(kept({}), []);
+  assert.deepEqual(kept({ content: `${readResult().content}\n` }), []);
   assert.deepEqual(kept(symbols), ["content"]);
   assert.deepEqual(kept({ ...symbols, outline: symbols.outline.slice(1) }), ["content", "outline"]);
   assert.deepEqual(kept({ blake3: "0".repeat(64) }), ["blake3"]);
+  // The outline of an empty file, and a result whose text the script took out.
+  assert.deepEqual(kept({ content: "", numbered_content: "", start_line: 1, end_line: 0 }), ["content"]);
+  assert.deepEqual(kept({ content: undefined }), ["content"]);
 });

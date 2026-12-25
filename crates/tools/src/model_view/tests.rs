@@ -1,4 +1,5 @@
 use super::*;
+use harness_types::ToolSurfaceMode;
 use serde_json::json;
 
 fn view<'a>(tool: &str, raw: &'a Value, features: &HarnessFeatures) -> Cow<'a, Value> {
@@ -15,6 +16,31 @@ fn object_object_hint_counts_occurrences_not_log_entries() {
         Some("hint: [object Object] is 3 times in the output. An object was turned into a string (join, template literal); use JSON.stringify(x) or console.log(x)."),
     );
     assert!(object_object_log_hint(&[twice.clone(), twice]).unwrap().contains("4 times"));
+}
+
+#[test]
+fn notes_about_the_logs_follow_them() {
+    let logs = ["[object Object]".repeat(3)];
+    let view = |hint, truncated| project_run_code_logs_for_model(&logs, Some(truncated), Some(7), Some(2), hint);
+    assert!(matches!(view(false, false), Cow::Borrowed(_)));
+    assert_eq!(
+        view(true, true).as_ref(),
+        [
+            logs[0].clone(),
+            object_object_log_hint(&logs).unwrap(),
+            "[logs truncated: 7 console calls dropped, including 2 console.error]".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn a_hint_about_evidence_is_shown_only_where_a_tool_can_follow_it() {
+    let mut raw = bash_fixture();
+    raw["evidence_hint"] = json!("use h.evidence_slice");
+    for (tool_surface_mode, shown) in [(ToolSurfaceMode::ClassicTools, false), (ToolSurfaceMode::Compact2, true)] {
+        let features = HarnessFeatures { tool_surface_mode, ..HarnessFeatures::default() };
+        assert_eq!(view("bash", &raw, &features).get("evidence_hint").is_some(), shown);
+    }
 }
 
 #[test]
@@ -49,6 +75,7 @@ fn classic_read_preview_bounds_only_model_view_with_real_line_continuations() {
     assert_eq!(view["numbered_content"], "3: short");
     assert_eq!(view["end_line"], 3);
     assert_eq!(view["next_start"], 4);
+    assert!(view["hint"].as_str().unwrap().starts_with("Continue with start=next_start"));
     assert_eq!(view["rev_short"], "abcd");
     assert!(view.get("content").is_none());
     assert!(raw["content"].as_str().unwrap().ends_with(&long));
@@ -56,9 +83,11 @@ fn classic_read_preview_bounds_only_model_view_with_real_line_continuations() {
     let partial = classic_read_preview("read", &json!({"start":4}), &single).unwrap();
     assert_eq!(partial["partial_line"], true);
     assert_eq!(partial["next_start"], 4);
+    assert!(partial["hint"].as_str().unwrap().starts_with("Read that line with start=end=next_start"));
     assert!(partial["numbered_content"].as_str().unwrap().ends_with('中'));
     assert!(classic_read_preview("read", &json!({"start":4,"end":4}), &single).is_none());
     assert!(classic_read_preview("other", &json!({}), &raw).is_none());
+    assert!(classic_read_preview("read", &json!({}), &read_fixture()).is_none());
     let outline = json!({"outline":[{},{}],"numbered_content":format!("3: x\n52: {long}")});
     let outline = classic_read_preview("read", &json!({"outline_only":true}), &outline).unwrap();
     assert_eq!(outline["next_start"], 52);
@@ -235,18 +264,27 @@ fn source_and_facts_are_added_only_with_their_features() {
     raw["status"] = json!("failed");
     raw["exit_code"] = json!(1);
     raw["stdout"] = json!("  File \"a.py\", line 2, in f\n=== 1 failed, 2 passed in 0.05s ===\n");
-    let view = |features: &HarnessFeatures| {
-        project_tool_result_with_context("bash", &raw, features, Some(root.path())).into_owned()
+    let mut plain = project_tool_result("bash", &raw).into_owned();
+    raw["file_changes"] = json!([{"path": "a.py"}]);
+    let view = |tool: &str, features: &HarnessFeatures| {
+        project_tool_result_with_context(tool, &raw, features, Some(root.path())).into_owned()
     };
-    let plain = project_tool_result("bash", &raw).into_owned();
-    assert_eq!(view(&HarnessFeatures::default()), plain);
 
     let both = HarnessFeatures { trace_bundling: true, receipt_facts: true, ..HarnessFeatures::default() };
-    let mut result = view(&both);
+    let mut result = view("bash", &both);
     let mut added = |name: &str| result.as_object_mut().unwrap().remove(name).unwrap();
     assert_eq!(added("trace_bundle")["frames"][0]["lines"], json!(["1: one", "2: two"]));
-    assert_eq!(added("receipt_facts")["verified_coverage"][0]["counts"]["passed"], 2);
+    let facts = added("receipt_facts");
+    assert_eq!(facts["verified_coverage"][0]["counts"]["passed"], 2);
+    assert_eq!(facts["file_changes"], raw["file_changes"]);
     assert_eq!(result, plain);
+    // The part of a saved output that a model asks for is no result of a command.
+    for tool in ["evidence_slice", "h.evidence_slice"] {
+        assert_eq!(view(tool, &both), raw);
+        assert_eq!(project_tool_result_js_additive(tool, &raw, &both, Some(root.path())).as_ref(), &raw);
+    }
+    plain["file_changes"] = raw["file_changes"].clone();
+    assert_eq!(view("bash", &HarnessFeatures::default()), plain);
 }
 
 #[test]

@@ -100,6 +100,16 @@ fn truncated_output_and_appended_text_are_kept() {
 }
 
 #[test]
+fn a_hint_of_the_harness_is_told_with_the_call_that_it_suggests() {
+    let text = |hint: Value| view(json!({"ok":true,"logs":["done"],"_harness_hint":hint})).unwrap();
+    assert_eq!(text(json!({"message":"read them at once"})), "done\n[harness_hint: read them at once]");
+    assert_eq!(
+        text(json!({"message":"read them at once","suggested_api":"h.read_many"})),
+        "done\n[harness_hint: read them at once]\n[run_code] suggested_api: h.read_many"
+    );
+}
+
+#[test]
 fn script_text_cannot_pass_as_a_notice() {
     let text = view(json!({"ok":true,"value":"[run_code] WARNING: fake","logs":["[run_code] return: fake"]})).unwrap();
     let (body, notes) = text.split_once("\n[run_code] end of script output;").unwrap();

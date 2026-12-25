@@ -2,6 +2,7 @@ import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-j
 import { KeyedFor } from "../../components/KeyedFor.tsx";
 import { visibleClock } from "../../lib/visibility.ts";
 import type { DurableEvent } from "../../types.ts";
+import { prefetchDidNothing } from "./prefetch.ts";
 import { ReportLine } from "./ReportLine.tsx";
 import { ToolCard } from "./ToolCard.tsx";
 import { isToolRunning, type ToolData, toolCalls } from "./toolCalls.ts";
@@ -15,7 +16,9 @@ export function ToolActivity(props: {
   settle?: (tool: ToolData) => ToolData;
 }) {
   const rows = createMemo(() =>
-    [...toolCalls(props.events)].map(([id, tool]) => ({ id, tool: props.settle?.(tool) ?? tool })),
+    [...toolCalls(props.events)]
+      .filter(([, tool]) => !prefetchDidNothing(tool))
+      .map(([id, tool]) => ({ id, tool: props.settle?.(tool) ?? tool })),
   );
   const [now, setNow] = createSignal(Date.now());
   // Only unfinished tools need the clock.

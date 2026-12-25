@@ -51,9 +51,9 @@ const unbold = (line: string) =>
 
 /**
  * Collapsed preview: while streaming, the latest title (or last line); once done, the first title or line.
- * Only the needed end of long reasoning is scanned.
+ * Only the needed end of long reasoning is scanned. The row itself cuts what is wider than the page.
  */
-export function thinkingPreview(text: string, live?: boolean, max = 80): string {
+export function thinkingPreview(text: string, live?: boolean, max = 240): string {
   if (live) {
     const tail = normalizeThinking(text.trimEnd().slice(-4000));
     const lines = tail

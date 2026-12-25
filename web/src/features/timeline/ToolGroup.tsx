@@ -101,7 +101,7 @@ function GroupSummary(props: { tools: ToolData[]; running: ToolData[]; failed: n
         aria-hidden="true"
       />
       <span class="chev" aria-hidden="true" />
-      <span class="k">{`${props.tools.length} 步`}</span>
+      <span class="k">{`${props.tools.length} 次操作`}</span>
       <span class="s">{action()}</span>
       <Show when={agents() > 0}>
         <span class="t group-agents">{`${agents()} 个子代理运行中`}</span>

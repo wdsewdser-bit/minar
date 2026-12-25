@@ -244,23 +244,37 @@ fn unified_diff_headers_and_out_of_order_hunks_succeed() {
 }
 
 #[test]
-fn atomic_multi_file_failure_aggregates_all_errors_and_writes_nothing() {
+fn a_patch_with_bad_files_writes_nothing_and_names_the_reason_of_each() {
     let mut f = fx();
-    fs::write(f.ws.join("ok.js"), "const x = 1;\n").unwrap();
-    fs::write(f.ws.join("bad1.js"), "const p = 1;\nconst q = 2;\n").unwrap();
-    fs::write(f.ws.join("bad2.js"), "const m = 1;\nconst n = 2;\n").unwrap();
-    let patch = "*** Begin Patch\n*** Update File: ok.js\n-const x = 1;\n+const x = 9;\n*** Update File: bad1.js\n const p = 1;\n-const WRONG1 = 2;\n+const q = 3;\n*** Update File: bad2.js\n const m = 1;\n-const WRONG2 = 2;\n+const n = 3;\n*** End Patch";
-    let err = run(&mut f, patch).unwrap_err();
-    // Atomic mode writes nothing
-    assert_eq!(fs::read_to_string(f.ws.join("ok.js")).unwrap(), "const x = 1;\n");
-    let msg = err.to_string();
-    assert!(msg.contains("2 file(s) failed"), "{msg}");
-    assert!(msg.contains("bad1.js") && msg.contains("bad2.js"), "{msg}");
-    assert!(msg.contains("ok.js"), "{msg}");
-    assert!(msg.contains("Actual lines:"), "{msg}");
-    let detail = err.rejection_detail().unwrap();
-    assert_eq!(detail["valid_files"], json!(["ok.js"]));
-    assert_eq!(detail["failed"].as_array().unwrap().len(), 2);
+    for (name, text) in
+        [("ok.js", "const x = 1;\n"), ("bad1.js", "const p = 1;\nconst q = 2;\n"), ("bad2.js", "const m = 1;\n")]
+    {
+        fs::write(f.ws.join(name), text).unwrap();
+    }
+    let ok = "*** Update File: ok.js\n-const x = 1;\n+const x = 9;\n";
+    let bad1 = "*** Update File: bad1.js\n const p = 1;\n-const WRONG1 = 2;\n+const q = 3;\n";
+    let bad2 = "*** Update File: bad2.js\n-const WRONG2 = 2;\n+const n = 3;\n";
+    let reason1 = "apply_patch: hunk 1 of bad1.js: context not found (first line \"const p = 1;\"); closest match";
+    let reason2 = "apply_patch: hunk 1 of bad2.js: context not found (first line \"const WRONG2 = 2;\")";
+    let rest = "\n(1 other file(s) validated cleanly: ok.js; pass { partial: true } to commit valid files";
+    for (sections, failed, texts) in [
+        ([ok, bad1, ""], vec!["bad1.js"], vec![reason1, rest]),
+        (
+            [ok, bad1, bad2],
+            vec!["bad1.js", "bad2.js"],
+            vec!["2 file(s) failed validation (nothing written):\n[1] ", reason1, "\n[2] ", reason2, rest],
+        ),
+    ] {
+        let err = run(&mut f, &format!("*** Begin Patch\n{}*** End Patch", sections.concat())).unwrap_err();
+        assert_eq!(fs::read_to_string(f.ws.join("ok.js")).unwrap(), "const x = 1;\n");
+        let (msg, detail) = (err.to_string(), err.rejection_detail().unwrap());
+        let places: Vec<_> =
+            texts.iter().map(|text| msg.find(text).unwrap_or_else(|| panic!("no {text:?} in {msg}"))).collect();
+        assert!(places.is_sorted(), "{msg}");
+        assert_eq!(detail["valid_files"], json!(["ok.js"]));
+        let names: Vec<_> = detail["failed"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+        assert_eq!(names, failed);
+    }
 }
 
 #[test]
@@ -279,6 +293,19 @@ fn partial_mode_commits_valid_files_and_reports_failed_files() {
     assert_eq!(detail["applied"].as_array().unwrap().len(), 2);
     assert_eq!(detail["failed"].as_array().unwrap().len(), 1);
     assert_eq!(detail["failed"][0]["path"], json!("bad.js"));
+    // A file whose write fails is reported like one that does not fit, and the others are still written.
+    let patch = "*** Begin Patch\n*** Add File: one\n+1\n*** Add File: one/below\n+2\n*** Update File: bad.js\n-gone\n+x\n*** Add File: two\n+3\n*** End Patch";
+    let err = f.gw.call_tool("h.apply_patch", json!({ "patch": patch, "partial": true })).unwrap_err();
+    let detail = err.rejection_detail().unwrap();
+    let failed = |i: usize, key: &str| detail["failed"][i][key].as_str().unwrap();
+    assert_eq!((failed(0, "path"), failed(1, "path")), ("bad.js", "one/below"));
+    let msg = format!(
+        "apply_patch(partial): committed 2 file(s): one, two; 2 file(s) failed:\n[1] {}\n[2] {}",
+        failed(0, "error"),
+        failed(1, "error")
+    );
+    assert!(err.to_string().ends_with(&msg), "{err}");
+    assert_eq!(fs::read_to_string(f.ws.join("two")).unwrap(), "3\n");
     // When all files succeed in partial mode, returns normal array
     let ok = f
         .gw

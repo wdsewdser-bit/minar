@@ -65,11 +65,7 @@ pub fn read_many(root: &Path, args: &Value, cancel: Option<&CancelToken>) -> Res
     ordered_reads(&requests, cancel, |r| {
         // Use the ordinary checked resolver again at open, not an unchecked absolute path.
         let options = ReadOptions { start: r.start, end: r.end, outline_only: r.outline_only };
-        let result = read_file_with_cancel(root, &r.path, options, cancel)?;
-        if result.numbered_content.len() + result.content.len() > MAX_REPLY {
-            return Err(too_large());
-        }
-        Ok(serde_json::to_value(result)?)
+        Ok(serde_json::to_value(read_file_with_cancel(root, &r.path, options, cancel)?)?)
     })
 }
 

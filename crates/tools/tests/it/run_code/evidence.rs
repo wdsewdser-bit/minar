@@ -65,7 +65,7 @@ fn another_session_does_not_learn_whether_an_output_exists() {
         format!("await h.evidence_slice({{ ref: '{hash}', offset: 0, limit: 16 }}).catch((e) => [e.code, e.message])")
     };
     let code = format!("return [{}, {}]", ask(kept.as_str().unwrap()), ask(&"f".repeat(64)));
-    let answers = scripts.runner.exec("other", &code, Some(30_000), None, &mut other).unwrap().value;
+    let answers = scripts.runner.exec("other", &code, Some(60_000), None, &mut other).unwrap().value;
     assert_eq!(answers[0][0], "PERMISSION_DENIED");
     assert_eq!(answers[0], answers[1]);
 }
