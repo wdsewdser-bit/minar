@@ -109,7 +109,7 @@ fn a_runner_starts_with_the_first_program_and_serves_the_next_ones() {
 
 #[test]
 fn cancelling_a_program_ends_its_process_and_the_next_one_gets_another() {
-    let Scripts { mut runner, mut gateway, dir: _dir, .. } = Scripts::new();
+    let Scripts { dir: _dir, mut runner, mut gateway, .. } = Scripts::new();
     let old_pid = runner.warm_up().unwrap();
     let cancel = CancelToken::new();
     let cancelling = thread::spawn({
