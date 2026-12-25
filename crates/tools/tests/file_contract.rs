@@ -2463,7 +2463,10 @@ fn gbk_and_utf16_edits_keep_encoding_and_crlf() {
 }
 
 #[test]
-fn backslash_path_cjk_crlf_and_bom_round_trip() {
+fn a_path_in_the_form_of_the_system_keeps_bom_and_crlf_of_a_chinese_file() {
+    // Only Windows takes a backslash for a separator. Elsewhere it is part of a name, for the permission rules too.
+    let path = |name: &str| ["src", "nested", name].join(if cfg!(windows) { r"\" } else { "/" });
+    let (file, new_file) = (path("中文.rs"), path("新建.txt"));
     let fx = TestFixture::new();
     let bom_crlf = "\u{feff}// 说明：中文注释\r\nfn 值() -> i32 {\r\n    10\r\n}\r\n";
     fx.seed_file("src/nested/中文.rs", bom_crlf.as_bytes());
@@ -2474,7 +2477,7 @@ fn backslash_path_cjk_crlf_and_bom_round_trip() {
 
     // 反斜杠路径与正斜杠路径指向同一文件、同一修订号。
     let fwd = gw.read("src/nested/中文.rs", ReadOptions::default()).expect("read fwd");
-    let back = gw.read(r"src\nested\中文.rs", ReadOptions::default()).expect("read backslash");
+    let back = gw.read(&file, ReadOptions::default()).expect("read in the form of the system");
     assert_eq!(fwd.rev_short, back.rev_short);
     assert_eq!(fwd.numbered_content, back.numbered_content);
     assert_eq!(fwd.total_lines, 4);
@@ -2483,17 +2486,15 @@ fn backslash_path_cjk_crlf_and_bom_round_trip() {
     // 用反斜杠路径编辑：BOM 与 CRLF 必须保留。
     let _edit = gw
         .edit(
-            r"src\nested\中文.rs",
+            &file,
             vec![EditHunk { start: 3, end: 3, old_anchor: "    10".to_owned(), new_text: "    42".to_owned() }],
             &back.rev_short,
         )
-        .expect("edit via backslash path");
+        .expect("edit in the form of the system");
     let after = fx.read_disk("src/nested/中文.rs");
     assert_eq!(after, "\u{feff}// 说明：中文注释\r\nfn 值() -> i32 {\r\n    42\r\n}\r\n".as_bytes());
 
-    // 反斜杠路径新建中文文件，写入内容逐字节落盘。
-    gw.write(r"src\nested\新建.txt", "第一行\r\n第二行\r\n", WriteOptions::default())
-        .expect("write via backslash path");
+    gw.write(&new_file, "第一行\r\n第二行\r\n", WriteOptions::default()).expect("write in the form of the system");
     assert_eq!(fx.read_disk("src/nested/新建.txt"), "第一行\r\n第二行\r\n".as_bytes());
 }
 

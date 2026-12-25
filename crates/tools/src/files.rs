@@ -64,11 +64,16 @@ fn file_step(_step: &str) {
 static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 type PathWriteLocks = Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>;
 static PATH_WRITE_LOCKS: LazyLock<PathWriteLocks> = LazyLock::new(Mutex::default);
+/// Nothing is at this path. Unix has an error of its own for a path that goes through a file.
+pub(crate) fn is_absent(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
+}
+
 
 fn canonical_lock_parent(path: &Path) -> io::Result<PathBuf> {
     let path = if path.as_os_str().is_empty() { Path::new(".") } else { path };
     match fs::canonicalize(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => match (path.parent(), path.file_name()) {
+        Err(error) if is_absent(&error) => match (path.parent(), path.file_name()) {
             (Some(parent), Some(leaf)) => Ok(canonical_lock_parent(parent)?.join(leaf)),
             _ => Err(error),
         },
@@ -301,9 +306,8 @@ fn resolve_workspace_path_impl(workspace_root: &Path, user_path: &str) -> Result
                             cur_rel = canon_rel;
                         }
                     }
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                        // 尚未存在的末端组件：仍保持在后续 '..' / verify_existing_ancestor 控制下。
-                    }
+                    // Not there yet: a later '..' and verify_existing_ancestor still check it.
+                    Err(err) if is_absent(&err) => {}
                     Err(err) => return Err(ToolsError::Io(err)),
                 }
             }
@@ -331,7 +335,7 @@ fn verify_existing_ancestor(root_canon: &Path, abs: &Path, raw_user_path: &str) 
     let meta = loop {
         match fs::symlink_metadata(&probe) {
             Ok(m) => break Some(m),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Err(err) if is_absent(&err) => {
                 if !probe.pop() {
                     break None;
                 }

@@ -1152,7 +1152,7 @@ impl ToolGateway {
     fn delete_locked(&mut self, path: &str, expected_rev: &str) -> Result<FileMutationResult, ToolsError> {
         let wp = crate::files::resolve_workspace_path(&self.workspace_root, path)?;
         let meta = std::fs::symlink_metadata(&wp.abs).map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
+            if crate::files::is_absent(&err) {
                 ToolsError::NotFound { path: wp.display.clone() }
             } else {
                 ToolsError::Io(err)
