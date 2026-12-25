@@ -1,7 +1,7 @@
 //! What a step has to know before it starts: its route, its model and the limits of that model.
 
 use super::*;
-use crate::agy_mcp::window::{AutoHandoff, AUTO_WAKE_KIND};
+use crate::bridge_mcp::window::{AutoHandoff, AUTO_WAKE_KIND};
 use rusqlite::OptionalExtension;
 
 /// The registry as this step sees it. It is read once: a setting that changes later is for the next step.
@@ -25,7 +25,7 @@ pub(super) struct StepPlan {
     pub(super) store: Option<Store>,
     pub(super) dispatcher: Dispatcher,
     pub(super) live_states: Arc<Mutex<HashMap<String, Arc<Mutex<TurnLiveState>>>>>,
-    pub(super) agy_mcp: Arc<crate::agy_mcp::AgyMcpServer>,
+    pub(super) bridge_mcp: Arc<crate::bridge_mcp::BridgeMcpServer>,
     pub(super) catalog: Arc<crate::provider_catalog::Catalog>,
     pub(super) keeper: Arc<crate::cache_keepalive::State>,
     pub(super) keeper_http: Option<Arc<dyn harness_providers::keeper_http::KeeperHttpClient>>,
@@ -98,7 +98,7 @@ impl StepPlan {
             store: registry.store(),
             dispatcher: registry.dispatcher.clone(),
             live_states: Arc::clone(&registry.run_live_states),
-            agy_mcp: Arc::clone(&registry.agy_mcp),
+            bridge_mcp: Arc::clone(&registry.bridge_mcp),
             catalog: Arc::clone(&registry.catalog),
             keeper: Arc::clone(&registry.cache_keepalive),
             keeper_http: registry.keeper_http(),

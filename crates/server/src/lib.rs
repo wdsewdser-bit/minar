@@ -1,6 +1,6 @@
 //! The HTTP service: RPC with authentication on loopback, and on the addresses of the local network when it is switched on.
-pub mod agy_mcp;
 pub mod attachments;
+pub mod bridge_mcp;
 pub mod image_resolver;
 pub use harness_server_core::{
     auth, backend_build_commit, blocking, draining_response, lan, message_projection, prefetch_contract,
@@ -614,9 +614,12 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
     )
 }
 fn session_cookie(headers: &HeaderMap, token: &str, secure: bool) -> Result<header::HeaderValue> {
-    let name = auth::cookie_name(headers)?;
+    cookie(&auth::cookie_name(headers)?, token, auth::COOKIE_MAX_AGE, secure)
+}
+/// A cookie that only this site gets back, and no script can read. An age of 0 deletes it.
+fn cookie(name: &str, value: &str, max_age: i64, secure: bool) -> Result<header::HeaderValue> {
     let secure = if secure { "; Secure" } else { "" };
-    format!("{name}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{secure}", auth::COOKIE_MAX_AGE)
+    format!("{name}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}")
         .parse()
         .map_err(|_| Error::internal())
 }
@@ -624,17 +627,8 @@ fn local_browser_response(headers: &HeaderMap, grant: auth::PairGrant, token: &s
     let secure = auth::single(headers, "origin")?.is_some_and(|o| o.starts_with("https://"));
     let mut response = Json(grant).into_response();
     response.headers_mut().insert(header::SET_COOKIE, session_cookie(headers, token, secure)?);
-    response.headers_mut().append(
-        header::SET_COOKIE,
-        format!(
-            "{}={browser}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{}",
-            auth::browser_cookie_name(headers)?,
-            auth::COOKIE_MAX_AGE,
-            if secure { "; Secure" } else { "" }
-        )
-        .parse()
-        .map_err(|_| Error::internal())?,
-    );
+    let browser = cookie(&auth::browser_cookie_name(headers)?, browser, auth::COOKIE_MAX_AGE, secure)?;
+    response.headers_mut().append(header::SET_COOKIE, browser);
     Ok(response)
 }
 #[derive(Deserialize)]
@@ -774,13 +768,8 @@ async fn logout(
         auth.revoke_session(&device.id, auth::now_ms())
     })
     .await?;
-    let secure = if origin.is_some_and(|o| o.starts_with("https://")) { "; Secure" } else { "" };
+    let secure = origin.is_some_and(|o| o.starts_with("https://"));
     let mut response = Json(json!({"ok":true})).into_response();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        format!("{}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{secure}", auth::cookie_name(&headers)?)
-            .parse()
-            .map_err(|_| Error::internal())?,
-    );
+    response.headers_mut().insert(header::SET_COOKIE, cookie(&auth::cookie_name(&headers)?, "", 0, secure)?);
     Ok(response)
 }

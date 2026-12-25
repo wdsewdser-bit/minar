@@ -472,7 +472,7 @@ bridge line 2
     .unwrap();
 
     let sid = create_isolated_session(&f, "mcp-bridge", true, "auto_approve", false, false);
-    let (endpoint, token, _ws) = f.service.registry.agy_mcp().session_env(&sid).unwrap();
+    let (endpoint, token, _ws) = f.service.registry.bridge_mcp().session_env(&sid).unwrap();
     let runner = {
         let sessions = f.service.sessions.lock().unwrap();
         Arc::clone(&sessions.get(&sid).unwrap().session_tool_runner)
@@ -547,7 +547,7 @@ bridge line 2
     assert_eq!(out["_harness_hint"]["phase"], "grace");
     assert_eq!(std::fs::read_to_string(root.join("mcp_advised.txt")).unwrap(), "ran");
 
-    let completed = f.service.registry.agy_mcp().take_completed(&sid);
+    let completed = f.service.registry.bridge_mcp().take_completed(&sid);
     assert!(completed.iter().any(|(_, name, res)| {
         if name != "run_code" || res.is_error || res.is_behavior_soft_reject() {
             return false;

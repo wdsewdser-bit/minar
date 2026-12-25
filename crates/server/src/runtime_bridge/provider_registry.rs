@@ -48,7 +48,7 @@ impl ProviderRegistry {
             native_stream_tracker: Arc::new(harness_providers::keeper_http::NativeStreamTracker::new()),
             claude_bridge: Mutex::new(None),
             claude_channel_write: Mutex::new(()),
-            agy_mcp: Arc::new(crate::agy_mcp::AgyMcpServer::new()),
+            bridge_mcp: Arc::new(crate::bridge_mcp::BridgeMcpServer::new()),
             mcp_host: Arc::new(harness_tools::mcp::McpHost::new()),
             keeper_tools: Mutex::new(None),
             background_on_session_end: Default::default(),
@@ -179,8 +179,8 @@ impl ProviderRegistry {
         Ok(json!({"channel": channel}))
     }
 
-    pub fn agy_mcp(&self) -> Arc<crate::agy_mcp::AgyMcpServer> {
-        Arc::clone(&self.agy_mcp)
+    pub fn bridge_mcp(&self) -> Arc<crate::bridge_mcp::BridgeMcpServer> {
+        Arc::clone(&self.bridge_mcp)
     }
 
     /// Attach the store so backend-native resume refs can be persisted and restored.

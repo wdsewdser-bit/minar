@@ -82,7 +82,7 @@ impl Busy {
             ..Default::default()
         };
         registry.set_claude_bridge(Arc::new(ClaudeBridge::with_runner(config, keeper.bridges.clone())));
-        registry.agy_mcp().set_hot_keeper_endpoint(keeper.pipe.clone());
+        registry.bridge_mcp().set_hot_keeper_endpoint(keeper.pipe.clone());
         registry.register(ProviderEntry {
             id: "busy".into(),
             kind: "claude-bridge".into(),
@@ -207,7 +207,7 @@ async fn switch_goes_through_when_a_held_child_sends_its_next_batch() {
     std::fs::write(&think, "").unwrap();
     busy.f.until("A thinks", || busy.workspace.join("thinking-A").exists()).await;
     let started = busy.started("A");
-    let mcp = busy.f.service.registry.agy_mcp();
+    let mcp = busy.f.service.registry.bridge_mcp();
     let manifest = busy
         .fence(async {
             busy.f.until("both children are held", || mcp.hot_blocked_sessions() == 2).await;
@@ -237,7 +237,7 @@ async fn a_shell_and_a_script_run_on_during_the_switch() {
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 4)]
 async fn frozen_commands_return_to_the_old_brain_when_the_switch_is_given_up() {
     let busy = Busy::start().await;
-    let mcp = busy.f.service.registry.agy_mcp();
+    let mcp = busy.f.service.registry.bridge_mcp();
     for tries_again in [false, true] {
         busy.hold_commands().await;
         busy.fence(async {}).await;
@@ -257,7 +257,7 @@ async fn frozen_commands_return_to_the_old_brain_when_the_switch_is_given_up() {
 async fn a_result_that_comes_after_the_freeze_is_handed_over() {
     let busy = Busy::start().await;
     busy.hold_commands().await;
-    let mcp = busy.f.service.registry.agy_mcp();
+    let mcp = busy.f.service.registry.bridge_mcp();
     let commands = &busy.keeper.commands;
     commands.scripts_are_silent.store(true, Ordering::Release);
     let manifest = busy
@@ -324,7 +324,7 @@ async fn children_that_were_handed_over_hear_that_the_quota_is_nearly_used_up() 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_drain_holds_the_next_commands_and_lets_them_run_when_it_is_given_up() {
     let busy = Busy::start().await;
-    let mcp = busy.f.service.registry.agy_mcp();
+    let mcp = busy.f.service.registry.bridge_mcp();
     let silent = &busy.keeper.commands.scripts_are_silent;
     for round in 0..2 {
         if round == 0 {

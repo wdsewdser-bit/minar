@@ -133,14 +133,14 @@ impl Report {
 
 /// Takes the tools away from a child when its run ends in this process.
 pub(super) struct ChildMcpRegistration {
-    mcp: Arc<crate::agy_mcp::AgyMcpServer>,
+    mcp: Arc<crate::bridge_mcp::BridgeMcpServer>,
     id: String,
     detached: Arc<AtomicBool>,
 }
 
 impl ChildMcpRegistration {
     pub fn new(registry: &ProviderRegistry, id: &str, child: &OwnedChild) -> Self {
-        Self { mcp: registry.agy_mcp(), id: id.to_owned(), detached: Arc::clone(&child.detached) }
+        Self { mcp: registry.bridge_mcp(), id: id.to_owned(), detached: Arc::clone(&child.detached) }
     }
 }
 
@@ -242,7 +242,7 @@ impl SessionToolRunner {
     fn child_settings(&self, dispatch: &Dispatch<'_>) -> std::result::Result<(ChildSettings, bool), String> {
         let (plan, route) = (dispatch.plan, &dispatch.route);
         let max_rollovers = match plan.request.input.get("max_rollovers").filter(|v| !v.is_null()) {
-            None => crate::agy_mcp::DEFAULT_SUBAGENT_MAX_ROLLOVERS,
+            None => crate::bridge_mcp::DEFAULT_SUBAGENT_MAX_ROLLOVERS,
             Some(value) => value.as_u64().ok_or("max_rollovers must be a non-negative integer")?,
         };
         let entry = route.registry.get_provider(&route.provider_id);
@@ -376,7 +376,7 @@ impl SessionToolRunner {
         settings: ChildSettings,
         features: HarnessFeatures,
         team_job: Option<String>,
-    ) -> (ActorRecipe, Option<crate::agy_mcp::PinnedBridgeCatalog>) {
+    ) -> (ActorRecipe, Option<crate::bridge_mcp::PinnedBridgeCatalog>) {
         let route = &mut dispatch.route;
         // A closed lead can still read its members' reports on an explicit resume. Only its
         // currently bound team job can admit another member; see dispatch_subagent.
@@ -533,7 +533,7 @@ impl SessionToolRunner {
         if settings.native_claude {
             registry.configure_keeper_bash(&runner);
         }
-        runner.window_server = Arc::downgrade(&registry.agy_mcp());
+        runner.window_server = Arc::downgrade(&registry.bridge_mcp());
         settings.apply_runner(&mut runner, self.session_id.clone());
         if team_lead {
             runner.subagent_registry = Some(Arc::downgrade(&registry));
@@ -560,14 +560,16 @@ impl SessionToolRunner {
             Err(error) => return Err(error.to_string()),
         };
 
-        let mcp = registry.agy_mcp();
+        let mcp = registry.bridge_mcp();
         mcp.unregister_session(child_id);
         mcp.register_session(child_id, self.workspace_root.clone(), runner.clone())
             .map_err(|error| error.to_string())?;
         mcp.attach_actor(child_id, &handle);
-        mcp.set_browser_enabled(child_id, features.enable_browser);
-        mcp.set_disable_subagent(child_id, !team_lead);
-        mcp.set_is_subagent(child_id, true);
+        mcp.update_access(child_id, |access| {
+            access.browser_enabled = features.enable_browser;
+            access.disable_subagent = !team_lead;
+            access.is_subagent = true;
+        });
         mcp.set_team_job(child_id, team_job.clone());
         mcp.set_tool_activity(child_id, execution.activity.clone());
         Ok((handle, runner))

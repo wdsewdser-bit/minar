@@ -3,7 +3,7 @@
 //! it is sent again.
 
 use super::*;
-use crate::agy_mcp::jobs::{self, RunningJob};
+use crate::bridge_mcp::jobs::{self, RunningJob};
 use harness_tools::JobKind;
 use tokio::sync::watch;
 
@@ -117,7 +117,7 @@ impl SessionToolRunner {
         job_cancel.register_abort_hook(move || linked.cancel());
         let script = name == "run_code";
         let kind = if script { JobKind::RunCode } else { JobKind::Exec };
-        let summary = crate::agy_mcp::command_summary(&name, &input).unwrap_or_else(|| name.clone());
+        let summary = crate::bridge_mcp::command_summary(&name, &input).unwrap_or_else(|| name.clone());
         let Some(id) = self.jobs.admit_bridge_call(kind, summary, job_cancel, run.as_str(), call) else {
             return false;
         };

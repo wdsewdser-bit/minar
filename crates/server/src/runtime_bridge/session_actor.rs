@@ -199,7 +199,7 @@ impl RuntimeService {
             observations: observations.clone(),
         });
         let handle = SessionActorHandle::spawn(cfg, backend, Arc::clone(&runner)).map_err(|_| Error::internal())?;
-        self.registry.agy_mcp().attach_actor(session_id, &handle);
+        self.registry.bridge_mcp().attach_actor(session_id, &handle);
         let job_notifications = job_notifications::NotificationWorker::spawn(
             self,
             session_id.to_owned(),
@@ -325,7 +325,7 @@ impl RuntimeService {
             flag: Arc::clone(&self.hot_drain),
             started: Arc::clone(&self.hot_drain_started),
         });
-        runner.window_server = Arc::downgrade(&self.registry.agy_mcp());
+        runner.window_server = Arc::downgrade(&self.registry.bridge_mcp());
         runner.subagent_registry = Some(Arc::downgrade(&self.registry));
         automation::configure_runner(&mut runner, &stored.settings_json)?;
         if let Some((parent, settings)) = &stored.child {
@@ -339,17 +339,19 @@ impl RuntimeService {
 
     /// Give the session its place on the MCP server, where the command line agents call its tools.
     fn offer_tools(&self, session_id: &str, stored: &StoredSession, runner: &Arc<SessionToolRunner>) -> Result<()> {
-        let mcp = self.registry.agy_mcp();
+        let mcp = self.registry.bridge_mcp();
         let features = &stored.features;
         mcp.register_session(session_id, stored.workspace_root.clone(), Arc::clone(runner) as Arc<dyn ToolRunner>)?;
-        mcp.set_browser_enabled(session_id, features.enable_browser);
-        mcp.set_subagents_enabled(session_id, features.enable_subagents);
-        mcp.set_skeletal_handoff_enabled(session_id, features.enable_skeletal_handoff);
-        mcp.set_keeper_bash_enabled(session_id, runner.keeper_bash_enabled.load(Ordering::Acquire));
-        if stored.child.is_some() {
-            mcp.set_disable_subagent(session_id, true);
-            mcp.set_is_subagent(session_id, true);
-        }
+        mcp.update_access(session_id, |access| {
+            access.browser_enabled = features.enable_browser;
+            access.subagents_off = !features.enable_subagents;
+            access.skeletal_handoff = features.enable_skeletal_handoff;
+            access.keeper_bash_enabled = runner.keeper_bash_enabled.load(Ordering::Acquire);
+            if stored.child.is_some() {
+                access.disable_subagent = true;
+                access.is_subagent = true;
+            }
+        });
         Ok(())
     }
 }

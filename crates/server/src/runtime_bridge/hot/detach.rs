@@ -21,7 +21,7 @@ impl RuntimeService {
         if manifest.deploy != id {
             return Err("wrong deployment".into());
         }
-        if self.registry.agy_mcp().hot_requests_pending() != 0 {
+        if self.registry.bridge_mcp().hot_requests_pending() != 0 {
             return Err("MCP callbacks have not settled".into());
         }
         let bridge = self.registry.claude_bridge().ok_or("Claude SDK unavailable")?;
@@ -78,7 +78,7 @@ impl RuntimeService {
         for actor in manifest.turns.into_iter().map(|t| t.actor).chain(native) {
             handles.get(actor.session_id.as_str()).ok_or("actor disappeared")?.hot_detach(id).await.map_err(serr)?;
         }
-        self.registry.agy_mcp().release_hot_listener().await?;
+        self.registry.bridge_mcp().release_hot_listener().await?;
         self.store.flush().map_err(serr)?;
         for (_, _, runner) in self.hot_sessions() {
             runner.release_keeper_programs(true);

@@ -47,7 +47,7 @@ pub(super) struct SessionRunCodeHost {
     pub(super) browser: harness_tools::browser::BrowserSession,
     pub(super) store: Store,
     /// Knows the actor of this session, which holds the notes while the session runs.
-    pub(super) window_server: std::sync::Weak<crate::agy_mcp::AgyMcpServer>,
+    pub(super) window_server: std::sync::Weak<crate::bridge_mcp::BridgeMcpServer>,
     pub(super) tokio_handle: tokio::runtime::Handle,
     pub(super) async_cancel: CancellationToken,
     pub(super) tracked_op_succeeded: bool,

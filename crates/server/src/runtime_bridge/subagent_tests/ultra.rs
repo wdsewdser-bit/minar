@@ -96,7 +96,10 @@ async fn ultra_dispatch_snapshots_actual_route_and_resume_never_reapplies_defaul
         })
         .unwrap();
     // The synthetic runner is invoked directly; a real request registers its channel before tools run.
-    f.service.registry.agy_mcp().set_team_access(&sid, true, false, false);
+    f.service
+        .registry
+        .bridge_mcp()
+        .update_access(&sid, |access| (access.team_root, access.team_child, access.team_lead) = (true, false, false));
     let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
     let admit = |call: &str, args: Value| {
         runner.dispatch_subagent(CallId::new(call), args, CancellationToken::new(), Some(RunId::new("synthetic-board")))
@@ -218,7 +221,10 @@ async fn ultra_accepted_lead_can_collect_member_report_without_reopening_its_car
             Ok(())
         })
         .unwrap();
-    f.service.registry.agy_mcp().set_team_access(&sid, true, false, false);
+    f.service
+        .registry
+        .bridge_mcp()
+        .update_access(&sid, |access| (access.team_root, access.team_child, access.team_lead) = (true, false, false));
     let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
     let call = |id: &str, args: Value| {
         runner.dispatch_subagent(CallId::new(id), args, CancellationToken::new(), Some(RunId::new("synthetic-board")))
@@ -346,7 +352,10 @@ async fn ultra_failed_member_wake_is_not_acknowledged_and_explicit_resume_retrie
             Ok(())
         })
         .unwrap();
-    f.service.registry.agy_mcp().set_team_access(&sid, true, false, false);
+    f.service
+        .registry
+        .bridge_mcp()
+        .update_access(&sid, |access| (access.team_root, access.team_child, access.team_lead) = (true, false, false));
     let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
     let call = |id: &str, args: Value| {
         runner.dispatch_subagent(CallId::new(id), args, CancellationToken::new(), Some(RunId::new("synthetic-board")))

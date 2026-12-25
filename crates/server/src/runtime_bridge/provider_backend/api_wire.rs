@@ -9,12 +9,12 @@ pub(super) fn prepare_tools(
     request: &mut PreparedRequest,
     stable_prefix: &mut Option<StableDeveloperPrefix>,
 ) {
-    let (sid, agy_mcp) = (&step.ids.session, &step.plan.agy_mcp);
+    let (sid, bridge_mcp) = (&step.ids.session, &step.plan.bridge_mcp);
     if step.child.is_none() {
-        prepare_native_tools(request, agy_mcp.supports_native_jobs(sid));
+        prepare_native_tools(request, bridge_mcp.supports_native_jobs(sid));
     }
     if let Some(store) = step.store() {
-        let turn = crate::agy_mcp::window::WindowTurn::automatic(
+        let turn = crate::bridge_mcp::window::WindowTurn::automatic(
             String::new(),
             sid.clone(),
             step.ids.run.clone(),
@@ -24,7 +24,7 @@ pub(super) fn prepare_tools(
         )
         .with_mistake_trial(machine_mistake_notes_enabled(store));
         let features = session_features(store, sid).ok().flatten();
-        agy_mcp.bind_api_window(sid, &mut request.tools_schema, turn, features.as_ref());
+        bridge_mcp.bind_api_window(sid, &mut request.tools_schema, turn, features.as_ref());
     }
     if step.child.is_none() {
         sync_native_tool_surface(request, stable_prefix);
@@ -61,9 +61,9 @@ fn prepare_native_tools(request: &mut PreparedRequest, jobs_available: bool) {
                 })
             });
         }
-        crate::agy_mcp::advertise_subagent_rollover_budget(tools, "parameters");
+        crate::bridge_mcp::advertise_subagent_rollover_budget(tools, "parameters");
         if jobs_available {
-            crate::agy_mcp::jobs::extend_catalog(tools, "parameters");
+            crate::bridge_mcp::jobs::extend_catalog(tools, "parameters");
         }
     }
 }

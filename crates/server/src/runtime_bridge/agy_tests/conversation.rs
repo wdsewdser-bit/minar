@@ -146,7 +146,7 @@ async fn unarchive_re_registers_mcp_and_turn_succeeds() {
     install_agy(&f.service.registry, mock.clone());
     let sid = create_agy_session(&f).await;
     let _ = f.service.ensure_session(&sid).unwrap();
-    assert!(f.service.registry.agy_mcp().session_env(&sid).is_ok());
+    assert!(f.service.registry.bridge_mcp().session_env(&sid).is_ok());
 
     f.service
         .session_update(
@@ -158,7 +158,7 @@ async fn unarchive_re_registers_mcp_and_turn_succeeds() {
         )
         .await
         .unwrap();
-    assert!(f.service.registry.agy_mcp().session_env(&sid).is_err(), "archiving deregisters MCP");
+    assert!(f.service.registry.bridge_mcp().session_env(&sid).is_err(), "archiving deregisters MCP");
 
     f.service
         .session_update(
@@ -170,7 +170,7 @@ async fn unarchive_re_registers_mcp_and_turn_succeeds() {
         )
         .await
         .unwrap();
-    assert!(f.service.registry.agy_mcp().session_env(&sid).is_ok(), "un-archiving must re-register the MCP session");
+    assert!(f.service.registry.bridge_mcp().session_env(&sid).is_ok(), "un-archiving must re-register the MCP session");
 
     mock.push(vec![agy_init_line("conv-unarchive"), agy_result_line("conv-unarchive", "ok")], Duration::ZERO);
     f.service

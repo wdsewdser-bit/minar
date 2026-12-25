@@ -34,7 +34,7 @@ enum Entry {
     Refused,
 }
 
-struct Admitted(Arc<AgyMcpInner>, Option<String>);
+struct Admitted(Arc<BridgeMcpInner>, Option<String>);
 
 impl Drop for Admitted {
     fn drop(&mut self) {
@@ -52,7 +52,7 @@ impl Drop for Admitted {
 }
 
 /// `tool_session` is set only for keyed tool calls of an authenticated session.
-fn try_enter(inner: &Arc<AgyMcpInner>, tool_session: Option<&str>) -> Entry {
+fn try_enter(inner: &Arc<BridgeMcpInner>, tool_session: Option<&str>) -> Entry {
     let mut state = inner.hot_admission.lock().expect("MCP admission");
     let blocked = tool_session.is_some_and(|sid| state.blocked.contains_key(sid));
     if blocked && !state.closed && state.deploy.is_none() {
@@ -69,7 +69,7 @@ fn try_enter(inner: &Arc<AgyMcpInner>, tool_session: Option<&str>) -> Entry {
 }
 
 /// `None`: this server does not run the call.
-async fn enter(inner: &Arc<AgyMcpInner>, tool_session: Option<&str>) -> Option<Admitted> {
+async fn enter(inner: &Arc<BridgeMcpInner>, tool_session: Option<&str>) -> Option<Admitted> {
     let changed = Arc::clone(&inner.hot_admission.lock().expect("MCP admission").changed);
     loop {
         let woken = changed.notified(); // registered before the look at the state, so no change is missed
@@ -86,7 +86,7 @@ async fn enter(inner: &Arc<AgyMcpInner>, tool_session: Option<&str>) -> Option<A
     }
 }
 
-fn keyed_tool_session(inner: &AgyMcpInner, request: &Request) -> Option<String> {
+fn keyed_tool_session(inner: &BridgeMcpInner, request: &Request) -> Option<String> {
     if request.method() != axum::http::Method::POST
         || request.uri().path() != "/mcp/tool"
         || !request.headers().contains_key("x-harness-mcp-call-key")
@@ -98,7 +98,7 @@ fn keyed_tool_session(inner: &AgyMcpInner, request: &Request) -> Option<String> 
 }
 
 /// Tell the adapter to send a call again after the verdict. Until then the SDK lists it as an open tool.
-fn defer(inner: &AgyMcpInner, sid: &str, headers: &HeaderMap) -> Option<McpHttpReply> {
+fn defer(inner: &BridgeMcpInner, sid: &str, headers: &HeaderMap) -> Option<McpHttpReply> {
     authorized_session(inner, headers).ok()?.scoped_token?;
     let reply = resend(inner, "not_started")?;
     if let Some(deferred) = inner.hot_admission.lock().expect("MCP admission").blocked.get_mut(sid) {
@@ -111,7 +111,7 @@ fn sdk_tool_id(headers: &HeaderMap) -> Option<String> {
     headers.get("x-harness-sdk-tool-use-id")?.to_str().ok().map(str::to_owned)
 }
 
-pub(super) async fn admit_request(State(inner): State<Arc<AgyMcpInner>>, request: Request, next: Next) -> Response {
+pub(super) async fn admit_request(State(inner): State<Arc<BridgeMcpInner>>, request: Request, next: Next) -> Response {
     let tool_session = keyed_tool_session(&inner, &request);
     let Some(_admitted) = enter(&inner, tool_session.as_deref()).await else {
         // Legacy calls and other callback routes keep the existing 503 behavior. An adapter
@@ -142,14 +142,14 @@ pub(super) fn deploy_tool_definition() -> Value {
 }
 
 pub(super) fn deployer_for(
-    inner: &AgyMcpInner,
+    inner: &BridgeMcpInner,
     reg: &SessionMcpRegistration,
     name: &str,
     headers: &HeaderMap,
 ) -> Option<Deployer> {
     if name != "deploy_hot"
-        || reg.is_subagent
-        || reg.disable_subagent
+        || reg.access.is_subagent
+        || reg.access.disable_subagent
         || reg.scoped_token.is_none()
         || reg.turn_jobs.is_none()
         || reg.tool_runner.readonly_tool_access().is_some()
@@ -219,11 +219,11 @@ impl Drop for RunningCallGuard {
     }
 }
 
-pub(super) fn managed(inner: &AgyMcpInner) -> bool {
+pub(super) fn managed(inner: &BridgeMcpInner) -> bool {
     inner.hot_admission.lock().expect("MCP admission").keeper.is_some()
 }
 
-fn resend(inner: &AgyMcpInner, disposition: &str) -> Option<McpHttpReply> {
+fn resend(inner: &BridgeMcpInner, disposition: &str) -> Option<McpHttpReply> {
     let gate = inner.hot_admission.lock().expect("MCP admission");
     Some((
         StatusCode::OK,
@@ -242,7 +242,7 @@ fn uncertain() -> McpHttpReply {
 }
 
 pub(super) async fn run_keyed_call(
-    inner: &AgyMcpInner,
+    inner: &BridgeMcpInner,
     reg: &SessionMcpRegistration,
     headers: &HeaderMap,
     id: CallId,
@@ -357,7 +357,7 @@ impl HotMcpSession {
     }
 }
 
-impl AgyMcpServer {
+impl BridgeMcpServer {
     /// Only the managed experimental brain installs this callback.
     pub fn set_hot_deployer(
         &self,
@@ -542,10 +542,10 @@ impl AgyMcpServer {
             catalogs,
             window,
             completed,
-            browser_enabled: reg.browser_enabled,
-            disable_subagent: reg.disable_subagent,
-            is_subagent: reg.is_subagent,
-            team: (reg.team_root, reg.team_child, reg.team_lead),
+            browser_enabled: reg.access.browser_enabled,
+            disable_subagent: reg.access.disable_subagent,
+            is_subagent: reg.access.is_subagent,
+            team: (reg.access.team_root, reg.access.team_child, reg.access.team_lead),
             team_job: reg.team_job,
             team_dispatch: reg.team_dispatcher.is_some(),
             image_delivery: reg.image_store.is_some(),
@@ -586,14 +586,14 @@ impl AgyMcpServer {
             .expect("mcp catalogs")
             .replace_all(saved.catalogs.into_iter().map(|(id, tools)| (id, tools.into())));
         *reg.completed.lock().expect("completed tools") = saved.completed;
-        (reg.team_root, reg.team_child, reg.team_lead) = saved.team;
+        (reg.access.team_root, reg.access.team_child, reg.access.team_lead) = saved.team;
         reg.team_job = saved.team_job;
         reg.team_dispatcher = saved.team_dispatch.then(|| dispatcher.clone());
         reg.image_store = saved.image_delivery.then(|| store.clone());
         reg.vision = saved.vision;
-        reg.browser_enabled = saved.browser_enabled;
-        reg.disable_subagent = saved.disable_subagent;
-        reg.is_subagent = saved.is_subagent;
+        reg.access.browser_enabled = saved.browser_enabled;
+        reg.access.disable_subagent = saved.disable_subagent;
+        reg.access.is_subagent = saved.is_subagent;
         reg.window = saved.window.map(|state| Arc::new(window::WindowTurn::restore_hot(state, store, dispatcher)));
         Ok(())
     }
@@ -631,7 +631,7 @@ mod tests {
             Box::pin(async move { ToolExecResult::ok_readonly(format!("{}:{}", id.as_str(), args["fixture"])) })
         }
     }
-    fn start_fixture(server: &AgyMcpServer, runner: Arc<ApprovalFixture>, dir: &std::path::Path) {
+    fn start_fixture(server: &BridgeMcpServer, runner: Arc<ApprovalFixture>, dir: &std::path::Path) {
         server.set_hot_keeper_endpoint("fixture-keeper".into());
         server.register_session("s", dir.into(), runner).unwrap();
         let cancel = CancellationToken::new();
@@ -644,7 +644,7 @@ mod tests {
         );
     }
     fn invoke(
-        server: &AgyMcpServer,
+        server: &BridgeMcpServer,
         key: &str,
         was_started: bool,
         value: &str,
@@ -666,7 +666,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
         let dispatcher = crate::Dispatcher::new(store.clone()).unwrap();
-        let old = AgyMcpServer::new();
+        let old = BridgeMcpServer::new();
         let first = Arc::new(ApprovalFixture::default());
         start_fixture(&old, first.clone(), dir.path());
         let running = tokio::spawn(invoke(&old, "fixture-key", false, "original"));
@@ -679,7 +679,7 @@ mod tests {
         );
         assert_eq!(first.effects.load(Ordering::Acquire), 0);
         let bytes = serde_json::to_vec(&old.snapshot_hot_session("s").await.unwrap()).unwrap();
-        let new = AgyMcpServer::new();
+        let new = BridgeMcpServer::new();
         let second = Arc::new(ApprovalFixture::default());
         start_fixture(&new, second.clone(), dir.path());
         new.restore_hot_session("s", serde_json::from_slice(&bytes).unwrap(), store, dispatcher).unwrap();
@@ -698,7 +698,7 @@ mod tests {
 
     #[tokio::test]
     async fn hot_mcp_close_preserves_admitted_request_until_settled() {
-        let server = AgyMcpServer::new();
+        let server = BridgeMcpServer::new();
         let request = enter(&server.inner, None).await.unwrap();
         server.hot_set_admission(false);
         assert!(enter(&server.inner, None).await.is_none());
@@ -711,7 +711,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_blocked_session_keeps_only_its_new_keyed_calls_out_and_counts_the_earlier_ones() {
-        let server = AgyMcpServer::new();
+        let server = BridgeMcpServer::new();
         let early = enter(&server.inner, Some("s")).await.unwrap();
         server.hot_block_session("s");
         server.hot_begin_handoff(42);
@@ -727,7 +727,7 @@ mod tests {
     }
 
     /// A new call of the blocked session "s".
-    fn held_call(server: &AgyMcpServer) -> BoxFuture<Option<Admitted>> {
+    fn held_call(server: &BridgeMcpServer) -> BoxFuture<Option<Admitted>> {
         let inner = Arc::clone(&server.inner);
         let mut call: BoxFuture<_> = Box::pin(async move { enter(&inner, Some("s")).await });
         assert!((&mut call).now_or_never().is_none(), "the call waits while the switch is being prepared");
@@ -736,7 +736,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_held_call_runs_here_when_the_switch_is_given_up() {
-        let server = AgyMcpServer::new();
+        let server = BridgeMcpServer::new();
         server.hot_block_session("s");
         let call = held_call(&server);
         server.hot_set_admission(true);
@@ -746,7 +746,7 @@ mod tests {
     #[tokio::test]
     async fn a_held_call_comes_back_after_the_verdict_when_the_handoff_begins() {
         let dir = tempfile::tempdir().unwrap();
-        let server = AgyMcpServer::new();
+        let server = BridgeMcpServer::new();
         start_fixture(&server, Arc::new(ApprovalFixture::default()), dir.path());
         server.hot_block_session("s");
         let call = held_call(&server);
@@ -765,7 +765,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_held_call_runs_when_nobody_ends_the_switch() {
-        let server = AgyMcpServer::new();
+        let server = BridgeMcpServer::new();
         server.hot_block_session("s");
         let began = tokio::time::Instant::now();
         assert!(enter(&server.inner, Some("s")).await.is_some());

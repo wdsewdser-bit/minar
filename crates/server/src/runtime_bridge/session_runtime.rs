@@ -17,7 +17,7 @@ pub(super) struct SessionSeal<'a> {
 impl Drop for SessionSeal<'_> {
     fn drop(&mut self) {
         self.service.rewinding.lock().unwrap().remove(self.sid);
-        self.service.registry.agy_mcp.wake_jobs(self.sid);
+        self.service.registry.bridge_mcp.wake_jobs(self.sid);
     }
 }
 
@@ -85,7 +85,7 @@ impl RuntimeService {
 
         let seal = self.seal_session(sid)?;
         drop((input, settings));
-        let (jobs, children) = (self.registry.agy_mcp(), &self.registry);
+        let (jobs, children) = (self.registry.bridge_mcp(), &self.registry);
         tokio::try_join!(jobs.cancel_background(sid, None), children.cancel_subagents(Some(sid), None))?;
 
         let (input, settings) = self.lock_session(sid).await;
@@ -103,7 +103,7 @@ impl RuntimeService {
     }
 
     fn works_in_background(&self, sid: &str) -> bool {
-        self.registry.agy_mcp().has_background_jobs(sid) || self.registry.has_live_subagents(sid)
+        self.registry.bridge_mcp().has_background_jobs(sid) || self.registry.has_live_subagents(sid)
     }
 
     /// Stops the actor of a session together with its job worker. The next use builds them again from the store.
@@ -118,7 +118,7 @@ impl RuntimeService {
     /// Ends everything that can act for an archived session. What unarchiving needs stays.
     pub(super) async fn retire_session_runtime(&self, sid: &str) {
         self.stop_actor(sid).await;
-        self.registry.agy_mcp().unregister_session(sid);
+        self.registry.bridge_mcp().unregister_session(sid);
         if let Some(agy) = self.registry.agy_bridge() {
             agy.close_session(sid);
         }

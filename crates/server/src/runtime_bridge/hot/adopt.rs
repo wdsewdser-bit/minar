@@ -77,7 +77,7 @@ impl RuntimeService {
             self.prepare_keeper_tools_before_go(tools)?;
         }
         self.registry.cache_keepalive.hot_probes.close().await;
-        let mcp = self.registry.agy_mcp();
+        let mcp = self.registry.bridge_mcp();
         if let Some(port) = manifest.mcp_port {
             mcp.bind_hot_listener(port)?;
         }
@@ -207,7 +207,7 @@ impl RuntimeService {
         for turn in native {
             self.attach_native(deploy, turn).await;
         }
-        self.registry.agy_mcp().hot_set_admission(true);
+        self.registry.bridge_mcp().hot_set_admission(true);
         self.registry.cache_keepalive.hot_probes.reopen();
         self.hot_drain.store(false, Ordering::Release);
         self.hot_drain_notify.notify_waiters();
@@ -290,7 +290,7 @@ impl RuntimeService {
     async fn attach_parked(&self, prepared: Prepared) {
         let Prepared { turn, bridge, batch, transport, adapter, live } = prepared;
         let sid = turn.actor.session_id.0.clone();
-        let mcp = self.registry.agy_mcp();
+        let mcp = self.registry.bridge_mcp();
         // The native cancel token and callback scope have already been bound on the
         // candidate; rebinding here would erase the restored window and completed tools.
         let opts = ClaudeMcpSessionEnv { tool_activity: mcp.tool_activity(&sid), ..Default::default() };

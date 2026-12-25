@@ -21,7 +21,7 @@ async fn hot_native_deployer_continues_one_run_after_writer_handoff() {
     let releases = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let queued = releases.clone();
     let weak = Arc::downgrade(old);
-    old.registry.agy_mcp().set_hot_deployer(move |sid, _| {
+    old.registry.bridge_mcp().set_hot_deployer(move |sid, _| {
         let weak = weak.clone();
         let queued = queued.clone();
         Box::pin(async move {
@@ -85,7 +85,7 @@ async fn hot_native_deployer_continues_one_run_after_writer_handoff() {
     let registry = Arc::new(ProviderRegistry::new(dispatcher.clone()));
     registry.register(test_provider());
     registry.set_claude_bridge(Arc::new(ClaudeBridge::new(Default::default())));
-    registry.agy_mcp().set_hot_deployer(|_, _| Box::pin(async { Err("must not replay deploy".into()) }));
+    registry.bridge_mcp().set_hot_deployer(|_, _| Box::pin(async { Err("must not replay deploy".into()) }));
     let new = Arc::new(RuntimeService::assemble_pre_resume(
         old.store.clone(),
         dispatcher,
@@ -145,7 +145,7 @@ async fn hot_adopted_notification_turn_is_not_queued_again() {
     old.registry.set_claude_bridge(Arc::new(ClaudeBridge::new(Default::default())));
     let armed = Arc::new(AtomicBool::new(false));
     let (weak, armed_tool) = (Arc::downgrade(old), armed.clone());
-    old.registry.agy_mcp().set_hot_deployer(move |sid, _| {
+    old.registry.bridge_mcp().set_hot_deployer(move |sid, _| {
         let (weak, armed) = (weak.clone(), armed_tool.clone());
         Box::pin(async move {
             weak.upgrade().unwrap().hot_arm_session(&sid, 47).await?;
@@ -251,7 +251,7 @@ async fn exercise_persistent_hot_verdict(switched: bool) {
     let queued_tool = queued.clone();
     let model = f.model.clone();
     let weak = Arc::downgrade(old);
-    old.registry.agy_mcp().set_hot_deployer(move |sid, _| {
+    old.registry.bridge_mcp().set_hot_deployer(move |sid, _| {
         let (weak, queued, model) = (weak.clone(), queued_tool.clone(), model.clone());
         Box::pin(async move {
             let service = weak.upgrade().unwrap();
@@ -320,7 +320,7 @@ async fn exercise_persistent_hot_verdict(switched: bool) {
     registry.register(provider());
     registry.chatgpt.set_test_account("persistent-owner");
     registry.set_claude_bridge(Arc::new(ClaudeBridge::new(Default::default())));
-    registry.agy_mcp().set_hot_deployer(|_, _| Box::pin(async { Err("must not replay deploy".into()) }));
+    registry.bridge_mcp().set_hot_deployer(|_, _| Box::pin(async { Err("must not replay deploy".into()) }));
     let new = Arc::new(RuntimeService::assemble_pre_resume(
         old.store.clone(),
         dispatcher,

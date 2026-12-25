@@ -71,7 +71,7 @@ impl SessionToolRunner {
             let registry = guard.child.registry.clone();
             guard.close().await;
             if settled.wake {
-                registry.agy_mcp().wake_jobs(&self.session_id);
+                registry.bridge_mcp().wake_jobs(&self.session_id);
             }
         }
         (settled.result, settled.meta)

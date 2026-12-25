@@ -130,7 +130,7 @@ async fn interrupted_agy_child(automatic: bool) -> ToolExecResult {
     })
     .await
     .expect("the child starts");
-    let mcp = f.service.registry.agy_mcp();
+    let mcp = f.service.registry.bridge_mcp();
     let writing = mcp.tool_activity(&child_id).start();
     if automatic {
         tokio::time::pause();
@@ -205,7 +205,7 @@ async fn a_running_agy_child_reads_the_quota_notice_as_the_input_of_its_next_tur
     })
     .await
     .expect("the child answers");
-    let tool = f.service.registry.agy_mcp().tool_activity(&child_id).start();
+    let tool = f.service.registry.bridge_mcp().tool_activity(&child_id).start();
     f.service.quota_tick(auth::now_ms()).unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!((mock.call_count(), mock.killed_count()), (1, 0), "a running tool is not cut off");

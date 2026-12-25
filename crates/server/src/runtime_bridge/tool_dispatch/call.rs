@@ -2,7 +2,7 @@
 
 use super::names::tool_effect_class;
 use super::*;
-use crate::agy_mcp::jobs::{RunningJob, RUNNING_JOB};
+use crate::bridge_mcp::jobs::{RunningJob, RUNNING_JOB};
 
 /// How much of an output a stored card keeps.
 const CARD_OUTPUT_CHARS: usize = 16_000;
@@ -60,7 +60,7 @@ impl ToolCall {
         json!({
             "rationale": self.input["rationale"].as_str(),
             "started_at_ms": auth::now_ms(),
-            "command_summary": crate::agy_mcp::command_summary(&self.name, &self.input),
+            "command_summary": crate::bridge_mcp::command_summary(&self.name, &self.input),
         })
     }
 

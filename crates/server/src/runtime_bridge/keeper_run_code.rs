@@ -26,7 +26,7 @@ impl SessionToolRunner {
     pub(super) async fn start_keeper_run_code(
         &self,
         processes: Arc<dyn KeeperProcesses>,
-        job: &crate::agy_mcp::jobs::RunningJob,
+        job: &crate::bridge_mcp::jobs::RunningJob,
         call: &ToolCall,
         script: Script,
     ) -> ToolExecResult {
@@ -95,7 +95,7 @@ impl SessionToolRunner {
             let held = cfg.job.held.then(|| cfg.job.call_id.clone());
             let left = cfg.lifetime_deadline().saturating_sub(now_ms()).max(0) as u64;
             async move {
-                crate::agy_mcp::jobs::wait_run_code_watchdog(&jobs, &id, Duration::from_millis(left)).await;
+                crate::bridge_mcp::jobs::wait_run_code_watchdog(&jobs, &id, Duration::from_millis(left)).await;
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 let message = "TIMEOUT: background run_code exceeded its original lifetime limit";
                 if let Some(call) = held {

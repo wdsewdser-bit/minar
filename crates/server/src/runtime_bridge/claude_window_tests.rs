@@ -81,7 +81,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_finished_turn_wakes_once_in_a_fresh_native_window() {
-    use crate::agy_mcp::window::AUTO_WAKE_KIND;
+    use crate::bridge_mcp::window::AUTO_WAKE_KIND;
     let f = Fixture::new();
     let script = f._dir.path().join("auto-handoff-fixture.mjs");
     std::fs::write(&script, r#"
@@ -122,7 +122,7 @@ assert.equal(config.after_turn, true);
 const plan = await control('prepare_auto');
 assert.equal(plan.switch, true, JSON.stringify(plan));
 assert.equal(plan.old, native);
-assert.match(plan.prompt, /已换窗.*只做.*next_step.*不要重做/s);
+assert.match(plan.prompt, /window was switched.*do only the next_step.*Do not repeat finished work/s);
 assert.match(plan.prompt, /Run HANDOFF_ONLY_TESTS/);
 const previous_session_id = native;
 native = 'new-native';
@@ -272,7 +272,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_explicit_checkpoint_can_rearm_an_authorized_continuation() {
-    use crate::agy_mcp::window::AUTO_WAKE_KIND;
+    use crate::bridge_mcp::window::AUTO_WAKE_KIND;
     let f = Fixture::new();
     let script = f._dir.path().join("auto-handoff-fixture.mjs");
     std::fs::write(&script, r#"

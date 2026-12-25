@@ -108,7 +108,7 @@ impl RuntimeService {
             Some(false) => {
                 // Archiving took the actor and the tool credentials away. This registers the session again.
                 self.ensure_session(&session_id)?;
-                self.registry.agy_mcp().wake_jobs(&session_id);
+                self.registry.bridge_mcp().wake_jobs(&session_id);
             }
             None => {}
         }

@@ -9,7 +9,7 @@ async fn real_bash_jobs_report_terminal_status_and_queued_cancel_does_not_wait_f
     let sid = f.create();
     f.service.ensure_session(&sid).unwrap();
     seed_origin(&f, &sid, "bash-origin");
-    let mcp = f.service.registry.agy_mcp();
+    let mcp = f.service.registry.bridge_mcp();
     mcp.set_bridge_turn(&sid, "bash-origin".into(), &CancellationToken::new(), CancellationToken::new(), None);
     let (url, token, _) = mcp.session_env(&sid).unwrap();
     let addr = url.trim_start_matches("http://").trim_end_matches("/mcp/tool");
@@ -69,7 +69,7 @@ async fn real_bash_jobs_report_terminal_status_and_queued_cancel_does_not_wait_f
 
 #[harness_fixture_test::test]
 async fn keeper_run_code_allows_foreground_batch_while_background_is_live() {
-    use crate::agy_mcp::jobs;
+    use crate::bridge_mcp::jobs;
     use harness_process::keeper::*;
 
     // Only the keeper wire is simulated. Leave the detached batch open after
@@ -175,7 +175,7 @@ async fn keeper_run_code_allows_foreground_batch_while_background_is_live() {
 
 #[harness_fixture_test::test]
 async fn run_code_slot_timeout_identifies_holder_and_releases_script_lane() {
-    use crate::agy_mcp::jobs;
+    use crate::bridge_mcp::jobs;
     let f = Fixture::new();
     let sid = f.create();
     f.service.ensure_session(&sid).unwrap();
@@ -257,7 +257,7 @@ async fn run_code_slot_timeout_identifies_holder_and_releases_script_lane() {
 
 #[harness_fixture_test::test]
 async fn real_run_code_soft_wait_keeps_one_execution_and_hard_watchdog_still_wins() {
-    use crate::agy_mcp::jobs::{self, TurnJobs};
+    use crate::bridge_mcp::jobs::{self, TurnJobs};
     let f = Fixture::new();
     let sid = f.create();
     f.service.ensure_session(&sid).unwrap();
@@ -412,7 +412,7 @@ async fn real_run_code_soft_wait_keeps_one_execution_and_hard_watchdog_still_win
 
 #[harness_fixture_test::test]
 async fn user_stop_cancels_background_run_code_started_by_that_run() {
-    use crate::agy_mcp::jobs::{self, TurnJobs};
+    use crate::bridge_mcp::jobs::{self, TurnJobs};
     let f = Fixture::new();
     let sid = f.create();
     f.service.ensure_session(&sid).unwrap();

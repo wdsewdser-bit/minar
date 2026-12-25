@@ -104,7 +104,7 @@ impl SessionToolRunner {
             if resumed.is_some() && insert_row { sessions::legacy_child_name(&child_id) } else { request.name.clone() };
         let ultra_root = !self.is_subagent
             && (fresh_kind.is_some() || review)
-            && crate::agy_mcp::team::ultra_enabled(&self.store, &self.session_id);
+            && crate::bridge_mcp::team::ultra_enabled(&self.store, &self.session_id);
         if fresh_kind.is_some() && !lead && !ultra_root {
             return Err("Team cards require an Ultra root or active lead".into());
         }

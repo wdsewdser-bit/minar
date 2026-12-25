@@ -136,7 +136,7 @@ async fn claude_loopback_serializes_concurrent_run_code_batches() {
         .to_owned();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
     std::fs::write(root.join("shared.txt"), "shared").unwrap();
-    let (endpoint, token, _) = f.service.registry.agy_mcp().session_env(&sid).unwrap();
+    let (endpoint, token, _) = f.service.registry.bridge_mcp().session_env(&sid).unwrap();
     let addr = endpoint.strip_prefix("http://").unwrap().strip_suffix("/mcp/tool").unwrap();
     let call = |id: &str, code: &str| {
         let body = json!({
@@ -241,7 +241,7 @@ async fn shared_stdio_mcp_lists_and_dispatches_host_tools() {
     let sid = f.create();
     f.service.ensure_session(&sid).unwrap();
     let registry = &f.service.registry;
-    let loopback = registry.agy_mcp();
+    let loopback = registry.bridge_mcp();
     let (endpoint, token, _) = loopback.session_env(&sid).unwrap();
     let state = f._dir.path().join("bridge-mcp-state.json");
     let config = json!({"config":{"servers":{"fake":{

@@ -45,7 +45,7 @@ pub(super) struct Route {
 pub(super) struct Fork {
     pub prefix: (Vec<String>, Value),
     pub supports_effort: bool,
-    pub catalog: Option<crate::agy_mcp::PinnedBridgeCatalog>,
+    pub catalog: Option<crate::bridge_mcp::PinnedBridgeCatalog>,
 }
 
 impl SessionToolRunner {
@@ -112,7 +112,7 @@ impl SessionToolRunner {
                 return Err("Resume a team card as a background SDK or native API child".into());
             }
         }
-        let team_root = plan.ultra_root && route.registry.agy_mcp().has_team_root(&self.session_id);
+        let team_root = plan.ultra_root && route.registry.bridge_mcp().has_team_root(&self.session_id);
         let kind = plan
             .fresh_kind
             .or_else(|| (plan.review_lens && team_root && background && takes_cards).then_some(TeamKind::Review));
@@ -159,7 +159,7 @@ impl SessionToolRunner {
     fn team_card(&self, plan: &Plan, kind: TeamKind) -> std::result::Result<TeamCardSpec, String> {
         let empty = json!({});
         let card = plan.request.input.get("team_card").unwrap_or(&empty);
-        let spec = crate::agy_mcp::team::card_spec(&plan.request.task, card, &self.workspace_root)?;
+        let spec = crate::bridge_mcp::team::card_spec(&plan.request.task, card, &self.workspace_root)?;
         if let Some(TeamAcceptance::NamedTest { exact_pytest, .. }) = &spec.acceptance {
             if kind == TeamKind::Lead && exact_pytest.is_some() {
                 return Err("Exact pytest acceptance requires a non-lead card; leads can have still-running member writes after their turn".into());
