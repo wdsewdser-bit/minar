@@ -66,6 +66,7 @@ export function TimelineRow(props: {
           thinkingScroll={props.thinkingScroll}
           thinkingFoldId={thinkingFold}
           running={props.rows.isRunning(props.id)}
+          model={props.rows.projection().modelByAnchor.get(props.id)}
           idle={!props.rows.activeRunId()}
           runEnded={(callId) => callRunEnded(props.rows.projection().callRuns, callId, props.rows.activeRunId())}
           inBackground={(callId) => callInBackground(props.rows.projection().backgroundCalls, callId)}

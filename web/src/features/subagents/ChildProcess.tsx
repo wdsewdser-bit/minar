@@ -43,6 +43,7 @@ export function ChildProcess(props: { round: ChildSessionViewData; running: bool
         <Thinking
           reasoning={props.round.reasoningText}
           deferred={props.round.reasoningDeferred}
+          model={props.round.modelLabel?.split(" · ").at(-1)}
           live={props.running}
           foldId={props.foldId}
         />

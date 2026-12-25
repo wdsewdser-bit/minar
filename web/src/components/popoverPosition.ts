@@ -21,8 +21,9 @@ export function computePopoverStyle(
   let left = placement.endsWith("end") ? rect.right - width : rect.left;
   left = Math.max(8, Math.min(left, vw - width - 8));
   style.left = `${left}px`;
-  const spaceAbove = rect.top - 16;
-  const spaceBelow = vh - rect.bottom - 16;
+  // The trigger can lie outside the window: the keyboard of a phone takes the lower half.
+  const spaceAbove = Math.min(rect.top, vh) - 16;
+  const spaceBelow = vh - Math.max(rect.bottom, 0) - 16;
   const preferTop = placement.startsWith("top");
   const openTop = preferTop
     ? !(spaceAbove < 180 && spaceBelow > spaceAbove)

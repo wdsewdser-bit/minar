@@ -580,6 +580,17 @@ test("a round that ends with a question is no failure, and shows the question un
   assert.doesNotMatch(log(next), /Question of the subagent/);
 });
 
+test("the closed thought of a subagent on Claude shows its end, also when only the start of the round names the model", () => {
+  const data = buildChildSessionView([
+    event(1, "run.started", { tier: "med", model: "claude-opus-5-6" }),
+    event(2, "message.part", { kind: "reasoning", text: "Reading the code.\nPlanning the change.\n" }),
+    event(3, "tool.state", { call_id: "a", name: "read", state: "failed" }),
+    event(4, "run.finished", { status: "failed", reason: "stopped" }),
+  ]);
+  const html = renderToString(() => createComponent(ChildLog, { sessionId: "c1", data, running: false }));
+  assert.match(html, />Planning the change\.</);
+});
+
 test("tools left running by a finished child run show as interrupted", () => {
   const ev = (seq: number, type: string, data: Record<string, unknown>): DurableEvent => ({
     event_id: String(seq),

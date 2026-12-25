@@ -133,6 +133,7 @@ export function ToolGroup(props: {
   now: number;
   /** The last step is still being written. */
   streaming: boolean;
+  model: string | undefined;
   thinkingScroll: Map<string, number>;
   layoutOrder: readonly string[];
   reasoningFoldId: (item: Extract<GroupChildSegment, { kind: "reasoning" }>) => string;
@@ -168,6 +169,8 @@ export function ToolGroup(props: {
               ) : (
                 <Thinking
                   reasoning={item.text}
+                  model={props.model}
+                  status="unknown"
                   live={props.streaming && index() === props.items.length - 1}
                   foldId={props.reasoningFoldId(item)}
                   scrollPositions={props.thinkingScroll}

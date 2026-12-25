@@ -1,4 +1,4 @@
-<!-- source: docs/channels.md 09dde603180f -->
+<!-- source: docs/channels.md 829045531e14 -->
 
 [English](../channels.md)
 
@@ -56,6 +56,8 @@ OpenAI 没有把这个接口开放给其他程序，也没有相关文档。它�
 | `SDK（默认）` | 使用官方 Agent SDK，几乎所有人都该选它 |
 | `SDK + 自定义标识` | 同上，但请求里写的是 Minar 的名字，不是默认的名字 |
 | `交互式 CLI（实验）` | 操控交互式的 Claude CLI。只能在 Windows 上用，属于实验功能 |
+
+**思考**：用两个 SDK 选项时，Opus 5.6 和 Sonnet 5.6 会在思考的同时显示短标题，可以看到它们正在做什么。它们也能给出更长的摘要，但每段都要等思考结束才出现。想看摘要，就给服务设置环境变量 `CLAUDE_CODE_EXTRA_BODY`，值为 `{"thinking":{"type":"adaptive","display":"summarized"}}`，然后重启服务。
 
 **用 API 密钥**：把 `HARNESS_CLAUDE_API_KEY_FILE` 设为一个文件，里面只写密钥，然后重启服务。之后 Claude 按 API 计费。`HARNESS_CLAUDE_OAUTH_TOKEN_FILE` 的作用相同，用的是 OAuth 令牌。两个只能设一个。
 

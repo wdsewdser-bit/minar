@@ -22,6 +22,8 @@ export interface SessionTimelineProjection {
   runOwners: Map<string, string>;
   firstPartAnchor: Map<string, string>;
   runningAnchorByRun: Map<string, string>;
+  /** The model that answers under each message, as the start of its run names it. */
+  modelByAnchor: Map<string, string>;
   /** The run each tool call belongs to; tool.state carries no run id, so it is the run open when it appeared. */
   callRuns: Map<string, string>;
   /** Tool calls handed to the background, with their job's latest state. */
@@ -67,6 +69,7 @@ interface ProjectionAcc extends SessionTimelineProjection {
   backgroundRuns: Set<string>;
   owner: string;
   openRun: string | undefined;
+  openModel: string | undefined;
   /** The message that the output of the open run is shown under: its input, or what came into the run since then. */
   runAnchor: string | undefined;
   textPart: { messageId: unknown; anchor: string } | undefined;
@@ -81,6 +84,7 @@ function createProjectionAcc(events: readonly DurableEvent[]): ProjectionAcc {
     runOwners: new Map(),
     firstPartAnchor: new Map(),
     runningAnchorByRun: new Map(),
+    modelByAnchor: new Map(),
     callRuns: new Map(),
     backgroundCalls: new Map(),
     jobTitles: new Map(),
@@ -106,6 +110,7 @@ function createProjectionAcc(events: readonly DurableEvent[]): ProjectionAcc {
     backgroundRuns: new Set(),
     owner: "",
     openRun: undefined,
+    openModel: undefined,
     runAnchor: undefined,
     textPart: undefined,
     pendingAutoHandoff: undefined,
@@ -170,6 +175,7 @@ function stepInputEnd(st: ProjectionAcc, e: DurableEvent, d: DurableEvent["data"
     joinTurn(st.order, id);
     st.runAnchor = id;
     st.textPart = undefined;
+    if (st.openModel) st.modelByAnchor.set(id, st.openModel);
   }
 }
 
@@ -177,6 +183,7 @@ function stepRunStart(st: ProjectionAcc, d: DurableEvent["data"], runId: string 
   const ids = Array.isArray(d.input_ids) ? d.input_ids.map(String) : [];
   const owner = ids.map((id) => st.inputs.get(id)).find(Boolean) ?? st.owner;
   st.openRun = runId;
+  st.openModel = typeof d.model === "string" ? d.model : undefined;
   st.runAnchor = owner || undefined;
   st.textPart = undefined;
   if (runId) startTurn(st.order, runId, owner);
@@ -186,6 +193,7 @@ function stepRunStart(st: ProjectionAcc, d: DurableEvent["data"], runId: string 
   if (!runId || !owner) return;
   st.runOwners.set(runId, owner);
   st.runIdsByUserTurn.set(owner, runId);
+  if (st.openModel) st.modelByAnchor.set(owner, st.openModel);
 }
 
 /** Puts the notice of an event with its turn: before the work, or after the reply when it is about the end. */
@@ -349,6 +357,7 @@ function projectionView(st: ProjectionAcc): SessionTimelineProjection {
     runOwners: st.runOwners,
     firstPartAnchor: st.firstPartAnchor,
     runningAnchorByRun: st.runningAnchorByRun,
+    modelByAnchor: st.modelByAnchor,
     callRuns: st.callRuns,
     backgroundCalls: st.backgroundCalls,
     jobTitles: st.jobTitles,

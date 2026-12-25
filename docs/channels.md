@@ -69,6 +69,10 @@ Install the official Claude Code CLI and sign in with `claude auth login`. Then 
 | `SDK with its own name` | The same, but requests carry the name of Minar instead of the default one |
 | `Interactive CLI (experiment)` | Controls the interactive Claude CLI. Windows only, an experiment |
 
+**Thinking.** With the two SDK choices, Opus 5.6 and Sonnet 5.6 show short titles while they think, so you can follow what they are doing. They also have
+longer summaries, but each arrives only when the thought is over. To get those instead, set `CLAUDE_CODE_EXTRA_BODY` to
+`{"thinking":{"type":"adaptive","display":"summarized"}}` for the server and restart it.
+
 **With an API key.** Set `HARNESS_CLAUDE_API_KEY_FILE` to a file that contains only the key, and restart the server. Claude is then billed through the API.
 `HARNESS_CLAUDE_OAUTH_TOKEN_FILE` does the same with an OAuth token. Set only one of the two.
 
