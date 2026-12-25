@@ -504,6 +504,8 @@ export class ClaudeBridgeSession {
     if (this.#run.input && !this.#run.input.ended) {
       if (this.activeTurn?.windowTransition)
         throw new BridgeError("HANDOFF_IN_PROGRESS", "Context window is switching; retry steer shortly");
+      if (this.activeTurn?.ending)
+        throw new BridgeError("TURN_IS_ENDING", "The turn has given its last answer; retry when it is over");
       this.activeTurn?.messages.push(String(content));
       this.#run.input.pushUserText(content, this.sessionId || "");
       this.emit("steered", { transport: "sdk", content_length: String(content).length });

@@ -121,6 +121,8 @@ pub(super) struct Report {
     pub partial: bool,
     pub child_session: bool,
     pub resume_fallback_reason: Option<String>,
+    /// The messages that came too late for the child to read them.
+    pub unread: Vec<String>,
 }
 
 impl Report {
@@ -137,6 +139,7 @@ impl Report {
             partial: false,
             child_session: false,
             resume_fallback_reason: None,
+            unread: Vec::new(),
         }
     }
 }

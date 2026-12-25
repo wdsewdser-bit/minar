@@ -361,6 +361,25 @@ async fn a_message_before_the_switch_does_not_cost_a_child_its_next_window() {
     busy.assert_nothing_lost(&["A", "B"]).await;
 }
 
+/// A model reads a message together with the results of its tools. After the last one it is too late for that, and the
+/// session that sent the message has to know.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_during_the_last_answer_comes_back_with_the_report() {
+    let busy = Busy::start().await;
+    let [hold, held] = ["think-A-last", "thinking-A-last"].map(|name| busy.workspace.join(name));
+    std::fs::write(&hold, "").unwrap();
+    std::fs::write(busy.workspace.join("stop"), "").unwrap();
+    busy.f.until("A begins its last answer", || held.exists()).await;
+    let told = busy.f.subagent(&busy.parent, json!({"action":"send", "names":["A"], "task":MESSAGE})).await;
+    assert!(told.output.contains("\"delivered\""), "{}", told.output);
+    std::fs::remove_file(hold).unwrap();
+    busy.assert_nothing_lost(&["A", "B"]).await;
+    let cards = busy.f.events(&busy.parent, "input.enqueued").into_iter().map(|card| card.to_string());
+    let about: Vec<_> = cards.filter(|card| card.contains(MESSAGE)).collect();
+    assert_eq!(about.len(), 1, "{about:?}");
+    assert!(about[0].contains("RESULTS_A:") && about[0].contains("it ended before it read"), "{about:?}");
+}
+
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_drain_holds_the_next_commands_and_lets_them_run_when_it_is_given_up() {
     let busy = Busy::start().await;

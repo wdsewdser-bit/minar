@@ -79,6 +79,9 @@ struct State {
     /// A child ended its turn in expectation of a new window, and this is why none came.
     #[serde(default)]
     unfinished: Option<String>,
+    /// The messages that came too late for the model to read them in this turn.
+    #[serde(default)]
+    unread: Vec<String>,
     degraded: bool,
 }
 

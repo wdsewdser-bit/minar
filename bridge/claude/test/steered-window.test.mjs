@@ -102,8 +102,8 @@ class ScriptedClaude {
       yield { type: "stream_event", session_id: native, event: { type: "message_start", message } };
       yield { type: "assistant", session_id: native, uuid: `uuid-${id}`, message };
       const result = { type: "result", subtype: "success", session_id: native, is_error: false, usage };
-      if (answer.text) return yield { ...result, stop_reason: "end_turn", result: answer.text };
       await answer.during?.();
+      if (answer.text) return yield { ...result, stop_reason: "end_turn", result: answer.text };
       const results = tool_calls.map((call) => ({ type: "tool_result", tool_use_id: call.tool_use_id, content: "ok" }));
       yield { type: "user", session_id: native, message: { content: results } };
       if (answer.unheard) continue; // the command line did not run the hook
@@ -242,12 +242,37 @@ test("a turn does not end while its request for a window has no answer", async (
   assert.equal(events.filter((event) => event.event === "window_usage").length, 1, "the old window is paid too");
 });
 
-test("a message that comes while the host plans a window at the end of the turn leaves the request open", async (t) => {
-  const { claude, host } = await resumedTurn(t, ({ bridge, host }) => {
-    host.onPrepare = () => bridge.steer(MESSAGE);
-    return [{ native: "old", answers: [{ ...asksForWindow(host), unheard: true }, GOES_ON] }];
+test("a message that comes while the host plans a window at the end of the turn is refused, and the turn goes on", async (t) => {
+  let refused;
+  const { claude, host, summary } = await resumedTurn(t, ({ bridge, host }) => {
+    host.onPrepare = async () => {
+      refused = await bridge.steer(MESSAGE).catch((error) => error.code);
+    };
+    return [{ native: "old", answers: [{ ...asksForWindow(host), unheard: true }, GOES_ON] }, NEW_WINDOW];
   });
-  assert.equal(claude.requests.length, 2, "the turn ends in the old window");
-  const { message_waits, continuing_old_window } = host.ops.find((args) => args.op === "failed");
-  assert.deepEqual({ message_waits, continuing_old_window }, { message_waits: true, continuing_old_window: false });
+  assert.equal(refused, "TURN_IS_ENDING");
+  assert.deepEqual(
+    claude.requests.map((request) => request.native),
+    ["old", "old", "new"],
+  );
+  assert.equal(summary.result_text, "DONE");
+  assert.equal(host.count("failed"), 0);
+});
+
+test("the host hears which messages came too late for the model", async (t) => {
+  const { claude, host, summary } = await resumedTurn(t, ({ bridge }) => [
+    {
+      native: "old",
+      answers: [
+        { tools: ["bash"], during: () => bridge.steer("in time") },
+        { text: "DONE", during: () => bridge.steer(MESSAGE) },
+      ],
+    },
+  ]);
+  assert.deepEqual(claude.requests[1].new, ["in time"]);
+  assert.equal(summary.result_text, "DONE");
+  assert.deepEqual(
+    host.ops.filter((args) => args.op === "complete").map((args) => args.unread),
+    [[MESSAGE]],
+  );
 });

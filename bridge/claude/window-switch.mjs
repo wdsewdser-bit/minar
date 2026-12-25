@@ -334,9 +334,15 @@ class WindowControl {
       msg.is_error === false &&
       (["end_turn", "stop", "stop_sequence"].includes(msg.stop_reason) ||
         (msg.stop_reason == null && msg.subtype === "success"));
+    const turn = this.#session.activeTurn;
+    if (turn) turn.ending = true;
     // The model may have asked for a window without an answer. Then it ended its turn because it expects the next one.
-    await this.#ask("complete", { normal, at_batch }).catch(() => {});
-    if (this.proposal) return this.#leaveWindow(msg);
+    // The host also tells the sender of a message that came too late for the model.
+    await this.#ask("complete", { normal, at_batch, unread: turn?.unreadMessages }).catch(() => {});
+    if (this.proposal) {
+      turn.ending = false;
+      return this.#leaveWindow(msg);
+    }
     if (this.#usage.split) {
       // The result has the sum of all windows. The host also gets the last one, to tell a report from a lower bound.
       msg.harness_window_result_usage = msg.usage ?? null;

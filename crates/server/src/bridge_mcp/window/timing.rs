@@ -410,6 +410,10 @@ impl WindowTurn {
         Some(harness_runtime::rollover::lost_window_message(&reason))
     }
 
+    pub(crate) async fn unread(&self) -> Vec<String> {
+        self.state.lock().await.unread.clone()
+    }
+
     pub(super) fn pause_message(&self, rollovers: u64) -> String {
         harness_runtime::rollover::rollover_pause_message(
             rollovers,

@@ -81,6 +81,14 @@ function asksForWindow(ended) {
   ];
 }
 
+// The model thinks for as long as the test wants it to.
+async function think(mark) {
+  while (existsSync(`think-${mark}`)) {
+    writeFileSync(`thinking-${mark}`, "");
+    await delay(20);
+  }
+}
+
 async function* answer(prompt, options) {
   let text = prompt;
   if (typeof prompt !== "string") {
@@ -99,11 +107,7 @@ async function* answer(prompt, options) {
     const id = "msg-" + randomUUID();
     if (existsSync("quota-high")) yield frame({ type: "rate_limit_event", rate_limit_info: nearlyUsed });
     yield frame({ type: "stream_event", event: { type: "message_start", message: message(id, []) } });
-    // The model thinks for as long as the test wants it to.
-    while (existsSync(`think-${who}`)) {
-      writeFileSync(`thinking-${who}`, "");
-      await delay(20);
-    }
+    await think(who);
     const blocks = calls.map(([name, input], i) => ({ type: "tool_use", id: `${id}-${i}`, name, input }));
     for (const block of blocks) yield frame({ type: "assistant", message: message(id, [block]) });
     yield frame({ type: "stream_event", event: { type: "message_stop" } });
@@ -127,9 +131,10 @@ async function* answer(prompt, options) {
 
   const result = (text, stop_reason) =>
     frame({ type: "result", subtype: "success", is_error: false, stop_reason, result: text, usage });
-  async function* say(text) {
+  async function* say(text, who) {
     const id = "msg-" + randomUUID();
     yield frame({ type: "stream_event", event: { type: "message_start", message: message(id, []) } });
+    await think(`${who}-last`);
     yield frame({ type: "assistant", message: message(id, [{ type: "text", text }]) });
     yield frame({ type: "stream_event", event: { type: "message_stop" } });
     yield result(text, "end_turn");
@@ -168,7 +173,7 @@ async function* answer(prompt, options) {
       }
     }
     const seen = results.map((text) => new RegExp(`ended-${child}-(\\d+)`).exec(text)?.[1] ?? `(${text})`);
-    return yield* say(`RESULTS_${child}:${seen.join(",")};`);
+    return yield* say(`RESULTS_${child}:${seen.join(",")};`, child);
   }
   yield* say("noted");
 }

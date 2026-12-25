@@ -176,6 +176,7 @@ export class TurnTracker {
     this.sawAnyOutput = false;
     this.interrupted = false;
     this.messages = []; // that reached the turn while it ran
+    this.ending = false; // its model reads no message any more
     this.#openToolIds = new Set();
   }
 
@@ -191,8 +192,12 @@ export class TurnTracker {
   }
 
   /** The model gets a message only with the results of the next batch of tool calls. */
+  get unreadMessages() {
+    return this.messages.slice(this.#messagesRead);
+  }
+
   get messageWaits() {
-    return this.messages.length > this.#messagesRead;
+    return this.unreadMessages.length > 0;
   }
 
   messagesAreRead() {

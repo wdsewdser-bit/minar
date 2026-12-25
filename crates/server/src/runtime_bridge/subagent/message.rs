@@ -67,6 +67,17 @@ impl Message {
     }
 }
 
+/// Goes under the report of a child whose last answer had begun when these texts arrived.
+pub(in crate::runtime_bridge) fn unread_note(texts: &[String]) -> String {
+    // The other texts are notices of the server. They mean nothing to a child that has ended.
+    let sent: Vec<_> = texts.iter().filter_map(|text| text.strip_prefix(control::FROM_PARENT)).map(str::trim).collect();
+    if sent.is_empty() {
+        return String::new();
+    }
+    let hint = "it ended before it read what you sent last. Resume it with that if it still matters.";
+    format!("\n\n[subagent_message: {hint}]\n{}", sent.join("\n\n"))
+}
+
 /// How one attempt to reach a child ended.
 pub(in crate::runtime_bridge) enum Outcome {
     Told,

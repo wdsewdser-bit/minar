@@ -627,6 +627,7 @@ impl WindowTurn {
         {
             let mut state = self.state.lock().await;
             state.terminal_normal = normal;
+            state.unread = serde_json::from_value(args["unread"].clone()).unwrap_or_default();
             if state.requested && args["at_batch"] == true {
                 // The next turn begins with what the user wrote, in this window.
                 state.requested = false;

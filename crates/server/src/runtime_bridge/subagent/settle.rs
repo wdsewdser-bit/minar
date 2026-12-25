@@ -116,6 +116,7 @@ impl SessionToolRunner {
         let output = report.output.unwrap_or_else(delegation_failed);
         let (mut parent_output, report_handle, output_truncated) =
             parent_report(&self.store, &self.session_id, &output);
+        parent_output.push_str(&message::unread_note(&report.unread));
         let now = auth::now_ms();
         let shared = json!({
             "call_id": terminal.call_id,
