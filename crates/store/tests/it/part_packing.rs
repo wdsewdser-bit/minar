@@ -13,7 +13,7 @@ fn append(c: &Connection, seq: u64, kind: &str, run: &str, text: &str) -> u64 {
     c.last_insert_rowid() as u64
 }
 
-fn compact(tx: &Transaction<'_>, run: &str) -> usize {
+fn pack(tx: &Transaction<'_>, run: &str) -> usize {
     parts::pack_run(tx, "s", run).unwrap()
 }
 
@@ -37,8 +37,8 @@ fn migration_watermark_does_not_sweep_old_or_straddling_turns() {
     assert!(parts::pending_runs(&tx).unwrap().is_empty());
     assert_eq!(parts::pack_pending(&tx, "s", "old", 0).unwrap(), None);
     assert_eq!(parts::historical_runs(&tx).unwrap(), vec![("s".into(), "old".into())]);
-    assert_eq!(compact(&tx, "old"), 1);
-    assert_eq!(compact(&tx, "old"), 0);
+    assert_eq!(pack(&tx, "old"), 1);
+    assert_eq!(pack(&tx, "old"), 0);
 }
 
 #[test]
@@ -59,8 +59,8 @@ fn utf8_limit_reference_barrier_and_logical_event_ranges() {
     c.execute("INSERT INTO meta(key,value_json) VALUES('context_ack:logical:s', '6')", []).unwrap();
     let before = queries::list_events(&c, "s", 0, 100).unwrap();
     let tx = c.transaction().unwrap();
-    assert_eq!(compact(&tx, "run"), 2);
-    assert_eq!(compact(&tx, "run"), 0);
+    assert_eq!(pack(&tx, "run"), 2);
+    assert_eq!(pack(&tx, "run"), 0);
     assert_eq!(
         tx.query_row(
             "SELECT length(CAST(json_extract(payload_json,'$.text') AS BLOB)) FROM event WHERE gseq=?1",
@@ -129,7 +129,7 @@ fn folding_page_by_page_ends_with_the_same_rows_as_one_pass() {
     };
     let mut once = fixture();
     let tx = once.transaction().unwrap();
-    assert!(compact(&tx, "run") > 5900);
+    assert!(pack(&tx, "run") > 5900);
     tx.commit().unwrap();
 
     let mut paged = fixture();
@@ -155,7 +155,7 @@ fn folding_page_by_page_ends_with_the_same_rows_as_one_pass() {
 }
 
 #[test]
-fn compaction_does_not_create_a_row_larger_than_the_replay_budget() {
+fn packing_does_not_create_a_row_larger_than_the_replay_budget() {
     let mut c = Connection::open_in_memory().unwrap();
     apply_migrations(&mut c).unwrap();
     c.execute("INSERT INTO stream(id,kind) VALUES('s','session')", []).unwrap();
@@ -165,12 +165,12 @@ fn compaction_does_not_create_a_row_larger_than_the_replay_budget() {
     append(&c, 3, "message.part", "run", &escaped);
     append(&c, 4, "run.finished", "run", "");
     let tx = c.transaction().unwrap();
-    assert_eq!(compact(&tx, "run"), 0);
+    assert_eq!(pack(&tx, "run"), 0);
 }
 
 #[test]
 #[ignore = "timing comparison on a large temporary SQLite fixture"]
-fn compaction_large_history_benchmark() {
+fn packing_a_large_history_benchmark() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = Connection::open(dir.path().join("fixture.sqlite")).unwrap();
     apply_migrations(&mut c).unwrap();
@@ -191,12 +191,12 @@ fn compaction_large_history_benchmark() {
     tx.commit().unwrap();
     let started = std::time::Instant::now();
     let tx = c.transaction().unwrap();
-    let removed = compact(&tx, "large");
+    let removed = pack(&tx, "large");
     tx.commit().unwrap();
     let elapsed = started.elapsed();
     assert!(removed > 4000);
     assert!(c.query_row("SELECT EXISTS(SELECT 1 FROM event WHERE gseq=10)", [], |r| r.get::<_, bool>(0)).unwrap());
-    println!("compaction {} ms: 4096 parts, 60001 command_dedupe rows, removed {removed}", elapsed.as_millis());
+    println!("packing {} ms: 4096 parts, 60001 command_dedupe rows, removed {removed}", elapsed.as_millis());
 }
 
 #[test]
@@ -261,7 +261,7 @@ fn cut_lookup_cannot_lose_a_row_while_another_connection_expands_the_group() {
     writer.execute_batch("CREATE TEMP TABLE original AS SELECT * FROM event WHERE seq BETWEEN 2 AND 4").unwrap();
     let pack = |writer: &mut Connection| {
         let tx = writer.transaction().unwrap();
-        assert_eq!(compact(&tx, "r"), 2);
+        assert_eq!(pack(&tx, "r"), 2);
         tx.commit().unwrap();
     };
     pack(&mut writer);
@@ -300,7 +300,7 @@ fn a_one_event_page_does_not_construct_the_packed_suffix() {
     append(&c, 4, "message.part", "r", "b");
     append(&c, 5, "run.finished", "r", "");
     let tx = c.transaction().unwrap();
-    assert_eq!(compact(&tx, "r"), 2);
+    assert_eq!(pack(&tx, "r"), 2);
     tx.commit().unwrap();
     let mut meta: Vec<u8> = c.query_row("SELECT part_boundaries FROM event WHERE seq=4", [], |r| r.get(0)).unwrap();
     // Move the second UTF-8 boundary into the middle of 中; the first is valid.

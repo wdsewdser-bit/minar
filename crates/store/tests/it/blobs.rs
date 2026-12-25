@@ -1,8 +1,11 @@
 //! Stored bodies: where they live, how they are repaired, and when the disk is full.
 
+use std::io::Write;
 use std::sync::{Arc, Barrier};
 use std::{fs, thread};
 
+use flate2::{write::GzEncoder, Compression};
+use harness_store::blobs::read_verified_blob_with_conn;
 use harness_store::{
     AppendEventRequest, BlobStorageKind, CreateSessionRequest, EvidenceAnchor, EvidenceHandleMeta,
     EvidenceSliceRequest, IdempotentCommand, RecordFileChangeRequest, Store, StoreConfig, StoreError,
@@ -21,10 +24,40 @@ fn a_body_stays_readable_when_its_bytes_were_first_stored_under_another_media_ty
     store.put_blob(b"same words", "text/plain").unwrap();
     let body = store.put_blob(b"same words", "text/plain; charset=utf-8").unwrap();
     assert_eq!(body.media_type, "text/plain; charset=utf-8", "references keep the type their writer asked for");
-    let read = store
-        .read_with(|conn| harness_store::blobs::read_verified_blob_with_conn(conn, tmp.path(), &body, 1024))
-        .unwrap();
+    let read = store.read_with(|conn| read_verified_blob_with_conn(conn, tmp.path(), &body, 1024)).unwrap();
     assert_eq!(read.as_deref(), Some(&b"same words"[..]));
+}
+
+fn pack(content: &[u8]) -> Vec<u8> {
+    let mut packed = GzEncoder::new(Vec::new(), Compression::fast());
+    packed.write_all(content).unwrap();
+    packed.finish().unwrap()
+}
+
+#[test]
+fn a_packed_file_is_read_like_a_plain_one_and_a_damaged_one_is_repaired() {
+    let tmp = TempDir::new().unwrap();
+    let store = Store::open(StoreConfig::new(tmp.path())).unwrap();
+    let content = "the same words again and again; ".repeat(4_000).into_bytes();
+    let body = store.put_blob(&content, "application/json").unwrap();
+    let file = tmp.path().join("blobs").join(&body.blake3);
+    let verified = || store.read_with(|conn| read_verified_blob_with_conn(conn, tmp.path(), &body, u64::MAX)).unwrap();
+
+    let packed = pack(&content);
+    fs::write(&file, &packed).unwrap();
+    assert!(store.get_blob(&body.blake3).unwrap().as_ref() == Some(&content));
+    assert!(verified().as_ref() == Some(&content));
+    store.put_blob(&content, "application/json").unwrap();
+    assert!(fs::read(&file).unwrap() == packed, "the same content again leaves the packed file as it is");
+
+    let too_long = pack(&[&content[..], b"!"].concat());
+    for damaged in [&packed[..packed.len() / 2], &[], &content[..100], &too_long] {
+        fs::write(&file, damaged).unwrap();
+        assert!(store.get_blob(&body.blake3).is_err());
+        assert!(verified().is_none());
+        store.put_blob(&content, "application/json").unwrap();
+        assert!(store.get_blob(&body.blake3).unwrap().as_ref() == Some(&content));
+    }
 }
 
 #[test]

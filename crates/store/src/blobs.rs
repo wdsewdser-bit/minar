@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use harness_types::{clock, BlobRef};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
+use crate::blob_file::{is_valid_disk_blob, read_blob_file};
 use crate::cached_sql::CachedSql;
 use crate::disk_space::{check_disk_space_budget, DiskSpaceBudget};
 use crate::event_links::link_event_blob_in_tx;
@@ -97,10 +98,6 @@ impl StagedBlob {
     pub(crate) fn staged_new_file(&self) -> bool {
         matches!(self, Self::File { staged_tmp: Some(_), .. })
     }
-}
-
-fn has_expected_file_len(path: &Path, expected_len: usize) -> bool {
-    fs::metadata(path).map(|meta| meta.is_file() && meta.len() == expected_len as u64).unwrap_or(false)
 }
 
 /// Compute BLAKE3 and stage large blob files to a synced temporary file OUTSIDE
@@ -194,7 +191,7 @@ pub(crate) fn commit_staged_blob_in_tx(
                 if had_file_row {
                     return Ok(blob_ref);
                 }
-            } else if has_expected_file_len(&final_path, blob_ref.bytes as usize) {
+            } else if final_path.is_file() {
                 if had_file_row {
                     return Ok(blob_ref);
                 }
@@ -300,19 +297,6 @@ pub(crate) fn put_blob_with_ref_in_tx_with_budget(
     Ok(blob_ref)
 }
 
-pub fn is_valid_disk_blob(path: &Path, expected_len: usize, expected_blake3: &str) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() || meta.len() != expected_len as u64 {
-        return false;
-    }
-    match fs::read(path) {
-        Ok(disk_bytes) => blake3::hash(&disk_bytes).to_hex().as_str() == expected_blake3,
-        Err(_) => false,
-    }
-}
-
 pub(crate) fn cleanup_stale_tmp_files(blobs_dir: &Path) {
     let Ok(entries) = fs::read_dir(blobs_dir) else {
         return;
@@ -388,23 +372,28 @@ pub(crate) enum BlobContent {
     /// No such blob, or its content was evicted.
     Absent,
     Inline(Vec<u8>),
-    /// A file, by its path below the store directory.
-    File(String),
+    /// A file, by its path below the store directory, and the length of the content.
+    File {
+        relpath: String,
+        len: u64,
+    },
 }
 
 pub(crate) fn find_blob(conn: &Connection, hash: &str) -> Result<BlobContent, StoreError> {
-    let row: Option<(String, Option<Vec<u8>>, Option<String>)> = conn
-        .query_row_cached("SELECT storage, inline_data, relpath FROM blob WHERE hash = ?1", params![hash], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
+    let row: Option<(String, Option<Vec<u8>>, Option<String>, i64)> = conn
+        .query_row_cached(
+            "SELECT storage, inline_data, relpath, byte_len FROM blob WHERE hash = ?1",
+            params![hash],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
         .optional()?;
-    let Some((storage, inline_data, relpath)) = row else {
+    let Some((storage, inline_data, relpath, len)) = row else {
         return Ok(BlobContent::Absent);
     };
     match storage.as_str() {
         "inline" => Ok(inline_data.map_or(BlobContent::Absent, BlobContent::Inline)),
         "file" => relpath
-            .map(BlobContent::File)
+            .map(|relpath| BlobContent::File { relpath, len: len as u64 })
             .ok_or_else(|| StoreError::InvalidArgument(format!("missing relpath for file blob {hash}"))),
         "evicted" => Ok(BlobContent::Absent),
         other => Err(StoreError::InvalidArgument(format!("unknown blob storage kind: {other}"))),
@@ -415,7 +404,7 @@ pub fn get_blob_with_conn(conn: &Connection, root_dir: &Path, hash: &str) -> Res
     match find_blob(conn, hash)? {
         BlobContent::Absent => Ok(None),
         BlobContent::Inline(bytes) => Ok(Some(bytes)),
-        BlobContent::File(relpath) => Ok(Some(fs::read(root_dir.join(relpath))?)),
+        BlobContent::File { relpath, len } => Ok(Some(read_blob_file(&root_dir.join(relpath), len)?)),
     }
 }
 
@@ -437,8 +426,6 @@ pub fn read_verified_blob_with_conn(
     reference: &BlobRef,
     max_bytes: u64,
 ) -> Result<Option<Vec<u8>>, StoreError> {
-    use std::io::Read;
-
     let hash = &reference.blake3;
     if reference.bytes > max_bytes || !is_bare_blake3_hex(hash) || reference.rev_short != hash[..8] {
         return Ok(None);
@@ -454,11 +441,7 @@ pub fn read_verified_blob_with_conn(
         let Some(data) = row.get::<_, Option<Vec<u8>>>(1)? else { return Ok(None) };
         data
     } else {
-        let Ok(file) = fs::File::open(root_dir.join("blobs").join(hash)) else { return Ok(None) };
-        let mut data = Vec::new();
-        if file.take(reference.bytes.saturating_add(1)).read_to_end(&mut data).is_err() {
-            return Ok(None);
-        }
+        let Ok(data) = read_blob_file(&root_dir.join("blobs").join(hash), reference.bytes) else { return Ok(None) };
         data
     };
     Ok((bytes.len() as u64 == reference.bytes && blake3::hash(&bytes).to_hex().as_str() == hash).then_some(bytes))
@@ -508,10 +491,10 @@ impl Store {
             BlobContent::Absent => Ok(None),
             BlobContent::Inline(bytes) => Ok(Some(bytes)),
             // A supplied database must not redirect offline replay to arbitrary local files.
-            BlobContent::File(relpath) if self.is_offline() => {
-                path_inside_blobs(root_dir, &relpath).map(|path| Ok(fs::read(path)?)).transpose()
+            BlobContent::File { relpath, len } if self.is_offline() => {
+                path_inside_blobs(root_dir, &relpath).map(|path| Ok(read_blob_file(&path, len)?)).transpose()
             }
-            BlobContent::File(relpath) => Ok(Some(fs::read(root_dir.join(relpath))?)),
+            BlobContent::File { relpath, len } => Ok(Some(read_blob_file(&root_dir.join(relpath), len)?)),
         };
         if self.is_offline() && matches!(&result, Ok(None)) {
             self.count_missing_offline_blob();

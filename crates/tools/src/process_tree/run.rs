@@ -23,7 +23,7 @@ impl TimeLimit {
         Self { started_ms: clock.monotonic_ms(), clock, started, deadline }
     }
 
-    fn elapsed(&self) -> Duration {
+    pub(super) fn elapsed(&self) -> Duration {
         if self.clock.is_manual() {
             Duration::from_millis(self.clock.monotonic_ms().saturating_sub(self.started_ms))
         } else {

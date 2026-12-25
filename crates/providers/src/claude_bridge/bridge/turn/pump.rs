@@ -260,7 +260,7 @@ impl TurnPump {
             safe_rewind_anchors: state.safe_rewind_anchors.clone(),
             last_safe_rewind_anchor: state.last_safe_rewind_anchor.clone(),
             last_assistant_uuid: state.last_assistant_uuid.clone(),
-            selfcheck: state.process_selfcheck.clone().expect("initialized active bridge"),
+            self_check: state.process_self_check.clone().expect("initialized active bridge"),
             mcp_file: state.mcp_config_file.clone(),
             parser: self.parser.clone(),
             tail_guard: *self.turn.entry.tail_strip_guard.lock().expect("tail_strip_guard"),
@@ -278,8 +278,12 @@ impl TurnPump {
     }
 
     /// Keeps what the frame said about the session for the turns after this one.
-    async fn update_session(&self, name: &str, frame: &Value) {
-        let parser = &self.parser;
+    async fn update_session(&mut self, name: &str, frame: &Value) {
+        let parser = &mut self.parser;
+        // A piece of text changes nothing here, and there are thousands of them.
+        if !parser.take_session_change() && frame["data"]["type"] == "stream_event" {
+            return;
+        }
         if let Some(guard) = parser.tail_strip_guard {
             *self.turn.entry.tail_strip_guard.lock().expect("tail_strip_guard") = guard;
         }
@@ -301,7 +305,7 @@ impl TurnPump {
         if let Some(anchor) = parser.safe_rewind_anchor() {
             state.last_safe_rewind_anchor = Some(anchor.to_owned());
         }
-        for anchor in parser.observed_safe_anchors() {
+        for anchor in parser.take_new_anchors() {
             if !state.safe_rewind_anchors.contains(anchor) {
                 state.safe_rewind_anchors.push(anchor.clone());
             }

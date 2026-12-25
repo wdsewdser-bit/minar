@@ -11,8 +11,13 @@ use ignore::{DirEntry, WalkBuilder, WalkState};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use super::edit::strip_line_ending;
 use super::glob::{glob_matches, parse_glob_pattern};
-use super::*;
+use super::paths::{resolve_workspace_path, WorkspacePath};
+use super::read::{decode_again, without_bom, HashReader};
+use super::{check_cancelled, file_step, is_skipped_dir};
+use crate::output_limit::first_chars;
+use crate::{CancelToken, ToolsError};
 
 const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// Threads of one search. Most of the time goes into opening files, so they help on a busy machine too.
@@ -125,7 +130,7 @@ fn clip_grep_line(text: &str, at: usize, max: Option<usize>) -> String {
         return text.to_owned();
     };
     let start = text[..at].char_indices().rev().take(max / 4).last().map_or(at, |(i, _)| i);
-    let end = text[start..].char_indices().nth(max).map_or(text.len(), |(i, _)| start + i);
+    let end = start + first_chars(&text[start..], max).len();
     let note = |cut: &str| {
         if cut.is_empty() {
             String::new()

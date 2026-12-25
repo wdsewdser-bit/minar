@@ -9,8 +9,8 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use super::super::super::{
-    build_mcp_bundle, parse_selfcheck_from_init_result, resolve_claude_transcript_path, resolve_node_bin,
-    AdoptedBridge, BridgeOutputFrame, BridgeProcessClient, ClaudeRunningBatch, ClaudeSessionState, SpawnedClaudeBridge,
+    build_mcp_bundle, resolve_claude_transcript_path, resolve_node_bin, self_check_from_init, AdoptedBridge,
+    BridgeOutputFrame, BridgeProcessClient, ClaudeRunningBatch, ClaudeSessionState, SpawnedClaudeBridge,
     StartingClaudeTurn,
 };
 use super::TurnStart;
@@ -42,12 +42,12 @@ impl TurnStart {
             Some((channel_owner, sender)),
             channel_owner + 1,
         );
-        self.turn.publish(&batch.selfcheck);
+        self.turn.publish(&batch.self_check);
         *self.turn.entry.tail_strip_guard.lock().expect("tail_strip_guard") = batch.tail_guard;
         let mut state = self.turn.entry.state.lock().await;
         state.thinking = batch.thinking;
         state.process_channel = batch.channel;
-        state.process_selfcheck = Some(batch.selfcheck);
+        state.process_self_check = Some(batch.self_check);
         state.last_assistant_uuid = batch.last_assistant_uuid;
         state.safe_rewind_anchors = batch.safe_rewind_anchors;
         state.last_safe_rewind_anchor = batch.last_safe_rewind_anchor;
@@ -89,7 +89,7 @@ impl TurnStart {
             message: "claude-bridge process unavailable".to_owned(),
             retryable: false,
         })?;
-        let check = state.process_selfcheck.as_ref().expect("live Claude self-check");
+        let check = state.process_self_check.as_ref().expect("live Claude self-check");
         if options.resume_session_at.is_some() && !check.capabilities.rewind_available {
             let reason = check.error.as_deref().unwrap_or("rewind_available=false (degraded to window-handoff only)");
             return Err(ProviderError::CapabilityUnsupported { capability: format!("rewind_to: {reason}") });
@@ -186,7 +186,7 @@ impl TurnStart {
             return unsupported("Interactive Claude CLI does not support images or rewind; select an SDK channel");
         }
         let Some(native) = state.claude_session_id.as_deref() else { return Ok(()) };
-        let started_in_other = state.process_selfcheck.is_some()
+        let started_in_other = state.process_self_check.is_some()
             && (state.process_channel == ClaudeChannel::InteractiveCli) != interactive;
         if started_in_other || (!interactive && has_interactive_transcript(native, &state.workspace_root)) {
             return unsupported("旧会话属于另一 Claude 配置目录；请切回原通道或新建 Harness 会话 / Native conversation belongs to a different Claude profile");
@@ -277,7 +277,7 @@ impl TurnStart {
                 return Err(degraded(format!("claude-bridge initialize failed: {error}"), error));
             }
         };
-        let report = parse_selfcheck_from_init_result(&result, turn.config.enable_thinking_tail_strip);
+        let report = self_check_from_init(&result, turn.config.enable_thinking_tail_strip);
         turn.publish(&report);
         Ok((client, report))
     }
@@ -303,7 +303,7 @@ impl TurnStart {
         state.startup_warnings.clone_from(&report.warnings);
         state.process = Some(client);
         state.process_channel = turn.channel;
-        state.process_selfcheck = Some(report);
+        state.process_self_check = Some(report);
         Ok(())
     }
 }

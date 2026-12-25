@@ -96,6 +96,13 @@ strip = "debuginfo"
 incremental = false
 codegen-units = 16
 
+# The program in a release archive: smaller and faster, but slow to build. Deployments use the profile above.
+[profile.dist]
+inherits = "release"
+lto = "thin"
+strip = "symbols"
+codegen-units = 1
+
 [profile.hot]
 inherits = "dev"
 opt-level = 0

@@ -77,7 +77,12 @@ fn timeout_before_fixture_ready_is_not_a_tree_cleanup_failure() {
     cmd.args(["--exact", "windows_job_fixture::native_process_tree", "--ignored", "--nocapture"])
         .env("HARNESS_JOB_FIXTURE_PID", &path)
         .env("HARNESS_JOB_FIXTURE_DELAY_MS", "1500");
-    let result = harness_tools::run_command_with_timeout(cmd, None, Duration::from_millis(100));
+    let result = harness_tools::run_command_until(
+        cmd,
+        None,
+        Instant::now() + Duration::from_millis(100),
+        &harness_tools::CancelToken::new(),
+    );
     assert!(matches!(result, harness_tools::CommandExecOutcome::TimedOut));
     assert!(
         !path.exists(),

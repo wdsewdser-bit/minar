@@ -397,7 +397,7 @@ async fn part_packing_preserves_history_resume_and_startup_watermark() {
     };
     let before: Vec<_> = seqs.iter().map(|&seq| resumed_text(seq)).collect();
     let complete = page(0, None, 32);
-    persistence::compact_turn_parts(dispatcher, &sid, "error").unwrap();
+    persistence::pack_turn_parts(dispatcher, &sid, "error").unwrap();
     assert_eq!(rows("error"), 1);
     assert_eq!(page(0, None, 32), complete);
     assert_eq!(rows("next"), 2);
@@ -426,7 +426,7 @@ async fn part_packing_preserves_history_resume_and_startup_watermark() {
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ordinary_terminal_is_visible_with_compaction_or_a_preserved_retry_marker() {
+async fn ordinary_terminal_is_visible_with_packing_or_a_preserved_retry_marker() {
     let f = Fixture::new();
     let sid = f.create();
     let store = &f.service.store;
@@ -471,12 +471,12 @@ async fn ordinary_terminal_is_visible_with_compaction_or_a_preserved_retry_marke
     finish("success");
     assert_eq!(state("success"), (1, 1, 0));
     seed("retry");
-    store.write_with(|tx,_|{tx.execute_batch("CREATE TEMP TRIGGER fail_compaction BEFORE DELETE ON event WHEN old.type='message.part' BEGIN SELECT RAISE(ABORT,'injected failure'); END;")?;Ok(())}).unwrap();
+    store.write_with(|tx,_|{tx.execute_batch("CREATE TEMP TRIGGER fail_packing BEFORE DELETE ON event WHEN old.type='message.part' BEGIN SELECT RAISE(ABORT,'injected failure'); END;")?;Ok(())}).unwrap();
     finish("retry");
     assert_eq!(state("retry"), (2, 1, 1));
     store
         .write_with(|tx, _| {
-            tx.execute_batch("DROP TRIGGER fail_compaction")?;
+            tx.execute_batch("DROP TRIGGER fail_packing")?;
             Ok(())
         })
         .unwrap();
@@ -485,7 +485,7 @@ async fn ordinary_terminal_is_visible_with_compaction_or_a_preserved_retry_marke
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ordinary_terminal_survives_a_compaction_that_rolls_back_the_outer_transaction() {
+async fn ordinary_terminal_survives_a_packing_that_rolls_back_the_outer_transaction() {
     let f = Fixture::new();
     let sid = f.create();
     let store = &f.service.store;
@@ -506,7 +506,7 @@ async fn ordinary_terminal_survives_a_compaction_that_rolls_back_the_outer_trans
     }
     let before = store.list_events(&sid, 0, u32::MAX).unwrap();
     store.write_with(|tx, _| {
-        tx.execute_batch("CREATE TEMP TRIGGER rollback_compaction BEFORE DELETE ON event WHEN old.type='message.part' BEGIN SELECT RAISE(ROLLBACK,'injected transaction rollback'); END;")?;
+        tx.execute_batch("CREATE TEMP TRIGGER rollback_packing BEFORE DELETE ON event WHEN old.type='message.part' BEGIN SELECT RAISE(ROLLBACK,'injected transaction rollback'); END;")?;
         Ok(())
     }).unwrap();
     persistence::persist_terminal(
@@ -591,7 +591,7 @@ async fn a_long_turn_is_folded_in_several_short_writes() {
         let before = store.list_events(&sid, 0, u32::MAX).unwrap();
         let writes = store.write_generation();
         if run == "committed" {
-            persistence::compact_turn_parts(dispatcher, &sid, run).unwrap();
+            persistence::pack_turn_parts(dispatcher, &sid, run).unwrap();
         } else {
             persistence::commit_run_finished(
                 dispatcher,

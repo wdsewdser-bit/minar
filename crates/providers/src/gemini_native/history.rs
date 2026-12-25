@@ -43,50 +43,30 @@ pub(super) fn maybe_log_route_switch_once(session_id: &str, stats: &HistoryConve
     );
 }
 
-fn try_coalesce_gemini_part(prev: &mut Value, next: &Value) -> bool {
-    let (Some(prev_obj), Some(next_obj)) = (prev.as_object_mut(), next.as_object()) else {
+/// Joins text to text, and thinking to thinking that has no signature yet. False when the parts do not belong together.
+fn join_parts(prev: &mut Value, next: &Value) -> bool {
+    let (Some(prev), Some(next)) = (prev.as_object_mut(), next.as_object()) else { return false };
+    let is_thought = |part: &Map<String, Value>| part.get("thought") == Some(&Value::Bool(true));
+    let known = |key: &String| matches!(key.as_str(), "text" | "thought" | "thoughtSignature");
+    let both_text = prev.len() == 1 && next.len() == 1;
+    let both_thought = prev.len() == 2 && is_thought(prev) && is_thought(next) && next.keys().all(known);
+    if !both_text && !both_thought {
+        return false;
+    }
+    let (Some(Value::String(text)), Some(Value::String(more))) = (prev.get_mut("text"), next.get("text")) else {
         return false;
     };
-    let (Some(prev_text), Some(next_text)) =
-        (prev_obj.get("text").and_then(Value::as_str), next_obj.get("text").and_then(Value::as_str))
-    else {
-        return false;
-    };
-    // Plain text: both objects have only {"text": String}.
-    if prev_obj.len() == 1 && next_obj.len() == 1 {
-        let mut merged = String::with_capacity(prev_text.len() + next_text.len());
-        merged.push_str(prev_text);
-        merged.push_str(next_text);
-        prev_obj.insert("text".to_owned(), Value::String(merged));
-        return true;
+    text.push_str(more);
+    if let Some(signature) = next.get("thoughtSignature") {
+        prev.insert("thoughtSignature".to_owned(), signature.clone());
     }
-    // Unsigned thought text: prev is {"text": ..., "thought": true} (no thoughtSignature yet),
-    // and next is {"text": ..., "thought": true} optionally carrying the closing thoughtSignature.
-    let prev_is_unsigned_thought =
-        prev_obj.len() == 2 && prev_obj.get("thought").and_then(Value::as_bool) == Some(true);
-    if prev_is_unsigned_thought
-        && next_obj.get("thought").and_then(Value::as_bool) == Some(true)
-        && next_obj.keys().all(|k| matches!(k.as_str(), "text" | "thought" | "thoughtSignature"))
-    {
-        let mut merged = String::with_capacity(prev_text.len() + next_text.len());
-        merged.push_str(prev_text);
-        merged.push_str(next_text);
-        prev_obj.insert("text".to_owned(), Value::String(merged));
-        if let Some(sig) = next_obj.get("thoughtSignature") {
-            prev_obj.insert("thoughtSignature".to_owned(), sig.clone());
-        }
-        return true;
-    }
-    false
+    true
 }
 
 pub(super) fn push_coalesced_part(out: &mut Vec<Value>, part: Value) {
-    if let Some(prev) = out.last_mut() {
-        if try_coalesce_gemini_part(prev, &part) {
-            return;
-        }
+    if !out.last_mut().is_some_and(|prev| join_parts(prev, &part)) {
+        out.push(part);
     }
-    out.push(part);
 }
 
 fn coalesce_gemini_parts(parts: Vec<Value>) -> Vec<Value> {

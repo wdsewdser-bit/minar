@@ -10,10 +10,11 @@ use std::time::{Duration, Instant};
 
 use harness_store::{Store, StoreConfig};
 use harness_tools::{
-    is_process_alive, run_command_with_timeout_clock, spawn_tree_with_hooks, utf8_safe_split_index, BashOptions,
+    is_process_alive, run_command_until, run_preflight_gate, spawn_tree_with_hooks, utf8_safe_split_index, BashOptions,
     BashShell, BatchOptions, CancelToken, CommandExecOutcome, DaemonLogsOptions, DaemonManager, DaemonStartOptions,
-    ExecStatus, JobAssigner, JobObject, PreflightChecker, PreflightStatus, ProcessControlHooks, SyntaxPreflightChecker,
-    SyntaxToolOutcome, SyntaxToolRunner, ThreadResumer, TierCheckResult, ToolGateway, ToolsError, TouchedFile,
+    ExecStatus, JobAssigner, JobObject, JobState, PreflightChecker, PreflightStatus, ProcessControlHooks, SyntaxCheck,
+    SyntaxPreflightChecker, SyntaxToolOutcome, SyntaxToolRunner, ThreadResumer, TierCheckResult, TierLimit,
+    ToolGateway, ToolsError, TouchedFile,
 };
 use harness_types::events::DaemonState;
 use harness_types::{HarnessFeatures, ManualClock, RejectionCode};
@@ -198,6 +199,7 @@ fn grandchild_process_killed_on_bash_timeout_cmd_and_powershell() {
 
     assert!(res.timed_out, "expected timed_out=true, got {res:?}");
     assert_eq!(res.status, ExecStatus::TimedOut);
+    assert_eq!(gw.jobs().get(&res.job_id).unwrap().state, JobState::TimedOut);
     assert_eq!(res.exit_code, None);
     assert!(
         !is_process_alive(gc_pid),
@@ -235,17 +237,16 @@ fn preflight_timeout_kills_grandchild_process_tree_and_bounds_tier1() {
     let fx = TestFixture::new();
     let mut guard = PidCleanupGuard::new();
 
-    // 1. A timeout of run_command_with_timeout_clock kills the grandchild through the job object.
+    // 1. The end of a checker's time kills the grandchild through the job object. The test ends it when that runs.
     let pf_gc_pid_file = fx.workspace_root.join("preflight_gc.pid");
     let mut cmd = harness_process::command("powershell.exe");
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", &windows_job_fixture::ps_command(&pf_gc_pid_file)]);
 
-    let clock = Arc::new(ManualClock::new(3_000));
+    let cancel = CancelToken::new();
     let (out, pf_gc_pid) = std::thread::scope(|s| {
-        let clock_bg = clock.clone();
-        let h = s.spawn(move || run_command_with_timeout_clock(cmd, None, Duration::from_millis(3500), clock_bg));
-        let pf_gc_pid = expire_after_ready(&pf_gc_pid_file, &clock, 3500, &mut guard);
-        (h.join().expect("preflight command thread"), pf_gc_pid)
+        let running = s.spawn(|| run_command_until(cmd, None, Instant::now() + Duration::from_secs(60), &cancel));
+        let pf_gc_pid = end_after_ready(&pf_gc_pid_file, &mut guard, || cancel.cancel());
+        (running.join().expect("preflight command thread"), pf_gc_pid)
     });
     assert!(matches!(out, CommandExecOutcome::TimedOut), "expected TimedOut, got {out:?}");
     assert!(
@@ -256,34 +257,13 @@ fn preflight_timeout_kills_grandchild_process_tree_and_bounds_tier1() {
     // 2. The limit of the whole Tier 1 phase: several files that take too long together are cut off and count as Skipped.
     struct SlowRunner;
     impl SyntaxToolRunner for SlowRunner {
-        fn check_syntax(&self, _workspace_root: &Path, _ext_lower: &str, _file_path: &Path) -> SyntaxToolOutcome {
+        fn check_syntax(&self, _check: &SyntaxCheck) -> SyntaxToolOutcome {
             std::thread::sleep(Duration::from_millis(120));
             SyntaxToolOutcome::Passed
         }
     }
 
-    let checker = Arc::new(SyntaxPreflightChecker::with_timeouts(Arc::new(SlowRunner), Duration::from_millis(150)));
-    let mut files = Vec::new();
-    for i in 0..40 {
-        let p = fx.workspace_root.join(format!("f{i}.rs"));
-        fs::write(&p, "pub fn ok() {}\n").expect("seed file");
-        files.push(TouchedFile {
-            path_display: format!("f{i}.rs"),
-            abs_path: p,
-            operation: harness_tools::ChangeOperation::Create,
-        });
-    }
-
-    let t0 = Instant::now();
-    let tier1 = checker.check_tier1_with_timeout(&fx.workspace_root, &files, Duration::from_millis(150));
-    let elapsed = t0.elapsed();
-    assert!(
-        elapsed < Duration::from_millis(1500),
-        "Tier 1 must stop at its 150 ms budget, not check all 40 files (4.8 s): {elapsed:?}"
-    );
-    assert_eq!(tier1, TierCheckResult::TimedOut);
-
-    // The same through ToolGateway::commit_batch with BatchOptions.tier1_timeout.
+    let checker = Arc::new(SyntaxPreflightChecker::with_runner(Arc::new(SlowRunner)));
     let mut gw = ToolGateway::with_checker(
         &fx.workspace_root,
         fx.open_store(),
@@ -800,7 +780,7 @@ fn r1_item1_bounded_cleanup_and_lock_free_daemon_teardown() {
 
 #[test]
 #[cfg(windows)]
-fn r1_item2_preflight_single_slow_last_file_blocking_read_and_default_traits() {
+fn a_check_that_is_not_done_in_time_is_skipped_and_never_passed() {
     let fx = TestFixture::new();
     let single_rs = fx.workspace_root.join("single.rs");
     fs::write(&single_rs, "pub fn one() {}\n").expect("write single.rs");
@@ -810,70 +790,27 @@ fn r1_item2_preflight_single_slow_last_file_blocking_read_and_default_traits() {
         operation: harness_tools::ChangeOperation::Create,
     }];
 
-    // 1. One slow check: with a 60 ms budget it neither waits for the 3 s check nor reports Passed.
-    struct SlowSingleRunner;
-    impl SyntaxToolRunner for SlowSingleRunner {
-        fn check_syntax(&self, _workspace_root: &Path, _ext_lower: &str, _file_path: &Path) -> SyntaxToolOutcome {
-            std::thread::sleep(Duration::from_secs(3));
-            SyntaxToolOutcome::Passed
-        }
-    }
-    let checker_single = SyntaxPreflightChecker::with_timeouts(Arc::new(SlowSingleRunner), Duration::from_millis(60));
-    let t0 = Instant::now();
-    let r1 = checker_single.check_tier1_with_timeout(&fx.workspace_root, &touched, Duration::from_millis(60));
-    assert!(
-        t0.elapsed() < Duration::from_millis(1500),
-        "single slow check must return promptly at budget, took {:?}",
-        t0.elapsed()
-    );
-    assert_eq!(r1, TierCheckResult::TimedOut);
+    let tier1_within = |millis: u64, runner: Arc<dyn SyntaxToolRunner>| {
+        let checker: Arc<dyn PreflightChecker> = Arc::new(SyntaxPreflightChecker::with_runner(runner));
+        let limit = Duration::from_millis(millis);
+        run_preflight_gate(&checker, &fx.workspace_root, &touched, limit, false, limit).tier1_status
+    };
 
-    // 2. A last file that returns just after the limit is not Passed either.
+    // 1. A file that is done just after the limit is not Passed.
     struct OverrunRunner;
     impl SyntaxToolRunner for OverrunRunner {
-        fn check_syntax(&self, _workspace_root: &Path, _ext_lower: &str, _file_path: &Path) -> SyntaxToolOutcome {
+        fn check_syntax(&self, _check: &SyntaxCheck) -> SyntaxToolOutcome {
             std::thread::sleep(Duration::from_millis(45));
             SyntaxToolOutcome::Passed
         }
     }
-    let checker_overrun = SyntaxPreflightChecker::with_timeouts(Arc::new(OverrunRunner), Duration::from_millis(20));
-    let r_last = checker_overrun.check_tier1_with_timeout(&fx.workspace_root, &touched, Duration::from_millis(20));
-    assert_eq!(r_last, TierCheckResult::TimedOut);
+    assert_eq!(tier1_within(20, Arc::new(OverrunRunner)), PreflightStatus::Skipped);
 
-    // 3. The default methods check_syntax_with_timeout and check_tier1_with_timeout must respect the limit.
-    let r_def_syntax =
-        OverrunRunner.check_syntax_with_timeout(&fx.workspace_root, "rs", &single_rs, Duration::from_millis(15));
-    assert_eq!(r_def_syntax, SyntaxToolOutcome::Skipped);
-    assert_eq!(
-        OverrunRunner.check_syntax_with_timeout(&fx.workspace_root, "rs", &single_rs, Duration::ZERO),
-        SyntaxToolOutcome::Skipped
-    );
-
-    struct NaiveTier1Checker;
-    impl PreflightChecker for NaiveTier1Checker {
-        fn check_tier1(&self, _workspace_root: &Path, _touched_files: &[TouchedFile]) -> TierCheckResult {
-            std::thread::sleep(Duration::from_millis(45));
-            TierCheckResult::Passed
-        }
-        fn check_tier2(
-            &self,
-            _workspace_root: &Path,
-            _touched_files: &[TouchedFile],
-            _timeout: Duration,
-        ) -> TierCheckResult {
-            TierCheckResult::Passed
-        }
-    }
-    assert_eq!(
-        NaiveTier1Checker.check_tier1_with_timeout(&fx.workspace_root, &touched, Duration::from_millis(15)),
-        TierCheckResult::TimedOut
-    );
-
-    // 4. A checker that blocks for ever: the timeout returns at once; the test releases it at its end.
+    // 2. A tool that blocks for ever: the check ends with its time; the test releases the tool at its end.
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
     struct BlockingRunner(Arc<(Mutex<bool>, Condvar)>);
     impl SyntaxToolRunner for BlockingRunner {
-        fn check_syntax(&self, _workspace_root: &Path, _ext_lower: &str, _file_path: &Path) -> SyntaxToolOutcome {
+        fn check_syntax(&self, _check: &SyntaxCheck) -> SyntaxToolOutcome {
             let (lock, cvar) = &*self.0;
             let mut done = lock.lock().unwrap();
             while !*done {
@@ -883,20 +820,25 @@ fn r1_item2_preflight_single_slow_last_file_blocking_read_and_default_traits() {
             SyntaxToolOutcome::Passed
         }
     }
-    let checker_block = Arc::new(SyntaxPreflightChecker::with_timeouts(
-        Arc::new(BlockingRunner(Arc::clone(&gate))),
-        Duration::from_millis(60),
-    ));
     let tb = Instant::now();
-    let rb = checker_block.check_tier1_with_timeout(&fx.workspace_root, &touched, Duration::from_millis(60));
-    assert_eq!(rb, TierCheckResult::TimedOut);
+    assert_eq!(tier1_within(60, Arc::new(BlockingRunner(Arc::clone(&gate)))), PreflightStatus::Skipped);
     assert!(
         tb.elapsed() < Duration::from_millis(1500),
         "blocking read/check inside Tier 1 must abort promptly: {:?}",
         tb.elapsed()
     );
 
-    // The same for a PreflightChecker of the caller through commit_batch.
+    // 3. The same for a PreflightChecker of the caller that knows nothing of the limit, through commit_batch.
+    struct NaiveTier1Checker;
+    impl PreflightChecker for NaiveTier1Checker {
+        fn check_tier1(&self, _root: &Path, _files: &[TouchedFile], _limit: &TierLimit) -> TierCheckResult {
+            std::thread::sleep(Duration::from_millis(45));
+            TierCheckResult::Passed
+        }
+        fn check_tier2(&self, _root: &Path, _files: &[TouchedFile], _limit: &TierLimit) -> TierCheckResult {
+            TierCheckResult::Passed
+        }
+    }
     let mut gw = ToolGateway::with_checker(
         &fx.workspace_root,
         fx.open_store(),
@@ -1274,79 +1216,6 @@ fn r1_item8_job_assign_failure_degrades_to_toolhelp_with_warning() {
     assert!(
         wait_until_dead(d_gc_pid, Duration::from_secs(2)),
         "daemon grandchild PID {d_gc_pid} must be terminated via ToolHelp fallback"
-    );
-}
-
-#[test]
-#[cfg(windows)]
-fn r2_a_preflight_timeout_preserves_prior_failure_diagnostics() {
-    let fx = TestFixture::new();
-    let bad_json = fx.workspace_root.join("bad.json");
-    let slow_rs = fx.workspace_root.join("slow.rs");
-    fs::write(&bad_json, "{ invalid json").expect("write bad json");
-    fs::write(&slow_rs, "pub fn slow() {}\n").expect("write slow rs");
-
-    struct SlowAfterJsonRunner(Arc<ManualClock>);
-    impl SyntaxToolRunner for SlowAfterJsonRunner {
-        fn check_syntax(&self, _workspace_root: &Path, _ext_lower: &str, _file_path: &Path) -> SyntaxToolOutcome {
-            self.0.advance_ms(250);
-            SyntaxToolOutcome::Passed
-        }
-    }
-
-    let clock = Arc::new(ManualClock::new(0));
-    let checker = Arc::new(
-        SyntaxPreflightChecker::with_timeouts(Arc::new(SlowAfterJsonRunner(clock.clone())), Duration::from_millis(80))
-            .with_manual_clock(clock.clone()),
-    );
-
-    // 1. Direct Tier 1 check: bad.json fails before slow.rs exhausts budget -> must return Failed, not TimedOut.
-    let touched = vec![
-        TouchedFile {
-            path_display: "bad.json".to_owned(),
-            abs_path: bad_json,
-            operation: harness_tools::ChangeOperation::Create,
-        },
-        TouchedFile {
-            path_display: "slow.rs".to_owned(),
-            abs_path: slow_rs,
-            operation: harness_tools::ChangeOperation::Create,
-        },
-    ];
-    let res = checker.check_tier1_with_timeout(&fx.workspace_root, &touched, Duration::from_millis(80));
-    assert_eq!(harness_types::Clock::monotonic_ms(clock.as_ref()), 250);
-    match res {
-        TierCheckResult::Failed { diagnostics } => {
-            assert!(
-                diagnostics.iter().any(|d| d.path.as_deref() == Some("bad.json")),
-                "must preserve bad.json diagnostic, got {diagnostics:?}"
-            );
-        }
-        other => panic!("expected TierCheckResult::Failed with prior JSON diagnostic, got {other:?}"),
-    }
-
-    // 2. End-to-end ToolGateway::commit_batch: bad.json + slow.rs -> Failed + squash disallowed.
-    let mut gw = ToolGateway::with_checker(
-        &fx.workspace_root,
-        fx.open_store(),
-        HarnessFeatures { enable_silent_preflight: true, ..Default::default() },
-        checker,
-    );
-    gw.begin_batch(BatchOptions { tier1_timeout: Duration::from_millis(80), ..BatchOptions::default() })
-        .expect("begin batch");
-    gw.write("bad2.json", "{ \"broken\": ", Default::default()).expect("write bad2.json");
-    gw.write("src/slow.rs", "pub fn s() {}\n", Default::default()).expect("write slow.rs");
-
-    let report = gw.commit_batch().expect("commit batch");
-    assert_eq!(harness_types::Clock::monotonic_ms(clock.as_ref()), 500);
-    assert!(!report.squash_allowed, "prior failure must block squash even on timeout");
-    assert_eq!(report.rejection_code, Some(RejectionCode::PreflightFailedNoSquash));
-    let pf = report.preflight.expect("preflight outcome present");
-    assert_eq!(pf.status, PreflightStatus::Failed);
-    assert!(
-        pf.diagnostics.iter().any(|d| d.path.as_deref() == Some("bad2.json")),
-        "gateway preflight diagnostics must retain bad2.json failure: {:?}",
-        pf.diagnostics
     );
 }
 

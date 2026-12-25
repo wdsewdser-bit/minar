@@ -53,8 +53,7 @@ impl RunningTurn {
         let mut parser = AgyStreamParser::new(&turn.model_id, &self.launch.version, turn.config.brain_dir.clone());
         parser.conversation_id = conversation;
         parser.scoped_usage = turn.scoped_usage;
-        // The transcript of a resumed conversation holds earlier turns: their thinking is not new.
-        let _ = parser.poll_thinking_async().await;
+        parser.skip_old_thinking().await;
         let tools_before = self.tool_generation();
         let process = match self.start_process(args).await {
             Ok(process) => process,

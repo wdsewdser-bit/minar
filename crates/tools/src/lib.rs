@@ -66,16 +66,14 @@ pub use model_view::{
     project_tool_result_with_context, run_code_model_text,
 };
 pub use output_summary::{
-    clamp_snippet_chars, normalize_summary_path, FailureSnippet, SummaryCounts, MAX_FAILURE_ITEMS,
-    MAX_FAILURE_SNIPPET_CHARS,
+    normalize_summary_path, FailureSnippet, SummaryCounts, MAX_FAILURE_ITEMS, MAX_FAILURE_SNIPPET_CHARS,
 };
 pub use preflight::{
     broken_json_since, classify_node_output, classify_rustfmt_output, detect_rust_edition,
-    parse_cargo_short_diagnostics, parse_tsc_diagnostics, run_command_with_deadline, run_command_with_deadline_cancel,
-    run_command_with_timeout, run_command_with_timeout_clock, run_preflight_gate, run_preflight_gate_with_cancel,
-    safe_cli_path_arg, CommandExecOutcome, DefaultPreflightChecker, PreflightChecker, PreflightDiagnostic,
-    PreflightOutcome, PreflightStatus, SyntaxPreflightChecker, SyntaxToolOutcome, SyntaxToolRunner,
-    SystemSyntaxToolRunner, TierCheckResult, TouchedFile, UnavailableSyntaxToolRunner, DEFAULT_SYNTAX_TOOL_TIMEOUT,
+    parse_cargo_short_diagnostics, parse_tsc_diagnostics, run_command_until, run_preflight_gate, safe_cli_path_arg,
+    CommandExecOutcome, FileResults, PreflightChecker, PreflightDiagnostic, PreflightOutcome, PreflightStatus,
+    SyntaxCheck, SyntaxPreflightChecker, SyntaxToolOutcome, SyntaxToolRunner, SystemSyntaxToolRunner, TierCheckResult,
+    TierLimit, TouchedFile, DEFAULT_SYNTAX_TOOL_TIMEOUT,
 };
 pub use process_tree::{
     decode_raw_output, is_process_alive, run_command_in_job, spawn_in_job, spawn_tree_with_hooks,

@@ -5,6 +5,8 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::output_limit::first_chars;
+
 /// Maximum character count per failure snippet.
 pub const MAX_FAILURE_SNIPPET_CHARS: usize = 240;
 
@@ -57,19 +59,13 @@ pub fn normalize_summary_path(raw: &str, rootdir: Option<&str>) -> String {
     s
 }
 
-pub fn clamp_snippet_chars(raw: &str, max_chars: usize) -> String {
-    let normalized =
-        raw.replace('\\', "/").lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" | ");
-    let count = normalized.chars().count();
-    if count <= max_chars {
-        normalized
-    } else if max_chars <= 3 {
-        normalized.chars().take(max_chars).collect()
-    } else {
-        let mut out: String = normalized.chars().take(max_chars - 3).collect();
-        out.push_str("...");
-        out
+/// Puts an error on one line of at most MAX_FAILURE_SNIPPET_CHARS characters.
+fn clamp_snippet(raw: &str) -> String {
+    let line = raw.replace('\\', "/").lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" | ");
+    if line.chars().nth(MAX_FAILURE_SNIPPET_CHARS).is_none() {
+        return line;
     }
+    format!("{}...", first_chars(&line, MAX_FAILURE_SNIPPET_CHARS - 3))
 }
 
 pub(crate) fn strip_ansi(text: &str) -> String {
@@ -499,7 +495,7 @@ pub(crate) fn parse_pytest_with_exact_evidence(
             blk.title.clone()
         };
 
-        let snippet = clamp_snippet_chars(&raw_snippet, MAX_FAILURE_SNIPPET_CHARS);
+        let snippet = clamp_snippet(&raw_snippet);
         // Pytest's traceback locations are relative to the invocation cwd,
         // not necessarily its discovery rootdir. Preserve absolute locations
         // before rootdir normalization; do not change IDs or baseline matching.
@@ -525,15 +521,16 @@ pub(crate) fn parse_pytest_with_exact_evidence(
             existing.id = norm_id.clone();
             if existing.snippet.is_empty() {
                 if let Some(r) = reason {
-                    existing.snippet = clamp_snippet_chars(&r, MAX_FAILURE_SNIPPET_CHARS);
+                    existing.snippet = clamp_snippet(&r);
                 }
             }
         } else {
             let path = norm_id.split("::").next().filter(|p| p.ends_with(".py")).map(str::to_owned);
-            let snippet = clamp_snippet_chars(
-                reason.as_deref().unwrap_or(if is_err { "collection/setup error" } else { "test failed" }),
-                MAX_FAILURE_SNIPPET_CHARS,
-            );
+            let snippet = clamp_snippet(reason.as_deref().unwrap_or(if is_err {
+                "collection/setup error"
+            } else {
+                "test failed"
+            }));
             failures.push(FailureSnippet { id: norm_id, path, line: None, snippet });
         }
     }

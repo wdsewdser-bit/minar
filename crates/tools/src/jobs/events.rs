@@ -1,6 +1,10 @@
 //! What the session hears about a job: a change for the page, and a notice for the model when it has ended.
 
 use super::*;
+use crate::output_limit::first_chars;
+
+/// Characters of the output that the page and the notice of the model show.
+const SUMMARY_CHARS: usize = 600;
 
 impl JobRegistry {
     pub(super) fn emit_job_changed(&self, record: &JobRecord, output_refs: Vec<BlobRef>, error: Option<Value>) {
@@ -47,7 +51,7 @@ impl JobRegistry {
             payload_json["started_at_ms"] = json!(record.created_at_ms);
             payload_json["exit_code"] = json!(record.exit_code);
             if detached {
-                payload_json["output_summary"] = json!(output.map(|text| text.chars().take(600).collect::<String>()));
+                payload_json["output_summary"] = json!(output.map(|text| first_chars(text, SUMMARY_CHARS)));
             }
         }
         let about = format!("job-{}", record.job_id.as_str());
@@ -66,7 +70,7 @@ impl JobRegistry {
         let (Some(store), Some(ctx)) = (&self.store, self.session_ctx.lock().unwrap().clone()) else {
             return (false, false);
         };
-        let summary: String = output.unwrap_or_default().chars().take(600).collect();
+        let summary = first_chars(output.unwrap_or_default(), SUMMARY_CHARS);
         let payload = json!({"version":1,"job_id":record.job_id,"job_kind":record.kind.as_str(),"status":record.state.as_str(),
             "command":record.command,"exit_code":record.exit_code,"summary":summary,"output_refs":refs,
             "origin_run_id":run,"origin_started_at_ms":record.created_at_ms,"applied_file_changes":changes});

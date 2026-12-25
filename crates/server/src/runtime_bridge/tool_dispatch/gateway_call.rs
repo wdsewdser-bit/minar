@@ -243,7 +243,7 @@ impl SessionToolRunner {
                 "tier1_syntax_failed": report.tier1_status == PreflightStatus::Failed,
                 "tier2_compile_status": compiled,
                 "diagnostics_summary": report.diagnostics.first().map(|d| &d.message),
-                "duration_ms": report.elapsed_ms,
+                "duration_ms": report.duration_ms,
             }),
             None,
             auth::now_ms(),

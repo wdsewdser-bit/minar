@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use harness_types::text::tail_chars;
 use harness_types::{BackendEvent, CallId, ModelEvent, ProviderError, TokenUsage};
@@ -8,30 +8,6 @@ use serde_json::{json, Value};
 use super::config::{bucket_for_model, HARNESS_MCP_SERVER_NAME, SCHEMA_DRIFT_SAMPLE_MAX_BYTES};
 use super::transcript::IncrementalTranscriptReader;
 use crate::quota_reset::is_rate_limit_text;
-
-fn collect_thinking(
-    reader: &mut IncrementalTranscriptReader,
-    brain_dir: &Path,
-    conv_id: &str,
-    seen_steps: &mut HashSet<u64>,
-) -> Vec<String> {
-    reader.refresh(brain_dir, conv_id);
-    let mut out = Vec::new();
-    for v in reader.steps.drain(..) {
-        let step_idx = v.get("step_index").and_then(Value::as_u64).unwrap_or(u64::MAX);
-        if step_idx != u64::MAX && seen_steps.contains(&step_idx) {
-            continue;
-        }
-        let thinking = AgyStreamParser::extract_step_thinking(&v);
-        if let Some(text) = thinking {
-            if step_idx != u64::MAX {
-                seen_steps.insert(step_idx);
-            }
-            out.push(text.to_owned());
-        }
-    }
-    out
-}
 
 /// The harness tool name and arguments behind `call_mcp_tool` or a direct built-in name.
 pub fn restore_mcp_tool_call(raw_name: &str, params: &Value) -> (String, Value) {
@@ -61,8 +37,7 @@ pub(super) fn tail_utf8_bytes(text: &str, max_bytes: usize) -> &str {
 }
 
 /// A read of the transcript in the background. It has the reader until it is finished.
-pub(super) type ThinkingPoll = tokio::task::JoinHandle<FoundThinking>;
-type FoundThinking = (IncrementalTranscriptReader, HashSet<u64>, Vec<Result<BackendEvent, ProviderError>>);
+pub(super) type ThinkingPoll = tokio::task::JoinHandle<IncrementalTranscriptReader>;
 
 /// Stateful parser for `agy` stream-json output lines.
 pub struct AgyStreamParser {
@@ -82,7 +57,7 @@ pub struct AgyStreamParser {
     pub last_tool_command: Option<String>,
     pub denied_actions: Vec<Value>,
     pub rate_limited_message: Option<String>,
-    seen_thinking_steps: HashSet<u64>,
+    /// None while the transcript is being read, and for good if the read was lost.
     thinking_reader: Option<IncrementalTranscriptReader>,
     pub(super) scoped_usage: bool,
     pub(super) rate_limited_summary: Option<TokenUsage>,
@@ -109,8 +84,7 @@ impl AgyStreamParser {
             last_tool_command: None,
             denied_actions: Vec::new(),
             rate_limited_message: None,
-            seen_thinking_steps: HashSet::new(),
-            thinking_reader: Some(IncrementalTranscriptReader::new()),
+            thinking_reader: Some(IncrementalTranscriptReader::default()),
             scoped_usage: false,
             rate_limited_summary: None,
             step_usage_sum: None,
@@ -132,26 +106,35 @@ impl AgyStreamParser {
     /// Looks for new thinking in the transcript, off the async workers. None while the last look is not finished.
     pub(super) fn spawn_thinking_poll(&mut self) -> Option<ThinkingPoll> {
         let (root, conversation) = (self.brain_dir.clone()?, self.conversation_id.clone()?);
-        let mut reader = self.thinking_reader.take()?;
-        let mut seen = std::mem::take(&mut self.seen_thinking_steps);
+        let mut reader = self.thinking_reader.take_if(|reader| !reader.lost)?;
         Some(tokio::task::spawn_blocking(move || {
-            let events = collect_thinking(&mut reader, &root, &conversation, &mut seen)
-                .into_iter()
-                .map(|text| Ok(BackendEvent::Model(ModelEvent::ReasoningDelta { text })))
-                .collect();
-            (reader, seen, events)
+            reader.refresh(&root, &conversation);
+            reader
         }))
+    }
+
+    /// Has to come before the program starts: the transcript of a resumed conversation holds the thinking of earlier turns.
+    pub(super) async fn skip_old_thinking(&mut self) {
+        let (Some(root), Some(conversation)) = (self.brain_dir.clone(), self.conversation_id.clone()) else { return };
+        let Some(mut reader) = self.thinking_reader.take() else { return };
+        let skip = move || {
+            reader.skip_old_steps(&root, &conversation, false);
+            reader
+        };
+        self.thinking_reader = tokio::task::spawn_blocking(skip).await.ok();
     }
 
     /// Takes the reader back and returns what it found. A reader that was lost with its task is not replaced: a new one
     /// would take the thinking of earlier turns for new.
     pub(super) fn finish_thinking_poll(
         &mut self,
-        polled: Result<FoundThinking, tokio::task::JoinError>,
+        polled: Result<IncrementalTranscriptReader, tokio::task::JoinError>,
     ) -> Vec<Result<BackendEvent, ProviderError>> {
-        let Ok((reader, seen, events)) = polled else { return Vec::new() };
+        let Ok(mut reader) = polled else { return Vec::new() };
+        let thought = |step: Value| Self::extract_step_thinking(&step).map(str::to_owned);
+        let events = reader.steps.drain(..).filter_map(thought);
+        let events = events.map(|text| Ok(BackendEvent::Model(ModelEvent::ReasoningDelta { text }))).collect();
         self.thinking_reader = Some(reader);
-        self.seen_thinking_steps = seen;
         events
     }
 

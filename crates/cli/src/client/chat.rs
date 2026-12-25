@@ -254,7 +254,7 @@ async fn handle_local_command(rpc: &mut Rpc, cmd: LocalCommand<'_>) {
         LocalCommand::Help => {
             println!("Chat commands:");
             println!("  /help                 Show this help");
-            println!("  /settings [section]   Show read-only settings ({})", settings::SECTION_NAMES.join(", "));
+            println!("  /settings [section]   Show read-only settings ({})", settings::section_names());
             println!("  /exit                 Quit chat");
             println!("  /approve <choice>     Approve once / always / reject when prompted");
             println!("  Ctrl+C                Stop current turn; press again to exit");
@@ -268,7 +268,7 @@ async fn handle_local_command(rpc: &mut Rpc, cmd: LocalCommand<'_>) {
                         eprintln!(
                             "Unknown settings section '{}'. Available: {}",
                             clean(name),
-                            settings::SECTION_NAMES.join(", ")
+                            settings::section_names()
                         );
                         return;
                     }

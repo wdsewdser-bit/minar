@@ -2,7 +2,9 @@
 
 use std::path::{Component, Path};
 
-use super::{cached_workspace_roots, strip_prefix_case_aware, strip_verbatim_prefix};
+use harness_process::path_for_node;
+
+use super::paths::{cached_workspace_roots, strip_prefix_case_aware};
 use crate::ToolsError;
 
 const MAX_GLOB_EXPANSIONS: usize = 256;
@@ -22,7 +24,7 @@ fn anchor_glob(workspace_root: &Path, pat: String) -> Result<String, ToolsError>
     };
     rel.map(|parts| format!("./{}", parts.join("/"))).map_err(|()| ToolsError::PathEscape {
         path: pat,
-        root: Some(strip_verbatim_prefix(workspace_root).display().to_string()),
+        root: Some(path_for_node(workspace_root).display().to_string()),
     })
 }
 

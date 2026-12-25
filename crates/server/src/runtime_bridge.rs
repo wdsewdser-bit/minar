@@ -411,8 +411,8 @@ impl RuntimeService {
         svc.recover_interrupted(None, "宿主重启中断，可重试")?;
         // Each call below releases the writer transaction and dispatcher gate before the next run.
         for (sid, run) in svc.store.read_with(harness_store::part_packing::pending_runs)? {
-            if let Err(error) = persistence::compact_turn_parts(&svc.dispatcher, &sid, &run) {
-                eprintln!("startup part compaction failed for {sid}/{run}: {error}");
+            if let Err(error) = persistence::pack_turn_parts(&svc.dispatcher, &sid, &run) {
+                eprintln!("startup part packing failed for {sid}/{run}: {error}");
             }
         }
         job_notifications::recover_bridge_jobs(&svc.store, &svc.dispatcher)?;

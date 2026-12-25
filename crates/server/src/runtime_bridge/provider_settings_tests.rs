@@ -132,10 +132,27 @@ async fn a_config_file_that_the_settings_page_creates_leaves_its_version_to_the_
     }
 }
 
+/// Reads all of a request and returns its head. Linux resets a connection that is closed before everything was read,
+/// and the client loses the answer.
+fn read_request(stream: &mut std::net::TcpStream) -> String {
+    use std::io::{BufRead, BufReader, Read};
+    let mut reader = BufReader::new(stream);
+    let (mut head, mut length) = (String::new(), 0);
+    while !head.ends_with("\r\n\r\n") {
+        let line = head.len();
+        assert!(reader.read_line(&mut head).unwrap() > 0, "the request ends in its head: {head}");
+        if let Some(value) = head[line..].to_ascii_lowercase().strip_prefix("content-length:") {
+            length = value.trim().parse().unwrap();
+        }
+    }
+    reader.read_exact(&mut vec![0; length]).unwrap();
+    head
+}
+
 // Successful model discovery is not chat authorization; 401 disables selection, recheck returns to unverified without chat probes.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn actual_auth_failure_disables_provider_and_recheck_only_fetches_models() {
-    use std::io::{Read, Write};
+    use std::io::Write;
     let f = Fixture::new();
     let sid = f.create();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -143,9 +160,7 @@ async fn actual_auth_failure_disables_provider_and_recheck_only_fetches_models()
     let worker = std::thread::spawn(move || {
         for _ in 0..2 {
             let (mut s, _) = listener.accept().unwrap();
-            let mut b = [0; 8192];
-            let n = s.read(&mut b).unwrap();
-            assert!(String::from_utf8_lossy(&b[..n]).starts_with("GET /v1/models "));
+            assert!(read_request(&mut s).starts_with("GET /v1/models "));
             let body = r#"{"data":[{"id":"flash"}]}"#;
             write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)
                 .unwrap();
@@ -230,7 +245,7 @@ async fn a_signed_out_account_is_reported_as_such_and_does_not_disable_its_provi
 // 原生 HTTP 401 必须经实际发送路径反馈，不仅是状态辅助函数 / Exercise auth feedback through a real native HTTP request.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_http_401_preserves_input_and_marks_provider_auth_invalid() {
-    use std::io::{Read, Write};
+    use std::io::Write;
     let f = Fixture::new();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -238,9 +253,7 @@ async fn native_http_401_preserves_input_and_marks_provider_auth_invalid() {
     let worker = std::thread::spawn(move || {
         for step in 0..2 {
             let (mut s, _) = listener.accept().unwrap();
-            let mut b = [0; 32768];
-            let n = s.read(&mut b).unwrap();
-            let request = String::from_utf8_lossy(&b[..n]);
+            let request = read_request(&mut s);
             let (status, body) = if step == 0 {
                 assert!(request.starts_with("GET /v1/models "));
                 ("200 OK", r#"{"data":[{"id":"one"}]}"#)

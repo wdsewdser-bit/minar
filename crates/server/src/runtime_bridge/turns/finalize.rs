@@ -47,8 +47,8 @@ pub(in crate::runtime_bridge) fn finalize_turn_outcome(
     drop(pending);
     if !terminal_committed {
         persistence::persist_terminal(dispatcher, sid, run, &outcome.events)?;
-    } else if let Err(error) = persistence::compact_turn_parts(dispatcher, sid, run) {
-        eprintln!("part compaction failed for {sid}/{run}; will retry at startup: {error}");
+    } else if let Err(error) = persistence::pack_turn_parts(dispatcher, sid, run) {
+        eprintln!("part packing failed for {sid}/{run}; will retry at startup: {error}");
     }
     Ok(())
 }

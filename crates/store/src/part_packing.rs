@@ -1,4 +1,4 @@
-//! Durable message.part compaction and lossless logical event boundaries.
+//! Packs the streamed parts of a finished message into one row and keeps the boundaries of the logical events.
 use crate::{EventRecord, StoreError};
 use harness_types::{EventId, OperationId, RunId, StreamId};
 use rusqlite::{types::ValueRef, Connection, OptionalExtension, Row, Transaction};
@@ -376,7 +376,7 @@ pub fn recent_window(
 /// Last logical gseq at/before a session revision, even if that event is now packed.
 pub fn gseq_at_seq(c: &Connection, sid: &str, seq: u64) -> Result<u64> {
     let seq = i64::try_from(seq).unwrap_or(i64::MAX);
-    // Compact groups contain contiguous gseqs and seqs; only their end row
+    // Packed groups contain contiguous gseqs and seqs; only their end row
     // can straddle the cut. Evaluate the candidate and fallback in one snapshot.
     let mut q = c.prepare_cached("WITH next AS (
         SELECT gseq,seq,CASE WHEN part_boundaries IS NOT NULL THEN CAST(json_extract(payload_json,'$.coalesced_from_gseq') AS INTEGER) END AS first
@@ -400,7 +400,7 @@ pub fn first_seq(seq: u64, gseq: u64, packed: bool, data: &Value) -> Result<u64>
     gseq.checked_sub(start).and_then(|delta| seq.checked_sub(delta)).ok_or_else(corrupt)
 }
 
-/// Read compact headers rather than all texts to validate logical evidence seqs.
+/// Reads the headers of the packed rows, not all texts, to validate the logical seqs of evidence.
 pub fn session_seqs(c: &Connection, sid: &str, through: u64) -> Result<BTreeSet<u64>> {
     let through = i64::try_from(through).unwrap_or(i64::MAX);
     let mut q = c.prepare_cached("SELECT seq,gseq,CASE WHEN part_boundaries IS NOT NULL THEN CAST(json_extract(payload_json,'$.coalesced_from_gseq') AS INTEGER) END FROM event
@@ -607,7 +607,7 @@ fn flush(tx: &Transaction<'_>, group: Option<(Value, Vec<Boundary>)>) -> Result<
     Ok(count)
 }
 
-/// A new FK may be created after compaction (e.g. create_checkpoint on an old
+/// A new FK may be created after packing (e.g. create_checkpoint on an old
 /// revision). Restore just its owning group before inserting that FK.
 pub fn materialize_seq(tx: &Transaction<'_>, sid: &str, seq: u64) -> Result<()> {
     let gseq = gseq_at_seq(tx, sid, seq)?;
