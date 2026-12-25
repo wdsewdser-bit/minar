@@ -19,7 +19,7 @@ impl BridgeMcpServer {
             return;
         }
         let mistake_trial = reg.mistake_trial_allowed(turn.mistake_trial());
-        let turn = turn.with_mistake_trial(mistake_trial).with_in_turn(features, reg.is_subagent);
+        let turn = turn.with_mistake_trial(mistake_trial).with_in_turn(features, reg.access.is_subagent);
         if let Some(tools) = schema["tools"].as_array_mut() {
             extend_automatic(tools, "parameters", mistake_trial, true);
             reg.api_window = Some(match previous {
@@ -105,8 +105,9 @@ impl BridgeMcpServer {
         enable_mistake_notes: bool,
     ) -> (PinnedBridgeCatalog, Option<Arc<WindowTurn>>) {
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");
-        let Some(reg) =
-            sessions.get(sid).filter(|reg| reg.automatic_window_access() && (reg.actor.is_some() || reg.is_subagent))
+        let Some(reg) = sessions
+            .get(sid)
+            .filter(|reg| reg.automatic_window_access() && (reg.actor.is_some() || reg.access.is_subagent))
         else {
             return (base, None);
         };
@@ -153,11 +154,5 @@ impl BridgeMcpServer {
             (reg.window.clone().filter(|w| !w.is_automatic())?, reg.activity.clone(), Arc::clone(&reg.tool_runner))
         };
         (!activity.is_active() && !tools.blocks_window_handoff()).then_some(window)
-    }
-
-    pub(crate) fn set_bridge_window(&self, session: &str, window: Option<Arc<WindowTurn>>) {
-        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session) {
-            reg.window = window;
-        }
     }
 }

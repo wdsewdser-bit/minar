@@ -23,7 +23,8 @@ async fn hot_mcp_rebind_preserves_original_token_and_completed_results() {
         ..harness_types::HarnessFeatures::ultra_saver()
     };
     let schema = harness_types::features::tool_surface_for_features(&features);
-    let catalog = first.pin_claude_turn_tools("fixture", &schema, false).unwrap();
+    let catalog =
+        first.pin_catalog("fixture", &schema, CatalogOptions { effort: false, jobs: true, claude_sdk: true }).unwrap();
     assert!(catalog.tools.iter().any(|tool| tool["name"] == "read"));
     // Preserved even if the native batch already got its reply, since the host
     // still aggregates this result to close the same step.
@@ -108,7 +109,9 @@ async fn hot_mcp_deploy_uses_authenticated_claude_scope_even_with_fork_catalog()
         cancel.clone(),
         Some(("owner-scope".into(), Arc::new(harness_runtime::TurnInputControl::default()))),
     );
-    let catalog = server.pin_claude_turn_tools("owner", &json!({}), false).unwrap();
+    let catalog = server
+        .pin_catalog("owner", &json!({}), CatalogOptions { effort: false, jobs: true, claude_sdk: true })
+        .unwrap();
     assert!(catalog.tools.iter().any(|t| t["name"] == "deploy_hot"));
     let request = || {
         Json(McpToolRequest {
@@ -124,7 +127,7 @@ async fn hot_mcp_deploy_uses_authenticated_claude_scope_even_with_fork_catalog()
     assert_eq!(code, StatusCode::OK);
     assert!(response["output"].as_str().unwrap().contains("queued"));
     server.register_session("fork", dir.path().into(), Arc::new(EchoToolRunner::default())).unwrap();
-    server.set_is_subagent("fork", true);
+    server.update_access("fork", |access| access.is_subagent = true);
     server.bind_bridge_turn(
         "fork",
         "child-run".into(),

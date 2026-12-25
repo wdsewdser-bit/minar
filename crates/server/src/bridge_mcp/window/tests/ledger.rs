@@ -97,7 +97,7 @@ async fn native_window_standalone_agy_child_persists_and_rebuilds_ledger() {
     let token = server
         .register_session("s", dir.path().into(), Arc::new(harness_runtime::fake::FakeToolRunner::new()))
         .unwrap();
-    server.set_is_subagent("s", true);
+    server.update_access("s", |access| access.is_subagent = true);
     let base = server.pin_tools("s", &json!({"tools":[]})).unwrap();
     let (catalog, window) = server.pin_agy_window(
         "s",

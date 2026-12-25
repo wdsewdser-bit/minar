@@ -98,7 +98,9 @@ fn join_team(
     let root = step.ultra_root;
     let member = step.child.as_ref().is_some_and(|child| child.native_team);
     let lead = step.child.as_ref().is_some_and(|child| child.team_lead);
-    step.plan.bridge_mcp.set_team_access(sid, root, member, lead);
+    step.plan
+        .bridge_mcp
+        .update_access(sid, |access| (access.team_root, access.team_child, access.team_lead) = (root, member, lead));
     crate::bridge_mcp::team::extend_native_schema(&mut request.tools_schema, root, member, lead);
     if step.child.is_none() {
         sync_native_tool_surface(request, stable_prefix);

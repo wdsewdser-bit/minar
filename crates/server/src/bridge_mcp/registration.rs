@@ -29,21 +29,13 @@ impl BridgeMcpServer {
                 api_window: None,
                 image_store: None,
                 vision: false,
-                team_root: false,
-                team_child: false,
-                team_lead: false,
                 team_dispatcher: None,
                 team_job: None,
                 token: token.clone(),
                 scoped_token: None,
                 workspace_root,
                 tool_runner,
-                browser_enabled: true,
-                disable_subagent: false,
-                subagents_off: false,
-                skeletal_handoff: false,
-                keeper_bash_enabled: false,
-                is_subagent: false,
+                access: SessionAccess::default(),
                 catalogs: Default::default(),
                 turn_cancel: Arc::new(Mutex::new(CancellationToken::new())),
                 activity: ToolActivity::default(),
@@ -90,80 +82,50 @@ impl BridgeMcpServer {
         Ok((endpoint, reg.token.clone(), reg.workspace_root.clone()))
     }
 
-    pub(crate) fn attach_actor(&self, session_id: &str, actor: &SessionActorHandle) {
-        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) {
-            reg.effort_handler = Some(Arc::new(actor.bridge_effort_handler()));
-            reg.actor = Some(actor.downgrade());
-        }
-    }
-
     /// The actor that runs this session's turns; `None` for a child that runs without one.
     pub(crate) fn session_actor(&self, session_id: &str) -> Option<SessionActorHandle> {
         self.inner.sessions.lock().expect("mcp_sessions").get(session_id)?.actor.as_ref()?.upgrade()
     }
 
+    pub(super) fn change(&self, session: &str, change: impl FnOnce(&mut SessionMcpRegistration)) {
+        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session) {
+            change(reg);
+        }
+    }
+
+    /// Changes what the tools of a session may do. A session that is not registered has no tools to change.
+    pub(crate) fn update_access(&self, session: &str, change: impl FnOnce(&mut SessionAccess)) {
+        self.change(session, |reg| change(&mut reg.access));
+    }
+
+    pub(crate) fn has_team_root(&self, session: &str) -> bool {
+        self.inner.sessions.lock().expect("mcp_sessions").get(session).is_some_and(|reg| reg.access.team_root)
+    }
+
+    pub(crate) fn attach_actor(&self, session: &str, actor: &SessionActorHandle) {
+        self.change(session, |reg| {
+            reg.effort_handler = Some(Arc::new(actor.bridge_effort_handler()));
+            reg.actor = Some(actor.downgrade());
+        });
+    }
+
     pub fn set_image_delivery(&self, session: &str, store: Option<harness_store::Store>, vision: bool) {
-        if let Some(reg) = self.inner.sessions.lock().expect("sessions").get_mut(session) {
-            reg.image_store = store;
-            reg.vision = vision;
-        }
+        self.change(session, |reg| (reg.image_store, reg.vision) = (store, vision));
     }
 
-    pub(crate) fn set_team_access(&self, sid: &str, root: bool, child: bool, lead: bool) {
-        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(sid) {
-            (reg.team_root, reg.team_child, reg.team_lead) = (root, child, lead);
-        }
+    pub(crate) fn set_team_dispatcher(&self, session: &str, dispatcher: &crate::Dispatcher) {
+        self.change(session, |reg| reg.team_dispatcher = Some(dispatcher.clone()));
     }
 
-    pub(crate) fn set_team_dispatcher(&self, sid: &str, dispatcher: &crate::Dispatcher) {
-        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(sid) {
-            reg.team_dispatcher = Some(dispatcher.clone());
-        }
+    pub(crate) fn set_team_job(&self, session: &str, job: Option<String>) {
+        self.change(session, |reg| reg.team_job = job);
     }
 
-    pub(crate) fn set_team_job(&self, sid: &str, job: Option<String>) {
-        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(sid) {
-            reg.team_job = job;
-        }
+    pub(crate) fn set_tool_activity(&self, session: &str, activity: ToolActivity) {
+        self.change(session, |reg| reg.activity = activity);
     }
 
-    pub(crate) fn has_team_root(&self, sid: &str) -> bool {
-        self.inner.sessions.lock().expect("mcp_sessions").get(sid).is_some_and(|reg| reg.team_root)
-    }
-
-    pub fn set_browser_enabled(&self, session_id: &str, enabled: bool) {
-        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) {
-            reg.browser_enabled = enabled;
-        }
-    }
-
-    pub fn set_subagents_enabled(&self, session_id: &str, enabled: bool) {
-        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) {
-            reg.subagents_off = !enabled;
-        }
-    }
-
-    pub(crate) fn set_skeletal_handoff_enabled(&self, session_id: &str, enabled: bool) {
-        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) {
-            reg.skeletal_handoff = enabled;
-        }
-    }
-
-    pub(crate) fn set_keeper_bash_enabled(&self, session_id: &str, enabled: bool) {
-        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) {
-            reg.keeper_bash_enabled = enabled;
-        }
-    }
-
-    pub fn set_disable_subagent(&self, session_id: &str, disable: bool) {
-        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) {
-            reg.disable_subagent = disable;
-        }
-    }
-
-    pub(crate) fn set_is_subagent(&self, session_id: &str, is_subagent: bool) {
-        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) {
-            reg.is_subagent = is_subagent;
-        }
+    pub(crate) fn set_bridge_window(&self, session: &str, window: Option<Arc<window::WindowTurn>>) {
+        self.change(session, |reg| reg.window = window);
     }
 }

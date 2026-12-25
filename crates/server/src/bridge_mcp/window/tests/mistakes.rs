@@ -6,22 +6,22 @@ use super::*;
 fn mistake_trial_supports_dispatch_and_team_root_but_not_workers() {
     let mut reg = review_registration();
     assert!(!reg.mistake_trial_allowed(false));
-    assert!(!reg.subagents_off);
+    assert!(!reg.access.subagents_off);
     assert!(reg.builtins().iter().any(|def| def["name"] == "subagent"));
     assert!(reg.mistake_trial_allowed(true));
-    reg.subagents_off = true;
+    reg.access.subagents_off = true;
     assert!(reg.mistake_trial_allowed(true));
-    reg.subagents_off = false;
-    reg.team_root = true;
+    reg.access.subagents_off = false;
+    reg.access.team_root = true;
     assert!(reg.mistake_trial_allowed(true), "Ultra root can dispatch and still record its own notes");
-    reg.team_root = false;
-    reg.team_child = true;
+    reg.access.team_root = false;
+    reg.access.team_child = true;
     assert!(!reg.mistake_trial_allowed(true));
-    reg.team_child = false;
-    reg.team_lead = true;
+    reg.access.team_child = false;
+    reg.access.team_lead = true;
     assert!(!reg.mistake_trial_allowed(true));
-    reg.team_lead = false;
-    reg.is_subagent = true;
+    reg.access.team_lead = false;
+    reg.access.is_subagent = true;
     assert!(!reg.mistake_trial_allowed(true));
     assert!(definitions().iter().all(|def| def["name"] != MISTAKE_TOOL));
     assert_eq!(mistake_definition()["name"], MISTAKE_TOOL);
@@ -47,7 +47,7 @@ async fn mistake_trial_preserves_executor_words_and_checks_run_evidence() {
     let checked = turn.event(ACTION, json!({"name":"run_code","is_error":false})).unwrap();
     assert!(turn.record_mistake(json!({"failure_seq":delegated_failure,"repair_seq":checked,"note":note})).is_err());
     let mut child = review_registration();
-    child.is_subagent = true;
+    child.access.is_subagent = true;
     turn.mistake_trial = true;
     assert!(
         turn.execute_tool(&child, MISTAKE_TOOL, args.clone()).await.is_err(),

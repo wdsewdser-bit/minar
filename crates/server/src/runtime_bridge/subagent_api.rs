@@ -565,9 +565,11 @@ impl SessionToolRunner {
         mcp.register_session(child_id, self.workspace_root.clone(), runner.clone())
             .map_err(|error| error.to_string())?;
         mcp.attach_actor(child_id, &handle);
-        mcp.set_browser_enabled(child_id, features.enable_browser);
-        mcp.set_disable_subagent(child_id, !team_lead);
-        mcp.set_is_subagent(child_id, true);
+        mcp.update_access(child_id, |access| {
+            access.browser_enabled = features.enable_browser;
+            access.disable_subagent = !team_lead;
+            access.is_subagent = true;
+        });
         mcp.set_team_job(child_id, team_job.clone());
         mcp.set_tool_activity(child_id, execution.activity.clone());
         Ok((handle, runner))

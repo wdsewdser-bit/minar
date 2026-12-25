@@ -6,33 +6,40 @@ use super::*;
 const JOB_STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl BridgeMcpServer {
+    /// The session enters a run: what belonged to the run before is gone. With a `token` for this run, the calls of the
+    /// bridge need that one from now on.
+    fn enter(&self, session: &str, token: Option<String>, cancel: CancellationToken, jobs: Option<jobs::TurnJobs>) {
+        self.change(session, |reg| {
+            let mut index = self.inner.token_index.lock().expect("token_index");
+            if let Some(old) = reg.scoped_token.take() {
+                index.remove(&old);
+            }
+            if let Some(token) = &token {
+                index.insert(token.clone(), session.to_owned());
+            }
+            reg.scoped_token = token;
+            reg.completed = Default::default();
+            reg.hot_calls = Default::default();
+            reg.turn_cancel = Arc::new(Mutex::new(cancel));
+            reg.turn_jobs = jobs.map(|jobs| Arc::new(jobs.with_keeper_bash(reg.access.keeper_bash_enabled)));
+            reg.window = None;
+            reg.api_window = None;
+        });
+    }
+
+    /// A run whose bridge keeps the token of the session.
     pub(crate) fn set_bridge_turn(
         &self,
         session: &str,
         run: String,
         parent: &CancellationToken,
         native: CancellationToken,
-        input_control: Option<Arc<harness_runtime::TurnInputControl>>,
+        control: Option<Arc<harness_runtime::TurnInputControl>>,
     ) {
-        let mut sessions = self.inner.sessions.lock().expect("mcp_sessions");
-        if let Some(reg) = sessions.get_mut(session) {
-            let mut index = self.inner.token_index.lock().expect("token_index");
-            if let Some(old) = reg.scoped_token.take() {
-                index.remove(&old);
-            }
-            reg.completed = Default::default();
-            reg.hot_calls = Default::default();
-            reg.turn_cancel = Arc::new(Mutex::new(native));
-            reg.turn_jobs = Some(Arc::new(
-                jobs::TurnJobs::new(run, parent)
-                    .with_input_control(input_control)
-                    .with_keeper_bash(reg.keeper_bash_enabled),
-            ));
-            reg.window = None;
-            reg.api_window = None;
-        }
+        self.enter(session, None, native, Some(jobs::TurnJobs::new(run, parent).with_input_control(control)));
     }
 
+    /// A run whose bridge gets a token of its own, in `scope`.
     pub(crate) fn bind_bridge_turn(
         &self,
         session: &str,
@@ -41,49 +48,19 @@ impl BridgeMcpServer {
         native: CancellationToken,
         scope: Option<(String, Arc<harness_runtime::TurnInputControl>)>,
     ) {
-        let mut sessions = self.inner.sessions.lock().expect("mcp_sessions");
-        if let Some(reg) = sessions.get_mut(session) {
-            let mut index = self.inner.token_index.lock().expect("token_index");
-            if let Some(old) = reg.scoped_token.take() {
-                index.remove(&old);
-            }
-            if let Some((token, _)) = &scope {
-                index.insert(token.clone(), session.to_owned());
-                reg.scoped_token = Some(token.clone());
-            }
-            reg.completed = Default::default();
-            reg.hot_calls = Default::default();
-            reg.turn_cancel = Arc::new(Mutex::new(native));
-            reg.turn_jobs = Some(Arc::new(
-                jobs::TurnJobs::new(run, parent)
-                    .with_input_control(scope.map(|(_, control)| control))
-                    .with_keeper_bash(reg.keeper_bash_enabled),
-            ));
-            reg.window = None;
-            reg.api_window = None;
-        }
+        let (token, control) = scope.unzip();
+        self.enter(session, token, native, Some(jobs::TurnJobs::new(run, parent).with_input_control(control)));
     }
 
-    /// 更新当前活跃回合的 `tool_cancel`（使 tools 在 Steer 宽限期内不提前被取消）。
-    pub fn set_turn_cancel(&self, session_id: &str, cancel: CancellationToken) {
-        let mut sessions = self.inner.sessions.lock().expect("mcp_sessions");
-        if let Some(reg) = sessions.get_mut(session_id) {
-            reg.completed = Default::default();
-            reg.hot_calls = Default::default();
-            reg.turn_jobs = None;
-            if let Some(token) = reg.scoped_token.take() {
-                self.inner.token_index.lock().expect("token_index").remove(&token);
-            }
-            reg.window = None;
-            reg.api_window = None;
-            reg.turn_cancel = Arc::new(Mutex::new(cancel));
-        }
+    /// A run without background jobs. `cancel` ends its tools; during the grace period of a steer it is not cancelled yet.
+    pub(crate) fn set_turn_cancel(&self, session: &str, cancel: CancellationToken) {
+        self.enter(session, None, cancel, None);
     }
 
     /// Keep tools/list available to an in-process keeper, but retire the run itself.
     pub(crate) fn retire_subagent_turn(&self, session: &str) {
         let mut sessions = self.inner.sessions.lock().expect("mcp_sessions");
-        if let Some(reg) = sessions.get_mut(session).filter(|reg| reg.is_subagent) {
+        if let Some(reg) = sessions.get_mut(session).filter(|reg| reg.access.is_subagent) {
             hot::retire_finished(&reg.hot_calls);
             reg.turn_cancel.lock().expect("turn_cancel").cancel();
             reg.window = None;
@@ -111,12 +88,6 @@ impl BridgeMcpServer {
             .unwrap_or_default()
     }
 
-    pub(crate) fn set_tool_activity(&self, session: &str, activity: ToolActivity) {
-        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session) {
-            reg.activity = activity;
-        }
-    }
-
     pub(crate) fn tool_activity(&self, session: &str) -> ToolActivity {
         self.inner
             .sessions
@@ -130,7 +101,8 @@ impl BridgeMcpServer {
     pub(crate) fn supports_native_jobs(&self, session: &str) -> bool {
         // Subagent registrations do not own native actor turns or their job notifications.
         self.inner.sessions.lock().expect("mcp_sessions").get(session).is_some_and(|reg| {
-            !reg.disable_subagent && reg.tool_runner.bridge_job_registry().is_some_and(|jobs| jobs.has_durable_owner())
+            !reg.access.disable_subagent
+                && reg.tool_runner.bridge_job_registry().is_some_and(|jobs| jobs.has_durable_owner())
         })
     }
 

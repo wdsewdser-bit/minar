@@ -196,9 +196,9 @@ pub(super) fn execute(reg: &SessionMcpRegistration, args: Value) -> ToolExecResu
         reg.team_dispatcher.as_ref(),
         &reg.session_id,
         &run,
-        reg.team_root,
-        reg.team_child,
-        reg.team_lead,
+        reg.access.team_root,
+        reg.access.team_child,
+        reg.access.team_lead,
         args,
     )
 }
@@ -373,7 +373,7 @@ pub(super) async fn delivery(
         Ok(reg) => reg,
         Err(reply) => return reply,
     };
-    let Some(store) = reg.image_store.filter(|_| reg.team_child || reg.team_root) else {
+    let Some(store) = reg.image_store.filter(|_| reg.access.team_child || reg.access.team_root) else {
         return (StatusCode::NOT_FOUND, Json(json!({"error":"No active Ultra child"})));
     };
     let sid = reg.session_id;

@@ -1,6 +1,7 @@
 //! A step over the Claude bridge: the Agent SDK, or the interactive CLI on the subscription of the user.
 
 use super::*;
+use crate::bridge_mcp::CatalogOptions;
 use crate::bridge_mcp::{window::WindowTurn, PinnedBridgeCatalog};
 use harness_providers::{claude_bridge::ClaudeContextHandoff, ClaudeChannel};
 use harness_runtime::{ContextSpecPayload, TurnInputControl};
@@ -101,7 +102,11 @@ impl TurnTools {
         let team_member = !interactive && child.is_some_and(|child| child.team);
         let team_lead = !interactive && step.child.as_ref().is_some_and(|child| child.team_lead);
         let team_root = !interactive && step.ultra_root;
-        bridge_mcp.set_team_access(sid, team_root, team_member, team_lead);
+        bridge_mcp.update_access(sid, |access| {
+            access.team_root = team_root;
+            access.team_child = team_member;
+            access.team_lead = team_lead;
+        });
         if team_root || team_member {
             bridge_mcp.set_team_dispatcher(sid, &plan.dispatcher);
         }
@@ -111,8 +116,10 @@ impl TurnTools {
         let catalog = match (fork, child) {
             (Some(parent), _) => bridge_mcp.adopt_catalog(sid, parent).map(|()| parent.clone()),
             (None, Some(_)) => bridge_mcp.pin_tools(sid, schema),
-            (None, None) if interactive => bridge_mcp.pin_turn_tools(sid, schema, plan.claude_supports_effort),
-            (None, None) => bridge_mcp.pin_claude_turn_tools(sid, schema, plan.claude_supports_effort),
+            (None, None) => {
+                let effort = plan.claude_supports_effort;
+                bridge_mcp.pin_catalog(sid, schema, CatalogOptions { effort, jobs: true, claude_sdk: !interactive })
+            }
         }
         .map_err(protocol_error)?;
 

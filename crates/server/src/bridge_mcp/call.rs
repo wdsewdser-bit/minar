@@ -1,6 +1,8 @@
 //! One tool call of a bridge, from the check of its rights to the reply.
 
 use super::*;
+use harness_runtime::OpenToolCall;
+use window::WindowTurn;
 
 const ALLOWED_MCP_TOOLS: &[&str] = &[
     "read",
@@ -21,6 +23,17 @@ const ALLOWED_MCP_TOOLS: &[&str] = &[
     "report_safety_block",
 ];
 
+const QUEUED_INPUT_REFUSAL: &str = "QUEUED_USER_INPUT_WAITING: A newer user message is queued and waiting. Do not start additional tool calls; conclude your reply concisely now so the queued message can be delivered immediately.";
+const QUEUED_INPUT_NOTE: &str = "[Harness] A newer user message is queued and waiting. Do not start additional tool calls; conclude this turn briefly now so the queued message can be delivered immediately.";
+
+fn failed(output: impl Into<String>) -> Json<Value> {
+    Json(json!({"ok": false, "is_error": true, "output": output.into()}))
+}
+
+fn text_block(text: impl Into<String>) -> Value {
+    json!({"type": "text", "text": text.into()})
+}
+
 pub(super) async fn execute_mcp_tool(
     inner: &BridgeMcpInner,
     reg: &SessionMcpRegistration,
@@ -28,265 +41,279 @@ pub(super) async fn execute_mcp_tool(
     req: McpToolRequest,
     stable_id: Option<CallId>,
 ) -> McpHttpReply {
-    // Counted while open, so a steer can tell a run that is only generating from one that is running tools.
-    // On non-scoped native bridges (AGY CLI), a queued user input also stops starting new tool calls cleanly.
-    let agy_native_boundary = reg.scoped_token.is_none() && !reg.is_subagent;
-    let open_call = match reg.turn_jobs.as_ref().and_then(|turn| turn.input_control.as_ref()) {
-        Some(control) => {
-            if agy_native_boundary {
-                let state = control.state();
-                if state.waiting && !state.steer && !state.hard_stopped {
-                    return (
-                        StatusCode::OK,
-                        Json(json!({
-                            "ok": false,
-                            "is_error": true,
-                            "output": "QUEUED_USER_INPUT_WAITING: A newer user message is queued and waiting. Do not start additional tool calls; conclude your reply concisely now so the queued message can be delivered immediately."
-                        })),
-                    );
-                }
-            }
-            match control.open_tool_call() {
-                Some(open) => Some(open),
-                None => {
-                    return (
-                        StatusCode::OK,
-                        Json(
-                            json!({"ok":false,"is_error":true,"output":"NOT_STARTED: original run is no longer admitting tools"}),
-                        ),
-                    )
-                }
-            }
-        }
-        None => None,
+    let McpToolRequest { tool, arguments, call_id } = req;
+    let open = match open_call(reg) {
+        Ok(open) => open,
+        Err(reason) => return (StatusCode::OK, failed(reason)),
     };
-    let readonly = reg.tool_runner.readonly_tool_access();
-    let external_tool = readonly.is_none()
-        && harness_tools::mcp::is_mcp_tool_name(&req.tool)
-        && reg.tool_runner.mcp_tools_schema().iter().any(|tool| tool["name"] == req.tool);
-    let effort = reg.effort_handler.as_ref().filter(|_| {
-        req.tool == "effort"
-            && !reg.is_subagent
-            && readonly.is_none()
-            && headers.get("x-harness-mcp-catalog").and_then(|id| id.to_str().ok()).is_some_and(|id| {
-                reg.catalogs
-                    .lock()
-                    .expect("mcp catalogs")
-                    .get(id)
-                    .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "effort"))
-            })
-    });
-    let job_control = req.tool == "job" && readonly.is_none() && reg.turn_jobs.is_some();
-    let window = reg
-        .window
-        .as_ref()
-        .filter(|w| headers.get("x-harness-mcp-catalog").and_then(|v| v.to_str().ok()) == Some(w.catalog.as_str()));
-    let window_tool = window.filter(|turn| {
-        window::tool(&req.tool) && (req.tool != window::MISTAKE_TOOL || reg.mistake_trial_allowed(turn.mistake_trial()))
-    });
-    let team_tool = req.tool == "team" && (reg.team_root || reg.team_child);
-    let deploy = hot::deployer_for(inner, reg, &req.tool, headers);
-    if !(ALLOWED_MCP_TOOLS.contains(&req.tool.as_str())
-        || external_tool
-        || effort.is_some()
-        || job_control
-        || window_tool.is_some()
-        || team_tool
-        || deploy.is_some())
-        || (req.tool == "browser" && !reg.browser_enabled)
-        || (req.tool == "session_logs" && readonly != Some(true))
-        || (!team_tool
-            && !(reg.team_lead && req.tool == "subagent")
-            && window_tool.is_none()
-            && readonly.is_some_and(|logs| {
-                !matches!(req.tool.as_str(), "run_code" | "report_blocker" | "report_safety_block")
-                    && !readonly_tool_allowed(&req.tool, logs)
-            }))
-        || ((reg.disable_subagent || reg.subagents_off) && req.tool == "subagent")
-    // 子代理也可调用 report / Subagents may call report as well.
-    {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "ok": false,
-                "is_error": true,
-                "output": format!("CAPABILITY_UNSUPPORTED: tool '{}' is not exposed by harness MCP", req.tool)
-            })),
-        );
-    }
-
-    let call_id = if let Some(id) = stable_id {
-        id
-    } else {
-        // Legacy/ordinary adapters use short-lived JSON-RPC ids, which are not call identities.
-        let seq = inner.call_seq.fetch_add(1, Ordering::Relaxed);
-        let nonce = match auth::random_secret() {
-            Ok(nonce) => nonce,
-            Err(_) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"ok":false,"is_error":true,"output":"Could not allocate unique tool call identity"})),
-                )
-            }
-        };
-        CallId::new(format!("mcp_{nonce}_{}", req.call_id.unwrap_or_else(|| seq.to_string())))
+    let Some(mut rights) = authorize(inner, reg, headers, &tool) else {
+        let reason = format!("CAPABILITY_UNSUPPORTED: tool '{tool}' is not exposed by harness MCP");
+        return (StatusCode::BAD_REQUEST, failed(reason));
     };
-    let mut args = if req.arguments.is_null() { json!({}) } else { req.arguments };
+    let Ok(call_id) = stable_id.map_or_else(|| new_call_id(inner, call_id), Ok) else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, failed("Could not allocate unique tool call identity"));
+    };
+    let mut args = if arguments.is_null() { json!({}) } else { arguments };
     let cancel = reg.turn_cancel.lock().expect("turn_cancel").clone();
-    let active = (req.tool != "job" || args["action"] == "wait").then(|| reg.activity.start());
-    if reg.is_subagent && cancel.is_cancelled() {
-        return (StatusCode::OK, Json(json!({"ok":false,"is_error":true,"output":"Subagent cancelled"})));
+    let active = (tool != "job" || args["action"] == "wait").then(|| reg.activity.start());
+    if reg.access.is_subagent && cancel.is_cancelled() {
+        return (StatusCode::OK, failed("Subagent cancelled"));
     }
-    let history_input = window.map(|_| args.clone());
-    let hint_batch = match window {
-        Some(w) => w.hint_batch().await,
+    let window = rights.window.cloned();
+    let recorded_input = window.as_ref().map(|_| args.clone());
+    let batch = match &window {
+        Some(window) => window.hint_batch().await,
         None => None,
     };
-    if let Some(batch) = &hint_batch {
+    if let Some(batch) = &batch {
         reg.tool_runner.on_behavior_gate_sdk_batch(batch);
     }
-    let special = if let Some(deploy) = deploy {
-        Some((hot::enqueue_deploy(deploy, &reg.session_id, &args).await, true))
-    } else if team_tool {
-        Some((team::execute(reg, args.clone()), true))
-    } else if let Some(window) = window_tool {
-        Some((window.execute(reg, &req.tool, args.clone()).await, true))
-    } else if req.tool == "job" {
-        let result = match reg.tool_runner.bridge_job_registry() {
-            Some(registry) => {
-                jobs::control_keyed_in_turn(
-                    reg.image_store.as_ref(),
-                    &reg.session_id,
-                    &registry,
-                    &args,
-                    cancel.clone(),
-                    reg.turn_jobs.as_ref().and_then(|turn| turn.input_control.as_deref()),
-                    Some(&call_id),
-                )
-                .await
-            }
-            None => jobs::failure("Background jobs are unavailable"),
-        };
-        Some((result, true))
-    } else {
-        jobs::dispatch(
-            reg.tool_runner.clone(),
-            reg.turn_jobs.as_deref(),
-            &call_id,
-            &req.tool,
-            &mut args,
-            cancel.clone(),
-            inner.auto_after,
-        )
-        .await
-    };
-    let was_special = special.as_ref().is_some_and(|(_, detached)| *detached);
-    let mut exec_res = if let Some((result, _)) = special {
-        result
-    } else if let Some(set_effort) = effort {
-        if cancel.is_cancelled() {
-            ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly("Turn cancelled") }
-        } else {
-            set_effort(args).await
-        }
-    } else {
-        // A shell or script of a child runs as a job of its turn, so that a hot switch can take it over.
-        let owned = req.tool == "subagent" || (reg.is_subagent && matches!(req.tool.as_str(), "bash" | "run_code"));
-        match reg.turn_jobs.as_deref().filter(|_| owned) {
-            Some(turn) => {
-                reg.tool_runner.execute_in_turn(&turn.run_id(), call_id.clone(), req.tool.clone(), args, cancel).await
-            }
-            None => reg.tool_runner.execute(call_id.clone(), req.tool.clone(), args, cancel).await,
-        }
+
+    let answer = answer_by_server(inner, reg, &mut rights, &call_id, &tool, &mut args, &cancel).await;
+    let (mut result, by_server) = match answer {
+        Some(answer) => answer,
+        None => (run_tool(reg, &rights, &call_id, &tool, args, cancel).await, false),
     };
     drop(active);
-    if !was_special && req.tool == "run_code" && exec_res.is_error && exec_res.output.contains("TIMEOUT") {
-        let can_background = reg.turn_jobs.is_some()
-            && reg.tool_runner.bridge_job_registry().is_some_and(|jobs| jobs.has_durable_owner());
-        exec_res.output.push_str(if can_background {
-            "\nThis is the hard timeout. For a shorter foreground wait without stopping execution, use foreground_wait_ms."
-        } else {
-            "\nThis is the hard timeout. Split longer work into shorter foreground calls."
+    if !by_server && tool == "run_code" && result.is_error && result.output.contains("TIMEOUT") {
+        result.output.push_str(timeout_advice(reg));
+    }
+
+    let mut content = model_content(reg, &tool, &result, window.as_deref().zip(batch.as_ref())).await;
+    if let (Some(window), Some(input)) = (&window, recorded_input) {
+        let detached = by_server && !rights.window_tool && !rights.team_tool;
+        content.extend(window.finish_tool(&tool, input, &result, detached).await.into_iter().map(text_block));
+    }
+    if reg.access.team_child && tool == "read" && !result.is_error {
+        content.extend(team::evidence_handle(reg, call_id.as_str()).map(text_block));
+    }
+    if !by_server {
+        keep_result(reg, call_id, tool, &result);
+    }
+    if queued_input_waits(reg) {
+        content.push(text_block(QUEUED_INPUT_NOTE));
+    }
+    close_call(reg, open);
+    let reply =
+        json!({"ok": !result.is_error, "is_error": result.is_error, "output": result.output, "content": content});
+    (StatusCode::OK, Json(reply))
+}
+
+/// The command line of AGY has no batch boundary where a waiting message could go in: the server keeps it from
+/// starting more tools instead. Bridges with a token per run have such a boundary, and children have no queue.
+fn has_no_input_boundary(reg: &SessionMcpRegistration) -> bool {
+    reg.scoped_token.is_none() && !reg.access.is_subagent
+}
+
+fn queued_input_waits(reg: &SessionMcpRegistration) -> bool {
+    has_no_input_boundary(reg)
+        && reg.input_control().is_some_and(|control| {
+            let state = control.state();
+            state.waiting && !state.steer && !state.hard_stopped
+        })
+}
+
+/// Counts the call as open, so that a steer can tell a run that only generates from one that runs tools. `Err` says why
+/// the run takes no more calls.
+fn open_call(reg: &SessionMcpRegistration) -> Result<Option<OpenToolCall>, &'static str> {
+    let Some(control) = reg.input_control() else { return Ok(None) };
+    if queued_input_waits(reg) {
+        return Err(QUEUED_INPUT_REFUSAL);
+    }
+    control.open_tool_call().map(Some).ok_or("NOT_STARTED: original run is no longer admitting tools")
+}
+
+fn close_call(reg: &SessionMcpRegistration, open: Option<OpenToolCall>) {
+    let Some(open) = open.filter(|_| has_no_input_boundary(reg)) else { return };
+    if open.finish_and_check_steered() {
+        if let Some(turn) = &reg.turn_jobs {
+            turn.stop_provider_step();
+        }
+    }
+}
+
+/// What a call may use besides the tools that every bridge has.
+struct Rights<'a> {
+    effort: Option<&'a EffortHandler>,
+    /// The window of the turn, when the bridge works with the catalog that shows its tools.
+    window: Option<&'a Arc<WindowTurn>>,
+    window_tool: bool,
+    team_tool: bool,
+    deployer: Option<hot::Deployer>,
+}
+
+/// `None`: this session is not offered the tool. Everything is checked before anything of the call starts.
+fn authorize<'a>(
+    inner: &BridgeMcpInner,
+    reg: &'a SessionMcpRegistration,
+    headers: &HeaderMap,
+    tool: &str,
+) -> Option<Rights<'a>> {
+    let access = &reg.access;
+    let readonly = reg.tool_runner.readonly_tool_access();
+    let catalog = headers.get("x-harness-mcp-catalog").and_then(|id| id.to_str().ok());
+    let lists_effort = |id| {
+        let mut catalogs = reg.catalogs.lock().expect("mcp catalogs");
+        catalogs.get(id).is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "effort"))
+    };
+    let effort = reg
+        .effort_handler
+        .as_ref()
+        .filter(|_| tool == "effort" && !access.is_subagent && readonly.is_none() && catalog.is_some_and(lists_effort));
+    let external = readonly.is_none()
+        && harness_tools::mcp::is_mcp_tool_name(tool)
+        && reg.tool_runner.mcp_tools_schema().iter().any(|known| known["name"] == tool);
+    let job = tool == "job" && readonly.is_none() && reg.turn_jobs.is_some();
+    let window = reg.window.as_ref().filter(|window| catalog == Some(window.catalog.as_str()));
+    let window_tool = window::tool(tool)
+        && window.is_some_and(|turn| tool != window::MISTAKE_TOOL || reg.mistake_trial_allowed(turn.mistake_trial()));
+    let team_tool = tool == "team" && (access.team_root || access.team_child);
+    let deployer = hot::deployer_for(inner, reg, tool, headers);
+
+    let known = ALLOWED_MCP_TOOLS.contains(&tool)
+        || external
+        || effort.is_some()
+        || job
+        || window_tool
+        || team_tool
+        || deployer.is_some();
+    let switched_off = match tool {
+        "browser" => !access.browser_enabled,
+        "session_logs" => readonly != Some(true),
+        "subagent" => access.disable_subagent || access.subagents_off,
+        _ => false,
+    };
+    // A session that only reads may still use its window and its team, and a lead may start members.
+    let closed_to_readers = !(team_tool || window_tool || access.team_lead && tool == "subagent")
+        && readonly.is_some_and(|logs| {
+            !matches!(tool, "run_code" | "report_blocker" | "report_safety_block") && !readonly_tool_allowed(tool, logs)
         });
+    let allowed = known && !switched_off && !closed_to_readers;
+    allowed.then_some(Rights { effort, window, window_tool, team_tool, deployer })
+}
+
+/// The bridges number their requests from one again after a restart, so their number alone does not name a call.
+fn new_call_id(inner: &BridgeMcpInner, request: Option<String>) -> crate::Result<CallId> {
+    let seq = inner.call_seq.fetch_add(1, Ordering::Relaxed);
+    let nonce = auth::random_secret()?;
+    Ok(CallId::new(format!("mcp_{nonce}_{}", request.unwrap_or_else(|| seq.to_string()))))
+}
+
+/// The calls that the server answers itself, and shells and scripts, which may go on as jobs. The flag is true when the
+/// answer is not the result of a tool: such a call is not handed to the provider step as completed.
+async fn answer_by_server(
+    inner: &BridgeMcpInner,
+    reg: &SessionMcpRegistration,
+    rights: &mut Rights<'_>,
+    call_id: &CallId,
+    tool: &str,
+    args: &mut Value,
+    cancel: &CancellationToken,
+) -> Option<(ToolExecResult, bool)> {
+    if let Some(deployer) = rights.deployer.take() {
+        return Some((hot::enqueue_deploy(deployer, &reg.session_id, args).await, true));
     }
-    let mut content =
-        match crate::runtime_bridge::tool_images::mcp_content(reg.image_store.as_ref(), &exec_res, reg.vision) {
-            Ok(content) => content,
-            Err(error) => vec![json!({"type":"text","text":format!("TOOL_IMAGE_DELIVERY_FAILED: {error}")})],
+    if rights.team_tool {
+        let (reg, args) = (reg.clone(), args.clone());
+        return Some((off_thread(move || team::execute(&reg, args)).await, true));
+    }
+    if let Some(window) = rights.window.filter(|_| rights.window_tool) {
+        return Some((window.execute(reg, tool, args.clone()).await, true));
+    }
+    if tool == "job" {
+        let Some(registry) = reg.tool_runner.bridge_job_registry() else {
+            return Some((jobs::failure("Background jobs are unavailable"), true));
         };
-    if let (Some(window), Some(batch)) = (window, hint_batch.as_ref()) {
-        window.dedup_high_context_hint(batch, &exec_res, &mut content).await;
+        let (store, control) = (reg.image_store.as_ref(), reg.input_control().map(Arc::as_ref));
+        let sid = &reg.session_id;
+        let result =
+            jobs::control_keyed_in_turn(store, sid, &registry, args, cancel.clone(), control, Some(call_id)).await;
+        return Some((result, true));
     }
-    // Only the model's copy changes; `output`, history and replay keep the JSON.
-    if req.tool == "run_code" {
-        if let Some(text) =
-            content.first().and_then(|block| block["text"].as_str()).and_then(harness_tools::run_code_model_text)
-        {
+    let (runner, turn) = (reg.tool_runner.clone(), reg.turn_jobs.as_deref());
+    jobs::dispatch(runner, turn, call_id, tool, args, cancel.clone(), inner.auto_after).await
+}
+
+async fn run_tool(
+    reg: &SessionMcpRegistration,
+    rights: &Rights<'_>,
+    call_id: &CallId,
+    tool: &str,
+    args: Value,
+    cancel: CancellationToken,
+) -> ToolExecResult {
+    if let Some(set_effort) = rights.effort {
+        if cancel.is_cancelled() {
+            return ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly("Turn cancelled") };
+        }
+        return set_effort(args).await;
+    }
+    // A shell or script of a child runs as a job of its turn, so that a hot switch can take it over.
+    let owned = tool == "subagent" || (reg.access.is_subagent && matches!(tool, "bash" | "run_code"));
+    match reg.turn_jobs.as_deref().filter(|_| owned) {
+        Some(turn) => {
+            reg.tool_runner.execute_in_turn(&turn.run_id(), call_id.clone(), tool.to_owned(), args, cancel).await
+        }
+        None => reg.tool_runner.execute(call_id.clone(), tool.to_owned(), args, cancel).await,
+    }
+}
+
+fn timeout_advice(reg: &SessionMcpRegistration) -> &'static str {
+    let can_background =
+        reg.turn_jobs.is_some() && reg.tool_runner.bridge_job_registry().is_some_and(|jobs| jobs.has_durable_owner());
+    if can_background {
+        "\nThis is the hard timeout. For a shorter foreground wait without stopping execution, use foreground_wait_ms."
+    } else {
+        "\nThis is the hard timeout. Split longer work into shorter foreground calls."
+    }
+}
+
+/// The result as the model reads it. Only this copy is changed: `output`, the history and a replay keep the original.
+async fn model_content(
+    reg: &SessionMcpRegistration,
+    tool: &str,
+    result: &ToolExecResult,
+    batch: Option<(&WindowTurn, &(String, String))>,
+) -> Vec<Value> {
+    let (store, vision) = (reg.image_store.clone(), reg.vision);
+    let content = if vision && !result.images.is_empty() {
+        let result = result.clone();
+        off_thread(move || crate::runtime_bridge::tool_images::mcp_content(store.as_ref(), &result, vision)).await
+    } else {
+        crate::runtime_bridge::tool_images::mcp_content(store.as_ref(), result, vision)
+    };
+    let mut content = content.unwrap_or_else(|error| vec![text_block(format!("TOOL_IMAGE_DELIVERY_FAILED: {error}"))]);
+    if let Some((window, batch)) = batch {
+        window.dedup_high_context_hint(batch, result, &mut content).await;
+    }
+    if tool == "run_code" {
+        let text =
+            content.first().and_then(|block| block["text"].as_str()).and_then(harness_tools::run_code_model_text);
+        if let Some(text) = text {
             content[0]["text"] = json!(text);
         }
     }
-    if let (Some(window), Some(input)) = (window, history_input) {
-        for line in
-            window.finish_tool(&req.tool, input, &exec_res, was_special && window_tool.is_none() && !team_tool).await
-        {
-            content.push(json!({"type":"text","text":line}));
-        }
-    }
-    if reg.team_child && req.tool == "read" && !exec_res.is_error {
-        if let Some(handle) = team::evidence_handle(reg, call_id.as_str()) {
-            content.push(json!({"type":"text","text":handle}));
-        }
-    }
-    if !was_special {
-        reg.completed.lock().expect("completed tools").push((call_id, req.tool, exec_res.clone()));
-        if exec_res.reported_stop().is_some() {
-            if let Some(turn) = &reg.turn_jobs {
-                if let Some(control) =
-                    turn.input_control.as_ref().filter(|_| !reg.is_subagent && reg.scoped_token.is_some())
-                {
-                    // The Claude SDK reads this after receiving the tool results and yields at the batch boundary.
-                    control.enqueue(false);
-                } else {
-                    // Legacy / AGY bridges stop the provider step without cancelling the owning actor turn.
-                    turn.stop_provider_step();
-                }
-            } else {
-                reg.turn_cancel.lock().expect("turn_cancel").cancel();
-            }
-        }
-    }
-    if agy_native_boundary {
-        if let Some(turn) = &reg.turn_jobs {
-            if let Some(control) = turn.input_control.as_ref() {
-                let state = control.state();
-                if state.waiting && !state.steer && !state.hard_stopped {
-                    content.push(json!({
-                        "type": "text",
-                        "text": "[Harness] A newer user message is queued and waiting. Do not start additional tool calls; conclude this turn briefly now so the queued message can be delivered immediately."
-                    }));
-                }
-            }
-        }
-        if let Some(open) = open_call {
-            if open.finish_and_check_steered() {
-                if let Some(turn) = &reg.turn_jobs {
-                    turn.stop_provider_step();
-                }
-            }
-        }
-    } else {
-        drop(open_call);
-    }
+    content
+}
 
-    (
-        StatusCode::OK,
-        Json(json!({
-            "ok": !exec_res.is_error,
-            "is_error": exec_res.is_error,
-            "output": exec_res.output,
-            "content": content,
-        })),
-    )
+/// Hands the result to the provider step. A tool that reports a blocker or a safety block also ends the step.
+fn keep_result(reg: &SessionMcpRegistration, call_id: CallId, tool: String, result: &ToolExecResult) {
+    reg.completed.lock().expect("completed tools").push((call_id, tool, result.clone()));
+    if result.reported_stop().is_none() {
+        return;
+    }
+    let Some(turn) = &reg.turn_jobs else {
+        reg.turn_cancel.lock().expect("turn_cancel").cancel();
+        return;
+    };
+    match turn.input_control.as_ref().filter(|_| !reg.access.is_subagent && reg.scoped_token.is_some()) {
+        // The Claude SDK reads this after it has the results of the tools, and yields at the end of the batch.
+        Some(control) => {
+            control.enqueue(false);
+        }
+        // The other bridges end the provider step; the turn of the session goes on.
+        None => turn.stop_provider_step(),
+    }
 }
 
 pub(crate) fn command_summary(name: &str, args: &Value) -> Option<String> {

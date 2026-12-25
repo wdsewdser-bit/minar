@@ -1,6 +1,7 @@
 //! A child on the AGY command line. It has no session actor: this file starts its turns and writes its events.
 
 use super::*;
+use crate::bridge_mcp::CatalogOptions;
 
 impl SessionToolRunner {
     pub(super) async fn run_agy_child(&self, mut dispatch: api::Dispatch<'_>) -> api::Report {
@@ -32,9 +33,11 @@ impl SessionToolRunner {
             through_gateway || tool_images::visible_with_table(&registry.capability_table(), &entry, model, false)
         });
         mcp.set_image_delivery(child_id, Some(self.store.clone()), vision);
-        mcp.set_browser_enabled(child_id, !plan.readonly && self.browser.enabled());
-        mcp.set_disable_subagent(child_id, true);
-        mcp.set_is_subagent(child_id, true);
+        mcp.update_access(child_id, |access| {
+            access.browser_enabled = !plan.readonly && self.browser.enabled();
+            access.disable_subagent = true;
+            access.is_subagent = true;
+        });
         let activity = mcp.tool_activity(child_id);
         let (started, now) = (dispatch.started_event(), auth::now_ms());
         observe_event(&self.dispatcher, &self.session_id, "subagent.started", None, started, None, now);
@@ -291,7 +294,10 @@ impl SessionToolRunner {
         let (endpoint, token, _) = registry.bridge_mcp().session_env(child_id)?;
         let agy_model = registry.expand_wire_model(provider_id, &entry.kind, model_id, thinking);
         let catalog = match &route.fork {
-            Some(fork) => registry.bridge_mcp().pin_turn_tools(child_id, schema, fork.supports_effort)?,
+            Some(fork) => {
+                let options = CatalogOptions { effort: fork.supports_effort, jobs: true, claude_sdk: false };
+                registry.bridge_mcp().pin_catalog(child_id, schema, options)?
+            }
             None => registry.bridge_mcp().pin_tools(child_id, schema)?,
         };
         let (catalog, window) = registry.bridge_mcp().pin_agy_window(

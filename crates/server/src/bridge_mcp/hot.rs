@@ -148,8 +148,8 @@ pub(super) fn deployer_for(
     headers: &HeaderMap,
 ) -> Option<Deployer> {
     if name != "deploy_hot"
-        || reg.is_subagent
-        || reg.disable_subagent
+        || reg.access.is_subagent
+        || reg.access.disable_subagent
         || reg.scoped_token.is_none()
         || reg.turn_jobs.is_none()
         || reg.tool_runner.readonly_tool_access().is_some()
@@ -542,10 +542,10 @@ impl BridgeMcpServer {
             catalogs,
             window,
             completed,
-            browser_enabled: reg.browser_enabled,
-            disable_subagent: reg.disable_subagent,
-            is_subagent: reg.is_subagent,
-            team: (reg.team_root, reg.team_child, reg.team_lead),
+            browser_enabled: reg.access.browser_enabled,
+            disable_subagent: reg.access.disable_subagent,
+            is_subagent: reg.access.is_subagent,
+            team: (reg.access.team_root, reg.access.team_child, reg.access.team_lead),
             team_job: reg.team_job,
             team_dispatch: reg.team_dispatcher.is_some(),
             image_delivery: reg.image_store.is_some(),
@@ -586,14 +586,14 @@ impl BridgeMcpServer {
             .expect("mcp catalogs")
             .replace_all(saved.catalogs.into_iter().map(|(id, tools)| (id, tools.into())));
         *reg.completed.lock().expect("completed tools") = saved.completed;
-        (reg.team_root, reg.team_child, reg.team_lead) = saved.team;
+        (reg.access.team_root, reg.access.team_child, reg.access.team_lead) = saved.team;
         reg.team_job = saved.team_job;
         reg.team_dispatcher = saved.team_dispatch.then(|| dispatcher.clone());
         reg.image_store = saved.image_delivery.then(|| store.clone());
         reg.vision = saved.vision;
-        reg.browser_enabled = saved.browser_enabled;
-        reg.disable_subagent = saved.disable_subagent;
-        reg.is_subagent = saved.is_subagent;
+        reg.access.browser_enabled = saved.browser_enabled;
+        reg.access.disable_subagent = saved.disable_subagent;
+        reg.access.is_subagent = saved.is_subagent;
         reg.window = saved.window.map(|state| Arc::new(window::WindowTurn::restore_hot(state, store, dispatcher)));
         Ok(())
     }

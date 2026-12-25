@@ -342,14 +342,16 @@ impl RuntimeService {
         let mcp = self.registry.bridge_mcp();
         let features = &stored.features;
         mcp.register_session(session_id, stored.workspace_root.clone(), Arc::clone(runner) as Arc<dyn ToolRunner>)?;
-        mcp.set_browser_enabled(session_id, features.enable_browser);
-        mcp.set_subagents_enabled(session_id, features.enable_subagents);
-        mcp.set_skeletal_handoff_enabled(session_id, features.enable_skeletal_handoff);
-        mcp.set_keeper_bash_enabled(session_id, runner.keeper_bash_enabled.load(Ordering::Acquire));
-        if stored.child.is_some() {
-            mcp.set_disable_subagent(session_id, true);
-            mcp.set_is_subagent(session_id, true);
-        }
+        mcp.update_access(session_id, |access| {
+            access.browser_enabled = features.enable_browser;
+            access.subagents_off = !features.enable_subagents;
+            access.skeletal_handoff = features.enable_skeletal_handoff;
+            access.keeper_bash_enabled = runner.keeper_bash_enabled.load(Ordering::Acquire);
+            if stored.child.is_some() {
+                access.disable_subagent = true;
+                access.is_subagent = true;
+            }
+        });
         Ok(())
     }
 }

@@ -2,6 +2,7 @@
 //! context or of the route opens a new one.
 
 use super::*;
+use crate::bridge_mcp::CatalogOptions;
 
 pub(super) async fn start(
     mut step: Step,
@@ -64,7 +65,8 @@ fn pin_tools(
     let protocol_error = |message| ProviderError::Protocol { message };
     let (sid, run, bridge_mcp) = (step.ids.session.clone(), step.ids.run.clone(), Arc::clone(&step.plan.bridge_mcp));
     let (endpoint, token, workspace) = bridge_mcp.session_env(&sid).map_err(protocol_error)?;
-    let catalog = bridge_mcp.pin_turn_tools(&sid, &request.tools_schema, true).map_err(protocol_error)?;
+    let options = CatalogOptions { effort: true, jobs: true, claude_sdk: false };
+    let catalog = bridge_mcp.pin_catalog(&sid, &request.tools_schema, options).map_err(protocol_error)?;
     let (catalog, window) = match step.store() {
         Some(store) => bridge_mcp.pin_agy_window(
             &sid,

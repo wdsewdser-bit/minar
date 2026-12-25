@@ -264,7 +264,7 @@ impl WindowTurn {
         };
         if let Some(actor) = &reg.actor {
             actor.upgrade().ok_or("No session actor")?.record_note(note).await.map_err(|e| e.to_string())?;
-        } else if self.is_automatic() && reg.is_subagent && !self.catalog.is_empty() {
+        } else if self.is_automatic() && reg.access.is_subagent && !self.catalog.is_empty() {
             // Standalone AGY children have their own stream but no in-memory tower.
             let session = harness_types::SessionId::new(&self.session);
             harness_runtime::rewind::execute_store_record_note(&self.store, &session, &note)

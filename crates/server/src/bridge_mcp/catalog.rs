@@ -60,6 +60,17 @@ impl BoundedCatalogs {
     }
 }
 
+/// What a run adds to the tools of its session.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CatalogOptions {
+    /// The model may set the effort of its next requests.
+    pub(crate) effort: bool,
+    /// Shells and scripts may go on in the background.
+    pub(crate) jobs: bool,
+    /// The Claude SDK drives the run: children may roll over by themselves, and the service may be deployed.
+    pub(crate) claude_sdk: bool,
+}
+
 #[derive(Clone)]
 pub struct PinnedBridgeCatalog {
     pub id: String,
@@ -79,8 +90,8 @@ impl SessionMcpRegistration {
         let readonly = self.tool_runner.readonly_tool_access();
         bridge_tool_definitions(
             readonly.is_some(),
-            self.browser_enabled,
-            self.disable_subagent || self.subagents_off,
+            self.access.browser_enabled,
+            self.access.disable_subagent || self.access.subagents_off,
             readonly == Some(true),
         )
         .iter()
@@ -90,7 +101,6 @@ impl SessionMcpRegistration {
 }
 
 impl BridgeMcpServer {
-    /// fork 子代理原样复用父会话的目录（保证工具前缀逐字节一致，限制只在执行层做）。
     /// A fork child adopts the parent catalog verbatim; restrictions are enforced at execution time only.
     pub(crate) fn adopt_catalog(&self, session_id: &str, catalog: &PinnedBridgeCatalog) -> Result<(), String> {
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");
@@ -108,43 +118,15 @@ impl BridgeMcpServer {
     /// Pin ordered bridge definitions for this request and its cache fork.
     /// Only the digest travels to the child environment (Windows process size limits).
     pub fn pin_tools(&self, session_id: &str, schema: &Value) -> Result<PinnedBridgeCatalog, String> {
-        self.pin_tools_for_backend(session_id, schema, false)
+        self.pin_catalog(session_id, schema, CatalogOptions::default())
     }
 
-    pub(crate) fn pin_tools_for_backend(
+    /// Pins the tools of a run: those of its session, and what `options` add.
+    pub(crate) fn pin_catalog(
         &self,
         session_id: &str,
         schema: &Value,
-        supports_effort: bool,
-    ) -> Result<PinnedBridgeCatalog, String> {
-        self.pin_catalog(session_id, schema, supports_effort, false, false)
-    }
-
-    pub(crate) fn pin_turn_tools(
-        &self,
-        session_id: &str,
-        schema: &Value,
-        supports_effort: bool,
-    ) -> Result<PinnedBridgeCatalog, String> {
-        self.pin_catalog(session_id, schema, supports_effort, true, false)
-    }
-
-    pub(crate) fn pin_claude_turn_tools(
-        &self,
-        session_id: &str,
-        schema: &Value,
-        supports_effort: bool,
-    ) -> Result<PinnedBridgeCatalog, String> {
-        self.pin_catalog(session_id, schema, supports_effort, true, true)
-    }
-
-    fn pin_catalog(
-        &self,
-        session_id: &str,
-        schema: &Value,
-        supports_effort: bool,
-        background: bool,
-        rollover_budget: bool,
+        options: CatalogOptions,
     ) -> Result<PinnedBridgeCatalog, String> {
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");
         let reg = sessions.get(session_id).ok_or_else(|| format!("MCP session not registered: {session_id}"))?;
@@ -174,8 +156,6 @@ impl BridgeMcpServer {
                 }
             }
         }
-        // 会话工具面里的 run_code 说明（v2 范式、按开关追加的字段说明）要原样带进桥目录；
-        // 否则固定内置定义会把它静默换回 v1。只读会话保留自己的说明。
         // Carry the session's run_code description (v2 text, feature notes) into the bridge catalog (readonly keeps its own text).
         let session_desc = schema["tools"]
             .as_array()
@@ -193,7 +173,7 @@ impl BridgeMcpServer {
             }
         }
         if reg.tool_runner.readonly_tool_access().is_none() {
-            if supports_effort && reg.effort_handler.is_some() {
+            if options.effort && reg.effort_handler.is_some() {
                 let mut effort = effort_tool_schema();
                 effort["description"] = json!("Set model/tier/thinking for the next model request (default duration: once). Use pinned for subsequent turns until changed.");
                 effort["parameters"]["properties"]["duration"]["default"] = json!("once");
@@ -204,24 +184,24 @@ impl BridgeMcpServer {
                     .map(mcp_definition),
             );
         }
-        if background && reg.tool_runner.bridge_job_registry().is_some_and(|jobs| jobs.has_durable_owner()) {
+        if options.jobs && reg.tool_runner.bridge_job_registry().is_some_and(|jobs| jobs.has_durable_owner()) {
             jobs::extend_catalog(&mut tools, "inputSchema");
         }
-        if rollover_budget {
+        if options.claude_sdk {
             advertise_subagent_rollover_budget(&mut tools, "inputSchema");
-            if !reg.is_subagent
-                && !reg.disable_subagent
+            if !reg.access.is_subagent
+                && !reg.access.disable_subagent
                 && reg.tool_runner.readonly_tool_access().is_none()
                 && self.inner.hot_deployer.lock().expect("hot deployer").is_some()
             {
                 tools.push(hot::deploy_tool_definition());
             }
         }
-        if reg.team_root || reg.team_lead {
-            team::extend_catalog(&mut tools, reg.team_lead, reg.team_child);
+        if reg.access.team_root || reg.access.team_lead {
+            team::extend_catalog(&mut tools, reg.access.team_lead, reg.access.team_child);
         }
-        if reg.team_root || reg.team_child {
-            tools.push(team::tool_definition(reg.team_child, reg.team_child && reg.team_lead));
+        if reg.access.team_root || reg.access.team_child {
+            tools.push(team::tool_definition(reg.access.team_child, reg.access.team_child && reg.access.team_lead));
         }
         let id = blake3::hash(&serde_json::to_vec(&tools).expect("serialize MCP catalog")).to_hex().to_string();
         let tools = reg.catalogs.lock().expect("mcp catalogs").get_or_insert_with(id.clone(), || tools.into());

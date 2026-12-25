@@ -35,7 +35,7 @@ pub(crate) mod window;
 pub(crate) use call::command_summary;
 use call::execute_mcp_tool;
 pub use catalog::PinnedBridgeCatalog;
-pub(crate) use catalog::{advertise_subagent_rollover_budget, DEFAULT_SUBAGENT_MAX_ROLLOVERS};
+pub(crate) use catalog::{advertise_subagent_rollover_budget, CatalogOptions, DEFAULT_SUBAGENT_MAX_ROLLOVERS};
 use catalog::{mcp_definition, BoundedCatalogs};
 pub(crate) use hot::HotMcpSession;
 use http::authorized_session;
@@ -43,6 +43,38 @@ use http::authorized_session;
 use http::{handle_mcp_catalog, handle_mcp_tool};
 
 type EffortHandler = Arc<dyn Fn(Value) -> BoxFuture<ToolExecResult> + Send + Sync>;
+
+/// What the tools of a session may do.
+#[derive(Clone, Copy)]
+pub(crate) struct SessionAccess {
+    pub(crate) browser_enabled: bool,
+    /// No children, and no jobs that outlive the turn: the session is a child itself.
+    pub(crate) disable_subagent: bool,
+    /// The feature `enable_subagents` is off: no children and no team, but still background jobs.
+    pub(crate) subagents_off: bool,
+    pub(crate) skeletal_handoff: bool,
+    pub(crate) keeper_bash_enabled: bool,
+    pub(crate) is_subagent: bool,
+    pub(crate) team_root: bool,
+    pub(crate) team_child: bool,
+    pub(crate) team_lead: bool,
+}
+
+impl Default for SessionAccess {
+    fn default() -> Self {
+        Self {
+            browser_enabled: true,
+            disable_subagent: false,
+            subagents_off: false,
+            skeletal_handoff: false,
+            keeper_bash_enabled: false,
+            is_subagent: false,
+            team_root: false,
+            team_child: false,
+            team_lead: false,
+        }
+    }
+}
 
 #[derive(Clone)]
 struct SessionMcpRegistration {
@@ -53,22 +85,13 @@ struct SessionMcpRegistration {
     api_window: Option<Arc<window::WindowTurn>>,
     image_store: Option<harness_store::Store>,
     vision: bool,
-    team_root: bool,
-    team_child: bool,
-    team_lead: bool,
     team_dispatcher: Option<crate::Dispatcher>,
     team_job: Option<String>,
     token: String,
     scoped_token: Option<String>,
     workspace_root: PathBuf,
     tool_runner: Arc<dyn ToolRunner>,
-    browser_enabled: bool,
-    disable_subagent: bool,
-    /// Session feature `enable_subagents=false`: no subagent/team tools (unlike `disable_subagent`, keeps native jobs).
-    subagents_off: bool,
-    skeletal_handoff: bool,
-    keeper_bash_enabled: bool,
-    is_subagent: bool,
+    access: SessionAccess,
     catalogs: Arc<Mutex<BoundedCatalogs>>,
     turn_cancel: Arc<Mutex<CancellationToken>>,
     activity: ToolActivity,
@@ -78,21 +101,25 @@ struct SessionMcpRegistration {
 }
 
 impl SessionMcpRegistration {
+    fn input_control(&self) -> Option<&Arc<harness_runtime::TurnInputControl>> {
+        self.turn_jobs.as_ref()?.input_control.as_ref()
+    }
+
     fn window_access(&self) -> bool {
-        self.is_subagent || self.tool_runner.readonly_tool_access().is_none()
+        self.access.is_subagent || self.tool_runner.readonly_tool_access().is_none()
     }
 
     fn automatic_window_access(&self) -> bool {
         // Delegations have their own rollover policy, independent of the parent's preset.
-        (self.skeletal_handoff || self.is_subagent) && self.window_access()
+        (self.access.skeletal_handoff || self.access.is_subagent) && self.window_access()
     }
 
     fn mistake_trial_allowed(&self, opted_in: bool) -> bool {
         // Allowing dispatch does not turn the main executor into a child or team participant.
         opted_in
-            && !self.is_subagent
-            && !self.team_child
-            && !self.team_lead
+            && !self.access.is_subagent
+            && !self.access.team_child
+            && !self.access.team_lead
             && self.tool_runner.readonly_tool_access().is_none()
     }
 }
@@ -154,3 +181,8 @@ struct McpToolRequest {
 }
 
 type McpHttpReply = (StatusCode, Json<Value>);
+
+/// Runs work on the database or on files away from the threads that serve all sessions.
+async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(work).await.expect("the blocking half of a tool call")
+}

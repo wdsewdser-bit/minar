@@ -27,11 +27,12 @@ async fn ultra_team_fork_keeps_sealed_catalog_and_rejects_team_actions() {
     let srv = BridgeMcpServer::new();
     srv.register_session("root", PathBuf::from("."), Arc::new(EchoToolRunner::default())).unwrap();
     let token = srv.register_session("fork", PathBuf::from("."), Arc::new(EchoToolRunner::default())).unwrap();
-    srv.set_disable_subagent("fork", true);
-    srv.set_is_subagent("fork", true);
+    srv.update_access("fork", |access| access.disable_subagent = true);
+    srv.update_access("fork", |access| access.is_subagent = true);
     let surface = harness_types::features::tool_surface_for_features(&harness_types::HarnessFeatures::ultra_saver());
-    srv.set_team_access("root", true, false, false);
-    let team = srv.pin_claude_turn_tools("root", &surface, false).unwrap();
+    srv.update_access("root", |access| (access.team_root, access.team_child, access.team_lead) = (true, false, false));
+    let team =
+        srv.pin_catalog("root", &surface, CatalogOptions { effort: false, jobs: true, claude_sdk: true }).unwrap();
     assert!(team.tools.iter().any(|tool| tool["name"] == "team"));
     assert!(team
         .tools
@@ -74,7 +75,7 @@ async fn subagents_feature_off_hides_and_rejects_subagent_tool() {
     };
     let on = srv.pin_tools("s", &harness_types::features::tool_surface_for_features(&classic)).unwrap();
     assert!(names(&on).contains(&"subagent".to_owned()));
-    srv.set_subagents_enabled("s", false);
+    srv.update_access("s", |access| access.subagents_off = true);
     classic.enable_subagents = false;
     let off = srv.pin_tools("s", &harness_types::features::tool_surface_for_features(&classic)).unwrap();
     assert!(!names(&off).contains(&"subagent".to_owned()));
@@ -126,8 +127,8 @@ async fn catalog_matches_shared_schema_and_applies_session_capabilities() {
     .unwrap();
     assert_eq!(unpinned, fixture["result"]);
 
-    srv.set_browser_enabled("writable", false);
-    srv.set_disable_subagent("writable", true);
+    srv.update_access("writable", |access| access.browser_enabled = false);
+    srv.update_access("writable", |access| access.disable_subagent = true);
     let required = harness_types::features::tool_surface_for_features(&harness_types::HarnessFeatures::ultra_saver());
     let pinned = srv.pin_tools("writable", &required).unwrap();
     let mut headers = auth(&token);
@@ -190,7 +191,7 @@ async fn retiring_subagent_revokes_tools_but_preserves_the_pinned_keeper_catalog
     let srv = BridgeMcpServer::new();
     let sid = "keep-child";
     let token = srv.register_session(sid, PathBuf::from("."), Arc::new(EchoToolRunner::default())).unwrap();
-    srv.set_is_subagent(sid, true);
+    srv.update_access(sid, |access| access.is_subagent = true);
     let catalog = srv.pin_tools(sid, &json!({})).unwrap();
     let mut headers = HeaderMap::new();
     headers.insert("x-harness-mcp-token", token.parse().unwrap());

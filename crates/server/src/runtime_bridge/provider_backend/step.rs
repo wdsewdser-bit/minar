@@ -47,7 +47,9 @@ impl Step {
             if step.plan.auto_handoff.is_some() || step.plan.safety_switch {
                 return Err(ProviderError::Protocol { message: "Automatic handoff requires Claude SDK".into() });
             }
-            step.plan.bridge_mcp.set_team_access(&step.ids.session, false, false, false);
+            step.plan.bridge_mcp.update_access(&step.ids.session, |access| {
+                (access.team_root, access.team_child, access.team_lead) = (false, false, false)
+            });
         }
         Ok(step)
     }

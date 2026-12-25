@@ -80,6 +80,7 @@ struct State {
     degraded: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct WindowTurn {
     pub(super) catalog: String,
     pub(super) nonce: String,
@@ -100,8 +101,8 @@ pub(crate) struct WindowTurn {
     /// Native API channel: the actor asks this controller at each tool boundary.
     in_turn: bool,
     child: bool,
-    budget_exhausted: std::sync::atomic::AtomicBool,
-    exhausted_rollovers: AtomicU64,
+    budget_exhausted: Arc<std::sync::atomic::AtomicBool>,
+    exhausted_rollovers: Arc<AtomicU64>,
     /// Shared by the controllers of one turn: a tool call may still use the old one when a new one takes over.
     state: Arc<tokio::sync::Mutex<State>>,
 }
@@ -184,8 +185,8 @@ impl WindowTurn {
             rollover_budget: saved.rollover_budget,
             in_turn: saved.in_turn,
             child: saved.child,
-            budget_exhausted: saved.budget_exhausted.into(),
-            exhausted_rollovers: saved.exhausted_rollovers.into(),
+            budget_exhausted: Arc::new(saved.budget_exhausted.into()),
+            exhausted_rollovers: Arc::new(saved.exhausted_rollovers.into()),
             state: Arc::new(tokio::sync::Mutex::new(saved.state)),
         }
     }
@@ -244,8 +245,8 @@ impl WindowTurn {
             rollover_budget: None,
             in_turn: false,
             child: false,
-            budget_exhausted: false.into(),
-            exhausted_rollovers: 0.into(),
+            budget_exhausted: Arc::new(false.into()),
+            exhausted_rollovers: Arc::new(0.into()),
             state: Arc::new(tokio::sync::Mutex::new(state)),
         }
     }
@@ -321,8 +322,8 @@ impl WindowTurn {
             // Opt-in experiment, independent of the mandatory context safety limits.
             cost_hint_tokens: number("HARNESS_CLAUDE_HANDOFF_COST_HINT_TOKENS", 0),
             rollover_budget: None,
-            budget_exhausted: false.into(),
-            exhausted_rollovers: 0.into(),
+            budget_exhausted: Arc::new(false.into()),
+            exhausted_rollovers: Arc::new(0.into()),
             state: Arc::new(tokio::sync::Mutex::new(State { window, ..State::default() })),
         })
     }
@@ -424,7 +425,12 @@ impl WindowTurn {
         result: &ToolExecResult,
         detached: bool,
     ) -> Vec<String> {
-        let mut state = self.state.lock().await;
+        let (turn, name, result) = (self.clone(), name.to_owned(), result.clone());
+        off_thread(move || turn.record_tool(&name, input, &result, detached)).await
+    }
+
+    fn record_tool(&self, name: &str, input: Value, result: &ToolExecResult, detached: bool) -> Vec<String> {
+        let mut state = self.state.blocking_lock();
         if state.degraded {
             return Vec::new();
         }
