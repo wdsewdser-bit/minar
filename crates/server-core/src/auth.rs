@@ -6,11 +6,16 @@ use harness_types::DeviceScope;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    path::Path,
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::watch;
+
+mod key_file;
+mod pair_code;
+pub use key_file::load_or_create_key;
+use pair_code::pair_hash;
+pub use pair_code::{canonical_pair_code, format_pair_code, random_pair_code, PAIR_CODE_ALPHABET};
 
 /// 只为网页导航协商 HTML，API 永远返回 JSON / HTML only for page navigation; APIs remain JSON.
 pub fn rejection_response(
@@ -36,7 +41,6 @@ pub fn rejection_response(
 }
 
 pub const TOKEN_DOMAIN: &[u8] = b"harness.device-token.v1\0";
-const PAIR_DOMAIN: &[u8] = b"harness.pair-code.v1\0";
 /// auth.key 对应的根设备 id / Root device id bound to auth.key.
 pub const LOCAL_ADMIN_ID: &str = "local-admin";
 pub fn cookie_name(headers: &HeaderMap) -> Result<String> {
@@ -79,51 +83,6 @@ pub fn constant_time_eq_opt(actual: Option<&str>, expected: &str) -> bool {
 }
 fn valid_secret(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-}
-/// 短配对码字母表：Crockford base32，去掉易混的 I/L/O/U，32 个符号 / Crockford base32 without the confusable I/L/O/U.
-pub const PAIR_CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-/// 手输短码：8 位、40 bit 熵、一次性、短期 / Typed short code: 8 chars, 40 bits, one-shot, short-lived.
-pub fn random_pair_code() -> Result<String> {
-    let mut raw = [0u8; 8];
-    getrandom::getrandom(&mut raw).map_err(|_| Error::internal())?;
-    Ok(raw.iter().map(|b| PAIR_CODE_ALPHABET[(b & 31) as usize] as char).collect())
-}
-/// 规范化手输短码：忽略分隔符与大小写，O 视作 0、I/L 视作 1 / Normalize a typed short code, ignoring dashes and case; O reads as 0, I/L as 1.
-pub fn canonical_pair_code(input: &str) -> Option<String> {
-    let mut out = String::with_capacity(8);
-    for ch in input.chars() {
-        if ch == '-' || ch == ' ' {
-            continue;
-        }
-        if !ch.is_ascii() {
-            return None;
-        }
-        let up = match ch.to_ascii_uppercase() {
-            'O' => '0',
-            'I' | 'L' => '1',
-            up => up,
-        };
-        if !PAIR_CODE_ALPHABET.contains(&(up as u8)) {
-            return None;
-        }
-        out.push(up);
-    }
-    if out.len() == 8 {
-        Some(out)
-    } else {
-        None
-    }
-}
-/// 展示形式 XXXX-XXXX / Display form XXXX-XXXX.
-pub fn format_pair_code(code: &str) -> String {
-    match canonical_pair_code(code) {
-        Some(c) => format!("{}-{}", &c[..4], &c[4..]),
-        None => code.to_owned(),
-    }
-}
-/// 短码按规范化形式哈希，长短码共用 pair_code 表 / Short codes hash over their canonical form.
-fn pair_hash(code: &str) -> String {
-    canonical_pair_code(code).map_or_else(|| digest(PAIR_DOMAIN, code), |c| digest(PAIR_DOMAIN, &c))
 }
 /// 只认回环 Origin 的本机主密钥通道 / Master key channel is loopback-origin only.
 pub fn is_loopback_origin(origin: &str) -> bool {
@@ -763,94 +722,6 @@ mod csrf_seed_tests {
         assert_eq!(csrf_seed_from_key(&key), csrf_seed_from_key(&key));
         assert_ne!(csrf_seed_from_key(&key), csrf_seed_from_key(&"j".repeat(64)));
         assert_ne!(csrf_seed_from_key(&key), digest(TOKEN_DOMAIN, &key), "seed must not equal the stored token hash");
-    }
-}
-
-/// 仅在调用者指定的目录操作，测试不访问真实家目录 / Only touch the supplied directory, never the real home in tests.
-pub fn load_or_create_key(directory: &Path) -> Result<String> {
-    use std::{fs, io::Write};
-    fs::create_dir_all(directory).map_err(|_| Error::internal())?;
-    secure_path(directory, true)?;
-    let path = directory.join("auth.key");
-    if path.exists() {
-        secure_path(&path, false)?;
-        let key = fs::read_to_string(&path).map_err(|_| Error::internal())?;
-        if !valid_secret(&key) {
-            return Err(Error::invalid());
-        }
-        return Ok(key);
-    }
-    let key = random_secret()?;
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&path).map_err(|_| Error::internal())?;
-    file.write_all(key.as_bytes()).map_err(|_| Error::internal())?;
-    file.sync_all().map_err(|_| Error::internal())?;
-    drop(file);
-    secure_path(&path, false)?;
-    Ok(key)
-}
-#[cfg(unix)]
-fn secure_path(path: &Path, directory: bool) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(if directory { 0o700 } else { 0o400 }))
-        .map_err(|_| Error::internal())
-}
-#[cfg(windows)]
-fn secure_path(path: &Path, directory: bool) -> Result<()> {
-    use std::{os::windows::ffi::OsStrExt, ptr};
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, LocalFree},
-        Security::{
-            Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW},
-            GetTokenInformation, SetFileSecurityW, TokenUser, DACL_SECURITY_INFORMATION,
-            PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
-        },
-        System::Threading::{GetCurrentProcess, OpenProcessToken},
-    };
-    // 所有权限定的受保护 DACL，移除继承 / Protected owner-only DACL, no inherited grants.
-    unsafe {
-        let mut token = ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return Err(Error::internal());
-        }
-        let mut needed = 0;
-        GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
-        let mut data = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
-        let ok = GetTokenInformation(token, TokenUser, data.as_mut_ptr().cast(), needed, &mut needed);
-        CloseHandle(token);
-        if ok == 0 {
-            return Err(Error::internal());
-        }
-        let user = &*(data.as_ptr().cast::<TOKEN_USER>());
-        let mut sid = ptr::null_mut();
-        if ConvertSidToStringSidW(user.User.Sid, &mut sid) == 0 {
-            return Err(Error::internal());
-        }
-        let mut len = 0;
-        while *sid.add(len) != 0 {
-            len += 1;
-        }
-        let sid_text = String::from_utf16_lossy(std::slice::from_raw_parts(sid, len));
-        LocalFree(sid.cast());
-        let rights = if directory { "OICI;FA" } else { ";FR" };
-        let sddl: Vec<u16> = format!("D:P(A;{rights};;;{sid_text})").encode_utf16().chain(Some(0)).collect();
-        let mut sd = ptr::null_mut();
-        if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, ptr::null_mut()) == 0 {
-            return Err(Error::internal());
-        }
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let ok = SetFileSecurityW(wide.as_ptr(), DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, sd);
-        LocalFree(sd);
-        if ok == 0 {
-            return Err(Error::internal());
-        }
-        Ok(())
     }
 }
 
