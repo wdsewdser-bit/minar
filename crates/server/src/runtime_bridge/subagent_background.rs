@@ -221,7 +221,20 @@ impl ProviderRegistry {
         cutoff: Option<u64>,
         writable_only: bool,
     ) -> Result<bool> {
-        Self::stop_live_children(self.matching_subagents(parent, cutoff, writable_only)).await
+        let stopped = Self::stop_live_children(self.matching_subagents(parent, cutoff, writable_only)).await;
+        self.messages_to_ended_children_settle().await;
+        stopped
+    }
+
+    /// What became of a message to a child is written a moment after the child has ended.
+    async fn messages_to_ended_children_settle(&self) {
+        let unsettled = || {
+            let running = self.subagent_runs.lock().expect("subagent runs");
+            self.child_messages.lock().expect("child messages").iter().any(|child| !running.contains_key(child))
+        };
+        while unsettled() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     fn matching_subagents(&self, parent: Option<&str>, cutoff: Option<u64>, writable_only: bool) -> Vec<LiveRun> {

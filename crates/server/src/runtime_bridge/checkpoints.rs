@@ -672,7 +672,7 @@ impl RuntimeService {
         let (seq, changed) = persistence::read_off_worker(&self.store, move |c| {
             let seq = get_stream_last_seq(c, &stream)?;
             // Only tool settlement telemetry may advance the stream while admission is sealed.
-            let changed = c.query_row("SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND seq>?2 AND type NOT IN ('job.changed','subagent.completed','subagent.failed','tool.state','permission.requested','permission.resolved','file.change','file.change.aborted','preflight.checked'))", (&stream,expected), |r| r.get::<_,bool>(0))?;
+            let changed = c.query_row("SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND seq>?2 AND type NOT IN ('job.changed','subagent.completed','subagent.failed','subagent.message','tool.state','permission.requested','permission.resolved','file.change','file.change.aborted','preflight.checked'))", (&stream,expected), |r| r.get::<_,bool>(0))?;
             Ok((seq, changed))
         })
         .await?;

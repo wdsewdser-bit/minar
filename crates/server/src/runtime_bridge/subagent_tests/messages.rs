@@ -68,6 +68,14 @@ async fn child_in_a_step(
     (child, gate)
 }
 
+/// Lets the time pass after which `send` answers, although the message still waits behind the step.
+async fn an_answer_is_due(f: &Fixture, child: &str) {
+    input_is_queued(f, child).await;
+    tokio::time::pause();
+    tokio::time::advance(SEND_ANSWER_AFTER).await;
+    tokio::time::resume();
+}
+
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_message_to_a_running_claude_child_is_an_input_of_its_own() {
     let run = Running::start().await;
@@ -125,13 +133,7 @@ async fn a_message_to_a_running_native_child_joins_its_next_request() {
 async fn a_message_that_a_child_never_read_comes_back_to_the_parent() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let (child, gate) = child_in_a_step(&f, &provider, &sid, says("done")).await;
-    let time_passes = async {
-        input_is_queued(&f, &child).await;
-        tokio::time::pause();
-        tokio::time::advance(SEND_ANSWER_AFTER).await;
-        tokio::time::resume();
-    };
-    let (sent, ()) = tokio::join!(f.subagent(&sid, send_to(&["scan"])), time_passes);
+    let (sent, ()) = tokio::join!(f.subagent(&sid, send_to(&["scan"])), an_answer_is_due(&f, &child));
     assert_eq!(answer(&sent)["items"][0]["state"], "queued");
     assert!(f.events(&sid, "subagent.message").is_empty(), "nobody knows yet what becomes of it");
     gate.notify_one();
@@ -144,6 +146,32 @@ async fn a_message_that_a_child_never_read_comes_back_to_the_parent() {
         text.contains(MESSAGE) && text.contains("它先结束了")
     };
     f.until("the turn of the parent", || requests(&provider, &sid).iter().any(returned)).await;
+    f.shutdown().await;
+}
+
+/// A revert ends the children of the turns that it takes back. What becomes of a message to one of them is no change
+/// that stops the revert, and no news for a session that has forgotten the message.
+#[harness_fixture_test::test]
+async fn a_revert_takes_back_a_message_that_still_waits() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    provider.push_low(says("anchor"));
+    send(&f, &sid, "anchor-turn").await;
+    f.finalized(&sid).await;
+    let handle = f.service.ensure_session(&sid).unwrap();
+    let checkpoint = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
+    let (child, _gate) = child_in_a_step(&f, &provider, &sid, reads_a_file()).await;
+    provider.push_low(tool_call_events("tell", "subagent", send_to(&["scan"])));
+    provider.push_low(says("told"));
+    send(&f, &sid, "tell-turn").await;
+    an_answer_is_due(&f, &child).await;
+    f.runs_finish(&sid, 2).await;
+    let revert = json!({
+        "session_id":sid, "expected_seq":f.seq(&sid), "target_checkpoint_id":checkpoint, "mode":"context_only"
+    });
+    f.service.session_context_mutate(&f.admin, "session.revert", command("revert", revert)).await.unwrap();
+    both_show(&f, &sid, &child, "ended");
+    assert!(f.service.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty());
+    assert!(notice(&f, &sid, "not_delivered").is_none());
     f.shutdown().await;
 }
 
