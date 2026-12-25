@@ -2,7 +2,9 @@
 
 use std::path::{Component, Path};
 
-use super::{cached_workspace_roots, path_for_node, strip_prefix_case_aware};
+use harness_process::path_for_node;
+
+use super::paths::{cached_workspace_roots, strip_prefix_case_aware};
 use crate::ToolsError;
 
 const MAX_GLOB_EXPANSIONS: usize = 256;

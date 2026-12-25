@@ -11,9 +11,13 @@ use ignore::{DirEntry, WalkBuilder, WalkState};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use super::edit::strip_line_ending;
 use super::glob::{glob_matches, parse_glob_pattern};
-use super::*;
+use super::paths::{resolve_workspace_path, WorkspacePath};
+use super::read::{decode_again, without_bom, HashReader};
+use super::{check_cancelled, file_step, is_skipped_dir};
 use crate::output_limit::first_chars;
+use crate::{CancelToken, ToolsError};
 
 const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// Threads of one search. Most of the time goes into opening files, so they help on a busy machine too.
