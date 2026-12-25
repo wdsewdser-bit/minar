@@ -1,10 +1,13 @@
 import { createEffect, createSignal, onCleanup } from "solid-js";
+import type { Language } from "../../../i18n/translate.ts";
 import {
   type AccentPref,
   accentPref,
+  languagePref,
   notifyPref,
   previewAppearance,
   setAccentPref,
+  setLanguagePref,
   setNotifyPref,
   setShowTimePref,
   setThemePref,
@@ -14,6 +17,7 @@ import {
 } from "../../../lib/prefs.ts";
 
 export interface AppearanceState {
+  language: Language;
   theme: ThemePref;
   accent: AccentPref;
   time: boolean;
@@ -31,6 +35,7 @@ const readPermission = () => (typeof Notification === "undefined" ? "unsupported
 /** How the page looks and notifies on this device. The look is a preview until it is saved. */
 export function createAppearanceDraft(props: AppearanceSource) {
   const saved = (): AppearanceState => ({
+    language: languagePref(),
     theme: themePref(),
     accent: accentPref(),
     time: showTimePref(),
@@ -57,6 +62,7 @@ export function createAppearanceDraft(props: AppearanceSource) {
     const next = draft();
     if (!next || !dirty()) return [];
     const run = async () => {
+      setLanguagePref(next.language);
       setThemePref(next.theme);
       setAccentPref(next.accent);
       setShowTimePref(next.time);

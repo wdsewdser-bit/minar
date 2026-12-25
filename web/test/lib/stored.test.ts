@@ -58,20 +58,22 @@ test("a browser without storage keeps the value until the page closes", () => {
   assert.doesNotThrow(() => writeStored("size", "small"));
 });
 
-test("the page starts in the saved theme, also when a release before 1.0 saved it", () => {
+test("the page starts in the saved theme and language, also when a release before 1.0 saved it", () => {
   const script = readFileSync(new URL("../../public/theme-init.js", import.meta.url), "utf8");
   const start = (saved: Record<string, string>, light = false) => {
     const dataset: Record<string, string> = {};
+    const html: { dataset: typeof dataset; lang?: string } = { dataset };
     runInNewContext(script, {
-      document: { documentElement: { dataset } },
+      document: { documentElement: html },
       localStorage: { getItem: (key: string) => saved[key] ?? null },
       matchMedia: () => ({ matches: light }),
     });
-    return dataset;
+    return html.lang ? { ...dataset, lang: html.lang } : dataset;
   };
   assert.deepEqual(start({}), { theme: "dark" });
   assert.deepEqual(start({ "harness.theme": "light", "harness.accent": "terra" }), { theme: "light", accent: "terra" });
   assert.deepEqual(start({ "harness.theme": "light", "minar.theme": "charcoal" }), { theme: "charcoal" });
   assert.deepEqual(start({ "minar.theme": "system" }, true), { theme: "light" });
   assert.deepEqual(start({ "minar.theme": "neon", "minar.accent": "pink" }), {});
+  assert.deepEqual(start({ "minar.language": "zh" }), { theme: "dark", lang: "zh-CN" });
 });

@@ -1,7 +1,9 @@
 import { createEffect, createSignal, type JSX, Show } from "solid-js";
 import { SettingsRow } from "../../components/SettingsCard.tsx";
+import { language } from "../../i18n/translate.ts";
 import { createFieldDrafts } from "../../lib/fieldDrafts.ts";
 import { parseContextWindowInput, parseOutputLimitInput } from "../../lib/format/tokens.ts";
+import { languagePref } from "../../lib/prefs.ts";
 import type { ProviderSave, ProviderStatus } from "../../rpc/wire.ts";
 import type { ModelListResponse, ModelPoolItem, ProviderDeleteResult } from "../../types.ts";
 import type { DevicesProps } from "../auth/Devices.tsx";
@@ -136,6 +138,10 @@ export function Settings(props: SettingsProps) {
   createEffect(() => props.onDirtyChange?.(bar.dirtyLabels().length > 0));
 
   const { saving } = bar;
+  // Another language needs a new start of the page. That waits until every draft is saved.
+  createEffect(() => {
+    if (languagePref() !== language && !saving() && !bar.dirtyLabels().length) window.location.reload();
+  });
   const openProviders = () => props.onSection("providers");
   return (
     <div class="settings">

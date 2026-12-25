@@ -2,6 +2,7 @@ import { For, Show } from "solid-js";
 import { Choices } from "../../../components/Choices.tsx";
 import { SettingsCard, SettingsRow } from "../../../components/SettingsCard.tsx";
 import { Toggle } from "../../../components/Toggle.tsx";
+import { LANGUAGE_NAMES, LANGUAGES, t } from "../../../i18n/translate.ts";
 import { ACCENTS, shownTheme, type ThemePref } from "../../../lib/prefs.ts";
 import type { AppearanceDraft } from "../drafts/createAppearanceDraft.ts";
 
@@ -24,6 +25,23 @@ export function AppearanceSection(props: { appearance: AppearanceDraft }) {
   const { current, edit, permission, canKeepDrafts } = props.appearance;
   return (
     <div class="settings-stack">
+      <SettingsCard
+        title={t("Language")}
+        sub={t("This changes the page, not the answers of the model. The page loads again after saving.")}
+      >
+        <div class="settings-card-body">
+          <Choices
+            label={t("Language")}
+            class="segmented"
+            options={LANGUAGES}
+            value={current().language}
+            onChange={(language) => edit({ language })}
+          >
+            {(id) => LANGUAGE_NAMES[id]}
+          </Choices>
+        </div>
+      </SettingsCard>
+
       <SettingsCard title="主题与色彩" sub="切换即可实时预览效果，点击底部“保存”后记住本设备偏好。">
         <Choices
           label="主题"
@@ -34,16 +52,16 @@ export function AppearanceSection(props: { appearance: AppearanceDraft }) {
           onChange={(theme) => edit({ theme })}
         >
           {(id) => {
-            const t = THEME_CARDS[id];
+            const card = THEME_CARDS[id];
             return (
               <>
-                <span class="settings-theme-preview" style={{ background: t.bg }} aria-hidden="true">
-                  <span class="settings-theme-bar" style={{ background: t.surface }} />
-                  <span class="settings-theme-dot" style={{ background: t.dot }} />
+                <span class="settings-theme-preview" style={{ background: card.bg }} aria-hidden="true">
+                  <span class="settings-theme-bar" style={{ background: card.surface }} />
+                  <span class="settings-theme-dot" style={{ background: card.dot }} />
                 </span>
                 <span class="settings-theme-label">
-                  <strong>{t.label}</strong>
-                  <small>{t.sub}</small>
+                  <strong>{card.label}</strong>
+                  <small>{card.sub}</small>
                 </span>
               </>
             );
