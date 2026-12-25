@@ -327,7 +327,7 @@ async fn offline_verification_wire_preserves_verdicts_and_call_ids() {
     }
 
     let cases: Vec<Value> =
-        serde_json::from_str(include_str!("../../../bridge/mcp/fixtures/verification-wire.json")).unwrap();
+        serde_json::from_str(include_str!("../../../../bridge/mcp/fixtures/verification-wire.json")).unwrap();
     let transport = MockTransport::with_outcomes(vec![
         reply("msg_offline_actions", &cases, "tool_use"),
         reply("msg_offline_done", &[], "end_turn"),

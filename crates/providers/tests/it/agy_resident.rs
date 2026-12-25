@@ -3,11 +3,6 @@
 //! The clock is paused: it only moves on when nothing is running, so the short limits below cannot expire because the
 //! machine is busy.
 
-#[path = "it/support/temp_dir.rs"]
-mod temp_dir;
-#[path = "it/support/turn_events.rs"]
-mod turn_events;
-
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,8 +20,8 @@ use tokio::sync::mpsc;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
-use temp_dir::TempDir;
-use turn_events::{assert_cancelled, assert_finished, collect, text, thinking, TurnEvent};
+use crate::support::temp_dir::TempDir;
+use crate::support::turn_events::{assert_cancelled, assert_finished, collect, text, thinking, TurnEvent};
 
 const MODEL: &str = "gemini-4-hydrogen-low";
 const CARBON: &str = "gemini-4-carbon-low";
