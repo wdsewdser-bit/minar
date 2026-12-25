@@ -1,9 +1,19 @@
 //! Idle cache protection. Monotonic request-start timestamps; never infer a renewed TTL from completion.
+use harness_types::is_claude_kind;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Duration};
 use tokio::time::Instant;
 
 const MIN_INTERVAL_SECS: u64 = 30;
+
+/// How long a provider of this kind keeps a prompt cache when nothing says more.
+pub fn default_ttl_secs(kind: &str) -> u64 {
+    if is_claude_kind(kind) || matches!(kind, "chatgpt" | "codex") {
+        3600
+    } else {
+        300
+    }
+}
 /// One week, the longest cache lifetime a setting may name.
 const MAX_TTL_SECS: u64 = 604_800;
 
@@ -120,16 +130,7 @@ impl Settings {
         } else if let Some(t) = self.providers.get(provider) {
             (*t, "provider")
         } else {
-            (
-                explicit_ttl.filter(|&t| t > 0).unwrap_or(
-                    if matches!(kind, "claude" | "claude-bridge" | "chatgpt" | "codex" | "codex-bridge") {
-                        3600
-                    } else {
-                        300
-                    },
-                ),
-                "default",
-            )
+            (explicit_ttl.filter(|&t| t > 0).unwrap_or_else(|| default_ttl_secs(kind)), "default")
         };
         let (interval_secs, interval_source) = match self
             .model_keepalive_intervals
