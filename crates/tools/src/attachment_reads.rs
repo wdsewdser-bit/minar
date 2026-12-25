@@ -6,7 +6,7 @@ use crate::{
 use harness_store::Store;
 use std::path::{Path, PathBuf};
 
-pub fn read_attachment(
+pub(crate) fn read_attachment(
     store: &Store,
     session: Option<&str>,
     path: &str,

@@ -1,7 +1,7 @@
 //! Media type and size of an image, read from its first bytes.
 
 /// Names and extensions lie now and then, so everything that stores or shows an image asks this.
-pub fn sniff_image(bytes: &[u8]) -> Option<(&'static str, u32, u32)> {
+pub(crate) fn sniff_image(bytes: &[u8]) -> Option<(&'static str, u32, u32)> {
     let (media_type, width, height) = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         let side = |at: usize| Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
         ("image/png", side(16)?, side(20)?)

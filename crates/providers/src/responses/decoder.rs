@@ -25,7 +25,7 @@ pub struct ResponsesStreamDecoder {
     refusals: BTreeMap<(u64, u64), String>,
     saw_terminal_event: bool,
     requested_service_tier: Option<String>,
-    // The subscription adapter and compatible relays are not the direct pricing protocol.
+    // The subscription adapter and compatible servers do not have the prices of the API.
     pub(crate) read_openai_cache_writes: bool,
 }
 
@@ -45,6 +45,89 @@ impl ResponsesStreamDecoder {
 
     pub(crate) fn set_requested_service_tier(&mut self, tier: Option<String>) {
         self.requested_service_tier = tier;
+    }
+
+    /// Notes the id of the answer and reports the service tier that was used.
+    fn note_response(&mut self, event: &str, response: &Value, out: &mut Vec<ModelEvent>) {
+        if let Some(id) = response["id"].as_str().filter(|id| !id.is_empty()) {
+            self.observed_id = Some(id.to_owned());
+        }
+        let (tier, requested) = (response["service_tier"].as_str(), &self.requested_service_tier);
+        if tier.is_some() || (event != "response.created" && requested.is_some()) {
+            let payload = json!({"service_tier": tier, "event": event, "requested_service_tier": requested});
+            let item = NativeItem { backend: "responses".into(), kind: "service_tier".into(), payload };
+            out.push(ModelEvent::NativeItemCaptured { item });
+        }
+    }
+
+    fn start_call(&mut self, event: &Value) {
+        let item = &event["item"];
+        let text = |key: &str| item[key].as_str();
+        let call = ActiveFunctionCall {
+            output_index: event["output_index"].as_u64(),
+            call_id: CallId::new(text("call_id").or(text("id")).unwrap_or("")),
+            name: text("name").unwrap_or("").to_owned(),
+            arguments: text("arguments").unwrap_or("").to_owned(),
+        };
+        self.active_calls.insert(item_key(&item["id"], event), call);
+    }
+
+    fn finish_item(&mut self, event: &Value, out: &mut Vec<ModelEvent>) {
+        let (index, item) = (event["output_index"].as_u64(), &event["item"]);
+        match item["type"].as_str() {
+            Some("function_call") => {
+                let tracked = self.active_calls.remove(&item_key(&item["id"], event));
+                self.finish_call(index, item, tracked, out);
+            }
+            Some("message") => self.finish_refusal_item(index.unwrap_or(0), item, out),
+            Some("reasoning") => {
+                // The whole item: id, summary and encrypted_content.
+                let (backend, kind) = ("responses".to_owned(), "reasoning".to_owned());
+                let item = NativeItem { backend, kind, payload: item.clone() };
+                out.push(ModelEvent::NativeItemCaptured { item });
+            }
+            _ => {}
+        }
+    }
+
+    /// The end of the answer: what is still open, the usage and the reason to stop.
+    fn finish(&mut self, incomplete: bool, response: &Value, out: &mut Vec<ModelEvent>) {
+        self.saw_terminal_event = true;
+        for (index, item) in response["output"].as_array().into_iter().flatten().enumerate() {
+            self.finish_refusal_item(index as u64, item, out);
+        }
+        self.finish_open_calls(&response["output"], out);
+        let reported = &response["usage"];
+        let usage = self.parse_usage(reported);
+        if response.get("usage").is_some() {
+            out.push(ModelEvent::Usage { usage: usage.clone() });
+        }
+        if let Some(id) = self.observed_id.as_deref() {
+            let input = reported["input_tokens"].as_u64();
+            let read = reported["input_tokens_details"]["cached_tokens"].as_u64();
+            out.push(crate::response_observation::direct(
+                "responses",
+                id,
+                Some(&usage),
+                input.is_some(),
+                reported["output_tokens"].is_u64(),
+                read.zip(input).is_some_and(|(read, input)| read <= input),
+                true,
+            ));
+        }
+        let class = if incomplete {
+            match StopClass::of(response["incomplete_details"]["reason"].as_str().unwrap_or_default()) {
+                StopClass::Normal => StopClass::Truncated,
+                class => class,
+            }
+        } else if self.refusals.values().any(|text| !text.is_empty()) {
+            StopClass::Safety
+        } else {
+            StopClass::Normal
+        };
+        let finish_reason = class.finish_reason(false).to_owned();
+        let native_finish_reason = response["status"].as_str().map(str::to_owned);
+        out.push(ModelEvent::Finished { finish_reason, native_finish_reason });
     }
 
     /// Emits a call from its closing item, filled up with what was streamed before it.
@@ -163,212 +246,85 @@ impl ResponsesStreamDecoder {
 
 impl SseEventDecoder for ResponsesStreamDecoder {
     fn on_sse_event(&mut self, event: SseEvent) -> Result<Vec<ModelEvent>, ProviderError> {
-        let trimmed = event.data.trim();
-        if trimmed.is_empty() {
+        let data = event.data.trim();
+        if data.is_empty() || data == "[DONE]" {
             return Ok(Vec::new());
         }
-        if trimmed == "[DONE]" {
-            return Ok(Vec::new());
-        }
-
-        let val: Value = serde_json::from_str(trimmed)
+        let val: Value = serde_json::from_str(data)
             .map_err(|err| ProviderError::Protocol { message: format!("invalid OpenAI Responses SSE JSON: {err}") })?;
-
-        let event_type = val.get("type").and_then(Value::as_str).or(event.event.as_deref()).unwrap_or("");
-
+        let kind = val["type"].as_str().or(event.event.as_deref()).unwrap_or("");
+        let part = (val["output_index"].as_u64().unwrap_or(0), val["content_index"].as_u64().unwrap_or(0));
+        let delta = || val["delta"].as_str().filter(|text| !text.is_empty()).map(str::to_owned);
         let mut out = Vec::new();
-        if matches!(event_type, "response.created" | "response.completed" | "response.incomplete") {
-            if let Some(id) = val["response"]["id"].as_str().filter(|id| !id.is_empty()) {
-                self.observed_id = Some(id.to_owned());
+        match kind {
+            "response.created" => self.note_response(kind, &val["response"], &mut out),
+            "response.completed" | "response.incomplete" => {
+                self.note_response(kind, &val["response"], &mut out);
+                self.finish(kind == "response.incomplete", &val["response"], &mut out);
             }
-            let tier = val.pointer("/response/service_tier").and_then(Value::as_str);
-            if tier.is_some() || (event_type != "response.created" && self.requested_service_tier.is_some()) {
-                out.push(ModelEvent::NativeItemCaptured { item: NativeItem {
-                    backend: "responses".into(), kind: "service_tier".into(),
-                    payload: json!({"service_tier": tier, "event": event_type, "requested_service_tier": self.requested_service_tier}),
-                }});
-            }
-        }
-
-        let output_index = val["output_index"].as_u64().unwrap_or(0);
-        let part_key = (output_index, val["content_index"].as_u64().unwrap_or(0));
-        match event_type {
+            "response.output_text.delta" => out.extend(delta().map(|text| ModelEvent::TextDelta { text })),
             "response.refusal.delta" => {
-                if let Some(delta) = val["delta"].as_str().filter(|s| !s.is_empty()) {
-                    self.refusals.entry(part_key).or_default().push_str(delta);
-                    out.push(ModelEvent::TextDelta { text: delta.to_owned() });
+                if let Some(text) = delta() {
+                    self.refusals.entry(part).or_default().push_str(&text);
+                    out.push(ModelEvent::TextDelta { text });
                 }
             }
             "response.refusal.done" | "response.content_part.done" => {
                 if let Some(full) = val["refusal"].as_str().or_else(|| val["part"]["refusal"].as_str()) {
-                    self.finish_refusal(part_key, full, &mut out);
+                    self.finish_refusal(part, full, &mut out);
                 }
             }
-            "response.output_text.delta" => {
-                if let Some(delta) = val.get("delta").and_then(Value::as_str) {
-                    if !delta.is_empty() {
-                        out.push(ModelEvent::TextDelta { text: delta.to_owned() });
-                    }
-                }
-            }
-            "response.reasoning_summary_part.added" => {
-                // Separate the parts of a summary: otherwise their headings run together.
-                if val["summary_index"].as_u64().unwrap_or(0) > 0 {
-                    out.push(ModelEvent::ReasoningDelta { text: "\n\n".to_owned() });
-                }
+            // The parts of a summary need a gap, or their headings run together.
+            "response.reasoning_summary_part.added" if val["summary_index"].as_u64().unwrap_or(0) > 0 => {
+                out.push(ModelEvent::ReasoningDelta { text: "\n\n".to_owned() });
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                if let Some(delta) = val.get("delta").and_then(Value::as_str) {
-                    if !delta.is_empty() {
-                        out.push(ModelEvent::ReasoningDelta { text: delta.to_owned() });
-                    }
-                }
+                out.extend(delta().map(|text| ModelEvent::ReasoningDelta { text }));
             }
-            "response.output_item.added" => {
-                if let Some(item) = val.get("item") {
-                    if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                        let item_key = item.get("id").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| {
-                            val.get("output_index").and_then(Value::as_u64).unwrap_or(0).to_string()
-                        });
-                        let call_id = item
-                            .get("call_id")
-                            .and_then(Value::as_str)
-                            .or_else(|| item.get("id").and_then(Value::as_str))
-                            .unwrap_or("")
-                            .to_owned();
-                        let name = item.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
-                        let args = item.get("arguments").and_then(Value::as_str).unwrap_or("").to_owned();
-                        self.active_calls.insert(
-                            item_key,
-                            ActiveFunctionCall {
-                                output_index: val["output_index"].as_u64(),
-                                call_id: CallId::new(call_id),
-                                name,
-                                arguments: args,
-                            },
-                        );
-                    }
-                }
-            }
+            "response.output_item.added" if val["item"]["type"] == "function_call" => self.start_call(&val),
             "response.function_call_arguments.delta" => {
-                let item_key = val
-                    .get("item_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| val.get("output_index").and_then(Value::as_u64).unwrap_or(0).to_string());
-                if let Some(delta) = val.get("delta").and_then(Value::as_str) {
-                    if let Some(call) = self.active_calls.get_mut(&item_key) {
-                        call.arguments.push_str(delta);
-                    }
+                let call = self.active_calls.get_mut(&item_key(&val["item_id"], &val));
+                if let (Some(call), Some(more)) = (call, delta()) {
+                    call.arguments.push_str(&more);
                 }
             }
             "response.function_call_arguments.done" => {
-                let item_key = val
-                    .get("item_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| val.get("output_index").and_then(Value::as_u64).unwrap_or(0).to_string());
-                if let Some(full) = val.get("arguments").and_then(Value::as_str) {
-                    if let Some(call) = self.active_calls.get_mut(&item_key) {
-                        call.arguments = full.to_owned();
-                    }
+                let call = self.active_calls.get_mut(&item_key(&val["item_id"], &val));
+                if let (Some(call), Some(all)) = (call, val["arguments"].as_str()) {
+                    call.arguments = all.to_owned();
                 }
             }
-            "response.output_item.done" => {
-                if let Some(item) = val.get("item") {
-                    match item.get("type").and_then(Value::as_str) {
-                        Some("function_call") => {
-                            let item_key =
-                                item.get("id").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| {
-                                    val.get("output_index").and_then(Value::as_u64).unwrap_or(0).to_string()
-                                });
-                            let tracked = self.active_calls.remove(&item_key);
-                            self.finish_call(val["output_index"].as_u64(), item, tracked, &mut out);
-                        }
-                        Some("message") => self.finish_refusal_item(output_index, item, &mut out),
-                        Some("reasoning") => {
-                            // The whole item: id, summary and encrypted_content.
-                            out.push(ModelEvent::NativeItemCaptured {
-                                item: NativeItem {
-                                    backend: "responses".to_owned(),
-                                    kind: "reasoning".to_owned(),
-                                    payload: item.clone(),
-                                },
-                            });
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            "response.completed" | "response.incomplete" => {
-                self.saw_terminal_event = true;
-                for (index, item) in val["response"]["output"].as_array().into_iter().flatten().enumerate() {
-                    self.finish_refusal_item(index as u64, item, &mut out);
-                }
-                self.finish_open_calls(&val["response"]["output"], &mut out);
-                if let Some(usage) = val.pointer("/response/usage") {
-                    out.push(ModelEvent::Usage { usage: self.parse_usage(usage) });
-                }
-                if let Some(id) = self.observed_id.as_deref() {
-                    let usage = &val["response"]["usage"];
-                    let read = usage["input_tokens_details"]["cached_tokens"].as_u64();
-                    let input = usage["input_tokens"].as_u64();
-                    out.push(crate::response_observation::direct(
-                        "responses",
-                        id,
-                        Some(&self.parse_usage(usage)),
-                        input.is_some(),
-                        usage["output_tokens"].is_u64(),
-                        read.zip(input).is_some_and(|(a, b)| a <= b),
-                        true,
-                    ));
-                }
-                let native_status = val.pointer("/response/status").and_then(Value::as_str).map(str::to_owned);
-                let class = if event_type == "response.incomplete" {
-                    match StopClass::of(
-                        val.pointer("/response/incomplete_details/reason").and_then(Value::as_str).unwrap_or_default(),
-                    ) {
-                        StopClass::Normal => StopClass::Truncated,
-                        class => class,
-                    }
-                } else if self.refusals.values().any(|text| !text.is_empty()) {
-                    StopClass::Safety
-                } else {
-                    StopClass::Normal
-                };
-                let finish_reason = class.finish_reason(false).to_owned();
-                out.push(ModelEvent::Finished { finish_reason, native_finish_reason: native_status });
-            }
-            "response.failed" | "error" => {
-                // response.failed has the error in response.error, the error event has message and code itself.
-                let field = |name: &str| {
-                    [val.pointer("/response/error"), val.get("error"), Some(&val)]
-                        .into_iter()
-                        .flatten()
-                        .find_map(|node| node.get(name).and_then(Value::as_str).filter(|s| !s.is_empty()))
-                };
-                let nested = val.pointer("/response/error").or_else(|| val.get("error")).unwrap_or(&Value::Null);
-                let kind = nested["type"].as_str();
-                let message = labelled_error_message(
-                    field("message").unwrap_or("Responses stream error"),
-                    field("code").or(kind),
-                );
-                return Err(classify_inband_error(&json!({ "code": field("code"), "type": kind }), message));
-            }
+            "response.output_item.done" => self.finish_item(&val, &mut out),
+            "response.failed" | "error" => return Err(reported_error(&val)),
             _ => {}
         }
-
         Ok(out)
     }
 
     fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ProviderError> {
-        if !self.saw_terminal_event {
-            // The stream ended early: an open function_call must not come out, this is an error.
-            self.active_calls.clear();
-            return Err(ProviderError::Protocol {
-                message: "OpenAI Responses SSE stream ended prematurely before response.completed".to_owned(),
-            });
+        if self.saw_terminal_event {
+            return Ok(Vec::new());
         }
-        Ok(Vec::new())
+        Err(ProviderError::Protocol {
+            message: "OpenAI Responses SSE stream ended prematurely before response.completed".to_owned(),
+        })
     }
+}
+
+/// What the events of one item have in common: its id, or its place in the output if it has none.
+fn item_key(id: &Value, event: &Value) -> String {
+    id.as_str().map_or_else(|| event["output_index"].as_u64().unwrap_or(0).to_string(), str::to_owned)
+}
+
+/// `response.failed` has the error in `response.error`; the `error` event has its fields at the top or in `error`.
+fn reported_error(event: &Value) -> ProviderError {
+    let nested = [&event["response"]["error"], &event["error"]];
+    let field = |name: &str| {
+        let mut places = nested.into_iter().chain([event]);
+        places.find_map(|place| place[name].as_str().filter(|text| !text.is_empty()))
+    };
+    let kind = nested.iter().find_map(|error| error["type"].as_str());
+    let message = field("message").unwrap_or("Responses stream error");
+    let message = labelled_error_message(message, field("code").or(kind));
+    classify_inband_error(&json!({ "code": field("code"), "type": kind }), message)
 }

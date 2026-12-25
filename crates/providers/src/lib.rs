@@ -20,6 +20,9 @@ pub mod extra_body;
 #[cfg(test)]
 extern crate self as harness_providers;
 #[cfg(test)]
+#[path = "../tests/it/support/conversation.rs"]
+mod conversation;
+#[cfg(test)]
 #[path = "../tests/it/support/fake_transport.rs"]
 mod fake_transport;
 #[cfg(test)]
@@ -97,6 +100,17 @@ pub use stream::{
     HttpTimeoutConfig, HttpTransport, HttpTransportError, ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
     SseParser,
 };
+
+/// The home of a test program that has no `HARNESS_HOME`: beside the program, so that a test never uses the accounts of the user
+/// of this computer.
+#[cfg(any(test, feature = "test-support"))]
+fn test_home() -> Option<std::path::PathBuf> {
+    if std::env::var_os("HARNESS_HOME").is_some() {
+        return None;
+    }
+    let program = std::env::current_exe().expect("the path of the test program");
+    Some(program.with_file_name("test-home"))
+}
 
 /// A boxed future without a lifetime.
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;

@@ -15,7 +15,7 @@ function keys(name: string) {
 const events = source("../../../crates/types/src/events.rs");
 const live = source("../../../crates/types/src/live.rs");
 const features = source("../../../crates/types/src/features.rs");
-const replay = source("../../../crates/server-export/src/replay.rs");
+const replay = source("../../../crates/server-export/src/replay/rows.rs");
 function fields(file: string, name: string) {
   const body = file.split("pub struct " + name + " {")[1]?.split(/^}/m)[0];
   assert.ok(body, name);
@@ -67,7 +67,7 @@ test("every state of a job and of a daemon has a name", () => {
 
 test("events and live blocks have the keys that the server sends", () => {
   // The replay query builds every event a client receives.
-  const event = replay.match(/json_object\(('event_id',.*?)\) END/)?.[1];
+  const event = replay.match(/json_object\(('event_id',.*?)\) END/s)?.[1];
   assert.ok(event, "the event of the replay query");
   assert.deepEqual(keys("DurableEvent"), Array.from(event.matchAll(/'(\w+)',/g), (m) => m[1]).sort());
   assert.deepEqual(keys("LiveBlockDelta"), fields(live, "LiveBlockDelta").sort());

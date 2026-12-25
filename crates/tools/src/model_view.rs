@@ -298,7 +298,7 @@ pub fn project_tool_result_js_additive<'a>(
 }
 
 /// Detect lossy string coercion in the original console logs, not in return values.
-pub fn object_object_log_hint(logs: &[String]) -> Option<String> {
+pub(crate) fn object_object_log_hint(logs: &[String]) -> Option<String> {
     let count: usize = logs.iter().map(|log| log.matches("[object Object]").count()).sum();
     (count >= 3).then(|| format!(
         "hint: [object Object] is {count} times in the output. An object was turned into a string (join, template literal); use JSON.stringify(x) or console.log(x)."
@@ -306,7 +306,7 @@ pub fn object_object_log_hint(logs: &[String]) -> Option<String> {
 }
 
 /// Format a concise model-visible hint when runner dropped console calls due to log budget.
-pub fn logs_truncated_hint(
+pub(crate) fn logs_truncated_hint(
     logs_truncated: Option<bool>,
     dropped_log_calls: Option<u64>,
     dropped_error_calls: Option<u64>,
@@ -824,6 +824,28 @@ mod tests {
             raw[flag] = json!(true);
             assert!(kept_of_bash(&raw).contains(&flag.to_owned()), "{flag}");
         }
+    }
+
+    #[test]
+    fn source_and_facts_are_added_only_with_their_features() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.py"), "one\ntwo\n").unwrap();
+        let mut raw = bash_fixture();
+        raw["status"] = json!("failed");
+        raw["exit_code"] = json!(1);
+        raw["stdout"] = json!("  File \"a.py\", line 2, in f\n=== 1 failed, 2 passed in 0.05s ===\n");
+        let view = |features: &HarnessFeatures| {
+            project_tool_result_with_context("bash", &raw, features, Some(root.path())).into_owned()
+        };
+        let plain = project_tool_result("bash", &raw).into_owned();
+        assert_eq!(view(&HarnessFeatures::default()), plain);
+
+        let both = HarnessFeatures { trace_bundling: true, receipt_facts: true, ..HarnessFeatures::default() };
+        let mut result = view(&both);
+        let mut added = |name: &str| result.as_object_mut().unwrap().remove(name).unwrap();
+        assert_eq!(added("trace_bundle")["frames"][0]["lines"], json!(["1: one", "2: two"]));
+        assert_eq!(added("receipt_facts")["verified_coverage"][0]["counts"]["passed"], 2);
+        assert_eq!(result, plain);
     }
 
     #[test]

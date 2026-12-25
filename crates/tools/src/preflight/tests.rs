@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -6,8 +7,26 @@ use super::checker::SyntaxPreflightChecker;
 use super::command::{run_command_until, CommandExecOutcome};
 use super::compile::{parse_cargo_short_diagnostics, parse_tsc_diagnostics};
 use super::syntax::{SyntaxCheck, SyntaxToolOutcome, SyntaxToolRunner};
-use super::{run_preflight_gate, FileResults, PreflightChecker, PreflightStatus, TouchedFile};
+use super::{
+    run_preflight_gate, FileResults, PreflightChecker, PreflightStatus, TierCheckResult, TierLimit, TouchedFile,
+};
+use crate::jobs::CancelToken;
 use crate::journal::ChangeOperation;
+
+fn half_a_minute() -> std::process::Command {
+    let (program, args): (_, &[&str]) =
+        if cfg!(windows) { ("ping", &["-n", "31", "127.0.0.1"]) } else { ("sleep", &["30"]) };
+    let mut command = harness_process::command(program);
+    command.args(args);
+    command
+}
+
+#[test]
+fn a_command_that_takes_too_long_is_reported_as_out_of_time() {
+    let deadline = Instant::now() + Duration::from_millis(80);
+    let outcome = run_command_until(half_a_minute(), None, deadline, &CancelToken::new());
+    assert!(matches!(outcome, CommandExecOutcome::TimedOut), "{outcome:?}");
+}
 
 #[test]
 fn a_check_that_runs_out_of_time_ends_its_tool_and_its_thread() {
@@ -37,19 +56,7 @@ fn a_check_that_runs_out_of_time_ends_its_tool_and_its_thread() {
             self.running.store(true, Ordering::Release);
             let _running = Running(Arc::clone(&self.running));
             self.began.store(true, Ordering::Release);
-            #[cfg(windows)]
-            let cmd = {
-                let mut c = harness_process::command("ping");
-                c.args(["-n", "30", "127.0.0.1"]);
-                c
-            };
-            #[cfg(not(windows))]
-            let cmd = {
-                let mut c = harness_process::command("sleep");
-                c.arg("30");
-                c
-            };
-            match run_command_until(cmd, None, check.deadline, check.cancel) {
+            match run_command_until(half_a_minute(), None, check.deadline, check.cancel) {
                 CommandExecOutcome::TimedOut => SyntaxToolOutcome::Skipped,
                 _ => SyntaxToolOutcome::Passed,
             }
@@ -79,8 +86,43 @@ fn a_check_that_runs_out_of_time_ends_its_tool_and_its_thread() {
     panic!("the check never began");
 }
 
+/// Neither a tool nor a whole checker has to know of the limit.
 #[test]
-fn tier2_parsers_and_opt_in_cargo_check_compile_preflight() {
+fn an_answer_that_comes_too_late_is_no_pass_and_nobody_waits_for_it() {
+    #[derive(Clone)]
+    struct Late;
+    impl SyntaxToolRunner for Late {
+        fn check_syntax(&self, _: &SyntaxCheck) -> SyntaxToolOutcome {
+            std::thread::sleep(Duration::from_secs(20));
+            SyntaxToolOutcome::Passed
+        }
+    }
+    impl PreflightChecker for Late {
+        fn check_tier1(&self, _: &Path, _: &[TouchedFile], _: &TierLimit) -> TierCheckResult {
+            std::thread::sleep(Duration::from_secs(20));
+            TierCheckResult::Passed
+        }
+        fn check_tier2(&self, _: &Path, _: &[TouchedFile], _: &TierLimit) -> TierCheckResult {
+            TierCheckResult::Passed
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.rs");
+    std::fs::write(&file, "").unwrap();
+    let touched = [TouchedFile { path_display: "a.rs".into(), abs_path: file, operation: ChangeOperation::Create }];
+    let checkers: [Arc<dyn PreflightChecker>; 2] =
+        [Arc::new(SyntaxPreflightChecker::with_runner(Arc::new(Late))), Arc::new(Late)];
+    for checker in checkers {
+        let started = Instant::now();
+        let outcome =
+            run_preflight_gate(&checker, dir.path(), &touched, Duration::from_millis(50), false, Duration::ZERO);
+        assert_eq!(outcome.status, PreflightStatus::Skipped);
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    }
+}
+
+#[test]
+fn the_messages_of_cargo_and_tsc_are_read_with_file_and_line() {
     let cargo_out = "\
 src\\lib.rs:3:12: warning: unused variable
 src\\lib.rs:12:5: error[E0308]: mismatched types
@@ -108,8 +150,10 @@ src/util.ts:22:3 - error TS2304: Cannot find name 'missing'.
     assert_eq!(ts_diags[1].path.as_deref(), Some("src/util.ts"));
     assert_eq!(ts_diags[1].line, Some(22));
     assert!(ts_diags[1].message.contains("TS2304"));
+}
 
-    // End-to-end opt-in Tier 2 compile preflight on a minimal standalone Rust crate.
+#[test]
+fn a_type_error_is_found_only_by_the_second_tier() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("Cargo.toml"),
@@ -140,7 +184,6 @@ src/util.ts:22:3 - error TS2304: Cannot find name 'missing'.
     assert_eq!(ok.tier2_status, PreflightStatus::Passed, "{ok:?}");
     assert!(ok.allow_squash);
 
-    // Introduce a real Rust type error (syntactically valid for Tier 1, caught by Tier 2 cargo check).
     std::fs::write(&lib_rs, "pub fn add(a: i32, b: i32) -> i32 {\n    \"wrong\"\n}\n").unwrap();
     let fail = gate();
     assert_eq!(fail.tier2_status, PreflightStatus::Failed, "{fail:?}");

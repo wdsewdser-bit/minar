@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub fn executable() -> Result<PathBuf> {
+pub(crate) fn executable() -> Result<PathBuf> {
     if cfg!(windows) {
         for product in ["Microsoft/Edge/Application/msedge.exe", "Google/Chrome/Application/chrome.exe"] {
             for root in ["PROGRAMFILES(X86)", "PROGRAMFILES", "LOCALAPPDATA"] {
@@ -89,13 +89,13 @@ async fn wait_for_profile(profile: &Path) {
     OURS.lock().unwrap().insert(profile.to_owned());
 }
 
-pub struct LocalProcess {
+pub(crate) struct LocalProcess {
     child: Child,
     #[cfg(windows)]
     job: crate::JobObject,
 }
 impl LocalProcess {
-    pub async fn spawn(profile: &Path, headed: bool) -> Result<Self> {
+    pub(crate) async fn spawn(profile: &Path, headed: bool) -> Result<Self> {
         wait_for_profile(profile).await;
         let log = browser::prepare(profile).map_err(|e| e.to_string())?;
         let mut cmd = harness_process::command(executable()?);
@@ -112,10 +112,10 @@ impl LocalProcess {
             Ok(Self { child })
         }
     }
-    pub fn pid(&self) -> u32 {
+    pub(crate) fn pid(&self) -> u32 {
         self.child.id()
     }
-    pub fn terminate(&mut self) -> bool {
+    pub(crate) fn terminate(&mut self) -> bool {
         #[cfg(windows)]
         {
             let _ = self.job.terminate(1);
@@ -129,7 +129,7 @@ impl LocalProcess {
     }
     /// On Windows the browser is what runs in the job. The launcher says nothing about it: it can hand the browser to a
     /// child and exit 0, and it can be reported as running long after the last process has left the job.
-    pub fn alive(&mut self) -> bool {
+    pub(crate) fn alive(&mut self) -> bool {
         #[cfg(windows)]
         {
             self.job.active_process_count().is_ok_and(|n| n > 0)
@@ -139,8 +139,9 @@ impl LocalProcess {
             self.child.try_wait().ok().flatten().is_none()
         }
     }
-    pub async fn endpoint(&mut self, profile: &Path) -> Result<String> {
-        for _ in 0..120 {
+    /// Waits as long as the caller permits.
+    pub(crate) async fn endpoint(&mut self, profile: &Path) -> Result<String> {
+        loop {
             if !self.alive() {
                 let log = std::fs::read_to_string(profile.join(browser::LOG)).unwrap_or_default();
                 return Err(format!(
@@ -153,7 +154,6 @@ impl LocalProcess {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        Err("Timed out reading DevToolsActivePort".into())
     }
 }
 impl Drop for LocalProcess {
@@ -182,6 +182,10 @@ fn args(profile: &Path, headed: bool) -> Vec<String> {
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-background-mode",
+            // No task asked for components and preinstalled extensions. With a new profile the browser fetches them at
+            // once, and it leaves the packages in the temp directory when it is ended meanwhile.
+            "--disable-component-update",
+            "--disable-default-apps",
             "--disable-features=msEdgeSidebarV2",
             "--window-size=1280,900",
         ]
@@ -207,7 +211,7 @@ impl Process {
         let endpoint = s.endpoint.ok_or("keeper browser has no DevTools endpoint")?;
         Ok(Self::Keeper { keeper, id, pid: s.pid, endpoint, stopped: false })
     }
-    pub async fn spawn(profile: &Path, headed: bool, keeper: Option<Arc<dyn KeeperProcesses>>) -> Result<Self> {
+    pub(crate) async fn spawn(profile: &Path, headed: bool, keeper: Option<Arc<dyn KeeperProcesses>>) -> Result<Self> {
         let Some(keeper) = keeper else {
             return LocalProcess::spawn(profile, headed).await.map(Self::Local);
         };
@@ -226,7 +230,7 @@ impl Process {
             .map_err(|e| e.to_string())?;
         Self::from_status(keeper, id, status)
     }
-    pub fn reconnect(keeper: Arc<dyn KeeperProcesses>, pid: u32) -> Result<Self> {
+    pub(crate) fn reconnect(keeper: Arc<dyn KeeperProcesses>, pid: u32) -> Result<Self> {
         let id = "browser".to_string();
         let status = keeper.status(&id).map_err(|e| e.to_string())?;
         if status.pid != pid {
@@ -234,19 +238,19 @@ impl Process {
         }
         Self::from_status(keeper, id, status)
     }
-    pub fn keeper(&self) -> Option<Arc<dyn KeeperProcesses>> {
+    pub(crate) fn keeper(&self) -> Option<Arc<dyn KeeperProcesses>> {
         match self {
             Self::Keeper { keeper, .. } => Some(keeper.clone()),
             Self::Local(_) => None,
         }
     }
-    pub fn pid(&self) -> u32 {
+    pub(crate) fn pid(&self) -> u32 {
         match self {
             Self::Local(p) => p.pid(),
             Self::Keeper { pid, .. } => *pid,
         }
     }
-    pub fn alive(&mut self) -> bool {
+    pub(crate) fn alive(&mut self) -> bool {
         match self {
             Self::Local(p) => p.alive(),
             Self::Keeper { keeper, id, .. } => keeper.status(id).is_ok_and(|s| s.running),
@@ -254,13 +258,13 @@ impl Process {
     }
     /// A user can close the last headed window. Forget only a confirmed exited keeper
     /// entry so the next tool call can launch it again on the same profile.
-    pub fn exited(&mut self) -> bool {
+    pub(crate) fn exited(&mut self) -> bool {
         match self {
             Self::Local(p) => !p.alive(),
             Self::Keeper { keeper, id, .. } => keeper.status(id).is_ok_and(|s| !s.running) && keeper.forget(id).is_ok(),
         }
     }
-    pub fn terminate(&mut self) -> bool {
+    pub(crate) fn terminate(&mut self) -> bool {
         match self {
             Self::Local(p) => p.terminate(),
             Self::Keeper { keeper, id, stopped, .. } => {
@@ -274,7 +278,7 @@ impl Process {
             }
         }
     }
-    pub async fn endpoint(&mut self, profile: &Path) -> Result<String> {
+    pub(crate) async fn endpoint(&mut self, profile: &Path) -> Result<String> {
         match self {
             Self::Local(p) => p.endpoint(profile).await,
             Self::Keeper { endpoint, .. } => Ok(endpoint.clone()),
@@ -295,7 +299,9 @@ impl Drop for Starting {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{BrowserService, Limits, LIMITS};
     use super::*;
+    use serde_json::json;
 
     fn write_launcher(path: &Path) {
         std::fs::write(path, "").unwrap();
@@ -347,27 +353,44 @@ mod tests {
 
     /// A browser on its way out still holds the lock file open.
     #[cfg(windows)]
-    #[tokio::test(start_paused = true)]
-    async fn a_new_browser_waits_for_the_one_ended_here_but_not_for_that_of_somebody_else() {
+    fn lock(profile: &Path) -> std::fs::File {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_SHARE_READ: u32 = 1;
+        let mut open = std::fs::File::options();
+        open.write(true).create(true).truncate(true).share_mode(FILE_SHARE_READ);
+        open.open(profile.join("lockfile")).unwrap()
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(start_paused = true)]
+    async fn a_new_browser_waits_for_the_one_ended_here_but_not_for_that_of_somebody_else() {
         let profile = tempfile::tempdir().unwrap();
-        let lock = || {
-            let mut open = std::fs::File::options();
-            open.write(true).create(true).truncate(true).share_mode(FILE_SHARE_READ);
-            open.open(profile.path().join("lockfile")).unwrap()
-        };
         let ready = || tokio::time::timeout(Duration::from_secs(60), wait_for_profile(profile.path()));
 
-        let foreign = lock();
+        let foreign = lock(profile.path());
         assert!(ready().await.is_ok(), "the start goes on, and the browser reports that its profile is in use");
         drop(foreign);
         assert!(ready().await.is_ok());
 
-        let own = lock();
+        let own = lock(profile.path());
         assert!(ready().await.is_err(), "a browser started now would exit at once");
         drop(own);
         assert!(ready().await.is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_start_that_takes_too_long_says_that_nothing_was_done() {
+        let profile = tempfile::tempdir().unwrap();
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(wait_for_profile(profile.path()));
+        let _browser_that_does_not_go = lock(profile.path());
+        let limits = Limits { start: Duration::from_secs(1), ..LIMITS };
+        let service = BrowserService::make(profile.path().to_owned(), Duration::from_secs(60), None, limits);
+        let open = json!({"steps": [{"action": "open", "url": "about:blank"}]});
+        let result = service.session(true).call(open, None, None).unwrap();
+        assert_eq!(result["completed"], json!([]));
+        let error = result["error"].as_str().unwrap();
+        assert!(error.contains("did not start within 1 s, so no step was done"), "{error}");
     }
 
     /// Under load Windows reports the launcher as running for half a minute after the last process has left the job.

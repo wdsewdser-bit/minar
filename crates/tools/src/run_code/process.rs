@@ -14,7 +14,7 @@ use super::protocol::{cancelled, frame_line, parse_frame, run_code_error, runner
 use super::RunCodeConfig;
 use crate::process_tree::{
     bounded_wait_child, join_until, spawn_reaper_thread, spawn_tree_with_hooks, terminate_process_tree_toolhelp,
-    JobObject, ProcessControlHooks, SpawnTreeOutcome,
+    JobObject, ProcessControlHooks, SpawnedTree,
 };
 use crate::{CancelToken, ToolsError};
 
@@ -90,10 +90,7 @@ impl RunnerProcess {
         let mut cmd = harness_process::command(&config.node_binary);
         cmd.arg(resolve_runner_script(config.runner_script.as_deref())?);
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let (mut child, job) = match spawn_tree_with_hooks(&mut cmd, &ProcessControlHooks::default())? {
-            SpawnTreeOutcome::InJob { child, job } => (child, Some(job)),
-            SpawnTreeOutcome::DegradedToolHelp { child, .. } => (child, None),
-        };
+        let SpawnedTree { mut child, job, .. } = spawn_tree_with_hooks(&mut cmd, &ProcessControlHooks::default())?;
         let stdout = child.stdout.take().expect("stdout is piped");
         let errors = child.stderr.take().expect("stderr is piped");
         let (tx, events) = mpsc::channel();

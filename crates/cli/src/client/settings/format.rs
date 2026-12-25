@@ -70,7 +70,7 @@ fn part<'a>(answer: &'a Answer, name: &str, out: &mut Vec<String>) -> Option<&'a
     }
 }
 
-fn items<'a>(list: &'a Value) -> impl Iterator<Item = &'a Value> {
+fn items(list: &Value) -> impl Iterator<Item = &Value> {
     list.as_array().into_iter().flatten()
 }
 

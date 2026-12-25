@@ -61,10 +61,8 @@ pub fn run_command_in_job(
         }
         None => spawn_tree_with_hooks(&mut cmd, &config.hooks)?,
     };
-    let (mut child, mut job, mut warnings) = match tree {
-        SpawnTreeOutcome::InJob { child, job } => (child, Some(job), Vec::new()),
-        SpawnTreeOutcome::DegradedToolHelp { child, warning } => (child, None, vec![warning]),
-    };
+    let SpawnedTree { mut child, mut job, warning } = tree;
+    let mut warnings = Vec::from_iter(warning);
     // Without a job, descendants that have detached themselves are not found: that is never a complete cleanup.
     let untracked = job.is_none();
     let root_pid = child.id();

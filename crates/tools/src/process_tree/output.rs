@@ -23,7 +23,7 @@ pub struct DecodedOutput {
 }
 
 /// Decode arbitrary raw bytes into UTF-8 safely (replaces invalid sequences with U+FFFD and flags lossy=true).
-pub fn decode_raw_output(raw: &[u8]) -> DecodedOutput {
+pub(crate) fn decode_raw_output(raw: &[u8]) -> DecodedOutput {
     // Detached cmd can keep its original OEM page even after chcp. Only try
     // OEM on a line without any valid multibyte UTF-8, never on a whole stream.
     #[cfg(windows)]

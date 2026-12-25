@@ -1,9 +1,9 @@
 //! `harness serve`: what was asked for, how the server is put together, and its end.
 
-use crate::{hot, hot_brain, hot_http, hot_process, CliResult, Usage};
-use harness_cli::{
+use crate::{
     browser,
     config::{resolve_lan_addresses, AppConfig},
+    hot, hot_brain, hot_http, hot_process, CliResult, Usage,
 };
 use harness_server::{
     auth::{load_or_create_key, now_ms, Allowlist, Auth},
@@ -111,9 +111,9 @@ impl ServeOptions {
                 _ => return Err(Usage(format!("unknown option {arg}; use harness serve --help")).into()),
             }
         }
-        options.port = port.map_or_else(harness_cli::paths::default_port, Ok).map_err(Usage)?;
-        options.data = data.map_or_else(|| Ok(harness_cli::paths::harness_home()?.join("data")), Fallible::Ok)?;
-        options.auth_dir = auth_dir.map_or_else(harness_cli::paths::harness_home, Ok)?;
+        options.port = port.map_or_else(crate::paths::default_port, Ok).map_err(Usage)?;
+        options.data = data.map_or_else(|| Ok(crate::paths::harness_home()?.join("data")), Fallible::Ok)?;
+        options.auth_dir = auth_dir.map_or_else(crate::paths::harness_home, Ok)?;
         Ok(Some(options))
     }
 

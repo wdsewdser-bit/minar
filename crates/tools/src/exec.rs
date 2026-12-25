@@ -21,10 +21,10 @@ use crate::ToolsError;
 pub mod keeper;
 
 /// Default h.bash timeout (30 seconds).
-pub const DEFAULT_BASH_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const DEFAULT_BASH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Error context extraction radius (+-10 lines).
-pub const DEFAULT_ERROR_CONTEXT_RADIUS: usize = 10;
+pub(crate) const DEFAULT_ERROR_CONTEXT_RADIUS: usize = 10;
 
 /// Threshold configuration for silent exit-0 output folding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,7 +278,7 @@ fn cmd_raw_arg(cmd: &str) -> String {
 }
 
 /// Fold clean exit-0 output when enabled and above threshold.
-pub fn fold_exit_zero_output(text: &str, config: &BashCompressConfig) -> (String, bool) {
+pub(crate) fn fold_exit_zero_output(text: &str, config: &BashCompressConfig) -> (String, bool) {
     if text.is_empty() {
         return (String::new(), false);
     }
@@ -353,7 +353,7 @@ fn is_stack_frame(line: &str) -> bool {
 }
 
 /// Extract +-radius lines (default +-10) around each error/stack line, preserving stack traces and merging overlaps.
-pub fn extract_error_context(text: &str, radius: usize) -> ErrorExtract {
+pub(crate) fn extract_error_context(text: &str, radius: usize) -> ErrorExtract {
     if text.is_empty() {
         return ErrorExtract {
             rendered: String::new(),
@@ -658,6 +658,30 @@ fn render_bash(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lines(range: std::ops::RangeInclusive<usize>) -> String {
+        range.map(|n| format!("line-{n}\n")).collect()
+    }
+
+    #[test]
+    fn long_output_of_a_successful_command_is_folded_to_its_end() {
+        let config = BashCompressConfig::default();
+        assert_eq!(fold_exit_zero_output(&lines(1..=6), &config), (lines(1..=6), false));
+        let (folded, did_fold) = fold_exit_zero_output(&lines(1..=30), &config);
+        assert!(did_fold);
+        let head = "[bash exit 0 compressed: 27/30 lines (231 bytes) omitted; tail 3 lines]";
+        assert_eq!(folded, format!("{head}\nline-28\nline-29\nline-30"));
+    }
+
+    #[test]
+    fn a_failure_shows_the_error_with_its_stack_and_ten_lines_around_it() {
+        let error = "TypeError: boom at runtime\n    at stepOne (app.js:10:5)\n    at main (app.js:22:3)\n";
+        let text = lines(1..=30) + error + &lines(41..=70);
+        let shown = extract_error_context(&text, DEFAULT_ERROR_CONTEXT_RADIUS);
+        let around = lines(21..=30) + error + &lines(41..=50);
+        assert_eq!(shown.rendered, format!("... [omitted 20 lines] ...\n{around}... [omitted 20 lines] ..."));
+        assert_eq!((shown.snippets.len(), shown.error_lines_detected), (1, vec![31]));
+    }
 
     #[test]
     fn bash_counts_as_there_only_if_the_path_has_it() {

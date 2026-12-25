@@ -11,13 +11,13 @@ use crate::ToolsError;
 use harness_types::clock::now_ms;
 
 /// Default ring-buffer capacity in lines.
-pub const DEFAULT_DAEMON_LOG_LINES: usize = 2000;
+pub(crate) const DEFAULT_DAEMON_LOG_LINES: usize = 2000;
 
 /// Per-line byte cap (64 KiB); splits preserve trailing incomplete UTF-8 sequences across chunks.
-pub const DEFAULT_DAEMON_MAX_LINE_BYTES: usize = 64 * 1024;
+pub(crate) const DEFAULT_DAEMON_MAX_LINE_BYTES: usize = 64 * 1024;
 
 /// Default number of tail lines returned by h.daemon_logs.
-pub const DEFAULT_DAEMON_LOG_TAIL: usize = 100;
+pub(crate) const DEFAULT_DAEMON_LOG_TAIL: usize = 100;
 
 /// Log stream origin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,13 +48,13 @@ pub(super) struct RingBufferInner {
 
 /// Thread-safe bounded log ring buffer with lossy UTF-8 decoding and eviction counters.
 #[derive(Clone, Debug)]
-pub struct LogRingBuffer {
+pub(crate) struct LogRingBuffer {
     pub(super) inner: Arc<Mutex<RingBufferInner>>,
 }
 
 impl LogRingBuffer {
     /// Create a bounded ring buffer with max line capacity.
-    pub fn new(capacity: usize) -> Result<Self, ToolsError> {
+    pub(crate) fn new(capacity: usize) -> Result<Self, ToolsError> {
         if capacity == 0 {
             return Err(ToolsError::InvalidArgument("max_log_lines must be >= 1".to_owned()));
         }
@@ -70,7 +70,7 @@ impl LogRingBuffer {
     }
 
     /// Push a raw-byte log line, evicting oldest when full.
-    pub fn push_raw_line(&self, stream: LogStream, raw_line: &[u8]) {
+    pub(crate) fn push_raw_line(&self, stream: LogStream, raw_line: &[u8]) {
         let decoded = decode_raw_output(raw_line);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let seq = guard.next_seq;
@@ -91,7 +91,7 @@ impl LogRingBuffer {
     }
 
     /// Fetch trailing lines and eviction stats.
-    pub fn tail(&self, count: Option<usize>) -> (Vec<LogLine>, u64, u64, bool) {
+    pub(crate) fn tail(&self, count: Option<usize>) -> (Vec<LogLine>, u64, u64, bool) {
         let limit = count.unwrap_or(DEFAULT_DAEMON_LOG_TAIL);
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let len = guard.lines.len();
@@ -101,20 +101,10 @@ impl LogRingBuffer {
         let truncated = guard.dropped_lines > 0 || len > take;
         (items, guard.total_lines, guard.dropped_lines, truncated)
     }
-
-    /// Current number of retained lines in the ring buffer.
-    pub fn len(&self) -> usize {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).lines.len()
-    }
-
-    /// Whether the ring buffer currently holds zero lines.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
 }
 
 /// Compute a UTF-8 boundary split <= max_len so trailing incomplete multi-byte sequences stay buffered.
-pub fn utf8_safe_split_index(buf: &[u8], max_len: usize) -> usize {
+pub(crate) fn utf8_safe_split_index(buf: &[u8], max_len: usize) -> usize {
     if buf.is_empty() || max_len == 0 {
         return 0;
     }
@@ -245,4 +235,41 @@ pub(super) fn copy_to_ring(pipe: &mut dyn Read, stream: LogStream, ring: &LogRin
         feed_log_bytes(&mut pending, &buf[..n], stream, ring, max_line_bytes);
     }
     finish_log_bytes(&mut pending, stream, ring, max_line_bytes);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What is kept of this output when a line may have `max_line_bytes`.
+    fn kept(output: &[u8], capacity: usize, max_line_bytes: usize) -> LogRingBuffer {
+        let ring = LogRingBuffer::new(capacity).unwrap();
+        copy_to_ring(&mut &output[..], LogStream::Stdout, &ring, max_line_bytes);
+        ring
+    }
+
+    #[test]
+    fn the_last_lines_are_kept_and_the_others_counted() {
+        let output: String = (1..=45).map(|n| format!("line {n}\r\n")).collect();
+        let (lines, total, dropped, truncated) = kept(output.as_bytes(), 10, 1000).tail(Some(50));
+        assert_eq!((lines.len(), total, dropped, truncated), (10, 45, 35, true));
+        assert_eq!((lines[0].text.as_str(), lines[9].text.as_str()), ("line 36", "line 45"));
+        assert!(LogRingBuffer::new(0).is_err());
+    }
+
+    #[test]
+    fn a_long_line_is_split_between_characters() {
+        let max = DEFAULT_DAEMON_MAX_LINE_BYTES;
+        // Characters of 1 to 4 bytes over the border, with an end of the line and without.
+        for text in ["x", "é", "中", "🚀"].map(|c| "a".repeat(max - 1) + c + "TAIL") {
+            for output in [text.clone(), format!("{text}\n")] {
+                let (lines, ..) = kept(output.as_bytes(), 10, max).tail(None);
+                assert!(lines.len() == 2 && lines.iter().all(|line| !line.lossy && line.text.len() <= max));
+                assert_eq!(lines.iter().map(|line| line.text.as_str()).collect::<String>(), text);
+            }
+        }
+        // A byte that is no character must not stop the splitting.
+        assert_eq!(utf8_safe_split_index(b"bbb\xffz", 4), 4);
+        assert_eq!(utf8_safe_split_index(&[0x80; 9], 4), 4);
+    }
 }

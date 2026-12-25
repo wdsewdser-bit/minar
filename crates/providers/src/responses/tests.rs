@@ -2,41 +2,14 @@ use harness_types::ModelEvent;
 use serde_json::json;
 
 use super::*;
-use crate::stream::decode::SseEventDecoder;
+use crate::stream::SseEventDecoder;
 use crate::SseEvent;
 
 #[tokio::test]
-async fn native_responses_meters_reported_openai_writes_without_applying_them_to_relays() {
-    use std::sync::Arc;
-    use std::task::{Context, Poll};
-
-    use crate::{HttpTransport, RequestProvider};
-
-    struct BytesOnce(Option<bytes::Bytes>);
-    impl futures_core::Stream for BytesOnce {
-        type Item = Result<bytes::Bytes, ProviderError>;
-        fn poll_next(mut self: std::pin::Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            Poll::Ready(self.0.take().map(Ok))
-        }
-    }
-    struct Mock(Value);
-    impl HttpTransport for Mock {
-        fn post_sse(
-            &self,
-            _: HttpRequestSpec,
-            _: CancellationToken,
-        ) -> BoxFuture<Result<crate::HttpSseResponse, crate::HttpTransportError>> {
-            let data = json!({ "type":"response.completed", "response":{"status":"completed","usage":self.0} });
-            Box::pin(async move {
-                Ok(crate::HttpSseResponse {
-                    status: 200,
-                    stream: Box::pin(BytesOnce(Some(bytes::Bytes::from(format!(
-                        "event: response.completed\ndata: {data}\n\n"
-                    ))))),
-                })
-            })
-        }
-    }
+async fn only_openai_itself_is_charged_for_cache_writes() {
+    use crate::conversation::request;
+    use crate::fake_transport::{answer, FakeTransport};
+    use crate::RequestProvider;
 
     let usage = json!({
         "input_tokens":12000,"output_tokens":100,
@@ -47,30 +20,17 @@ async fn native_responses_meters_reported_openai_writes_without_applying_them_to
         "output_tokens_details":{"reasoning_tokens":20}
     });
     let decode = async |base_url: &str, usage: Value| {
-        let provider = ResponsesProvider::with_transport(
-            ResponsesConfig {
-                base_url: base_url.into(),
-                api_key: Some("fixture-not-a-key".into()),
-                ..Default::default()
-            },
-            Arc::new(Mock(usage)),
-        );
-        let wire = provider
-            .prepare(PreparedRequest {
-                session_id: "fixture".into(),
-                run_id: "r".into(),
-                step_id: "s".into(),
-                provider_id: "openai".into(),
-                model_id: "gpt-5".into(),
-                tier: harness_types::Tier::Low,
-                thinking: harness_types::ThinkingLevel::Low,
-                quota_bucket_id: "fixture".into(),
-                system_layers: vec![],
-                messages: vec![],
-                tools_schema: json!([]),
-                max_output_tokens: 100,
-            })
-            .unwrap();
+        let event = json!({"type":"response.completed","response":{"status":"completed","usage":usage}});
+        let transport = FakeTransport::new([answer([format!("event: response.completed\ndata: {event}\n\n")])]);
+        let config = ResponsesConfig {
+            base_url: base_url.into(),
+            api_key: Some("fixture-not-a-key".into()),
+            ..Default::default()
+        };
+        let provider = ResponsesProvider::with_transport(config, transport);
+        let mut request = request("openai", "gpt-5", vec![]);
+        request.thinking = harness_types::ThinkingLevel::Low;
+        let wire = provider.prepare(request).unwrap();
         let mut stream = provider.start(wire, CancellationToken::new()).await.unwrap();
         while let Some(event) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
             if let ModelEvent::Usage { usage } = event.unwrap() {
@@ -166,4 +126,60 @@ fn only_the_reasoning_items_are_taken_out() {
     assert!(remove_reasoning(&mut body));
     assert_eq!(body, json!({ "input": [item("message"), item("function_call")] }));
     assert!(!remove_reasoning(&mut body), "nothing is left to take out");
+}
+
+/// What the decoder makes of these events, up to the first error.
+fn decode(events: &[Value]) -> Result<Vec<ModelEvent>, ProviderError> {
+    let mut decoder = ResponsesStreamDecoder::new("test".into());
+    let mut out = Vec::new();
+    for event in events {
+        let event = SseEvent { event: None, data: event.to_string(), id: None, retry_ms: None };
+        out.extend(decoder.on_sse_event(event)?);
+    }
+    Ok(out)
+}
+
+/// The calls of an answer whose items are never closed.
+fn calls(events: Value) -> Vec<(String, String, Value)> {
+    let mut events = events.as_array().unwrap().clone();
+    events.push(json!({"type": "response.completed", "response": {}}));
+    let call = |event| match event {
+        ModelEvent::ToolCall { call_id, name, input } => Some((call_id.as_str().to_owned(), name, input)),
+        _ => None,
+    };
+    decode(&events).unwrap().into_iter().filter_map(call).collect()
+}
+
+#[test]
+fn a_call_is_put_together_from_all_of_its_events() {
+    let (added, delta, done) = (
+        "response.output_item.added",
+        "response.function_call_arguments.delta",
+        "response.function_call_arguments.done",
+    );
+    // Only the item has an id. The complete arguments replace the pieces.
+    let one = calls(json!([
+        {"type": added, "output_index": 0, "item": {"type": "function_call", "id": "fc_1", "name": "f"}},
+        {"type": delta, "item_id": "fc_1", "delta": "{\"lost"},
+        {"type": done, "item_id": "fc_1", "arguments": "{\"a\":1}"},
+    ]));
+    assert_eq!(one, [("fc_1".to_owned(), "f".to_owned(), json!({"a": 1}))]);
+    // Without any id the place in the output tells the calls apart.
+    let two = calls(json!([
+        {"type": added, "output_index": 0, "item": {"type": "function_call", "call_id": "x", "name": "f"}},
+        {"type": added, "output_index": 1, "item": {"type": "function_call", "call_id": "y", "name": "g"}},
+        {"type": delta, "output_index": 1, "delta": "{\"b\":2}"},
+        {"type": delta, "output_index": 0, "delta": "{\"a\":1}"},
+    ]));
+    let named = |id: &str, name: &str, input| (id.to_owned(), name.to_owned(), input);
+    assert_eq!(two, [named("x", "f", json!({"a": 1})), named("y", "g", json!({"b": 2}))]);
+}
+
+#[test]
+fn an_answer_that_says_little_about_its_end() {
+    let end = decode(&[json!({"type": "response.incomplete", "response": {"status": "incomplete"}})]).unwrap();
+    let [ModelEvent::Finished { finish_reason, .. }] = &end[..] else { panic!("no usage was reported: {end:?}") };
+    assert_eq!(finish_reason, harness_types::StopClass::Truncated.finish_reason(false));
+    let error = decode(&[json!({"type": "error", "error": {"type": "strange_error", "message": "m"}})]).unwrap_err();
+    assert!(error.to_string().contains("strange_error"), "{error}");
 }

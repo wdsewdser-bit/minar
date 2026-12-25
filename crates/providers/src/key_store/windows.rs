@@ -11,8 +11,9 @@ use windows_sys::Win32::{
 
 use super::KeyStoreError;
 
-/// The logins of every version are saved under this name.
-const SERVICE: &str = "harness.chatgpt.experimental";
+/// The logins of every version are saved under this name. A test has a name of its own: it must not sign in as the user.
+const SERVICE: &str =
+    if cfg!(any(test, feature = "test-support")) { "harness.test" } else { "harness.chatgpt.experimental" };
 
 pub(super) fn load(name: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
     chunks::load(&Entries { name })
