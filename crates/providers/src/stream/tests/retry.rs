@@ -1,8 +1,8 @@
 use super::*;
-use crate::stream::retry::retry_reason;
+use crate::stream::retry::{is_header_timeout, retry_reason};
 
 #[test]
-fn retry_after_is_clamped_to_max_backoff_with_bounded_jitter() {
+fn a_long_wait_is_cut_to_the_longest_backoff() {
     let policy = RetryPolicy { max_retries: 4, initial_backoff_ms: 500, max_backoff_ms: 30_000, multiplier: 2.0 };
     for _ in 0..32 {
         let clamped = policy.delay_for_attempt(0, Some(86_400_000));
@@ -18,7 +18,7 @@ fn retry_after_is_clamped_to_max_backoff_with_bounded_jitter() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn header_timeout_retry_is_capped_by_total_budget() {
+async fn all_waits_for_headers_share_one_limit() {
     struct HangingHeaderTransport(Arc<AtomicUsize>);
     impl HttpTransport for HangingHeaderTransport {
         fn post_sse(
@@ -62,6 +62,19 @@ fn a_retry_notice_names_the_status_and_not_digits_from_elsewhere() {
     ] {
         assert_eq!(retry_reason(&transport_error(message)), reason, "{message}");
     }
+}
+
+#[test]
+fn every_wording_of_a_header_timeout_is_known() {
+    for message in [
+        "no response headers after 600000ms",
+        "Gemini gateway HTTP 502 [UPSTREAM_REJECTED]: net/http: timeout awaiting response headers",
+        "Gemini gateway HTTP 504 [AGY_TIMEOUT]: Timed out waiting for Gemini",
+    ] {
+        assert!(is_header_timeout(&transport_error(message)), "{message}");
+    }
+    assert!(!is_header_timeout(&transport_error("SSE stream read idle timeout after 60000ms")));
+    assert!(!is_header_timeout(&ProviderError::Protocol { message: "no response headers after 1ms".into() }));
 }
 
 /// The server before a hot deploy and the one after it can be different versions.

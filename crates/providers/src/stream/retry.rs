@@ -175,7 +175,7 @@ fn whole_millis(time: Duration) -> u64 {
 
 /// The upstream took the request and sent no headers for the whole time limit. Every further attempt can take as long,
 /// so the sum is limited. The other texts are those of the AGY gateway, which has its own limit.
-pub(crate) fn is_header_timeout(err: &ProviderError) -> bool {
+pub(super) fn is_header_timeout(err: &ProviderError) -> bool {
     const TEXTS: [&str; 4] = [
         "no response headers after ",
         "timeout awaiting response headers",

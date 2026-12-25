@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test(start_paused = true)]
-async fn idle_timeout_drops_underlying_chunk_stream_immediately() {
+async fn a_silent_connection_is_closed_at_the_idle_limit() {
     struct DropTrackStream(Arc<AtomicBool>);
     impl Drop for DropTrackStream {
         fn drop(&mut self) {

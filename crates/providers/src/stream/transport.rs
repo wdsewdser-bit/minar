@@ -21,8 +21,6 @@ use crate::{BoxFuture, RequestBody};
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default limit for the response headers. It is wide: a provider can queue or think for long before the first byte.
-/// Default limit on waiting for response headers. An upstream can queue or think for a long
-/// time before its first byte, so the limit is generous.
 pub const DEFAULT_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Default limit on reading the body of an error response.
@@ -45,7 +43,6 @@ impl Default for HttpTimeoutConfig {
 pub type ByteChunkStream = Pin<Box<dyn Stream<Item = Result<Bytes, ProviderError>> + Send + 'static>>;
 
 /// One POST request to a native API. `Debug` hides the authentication headers.
-/// HTTP POST SSE request spec (custom `Debug` redacts sensitive auth headers, SEC1).
 #[derive(Clone)]
 pub struct HttpRequestSpec {
     pub url: String,
@@ -166,7 +163,6 @@ impl ClientOptions {
 type HeaderObserver = Arc<dyn Fn(&reqwest::header::HeaderMap) + Send + Sync>;
 
 /// The real transport, made with `reqwest` and `rustls`.
-/// Default HTTP SSE transport backed by `reqwest` (`rustls-tls`) with explicit connect timeout.
 #[derive(Clone)]
 pub struct ReqwestTransport {
     client: reqwest::Client,
@@ -188,12 +184,10 @@ impl Default for ReqwestTransport {
 }
 
 impl ReqwestTransport {
-    /// Construct using default connect timeout (10s).
     pub fn new() -> Self {
         Self::with_timeouts(HttpTimeoutConfig::default())
     }
 
-    /// Construct with explicit `HttpTimeoutConfig`.
     pub fn with_timeouts(timeouts: HttpTimeoutConfig) -> Self {
         Self::with_options(ClientOptions::new(timeouts.connect_timeout))
     }
@@ -202,7 +196,6 @@ impl ReqwestTransport {
         Self::with_client(options.build())
     }
 
-    /// Construct with a preconfigured `reqwest::Client`.
     pub fn with_client(client: reqwest::Client) -> Self {
         Self {
             client,
@@ -212,15 +205,14 @@ impl ReqwestTransport {
         }
     }
 
-    /// Override the limits on awaiting headers and on reading an error body.
+    /// Limits for the wait for the headers and for reading the body of a refusal.
     pub fn with_response_timeouts(mut self, headers: Duration, error_body: Duration) -> Self {
         self.response_header_timeout = headers;
         self.error_body_timeout = error_body;
         self
     }
-}
 
-impl ReqwestTransport {
+    /// `observer` sees the headers of every answer.
     pub fn with_header_observer(mut self, observer: HeaderObserver) -> Self {
         self.header_observer = Some(observer);
         self
@@ -241,21 +233,19 @@ impl HttpTransport for ReqwestTransport {
                 return Err(HttpTransportError::Cancelled);
             }
 
-            let mut builder = client.post(&req.url).body(req.body.bytes());
-            for (k, v) in &req.headers {
-                builder = builder.header(k.as_str(), v.as_str());
+            let mut request = client.post(&req.url).body(req.body.bytes());
+            for (name, value) in &req.headers {
+                request = request.header(name.as_str(), value.as_str());
             }
 
-            let send_fut = builder.send();
             let resp = tokio::select! {
                 _ = cancel.cancelled() => return Err(HttpTransportError::Cancelled),
                 // A server that accepts the connection and then sends no headers: do not wait for ever.
-                // The peer accepted the connection and never answered: stop waiting.
                 _ = tokio::time::sleep(header_timeout) => return Err(HttpTransportError::Transport {
                     message: format!("no response headers after {}ms", header_timeout.as_millis()),
                     retryable: true,
                 }),
-                res = send_fut => res.map_err(|err| HttpTransportError::Transport {
+                res = request.send() => res.map_err(|err| HttpTransportError::Transport {
                     retryable: err.is_timeout() || err.is_connect() || err.is_request(),
                     message: http_error_text(err),
                 })?,
@@ -264,33 +254,32 @@ impl HttpTransport for ReqwestTransport {
             if let Some(observe) = observer {
                 observe(resp.headers());
             }
-            let status = resp.status().as_u16();
             if !resp.status().is_success() {
-                let retry_after = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(str::to_owned);
-                let retry_after_ms_hdr =
-                    resp.headers().get("retry-after-ms").and_then(|v| v.to_str().ok()).map(str::to_owned);
-                let retry_after_ms =
-                    parse_retry_after_ms(retry_after.as_deref(), retry_after_ms_hdr.as_deref(), SystemTime::now());
                 // A cancel ends this read too.
-                let body = tokio::select! {
-                    _ = cancel.cancelled() => return Err(HttpTransportError::Cancelled),
-                    // The status is known; a body that cannot be read counts as empty.
-                    // The status is known; a body that never completes is reported as empty.
-                    _ = tokio::time::sleep(error_body_timeout) => String::new(),
-                    text_res = resp.text() => text_res.unwrap_or_default(),
+                return tokio::select! {
+                    _ = cancel.cancelled() => Err(HttpTransportError::Cancelled),
+                    failure = read_refusal(resp, &req, error_body_timeout) => Err(HttpTransportError::Status(failure)),
                 };
-                // Upstreams sometimes echo the rejected credential in an error message.
-                let mut body = body;
-                for secret in req.credentials() {
-                    body = body.replace(secret, "[REDACTED]");
-                }
-                return Err(HttpTransportError::Status(HttpStatusFailure { status, retry_after_ms, body }));
             }
 
+            let status = resp.status().as_u16();
             let byte_stream = ByteStreamAdapter { inner: Box::pin(resp.bytes_stream()) };
             Ok(HttpSseResponse { status, stream: Box::pin(byte_stream) })
         })
     }
+}
+
+/// A refusal: its status, the wait it asks for and its text, without the credentials that some upstreams repeat in it.
+async fn read_refusal(resp: reqwest::Response, req: &HttpRequestSpec, limit: Duration) -> HttpStatusFailure {
+    let status = resp.status().as_u16();
+    let header = |name| resp.headers().get(name).and_then(|value| value.to_str().ok());
+    let retry_after_ms = parse_retry_after_ms(header("retry-after"), header("retry-after-ms"), SystemTime::now());
+    // The status is known; a body that cannot be read counts as empty.
+    let mut body = tokio::time::timeout(limit, resp.text()).await.ok().and_then(Result::ok).unwrap_or_default();
+    for secret in req.credentials() {
+        body = body.replace(secret, "[REDACTED]");
+    }
+    HttpStatusFailure { status, retry_after_ms, body }
 }
 
 /// What went wrong, down to the cause. The first layer alone reads the same for an unknown host, a refused connection

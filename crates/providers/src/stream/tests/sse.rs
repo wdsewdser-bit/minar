@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn sse_parser_finish_flushes_trailing_frame_missing_blank_line() {
+fn the_last_event_may_lack_its_blank_line() {
     let mut parser = SseParser::new();
     assert!(parser.push_bytes(b"event: done\ndata: {\"ok\":true}\n").unwrap().is_empty());
     let flushed = parser.finish().unwrap();

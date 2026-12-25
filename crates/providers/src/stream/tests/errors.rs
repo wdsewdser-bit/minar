@@ -22,7 +22,7 @@ fn a_full_context_is_not_blamed_on_the_output_cap() {
 }
 
 #[test]
-fn oversized_max_tokens_400_gets_a_clear_message() {
+fn a_too_large_output_cap_names_the_setting_to_change() {
     let (error, retryable, _) = classify_http_failure(HttpStatusFailure {
         status: 400,
         retry_after_ms: None,
@@ -38,7 +38,7 @@ fn oversized_max_tokens_400_gets_a_clear_message() {
 }
 
 #[test]
-fn native_http_429_keeps_quota_reset_detail() {
+fn a_rate_limit_keeps_the_text_and_the_wait_of_the_upstream() {
     let detail = "Quota exceeded; resets at 16:30 UTC";
     let (error, retryable, delay) =
         classify_http_failure(HttpStatusFailure { status: 429, retry_after_ms: Some(1000), body: detail.into() });
@@ -48,7 +48,7 @@ fn native_http_429_keeps_quota_reset_detail() {
 }
 
 #[test]
-fn native_403_insufficient_user_quota_is_not_a_credential_error() {
+fn an_empty_balance_is_not_a_credential_error() {
     let (error, retryable, delay) = classify_http_failure(HttpStatusFailure {
         status: 403,
         retry_after_ms: Some(1200),
@@ -68,7 +68,7 @@ fn native_403_insufficient_user_quota_is_not_a_credential_error() {
 }
 
 #[test]
-fn native_overload_and_billing_errors_are_not_generic_429s() {
+fn an_overload_is_tried_again_and_a_used_up_quota_is_not() {
     for status in [429, 503, 529] {
         let body = format!(r#"{{"error":{{"message":"{}","type":"overloaded_error"}}}}"#, "x".repeat(450));
         let (error, retryable, delay) =
@@ -92,7 +92,7 @@ fn native_overload_and_billing_errors_are_not_generic_429s() {
 }
 
 #[test]
-fn overloaded_error_does_not_match_http_400_client_errors() {
+fn a_client_error_that_quotes_an_overload_stays_a_client_error() {
     let (err, retryable, _) = classify_http_failure(HttpStatusFailure {
         status: 400,
         retry_after_ms: Some(1000),

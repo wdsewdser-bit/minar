@@ -69,7 +69,7 @@ async fn refusals_and_broken_answers_share_the_retries_and_the_last_error_says_s
 }
 
 #[tokio::test(start_paused = true)]
-async fn opening_stream_retries_pre_output_transport_decode_error_unless_max_retries_zero() {
+async fn an_answer_that_breaks_off_before_any_output_is_asked_for_again() {
     struct DecodeErrorThenOkTransport {
         hits: Arc<AtomicUsize>,
     }
