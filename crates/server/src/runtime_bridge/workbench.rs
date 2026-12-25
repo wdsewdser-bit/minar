@@ -10,7 +10,7 @@ mod jobs;
 mod ledger;
 
 pub(super) use history::history_tool_from_store;
-pub(super) use ledger::ledger_tool_from_store;
+pub(super) use ledger::ledger_tool;
 
 fn valid_id(s: &str) -> bool {
     !s.trim().is_empty() && s.len() <= 256

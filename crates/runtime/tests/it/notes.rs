@@ -13,6 +13,37 @@ use crate::support::config::shared_opus_router;
 use crate::support::open_store_with_session;
 
 #[test]
+fn a_deleted_note_is_revoked_for_everyone_who_replays_the_session() {
+    use harness_runtime::rewind::{execute_store_delete_note, execute_store_pin_note, execute_store_record_note};
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    let sid = SessionId::new("deleted-note");
+    let store = open_store_with_session(tmp.path(), &root, &sid, &WorkspaceId::new("deleted-note-ws"));
+    let note = LedgerNoteEntry {
+        id: "n1".into(),
+        kind: "decision".into(),
+        task_key: Some("task".into()),
+        status: Some("active".into()),
+        content: "use WAL".into(),
+        evidence_seq: None,
+        is_pinned: false,
+    };
+    execute_store_record_note(&store, &sid, &note).unwrap();
+    execute_store_pin_note(&store, &sid, "n1", true).unwrap();
+    let revoked = LedgerNoteEntry { status: Some("revoked".into()), ..note };
+
+    let (deleted, seq) = execute_store_delete_note(&store, &sid, "n1").unwrap();
+    assert_eq!(deleted.as_ref(), Some(&revoked));
+    let replayed = harness_runtime::reconstruct_session_context_from_events(&store, &sid).unwrap();
+    assert_eq!(replayed.tower_state.notes, [revoked]);
+
+    // Nothing is left to delete or to pin, and nothing is written.
+    assert_eq!(execute_store_delete_note(&store, &sid, "n1").unwrap(), (None, seq));
+    assert!(execute_store_pin_note(&store, &sid, "n1", true).is_err());
+}
+
+#[test]
 fn a_new_note_restores_its_packed_evidence_in_the_same_transaction() {
     use harness_runtime::rewind::execute_store_record_note;
     use harness_store::part_compaction::compact_run;

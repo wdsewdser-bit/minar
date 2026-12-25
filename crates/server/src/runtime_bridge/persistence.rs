@@ -43,6 +43,13 @@ pub(super) fn insert_dedupe_in_tx(
     )?)
 }
 
+/// Keeps the reply of a command whose work is done, for a repeat of the command, and returns it.
+pub(super) fn accept(dispatcher: &Dispatcher, cmd: &IdempotentCommand, reply: Value) -> Result<Value> {
+    let cmd = cmd.clone();
+    dispatcher
+        .commit(move |store| store.write_with(move |tx, _| accept_in_tx(tx, &cmd, |_| Ok(reply))).map_err(Error::from))
+}
+
 /// Runs the write of a command that adds no event. A repeat of the command writes nothing and gets the first reply.
 pub(super) fn accept_in_tx(
     tx: &Transaction<'_>,

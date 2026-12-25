@@ -242,6 +242,7 @@ impl SessionToolRunner {
                 gateway: Arc::new(Mutex::new(gw)),
                 browser: self.browser.clone(),
                 store: self.store.clone(),
+                window_server: self.window_server.clone(),
                 tokio_handle: tokio,
                 async_cancel: cancel.clone(),
                 tracked_op_succeeded: saved.tracked,

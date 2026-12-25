@@ -298,6 +298,7 @@ mod tests {
             gateway: runner.gateway.clone(),
             browser: runner.browser.clone(),
             store: runner.store.clone(),
+            window_server: runner.window_server.clone(),
             tokio_handle: tokio::runtime::Handle::current(),
             async_cancel: CancellationToken::new(),
             tracked_op_succeeded: false,

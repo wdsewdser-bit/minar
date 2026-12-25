@@ -2,6 +2,7 @@
 
 use super::*;
 use harness_context::LedgerNoteEntry;
+use harness_runtime::rewind;
 use harness_tools::ToolsError;
 use harness_types::events::PinTargetKind;
 use serde::Deserialize;
@@ -158,7 +159,28 @@ fn build_ledger_upsert_note(
     Ok(LedgerNoteEntry { id: note_id, kind, task_key, status, content, evidence_seq, is_pinned })
 }
 
-/// Shared read-only ledger projection used by both `ledger.get` RPC and `h.ledger({ action: "get" })`.
+/// A stored note as the page and the scripts get it.
+fn note_json(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let mut note = json!({
+        "id": row.get::<_, String>("id")?,
+        "kind": row.get::<_, String>("kind")?,
+        "content": row.get::<_, String>("content")?,
+        "is_pinned": row.get::<_, bool>("is_pinned")?,
+        "created_at_ms": row.get::<_, i64>("created_at_ms")?,
+        "updated_at_ms": row.get::<_, i64>("updated_at_ms")?,
+    });
+    for key in ["task_key", "status"] {
+        if let Some(value) = row.get::<_, Option<String>>(key)? {
+            note[key] = json!(value);
+        }
+    }
+    if let Some(seq) = row.get::<_, Option<i64>>("evidence_seq")? {
+        note["evidence_seq"] = json!(seq);
+    }
+    Ok(note)
+}
+
+/// Answers `ledger.get` and `h.ledger({ action: "get" })`.
 pub(super) fn ledger_get_from_store(store: &Store, sid: &str, params: &Value) -> Result<Value> {
     if !valid_id(sid) || sid == "global" {
         return Err(Error::invalid());
@@ -200,26 +222,7 @@ pub(super) fn ledger_get_from_store(store: &Store, sid: &str, params: &Value) ->
             )?;
             let rows = q.query_map(
                 (&sid_owned, kind_filter.as_deref(), task_filter.as_deref(), i64::from(pinned_only), limit),
-                |r| {
-                    let mut item = json!({
-                        "id": r.get::<_, String>(0)?,
-                        "kind": r.get::<_, String>(1)?,
-                        "content": r.get::<_, String>(4)?,
-                        "is_pinned": r.get::<_, i64>(6)? != 0,
-                        "created_at_ms": r.get::<_, i64>(7)?,
-                        "updated_at_ms": r.get::<_, i64>(8)?,
-                    });
-                    if let Some(tk) = r.get::<_, Option<String>>(2)? {
-                        item["task_key"] = json!(tk);
-                    }
-                    if let Some(st) = r.get::<_, Option<String>>(3)? {
-                        item["status"] = json!(st);
-                    }
-                    if let Some(ev) = r.get::<_, Option<i64>>(5)? {
-                        item["evidence_seq"] = json!(ev);
-                    }
-                    Ok(item)
-                },
+                note_json,
             )?;
             let notes: Vec<Value> = rows.collect::<std::result::Result<Vec<_>, _>>()?;
 
@@ -253,33 +256,104 @@ pub(super) fn ledger_get_from_store(store: &Store, sid: &str, params: &Value) ->
         .map_err(Error::from)
 }
 
-/// Shared run_code `h.ledger` handler (read + write within the current session).
-pub(in crate::runtime_bridge) fn ledger_tool_from_store(
+/// Changes the notes of a session. The actor of a running session does it itself, because it holds them in memory as
+/// well. Without one the store is enough: the next actor reads it.
+struct Notes<'a> {
+    store: &'a Store,
+    session: SessionId,
+    actor: Option<SessionActorHandle>,
+}
+
+type Changed<T> = std::result::Result<T, RuntimeError>;
+
+fn actor_ended<T>(answer: &Changed<T>) -> bool {
+    matches!(answer, Err(RuntimeError::ActorClosed))
+}
+
+impl Notes<'_> {
+    /// Adds a note or replaces the one with the same id. Returns the position of the event.
+    async fn record(&self, note: LedgerNoteEntry) -> Changed<u64> {
+        if let Some(actor) = &self.actor {
+            let answer = actor.record_note(note.clone()).await;
+            if !actor_ended(&answer) {
+                return answer;
+            }
+        }
+        let events = rewind::execute_store_record_note(self.store, &self.session, &note)?;
+        Ok(events.last().map_or(0, |(seq, _)| *seq))
+    }
+
+    /// Returns whether the session had the note, and its newest position.
+    async fn delete(&self, note_id: &str) -> Changed<(bool, u64)> {
+        if let Some(actor) = &self.actor {
+            let answer = actor.delete_note(note_id).await;
+            if !actor_ended(&answer) {
+                return answer;
+            }
+        }
+        let (note, seq) = rewind::execute_store_delete_note(self.store, &self.session, note_id)?;
+        Ok((note.is_some(), seq))
+    }
+
+    /// Returns the position of the event.
+    async fn pin(&self, note_id: &str, pinned: bool) -> Changed<u64> {
+        if let Some(actor) = &self.actor {
+            let answer = actor.toggle_pin(PinTargetKind::Note, note_id, pinned).await;
+            if !actor_ended(&answer) {
+                return answer.map(|outcome| outcome.seq);
+            }
+        }
+        rewind::execute_store_pin_note(self.store, &self.session, note_id, pinned)
+    }
+}
+
+/// Answers `h.ledger` for a script of the session. `actor` runs that session, where one does.
+pub(in crate::runtime_bridge) async fn ledger_tool(
     store: &Store,
     dispatcher: &Dispatcher,
     session_id: &str,
+    actor: Option<SessionActorHandle>,
     args: &Value,
     readonly: bool,
 ) -> std::result::Result<Value, ToolsError> {
-    let action = args.get("action").and_then(Value::as_str).unwrap_or("get");
-    match action {
-        "get" | "read" | "list" => ledger_get_from_store(store, session_id, args)
-            .map_err(|e| ToolsError::InvalidArgument(format!("h.ledger get failed: {}", e.message))),
-        "upsert" | "append" => {
-            if readonly {
-                return Err(ToolsError::PermissionDenied(
-                    "PERMISSION_DENIED: mutating h.ledger is not available in a readonly session".into(),
-                ));
-            }
-            let note = build_ledger_upsert_note(store, session_id, args, true).map_err(|e| {
-                ToolsError::InvalidArgument(format!("h.ledger upsert invalid arguments: {}", e.message))
-            })?;
-            let events = harness_runtime::execute_store_record_note(store, &SessionId::new(session_id), &note)
-                .map_err(|e| ToolsError::InvalidArgument(format!("h.ledger upsert failed: {e}")))?;
-            let seq = events.last().map(|(s, _)| *s).unwrap_or(0);
-            let _ = dispatcher.commit(|_| Ok(()));
-            let now = auth::now_ms();
-            Ok(json!({
+    let invalid = ToolsError::InvalidArgument;
+    let action = match args.get("action").and_then(Value::as_str).unwrap_or("get") {
+        "get" | "read" | "list" => {
+            return ledger_get_from_store(store, session_id, args)
+                .map_err(|e| invalid(format!("h.ledger get failed: {}", e.message)));
+        }
+        "append" => "upsert",
+        action @ ("upsert" | "delete" | "pin") => action,
+        other => {
+            return Err(invalid(format!("unsupported h.ledger action '{other}'; expected get|upsert|delete|pin")));
+        }
+    };
+    if readonly {
+        return Err(ToolsError::PermissionDenied(
+            "PERMISSION_DENIED: mutating h.ledger is not available in a readonly session".into(),
+        ));
+    }
+    let failed = |error: RuntimeError| invalid(format!("h.ledger {action} failed: {error}"));
+    let note_id = || {
+        let id = args.get("note_id").or_else(|| args.get("id")).and_then(Value::as_str).filter(|id| valid_id(id));
+        id.ok_or_else(|| invalid(format!("h.ledger {action} requires 'note_id'")))
+    };
+    let notes = Notes { store, session: SessionId::new(session_id), actor };
+    let reply = match action {
+        "delete" => {
+            let (deleted, seq) = notes.delete(note_id()?).await.map_err(failed)?;
+            json!({ "session_id": session_id, "deleted": deleted, "seq": seq.to_string() })
+        }
+        "pin" => {
+            let pinned = args.get("is_pinned").or_else(|| args.get("pinned")).and_then(Value::as_bool).unwrap_or(true);
+            let seq = notes.pin(note_id()?, pinned).await.map_err(failed)?;
+            json!({ "session_id": session_id, "pinned": pinned, "seq": seq.to_string() })
+        }
+        _ => {
+            let note = build_ledger_upsert_note(store, session_id, args, true)
+                .map_err(|e| invalid(format!("h.ledger upsert invalid arguments: {}", e.message)))?;
+            let seq = notes.record(note.clone()).await.map_err(failed)?;
+            json!({
                 "session_id": session_id,
                 "note": {
                     "id": note.id,
@@ -289,130 +363,15 @@ pub(in crate::runtime_bridge) fn ledger_tool_from_store(
                     "content": note.content,
                     "evidence_seq": note.evidence_seq,
                     "is_pinned": note.is_pinned,
-                    "updated_at_ms": now,
+                    "updated_at_ms": auth::now_ms(),
                 },
                 "seq": seq.to_string(),
-            }))
+            })
         }
-        "delete" => {
-            if readonly {
-                return Err(ToolsError::PermissionDenied(
-                    "PERMISSION_DENIED: mutating h.ledger is not available in a readonly session".into(),
-                ));
-            }
-            let note_id = args
-                .get("note_id")
-                .or_else(|| args.get("id"))
-                .and_then(Value::as_str)
-                .filter(|s| valid_id(s))
-                .ok_or_else(|| ToolsError::InvalidArgument("h.ledger delete requires 'note_id'".into()))?
-                .to_owned();
-            let sid = session_id.to_owned();
-            let now = auth::now_ms();
-            let (deleted, seq) = dispatcher
-                .commit(move |st| {
-                    st.write_with(move |tx, _| {
-                        let existing: Option<(String, Option<String>, String)> = tx
-                            .query_row(
-                                "SELECT kind, task_key, content FROM ledger_note WHERE session_id=?1 AND id=?2",
-                                (&sid, &note_id),
-                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                            )
-                            .ok();
-                        let Some((kind, task_key, content)) = existing else {
-                            let cur: u64 =
-                                tx.query_row("SELECT last_seq FROM stream WHERE id=?1", [&sid], |r| r.get(0))?;
-                            return Ok((false, cur));
-                        };
-                        tx.execute("DELETE FROM ledger_note WHERE session_id=?1 AND id=?2", (&sid, &note_id))?;
-                        let next_seq: i64 =
-                            tx.query_row("SELECT last_seq + 1 FROM stream WHERE id=?1", [&sid], |r| r.get(0))?;
-                        tx.execute("UPDATE stream SET last_seq=?1 WHERE id=?2", (next_seq, &sid))?;
-                        let evt_id = format!("evt_note_del_{}_{}", next_seq, now);
-                        let payload = json!({
-                            "note_id": note_id,
-                            "session_id": sid,
-                            "kind": kind,
-                            "task_key": task_key,
-                            "status": "revoked",
-                            "content": content,
-                            "is_pinned": false,
-                            "source": "user_rpc",
-                        })
-                        .to_string();
-                        tx.execute(
-                            "INSERT INTO event (event_id, stream_id, seq, type, event_version, at_ms, payload_json)
-                             VALUES (?1, ?2, ?3, 'note.recorded', 1, ?4, ?5)",
-                            (&evt_id, &sid, next_seq, now, &payload),
-                        )?;
-                        Ok((true, next_seq as u64))
-                    })
-                    .map_err(Error::from)
-                })
-                .map_err(|e| ToolsError::InvalidArgument(format!("h.ledger delete failed: {}", e.message)))?;
-            Ok(json!({
-                "session_id": session_id,
-                "deleted": deleted,
-                "seq": seq.to_string(),
-            }))
-        }
-        "pin" => {
-            if readonly {
-                return Err(ToolsError::PermissionDenied(
-                    "PERMISSION_DENIED: mutating h.ledger is not available in a readonly session".into(),
-                ));
-            }
-            let note_id = args
-                .get("note_id")
-                .or_else(|| args.get("id"))
-                .and_then(Value::as_str)
-                .filter(|s| valid_id(s))
-                .ok_or_else(|| ToolsError::InvalidArgument("h.ledger pin requires 'note_id'".into()))?
-                .to_owned();
-            let pinned = args.get("is_pinned").or_else(|| args.get("pinned")).and_then(Value::as_bool).unwrap_or(true);
-            let sid = session_id.to_owned();
-            let now = auth::now_ms();
-            let seq = dispatcher
-                .commit(move |st| {
-                    st.write_with(move |tx, _| {
-                        let changed = tx.execute(
-                            "UPDATE ledger_note SET is_pinned=?1, updated_at_ms=?2 WHERE session_id=?3 AND id=?4",
-                            (i64::from(pinned), now, &sid, &note_id),
-                        )?;
-                        if changed == 0 {
-                            return Err(harness_store::StoreError::NotFound { entity: "ledger_note", id: note_id });
-                        }
-                        let next_seq: i64 =
-                            tx.query_row("SELECT last_seq + 1 FROM stream WHERE id=?1", [&sid], |r| r.get(0))?;
-                        tx.execute("UPDATE stream SET last_seq=?1 WHERE id=?2", (next_seq, &sid))?;
-                        let evt_id = format!("evt_pin_{}_{}", next_seq, now);
-                        let payload = json!({
-                            "session_id": sid,
-                            "target_kind": "note",
-                            "target_id": note_id,
-                            "pinned": pinned,
-                        })
-                        .to_string();
-                        tx.execute(
-                            "INSERT INTO event (event_id, stream_id, seq, type, event_version, at_ms, payload_json)
-                             VALUES (?1, ?2, ?3, 'pin.changed', 1, ?4, ?5)",
-                            (&evt_id, &sid, next_seq, now, &payload),
-                        )?;
-                        Ok(next_seq as u64)
-                    })
-                    .map_err(Error::from)
-                })
-                .map_err(|e| ToolsError::InvalidArgument(format!("h.ledger pin failed: {}", e.message)))?;
-            Ok(json!({
-                "session_id": session_id,
-                "pinned": pinned,
-                "seq": seq.to_string(),
-            }))
-        }
-        other => Err(ToolsError::InvalidArgument(format!(
-            "unsupported h.ledger action '{other}'; expected get|upsert|delete|pin"
-        ))),
-    }
+    };
+    // Sends the new events to the page: neither the actor nor the store knows who listens.
+    let _ = dispatcher.commit(|_| Ok(()));
+    Ok(reply)
 }
 
 impl RuntimeService {
@@ -445,32 +404,18 @@ impl RuntimeService {
         let outcome =
             handle.toggle_pin(req.target_kind, req.target_id.clone(), req.pinned).await.map_err(runtime_rpc_error)?;
 
-        let acceptance = json!({
-            "session_id": outcome.session_id.as_str(),
-            "target_kind": outcome.target_kind,
-            "target_id": outcome.target_id,
-            "pinned": outcome.pinned,
-            "changed": outcome.changed,
-            "seq": outcome.seq.to_string(),
-        });
-        let acceptance_str = serde_json::to_string(&acceptance)?;
-        let cmd_clone = cmd.clone();
-        self.dispatcher.commit(move |store| {
-            store
-                .write_with(move |tx, _| {
-                    if let Some(prev) = query_dedupe_in_tx(tx, &cmd_clone)? {
-                        return Ok(prev);
-                    }
-                    let gseq: u64 = tx.query_row(
-                        "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)",
-                        [],
-                        |r| r.get(0),
-                    )?;
-                    insert_dedupe_in_tx(tx, &cmd_clone, gseq, &acceptance_str)?;
-                    Ok(acceptance)
-                })
-                .map_err(Error::from)
-        })
+        persistence::accept(
+            &self.dispatcher,
+            &cmd,
+            json!({
+                "session_id": outcome.session_id.as_str(),
+                "target_kind": outcome.target_kind,
+                "target_id": outcome.target_id,
+                "pinned": outcome.pinned,
+                "changed": outcome.changed,
+                "seq": outcome.seq.to_string(),
+            }),
+        )
     }
 
     /// `ledger.get` — read session ledger notes and pinned items.
@@ -479,7 +424,7 @@ impl RuntimeService {
         ledger_get_from_store(&self.store, sid, &params)
     }
 
-    /// `ledger.update` — upsert, delete, or pin a ledger note with atomic dedupe & actor tower update.
+    /// `ledger.update`: adds, changes, deletes or pins a note.
     pub async fn ledger_update(&self, device: &Device, params: Value) -> Result<Value> {
         let cmd = parse_idempotent_command(device, "ledger.update", &params)?;
         if let Some(replayed) = lookup_dedupe_async(&self.store, &cmd).await? {
@@ -489,167 +434,43 @@ impl RuntimeService {
             .get("session_id")
             .and_then(Value::as_str)
             .filter(|s| valid_id(s) && *s != "global")
-            .ok_or_else(Error::invalid)?
-            .to_owned();
-        let action = params.get("action").and_then(Value::as_str).unwrap_or("upsert").to_owned();
-        if !matches!(action.as_str(), "upsert" | "delete" | "pin") {
+            .ok_or_else(Error::invalid)?;
+        let action = params.get("action").and_then(Value::as_str).unwrap_or("upsert");
+        if !matches!(action, "upsert" | "delete" | "pin") {
             return Err(Error::invalid());
         }
+        let note_id =
+            || params.get("note_id").and_then(Value::as_str).filter(|id| valid_id(id)).ok_or_else(Error::invalid);
 
-        let _gate = self.lock_session_gate_undrained(&sid).await?;
+        let _gate = self.lock_session_gate_undrained(sid).await?;
         if let Some(replayed) = lookup_dedupe_async(&self.store, &cmd).await? {
             return Ok(replayed);
         }
-
-        let acceptance = match action.as_str() {
-            "pin" => {
-                let note_id = params
-                    .get("note_id")
-                    .and_then(Value::as_str)
-                    .filter(|s| valid_id(s))
-                    .ok_or_else(Error::invalid)?
-                    .to_owned();
-                let is_pinned = params.get("is_pinned").and_then(Value::as_bool).ok_or_else(Error::invalid)?;
-                let handle = self.ensure_session(&sid)?;
-                let outcome = handle
-                    .toggle_pin(PinTargetKind::Note, note_id.clone(), is_pinned)
-                    .await
-                    .map_err(runtime_rpc_error)?;
-                json!({
-                    "session_id": sid,
-                    "seq": outcome.seq.to_string(),
-                    "note": {
-                        "id": note_id,
-                        "is_pinned": is_pinned,
-                    }
-                })
-            }
+        // A deletion does not start the session: only a running one holds the note in memory.
+        let actor = if action == "delete" { self.live_handle(sid) } else { Some(self.ensure_session(sid)?) };
+        let notes = Notes { store: &self.store, session: SessionId::new(sid), actor };
+        let reply = match action {
             "delete" => {
-                let note_id = params
-                    .get("note_id")
-                    .and_then(Value::as_str)
-                    .filter(|s| valid_id(s))
-                    .ok_or_else(Error::invalid)?
-                    .to_owned();
-                let sid_tx = sid.clone();
-                let nid_tx = note_id.clone();
-                let now = auth::now_ms();
-                let (deleted, seq) = self.dispatcher.commit(move |store| {
-                    store
-                        .write_with(move |tx, _| {
-                            let existing: Option<(String, Option<String>, String)> = tx
-                                .query_row(
-                                    "SELECT kind, task_key, content FROM ledger_note WHERE session_id=?1 AND id=?2",
-                                    (&sid_tx, &nid_tx),
-                                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                                )
-                                .ok();
-                            let Some((kind, task_key, content)) = existing else {
-                                let cur: u64 =
-                                    tx.query_row("SELECT last_seq FROM stream WHERE id=?1", [&sid_tx], |r| r.get(0))?;
-                                return Ok((false, cur));
-                            };
-                            tx.execute("DELETE FROM ledger_note WHERE session_id=?1 AND id=?2", (&sid_tx, &nid_tx))?;
-                            let next_seq: i64 =
-                                tx.query_row("SELECT last_seq + 1 FROM stream WHERE id=?1", [&sid_tx], |r| r.get(0))?;
-                            tx.execute("UPDATE stream SET last_seq=?1 WHERE id=?2", (next_seq, &sid_tx))?;
-                            let evt_id = format!("evt_note_del_{}_{}", next_seq, now);
-                            let payload = json!({
-                                "note_id": nid_tx,
-                                "session_id": sid_tx,
-                                "kind": kind,
-                                "task_key": task_key,
-                                "status": "revoked",
-                                "content": content,
-                                "is_pinned": false,
-                                "source": "user_rpc",
-                            })
-                            .to_string();
-                            tx.execute(
-                                "INSERT INTO event (event_id, stream_id, seq, type, event_version, at_ms, payload_json)
-                                 VALUES (?1, ?2, ?3, 'note.recorded', 1, ?4, ?5)",
-                                (&evt_id, &sid_tx, next_seq, now, &payload),
-                            )?;
-                            Ok((true, next_seq as u64))
-                        })
-                        .map_err(Error::from)
-                })?;
-                json!({
-                    "session_id": sid,
-                    "deleted": deleted,
-                    "seq": seq.to_string(),
-                })
+                let (deleted, seq) = notes.delete(note_id()?).await.map_err(runtime_rpc_error)?;
+                json!({ "session_id": sid, "deleted": deleted, "seq": seq.to_string() })
             }
-            "upsert" => {
-                let note = build_ledger_upsert_note(&self.store, &sid, &params, false)?;
-                let saved_id = note.id.clone();
-                let kind = note.kind.clone();
-                let task_key = note.task_key.clone();
-                let status = note.status.clone();
-                let content = note.content.clone();
-                let evidence_seq = note.evidence_seq;
-                let is_pinned = note.is_pinned;
-                let handle = self.ensure_session(&sid)?;
-                handle.record_note(note).await.map_err(runtime_rpc_error)?;
-                let sid_seq = sid.clone();
-                let nid_q = saved_id.clone();
-                let (seq, created_at_ms, updated_at_ms) = self.store.read_with(move |c| {
-                    let seq: u64 = c.query_row("SELECT last_seq FROM stream WHERE id=?1", [&sid_seq], |r| r.get(0))?;
-                    let (cr, up): (i64, i64) = c
-                        .query_row(
-                            "SELECT created_at_ms, updated_at_ms FROM ledger_note WHERE session_id=?1 AND id=?2",
-                            (&sid_seq, &nid_q),
-                            |r| Ok((r.get(0)?, r.get(1)?)),
-                        )
-                        .unwrap_or_else(|_| {
-                            let n = auth::now_ms();
-                            (n, n)
-                        });
-                    Ok((seq, cr, up))
-                })?;
-                let mut note_obj = json!({
-                    "id": saved_id,
-                    "kind": kind,
-                    "content": content,
-                    "is_pinned": is_pinned,
-                    "created_at_ms": created_at_ms,
-                    "updated_at_ms": updated_at_ms,
-                });
-                if let Some(tk) = task_key {
-                    note_obj["task_key"] = json!(tk);
-                }
-                if let Some(st) = status {
-                    note_obj["status"] = json!(st);
-                }
-                if let Some(ev) = evidence_seq {
-                    note_obj["evidence_seq"] = json!(ev);
-                }
-                json!({
-                    "session_id": sid,
-                    "note": note_obj,
-                    "seq": seq.to_string(),
-                })
+            "pin" => {
+                let note_id = note_id()?;
+                let pinned = params.get("is_pinned").and_then(Value::as_bool).ok_or_else(Error::invalid)?;
+                let seq = notes.pin(note_id, pinned).await.map_err(runtime_rpc_error)?;
+                json!({ "session_id": sid, "note": { "id": note_id, "is_pinned": pinned }, "seq": seq.to_string() })
             }
-            _ => unreachable!(),
+            _ => {
+                let note = build_ledger_upsert_note(&self.store, sid, &params, false)?;
+                let id = note.id.clone();
+                let seq = notes.record(note).await.map_err(runtime_rpc_error)?;
+                let stored = self.store.read_with(|c| {
+                    let sql = "SELECT * FROM ledger_note WHERE session_id=?1 AND id=?2";
+                    Ok(c.query_row(sql, [sid, id.as_str()], note_json)?)
+                })?;
+                json!({ "session_id": sid, "note": stored, "seq": seq.to_string() })
+            }
         };
-
-        let acceptance_str = serde_json::to_string(&acceptance)?;
-        let cmd_clone = cmd.clone();
-        self.dispatcher.commit(move |store| {
-            store
-                .write_with(move |tx, _| {
-                    if let Some(prev) = query_dedupe_in_tx(tx, &cmd_clone)? {
-                        return Ok(prev);
-                    }
-                    let gseq: u64 = tx.query_row(
-                        "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)",
-                        [],
-                        |r| r.get(0),
-                    )?;
-                    insert_dedupe_in_tx(tx, &cmd_clone, gseq, &acceptance_str)?;
-                    Ok(acceptance)
-                })
-                .map_err(Error::from)
-        })
+        persistence::accept(&self.dispatcher, &cmd, reply)
     }
 }

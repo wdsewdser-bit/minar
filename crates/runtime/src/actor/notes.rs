@@ -7,18 +7,33 @@ where
     B: RuntimeBackend,
     T: ToolRunner,
 {
-    pub(super) async fn record_note(&mut self, note: LedgerNoteEntry) -> Result<(), RuntimeError> {
+    /// Returns the position of the event.
+    pub(super) async fn record_note(&mut self, note: LedgerNoteEntry) -> Result<u64, RuntimeError> {
         if self.tower_engine.is_none() {
             return Err(RuntimeError::InvalidArgument("context_config is required for record_note".to_string()));
         }
         let (store, sid, stored) = (Arc::clone(&self.store), self.session_id.clone(), note.clone());
-        tokio::task::spawn_blocking(move || execute_store_record_note(&store, &sid, &stored))
+        let events = tokio::task::spawn_blocking(move || execute_store_record_note(&store, &sid, &stored))
             .await
             .map_err(|err| RuntimeError::Store(format!("record_note task failed: {err}")))??;
         if let Some(engine) = self.tower_engine.as_mut() {
             engine.upsert_note(note);
         }
-        Ok(())
+        Ok(events.last().map_or(0, |(seq, _)| *seq))
+    }
+
+    /// The tower keeps the note as revoked, as it would after a replay of the events. Returns whether the session had
+    /// the note, and its newest position.
+    pub(super) async fn delete_note(&mut self, note_id: String) -> Result<(bool, u64), RuntimeError> {
+        let (store, sid) = (Arc::clone(&self.store), self.session_id.clone());
+        let (note, seq) = tokio::task::spawn_blocking(move || execute_store_delete_note(&store, &sid, &note_id))
+            .await
+            .map_err(|err| RuntimeError::Store(format!("delete_note task failed: {err}")))??;
+        let deleted = note.is_some();
+        if let (Some(engine), Some(note)) = (self.tower_engine.as_mut(), note) {
+            engine.upsert_note(note);
+        }
+        Ok((deleted, seq))
     }
 
     pub(super) fn extract_turn_notes(

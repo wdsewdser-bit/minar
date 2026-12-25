@@ -132,6 +132,7 @@ impl ToolCall {
             gateway: Arc::clone(&runner.gateway),
             browser: runner.browser.clone(),
             store: runner.store.clone(),
+            window_server: runner.window_server.clone(),
             tokio_handle: tokio::runtime::Handle::current(),
             async_cancel: self.cancel.clone(),
             tracked_op_succeeded: false,
