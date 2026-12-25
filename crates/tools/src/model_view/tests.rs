@@ -75,6 +75,7 @@ fn classic_read_preview_bounds_only_model_view_with_real_line_continuations() {
     assert_eq!(view["numbered_content"], "3: short");
     assert_eq!(view["end_line"], 3);
     assert_eq!(view["next_start"], 4);
+    assert!(view["hint"].as_str().unwrap().starts_with("Continue with start=next_start"));
     assert_eq!(view["rev_short"], "abcd");
     assert!(view.get("content").is_none());
     assert!(raw["content"].as_str().unwrap().ends_with(&long));
@@ -82,6 +83,7 @@ fn classic_read_preview_bounds_only_model_view_with_real_line_continuations() {
     let partial = classic_read_preview("read", &json!({"start":4}), &single).unwrap();
     assert_eq!(partial["partial_line"], true);
     assert_eq!(partial["next_start"], 4);
+    assert!(partial["hint"].as_str().unwrap().starts_with("Read that line with start=end=next_start"));
     assert!(partial["numbered_content"].as_str().unwrap().ends_with('中'));
     assert!(classic_read_preview("read", &json!({"start":4,"end":4}), &single).is_none());
     assert!(classic_read_preview("other", &json!({}), &raw).is_none());

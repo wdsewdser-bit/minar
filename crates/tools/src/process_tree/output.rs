@@ -294,8 +294,8 @@ mod tests {
     }
 
     #[test]
-    fn a_reader_that_waits_for_output_can_be_told_to_stop() {
-        for poll in [true, false] {
+    fn a_reader_that_waits_for_output_ends_with_the_last_writer_or_when_it_is_told_to() {
+        let waiting = |poll| {
             let (reader, writer) = io::pipe().unwrap();
             let (began, wait) = mpsc::channel();
             let thread = PipeThread::spawn(reader, poll, move |pipe| {
@@ -303,6 +303,13 @@ mod tests {
                 let _ = pipe.read_to_end(&mut Vec::new());
             });
             wait.recv().unwrap();
+            (thread, writer)
+        };
+        for poll in [true, false] {
+            let (thread, writer) = waiting(poll);
+            drop(writer);
+            assert!(thread.has_ended_by(Instant::now() + Duration::from_secs(60)), "poll: {poll}");
+            let (thread, writer) = waiting(poll);
             let can_stop = poll || cfg!(windows);
             // On a busy machine the limit of one call may be too short.
             let stopped = (0..if can_stop { 30 } else { 1 }).any(|_| thread.stop());

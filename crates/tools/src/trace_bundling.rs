@@ -235,7 +235,6 @@ fn bundle_frames(
         }
 
         if snippet_lines.is_empty() {
-            truncated = true;
             break;
         }
 

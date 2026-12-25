@@ -2,10 +2,9 @@
 
 use super::*;
 
-#[test]
-fn durable_job_releases_large_text_but_wait_can_reload_it() {
-    let temp = tempfile::tempdir().unwrap();
-    let store = Store::open(harness_store::StoreConfig::new(temp.path())).unwrap();
+/// A store with the session "jobs", and a registry for its run "test".
+fn jobs_of_a_run(dir: &std::path::Path) -> (Store, JobRegistry) {
+    let store = Store::open(harness_store::StoreConfig::new(dir)).unwrap();
     store.write_with(|tx, _| {
             tx.execute_batch("INSERT INTO workspace(id,path_display,path_key,created_at_ms) VALUES('work','.','.',0);
                 INSERT INTO stream(id,kind) VALUES('jobs','session');
@@ -15,8 +14,35 @@ fn durable_job_releases_large_text_but_wait_can_reload_it() {
                     VALUES('test','jobs',1,'med','test','m','medium','succeeded','{}','{}',0);")?;
         Ok(())
     }).unwrap();
-    let registry = JobRegistry::new(Some(store));
+    let registry = JobRegistry::new(Some(store.clone()));
     registry.attach_session(SessionId::new("jobs"), None);
+    (store, registry)
+}
+
+/// The page shows the call of a job in the background as running, and any other call without a result as interrupted.
+#[test]
+fn a_job_names_its_call_once_it_runs_in_the_background() {
+    let temp = tempfile::tempdir().unwrap();
+    let (store, registry) = jobs_of_a_run(temp.path());
+    let call = CallId::new("call");
+    let told = |promoted: bool| {
+        let job = registry
+            .register_job_with_mode(JobKind::RunCode, "script", CancelToken::new(), false, Some("test"), Some(&call))
+            .unwrap();
+        assert!(!promoted || registry.promote(&job).unwrap());
+        registry.finish_job(&job, JobState::Succeeded, None, vec![], None);
+        let events = store.list_events("jobs", 0, 100).unwrap();
+        let data = events.iter().map(|event| &event.payload_json).filter(|data| data["job_id"] == json!(job));
+        data.map(|data| json!([data["state"], data["call_id"]])).collect::<Vec<_>>()
+    };
+    assert_eq!(told(false), [json!(["running", null]), json!(["succeeded", null])]);
+    assert_eq!(told(true), [json!(["running", null]), json!(["running", "call"]), json!(["succeeded", "call"])]);
+}
+
+#[test]
+fn durable_job_releases_large_text_but_wait_can_reload_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_store, registry) = jobs_of_a_run(temp.path());
     let execution = JobExecution::default();
     let slot = Arc::new(tokio::sync::Mutex::new(()));
     let _foreground = execution.hold_slot(slot.clone().try_lock_owned().unwrap());
