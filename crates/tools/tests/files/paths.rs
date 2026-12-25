@@ -3,8 +3,8 @@
 use std::fs;
 use std::path::Path;
 
-use harness_tools::{GrepOptions, ReadOptions, ToolGateway, ToolsError, WriteOptions};
-use harness_types::{HarnessFeatures, RejectionCode};
+use harness_tools::{GrepOptions, ReadOptions, ToolsError, WriteOptions};
+use harness_types::RejectionCode;
 
 use super::support::TestFixture;
 
@@ -132,7 +132,7 @@ fn a_root_in_the_verbatim_form_of_windows_still_gives_relative_paths() {
     let root = fs::canonicalize(&fx.workspace_root).unwrap();
     assert!(root.to_string_lossy().starts_with(r"\\?\"));
 
-    let gw = ToolGateway::new(&root, fx.open_store(), HarnessFeatures::default());
+    let gw = harness_tools::ToolGateway::new(&root, fx.open_store(), harness_types::HarnessFeatures::default());
     let read = gw.read("src/SubDir/ModFile.rs", ReadOptions::default()).unwrap();
     assert_eq!(read.path, "src/SubDir/ModFile.rs");
 }
