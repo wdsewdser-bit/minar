@@ -1,6 +1,7 @@
 //! harness-store: SQLite persistence, content-addressed blobs and migrations.
 
 pub mod attachments;
+mod blob_file;
 pub mod blobs;
 mod cached_sql;
 mod commands;
@@ -29,7 +30,8 @@ pub mod writer;
 use harness_types::RpcErrorCode;
 use thiserror::Error;
 
-pub use blobs::{is_bare_blake3_hex, is_valid_disk_blob, BlobRecord, BlobStorageKind, INLINE_BLOB_THRESHOLD};
+pub use blob_file::read_blob_file;
+pub use blobs::{is_bare_blake3_hex, BlobRecord, BlobStorageKind, INLINE_BLOB_THRESHOLD};
 pub use cached_sql::CachedSql;
 pub use commands::{AppendEventRequest, AppendEventResult, CommandOutcome, IdempotentCommand};
 pub use disk_space::{volume_space, VolumeSpace};

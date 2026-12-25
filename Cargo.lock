@@ -626,6 +626,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "crossterm",
+ "flate2",
  "futures-util",
  "harness-context",
  "harness-process",
@@ -797,6 +798,7 @@ name = "harness-store"
 version = "1.0.0"
 dependencies = [
  "blake3",
+ "flate2",
  "harness-process",
  "harness-types",
  "libc",

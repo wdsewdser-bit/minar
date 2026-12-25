@@ -6,6 +6,7 @@ use harness_types::{EventId, HarnessFeatures, SessionId, Tier, WorkspaceId};
 use serde_json::{json, Value};
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -123,6 +124,19 @@ fn missing_and_same_size_corrupt_attachments_are_distinct() {
     fs::remove_file(&f.own).unwrap();
     let missing = invoke(&f.db, SID);
     assert_eq!(missing["checked"]["missing"], 1, "{missing}");
+}
+#[test]
+fn a_packed_attachment_counts_and_half_of_it_is_corrupt() {
+    let f = snapshot(1, |_| {});
+    let mut packed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    packed.write_all(&fs::read(&f.own).unwrap()).unwrap();
+    let packed = packed.finish().unwrap();
+    fs::write(&f.own, &packed).unwrap();
+    let whole = invoke(&f.db, SID);
+    assert_eq!(whole["status"], "verified", "{whole}");
+    fs::write(&f.own, &packed[..packed.len() / 2]).unwrap();
+    let half = invoke(&f.db, SID);
+    assert_eq!(half["checked"]["corrupt"], 1, "{half}");
 }
 #[test]
 fn evicted_context_and_divergent_checkpoint_never_certify() {
