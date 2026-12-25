@@ -22,20 +22,18 @@ impl RunningTurn {
     pub(super) async fn run_print(&mut self) {
         let mut retries = 0;
         while let Some(limited) = self.run_process().await {
-            let quota = self.turn.usage_probe.query().await.ok();
+            let probe = Arc::clone(&self.turn.usage_probe);
+            let quota = self.stopped_within(async move { probe.query().await.ok() }).await.flatten();
             let config = &self.turn.config;
             let exhausted = quota.as_ref().is_some_and(|q| q.bucket_for_model(&self.turn.model_id).is_exhausted());
-            let last = exhausted
-                || limited.had_side_effects
-                || limited.killed
-                || retries >= config.rate_limit_max_retries
-                || self.turn.cancel.is_cancelled();
+            let last =
+                exhausted || limited.had_side_effects || limited.killed || retries >= config.rate_limit_max_retries;
             if last {
                 return self.fail_rate_limited(limited, quota.as_ref());
             }
             let delay = config.rate_limit_initial_backoff.saturating_mul(1 << retries.min(6));
             retries += 1;
-            if self.stopped_within(sleep(delay)).await.is_none() {
+            if self.signals.is_stopping() || self.stopped_within(sleep(delay)).await.is_none() {
                 self.events.send_all(limited.usage.map(Ok));
                 return self.events.fail(ProviderError::Cancelled);
             }
@@ -128,7 +126,9 @@ impl Attempt<'_> {
             End::Killed(exit) => (true, exit),
             End::Silent => return None,
         };
-        self.finish_thinking().await;
+        if !self.parser.emitted_finished {
+            self.last_thinking().await;
+        }
         let interrupted = killed && !self.parser.saw_result;
         if interrupted {
             self.run.turn.interrupted(self.parser.last_active_tool.clone());
@@ -170,7 +170,7 @@ impl Attempt<'_> {
                     let _ = timeout(REAP_LIMIT, self.process.exited()).await;
                     return End::Silent;
                 }
-                _ = poll.tick(), if self.thinking.is_none() => {
+                _ = poll.tick(), if self.thinking.is_none() && !self.parser.emitted_finished => {
                     self.thinking = self.parser.spawn_thinking_poll();
                     Continue(())
                 }
@@ -228,12 +228,10 @@ impl Attempt<'_> {
             self.run.turn.session.lock().expect("session_state").conversation_id = Some(id.clone());
         }
         if self.parser.emitted_finished {
-            // What the model thought last belongs before the end of its answer.
-            self.finish_thinking().await;
             let is_end = |event: &_| matches!(event, Ok(BackendEvent::Model(ModelEvent::Finished { .. })));
             let end = events.split_off(events.iter().position(is_end).unwrap_or(events.len()));
             self.run.events.send_all(events);
-            self.run.events.send_all(self.parser.poll_thinking_async().await);
+            self.last_thinking().await;
             self.run.events.send_all(end);
         } else if let Some(message) = self.parser.rate_limited_message.take() {
             self.rate_limit = Some(message);
@@ -245,11 +243,11 @@ impl Attempt<'_> {
         }
     }
 
-    /// Waits for the read in the background, if there is one.
-    async fn finish_thinking(&mut self) {
+    /// Passes on everything the model has thought. Read later, it would come after the end of the turn.
+    async fn last_thinking(&mut self) {
         if let Some(poll) = self.thinking.take() {
-            let thinking = self.parser.finish_thinking_poll(poll.await);
-            self.run.events.send_all(thinking);
+            self.run.events.send_all(self.parser.finish_thinking_poll(poll.await));
         }
+        self.run.events.send_all(self.parser.poll_thinking_async().await);
     }
 }

@@ -8,8 +8,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use futures_core::Stream;
 use harness_providers::agy_bridge::{
-    ensure_harness_mcp_registered_with, parse_agy_usage_json, AgyBridge, AgyBridgeConfig, AgyCommandRunner,
-    AgyMcpSessionEnv, AgyStreamParser, SpawnedAgyTurn, SystemAgyCommandRunner,
+    ensure_harness_mcp_registered_with, parse_agy_usage_json, transcript_file_path, AgyBridge, AgyBridgeConfig,
+    AgyCommandRunner, AgyMcpSessionEnv, AgyStreamParser, SpawnedAgyTurn, SystemAgyCommandRunner,
 };
 use harness_types::{BackendEvent, ModelEvent, ProviderError};
 use serde_json::json;
@@ -388,6 +388,16 @@ impl ScriptedSpawn {
     }
 }
 
+/// Something to do at the next such moment, once.
+type Hook = Mutex<Option<Box<dyn FnOnce() + Send>>>;
+
+fn run_hook(hook: &Hook) {
+    let next = hook.lock().unwrap().take();
+    if let Some(run) = next {
+        run();
+    }
+}
+
 #[derive(Clone)]
 struct RecordedCall {
     env: Vec<(String, String)>,
@@ -402,8 +412,9 @@ struct MockRunner {
     spawns: Mutex<VecDeque<ScriptedSpawn>>,
     recorded_calls: Mutex<Vec<RecordedCall>>,
     kill_count: Arc<AtomicUsize>,
-    /// The next process only starts when something arrives here.
-    start_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    before_start: Hook,
+    before_usage: Hook,
+    before_kill: Arc<Hook>,
 }
 
 impl MockRunner {
@@ -414,7 +425,9 @@ impl MockRunner {
             spawns: Mutex::new(VecDeque::new()),
             recorded_calls: Mutex::new(Vec::new()),
             kill_count: Arc::new(AtomicUsize::new(0)),
-            start_gate: Mutex::new(None),
+            before_start: Hook::default(),
+            before_usage: Hook::default(),
+            before_kill: Arc::default(),
         }
     }
 }
@@ -426,6 +439,7 @@ impl AgyCommandRunner for MockRunner {
     }
 
     fn usage(&self, _agy_bin: &Path) -> Result<String, ProviderError> {
+        run_hook(&self.before_usage);
         Ok(self.usage_responses.lock().unwrap().pop_front().unwrap_or_else(|| read_fixture("w14p/usage.json")))
     }
 
@@ -446,15 +460,14 @@ impl AgyCommandRunner for MockRunner {
             args: args.to_vec(),
             stdin_payload: stdin_payload.to_owned(),
         });
-        if let Some(gate) = self.start_gate.lock().unwrap().take() {
-            let _ = gate.recv();
-        }
+        run_hook(&self.before_start);
         let script = self.spawns.lock().unwrap().pop_front().expect("scripted spawn");
 
         let (tx, rx) = mpsc::unbounded_channel();
         let killed = Arc::new(AtomicBool::new(false));
         let killed_thread = Arc::clone(&killed);
         let kill_counter = Arc::clone(&self.kill_count);
+        let before_kill = Arc::clone(&self.before_kill);
 
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let killed_wait = Arc::clone(&killed);
@@ -485,7 +498,7 @@ impl AgyCommandRunner for MockRunner {
             }
             if script.hold_open_after_lines {
                 let start = Instant::now();
-                while !killed_thread.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(5) {
+                while !killed_thread.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(60) {
                     std::thread::sleep(Duration::from_millis(10));
                 }
             }
@@ -508,6 +521,7 @@ impl AgyCommandRunner for MockRunner {
             stderr_handle,
             wait_handle,
             kill_fn: Box::new(move |_pid| {
+                run_hook(&before_kill);
                 kill_counter.fetch_add(1, Ordering::SeqCst);
                 killed.store(true, Ordering::Release);
             }),
@@ -764,7 +778,7 @@ async fn run_cancel_rejects_replaced_receiver_and_accepts_current_run() {
 }
 
 #[tokio::test]
-async fn steer_immediate_kill_during_generation_and_tool_grace_period_and_resume_prefix() {
+async fn a_stop_gives_a_running_tool_its_grace_period_and_the_next_turn_says_so() {
     let tmp = TempDir::new("steer");
     let agents_dir = tmp.path.join("agents");
     let work_dir = tmp.path.join("work");
@@ -886,54 +900,6 @@ async fn steer_immediate_kill_during_generation_and_tool_grace_period_and_resume
         );
         assert!(sent.ends_with("continue safely"));
     }
-
-    // Second-cancel immediate kill test during grace period:
-    runner.spawns.lock().unwrap().push_back(ScriptedSpawn {
-        lines: vec![
-            r#"{"event":"step_update","step_update":{"conversation_id":"conv-steer-1","step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"harness","ToolName":"write","Arguments":{"path":"a.txt","content":"1"}}}}}"#.to_owned(),
-        ],
-        delay_between_lines: Duration::from_millis(10),
-        hold_open_after_lines: true,
-        finish_tool_after: None,
-        exit_code: Some(0),
-        stderr: String::new(),
-    });
-    let cfg_long_grace = AgyBridgeConfig {
-        agents_dir: Some(agents_dir),
-        auto_register_mcp: false,
-        tool_grace_period: Duration::from_secs(10),
-        ..AgyBridgeConfig::default()
-    };
-    let bridge2 = AgyBridge::with_runner(cfg_long_grace, runner.clone());
-    let mut s3 = bridge2
-        .run_turn(
-            "ses-fastkill",
-            "run-3",
-            "gemini-4-hydrogen-low",
-            work_dir.to_string_lossy().as_ref(),
-            vec![],
-            "write file",
-            None,
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-    while let Some(ev) = next_item(&mut s3).await {
-        if matches!(ev, Ok(BackendEvent::Model(ModelEvent::ToolCall { .. }))) {
-            break;
-        }
-    }
-    let t0 = Instant::now();
-    // 1st signal enters 10s grace period; 2nd signal kills immediately!
-    assert!(bridge2.signal_session_cancel("ses-fastkill"));
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    assert!(bridge2.signal_session_cancel("ses-fastkill"));
-    while let Some(ev) = next_item(&mut s3).await {
-        if matches!(ev, Err(ProviderError::Cancelled)) {
-            break;
-        }
-    }
-    assert!(t0.elapsed() < Duration::from_secs(5), "2nd cancel did not kill immediately");
 }
 
 #[tokio::test]
@@ -1599,6 +1565,104 @@ const TOOL_WAS_RATE_LIMITED: &str = r#"{"event":"step_update","step_update":{"co
 const RATE_LIMITED: &str =
     r#"{"event":"result","result":{"conversation_id":"c","status":"ERROR","error":"429 RESOURCE_EXHAUSTED"}}"#;
 
+const TOOL_IS_DONE: &str = r#"{"event":"step_update","step_update":{"conversation_id":"c","step_index":1,"state":"DONE","step_type":"tool","tool_name":"bash"}}"#;
+const ANSWERED: &str =
+    r#"{"event":"result","result":{"conversation_id":"c","status":"SUCCESS","response":"This is the answer."}}"#;
+
+fn is_tool_call(event: &Option<Result<BackendEvent, ProviderError>>) -> bool {
+    matches!(event, Some(Ok(BackendEvent::Model(ModelEvent::ToolCall { .. }))))
+}
+
+/// Killed halfway, a tool could leave half a file behind.
+#[tokio::test]
+async fn a_stop_waits_for_the_running_tool_and_for_nothing_after_it() {
+    let tmp = TempDir::new("grace");
+    let runner = Arc::new(MockRunner::new());
+    let tool_time = Duration::from_millis(200);
+    let script = ScriptedSpawn {
+        finish_tool_after: Some((tool_time, TOOL_IS_DONE.to_owned())),
+        ..ScriptedSpawn::hangs(&[TOOL_RUNS])
+    };
+    runner.spawns.lock().unwrap().push_back(script);
+    let config = AgyBridgeConfig { tool_grace_period: Duration::from_secs(600), ..Default::default() };
+    let bridge = bridge_in(&tmp, &runner, config);
+    let started = Instant::now();
+    let mut stream = start(&bridge, &tmp, None, &CancellationToken::new()).await;
+    while !is_tool_call(&next_item(&mut stream).await) {}
+    assert!(bridge.signal_session_cancel("s"));
+    assert!(matches!(rest(&mut stream).await.last(), Some(Err(ProviderError::Cancelled))));
+    assert!(started.elapsed() >= tool_time, "the tool was still running");
+}
+
+#[tokio::test]
+async fn a_second_stop_does_not_wait_for_the_running_tool() {
+    let tmp = TempDir::new("second-stop");
+    let runner = Arc::new(MockRunner::new());
+    runner.spawns.lock().unwrap().push_back(ScriptedSpawn::hangs(&[TOOL_RUNS]));
+    let config = AgyBridgeConfig { tool_grace_period: Duration::from_secs(600), ..Default::default() };
+    let bridge = bridge_in(&tmp, &runner, config);
+    let (mcp, _, turn_tools) = mcp_with_tool_tokens();
+    let told_first = Arc::new(AtomicBool::new(false));
+    let (tools, told) = (Arc::clone(&turn_tools), Arc::clone(&told_first));
+    let look = move || told.store(tools.lock().unwrap().is_cancelled(), Ordering::SeqCst);
+    *runner.before_kill.lock().unwrap() = Some(Box::new(look));
+    let mut stream = start(&bridge, &tmp, Some(mcp), &CancellationToken::new()).await;
+    while !is_tool_call(&next_item(&mut stream).await) {}
+    assert!(bridge.signal_session_cancel("s"));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(runner.kill_count.load(Ordering::SeqCst), 0, "after one stop the tool may finish");
+    assert!(!turn_tools.lock().unwrap().is_cancelled());
+    assert!(bridge.signal_session_cancel("s"));
+    assert!(matches!(rest(&mut stream).await.last(), Some(Err(ProviderError::Cancelled))));
+    assert!(told_first.load(Ordering::SeqCst), "the tool stops before its caller is killed, not after its end");
+}
+
+/// Killing a process can take long under load. The next turn does not wait for that forever.
+#[tokio::test]
+async fn the_late_end_of_a_turn_leaves_the_next_one_alone() {
+    let tmp = TempDir::new("late-end");
+    let runner = Arc::new(MockRunner::new());
+    runner.spawns.lock().unwrap().extend([ScriptedSpawn::hangs(&[]), ScriptedSpawn::hangs(&[])]);
+    let (kill_now, gate) = std::sync::mpsc::channel();
+    *runner.before_kill.lock().unwrap() = Some(Box::new(move || gate.recv().unwrap()));
+    let bridge = bridge_in(&tmp, &runner, AgyBridgeConfig { tool_grace_period: Duration::ZERO, ..Default::default() });
+    let mut first = start(&bridge, &tmp, None, &CancellationToken::new()).await;
+    until(|| !bridge.live_child_pids().is_empty()).await;
+    let (cwd, model) = (tmp.path.to_string_lossy().into_owned(), "gemini-4-hydrogen-low");
+    let second = bridge.run_turn("s", "run-2", model, cwd, vec![], "go on", None, CancellationToken::new());
+    let mut second = second.await.unwrap();
+    kill_now.send(()).unwrap();
+    assert!(matches!(rest(&mut first).await.last(), Some(Err(ProviderError::Cancelled))));
+    assert!(bridge.signal_run_cancel("s", "run-2"), "the bridge still knows the second turn");
+    assert!(matches!(rest(&mut second).await.last(), Some(Err(ProviderError::Cancelled))));
+    assert!(!bridge.has_active_turn("s"));
+}
+
+#[tokio::test]
+async fn a_stop_does_not_wait_for_the_quota() {
+    for by_token in [false, true] {
+        let tmp = TempDir::new("stop-quota");
+        let runner = Arc::new(MockRunner::new());
+        runner.spawns.lock().unwrap().extend([ScriptedSpawn::exits(&[RATE_LIMITED], 1), ScriptedSpawn::hangs(&[])]);
+        let (answer_now, gate) = std::sync::mpsc::channel::<()>();
+        *runner.before_usage.lock().unwrap() = Some(Box::new(move || {
+            let _ = gate.recv();
+        }));
+        let bridge = bridge_in(&tmp, &runner, AgyBridgeConfig { rate_limit_max_retries: 2, ..Default::default() });
+        let cancel = CancellationToken::new();
+        let mut stream = start(&bridge, &tmp, None, &cancel).await;
+        until(|| runner.before_usage.lock().unwrap().is_none()).await;
+        if by_token {
+            cancel.cancel();
+        } else {
+            assert!(bridge.signal_session_cancel("s"));
+        }
+        assert!(matches!(rest(&mut stream).await.last(), Some(Err(ProviderError::Cancelled))), "by token: {by_token}");
+        assert_eq!(runner.recorded_calls.lock().unwrap().len(), 1, "no second process");
+        drop(answer_now);
+    }
+}
+
 #[tokio::test]
 async fn a_stop_ends_the_wait_before_the_next_try() {
     let tmp = TempDir::new("stop-backoff");
@@ -1624,7 +1688,7 @@ async fn a_stop_does_not_wait_for_a_slow_start_and_the_late_process_is_killed() 
         let runner = Arc::new(MockRunner::new());
         runner.spawns.lock().unwrap().push_back(ScriptedSpawn::hangs(&[]));
         let (start_now, gate) = std::sync::mpsc::channel();
-        *runner.start_gate.lock().unwrap() = Some(gate);
+        *runner.before_start.lock().unwrap() = Some(Box::new(move || gate.recv().unwrap()));
         let bridge = bridge_in(&tmp, &runner, AgyBridgeConfig::default());
         let cancel = CancellationToken::new();
         let mut stream = start(&bridge, &tmp, None, &cancel).await;
@@ -1658,6 +1722,83 @@ async fn a_stopped_turn_does_not_report_the_rate_limit_of_a_tool() {
         matches!(&events[..], [Ok(BackendEvent::StateChanged { state }), Err(ProviderError::Cancelled)] if state == "interrupted"),
         "{events:?}"
     );
+}
+
+#[tokio::test]
+async fn a_rate_limited_tool_does_not_spoil_a_turn_that_ends_well() {
+    let tmp = TempDir::new("tool-429-success");
+    let runner = Arc::new(MockRunner::new());
+    let script = ScriptedSpawn::exits(&[TOOL_RUNS, TOOL_WAS_RATE_LIMITED, ANSWERED], 0);
+    runner.spawns.lock().unwrap().push_back(script);
+    let bridge = bridge_in(&tmp, &runner, AgyBridgeConfig::default());
+    let mut stream = start(&bridge, &tmp, None, &CancellationToken::new()).await;
+    let events = rest(&mut stream).await;
+    assert!(events.iter().all(Result::is_ok), "{events:?}");
+    assert!(matches!(events.last(), Some(Ok(BackendEvent::Model(ModelEvent::Finished { .. })))), "{events:?}");
+}
+
+/// The stream does not show every tool that ran on the host. Another try would repeat what it did.
+#[tokio::test]
+async fn a_tool_that_only_the_host_saw_rules_out_another_try() {
+    let tmp = TempDir::new("host-tool-429");
+    let runner = Arc::new(MockRunner::new());
+    runner.spawns.lock().unwrap().extend([ScriptedSpawn::exits(&[RATE_LIMITED], 1), ScriptedSpawn::hangs(&[])]);
+    let config = AgyBridgeConfig {
+        rate_limit_max_retries: 2,
+        rate_limit_initial_backoff: Duration::from_millis(1),
+        ..Default::default()
+    };
+    let bridge = bridge_in(&tmp, &runner, config);
+    let mcp = AgyMcpSessionEnv::default();
+    let tools = mcp.tool_activity.clone();
+    *runner.before_start.lock().unwrap() = Some(Box::new(move || drop(tools.start())));
+    let mut stream = start(&bridge, &tmp, Some(mcp), &CancellationToken::new()).await;
+    let events = rest(&mut stream).await;
+    let error = events.last().unwrap().as_ref().unwrap_err();
+    assert!(
+        matches!(error, ProviderError::RateLimited { message, .. } if message.contains("未自动重放原任务")),
+        "{error:?}"
+    );
+    assert_eq!(runner.recorded_calls.lock().unwrap().len(), 1, "no second process");
+}
+
+/// Only the transcript holds the thinking, and it is read in the background.
+#[tokio::test]
+async fn the_thinking_of_a_turn_comes_before_its_end_and_only_once() {
+    let tmp = TempDir::new("thinking");
+    let brain = tmp.path.join("brain");
+    let runner = Arc::new(MockRunner::new());
+    let bridge = bridge_in(&tmp, &runner, AgyBridgeConfig { brain_dir: Some(brain.clone()), ..Default::default() });
+    let init = r#"{"event":"init","conversation_id":"c"}"#;
+    // The end comes before a look at the transcript, during one, and with the exit.
+    let during =
+        ScriptedSpawn { delay_between_lines: Duration::from_millis(5), ..ScriptedSpawn::exits(&[init, ANSWERED], 0) };
+    let turns = [
+        ("a new conversation", ScriptedSpawn::exits(&[init, ANSWERED], 0)),
+        ("a resumed one", during),
+        ("a crash", ScriptedSpawn::exits(&[], 2)),
+    ];
+    for (step, (thought, script)) in turns.into_iter().enumerate() {
+        runner.spawns.lock().unwrap().push_back(script);
+        let transcript = transcript_file_path(&brain, "c");
+        *runner.before_start.lock().unwrap() = Some(Box::new(move || {
+            std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(transcript).unwrap();
+            // So long that it takes a while to read.
+            let page = json!({"step_index": 2 * step, "type": "TOOL_RESULT", "content": "x".repeat(4_000_000)});
+            let answer = json!({"step_index": 2 * step + 1, "type": "PLANNER_RESPONSE", "thinking": thought});
+            std::io::Write::write_all(&mut file, format!("{page}\n{answer}\n").as_bytes()).unwrap();
+        }));
+        let mut stream = start(&bridge, &tmp, None, &CancellationToken::new()).await;
+        let events = rest(&mut stream).await;
+        let thoughts = Vec::from_iter(events.iter().filter_map(|event| match event {
+            Ok(BackendEvent::Model(ModelEvent::ReasoningDelta { text })) => Some(text.as_str()),
+            _ => None,
+        }));
+        assert_eq!(thoughts, [thought]);
+        let end = events.last().unwrap();
+        assert!(matches!(end, Err(_) | Ok(BackendEvent::Model(ModelEvent::Finished { .. }))), "{thought}: {end:?}");
+    }
 }
 
 #[tokio::test]
