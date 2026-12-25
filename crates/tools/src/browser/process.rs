@@ -145,7 +145,7 @@ impl LocalProcess {
                 let log = std::fs::read_to_string(profile.join(browser::LOG)).unwrap_or_default();
                 return Err(format!(
                     "Browser exited before DevToolsActivePort was written (profile may be in use): {}",
-                    log.chars().take(2000).collect::<String>()
+                    crate::output_limit::first_chars(&log, 2000)
                 ));
             }
             if let Some(endpoint) = browser::endpoint(profile) {

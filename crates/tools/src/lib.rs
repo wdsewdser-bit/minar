@@ -66,8 +66,7 @@ pub use model_view::{
     project_tool_result_with_context, run_code_model_text,
 };
 pub use output_summary::{
-    clamp_snippet_chars, normalize_summary_path, FailureSnippet, SummaryCounts, MAX_FAILURE_ITEMS,
-    MAX_FAILURE_SNIPPET_CHARS,
+    normalize_summary_path, FailureSnippet, SummaryCounts, MAX_FAILURE_ITEMS, MAX_FAILURE_SNIPPET_CHARS,
 };
 pub use preflight::{
     broken_json_since, classify_node_output, classify_rustfmt_output, detect_rust_edition,

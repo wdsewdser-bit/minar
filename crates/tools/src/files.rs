@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 use std::time::Duration;
 
+use harness_process::path_for_node;
 use harness_types::RejectionCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -117,22 +118,6 @@ pub fn compute_blake3(bytes: &[u8]) -> (String, String) {
     (full, short)
 }
 
-/// Strip Windows "\\?\" verbatim prefixes so canonical and standard paths compare uniformly.
-fn strip_verbatim_prefix(path: &Path) -> PathBuf {
-    let s = path.to_string_lossy();
-    for unc_prefix in [r"\\?\UNC\", r"\??\UNC\"] {
-        if let Some(rest) = s.strip_prefix(unc_prefix) {
-            return PathBuf::from(format!(r"\\{rest}"));
-        }
-    }
-    for prefix in [r"\\?\", r"\??\"] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            return PathBuf::from(rest);
-        }
-    }
-    path.to_path_buf()
-}
-
 #[derive(Clone, Debug)]
 enum PathStep {
     Segment(String),
@@ -197,7 +182,7 @@ fn strip_root_prefix_preserve_steps(path: &Path, base: &Path) -> Option<Vec<Path
 pub fn resolve_workspace_path(workspace_root: &Path, user_path: &str) -> Result<WorkspacePath, ToolsError> {
     resolve_workspace_path_impl(workspace_root, user_path).map_err(|e| match e {
         ToolsError::PathEscape { path, root: None } => {
-            ToolsError::PathEscape { path, root: Some(strip_verbatim_prefix(workspace_root).display().to_string()) }
+            ToolsError::PathEscape { path, root: Some(path_for_node(workspace_root).display().to_string()) }
         }
         other => other,
     })
@@ -211,8 +196,8 @@ fn cached_workspace_roots(workspace_root: &Path) -> Result<(PathBuf, PathBuf), T
             return Ok(hit.clone());
         }
     }
-    let root_canon = strip_verbatim_prefix(&fs::canonicalize(workspace_root)?);
-    let root_lexical = strip_verbatim_prefix(&normalize_lexical(workspace_root));
+    let root_canon = path_for_node(&fs::canonicalize(workspace_root)?).into_owned();
+    let root_lexical = path_for_node(&normalize_lexical(workspace_root)).into_owned();
     let pair = (root_canon, root_lexical);
     if let Ok(mut guard) = CACHE.write() {
         if guard.len() >= 64 {
@@ -234,13 +219,13 @@ fn resolve_workspace_path_impl(workspace_root: &Path, user_path: &str) -> Result
     let candidate = Path::new(user_path);
 
     let initial_steps: Vec<PathStep> = if candidate.is_absolute() {
-        let clean_cand = strip_verbatim_prefix(candidate);
+        let clean_cand = path_for_node(candidate);
         if let Some(steps) = strip_root_prefix_preserve_steps(&clean_cand, &root_canon)
             .or_else(|| strip_root_prefix_preserve_steps(&clean_cand, &root_lexical))
         {
             steps
         } else {
-            let norm_candidate = strip_verbatim_prefix(&normalize_lexical(candidate));
+            let norm_candidate = path_for_node(&normalize_lexical(candidate)).into_owned();
             let rel = strip_prefix_case_aware(&norm_candidate, &root_canon)
                 .or_else(|()| strip_prefix_case_aware(&norm_candidate, &root_lexical))
                 .map_err(|()| ToolsError::PathEscape { path: user_path.to_owned(), root: None })?;
@@ -282,7 +267,7 @@ fn resolve_workspace_path_impl(workspace_root: &Path, user_path: &str) -> Result
                             cur_rel.pop();
 
                             if link_target.is_absolute() {
-                                let clean_target = strip_verbatim_prefix(&link_target);
+                                let clean_target = path_for_node(&link_target);
                                 let target_steps = strip_root_prefix_preserve_steps(&clean_target, &root_canon)
                                     .or_else(|| strip_root_prefix_preserve_steps(&clean_target, &root_lexical))
                                     .ok_or_else(|| ToolsError::PathEscape { path: user_path.to_owned(), root: None })?;
@@ -294,7 +279,7 @@ fn resolve_workspace_path_impl(workspace_root: &Path, user_path: &str) -> Result
                                 push_steps_reversed(&mut queue, target_steps);
                             }
                         } else {
-                            let canon = strip_verbatim_prefix(&fs::canonicalize(&cur)?);
+                            let canon = path_for_node(&fs::canonicalize(&cur)?).into_owned();
                             let canon_rel = strip_prefix_case_aware(&canon, &root_canon)
                                 .map_err(|()| ToolsError::PathEscape { path: user_path.to_owned(), root: None })?;
                             cur = canon;
@@ -311,7 +296,7 @@ fn resolve_workspace_path_impl(workspace_root: &Path, user_path: &str) -> Result
 
     verify_existing_ancestor(&root_canon, &cur, user_path)?;
 
-    let final_rel = strip_prefix_case_aware(&strip_verbatim_prefix(&cur), &root_canon)
+    let final_rel = strip_prefix_case_aware(&path_for_node(&cur), &root_canon)
         .map_err(|()| ToolsError::PathEscape { path: user_path.to_owned(), root: None })?;
 
     let display = if final_rel.is_empty() { ".".to_owned() } else { final_rel.join("/") };
@@ -344,7 +329,7 @@ fn verify_existing_ancestor(root_canon: &Path, abs: &Path, raw_user_path: &str) 
         if m.is_symlink() {
             return Err(ToolsError::PathEscape { path: raw_user_path.to_owned(), root: None });
         }
-        let canon = strip_verbatim_prefix(&fs::canonicalize(&probe)?);
+        let canon = path_for_node(&fs::canonicalize(&probe)?).into_owned();
         if strip_prefix_case_aware(&canon, root_canon).is_err() {
             return Err(ToolsError::PathEscape { path: raw_user_path.to_owned(), root: None });
         }
