@@ -127,7 +127,7 @@ function CheckRollbackTarget($Desc) {
     catch { throw "Rollback target refused read-only preflight; no process stopped or data restored. $_" }
 }
 # Pin before the candidate can touch data. Leave unresolved failures pinned
-# until an operator has reconciled any newer writes (docs/deploy-recovery.md).
+# until an operator has reconciled any newer writes (docs/operations/recovery.md).
 function PrepareRecoveryPoint([string]$Snapshot) {
     $before = Join-Path $Snapshot 'pre-stop/data/database.sqlite'
     if (!(Test-Path -LiteralPath $before -PathType Leaf)) {
@@ -140,7 +140,7 @@ function PrepareRecoveryPoint([string]$Snapshot) {
     if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect pre-stop database; no process stopped' }
     $db = $info | ConvertFrom-Json
     Log "Snapshot: $($db.bytes) bytes, schema $($db.version)"
-    [IO.File]::WriteAllText((Join-Path $Snapshot 'RECOVERY_REQUIRED'), 'See docs/deploy-recovery.md before removing this marker.')
+    [IO.File]::WriteAllText((Join-Path $Snapshot 'RECOVERY_REQUIRED'), 'See docs/operations/recovery.md before removing this marker.')
 }
 function CompleteRecoveryPoint([string]$Snapshot) {
     if (!$Snapshot) { return }   # no backup was taken for this run
