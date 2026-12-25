@@ -515,10 +515,11 @@ async fn http_boundary_health_and_csrf_cookie_logout_contract() {
             .0,
         StatusCode::FORBIDDEN
     );
-    assert_eq!(
-        f.http("POST", "/auth/logout", Some(origin), Some(cookie), session["csrf_token"].as_str(), json!({})).await.0,
-        StatusCode::OK
-    );
+    let csrf = session["csrf_token"].as_str();
+    let (status, headers, _) = f.http("POST", "/auth/logout", Some(origin), Some(cookie), csrf, json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let name = cookie.split('=').next().unwrap();
+    assert_eq!(headers["set-cookie"], format!("{name}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"));
     assert_eq!(
         f.http("GET", "/auth/session", Some(origin), Some(cookie), None, Value::Null).await.0,
         StatusCode::UNAUTHORIZED

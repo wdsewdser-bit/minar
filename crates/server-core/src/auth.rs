@@ -3,6 +3,7 @@ use crate::{Error, Ingress, Result};
 use axum::http::{HeaderMap, Uri};
 use harness_store::{Store, StoreError};
 use harness_types::DeviceScope;
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -302,6 +303,13 @@ impl PairAttempts {
     }
 }
 
+/// Whether a device still holds the authorization it was admitted with: not revoked, not expired, no newer token.
+fn is_current(c: &Connection, device: &Device, at: i64) -> std::result::Result<bool, StoreError> {
+    let sql = "SELECT EXISTS(SELECT 1 FROM device WHERE id=?1 AND auth_revision=?2 AND revoked_at_ms IS NULL
+        AND (expires_at_ms IS NULL OR expires_at_ms>?3))";
+    Ok(c.query_row(sql, (&device.id, device.auth_revision, at), |r| r.get(0))?)
+}
+
 #[derive(Clone)]
 pub struct Auth {
     pub store: Store,
@@ -387,8 +395,7 @@ impl Auth {
         let token_hash = digest(TOKEN_DOMAIN, &token);
         let event_id = random_secret()?;
         let (id, browser, reused) = self.store.write_with(move |tx, _| {
-            let valid: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE id=?1 AND auth_revision=?2 AND revoked_at_ms IS NULL AND (expires_at_ms IS NULL OR expires_at_ms>?3))", (&actor.id, actor.auth_revision, at), |r| r.get(0))?;
-            if !valid { return Err(StoreError::InvalidArgument("administrator authorization changed".into())); }
+            if !is_current(tx, &actor, at)? { return Err(StoreError::InvalidArgument("administrator authorization changed".into())); }
             let id = digest(b"harness.local-browser.v1\0", &browser);
             // 撤销/过期只允许新建身份，绝不清除原记录的撤销标记 / Never resurrect a revoked or expired identity.
             let reusable: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE id=?1 AND revoked_at_ms IS NULL AND (expires_at_ms IS NULL OR expires_at_ms>?2))", (&id, at), |r| r.get(0))?;
@@ -427,8 +434,7 @@ impl Auth {
         let hash = digest(TOKEN_DOMAIN, &token);
         let event_id = random_secret()?;
         let (id, reused) = self.store.write_with(move |tx, _| {
-            let valid: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE id=?1 AND auth_revision=?2 AND revoked_at_ms IS NULL AND (expires_at_ms IS NULL OR expires_at_ms>?3))", (&actor.id, actor.auth_revision, at), |r| r.get(0))?;
-            if !valid { return Err(StoreError::InvalidArgument("administrator authorization changed".into())); }
+            if !is_current(tx, &actor, at)? { return Err(StoreError::InvalidArgument("administrator authorization changed".into())); }
             let mut q = tx.prepare("SELECT d.id FROM meta m JOIN device d ON d.id=json_extract(m.value_json,'$') WHERE m.key='local_cli_device' AND d.client_kind='native' AND d.revoked_at_ms IS NULL AND (d.expires_at_ms IS NULL OR d.expires_at_ms>?1)")?;
             let mut rows = q.query([at])?;
             let existing = if let Some(row) = rows.next()? { Some(row.get::<_, String>(0)?) } else { None };
@@ -537,8 +543,7 @@ impl Auth {
         Ok(device)
     }
     pub fn current(&self, device: &Device, at: i64) -> Result<()> {
-        let valid: bool = self.store.read_with(|c| Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE id=?1 AND auth_revision=?2 AND revoked_at_ms IS NULL AND (expires_at_ms IS NULL OR expires_at_ms>?3))",(&device.id,device.auth_revision,at),|r|r.get(0))?))?;
-        if valid {
+        if self.store.read_with(|c| is_current(c, device, at))? {
             Ok(())
         } else {
             Err(Error::unauthenticated())
@@ -573,9 +578,8 @@ impl Auth {
         let id_owned = id.to_owned();
         let event_id = random_secret()?;
         let status=self.store.write_with(move |tx,_| {
-            if let Some(a)=actor {
-                let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE id=?1 AND auth_revision=?2 AND revoked_at_ms IS NULL AND (expires_at_ms IS NULL OR expires_at_ms>?3))",(&a.id,a.auth_revision,at),|r|r.get(0))?;
-                if !valid {return Ok(-1);}
+            if let Some(actor) = actor {
+                if !is_current(tx, &actor, at)? { return Ok(-1); }
             }
             let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE id=?1)",[&id_owned],|r|r.get(0))?;
             if !exists {return Ok(0);}
@@ -612,20 +616,30 @@ impl Auth {
         let hash = pair_hash(&code);
         let actor = actor.clone();
         let expires = at.checked_add(ttl * 1000).ok_or_else(Error::invalid)?;
-        let created=self.store.write_with(move |tx,_| {
-            let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE id=?1 AND auth_revision=?2 AND revoked_at_ms IS NULL AND (expires_at_ms IS NULL OR expires_at_ms>?3))",(&actor.id,actor.auth_revision,at),|r|r.get(0))?;
-            if !valid {return Ok(false);}
+        let created = self.store.write_with(move |tx, _| {
+            if !is_current(tx, &actor, at)? {
+                return Ok(false);
+            }
             // Purge in small batches on infrequent pairing, not on every RPC.
             // Active devices keep their idempotency receipts indefinitely.
-            tx.execute("DELETE FROM pair_code WHERE rowid IN (
-                SELECT rowid FROM pair_code WHERE expires_at_ms<=?1 OR consumed_at_ms IS NOT NULL LIMIT 128)", [at])?;
-            tx.execute("DELETE FROM command_dedupe WHERE rowid IN (
+            tx.execute(
+                "DELETE FROM pair_code WHERE rowid IN (
+                SELECT rowid FROM pair_code WHERE expires_at_ms<=?1 OR consumed_at_ms IS NOT NULL LIMIT 128)",
+                [at],
+            )?;
+            tx.execute(
+                "DELETE FROM command_dedupe WHERE rowid IN (
                 SELECT c.rowid FROM device d CROSS JOIN command_dedupe c
                 WHERE d.revoked_at_ms IS NOT NULL AND d.revoked_at_ms<?1 AND c.device_id=d.id LIMIT 128)",
-                [at.saturating_sub(30 * 86_400_000)])?;
-            tx.execute("INSERT INTO pair_code(code_hash,created_by_device_id,scopes_json,expires_at_ms) VALUES (?1,?2,?3,?4)",(hash,actor.id,serde_json::to_string(&scopes)?,expires))?;
-            let gseq:i64=tx.query_row("SELECT COALESCE(MAX(gseq),0) FROM event",[],|r|r.get(0))?;
-            record_command!(tx,command,"{\"secret_result_expired\":true}",gseq);Ok(true)
+                [at.saturating_sub(30 * 86_400_000)],
+            )?;
+            tx.execute(
+                "INSERT INTO pair_code(code_hash,created_by_device_id,scopes_json,expires_at_ms) VALUES (?1,?2,?3,?4)",
+                (hash, actor.id, serde_json::to_string(&scopes)?, expires),
+            )?;
+            let gseq: i64 = tx.query_row("SELECT COALESCE(MAX(gseq),0) FROM event", [], |r| r.get(0))?;
+            record_command!(tx, command, "{\"secret_result_expired\":true}", gseq);
+            Ok(true)
         })?;
         if !created {
             return Err(Error::unauthenticated());
