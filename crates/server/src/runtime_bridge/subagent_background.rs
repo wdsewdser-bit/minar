@@ -162,8 +162,6 @@ pub(super) struct LiveRun {
     pub hot: Option<Arc<subagent::api::OwnedChild>>,
     /// When this process started or took over the run.
     pub started_ms: i64,
-    /// Only for a child whose CLI reads input at the start of a turn: starts its next turn.
-    pub next_turn: Option<tokio::sync::mpsc::UnboundedSender<subagent::message::NextTurnInput>>,
 }
 
 impl ProviderRegistry {
@@ -297,7 +295,6 @@ async fn stuck_child_stop_deadline() {
         readonly: false,
         hot: None,
         started_ms: 0,
-        next_turn: None,
     };
     assert_eq!(ProviderRegistry::stop_live_children(vec![run]).await.unwrap_err().message, "SUBAGENT_STOP_TIMEOUT");
     assert!(cancel.is_cancelled());

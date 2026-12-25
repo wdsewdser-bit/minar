@@ -177,14 +177,6 @@ pub(super) fn standing_text(entries: &[Value]) -> String {
 // Count sections at assembly, never find delimiters in user- or model-provided strings.
 pub(super) fn prepare_prompt(
     sections: [&str; 5],
-    history: Option<&str>,
-    switch_mode: u8,
-) -> (String, Option<BridgeFirstRequestMetrics>) {
-    prepare_prompt_with_standing(sections, "", history, switch_mode)
-}
-
-pub(super) fn prepare_prompt_with_standing(
-    sections: [&str; 5],
     standing: &str,
     history: Option<&str>,
     switch_mode: u8,

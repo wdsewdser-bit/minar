@@ -17,7 +17,9 @@ fn hide_table(store: &Store, table: &str) {
 async fn an_unreadable_native_conversation_is_an_error_and_not_a_missing_one() {
     let f = Fixture::new();
     let store = &f.service.store;
-    assert!(persist_backend_resume(store, "claude-bridge", "session", "native-1", "run"));
+    let kind = "claude-bridge".to_owned();
+    let sink = BackendCheckpointSink { store: store.clone(), session_id: "session".into(), backend_kind: kind };
+    assert!(sink.save_native_ref("native-1", "run").await);
     claim_native_model(store, "claude-bridge", "session", "opus", false).await.unwrap();
     assert_eq!(load_backend_resume(store, "claude-bridge", "session").unwrap().as_deref(), Some("native-1"));
     assert_eq!(native_model(store, "session").unwrap().as_deref(), Some("opus"));

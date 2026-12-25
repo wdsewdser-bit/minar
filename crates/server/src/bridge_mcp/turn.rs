@@ -8,7 +8,7 @@ const JOB_STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 impl BridgeMcpServer {
     /// The session enters a run: what belonged to the run before is gone. With a `token` for this run, the calls of the
     /// bridge need that one from now on.
-    fn enter(&self, session: &str, token: Option<String>, cancel: CancellationToken, jobs: Option<jobs::TurnJobs>) {
+    fn enter(&self, session: &str, token: Option<String>, cancel: CancellationToken, jobs: jobs::TurnJobs) {
         self.change(session, |reg| {
             let mut index = self.inner.token_index.lock().expect("token_index");
             if let Some(old) = reg.scoped_token.take() {
@@ -21,7 +21,7 @@ impl BridgeMcpServer {
             reg.completed = Default::default();
             reg.hot_calls = Default::default();
             reg.turn_cancel = Arc::new(Mutex::new(cancel));
-            reg.turn_jobs = jobs.map(|jobs| Arc::new(jobs.with_keeper_bash(reg.access.keeper_bash_enabled)));
+            reg.turn_jobs = Some(Arc::new(jobs.with_keeper_bash(reg.access.keeper_bash_enabled)));
             reg.window = None;
             reg.api_window = None;
         });
@@ -36,7 +36,7 @@ impl BridgeMcpServer {
         native: CancellationToken,
         control: Option<Arc<harness_runtime::TurnInputControl>>,
     ) {
-        self.enter(session, None, native, Some(jobs::TurnJobs::new(run, parent).with_input_control(control)));
+        self.enter(session, None, native, jobs::TurnJobs::new(run, parent).with_input_control(control));
     }
 
     /// A run whose bridge gets a token of its own, in `scope`.
@@ -49,12 +49,7 @@ impl BridgeMcpServer {
         scope: Option<(String, Arc<harness_runtime::TurnInputControl>)>,
     ) {
         let (token, control) = scope.unzip();
-        self.enter(session, token, native, Some(jobs::TurnJobs::new(run, parent).with_input_control(control)));
-    }
-
-    /// A run without background jobs. `cancel` ends its tools; during the grace period of a steer it is not cancelled yet.
-    pub(crate) fn set_turn_cancel(&self, session: &str, cancel: CancellationToken) {
-        self.enter(session, None, cancel, None);
+        self.enter(session, token, native, jobs::TurnJobs::new(run, parent).with_input_control(control));
     }
 
     /// Keep tools/list available to an in-process keeper, but retire the run itself.
@@ -72,6 +67,11 @@ impl BridgeMcpServer {
     #[cfg(test)]
     pub(crate) fn record_completed_for_test(&self, sid: &str, id: CallId, name: String, result: ToolExecResult) {
         self.inner.sessions.lock().unwrap().get(sid).unwrap().completed.lock().unwrap().push((id, name, result));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tools_for_test(&self, sid: &str) -> Arc<dyn ToolRunner> {
+        Arc::clone(&self.inner.sessions.lock().unwrap().get(sid).unwrap().tool_runner)
     }
 
     pub fn take_completed(&self, session_id: &str) -> Vec<(CallId, String, ToolExecResult)> {

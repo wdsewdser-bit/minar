@@ -10,6 +10,8 @@ pub(in crate::runtime_bridge) struct Execution {
     pub resident: bool,
     pub team_lead: bool,
     pub activity: ToolActivity,
+    /// The model lives in a program that calls the tools itself, through the MCP server.
+    pub calls_tools_itself: bool,
     pub claude: Option<ClaudeChild>,
     pub(super) partial: Mutex<SubagentPartialState>,
     meter: Option<ChildUsageMeter>,
@@ -109,6 +111,7 @@ impl Execution {
             resident,
             team_lead: recipe.team_lead,
             activity: ToolActivity::default(),
+            calls_tools_itself: settings.calls_tools_itself(),
             claude,
             partial: Mutex::new(partial),
             meter,
@@ -142,7 +145,7 @@ impl Execution {
                 partial.finish_step_text();
                 registry.child_cache_new_window(id);
             }
-            ModelEvent::RequestCacheUsage { cache_read_tokens, cache_write_tokens } if self.claude.is_some() => {
+            ModelEvent::RequestCacheUsage { cache_read_tokens, cache_write_tokens } if self.calls_tools_itself => {
                 registry.child_cache_request_usage(id, *cache_read_tokens, *cache_write_tokens);
             }
             ModelEvent::PartialUsage { usage } => {

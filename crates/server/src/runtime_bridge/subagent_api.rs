@@ -1,16 +1,17 @@
-//! A child with an actor of its own: every provider except the AGY command line.
+//! The run of a child: an actor of its own, on every channel.
 
 use super::execution::ChildUsageMeter;
 use super::hot_child::ActorRecipe;
 use super::supervise::First;
 use super::*;
+use harness_types::ChannelKind;
 
 // The rest of the bridge knows these by the path of this module.
 pub(in crate::runtime_bridge) use super::execution::Execution;
 pub(in crate::runtime_bridge) use super::hot_child::{HotChild, OwnedChild, PreparedChild};
 pub(in crate::runtime_bridge) use super::settings::ChildSettings;
 
-/// What a child starts with, the same for a child with an actor and for one on the AGY command line.
+/// What a child starts with.
 pub(super) struct Dispatch<'a> {
     pub plan: &'a Plan,
     pub route: Route,
@@ -29,12 +30,7 @@ impl Dispatch<'_> {
     }
 
     /// The tools of a child with a context of its own. Nobody answers the questions of one that the server started.
-    pub fn own_tools(
-        &self,
-        settings: ChildSettings,
-        features: &HarnessFeatures,
-        external_mcp_tools: &[Value],
-    ) -> Value {
+    fn own_tools(&self, settings: ChildSettings, features: &HarnessFeatures, external_mcp_tools: &[Value]) -> Value {
         let mut schema = settings.schema_with_mcp(features, external_mcp_tools);
         if self.plan.request.automatic {
             schema["tools"].as_array_mut().expect("child tool schema").retain(|tool| tool["name"] != "ask_parent");
@@ -43,7 +39,7 @@ impl Dispatch<'_> {
     }
 
     /// The card of the child in its parent, as soon as the child has a name.
-    pub fn started_event(&self) -> Value {
+    fn started_event(&self) -> Value {
         let (plan, route) = (self.plan, &self.route);
         json!({
             "call_id": self.terminal.call_id,
@@ -68,13 +64,13 @@ impl Dispatch<'_> {
         })
     }
 
-    /// Stores the session row of a new child, or what changes for one that goes on. `api`: the settings of a child with
-    /// an actor. Returns the dispatch number of its job and its name.
-    pub fn store_child(
+    /// Stores the session row of a new child, or what changes for one that goes on. Returns the dispatch number of its
+    /// job and its name.
+    fn store_child(
         &self,
         runner: &SessionToolRunner,
         features: &HarnessFeatures,
-        api: Option<ChildSettings>,
+        limits: ChildSettings,
     ) -> Result<(Option<u64>, String)> {
         let (plan, route, request) = (self.plan, &self.route, &self.plan.request);
         let run = sessions::ChildRun {
@@ -83,7 +79,7 @@ impl Dispatch<'_> {
             tier: route.tier,
             thinking: route.thinking,
             features,
-            api,
+            limits,
             job: self.job().cloned(),
         };
         if !plan.insert_row {
@@ -252,42 +248,45 @@ impl SessionToolRunner {
         Ok(self.supervise_child(&registry, child, dispatch.cancel, first_pending, first).await)
     }
 
-    /// The limits of the child, and whether a Claude child can continue its native conversation.
+    /// The limits of the child, and whether its command line client still has the conversation of a resumed child.
     fn child_settings(&self, dispatch: &Dispatch<'_>) -> std::result::Result<(ChildSettings, bool), String> {
         let (plan, route) = (dispatch.plan, &dispatch.route);
         let max_rollovers = match plan.request.input.get("max_rollovers").filter(|v| !v.is_null()) {
             None => crate::bridge_mcp::DEFAULT_SUBAGENT_MAX_ROLLOVERS,
             Some(value) => value.as_u64().ok_or("max_rollovers must be a non-negative integer")?,
         };
-        let entry = route.registry.get_provider(&route.provider_id);
-        let claude = entry.filter(|entry| harness_types::is_claude_kind(&entry.kind));
-        let continues = claude.as_ref().is_some_and(|entry| {
-            let bridge = route.registry.claude_bridge();
-            bridge.and_then(|bridge| bridge.claude_session_id(&plan.child_id)).is_some()
-                // A failed read is not a missing conversation: the step that resumes it reports the error.
-                || !matches!(load_backend_resume(&self.store, &entry.kind, &plan.child_id), Ok(None))
-        });
+        let (registry, child) = (&route.registry, plan.child_id.as_str());
+        let channel = registry.channel(&route.provider_id, Some(&self.session_id));
+        let settings = ChildSettings { readonly: plan.readonly, max_rollovers, channel };
+        let live = match channel {
+            Some(ChannelKind::AgyCli) => registry.agy_bridge().and_then(|agy| agy.session_conversation_id(child)),
+            _ if settings.is_claude() => registry.claude_bridge().and_then(|bridge| bridge.claude_session_id(child)),
+            _ => None,
+        };
+        let entry = registry.get_provider(&route.provider_id).filter(|_| settings.calls_tools_itself());
+        let continues = live.is_some()
+            // A failed read is not a missing conversation: the step that resumes it reports the error.
+            || entry.is_some_and(|entry| !matches!(load_backend_resume(&self.store, &entry.kind, child), Ok(None)));
         let resident = route.team_kind == Some(TeamKind::Resident);
-        if plan.resumes() && resident && claude.is_some() && !continues {
+        if plan.resumes() && resident && settings.is_claude() && !continues {
             return Err("The resident's native Claude session is unavailable; dispatch a fresh resident instead of silently resetting it".into());
         }
-        let channel = route.registry.channel(&route.provider_id, Some(&self.session_id));
-        Ok((ChildSettings { readonly: plan.readonly, max_rollovers, channel }, continues))
+        Ok((settings, continues))
     }
 
     fn child_features(&self, dispatch: &Dispatch<'_>, settings: ChildSettings) -> HarnessFeatures {
-        let route = &dispatch.route;
         let mut features = self.features.lock().expect("features").clone();
         settings.restrict(&mut features);
         if settings.calls_tools_itself() {
             features.enable_thinking_tail_strip = false;
             features.enable_browser &= self.browser.enabled();
         }
-        if route.provider_id == "agy"
-            || route.registry.get_provider(&route.provider_id).is_some_and(|e| e.kind == "agy")
-        {
-            features.agy_gateway = true;
+        // The switch of the parent chose the channel. The steps of the child go by the row of the child.
+        if settings.channel.is_some_and(ChannelKind::is_agy) {
+            features.agy_gateway = settings.channel == Some(ChannelKind::AgyGateway);
         }
+        // A process that waits for the next turn would outlive the child.
+        features.agy_resident = false;
         if !settings.readonly && self.needs_exact_pytest(dispatch) {
             features.targeted_verify = true;
         }
@@ -315,7 +314,7 @@ impl SessionToolRunner {
         let (plan, route) = (dispatch.plan, &dispatch.route);
         let child_id = &plan.child_id;
         let job_id = dispatch.job().map(|job| job.id.clone());
-        let (seq, name) = dispatch.store_child(self, features, Some(settings)).map_err(|error| error.to_string())?;
+        let (seq, name) = dispatch.store_child(self, features, settings).map_err(|error| error.to_string())?;
         dispatch.terminal.child_name = name;
         set_dispatch_seq(&route.registry, child_id, seq);
         let team_job = job_id.filter(|_| {
@@ -343,7 +342,8 @@ impl SessionToolRunner {
         }
     }
 
-    /// The conversation a resumed child continues. Without one, a summary of it goes in front of the brief.
+    /// The conversation a resumed child continues. If nothing else brings it back, a summary of it goes in front of the
+    /// brief.
     fn opening(
         &self,
         dispatch: &Dispatch<'_>,
@@ -360,29 +360,34 @@ impl SessionToolRunner {
             let context = reconstruct_session_context_from_events(&self.store, &SessionId::new(&plan.child_id));
             Some(context.map_err(|error| error.to_string())?)
         };
-        // Rebuilt Harness messages are supplied directly to API providers. An
-        // SDK turn without a native session sends only the latest user prompt,
-        // so it still needs the public history fallback even if replay succeeded.
-        let remembers = if settings.calls_tools_itself() {
-            continues
-        } else {
-            context.as_ref().is_some_and(|c| !c.window_messages.is_empty() || c.completed_turns != 0)
+        let reason = match settings.channel {
+            Some(ChannelKind::AgyCli) => "native_agy_conversation_unavailable_reconstructed_from_history",
+            _ if settings.is_claude() => "native_claude_session_unavailable_reconstructed_from_history",
+            _ => "native_api_child_history_unavailable_reconstructed_from_summary",
         };
-        if remembers {
-            return Ok(Opening { context, brief, fallback_reason: None });
+        // Every API request carries the rebuilt messages, and the step of an AGY child hands over those that its new
+        // conversation has not seen. A turn of the SDK sends only the last prompt, so there they do not help.
+        let rebuilt = context.as_ref().is_some_and(|c| !c.window_messages.is_empty() || c.completed_turns != 0);
+        let remembers = continues || (rebuilt && !settings.is_claude());
+        let conversation_lost = settings.calls_tools_itself() && !continues;
+        let fallback_reason = (conversation_lost || !remembers).then(|| reason.to_owned());
+        let mut parts = Vec::new();
+        if !remembers {
+            let summary = build_child_history_fallback_summary(&self.store, &plan.child_id, &resumed.legacy_events);
+            if !summary.is_empty() {
+                parts.push(format!("[Resumed Subagent Context Fallback]\n{summary}"));
+            }
         }
-        let summary = build_child_history_fallback_summary(&self.store, &plan.child_id, &resumed.legacy_events);
-        let brief = if summary.is_empty() {
-            brief
-        } else {
-            format!("[Resumed Subagent Context Fallback]\n{summary}\n\n[Follow-up Task]\n{brief}")
-        };
-        let reason = if settings.is_claude() {
-            "native_claude_session_unavailable_reconstructed_from_history"
-        } else {
-            "native_api_child_history_unavailable_reconstructed_from_summary"
-        };
-        Ok(Opening { context, brief, fallback_reason: Some(reason.to_owned()) })
+        // The messages of a client are without its calls, and so without what it wrote into its ledger.
+        if conversation_lost {
+            let ledger = crate::bridge_mcp::window::ledger_text(&self.store, &plan.child_id)?;
+            parts.extend(ledger.map(|ledger| format!("[Task ledger (latest per task)]\n{ledger}")));
+        }
+        if parts.is_empty() {
+            return Ok(Opening { context, brief, fallback_reason });
+        }
+        parts.push(format!("[Follow-up Task]\n{brief}"));
+        Ok(Opening { context, brief: parts.join("\n\n"), fallback_reason })
     }
 
     fn actor_recipe(
@@ -426,17 +431,18 @@ impl SessionToolRunner {
 
     /// The first message of the child: its brief, the terms of its team card, and how to work across windows.
     fn first_request(&self, dispatch: &Dispatch<'_>, recipe: &ActorRecipe, brief: String) -> TurnRequest {
-        let claude = recipe.settings.is_claude();
+        // Its conversation has the first message already, and its model asks for a new window itself.
+        let client = recipe.settings.calls_tools_itself();
         let brief = match &recipe.team_job {
             Some(job) => {
                 format!("{brief}\n\n[Team card]\n{}", self.team_terms(&dispatch.plan.child_id, job, recipe.team_lead))
             }
             None => brief,
         };
-        let text = if claude && dispatch.plan.resumes() {
+        let text = if client && dispatch.plan.resumes() {
             brief
         } else {
-            let guidance = if claude {
+            let guidance = if client {
                 "换窗前请用 ledger_append 保存关键发现与下一步；换窗后用 ledger_read 和 history 查阅。调查完成后只提交一份最终报告。"
             } else {
                 "自动换窗前请用 ledger_append 保存关键发现与下一步，换窗后用 ledger_read 和 history 查阅。调查完成后只提交一份最终报告。"
@@ -483,11 +489,14 @@ impl SessionToolRunner {
 
     /// Whether a hot switch can take the child along. A Claude child moves with its SDK process, if the caller
     /// can explicitly join the original UUID. A plain background API child has no live caller to rejoin: its
-    /// terminal is the job notification, which the same HotChild snapshot re-issues on the new version.
+    /// terminal is the job notification, which the same HotChild snapshot re-issues on the new version. The process of
+    /// an AGY child ends with this server.
     fn can_move(&self, dispatch: &Dispatch<'_>, recipe: &ActorRecipe, resident: bool) -> bool {
         let background = dispatch.background.is_some();
-        if !recipe.settings.is_claude() {
-            return background && recipe.team_job.is_none() && !recipe.team_lead && !resident;
+        let settings = recipe.settings;
+        if !settings.is_claude() {
+            let plain = recipe.team_job.is_none() && !recipe.team_lead && !resident;
+            return background && plain && !settings.calls_tools_itself();
         }
         let call_id = dispatch.terminal.call_id.as_str();
         dispatch.route.registry.manages_child_handoffs()

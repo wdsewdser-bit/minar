@@ -22,7 +22,7 @@ fn admitted(f: &Fixture, parent: &str, background: bool) -> HotChild {
         tier: Tier::Low,
         thinking: ThinkingLevel::Medium,
         features: &features,
-        api: Some(settings),
+        limits: settings,
         job: job.clone(),
     };
     let (dispatch_seq, name) = sessions::insert_child_session(

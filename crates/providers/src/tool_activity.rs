@@ -70,10 +70,6 @@ impl ToolActivity {
         }
     }
 
-    pub async fn wait_idle_timeout(&self, timeout: Duration) {
-        self.wait_idle_timeout_initial(timeout, timeout).await
-    }
-
     pub async fn wait_idle_timeout_initial(&self, timeout: Duration, first: Duration) {
         let mut rx = self.0.subscribe();
         let start = Instant::now();
@@ -136,8 +132,9 @@ mod tests {
         drop(activity.start());
         tokio::time::advance(Duration::from_secs(700)).await;
         let begun = Instant::now();
-        activity.wait_idle_timeout(Duration::from_secs(600)).await;
-        assert!(begun.elapsed() >= Duration::from_secs(600), "{:?}", begun.elapsed());
+        let limit = Duration::from_secs(600);
+        activity.wait_idle_timeout_initial(limit, limit).await;
+        assert!(begun.elapsed() >= limit, "{:?}", begun.elapsed());
     }
 
     #[tokio::test(start_paused = true)]

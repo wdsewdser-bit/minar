@@ -3,7 +3,7 @@
 use super::*;
 
 /// Longer than the pause that ends a reply of the model.
-const NEXT_REPLY: Duration = Duration::from_millis(700);
+pub(super) const NEXT_REPLY: Duration = Duration::from_millis(700);
 
 struct Session {
     f: Fixture,

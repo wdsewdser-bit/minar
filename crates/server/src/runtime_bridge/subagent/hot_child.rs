@@ -260,7 +260,6 @@ impl RuntimeService {
                 readonly,
                 hot: Some(state.clone()),
                 started_ms: auth::now_ms(),
-                next_turn: None,
             },
         );
         if dispatch_seq.is_some() {

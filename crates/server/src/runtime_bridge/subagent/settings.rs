@@ -1,4 +1,4 @@
-//! What a child may use, the same for a child with an actor and for one on the AGY command line.
+//! What a child may use, the same on every channel.
 
 use super::*;
 use harness_types::ChannelKind;

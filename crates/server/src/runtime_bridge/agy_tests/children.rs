@@ -1,8 +1,9 @@
 //! AGY as the model of a subagent.
 
+use super::windows::NEXT_REPLY;
 use super::*;
 use crate::runtime_bridge::subagent::SubagentRunMeta;
-use crate::runtime_bridge::test_support::SERVE;
+use crate::runtime_bridge::test_support::{OldChild, SERVE};
 
 async fn assert_direct_agy_subagent_usage(
     lines: Vec<String>,
@@ -56,9 +57,11 @@ async fn assert_direct_agy_subagent_usage(
         )
         .await;
     assert_eq!(mock.call_count(), 1, "{}", result.output);
-    assert_eq!(!result.is_error, succeeds, "{}", result.output);
-    let events = f.events(&sid, if succeeds { "subagent.completed" } else { "subagent.failed" });
-    assert_eq!(events.len(), 1);
+    let events = f.events(&sid, "subagent.completed");
+    assert_eq!(events.len(), 1, "{}", result.output);
+    // The words of a child that fails are its report, as on every other channel.
+    assert_eq!(events[0]["partial"], !succeeds, "{}", result.output);
+    assert_eq!(result.output.contains("最后文本：\nfinding finding"), !succeeds, "{}", result.output);
     let usage = meta.usage.expect("AGY subagent usage");
     assert_eq!(events[0]["usage"], json!(usage));
     assert_eq!(events[0]["usage_request_key"], meta.request_key);
@@ -133,6 +136,8 @@ async fn interrupted_agy_child(automatic: bool) -> ToolExecResult {
     .await
     .expect("the child starts");
     let mcp = f.service.registry.bridge_mcp();
+    let workspace = f.service.resolve_workspace_path("isolated").unwrap();
+    std::fs::write(workspace.join("fixture.txt"), "wrote fixture.txt").unwrap();
     let writing = mcp.tool_activity(&child_id).start();
     if automatic {
         tokio::time::pause();
@@ -145,6 +150,10 @@ async fn interrupted_agy_child(automatic: bool) -> ToolExecResult {
     let mut written = ToolExecResult::ok_readonly("wrote fixture.txt");
     written.applied_file_changes = 1;
     mcp.record_completed_for_test(&child_id, CallId::new("late-write"), "write".into(), written);
+    if automatic {
+        let (tools, input) = (mcp.tools_for_test(&child_id), json!({"path":"fixture.txt"}));
+        tools.execute(CallId::new("late-read"), "read".into(), input, CancellationToken::new()).await;
+    }
     drop(writing);
     tokio::time::timeout(Duration::from_secs(30), child).await.expect("the parent gets a result").unwrap()
 }
@@ -183,14 +192,17 @@ async fn agy_child_speaks(f: &Fixture, sid: &str) -> String {
     f.until("the first words of the child", answers).await
 }
 
+type RunningChild = (String, String, tokio::task::JoinHandle<(ToolExecResult, SubagentRunMeta)>);
+
 /// The child "scan" in the first of the [two turns](push_two_turns), in the foreground.
-async fn agy_child_in_a_turn(
-    f: &Fixture,
-    mock: &AgyMock,
-) -> (String, String, tokio::task::JoinHandle<(ToolExecResult, SubagentRunMeta)>) {
+async fn agy_child_in_a_turn(f: &Fixture, mock: &AgyMock) -> RunningChild {
+    agy_child_with(f, mock, serde_json::from_str(CHECK).unwrap()).await
+}
+
+async fn agy_child_with(f: &Fixture, mock: &AgyMock, input: Value) -> RunningChild {
     push_two_turns(mock);
     let sid = f.create();
-    let (runner, input) = (parent_runner(f, &sid), serde_json::from_str(CHECK).unwrap());
+    let runner = parent_runner(f, &sid);
     let run = tokio::spawn(async move {
         runner.execute_subagent_detailed(CallId::new("agy-noticed"), input, CancellationToken::new()).await
     });
@@ -259,17 +271,134 @@ async fn a_message_to_a_running_agy_child_is_the_input_of_its_next_turn() {
     }
 }
 
-async fn child_asks(f: &Fixture, child: &str, mode: &str) {
-    child_calls(f, child, "ask_parent", json!({"text":"Is a.rs or b.rs the right one?", "mode":mode})).await;
+async fn child_asks(mock: &AgyMock, mode: &str) {
+    child_calls(mock, "ask_parent", json!({"text":"Is a.rs or b.rs the right one?", "mode":mode})).await;
 }
 
-/// Calls a tool as the command line of the child does.
-async fn child_calls(f: &Fixture, child: &str, tool: &str, arguments: Value) {
-    let (endpoint, token, _) = f.service.registry.bridge_mcp().session_env(child).unwrap();
-    let call = json!({"tool":tool, "arguments":arguments});
-    let addr = endpoint.strip_prefix("http://").unwrap().strip_suffix("/mcp/tool").unwrap();
-    let (status, answer) = crate::bridge_mcp::tests::raw_post(addr, &token, &call.to_string()).await;
-    assert!(status == 200 && answer.contains(r#""ok":true"#), "{status} {answer}");
+/// Calls a tool as the last process of the command line does.
+async fn child_calls(mock: &AgyMock, tool: &str, arguments: Value) {
+    let answer = child_call(mock, tool, arguments).await;
+    assert_eq!(answer["ok"], true, "{answer}");
+}
+
+async fn child_call(mock: &AgyMock, tool: &str, arguments: Value) -> Value {
+    let env = mock.env.lock().unwrap().last().cloned().expect("a process");
+    call_tool(&env, tool, arguments).await
+}
+
+async fn child_writes_its_ledger(mock: &AgyMock) {
+    let entry = json!({"task_id":"scan", "title":"Scan", "status":"in_progress", "text":"a.rs is clean",
+        "next_step":"Read b.rs"});
+    child_calls(mock, "ledger_append", entry).await;
+}
+
+/// The model of a child asks for a window as that of a session does. Where its budget is used up, it hears that and goes on.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agy_child_opens_a_new_window_inside_its_run_within_its_budget() {
+    for (budget, moves) in [(1, true), (0, false)] {
+        let f = Fixture::new();
+        let mock = Arc::new(AgyMock::new());
+        install_agy(&f.service.registry, mock.clone());
+        f.service.registry.set_test_availability("agy", true);
+        let mut input: Value = serde_json::from_str(CHECK).unwrap();
+        input["max_rollovers"] = json!(budget);
+        let (_, child_id, child) = agy_child_with(&f, &mock, input).await;
+        child_writes_its_ledger(&mock).await;
+        child_calls(&mock, "context", json!({"action":"new"})).await;
+        let (result, meta) = tokio::time::timeout(Duration::from_secs(60), child).await.expect("it ends").unwrap();
+        assert!(!result.is_error && result.output.contains("wrapped up"), "{}", result.output);
+        assert_eq!((mock.call_count(), mock.killed_count()), (2, 1));
+        assert_eq!(!mock.last_argv().contains("--conversation noticed"), moves, "{}", mock.last_argv());
+        let prompt = mock.stdin.lock().unwrap()[1].clone();
+        assert_eq!(prompt.contains("Read b.rs") && prompt.contains("Check it"), moves, "{prompt}");
+        assert_eq!(prompt.contains("the rollover budget is used up"), !moves, "{prompt}");
+        assert_eq!(f.events(&child_id, "run.started").len(), 1);
+        assert_eq!(f.events(&child_id, "context.api_window").len(), usize::from(moves));
+        let usage = meta.usage.expect("usage of both steps");
+        assert_eq!((usage.input_tokens, usage.output_tokens, usage.cache_read_tokens), (18, 6, 2));
+    }
+}
+
+/// The request for a window waits for the other calls of the reply.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agy_child_that_is_stopped_while_it_asks_for_a_window_opens_none() {
+    let f = Fixture::new();
+    let mock = Arc::new(AgyMock::new());
+    install_agy(&f.service.registry, mock.clone());
+    f.service.registry.set_test_availability("agy", true);
+    let (sid, child_id, child) = agy_child_in_a_turn(&f, &mock).await;
+    child_writes_its_ledger(&mock).await;
+    let other = f.service.registry.bridge_mcp().tool_activity(&child_id).start();
+    tokio::join!(child_call(&mock, "context", json!({"action":"new"})), async {
+        tokio::time::sleep(NEXT_REPLY).await;
+        let stop_asked =
+            || f.service.registry.subagent_runs.lock().unwrap().get(&child_id)?.cancel.is_cancelled().then_some(());
+        let (stopped, ()) = tokio::join!(f.subagent(&sid, json!({"action":"stop", "names":["scan"]})), async {
+            f.until("the stop of the child", stop_asked).await;
+            drop(other);
+        });
+        assert!(!stopped.is_error, "{}", stopped.output);
+    });
+    tokio::time::timeout(Duration::from_secs(60), child).await.expect("the child ends").unwrap();
+    assert_eq!(f.events(&child_id, "run.finished")[0]["status"], "cancelled");
+    assert_eq!(mock.call_count(), 1);
+    assert!(f.events(&child_id, "context.api_window").is_empty());
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agy_child_whose_conversation_is_gone_gets_its_history_and_its_ledger() {
+    let f = Fixture::new();
+    let mock = Arc::new(AgyMock::new());
+    let bridge = install_agy(&f.service.registry, mock.clone());
+    f.service.registry.set_test_availability("agy", true);
+    let (sid, child_id, child) = agy_child_in_a_turn(&f, &mock).await;
+    child_writes_its_ledger(&mock).await;
+    child_asks(&mock, "pause").await;
+    tokio::time::timeout(Duration::from_secs(60), child).await.expect("the child ends").unwrap();
+    bridge.close_session(&child_id);
+    checkpoints::clear_backend_resume(&f.service.store, "agy", &child_id).await;
+
+    let result = f.subagent(&sid, json!({"resume":"scan", "task":"It is b.rs", "background":false})).await;
+    assert!(!result.is_error && result.output.contains("wrapped up"), "{}", result.output);
+    let told = "native_agy_conversation_unavailable_reconstructed_from_history";
+    assert!(result.output.contains(told), "{}", result.output);
+    assert!(!mock.last_argv().contains("--conversation"), "{}", mock.last_argv());
+    let prompt = mock.stdin.lock().unwrap()[1].clone();
+    for part in ["Check it", "half done", "a.rs is clean", "Read b.rs", "It is b.rs"] {
+        assert_eq!(prompt.matches(part).count(), 1, "{part} in {prompt}");
+    }
+}
+
+/// Older versions ran an AGY child without an actor.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agy_child_of_an_older_version_goes_on() {
+    let f = Fixture::new();
+    let mock = Arc::new(AgyMock::new());
+    install_agy(&f.service.registry, mock.clone());
+    f.service.registry.set_test_availability("agy", true);
+    let sid = f.create();
+    for (n, native) in [(1, Some("old-conversation")), (2, None)] {
+        let (id, model) = (format!("{sid}-subagent-old-{n}"), "gemini-4-hydrogen-low");
+        let old = OldChild { provider: "agy", kind: "agy", model, brief: "OLD BRIEF", report: "OLD REPORT", native };
+        old.insert(&f, &sid, &id).await;
+        let conversation = native.unwrap_or("rebuilt");
+        mock.push(vec![agy_init_line(conversation), agy_result_line(conversation, "NEW REPORT")], Duration::ZERO);
+        let result = f.subagent(&sid, json!({"resume":id, "task":"FOLLOW UP", "background":false})).await;
+        assert!(!result.is_error && result.output.contains("NEW REPORT"), "{}", result.output);
+        assert_eq!(result.output.contains("reconstructed_from_history"), native.is_none(), "{}", result.output);
+        let argv = mock.last_argv();
+        assert_eq!(argv.contains("--conversation old-conversation"), native.is_some(), "{argv}");
+        let prompt = mock.stdin.lock().unwrap().last().unwrap().clone();
+        for old in ["OLD BRIEF", "OLD REPORT"] {
+            assert_eq!(prompt.matches(old).count(), usize::from(native.is_none()), "{old} in {prompt}");
+        }
+        assert_eq!(prompt.matches("FOLLOW UP").count(), 1, "{prompt}");
+        assert_eq!(f.events(&id, "run.finished").len(), 2);
+        assert_eq!(load_backend_resume(&f.service.store, "agy", &id).unwrap().as_deref(), Some(conversation));
+        let row = "SELECT json_extract(settings_json,'$.api_child.channel') FROM session WHERE id=?1";
+        let channel = f.service.store.read_with(|c| Ok(c.query_row(row, [&id], |row| row.get::<_, String>(0))?));
+        assert_eq!(channel.unwrap(), "agy_cli");
+    }
 }
 
 /// The question ends the turn of the CLI, which would go on. The answer continues the same conversation.
@@ -280,10 +409,10 @@ async fn an_agy_child_can_tell_its_parent_something_and_wait_for_an_answer() {
     install_agy(&f.service.registry, mock.clone());
     f.service.registry.set_test_availability("agy", true);
     let (sid, child_id, child) = agy_child_in_a_turn(&f, &mock).await;
-    child_asks(&f, &child_id, "continue").await;
+    child_asks(&mock, "continue").await;
     assert_eq!(f.events(&sid, "subagent.message")[0]["direction"], "to_parent");
     assert_eq!(mock.killed_count(), 0, "it goes on");
-    child_asks(&f, &child_id, "pause").await;
+    child_asks(&mock, "pause").await;
     let (result, _) = tokio::time::timeout(Duration::from_secs(60), child).await.expect("the child ends").unwrap();
     let question = result.output.contains("Is a.rs or b.rs the right one?");
     assert!(!result.is_error && question && result.output.contains("[subagent_question:"), "{}", result.output);
@@ -313,8 +442,8 @@ async fn the_next_run_of_an_agy_child_goes_on_with_the_services_of_the_last_one(
     assert!(!sent.is_error, "{}", sent.output);
     let child = agy_child_speaks(&f, &sid).await;
     let serve = format!("return h.daemon_start('dev', {});", json!(SERVE));
-    child_calls(&f, &child, "run_code", json!({"code":serve})).await;
-    child_asks(&f, &child, "pause").await;
+    child_calls(&mock, "run_code", json!({"code":serve})).await;
+    child_asks(&mock, "pause").await;
     let registry = &f.service.registry;
     f.until("the end of its first run", || !registry.subagent_runs.lock().unwrap().contains_key(&child)).await;
     let pid = registry.waiting_daemons()[&child].status("dev").unwrap().pid.expect("the service of the child");

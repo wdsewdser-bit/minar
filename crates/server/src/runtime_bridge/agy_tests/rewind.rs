@@ -353,7 +353,6 @@ async fn a_squash_becomes_a_handoff_with_a_warning_and_a_new_conversation() {
             dispatch_seq: Some(f.seq(&sid).parse::<u64>().unwrap() + 1),
             readonly: false,
             started_ms: 0,
-            next_turn: None,
         },
     );
     let result=f.service.session_context_mutate(&f.admin,"session.compact",command("agy-squash",json!({"session_id":sid,"expected_seq":f.seq(&sid),"target_checkpoint_id":tower["active_checkpoint_id"],"mode":"rewind_squash"}))).await.unwrap();

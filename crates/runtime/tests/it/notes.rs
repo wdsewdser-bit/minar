@@ -5,12 +5,15 @@ use std::sync::Arc;
 
 use harness_context::LedgerNoteEntry;
 use harness_runtime::{ContextAssemblyConfig, SessionActorConfig, SessionActorHandle, TurnRequest};
-use harness_types::{HarnessFeatures, RequestCapabilities, SessionId, Tier, WorkspaceId};
+use harness_types::events::RunStatus;
+use harness_types::features::ContextLimits;
+use harness_types::{ChannelKind, HarnessFeatures, ModelEvent, RequestCapabilities, SessionId, Tier, WorkspaceId};
+use serde_json::json;
 use tempfile::TempDir;
 
 use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
-use crate::support::config::shared_opus_router;
-use crate::support::open_store_with_session;
+use crate::support::config::{agy_claude_router, shared_opus_router, test_context_config};
+use crate::support::{open_store_with_session, stored_config};
 
 #[test]
 fn a_deleted_note_is_revoked_for_everyone_who_replays_the_session() {
@@ -160,4 +163,31 @@ async fn inline_notes_are_stripped_from_visible_text_and_evidence_seq_is_remappe
         .expect("existing event ref note recorded");
     assert_eq!(preserved.evidence_seq, Some(1), "persisted event seq 1 must not be hijacked by tentative seq remap");
     actor.shutdown().await.unwrap();
+}
+
+/// The answer of a command line client has the text of many requests, and its model has a tool that asks for a window.
+#[tokio::test]
+async fn notes_in_the_answer_of_a_command_line_client_open_no_window() {
+    let answer = "<note kind=\"progress\" task=\"check\" status=\"active\">a.rs is read</note>\nThe bug is in a.rs";
+    for (channel, requests) in [(ChannelKind::AgyCli, 1), (ChannelKind::Chat, 2)] {
+        let backend = Arc::new(FakeBackend::new(RequestCapabilities::native_api(200_000)).with_channel(channel));
+        let noted = vec![
+            Ok(ModelEvent::TextDelta { text: answer.into() }),
+            // So full that a new window is advised, but not so full that it has to be one.
+            Ok(ModelEvent::ContextSnapshot { input_tokens: 140_000 }),
+            Ok(ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None }),
+        ];
+        backend.push_scripts([FakeStepScript::from_events(noted), FakeStepScript::text("The bug is in a.rs")]);
+        let session = SessionId::new("notes-in-an-answer");
+        let cfg = stored_config(session, HarnessFeatures::default(), agy_claude_router(Tier::Low))
+            .with_context_config(test_context_config(200_000, ContextLimits::default()))
+            .with_in_turn_rollovers(2, None, json!({"tools":[]}));
+        let actor = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
+        let outcome = actor.submit_turn(TurnRequest::new("look at a.rs")).await.unwrap();
+        assert_eq!(outcome.status, RunStatus::Succeeded);
+        let said: Vec<_> = outcome.assistant_text.lines().filter(|line| !line.is_empty()).collect();
+        assert_eq!(said, vec!["The bug is in a.rs"; requests], "{channel:?}");
+        assert_eq!(backend.recorded_requests().len(), requests, "{channel:?}");
+        actor.shutdown().await.unwrap();
+    }
 }

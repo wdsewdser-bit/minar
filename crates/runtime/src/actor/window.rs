@@ -303,8 +303,14 @@ where
             return None;
         }
         let engine = self.tower_engine.as_ref()?;
-        let (cut, cancelled) = (at == Boundary::NativeStep, turn.cancel.is_cancelled());
-        let can_change = if cut { !cancelled } else { limit.is_some() || (!cancelled && self.owns_tool_loop(turn)) };
+        let cancelled = turn.cancel.is_cancelled();
+        let can_change = match at {
+            Boundary::Tools => limit.is_some() || (!cancelled && self.owns_tool_loop(turn)),
+            // The answer of a native run has the text of many requests, so its notes ask for nothing: its model has a
+            // tool for that.
+            Boundary::Notes => limit.is_some() && self.owns_tool_loop(turn),
+            Boundary::NativeStep => !cancelled,
+        };
         if !can_change {
             return None;
         }
@@ -322,7 +328,7 @@ where
         let auto_force = limit.is_some() || engine.config().auto_handoff_on_force;
         let reason = match decision.action {
             // The step did not end for a full window, so only a request of the model counts.
-            _ if cut => None,
+            _ if at == Boundary::NativeStep => None,
             HandoffAction::ForceHandoff { reason } if auto_force => Some(reason),
             HandoffAction::MicroWindowRebuild if auto_force => Some(HandoffReason::AgyMicroWindow),
             HandoffAction::Urge if at == Boundary::Notes && limit.is_some_and(|n| turn.rollovers < n) => {

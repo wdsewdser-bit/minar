@@ -186,7 +186,7 @@ fn first_sdk_request_counts_framing_and_ignores_bad_measurements() {
     let user = "继续 🧪\n\nCurrent disk anchors:\nnot a section";
     let tower = "中文";
     let history = "旧对话";
-    let (prompt, metrics) = prepare_prompt([user, tower, "[]", "", "[]"], Some(history), 3);
+    let (prompt, metrics) = prepare_prompt([user, tower, "[]", "", "[]"], "", Some(history), 3);
     let text = &*HANDOFF_PROMPT;
     let expected = [
         &text.intro,
@@ -244,7 +244,7 @@ fn first_sdk_request_counts_framing_and_ignores_bad_measurements() {
     );
     assert!(confirm_first_sdk_request(metrics, &json!({"text_utf8_bytes":prompt.chars().count(),"image_count":0}))
         .is_none());
-    let (_, ordinary) = prepare_prompt(["", "", "[]", "", "[]"], None, 0);
+    let (_, ordinary) = prepare_prompt(["", "", "[]", "", "[]"], "", None, 0);
     assert_eq!(ordinary.unwrap().resume_history_bytes, 0);
 }
 

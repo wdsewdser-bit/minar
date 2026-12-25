@@ -44,7 +44,6 @@ pub(super) struct Route {
 /// The prompt of the parent, which a forked child continues word for word.
 pub(super) struct Fork {
     pub prefix: (Vec<String>, Value),
-    pub supports_effort: bool,
     pub catalog: Option<crate::bridge_mcp::PinnedBridgeCatalog>,
 }
 
@@ -85,7 +84,6 @@ impl SessionToolRunner {
                 route.context = "fork";
                 route.fork = Some(Fork {
                     prefix: (parent.system_layers.clone(), parent.tools_schema.clone()),
-                    supports_effort: parent.supports_effort,
                     catalog: parent.catalog.clone(),
                 });
             }

@@ -86,7 +86,6 @@ impl Step {
             sealed_at_ms: auth::now_ms(),
             supports_fork: no_fork.is_none(),
             fallback_reason: no_fork.map(str::to_owned),
-            supports_effort: self.plan.claude_supports_effort,
             catalog,
         };
         self.plan.keeper.parents.lock().expect("cache parents").insert(self.ids.session.clone(), snapshot);

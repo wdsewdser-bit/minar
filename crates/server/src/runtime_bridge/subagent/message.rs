@@ -75,13 +75,6 @@ pub(in crate::runtime_bridge) enum Outcome {
     Failed(String),
 }
 
-/// An input for a child whose CLI reads input only at the start of a turn.
-pub(in crate::runtime_bridge) struct NextTurnInput {
-    pub text: String,
-    /// Answered once a turn has started with the text; dropped when the child ends first.
-    pub started: oneshot::Sender<()>,
-}
-
 /// Resolves once the child has the text as an input of its own, or cannot get it any more.
 pub(in crate::runtime_bridge) async fn deliver(
     registry: &ProviderRegistry,
@@ -89,13 +82,6 @@ pub(in crate::runtime_bridge) async fn deliver(
     provider: &str,
     text: String,
 ) -> Outcome {
-    let next_turn =
-        registry.subagent_runs.lock().expect("subagent runs").get(child).and_then(|run| run.next_turn.clone());
-    if let Some(next_turn) = next_turn {
-        let (started, confirmed) = oneshot::channel();
-        let _ = next_turn.send(NextTurnInput { text, started });
-        return confirmed.await.map_or(Outcome::Ended, |()| Outcome::Told);
-    }
     if registry.channel(provider, None).is_some_and(harness_types::ChannelKind::is_claude) {
         let Some(bridge) = registry.claude_bridge() else { return Outcome::Failed("Claude 桥接不可用".into()) };
         return match bridge.signal_session_steer(child, text).await {
