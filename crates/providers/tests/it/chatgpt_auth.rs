@@ -1,4 +1,5 @@
 //! Offline contract of the ChatGPT login and channel, with a keyring in memory and a fake transport.
+use crate::support::fake_transport::{refusal, FakeTransport};
 use harness_providers::{
     chatgpt::*,
     chatgpt::{auth::unix_now, oauth::pkce_challenge},
@@ -10,6 +11,7 @@ use std::sync::{
     Arc, Mutex,
 };
 use tokio_util::sync::CancellationToken;
+
 #[derive(Default)]
 struct MemoryKeyring {
     tokens: Mutex<Option<TokenSet>>,
@@ -386,7 +388,7 @@ async fn disabled_pre_cancelled_adapter_request_does_not_refresh_or_send() {
     cancel.cancel();
     assert!(matches!(p.start(wire(), cancel).await, Err(ProviderError::AuthRequired { .. })));
     assert_eq!(t.refreshes.load(Ordering::SeqCst), 0);
-    assert_eq!(h.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(h.requests().len(), 0);
 }
 #[test]
 fn secrets_are_redacted_from_debug() {
@@ -396,29 +398,8 @@ fn secrets_are_redacted_from_debug() {
     assert!(!debug.contains("refresh-old"));
     assert!(!debug.contains("alice"));
 }
-struct HttpFake {
-    calls: AtomicUsize,
-    seen: Mutex<Vec<HttpRequestSpec>>,
-}
-impl HttpTransport for HttpFake {
-    fn post_sse(
-        &self,
-        req: HttpRequestSpec,
-        _: CancellationToken,
-    ) -> BoxFuture<Result<HttpSseResponse, HttpTransportError>> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        self.seen.lock().unwrap().push(req);
-        Box::pin(async {
-            Err(HttpTransportError::Status(HttpStatusFailure {
-                status: 401,
-                retry_after_ms: None,
-                body: "private upstream error".into(),
-            }))
-        })
-    }
-}
-fn http() -> Arc<HttpFake> {
-    Arc::new(HttpFake { calls: AtomicUsize::new(0), seen: Mutex::new(vec![]) })
+fn http() -> Arc<FakeTransport> {
+    FakeTransport::new([refusal(401, "private upstream error")])
 }
 fn prepared() -> PreparedRequest {
     PreparedRequest {
@@ -452,7 +433,7 @@ async fn adapter_default_disabled_blocks_prepare_and_start_without_network() {
     let p = ChatGptProvider::with_transport(ChatGptConfig::default(), a, h.clone()).unwrap();
     assert!(matches!(p.prepare(prepared()), Err(ProviderError::AuthRequired { .. })));
     assert!(matches!(p.start(wire(), CancellationToken::new()).await, Err(ProviderError::AuthRequired { .. })));
-    assert_eq!(h.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(h.requests().len(), 0);
     assert!(p.capabilities().supports_vision);
     assert!(!p.capabilities().can_strip_thinking_in_window);
     assert!(!p.capabilities().can_strip_thinking_mid_tool_loop);
@@ -474,7 +455,7 @@ async fn enabled_pre_cancelled_request_never_refreshes_or_sends() {
     cancel.cancel();
     assert!(matches!(p.start(wire(), cancel).await, Err(ProviderError::Cancelled)));
     assert_eq!(t.refreshes.load(Ordering::SeqCst), 0);
-    assert_eq!(h.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(h.requests().len(), 0);
 }
 #[tokio::test]
 async fn experimental_adapter_reuses_responses_and_401_is_permanent_without_identity_fallback() {
@@ -501,9 +482,9 @@ async fn experimental_adapter_reuses_responses_and_401_is_permanent_without_iden
             _ => panic!("expected explicit auth failure"),
         }
     }
-    assert_eq!(h.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(h.requests().len(), 1);
     assert_eq!(t.refreshes.load(Ordering::SeqCst), 1);
-    let seen = h.seen.lock().unwrap();
+    let seen = h.requests();
     assert_eq!(seen[0].url, "https://approved.example/responses");
     assert!(seen[0].headers.contains(&("authorization".into(), "Bearer access-old".into())));
     assert!(!format!("{:?}", seen[0]).contains("access-old"));
@@ -759,5 +740,5 @@ fn stable_developer_prefix_hint_does_not_change_oauth_wire() {
     assert_eq!(hinted, legacy);
     assert_eq!(hinted.payload["instructions"], "Standing rules\n\nRun-specific rules");
     assert_eq!(hinted.payload["input"], serde_json::json!([]));
-    assert_eq!(h.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(h.requests().len(), 0);
 }

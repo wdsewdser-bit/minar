@@ -25,7 +25,7 @@ pub struct ResponsesStreamDecoder {
     refusals: BTreeMap<(u64, u64), String>,
     saw_terminal_event: bool,
     requested_service_tier: Option<String>,
-    // The subscription adapter and compatible relays are not the direct pricing protocol.
+    // The subscription adapter and compatible servers do not have the prices of the API.
     pub(crate) read_openai_cache_writes: bool,
 }
 
