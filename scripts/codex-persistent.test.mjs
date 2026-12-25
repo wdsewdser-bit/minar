@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { HANG_MS } from "../bridge/test/child.mjs";
 import { runCodexPersistent } from "./codex-persistent.mjs";
 
 const fake = fileURLToPath(new URL("./fixtures/codex-persistent-app-server.mjs", import.meta.url));
@@ -31,7 +32,8 @@ function setup(t, mode) {
       runCodexPersistent(
         { binary: process.execPath, home, ...options },
         {
-          controlMs: mode === "cancel-unconfirmed" ? 750 : 5000,
+          controlMs: HANG_MS,
+          interruptMs: mode === "cancel-unconfirmed" ? 750 : HANG_MS,
           signal: signal.signal,
           emit: (event) => {
             events.push(event);
