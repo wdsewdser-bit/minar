@@ -31,16 +31,11 @@ const BATCH_BUDGET: Duration = Duration::from_secs(24);
 
 /// Each instance owns its profile: HARNESS_BROWSER_PROFILE, else `<HARNESS_HOME or ~/.harness>/browser-profile`.
 pub fn default_profile() -> Option<PathBuf> {
-    profile_from(|key| std::env::var_os(key))
+    profile_in(std::env::var_os("HARNESS_BROWSER_PROFILE"), harness_process::harness_home())
 }
-fn profile_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
-    if let Some(profile) = var("HARNESS_BROWSER_PROFILE") {
-        return Some(profile.into());
-    }
-    var("HARNESS_HOME")
-        .map(PathBuf::from)
-        .or_else(|| var("USERPROFILE").or_else(|| var("HOME")).map(|home| PathBuf::from(home).join(".harness")))
-        .map(|home| home.join("browser-profile"))
+fn profile_in(named: Option<std::ffi::OsString>, home: Option<PathBuf>) -> Option<PathBuf> {
+    let named = named.filter(|path| !path.is_empty()).map(PathBuf::from);
+    named.or_else(|| Some(home?.join("browser-profile")))
 }
 
 #[derive(Clone)]
@@ -590,17 +585,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_profile_follows_instance_home() {
-        fn env<'a>(pairs: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<std::ffi::OsString> + 'a {
-            move |key| pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| std::ffi::OsString::from(v))
-        }
-        let user = [("USERPROFILE", "u"), ("HOME", "u")];
-        assert_eq!(profile_from(env(&user)), Some(PathBuf::from("u").join(".harness").join("browser-profile")));
-        let moved = [("HARNESS_HOME", "h2"), ("USERPROFILE", "u"), ("HOME", "u")];
-        assert_eq!(profile_from(env(&moved)), Some(PathBuf::from("h2").join("browser-profile")));
-        let explicit = [("HARNESS_BROWSER_PROFILE", "p"), ("HARNESS_HOME", "h2")];
-        assert_eq!(profile_from(env(&explicit)), Some(PathBuf::from("p")));
-        assert_eq!(profile_from(env(&[])), None);
+    fn the_profile_is_in_the_home_of_the_instance_unless_it_is_named() {
+        let of_home = Some(PathBuf::from("home").join("browser-profile"));
+        assert_eq!(profile_in(None, Some("home".into())), of_home);
+        assert_eq!(profile_in(Some("".into()), Some("home".into())), of_home);
+        assert_eq!(profile_in(Some("own".into()), Some("home".into())), Some("own".into()));
+        assert_eq!(profile_in(None, None), None);
     }
 
     #[test]

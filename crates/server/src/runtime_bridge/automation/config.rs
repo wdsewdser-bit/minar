@@ -160,7 +160,7 @@ impl WorkflowAutomation {
         if let Some(ref path) = self.workspace_root {
             return Ok(PathBuf::from(path));
         }
-        let home = crate::harness_home().map_err(|_| Error::rpc(-32603, "HARNESS_HOME_UNAVAILABLE"))?;
+        let home = harness_process::harness_home().ok_or_else(|| Error::rpc(-32603, "HARNESS_HOME_UNAVAILABLE"))?;
         let subdir = if self.template == "auto_makefun" {
             home.join("makefun")
         } else {
