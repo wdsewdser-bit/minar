@@ -81,13 +81,6 @@ pub use proof_carrying_patch::{
     CreatePatchProofOptions, FileVersionStamp, PatchProof, PatchProofCheckResult, PatchVerifyBinding, StaleFileInfo,
     VerifyPatchProofOptions,
 };
-pub use receipt_facts::{
-    capture_workspace_snapshot, detect_selector_flags, is_generated_or_env_artifact, project_receipt_facts_for_tool,
-    rebuild_receipt_facts, rebuild_receipt_facts_from_tool_states, sanitize_command, sanitize_env_map, AccessedRange,
-    ChangeAttribution, ExecutionEnvironmentFact, FactBackedReceipt, FactCertainty, FileChangeFact,
-    ModelVisibilityStatus, ModelVisibleRange, PtcHostCallRecord, ReceiptFacts, ReceiptJudgment, ReceiptRebuildInput,
-    ReceiptToolRecord, VerifiedCoverageFact, WorkspaceTreeSnapshot,
-};
 pub use run_code::{
     encode_tools_error_info, NoopRunCodeHost, RunCodeConfig, RunCodeErrorInfo, RunCodeExecOutcome, RunCodeHost,
     RunCodeRunner,

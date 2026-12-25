@@ -1200,7 +1200,7 @@ impl ToolGateway {
                 ToolsError::Io(err)
             }
         })?;
-        if !meta.is_file() || crate::files::is_reparse_or_symlink(&meta) {
+        if !meta.is_file() || meta.is_symlink() {
             return Err(ToolsError::rejected(
                 RejectionCode::StaleRevision,
                 format!("target {} is not a regular file (symlink or reparse point rejected)", wp.display),
@@ -1933,16 +1933,13 @@ mod tests {
         let target = ws.join("a.txt");
         std::fs::write(&target, b"old").unwrap();
         // Another program puts a directory in the place of the file at the last moment.
-        crate::files::TEST_CANCEL_HOOK.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move |stage| {
-                if stage == "before_atomic_rename" {
-                    std::fs::remove_file(&target).unwrap();
-                    std::fs::create_dir(&target).unwrap();
-                }
-            }));
+        let _hook = crate::files::on_file_step(move |step| {
+            if step == "before_atomic_rename" {
+                std::fs::remove_file(&target).unwrap();
+                std::fs::create_dir(&target).unwrap();
+            }
         });
         let result = gw.write("a.txt", "new", WriteOptions { force: true, ..Default::default() });
-        crate::files::TEST_CANCEL_HOOK.with(|slot| *slot.borrow_mut() = None);
         let err = result.unwrap_err();
         assert_eq!(err.rejection_code(), Some(RejectionCode::OperationUncertain));
         let change = &gw.journal().entries()[0];
