@@ -4,7 +4,6 @@ import { omitKey } from "../../../lib/record.ts";
 import { visibleTimer } from "../../../lib/visibility.ts";
 import type { McpConfig, McpServerConfig, McpStateResponse } from "../../../rpc/wire.ts";
 import {
-  ANODE_DEFAULT_SERVER,
   EMPTY_NEW_SERVER,
   isMcpDraftDirty,
   isNewServerStarted,
@@ -138,11 +137,6 @@ export function createMcpDraft(props: McpSource) {
       setTyped((all) => omitKey(all, name));
       setDraft(removeMcpServer(draft(), name));
       setNotice(CHANGED);
-    },
-    /** Adds the example, or puts it back to what it was. */
-    useExample: () => {
-      setTyped((all) => omitKey(all, "anode"));
-      setDraft(upsertMcpServer(draft(), "anode", structuredClone(ANODE_DEFAULT_SERVER)));
     },
     newServer,
     editNewServer: (patch: Partial<NewMcpServer>) => setNewServer((form) => ({ ...form, ...patch })),
