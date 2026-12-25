@@ -25,7 +25,7 @@ pub struct FileChangeFact {
 }
 
 /// The source files of a workspace: path with "/" and hash of the content.
-pub type WorkspaceSnapshot = BTreeMap<String, String>;
+pub(crate) type WorkspaceSnapshot = BTreeMap<String, String>;
 
 /// Takes the snapshots before and after a command; the second one reads only the files that look changed.
 #[derive(Default)]
@@ -94,7 +94,7 @@ pub fn changed_files(before: &WorkspaceSnapshot, after: &WorkspaceSnapshot) -> V
 
 /// Adds `receipt_facts` to the result of a command. The counts come from the whole output, which the result itself
 /// may show in part only.
-pub fn project_receipt_facts_for_tool<'a>(tool: &str, raw: &Value, current: Cow<'a, Value>) -> Cow<'a, Value> {
+pub(crate) fn project_receipt_facts_for_tool<'a>(tool: &str, raw: &Value, current: Cow<'a, Value>) -> Cow<'a, Value> {
     if !matches!(tool, "bash" | "h.bash") || !raw.is_object() {
         return current;
     }

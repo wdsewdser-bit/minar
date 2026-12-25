@@ -19,13 +19,15 @@ pub use atomic::{atomic_remove_file, atomic_write_bytes, atomic_write_bytes_cas,
 pub(crate) use atomic::{atomic_remove_file_cas, copy_mode};
 pub use edit::{prepare_edit, resolve_edit_args, EditHunk};
 pub use paths::{resolve_workspace_path, WorkspacePath};
-pub use read::{read_file, read_file_with_cancel, OutlineEntry, ReadOptions, ReadResult};
+pub(crate) use read::ReadResult;
+pub use read::{read_file, read_file_with_cancel, ReadOptions};
 pub use search::{
-    glob_workspace, glob_workspace_with_cancel, grep_workspace, grep_workspace_with_cancel, GlobOptions, GlobResult,
-    GrepContextLine, GrepMatch, GrepOptions, GrepResult, SkippedGrepFile,
+    glob_workspace, glob_workspace_with_cancel, grep_workspace, grep_workspace_with_cancel, GlobOptions, GrepOptions,
 };
+pub(crate) use search::{GlobResult, GrepResult};
 pub(crate) use write::prepare_write_bytes;
-pub use write::{build_unified_diff, prepare_write, PreparedWrite, WriteOptions};
+pub(crate) use write::PreparedWrite;
+pub use write::{build_unified_diff, prepare_write, WriteOptions};
 
 use edit::strip_line_ending;
 

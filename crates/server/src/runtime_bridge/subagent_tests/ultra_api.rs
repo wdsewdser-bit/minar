@@ -1014,7 +1014,7 @@ async fn ultra_quota_root_then_lead_then_member_and_bills_each_real_resume() {
         let requests = p.requests.lock().unwrap();
         let own: Vec<_> = requests.iter().filter(|r| r.session_id.as_str() == child).collect();
         assert_eq!(own.len(), 3); // initial request, accepted request with the note, then the rejection
-        assert_eq!(team_note_count(own[1], "周额度已用 90.0%"), 1);
+        assert_eq!(team_note_count(own[1], "the weekly quota of this session was 90.0% used"), 1);
         assert!(
             own[2]
                 .messages
@@ -1329,8 +1329,8 @@ async fn check_root_quota_notice_at_next_request(with_card: bool) {
     let requests = p.take_requests();
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].run_id, requests[1].run_id, "an active warning joins the current run");
-    assert_eq!(team_note_count(&requests[0], "已用 90.0%"), 0);
-    assert_eq!(team_note_count(&requests[1], "已用 90.0%"), 1, "missing root warning (with_card={with_card})");
+    assert_eq!(team_note_count(&requests[0], "was 90.0% used"), 0);
+    assert_eq!(team_note_count(&requests[1], "was 90.0% used"), 1, "missing root warning (with_card={with_card})");
     assert!(f.events(&sid, "run.finished").iter().any(|e| e["status"] == "succeeded"));
     rt.quota_tick(now).unwrap();
     idle_notice_checkpoint(rt, &sid).await;

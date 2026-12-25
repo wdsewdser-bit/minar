@@ -25,10 +25,11 @@ mod tests;
 
 pub use cancel::{AbortHook, CancelToken};
 use execution::ExecutionPhase;
-pub use execution::{ForegroundSlot, JobExecution, JobExecutionGuard, JobOutputTail, SteerProtection};
-pub use keeper_bash::{AdoptedBash, KeeperBashHandoff, KeeperRunCodeJob};
+pub(crate) use execution::JobExecutionGuard;
+pub use execution::{JobExecution, JobOutputTail};
+pub use keeper_bash::{KeeperBashHandoff, KeeperRunCodeJob};
 use keeper_wait::JobWaits;
-pub use keeper_wait::{KeeperJobWait, KeeperWaitRegistration};
+pub use keeper_wait::KeeperJobWait;
 pub use record::{JobKind, JobRecord, JobState};
 
 #[derive(Clone, Debug)]

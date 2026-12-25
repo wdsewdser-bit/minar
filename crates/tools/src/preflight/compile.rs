@@ -99,7 +99,7 @@ fn path_and_line(place: &str) -> Option<(&str, usize)> {
 }
 
 /// Errors of `cargo check --message-format=short`: `path:line:column: error[code]: message`.
-pub fn parse_cargo_short_diagnostics(output: &str) -> Vec<PreflightDiagnostic> {
+pub(crate) fn parse_cargo_short_diagnostics(output: &str) -> Vec<PreflightDiagnostic> {
     compiler_errors(output, |line| {
         if let Some((place, rest)) = line.split_once(": error").filter(|(_, rest)| rest.starts_with([':', '['])) {
             if let Some((path, number)) = path_and_line(place) {
@@ -111,7 +111,7 @@ pub fn parse_cargo_short_diagnostics(output: &str) -> Vec<PreflightDiagnostic> {
 }
 
 /// Errors of `tsc --noEmit --pretty false`: `path(line,column): error TS1: message`, or `path:line:column - error …`.
-pub fn parse_tsc_diagnostics(output: &str) -> Vec<PreflightDiagnostic> {
+pub(crate) fn parse_tsc_diagnostics(output: &str) -> Vec<PreflightDiagnostic> {
     compiler_errors(output, |line| {
         if let Some((place, rest)) = line.split_once("): error TS") {
             if let Some((path, at)) = place.rsplit_once('(') {

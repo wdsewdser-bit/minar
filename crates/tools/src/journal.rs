@@ -145,7 +145,7 @@ impl ChangePhase {
 
 /// Optional store session context for mirroring records into SQLite file_change table.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SessionContext {
+pub(crate) struct SessionContext {
     pub workspace_id: WorkspaceId,
     pub session_id: SessionId,
     pub device_id: Option<DeviceId>,

@@ -130,11 +130,7 @@ fn a_turn_that_the_release_before_handed_over_is_understood() {
             }
         }
     }
-    let old: Value = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/handed_over_claude_turn.json"
-    )))
-    .unwrap();
+    let old: Value = serde_json::from_str(include_str!("../../fixtures/handed_over_claude_turn.json")).unwrap();
     let batch: ClaudeRunningBatch = serde_json::from_value(old.clone()).unwrap();
     let mut lost = Vec::new();
     compare(&old, &serde_json::to_value(&batch).unwrap(), "turn", &mut lost);

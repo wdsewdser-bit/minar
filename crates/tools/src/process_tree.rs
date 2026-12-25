@@ -18,7 +18,7 @@ mod unix;
 mod windows;
 
 pub(crate) use output::PipeThread;
-pub use output::{decode_raw_output, DecodedOutput};
+pub(crate) use output::{decode_raw_output, DecodedOutput};
 pub use run::run_command_in_job;
 pub(crate) use run::{join_until, spawn_reaper_thread};
 
@@ -28,9 +28,8 @@ use unix as platform;
 use windows as platform;
 
 pub(crate) use platform::bounded_wait_child;
-pub use platform::{
-    is_process_alive, read_available, spawn_in_job, spawn_tree_with_hooks, terminate_process_tree_toolhelp, JobObject,
-};
+pub(crate) use platform::spawn_tree_with_hooks;
+pub use platform::{is_process_alive, read_available, spawn_in_job, terminate_process_tree_toolhelp, JobObject};
 use platform::{spawn_tree, wait_for_end};
 #[cfg(windows)]
 use windows::cancel_io;
@@ -38,10 +37,10 @@ use windows::cancel_io;
 pub(crate) use windows::{process_creation_time, spawn_in_job_with_breakaway, wait_process_or_stop_event, WinEvent};
 
 /// Default per-stream capture limit (4 MiB); excess bytes are drained without blocking the child.
-pub const DEFAULT_MAX_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Default hard deadline for cleanup phase (1.5s); hands off to background reaper on overrun.
-pub const DEFAULT_CLEANUP_TIMEOUT: Duration = Duration::from_millis(1500);
+pub(crate) const DEFAULT_CLEANUP_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Added when a tree was ended by walking the process list, not by its job object.
 pub(crate) const UNTRACKED_DESCENDANTS: &str =
@@ -54,7 +53,7 @@ pub trait JobAssigner: Send + Sync {
 
 /// Default OS Job Object assigner.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct SystemJobAssigner;
+pub(crate) struct SystemJobAssigner;
 
 /// Lets a child run that was created suspended. Tests inject one that fails.
 pub trait ThreadResumer: Send + Sync {
@@ -63,7 +62,7 @@ pub trait ThreadResumer: Send + Sync {
 
 /// The resumer that asks the system.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct SystemThreadResumer;
+pub(crate) struct SystemThreadResumer;
 
 /// Process spawn hooks.
 #[derive(Clone)]
@@ -89,10 +88,11 @@ impl std::fmt::Debug for ProcessControlHooks {
     }
 }
 
-/// Result of spawning a child into a process-tree supervisor (Job Object or ToolHelp fallback).
-pub enum SpawnTreeOutcome {
-    InJob { child: Child, job: Arc<JobObject> },
-    DegradedToolHelp { child: Child, warning: String },
+/// A command that has started, and the group that ends with it. Only Windows may refuse the group, and says why.
+pub(crate) struct SpawnedTree {
+    pub(crate) child: Child,
+    pub(crate) job: Option<Arc<JobObject>>,
+    pub(crate) warning: Option<String>,
 }
 
 /// Terminal execution status of a managed process tree.

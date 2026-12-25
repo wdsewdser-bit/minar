@@ -2,7 +2,6 @@
 
 use super::*;
 use harness_store::{meta, StoreError};
-use persistence::insert_dedupe_only_in_tx;
 
 /// What the web UI shows about the runs of an automation.
 fn run_status(
@@ -116,15 +115,12 @@ impl RuntimeService {
         let mut shown = automation.to_public_json(Value::Null);
         let pending = self.pending_submissions.clone();
         let out = self.store.write_with(move |tx, _| {
-            if let Some(prev) = query_dedupe_in_tx(tx, &cmd)? {
-                return Ok(prev);
-            }
-            let now = auth::now_ms();
-            save_in_tx(tx, &automation, now)?;
-            shown["status"] = run_status(tx, &pending, &automation, now)?;
-            let acceptance = json!({ "automation": shown });
-            insert_dedupe_only_in_tx(tx, &cmd, &acceptance.to_string())?;
-            Ok(acceptance)
+            persistence::accept_in_tx(tx, &cmd, |tx| {
+                let now = auth::now_ms();
+                save_in_tx(tx, &automation, now)?;
+                shown["status"] = run_status(tx, &pending, &automation, now)?;
+                Ok(json!({ "automation": shown }))
+            })
         })?;
         self.registry.makefun.wake.notify_one();
         Ok(out)
@@ -138,24 +134,21 @@ impl RuntimeService {
         }
         let id = named_automation(&params)?;
         let out = self.store.write_with(move |tx, _| {
-            if let Some(prev) = query_dedupe_in_tx(tx, &cmd)? {
-                return Ok(prev);
-            }
-            let (mut list, _) = read_automations(tx)?;
-            let before = list.len();
-            list.retain(|a| a.id != id);
-            let deleted = list.len() < before;
-            save_automations(tx, &list)?;
-            if deleted && id == AUTO_MAKEFUN_ID {
-                // Settings that stay in the machine config would bring it back.
-                stored_settings::update_config_in_tx(tx, "machine", "default", |settings| {
-                    settings.remove("auto_makefun");
-                    Ok(())
-                })?;
-            }
-            let acceptance = json!({ "id": id, "deleted": deleted });
-            insert_dedupe_only_in_tx(tx, &cmd, &acceptance.to_string())?;
-            Ok(acceptance)
+            persistence::accept_in_tx(tx, &cmd, |tx| {
+                let (mut list, _) = read_automations(tx)?;
+                let before = list.len();
+                list.retain(|a| a.id != id);
+                let deleted = list.len() < before;
+                save_automations(tx, &list)?;
+                if deleted && id == AUTO_MAKEFUN_ID {
+                    // Settings that stay in the machine config would bring it back.
+                    stored_settings::update_config_in_tx(tx, "machine", "default", |settings| {
+                        settings.remove("auto_makefun");
+                        Ok(())
+                    })?;
+                }
+                Ok(json!({ "id": id, "deleted": deleted }))
+            })
         })?;
         self.registry.makefun.wake.notify_one();
         Ok(out)
@@ -180,12 +173,6 @@ impl RuntimeService {
             "input_id": input_id,
             "status": "started",
         });
-        Ok(self.store.write_with(move |tx, _| {
-            if let Some(prev) = query_dedupe_in_tx(tx, &cmd)? {
-                return Ok(prev);
-            }
-            insert_dedupe_only_in_tx(tx, &cmd, &acceptance.to_string())?;
-            Ok(acceptance)
-        })?)
+        persistence::accept(&self.dispatcher, &cmd, acceptance)
     }
 }

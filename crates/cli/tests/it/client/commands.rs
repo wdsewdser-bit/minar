@@ -45,6 +45,8 @@ async fn settings_show_every_section_or_the_one_that_was_asked_for() {
     for (section, _) in sections {
         assert!(all[section].is_object(), "{section}: {all}");
     }
+    // The logins of the user of this computer are not for tests.
+    assert_eq!(all["providers"]["chatgpt"]["logged_in"], false, "{}", all["providers"]["chatgpt"]);
 
     let one = client.run(&["settings", "tiers"], "").await;
     assert!(one.output.starts_with(sections[1].1) && one.output.contains("model-b"), "{}", one.output);

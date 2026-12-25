@@ -6,9 +6,9 @@ use serde_json::Value;
 use std::path::Path;
 
 /// A sanity guard, not a product limit.
-pub const MAX_REPORT_IMAGES: usize = 32;
+pub(crate) const MAX_REPORT_IMAGES: usize = 32;
 /// Per-image size limit.
-pub const MAX_REPORT_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+pub(crate) const MAX_REPORT_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 
 /// Parse the optional images argument.
 pub fn parse_report_image_paths(value: Option<&Value>) -> Result<Vec<String>, String> {

@@ -2,6 +2,7 @@
 
 pub mod attachments;
 mod blob_file;
+mod blob_packing;
 pub mod blobs;
 mod cached_sql;
 mod commands;

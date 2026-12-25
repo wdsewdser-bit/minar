@@ -215,7 +215,7 @@ async fn a_running_agy_child_reads_the_quota_notice_as_the_input_of_its_next_tur
     assert_eq!(mock.call_count(), 2);
     assert!(mock.last_argv().contains("--conversation noticed"), "{}", mock.last_argv());
     let prompt = mock.stdin.lock().unwrap()[1].clone();
-    assert!(prompt.contains("【Harness 额度自动通知】5 小时额度已用 10.0%"), "{prompt}");
+    assert!(prompt.contains("[Harness] Quota notice: the five-hour quota is 10.0% used"), "{prompt}");
     let usage = meta.usage.expect("usage of both turns");
     assert_eq!((usage.input_tokens, usage.output_tokens, usage.cache_read_tokens), (18, 6, 2));
     for stream in [&sid, &child_id] {

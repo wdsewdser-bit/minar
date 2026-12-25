@@ -104,6 +104,17 @@ pub use stream::{
     SseParser,
 };
 
+/// The home of a test program that has no `HARNESS_HOME`: beside the program, so that a test never uses the accounts of the user
+/// of this computer.
+#[cfg(any(test, feature = "test-support"))]
+fn test_home() -> Option<std::path::PathBuf> {
+    if std::env::var_os("HARNESS_HOME").is_some() {
+        return None;
+    }
+    let program = std::env::current_exe().expect("the path of the test program");
+    Some(program.with_file_name("test-home"))
+}
+
 /// A boxed future without a lifetime.
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 

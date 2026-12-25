@@ -360,6 +360,57 @@ async fn terminal_fault_preserves_real_error_and_next_request_rebuilds_without_o
 }
 
 #[tokio::test]
+async fn a_panic_in_the_task_of_a_turn_costs_this_turn_but_not_the_session() {
+    struct Runner {
+        inner: ScriptedBridge,
+        asked: AtomicUsize,
+    }
+    impl ClaudeBridgeRunner for Runner {
+        fn supports_hot_attach(&self) -> bool {
+            // The start of the first turn asks, then its task does when it strips the tail.
+            assert_ne!(self.asked.fetch_add(1, Ordering::AcqRel), 1, "a bug in the turn");
+            false
+        }
+        fn spawn(
+            &self,
+            node: &Path,
+            script: &Path,
+            cwd: &Path,
+            env: &[(String, String)],
+        ) -> Result<SpawnedClaudeBridge, ProviderError> {
+            self.inner.spawn(node, script, cwd, env)
+        }
+    }
+    let inner = ScriptedBridge::new(Arc::new(|req, emit| match req["op"].as_str().unwrap() {
+        "initialize" => answer_init(req, emit),
+        "send_turn" => {
+            accept(req, emit);
+            finish_turn(emit, "anchor");
+        }
+        _ => accept(req, emit),
+    }));
+    let runner = Arc::new(Runner { inner, asked: AtomicUsize::new(0) });
+    let mut cfg = bridge_config();
+    cfg.auto_strip_tail_on_idle = true;
+    let bridge = ClaudeBridge::with_runner(cfg, runner.clone());
+    let turn = |run: &str| {
+        let cancel = CancellationToken::new();
+        bridge.run_turn("panic", run, "haiku", ".", vec![], run, None, ThinkingLevel::Low, cancel)
+    };
+
+    let events = drain(turn("first").await.unwrap()).await;
+    // A stream that only ends looks like a complete answer to the runtime.
+    assert!(matches!(events.last(), Some(Err(ProviderError::Transport { retryable: true, .. }))), "{events:?}");
+    assert!(bridge.hot_active_turns().is_empty(), "a hot deploy would wait for this turn");
+
+    let events = drain(turn("second").await.unwrap()).await;
+    assert!(matches!(events.last(), Some(Ok(BackendEvent::Model(ModelEvent::Finished { .. })))), "{events:?}");
+    assert!(runner.inner.killed.load(Ordering::Acquire), "nobody follows the first process any more");
+    let started = runner.inner.recorded_rpcs.lock().unwrap().iter().filter(|rpc| rpc["op"] == "initialize").count();
+    assert_eq!(started, 2);
+}
+
+#[tokio::test]
 async fn second_cancel_kills_a_bridge_that_does_not_answer_the_interrupt() {
     let interrupted = Arc::new(tokio::sync::Notify::new());
     let signal = interrupted.clone();

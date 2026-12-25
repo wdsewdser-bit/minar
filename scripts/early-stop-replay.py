@@ -5,6 +5,7 @@ illustrative 100 eligible turns/day this opt-in adds <=100 decisions/day. Shared
 key rotation/429 fallback applies; defaults remain OFF regardless of replay.
 """
 import argparse
+import gzip
 import json
 import pathlib
 import sqlite3
@@ -29,7 +30,7 @@ def extract(database, limit):
                 if event.get('role') not in ('user', 'assistant'):
                     continue
                 ref = event.get('content_ref', {})
-                blob = con.execute('SELECT storage,inline_data,relpath FROM blob WHERE hash=?', (ref.get('blake3'),)).fetchone()
+                blob = con.execute('SELECT storage,inline_data,relpath,byte_len FROM blob WHERE hash=?', (ref.get('blake3'),)).fetchone()
                 if not blob:
                     continue
                 if blob[0] == 'inline':
@@ -40,6 +41,8 @@ def extract(database, limit):
                     if not path.is_relative_to(database.parent.resolve()):
                         raise ValueError('unsafe blob path')
                     raw = path.read_bytes()
+                    if len(raw) < blob[3]:  # Only a packed file is shorter than its content.
+                        raw = gzip.decompress(raw)
                 body = json.loads(raw)
                 blocks = body.get('blocks', []) if isinstance(body, dict) else body
                 text = '\n'.join(b.get('text', '') for b in blocks if b.get('type') == 'text')

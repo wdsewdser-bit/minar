@@ -1,10 +1,12 @@
 //! A running Claude child, driven through the quota tick and a scripted bridge process.
 //! The native API child is covered in `subagent_tests/background.rs`, the AGY child in `agy_tests/children.rs`.
-use super::super::tests::{child_notices, finished, fixture, fixture_lead, send, wait_reset, MODEL, PROVIDER};
+use super::super::tests::{
+    child_notices, finished, fixture, fixture_lead, notices, send, tick_without_writing, wait_reset, MODEL, PROVIDER,
+};
 use super::*;
 use crate::runtime_bridge::test_support::{until, Fixture};
 
-/// A parent whose account is over the threshold, and its child in the middle of a turn.
+/// A child in the middle of a turn, whose account is over the threshold.
 struct Running {
     f: Fixture,
     parent: String,
@@ -12,11 +14,17 @@ struct Running {
 }
 
 impl Running {
+    /// The parent spends the same account.
     async fn start() -> Self {
         let (f, parent, ..) = fixture().await;
-        // This reading resets in five hours, later than any tick of these tests.
-        send(&f, &f.service, &parent, "next-high").await;
-        finished(&f, &parent, 1).await;
+        Self::start_below(parent.clone(), f, &parent).await
+    }
+
+    async fn start_below(parent: String, f: Fixture, on_the_account: &str) -> Self {
+        // This reading resets in five hours, later than any tick that expects it to last.
+        send(&f, &f.service, on_the_account, "next-high").await;
+        finished(&f, on_the_account, 1).await;
+        f.service.ensure_session(&parent).unwrap();
         let runner = f.service.sessions.lock().unwrap()[&parent].session_tool_runner.clone();
         let input = json!({"name":"scan","model":format!("{PROVIDER}/{MODEL}"),"context":"fresh","task":"child-works"});
         let (call, origin) = (CallId::new("dispatch-scan"), Some(RunId::new("test-origin")));
@@ -37,6 +45,10 @@ impl Running {
 
     fn tick(&self, later_ms: i64) {
         self.f.service.quota_tick(auth::now_ms() + later_ms).unwrap();
+    }
+
+    fn tick_without_news(&self, later_ms: i64) {
+        tick_without_writing(&self.f, auth::now_ms() + later_ms);
     }
 
     fn steers(&self) -> Vec<Value> {
@@ -95,8 +107,11 @@ async fn a_running_claude_child_is_told_once_through_its_own_input() {
     run.both_say(&["told"]).await;
     let steers = run.steers();
     let text = steers[0]["content"].as_str().unwrap();
-    assert!(text.starts_with("【Harness 额度自动通知】5 小时额度已用 97.0%"), "{text}");
-    assert!(text.contains("没做完的改动先提交") && text.contains("账本") && text.contains("结束本回合"), "{text}");
+    assert!(text.starts_with("[Harness] Quota notice: the five-hour quota is 97.0% used"), "{text}");
+    assert!(
+        text.contains("Commit unfinished changes") && text.contains("ledger") && text.contains("end this turn"),
+        "{text}"
+    );
     let told = &child_notices(&run.f, &run.parent)[0];
     assert_eq!((&told["child_id"], &told["child_name"]), (&json!(run.child), &json!("scan")));
     assert_eq!(told["quota_bucket_id"], "claude:weekly");
@@ -106,10 +121,10 @@ async fn a_running_claude_child_is_told_once_through_its_own_input() {
     })
     .await;
     let result = result.to_string();
-    assert!(result.contains("missing.txt") && !result.contains("额度"), "{result}");
+    assert!(result.contains("missing.txt") && !result.contains("quota"), "{result}");
 
-    run.tick(5_000);
-    run.tick(10_000);
+    run.tick_without_news(5_000);
+    run.tick_without_news(10_000);
     run.attempt_is_over().await;
     std::fs::write(run.path("finish-child"), b"").unwrap();
     until("the child ends", || run.f.events(&run.parent, "subagent.completed").pop()).await;
@@ -177,14 +192,35 @@ async fn a_running_team_member_is_told_through_its_own_input_and_not_as_a_team_f
     run.tick(0);
     run.both_say(&["told"]).await;
     run.attempt_is_over().await;
-    run.tick(5_000);
+    run.tick_without_news(5_000);
     run.attempt_is_over().await;
     assert_eq!(run.steers().len(), 1);
     // The weekly reading asks for nothing urgent and stays a team fact.
     let facts = run.team_facts(&run.child);
-    assert!(facts.contains("周额度") && !facts.contains("5 小时额度"), "{facts}");
+    assert!(facts.contains("weekly quota") && !facts.contains("five-hour quota"), "{facts}");
     // Its own wait lets the root wake the team after the reset.
     assert!(wait_reset(&run.f.service.store, &run.child).is_some());
+    run.f.shutdown().await;
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_parent_on_another_account_works_on_and_is_woken_to_resume_its_child() {
+    let (f, on_the_account, ..) = fixture().await;
+    let run = Running::start_below(f.create(), f, &on_the_account).await;
+    run.tick(0);
+    run.both_say(&["told"]).await;
+    run.attempt_is_over().await;
+    run.tick_without_news(5_000);
+    let reset = wait_reset(&run.f.service.store, &run.parent).expect("somebody has to resume the child");
+    assert!(run.f.events(&run.parent, "input.enqueued").is_empty(), "the parent does not have to stop");
+
+    run.f.service.quota_tick(reset + RESUME_SAFETY_MS).unwrap();
+    finished(&run.f, &run.parent, 1).await;
+    let wakes = notices(&run.f, &run.parent, "quota.resume");
+    assert_eq!(wakes.len(), 1);
+    let summary = wakes[0]["notification"]["summary"].as_str().unwrap();
+    assert!(summary.contains("The subagents scan wrapped up"), "{summary}");
+    assert!(summary.contains("This session itself did not stop"), "{summary}");
     run.f.shutdown().await;
 }
 

@@ -5,11 +5,9 @@
 //! the next tick. That also covers a restart or a hot switch in the middle of a delivery.
 use super::*;
 use harness_runtime::{InputDisposition, InputPolicy};
-use harness_store::event_log::{append_in_tx, NewEvent};
 use rusqlite::OptionalExtension;
 
 #[cfg(test)]
-#[path = "quota_child_tests.rs"]
 mod tests;
 
 /// The parent hears about a notice that has been waiting this long behind a running step.
@@ -34,7 +32,7 @@ pub(super) struct RunningChild {
     pub id: String,
     pub parent: String,
     pub provider: String,
-    pub account: String,
+    pub account: QuotaAccount,
     pub started_ms: i64,
 }
 
@@ -71,7 +69,7 @@ impl RuntimeService {
         }
         let dispatcher = self.dispatcher.clone();
         tokio::spawn(async move {
-            let attempt = deliver(&in_flight.0, &child, notice_text(window, now));
+            let attempt = deliver(&in_flight.0, &child, quota_text(window, now, CHILD_WRAP));
             tokio::pin!(attempt);
             let outcome = match tokio::time::timeout(WAITING_REPORT_AFTER, &mut attempt).await {
                 Ok(outcome) => outcome,
@@ -88,12 +86,6 @@ impl RuntimeService {
         });
         Ok(())
     }
-}
-
-fn notice_text(window: Window, now: i64) -> String {
-    let Window { period, used, reset } = window;
-    let minutes = reset.saturating_sub(now).saturating_add(59_999) / 60_000;
-    format!("【Harness 额度自动通知】{}已用 {used:.1}%，约 {minutes} 分钟后重置。{CHILD_WRAP}", period.label())
 }
 
 /// Resolves once the child has the text as an input of its own, or cannot get it any more.
@@ -170,24 +162,6 @@ async fn record(dispatcher: &Dispatcher, child: &RunningChild, window: Window, o
     }
 }
 
-/// Claims the one record of this kind that a quota window allows.
-fn first_in_window(
-    tx: &rusqlite::Transaction<'_>,
-    child: &RunningChild,
-    kind: &str,
-    reset: i64,
-    now: i64,
-) -> std::result::Result<bool, harness_store::StoreError> {
-    let changed = tx.execute(
-        "INSERT INTO quota_notice(session_id,account,window,reset_at_ms)
-         SELECT ?1,?2,?3,?4 WHERE EXISTS(SELECT 1 FROM session WHERE id=?1 AND state IN ('idle','running'))
-         ON CONFLICT(session_id,account,window) DO UPDATE SET reset_at_ms=excluded.reset_at_ms
-         WHERE quota_notice.reset_at_ms<=?5",
-        (&child.id, &child.account, kind, reset, now),
-    )?;
-    Ok(changed > 0)
-}
-
 fn record_told(dispatcher: &Dispatcher, child: RunningChild, window: Window, now: i64) -> Result<()> {
     dispatcher.commit(|store| {
         Ok(store.write_with(move |tx, _| {
@@ -198,7 +172,7 @@ fn record_told(dispatcher: &Dispatcher, child: RunningChild, window: Window, now
                 "DELETE FROM quota_notice WHERE session_id=?1 AND account=?2 AND window IN (?3,?4)",
                 (&child.id, &child.account, Period::FiveHour.id(), MISSED),
             )?;
-            if first_in_window(tx, &child, Period::FiveHour.id(), window.reset, now)? {
+            if claim_notice(tx, &child.id, &child.account, Period::FiveHour.id(), window.reset, now)? {
                 for stream in [&child.id, &child.parent] {
                     append(tx, stream, &child, window, now, "told", None)?;
                 }
@@ -211,7 +185,7 @@ fn record_told(dispatcher: &Dispatcher, child: RunningChild, window: Window, now
 fn record_missed(dispatcher: &Dispatcher, child: RunningChild, window: Window, now: i64, reason: String) -> Result<()> {
     dispatcher.commit(|store| {
         Ok(store.write_with(move |tx, _| {
-            if first_in_window(tx, &child, MISSED, window.reset, now)? {
+            if claim_notice(tx, &child.id, &child.account, MISSED, window.reset, now)? {
                 for stream in [&child.id, &child.parent] {
                     append(tx, stream, &child, window, now, "not_reached", Some(&reason))?;
                 }
@@ -277,18 +251,5 @@ fn append(
     payload["child_id"] = json!(child.id);
     payload["child_name"] = json!(name);
     payload["reason"] = json!(reason);
-    let id = event_id(state, stream, child, window.reset);
-    append_in_tx(
-        tx,
-        &NewEvent {
-            event_id: &id,
-            stream_id: stream,
-            kind: "provider.warning",
-            at_ms: now,
-            operation_id: None,
-            run_id: None,
-            payload: &payload,
-        },
-    )?;
-    Ok(())
+    append_warning(tx, stream, &event_id(state, stream, child, window.reset), now, &payload)
 }
