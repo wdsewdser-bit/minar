@@ -1,6 +1,5 @@
-//! 常驻预热 Node.js `run_code` 执行器与 IPC 宿主桥接（W12）。
 //! Persistent pre-warmed Node.js `run_code` runner lifecycle, cancellation/process-tree teardown,
-//! and NDJSON IPC host callback bridge (W12).
+//! and NDJSON IPC host callback bridge.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -23,21 +22,21 @@ use crate::{ToolGateway, ToolsError};
 
 const MAX_STDERR_TAIL: usize = 32;
 
-/// 常驻 Node Runner 配置 / Configuration for the persistent Node `run_code` runner.
+/// Configuration for the persistent Node `run_code` runner.
 #[derive(Clone, Debug)]
 pub struct RunCodeConfig {
-    /// Node.js 可执行文件路径（默认读取 `HARNESS_NODE_BIN` 或 `node`）。
+    /// The node program (`HARNESS_NODE_BIN`, or `node`).
     pub node_binary: PathBuf,
-    /// `runners/run-code/runner.mjs` 路径；为 None 时自动发现。
+    /// `runners/run-code/runner.mjs`; found by itself if None.
     pub runner_script: Option<PathBuf>,
-    /// 单次 `run_code` 默认执行超时 / Default execution timeout.
+    /// Default execution timeout.
     pub default_timeout: Duration,
     /// How long the runner may take until it is ready. This is no part of the time of a program: a slow machine must
     /// not look like a slow program.
     pub startup_timeout: Duration,
-    /// 杀进程树与回收子进程的有界等待 / Bounded cleanup timeout for tree teardown.
+    /// Bounded cleanup timeout for tree teardown.
     pub cleanup_timeout: Duration,
-    /// 超出 JS 超时后 Rust 强杀失控进程树的宽限期 / Grace period before Rust force-kills wedged runner.
+    /// Grace period before Rust force-kills wedged runner.
     pub extra_grace_timeout: Duration,
 }
 
@@ -69,7 +68,7 @@ pub fn runner_not_started(limit: Duration) -> ToolsError {
     }
 }
 
-/// JS 沙箱返回的结构化错误 / Structured error returned from the Node sandbox.
+/// Structured error returned from the Node sandbox.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunCodeErrorInfo {
     pub code: String,
@@ -80,7 +79,7 @@ pub struct RunCodeErrorInfo {
     pub detail: Option<Value>,
 }
 
-/// 单次 `run_code` 执行结果 / Outcome of a single `run_code` invocation.
+/// Outcome of a single `run_code` invocation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RunCodeExecOutcome {
     pub ok: bool,
@@ -102,7 +101,7 @@ pub struct RunCodeExecOutcome {
     pub runner_pid: u32,
 }
 
-/// `globalThis.h.*` 回调 Rust 宿主接口 / Host callback interface for `globalThis.h.*` IPC calls.
+/// Host callback interface for `globalThis.h.*` IPC calls.
 pub trait RunCodeHost: Send {
     fn call_tool(&mut self, tool: &str, args: Value, cancel: Option<CancelToken>) -> Result<Value, ToolsError>;
 }
@@ -126,7 +125,6 @@ impl RunCodeHost for ToolGateway {
     }
 }
 
-/// 仅拒绝所有 `h.*` 调用的空宿主（用于纯 JS 隔离/基准测试）。
 /// No-op host that rejects all `h.*` callbacks with `CapabilityUnsupported`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoopRunCodeHost;
@@ -291,7 +289,6 @@ impl ActiveRunnerProcess {
     }
 }
 
-/// 常驻预热 Node.js `run_code` 管理器（懒启动、复用、崩溃重启、取消杀进程树）。
 /// Persistent pre-warmed Node.js `run_code` runner manager.
 pub struct RunCodeRunner {
     config: RunCodeConfig,
@@ -301,23 +298,22 @@ pub struct RunCodeRunner {
 }
 
 impl RunCodeRunner {
-    /// 创建懒启动执行器（不立即拉起 Node 子进程）。
     /// Create a lazy-start runner (does not spawn Node until first `exec` or `warm_up`).
     pub fn new(config: RunCodeConfig) -> Self {
         Self { config, process: None, spawn_count: 0, exec_count: 0 }
     }
 
-    /// 获取累计拉起的 Runner 进程次数 / Total number of spawned runner processes.
+    /// Total number of spawned runner processes.
     pub fn spawn_count(&self) -> u64 {
         self.spawn_count
     }
 
-    /// 获取累计执行的 `run_code` 次数 / Total number of `run_code` executions.
+    /// Total number of `run_code` executions.
     pub fn exec_count(&self) -> u64 {
         self.exec_count
     }
 
-    /// 若当前已有常驻进程，返回其 PID / Return current runner PID if active.
+    /// Return current runner PID if active.
     pub fn runner_pid(&mut self) -> Option<u32> {
         if self.is_running() {
             self.process.as_ref().map(|p| p.root_pid)
@@ -326,7 +322,7 @@ impl RunCodeRunner {
         }
     }
 
-    /// 检查常驻进程是否存活 / Check whether the persistent runner is currently alive.
+    /// Check whether the persistent runner is currently alive.
     pub fn is_running(&mut self) -> bool {
         let alive = self.process.as_mut().is_some_and(ActiveRunnerProcess::is_alive);
         if !alive {
@@ -335,14 +331,12 @@ impl RunCodeRunner {
         alive
     }
 
-    /// 预热启动常驻 Node Runner（若已运行则直接复用）。
     /// Pre-warm (or reuse) the persistent Node runner and return its PID.
     pub fn warm_up(&mut self) -> Result<u32, ToolsError> {
         self.ensure_started()?;
         Ok(self.process.as_ref().map(|p| p.root_pid).unwrap_or(0))
     }
 
-    /// 在独立 `vm.createContext` 中执行 JS，并将 `h.*` IPC 回调到 `host`。
     /// Execute JS inside a fresh `vm.createContext` sandbox and dispatch `h.*` IPC via `host`.
     pub fn exec(
         &mut self,
@@ -617,7 +611,7 @@ impl RunCodeRunner {
         }
     }
 
-    /// 优雅停止常驻 Node Runner（若超时则强杀进程树）。
+    /// Ends the runner in good order, and kills its process tree if that takes too long.
     pub fn shutdown(&mut self) {
         if let Some(proc) = self.process.take() {
             proc.shutdown_gracefully();
@@ -846,7 +840,7 @@ fn encode_tools_error(err: &ToolsError) -> (String, String, Value) {
     }
 }
 
-/// 解析 `runners/run-code/runner.mjs` 路径 / Resolve `runners/run-code/runner.mjs` path.
+/// Resolve `runners/run-code/runner.mjs` path.
 pub fn resolve_runner_script(explicit: Option<&Path>) -> Result<PathBuf, ToolsError> {
     if let Some(p) = explicit {
         if p.is_file() {

@@ -1,4 +1,3 @@
-//! 通用 MCP (Model Context Protocol) 客户端宿主（stdio 传输）。
 //! Generic MCP client host over stdio JSON-RPC 2.0 using windowless \`harness-process\` spawning.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -35,7 +34,7 @@ fn default_mcp_timeout_secs() -> u64 {
     DEFAULT_MCP_TIMEOUT_SECS
 }
 
-/// 单个 MCP 服务器配置（stdio）。
+/// The configuration of one MCP server that talks over stdin and stdout.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerConfig {
     #[serde(default)]
@@ -47,26 +46,26 @@ pub struct McpServerConfig {
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
-    /// 客户端请求超时时间（秒），默认 120s（按 HARNESS-INTEGRATION.md）。
+    /// Seconds that a request may take, 120 by default.
     #[serde(default = "default_mcp_timeout_secs")]
     pub timeout_secs: u64,
-    /// 可选工具白名单；为空表示暴露服务器返回的全部工具（排除 blocked_tools）。
+    /// The tools to offer; empty means all that the server has, except blocked_tools.
     #[serde(default)]
     pub allowed_tools: Vec<String>,
-    /// 显式屏蔽的工具名列表（例如 seat_stop、host_real_input）。
+    /// Tools that are never offered (for example seat_stop, host_real_input).
     #[serde(default)]
     pub blocked_tools: Vec<String>,
 }
 
 impl McpServerConfig {
-    /// 屏蔽名单优先；白名单为空表示不限制。列出工具和调用工具都按这一条判断。
+    /// A blocked name always wins; an empty list of allowed names allows every other. Listing and calling both ask here.
     fn allows_tool(&self, tool: &str) -> bool {
         let named = |list: &[String]| list.iter().any(|name| name == tool);
         !named(&self.blocked_tools) && (self.allowed_tools.is_empty() || named(&self.allowed_tools))
     }
 }
 
-/// 全局 MCP 宿主配置，按服务器名有序存储。
+/// The configuration of all MCP servers, sorted by name.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpConfig {
     #[serde(default)]
@@ -74,7 +73,7 @@ pub struct McpConfig {
 }
 
 impl McpConfig {
-    /// 按 HARNESS-INTEGRATION.md 预置 Anode MCP 默认示例（默认不启用）。
+    /// An example entry for the Anode MCP server, not enabled.
     pub fn default_with_anode_example() -> Self {
         let mut servers = BTreeMap::new();
         servers.insert(
@@ -163,7 +162,7 @@ pub fn restore_legacy_anode_tool_name(name: &str) -> String {
     name.to_owned()
 }
 
-/// 对工具定义列表按 (server, tool) 稳定排序，确保前缀序列化逐字节一致。
+/// Sorts tools by (server, tool), so that the prompt prefix has the same bytes every time.
 pub fn sort_mcp_tool_values(tools: &mut [Value]) {
     tools.sort_by(|a, b| {
         let an = a.get("name").and_then(Value::as_str).unwrap_or("");
@@ -574,7 +573,6 @@ impl LiveStdioConnection {
     }
 
     fn teardown(&self) {
-        // 显式 teardown 之后 Drop 还会再调一次；第二次必须是空操作，否则会按已回收的 PID 杀进程树。
         // Drop runs teardown again after an explicit call; the repeat must be a no-op.
         if self.torn_down.swap(true, Ordering::AcqRel) {
             return;
@@ -669,7 +667,7 @@ struct McpHostInner {
     shutting_down: AtomicBool,
 }
 
-/// 通用 MCP 客户端宿主：管理多个 stdio MCP 服务器、工具目录缓存、权限元信息及进程树生命周期。
+/// The MCP client: servers over stdio, their tool lists and permissions, and the life of their processes.
 #[derive(Clone)]
 pub struct McpHost {
     inner: Arc<McpHostInner>,
@@ -1037,7 +1035,8 @@ impl McpHost {
         })
     }
 
-    /// 异步调用指定 MCP 服务器的工具；若调用前连接已意外断开则尝试重连一次，调用途中断开不重放。
+    /// Calls a tool. A connection that was lost before the call is made again once. One that breaks during the call is not:
+    /// the tool may have run.
     pub async fn call_tool(
         &self,
         server: &str,
@@ -1123,7 +1122,8 @@ impl McpHost {
         Ok(decode_mcp_call_result(server, tool, result_val, store))
     }
 
-    /// 没列出的工具仍可能被按名字点到，所以调用时再查一次名单；用连接自己的配置，重连后换了名单也算数。
+    /// A tool that is not listed can still be called by name, so the list is checked again here, with the configuration
+    /// of this connection: after a reconnect the new list counts.
     async fn connection_for_tool(
         &self,
         server: &str,
@@ -1252,7 +1252,7 @@ impl McpHost {
         }
     }
 
-    /// 服务关闭时结束所有 MCP 子进程并等待回收。
+    /// Ends every MCP process when the service stops, and waits for them.
     pub fn shutdown(&self) {
         self.inner.shutting_down.store(true, Ordering::Release);
         self.inner.slot_notify.notify_waiters();
@@ -1506,7 +1506,6 @@ fn connect_stdio_server(
                         let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
                             continue;
                         };
-                        // 服务器发来的请求：原样回显 id（数字或字符串），ping 回空结果，其余回 -32601。
                         // Server-to-client request: echo the raw id; answer ping, reject the rest.
                         if let Some(method) = msg.get("method") {
                             if let Some(id) = msg.get("id").filter(|v| !v.is_null()) {
@@ -1786,11 +1785,11 @@ mod tests {
             blocked_tools: Vec::new(),
         };
         TEARDOWN_RUNS.with(|c| c.set(0));
-        // 服务器立即退出 → initialize 失败 → connect 内部 teardown，返回前 Drop 再走一次。
+        // The server ends at once -> initialize fails -> connect tears it down, and the drop before the return does it again.
         let err =
             connect_stdio_server("stale", &cfg, &|| false).err().expect("initialize must fail when the server exits");
         assert!(err.contains("MCP initialize failed"), "{err}");
-        // 显式 teardown + Drop 只能真正清理一次（第二次曾按陈旧 PID 走 ToolHelp 杀树）。
+        // A teardown and a drop must clean up only once: the second one used to kill by a stale pid.
         assert_eq!(TEARDOWN_RUNS.with(Cell::get), 1);
     }
 
@@ -1873,7 +1872,8 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         assert_eq!(conn.tools.len(), 1);
     }
 
-    /// npm 只装 `npx.cmd`：按名字也要能启动，参数原样送达，不被 cmd.exe 当成命令。
+    /// npm installs only `npx.cmd`: the plain name must start it too, with its arguments as they are and never as commands
+    /// of cmd.exe.
     #[cfg(windows)]
     #[test]
     fn a_command_that_is_only_a_cmd_shim_starts_with_its_arguments_intact() {
@@ -1986,7 +1986,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         host.shutdown();
     }
 
-    /// 名单不只管列出：模型仍可能按名字直接点没列出的工具（旧上下文、run_code）。
+    /// The list covers more than what is shown: a model may call an unlisted tool by name (old context, run_code).
     #[tokio::test]
     async fn tools_left_out_by_the_lists_cannot_be_called_by_name() {
         let dir = tempfile::tempdir().unwrap();

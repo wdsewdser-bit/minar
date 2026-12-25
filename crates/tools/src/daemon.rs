@@ -36,7 +36,7 @@ use runtime::{DaemonRuntime, ExitWatch, TeardownReport};
 
 static DAEMON_GEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// h.daemon_start 参数 / Options for h.daemon_start.
+/// Options for h.daemon_start.
 #[derive(Clone, Debug, Default)]
 pub struct DaemonStartOptions {
     pub persist: bool,
@@ -49,14 +49,14 @@ pub struct DaemonStartOptions {
     pub hooks: ProcessControlHooks,
 }
 
-/// h.daemon_logs 参数 / Options for h.daemon_logs.
+/// Options for h.daemon_logs.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DaemonLogsOptions {
     #[serde(default)]
     pub lines: Option<usize>,
 }
 
-/// 守护进程状态摘要 / Status snapshot of a managed daemon.
+/// Status snapshot of a managed daemon.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub daemon_id: DaemonId,
@@ -79,7 +79,7 @@ pub struct DaemonStatus {
     pub stopped_at_ms: Option<i64>,
 }
 
-/// h.daemon_logs 返回结构 / Return payload of h.daemon_logs.
+/// Return payload of h.daemon_logs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonLogs {
     pub daemon_id: DaemonId,
@@ -87,7 +87,7 @@ pub struct DaemonLogs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
     pub lines: Vec<LogLine>,
-    /// 拼接后的纯文本日志视图（每行以 \n 分隔）/ Joined plain-text log tail view.
+    /// Joined plain-text log tail view.
     pub text: String,
     pub total_lines: u64,
     pub dropped_lines: u64,
@@ -179,7 +179,7 @@ impl Drop for StartingName<'_> {
 }
 
 impl DaemonManager {
-    /// 创建守护进程管理器 / Create a new DaemonManager rooted at workspace_root.
+    /// Create a new DaemonManager rooted at workspace_root.
     pub fn new(workspace_root: impl Into<PathBuf>, store: Option<Store>) -> Self {
         Self {
             starts: Mutex::default(),
@@ -242,13 +242,13 @@ impl DaemonManager {
         }
     }
 
-    /// 注入会话空闲唤醒通知器 / Attach a session wake notifier signaled when a daemon exits.
+    /// Attach a session wake notifier signaled when a daemon exits.
     pub fn set_wake_notify(&self, notify: Arc<tokio::sync::Notify>) {
         let mut guard = self.shared.wake_notify.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(notify);
     }
 
-    /// 绑定会话上下文以同步写入 daemon.changed 持久化事件 / Attach workspace/session for daemon.changed events.
+    /// Attach workspace/session for daemon.changed events.
     pub fn attach_session(&self, workspace_id: WorkspaceId, session_id: SessionId, device_id: Option<DeviceId>) {
         let mut ctx = self.shared.session_ctx.lock().unwrap_or_else(|e| e.into_inner());
         *ctx = Some(DaemonSessionContext { workspace_id, session_id, device_id });

@@ -1,5 +1,5 @@
-//! harness-tools：宿主文件工具网关、两阶段 BLAKE3 快照日志与批次静默预检（W04）。
-//! harness-tools: host file tool gateway, two-phase BLAKE3 snapshot journal, and batch silent preflight (W04).
+//! The tools of the host: files with a journal and an undo, commands, daemons, scripts, MCP servers and the browser.
+//! harness-tools: host file tool gateway, two-phase BLAKE3 snapshot journal, and batch silent preflight.
 
 mod apply_patch;
 mod attachment_reads;
@@ -97,7 +97,7 @@ pub use targeted_verify::{
 };
 pub use trace_bundling::{extract_trace_frames, project_trace_bundle, TraceBundle, TraceFrameSnippet};
 
-/// PATH_ESCAPE 提示后缀（含工作区根与建议）/ Hint suffix for PATH_ESCAPE messages.
+/// Hint suffix for PATH_ESCAPE messages.
 fn path_escape_hint(root: &Option<String>) -> String {
     match root {
         Some(r) => format!(
@@ -107,51 +107,51 @@ fn path_escape_hint(root: &Option<String>) -> String {
     }
 }
 
-/// 工具层统一错误类型 / Unified error type for harness-tools.
+/// Unified error type for harness-tools.
 #[derive(Debug, Error)]
 pub enum ToolsError {
-    /// 对应 SPEC 1.8 的确定性反向拒绝错误 / Deterministic negative rejection error (SPEC 1.8).
+    /// Deterministic negative rejection error (SPEC 1.8).
     #[error("{0}")]
     Rejection(#[from] RejectionError),
-    /// 来自 harness-store 的存储层错误 / Persistence error from harness-store.
+    /// Persistence error from harness-store.
     #[error("{}", store_error_text(.0))]
     Store(#[from] StoreError),
-    /// 本地文件系统 I/O 错误 / Local filesystem I/O error.
+    /// Local filesystem I/O error.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
-    /// JSON 序列化/反序列化错误 / JSON serialization or deserialization error.
+    /// JSON serialization or deserialization error.
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
-    /// 参数校验失败 / Invalid tool argument.
+    /// Invalid tool argument.
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
-    /// 路径试图越出工作区根目录 / Path escapes workspace root.
+    /// Path escapes workspace root.
     #[error("path escapes workspace root: {path}{}", path_escape_hint(.root))]
     PathEscape { path: String, root: Option<String> },
-    /// 目标文件不存在 / Target file not found.
+    /// Target file not found.
     #[error("file not found: {path}")]
     NotFound { path: String },
-    /// 守护进程不存在 / Managed daemon not found.
+    /// Managed daemon not found.
     #[error("daemon not found: {id}")]
     DaemonNotFound { id: String },
-    /// 同名守护进程已在运行 / Managed daemon with same id is already running.
+    /// Managed daemon with same id is already running.
     #[error("daemon already running: {id}")]
     DaemonAlreadyRunning { id: String },
-    /// 权限门禁拒绝 / Permission gate denied the operation.
+    /// Permission gate denied the operation.
     #[error("permission denied: {0}")]
     PermissionDenied(String),
-    /// 操作被取消 / Operation cancelled by caller.
+    /// Operation cancelled by caller.
     #[error("cancelled: {0}")]
     Cancelled(String),
-    /// 能力未就绪或不支持 / Requested capability is unsupported.
+    /// Requested capability is unsupported.
     #[error("capability unsupported: {0}")]
     CapabilityUnsupported(String),
-    /// run_code 执行器错误 / run_code runner error.
+    /// run_code runner error.
     #[error("{code}: {message}")]
     RunCode { code: String, message: String },
 }
 
-/// 磁盘不足时重试无效，必须直说原因和要腾出的空间 / A full disk is not transient: name it and the reserve instead of asking for a retry.
+/// A full disk is not transient: name it and the reserve instead of asking for a retry.
 fn store_error_text(err: &StoreError) -> String {
     const MIB: u64 = 1024 * 1024;
     match err {
@@ -169,7 +169,7 @@ fn store_error_text(err: &StoreError) -> String {
 }
 
 impl ToolsError {
-    /// 若为 1.8 节反向拒绝错误，返回对应机器码 / Return the deterministic RejectionCode if applicable.
+    /// Return the deterministic RejectionCode if applicable.
     pub fn rejection_code(&self) -> Option<RejectionCode> {
         match self {
             Self::Rejection(err) => Some(err.code),
@@ -177,7 +177,7 @@ impl ToolsError {
         }
     }
 
-    /// 若为反向拒绝错误，返回结构化附带详情 / Return structured rejection detail if present.
+    /// Return structured rejection detail if present.
     pub fn rejection_detail(&self) -> Option<&Value> {
         match self {
             Self::Rejection(err) => err.detail.as_ref(),
@@ -185,7 +185,7 @@ impl ToolsError {
         }
     }
 
-    /// 构造带详情的反向拒绝错误 / Construct a deterministic rejection error with structured detail.
+    /// Construct a deterministic rejection error with structured detail.
     pub fn rejected(code: RejectionCode, message: impl Into<String>, detail: Value) -> Self {
         Self::Rejection(RejectionError::new(code, message).with_detail(detail))
     }

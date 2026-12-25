@@ -1,5 +1,4 @@
-//! 统一取消令牌与后台作业注册表（W10）。
-//! Unified cancellation token and background job registry (W10).
+//! Unified cancellation token and background job registry.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -142,7 +141,6 @@ struct CancelInner {
     cv: Condvar,
 }
 
-/// 线程安全、支持即时进程树中止回调的取消令牌。
 /// Thread-safe cancellation token supporting instant abort hooks for active process trees.
 #[derive(Clone)]
 pub struct CancelToken {
@@ -166,7 +164,7 @@ impl std::fmt::Debug for CancelToken {
 }
 
 impl CancelToken {
-    /// 创建未取消的令牌 / Create a new non-cancelled token.
+    /// Create a new non-cancelled token.
     pub fn new() -> Self {
         Self {
             inner: Arc::new(CancelInner {
@@ -202,7 +200,6 @@ impl CancelToken {
         Some(self.execution.as_ref()?.start_until(deadline))
     }
 
-    /// 触发取消并立即执行所有已登记的中止回调（幂等）。
     /// Trigger cancellation and immediately invoke all registered abort hooks (idempotent).
     pub fn cancel(&self) {
         self.inner.cancelled.store(true, Ordering::Release);
@@ -216,12 +213,11 @@ impl CancelToken {
         self.inner.cv.notify_all();
     }
 
-    /// 检查是否已被取消 / Return true if cancellation has been requested.
+    /// Return true if cancellation has been requested.
     pub fn is_cancelled(&self) -> bool {
         self.inner.cancelled.load(Ordering::Acquire)
     }
 
-    /// 阻塞等待取消或超时，返回是否在到期前被取消。
     /// Block until cancelled or timeout elapses; returns true if cancelled.
     pub fn wait_timeout(&self, timeout: Duration) -> bool {
         if self.is_cancelled() {
@@ -236,7 +232,6 @@ impl CancelToken {
         !res.timed_out() || self.is_cancelled()
     }
 
-    /// 注册取消中止回调；若此时已取消则立即同步执行并返回 None。
     /// Register an abort hook; if already cancelled, runs immediately and returns None.
     pub fn register_abort_hook(&self, hook: impl FnOnce() + Send + 'static) -> Option<u64> {
         let mut guard = self.inner.waiters.lock().unwrap_or_else(|e| e.into_inner());
@@ -251,7 +246,7 @@ impl CancelToken {
         Some(id)
     }
 
-    /// 注销之前注册的中止回调 / Unregister a previously registered abort hook.
+    /// Unregister a previously registered abort hook.
     pub fn unregister_abort_hook(&self, hook_id: u64) {
         let mut guard = self.inner.waiters.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = guard.hooks.iter().position(|(id, _)| *id == hook_id) {
@@ -260,7 +255,6 @@ impl CancelToken {
     }
 }
 
-/// 后台作业类型（与 SQLite job.kind CHECK 约束对齐）。
 /// Background job kind (aligned with SQLite job.kind CHECK constraint).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -290,7 +284,6 @@ impl JobKind {
     }
 }
 
-/// 后台作业状态（与 SQLite job.state CHECK 约束对齐）。
 /// Background job state (aligned with SQLite job.state CHECK constraint).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -322,7 +315,7 @@ impl JobState {
     }
 }
 
-/// 内存作业记录 / In-memory tracked job record.
+/// In-memory tracked job record.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobRecord {
     pub job_id: JobId,
@@ -413,7 +406,6 @@ impl Drop for KeeperWaitRegistration {
     }
 }
 
-/// 线程安全的后台作业注册表，支持取消、列表查询与 job.changed 持久化事件。
 /// Thread-safe job registry supporting cancellation, listing, and optional job.changed event emission.
 #[derive(Clone)]
 pub struct JobRegistry {
@@ -431,7 +423,7 @@ pub struct JobRegistry {
     hot_drain: Arc<std::sync::OnceLock<HotDrainSignal>>,
 }
 
-/// 热部署排空信号：flag 为 true 表示正在排空，started 在排空开始时唤醒阻塞中的 wait。
+/// The service drains for a hot switch: `flag` is set while it does, `started` wakes the waits that block then.
 #[derive(Clone)]
 pub struct HotDrainSignal {
     pub flag: Arc<AtomicBool>,
@@ -445,7 +437,7 @@ impl Default for JobRegistry {
 }
 
 impl JobRegistry {
-    /// 创建作业注册表 / Create a new job registry with optional harness-store backing.
+    /// Create a new job registry with optional harness-store backing.
     pub fn new(store: Option<Store>) -> Self {
         Self {
             store,
@@ -462,12 +454,12 @@ impl JobRegistry {
         }
     }
 
-    /// 挂接服务级热部署排空信号（只能设置一次，重复调用忽略）。
+    /// Connects the signal of the service; only the first call counts.
     pub fn attach_hot_drain(&self, signal: HotDrainSignal) {
         let _ = self.hot_drain.set(signal);
     }
 
-    /// 热部署排空开始后返回；未挂接信号则永不返回。已在排空时立即返回。
+    /// Returns when a drain begins, at once if one is under way, never without a signal.
     pub async fn hot_drain_started(&self) {
         let Some(signal) = self.hot_drain.get() else { return std::future::pending().await };
         loop {
@@ -548,25 +540,23 @@ impl JobRegistry {
         f(&|id| waits.values().any(|(wait, _)| wait.job_id == id))
     }
 
-    /// 注入会话空闲唤醒通知器 / Attach a session wake notifier signaled when background jobs finish.
+    /// Attach a session wake notifier signaled when background jobs finish.
     pub fn set_wake_notify(&self, notify: Arc<tokio::sync::Notify>) {
         let mut guard = self.wake_notify.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(notify);
     }
 
-    /// 绑定会话上下文以启用 job.changed 事件落盘 / Attach session context for persistent job.changed events.
+    /// Attach session context for persistent job.changed events.
     pub fn attach_session(&self, session_id: SessionId, device_id: Option<DeviceId>) {
         let mut ctx = self.session_ctx.lock().unwrap_or_else(|e| e.into_inner());
         *ctx = Some(JobSessionContext { session_id, device_id });
     }
 
-    /// 注册一个后台作业并分配唯一 JobId（完成时写入 job_notification 并唤醒会话）。
     /// Register a background job and allocate a unique JobId (notifies session on completion).
     pub fn register_job(&self, kind: JobKind, command: impl Into<String>, cancel: CancelToken) -> JobId {
         self.register_job_with_mode(kind, command, cancel, true, None, None).expect("unmanaged registration")
     }
 
-    /// 注册一个同步前台作业（仅记录与发射 job.changed，不额外排队完成通知回合）。
     /// Register a synchronous foreground job (emits job.changed without queueing a follow-up notification turn).
     pub fn register_foreground_job(&self, kind: JobKind, command: impl Into<String>, cancel: CancelToken) -> JobId {
         self.register_job_with_mode(kind, command, cancel, false, None, None).expect("unmanaged registration")
@@ -628,7 +618,7 @@ impl JobRegistry {
         Some(job_id)
     }
 
-    /// 更新作业 PID / Update the root OS PID associated with a tracked job.
+    /// Update the root OS PID associated with a tracked job.
     pub fn set_pid(&self, job_id: &JobId, pid: u32) {
         let mut map = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = map.get_mut(job_id.as_str()) {
@@ -637,7 +627,6 @@ impl JobRegistry {
         }
     }
 
-    /// 标记作业进入终态、发送 job.changed 事件并在后台作业时落盘通知与唤醒会话。
     /// Transition job to a terminal state, emit job.changed, and enqueue+wake on background completion.
     pub fn finish_job(
         &self,
@@ -973,7 +962,7 @@ impl JobRegistry {
         self.updates.subscribe()
     }
 
-    /// 查询单个作业记录 / Get a tracked job record by JobId.
+    /// Get a tracked job record by JobId.
     pub fn get(&self, job_id: &JobId) -> Option<JobRecord> {
         let map = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let entry = map.get(job_id.as_str())?;
@@ -983,7 +972,7 @@ impl JobRegistry {
         Some(entry.record.clone())
     }
 
-    /// 列出全部已登记作业（按创建时间升序）/ List all tracked jobs ordered by creation time.
+    /// List all tracked jobs ordered by creation time.
     pub fn list(&self) -> Vec<JobRecord> {
         let map = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let mut items: Vec<JobRecord> = map.values().map(|e| e.record.clone()).collect();
@@ -991,7 +980,6 @@ impl JobRegistry {
         items
     }
 
-    /// 请求取消指定作业；若作业仍运行中返回 true，已结束或不存在返回 false。
     /// Request cancellation of a job; returns true if active, false if terminal or unknown.
     pub fn cancel(&self, job_id: &JobId) -> bool {
         let token = {
@@ -1014,7 +1002,7 @@ impl JobRegistry {
         }
     }
 
-    /// 取消全部尚未进入终态的作业 / Cancel all active non-terminal jobs.
+    /// Cancel all active non-terminal jobs.
     pub fn cancel_all(&self) {
         let tokens: Vec<CancelToken> = {
             let map = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -1058,7 +1046,6 @@ impl JobRegistry {
             kind: record.kind.as_str().to_owned(),
             state: record.state.as_str().to_owned(),
             session_id: Some(ctx.session_id.clone()),
-            // 转入后台的作业带上它来自哪次工具调用，界面据此显示“后台运行”而不是“已中断”。
             // A detached job names the tool call it came from, so the UI shows it as running in
             // the background instead of interrupted.
             call_id: call_id.filter(|_| detached).cloned(),

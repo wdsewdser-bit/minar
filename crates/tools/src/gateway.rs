@@ -1,5 +1,4 @@
-//! ToolGateway 统一入口：挂载 h.read/h.grep/h.edit/h.write 与批次双层静默预检门禁（W04）。
-//! ToolGateway unified entrypoint: dispatches h.read/h.grep/h.edit/h.write and batch two-tier preflight gate (W04).
+//! ToolGateway unified entrypoint: dispatches h.read/h.grep/h.edit/h.write and batch two-tier preflight gate.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -59,18 +58,15 @@ impl BashCall {
     }
 }
 
-/// 批次提交与预检配置 / Batch commit and two-tier preflight configuration.
+/// Batch commit and two-tier preflight configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchOptions {
-    /// 是否请求 Rewind-Squash 折叠（SPEC 4.4：为 true 时默认触发 Tier 2 检查）。
     /// Whether Rewind-Squash is requested (SPEC 4.4: triggers Tier 2 check by default).
     pub squash_transaction: bool,
-    /// 显式覆盖是否执行 Tier 2（None 时跟随 squash_transaction）。
     /// Explicit override for Tier 2 execution (follows squash_transaction when None).
     pub run_tier2: Option<bool>,
-    /// Tier 1 预检阶段总超时预算（默认 10 秒）/ Tier 1 preflight total timeout budget (default: 10s).
+    /// Tier 1 preflight total timeout budget (default: 10s).
     pub tier1_timeout: Duration,
-    /// Tier 2 编译器/检查器超时预算（SPEC 4.4 默认 15 秒）。
     /// Tier 2 compiler/checker timeout budget (SPEC 4.4 default: 15s).
     pub tier2_timeout: Duration,
 }
@@ -87,7 +83,7 @@ impl Default for BatchOptions {
 }
 
 impl BatchOptions {
-    /// 构造开启双层（Tier 1 + Tier 2）预检的批次选项 / Construct options enabling both Tier 1 and Tier 2.
+    /// Construct options enabling both Tier 1 and Tier 2.
     pub fn with_two_tier() -> Self {
         Self {
             squash_transaction: true,
@@ -98,7 +94,7 @@ impl BatchOptions {
     }
 }
 
-/// 单次文件写操作（h.edit / h.write）返回值 / Return payload of h.edit or h.write.
+/// Return payload of h.edit or h.write.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileMutationResult {
     pub change_id: String,
@@ -114,14 +110,12 @@ pub struct FileMutationResult {
 }
 
 impl FileMutationResult {
-    /// 写入成功但文件内容未变（写前写后 BLAKE3 相同）；新建文件永远不算。
     /// True when the call succeeded but the file bytes did not change (same BLAKE3 before and after).
     pub fn is_unchanged(&self) -> bool {
         self.before_blake3.as_deref() == Some(self.after_blake3.as_str())
     }
 }
 
-/// 批次提交报告（SPEC 1.8 & 4.4：预检失败保留写入落地，仅标明 squash_allowed = false 与报错行）。
 /// Batch commit report (SPEC 1.8 & 4.4: writes stay landed on preflight failure; sets squash_allowed = false + diagnostics).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchReport {
@@ -129,14 +123,12 @@ pub struct BatchReport {
     pub changes: Vec<FileMutationResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preflight: Option<PreflightOutcome>,
-    /// 是否允许后续 Rewind-Squash 折叠（预检失败或未请求折叠的纯只读事务为 false；通过、超时 skipped 或未启用时为 true）。
     /// Whether Rewind-Squash is allowed (false on preflight failure or readonly tx without squash_transaction=true).
     pub squash_allowed: bool,
-    /// 预检真实报错时置为 PREFLIGHT_FAILED_NO_SQUASH；只读无写入且未请求折叠时置为 READONLY_TX_NO_AUTO_SQUASH。
     /// Deterministic code: PREFLIGHT_FAILED_NO_SQUASH on preflight error, or READONLY_TX_NO_AUTO_SQUASH on readonly tx.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rejection_code: Option<RejectionCode>,
-    /// 预检报错行列表（供下一轮模型直接阅读修复）/ Preflight error lines attached to the result.
+    /// Preflight error lines attached to the result.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<PreflightDiagnostic>,
 }
@@ -180,7 +172,7 @@ struct ActiveBatch {
     changes: Vec<FileMutationResult>,
 }
 
-/// 宿主工具统一网关（W04）/ Unified host tool gateway (W04).
+/// Unified host tool gateway (W04).
 pub struct ToolGateway {
     pub(crate) workspace_root: PathBuf,
     pub(crate) store: Store,
@@ -199,7 +191,6 @@ pub struct ToolGateway {
     kept_writes: Arc<Mutex<VecDeque<KeptWrite>>>,
 }
 
-/// 覆盖被拒时留下的内容，模型确认后按句柄写入，不必整份重发；只在内存里，换进程即失效。
 /// Content of a refused overwrite, so the model can write it by handle instead of resending it. Memory only.
 struct KeptWrite {
     id: String,
@@ -207,7 +198,7 @@ struct KeptWrite {
     content: String,
 }
 
-/// 更短的内容重发一遍更省事 / Shorter content is cheaper to resend.
+/// Shorter content is cheaper to resend.
 const KEPT_WRITE_MIN_BYTES: usize = 1_000;
 const KEPT_WRITES_MAX: usize = 8;
 
@@ -293,12 +284,12 @@ impl VerificationContext {
 }
 
 impl ToolGateway {
-    /// 使用默认预检器创建工具网关 / Create a ToolGateway with the default Tier 1 checker.
+    /// Create a ToolGateway with the default Tier 1 checker.
     pub fn new(workspace_root: impl Into<PathBuf>, store: Store, features: HarnessFeatures) -> Self {
         Self::with_checker(workspace_root, store, features, Arc::new(DefaultPreflightChecker))
     }
 
-    /// 使用可注入的假/自定义预检器创建工具网关 / Create a ToolGateway with an injectable PreflightChecker.
+    /// Create a ToolGateway with an injectable PreflightChecker.
     pub fn with_checker(
         workspace_root: impl Into<PathBuf>,
         store: Store,
@@ -377,7 +368,7 @@ impl ToolGateway {
         }
     }
 
-    /// 绑定已存在的 workspace/session 审计上下文 / Attach an existing store workspace/session context.
+    /// Attach an existing store workspace/session context.
     pub fn attach_session(&mut self, workspace_id: WorkspaceId, session_id: SessionId) {
         self.attachment_session = Some(session_id.to_string());
         self.journal.attach_session(workspace_id.clone(), session_id.clone());
@@ -389,7 +380,7 @@ impl ToolGateway {
         self.fallback_attachment_session = Some(session_id);
     }
 
-    /// 在 store 中初始化默认会话并绑定审计上下文 / Bootstrap default session rows in store and attach context.
+    /// Bootstrap default session rows in store and attach context.
     pub fn bootstrap_session(&mut self) -> Result<(WorkspaceId, SessionId), ToolsError> {
         let (ws_id, sess_id) = self.journal.bootstrap_default_session(&self.workspace_root)?;
         self.attachment_session = Some(sess_id.to_string());
@@ -398,7 +389,7 @@ impl ToolGateway {
         Ok((ws_id, sess_id))
     }
 
-    /// 返回工作区根目录 / Return workspace root path.
+    /// Return workspace root path.
     /// Clone before waiting on browser I/O; callers must release the gateway mutex.
     pub fn browser(&self) -> crate::browser::BrowserSession {
         self.browser.clone()
@@ -408,22 +399,22 @@ impl ToolGateway {
         &self.workspace_root
     }
 
-    /// 读取当前特性开关 / Return active HarnessFeatures.
+    /// Return active HarnessFeatures.
     pub fn features(&self) -> &HarnessFeatures {
         &self.features
     }
 
-    /// 动态更新特性开关（支持 HarnessFeatures 切换测试）/ Update active HarnessFeatures.
+    /// Update active HarnessFeatures.
     pub fn set_features(&mut self, features: HarnessFeatures) {
         self.features = features;
     }
 
-    /// 访问内部变更日志 / Access the underlying ChangeJournal.
+    /// Access the underlying ChangeJournal.
     pub fn journal(&self) -> &ChangeJournal {
         &self.journal
     }
 
-    /// 获取工作区写锁句柄（用于跨组件共享租约测试）/ Clone the workspace write lock handle.
+    /// Clone the workspace write lock handle.
     pub fn write_lock(&self) -> Arc<Mutex<()>> {
         Arc::clone(&self.write_lock)
     }
@@ -433,17 +424,17 @@ impl ToolGateway {
         self.daemons.configure_background_breakaway(breakaway);
     }
 
-    /// 访问后台作业注册表 / Access the managed JobRegistry.
+    /// Access the managed JobRegistry.
     pub fn jobs(&self) -> &JobRegistry {
         &self.jobs
     }
 
-    /// 访问后台守护服务管理器 / Access the managed DaemonManager.
+    /// Access the managed DaemonManager.
     pub fn daemons(&self) -> &DaemonManager {
         &self.daemons
     }
 
-    /// 绑定作业与守护进程完成时的会话唤醒通知器 / Wire session wake notifier for jobs and daemons.
+    /// Wire session wake notifier for jobs and daemons.
     pub fn set_job_wake_notify(&self, notify: Arc<tokio::sync::Notify>) {
         self.jobs.set_wake_notify(Arc::clone(&notify));
         self.daemons.set_wake_notify(notify);
@@ -494,7 +485,7 @@ impl ToolGateway {
         self.pytest_bin = executable;
     }
 
-    /// h.verify_targets：写后受控定向验证（复用 exec.rs 执行器与工作区写租约）。
+    /// h.verify_targets: a limited check of the given targets after a write, with the runner of h.bash and the write lease.
     /// h.verify_targets: controlled post-write targeted pytest verification.
     pub fn verify_targets(
         &mut self,
@@ -757,22 +748,23 @@ impl ToolGateway {
         Ok(())
     }
 
-    /// h.daemon_start：启动长驻后台开发服务 / h.daemon_start: start a long-lived background daemon.
+    /// h.daemon_start: start a long-lived background daemon.
     pub fn daemon_start(&mut self, id: &str, cmd: &str, opts: DaemonStartOptions) -> Result<DaemonStatus, ToolsError> {
         self.daemons.start(id, cmd, opts)
     }
 
-    /// h.daemon_logs：从环形缓冲拉取守护服务日志 / h.daemon_logs: fetch trailing ring-buffer logs.
+    /// h.daemon_logs: fetch trailing ring-buffer logs.
     pub fn daemon_logs(&self, id: &str, opts: DaemonLogsOptions) -> Result<DaemonLogs, ToolsError> {
         self.daemons.logs(id, opts)
     }
 
-    /// h.daemon_stop：停止守护服务并清理整棵进程树 / h.daemon_stop: terminate daemon process tree.
+    /// h.daemon_stop: terminate daemon process tree.
     pub fn daemon_stop(&mut self, id: &str) -> Result<DaemonStatus, ToolsError> {
         self.daemons.stop(id)
     }
 
-    /// h.evidence_slice：按需读取属于当前会话的工具输出证据切片（支持不透明 handle 与兼容 ref，上限 8192 字节，UTF-8 边界安全）。
+    /// h.evidence_slice: a part of the stored output of a tool call of this session, at most 8192 bytes, cut at characters.
+    /// Takes the opaque handle, or a blob ref.
     /// h.evidence_slice: read an on-demand UTF-8-safe byte slice via session handle or session-owned ref.
     pub fn evidence_slice(
         &self,
@@ -971,18 +963,18 @@ impl ToolGateway {
         Ok(serde_json::to_value(res)?)
     }
 
-    /// 列出全部受管守护服务 / List all managed daemons.
+    /// List all managed daemons.
     pub fn daemon_list(&self) -> Vec<DaemonStatus> {
         self.daemons.list()
     }
 
-    /// h.read：读取文件行切片或大纲，带 BLAKE3 摘要与 rev_short。
+    /// h.read: lines of a file, or its outline, with the revision.
     /// h.read: read file slice or outline with BLAKE3 digest and rev_short.
     pub fn read(&self, path: &str, opts: ReadOptions) -> Result<ReadResult, ToolsError> {
         self.read_with_cancel(path, opts, None)
     }
 
-    /// 可取消的 h.read / Cancellable variant of read.
+    /// Cancellable variant of read.
     pub fn read_with_cancel(
         &self,
         path: &str,
@@ -1001,13 +993,13 @@ impl ToolGateway {
         read_file_with_cancel(&self.workspace_root, path, opts, cancel)
     }
 
-    /// h.grep：工作区正则搜索（支持 path、glob、context_lines、max_matches）。
+    /// h.grep: a regex search in the workspace (path, glob, context_lines, max_matches).
     /// h.grep: search workspace files with regex, optional path/glob filter, and context lines.
     pub fn grep(&self, pattern: &str, opts: GrepOptions) -> Result<GrepResult, ToolsError> {
         self.grep_with_cancel(pattern, opts, None)
     }
 
-    /// 可取消的 h.grep / Cancellable variant of grep.
+    /// Cancellable variant of grep.
     pub fn grep_with_cancel(
         &self,
         pattern: &str,
@@ -1017,12 +1009,12 @@ impl ToolGateway {
         grep_workspace_with_cancel(&self.workspace_root, pattern, opts, cancel)
     }
 
-    /// h.glob：工作区文件 glob 搜索 / h.glob: list workspace files matching a glob pattern.
+    /// h.glob: list workspace files matching a glob pattern.
     pub fn glob(&self, pattern: &str, opts: GlobOptions) -> Result<GlobResult, ToolsError> {
         self.glob_with_cancel(pattern, opts, None)
     }
 
-    /// 可取消的 h.glob / Cancellable variant of glob.
+    /// Cancellable variant of glob.
     pub fn glob_with_cancel(
         &self,
         pattern: &str,
@@ -1032,7 +1024,8 @@ impl ToolGateway {
         glob_workspace_with_cancel(&self.workspace_root, pattern, opts, cancel)
     }
 
-    /// h.edit：两阶段写入（写前 BLAKE3 快照进 journal -> CAS 写盘 -> 标内存 Applied -> 持久化）与乐观并发校验。
+    /// h.edit: two phases (the old bytes go into the journal, then the file is replaced if it is still the same),
+    /// with a check of the revision.
     /// h.edit: two-phase write (pre-write BLAKE3 snapshot -> CAS disk write -> mark Applied -> persist) + CAS check.
     pub fn edit(
         &mut self,
@@ -1046,7 +1039,7 @@ impl ToolGateway {
         self.commit_write(prepared)
     }
 
-    /// h.write：两阶段整文件写入/新建，带可选 expected_rev、防盲覆盖保护与 CAS 落盘。
+    /// h.write: creates or replaces a whole file in the same two phases; an existing file needs its revision or force.
     /// h.write: two-phase full-file write/create with expected_rev CAS protection.
     pub fn write(&mut self, path: &str, content: &str, opts: WriteOptions) -> Result<FileMutationResult, ToolsError> {
         let lock = self.write_lock();
@@ -1147,7 +1140,6 @@ impl ToolGateway {
         Ok(result)
     }
 
-    /// 删除文件（apply_patch 用）：与 write 同样的两阶段日志，带 file_write_lock + symlink/reparse 校验 + expected_rev CAS。
     /// Delete a file (used by apply_patch): same two-phase journal as write, with path lock, symlink guard, and pre-delete CAS check.
     fn delete_locked(&mut self, path: &str, expected_rev: &str) -> Result<FileMutationResult, ToolsError> {
         let wp = crate::files::resolve_workspace_path(&self.workspace_root, path)?;
@@ -1194,15 +1186,15 @@ impl ToolGateway {
         self.finish_change(entry_idx, wp.abs, result, Some(&raw), None)
     }
 
-    /// h.apply_patch：默认先解析并在内存里校验整个补丁，全部通过后才逐文件写入（每个文件照常记 file_change）。
+    /// h.apply_patch: checks the whole patch in memory first and writes only if every file passes.
     /// h.apply_patch: parse and validate the whole patch in memory, then write file by file through write/delete.
     pub fn apply_patch(&mut self, patch: &str) -> Result<Vec<FileMutationResult>, ToolsError> {
         self.apply_patch_with_options(patch, false)
     }
 
-    /// h.apply_patch（可选逐文件部分提交）：
-    /// - partial == false：全量校验通过后才写入；若有失败则一次返回所有出错文件的诊断且不写入任何文件。
-    /// - partial == true：逐文件校验并立即提交通过的文件；若有部分文件失败，保留已提交文件并在错误详情中列出 applied 与 failed。
+    /// h.apply_patch, file by file on request:
+    /// - partial == false: writes only if everything passes; otherwise every failing file is reported and nothing is written.
+    /// - partial == true: commits the files that pass at once; the error then lists `applied` and `failed`.
     pub fn apply_patch_with_options(
         &mut self,
         patch: &str,
@@ -1327,7 +1319,6 @@ impl ToolGateway {
         Ok(results)
     }
 
-    /// 开启文件修改批次（批次内不中途预检，commit_batch 时统一双层预检）。
     /// Begin a file-mutation batch (preflight is deferred until commit_batch).
     /// Caller holds the gateway mutex throughout. Never mix a standalone edit
     /// into the suspended script's journal or commit its pending changes.
@@ -1362,13 +1353,13 @@ impl ToolGateway {
         Ok(batch_id)
     }
 
-    /// 提交当前批次（SPEC 1.8 & 4.4）：
-    /// - 只读批次（touched_files 为空）且未显式传入 squash_transaction=true：
-    ///   返回 READONLY_TX_NO_AUTO_SQUASH 且 squash_allowed = false；
-    /// - 有文件写入且 enable_silent_preflight 为 true 时执行双层静默预检：
-    ///   - Passed / Skipped（超时）/ NotRun：写入保留，squash_allowed = true；
-    ///   - Failed（真实语法/编译错误）：**文件写入保留落地、不回滚**，journal 快照保留供将来显式撤销；
-    ///     返回 PREFLIGHT_FAILED_NO_SQUASH、squash_allowed = false 并附带预检报错行。
+    /// Ends the current batch:
+    /// - a batch that only read, without squash_transaction=true:
+    ///   READONLY_TX_NO_AUTO_SQUASH and squash_allowed = false;
+    /// - a batch with writes runs both checks if enable_silent_preflight is set:
+    ///   - Passed, Skipped (time limit) or NotRun: the writes stay, squash_allowed = true;
+    ///   - Failed (a real syntax or compiler error): the writes stay as well, the journal keeps the old bytes for an undo;
+    ///     the result is PREFLIGHT_FAILED_NO_SQUASH with squash_allowed = false and the lines of the error.
     ///
     /// Commit active batch (SPEC 1.8 & 4.4):
     /// - Readonly batch without squash_transaction=true -> READONLY_TX_NO_AUTO_SQUASH + squash_allowed=false;
@@ -1455,7 +1446,6 @@ impl ToolGateway {
         })
     }
 
-    /// 显式回滚当前活动批次内的全部已写文件（带 RESTORE_EXTERNAL_MODIFIED 防覆盖校验）。
     /// Explicitly roll back all applied changes in the active batch (with RESTORE_EXTERNAL_MODIFIED guard).
     pub fn rollback_batch(&mut self) -> Result<RollbackReport, ToolsError> {
         let batch = self
@@ -1465,7 +1455,6 @@ impl ToolGateway {
         self.journal.rollback_entries(&batch.entry_indices)
     }
 
-    /// 显式撤销已提交批次（通过 commit_batch 保留在 journal 中的 BLAKE3 快照精确恢复，带外部修改保护）。
     /// Explicitly undo/rewind a previously committed batch using preserved BLAKE3 snapshots (with external-edit guard).
     pub fn rollback_committed_batch(&mut self, batch_id: u64) -> Result<RollbackReport, ToolsError> {
         self.journal.rollback_batch(batch_id)
@@ -1648,7 +1637,6 @@ impl ToolGateway {
         }
     }
 
-    /// 统一 JSON 工具分发入口（兼容 classic_tools 与 run_code h.* 工具名）。
     /// Unified JSON tool dispatcher (supports both classic_tools and h.* names).
     pub fn call_tool(&mut self, name: &str, args: Value) -> Result<Value, ToolsError> {
         self.call_tool_with_cancel(name, args, None)

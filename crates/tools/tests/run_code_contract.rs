@@ -652,7 +652,8 @@ fn evidence_slice_in_run_code_covers_range_bounds_clip_acl_corruption_truncation
                     { shell: "__BASH_SHELL__" }
                 );
                 const fullByObj = await h.evidence_slice({ ref: b.output_ref, offset: 0, limit: 100 });
-                // "alpha-" is 6 bytes, "你" is 6..9, "好" is 9..12. limit: 8 from offset 0 lands inside "你", so snaps to 6 ("alpha-").
+                // "alpha-" is 6 bytes, the two Chinese characters take 3 bytes each. limit: 8 from offset 0 lands inside the first,
+                // so it snaps to 6 ("alpha-").
                 const s1 = await h.evidence_slice({ ref: b.output_ref.blake3, offset: 0, limit: 8 });
                 const s2 = await h.evidence_slice({ ref: s1.ref, offset: s1.offset + s1.len, limit: 7 });
                 const s3 = await h.evidence_slice({ ref: s1.ref, offset: s2.offset + s2.len, limit: 100 });

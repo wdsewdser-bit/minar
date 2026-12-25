@@ -1,4 +1,4 @@
-//! h.apply_patch 契约测试：Add / 多 hunk Update / CRLF / 失败整体不写 / Delete / Move。
+//! h.apply_patch: add, update with several hunks, CRLF, nothing written on a failure, delete, move.
 
 use std::fs;
 use std::path::PathBuf;

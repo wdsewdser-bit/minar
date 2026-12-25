@@ -37,11 +37,9 @@ use windows::cancel_io;
 #[cfg(windows)]
 pub(crate) use windows::{process_creation_time, spawn_in_job_with_breakaway, wait_process_or_stop_event, WinEvent};
 
-/// 默认单次命令输出最大捕获字节数（4 MiB），超出部分丢弃但继续排空管道防止死锁。
 /// Default per-stream capture limit (4 MiB); excess bytes are drained without blocking the child.
 pub const DEFAULT_MAX_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
 
-/// 默认清理阶段硬上限（1.5 秒），超时后转交后台回收线程并返回 cleanup_incomplete=true。
 /// Default hard deadline for cleanup phase (1.5s); hands off to background reaper on overrun.
 pub const DEFAULT_CLEANUP_TIMEOUT: Duration = Duration::from_millis(1500);
 
@@ -49,13 +47,12 @@ pub const DEFAULT_CLEANUP_TIMEOUT: Duration = Duration::from_millis(1500);
 pub(crate) const UNTRACKED_DESCENDANTS: &str =
     "ToolHelp fallback: detached descendants could not be tracked and may still run";
 
-/// 可注入的 Windows Job Object 加入接口（用于测试模拟父 Job 限制导致加入失败时的降级路径）。
 /// Injectable Job Object assignment trait (enables testing fallback when nested-job assignment fails).
 pub trait JobAssigner: Send + Sync {
     fn assign_process(&self, job: &JobObject, process_handle: usize, pid: u32) -> io::Result<()>;
 }
 
-/// 默认系统 Job Object 加入实现 / Default OS Job Object assigner.
+/// Default OS Job Object assigner.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemJobAssigner;
 
@@ -68,7 +65,7 @@ pub trait ThreadResumer: Send + Sync {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemThreadResumer;
 
-/// 进程启动控制钩子（可注入自定义 JobAssigner、ThreadResumer 与 Clock）/ Process spawn hooks.
+/// Process spawn hooks.
 #[derive(Clone)]
 pub struct ProcessControlHooks {
     pub job_assigner: Arc<dyn JobAssigner>,
@@ -92,14 +89,13 @@ impl std::fmt::Debug for ProcessControlHooks {
     }
 }
 
-/// 进程树启动结果：正常绑入 Job Object，或降级为 ToolHelp 按父 PID 递归管理并附带告警。
 /// Result of spawning a child into a process-tree supervisor (Job Object or ToolHelp fallback).
 pub enum SpawnTreeOutcome {
     InJob { child: Child, job: Arc<JobObject> },
     DegradedToolHelp { child: Child, warning: String },
 }
 
-/// 进程树执行结束状态 / Terminal execution status of a managed process tree.
+/// Terminal execution status of a managed process tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcessTreeStatus {
     Completed,
@@ -107,13 +103,13 @@ pub enum ProcessTreeStatus {
     Cancelled,
 }
 
-/// 进程树执行配置 / Configuration for running a command inside an isolated process tree.
+/// Configuration for running a command inside an isolated process tree.
 #[derive(Clone, Debug)]
 pub struct ProcessTreeRunConfig {
     pub timeout: Duration,
-    /// 可选绝对截止时间；若提供则优先使用该绝对时间点 / Optional absolute deadline.
+    /// Optional absolute deadline.
     pub deadline: Option<Instant>,
-    /// 清理阶段（等待退出、读线程、取消 I/O）的硬时间上限 / Hard deadline for cleanup phase.
+    /// Hard deadline for cleanup phase.
     pub cleanup_timeout: Duration,
     pub max_capture_bytes: usize,
     pub stdin_bytes: Option<Vec<u8>>,
@@ -136,7 +132,7 @@ impl Default for ProcessTreeRunConfig {
     }
 }
 
-/// 进程树执行结果 / Outcome of a bounded-timeout, cancellable process-tree invocation.
+/// Outcome of a bounded-timeout, cancellable process-tree invocation.
 #[derive(Clone, Debug)]
 pub struct ProcessTreeOutcome {
     pub status: ProcessTreeStatus,
