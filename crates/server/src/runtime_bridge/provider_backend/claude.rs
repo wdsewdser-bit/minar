@@ -177,7 +177,7 @@ impl TurnTools {
             }
             None => {
                 let window;
-                (catalog, line, window) = step.window_of_client(catalog, by_actor).await;
+                (catalog, line, window) = step.window_of_client(catalog, features.as_ref(), by_actor.is_some()).await;
                 window
             }
         };

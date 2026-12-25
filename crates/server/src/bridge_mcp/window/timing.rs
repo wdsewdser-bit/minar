@@ -33,7 +33,7 @@ impl WindowTurn {
     /// The context tool: how full the window is, or the request for a new one.
     pub(super) fn context_tool(&self, state: &mut State, input: &Value) -> Result<Value, String> {
         let action = required(input, "action", 10)?;
-        if self.kind() == WindowKind::CliAutomatic {
+        if self.kind() == WindowKind::BetweenTurns {
             if action != "status" {
                 return Err("Window switches are automatic; use context(action:status)".into());
             }

@@ -19,9 +19,13 @@ impl BridgeMcpServer {
             return;
         }
         let mistake_trial = reg.mistake_trial_allowed(turn.mistake_trial());
-        let turn = turn.with_mistake_trial(mistake_trial).with_in_turn(features, reg.access.is_subagent);
+        let turn = turn.with_mistake_trial(mistake_trial);
+        let (turn, mode) = match features.filter(|features| !features.changes_window_in_turn()) {
+            Some(features) => (turn.with_features(features), WindowMode::BetweenTurns),
+            None => (turn.with_in_turn(features, reg.access.is_subagent), WindowMode::Actor),
+        };
         if let Some(tools) = schema["tools"].as_array_mut() {
-            extend(tools, "parameters", WindowMode::Actor, mistake_trial);
+            extend(tools, "parameters", mode, mistake_trial);
             reg.api_window = Some(match previous {
                 Some(w) if w.same_api_turn(&turn) => w,
                 Some(w) if w.api_run(turn.run()) => Arc::new(turn.inherit(&w)),

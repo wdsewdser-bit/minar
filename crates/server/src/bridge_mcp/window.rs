@@ -93,8 +93,9 @@ pub(super) enum WindowKind {
     /// The actor does, between two steps of a turn: it runs the tools of a native API, or it ends the step of a client
     /// that runs them by itself (AGY).
     ApiInTurn,
-    /// The server does, between two turns of a client that cannot open one before its turn is over.
-    CliAutomatic,
+    /// The actor does, between two turns: the settings keep a turn in its window. Only a full window, or a request that the
+    /// provider refuses, still changes it before.
+    BetweenTurns,
 }
 
 #[derive(Clone)]
@@ -255,7 +256,7 @@ impl WindowTurn {
             store,
             dispatcher,
             limit: limit.unwrap_or(FALLBACK_LIMIT).max(1),
-            thresholds: ContextThresholds::default(),
+            thresholds: configured_thresholds(),
             cooldown: 0,
             cooldown_tokens: 0,
             cost_hint_tokens: 0,
@@ -271,7 +272,7 @@ impl WindowTurn {
     pub(super) fn kind(&self) -> WindowKind {
         match (self.in_turn, self.backend.as_str()) {
             (true, _) => WindowKind::ApiInTurn,
-            (false, "automatic") => WindowKind::CliAutomatic,
+            (false, "automatic") => WindowKind::BetweenTurns,
             (false, _) => WindowKind::ClaudeSdk,
         }
     }
@@ -342,9 +343,8 @@ impl WindowTurn {
     pub(crate) fn with_in_turn(mut self, features: Option<&harness_types::HarnessFeatures>, child: bool) -> Self {
         self.in_turn = true;
         self.child = child;
-        self.thresholds = configured_thresholds();
         if let Some(features) = features {
-            self.thresholds = features.apply_handoff_thresholds(self.thresholds);
+            self = self.with_features(features);
         }
         self.cooldown = number("HARNESS_CLAUDE_HANDOFF_COOLDOWN_REQUESTS", 30);
         self.cooldown_tokens = number("HARNESS_CLAUDE_HANDOFF_COOLDOWN_TOKENS", DEFAULT_GROWTH_TOKENS);
@@ -465,8 +465,8 @@ impl WindowTurn {
             self.refresh_api(window);
         }
         let level = self.level(window.tokens);
-        if self.kind() == WindowKind::CliAutomatic {
-            // The CLI owns this loop: in-turn switching is not implemented for the CLI-owned loop.
+        if self.kind() == WindowKind::BetweenTurns {
+            // The model cannot ask for a window here. It only hears how full this one is.
             if let Ok(tokens) = self.last_context_tokens() {
                 let current = self.level(tokens);
                 if current > window.notified && ledger_task.is_none() {

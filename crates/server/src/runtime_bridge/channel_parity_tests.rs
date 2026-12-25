@@ -45,10 +45,6 @@ impl Case {
     fn switches_inside_a_turn(&self) -> bool {
         self.features.changes_window_in_turn()
     }
-
-    fn switches_only_between_turns(&self) -> bool {
-        self.features.enable_skeletal_handoff && !self.features.enable_claude_in_turn_handoff
-    }
 }
 
 struct Allowed {
@@ -58,20 +54,12 @@ struct Allowed {
     reason: &'static str,
 }
 
-const ALLOWED: &[Allowed] = &[
-    Allowed {
-        channels: OTHERS,
-        when: Case::switches_inside_a_turn,
-        differences: &["ledger_append: /properties/continue_after_turn is missing"],
-        reason: "only the Claude SDK starts another turn by itself after a turn with a high context",
-    },
-    Allowed {
-        channels: &[AgyCli, AgyGateway, Anthropic, Responses, Chat, ChatGpt],
-        when: Case::switches_only_between_turns,
-        differences: &["context: /properties/action/enum differs", "context: description differs"],
-        reason: "only the Claude SDK has a switch that keeps a turn in its window",
-    },
-];
+const ALLOWED: &[Allowed] = &[Allowed {
+    channels: OTHERS,
+    when: Case::switches_inside_a_turn,
+    differences: &["ledger_append: /properties/continue_after_turn is missing"],
+    reason: "only the Claude SDK starts another turn by itself after a turn with a high context",
+}];
 
 /// A tool as the model sees it.
 #[derive(PartialEq)]

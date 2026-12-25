@@ -85,7 +85,8 @@ async fn pin_tools(
     let root = step.child.is_none();
     let options = CatalogOptions { effort: root, jobs: root, child_budget: root };
     let catalog = bridge_mcp.pin_catalog(&sid, &request.tools_schema, options).map_err(protocol_error)?;
-    let (catalog, line, window) = step.window_of_client(catalog, Some(features)).await;
+    let in_turn = features.changes_window_in_turn();
+    let (catalog, line, window) = step.window_of_client(catalog, Some(features), in_turn).await;
     if let Some(line) = line {
         harness_context::set_tool_surface_line(&mut request.system_layers, &line);
     }
