@@ -128,9 +128,27 @@ struct ContentCursor {
     text: String,
 }
 
+/// How far the event log went when it was read last, for everybody who polls.
+struct Cut {
+    generation: u64,
+    read_at: std::time::Instant,
+    high: u64,
+    floor: u64,
+}
+
 struct State {
     live: BTreeMap<String, Arc<LiveFrame>>,
-    cut: Option<(u64, std::time::Instant, u64, u64)>,
+    cut: Option<Cut>,
+}
+
+impl State {
+    /// A slow reader can arrive after a faster one that read later. With its older cut the next poll of the others would
+    /// find them ahead of the log, and they would have to load everything again.
+    fn remember_cut(&mut self, cut: Cut) {
+        if self.cut.as_ref().is_none_or(|known| known.high <= cut.high) {
+            self.cut = Some(cut);
+        }
+    }
 }
 #[derive(Clone)]
 pub struct Dispatcher {
@@ -568,13 +586,11 @@ impl Dispatcher {
     fn cut(&self, force_fresh: bool) -> Result<(u64, u64)> {
         let generation = self.store.write_generation();
         let active: Vec<_> = {
-            let mut state = self.state.lock().expect("dispatcher");
-            if force_fresh {
-                state.cut = None;
-            } else if let Some((version, at, high, floor)) = state.cut {
+            let state = self.state.lock().expect("dispatcher");
+            if let Some(cut) = state.cut.as_ref().filter(|_| !force_fresh) {
                 // Also refresh occasionally for writers on independent connections.
-                if version == generation && at.elapsed() < std::time::Duration::from_secs(2) {
-                    return Ok((high, floor));
+                if cut.generation == generation && cut.read_at.elapsed() < std::time::Duration::from_secs(2) {
+                    return Ok((cut.high, cut.floor));
                 }
             }
             state.live.values().map(|b| (b.session_id.clone(), b.message_id.clone())).collect()
@@ -603,7 +619,7 @@ impl Dispatcher {
         for id in retired {
             state.live.remove(&id);
         }
-        state.cut = Some((generation, std::time::Instant::now(), h, floor));
+        state.remember_cut(Cut { generation, read_at: std::time::Instant::now(), high: h, floor });
         Ok((h, floor))
     }
     fn freeze_live(state: &State, subscription: &Subscription, changed: bool) -> Result<VecDeque<Arc<LiveFrame>>> {
@@ -1437,5 +1453,20 @@ impl Dispatcher {
             });
         }
         self.advance(sub)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_older_cut_does_not_replace_a_newer_one() {
+        let cut = |high| Cut { generation: 1, read_at: std::time::Instant::now(), high, floor: 0 };
+        let mut state = State { live: BTreeMap::new(), cut: None };
+        for (arrives, known) in [(7, 7), (5, 7), (7, 7), (9, 9)] {
+            state.remember_cut(cut(arrives));
+            assert_eq!(state.cut.as_ref().unwrap().high, known);
+        }
     }
 }
