@@ -3,35 +3,36 @@
 use harness_types::{BackendAck, BackendCommand, ProviderError};
 
 use super::AgyBridge;
+use crate::bridge_turn::TurnControl;
 use crate::{BackendControl, BoxFuture};
 
 impl AgyBridge {
+    fn active_control(&self, session_id: &str) -> Option<TurnControl> {
+        self.active_turns.lock().expect("active_turns").get(session_id).map(|turn| turn.control.clone())
+    }
+
     pub fn is_turn_cancelling(&self, session_id: &str) -> bool {
-        self.active_turns
-            .lock()
-            .expect("active_turns")
-            .get(session_id)
-            .is_some_and(|c| c.cancel_started.load(std::sync::atomic::Ordering::Acquire))
+        self.active_control(session_id).is_some_and(|turn| turn.is_stopping())
     }
 
     pub fn has_active_turn(&self, session_id: &str) -> bool {
-        self.active_turns
-            .lock()
-            .expect("active_turns")
-            .get(session_id)
-            .is_some_and(|c| !c.finished.load(std::sync::atomic::Ordering::Acquire))
+        self.active_control(session_id).is_some_and(|turn| !turn.is_over())
     }
 
-    /// Sends a steer or cancel to the active turn. The first cancel lets a tool finish within its grace period, the second
-    /// kills at once.
+    pub fn active_turn_run_id(&self, session_id: &str) -> Option<String> {
+        self.active_control(session_id).filter(|turn| !turn.is_over()).map(|turn| turn.run_id().to_owned())
+    }
+
+    /// Asks the active turn to stop. After the first request a running tool may finish within its grace period, the
+    /// second one kills at once.
     pub fn signal_session_cancel(&self, session_id: &str) -> bool {
-        let ctrl = self.active_turns.lock().expect("active_turns").get(session_id).cloned();
-        if let Some(c) = ctrl {
-            let _ = c.cancel_tx.send(());
-            true
-        } else {
-            false
-        }
+        self.active_control(session_id).is_some_and(|turn| turn.stop())
+    }
+
+    /// The same, but only for this run and never for the turn that has replaced it.
+    pub fn signal_run_cancel(&self, session_id: &str, expected_run_id: &str) -> bool {
+        self.active_control(session_id)
+            .is_some_and(|turn| turn.run_id() == expected_run_id && !turn.is_over() && turn.stop())
     }
 
     /// Signal a resident step without waiting for a session settings/actor RPC.
@@ -46,8 +47,9 @@ impl AgyBridge {
         let turns = self.active_turns.lock().expect("active_turns");
         let token = turns
             .get(session_id)
-            .filter(|turn| turn.run_id == run_id && !turn.finished.load(std::sync::atomic::Ordering::Acquire))
-            .and_then(|turn| turn.resident_cancel.as_ref());
+            .filter(|turn| turn.control.run_id() == run_id && !turn.control.is_over())
+            .and_then(|turn| turn.resident.as_ref())
+            .map(|resident| &resident.cancel);
         if let Some(token) = token {
             if !token.is_cancelled() {
                 before_cancel();
@@ -55,33 +57,6 @@ impl AgyBridge {
             token.cancel();
         }
         token.is_some()
-    }
-
-    /// Atomically bind cancellation to the expected run, never a replacement turn.
-    pub fn signal_run_cancel(&self, session_id: &str, expected_run_id: &str) -> bool {
-        let tx = self
-            .active_turns
-            .lock()
-            .expect("active_turns")
-            .get(session_id)
-            .filter(|c| c.run_id == expected_run_id && !c.finished.load(std::sync::atomic::Ordering::Acquire))
-            .map(|c| c.cancel_tx.clone());
-        if let Some(tx) = tx {
-            tx.send(()).is_ok()
-        } else {
-            false
-        }
-    }
-
-    /// Run id of the active turn, if any.
-    /// Run id of the currently active turn for this session, if any.
-    pub fn active_turn_run_id(&self, session_id: &str) -> Option<String> {
-        self.active_turns
-            .lock()
-            .expect("active_turns")
-            .get(session_id)
-            .filter(|c| !c.finished.load(std::sync::atomic::Ordering::Acquire))
-            .map(|c| c.run_id.clone())
     }
 }
 
@@ -98,7 +73,7 @@ impl BackendControl for AgyBridge {
         };
         let session = {
             let turns = self.active_turns.lock().expect("active_turns");
-            turns.iter().find(|(_, turn)| turn.run_id == run_id.as_str()).map(|(session, _)| session.clone())
+            turns.iter().find(|(_, turn)| turn.control.run_id() == run_id.as_str()).map(|(session, _)| session.clone())
         };
         let accepted = session.is_some_and(|session| self.signal_run_cancel(&session, run_id.as_str()));
         Box::pin(async move { Ok(BackendAck { accepted, ack_ref: None, detail: None }) })

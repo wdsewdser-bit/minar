@@ -2,14 +2,11 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use harness_types::{BackendEvent, ProviderError};
 use serde_json::Value;
-use tokio::sync::mpsc;
 
-use super::{bucket_for_model, AgyMcpSessionEnv, AgySessionState};
+use super::AgyMcpSessionEnv;
 
 /// How long to wait for the structured `user_input` confirmation; a turn that was accepted has no such limit.
 pub const DEFAULT_TRANSCRIPT_STALL_TIMEOUT: Duration = Duration::from_secs(45);
@@ -176,54 +173,7 @@ pub(super) fn submitted_steps<'a>(steps: &'a [Value], prompt: &str) -> &'a [Valu
 pub(super) enum ResidentTurnOutcome {
     Completed,
     Cancelled,
-    RateLimited { message: String, conv_id: Option<String>, had_side_effects: bool, last_tool: Option<String> },
+    RateLimited { message: String, had_side_effects: bool, last_tool: Option<String> },
     FallbackToPrint(String), // Only before delivery is possible.
     FailedAfterDispatch(String),
-}
-
-pub(super) fn warn_resident_fallback(
-    reason: &str,
-    session_id: &str,
-    ev_tx: &mpsc::UnboundedSender<Result<BackendEvent, ProviderError>>,
-) {
-    eprintln!("warning: [agy_resident] session={session_id} falling back to -p mode: {reason}");
-    let _ = ev_tx.send(Ok(BackendEvent::Warning {
-        message: format!("AGY_RESIDENT_FALLBACK: 常驻交互模式尚未投递消息（{reason}），回退至 -p 单次模式"),
-    }));
-}
-
-pub(super) async fn emit_resident_rate_limited(
-    model_id: &str,
-    rl_msg: String,
-    conv_id: Option<String>,
-    had_side_effects: bool,
-    last_tool: Option<String>,
-    usage_probe: &Arc<crate::agy_usage::UsageProbe>,
-    session_state: &Arc<Mutex<AgySessionState>>,
-    ev_tx: &mpsc::UnboundedSender<Result<BackendEvent, ProviderError>>,
-) {
-    if let Some(cid) = conv_id {
-        session_state.lock().expect("session_state").conversation_id = Some(cid);
-    }
-    let bucket_id = bucket_for_model(model_id);
-    let snap = usage_probe.query().await.ok();
-    let reset_time = snap.as_ref().and_then(|s| s.bucket_for_model(model_id).usable_again_at().map(str::to_owned));
-    let continuation_hint = if had_side_effects {
-        let mut g = session_state.lock().expect("session_state");
-        g.was_interrupted = true;
-        g.last_active_tool = last_tool;
-        let tool = g.last_active_tool.clone().unwrap_or_else(|| "无".to_owned());
-        format!("；本回合已执行工具步骤（最后活跃工具 {tool}），未自动重放原任务，下一回合将按「上一回合被中断」续接")
-    } else {
-        String::new()
-    };
-    let _ = ev_tx.send(Err(ProviderError::RateLimited {
-        message: format!(
-            "RESOURCE_EXHAUSTED for {} (reset_time={:?}): {}{continuation_hint}",
-            bucket_id.as_str(),
-            reset_time,
-            rl_msg
-        ),
-        retry_after_ms: None,
-    }));
 }

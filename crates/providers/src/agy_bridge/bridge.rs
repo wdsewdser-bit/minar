@@ -4,12 +4,12 @@ mod turn;
 mod usage;
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
-use harness_types::ProviderError;
-use tokio::sync::{mpsc, Notify, Semaphore};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use super::resident_stream::{kill_and_remove_resident, Residents};
@@ -17,8 +17,10 @@ use super::{
     cleanup_owned_harness_agents, conversation_data_bytes, kill_off_worker, model_context_window, remove_session_agent,
     resident_stream, resolve_agy_bin, KillTree, SystemAgyCommandRunner,
 };
+use crate::bridge_turn::TurnControl;
 use crate::{AgyBridgeConfig, AgyCommandRunner};
 use keepalive::AgyLaunch;
+use turn::KnownVersion;
 
 #[derive(Clone, Debug)]
 pub(super) struct AgySessionState {
@@ -31,33 +33,26 @@ pub(super) struct AgySessionState {
     pub(super) extra_allow_rules: Vec<String>,
 }
 
-#[derive(Clone)]
-struct ActiveTurnControl {
-    run_id: String,
-    cancel_tx: mpsc::UnboundedSender<()>,
-    cancel_started: Arc<std::sync::atomic::AtomicBool>,
-    done: Arc<Notify>,
-    finished: Arc<std::sync::atomic::AtomicBool>,
-    retire_resident: Option<Arc<std::sync::atomic::AtomicBool>>,
-    resident_cancel: Option<CancellationToken>,
+impl AgySessionState {
+    /// The next turn starts with a hint that this one was cut off, and during which tool.
+    pub(super) fn interrupted(&mut self, last_tool: Option<String>) {
+        self.was_interrupted = true;
+        self.last_active_tool = last_tool;
+    }
 }
 
-/// What `agy --version` said, and for which state of the program file. Asking starts a process.
-#[derive(Default)]
-struct KnownVersion(Mutex<Option<(Option<SystemTime>, String)>>);
+/// A running turn as the rest of the bridge sees it.
+struct ActiveAgyTurn {
+    control: TurnControl,
+    /// Set for a turn in the resident process.
+    resident: Option<ActiveResident>,
+}
 
-impl KnownVersion {
-    /// Asks once, and again after an update has replaced the file. A bare program name has no file to look at.
-    fn of(&self, bin: &Path, ask: impl FnOnce() -> Result<String, ProviderError>) -> Result<String, ProviderError> {
-        let written = std::fs::metadata(bin).and_then(|file| file.modified()).ok();
-        let mut known = self.0.lock().expect("agy version");
-        if let Some((_, version)) = known.as_ref().filter(|(at, _)| *at == written) {
-            return Ok(version.clone());
-        }
-        let version = ask()?;
-        *known = Some((written, version.clone()));
-        Ok(version)
-    }
+struct ActiveResident {
+    /// The token of the caller: the turn ends with it.
+    cancel: CancellationToken,
+    /// Ends the process together with the turn.
+    retire: Arc<AtomicBool>,
 }
 
 /// Runs turns on the official `agy` command line client.
@@ -66,17 +61,15 @@ pub struct AgyBridge {
     config: AgyBridgeConfig,
     runner: Arc<dyn AgyCommandRunner>,
     usage_probe: Arc<crate::agy_usage::UsageProbe>,
-    /// One quota probe per account login directory; `usage_probe` is the default login of this machine.
     /// One quota probe per account login directory; `usage_probe` is the default login.
     account_usage: Mutex<HashMap<PathBuf, Arc<crate::agy_usage::UsageProbe>>>,
     version: Arc<KnownVersion>,
     concurrency: Arc<Semaphore>,
     sessions: Arc<Mutex<HashMap<String, Arc<Mutex<AgySessionState>>>>>,
-    active_turns: Arc<Mutex<HashMap<String, ActiveTurnControl>>>,
+    active_turns: Arc<Mutex<HashMap<String, ActiveAgyTurn>>>,
     resident_sessions: Residents,
     disabled_residents: Arc<Mutex<HashSet<String>>>,
-    /// PIDs of the children still running, for the cleanup at shutdown and for the job object.
-    /// Live child process PIDs for shutdown cleanup and the Job Object fallback.
+    /// The children still running, for the cleanup at shutdown.
     live_pids: Arc<Mutex<HashSet<u32>>>,
 }
 
@@ -187,7 +180,6 @@ impl AgyBridge {
 
     /// After a restart: takes the conversation that the server stored for this session.
     /// False if a live conversation is already in memory, which wins.
-    /// Restore a persisted conversation ref after a restart; false means a different live ref won.
     pub fn restore_conversation(&self, session_id: &str, conversation_id: &str) -> bool {
         let conv = conversation_id.trim();
         if conv.is_empty() {
@@ -221,29 +213,27 @@ impl AgyBridge {
     }
 
     /// On shutdown: cancels all turns, waits a bounded time, then kills what is left of the process trees.
-    /// Close every AGY turn and child process on service exit, bounded by `timeout`.
     pub async fn shutdown(&self, timeout: Duration) -> usize {
         self.usage_probe.shutdown().await;
         let account_usage: Vec<_> = self.account_usage.lock().expect("account_usage").values().cloned().collect();
         for probe in account_usage {
             probe.shutdown().await;
         }
-        let ctrls: Vec<ActiveTurnControl> = {
+        let running: Vec<TurnControl> = {
             let turns = self.active_turns.lock().expect("active_turns");
-            turns.values().cloned().collect()
+            turns.values().map(|turn| turn.control.clone()).collect()
         };
-        // The second cancel skips the grace period of a running tool.
-        for c in &ctrls {
-            c.cancel_started.store(true, std::sync::atomic::Ordering::Release);
-            let _ = c.cancel_tx.send(());
-            let _ = c.cancel_tx.send(());
+        for turn in &running {
+            // The second request skips the grace period of a running tool.
+            turn.stop();
+            turn.stop();
         }
-        let deadline = tokio::time::Instant::now() + timeout;
-        while tokio::time::Instant::now() < deadline
-            && ctrls.iter().any(|c| !c.finished.load(std::sync::atomic::Ordering::Acquire))
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let _ = tokio::time::timeout(timeout, async {
+            for turn in &running {
+                turn.over_within(timeout).await;
+            }
+        })
+        .await;
         let resident_sids: Vec<String> =
             self.resident_sessions.lock().expect("resident_sessions").keys().cloned().collect();
         let mut killed_residents = 0usize;
@@ -292,8 +282,8 @@ impl AgyBridge {
             return;
         }
         disabled.insert(session_id.to_owned());
-        if let Some(retire) = turns.get(session_id).and_then(|turn| turn.retire_resident.as_ref()) {
-            retire.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(resident) = turns.get(session_id).and_then(|turn| turn.resident.as_ref()) {
+            resident.retire.store(true, Ordering::Release);
         } else {
             self.close_resident_session(session_id);
         }

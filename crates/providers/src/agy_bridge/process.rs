@@ -1,11 +1,11 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use harness_types::ProviderError;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use super::config::HARNESS_MCP_SERVER_NAME;
@@ -77,7 +77,82 @@ pub struct SpawnedAgyTurn {
     pub kill_fn: Box<dyn Fn(u32) + Send + Sync>,
 }
 
-pub(super) type KillTree = std::sync::Arc<dyn Fn(u32) + Send + Sync>;
+pub(super) type KillTree = Arc<dyn Fn(u32) + Send + Sync>;
+
+/// The exit code, if there is one, and the last errors.
+pub(super) type Exit = (Option<i32>, String);
+
+pub(super) enum Output {
+    Line(String),
+    Exit(Exit),
+}
+
+/// A running `agy`. Dropped before its exit, it is killed together with everything it started. That includes a process
+/// that nobody has taken over yet.
+pub(super) struct AgyProcess {
+    pub(super) pid: u32,
+    lines: mpsc::UnboundedReceiver<String>,
+    exit: oneshot::Receiver<Exit>,
+    kill: KillTree,
+    exited: bool,
+}
+
+impl AgyProcess {
+    /// Starts the program on a thread that may wait.
+    pub(super) fn start(
+        runner: Arc<dyn AgyCommandRunner>,
+        bin: PathBuf,
+        args: Vec<String>,
+        cwd: PathBuf,
+        input: String,
+        env: Vec<(String, String)>,
+    ) -> oneshot::Receiver<Result<Self, ProviderError>> {
+        let (started, process) = oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let _ = started.send(runner.spawn_turn(&bin, &args, &cwd, &input, &env).map(Self::new));
+        });
+        process
+    }
+
+    fn new(child: SpawnedAgyTurn) -> Self {
+        let SpawnedAgyTurn { pid, stdout_lines, stderr_handle, wait_handle, kill_fn } = child;
+        let (exited, exit) = oneshot::channel();
+        std::thread::spawn(move || {
+            let code = wait_handle.join().ok().flatten();
+            let _ = exited.send((code, stderr_handle.join().unwrap_or_default()));
+        });
+        Self { pid, lines: stdout_lines, exit, kill: kill_fn.into(), exited: false }
+    }
+
+    /// The next line, or the exit after the last one. The exit comes only once.
+    pub(super) async fn next(&mut self) -> Output {
+        if let Some(line) = self.lines.recv().await {
+            return Output::Line(line);
+        }
+        let exit = (&mut self.exit).await.unwrap_or_default();
+        self.exited = true;
+        Output::Exit(exit)
+    }
+
+    /// Waits for the exit and drops what is still printed.
+    pub(super) async fn exited(&mut self) {
+        while let Output::Line(_) = self.next().await {}
+    }
+
+    pub(super) async fn kill(&self) {
+        kill_off_worker(&self.kill, self.pid).await;
+    }
+}
+
+impl Drop for AgyProcess {
+    fn drop(&mut self) {
+        if !self.exited {
+            // Killing waits, and this can run on an async worker.
+            let (kill, pid) = (KillTree::clone(&self.kill), self.pid);
+            std::thread::spawn(move || kill(pid));
+        }
+    }
+}
 
 /// Kills the tree and waits for it off the async workers: `taskkill` takes 0.1 s, under load whole seconds.
 pub(super) async fn kill_off_worker(kill: &KillTree, pid: u32) {
@@ -410,5 +485,79 @@ impl AgyCommandRunner for SystemAgyCommandRunner {
         env_vars: &[(String, String)],
     ) -> Result<SpawnedAgyResident, ProviderError> {
         spawn_system_resident(agy_bin, args, cwd, env_vars)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    /// Starts a process that never ends by itself and counts how often it is killed.
+    struct Endless(Arc<AtomicUsize>);
+
+    impl AgyCommandRunner for Endless {
+        fn version(&self, _: &Path) -> Result<String, ProviderError> {
+            unreachable!()
+        }
+        fn usage(&self, _: &Path) -> Result<String, ProviderError> {
+            unreachable!()
+        }
+        fn mcp_add(&self, _: &Path, _: &str) -> Result<(), ProviderError> {
+            unreachable!()
+        }
+        fn spawn_turn(
+            &self,
+            _: &Path,
+            _: &[String],
+            _: &Path,
+            _: &str,
+            _: &[(String, String)],
+        ) -> Result<SpawnedAgyTurn, ProviderError> {
+            let (stop, stopped) = std::sync::mpsc::channel();
+            let kills = Arc::clone(&self.0);
+            let (lines, stdout_lines) = mpsc::unbounded_channel();
+            Ok(SpawnedAgyTurn {
+                pid: 1,
+                stdout_lines,
+                stderr_handle: std::thread::spawn(|| "last words".to_owned()),
+                wait_handle: std::thread::spawn(move || {
+                    let _lines = lines;
+                    let _ = stopped.recv();
+                    Some(1)
+                }),
+                kill_fn: Box::new(move |_| {
+                    kills.fetch_add(1, Ordering::SeqCst);
+                    let _ = stop.send(());
+                }),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_process_that_nobody_takes_over_is_killed() {
+        let kills = Arc::new(AtomicUsize::new(0));
+        let start = || {
+            let runner = Arc::new(Endless(Arc::clone(&kills)));
+            AgyProcess::start(runner, "agy".into(), vec![], ".".into(), String::new(), vec![])
+        };
+        let mut process = start().await.unwrap().unwrap();
+        process.kill().await;
+        assert!(matches!(process.next().await, Output::Exit((Some(1), stderr)) if stderr == "last words"));
+        drop(process);
+
+        let mut started = start();
+        let limit = std::time::Instant::now() + Duration::from_secs(30);
+        // The process has arrived, and only then the turn that asked for it ends.
+        while started.is_empty() && std::time::Instant::now() < limit {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        started.close();
+        drop(started);
+        while kills.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < limit {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(kills.load(Ordering::SeqCst), 2, "once by us, once because it was dropped, never after its exit");
     }
 }
