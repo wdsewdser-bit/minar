@@ -34,11 +34,12 @@ function variables(options, env = {}) {
   return { betas: sent.ANTHROPIC_BETAS, body: sent.CLAUDE_CODE_EXTRA_BODY };
 }
 
-test("models that think in silence are asked for titles", () => {
-  for (const model of [SILENT, SILENT + "[1m]", "claude-sonnet-5-6", "opus", "sonnet"]) {
-    const { betas, body } = variables({ model });
-    assert.deepEqual([betas, JSON.parse(body)], [TITLES_BETA, { thinking: TITLES }], model);
-  }
+test("models that think in silence are asked for titles, with any budget", () => {
+  for (const model of [SILENT, SILENT + "[1m]", "claude-sonnet-5-6", "opus", "sonnet"])
+    for (const maxThinkingTokens of [undefined, 1024, 16384]) {
+      const { betas, body } = variables({ model, maxThinkingTokens });
+      assert.deepEqual([betas, body && JSON.parse(body)], [TITLES_BETA, { thinking: TITLES }], model);
+    }
 });
 
 test("every other turn keeps its summaries", () => {
@@ -46,7 +47,6 @@ test("every other turn keeps its summaries", () => {
     { model: "claude-opus-5-5" },
     { model: "haiku" },
     { maxThinkingTokens: 0 },
-    { maxThinkingTokens: 8192 },
     { channel: INTERACTIVE },
     { titles: false },
   ];
@@ -69,7 +69,8 @@ test("Claude Code asks the provider for titles, and for nothing else", { timeout
   const api = await startApi(t, ({ thinking }, headers) => {
     requests.push({ thinking, betas: headers["anthropic-beta"].split(",") });
   });
-  await ask(t, api, { model: SILENT, effort: "high", maxThinkingTokens: undefined });
+  // The Harness sends a level as an effort and a budget: thinking_level_to_bridge_params of the crate providers.
+  await ask(t, api, { model: SILENT, effort: "high", maxThinkingTokens: 8192 });
   assert.deepEqual(
     requests.map(({ thinking }) => thinking),
     [TITLES],
