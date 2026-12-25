@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use tempfile::TempDir;
 
 mod beacon;
 mod checks;
@@ -16,7 +17,7 @@ mod sessions;
 use beacon::{ensure_beacon_delivery, git};
 use checks::{classify_checks, find_id, parse_json, Classified};
 use kit::{argv_through_file, discover_kit, find_auto_dir, is_strict, run_step, StepOut};
-use secrets::{assemble_secret_lines, unique_temp_dir, write_secret_file, TempDir};
+use secrets::{assemble_secret_lines, unique_temp_dir, write_secret_file};
 pub use sessions::{carries_system_prompt, plan_sessions, SessionPlan};
 use sessions::{instruction_args, SYSTEM_PROMPT_GAP};
 
@@ -170,8 +171,8 @@ impl<'a> Delivery<'a> {
         let kit = self.find_kit()?;
         self.ensure_beacon(&kit)?;
         let (dir, secrets) = self.write_secrets()?;
-        let bundle = dir.0.join("bundle.tar.gz");
-        self.bundle(&kit, &dir.0, &secrets, &bundle)?;
+        let bundle = dir.path().join("bundle.tar.gz");
+        self.bundle(&kit, dir.path(), &secrets, &bundle)?;
         self.check(&kit, &bundle)?;
         if self.mode == "check" {
             return Ok(self.finish(self.passed()));
@@ -235,7 +236,7 @@ impl<'a> Delivery<'a> {
         let dir = unique_temp_dir().map_err(|e| self.failed(&format!("无法创建临时目录：{e}")))?;
         let keypair = std::fs::read_to_string(&self.cfg.keypair).ok();
         let lines = assemble_secret_lines(keypair.as_deref(), &self.cfg.secrets);
-        let file = dir.0.join("secrets.txt");
+        let file = dir.path().join("secrets.txt");
         write_secret_file(&file, &lines).map_err(|e| self.failed(&format!("无法写脱敏文件：{e}")))?;
         self.log.secrets.extend(lines);
         Ok((dir, file))

@@ -49,7 +49,7 @@ if (a[0] === 'init') {
 "#;
 
 struct Fx {
-    _tmp: tempfile::TempDir,
+    _tmp: TempDir,
     repo: PathBuf,
     kit: PathBuf,
     cfg: DeliverConfig,
