@@ -2,9 +2,10 @@
 
 use super::*;
 use std::os::windows::io::AsRawHandle;
+use std::process::Command;
 
 use windows_sys::Win32::Foundation::{RtlNtStatusToDosError, HANDLE, NTSTATUS};
-use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_SUSPENDED};
 
 impl ThreadResumer for SystemThreadResumer {
     fn resume_threads(&self, process_handle: usize) -> io::Result<()> {
@@ -27,88 +28,62 @@ fn resume_process(process: HANDLE) -> io::Result<()> {
     Ok(())
 }
 
-/// 带可注入钩子的安全派生：先挂起创建 -> 尝试绑入 Job（失败则降级 ToolHelp + 告警，不致命退出）
-/// -> 恢复运行（失败立即终止回收并返回 Err）。
-/// Spawn suspended -> try Job assignment (degrades to ToolHelp with warning on failure) -> resume threads.
+/// Starts `cmd` in a job of its own. When the system refuses that (a job around this process may forbid it), the command
+/// still runs, and its tree is ended by the process list.
 pub fn spawn_tree_with_hooks(cmd: &mut Command, hooks: &ProcessControlHooks) -> io::Result<SpawnTreeOutcome> {
     spawn_tree(cmd, hooks, Arc::new(JobObject::new()?), false)
 }
 
-pub(super) fn spawn_tree(
+pub(crate) fn spawn_tree(
     cmd: &mut Command,
     hooks: &ProcessControlHooks,
     job: Arc<JobObject>,
     breakaway: bool,
 ) -> io::Result<SpawnTreeOutcome> {
-    set_spawn_flags(cmd, breakaway);
-    let mut child = cmd.spawn()?;
-    let pid = child.id();
-    let proc_handle = child.as_raw_handle() as usize;
-
-    let assign_res = hooks.job_assigner.assign_process(&job, proc_handle, pid);
-    let degraded_warning = match assign_res {
-        Ok(()) => None,
-        Err(err) => Some(format!(
-            "Windows Job Object assignment failed ({err}); degraded to ToolHelp recursive PID-tree termination"
-        )),
-    };
-
-    if let Err(err) = hooks.thread_resumer.resume_threads(proc_handle) {
-        // It never ran: end it, and collect it within the time for cleaning up.
-        let deadline = Instant::now() + DEFAULT_CLEANUP_TIMEOUT;
-        if degraded_warning.is_none() {
-            let _ = job.terminate(1);
-            let _ = job.wait_until_empty_deadline(deadline);
-        } else {
-            let _ = terminate_process_tree_toolhelp(pid, 1, deadline);
-        }
-        let _ = child.kill();
-        if bounded_wait_child(&mut child, deadline).is_none() {
-            spawn_reaper_thread(
-                Some(child),
-                if degraded_warning.is_none() { Some(job) } else { None },
-                None,
-                None,
-                pid,
-            );
-        }
-        return Err(err);
+    let child = spawn_suspended(cmd, breakaway)?;
+    let process = child.as_raw_handle() as usize;
+    let refused = hooks.job_assigner.assign_process(&job, process, child.id()).err();
+    if let Err(error) = hooks.thread_resumer.resume_threads(process) {
+        end_suspended(child);
+        return Err(error);
     }
-
-    match degraded_warning {
-        None => Ok(SpawnTreeOutcome::InJob { child, job }),
-        Some(warning) => {
-            drop(job);
-            Ok(SpawnTreeOutcome::DegradedToolHelp { child, warning })
-        }
-    }
+    Ok(match refused {
+        None => SpawnTreeOutcome::InJob { child, job },
+        Some(error) => SpawnTreeOutcome::DegradedToolHelp {
+            child,
+            warning: format!(
+                "Windows Job Object assignment failed ({error}); degraded to ToolHelp recursive PID-tree termination"
+            ),
+        },
+    })
 }
 
-/// 兼容原有 API：要求必须成功加入 Job Object（失败时清理挂起进程并返回错误）。
+/// Starts `cmd` in `job`, or not at all.
 pub fn spawn_in_job(cmd: &mut Command, job: &JobObject) -> io::Result<Child> {
     spawn_in_job_with_breakaway(cmd, job, false)
 }
 
-fn set_spawn_flags(cmd: &mut Command, breakaway: bool) {
-    use windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB;
-    harness_process::set_windows_flags(cmd, CREATE_SUSPENDED | if breakaway { CREATE_BREAKAWAY_FROM_JOB } else { 0 });
+pub(crate) fn spawn_in_job_with_breakaway(cmd: &mut Command, job: &JobObject, breakaway: bool) -> io::Result<Child> {
+    let child = spawn_suspended(cmd, breakaway)?;
+    let process = child.as_raw_handle() as HANDLE;
+    match job.assign_process(process).and_then(|()| resume_process(process)) {
+        Ok(()) => Ok(child),
+        Err(error) => {
+            end_suspended(child);
+            Err(error)
+        }
+    }
 }
 
-pub(crate) fn spawn_in_job_with_breakaway(cmd: &mut Command, job: &JobObject, breakaway: bool) -> io::Result<Child> {
-    set_spawn_flags(cmd, breakaway);
-    let mut child = cmd.spawn()?;
-    let proc_handle = child.as_raw_handle() as HANDLE;
+fn spawn_suspended(cmd: &mut Command, breakaway: bool) -> io::Result<Child> {
+    let breakaway = if breakaway { CREATE_BREAKAWAY_FROM_JOB } else { 0 };
+    harness_process::set_windows_flags(cmd, CREATE_SUSPENDED | breakaway);
+    cmd.spawn()
+}
 
-    if let Err(err) = job.assign_process(proc_handle) {
-        let _ = child.kill();
-        let _ = bounded_wait_child(&mut child, Instant::now() + DEFAULT_CLEANUP_TIMEOUT);
-        return Err(err);
+/// Ends a child that never ran, so that there is nothing below it.
+fn end_suspended(mut child: Child) {
+    if !crate::process_guard::kill_child_bounded(&mut child, Instant::now() + DEFAULT_CLEANUP_TIMEOUT) {
+        spawn_reaper_thread(Some(child), None, 0);
     }
-    if let Err(err) = resume_process(proc_handle) {
-        let _ = job.terminate(1);
-        let _ = child.kill();
-        let _ = bounded_wait_child(&mut child, Instant::now() + DEFAULT_CLEANUP_TIMEOUT);
-        return Err(err);
-    }
-    Ok(child)
 }

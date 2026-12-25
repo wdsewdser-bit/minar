@@ -1,7 +1,11 @@
 //! A command as the leader of a process group of its own.
 
+use super::run::TimeLimit;
 use super::*;
 use crate::background::Member;
+use std::io::Read;
+use std::process::Command;
+use std::sync::Mutex;
 
 use std::os::raw::c_int;
 #[cfg(unix)]
@@ -126,28 +130,6 @@ pub fn read_available(pipe: &mut (impl Read + std::os::fd::AsRawFd), buf: &mut [
     }
 }
 
-struct OutputReader {
-    thread: JoinHandle<()>,
-    capture: Arc<Mutex<crate::output_limit::Capture>>,
-}
-
-impl OutputReader {
-    fn spawn(
-        pipe: impl Read + std::os::fd::AsRawFd + Send + 'static,
-        config: &ProcessTreeRunConfig,
-        cancelled: &Arc<AtomicBool>,
-        progress: Option<crate::jobs::JobOutputTail>,
-    ) -> Self {
-        let (poll, max_bytes) = (config.background.is_some(), config.max_capture_bytes);
-        let capture = Arc::new(Mutex::new(crate::output_limit::Capture::default()));
-        let (sink, cancelled) = (Arc::clone(&capture), Arc::clone(cancelled));
-        let thread = std::thread::spawn(move || {
-            read_output(&mut OutputPipe::new(pipe, &cancelled, poll), max_bytes, progress, &sink)
-        });
-        Self { thread, capture }
-    }
-}
-
 fn wait_group_empty(pgid: c_int, deadline: Instant) -> bool {
     #[cfg(unix)]
     loop {
@@ -181,39 +163,6 @@ pub(crate) fn bounded_wait_child(child: &mut Child, deadline: Instant) -> Option
     }
 }
 
-pub(crate) fn join_until<T>(thread: JoinHandle<T>, deadline: Instant) -> Option<T> {
-    while !thread.is_finished() {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return None;
-        }
-        std::thread::sleep(WAIT_POLL.min(remaining));
-    }
-    thread.join().ok()
-}
-
-pub(crate) fn spawn_reaper_thread(
-    child: Option<Child>,
-    job: Option<Arc<JobObject>>,
-    _stdout_pipe: Option<JoinHandle<()>>,
-    _stderr_pipe: Option<JoinHandle<()>>,
-    root_pid: u32,
-) {
-    let _ = std::thread::Builder::new().name("harness-process-reaper".to_owned()).spawn(move || {
-        if let Some(job) = job {
-            let _ = job.terminate(1);
-        } else if let Ok(pgid) = c_int::try_from(root_pid) {
-            if pgid > 0 {
-                let _ = signal_group(pgid, SIGKILL);
-            }
-        }
-        if let Some(mut child) = child {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    });
-}
-
 impl JobAssigner for SystemJobAssigner {
     fn assign_process(&self, _job: &JobObject, _process_handle: usize, _pid: u32) -> io::Result<()> {
         Ok(())
@@ -244,8 +193,16 @@ pub fn spawn_in_job(cmd: &mut Command, job: &JobObject) -> io::Result<Child> {
     Ok(child)
 }
 
-pub fn spawn_tree_with_hooks(cmd: &mut Command, _hooks: &ProcessControlHooks) -> io::Result<SpawnTreeOutcome> {
-    let job = Arc::new(JobObject::new()?);
+pub fn spawn_tree_with_hooks(cmd: &mut Command, hooks: &ProcessControlHooks) -> io::Result<SpawnTreeOutcome> {
+    spawn_tree(cmd, hooks, Arc::new(JobObject::new()?), false)
+}
+
+pub(crate) fn spawn_tree(
+    cmd: &mut Command,
+    _hooks: &ProcessControlHooks,
+    job: Arc<JobObject>,
+    _breakaway: bool,
+) -> io::Result<SpawnTreeOutcome> {
     let child = spawn_in_job(cmd, &job)?;
     Ok(SpawnTreeOutcome::InJob { child, job })
 }
@@ -259,166 +216,23 @@ pub fn is_process_alive(pid: u32) -> bool {
     crate::background::read_stat(pid).is_ok_and(|stat| stat.live)
 }
 
-pub fn run_command_in_job(
-    mut cmd: Command,
-    mut config: ProcessTreeRunConfig,
+/// Waits until the command has ended, its time is over or it is cancelled.
+pub(crate) fn wait_for_end(
+    child: &mut Child,
+    _job: Option<&Arc<JobObject>>,
+    limit: &TimeLimit,
     cancel: &CancelToken,
-    on_pid: Option<&dyn Fn(u32)>,
-) -> io::Result<ProcessTreeOutcome> {
-    let started = Instant::now();
-    let deadline = config.deadline.unwrap_or_else(|| started + config.timeout);
-    let _job_execution = cancel.start_job_execution(deadline);
-    if cancel.is_cancelled() {
-        return Ok(ProcessTreeOutcome {
-            status: ProcessTreeStatus::Cancelled,
-            exit_code: None,
-            exit_status: None,
-            stdout: decode_raw_output(&[]),
-            stderr: decode_raw_output(&[]),
-            stdout_truncated: false,
-            stderr_truncated: false,
-            cleanup_incomplete: false,
-            warnings: Vec::new(),
-            duration_ms: 0,
-            root_pid: 0,
-        });
-    }
-    if Instant::now() >= deadline {
-        return Ok(ProcessTreeOutcome {
-            status: ProcessTreeStatus::TimedOut,
-            exit_code: None,
-            exit_status: None,
-            stdout: decode_raw_output(&[]),
-            stderr: decode_raw_output(&[]),
-            stdout_truncated: false,
-            stderr_truncated: false,
-            cleanup_incomplete: false,
-            warnings: Vec::new(),
-            duration_ms: 0,
-            root_pid: 0,
-        });
-    }
-    if config.stdin_bytes.is_some() {
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-
-    let job = Arc::new(JobObject::new()?);
-    let mut child = spawn_in_job(&mut cmd, &job)?;
-    let root_pid = child.id();
-    if let Some(cb) = on_pid {
-        cb(root_pid);
-    }
-
-    if let Some(bytes) = config.stdin_bytes.take() {
-        if let Some(mut stdin) = child.stdin.take() {
-            std::thread::spawn(move || {
-                let _ = stdin.write_all(&bytes);
-            });
-        }
-    }
-    let max_bytes = config.max_capture_bytes;
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let progress = || cancel.job_output.clone();
-    let stdout = child.stdout.take().map(|pipe| OutputReader::spawn(pipe, &config, &cancelled, progress()));
-    let stderr = child.stderr.take().map(|pipe| OutputReader::spawn(pipe, &config, &cancelled, progress()));
-
-    let (mut status, mut exit_status) = loop {
+) -> io::Result<ProcessTreeStatus> {
+    loop {
         if cancel.is_cancelled() {
-            break (ProcessTreeStatus::Cancelled, None);
+            return Ok(ProcessTreeStatus::Cancelled);
         }
         // The time is read first: a command that has ended is complete, however late this thread is.
-        let expired = Instant::now() >= deadline;
+        let left = limit.left();
         match child.try_wait() {
-            Ok(Some(st)) => break (ProcessTreeStatus::Completed, Some(st)),
-            Ok(None) if !expired => {
-                std::thread::sleep(WAIT_POLL.min(deadline.saturating_duration_since(Instant::now())))
-            }
-            Ok(None) | Err(_) => break (ProcessTreeStatus::TimedOut, None),
-        }
-    };
-    let keeping = config.background.is_some() && status == ProcessTreeStatus::Completed;
-    let cleanup_started = Instant::now();
-    let mut cleanup_deadline =
-        cleanup_started + if keeping { config.cleanup_timeout.min(OPEN_PIPE_LIMIT) } else { config.cleanup_timeout };
-    let mut cleanup_incomplete = !keeping && job.terminate(1).is_err();
-    let mut reaper_needed = false;
-    if exit_status.is_none() {
-        let _ = child.kill();
-        reaper_needed = bounded_wait_child(&mut child, cleanup_deadline).is_none();
-        cleanup_incomplete |= reaper_needed;
-    }
-
-    if keeping {
-        let pending = || [&stdout, &stderr].into_iter().flatten().any(|reader| !reader.thread.is_finished());
-        while pending() && !cancel.is_cancelled() {
-            let remaining = cleanup_deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                // With nobody left to hold the pipes open, the rest of the output only has to be read.
-                let later = cleanup_started + config.cleanup_timeout;
-                if cleanup_deadline == later || !job.wait_until_empty(Duration::ZERO) {
-                    break;
-                }
-                cleanup_deadline = later;
-            }
-            std::thread::sleep(WAIT_POLL.min(remaining));
-        }
-        if pending() {
-            // Stop reading without killing the processes that still have the write ends open.
-            cancelled.store(true, Ordering::Release);
-            cleanup_deadline = Instant::now() + STOP_READING_LIMIT;
+            Ok(Some(_)) => return Ok(ProcessTreeStatus::Completed),
+            Ok(None) if !left.is_zero() => std::thread::sleep(WAIT_POLL.min(left)),
+            Ok(None) | Err(_) => return Ok(ProcessTreeStatus::TimedOut),
         }
     }
-
-    let mut collect = |reader: Option<OutputReader>| {
-        let Some(OutputReader { thread, capture }) = reader else { return (Vec::new(), false) };
-        let stuck = join_until(thread, cleanup_deadline).is_none();
-        if stuck {
-            cleanup_incomplete = true;
-            cancelled.store(true, Ordering::Release);
-        }
-        let (data, truncated) = std::mem::take(&mut *capture.lock().unwrap()).finish(max_bytes);
-        (data, truncated || stuck)
-    };
-    let (raw_stdout, stdout_truncated) = collect(stdout);
-    let (raw_stderr, stderr_truncated) = collect(stderr);
-    let mut warnings = Vec::new();
-    if keeping {
-        if !cancel.is_cancelled() {
-            if let Some(owner) = &config.background {
-                if let Err(error) = owner.retain_child(&job, &child) {
-                    warnings.push(format!("background group could not be retained: {error}"));
-                }
-            }
-        }
-        if cancel.is_cancelled() {
-            status = ProcessTreeStatus::Cancelled;
-            exit_status = None;
-            cleanup_incomplete |= job.terminate(1).is_err();
-        }
-    }
-    if cleanup_incomplete {
-        warnings.push("process-tree cleanup incomplete before deadline".to_owned());
-    }
-    if reaper_needed {
-        spawn_reaper_thread(Some(child), Some(job), None, None, root_pid);
-    }
-    let exit_code = exit_status.and_then(|s| s.code());
-
-    Ok(ProcessTreeOutcome {
-        status,
-        exit_code,
-        exit_status,
-        stdout: decode_raw_output(&raw_stdout),
-        stderr: decode_raw_output(&raw_stderr),
-        stdout_truncated,
-        stderr_truncated,
-        cleanup_incomplete,
-        warnings,
-        duration_ms: started.elapsed().as_millis() as u64,
-        root_pid,
-    })
 }

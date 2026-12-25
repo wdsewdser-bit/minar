@@ -1,9 +1,10 @@
 //! The output of a command: reading it from a pipe that somebody may keep open, and turning its bytes into text.
 
 use std::io::{self, Read};
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::os::fd::AsRawFd as RawPipe;
@@ -11,6 +12,8 @@ use std::os::fd::AsRawFd as RawPipe;
 use std::os::windows::io::AsRawHandle as RawPipe;
 
 use super::read_available;
+use crate::jobs::JobOutputTail;
+use crate::output_limit::Capture;
 
 /// The text of one stream of a process; `lossy` when bytes that no code page knows became U+FFFD.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,14 +64,14 @@ pub fn decode_raw_output(raw: &[u8]) -> DecodedOutput {
 
 /// The most a pipe holds. What comes after that, once the reader has been told to stop, was written later.
 const PIPE_CAPACITY: usize = 64 * 1024;
-pub(super) const PIPE_POLL: Duration = Duration::from_millis(5);
+const PIPE_POLL: Duration = Duration::from_millis(5);
 /// How long a reader that was told to stop may take, also when the machine is busy.
-pub(super) const STOP_READING_LIMIT: Duration = Duration::from_secs(1);
+const STOP_READING_LIMIT: Duration = Duration::from_secs(1);
 /// How long a finished command waits for pipes that a process it left behind may hold open.
 pub(super) const OPEN_PIPE_LIMIT: Duration = Duration::from_millis(150);
 
 /// One output stream of a command, read until its end or until `cancelled`.
-pub(super) struct OutputPipe<'a, R> {
+struct OutputPipe<'a, R> {
     pipe: R,
     cancelled: &'a AtomicBool,
     /// A process that the command left behind may keep the other end open for hours: look instead of waiting.
@@ -77,7 +80,7 @@ pub(super) struct OutputPipe<'a, R> {
 }
 
 impl<'a, R: Read + RawPipe> OutputPipe<'a, R> {
-    pub(super) fn new(pipe: R, cancelled: &'a AtomicBool, poll: bool) -> Self {
+    fn new(pipe: R, cancelled: &'a AtomicBool, poll: bool) -> Self {
         Self { pipe, cancelled, poll, left_after_cancel: PIPE_CAPACITY }
     }
 }
@@ -109,12 +112,7 @@ impl<R: Read + RawPipe> Read for OutputPipe<'_, R> {
 }
 
 /// Read a stream to its end; keep `max_bytes` of it and drain the rest, or the command would block.
-pub(super) fn read_output(
-    pipe: &mut impl Read,
-    max_bytes: usize,
-    progress: Option<crate::jobs::JobOutputTail>,
-    capture: &Mutex<crate::output_limit::Capture>,
-) {
+fn read_output(pipe: &mut dyn Read, max_bytes: usize, progress: Option<JobOutputTail>, capture: &Mutex<Capture>) {
     let mut buf = [0u8; 8192];
     loop {
         match pipe.read(&mut buf) {
@@ -128,6 +126,134 @@ pub(super) fn read_output(
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => break,
         }
+    }
+}
+
+/// A thread that reads one pipe to its end and can be told to stop. It is never joined: it reports its end last.
+pub(crate) struct PipeThread {
+    ended: mpsc::Receiver<()>,
+    cancelled: Arc<AtomicBool>,
+    /// Only Windows can end a read that waits. Elsewhere a reader that does not poll stays until the pipe closes.
+    can_stop: bool,
+    /// The pipe while it is open, for `CancelIoEx`.
+    #[cfg(windows)]
+    handle: Arc<Mutex<Option<usize>>>,
+}
+
+impl PipeThread {
+    pub(crate) fn spawn<R: Read + RawPipe + Send + 'static>(
+        pipe: R,
+        poll: bool,
+        read: impl FnOnce(&mut dyn Read) + Send + 'static,
+    ) -> Self {
+        let (tx, ended) = mpsc::sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancelled);
+        #[cfg(windows)]
+        let handle = Arc::new(Mutex::new(Some(pipe.as_raw_handle() as usize)));
+        #[cfg(windows)]
+        let open = Arc::clone(&handle);
+        std::thread::spawn(move || {
+            let mut pipe = OutputPipe::new(pipe, &stop, poll);
+            read(&mut pipe);
+            // Before the pipe closes: CancelIoEx must never reach a handle that belongs to somebody else by then.
+            #[cfg(windows)]
+            open.lock().unwrap_or_else(|e| e.into_inner()).take();
+            drop(pipe);
+            let _ = tx.send(());
+        });
+        Self {
+            ended,
+            cancelled,
+            can_stop: poll || cfg!(windows),
+            #[cfg(windows)]
+            handle,
+        }
+    }
+
+    pub(crate) fn has_ended_by(&self, deadline: Instant) -> bool {
+        // Disconnected: the thread has panicked, or it has reported before. Both are an end.
+        self.ended.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            != Err(mpsc::RecvTimeoutError::Timeout)
+    }
+
+    /// Tells the reader to stop and waits a moment for it. False: it is stuck, and ends when the pipe closes.
+    pub(crate) fn stop(&self) -> bool {
+        let limit = Instant::now() + if self.can_stop { STOP_READING_LIMIT } else { Duration::ZERO };
+        loop {
+            self.cancelled.store(true, Ordering::Release);
+            // More than once: a read that begins just after the call is not cancelled by it.
+            #[cfg(windows)]
+            if let Some(raw) = *self.handle.lock().unwrap_or_else(|e| e.into_inner()) {
+                super::cancel_io(raw);
+            }
+            if self.has_ended_by(Instant::now() + 10 * PIPE_POLL) {
+                return true;
+            }
+            if Instant::now() >= limit {
+                return false;
+            }
+        }
+    }
+}
+
+/// One output stream of a command, captured up to a limit while the command runs.
+struct OutputReader {
+    thread: PipeThread,
+    capture: Arc<Mutex<Capture>>,
+}
+
+/// Both output streams of a command.
+pub(super) struct OutputReaders {
+    streams: [Option<OutputReader>; 2],
+    max_bytes: usize,
+}
+
+/// What one stream has given; `truncated` when it was more than that.
+pub(super) struct Captured {
+    pub(super) text: DecodedOutput,
+    pub(super) truncated: bool,
+}
+
+impl OutputReaders {
+    /// `poll`: a process that the command leaves behind may keep the pipes open.
+    pub(super) fn of(child: &mut Child, max_bytes: usize, poll: bool, progress: Option<JobOutputTail>) -> Self {
+        fn start<R: Read + RawPipe + Send + 'static>(
+            pipe: R,
+            max_bytes: usize,
+            poll: bool,
+            progress: Option<JobOutputTail>,
+        ) -> OutputReader {
+            let capture = Arc::new(Mutex::new(Capture::default()));
+            let sink = Arc::clone(&capture);
+            let thread = PipeThread::spawn(pipe, poll, move |pipe| read_output(pipe, max_bytes, progress, &sink));
+            OutputReader { thread, capture }
+        }
+        let stdout = child.stdout.take().map(|pipe| start(pipe, max_bytes, poll, progress.clone()));
+        let stderr = child.stderr.take().map(|pipe| start(pipe, max_bytes, poll, progress));
+        Self { streams: [stdout, stderr], max_bytes }
+    }
+
+    /// Stdout and stderr, once they have ended. A stream that is still open at `deadline` gets the time that
+    /// `more_time` allows; after that its reader is told to stop. The flag tells that one of them is stuck.
+    pub(super) fn collect(
+        self,
+        deadline: Instant,
+        more_time: impl Fn() -> Option<Instant>,
+    ) -> (Captured, Captured, bool) {
+        let mut stuck = false;
+        let [stdout, stderr] = self.streams.map(|stream| {
+            let Some(OutputReader { thread, capture }) = stream else {
+                return Captured { text: decode_raw_output(&[]), truncated: false };
+            };
+            let ended = thread.has_ended_by(deadline)
+                || more_time().is_some_and(|later| thread.has_ended_by(later))
+                || thread.stop();
+            stuck |= !ended;
+            let (data, truncated) = std::mem::take(&mut *capture.lock().unwrap()).finish(self.max_bytes);
+            Captured { text: decode_raw_output(&data), truncated: truncated || !ended }
+        });
+        (stdout, stderr, stuck)
     }
 }
 

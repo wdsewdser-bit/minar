@@ -2,49 +2,40 @@
 //! list), a process group elsewhere. The time to clean up is limited; what is left then goes to a thread in the background.
 
 use harness_types::{Clock, SystemClock};
-use std::io::{self, Read, Write};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::io;
+use std::process::{Child, ExitStatus};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::jobs::CancelToken;
 
 mod output;
+mod run;
 #[cfg(not(windows))]
 mod unix;
 #[cfg(windows)]
 mod windows;
 
+pub(crate) use output::PipeThread;
 pub use output::{decode_raw_output, DecodedOutput};
-use output::{read_output, OutputPipe, OPEN_PIPE_LIMIT, PIPE_POLL, STOP_READING_LIMIT};
-
-#[cfg(windows)]
-pub use windows::read_available;
-#[cfg(windows)]
-pub use windows::{
-    is_process_alive, run_command_in_job, spawn_in_job, spawn_tree_with_hooks, terminate_process_tree_toolhelp,
-    JobObject,
-};
-#[cfg(windows)]
-pub(crate) use windows::{process_creation_time, spawn_in_job_with_breakaway};
-
-#[cfg(windows)]
-pub(crate) use windows::{
-    bounded_wait_child, open_process_sync_handle, spawn_reaper_thread, wait_process_or_stop_event, WinEvent,
-};
+pub use run::run_command_in_job;
+pub(crate) use run::{join_until, spawn_reaper_thread};
 
 #[cfg(not(windows))]
-pub use unix::read_available;
-#[cfg(not(windows))]
-pub(crate) use unix::{bounded_wait_child, join_until, spawn_reaper_thread};
+use unix as platform;
+#[cfg(windows)]
+use windows as platform;
 
-#[cfg(not(windows))]
-pub use unix::{
-    is_process_alive, run_command_in_job, spawn_in_job, spawn_tree_with_hooks, terminate_process_tree_toolhelp,
-    JobObject,
+pub(crate) use platform::bounded_wait_child;
+pub use platform::{
+    is_process_alive, read_available, spawn_in_job, spawn_tree_with_hooks, terminate_process_tree_toolhelp, JobObject,
 };
+use platform::{spawn_tree, wait_for_end};
+#[cfg(windows)]
+use windows::cancel_io;
+#[cfg(windows)]
+pub(crate) use windows::{process_creation_time, spawn_in_job_with_breakaway, wait_process_or_stop_event, WinEvent};
 
 /// 默认单次命令输出最大捕获字节数（4 MiB），超出部分丢弃但继续排空管道防止死锁。
 /// Default per-stream capture limit (4 MiB); excess bytes are drained without blocking the child.
@@ -161,9 +152,29 @@ pub struct ProcessTreeOutcome {
     pub root_pid: u32,
 }
 
+impl ProcessTreeOutcome {
+    /// Of a command whose time was over, or that was cancelled, before it began.
+    fn not_started(status: ProcessTreeStatus) -> Self {
+        Self {
+            status,
+            exit_code: None,
+            exit_status: None,
+            stdout: decode_raw_output(&[]),
+            stderr: decode_raw_output(&[]),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            cleanup_incomplete: false,
+            warnings: Vec::new(),
+            duration_ms: 0,
+            root_pid: 0,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     /// A thread that wakes up late (a busy machine) must not turn a finished command into one that was cut off.
     #[test]

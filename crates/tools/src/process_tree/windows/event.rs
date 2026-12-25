@@ -1,15 +1,15 @@
 //! Waiting for the end of a process or for an event, whichever comes first.
 
 use std::io;
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{CloseHandle, FALSE, HANDLE, TRUE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetExitCodeProcess, OpenProcess, SetEvent, WaitForMultipleObjects, INFINITE,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    CreateEventW, GetExitCodeProcess, SetEvent, WaitForMultipleObjects, INFINITE,
 };
 
-/// Win32 手动重置事件对象（用于即时取消等待与守护退出监视）/ Win32 manual-reset event.
+/// An event that wakes a thread that waits for it.
 pub(crate) struct WinEvent {
     handle: HANDLE,
 }
@@ -56,33 +56,14 @@ impl Drop for WinEvent {
     }
 }
 
-/// 打开一个独立等待句柄供守护进程退出监视线程使用（WaitForMultipleObjects）。
-pub(crate) fn open_process_sync_handle(pid: u32) -> Option<HANDLE> {
-    if pid == 0 {
+/// The exit code of a process once it has ended; `None` when the event came first.
+pub(crate) fn wait_process_or_stop_event(process: &OwnedHandle, stop: &WinEvent) -> Option<i32> {
+    let process = process.as_raw_handle() as HANDLE;
+    let handles = [process, stop.raw()];
+    if unsafe { WaitForMultipleObjects(2, handles.as_ptr(), FALSE, INFINITE) } != WAIT_OBJECT_0 {
         return None;
     }
-    let h = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) };
-    if h.is_null() {
-        None
-    } else {
-        Some(h)
-    }
-}
-
-pub(crate) fn wait_process_or_stop_event(proc_handle: HANDLE, stop_ev: &WinEvent) -> Option<i32> {
-    let handles = [proc_handle, stop_ev.raw()];
-    let res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), FALSE, INFINITE) };
-    if res == WAIT_OBJECT_0 {
-        let mut code: u32 = 1;
-        let ok = unsafe { GetExitCodeProcess(proc_handle, &mut code) } != 0;
-        unsafe {
-            CloseHandle(proc_handle);
-        }
-        Some(if ok { code as i32 } else { 1 })
-    } else {
-        unsafe {
-            CloseHandle(proc_handle);
-        }
-        None
-    }
+    let mut code: u32 = 1;
+    let known = unsafe { GetExitCodeProcess(process, &mut code) } != 0;
+    Some(if known { code as i32 } else { 1 })
 }
