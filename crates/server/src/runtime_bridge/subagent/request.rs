@@ -139,7 +139,23 @@ pub(in crate::runtime_bridge) fn task_summary(task: &str) -> String {
             }
         })
         .unwrap_or(task.len());
-    bounded(&task[..end].split_whitespace().collect::<Vec<_>>().join(" "), 40)
+    short_line(&task[..end].split_whitespace().collect::<Vec<_>>().join(" "), 80)
+}
+
+/// The beginning of `line` that fits into `columns`, with "…" when something is left out. A character that is not ASCII
+/// takes two columns. A word is only cut when it is as long as half a line, like a path.
+fn short_line(line: &str, columns: usize) -> String {
+    let mut width = 0;
+    let end = line.char_indices().find_map(|(i, c)| {
+        width += if c.is_ascii() { 1 } else { 2 };
+        (width > columns).then_some(i)
+    });
+    let Some(end) = end else { return line.to_owned() };
+    let (head, rest) = line.split_at(end);
+    let in_word = |c: char| c.is_ascii() && c != ' ';
+    let words = if rest.starts_with(in_word) { head.trim_end_matches(in_word) } else { head };
+    let kept = if words.len() * 2 < head.len() { head } else { words };
+    format!("{}…", kept.trim_end())
 }
 
 fn short_name(source: &str) -> String {
@@ -150,5 +166,22 @@ fn short_name(source: &str) -> String {
         "Subagent".into()
     } else {
         name.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::task_summary;
+
+    #[test]
+    fn a_summary_is_the_first_sentence_and_ends_between_two_words() {
+        assert_eq!(task_summary("  Fix the\tparser. Then test it."), "Fix the parser.");
+        let long = "The network of this computer was down for a few minutes and the work goes on where it stopped";
+        assert_eq!(task_summary(long), "The network of this computer was down for a few minutes and the work goes on…");
+        assert_eq!(task_summary(&format!("{} more", "a".repeat(80))), format!("{}…", "a".repeat(80)));
+        let path = format!("Read D:/{}", "x".repeat(90));
+        assert_eq!(task_summary(&path), format!("{}…", &path[..80]));
+        assert_eq!(task_summary(&"查".repeat(41)), format!("{}…", "查".repeat(40)));
+        assert_eq!(task_summary(&"查".repeat(40)), "查".repeat(40));
     }
 }

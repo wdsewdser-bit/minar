@@ -238,8 +238,9 @@ async fn subagent_tool_rejects_empty_task_and_lists_named_children_in_all_states
     send(&f, &sid, "named-fail-turn").await;
     let failed = f.until("the notice about the child: failed", || notice(&f, &sid, "failed")).await;
     let failed = &failed["notification"];
-    assert_eq!(failed["task_summary"], "查".repeat(40));
-    let prefix = format!("Subagent fleet-js ({}) failed: Connection failed: ", "查".repeat(40));
+    let summary = "查".repeat(40) + "…";
+    assert_eq!(failed["task_summary"], summary);
+    let prefix = format!("Subagent fleet-js ({summary}) failed: Connection failed: ");
     assert!(failed["summary"].as_str().unwrap().starts_with(&prefix), "{failed}");
     assert!(failed["error"].as_str().unwrap().contains("mid-stream network fixture failure"), "{failed}");
 
