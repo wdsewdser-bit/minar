@@ -3,7 +3,8 @@
 import { isThinkingBlock } from "./plan.mjs";
 
 const hasBlocks = (entry) => entry.type === "assistant" && Array.isArray(entry.message?.content);
-const isThinkingOnly = (entry) => hasBlocks(entry) && entry.message.content.every(isThinkingBlock);
+const isThinkingOnly = (entry) =>
+  hasBlocks(entry) && entry.message.content.length > 0 && entry.message.content.every(isThinkingBlock);
 const uuidsOf = (entries) => new Set(entries.map((entry) => entry.uuid).filter(Boolean));
 
 export function verifyStrippedTranscript({

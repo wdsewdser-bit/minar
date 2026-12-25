@@ -4,7 +4,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { ClaudeBridgeSession } from "../session.mjs";
@@ -13,62 +12,7 @@ import { stripTailFile } from "../tail-strip/apply.mjs";
 import { StripConcurrentWriteError, StripForbiddenError, StripVerificationError } from "../tail-strip/errors.mjs";
 import { isRealUserEntry, parseTranscriptJsonl, stripTailFromEntries } from "../tail-strip/plan.mjs";
 import { verifyPostStripCacheHit } from "../tail-strip/verify.mjs";
-
-const OK_SELFCHECK = async () => ({
-  checked_at: Date.now(),
-  sdk: { available: true, version: "0.3.325", resume_session_at_supported: true, error: null },
-  cli: { available: true, version: "2.1.319", resume_session_at_supported: true, error: null },
-  rewind_available: true,
-  preferred_transport: "sdk",
-  can_tail_strip_thinking: true,
-  warnings: [],
-});
-
-function makeTempDir(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hbridge-strip-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  return dir;
-}
-
-function writeJsonl(filePath, entries) {
-  fs.writeFileSync(filePath, entries.map((e) => JSON.stringify(e)).join("\n") + "\n", "utf8");
-}
-
-function makeTwoTurnTranscript() {
-  return [
-    { type: "user", uuid: "u1", parentUuid: null, message: { role: "user", content: "Turn 1 question" } },
-    {
-      type: "assistant",
-      uuid: "a1-think",
-      parentUuid: "u1",
-      message: { id: "m1", role: "assistant", content: [{ type: "thinking", thinking: "secret1", signature: "sig1" }] },
-    },
-    {
-      type: "assistant",
-      uuid: "a1-text",
-      parentUuid: "a1-think",
-      message: { id: "m1", role: "assistant", content: [{ type: "text", text: "Answer 1" }] },
-    },
-    {
-      type: "user",
-      uuid: "u2",
-      parentUuid: "a1-text",
-      message: { role: "user", content: [{ type: "text", text: "Turn 2 question" }] },
-    },
-    {
-      type: "assistant",
-      uuid: "a2-think",
-      parentUuid: "u2",
-      message: { id: "m2", role: "assistant", content: [{ type: "thinking", thinking: "secret2", signature: "sig2" }] },
-    },
-    {
-      type: "assistant",
-      uuid: "a2-text",
-      parentUuid: "a2-think",
-      message: { id: "m2", role: "assistant", content: [{ type: "text", text: "Answer 2" }] },
-    },
-  ];
-}
+import { makeTempDir, makeTwoTurnTranscript, OK_SELFCHECK, writeJsonl } from "./strip-fixture.mjs";
 
 test("jsonl_strip_disabled_by_default_per_handoff_architecture_decision_1", async (t) => {
   const dir = makeTempDir(t);
@@ -272,6 +216,20 @@ test("jsonl_strip_image_only_tail_turn_preserves_prior_turn_thinking", (t) => {
   // 第一轮思考完整保留 / Turn 1 cached thinking must remain untouched
   assert.equal(after.find((e) => e.uuid === "a1-th").message.content[0].thinking, "cached-turn1-think");
   assert.deepEqual(after.find((e) => e.uuid === "a2-th").message.content, [{ type: "text", text: "I see image" }]);
+});
+
+test("an answer without content in the last turn does not undo the strip", (t) => {
+  const file = path.join(makeTempDir(t), "empty-content.jsonl");
+  const entries = makeTwoTurnTranscript();
+  const empty = {
+    type: "assistant",
+    uuid: "a2-empty",
+    parentUuid: "a2-text",
+    message: { role: "assistant", content: [] },
+  };
+  writeJsonl(file, [...entries, empty]);
+  assert.equal(stripTailFile(file).changed, true);
+  assert.deepEqual(parseTranscriptJsonl(fs.readFileSync(file, "utf8")).at(-1), empty);
 });
 
 test("jsonl_strip_refuses_unclosed_tool_use_in_transcript_tail", (t) => {
