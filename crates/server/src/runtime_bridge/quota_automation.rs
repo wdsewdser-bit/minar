@@ -118,7 +118,7 @@ impl RuntimeService {
         }
         let nearly_used = self.nearly_used(config, now)?;
         if !nearly_used.is_empty() {
-            let children = self.running_children();
+            let children = self.running_children()?;
             self.tell_active_sessions(&nearly_used, now, switch_account)?;
             for child in children {
                 self.tell_running_child(child, &nearly_used, now)?;
@@ -173,23 +173,21 @@ impl RuntimeService {
         Some(())
     }
 
-    /// The subagents that run now, with the route of their last request.
-    fn running_children(&self) -> Vec<(String, String, i64, String, String)> {
+    /// The subagents that run now, with the route of their turn.
+    ///
+    /// The store also knows the route of a child that a hot switch handed over to this process.
+    fn running_children(&self) -> Result<Vec<(String, String, i64, String, String)>> {
         let runs: Vec<_> = {
             let runs = self.registry.subagent_runs.lock().expect("subagent runs");
             runs.iter().map(|(child, run)| (child.clone(), run.parent.clone(), run.started_ms)).collect()
         };
-        let baselines = self.registry.cache_keepalive.children.lock().expect("children");
-        let route = |child: &str| {
-            let request = &baselines.get(child)?.request;
-            Some((request.provider_id.as_str().to_owned(), request.model_id.clone()))
-        };
-        runs.into_iter()
-            .filter_map(|(child, parent, started_ms)| {
-                let (provider, model) = route(&child)?;
-                Some((child, parent, started_ms, provider, model))
-            })
-            .collect()
+        let mut children = Vec::with_capacity(runs.len());
+        for (child, parent, started_ms) in runs {
+            if let Some((provider, model)) = notification_session_route(&self.store, &child)? {
+                children.push((child, parent, started_ms, provider, model));
+            }
+        }
+        Ok(children)
     }
 
     /// The sessions without a parent that run, or that the user wrote to a moment ago.

@@ -301,6 +301,26 @@ async fn a_child_that_is_stopped_after_the_switch_stops_its_command() {
     busy.assert_nothing_lost(&["B"]).await;
 }
 
+/// The new process has never sent a request of these children, and still has to know whose quota they spend.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 4)]
+async fn children_that_were_handed_over_hear_that_the_quota_is_nearly_used_up() {
+    let busy = Busy::start().await;
+    let manifest = busy.fence(async {}).await;
+    let new = busy.take_over(&manifest).await;
+    std::fs::write(busy.workspace.join("quota-high"), "").unwrap();
+    let bridge = new.registry.claude_bridge().unwrap();
+    busy.f.until("the account reports its quota", || bridge.cached_usage()["stale"] == false).await;
+    new.quota_tick(auth::now_ms()).unwrap();
+    let told = |child: &str| {
+        let warnings = busy.f.events(child, "provider.warning");
+        warnings.iter().any(|event| event["code"] == "QUOTA_CHILD_NOTICE" && event["state"] == "told")
+    };
+    let children: Vec<_> = new.registry.hot_child_actors().into_iter().map(|(child, ..)| child).collect();
+    assert_eq!(children.len(), 2);
+    busy.f.until("both children are told", || children.iter().all(|child| told(child))).await;
+    busy.assert_nothing_lost(&["A", "B"]).await;
+}
+
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_drain_holds_the_next_commands_and_lets_them_run_when_it_is_given_up() {
     let busy = Busy::start().await;
