@@ -104,6 +104,7 @@ function Start-HarnessInstance($Descriptor, [string]$LogBase) {
     }
     try {
         $p = Start-Process -FilePath $Descriptor.exe -ArgumentList $Descriptor.arguments -WorkingDirectory $Descriptor.working_dir -WindowStyle Hidden -RedirectStandardOutput "$LogBase.out" -RedirectStandardError "$LogBase.err" -PassThru
+        $null = $p.Handle   # keeps ExitCode readable after exit
     } finally {
         foreach ($name in $saved.Keys) { Set-Item -LiteralPath "Env:$name" -Value $saved[$name] }
     }
