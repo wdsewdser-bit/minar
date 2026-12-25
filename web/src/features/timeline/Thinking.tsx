@@ -13,7 +13,8 @@ interface ThinkingTextProps {
   layoutOrder?: readonly string[];
 }
 
-/** One line that opens to the whole text. While the text streams in, the line shows the newest part. */
+/** One line that opens to the whole text. While the text streams in, the line shows the newest part. Claude comes to the
+ *  point at the end of a thought, so there the line stays at the end. */
 export function Thinking(
   props: ThinkingTextProps & {
     tokens?: number;
@@ -56,7 +57,7 @@ export function Thinking(
               {props.live ? t("in progress · ") : ""}
               {counting()
                 ? t("about {n} tokens", { n: props.tokens!.toLocaleString(locale) })
-                : thinkingPreview(props.reasoning ?? "", props.live)}
+                : thinkingPreview(props.reasoning ?? "", props.live || (claude() && !props.deferred))}
             </span>
             <Show when={!counting() && (props.tokens ?? 0) > 0}>
               <span class="t">{props.tokens} tok</span>

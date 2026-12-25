@@ -102,6 +102,60 @@ test("the newest thinking of a running turn stands outside the group of tools", 
   assert.doesNotMatch(html, / The text of this part has not come back yet\.</); // No char count while running
 });
 
+test("the closed row of a thought of Claude stays at its end, that of another model at its beginning", () => {
+  const reasoning = "I read the code first.\n\nThen I look at the tests.\n\n先改桥接，再补测试。\n";
+  const line = (props: object) => htmlOf(() => Thinking({ reasoning, ...props })).match(/class="s">([^<]*)</)?.[1];
+  assert.equal(line({ model: "claude-opus-5-6" }), "先改桥接，再补测试。");
+  assert.equal(line({ backend: "claude-bridge" }), "先改桥接，再补测试。");
+  assert.equal(line({ model: "gpt-5.5" }), "I read the code first.");
+  assert.equal(
+    line({ model: "claude-opus-5-6", deferred: true }),
+    "I read the code first.",
+    "only the beginning is here",
+  );
+});
+
+test("a thought keeps its last title when the turn goes on, alone and among the tools", () => {
+  const titles = "Reading the code.\nPlanning the change.\n";
+  const turn = (model: string, parts: object[]) => {
+    restartEvents();
+    const events = [
+      nextEvent("input.enqueued", { input_id: "i1", message_id: "u1", text: "check it" }),
+      nextEvent("run.started", { input_ids: ["i1"], model }, "r1"),
+      ...parts.map((data) => nextEvent("call_id" in data ? "tool.state" : "message.part", { ...data }, "r1")),
+    ];
+    return visibleText(sessionHtml(MessageList, events, "r1", []));
+  };
+  const thought = { message_id: "m", step_id: "a", kind: "reasoning", text: titles };
+  const alone = [thought, { message_id: "m", step_id: "a", kind: "text", text: "先看一下。" }];
+  assert.match(turn("claude-opus-5-6", alone), /Thoughts\s*Planning the change\.\s*先看一下。/);
+  assert.match(turn("gpt-5.5", alone), /Thoughts\s*Reading the code\.\s*先看一下。/);
+
+  const tool = (call_id: string) => ({ call_id, name: "read", state: "completed" });
+  const among = [tool("t1"), thought, tool("t2"), { message_id: "m", step_id: "b", kind: "text", text: "好了。" }];
+  setFoldOpen("group:t1", true);
+  assert.match(turn("claude-opus-5-6", among), /Thoughts\s*Planning the change\./);
+
+  const empty = [{ ...thought, text: "" }, alone[1]];
+  assert.doesNotMatch(turn("claude-opus-5-6", empty), /Thoughts|no thinking text/);
+
+  // A message that comes into the running turn takes the thoughts after it below itself.
+  restartEvents();
+  const joined = [
+    nextEvent("input.enqueued", { input_id: "i1", message_id: "u1", text: "check it" }),
+    nextEvent("run.started", { input_ids: ["i1"], model: "claude-opus-5-6" }, "r1"),
+    nextEvent("message.part", { message_id: "m", step_id: "a", kind: "text", text: "先看一下。" }, "r1"),
+    nextEvent("input.enqueued", { input_id: "i2", message_id: "u2", text: "the tests too" }),
+    nextEvent("input.delivered", { input_id: "i2", effective_at: "next_step" }, "r1"),
+    nextEvent("message.part", { ...thought, step_id: "b" }, "r1"),
+    nextEvent("message.part", { message_id: "m", step_id: "b", kind: "text", text: "也看测试。" }, "r1"),
+  ];
+  assert.match(
+    visibleText(sessionHtml(MessageList, joined, "r1", [])),
+    /the tests too[\s\S]*Thoughts\s*Planning the change\.\s*也看测试。/,
+  );
+});
+
 test("missing thinking is explained, and no thinking shows nothing", () => {
   assert.equal(
     visibleText(renderToString(() => Thinking({ status: "not_thought", tokens: 0, model: "claude-haiku-5-5" }))).trim(),

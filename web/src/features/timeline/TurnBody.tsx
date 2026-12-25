@@ -51,6 +51,8 @@ export function TurnBody(props: {
   /** Text that streams in and is not in the events yet. */
   pending?: TurnFlowOptions["pending"];
   running: boolean;
+  /** The model that answers. */
+  model?: string;
   /** No turn of the session runs. */
   idle?: boolean;
   runEnded?: (callId: string) => boolean;
@@ -76,6 +78,7 @@ export function TurnBody(props: {
   });
   const events = createLogMemo(() => props.events);
   const running = createQuiet(() => props.running);
+  const model = createQuiet(() => props.model);
   const turn = createMemo(() => turnParts(events()));
   const preparation = createMemo(() => turn().preparation);
   const hasReply = createMemo(() => turn().hasReply);
@@ -152,6 +155,7 @@ export function TurnBody(props: {
                           inBackground={inBackground}
                           now={now()}
                           streaming={streaming(id)}
+                          model={model()}
                           thinkingScroll={props.thinkingScroll}
                           layoutOrder={keys()}
                           reasoningFoldId={(item) => reasoningKey(item.messageId, item.key)}
@@ -165,6 +169,8 @@ export function TurnBody(props: {
                       {(thought) => (
                         <Thinking
                           reasoning={thought().text}
+                          model={model()}
+                          status="unknown"
                           live={streaming(id)}
                           tokens={streaming(id) ? thinkingTokens() : undefined}
                           foldId={id}
