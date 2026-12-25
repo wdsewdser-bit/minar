@@ -205,9 +205,6 @@ impl WindowTurn {
         }
         state.observed = true;
         if state.window.request != request {
-            if state.batch_ledger_failed {
-                state.requested = false;
-            }
             state.batch_ledger_failed = false;
             state.high_context_hint_sent = false;
             state.window.request = request.into();
@@ -400,6 +397,17 @@ impl WindowTurn {
 
     pub(crate) fn budget_message(&self) -> String {
         self.pause_message(self.exhausted_rollovers.load(Ordering::Relaxed))
+    }
+
+    /// Why a child that has ended its turn is not done: its windows are used up, or the one it expects never came.
+    pub(crate) async fn unfinished(&self) -> Option<String> {
+        if self.budget_exhausted() {
+            return Some(self.budget_message());
+        }
+        self.rollover_budget?;
+        let state = self.state.lock().await;
+        let reason = state.unfinished.clone().or_else(|| state.requested.then(|| "请求没有得到答复".to_owned()))?;
+        Some(harness_runtime::rollover::lost_window_message(&reason))
     }
 
     pub(super) fn pause_message(&self, rollovers: u64) -> String {

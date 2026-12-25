@@ -323,15 +323,18 @@ impl RuntimeService {
             }
         };
         let stream = self.resume_live_stream(live, inner);
-        // Same terminal budget check as the ordinary Claude provider stream. In
+        // The same check at the end as in the ordinary Claude provider stream. In
         // particular a child crossing its switch cap must remain paused, not succeeded.
-        let stream: ModelStream = Box::pin(stream.map(move |event| {
-            if matches!(event, Ok(ModelEvent::Finished { .. })) {
-                if let Some(message) = mcp.hot_window_budget_error(&sid) {
-                    return Err(ProviderError::Protocol { message });
+        let stream: ModelStream = Box::pin(stream.then(move |event| {
+            let ended = matches!(event, Ok(ModelEvent::Finished { .. })).then(|| (mcp.clone(), sid.clone()));
+            async move {
+                if let Some((mcp, sid)) = ended {
+                    if let Some(message) = mcp.hot_window_unfinished(&sid).await {
+                        return Err(ProviderError::Protocol { message });
+                    }
                 }
+                event
             }
-            event
         }));
         self.adopt(turn, Resume::Stream(stream)).await;
     }

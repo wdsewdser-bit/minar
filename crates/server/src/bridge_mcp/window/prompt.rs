@@ -7,6 +7,7 @@ pub(super) const NEED_LEDGER: &str = "Ledger is stale. Call ledger_append with t
 pub(super) const CALL_NEW: &str = "Call context(action:new) yourself; do not leave the switch to the user for confirmation. Call it immediately after writing the ledger.";
 pub(super) const LEDGER_BYTES: usize = 24 * 1024;
 pub(super) const HANDOFF_BYTES: usize = 96 * 1024;
+pub(super) const MESSAGE_BYTES: usize = 16 * 1024;
 pub(super) const HANDOFF_NEXT: &str = "\n\nNow carry out the next authorized unfinished step in the ledger; if none remains, report the result or blocker to the user. Start from the ledger notes and read only the part you are about to change, whole files only when that is not enough. Notes may be stale: check the exact lines before editing; never edit from a note alone.";
 
 /// Shared reminder text. `can_switch` is false where the model cannot request a window itself.
@@ -119,6 +120,34 @@ pub(super) fn continuation_request(original: &str, input_seq: Option<u64>) -> St
         "{}\n[… original request: {reference}; consult before acting if details matter …]\n{}",
         &original[..head],
         &original[tail..]
+    )
+}
+
+/// What reached the turn after its request stands behind it: the next window knows nothing of it. If it is too much, the
+/// newest messages are kept.
+pub(super) fn with_messages(request: String, messages: &Value) -> String {
+    let messages: Vec<&str> = messages.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let mut room = MESSAGE_BYTES;
+    let mut kept = Vec::new();
+    for text in messages.iter().rev() {
+        let end = text.floor_char_boundary(room);
+        if end == text.len() {
+            kept.push((*text).to_owned());
+        } else if kept.is_empty() {
+            kept.push(format!("{}\n[… cut here …]", &text[..end]));
+        } else {
+            break;
+        }
+        room -= end;
+    }
+    if kept.is_empty() {
+        return request;
+    }
+    let left_out = if kept.len() < messages.len() { " Older ones are left out." } else { "" };
+    kept.reverse();
+    format!(
+        "{request}\n\n[Messages that arrived while you worked on this request, oldest first. The last window has read them.{left_out}]\n{}",
+        kept.join("\n\n")
     )
 }
 

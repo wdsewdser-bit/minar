@@ -439,9 +439,9 @@ impl BridgeMcpServer {
             .unwrap_or_default()
     }
 
-    pub(crate) fn hot_window_budget_error(&self, sid: &str) -> Option<String> {
+    pub(crate) async fn hot_window_unfinished(&self, sid: &str) -> Option<String> {
         let window = self.inner.sessions.lock().expect("MCP sessions").get(sid)?.window.clone()?;
-        window.budget_exhausted().then(|| window.budget_message())
+        window.unfinished().await
     }
 
     pub(crate) fn hot_port(&self) -> Option<u16> {

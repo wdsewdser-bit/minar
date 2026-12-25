@@ -76,6 +76,9 @@ struct State {
     #[serde(default)]
     voluntary_retry_used: bool,
     failed_hard_native: Option<String>,
+    /// A child ended its turn in expectation of a new window, and this is why none came.
+    #[serde(default)]
+    unfinished: Option<String>,
     degraded: bool,
 }
 

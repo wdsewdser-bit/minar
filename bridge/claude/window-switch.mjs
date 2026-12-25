@@ -230,13 +230,16 @@ class WindowControl {
   }
 
   /** What the host decides about the window. `proposal` is the next one when the turn has to go on there. */
-  async #ask(op) {
+  async #ask(op, more = {}) {
     const turn = this.#session.activeTurn;
-    const { native } = this.#request;
-    const { messages, messageWaits: message_waits } = turn;
-    const plan = await this.#window.call(op, { native, messages, message_waits });
+    const native = this.#request?.native;
+    const args = { ...more, native, messages: turn?.messages, message_waits: turn?.messageWaits };
+    const plan = await this.#window.call(op, args);
     if (!plan.switch) return plan;
-    if (!this.#canLeave()) return this.#stay("A message or a cancellation arrived before the boundary");
+    if (!this.#canLeave()) {
+      const goesOn = op === "prepare"; // after "complete" there is no model that could hear the answer
+      return this.#stay("A message or a cancellation arrived before the boundary", goesOn);
+    }
     this.proposal = { ...plan, old: native };
     turn.windowTransition = true;
     return plan;
@@ -248,11 +251,10 @@ class WindowControl {
   }
 
   /** The answer of the host has what a model must hear that has asked for the new window. */
-  #stay(message) {
+  #stay(message, goesOn = true) {
     const message_waits = this.#session.activeTurn?.messageWaits;
-    return this.#window
-      .call("failed", { message, message_waits, continuing_old_window: this.#active() })
-      .catch(() => ({}));
+    const continuing_old_window = goesOn && Boolean(this.#active());
+    return this.#window.call("failed", { message, message_waits, continuing_old_window }).catch(() => ({}));
   }
 
   /** Returns whether the message belongs to the turn. */
@@ -320,11 +322,8 @@ class WindowControl {
   }
 
   async #onResult(msg) {
-    if (this.proposal && !msg.is_error && msg.stop_reason === "tool_use") {
-      addToSplit(this.#usage, msg.usage);
-      this.#session.emit("window_usage", { usage: msg.usage ?? null });
-      return false; // This result ends the window, not the turn.
-    }
+    const at_batch = !msg.is_error && msg.stop_reason === "tool_use";
+    if (this.proposal && at_batch) return this.#leaveWindow(msg);
     if (this.proposal) {
       const message = "Claude did not stop successfully at the tool boundary";
       await this.#window.call("failed", { message, continuing_old_window: false }).catch(() => {});
@@ -335,13 +334,22 @@ class WindowControl {
       msg.is_error === false &&
       (["end_turn", "stop", "stop_sequence"].includes(msg.stop_reason) ||
         (msg.stop_reason == null && msg.subtype === "success"));
-    await this.#window.call("complete", { normal }).catch(() => {});
+    // The model may have asked for a window without an answer. Then it ended its turn because it expects the next one.
+    await this.#ask("complete", { normal, at_batch }).catch(() => {});
+    if (this.proposal) return this.#leaveWindow(msg);
     if (this.#usage.split) {
       // The result has the sum of all windows. The host also gets the last one, to tell a report from a lower bound.
       msg.harness_window_result_usage = msg.usage ?? null;
       if (this.#usage.before && msg.usage) msg.usage = addUsage(this.#usage.before, msg.usage);
     }
     return true;
+  }
+
+  /** This result ends the window, not the turn. */
+  #leaveWindow(msg) {
+    addToSplit(this.#usage, msg.usage);
+    this.#session.emit("window_usage", { usage: msg.usage ?? null });
+    return false;
   }
 }
 

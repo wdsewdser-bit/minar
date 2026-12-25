@@ -14,6 +14,7 @@ const REFUSED = "Context switch cancelled at the tool boundary: a message for yo
 class Host {
   ops = [];
   requested = false;
+  planned = false;
   onPrepare = async () => {};
 
   constructor() {
@@ -22,19 +23,34 @@ class Host {
       for await (const chunk of req) raw += chunk;
       const args = JSON.parse(raw);
       this.ops.push(args);
-      const reply = (await this[args.op]?.(args)) ?? { ok: true };
-      res.writeHead(200, { "content-type": "application/json" });
+      const answer = async () => (await this[args.op]?.(args)) ?? { ok: true };
+      const [status, reply] = await answer().then(
+        (value) => [200, value],
+        (error) => [500, { error: error.message }],
+      );
+      res.writeHead(status, { "content-type": "application/json" });
       res.end(JSON.stringify(reply));
     });
   }
 
   async prepare({ native, message_waits }) {
-    await this.onPrepare();
     const requested = this.requested;
+    await this.onPrepare();
     this.requested = false;
     if (!requested) return { switch: false };
     if (message_waits) return { switch: false, switch_rejected: REFUSED };
+    this.planned = true;
     return { switch: true, token: "proposal", old: native, limit_tokens: 1000, prompt: CONTINUATION };
+  }
+
+  complete(args) {
+    return this.requested && args.normal ? this.prepare(args) : { ok: true };
+  }
+
+  failed() {
+    const asked = this.requested || this.planned;
+    this.requested = this.planned = false;
+    return asked ? { ok: true, switch_rejected: REFUSED } : { ok: true };
   }
 
   commit() {
@@ -90,6 +106,7 @@ class ScriptedClaude {
       await answer.during?.();
       const results = tool_calls.map((call) => ({ type: "tool_result", tool_use_id: call.tool_use_id, content: "ok" }));
       yield { type: "user", session_id: native, message: { content: results } };
+      if (answer.unheard) continue; // the command line did not run the hook
       const decision = await options.hooks.PostToolBatch[0].hooks[0]({ session_id: native, tool_calls });
       claude.decisions.push(decision);
       if (decision.continue === false) return yield { ...result, stop_reason: "tool_use" };
@@ -156,4 +173,81 @@ test("a child that read a message of its parent still gets the window that it as
     claude.requests.map((request) => request.native),
     ["old", "old", "old", "new"],
   );
+});
+
+const heard = (decision) => decision.hookSpecificOutput?.additionalContext;
+const NEW_WINDOW = { native: "new", answers: [{ text: "DONE" }] };
+
+test("a message that comes together with the request is read first, and the model hears why the window stays", async (t) => {
+  const { claude, host, summary } = await resumedTurn(t, ({ bridge, host }) => {
+    const asks = asksForWindow(host);
+    const asksWhileMessageComes = {
+      ...asks,
+      during() {
+        asks.during();
+        return bridge.steer(MESSAGE);
+      },
+    };
+    return [{ native: "old", answers: [asksWhileMessageComes, asks, GOES_ON] }, NEW_WINDOW];
+  });
+  assert.equal(heard(claude.decisions[0]), REFUSED);
+  assert.deepEqual(claude.requests[1].new, [MESSAGE]);
+  const asked = host.ops.filter((args) => args.op === "prepare");
+  assert.deepEqual(
+    asked.map(({ message_waits, messages }) => ({ message_waits, messages })),
+    [
+      { message_waits: true, messages: [MESSAGE] },
+      { message_waits: false, messages: [MESSAGE] },
+    ],
+    "the host gets the message for the next window",
+  );
+  assert.equal(summary.result_text, "DONE");
+});
+
+test("a message that comes while the host plans the next window keeps the turn in the old one", async (t) => {
+  const { claude, host, summary } = await resumedTurn(t, ({ bridge, host }) => {
+    host.onPrepare = async () => {
+      if (host.count("prepare") === 1) await bridge.steer(MESSAGE);
+    };
+    return [{ native: "old", answers: [asksForWindow(host), asksForWindow(host), GOES_ON] }, NEW_WINDOW];
+  });
+  assert.equal(host.ops.find((args) => args.op === "failed").message_waits, true);
+  assert.equal(heard(claude.decisions[0]), REFUSED);
+  assert.deepEqual(claude.requests[1].new, [MESSAGE]);
+  assert.equal(summary.result_text, "DONE", "the next request for a window is not refused");
+});
+
+test("the model hears that the host could not plan the window it asked for", async (t) => {
+  const { claude, summary } = await resumedTurn(t, ({ host }) => {
+    host.onPrepare = async () => {
+      if (host.count("prepare") === 1) throw new Error("the store is busy");
+    };
+    return [{ native: "old", answers: [asksForWindow(host), asksForWindow(host), GOES_ON] }, NEW_WINDOW];
+  });
+  assert.equal(heard(claude.decisions[0]), REFUSED);
+  assert.equal(summary.result_text, "DONE");
+});
+
+test("a turn does not end while its request for a window has no answer", async (t) => {
+  const { claude, summary, events } = await resumedTurn(t, ({ host }) => [
+    { native: "old", answers: [{ ...asksForWindow(host), unheard: true }, GOES_ON] },
+    NEW_WINDOW,
+  ]);
+  assert.deepEqual(claude.decisions, []);
+  assert.deepEqual(
+    claude.requests.map((request) => request.native),
+    ["old", "old", "new"],
+  );
+  assert.equal(summary.result_text, "DONE");
+  assert.equal(events.filter((event) => event.event === "window_usage").length, 1, "the old window is paid too");
+});
+
+test("a message that comes while the host plans a window at the end of the turn leaves the request open", async (t) => {
+  const { claude, host } = await resumedTurn(t, ({ bridge, host }) => {
+    host.onPrepare = () => bridge.steer(MESSAGE);
+    return [{ native: "old", answers: [{ ...asksForWindow(host), unheard: true }, GOES_ON] }];
+  });
+  assert.equal(claude.requests.length, 2, "the turn ends in the old window");
+  const { message_waits, continuing_old_window } = host.ops.find((args) => args.op === "failed");
+  assert.deepEqual({ message_waits, continuing_old_window }, { message_waits: true, continuing_old_window: false });
 });
