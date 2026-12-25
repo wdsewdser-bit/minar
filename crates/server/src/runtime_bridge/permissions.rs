@@ -1,6 +1,7 @@
 //! In-flight tool approvals, their events, and the permission reply RPC.
 
 use super::*;
+use harness_store::event_log::{append_in_tx, NewEvent};
 
 mod policy;
 mod preview;
@@ -521,7 +522,6 @@ impl PermissionManager {
         let sid = entry.session_id.clone();
         let now = self.clock.now_ms();
         let evt_id = format!("evt_{}", auth::random_secret()?);
-        let payload_str = serde_json::to_string(&payload)?;
         let action = canonical_permission_action(&entry.action).to_owned();
         let (dir, prefix) =
             scope.map_or((String::new(), String::new()), |s| (s.directory.clone(), s.command_prefix.clone()));
@@ -543,24 +543,18 @@ impl PermissionManager {
                             return Ok((0u64, Some(prev)));
                         }
                     }
-                    let current_seq: i64 = tx.query_row(
-                        "SELECT last_seq FROM stream WHERE id = ?1",
-                        [&sid],
-                        |r| r.get(0),
+                    let resolved = append_in_tx(
+                        tx,
+                        &NewEvent {
+                            event_id: &evt_id,
+                            stream_id: &sid,
+                            kind: "permission.resolved",
+                            at_ms: now,
+                            operation_id: None,
+                            run_id: None,
+                            payload: &payload,
+                        },
                     )?;
-                    let next_seq = current_seq + 1;
-                    tx.execute(
-                        "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
-                        (next_seq, &sid),
-                    )?;
-                    tx.execute(
-                        "INSERT INTO event (
-                            event_id, stream_id, seq, type, event_version, at_ms,
-                            operation_id, run_id, payload_json
-                         ) VALUES (?1, ?2, ?3, 'permission.resolved', 1, ?4, NULL, NULL, ?5)",
-                        (&evt_id, &sid, next_seq, now, &payload_str),
-                    )?;
-                    let gseq = tx.last_insert_rowid() as u64;
                     if persist_rule {
                         tx.execute(
                             "INSERT OR IGNORE INTO permission_always_rule(session_id, action, directory, command_prefix, created_at_ms) VALUES (?1,?2,?3,?4,?5)",
@@ -568,14 +562,14 @@ impl PermissionManager {
                         )?;
                     }
                     let acceptance = if let Some(ref c) = cmd {
-                        let acc = json!({"status": status_label, "decision": decision_str, "seq": next_seq.to_string()});
+                        let acc = json!({"status": status_label, "decision": decision_str, "seq": resolved.seq.to_string()});
                         let acc_str = serde_json::to_string(&acc)?;
-                        insert_dedupe_in_tx(tx, c, gseq, &acc_str)?;
+                        insert_dedupe_in_tx(tx, c, resolved.gseq, &acc_str)?;
                         Some(acc)
                     } else {
                         None
                     };
-                    Ok((next_seq as u64, acceptance))
+                    Ok((resolved.seq, acceptance))
                 })
                 .map_err(Error::from)
         })?;
@@ -664,22 +658,10 @@ impl PermissionManager {
                 .map(|prev| json!({"status":"already_resolved","decision":prev.as_str(),"seq":state.seq.to_string()}))
         };
         if let Some(acceptance) = answered {
-            if let (Some(store), Some(cmd)) = (&self.store, cmd) {
-                let acceptance_str = serde_json::to_string(&acceptance)?;
-                return Ok(store.write_with(move |tx, _| {
-                    if let Some(prev) = query_dedupe_in_tx(tx, &cmd)? {
-                        return Ok(prev);
-                    }
-                    let gseq: u64 = tx.query_row(
-                        "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)",
-                        [],
-                        |r| r.get(0),
-                    )?;
-                    insert_dedupe_in_tx(tx, &cmd, gseq, &acceptance_str)?;
-                    Ok(acceptance)
-                })?);
-            }
-            return Ok(acceptance);
+            return match cmd {
+                Some(cmd) => persistence::accept(&self.dispatcher, &cmd, acceptance),
+                None => Ok(acceptance),
+            };
         }
         let expired = self.clock.now_ms() >= entry.expires_at_ms;
         if expired {
