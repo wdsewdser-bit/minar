@@ -2,6 +2,27 @@ use harness_store::{Store, StoreConfig};
 use harness_tools::ToolGateway;
 use harness_types::HarnessFeatures;
 use serde_json::json;
+
+#[test]
+fn gif_and_webp_files_open_as_images_whatever_their_name_says() {
+    let d = tempfile::tempdir().unwrap();
+    let store = Store::open(StoreConfig::new(d.path().join("data"))).unwrap();
+    let root = d.path().join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    let mut gateway = ToolGateway::new(&root, store, HarnessFeatures::ultra_saver());
+    let gif = &b"GIF89a\x02\x01\x03\0"[..];
+    let webp = &b"RIFF\0\0\0\0WEBPVP8 \0\0\0\0\0\0\0\x9d\x01\x2a\x02\x01\x03\0"[..];
+    for (name, media_type, bytes) in
+        [("a.gif", "image/gif", gif), ("a.webp", "image/webp", webp), ("saved-as.png", "image/webp", webp)]
+    {
+        std::fs::write(root.join(name), bytes).unwrap();
+        let (value, images) = gateway.call_tool_with_images("read", json!({ "path": name }), None).unwrap();
+        assert_eq!(value["media_type"], media_type, "{name}");
+        assert_eq!(images.len(), 1, "{name}");
+        assert_eq!((images[0].width, images[0].height), (258, 3), "{name}");
+    }
+}
+
 #[test]
 fn png_read_uses_typed_result_and_workspace_boundary() {
     let d = tempfile::tempdir().unwrap();

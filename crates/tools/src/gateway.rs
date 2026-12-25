@@ -14,6 +14,7 @@ use harness_types::{BlobRef, HarnessFeatures, JobId, RejectionCode, RunId, Sessi
 use serde::{de::IgnoredAny, Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::apply_patch::Planned;
 use crate::daemon::{DaemonLogs, DaemonLogsOptions, DaemonManager, DaemonStartOptions, DaemonStatus};
 use crate::exec::{execute_bash, BashOptions, BashResult, BashShell};
 use crate::files::{
@@ -1335,16 +1336,17 @@ impl ToolGateway {
         ))
     }
 
-    fn commit_planned_actions(
-        &mut self,
-        planned: Vec<crate::apply_patch::Planned>,
-    ) -> Result<Vec<FileMutationResult>, ToolsError> {
+    fn commit_planned_actions(&mut self, planned: Vec<Planned>) -> Result<Vec<FileMutationResult>, ToolsError> {
         let first_entry = self.journal.entries().len();
         let mut results = Vec::with_capacity(planned.len());
         for action in planned {
             let result = match action {
-                crate::apply_patch::Planned::Write(prepared) => self.commit_write(prepared),
-                crate::apply_patch::Planned::Delete { path, expected_rev } => self.delete_locked(&path, &expected_rev),
+                Planned::Write(prepared) => self.commit_write(prepared).map(Some),
+                Planned::Delete { path, expected_rev } => self.delete_locked(&path, &expected_rev).map(Some),
+                Planned::CopyMode { from, to } => crate::files::copy_mode(&from, &to).map(|()| None),
+                Planned::Rename { from, to } => {
+                    harness_process::retry_while_held(|| std::fs::rename(&from, &to)).map(|()| None).map_err(Into::into)
+                }
             }
             .map_err(|err| {
                 // A store failure can occur after the mutation. Include that path
@@ -1363,7 +1365,7 @@ impl ToolGateway {
                     json!({"written":written,"cause":err.rejection_detail()}),
                 )
             })?;
-            results.push(result);
+            results.extend(result);
         }
         Ok(results)
     }

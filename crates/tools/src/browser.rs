@@ -1,8 +1,7 @@
 //! Shared lazy browser service. Sync callers only wait on a bounded channel, never a gateway lock.
 mod cdp;
-mod page;
-pub(crate) use page::image_dimensions;
 mod handoff;
+mod page;
 mod process;
 pub use handoff::BrowserHandoff;
 use harness_process::keeper::KeeperProcesses;

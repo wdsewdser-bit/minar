@@ -165,6 +165,13 @@ fn local_browser_form_docs_cookie_screenshots_and_cleanup() {
     );
     ok(&act);
     assert_eq!(act["completed"][2]["result"]["data"], json!({"name":"Ada","plan":"pro"}));
+    let refused = quiet(&s, json!([{"action":"select","element":select,"value":"gold"}]));
+    let reason = refused["error"].to_string();
+    assert!(reason.contains("gold") && reason.contains("pro") && !reason.contains("columnNumber"), "{reason}");
+    let plan = quiet(&s, json!([{"action":"eval","js":"document.querySelector('select').value"}]));
+    assert_eq!(plan["completed"][0]["result"]["data"], "pro", "a refused value changes nothing");
+    let thrown = quiet(&s, json!([{"action":"eval","js":"missing.name"}]));
+    assert!(thrown["error"].to_string().contains("JavaScript exception: ReferenceError"), "{thrown}");
     let dialogs = call(&s, json!([{"action":"click","element":alert}]));
     ok(&dialogs);
     assert!(dialogs["notices"].to_string().contains("hello"));
