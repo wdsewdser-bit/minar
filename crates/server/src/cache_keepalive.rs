@@ -42,7 +42,7 @@ pub(crate) struct ParentTurnSnapshot {
     pub supports_fork: bool,
     pub fallback_reason: Option<String>,
     pub supports_effort: bool,
-    /// 父回合实际发给 Claude 桥的工具目录；其他通道为空 / Catalog actually sent on the Claude bridge.
+    /// The tool catalog the turn of the parent sent to the Claude bridge; none for other channels.
     pub catalog: Option<crate::agy_mcp::PinnedBridgeCatalog>,
 }
 
@@ -62,7 +62,8 @@ pub(crate) struct ProviderRegistration {
     admission: Mutex<()>,
 }
 
-fn registration_changed() -> ProviderError {
+/// Nothing the server could send now would read the cache.
+fn prefix_changed() -> ProviderError {
     ProviderError::CapabilityUnsupported { capability: CACHE_PREFIX_CHANGED.into() }
 }
 
@@ -86,7 +87,7 @@ impl ProviderRegistration {
         // polling the provider future or consuming the stream.
         let _admission = self.admission.lock().expect("keeper admission");
         if self.is_revoked() {
-            return Err(registration_changed());
+            return Err(prefix_changed());
         }
         Ok(provider.start(wire, cancel))
     }

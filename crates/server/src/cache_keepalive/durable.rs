@@ -1,20 +1,25 @@
 //! The record of a warm cache in the database: what the next process needs to keep it.
 
 use super::*;
+use harness_store::meta;
 
 const BASELINE_KEY: &str = "cache_keepalive_baseline_v1:";
 
+fn baseline_key(sid: &str) -> String {
+    format!("{BASELINE_KEY}{sid}")
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct DurableBaseline {
-    pub(super) backend: String,
-    pub(super) provider: String,
-    pub(super) model: String,
-    pub(super) tier: harness_types::Tier,
-    pub(super) thinking: harness_types::ThinkingLevel,
+    backend: String,
+    provider: String,
+    model: String,
+    tier: harness_types::Tier,
+    thinking: harness_types::ThinkingLevel,
     pub(super) native: ClaudeCacheBaseline,
-    pub(super) ttl_secs: u64,
-    pub(super) guard: String,
-    pub(super) keeper: SavedKeeper,
+    ttl_secs: u64,
+    guard: String,
+    keeper: SavedKeeper,
 }
 
 impl DurableBaseline {
@@ -34,15 +39,38 @@ impl DurableBaseline {
             max_output_tokens: 0,
         }
     }
+
+    /// The session still has the conversation this record is about.
+    fn describes(&self, session: &CacheKeeperSession) -> bool {
+        session.guard == self.guard && session.native_id.as_deref() == Some(self.native.native_id.as_str())
+    }
+
+    /// How much longer the provider keeps the cache, if a request on this channel still reads it.
+    pub(super) fn lifetime_left(
+        &self,
+        session: &CacheKeeperSession,
+        kind: &str,
+        request: &PreparedRequest,
+        ttl_secs: u64,
+        now_ms: i64,
+    ) -> Option<Duration> {
+        let same_cache = session.idle
+            && self.describes(session)
+            && self.backend == kind
+            && self.provider == request.provider_id.as_str()
+            && self.model == request.model_id
+            && self.ttl_secs == ttl_secs;
+        let age_ms = u64::try_from(now_ms.saturating_sub(self.keeper.started_ms)).ok()?;
+        let left_ms = ttl_secs.saturating_mul(1000).checked_sub(age_ms).filter(|left| *left > 0)?;
+        same_cache.then(|| Duration::from_millis(left_ms))
+    }
 }
 
+/// The record of a session, and the session as it is now.
 pub(super) fn load_durable(store: &Store, sid: &str) -> Option<(DurableBaseline, Option<CacheKeeperSession>)> {
     store
         .read_with(|db| {
-            let mut query = db.prepare("SELECT value_json FROM meta WHERE key=?1")?;
-            let mut rows = query.query([format!("{BASELINE_KEY}{sid}")])?;
-            let raw: Option<String> = rows.next()?.map(|r| r.get(0)).transpose()?;
-            let Some(record) = raw.and_then(|v| serde_json::from_str::<DurableBaseline>(&v).ok()) else {
+            let Some(record) = meta::get::<DurableBaseline>(db, &baseline_key(sid))? else {
                 return Ok(None);
             };
             let session = cache_keeper_session(db, sid, &record.backend)?;
@@ -57,67 +85,78 @@ impl ProviderRegistry {
         let Some(store) = self.store() else {
             return;
         };
-        let key = format!("{BASELINE_KEY}{sid}");
-        if let Err(error) = store.write_with(move |tx, _| {
-            tx.execute("DELETE FROM meta WHERE key=?1", [key])?;
-            Ok(())
-        }) {
+        let key = baseline_key(sid);
+        if let Err(error) = store.write_with(move |tx, _| meta::delete(tx, &key)) {
             eprintln!("cache baseline invalidation {sid}: {error}");
         }
     }
 
+    /// `fresh`: a real request has just used the cache. Otherwise only the state of the keeper has changed.
     pub(crate) fn save_keeper(&self, request: &PreparedRequest, keeper: SavedKeeper, fresh: bool) {
         let Some(store) = self.store() else {
             return;
         };
         let sid = request.session_id.as_str();
-        let Some(entry) = self.get_provider(request.provider_id.as_str()).filter(|e| e.kind.starts_with("claude"))
+        let Some(entry) = self.get_provider(request.provider_id.as_str()).filter(|entry| is_claude_kind(&entry.kind))
         else {
             return;
         };
-        let key = format!("{BASELINE_KEY}{sid}");
         let record = if fresh {
-            let Some(native) = self.claude_bridge().and_then(|b| b.cache_baseline(sid)) else {
-                return;
-            };
-            let p = self.keeper_policy(request);
-            if !p.enabled || p.blocked_reason.is_some() {
-                return;
-            }
-            let Ok(Some(session)) = store.read_with(|db| cache_keeper_session(db, sid, &entry.kind)) else {
-                return;
-            };
-            if session.native_id.as_deref() != Some(&native.native_id) {
-                return;
-            }
-            DurableBaseline {
-                backend: entry.kind,
-                provider: request.provider_id.to_string(),
-                model: request.model_id.clone(),
-                tier: request.tier,
-                thinking: request.thinking,
-                native,
-                ttl_secs: p.ttl_secs,
-                guard: session.guard,
-                keeper,
-            }
+            self.fresh_baseline(&store, request, entry.kind, keeper)
         } else {
-            let Some((mut old, _)) = load_durable(&store, sid) else {
-                return;
-            };
-            old.keeper = keeper;
-            old
+            load_durable(&store, sid).map(|(old, _)| DurableBaseline { keeper, ..old })
         };
-        let sid_owned = sid.to_owned();
-        if let Err(error) = store.write_with(move |tx,_| {
-            if fresh && cache_keeper_session(tx, &sid_owned, &record.backend)?.is_none_or(|s| s.guard != record.guard || s.native_id.as_deref() != Some(record.native.native_id.as_str())) { return Ok(()); }
-            if let Ok(raw) = serde_json::to_string(&record) {
-                let sql = if fresh { "INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json" }
-                    else { "UPDATE meta SET value_json=?2 WHERE key=?1 AND json_extract(value_json,'$.guard')=json_extract(?2,'$.guard')" };
-                tx.execute(sql, (key, raw))?;
+        let Some(record) = record else {
+            return;
+        };
+        let id = sid.to_owned();
+        let written = store.write_with(move |tx, _| {
+            let key = baseline_key(&id);
+            if !fresh {
+                tx.execute(
+                    "UPDATE meta SET value_json=?2
+                     WHERE key=?1 AND json_extract(value_json,'$.guard')=json_extract(?2,'$.guard')",
+                    (key, serde_json::to_string(&record)?),
+                )?;
+            } else if cache_keeper_session(tx, &id, &record.backend)?.is_some_and(|session| record.describes(&session))
+            {
+                // Otherwise the session has gone on since the record was made.
+                meta::set(tx, &key, &record)?;
             }
             Ok(())
-        }) { eprintln!("cache baseline save {sid}: {error}"); }
+        });
+        if let Err(error) = written {
+            eprintln!("cache baseline save {sid}: {error}");
+        }
+    }
+
+    /// The record of the conversation that the bridge has open now, if its cache is to be kept.
+    fn fresh_baseline(
+        &self,
+        store: &Store,
+        request: &PreparedRequest,
+        backend: String,
+        keeper: SavedKeeper,
+    ) -> Option<DurableBaseline> {
+        let sid = request.session_id.as_str();
+        let native = self.claude_bridge()?.cache_baseline(sid)?;
+        let policy = self.keeper_policy(request);
+        if !policy.enabled || policy.blocked_reason.is_some() {
+            return None;
+        }
+        let session = store.read_with(|db| cache_keeper_session(db, sid, &backend)).ok().flatten()?;
+        let record = DurableBaseline {
+            backend,
+            provider: request.provider_id.to_string(),
+            model: request.model_id.clone(),
+            tier: request.tier,
+            thinking: request.thinking,
+            native,
+            ttl_secs: policy.ttl_secs,
+            guard: session.guard.clone(),
+            keeper,
+        };
+        record.describes(&session).then_some(record)
     }
 
     pub(crate) fn load_keeper(&self, sid: &str) -> Option<(PreparedRequest, SavedKeeper)> {
@@ -127,8 +166,7 @@ impl ProviderRegistry {
         let request = record.request(sid);
         let policy = self.keeper_policy(&request);
         if !session.idle
-            || session.guard != record.guard
-            || session.native_id.as_deref() != Some(&record.native.native_id)
+            || !record.describes(&session)
             || self.get_provider(&record.provider).is_none_or(|p| p.kind != record.backend)
             || self.claude_bridge().is_none_or(|b| b.channel() != record.native.channel)
         {

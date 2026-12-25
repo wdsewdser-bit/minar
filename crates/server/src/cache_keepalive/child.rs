@@ -1,6 +1,8 @@
 //! The caches of finished children: the server keeps them warm, because a child has no actor after its run.
 
 use super::*;
+use harness_runtime::clock_util;
+use std::sync::{atomic, Weak};
 
 impl ProviderRegistry {
     pub(crate) fn stop_child_keepers(&self) {
@@ -27,7 +29,6 @@ impl ProviderRegistry {
 
     pub(crate) fn stop_child_keeper_for_request(&self, id: &str) {
         self.invalidate_keeper(id);
-        // 续用的子代理由新的真实请求接管，上一轮的保活任务不能再关掉它的会话。
         // A resumed child takes over; the previous keeper must not close its session later.
         if let Some(task) = self.cache_keepalive.child_tasks.lock().expect("child tasks").remove(id) {
             task.abort();
@@ -36,7 +37,7 @@ impl ProviderRegistry {
     }
 
     pub(crate) fn child_cache_start(&self, request: PreparedRequest) {
-        let started = harness_runtime::clock_util::now(self.clock.as_ref());
+        let started = clock_util::now(self.clock.as_ref());
         self.stop_child_keeper_for_request(request.session_id.as_str());
         self.child_cache_baseline(request, started);
     }
@@ -58,7 +59,7 @@ impl ProviderRegistry {
 
     pub(crate) fn child_cache_new_window(&self, id: &str) {
         if let Some(b) = self.cache_keepalive.children.lock().expect("child baselines").get_mut(id) {
-            b.started = harness_runtime::clock_util::now(self.clock.as_ref());
+            b.started = clock_util::now(self.clock.as_ref());
             b.usage = None;
             // Do not use turn-wide usage (which still includes the old prefix).
             b.request_usage = true;
@@ -67,7 +68,7 @@ impl ProviderRegistry {
 
     pub(crate) fn child_cache_request_usage(&self, id: &str, read: u64, write: u64) {
         if let Some(b) = self.cache_keepalive.children.lock().expect("child baselines").get_mut(id) {
-            b.started = harness_runtime::clock_util::now(self.clock.as_ref());
+            b.started = clock_util::now(self.clock.as_ref());
             b.request_usage = true;
             b.usage = Some(TokenUsage { cache_read_tokens: read, cache_write_tokens: write, ..Default::default() });
         }
@@ -131,38 +132,13 @@ impl ProviderRegistry {
         self.spawn_child_keeper(request, keeper);
     }
 
-    fn publish_child_keeper(&self, request: &PreparedRequest, keeper: &mut Keeper, p: &Policy) -> bool {
-        let clock = self.clock.as_ref();
+    /// Shows the state of a keeper. False: it has stopped.
+    fn publish_child_keeper(&self, request: &PreparedRequest, keeper: &mut Keeper, policy: &Policy) -> bool {
         keeper.set_quota_wake(self.keeper_quota_wake(request));
-        let elapsed = |t| harness_runtime::clock_util::elapsed(clock, t);
-        let reason = keeper.reason_with(p, false, self.keeper_quota(request), elapsed);
-        let interval = p.effective_interval_secs();
-        let now_ms = clock.now_ms();
-        let ttl_ms = (p.ttl_secs as i64).saturating_mul(1000);
-        let age = keeper.started.map(|t| elapsed(t).as_millis() as i64);
-        let last_activity_ms = age.map(|ms| now_ms.saturating_sub(ms));
-        let expires_at_ms = last_activity_ms.map(|at| at.saturating_add(ttl_ms));
-        let remaining_ms = expires_at_ms.map(|exp| exp.saturating_sub(now_ms).max(0));
-        let cache_status = match remaining_ms {
-            Some(ms) if ms > 0 => "warm",
-            Some(_) => "expired",
-            None => "unknown",
-        };
-        self.keeper_status(&request.session_id, json!({
-            "state":if reason.is_none(){"keeping_alive"}else{"stopped"},"reason":reason,
-            "turn_running":false,
-            "cache_status":cache_status,
-            "last_activity_ms":last_activity_ms,
-            "ttl_ms":ttl_ms,
-            "remaining_ms":remaining_ms,
-            "expires_at_ms":expires_at_ms,
-            "ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"interval_secs":interval,"interval_source":p.interval_source,
-            "cache_metrics_note":p.cache_metrics_note,"count":keeper.count,"failures":keeper.failures,"max_idle_keepalives":p.max_idle,
-            "max_idle_source":p.max_idle_source,"quota_wake_in_secs":keeper.quota_wake_in_secs,
-            "next_at_ms":if reason.is_none(){keeper.next_probe_in_ms(p, elapsed)
-                .map(|ms|now_ms.saturating_add(i64::try_from(ms).unwrap_or(i64::MAX)))}else{None}
-        }));
-        reason.is_none()
+        let status = keeper.status(self.clock.as_ref(), policy, false, self.keeper_quota(request), None);
+        let kept = status["reason"].is_null();
+        self.keeper_status(&request.session_id, status);
+        kept
     }
 
     fn child_keeper_policy(&self, request: &PreparedRequest) -> Policy {
@@ -179,130 +155,116 @@ impl ProviderRegistry {
     }
 
     fn spawn_child_keeper(self: &Arc<Self>, request: PreparedRequest, mut keeper: Keeper) {
-        static CHILD_KEEPER_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let gen = CHILD_KEEPER_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        static GENERATION: atomic::AtomicU64 = atomic::AtomicU64::new(1);
+        let generation = GENERATION.fetch_add(1, atomic::Ordering::Relaxed);
         let quota_only = self.store().is_some_and(|store| {
             store.read_with(|db| harness_store::team::kind_for_card(db, request.session_id.as_str())).ok().flatten()
                 == Some(harness_store::team::TeamKind::Resident)
         });
-        let baseline_policy = self.child_keeper_policy(&request);
-        self.publish_child_keeper(&request, &mut keeper, &baseline_policy);
-        let weak = Arc::downgrade(self);
+        let baseline = self.child_keeper_policy(&request);
+        self.publish_child_keeper(&request, &mut keeper, &baseline);
         let id = request.session_id.to_string();
-        let task_id = id.clone();
-        let (go, ready) = tokio::sync::oneshot::channel();
-        let h = tokio::spawn(async move {
-            if ready.await.is_err() {
-                return;
-            }
-            while let Some(registry) = weak.upgrade() {
-                let Ok(permit) = registry.cache_keepalive.hot_probes.enter().await else {
-                    let clock = registry.clock.clone();
-                    drop(registry);
-                    harness_runtime::clock_util::sleep_for(clock.as_ref(), Duration::from_secs(1)).await;
-                    continue;
-                };
-                // Offload synchronous SQLite reads/writes from the 1s keeper loop off Tokio async workers.
-                let tick_reg = Arc::clone(&registry);
-                let tick_req = request.clone();
-                let tick_base_ttl = baseline_policy.ttl_secs;
-                let tick_base_enabled = baseline_policy.enabled;
-                let Ok((returned_keeper, keep_running, due_probe)) = tokio::task::spawn_blocking(move || {
-                    let mut keeper = keeper;
-                    let p = tick_reg.child_keeper_policy(&tick_req);
-                    if p.ttl_secs != tick_base_ttl || p.enabled != tick_base_enabled {
-                        keeper.stop("ttl_configuration_changed");
-                        if let Some(saved) = keeper.snapshot(tick_reg.clock.as_ref()) {
-                            tick_reg.save_keeper(&tick_req, saved, false);
-                        }
-                    }
-                    if quota_only && tick_reg.keeper_quota_wake(&tick_req).is_none() {
-                        keeper.stop("quota_pause_ended");
-                    }
-                    if !tick_reg.publish_child_keeper(&tick_req, &mut keeper, &p) {
-                        return (keeper, false, false);
-                    }
-                    let elapsed = |t| harness_runtime::clock_util::elapsed(tick_reg.clock.as_ref(), t);
-                    let due = keeper.due_with(&p, false, tick_reg.keeper_quota(&tick_req), elapsed);
-                    (keeper, true, due)
-                })
-                .await
-                else {
-                    break;
-                };
-                keeper = returned_keeper;
-                if !keep_running {
-                    break;
+        // The task waits until it is registered, so that it finds itself there when it ends.
+        let (go, ready) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn({
+            let (registry, id) = (Arc::downgrade(self), id.clone());
+            async move {
+                if ready.await.is_err() {
+                    return;
                 }
-                let clock = Arc::clone(&registry.clock);
-                if due_probe {
-                    let started = harness_runtime::clock_util::now(clock.as_ref());
-                    let claude = registry
-                        .get_provider(request.provider_id.as_str())
-                        .is_some_and(|e| e.kind.starts_with("claude"));
-                    let result = registry.keeper_probe(request.clone(), CancellationToken::new()).await;
-                    let finished = harness_runtime::clock_util::now(clock.as_ref());
-                    keeper.apply_probe(started, finished, &result, claude);
-                    if let Some(saved) = keeper.snapshot(clock.as_ref()) {
-                        let save_reg = Arc::clone(&registry);
-                        let save_req = request.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            save_reg.save_keeper(&save_req, saved, false);
-                        })
-                        .await;
-                    }
-                }
-                drop(permit);
-                drop(registry);
-                harness_runtime::clock_util::sleep_for(clock.as_ref(), Duration::from_secs(1)).await;
-            }
-            if let Some(r) = weak.upgrade() {
-                // Only clean up if this generation is still the registered keeper for `id`
-                // (never clobber a newer resumed run or replacement keeper).
-                let is_current = {
-                    let mut gens = r.cache_keepalive.child_task_gens.lock().expect("child task gens");
-                    if gens.get(&id).copied() == Some(gen) {
-                        gens.remove(&id);
-                        r.cache_keepalive.child_tasks.lock().expect("tasks").remove(&id);
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if is_current {
-                    // A real resumed run owns its newly registered bridge; never close it here.
-                    if !r.cache_keepalive.active_subagents.lock().expect("active subagents").contains(&id) {
-                        r.agy_mcp().unregister_session(&id);
-                        if let Some(b) = r.claude_bridge() {
-                            b.close_session(&id);
-                        }
-                        if let Some(b) = r.agy_bridge() {
-                            b.close_session(&id);
-                        }
-                    }
-                    r.cache_keepalive.native.lock().expect("native").remove(&id);
-                    r.cache_keepalive.parents.lock().expect("cache parents").remove(&id);
-                    r.cache_keepalive.children.lock().expect("children").remove(&id);
-                    r.cache_keepalive.child_parents.lock().expect("child parents").remove(&id);
+                keep_child_warm(registry.clone(), Arc::new(request), keeper, baseline, quota_only).await;
+                if let Some(registry) = registry.upgrade() {
+                    registry.forget_child_keeper(&id, generation);
                 }
             }
         });
         {
-            let mut gens = self.cache_keepalive.child_task_gens.lock().expect("child task gens");
+            let mut generations = self.cache_keepalive.child_task_gens.lock().expect("child task gens");
             let mut tasks = self.cache_keepalive.child_tasks.lock().expect("child tasks");
-            tasks.retain(|k, existing| {
-                let keep = !existing.is_finished();
-                if !keep {
-                    gens.remove(k);
+            tasks.retain(|id, task| {
+                let running = !task.is_finished();
+                if !running {
+                    generations.remove(id);
                 }
-                keep
+                running
             });
-            gens.insert(task_id.clone(), gen);
-            if let Some(prev) = tasks.insert(task_id, h) {
-                prev.abort();
+            generations.insert(id.clone(), generation);
+            if let Some(previous) = tasks.insert(id, task) {
+                previous.abort();
             }
         }
         let _ = go.send(());
+    }
+
+    /// One look at the keeper of a child. Reads the database, and writes to it when the settings have changed.
+    fn look_at_child_keeper(
+        &self,
+        request: &PreparedRequest,
+        keeper: &mut Keeper,
+        baseline: &Policy,
+        quota_only: bool,
+    ) -> ChildKeeperState {
+        let policy = self.child_keeper_policy(request);
+        if policy.ttl_secs != baseline.ttl_secs || policy.enabled != baseline.enabled {
+            keeper.stop("ttl_configuration_changed");
+            if let Some(saved) = keeper.snapshot(self.clock.as_ref()) {
+                self.save_keeper(request, saved, false);
+            }
+        }
+        if quota_only && self.keeper_quota_wake(request).is_none() {
+            keeper.stop("quota_pause_ended");
+        }
+        if !self.publish_child_keeper(request, keeper, &policy) {
+            return ChildKeeperState::Stopped;
+        }
+        let elapsed = |at| clock_util::elapsed(self.clock.as_ref(), at);
+        if keeper.due_with(&policy, false, self.keeper_quota(request), elapsed) {
+            ChildKeeperState::Due
+        } else {
+            ChildKeeperState::Waiting
+        }
+    }
+
+    /// Sends the request that keeps the cache of a child, and saves what the keeper makes of the answer.
+    async fn probe_child_cache(self: &Arc<Self>, request: &Arc<PreparedRequest>, keeper: &mut Keeper) {
+        let clock = self.clock.as_ref();
+        let started = clock_util::now(clock);
+        let claude =
+            self.get_provider(request.provider_id.as_str()).is_some_and(|provider| is_claude_kind(&provider.kind));
+        let result = self.keeper_probe(PreparedRequest::clone(request), CancellationToken::new()).await;
+        keeper.apply_probe(started, clock_util::now(clock), &result, claude);
+        if let Some(saved) = keeper.snapshot(clock) {
+            let (registry, request) = (Arc::clone(self), Arc::clone(request));
+            let _ = tokio::task::spawn_blocking(move || registry.save_keeper(&request, saved, false)).await;
+        }
+    }
+
+    /// Drops what the server held for a finished child whose keeper has ended.
+    fn forget_child_keeper(&self, id: &str, generation: u64) {
+        let state = &self.cache_keepalive;
+        {
+            let mut generations = state.child_task_gens.lock().expect("child task gens");
+            if generations.get(id).copied() != Some(generation) {
+                // A newer keeper or a new run of the child has taken over.
+                return;
+            }
+            generations.remove(id);
+            state.child_tasks.lock().expect("tasks").remove(id);
+        }
+        // A new run owns the bridge that it has registered: it must not be closed here.
+        if !state.active_subagents.lock().expect("active subagents").contains(id) {
+            self.agy_mcp().unregister_session(id);
+            if let Some(bridge) = self.claude_bridge() {
+                bridge.close_session(id);
+            }
+            if let Some(bridge) = self.agy_bridge() {
+                bridge.close_session(id);
+            }
+        }
+        state.native.lock().expect("native").remove(id);
+        state.parents.lock().expect("cache parents").remove(id);
+        state.children.lock().expect("children").remove(id);
+        state.child_parents.lock().expect("child parents").remove(id);
     }
 
     /// The view of a finished child shows why its keeper stopped. That answer goes when there are too many of them.
@@ -313,5 +275,48 @@ impl ProviderRegistry {
             states.retain(|_, state| state["state"] != "stopped");
         }
         states.insert(session.as_str().into(), status);
+    }
+}
+
+/// What a look at the keeper of a child found.
+enum ChildKeeperState {
+    Stopped,
+    Waiting,
+    Due,
+}
+
+/// Looks at the keeper of a child once a second, until it stops or the server ends.
+async fn keep_child_warm(
+    registry: Weak<ProviderRegistry>,
+    request: Arc<PreparedRequest>,
+    mut keeper: Keeper,
+    baseline: Policy,
+    quota_only: bool,
+) {
+    let baseline = Arc::new(baseline);
+    while let Some(registry) = registry.upgrade() {
+        let clock = Arc::clone(&registry.clock);
+        // The gate is closed during a hot deploy, which can still be taken back.
+        if let Ok(_permit) = registry.cache_keepalive.hot_probes.enter().await {
+            let look = {
+                let (registry, request, baseline) =
+                    (Arc::clone(&registry), Arc::clone(&request), Arc::clone(&baseline));
+                move || {
+                    let state = registry.look_at_child_keeper(&request, &mut keeper, &baseline, quota_only);
+                    (keeper, state)
+                }
+            };
+            let Ok((looked_at, state)) = tokio::task::spawn_blocking(look).await else {
+                return;
+            };
+            keeper = looked_at;
+            match state {
+                ChildKeeperState::Stopped => return,
+                ChildKeeperState::Waiting => {}
+                ChildKeeperState::Due => registry.probe_child_cache(&request, &mut keeper).await,
+            }
+        }
+        drop(registry);
+        clock_util::sleep_for(clock.as_ref(), Duration::from_secs(1)).await;
     }
 }

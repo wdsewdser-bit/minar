@@ -24,8 +24,10 @@ impl ProviderRegistry {
         if let Err(msg) = config.validate() {
             return Err(Error::rpc(-32602, msg));
         }
-        let raw = serde_json::to_string(&config)?;
-        self.store().ok_or_else(Error::internal)?.write_with(move|tx,_|{tx.execute("INSERT INTO meta(key,value_json) VALUES ('cache_keepalive_settings',?1) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",[raw])?;Ok(())})?;
+        let saved = config.clone();
+        self.store()
+            .ok_or_else(Error::internal)?
+            .write_with(move |tx, _| harness_store::meta::set(tx, "cache_keepalive_settings", &saved))?;
         *guard = config;
         drop(guard);
         Ok(self.cache_keepalive_get())

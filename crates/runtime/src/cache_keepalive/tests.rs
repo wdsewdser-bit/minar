@@ -365,3 +365,37 @@ async fn quota_wait_keeps_alive_until_wake_and_pings_only_if_cache_expires_first
     k.set_quota_wake(None);
     assert_eq!(k.reason(&p, false, Some(95.0)).as_deref(), Some("idle_limit"));
 }
+
+#[test]
+fn the_status_names_the_reason_and_the_time_left() {
+    let clock = harness_types::ManualClock::new(1_000_000);
+    let policy = Settings::default().resolve("p", "m", "anthropic", None);
+    assert_eq!((policy.ttl_secs, policy.effective_interval_secs()), (300, 245));
+    let mut keeper = Keeper::default();
+    let facts = |keeper: &Keeper, running: bool| {
+        let status = keeper.status(&clock, &policy, running, None, Some(900_000));
+        ["state", "reason", "cache_status", "last_activity_ms", "remaining_ms", "next_at_ms"]
+            .map(|key| status[key].clone())
+    };
+    let expected =
+        |state: &str, reason: Option<&str>, cache: &str, activity: i64, left: Option<i64>, next: Option<i64>| {
+            use serde_json::json;
+            [json!(state), json!(reason), json!(cache), json!(activity), json!(left), json!(next)]
+        };
+    // Without a baseline only the last use of the cache is known.
+    assert_eq!(facts(&keeper, false), expected("stopped", Some("awaiting_baseline"), "unknown", 900_000, None, None));
+
+    keeper.baseline(crate::clock_util::now(&clock), 8000, 0);
+    clock.advance_ms(100_000);
+    let kept = expected("keeping_alive", None, "warm", 1_000_000, Some(200_000), Some(1_245_000));
+    assert_eq!(facts(&keeper, false), kept);
+    let in_turn = expected("stopped", Some("turn_running"), "active_turn", 1_000_000, Some(200_000), None);
+    assert_eq!(facts(&keeper, true), in_turn);
+
+    clock.advance_ms(200_000);
+    let expired = expected("stopped", Some("ttl_expired"), "expired", 1_000_000, Some(0), None);
+    assert_eq!(facts(&keeper, false), expired);
+    // A turn that has not used the cache yet does not show the lifetime of the turn before it.
+    let new_turn = expected("stopped", Some("turn_running"), "active_turn", 1_000_000, None, None);
+    assert_eq!(facts(&keeper, true), new_turn);
+}
