@@ -259,6 +259,8 @@ async fn agy_cancel_handoff_during_actor_await_does_not_cancel_replacement() {
             .await
             .unwrap();
         assert_eq!(bridge.active_turn_run_id(sid).as_deref(), Some("A"));
+        // A turn that is stopped before its process has started has nothing to kill.
+        f.until("the process of A", || mock.call_count() == 1).await;
         let (entered_tx, entered_rx) = oneshot::channel();
         let (resume_tx, resume_rx) = oneshot::channel();
         let cancel_stub = async {
@@ -288,12 +290,13 @@ async fn agy_cancel_handoff_during_actor_await_does_not_cancel_replacement() {
         assert!(!bridge.is_turn_cancelling(sid));
         assert_eq!(mock.killed_count(), kills);
         assert_eq!(bridge.active_turn_run_id(sid).as_deref(), Some("B"));
+        f.until("the process of B", || mock.call_count() == 2).await;
         let current = cancel_with_agy_fallback(Some(&bridge), sid, Some("B"), false, async { Ok::<_, Error>(false) })
             .await
             .unwrap();
         assert_eq!(current, (false, true), "current run must receive a cancel");
         tokio::time::timeout(Duration::from_secs(30), async { while b.next().await.is_some() {} }).await.unwrap();
-        assert!(mock.killed_count() > kills, "matching current run must still be killed");
+        f.until("the end of the process of B", || mock.killed_count() > kills).await;
     }
 }
 
