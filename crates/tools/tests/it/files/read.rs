@@ -52,23 +52,30 @@ fn a_large_file_is_read_with_both_ends_and_the_revision_of_all_of_it() {
     assert_eq!(value["total_lines"], 3);
 }
 
-/// Lines are counted the same way whatever the encoding, also those below the part that was asked for.
+/// Lines are counted the same way whatever the encoding, also those below the part that was asked for. That a file is no
+/// UTF-8 shows only at the first line that is not ASCII; then it is read again from its start.
 #[test]
 fn a_part_of_a_file_comes_with_the_number_of_all_its_lines() {
     let fx = TestFixture::new();
-    fx.seed_file("utf8.txt", "中1\n中2\n中3\n中4".as_bytes());
-    fx.seed_file("gbk.txt", b"\xd6\xd01\n\xd6\xd02\n\xd6\xd03\n\xd6\xd04");
+    fx.seed_file("utf8.txt", "one\n中2\n中3\n中4".as_bytes());
+    fx.seed_file("gbk.txt", b"one\n\xd6\xd02\n\xd6\xd03\n\xd6\xd04");
+    fx.seed_file("gbk.md", b"# A\n```\n# \xd6\xd0\n```\n## B\n");
     let gw = fx.gateway();
+    let outline = gw.read("gbk.md", ReadOptions { outline_only: true, ..Default::default() }).unwrap().outline;
+    assert_eq!(outline.iter().map(|heading| heading.line).collect::<Vec<_>>(), [1, 5]);
     for path in ["utf8.txt", "gbk.txt"] {
         let read = |start, end| gw.read(path, ReadOptions { start, end, outline_only: false });
         for (start, end, text, last) in [
-            (None, Some(1), "1: 中1", 1),
-            (Some(2), Some(3), "2: 中2\n3: 中3", 3),
-            (Some(4), None, "4: 中4", 4),
-            (Some(3), Some(9), "3: 中3\n4: 中4", 4),
+            (None, Some(1), "one", 1),
+            (Some(2), Some(3), "中2\n中3", 3),
+            (Some(4), None, "中4", 4),
+            (Some(3), Some(9), "中3\n中4", 4),
         ] {
             let part = read(start, end).unwrap();
-            assert_eq!((part.numbered_content.as_str(), part.end_line, part.total_lines), (text, last, 4), "{path}");
+            let numbered = text.lines().zip(start.unwrap_or(1)..).map(|(line, number)| format!("{number}: {line}"));
+            assert_eq!(part.numbered_content, numbered.collect::<Vec<_>>().join("\n"), "{path}");
+            assert_eq!((part.content.trim_end(), part.end_line, part.total_lines), (text, last, 4), "{path}");
+            assert_eq!(part.bytes, fx.read_disk(path).len() as u64);
         }
         for (start, end, reason) in [
             (Some(0), None, "start line must be >= 1".to_owned()),

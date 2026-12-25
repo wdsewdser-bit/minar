@@ -81,6 +81,7 @@ fn an_exact_check_passes_only_if_the_report_shows_every_test_passing() {
         ),
         ("no count", out(&without("passed in")), "incomplete", Some(OutputIncomplete)),
         ("cut output", json!({"stdout": good, "stdout_truncated": true}), "incomplete", Some(OutputIncomplete)),
+        ("cut errors", json!({"stdout": good, "stderr_truncated": true}), "incomplete", Some(OutputIncomplete)),
         ("report on stderr", json!({"stderr": good}), "incomplete", Some(OutputIncomplete)),
         (
             "failed",
@@ -102,6 +103,7 @@ fn an_exact_check_passes_only_if_the_report_shows_every_test_passing() {
             let result = checked_in(root.path(), &HarnessFeatures::default(), args, process.clone());
             assert_eq!(result.status, status, "{name} in {cwd}: {result:?}");
             assert_eq!(result.exact.unwrap().incomplete_reason, reason, "{name} in {cwd}");
+            assert_eq!(result.output_truncated, name.starts_with("cut "), "{name}");
         }
     }
 }

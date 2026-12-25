@@ -575,6 +575,7 @@ ERROR tests/test_broken.py - ImportError: no module named nowhere
             );
             let failure = parse_pytest_detailed(&text, Some(1), false).unwrap().failures.swap_remove(0);
             assert_eq!((failure.id.as_str(), failure.line, failure.snippet.as_str()), (id, line, snippet));
+            assert_eq!(failure.path.as_deref(), id.split("::").next());
         }
     }
 
@@ -585,6 +586,8 @@ ERROR tests/test_broken.py - ImportError: no module named nowhere
             ("=== 2 failed, 1 passed, 3 skipped, 1 error in 61.02s (0:01:01) ===", counts(1, 2, 3, 1)),
             ("=== 1 passed, 2 warnings, 4 deselected, 1 rerun in 0.1s ===", counts(1, 0, 0, 0)),
             ("2 errors in 0.50 seconds", counts(0, 0, 0, 2)),
+            ("1 failed in 0.02s", counts(0, 1, 0, 0)),
+            ("=== 3 skipped in 0.01s ===", counts(0, 0, 3, 0)),
             ("1 xfailed in 0.02s", counts(0, 0, 0, 0)),
             ("=== 3 warnings in 0.1s ===", None),
             ("1 passed, in 0.1s", None),
@@ -592,6 +595,20 @@ ERROR tests/test_broken.py - ImportError: no module named nowhere
             ("1 passed in files", None),
         ] {
             assert_eq!(parse_pytest_footer_line(line), expected, "{line}");
+        }
+    }
+
+    /// Without such an end no check can pass that asks for a proof.
+    #[test]
+    fn a_run_has_a_clean_end_if_nothing_broke_before_its_last_line() {
+        for (text, clean) in [
+            ("collected 1 item\n=== 1 passed in 1.00s ===", true),
+            ("a.py::test_b PASSED", false),
+            ("collected 1 item / 1 error\n=== 1 passed in 1.00s ===", false),
+            ("collected 1 item\nINTERNALERROR> boom\n=== 1 passed in 1.00s ===", false),
+        ] {
+            let parsed = parse_pytest_with_exact_evidence(text, Some(0), false, true, None).unwrap();
+            assert_eq!(parsed.exact.unwrap().has_clean_footer, clean, "{text}");
         }
     }
 
