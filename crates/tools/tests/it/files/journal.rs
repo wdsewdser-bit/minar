@@ -219,7 +219,7 @@ fn no_id_is_used_a_second_time_after_a_restart_an_undo_or_deleted_rows() {
     for round in 0..4 {
         // A fresh process opens and closes the very same database on every allocation.
         let output = harness_process::command(std::env::current_exe().unwrap())
-            .args(["--exact", "journal::one_write_in_a_process_of_its_own", "--nocapture"])
+            .args(["--exact", "files::journal::one_write_in_a_process_of_its_own", "--nocapture"])
             .env("HARNESS_TEST_CHILD_ROOT", f._tmp.path())
             .env("HARNESS_TEST_CHILD_WORKSPACE", ws.as_str())
             .env("HARNESS_TEST_CHILD_SESSION", sid.as_str())
