@@ -8,7 +8,7 @@ use super::command::{run_command_until, CommandExecOutcome};
 use super::dirs_up_to_root;
 use crate::jobs::CancelToken;
 
-pub const DEFAULT_SYNTAX_TOOL_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const DEFAULT_SYNTAX_TOOL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Single-file outcome from a native syntax tool.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,7 +43,7 @@ pub trait SyntaxToolRunner: Send + Sync + 'static {
 /// Only a SyntaxError of node is a failure. A .js file without a `type` in the nearest package.json is parsed as
 /// CommonJS first and then as a module.
 #[derive(Clone, Debug)]
-pub struct SystemSyntaxToolRunner;
+pub(crate) struct SystemSyntaxToolRunner;
 
 impl SyntaxToolRunner for SystemSyntaxToolRunner {
     fn check_syntax(&self, check: &SyntaxCheck) -> SyntaxToolOutcome {
@@ -173,7 +173,7 @@ try {
 }
 
 /// Classify node --check stderr: Failed only on explicit SyntaxError; otherwise Skipped.
-pub fn classify_node_output(status_success: bool, stderr: &str) -> SyntaxToolOutcome {
+pub(crate) fn classify_node_output(status_success: bool, stderr: &str) -> SyntaxToolOutcome {
     if status_success {
         return SyntaxToolOutcome::Passed;
     }
@@ -203,7 +203,7 @@ fn run_rustfmt_check(check: &SyntaxCheck) -> SyntaxToolOutcome {
 }
 
 /// Classify rustfmt stderr: Failed only on clear parser syntax errors; otherwise Skipped.
-pub fn classify_rustfmt_output(status_success: bool, stderr: &str) -> SyntaxToolOutcome {
+pub(crate) fn classify_rustfmt_output(status_success: bool, stderr: &str) -> SyntaxToolOutcome {
     if status_success {
         return SyntaxToolOutcome::Passed;
     }
@@ -243,7 +243,7 @@ fn parse_rustfmt_error_line(stderr: &str) -> Option<usize> {
 }
 
 /// The Rust edition of the nearest Cargo.toml that names one, else 2021.
-pub fn detect_rust_edition(workspace_root: &Path, file: &Path) -> String {
+pub(crate) fn detect_rust_edition(workspace_root: &Path, file: &Path) -> String {
     dirs_up_to_root(workspace_root, file)
         .find_map(|dir| parse_edition_from_cargo_toml(&std::fs::read_to_string(dir.join("Cargo.toml")).ok()?))
         .unwrap_or_else(|| "2021".to_owned())
@@ -264,7 +264,7 @@ fn parse_edition_from_cargo_toml(content: &str) -> Option<String> {
 }
 
 /// Make a file path safe against '-' flag injection (prepend './' when starting with '-').
-pub fn safe_cli_path_arg(path: &Path) -> PathBuf {
+pub(crate) fn safe_cli_path_arg(path: &Path) -> PathBuf {
     let s = path.to_string_lossy();
     if s.starts_with('-') {
         PathBuf::from(format!("./{s}"))

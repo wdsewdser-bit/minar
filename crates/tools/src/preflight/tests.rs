@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -6,7 +7,9 @@ use super::checker::SyntaxPreflightChecker;
 use super::command::{run_command_until, CommandExecOutcome};
 use super::compile::{parse_cargo_short_diagnostics, parse_tsc_diagnostics};
 use super::syntax::{SyntaxCheck, SyntaxToolOutcome, SyntaxToolRunner};
-use super::{run_preflight_gate, FileResults, PreflightChecker, PreflightStatus, TouchedFile};
+use super::{
+    run_preflight_gate, FileResults, PreflightChecker, PreflightStatus, TierCheckResult, TierLimit, TouchedFile,
+};
 use crate::jobs::CancelToken;
 use crate::journal::ChangeOperation;
 
@@ -81,6 +84,41 @@ fn a_check_that_runs_out_of_time_ends_its_tool_and_its_thread() {
         }
     }
     panic!("the check never began");
+}
+
+/// Neither a tool nor a whole checker has to know of the limit.
+#[test]
+fn an_answer_that_comes_too_late_is_no_pass_and_nobody_waits_for_it() {
+    #[derive(Clone)]
+    struct Late;
+    impl SyntaxToolRunner for Late {
+        fn check_syntax(&self, _: &SyntaxCheck) -> SyntaxToolOutcome {
+            std::thread::sleep(Duration::from_secs(20));
+            SyntaxToolOutcome::Passed
+        }
+    }
+    impl PreflightChecker for Late {
+        fn check_tier1(&self, _: &Path, _: &[TouchedFile], _: &TierLimit) -> TierCheckResult {
+            std::thread::sleep(Duration::from_secs(20));
+            TierCheckResult::Passed
+        }
+        fn check_tier2(&self, _: &Path, _: &[TouchedFile], _: &TierLimit) -> TierCheckResult {
+            TierCheckResult::Passed
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.rs");
+    std::fs::write(&file, "").unwrap();
+    let touched = [TouchedFile { path_display: "a.rs".into(), abs_path: file, operation: ChangeOperation::Create }];
+    let checkers: [Arc<dyn PreflightChecker>; 2] =
+        [Arc::new(SyntaxPreflightChecker::with_runner(Arc::new(Late))), Arc::new(Late)];
+    for checker in checkers {
+        let started = Instant::now();
+        let outcome =
+            run_preflight_gate(&checker, dir.path(), &touched, Duration::from_millis(50), false, Duration::ZERO);
+        assert_eq!(outcome.status, PreflightStatus::Skipped);
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    }
 }
 
 #[test]

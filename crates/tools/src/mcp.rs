@@ -14,11 +14,10 @@ mod stdio;
 #[cfg(test)]
 mod tests;
 
-pub use config::{validate_mcp_config, validate_mcp_server_name, McpConfig, McpServerConfig};
-pub use host::{McpCatalogSnapshot, McpHost};
-pub use result::McpCallOutput;
+pub use config::{validate_mcp_config, McpConfig, McpServerConfig};
+pub use host::McpHost;
 
-pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
+pub(crate) const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 
 pub fn qualify_mcp_tool_name(server: &str, tool: &str) -> String {
     format!("mcp__{server}__{tool}")
@@ -48,7 +47,7 @@ pub fn restore_legacy_anode_tool_name(name: &str) -> String {
 }
 
 /// Sorts tools by (server, tool), so that the prompt prefix has the same bytes every time.
-pub fn sort_mcp_tool_values(tools: &mut [Value]) {
+pub(crate) fn sort_mcp_tool_values(tools: &mut [Value]) {
     tools.sort_by(|a, b| {
         let an = a.get("name").and_then(Value::as_str).unwrap_or("");
         let bn = b.get("name").and_then(Value::as_str).unwrap_or("");

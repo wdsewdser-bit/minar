@@ -1,5 +1,4 @@
 //! The tools of the host: files with a journal and an undo, commands, daemons, scripts, MCP servers and the browser.
-//! harness-tools: host file tool gateway, two-phase BLAKE3 snapshot journal, and batch silent preflight.
 
 mod apply_patch;
 mod attachment_reads;
@@ -8,93 +7,64 @@ pub mod browser;
 pub mod daemon;
 pub mod exec;
 pub mod files;
-mod image_reads;
-pub mod images;
-pub mod output_limit;
-mod session_events;
-mod text_codec;
-pub use apply_patch::patch_paths;
-pub use background::{reap_background, BackgroundOnSessionEnd, BackgroundOwner};
 pub mod gateway;
+mod image_reads;
+mod images;
 pub mod jobs;
-pub mod journal;
+mod journal;
 pub mod mcp;
 mod model_view;
 mod outline;
-mod process_guard;
-mod read_many;
-pub use read_many::read_many;
-pub mod output_summary;
+pub mod output_limit;
+mod output_summary;
 pub mod preflight;
+mod process_guard;
 pub mod process_tree;
-pub mod proof_carrying_patch;
+mod proof_carrying_patch;
+mod read_many;
 pub mod receipt_facts;
 pub mod report_images;
 pub mod run_code;
+mod session_events;
 pub mod targeted_verify;
-pub mod trace_bundling;
+mod text_codec;
+mod trace_bundling;
 
 use harness_store::StoreError;
 use harness_types::{RejectionCode, RejectionError};
 use serde_json::Value;
 use thiserror::Error;
 
-pub use daemon::{
-    utf8_safe_split_index, DaemonLogs, DaemonLogsOptions, DaemonManager, DaemonStartOptions, DaemonStatus, LogLine,
-    LogRingBuffer, LogStream, DEFAULT_DAEMON_LOG_LINES, DEFAULT_DAEMON_LOG_TAIL, DEFAULT_DAEMON_MAX_LINE_BYTES,
-};
-pub use exec::{
-    execute_bash, extract_error_context, fold_exit_zero_output, BashCompressConfig, BashOptions, BashResult, BashShell,
-    ErrorExtract, ErrorSnippet, ExecStatus, DEFAULT_BASH_TIMEOUT, DEFAULT_ERROR_CONTEXT_RADIUS,
-};
+pub use apply_patch::patch_paths;
+pub use background::{reap_background, BackgroundOnSessionEnd, BackgroundOwner};
+pub use daemon::{DaemonLogsOptions, DaemonManager, DaemonStartOptions, DaemonStatus, LogStream};
+pub use exec::{execute_bash, BashOptions, BashResult, BashShell, ExecStatus};
 pub use files::{
     atomic_remove_file, atomic_write_bytes, compute_blake3, glob_workspace, glob_workspace_with_cancel, grep_workspace,
     grep_workspace_with_cancel, read_file, read_file_with_cancel, resolve_workspace_path, EditHunk, GlobOptions,
-    GlobResult, GrepContextLine, GrepMatch, GrepOptions, GrepResult, OutlineEntry, ReadOptions, ReadResult,
-    WorkspacePath, WriteOptions,
+    GrepOptions, ReadOptions, WorkspacePath, WriteOptions,
 };
 pub use gateway::{BashCall, BatchOptions, BatchReport, FileMutationResult, ToolGateway};
-pub use harness_store::{
-    EvidenceAnchor, EvidenceHandleMeta, EvidenceSlice, EvidenceSliceRequest, HandleEvidenceSlice,
-    DEFAULT_MAX_HANDLE_READ_BYTES, DEFAULT_MAX_SESSION_EVIDENCE_READ_BYTES, MAX_EVIDENCE_SLICE_BYTES,
-};
+pub use harness_store::EvidenceHandleMeta;
 pub use jobs::{AbortHook, CancelToken, HotDrainSignal, JobKind, JobRecord, JobRegistry, JobState};
-pub use journal::{ChangeJournal, ChangeOperation, ChangePhase, JournalEntry, RollbackConflict, RollbackReport};
+pub use journal::{ChangeJournal, ChangeOperation, ChangePhase};
 pub use model_view::{
-    classic_read_preview, compact_file_mutation_ack, logs_truncated_hint, object_object_log_hint,
-    project_file_mutation_ack, project_run_code_logs_for_model, project_tool_result, project_tool_result_js_additive,
-    project_tool_result_with_context, run_code_model_text,
-};
-pub use output_summary::{
-    normalize_summary_path, FailureSnippet, SummaryCounts, MAX_FAILURE_ITEMS, MAX_FAILURE_SNIPPET_CHARS,
+    classic_read_preview, compact_file_mutation_ack, project_file_mutation_ack, project_run_code_logs_for_model,
+    project_tool_result, project_tool_result_js_additive, project_tool_result_with_context, run_code_model_text,
 };
 pub use preflight::{
-    broken_json_since, classify_node_output, classify_rustfmt_output, detect_rust_edition,
-    parse_cargo_short_diagnostics, parse_tsc_diagnostics, run_command_until, run_preflight_gate, safe_cli_path_arg,
-    CommandExecOutcome, FileResults, PreflightChecker, PreflightDiagnostic, PreflightOutcome, PreflightStatus,
-    SyntaxCheck, SyntaxPreflightChecker, SyntaxToolOutcome, SyntaxToolRunner, SystemSyntaxToolRunner, TierCheckResult,
-    TierLimit, TouchedFile, DEFAULT_SYNTAX_TOOL_TIMEOUT,
+    broken_json_since, run_preflight_gate, PreflightChecker, PreflightDiagnostic, PreflightOutcome, PreflightStatus,
+    SyntaxCheck, SyntaxPreflightChecker, SyntaxToolOutcome, SyntaxToolRunner, TierCheckResult, TierLimit, TouchedFile,
 };
 pub use process_tree::{
-    decode_raw_output, is_process_alive, run_command_in_job, spawn_in_job, spawn_tree_with_hooks,
-    terminate_process_tree_toolhelp, DecodedOutput, JobAssigner, JobObject, ProcessControlHooks, ProcessTreeOutcome,
-    ProcessTreeRunConfig, ProcessTreeStatus, SpawnTreeOutcome, SystemJobAssigner, SystemThreadResumer, ThreadResumer,
-    DEFAULT_CLEANUP_TIMEOUT, DEFAULT_MAX_CAPTURE_BYTES,
+    is_process_alive, run_command_in_job, spawn_in_job, terminate_process_tree_toolhelp, JobAssigner, JobObject,
+    ProcessControlHooks, ProcessTreeRunConfig, ProcessTreeStatus, ThreadResumer,
 };
-pub use proof_carrying_patch::{
-    create_patch_proof, exact_pytest_fixtures, verification_receipt_is_current, verify_patch_proof,
-    CreatePatchProofOptions, FileVersionStamp, PatchProof, PatchProofCheckResult, PatchVerifyBinding, StaleFileInfo,
-    VerifyPatchProofOptions,
-};
+pub use proof_carrying_patch::{exact_pytest_fixtures, verification_receipt_is_current};
+pub use read_many::read_many;
 pub use run_code::{
-    encode_tools_error_info, NoopRunCodeHost, RunCodeConfig, RunCodeErrorInfo, RunCodeExecOutcome, RunCodeHost,
-    RunCodeRunner,
+    encode_tools_error_info, RunCodeConfig, RunCodeErrorInfo, RunCodeExecOutcome, RunCodeHost, RunCodeRunner,
 };
-pub use targeted_verify::{
-    execute_verify_targets, BaselineChanges, VerifyTargetsOptions, VerifyTargetsResult,
-    DEFAULT_VERIFY_MAX_CAPTURE_BYTES, DEFAULT_VERIFY_TARGETS_TIMEOUT_MS, MAX_VERIFY_TARGETS_TIMEOUT_MS,
-};
-pub use trace_bundling::{extract_trace_frames, project_trace_bundle, TraceBundle, TraceFrameSnippet};
 
 /// Hint suffix for PATH_ESCAPE messages.
 fn path_escape_hint(root: &Option<String>) -> String {

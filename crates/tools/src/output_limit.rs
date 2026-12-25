@@ -3,8 +3,8 @@ use std::collections::VecDeque;
 
 pub const MARK: &str = "\n[output truncated: middle omitted]\n";
 /// Only a clipped h.read leaves this one, so h.write can tell a file with a hole from shortened shell output.
-pub const READ_MARK: &str = "\n[h.read omitted the middle of this file]\n";
-pub const MODEL_CHARS: usize = 16_000;
+pub(crate) const READ_MARK: &str = "\n[h.read omitted the middle of this file]\n";
+pub(crate) const MODEL_CHARS: usize = 16_000;
 
 /// The first `n` characters of a text.
 pub(crate) fn first_chars(text: &str, n: usize) -> &str {
@@ -22,7 +22,7 @@ pub fn clip(text: &str, cap: usize) -> String {
     clip_with(text, cap, MARK)
 }
 
-pub fn clip_with(text: &str, cap: usize, mark: &str) -> String {
+pub(crate) fn clip_with(text: &str, cap: usize, mark: &str) -> String {
     if text.len() <= cap || text.chars().nth(cap).is_none() {
         return text.to_owned();
     }

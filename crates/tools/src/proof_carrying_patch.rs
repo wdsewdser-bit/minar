@@ -29,7 +29,7 @@ const MAX_ARTIFACT_BYTES: usize = 256 * 1024;
 const SCOPE_NOTE: &str = "Bound: declared files, exact pytest nodes and workspace ancestor pytest configuration; not the full suite, dependencies or environment.";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FileVersionStamp {
+pub(crate) struct FileVersionStamp {
     pub path: String,
     pub blake3: String,
     pub rev_short: String,
@@ -37,7 +37,7 @@ pub struct FileVersionStamp {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PatchVerifyBinding {
+pub(crate) struct PatchVerifyBinding {
     pub status: String,
     pub scope_note: String,
     pub targets: Vec<String>,
@@ -70,7 +70,7 @@ impl From<&VerifyTargetsResult> for PatchVerifyBinding {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PatchProof {
+pub(crate) struct PatchProof {
     pub patch_id: String,
     pub receipt_id: String,
     pub file_versions: Vec<FileVersionStamp>,
@@ -88,7 +88,7 @@ pub struct PatchProof {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StaleFileInfo {
+pub(crate) struct StaleFileInfo {
     pub path: String,
     pub expected_blake3: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -97,7 +97,7 @@ pub struct StaleFileInfo {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PatchProofCheckResult {
+pub(crate) struct PatchProofCheckResult {
     pub patch_id: String,
     pub valid: bool,
     pub version_matches: bool,
@@ -109,7 +109,7 @@ pub struct PatchProofCheckResult {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct CreatePatchProofOptions {
+pub(crate) struct CreatePatchProofOptions {
     pub paths: Vec<String>,
     #[serde(default)]
     pub diff_summary: Option<String>,
@@ -118,7 +118,7 @@ pub struct CreatePatchProofOptions {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct VerifyPatchProofOptions {
+pub(crate) struct VerifyPatchProofOptions {
     pub patch_id: String,
 }
 
@@ -413,7 +413,7 @@ pub fn verification_receipt_is_current(
     Ok(receipt_passed(&receipt.verify) && stale_inputs(root, &receipt.inputs).is_empty())
 }
 
-pub fn create_patch_proof(
+pub(crate) fn create_patch_proof(
     workspace_root: &Path,
     opts: CreatePatchProofOptions,
     last_receipt_id: Option<&str>,
@@ -477,7 +477,7 @@ pub fn create_patch_proof(
     Ok(proof)
 }
 
-pub fn verify_patch_proof(
+pub(crate) fn verify_patch_proof(
     workspace_root: &Path,
     patch_id: &str,
     session_id: &str,
@@ -507,12 +507,12 @@ pub fn verify_patch_proof(
     })
 }
 
-pub enum PatchProofAction {
+pub(crate) enum PatchProofAction {
     Create(CreatePatchProofOptions),
     Verify(VerifyPatchProofOptions),
 }
 
-pub fn parse_patch_proof_args(args: &Value) -> Result<PatchProofAction, ToolsError> {
+pub(crate) fn parse_patch_proof_args(args: &Value) -> Result<PatchProofAction, ToolsError> {
     let Some(obj) = args.as_object() else {
         return Err(ToolsError::InvalidArgument("patch_proof requires an object argument".to_owned()));
     };

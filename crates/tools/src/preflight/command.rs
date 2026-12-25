@@ -9,7 +9,7 @@ use crate::process_tree::{run_command_in_job, ProcessTreeRunConfig, ProcessTreeS
 
 /// How an external program ended.
 #[derive(Clone, Debug)]
-pub enum CommandExecOutcome {
+pub(crate) enum CommandExecOutcome {
     Completed { status: ExitStatus, stdout: String, stderr: String },
     NotFound,
     TimedOut,
@@ -17,7 +17,7 @@ pub enum CommandExecOutcome {
 }
 
 /// Runs an external program until `deadline`. Its end is also the end of every process that it started.
-pub fn run_command_until(
+pub(crate) fn run_command_until(
     cmd: Command,
     stdin: Option<&[u8]>,
     deadline: Instant,

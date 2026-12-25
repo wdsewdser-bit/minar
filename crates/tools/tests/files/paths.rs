@@ -132,7 +132,7 @@ fn a_root_in_the_verbatim_form_of_windows_still_gives_relative_paths() {
     let root = fs::canonicalize(&fx.workspace_root).unwrap();
     assert!(root.to_string_lossy().starts_with(r"\\?\"));
 
-    let gw = harness_tools::ToolGateway::new(&root, fx.open_store(), harness_types::HarnessFeatures::default());
+    let gw = harness_tools::ToolGateway::new(&root, fx.open_store(), Default::default());
     let read = gw.read("src/SubDir/ModFile.rs", ReadOptions::default()).unwrap();
     assert_eq!(read.path, "src/SubDir/ModFile.rs");
 }
