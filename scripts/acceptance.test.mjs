@@ -1,21 +1,20 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import test from "node:test";
-import { runScript, windowsOnly } from "./test/powershell.mjs";
+import { functionsOf, powerShellOutput, quote, runScript, windowsOnly } from "./test/powershell.mjs";
 import { tempDir } from "./test/temp-dir.mjs";
 
 const profile = () => tempDir("acceptance");
 const run = (home, ...args) => runScript("acceptance.ps1", args, { env: { ...process.env, USERPROFILE: home } });
 
-test("reserved ports are rejected before directories or resets", windowsOnly, async () => {
+test("the port of the installed service is rejected before directories or resets", windowsOnly, async () => {
   const home = profile();
-  for (const port of ["8787", "8788"]) {
-    const result = await run(home, "Start", "-Port", port, "-Reset");
-    assert.equal(result.status, 1, result.out);
-    assert.match(result.out, /invalid or reserved/);
-  }
+  const result = await run(home, "Start", "-Port", "8787", "-Reset");
+  assert.equal(result.status, 1, result.out);
+  assert.match(result.out, /invalid or reserved/);
   assert.equal(existsSync(join(home, ".harness-accept")), false);
 });
 
@@ -47,4 +46,43 @@ test("cannot reset an unmarked directory", windowsOnly, async () => {
   assert.equal(result.status, 1, result.out);
   assert.match(result.out, /Refusing to use unmarked directory/);
   assert.equal(readFileSync(fixture, "utf8"), "retained");
+});
+
+test("a start deletes the folders of earlier runs, but nothing else", windowsOnly, async () => {
+  const runs = join(profile(), "runs");
+  for (const name of ["a".repeat(32), "0123456789abcdef".repeat(2), "my notes"]) {
+    mkdirSync(join(runs, name), { recursive: true });
+    writeFileSync(join(runs, name, "harness.exe"), "program");
+  }
+  await powerShellOutput(`
+    ${functionsOf("acceptance.ps1", ["RemoveOldRuns"])}
+    $Runs = ${quote(runs)}
+    RemoveOldRuns
+  `);
+  assert.deepEqual(readdirSync(runs), ["my notes"]);
+});
+
+test("a start with -Commit keeps only the checkout of that commit and those with changes", windowsOnly, async () => {
+  const folder = profile();
+  const repo = join(folder, "repo"),
+    sources = join(folder, "sources");
+  const git = (...args) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", stdio: "pipe" }).trim();
+  mkdirSync(repo);
+  git("init", "--quiet");
+  const commit = (text) => {
+    writeFileSync(join(repo, "file"), text);
+    git("add", "file");
+    git("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "--quiet", "-m", text);
+    return git("rev-parse", "HEAD");
+  };
+  const [old, edited, wanted] = ["one", "two", "three"].map(commit);
+  for (const hash of [old, edited]) git("worktree", "add", "--quiet", "--detach", join(sources, hash), hash);
+  writeFileSync(join(sources, edited, "file"), "my change");
+  await powerShellOutput(`
+    ${functionsOf("acceptance.ps1", ["RejectLink", "GitValue", "RemoveOldSources", "PrepareSource"])}
+    $Repo = ${quote(repo)}; $Sources = ${quote(sources)}; $TargetDir = 'target'; $Profile = 'debug'
+    function Native($Program, $Arguments) { if ($Program -eq 'git') { & git @Arguments } }
+    PrepareSource '${wanted}'
+  `);
+  assert.deepEqual(readdirSync(sources).sort(), [edited, wanted].sort());
 });

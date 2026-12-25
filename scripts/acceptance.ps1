@@ -39,7 +39,7 @@ $running = $null
 $state = $null
 
 function CheckPort([int]$SelectedPort) {
-    if ($SelectedPort -lt 1 -or $SelectedPort -gt 65535 -or $SelectedPort -in @(8787,8788)) { throw "Port $SelectedPort is invalid or reserved (8787/8788 are never used)" }
+    if ($SelectedPort -lt 1 -or $SelectedPort -gt 65535 -or $SelectedPort -eq 8787) { throw "Port $SelectedPort is invalid or reserved for the installed service" }
 }
 function RejectLink([string]$Path) {
     $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
@@ -88,9 +88,24 @@ function StopOwned($State) {
     if (!$proc.process.WaitForExit(5000)) { throw 'Acceptance process did not exit' }
     Write-Host "Stopped acceptance PID $($proc.id) on port $($State.port)"
 }
+# Every run has its own copy of the program and of the web UI. Call this while no run is active.
+function RemoveOldRuns {
+    foreach ($old in @(Get-ChildItem -LiteralPath $Runs -Directory -ErrorAction SilentlyContinue | Where-Object Name -cmatch '^[0-9a-f]{32}$')) {
+        try { [IO.Directory]::Delete($old.FullName, $true) }
+        catch { Write-Host "Could not delete the old run $($old.FullName): $($_.Exception.Message)" }
+    }
+}
+# A checkout with its dependencies takes hundreds of megabytes. Git keeps one that contains changes.
+function RemoveOldSources([string]$Current) {
+    foreach ($old in @(Get-ChildItem -LiteralPath $Sources -Directory | Where-Object { $_.Name -cmatch '^[0-9a-f]{40}$' -and $_.Name -ne $Current })) {
+        & git -C $Repo worktree remove $old.FullName | Out-Host
+        if ($LASTEXITCODE -ne 0) { Write-Host "Kept the checkout $($old.FullName)" }
+    }
+}
 function PrepareSource([string]$Hash) {
     if (!$Hash) { return $Repo }
     New-Item -ItemType Directory -Path $Sources -Force | Out-Null
+    RemoveOldSources $Hash
     $dir = Join-Path $Sources $Hash
     RejectLink $dir
     if (!(Test-Path -LiteralPath $dir)) { Native 'git' @('-C',$Repo,'worktree','add','--detach',$dir,$Hash) }
@@ -161,6 +176,7 @@ try {
         $lan = $config.PSObject.Properties['lan']
         if ($lan -and $lan.Value -and $lan.Value.PSObject.Properties['enabled'] -and $lan.Value.enabled) { throw 'Acceptance must be loopback only; turn off LAN in the acceptance config or use -Reset' }
     }
+    RemoveOldRuns
     $run = [Guid]::NewGuid().ToString('N')
     $runDir = Join-Path $Runs $run
     New-Item -ItemType Directory -Path $runDir -Force | Out-Null
