@@ -162,6 +162,22 @@ test("pass decisions have one quiet collapsed replayable timeline entry", () => 
   assert.equal(toolActivity([{ ...event, data: { ...event.data, action: "prefetch" } }]).length, 0);
 });
 
+test("a turn that needed no prefetch has no row, unless a model was asked", () => {
+  const input = { input_id: "i1", action: "pass" };
+  const shown = (more: Record<string, unknown>, decision_api_ms: number, ...others: object[]) => {
+    const events = [
+      { type: "prefetch.completed", data: { ...input, duration_ms: 8, slices: [], ...more } },
+      { type: "prefetch.timing", data: { ...input, decision_api_ms } },
+      ...others,
+    ];
+    return visibleText(renderToString(() => ToolActivity({ events }))).trim();
+  };
+  assert.equal(shown({}, 0), "");
+  assert.match(shown({}, 630), /预取 不需要 · 决策 630ms/);
+  assert.match(shown({ reason_code: "no_evidence" }, 0), /预取 未注入预取证据/, "it looked and found nothing");
+  assert.match(shown({}, 0, { type: "prefetch.auto_off", data: { input_id: "i1" } }), /预取/, "it was turned off");
+});
+
 test("a prefetch that is turned off has no entry", () => {
   const event = (reason_code: string) => ({
     type: "prefetch.completed",
@@ -429,13 +445,13 @@ test("run_code card separates JS completion from host outcomes, including deferr
   assert.match(summary("completed", { preflight: "failed", applied_writes: 1 }), /脚本完成 预检失败 · 已写入 1 次/);
   assert.match(
     summary("failed", { preflight: "skipped", applied_writes: 5, unchanged_writes: 1 }),
-    /脚本失败 已写入 5 次 · 预检已跳过/,
+    /脚本失败 已写入 5 次 · 执行检查/,
   );
   assert.match(
     summary("completed", { steps: [{ tool: "verify_targets", status: "incomplete", exit_code: 0 }] }),
     /定向验证不完整/,
   );
-  assert.match(summary("completed", { preflight: "not_run" }), /脚本完成 预检未运行/);
+  assert.doesNotMatch(summary("completed", { preflight: "not_run" }), /预检/, "that no check ran is no news");
   for (const receipt of [undefined, { preflight: "passed" }, { steps: [{ tool: "bash", status: "unknown" }] }]) {
     const line = summary("completed", receipt, { output: JSON.stringify({ receipt: { steps } }) });
     assert.match(line, /完成 执行检查/);
@@ -480,5 +496,5 @@ test("a closed group shows the marks of its steps and the total time", () => {
   assert.equal((summary.match(/class="tl-mark is-/g) ?? []).length, 3);
   assert.match(summary, /tl-mark is-failed/);
   assert.match(summary, /class="t tl-total"[^>]*>2\.0 s/);
-  assert.match(summary, /3 步/);
+  assert.match(summary, /3 次操作/);
 });

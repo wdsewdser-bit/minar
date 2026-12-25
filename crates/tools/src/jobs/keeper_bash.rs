@@ -492,13 +492,36 @@ mod routing_tests {
         let _rc_guard = rc_exec.start_until(Instant::now() + Duration::from_secs(60));
 
         // While protected (e.g. mid-file-transaction / permission prompt), hot_update waits safely.
-        let prot = rc_exec.protect_from_steer();
+        let prot = rc_exec.protect();
         assert!(!jobs.promote_with_reason(&rc_id, "hot_update").unwrap());
         drop(prot);
 
         // Once protection drops, hot_update promotes run_code and handoff clears blockers!
         assert!(jobs.promote_with_reason(&rc_id, "hot_update").unwrap());
         assert!(jobs.hot_job_blockers_except([&rc_id]).is_empty());
+    }
+
+    /// The user does not have to wait for what runs inside this process, but no other process can go on with it.
+    #[test]
+    fn a_call_served_by_this_process_holds_off_a_hot_switch_and_no_steer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(harness_store::StoreConfig::new(dir.path().join("store"))).unwrap();
+        seed_durable_run(&store, "sess-here", "run-here");
+        let jobs = JobRegistry::new(Some(store));
+        jobs.attach_session(SessionId::new("sess-here"), None);
+        let execution = JobExecution::default();
+        let cancel = CancelToken::new().with_job_execution(execution.clone());
+        let call = CallId::new("call-here");
+        let id = jobs.admit_bridge_call(JobKind::RunCode, "script".into(), cancel, "run-here", &call).unwrap();
+        let _running = execution.start_until(Instant::now() + Duration::from_secs(60));
+
+        drop(execution.protect().allow_steer());
+        assert!(jobs.can_hold(&id), "that call is over");
+        let asks = execution.protect();
+        assert!(!jobs.promote_with_reason(&id, "user_steer").unwrap(), "it may still wait for an approval");
+        let _works = asks.allow_steer();
+        assert!(!jobs.can_hold(&id) && !jobs.promote_with_reason(&id, "hot_update").unwrap());
+        assert!(jobs.promote_with_reason(&id, "user_steer").unwrap());
     }
 
     /// The call of the shell is frozen: the next process runs the shell for that call, not as a background job.

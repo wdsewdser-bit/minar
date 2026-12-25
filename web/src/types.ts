@@ -294,6 +294,8 @@ export interface JobNotification {
   status: string;
   created_at: number;
   exit_code?: number;
+  /** The start of what the job ran. */
+  command?: string;
 }
 
 export interface TimelineMessage {

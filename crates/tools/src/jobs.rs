@@ -26,7 +26,7 @@ mod tests;
 pub use cancel::{AbortHook, CancelToken};
 use execution::ExecutionPhase;
 pub(crate) use execution::JobExecutionGuard;
-pub use execution::{JobExecution, JobOutputTail};
+pub use execution::{JobExecution, JobOutputTail, JobProtection};
 pub use keeper_bash::{KeeperBashHandoff, KeeperRunCodeJob};
 use keeper_wait::JobWaits;
 pub use keeper_wait::KeeperJobWait;
@@ -315,7 +315,13 @@ impl JobRegistry {
         }
         let execution = entry.cancel.execution.clone();
         let mut execution = execution.as_ref().map(|e| e.0.lock().unwrap());
-        if matches!(reason, "user_steer" | "hot_update") && execution.as_ref().is_none_or(|e| !e.can_change_hands()) {
+        // A steer only takes the job off its call. In a hot switch another process takes it over.
+        let free = match reason {
+            "user_steer" => execution.as_ref().is_some_and(|e| e.can_detach()),
+            "hot_update" => execution.as_ref().is_some_and(|e| e.can_change_hands()),
+            _ => true,
+        };
+        if !free {
             return Ok(false);
         }
         if let Some(execution) = &execution {

@@ -1,5 +1,6 @@
 //! AGY as the main session, a lead and a member of an Ultra team.
 
+use super::children::{push_endless_turn, Begins};
 use super::windows::{answers, waits, Session};
 use super::*;
 use crate::bridge_mcp::team::TeamNews;
@@ -155,6 +156,42 @@ async fn a_member_on_agy_backs_its_card_with_what_it_read_and_its_owner_accepts_
     let state = "SELECT card_state FROM team_cards WHERE label='scan'";
     let state = s.f.service.store.read_with(|c| Ok(c.query_row(state, [], |row| row.get::<_, String>(0))?));
     assert_eq!(state.unwrap(), "accepted");
+}
+
+/// Only one prompt has the news of the team. Every message that it held counts as read all the same.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_to_a_member_that_got_news_comes_without_its_task() {
+    let s = Session::new().await;
+    seed_card(&s.f, &s.sid);
+    s.f.service.registry.set_test_availability("agy", true);
+    s.send("go", "Go on", vec![waits("main", "Looking.", 90)]).await;
+    s.asked(1).await;
+    push_endless_turn(&s.mock, Begins::WithACall);
+    push_endless_turn(&s.mock, Begins::WithACall);
+    let (lines, hold) = answers("noticed", "wrapped up");
+    s.mock.push(lines, hold);
+    let card = json!({"acceptance":{"kind":"judgment", "criterion":"It has read a.rs"}});
+    let task = json!({"name":"scan", "kind":"one_shot", "context":"fresh", "model":MODEL, "task":"Check a.rs",
+        "team_card":card});
+    let sent = s.call_from(0, "subagent", task).await;
+    assert_eq!(sent["ok"], true, "{sent}");
+    s.started(1).await;
+
+    let member = s.f.events(&s.sid, "subagent.started")[0]["child_id"].as_str().unwrap().to_owned();
+    let question = json!({"action":"ask", "card":"scan", "owner":"scan", "text":"IS IT CLEAN"});
+    let asked = s.call_from(0, "team", question).await;
+    assert_eq!(asked["ok"], true, "{asked}");
+    for (process, message) in [(2, "Look at b.rs too"), (3, "And at c.rs")] {
+        let sent = json!({"action":"send", "names":["scan"], "task":message});
+        let sent = s.call_from(0, "subagent", sent).await;
+        assert!(sent["content"].to_string().contains("delivered"), "{sent}");
+        s.started(process).await;
+        s.f.until("the end of the request that read the question", || has_read_all(&s.f, &member)).await;
+    }
+    let parts = ["Check a.rs", "IS IT CLEAN", "Look at b.rs too", "And at c.rs"];
+    let read = [1, 2, 3].map(|process| parts.map(|part| s.prompt(process).contains(part)));
+    let expected = [[true, false, false, false], [false, true, true, false], [false, false, false, true]];
+    assert_eq!(read, expected, "{:#?}", s.mock.stdin.lock().unwrap());
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]

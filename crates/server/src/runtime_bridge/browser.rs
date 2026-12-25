@@ -311,7 +311,8 @@ mod tests {
         let task = tokio::task::spawn_blocking(move || {
             host.call_tool("h.browser",json!({"steps":[{"action":"open","url":"about:blank"},{"action":"eval","js":"({host:true})"},{"action":"wait","text":"never present","timeout_ms":100}]}),None)
         });
-        let result = tokio::time::timeout(Duration::from_secs(30), task).await.unwrap().unwrap().unwrap();
+        // Longer than the browser of a test may take by itself: only a call that waits for the gateway takes this long.
+        let result = tokio::time::timeout(Duration::from_secs(180), task).await.unwrap().unwrap().unwrap();
         drop(gateway_guard);
         if no_browser(&result.to_string()) {
             return;

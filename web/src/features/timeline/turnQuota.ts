@@ -4,7 +4,7 @@ import { getSessionTimelineProjection } from "./projection.ts";
 export const TURN_QUOTA_HINT = "这是账号级读数，包含同时段其他会话的消耗，不等于本回合单独扣除的额度。";
 
 const QUOTA_LABELS: Record<string, string> = {
-  five_hour: "5小时额度",
+  five_hour: "5 小时额度",
   seven_day: "周额度",
   seven_day_sonnet: "Sonnet 周额度",
   seven_day_opus: "Opus 周额度",
@@ -51,7 +51,14 @@ export function turnQuotaByRun(events: DurableEvent[], latest: TurnQuotaReadings
           ? "+" + quotaFormat.format(delta)
           : reason;
       return [
-        QUOTA_LABELS[w.id] + " " + quotaPercent(end ? w.start : w) + "→" + quotaPercent(w.end) + "（" + change + "）",
+        QUOTA_LABELS[w.id] +
+          "已用 " +
+          quotaPercent(end ? w.start : w) +
+          "→" +
+          quotaPercent(w.end) +
+          "（" +
+          change +
+          "）",
       ];
     });
     result.set(id, lines.length ? lines : ["订阅额度：未取得读数"]);

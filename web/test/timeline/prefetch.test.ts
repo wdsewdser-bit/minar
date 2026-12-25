@@ -79,6 +79,9 @@ test("a finished search tells exact misses, ranked hits and skipped ones apart",
   assert.match(text, /精确定位 未命中 排名定位 命中 2 段 子代理 因成本跳过（main_not_dearer）/);
   assert.match(text, /结论 已注入 2 段代码/);
   assert(!text.includes("不需要"));
-  const negative = [runEvent(1, "prefetch.completed", { input_id: "i2", action: "pass", reason_code: "not_needed" })];
+  const negative = [
+    runEvent(1, "prefetch.completed", { input_id: "i2", action: "pass", reason_code: "not_needed" }),
+    runEvent(2, "prefetch.timing", { input_id: "i2", action: "pass", decision_api_ms: 40 }),
+  ];
   assert.match(visibleText(renderToString(() => ToolActivity({ events: negative }))), /结论 不需要/);
 });

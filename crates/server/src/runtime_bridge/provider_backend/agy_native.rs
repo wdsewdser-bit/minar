@@ -27,11 +27,12 @@ pub(super) async fn start(
         .ok_or_else(|| ProviderError::CapabilityUnsupported { capability: "agy_bridge".to_owned() })?;
     let sid = step.ids.session.clone();
     let features = step.store().and_then(|store| session_features(store, &sid).ok().flatten()).unwrap_or_default();
+    let (begins, unread) = (step.reads(&request.messages), step.unread_from(&request.messages));
     let news = step.team_news(&mut request)?;
     let turn = Turn { input_control: input_control.clone(), news: news.clone(), cancel: cancel.clone() };
     let (mcp_env, workspace) = pin_tools(&step, &mut request, &features, turn).await?;
     let activity = mcp_env.tool_activity.clone();
-    let conversation = go_on(&step, &agy, &mut request).await?;
+    let conversation = go_on(&step, &agy, &mut request, unread).await?;
 
     let resident = features.agy_resident;
     eprintln!(
@@ -45,7 +46,6 @@ pub(super) async fn start(
     if let Some(dispatch) = dispatch.filter(|_| step.child.is_some()) {
         dispatch.begin()?;
     }
-    let begins = step.reads(&request.messages);
     let events = agy
         .run_turn_with_options(
             &sid,
@@ -86,9 +86,7 @@ fn end_for_input(
             tokio::select! {
                 event = events.next() => {
                     let event = event?;
-                    let answers = matches!(&event, Ok(BackendEvent::Model(event))
-                        if !matches!(event, ModelEvent::NativeItemCaptured { .. }));
-                    if let Some(begins) = begins.take_if(|_| answers) {
+                    if let Some(begins) = begins.take_if(|_| model_answers(&event)) {
                         begins();
                     }
                     return Some((event, (events, control, activity, cancel, begins)));
@@ -143,7 +141,12 @@ async fn pin_tools(
 }
 
 /// Goes on with the conversation of the session, or opens a new one that gets the earlier turns as text.
-async fn go_on(step: &Step, agy: &AgyBridge, request: &mut PreparedRequest) -> StepResult<Conversation> {
+async fn go_on(
+    step: &Step,
+    agy: &AgyBridge,
+    request: &mut PreparedRequest,
+    unread: Option<usize>,
+) -> StepResult<Conversation> {
     let (sid, run) = (&step.ids.session, &step.ids.run);
     let mut prompt = native_user_text(&request.messages);
     let last_route = load_agy_last_route(step.store(), sid, &request.messages).map_err(checkpoints::store_error)?;
@@ -183,8 +186,8 @@ async fn go_on(step: &Step, agy: &AgyBridge, request: &mut PreparedRequest) -> S
         let continues = activation.is_none() && (resume_ref.is_some() || agy.session_conversation_id(sid).is_some());
         let handed_over = activation.as_ref().map(|(_, spec)| spec.active_messages.as_slice());
         // A step that was cut without a word leaves no answer between the messages of the user.
-        if let Some(new) = step.unread_text(&request.messages).filter(|_| continues) {
-            prompt = new;
+        if let Some(from) = unread.filter(|_| continues) {
+            prompt = native_user_text(&request.messages[from..]);
         }
         let kind = &step.plan.entry.kind;
         let (_, unseen) = unseen_history(&request.messages, handed_over, continues, kind, step.context_window());

@@ -15,7 +15,7 @@ mod sessions;
 
 use beacon::{ensure_beacon_delivery, git};
 use checks::{classify_checks, find_id, parse_json, Classified};
-use kit::{discover_kit, find_auto_dir, is_strict, run_step, StepOut};
+use kit::{argv_through_file, discover_kit, find_auto_dir, is_strict, run_step, StepOut};
 use secrets::{assemble_secret_lines, unique_temp_dir, write_secret_file, TempDir};
 pub use sessions::{carries_system_prompt, plan_sessions, SessionPlan};
 use sessions::{instruction_args, SYSTEM_PROMPT_GAP};
@@ -328,6 +328,8 @@ impl<'a> Delivery<'a> {
     /// Runs one command of the kit. Its whole output goes to the log.
     fn step(&mut self, kit: &Kit, name: &str, args: Vec<String>) -> Result<StepOut, Value> {
         let argv: Vec<String> = std::iter::once(text(&kit.cli)).chain(args).collect();
+        // The guard keeps the argument file until the command has ended.
+        let (argv, _args_dir) = argv_through_file(argv).map_err(|e| self.failed(&format!("无法写参数文件：{e}")))?;
         let done = run_step(&self.cfg.node, &argv, &kit.dir, kit.deadline, self.cancelled)
             .map_err(|e| self.failed(&format!("无法启动 node：{e}")))?;
         self.log.add(

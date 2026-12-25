@@ -92,19 +92,21 @@ export function SessionConstraintCard(props: {
 
   return (
     <>
-      {/* The status row of a phone has no room for a button that has nothing to offer. */}
-      <button
-        type="button"
-        class={`status-link${supported() ? "" : " desktop-only"}`}
-        onClick={() => {
-          setOpen(true);
-          setFeedback("");
-          void load();
-        }}
-        title={supported() ? "仅对兼容的原生 API 主模型生效" : routeNote()}
-      >
-        任务约束{supported() ? "" : route() === "unknown" ? " · 待确认" : " · 不适用"}
-      </button>
+      {/* A channel that does not read constraints has no entry for them. */}
+      <Show when={supported()}>
+        <button
+          type="button"
+          class="status-link"
+          onClick={() => {
+            setOpen(true);
+            setFeedback("");
+            void load();
+          }}
+          title="仅对兼容的原生 API 主模型生效"
+        >
+          任务约束
+        </button>
+      </Show>
       <Show when={open()}>
         <Dialog
           title="会话任务约束"

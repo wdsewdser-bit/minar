@@ -53,7 +53,7 @@ test("preview shows the first title when done and the latest title while streami
     thinkingPreview("After second tool: streaming reasoning.", true),
     "After second tool: streaming reasoning.",
   );
-  assert.equal(thinkingPreview("x".repeat(100)).length, 81);
+  assert.equal(thinkingPreview("x".repeat(300)).length, 241);
 });
 
 test("live text and thinking stay apart", () => {

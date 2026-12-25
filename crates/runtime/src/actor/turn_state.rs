@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) struct QueuedTurn {
+pub(crate) struct QueuedTurn {
     pub(super) input_id: InputId,
     pub(super) device_id: DeviceId,
     pub(super) request: TurnRequest,
@@ -11,6 +11,13 @@ pub(super) struct QueuedTurn {
 impl QueuedTurn {
     pub(super) fn steers(&self) -> bool {
         self.deferred.as_ref().is_some_and(|input| input.policy == InputPolicy::Steer)
+    }
+
+    /// Tells the host what became of its input, which starts no turn of its own.
+    pub(crate) fn settle(self, disposition: InputDisposition) {
+        if let Some(input) = self.deferred {
+            let _ = input.disposition.send(disposition);
+        }
     }
 }
 
@@ -275,7 +282,7 @@ macro_rules! active_turn {
             pub(super) input_control: Arc<crate::TurnInputControl>,
             pub(super) cancel_deadline: Option<tokio::time::Instant>,
             pub(super) interrupted_text: String,
-            pub(super) dispatching: Option<(Arc<crate::StepDispatch>, Vec<QueuedTurn>, Vec<RejectionError>)>,
+            pub(super) dispatching: Option<(Arc<crate::StepDispatch>, Vec<RejectionError>)>,
             pub(super) reply: Option<Reply<TurnOutcome>>,
             pub(super) cancel: CancellationToken,
             pub(super) phase: InFlightPhase,

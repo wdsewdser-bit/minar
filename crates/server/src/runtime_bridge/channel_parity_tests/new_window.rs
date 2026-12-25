@@ -11,8 +11,9 @@ const emit = message => console.log(JSON.stringify(message));
 const event = (name, data) => emit({ type: 'event', event: name, data });
 const idle = () => event('state_changed', { to: 'Idle' });
 const session_id = 'native-' + process.pid;
-const say = text => event('stream_message', { type: 'assistant', session_id, uuid: 'answer',
-  message: { id: 'answer', content: [{ type: 'text', text }], usage: { input_tokens: 90, output_tokens: 3 } } });
+const reply = (id, content) => event('stream_message', { type: 'assistant', session_id, uuid: id,
+  message: { id, content: [content], usage: { input_tokens: 90, output_tokens: 3 } } });
+const say = text => reply('answer', { type: 'text', text });
 const end = (result_text, is_error) => {
   event('stream_message', { type: 'result', session_id, is_error, result: result_text });
   event('turn_completed', { session_id, is_error, result_text });
@@ -27,11 +28,13 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
   if (op !== 'send_turn') return;
   const turn = JSON.stringify(params);
   fs.appendFileSync(new URL('turns.jsonl', import.meta.url), turn + '\n');
-  if (turn.includes('Harness context handoff') || turn.includes('you are now in a new window')) {
+  const goes_on = ['Harness context handoff', 'you are now in a new window', 'the rollover budget is used up'];
+  if (goes_on.some(part => turn.includes(part))) {
     say('Done.');
     return end('Done.', false);
   }
-  say('Looking.');
+  if (turn.includes('Say nothing.')) reply('call', { type: 'tool_use', id: 'call', name: 'mcp__harness__context', input: {} });
+  else say('Looking.');
   if (turn.includes('Refuse this.')) return end('safeguards flagged this message', true);
   const env = params.mcp_servers.harness.env;
   const headers = { 'content-type': 'application/json', 'x-harness-mcp-token': env.HARNESS_MCP_TOKEN,
@@ -88,6 +91,28 @@ async fn claude_on_its_command_line_opens_a_new_window_inside_its_turn() {
     }
     assert_eq!(said(f, &sid), ["Looking.", "Done."]);
     assert_eq!(f.events(&sid, "context.api_window").len(), 1);
+    channels.gateway.abort();
+}
+
+/// The conversation goes on when a child has no window left, and it knows the task: only the reason is new.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_of_claude_on_its_command_line_hears_only_that_its_windows_are_used_up() {
+    let channels = Channels::new().await;
+    let f = &channels.f;
+    let dir = f._dir.path().join("child");
+    let bridge = channels.use_script(ClaudeInteractive, &dir, MODEL);
+    let sid = channels.open_with(ClaudeInteractive, "parent", true).await;
+    let task = json!({"name":"scan", "model":"claude/claude-opus-5-5", "context":"fresh", "max_rollovers":0,
+        "background":false, "task":"Say nothing. Measure it."});
+    let result = f.subagent(&sid, task).await;
+    assert!(!result.is_error && result.output.contains("Done."), "{}", result.output);
+    bridge.shutdown(Duration::from_secs(2)).await;
+
+    let turns = std::fs::read_to_string(dir.join("turns.jsonl")).unwrap();
+    let [first, second] = turns.lines().collect::<Vec<_>>()[..] else { panic!("two turns, not {turns}") };
+    assert!(first.contains("Measure it."), "{first}");
+    assert!(second.contains("the rollover budget is used up"), "{second}");
+    assert!(!second.contains("Measure it."), "{second}");
     channels.gateway.abort();
 }
 

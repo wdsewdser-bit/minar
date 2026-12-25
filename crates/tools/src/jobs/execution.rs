@@ -31,7 +31,10 @@ pub struct JobExecution(pub(super) Arc<Mutex<Execution>>);
 pub(super) struct Execution {
     pub(super) phase: ExecutionPhase,
     steer_blocked: bool,
-    pub(super) protection: usize,
+    /// Open approvals and changes to files.
+    protection: usize,
+    /// Calls that are served inside this process.
+    served_here: usize,
     pub(super) steered: bool,
     pub(super) promoted: bool,
     pub(super) slot: Option<tokio::sync::OwnedMutexGuard<()>>,
@@ -46,11 +49,16 @@ pub(super) enum ExecutionPhase {
 }
 
 impl Execution {
-    /// The job runs, has time left, and is in no approval and no file transaction.
-    pub(super) fn can_change_hands(&self) -> bool {
+    /// The job can go on without its call: it runs, has time left, and is in no approval and no file transaction.
+    pub(super) fn can_detach(&self) -> bool {
         !self.steer_blocked
             && self.protection == 0
             && matches!(self.phase, ExecutionPhase::RunningUntil(deadline) if Instant::now() < deadline)
+    }
+
+    /// Another process can go on with the job.
+    pub(super) fn can_change_hands(&self) -> bool {
+        self.can_detach() && self.served_here == 0
     }
 }
 
@@ -77,9 +85,10 @@ impl JobExecution {
         }
         ForegroundSlot(self.clone())
     }
-    pub fn protect_from_steer(&self) -> SteerProtection {
+    /// Keeps the job on its call, and in this process, until the guard is dropped.
+    pub fn protect(&self) -> JobProtection {
         self.0.lock().unwrap().protection += 1;
-        SteerProtection(self.clone())
+        JobProtection { job: self.clone(), steerable: false }
     }
     pub fn block_steer(&self) {
         self.0.lock().unwrap().steer_blocked = true;
@@ -97,11 +106,28 @@ impl Drop for JobExecutionGuard {
     }
 }
 
-pub struct SteerProtection(JobExecution);
+pub struct JobProtection {
+    job: JobExecution,
+    steerable: bool,
+}
 
-impl Drop for SteerProtection {
+impl JobProtection {
+    /// From now on a steer can take the job off its call. Another process still cannot take it over.
+    pub fn allow_steer(mut self) -> Self {
+        let mut state = self.job.0.lock().unwrap();
+        state.protection -= 1;
+        state.served_here += 1;
+        drop(state);
+        self.steerable = true;
+        self
+    }
+}
+
+impl Drop for JobProtection {
     fn drop(&mut self) {
-        self.0 .0.lock().unwrap().protection -= 1;
+        let mut state = self.job.0.lock().unwrap();
+        let count = if self.steerable { &mut state.served_here } else { &mut state.protection };
+        *count -= 1;
     }
 }
 

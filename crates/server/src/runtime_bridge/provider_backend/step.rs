@@ -123,18 +123,19 @@ impl Step {
         (catalog, line, Some(Arc::new(window)))
     }
 
-    /// Notes, when it is called, that the model has begun to work on these messages.
+    /// Notes, when it is called, that the model has begun to work on these messages. They are those of the actor: a note
+    /// for this one request is not in the next one. So ask for this, and for `unread_from`, before a note goes in.
     pub(super) fn reads(&self, messages: &[Message]) -> impl FnOnce() + Send + 'static {
         let (live, last) = (Arc::clone(&self.live_state), messages.last().map(|message| message.id.clone()));
         move || live.lock().expect("live_state").read = last
     }
 
-    /// What the user part of the prompt is for a conversation that goes on inside a turn: only what came after the
-    /// messages that its model has read. `None` in the first step, and when a step only runs again.
-    pub(super) fn unread_text(&self, messages: &[Message]) -> Option<String> {
+    /// Where the messages of the actor begin that the model of a conversation has not read, which goes on inside a turn:
+    /// its prompt is only what is there. `None` in the first step, and when a step only runs again.
+    pub(super) fn unread_from(&self, messages: &[Message]) -> Option<usize> {
         let read = self.live_state.lock().expect("live_state").read.clone()?;
-        let at = messages.iter().rposition(|message| message.id == read)?;
-        Some(native_user_text(&messages[at + 1..])).filter(|text| !text.is_empty())
+        let from = messages.iter().rposition(|message| message.id == read)? + 1;
+        (!native_user_text(&messages[from..]).is_empty()).then_some(from)
     }
 
     /// The answer as the actor reads it: who answers comes first and is stored with the message. The live message
@@ -262,6 +263,11 @@ fn identity_of(plan: &StepPlan, request: &PreparedRequest) -> StepIdentity {
         billing_profile,
         session_constraint_revision: None,
     }
+}
+
+/// Whether the model has begun to answer. Before that, its client reports who answers.
+pub(super) fn model_answers(event: &StepResult<BackendEvent>) -> bool {
+    matches!(event, Ok(BackendEvent::Model(event)) if !matches!(event, ModelEvent::NativeItemCaptured { .. }))
 }
 
 /// Adds a note to this one request. The stored conversation does not get it.
