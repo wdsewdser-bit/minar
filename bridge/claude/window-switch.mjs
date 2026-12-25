@@ -217,34 +217,42 @@ class WindowControl {
 
   /** Asks the host after every batch of tool calls whether the turn should go on in a new window. */
   async afterBatch(input) {
-    const steered = () => this.#session.activeTurn.windowSteered;
-    if (!this.#active() || steered() || !this.#request || input.session_id !== this.#request.native) return {};
+    if (!this.#active() || !this.#request || input.session_id !== this.#request.native) return {};
     await this.observed;
-    try {
-      const plan = await this.#window.call("prepare", { native: this.#request.native });
-      const open = this.#active() && !steered();
-      if (plan.budget_exhausted && open) {
-        this.budgetExhausted = true;
-        return { continue: false, stopReason: "Harness delegation rollover budget exhausted" };
-      }
-      if (plan.switch && open) {
-        this.proposal = { ...plan, old: this.#request.native };
-        this.#session.activeTurn.windowTransition = true;
-        return { continue: false, stopReason: "Harness context handoff at a completed tool batch" };
-      }
-      if (plan.switch) {
-        await this.#window.call("failed", {
-          message: "A steer or cancellation arrived before the boundary",
-          continuing_old_window: this.#active(),
-        });
-      }
-      const rejected = plan.ledger_rejected || plan.switch_rejected;
-      if (rejected) return batchContext(rejected);
-      if (plan.need_ledger) return batchContext(NEED_LEDGER);
-    } catch (error) {
-      await this.#window.call("failed", { message: error.message, continuing_old_window: true }).catch(() => {});
+    const plan = await this.#ask("prepare").catch((error) => this.#stay(error.message));
+    if (this.proposal) return { continue: false, stopReason: "Harness context handoff at a completed tool batch" };
+    if (plan.budget_exhausted && this.#canLeave()) {
+      this.budgetExhausted = true;
+      return { continue: false, stopReason: "Harness delegation rollover budget exhausted" };
     }
-    return {};
+    const refusal = plan.ledger_rejected || plan.switch_rejected || (plan.need_ledger && NEED_LEDGER);
+    return refusal ? batchContext(refusal) : {};
+  }
+
+  /** What the host decides about the window. `proposal` is the next one when the turn has to go on there. */
+  async #ask(op) {
+    const turn = this.#session.activeTurn;
+    const { native } = this.#request;
+    const { messages, messageWaits: message_waits } = turn;
+    const plan = await this.#window.call(op, { native, messages, message_waits });
+    if (!plan.switch) return plan;
+    if (!this.#canLeave()) return this.#stay("A message or a cancellation arrived before the boundary");
+    this.proposal = { ...plan, old: native };
+    turn.windowTransition = true;
+    return plan;
+  }
+
+  /** Only this conversation has a message that the model has not read yet. */
+  #canLeave() {
+    return this.#active() && !this.#session.activeTurn.messageWaits;
+  }
+
+  /** The answer of the host has what a model must hear that has asked for the new window. */
+  #stay(message) {
+    const message_waits = this.#session.activeTurn?.messageWaits;
+    return this.#window
+      .call("failed", { message, message_waits, continuing_old_window: this.#active() })
+      .catch(() => ({}));
   }
 
   /** Returns whether the message belongs to the turn. */

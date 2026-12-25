@@ -7,6 +7,7 @@ import { ClaudeBridgeSession } from "../session.mjs";
 const native = "synthetic-child";
 const marker = "[Team updates]\nproducer: cursor contracts are opaque";
 const ledger = "Fix the rejected ledger entry.";
+const clarification = "Synthetic user clarification.";
 const usage = { input_tokens: 5, output_tokens: 2 };
 const message = (id, model = "synthetic-test-model") => ({ id, model, role: "assistant", usage, content: [] });
 const start = (id, session_id = native, parent_tool_use_id = null, model) => ({
@@ -45,7 +46,9 @@ async function exercise(mode) {
       : arg.op === "prepare"
         ? mode === "stop"
           ? { budget_exhausted: true }
-          : { ledger_rejected: ledger }
+          : mode === "steered"
+            ? { switch: false }
+            : { ledger_rejected: ledger }
         : {};
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify(reply));
@@ -63,7 +66,7 @@ async function exercise(mode) {
         const hook = options.hooks.PostToolBatch[0].hooks[0];
         yield start("m1");
         if (mode !== "buffered") yield producing;
-        if (mode === "steered") await bridge.steer("Synthetic user clarification.");
+        if (mode === "steered") await bridge.steer(clarification);
         assert.deepEqual(await hook({ ...batch, agent_id: "internal-sdk-agent" }), {});
         const decision = await hook(batch);
         if (mode === "stop") {
@@ -121,9 +124,10 @@ async function exercise(mode) {
     await turn.completion;
     assert.equal(queryCount, 1, "an update did not start an SDK query");
     if (mode === "steered")
-      assert.equal(
-        ops.some((x) => x.op === "prepare"),
-        false,
+      assert.deepEqual(
+        ops.filter((x) => x.op === "prepare"),
+        [{ op: "prepare", native, messages: [clarification], message_waits: true }],
+        "the host decides, and it knows that only this window has the message",
       );
     if (mode === "no-next") assert.deepEqual(calls, [{ op: "offer" }], "result alone is not a send witness");
   } finally {
@@ -134,7 +138,7 @@ async function exercise(mode) {
 }
 
 test("fresh SDK child receives updates without a window controller", () => exercise("no-window"));
-test("a steered window returns no window plan but the continuing child gets its update", () => exercise("steered"));
+test("a message on its way keeps the window, and the child gets its update there", () => exercise("steered"));
 test("ledger and team contexts coexist in the same completed batch", () => exercise("ledger"));
 test("a stopped batch never offers or commits updates", () => exercise("stop"));
 test("no cursor commits when the query ends without another request", () => exercise("no-next"));
