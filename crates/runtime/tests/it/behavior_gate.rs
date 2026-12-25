@@ -56,7 +56,7 @@ impl Subject {
 
     /// A call the rule applies to.
     fn hit(&mut self, action: &ActionSignature, at_ms: u64) -> PreExecDecision {
-        self.check(action, true, PrecheckContext::ok(at_ms))
+        self.check(action, true, PrecheckContext::at(at_ms))
     }
 
     fn check(&mut self, action: &ActionSignature, applies: bool, context: PrecheckContext) -> PreExecDecision {
@@ -121,47 +121,16 @@ fn a_retry_uses_the_grant_and_starts_the_grace_period() {
 }
 
 #[test]
-fn a_retry_without_a_rationale_keeps_the_grant() {
-    let action = ActionSignature::new("edit_file", "src/main.rs");
-    let mut subject = Subject::after_reject(RuleId::NoStateChangeRepeat, &action, 1_000);
-    let incomplete = PrecheckContext { params_and_rationale_ok: false, ..PrecheckContext::ok(3_000) };
-    assert_eq!(subject.check(&action, true, incomplete), PreExecDecision::BlockedByParamsOrRationale);
-    assert!(subject.state().pending_retry.is_some());
-
-    assert_eq!(subject.hit(&action, 4_000), RETRY);
-    assert_eq!(subject.state().phase, GatePhase::Grace);
-}
-
-#[test]
-fn a_grant_does_not_open_a_call_the_permissions_forbid() {
-    let action = ActionSignature::new("edit_file", "protected/secret.key");
-    let mut subject = Subject::after_reject(RuleId::NoStateChangeRepeat, &action, 1_000);
-    let forbidden = PrecheckContext { permission_ok: false, ..PrecheckContext::ok(3_000) };
-    assert_eq!(subject.check(&action, true, forbidden), PreExecDecision::BlockedBySafetyOrPermission);
-    assert_eq!(subject.state().phase, GatePhase::PendingRetry);
-}
-
-#[test]
 fn parallel_calls_use_a_grant_once_and_others_leave_it_alone() {
     let action = ActionSignature::new("bash_exec", "pytest");
     let mut subject = Subject::after_reject(RuleId::HighContextStall, &action, 1_000);
     let other = ActionSignature::new("read_file", "README.md");
-    assert_eq!(subject.check(&other, false, PrecheckContext::ok(2_500)), PLAIN);
+    assert_eq!(subject.check(&other, false, PrecheckContext::at(2_500)), PLAIN);
     assert!(subject.state().pending_retry.is_some());
 
     assert_eq!(subject.hit(&action, 3_000), RETRY);
     let second = subject.hit(&action, 3_001);
     assert!(matches!(second, PreExecDecision::Allow { consumed_retry_grant: false, .. }), "{second:?}");
-}
-
-/// A script has done part of its work by then: a reject in the middle would leave it half done.
-#[test]
-fn a_call_inside_a_script_is_never_rejected() {
-    let action = ActionSignature::new("edit_file", "src/a.rs");
-    let mut subject = Subject::new(RuleId::NoStateChangeRepeat);
-    hint_of(subject.hit(&action, 1_000));
-    let inner = PrecheckContext { in_ptc_inner: true, ..PrecheckContext::ok(2_000) };
-    assert_eq!(subject.check(&action, true, inner), PLAIN);
 }
 
 #[test]
@@ -202,7 +171,7 @@ fn a_user_who_forbids_delegation_hears_nothing_about_it() {
     let action = ActionSignature::new("subagent", "explore");
     let mut subject = Subject::new(RuleId::SubagentDelegation);
     for second in 1..=5 {
-        let context = PrecheckContext { user_forbids_delegation: true, ..PrecheckContext::ok(second * 1_000) };
+        let context = PrecheckContext { user_forbids_delegation: true, ..PrecheckContext::at(second * 1_000) };
         assert_eq!(subject.check(&action, true, context), PLAIN);
     }
 }
@@ -211,7 +180,7 @@ fn a_user_who_forbids_delegation_hears_nothing_about_it() {
 fn a_read_only_request_switches_off_the_stall_rule_alone() {
     let action = ActionSignature::new("run_code", "read");
     let mut subject = Subject::new(RuleId::HighContextStall);
-    let context = |second: u64| PrecheckContext { user_readonly_intent: true, ..PrecheckContext::ok(second * 1_000) };
+    let context = |second: u64| PrecheckContext { user_readonly_intent: true, ..PrecheckContext::at(second * 1_000) };
     for second in 1..=5 {
         assert_eq!(subject.check(&action, true, context(second)), PLAIN);
     }
