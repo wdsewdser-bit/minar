@@ -6,7 +6,6 @@ mod agy_usage;
 mod chatgpt_auth;
 mod chatgpt_http;
 mod claude_bridge;
-mod claude_text_deltas;
 mod live_agy_gateway;
 mod live_native_apis;
 mod output_limit;

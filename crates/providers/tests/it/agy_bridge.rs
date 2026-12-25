@@ -16,6 +16,8 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::support::temp_dir::TempDir;
+
 #[test]
 fn model_capacity_table_overrides_and_unknown_fallback() {
     use harness_providers::agy_bridge::{conversation_data_bytes, model_context_window};
@@ -31,43 +33,22 @@ fn model_capacity_table_overrides_and_unknown_fallback() {
     let bridge = AgyBridge::new(cfg);
     assert_eq!(bridge.context_window("custom"), 384_000);
     assert_eq!(bridge.context_window("zero"), 256_000);
-    let dir = TempDir::new("capacity-table");
-    std::fs::create_dir(dir.path.join("nested")).unwrap();
-    std::fs::write(dir.path.join("nested/data"), b"hello").unwrap();
-    assert_eq!(conversation_data_bytes(&dir.path), 5);
-    assert_eq!(conversation_data_bytes(&dir.path.join("missing")), 0);
-    let brain = dir.path.join("brain");
+    let dir = TempDir::new();
+    std::fs::create_dir(dir.join("nested")).unwrap();
+    std::fs::write(dir.join("nested/data"), b"hello").unwrap();
+    assert_eq!(conversation_data_bytes(&dir), 5);
+    assert_eq!(conversation_data_bytes(&dir.join("missing")), 0);
+    let brain = dir.join("brain");
     std::fs::create_dir_all(brain.join("conv")).unwrap();
-    std::fs::create_dir_all(dir.path.join("conversations")).unwrap();
+    std::fs::create_dir_all(dir.join("conversations")).unwrap();
     std::fs::write(brain.join("conv/log"), b"12345").unwrap();
-    std::fs::write(dir.path.join("conversations/conv.db"), b"1234567890").unwrap();
+    std::fs::write(dir.join("conversations/conv.db"), b"1234567890").unwrap();
     let local = AgyBridge::new(AgyBridgeConfig { brain_dir: Some(brain), ..Default::default() });
     assert!(local.restore_conversation("test", "conv"));
     assert_eq!(local.session_data_bytes("test"), 15);
     assert_eq!(local.session_data_bytes("missing"), 0);
     assert!(local.restore_conversation("unsafe", "../elsewhere"));
     assert_eq!(local.session_data_bytes("unsafe"), 0);
-}
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static SEQ: AtomicUsize = AtomicUsize::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("harness_agy_test_{prefix}_{}_{}", std::process::id(), id));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
 }
 
 fn fixture_path(rel: &str) -> PathBuf {
@@ -271,50 +252,43 @@ fn parses_usage_fixture_into_gemini_and_argon_buckets() {
 #[test]
 fn the_startup_cleanup_only_removes_agents_of_gone_sessions_of_this_database() {
     use harness_providers::agy_bridge::{cleanup_owned_harness_agents, write_owned_session_agent};
-    let dir = TempDir::new("owned_agents");
-    let owner = TempDir::new("owner");
-    let foreign = TempDir::new("foreign_owner");
-    for (sid, root) in
-        [("live", owner.path.as_path()), ("orphan", owner.path.as_path()), ("foreign", foreign.path.as_path())]
-    {
-        write_owned_session_agent(dir.path.as_path(), sid, "keep bytes", Some(root)).unwrap();
+    let dir = TempDir::new();
+    let owner = TempDir::new();
+    let foreign = TempDir::new();
+    for (sid, root) in [("live", &*owner), ("orphan", &*owner), ("foreign", &*foreign)] {
+        write_owned_session_agent(&dir, sid, "keep bytes", Some(root)).unwrap();
     }
-    write_owned_session_agent(dir.path.as_path(), "legacy", "legacy bytes", None).unwrap();
-    write_owned_session_agent(dir.path.as_path(), "malformed", "malformed bytes", None).unwrap();
-    std::fs::write(dir.path.join("harness-malformed/harness-owner.json"), "{").unwrap();
-    write_owned_session_agent(dir.path.as_path(), "wrong-name", "mismatch bytes", Some(owner.path.as_path())).unwrap();
-    std::fs::rename(dir.path.join("harness-wrong-name"), dir.path.join("harness-renamed")).unwrap();
+    write_owned_session_agent(&dir, "legacy", "legacy bytes", None).unwrap();
+    write_owned_session_agent(&dir, "malformed", "malformed bytes", None).unwrap();
+    std::fs::write(dir.join("harness-malformed/harness-owner.json"), "{").unwrap();
+    write_owned_session_agent(&dir, "wrong-name", "mismatch bytes", Some(&owner)).unwrap();
+    std::fs::rename(dir.join("harness-wrong-name"), dir.join("harness-renamed")).unwrap();
     // A folder without agent file or marker, and folders of other programs.
-    std::fs::create_dir_all(dir.path.join("harness-empty")).unwrap();
-    std::fs::create_dir_all(dir.path.join("cc-delegate-work")).unwrap();
-    std::fs::write(dir.path.join("cc-delegate-work/agent.md"), "keep me").unwrap();
-    std::fs::create_dir_all(dir.path.join("other-agent")).unwrap();
+    std::fs::create_dir_all(dir.join("harness-empty")).unwrap();
+    std::fs::create_dir_all(dir.join("cc-delegate-work")).unwrap();
+    std::fs::write(dir.join("cc-delegate-work/agent.md"), "keep me").unwrap();
+    std::fs::create_dir_all(dir.join("other-agent")).unwrap();
     let sessions = std::collections::BTreeSet::from(["live".to_owned()]);
-    assert_eq!(cleanup_owned_harness_agents(dir.path.as_path(), owner.path.as_path(), &sessions).unwrap(), 1);
-    assert!(!dir.path.as_path().join("harness-orphan").exists());
+    assert_eq!(cleanup_owned_harness_agents(&dir, &owner, &sessions).unwrap(), 1);
+    assert!(!dir.join("harness-orphan").exists());
     for sid in ["live", "foreign", "legacy", "malformed", "renamed"] {
-        assert!(dir.path.as_path().join(format!("harness-{sid}/agent.md")).is_file());
+        assert!(dir.join(format!("harness-{sid}/agent.md")).is_file());
     }
-    assert!(dir.path.join("harness-empty").is_dir() && dir.path.join("other-agent").is_dir());
-    assert!(dir.path.join("cc-delegate-work/agent.md").is_file());
+    assert!(dir.join("harness-empty").is_dir() && dir.join("other-agent").is_dir());
+    assert!(dir.join("cc-delegate-work/agent.md").is_file());
     // Different services cannot cross-delete; restarts preserve existing sessions.
-    assert_eq!(cleanup_owned_harness_agents(dir.path.as_path(), owner.path.as_path(), &sessions).unwrap(), 0);
+    assert_eq!(cleanup_owned_harness_agents(&dir, &owner, &sessions).unwrap(), 0);
     assert_eq!(
-        cleanup_owned_harness_agents(
-            dir.path.as_path(),
-            foreign.path.as_path(),
-            &std::collections::BTreeSet::from(["foreign".into()])
-        )
-        .unwrap(),
+        cleanup_owned_harness_agents(&dir, &foreign, &std::collections::BTreeSet::from(["foreign".into()])).unwrap(),
         0
     );
 }
 
 #[test]
 fn mcp_registration_checks_existing_and_preserves_other_servers() {
-    let tmp = TempDir::new("mcp_cfg");
-    let cfg_path = tmp.path.join("mcp_config.json");
-    let script_path = tmp.path.join("harness-tools.mjs");
+    let tmp = TempDir::new();
+    let cfg_path = tmp.join("mcp_config.json");
+    let script_path = tmp.join("harness-tools.mjs");
     std::fs::write(&script_path, "// mock").unwrap();
     let abs = std::fs::canonicalize(&script_path).unwrap();
     let abs_norm = abs.to_string_lossy().replace('\\', "/");
@@ -533,11 +507,11 @@ impl AgyCommandRunner for MockRunner {
 /// This only looks it up and never runs it.
 #[tokio::test]
 async fn a_turn_gives_agy_no_way_to_open_a_browser() {
-    let tmp = TempDir::new("no-browser");
+    let tmp = TempDir::new();
     let runner = Arc::new(MockRunner::new());
     let bridge = AgyBridge::with_runner(
         AgyBridgeConfig {
-            agents_dir: Some(tmp.path.join("agents")),
+            agents_dir: Some(tmp.join("agents")),
             auto_register_mcp: false,
             ..AgyBridgeConfig::default()
         },
@@ -559,7 +533,7 @@ async fn a_turn_gives_agy_no_way_to_open_a_browser() {
             "ses-browser",
             "run",
             "gemini-4-hydrogen-low",
-            tmp.path.to_string_lossy().as_ref(),
+            tmp.to_string_lossy().as_ref(),
             vec![],
             "go",
             None,
@@ -604,9 +578,9 @@ fn signed_out_agy(dir: &Path) -> PathBuf {
 /// The process kept between turns says so too, before its start times out.
 #[tokio::test]
 async fn a_signed_out_agy_does_not_keep_the_next_turn_waiting() {
-    let tmp = TempDir::new("signed-out-resident");
-    let agy = signed_out_agy(&tmp.path);
-    let mut resident = SystemAgyCommandRunner.spawn_resident(&agy, &[], &tmp.path, &[]).unwrap();
+    let tmp = TempDir::new();
+    let agy = signed_out_agy(&tmp);
+    let mut resident = SystemAgyCommandRunner.spawn_resident(&agy, &[], &tmp, &[]).unwrap();
     let ended = tokio::time::timeout(Duration::from_secs(20), resident.stdout.recv()).await;
     assert_eq!(ended, Ok(None), "still waiting for a sign-in");
 }
@@ -614,11 +588,11 @@ async fn a_signed_out_agy_does_not_keep_the_next_turn_waiting() {
 /// No browser opens any more, so a missing sign-in must be reported at once instead of after the 60 s of AGY.
 #[tokio::test]
 async fn a_signed_out_agy_fails_the_turn_at_once() {
-    let tmp = TempDir::new("signed-out");
-    let agy = signed_out_agy(&tmp.path);
+    let tmp = TempDir::new();
+    let agy = signed_out_agy(&tmp);
     let bridge = AgyBridge::new(AgyBridgeConfig {
         agy_bin: Some(agy),
-        agents_dir: Some(tmp.path.join("agents")),
+        agents_dir: Some(tmp.join("agents")),
         auto_register_mcp: false,
         ..AgyBridgeConfig::default()
     });
@@ -627,7 +601,7 @@ async fn a_signed_out_agy_fails_the_turn_at_once() {
             "ses-signed-out",
             "run",
             "gemini-4-hydrogen-low",
-            tmp.path.to_string_lossy().as_ref(),
+            tmp.to_string_lossy().as_ref(),
             vec![],
             "go",
             None,
@@ -648,11 +622,11 @@ async fn a_signed_out_agy_fails_the_turn_at_once() {
 
 #[tokio::test]
 async fn agy_launch_refreshes_catalog_and_per_tool_permissions() {
-    let tmp = TempDir::new("mcp-catalog");
+    let tmp = TempDir::new();
     let runner = Arc::new(MockRunner::new());
     let bridge = AgyBridge::with_runner(
         AgyBridgeConfig {
-            agents_dir: Some(tmp.path.join("agents")),
+            agents_dir: Some(tmp.join("agents")),
             auto_register_mcp: false,
             ..AgyBridgeConfig::default()
         },
@@ -686,7 +660,7 @@ async fn agy_launch_refreshes_catalog_and_per_tool_permissions() {
                 "ses-catalog",
                 run,
                 "gemini-4-hydrogen-low",
-                tmp.path.to_string_lossy().as_ref(),
+                tmp.to_string_lossy().as_ref(),
                 vec![],
                 "go",
                 Some(AgyMcpSessionEnv {
@@ -715,7 +689,7 @@ async fn agy_launch_refreshes_catalog_and_per_tool_permissions() {
                     .map(|name| json!(format!("mcp(harness/{name})")))
                     .collect::<Vec<_>>()
             );
-            let md = std::fs::read_to_string(tmp.path.join("agents/harness-ses-catalog/agent.md")).unwrap();
+            let md = std::fs::read_to_string(tmp.join("agents/harness-ses-catalog/agent.md")).unwrap();
             assert!(
                 md.contains("  - `run_code(")
                     && md.lines().any(|line| line.starts_with("  - `run_code(")
@@ -731,7 +705,7 @@ async fn agy_launch_refreshes_catalog_and_per_tool_permissions() {
 
 #[tokio::test]
 async fn run_cancel_rejects_replaced_receiver_and_accepts_current_run() {
-    let tmp = TempDir::new("run-cancel");
+    let tmp = TempDir::new();
     let runner = Arc::new(MockRunner::new());
     for _ in 0..2 {
         runner.spawns.lock().unwrap().push_back(ScriptedSpawn {
@@ -746,13 +720,13 @@ async fn run_cancel_rejects_replaced_receiver_and_accepts_current_run() {
     let bridge = AgyBridge::with_runner(
         AgyBridgeConfig {
             // Cancellation mocks must also isolate agents from the user directory.
-            agents_dir: Some(tmp.path.join("agents")),
+            agents_dir: Some(tmp.join("agents")),
             auto_register_mcp: false,
             ..AgyBridgeConfig::default()
         },
         runner.clone(),
     );
-    let cwd = tmp.path.to_string_lossy();
+    let cwd = tmp.to_string_lossy();
     let mut a = bridge
         .run_turn("s", "A", "gemini-4-hydrogen-low", cwd.as_ref(), vec![], "A", None, CancellationToken::new())
         .await
@@ -777,9 +751,9 @@ async fn run_cancel_rejects_replaced_receiver_and_accepts_current_run() {
 
 #[tokio::test]
 async fn a_stop_gives_a_running_tool_its_grace_period_and_the_next_turn_says_so() {
-    let tmp = TempDir::new("steer");
-    let agents_dir = tmp.path.join("agents");
-    let work_dir = tmp.path.join("work");
+    let tmp = TempDir::new();
+    let agents_dir = tmp.join("agents");
+    let work_dir = tmp.join("work");
     std::fs::create_dir_all(&work_dir).unwrap();
 
     let runner = Arc::new(MockRunner::new());
@@ -902,8 +876,8 @@ async fn a_stop_gives_a_running_tool_its_grace_period_and_the_next_turn_says_so(
 
 #[tokio::test]
 async fn handles_429_resource_exhausted_with_usage_refresh_and_backoff_or_rate_limited() {
-    let tmp = TempDir::new("ratelimit");
-    let work_dir = tmp.path.join("work");
+    let tmp = TempDir::new();
+    let work_dir = tmp.join("work");
     std::fs::create_dir_all(&work_dir).unwrap();
 
     // Case 1: quota still > 0 -> backoff retry succeeds
@@ -932,7 +906,7 @@ async fn handles_429_resource_exhausted_with_usage_refresh_and_backoff_or_rate_l
     });
 
     let cfg = AgyBridgeConfig {
-        agents_dir: Some(tmp.path.join("agents")),
+        agents_dir: Some(tmp.join("agents")),
         auto_register_mcp: false,
         rate_limit_max_retries: 2,
         rate_limit_initial_backoff: Duration::from_millis(20),
@@ -1023,21 +997,21 @@ async fn handles_429_resource_exhausted_with_usage_refresh_and_backoff_or_rate_l
 
 #[tokio::test]
 async fn a_session_has_its_agent_file_until_it_is_closed_and_the_version_is_asked_once() {
-    let tmp = TempDir::new("agent_file");
-    let bin = tmp.path.join("agy.exe");
+    let tmp = TempDir::new();
+    let bin = tmp.join("agy.exe");
     std::fs::write(&bin, "one").unwrap();
-    let agent = tmp.path.join("agents/harness-ses-open-1/agent.md");
+    let agent = tmp.join("agents/harness-ses-open-1/agent.md");
     let runner = Arc::new(MockRunner::new());
     let cfg = AgyBridgeConfig {
         agy_bin: Some(bin.clone()),
-        agents_dir: Some(tmp.path.join("agents")),
+        agents_dir: Some(tmp.join("agents")),
         auto_register_mcp: false,
         ..AgyBridgeConfig::default()
     };
     let bridge = AgyBridge::with_runner(cfg, runner.clone());
     // What the turn answers does not matter here: the agent file and the version come before it.
     let turn = async || {
-        let folder = tmp.path.to_string_lossy().into_owned();
+        let folder = tmp.to_string_lossy().into_owned();
         let layers = vec!["Follow strict rules.".to_owned()];
         let model = "gemini-4-hydrogen-low";
         let started = bridge.run_turn("ses-open-1", "run", model, folder, layers, "hi", None, CancellationToken::new());
@@ -1135,8 +1109,8 @@ fn multi_step_agy_turn_separates_context_snapshot_from_cumulative_result_usage()
 
 #[tokio::test]
 async fn rate_limit_after_tool_step_does_not_replay_the_original_task() {
-    let tmp = TempDir::new("rl_tool");
-    let work_dir = tmp.path.join("work");
+    let tmp = TempDir::new();
+    let work_dir = tmp.join("work");
     std::fs::create_dir_all(&work_dir).unwrap();
 
     let runner = Arc::new(MockRunner::new());
@@ -1180,7 +1154,7 @@ async fn rate_limit_after_tool_step_does_not_replay_the_original_task() {
     });
 
     let cfg = AgyBridgeConfig {
-        agents_dir: Some(tmp.path.join("agents")),
+        agents_dir: Some(tmp.join("agents")),
         auto_register_mcp: false,
         rate_limit_max_retries: 2,
         rate_limit_initial_backoff: Duration::from_millis(5),
@@ -1253,11 +1227,11 @@ async fn rate_limit_after_tool_step_does_not_replay_the_original_task() {
 
 #[tokio::test]
 async fn restored_conversation_ref_is_used_after_restart() {
-    let tmp = TempDir::new("restore_conv");
-    let work_dir = tmp.path.join("work");
+    let tmp = TempDir::new();
+    let work_dir = tmp.join("work");
     std::fs::create_dir_all(&work_dir).unwrap();
     let cfg = AgyBridgeConfig {
-        agents_dir: Some(tmp.path.join("agents")),
+        agents_dir: Some(tmp.join("agents")),
         auto_register_mcp: false,
         ..AgyBridgeConfig::default()
     };
@@ -1370,11 +1344,11 @@ async fn shutdown_kills_live_child_processes() {
         }
     }
 
-    let tmp = TempDir::new("shutdown");
-    let work_dir = tmp.path.join("work");
+    let tmp = TempDir::new();
+    let work_dir = tmp.join("work");
     std::fs::create_dir_all(&work_dir).unwrap();
     let cfg = AgyBridgeConfig {
-        agents_dir: Some(tmp.path.join("agents")),
+        agents_dir: Some(tmp.join("agents")),
         auto_register_mcp: false,
         ..AgyBridgeConfig::default()
     };
@@ -1421,7 +1395,7 @@ async fn shutdown_kills_live_child_processes() {
 /// A new turn waits until the tool of the previous one had its grace period. Stop has to end that wait too.
 #[tokio::test]
 async fn a_turn_that_waits_for_the_previous_one_can_be_cancelled() {
-    let tmp = TempDir::new("cancel-wait");
+    let tmp = TempDir::new();
     let runner = Arc::new(MockRunner::new());
     runner.spawns.lock().unwrap().push_back(ScriptedSpawn {
         lines: vec![r#"{"event":"step_update","step_update":{"conversation_id":"conv-wait","step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"harness","ToolName":"bash","Arguments":{"cmd":"sleep 90"}}}}}"#.to_owned()],
@@ -1438,7 +1412,7 @@ async fn a_turn_that_waits_for_the_previous_one_can_be_cancelled() {
         ..Default::default()
     };
     let bridge = AgyBridge::with_runner(config, runner);
-    let workspace = tmp.path.to_string_lossy();
+    let workspace = tmp.to_string_lossy();
     let turn = |run, cancel| {
         bridge.run_turn("wait", run, "gemini-4-hydrogen-low", workspace.as_ref(), vec![], "hello", None, cancel)
     };
@@ -1460,7 +1434,7 @@ async fn a_turn_that_waits_for_the_previous_one_can_be_cancelled() {
 
 #[tokio::test]
 async fn silent_agy_deadline_kills_child_and_allows_next_turn() {
-    let tmp = TempDir::new("deadline");
+    let tmp = TempDir::new();
     let runner = Arc::new(MockRunner::new());
     runner.spawns.lock().unwrap().push_back(ScriptedSpawn {
         lines: vec![],
@@ -1486,7 +1460,7 @@ async fn silent_agy_deadline_kills_child_and_allows_next_turn() {
             "deadline",
             "run1",
             "gemini-4-hydrogen-medium",
-            tmp.path.to_string_lossy().as_ref(),
+            tmp.to_string_lossy().as_ref(),
             vec![],
             "hello",
             Some(mcp),
@@ -1543,7 +1517,7 @@ async fn until(what: impl Fn() -> bool) {
 }
 
 fn bridge_in(tmp: &TempDir, runner: &Arc<MockRunner>, config: AgyBridgeConfig) -> AgyBridge {
-    let config = AgyBridgeConfig { agents_dir: Some(tmp.path.join("agents")), auto_register_mcp: false, ..config };
+    let config = AgyBridgeConfig { agents_dir: Some(tmp.join("agents")), auto_register_mcp: false, ..config };
     AgyBridge::with_runner(config, runner.clone())
 }
 
@@ -1553,7 +1527,7 @@ async fn start(
     mcp: Option<AgyMcpSessionEnv>,
     cancel: &CancellationToken,
 ) -> harness_providers::BackendStream {
-    let cwd = tmp.path.to_string_lossy().into_owned();
+    let cwd = tmp.to_string_lossy().into_owned();
     bridge.run_turn("s", "run", "gemini-4-hydrogen-low", cwd, vec![], "go", mcp, cancel.clone()).await.unwrap()
 }
 
@@ -1574,7 +1548,7 @@ fn is_tool_call(event: &Option<Result<BackendEvent, ProviderError>>) -> bool {
 /// Killed halfway, a tool could leave half a file behind.
 #[tokio::test]
 async fn a_stop_waits_for_the_running_tool_and_for_nothing_after_it() {
-    let tmp = TempDir::new("grace");
+    let tmp = TempDir::new();
     let runner = Arc::new(MockRunner::new());
     let tool_time = Duration::from_millis(200);
     let script = ScriptedSpawn {
@@ -1594,7 +1568,7 @@ async fn a_stop_waits_for_the_running_tool_and_for_nothing_after_it() {
 
 #[tokio::test]
 async fn a_second_stop_does_not_wait_for_the_running_tool() {
-    let tmp = TempDir::new("second-stop");
+    let tmp = TempDir::new();
     let runner = Arc::new(MockRunner::new());
     runner.spawns.lock().unwrap().push_back(ScriptedSpawn::hangs(&[TOOL_RUNS]));
     let config = AgyBridgeConfig { tool_grace_period: Duration::from_secs(600), ..Default::default() };
@@ -1618,7 +1592,7 @@ async fn a_second_stop_does_not_wait_for_the_running_tool() {
 /// Killing a process can take long under load. The next turn does not wait for that forever.
 #[tokio::test]
 async fn the_late_end_of_a_turn_leaves_the_next_one_alone() {
-    let tmp = TempDir::new("late-end");
+    let tmp = TempDir::new();
     let runner = Arc::new(MockRunner::new());
     runner.spawns.lock().unwrap().extend([ScriptedSpawn::hangs(&[]), ScriptedSpawn::hangs(&[])]);
     let (kill_now, gate) = std::sync::mpsc::channel();
@@ -1626,7 +1600,7 @@ async fn the_late_end_of_a_turn_leaves_the_next_one_alone() {
     let bridge = bridge_in(&tmp, &runner, AgyBridgeConfig { tool_grace_period: Duration::ZERO, ..Default::default() });
     let mut first = start(&bridge, &tmp, None, &CancellationToken::new()).await;
     until(|| !bridge.live_child_pids().is_empty()).await;
-    let (cwd, model) = (tmp.path.to_string_lossy().into_owned(), "gemini-4-hydrogen-low");
+    let (cwd, model) = (tmp.to_string_lossy().into_owned(), "gemini-4-hydrogen-low");
     let second = bridge.run_turn("s", "run-2", model, cwd, vec![], "go on", None, CancellationToken::new());
     let mut second = second.await.unwrap();
     kill_now.send(()).unwrap();
@@ -1639,7 +1613,7 @@ async fn the_late_end_of_a_turn_leaves_the_next_one_alone() {
 #[tokio::test]
 async fn a_stop_does_not_wait_for_the_quota() {
     for by_token in [false, true] {
-        let tmp = TempDir::new("stop-quota");
+        let tmp = TempDir::new();
         let runner = Arc::new(MockRunner::new());
         runner.spawns.lock().unwrap().extend([ScriptedSpawn::exits(&[RATE_LIMITED], 1), ScriptedSpawn::hangs(&[])]);
         let (answer_now, gate) = std::sync::mpsc::channel::<()>();
@@ -1663,7 +1637,7 @@ async fn a_stop_does_not_wait_for_the_quota() {
 
 #[tokio::test]
 async fn a_stop_ends_the_wait_before_the_next_try() {
-    let tmp = TempDir::new("stop-backoff");
+    let tmp = TempDir::new();
     let runner = Arc::new(MockRunner::new());
     runner.usage_responses.lock().unwrap().push_back(read_fixture("w14p/usage.json"));
     runner.spawns.lock().unwrap().extend([ScriptedSpawn::exits(&[RATE_LIMITED], 1), ScriptedSpawn::hangs(&[])]);
@@ -1682,7 +1656,7 @@ async fn a_stop_ends_the_wait_before_the_next_try() {
 #[tokio::test]
 async fn a_stop_does_not_wait_for_a_slow_start_and_the_late_process_is_killed() {
     for by_token in [false, true] {
-        let tmp = TempDir::new("stop-start");
+        let tmp = TempDir::new();
         let runner = Arc::new(MockRunner::new());
         runner.spawns.lock().unwrap().push_back(ScriptedSpawn::hangs(&[]));
         let (start_now, gate) = std::sync::mpsc::channel();
@@ -1705,7 +1679,7 @@ async fn a_stop_does_not_wait_for_a_slow_start_and_the_late_process_is_killed() 
 
 #[tokio::test]
 async fn a_stopped_turn_does_not_report_the_rate_limit_of_a_tool() {
-    let tmp = TempDir::new("tool-429");
+    let tmp = TempDir::new();
     let runner = Arc::new(MockRunner::new());
     runner.spawns.lock().unwrap().push_back(ScriptedSpawn::hangs(&[TOOL_RUNS, TOOL_WAS_RATE_LIMITED]));
     let bridge = bridge_in(&tmp, &runner, AgyBridgeConfig::default());
@@ -1724,7 +1698,7 @@ async fn a_stopped_turn_does_not_report_the_rate_limit_of_a_tool() {
 
 #[tokio::test]
 async fn a_rate_limited_tool_does_not_spoil_a_turn_that_ends_well() {
-    let tmp = TempDir::new("tool-429-success");
+    let tmp = TempDir::new();
     let runner = Arc::new(MockRunner::new());
     let script = ScriptedSpawn::exits(&[TOOL_RUNS, TOOL_WAS_RATE_LIMITED, ANSWERED], 0);
     runner.spawns.lock().unwrap().push_back(script);
@@ -1738,7 +1712,7 @@ async fn a_rate_limited_tool_does_not_spoil_a_turn_that_ends_well() {
 /// The stream does not show every tool that ran on the host. Another try would repeat what it did.
 #[tokio::test]
 async fn a_tool_that_only_the_host_saw_rules_out_another_try() {
-    let tmp = TempDir::new("host-tool-429");
+    let tmp = TempDir::new();
     let runner = Arc::new(MockRunner::new());
     runner.spawns.lock().unwrap().extend([ScriptedSpawn::exits(&[RATE_LIMITED], 1), ScriptedSpawn::hangs(&[])]);
     let config = AgyBridgeConfig {
@@ -1763,8 +1737,8 @@ async fn a_tool_that_only_the_host_saw_rules_out_another_try() {
 /// Only the transcript holds the thinking, and it is read in the background.
 #[tokio::test]
 async fn the_thinking_of_a_turn_comes_before_its_end_and_only_once() {
-    let tmp = TempDir::new("thinking");
-    let brain = tmp.path.join("brain");
+    let tmp = TempDir::new();
+    let brain = tmp.join("brain");
     let runner = Arc::new(MockRunner::new());
     let bridge = bridge_in(&tmp, &runner, AgyBridgeConfig { brain_dir: Some(brain.clone()), ..Default::default() });
     let init = r#"{"event":"init","conversation_id":"c"}"#;
@@ -1801,7 +1775,7 @@ async fn the_thinking_of_a_turn_comes_before_its_end_and_only_once() {
 
 #[tokio::test]
 async fn a_crash_after_the_model_went_on_is_not_the_rate_limit_of_a_tool() {
-    let tmp = TempDir::new("tool-429-crash");
+    let tmp = TempDir::new();
     let runner = Arc::new(MockRunner::new());
     let goes_on = r#"{"event":"step_update","step_update":{"conversation_id":"c","step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"I try something else"}}"#;
     let crash = |lines: &[&str]| ScriptedSpawn { stderr: "panic: boom".into(), ..ScriptedSpawn::exits(lines, 2) };
@@ -1828,7 +1802,7 @@ async fn a_crash_after_the_model_went_on_is_not_the_rate_limit_of_a_tool() {
 #[tokio::test]
 async fn agy_silent_host_tool_pauses_idle_but_not_cancellation() {
     for abort in [false, true] {
-        let tmp = TempDir::new("silent-tool");
+        let tmp = TempDir::new();
         let runner = Arc::new(MockRunner::new());
         runner.spawns.lock().unwrap().push_back(ScriptedSpawn {
             lines: vec![],
@@ -1857,7 +1831,7 @@ async fn agy_silent_host_tool_pauses_idle_but_not_cancellation() {
                 "silent-tool",
                 "run",
                 "gemini-4-hydrogen-medium",
-                tmp.path.to_string_lossy().as_ref(),
+                tmp.to_string_lossy().as_ref(),
                 vec![],
                 "go",
                 Some(AgyMcpSessionEnv { tool_activity: activity, ..Default::default() }),
@@ -1896,7 +1870,7 @@ async fn agy_silent_host_tool_pauses_idle_but_not_cancellation() {
 
 #[tokio::test]
 async fn active_agy_turn_outlives_the_original_turn_deadline() {
-    let tmp = TempDir::new("active-deadline");
+    let tmp = TempDir::new();
     let runner = Arc::new(MockRunner::new());
     let progress = r#"{"event":"step_update","step_update":{"conversation_id":"active","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"progress "}}"#;
     // Together the lines last longer than the deadline. A pause between two of them never does, even on a busy machine.
@@ -1927,7 +1901,7 @@ async fn active_agy_turn_outlives_the_original_turn_deadline() {
             "active-deadline",
             "run1",
             "gemini-4-hydrogen-medium",
-            tmp.path.to_string_lossy().as_ref(),
+            tmp.to_string_lossy().as_ref(),
             vec![],
             "long task",
             None,

@@ -341,7 +341,7 @@ async fn refresh_reloads_another_process_rotation() {
     assert_eq!(t.refreshes.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn cancelled_refresh_is_not_replayed_with_old_rotating_credentials() {
     let mut f = OAuthFake::new(Ok(token(1000)));
     f.delay = std::time::Duration::from_secs(90);
