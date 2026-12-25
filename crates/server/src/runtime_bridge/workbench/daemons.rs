@@ -1,237 +1,144 @@
-//! daemon.*: the servers that the sessions started.
+//! daemon.list and daemon.control: the servers that the sessions started.
 
 use super::*;
 use harness_tools::daemon::{DaemonLogsOptions, DaemonStartOptions, DaemonStatus};
 use harness_tools::ToolsError;
 use std::collections::HashSet;
 
-fn daemon_status_to_json(status: &DaemonStatus, workspace_id: &str, session_id: Option<&str>) -> Value {
-    let mut obj = json!({
-        "daemon_id": status.daemon_id.as_str(),
-        "workspace_id": workspace_id,
-        "cmd": status.cmd,
-        "state": status.state,
-        "started_at_ms": status.started_at_ms,
-    });
-    if let Some(sid) = session_id {
-        obj["session_id"] = json!(sid);
+/// The tools of a running session. They own the servers that it started.
+struct SessionTools {
+    session_id: String,
+    workspace_id: String,
+    gateway: Arc<Mutex<ToolGateway>>,
+}
+
+impl SessionTools {
+    fn describe(&self, status: &DaemonStatus) -> Value {
+        let mut daemon = json!({
+            "daemon_id": status.daemon_id.as_str(),
+            "session_id": self.session_id,
+            "workspace_id": self.workspace_id,
+            "cmd": status.cmd,
+            "state": status.state,
+            "started_at_ms": status.started_at_ms,
+        });
+        if let Some(pid) = status.pid {
+            daemon["pid"] = json!(pid);
+        }
+        if let Some(port) = status.port {
+            daemon["port"] = json!(port);
+        }
+        if let Some(code) = status.exit_code {
+            daemon["exit_code"] = json!(code);
+        }
+        daemon
     }
-    if let Some(pid) = status.pid {
-        obj["pid"] = json!(pid);
+}
+
+fn daemon_error(error: ToolsError) -> Error {
+    match error {
+        ToolsError::DaemonNotFound { .. } => Error::not_found(),
+        ToolsError::DaemonAlreadyRunning { .. } => Error::rpc(-32009, "DAEMON_ALREADY_RUNNING"),
+        ToolsError::InvalidArgument(_) => Error::invalid(),
+        ToolsError::PermissionDenied(_) => Error::forbidden(),
+        _ => Error::internal(),
     }
-    if let Some(port) = status.port {
-        obj["port"] = json!(port);
-    }
-    if let Some(code) = status.exit_code {
-        obj["exit_code"] = json!(code);
-    }
-    obj
 }
 
 impl RuntimeService {
-    /// `daemon.list` — list managed daemons across active sessions (optionally filtered by session/workspace).
+    /// The tools of the running sessions, all or those of one session or workspace. They are copied out of the
+    /// map: a tool may keep its session busy for long, and waiting for it with the map locked stops every session.
+    fn session_tools(&self, session: Option<&str>, workspace: Option<&str>) -> Vec<SessionTools> {
+        let sessions = self.sessions.lock().expect("sessions");
+        sessions
+            .iter()
+            .filter(|(sid, state)| {
+                session.is_none_or(|only| only == sid.as_str())
+                    && workspace.is_none_or(|only| only == state.workspace_id.as_str())
+            })
+            .map(|(sid, state)| SessionTools {
+                session_id: sid.clone(),
+                workspace_id: state.workspace_id.clone(),
+                gateway: Arc::clone(&state.session_tool_runner.gateway),
+            })
+            .collect()
+    }
+
+    /// `daemon.list`: the servers of the running sessions, the newest first.
     pub fn daemon_list(&self, params: Value) -> Result<Value> {
-        let session_filter =
-            params.get("session_id").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_owned);
-        let workspace_filter =
-            params.get("workspace_id").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_owned);
-
-        let targets: Vec<(String, String, Arc<Mutex<ToolGateway>>)> = {
-            let map = self.sessions.lock().expect("sessions");
-            map.iter()
-                .filter(|(sid, st)| {
-                    session_filter.as_deref().is_none_or(|f| f == sid.as_str())
-                        && workspace_filter.as_deref().is_none_or(|w| w == st.workspace_id.as_str())
-                })
-                .map(|(sid, st)| (sid.clone(), st.workspace_id.clone(), Arc::clone(&st.session_tool_runner.gateway)))
-                .collect()
-        };
-
         let mut seen = HashSet::new();
         let mut daemons = Vec::new();
-        for (sid, ws_id, gateway) in targets {
-            let list = gateway.lock().expect("gateway").daemons().list();
-            for st in list {
-                let key = (ws_id.clone(), st.daemon_id.as_str().to_owned());
-                if seen.insert(key) {
-                    daemons.push(daemon_status_to_json(&st, &ws_id, Some(&sid)));
+        for tools in self.session_tools(text_param(&params, "session_id"), text_param(&params, "workspace_id")) {
+            let running = tools.gateway.lock().expect("gateway").daemons().list();
+            for status in running {
+                if seen.insert((tools.workspace_id.clone(), status.daemon_id.as_str().to_owned())) {
+                    daemons.push(tools.describe(&status));
                 }
             }
         }
         daemons.sort_by(|a, b| {
-            b["started_at_ms"]
-                .as_i64()
-                .cmp(&a["started_at_ms"].as_i64())
-                .then_with(|| a["daemon_id"].as_str().cmp(&b["daemon_id"].as_str()))
+            let newest_first = b["started_at_ms"].as_i64().cmp(&a["started_at_ms"].as_i64());
+            newest_first.then_with(|| a["daemon_id"].as_str().cmp(&b["daemon_id"].as_str()))
         });
         Ok(json!({ "daemons": daemons }))
     }
 
-    /// `daemon.control` — start, stop, restart, or read logs of a managed workspace daemon.
+    /// `daemon.control`: starts, stops or restarts a server, or reads its output.
     pub fn daemon_control(&self, device: &Device, params: Value) -> Result<Value> {
-        let cmd = if params.get("command").is_some() {
-            let c = parse_idempotent_command(device, "daemon.control", &params)?;
-            if let Some(replayed) = lookup_dedupe(&self.store, &c)? {
-                return Ok(replayed);
-            }
-            Some(c)
-        } else {
-            None
-        };
-        let daemon_id = params
-            .get("daemon_id")
-            .and_then(Value::as_str)
-            .filter(|s| valid_id(s))
-            .ok_or_else(Error::invalid)?
-            .to_owned();
-        let action = params.get("action").and_then(Value::as_str).ok_or_else(Error::invalid)?.to_owned();
-        if !matches!(action.as_str(), "start" | "stop" | "restart" | "logs") {
+        self.once(device, "daemon.control", &params, || self.control_daemon(&params))
+    }
+
+    fn control_daemon(&self, params: &Value) -> Result<Value> {
+        let id =
+            params.get("daemon_id").and_then(Value::as_str).filter(|id| valid_id(id)).ok_or_else(Error::invalid)?;
+        let action = params.get("action").and_then(Value::as_str).ok_or_else(Error::invalid)?;
+        if !matches!(action, "start" | "stop" | "restart" | "logs") {
             return Err(Error::invalid());
         }
-        let session_filter =
-            params.get("session_id").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_owned);
-        let workspace_filter =
-            params.get("workspace_id").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_owned);
-
-        if let Some(ref sid) = session_filter {
-            let _ = self.ensure_session(sid)?;
-        }
-
-        let target: Option<(String, String, Arc<Mutex<ToolGateway>>)> = {
-            let map = self.sessions.lock().expect("sessions");
-            if let Some(ref sid) = session_filter {
-                map.get(sid)
-                    .map(|st| (sid.clone(), st.workspace_id.clone(), Arc::clone(&st.session_tool_runner.gateway)))
-            } else {
-                // First look for an active session already owning this daemon_id.
-                let mut owning = None;
-                let mut ws_fallback = None;
-                for (sid, st) in map.iter() {
-                    if workspace_filter.as_deref().is_some_and(|w| w != st.workspace_id.as_str()) {
-                        continue;
-                    }
-                    if ws_fallback.is_none() {
-                        ws_fallback =
-                            Some((sid.clone(), st.workspace_id.clone(), Arc::clone(&st.session_tool_runner.gateway)));
-                    }
-                    let has =
-                        st.session_tool_runner.gateway.lock().expect("gateway").daemons().status(&daemon_id).is_ok();
-                    if has {
-                        owning =
-                            Some((sid.clone(), st.workspace_id.clone(), Arc::clone(&st.session_tool_runner.gateway)));
-                        break;
-                    }
-                }
-                owning.or(ws_fallback)
-            }
-        };
-        let (sid, ws_id, gateway) = target.ok_or_else(Error::not_found)?;
-
-        let map_tools_err = |e: ToolsError| match e {
-            ToolsError::DaemonNotFound { .. } => Error::not_found(),
-            ToolsError::DaemonAlreadyRunning { .. } => Error::rpc(-32009, "DAEMON_ALREADY_RUNNING"),
-            ToolsError::InvalidArgument(_) => Error::invalid(),
-            ToolsError::PermissionDenied(_) => Error::forbidden(),
-            _ => Error::internal(),
-        };
-
-        let result = match action.as_str() {
+        let tools = self.tools_with_daemon(id, params)?;
+        let gateway = tools.gateway.lock().expect("gateway");
+        let daemons = gateway.daemons();
+        let command = text_param(params, "cmd");
+        let options = DaemonStartOptions { cwd: text_param(params, "cwd").map(str::to_owned), ..Default::default() };
+        let status = match action {
             "logs" => {
-                let tail_lines = params
-                    .get("tail_lines")
-                    .or_else(|| params.get("lines"))
-                    .and_then(Value::as_u64)
-                    .map(|n| n.clamp(1, 2000) as usize);
-                let logs = gateway
-                    .lock()
-                    .expect("gateway")
-                    .daemons()
-                    .logs(&daemon_id, DaemonLogsOptions { lines: tail_lines })
-                    .map_err(map_tools_err)?;
-                let lines: Vec<String> = logs.lines.into_iter().map(|l| l.text).collect();
-                json!({
-                    "daemon_id": logs.daemon_id.as_str(),
-                    "lines": lines,
-                    "truncated": logs.truncated,
-                })
+                let lines = params.get("tail_lines").or_else(|| params.get("lines")).and_then(Value::as_u64);
+                let options = DaemonLogsOptions { lines: lines.map(|count| count.clamp(1, 2000) as usize) };
+                let logs = daemons.logs(id, options).map_err(daemon_error)?;
+                let lines: Vec<String> = logs.lines.into_iter().map(|line| line.text).collect();
+                return Ok(json!({ "daemon_id": id, "lines": lines, "truncated": logs.truncated }));
             }
-            "start" => {
-                let cmd_str = params
-                    .get("cmd")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(Error::invalid)?;
-                let cwd = params
-                    .get("cwd")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let status = gateway
-                    .lock()
-                    .expect("gateway")
-                    .daemons()
-                    .start(&daemon_id, cmd_str, DaemonStartOptions { cwd, ..Default::default() })
-                    .map_err(map_tools_err)?;
-                json!({
-                    "daemon": daemon_status_to_json(&status, &ws_id, Some(&sid)),
-                    "ok": true,
-                })
-            }
-            "stop" => {
-                let status = gateway.lock().expect("gateway").daemons().stop(&daemon_id).map_err(map_tools_err)?;
-                json!({
-                    "daemon": daemon_status_to_json(&status, &ws_id, Some(&sid)),
-                    "ok": true,
-                })
-            }
-            "restart" => {
-                let gw = gateway.lock().expect("gateway");
-                let existing = gw.daemons().status(&daemon_id).ok();
-                let cmd_str = params
-                    .get("cmd")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| existing.as_ref().map(|s| s.cmd.clone()))
-                    .ok_or_else(Error::invalid)?;
-                let cwd = params
-                    .get("cwd")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                if existing.is_some() {
-                    let _ = gw.daemons().stop(&daemon_id);
+            "start" => daemons.start(id, command.ok_or_else(Error::invalid)?, options),
+            "stop" => daemons.stop(id),
+            _ => {
+                let old = daemons.status(id).ok();
+                let command = command.or(old.as_ref().map(|old| old.cmd.as_str())).ok_or_else(Error::invalid)?;
+                if old.is_some() {
+                    // A server that has ended by itself needs no stop.
+                    let _ = daemons.stop(id);
                 }
-                let status = gw
-                    .daemons()
-                    .start(&daemon_id, &cmd_str, DaemonStartOptions { cwd, ..Default::default() })
-                    .map_err(map_tools_err)?;
-                json!({
-                    "daemon": daemon_status_to_json(&status, &ws_id, Some(&sid)),
-                    "ok": true,
-                })
+                daemons.start(id, command, options)
             }
-            _ => unreachable!(),
-        };
-
-        if let Some(cmd) = cmd {
-            let result_str = serde_json::to_string(&result)?;
-            return Ok(self.store.write_with(move |tx, _| {
-                if let Some(prev) = query_dedupe_in_tx(tx, &cmd)? {
-                    return Ok(prev);
-                }
-                let gseq: u64 =
-                    tx.query_row("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)", [], |r| {
-                        r.get(0)
-                    })?;
-                insert_dedupe_in_tx(tx, &cmd, gseq, &result_str)?;
-                Ok(result)
-            })?);
         }
-        Ok(result)
+        .map_err(daemon_error)?;
+        Ok(json!({ "daemon": tools.describe(&status), "ok": true }))
+    }
+
+    /// The tools that run the server. A new server goes to the named session, or to any one of the workspace.
+    fn tools_with_daemon(&self, daemon_id: &str, params: &Value) -> Result<SessionTools> {
+        let mut candidates = if let Some(session) = text_param(params, "session_id") {
+            self.ensure_session(session)?;
+            self.session_tools(Some(session), None)
+        } else {
+            self.session_tools(None, text_param(params, "workspace_id"))
+        };
+        let runs = |tools: &SessionTools| tools.gateway.lock().expect("gateway").daemons().status(daemon_id).is_ok();
+        match candidates.iter().position(runs) {
+            Some(owner) => Ok(candidates.swap_remove(owner)),
+            None => candidates.pop().ok_or_else(Error::not_found),
+        }
     }
 }
+
+#[cfg(test)]
+mod tests;

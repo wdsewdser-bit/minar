@@ -287,3 +287,25 @@ async fn a_failure_keeps_the_batch_report_the_preflight_and_the_error_detail() {
         assert_eq!(v_crash["preflight"]["status"], status);
     }
 }
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_script_cannot_call_a_host_tool_that_the_policy_denies() {
+    let f = Fixture::new();
+    let denying = json!({
+        "workspace_id": "isolated", "policy_id": "deny_unapproved", "features_override": { "enable_rationale": false }
+    });
+    let created = f.service.session_create(&f.admin, command("create-denying", denying)).unwrap();
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+    f.service.ensure_session(&sid).unwrap();
+    let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
+    for (call, script) in [
+        ("image", "return h.image_gen({ prompt: 'fox', path: 'fox.png' });"),
+        ("deliver", "return h.makefun_deliver({ competition: 'demo', repo: '.' });"),
+    ] {
+        let result = runner
+            .execute(CallId::new(call), "run_code".into(), json!({ "code": script }), CancellationToken::new())
+            .await;
+        assert!(result.is_error, "{script}: {}", result.output);
+        assert!(result.output.contains("PERMISSION_DENIED"), "{script}: {}", result.output);
+    }
+}

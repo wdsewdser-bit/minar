@@ -194,9 +194,10 @@ impl RuntimeService {
                     "checkpoint_id": from_checkpoint_id,
                 }),
             );
-            // Forked sessions are user-owned top-level branches, not scheduled automation slots.
-            obj.remove("origin");
-            obj.remove("automation_id");
+            // The branch belongs to the user: nothing that an automation set for its run applies to it.
+            for key in ["origin", "automation_id", "completion_markers", "child_override", "makefun_child"] {
+                obj.remove(key);
+            }
         }
         let settings_str = serde_json::to_string(&settings_val)?;
         let features_val: Value = serde_json::from_str(&features_json).unwrap_or_else(|_| json!({}));
@@ -456,3 +457,6 @@ impl RuntimeService {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+mod tests;
