@@ -38,6 +38,7 @@ pub mod rewind;
 pub mod rollover;
 pub mod slump_guard;
 pub mod tier_router;
+mod tool_loop;
 pub mod tower;
 mod user_content;
 

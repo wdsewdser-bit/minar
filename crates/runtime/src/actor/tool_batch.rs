@@ -342,7 +342,7 @@ fn judge(
     if let Some(reason) = panic.or_else(|| result.reported_stop().map(|(_, _, reason)| reason)) {
         return Some(BatchEnd::Stop(reason));
     }
-    match ToolFailureStreak::observe(streak, call, result) {
+    match ToolFailureStreak::observe(streak, &call.name, &call.input, result) {
         StreakAction::Continue => None,
         StreakAction::Nudge => {
             result.harness_notes.push(("tool_loop_nudge".into(), TOOL_LOOP_NUDGE.into()));
@@ -458,9 +458,9 @@ pub(super) fn prune_read_reports(store: &Store, sid: &str, request: &mut TurnReq
 
 #[cfg(test)]
 mod tests {
-    use super::super::turn_state::TOOL_LOOP_FAILURE_LIMIT;
     use super::*;
     use crate::fake::FakeToolRunner;
+    use crate::tool_loop::TOOL_LOOP_FAILURE_LIMIT;
 
     #[tokio::test]
     async fn calls_refused_after_a_steer_do_not_count_as_repeated_failures() {

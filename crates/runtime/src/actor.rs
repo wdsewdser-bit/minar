@@ -54,10 +54,9 @@ use self::tool_batch::{prune_read_reports, ToolBatch};
 use self::tool_runner::ReportedStop;
 use self::turn_seal::compute_exploration_tokens;
 use self::turn_state::{
-    parse_tool_loop_diagnosis, render_deferred_job, reply_closed_to_command, AbortOnDrop, ActiveProgress, ActiveTurn,
-    CacheProbe, CacheRequestObservation, CollectedToolCall, InFlightDone, InFlightPhase, SessionActor, StepFailure,
-    StepModelOutput, StreakAction, ToolFailureStreak, DEFERRED_JOB_BATCH_BYTES, DEFERRED_JOB_BATCH_ROWS,
-    DEFERRED_JOB_NOTE_OVERHEAD, TOOL_LOOP_DEFAULT_HINT, TOOL_LOOP_NUDGE,
+    render_deferred_job, reply_closed_to_command, AbortOnDrop, ActiveProgress, ActiveTurn, CacheProbe,
+    CacheRequestObservation, CollectedToolCall, InFlightDone, InFlightPhase, SessionActor, StepFailure,
+    StepModelOutput, DEFERRED_JOB_BATCH_BYTES, DEFERRED_JOB_BATCH_ROWS, DEFERRED_JOB_NOTE_OVERHEAD,
 };
 use self::window_size::{estimate_local_window_tokens, estimate_serialized_window_bytes};
 use crate::cache_guard::{
@@ -75,6 +74,9 @@ use crate::rewind::{
 use crate::slump_guard::{SlumpEscalation, SlumpGuard, SlumpSignal};
 use crate::tier_router::{
     OverrideOutcome, ResolvedModelTarget, RoutingMode, TierRevertOutcome, TierRouter, TierRouterConfig, TierRouterError,
+};
+use crate::tool_loop::{
+    parse_tool_loop_diagnosis, StreakAction, ToolFailureStreak, TOOL_LOOP_DEFAULT_HINT, TOOL_LOOP_NUDGE,
 };
 use crate::tower::{ContextAssemblyConfig, SkeletalHandoffResult, TowerEngine, TowerStateSnapshot};
 
