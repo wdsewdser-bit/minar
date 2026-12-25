@@ -100,8 +100,6 @@ export const runs = {
   "Running {tool}": "执行工具（{tool}）",
   "a tool": "工具",
   "Writing the answer": "输出正文",
-  "{n} background jobs": "{n} 个后台作业",
-  "Waiting for {what}": "等待{what}",
   " · about {tokens} tokens": " · 约 {tokens} tokens",
   "Idle · {n} subagents work in the background": "空闲 · {n} 个子代理在后台运行",
   Continue: "继续",

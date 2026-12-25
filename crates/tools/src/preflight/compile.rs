@@ -1,5 +1,6 @@
 //! Compiles the crates and the TypeScript projects of a batch and reads their errors.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -13,8 +14,7 @@ pub(super) fn compile_touched(
     limit: &TierLimit,
     cargo_target_dir: Option<&Path>,
 ) -> TierCheckResult {
-    let mut crates: Vec<&Path> = Vec::new();
-    let mut projects: Vec<&Path> = Vec::new();
+    let (mut crates, mut projects) = (BTreeSet::new(), BTreeSet::new());
     for file in files {
         let lower = |part: Option<&std::ffi::OsStr>| part.unwrap_or_default().to_string_lossy().to_ascii_lowercase();
         let (name, ext) = (lower(file.abs_path.file_name()), lower(file.abs_path.extension()));
@@ -29,7 +29,7 @@ pub(super) fn compile_touched(
         }
     }
     let mut commands: Vec<(Command, fn(&str) -> Vec<PreflightDiagnostic>)> = Vec::new();
-    for dir in distinct(crates) {
+    for dir in crates {
         let mut cmd = harness_process::command("cargo");
         cmd.args(["check", "--message-format=short", "--color=never"]).current_dir(dir);
         if let Some(target_dir) = cargo_target_dir {
@@ -37,7 +37,7 @@ pub(super) fn compile_touched(
         }
         commands.push((cmd, parse_cargo_short_diagnostics));
     }
-    for dir in distinct(projects) {
+    for dir in projects {
         let mut cmd = harness_process::command(resolve_tsc_program(dir, workspace_root));
         cmd.args(["--noEmit", "--pretty", "false"]).current_dir(dir);
         commands.push((cmd, parse_tsc_diagnostics));
@@ -58,12 +58,6 @@ pub(super) fn compile_touched(
         }
     }
     limit.result(any_skipped)
-}
-
-fn distinct(mut dirs: Vec<&Path>) -> Vec<&Path> {
-    dirs.sort_unstable();
-    dirs.dedup();
-    dirs
 }
 
 fn resolve_tsc_program(tsconfig_dir: &Path, workspace_root: &Path) -> PathBuf {

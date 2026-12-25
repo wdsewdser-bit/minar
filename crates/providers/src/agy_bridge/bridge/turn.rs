@@ -10,10 +10,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use harness_types::{BackendEvent, ProviderError};
+use harness_types::{ProviderError, TokenUsage};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
+use super::super::protocol::turn_usage;
 use super::super::resident::Residents;
 use super::super::{bucket_for_model, build_turn_argv, AgySessionState};
 use super::{ActiveAgyTurn, AgyBridge};
@@ -37,8 +38,6 @@ struct Turn {
     session_id: String,
     run_id: String,
     model_id: String,
-    /// Reports the usage of each step apart from the total of the turn.
-    scoped_usage: bool,
     mcp: Option<AgyMcpSessionEnv>,
     cancel: CancellationToken,
     /// Stops the tools that run on the host for this turn.
@@ -99,7 +98,7 @@ struct RateLimited {
     /// A tool ran. The same prompt once more would repeat what it did.
     had_side_effects: bool,
     last_tool: Option<String>,
-    usage: Option<BackendEvent>,
+    usage: Option<TokenUsage>,
     killed: bool,
 }
 
@@ -150,7 +149,7 @@ impl RunningTurn {
         } else {
             String::new()
         };
-        self.events.send_all(limited.usage.map(Ok));
+        self.events.send_all(limited.usage.map(turn_usage));
         self.events.fail(ProviderError::RateLimited {
             message: format!(
                 "RESOURCE_EXHAUSTED for {} (reset_time={reset_time:?}): {}{hint}",
@@ -230,28 +229,7 @@ impl AgyBridge {
             user_prompt: user_prompt.into(),
             resident: options.resident,
         };
-        self.start_turn(session_id.into(), run_id.into(), model_id.into(), request, options.mcp_env, cancel, false)
-    }
-
-    /// Runs the turn of a subagent, whose usage comes per step and as a total.
-    pub fn run_subagent_turn(
-        &self,
-        session_id: impl Into<String>,
-        run_id: impl Into<String>,
-        model_id: impl Into<String>,
-        workspace_root: impl Into<String>,
-        system_layers: Vec<String>,
-        user_prompt: impl Into<String>,
-        mcp_env: Option<AgyMcpSessionEnv>,
-        cancel: CancellationToken,
-    ) -> BoxFuture<Result<BackendStream, ProviderError>> {
-        let request = TurnRequest {
-            workspace_root: workspace_root.into(),
-            system_layers,
-            user_prompt: user_prompt.into(),
-            resident: false,
-        };
-        self.start_turn(session_id.into(), run_id.into(), model_id.into(), request, mcp_env, cancel, true)
+        self.start_turn(session_id.into(), run_id.into(), model_id.into(), request, options.mcp_env, cancel)
     }
 
     fn start_turn(
@@ -262,7 +240,6 @@ impl AgyBridge {
         request: TurnRequest,
         mcp: Option<AgyMcpSessionEnv>,
         cancel: CancellationToken,
-        scoped_usage: bool,
     ) -> BoxFuture<Result<BackendStream, ProviderError>> {
         let session =
             self.ensure_session_state(&session_id, &model_id, &request.workspace_root, &request.system_layers);
@@ -270,7 +247,6 @@ impl AgyBridge {
             session_id,
             run_id,
             model_id,
-            scoped_usage,
             mcp,
             cancel,
             tool_cancel: CancellationToken::new(),

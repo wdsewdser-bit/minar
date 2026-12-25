@@ -16,7 +16,7 @@ use crate::support::temp_dir::TempDir;
 #[test]
 fn multi_step_turn_keeps_result_usage_summary() {
     // A recorded turn: an agent_response before and after one tool call, and the totals of the turn in the result.
-    let raw = read_fixture("w14d/q4-mcp-skip.jsonl");
+    let raw = read_fixture("mcp-call.jsonl");
     let mut parser = AgyStreamParser::new("gemini-4-hydrogen-low", "1.5.9", None);
     let mut usages = Vec::new();
     let mut partials = Vec::new();

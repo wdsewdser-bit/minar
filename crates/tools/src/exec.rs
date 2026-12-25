@@ -405,9 +405,7 @@ pub(crate) fn extract_error_context(text: &str, radius: usize) -> ErrorExtract {
     let mut rendered_parts = Vec::new();
     let mut prev_end = 0usize;
 
-    for (s, e, mut matches) in merged {
-        matches.sort_unstable();
-        matches.dedup();
+    for (s, e, matches) in merged {
         if s > prev_end {
             rendered_parts.push(format!("... [omitted {} lines] ...", s - prev_end));
         }
@@ -589,14 +587,7 @@ fn render_bash(
 
     if !warnings.is_empty() {
         let notice = warnings.iter().map(|w| format!("[warning: {w}]")).collect::<Vec<_>>().join("\n");
-        if output.is_empty() {
-            output = notice;
-        } else {
-            if !output.ends_with('\n') {
-                output.push('\n');
-            }
-            output.push_str(&notice);
-        }
+        output = if output.is_empty() { notice } else { format!("{output}\n{notice}") };
     }
 
     let job_state = match status {
@@ -682,6 +673,27 @@ mod tests {
         let around = lines(21..=30) + error + &lines(41..=50);
         assert_eq!(shown.rendered, format!("... [omitted 20 lines] ...\n{around}... [omitted 20 lines] ..."));
         assert_eq!((shown.snippets.len(), shown.error_lines_detected), (1, vec![31]));
+    }
+
+    #[test]
+    fn the_lines_of_a_failure_are_shown_with_their_places() {
+        let five_digits_are_no_frame = "12345: x";
+        for (text, rendered, places, errors) in [
+            (
+                format!("a\nerror: one\nb\nerror: two\nc\nd\n{five_digits_are_no_frame}\ne\n   7: std::main\nf\n"),
+                "a\nerror: one\nb\nerror: two\nc\n... [omitted 2 lines] ...\ne\n   7: std::main\nf",
+                vec![(1, 5, vec![2, 4]), (8, 10, vec![9])],
+                vec![2, 4],
+            ),
+            // Without an error its end says the most.
+            (lines(1..=5), "... [omitted 2 lines] ...\nline-3\nline-4\nline-5", vec![(3, 5, vec![])], vec![]),
+        ] {
+            let shown = extract_error_context(&text, 1);
+            assert_eq!((shown.rendered.as_str(), shown.error_lines_detected), (rendered, errors));
+            let found: Vec<_> =
+                shown.snippets.iter().map(|part| (part.start_line, part.end_line, part.match_lines.clone())).collect();
+            assert_eq!(found, places);
+        }
     }
 
     #[test]

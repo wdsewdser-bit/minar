@@ -11,12 +11,13 @@ import type { DurableEvent, TurnUsageSummary } from "../../types.ts";
 import type { SessionWindow } from "../usage/contextUsage.ts";
 import { parseTurnUsage } from "../usage/turnUsage.ts";
 import { type InputDelivery, stepInputDelivery } from "./inputDelivery.ts";
+import { createTurnOrder, joinTurn, leaveOver, queueInput, startTurn, type TurnOrder } from "./messageOrder.ts";
 import { isQuotaWrapFinish } from "./turnFlow.ts";
 import { isWindowSwitch, nextWindow } from "./windowSwitch.ts";
 
 export interface SessionTimelineProjection {
   window: SessionWindow;
-  /** Events by the message they are shown under: an input arriving mid-run splits the display, not the ownership. */
+  /** Events by the message they are shown under: an input that a run takes splits its display, not the ownership. */
   byAnchor: Map<string, DurableEvent[]>;
   runOwners: Map<string, string>;
   firstPartAnchor: Map<string, string>;
@@ -25,8 +26,10 @@ export interface SessionTimelineProjection {
   callRuns: Map<string, string>;
   /** Tool calls handed to the background, with their job's latest state. */
   backgroundCalls: Map<string, string>;
+  /** What a background job works on, in the words of its call. By job id. */
+  jobTitles: Map<string, string>;
   runIdsByUserTurn: Map<string, string>;
-  runStarts: Map<string, string>;
+  order: TurnOrder;
   inputDelivery: Map<string, InputDelivery>;
   dismissedQuotaMessages: Set<string>;
   turnUsages: Map<string, TurnUsageSummary>;
@@ -49,15 +52,23 @@ export interface SessionTimelineProjection {
   pendingAutoHandoffNotice: string | null;
 }
 
+/** Where a call is shown, and what it said it was for. */
+interface PlacedCall {
+  owner: string;
+  anchor: string;
+  title: string | undefined;
+}
+
 interface ProjectionAcc extends SessionTimelineProjection {
   inputs: Map<string, string>;
-  calls: Map<string, { owner: string; anchor: string }>;
-  latestCallById: Map<string, { owner: string; anchor: string }>;
+  calls: Map<string, PlacedCall>;
+  latestCallById: Map<string, PlacedCall>;
   /** Runs that handed a tool to the background. */
   backgroundRuns: Set<string>;
   owner: string;
   openRun: string | undefined;
-  continuation: string | undefined;
+  /** The message that the output of the open run is shown under: its input, or what came into the run since then. */
+  runAnchor: string | undefined;
   textPart: { messageId: unknown; anchor: string } | undefined;
   pendingAutoHandoff: DurableEvent | undefined;
 }
@@ -72,8 +83,9 @@ function createProjectionAcc(events: readonly DurableEvent[]): ProjectionAcc {
     runningAnchorByRun: new Map(),
     callRuns: new Map(),
     backgroundCalls: new Map(),
+    jobTitles: new Map(),
     runIdsByUserTurn: new Map(),
-    runStarts: new Map(),
+    order: createTurnOrder(),
     inputDelivery: new Map(),
     dismissedQuotaMessages: new Set(dismissed),
     turnUsages: new Map(),
@@ -94,7 +106,7 @@ function createProjectionAcc(events: readonly DurableEvent[]): ProjectionAcc {
     backgroundRuns: new Set(),
     owner: "",
     openRun: undefined,
-    continuation: undefined,
+    runAnchor: undefined,
     textPart: undefined,
     pendingAutoHandoff: undefined,
   };
@@ -146,14 +158,28 @@ function stepAutoHandoff(st: ProjectionAcc, e: DurableEvent, d: DurableEvent["da
 function stepInput(st: ProjectionAcc, d: DurableEvent["data"]): void {
   st.owner = String(d.message_id ?? d.input_id ?? "");
   if (typeof d.input_id === "string") st.inputs.set(d.input_id, st.owner);
-  if (st.openRun && st.owner) st.continuation = st.owner;
+  if (st.owner) queueInput(st.order, st.owner);
+}
+
+/** An input that waited has come into the open run, or will not come into any. */
+function stepInputEnd(st: ProjectionAcc, e: DurableEvent, d: DurableEvent["data"]): void {
+  const id = st.inputs.get(String(d.input_id)) ?? (typeof d.message_id === "string" ? d.message_id : undefined);
+  if (!id) return;
+  if (e.type !== "input.delivered") leaveOver(st.order, id);
+  else if (d.effective_at === "next_step" && st.openRun) {
+    joinTurn(st.order, id);
+    st.runAnchor = id;
+    st.textPart = undefined;
+  }
 }
 
 function stepRunStart(st: ProjectionAcc, d: DurableEvent["data"], runId: string | undefined): void {
   const ids = Array.isArray(d.input_ids) ? d.input_ids.map(String) : [];
   const owner = ids.map((id) => st.inputs.get(id)).find(Boolean) ?? st.owner;
   st.openRun = runId;
-  st.continuation = st.textPart = undefined;
+  st.runAnchor = owner || undefined;
+  st.textPart = undefined;
+  if (runId) startTurn(st.order, runId, owner);
   // The next try takes the place of the one that failed.
   if (st.nextTry?.anchor === owner) st.tailNoticesByAnchor.delete(owner);
   st.nextTry = undefined;
@@ -166,7 +192,7 @@ function stepRunStart(st: ProjectionAcc, d: DurableEvent["data"], runId: string 
 function stepNotice(st: ProjectionAcc, e: DurableEvent, d: DurableEvent["data"], runId: string | undefined): void {
   const notice = eventNoticeMessage(e);
   if (notice === null) return;
-  const anchor = (runId ? st.runOwners.get(runId) : undefined) ?? st.continuation ?? st.owner;
+  const anchor = (runId ? st.runOwners.get(runId) : undefined) ?? st.runAnchor ?? st.owner;
   if (!anchor) {
     // A new array: the page reads this one through a memo, which compares by identity.
     if (!st.orphanNotices.includes(notice)) st.orphanNotices = [...st.orphanNotices, notice].slice(-NOTICE_LIMIT);
@@ -183,7 +209,11 @@ function stepNotice(st: ProjectionAcc, e: DurableEvent, d: DurableEvent["data"],
 
 function stepBackgroundJob(st: ProjectionAcc, d: DurableEvent["data"]): void {
   if (d.background !== true) return;
-  if (typeof d.call_id === "string") st.backgroundCalls.set(d.call_id, String(d.state ?? "running"));
+  if (typeof d.call_id === "string") {
+    st.backgroundCalls.set(d.call_id, String(d.state ?? "running"));
+    const title = st.latestCallById.get(d.call_id)?.title;
+    if (title && typeof d.job_id === "string") st.jobTitles.set(d.job_id, title);
+  }
   if (typeof d.origin_run_id === "string") st.backgroundRuns.add(d.origin_run_id);
 }
 
@@ -227,6 +257,7 @@ function placeEvent(st: ProjectionAcc, e: DurableEvent, d: DurableEvent["data"],
     (runId ? st.runOwners.get(runId) : undefined) ??
     known?.owner ??
     (e.type === "tier.decision" && typeof d.message_id === "string" ? d.message_id : undefined) ??
+    st.runAnchor ??
     st.owner;
   const output =
     e.type === "message.part" ||
@@ -234,13 +265,13 @@ function placeEvent(st: ProjectionAcc, e: DurableEvent, d: DurableEvent["data"],
     isWindowSwitch(e);
   const inOpenRun = !!st.openRun && runId === st.openRun;
   const isText = e.type === "message.part" && d.kind !== "reasoning";
-  // A text that has begun stays in one piece, also when a message arrives in the middle of it.
+  // A text that has begun stays in one piece.
   const textAnchor = inOpenRun && isText && st.textPart?.messageId === d.message_id ? st.textPart?.anchor : undefined;
-  const anchor = input ?? known?.anchor ?? textAnchor ?? (inline && inOpenRun ? st.continuation : undefined) ?? owner;
+  const anchor = input ?? known?.anchor ?? textAnchor ?? (inline && inOpenRun ? st.runAnchor : undefined) ?? owner;
   if (output && inOpenRun) st.textPart = isText ? { messageId: d.message_id, anchor } : undefined;
   if (callId && runId && e.type === "tool.state") st.callRuns.set(callId, runId);
   if (callId && !st.calls.has(key)) {
-    const call = { owner, anchor };
+    const call = { owner, anchor, title: typeof d.rationale === "string" ? d.rationale : known?.title };
     st.calls.set(key, call);
     st.latestCallById.set(callId, call);
   }
@@ -288,7 +319,6 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
   st.window = nextWindow(st.window, e);
   if (isWithdrawn(st, e, d)) return;
   if (e.type === "message.finalized") st.partOffsets.delete(String(d.message_id));
-  if (e.type === "run.started" && e.run_id && !st.runStarts.has(e.run_id)) st.runStarts.set(e.run_id, e.seq);
   const runId = e.run_id ?? (typeof d.run_id === "string" ? d.run_id : undefined);
   stepInputDelivery(st.inputDelivery, st.inputs, e);
   stepUsage(st, e, runId);
@@ -301,8 +331,9 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
     stepRunStart(st, d, runId);
     return;
   }
+  if (/^input\.(delivered|uncertain|cancelled)$/.test(e.type)) stepInputEnd(st, e, d);
   stepNotice(st, e, d, runId);
-  if (e.type === "run.finished" && runId === st.openRun) st.openRun = st.continuation = st.textPart = undefined;
+  if (e.type === "run.finished" && runId === st.openRun) st.openRun = st.runAnchor = st.textPart = undefined;
   if (e.type === "job.changed") stepBackgroundJob(st, d);
   if (!isTurnEvent(e, d)) return;
   const place = placeEvent(st, e, d, runId);
@@ -320,8 +351,9 @@ function projectionView(st: ProjectionAcc): SessionTimelineProjection {
     runningAnchorByRun: st.runningAnchorByRun,
     callRuns: st.callRuns,
     backgroundCalls: st.backgroundCalls,
+    jobTitles: st.jobTitles,
     runIdsByUserTurn: st.runIdsByUserTurn,
-    runStarts: st.runStarts,
+    order: st.order,
     inputDelivery: st.inputDelivery,
     dismissedQuotaMessages: st.dismissedQuotaMessages,
     turnUsages: st.turnUsages,

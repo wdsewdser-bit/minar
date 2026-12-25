@@ -239,6 +239,8 @@ pub(crate) async fn serve(args: Vec<String>, mut brain: Option<Brain>) -> CliRes
     if agy_sessions > 0 || claude_sessions > 0 {
         eprintln!("Harness shutdown: closed {agy_sessions} agy and {claude_sessions} claude bridge session(s)");
     }
+    let end_browser = || harness_tools::browser::BrowserService::shutdown_global(Duration::from_secs(5));
+    let _ = tokio::task::spawn_blocking(end_browser).await;
     Ok(served?)
 }
 
@@ -255,7 +257,12 @@ fn configure(options: &mut ServeOptions, config_file: &Path, takes_over: bool) -
     if !config_file.is_file() {
         config.create(config_file)?;
     }
-    let addresses = resolve_lan_addresses(&config.lan, options.lan, &options.lan_addresses)?;
+    let mut lan = config.lan.clone();
+    if options.save_lan {
+        // The saved addresses may be those of another network, so look for them again.
+        lan.addresses.clear();
+    }
+    let addresses = resolve_lan_addresses(&lan, options.lan, &options.lan_addresses)?;
     for ip in &addresses {
         options.hosts.push(lan::host_for(*ip, options.port));
         options.origins.push(lan::origin_for(*ip, options.port));
@@ -394,5 +401,30 @@ mod tests {
         assert_eq!(options.config_file(), Path::new("a").join("config.json"));
         let given = parse(&["--auth-dir", "a", "--config", "c.json"]).unwrap().unwrap();
         assert_eq!(given.config_file(), Path::new("c.json"));
+    }
+
+    #[test]
+    fn saving_the_lan_looks_for_its_addresses_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.json");
+        let old = "10.255.255.254";
+        let mut config = AppConfig::default();
+        config.lan.enabled = true;
+        config.lan.addresses = vec![old.to_owned()];
+        config.create(&file).unwrap();
+        let start = |args: &[&str]| {
+            let mut options = parse(args).unwrap().unwrap();
+            options.auth_dir = dir.path().to_owned();
+            configure(&mut options, &file, false).map(|(_, addresses)| addresses)
+        };
+        let old: Ipv4Addr = old.parse().unwrap();
+        assert_eq!(start(&["--lan"]).unwrap(), [old]);
+        match start(&["--lan", "--save-lan"]) {
+            Ok(found) => {
+                assert!(!found.contains(&old), "{found:?}");
+                assert_eq!(start(&["--lan"]).unwrap(), found);
+            }
+            Err(error) => assert!(error.to_string().contains("no private IPv4"), "{error}"),
+        }
     }
 }

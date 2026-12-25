@@ -53,6 +53,29 @@ pub(super) struct StepOut {
     pub(super) cancelled: bool,
 }
 
+/// Windows refuses a command line over 32,767 UTF-16 units, and a long entry has hundreds of `--session`.
+const ARGV_FILE_THRESHOLD: usize = 16_000;
+
+const ARGV_LOADER: &str = r#"import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+const argv = JSON.parse(readFileSync(process.argv[2], "utf8"));
+process.argv.splice(1, process.argv.length, ...argv);
+await import(pathToFileURL(argv[0]).href);
+"#;
+
+/// Long arguments go through a file: a small loader puts them back in `process.argv` and imports the kit's CLI, which sees what a direct
+/// start gives it. Short arguments stay as they are. The directory has to live until the command has ended.
+pub(super) fn argv_through_file(argv: Vec<String>) -> std::io::Result<(Vec<String>, Option<TempDir>)> {
+    if argv.iter().map(|arg| arg.encode_utf16().count() + 3).sum::<usize>() <= ARGV_FILE_THRESHOLD {
+        return Ok((argv, None));
+    }
+    let dir = unique_temp_dir()?;
+    let (loader, file) = (dir.0.join("argv-loader.mjs"), dir.0.join("argv.json"));
+    std::fs::write(&loader, ARGV_LOADER)?;
+    std::fs::write(&file, serde_json::to_vec(&argv)?)?;
+    Ok((vec![text(&loader), text(&file)], Some(dir)))
+}
+
 pub(super) fn run_step(
     program: &str,
     args: &[String],

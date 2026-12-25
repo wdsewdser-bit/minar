@@ -122,13 +122,6 @@ impl ToolGateway {
     ///   - Passed, Skipped (time limit) or NotRun: the writes stay, squash_allowed = true;
     ///   - Failed (a real syntax or compiler error): the writes stay as well, the journal keeps the old bytes for an undo;
     ///     the result is PREFLIGHT_FAILED_NO_SQUASH with squash_allowed = false and the lines of the error.
-    ///
-    /// Commit active batch (SPEC 1.8 & 4.4):
-    /// - Readonly batch without squash_transaction=true -> READONLY_TX_NO_AUTO_SQUASH + squash_allowed=false;
-    /// - Mutating batch with enable_silent_preflight=true -> runs two-tier preflight:
-    ///   - Passed / Skipped (timeout) / NotRun -> writes stay landed, squash_allowed=true;
-    ///   - Failed -> writes stay landed (no rollback), snapshots preserved, returns PREFLIGHT_FAILED_NO_SQUASH,
-    ///     squash_allowed=false, and diagnostic error lines.
     pub fn commit_batch(&mut self) -> Result<BatchReport, ToolsError> {
         let batch = self
             .active_batch

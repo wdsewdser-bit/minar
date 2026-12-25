@@ -160,7 +160,10 @@ async fn a_turn_changes_hands_only_in_the_middle_and_for_the_deploy_that_parked_
             }
             _ => accept(req, emit),
         }));
-        let bridge = ClaudeBridge::with_runner(bridge_config(), Arc::new(HotRunner(runner)));
+        // After a fault nothing says why, so that turn waits for this limit.
+        let limit = std::time::Duration::from_secs(1);
+        let config = ClaudeBridgeConfig { rpc_timeout: limit, ..bridge_config() };
+        let bridge = ClaudeBridge::with_runner(config, Arc::new(HotRunner(runner)));
         let cancel = CancellationToken::new();
         let turn = bridge.run_turn("cut", "run", "haiku", ".", vec![], "go", None, ThinkingLevel::Low, cancel);
         let events = drain(turn.await.unwrap()).await;

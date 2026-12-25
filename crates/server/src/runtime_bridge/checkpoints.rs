@@ -43,18 +43,6 @@ pub(super) fn load_claude_resume_system_prompt(
     Ok(saved.and_then(|saved| saved["system_prompt"].as_str().map(str::to_owned)))
 }
 
-/// Persist the native resume ref of a session.
-pub(super) fn persist_backend_resume(
-    store: &Store,
-    backend_kind: &str,
-    session_id: &str,
-    native_ref: &str,
-    run: &str,
-) -> bool {
-    let Some(save) = save_backend_resume(backend_kind, session_id, native_ref, run) else { return false };
-    saved_backend_resume(backend_kind, session_id, store.write_with(move |tx, _| save(tx)))
-}
-
 /// The write that saves a native reference, or none for an empty one.
 fn save_backend_resume(
     backend_kind: &str,
@@ -83,13 +71,6 @@ fn save_backend_resume(
         )?;
         Ok(())
     })
-}
-
-fn saved_backend_resume(backend_kind: &str, session_id: &str, saved: StoreResult<()>) -> bool {
-    if let Err(e) = &saved {
-        eprintln!("failed to persist backend resume ref ({backend_kind}/{session_id}): {e}");
-    }
-    saved.is_ok()
 }
 
 /// Drop the native resume ref of a session, so that a route switch starts a new native conversation.
@@ -144,7 +125,11 @@ impl BackendCheckpointSink {
         let Some(save) = save_backend_resume(&self.backend_kind, &self.session_id, native_ref, run) else {
             return false;
         };
-        saved_backend_resume(&self.backend_kind, &self.session_id, persistence::write_in_order(&self.store, save).await)
+        let saved = persistence::write_in_order(&self.store, save).await;
+        if let Err(e) = &saved {
+            eprintln!("failed to persist backend resume ref ({}/{}): {e}", self.backend_kind, self.session_id);
+        }
+        saved.is_ok()
     }
 
     /// The place in the native transcript that a rewind to the end of this run needs. Only Claude has one.

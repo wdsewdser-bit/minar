@@ -71,6 +71,34 @@ test("lightweight directory deltas preserve background run dots, activity and ti
   assert.equal(state.sessions.background.lastEventGseq, "10");
 });
 
+test("the open session takes its run from its own log, also when the directory is ahead of it", () => {
+  const directory = (state: ReturnType<typeof createInitialState>, gseq: string, run: string | null) =>
+    reduceState(state, {
+      type: "session.directory_synced",
+      items: ["open", "background"].map((session_id) => ({ session_id, last_event_gseq: gseq, active_run_id: run })),
+    });
+  const run = (gseq: number, sid: string, type: string, id: string) =>
+    ({ type: "event.received", event: makeEvt(gseq, sid, type, gseq * 1000, { run_id: id }) }) as const;
+  const runs = (state: ReturnType<typeof createInitialState>) =>
+    ["open", "background"].map((sid) => state.sessions[sid].activeRunId);
+
+  let state = reduceState(directory(createInitialState(), "1", null), { type: "session.select", sessionId: "open" });
+  // The log on the page begins after the start of this run, so only the directory knows of it.
+  state = directory(state, "2", "long-run");
+  assert.deepEqual(runs(state), ["long-run", "long-run"]);
+
+  for (const sid of ["open", "background"]) state = reduceState(state, run(3, sid, "run.started", "run-1"));
+  state = directory(state, "9", "run-2");
+  assert.deepEqual(runs(state), ["run-1", "run-2"], "the log of a session that is not open does not go on");
+  state = directory(state, "9", null);
+  assert.deepEqual(runs(state), ["run-1", null]);
+
+  state = reduceState(state, run(8, "open", "run.finished", "run-1"));
+  assert.equal(state.sessions.open.activeRunId, null);
+  state = reduceState(state, run(9, "open", "run.started", "run-2"));
+  assert.equal(state.sessions.open.activeRunId, "run-2");
+});
+
 test("Ultra syncs from the directory and session events, including false", () => {
   let state = reduceState(createInitialState(), {
     type: "session.directory_synced",

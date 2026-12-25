@@ -49,6 +49,20 @@ test("live suffix stays visible across a batch, then yields to the identical dur
   assert.deepEqual(render([...committed, step(8, "text", "步骤")], "先🦀 后\n新步骤", "思考"), expected);
 });
 
+test("a count of thinking tokens is a tail of its own while no new text has come", () => {
+  const events = [
+    { ...part(1, ""), type: "input.enqueued", data: { message_id: "u", input_id: "i" } },
+    { ...part(2, ""), type: "run.started", run_id: "r", data: { input_ids: ["i"] } },
+    part(3, "stored"),
+  ];
+  const tail = (thinking_tokens?: number) =>
+    pendingTurnTails(getSessionTimelineProjection(events), [
+      { session_id: "s", message_id: "m", rev: "4", text: "stored", reasoning: "", thinking_tokens },
+    ]).get("u");
+  assert.deepEqual(tail(120), { messageId: "m", text: "", reasoning: "", thinkingTokens: 120 });
+  assert.equal(tail(), undefined);
+});
+
 test("合并分块替换已收到的旧分块 / a coalesced part replaces held deltas", () => {
   let state = createInitialState();
   for (const event of [part(1, "a"), part(2, "b")]) state = reduceState(state, { type: "event.received", event });

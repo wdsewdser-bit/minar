@@ -6,11 +6,13 @@ import { reduceState } from "../../src/state/reducer.ts";
 import { createInitialState } from "../../src/state/selectors.ts";
 import { nextEvent, restartEvents } from "../helpers/events.ts";
 import { htmlOf, visibleText } from "../helpers/html.ts";
+import { sessionHtml } from "../helpers/timeline.ts";
 import { ssrServer } from "../helpers/viteServer.ts";
 
 const { load, setFoldOpen } = await ssrServer();
 
 const { Thinking } = await load("/src/features/timeline/Thinking.tsx");
+const { MessageList } = await load("/src/features/timeline/MessageList.tsx");
 
 test("real Thinking component renders public summaries safely; live and finalized both collapse to one line", () => {
   // Thinking collapses by default; live shows progress in the summary.
@@ -106,4 +108,52 @@ test("missing thinking is explained, and no thinking shows nothing", () => {
     /已思考 64 tokens，供应商没有返回思考文本/,
   );
   assert.match(visibleText(renderToString(() => Thinking({ model: "haiku" }))), /未返回思考正文/);
+});
+
+test("while the model thinks and no text has come, the row counts its tokens", () => {
+  const row = (props: object) => htmlOf(() => Thinking({ live: true, ...props }));
+  const counted = row({ tokens: 1234 });
+  assert.match(counted, /<details class="fold act thinking-fold is-running"/);
+  assert.match(visibleText(counted), /思考\s*进行中 · 约 1,234 tokens\s*$/);
+  setFoldOpen("think:counted", true);
+  assert.match(row({ tokens: 1234, foldId: "think:counted" }), /这一段思考的文字还没有返回/);
+  const first = row({ tokens: 1234, foldId: "think:counted", reasoning: "先读代码" });
+  assert.match(visibleText(first), /进行中 · 先读代码/);
+  assert.doesNotMatch(first, /约 1,234|还没有返回/);
+  assert.equal(visibleText(row({})).trim(), "", "nothing is counted and nothing has come");
+});
+
+test("a running turn shows one row for the thought that is being counted, at its end", () => {
+  restartEvents();
+  const events = [
+    nextEvent("input.enqueued", { input_id: "i1", message_id: "u1", text: "检查" }),
+    nextEvent("run.started", { input_ids: ["i1"] }, "r1"),
+    nextEvent("message.part", { message_id: "m", step_id: "a", kind: "text", text: "先看一下。" }, "r1"),
+    nextEvent("tool.state", { call_id: "t1", name: "read", state: "completed" }, "r1"),
+  ];
+  const block = {
+    session_id: "s",
+    message_id: "m",
+    rev: "9",
+    text: "先看一下。",
+    role: "assistant",
+    thinking_tokens: 800,
+  };
+  const rows = (html: string) => html.match(/thinking-fold/g)?.length ?? 0;
+  const afterTool = sessionHtml(MessageList, events, "r1", [block]);
+  assert.equal(rows(afterTool), 1);
+  assert.match(visibleText(afterTool), /先看一下。[\s\S]*思考\s*进行中 · 约 800 tokens/);
+
+  const thought = nextEvent(
+    "message.part",
+    { message_id: "m", step_id: "b", kind: "reasoning", text: "想清楚了" },
+    "r1",
+  );
+  const live = [{ ...block, reasoning: "想清楚了" }];
+  const thinking = sessionHtml(MessageList, [...events, thought], "r1", live);
+  assert.equal(rows(thinking), 1, "the count belongs to the thought whose text is there");
+  assert.match(visibleText(thinking), /进行中 · 想清楚了\s*800 tok/);
+
+  const ended = nextEvent("run.finished", { status: "succeeded" }, "r1");
+  assert.equal(rows(sessionHtml(MessageList, [...events, ended], null, [block])), 0);
 });

@@ -11,6 +11,7 @@ export class RunnerHarness {
   constructor(toolHandler = null, runnerPath = RUNNER_PATH) {
     this.toolHandler = toolHandler;
     this.rpcCalls = [];
+    this.liveLogs = [];
     this.calls = 0;
     this.waiters = new Map();
     this.child = spawn(process.execPath, [runnerPath], { stdio: ["pipe", "pipe", "pipe"] });
@@ -23,12 +24,12 @@ export class RunnerHarness {
       if (line.trim()) this.receive(JSON.parse(line));
     });
     this.readyPromise = this.waitFor("ready");
-    this.child.on("exit", (code) => {
-      for (const { reject } of this.waiters.values()) {
-        reject(new Error(`runner exited early: ${code}, stderr=${this.stderr}`));
-      }
-      this.waiters.clear();
-    });
+    this.child.on("exit", (code) => this.giveUp(`runner exited early: ${code}, stderr=${this.stderr}`));
+  }
+
+  giveUp(reason) {
+    for (const { reject } of this.waiters.values()) reject(new Error(reason));
+    this.waiters.clear();
   }
 
   send(obj) {
@@ -41,7 +42,12 @@ export class RunnerHarness {
       void this.answer(msg);
       return;
     }
-    const key = { pong: `pong:${msg.id}`, exec_result: `exec:${msg.call_id}` }[msg.type] ?? msg.type;
+    if (msg.type === "exec_log") {
+      this.liveLogs.push(msg);
+      return;
+    }
+    const key = msg.type === "exec_result" ? `exec:${msg.call_id}` : msg.type;
+    if (!this.waiters.has(key)) this.giveUp(`nobody waits for ${key}`);
     this.waiters.get(key)?.resolve(msg);
     this.waiters.delete(key);
   }
@@ -58,7 +64,12 @@ export class RunnerHarness {
 
   waitFor(key) {
     return new Promise((resolve, reject) => {
-      this.waiters.set(key, { resolve, reject });
+      const late = setTimeout(() => this.giveUp(`no ${key} within a minute, stderr=${this.stderr}`), 60_000);
+      const settle = (end) => (value) => {
+        clearTimeout(late);
+        end(value);
+      };
+      this.waiters.set(key, { resolve: settle(resolve), reject: settle(reject) });
     });
   }
 
@@ -66,15 +77,9 @@ export class RunnerHarness {
     return this.readyPromise;
   }
 
-  ping(id) {
-    const pong = this.waitFor(`pong:${id}`);
-    this.send({ type: "ping", id });
-    return pong;
-  }
-
-  exec(callId, code, timeoutMs = 10_000) {
+  exec(callId, code, timeoutMs = 10_000, options = {}) {
     const result = this.waitFor(`exec:${callId}`);
-    this.send({ type: "exec", call_id: callId, code, timeout_ms: timeoutMs });
+    this.send({ type: "exec", call_id: callId, code, timeout_ms: timeoutMs, ...options });
     return result;
   }
 
@@ -96,7 +101,7 @@ export class RunnerHarness {
   }
 
   cancel(callId, reason = "test cancel") {
-    this.send({ type: "cancel", call_id: callId, reason });
+    this.send({ type: "cancel", call_id: callId, code: "CANCELLED", reason });
   }
 
   async close() {

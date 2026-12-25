@@ -17,7 +17,7 @@ where
         if self.pending_turns.is_empty() {
             return None;
         }
-        let budget = step_input_byte_budget(turn, window, base_estimate);
+        let budget = self.input_budget(turn, target, window, base_estimate);
         let mut selected = Vec::new();
         let mut records = Vec::new();
         let mut messages = turn.messages.clone();
@@ -69,7 +69,7 @@ where
         let segment_notes: Vec<harness_types::NoteTag> =
             messages.iter().flat_map(|m| m.extracted_notes.iter().cloned()).collect();
         let plan = Arc::new(crate::StepDispatch {
-            state: std::sync::Mutex::new(crate::input_dispatch::DispatchState::Prepared),
+            state: std::sync::Mutex::new(crate::input_dispatch::DispatchState::Prepared(selected)),
             store: Arc::clone(&self.store),
             session: self.session_id.clone(),
             run: turn.run_id.clone(),
@@ -78,8 +78,54 @@ where
             segment: messages,
             extracted_notes: segment_notes,
         });
-        turn.dispatching = Some((plan.clone(), selected, segment_rejections));
+        turn.dispatching = Some((plan.clone(), segment_rejections));
+        // These inputs do not wait any more, unless the request does not go out.
+        if self.pending_turns.is_empty() {
+            turn.input_control.clear_queue_waiting();
+        }
+        self.ask_for_next_step(turn);
         Some(plan)
+    }
+
+    /// Whether an input that arrives during a turn can go out with its next step: the actor makes every request itself,
+    /// or the turn is delegated and does not end for an input.
+    pub(super) fn steps_take_input(&self, provider: &ProviderId) -> bool {
+        match self.backend.input_boundary(&self.session_id, provider) {
+            InputBoundary::Api => true,
+            InputBoundary::NextTurn => self.in_turn_rollover_limit.is_some(),
+            InputBoundary::ClaudeSdk => false,
+        }
+    }
+
+    /// Tells a command line client whether its step has to end, because only the next one can take what waits.
+    pub(super) fn ask_for_next_step(&self, turn: &ActiveTurn) {
+        let boundary = self.backend.input_boundary(&self.session_id, &turn.step_provider_id);
+        turn.input_control.end_step(boundary == InputBoundary::NextTurn && self.next_input_joins(turn));
+    }
+
+    /// Whether the input at the front of the queue can go out with the next step of the turn.
+    pub(super) fn next_input_joins(&self, turn: &ActiveTurn) -> bool {
+        let Some(head) = self.pending_turns.front() else { return false };
+        let (target, mode) = self.live_next_step_route(turn);
+        let window = self.backend.context_window_for(&target.provider_id, &target.model_id);
+        let base_estimate = turn.estimated_prepared_input_tokens().unwrap_or(0);
+        let budget = self.input_budget(turn, &target, window, base_estimate);
+        self.steps_take_input(&target.provider_id)
+            && can_join_next_step(head, turn, &target, mode, budget, self.tower_engine.is_some()).is_some()
+    }
+
+    /// How many bytes the inputs may add to a request. A command line client keeps its window by itself.
+    fn input_budget(
+        &self,
+        turn: &ActiveTurn,
+        target: &ResolvedModelTarget,
+        window: Option<u64>,
+        base_estimate: u64,
+    ) -> usize {
+        match self.backend.input_boundary(&self.session_id, &target.provider_id) {
+            InputBoundary::Api => step_input_byte_budget(turn, window, base_estimate),
+            InputBoundary::ClaudeSdk | InputBoundary::NextTurn => usize::MAX,
+        }
     }
 
     /// Compute the live target and routing mode that `launch_next_step` will actually use next,
@@ -149,38 +195,32 @@ where
     /// Such an input must not wait for the whole run, so the run ends here and it starts the next one.
     pub(super) fn queued_input_needs_its_own_run(&mut self, turn: &ActiveTurn) -> bool {
         self.drop_read_reports(&turn.input_control);
-        let Some(head) = self.pending_turns.front() else {
-            return false;
-        };
-        if turn.cancel.is_cancelled() || self.in_turn_rollover_limit.is_some() || !self.owns_tool_loop(turn) {
-            return false;
-        }
-        let (next_target, next_routing_mode) = self.live_next_step_route(turn);
-        let window = self.backend.context_window_for(&next_target.provider_id, &next_target.model_id);
-        let base_estimate = turn.estimated_prepared_input_tokens().unwrap_or(0);
-        let budget = step_input_byte_budget(turn, window, base_estimate);
-        let joins_next_step =
-            can_join_next_step(head, turn, &next_target, next_routing_mode, budget, self.tower_engine.is_some())
-                .is_some();
-        !joins_next_step
+        let ends_for_input = !self.pending_turns.is_empty()
+            && !turn.cancel.is_cancelled()
+            && self.in_turn_rollover_limit.is_none()
+            && self.owns_tool_loop(turn);
+        ends_for_input && !self.next_input_joins(turn)
     }
 
     pub(super) fn settle_step_input(&mut self, turn: &mut ActiveTurn) {
         use crate::input_dispatch::DispatchState;
-        let Some((plan, selected, segment_rejections)) = turn.dispatching.take() else {
+        let Some((plan, segment_rejections)) = turn.dispatching.take() else {
             return;
         };
         let mut state = plan.state.lock().expect("step dispatch state");
-        let disposition = match std::mem::replace(&mut *state, DispatchState::Prepared) {
-            DispatchState::Prepared => {
+        match std::mem::replace(&mut *state, DispatchState::Prepared(Vec::new())) {
+            DispatchState::Prepared(inputs) => {
                 self.pending_cache_request = None;
-                for mut input in selected.into_iter().rev() {
+                turn.input_control.enqueue(false);
+                if inputs.iter().any(|input| input.request.job_notification_meta.is_none()) {
+                    turn.input_control.mark_user_waiting();
+                }
+                for mut input in inputs.into_iter().rev() {
                     if let Some(deferred) = &mut input.deferred {
                         deferred.policy = InputPolicy::NextTurn;
                     }
                     self.pending_turns.push_front(input);
                 }
-                return;
             }
             DispatchState::Delivered((messages, events, seq, notes)) => {
                 self.next_msg_seq = self.next_msg_seq.max(seq + 1);
@@ -211,21 +251,16 @@ where
                 } else {
                     turn.messages = messages;
                 }
-                InputDisposition::Injected
             }
-            DispatchState::Dispatching => {
+            DispatchState::Dispatching(inputs) => {
                 self.pending_cache_request = None;
                 match plan.uncertain() {
                     Ok((_, events, _, _)) => turn.events.extend(events),
                     Err(error) => eprintln!("could not settle uncertain input; recovery will use claim: {error}"),
                 }
-                InputDisposition::Uncertain
-            }
-        };
-        drop(state);
-        for input in selected {
-            if let Some(deferred) = input.deferred {
-                let _ = deferred.disposition.send(disposition);
+                for input in inputs {
+                    input.settle(InputDisposition::Uncertain);
+                }
             }
         }
     }
@@ -261,7 +296,7 @@ pub(super) fn step_input_size(request: &TurnRequest, budget: usize) -> Option<us
     (size <= budget).then_some(size)
 }
 
-/// Shared predicate used by both `plan_step_input` and `queued_input_needs_its_own_run` so
+/// Shared predicate used by both `plan_step_input` and `next_input_joins` so
 /// non-text blocks (images), byte budget, and live target/routing mode agree 100%.
 pub(super) fn can_join_next_step(
     head: &QueuedTurn,

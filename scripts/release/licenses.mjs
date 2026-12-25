@@ -7,7 +7,8 @@
 import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+import { isMain } from "../../bridge/is-main.mjs";
 
 /** Licences that ask for nothing more than this notice. A new one is a decision, not a matter of adding a line. */
 const ALLOWED = new Set(["Apache-2.0", "BSD-3-Clause", "CDLA-Permissive-2.0", "ISC", "MIT", "Unicode-3.0", "Zlib"]);
@@ -103,7 +104,9 @@ export function render(packages) {
   );
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (isMain(import.meta.url)) {
+  const file = process.argv[2];
+  if (!file) throw new Error("missing the file to write");
   const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
   const metadata = JSON.parse(
     execFileSync("cargo", ["metadata", "--format-version", "1", "--locked"], { cwd: root, maxBuffer: 1 << 28 }),
@@ -111,6 +114,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const packages = [...shippedCrates(metadata), ...webPackages(root)].sort((a, b) =>
     a.name.localeCompare(b.name, "en"),
   );
-  writeFileSync(process.argv[2], render(packages));
-  console.log(`${packages.length} packages, ${readFileSync(process.argv[2]).length} bytes`);
+  writeFileSync(file, render(packages));
+  console.log(`${packages.length} packages, ${readFileSync(file).length} bytes`);
 }

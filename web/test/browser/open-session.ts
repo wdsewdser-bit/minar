@@ -35,6 +35,17 @@ test("what belongs to the open session", { timeout: SCENARIO_MS }, async (t) => 
       assert.equal(await evaluate(`!${dialog}`), true, "the inbox is closed");
     });
 
+    await t.test("the time of a message and what can be done with it share a line", async () => {
+      await tab.resize(1440, 900);
+      await start(`
+        backend.addSession("one", "Session");
+        backend.emit("one", "input.enqueued", { input_id: "i1", message_id: "u1", role: "user", text: "Look" })`);
+      await seen("document.querySelector('.msg-user .msg-time')", "the message");
+      const middle = (part: string) =>
+        `(({ top, bottom }) => (top + bottom) / 2)(document.querySelector(".msg-user ${part}").getBoundingClientRect())`;
+      assert.ok(await evaluate(`Math.abs(${middle(".msg-time")} - ${middle(".hover-ops")}) < 2`));
+    });
+
     await t.test("the receipt of a turn closes with its session", async () => {
       await tab.resize(1440, 900);
       await start(`

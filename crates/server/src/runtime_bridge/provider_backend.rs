@@ -3,7 +3,7 @@
 use super::*;
 use harness_types::backend::StableDeveloperPrefix;
 use harness_types::text::clip_chars;
-use harness_types::{is_agy_kind, is_claude_kind, ChannelKind};
+use harness_types::{is_agy_kind, is_claude_kind, ChannelKind, ImageDelivery};
 use stored_settings::{machine_features, session_features};
 
 mod agy_gateway;
@@ -30,7 +30,7 @@ use history_text::{
 #[cfg(test)]
 pub(super) use native_api::append_team_offer;
 use plan::StepPlan;
-use step::{push_note, Step};
+use step::{model_answers, push_note, Step};
 
 type StepResult<T> = std::result::Result<T, ProviderError>;
 
@@ -696,7 +696,7 @@ impl ProviderRegistry {
                 ChannelKind::ClaudeSdk | ChannelKind::ClaudeInteractive => {
                     claude::start(step, request, input_control, cancel).await
                 }
-                ChannelKind::AgyCli => agy_native::start(step, request, input_control, cancel).await,
+                ChannelKind::AgyCli => agy_native::start(step, request, dispatch, input_control, cancel).await,
                 ChannelKind::AgyGateway => agy_gateway::start(step, request, dispatch, cancel).await,
                 ChannelKind::Anthropic | ChannelKind::Responses | ChannelKind::Chat | ChannelKind::ChatGpt => {
                     native_api::start(step, request, stable_prefix, dispatch, input_control, cancel).await

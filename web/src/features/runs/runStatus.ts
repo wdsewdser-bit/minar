@@ -53,7 +53,6 @@ const isChildTool = (d: Record<string, unknown>) =>
 interface RunActivityState {
   started: boolean;
   tools: Map<string, { data: Record<string, unknown>; seq: string }>;
-  jobs: Map<string, Record<string, unknown>>;
   lastPart: DurableEvent | undefined;
   lastToolSeq: string;
   lastAt: number | null;
@@ -62,7 +61,6 @@ interface RunActivityState {
 const beforeStart = (): RunActivityState => ({
   started: false,
   tools: new Map(),
-  jobs: new Map(),
   lastPart: undefined,
   lastToolSeq: "0",
   lastAt: null,
@@ -86,15 +84,17 @@ function applyRunActivityEvent(st: RunActivityState, e: DurableEvent): void {
   else if (e.type === "tool.state" && typeof d.call_id === "string" && !isChildTool(d)) {
     st.tools.set(d.call_id, { data: { ...(st.tools.get(d.call_id)?.data ?? {}), ...d }, seq: e.seq });
     st.lastToolSeq = e.seq;
-  } else if (e.type === "job.changed" && typeof d.job_id === "string") {
-    st.jobs.set(d.job_id, { ...(st.jobs.get(d.job_id) ?? {}), ...d });
   }
 }
 
+/**
+ * Without a tool in the foreground the model is always at work: what runs in the background holds nothing up.
+ * `thinking` says that thinking tokens are being counted right now, which no event tells.
+ */
 export function runActivity(
   events: readonly DurableEvent[],
   runId: string | null | undefined,
-  backgroundSubagents = 0,
+  thinking = false,
 ): RunActivity {
   if (!runId) return { activity: t("Waiting for the model"), lastOutputAtMs: null };
   let cache = runActivityCaches.get(runId);
@@ -115,22 +115,14 @@ export function runActivity(
   for (const tool of st.tools.values()) {
     if (tool.data.state === "running" && tool.data.background !== true) foreground.push(tool);
   }
-  let activity: string;
+  const wrote =
+    st.lastPart && st.lastPart.data?.kind !== "reasoning" && compareSeq(st.lastPart.seq, st.lastToolSeq) > 0;
+  let activity = THINKING;
   if (foreground.some((tool) => tool.data.name === "subagent")) activity = t("Waiting for subagents");
   else if (foreground.length > 0) {
     const name = String(foreground.at(-1)!.data.name ?? "");
     activity = t("Running {tool}", { tool: name ? toolDisplayName(name) : t("a tool") });
-  } else if (st.lastPart && compareSeq(st.lastPart.seq, st.lastToolSeq) > 0) {
-    activity = st.lastPart.data?.kind === "reasoning" ? THINKING : t("Writing the answer");
-  } else {
-    let runningJobs = 0;
-    for (const j of st.jobs.values()) if (j.state === "running") runningJobs++;
-    const waits = [
-      backgroundSubagents > 0 ? count(backgroundSubagents, "{n} subagent", "{n} subagents") : "",
-      runningJobs > 0 ? count(runningJobs, "{n} background job", "{n} background jobs") : "",
-    ].filter(Boolean);
-    activity = waits.length > 0 ? t("Waiting for {what}", { what: waits.join(t(", ")) }) : THINKING;
-  }
+  } else if (wrote && !thinking) activity = t("Writing the answer");
   return { activity, lastOutputAtMs: st.lastAt };
 }
 

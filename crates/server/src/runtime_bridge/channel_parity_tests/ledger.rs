@@ -51,19 +51,9 @@ async fn ask(f: &Fixture, sid: &str, turn: usize) -> Value {
 async fn claude_keeps_a_ledger_where_the_window_changes_only_between_two_turns() {
     let channels = Channels::new().await;
     let f = &channels.f;
-    let script = f._dir.path().join("model.mjs");
-    std::fs::write(&script, MODEL).unwrap();
-    for (channel, in_turn) in [(ClaudeInteractive, true), (ClaudeSdk, false)] {
-        let bridge = Arc::new(ClaudeBridge::new(ClaudeBridgeConfig {
-            bridge_script: Some(script.clone()),
-            auto_strip_tail_on_idle: false,
-            ..Default::default()
-        }));
-        bridge.set_channel(claude_channel(channel));
-        f.service.registry.set_claude_bridge(bridge.clone());
-        let sid = channels.open(channel, "ledger", false).await;
-        let switch = json!({"scope": "session", "id": sid, "patch": {"enable_claude_in_turn_handoff": in_turn}});
-        f.service.features_set(&f.admin, command(&format!("{sid}-switch"), switch)).await.unwrap();
+    for channel in [ClaudeInteractive, ClaudeSdk] {
+        let bridge = channels.use_script(channel, f._dir.path(), MODEL);
+        let sid = channels.open_with(channel, "ledger", false).await;
 
         let got = ask(f, &sid, 1).await;
         assert_eq!((&got["handoff"], &got["knows"]), (&Value::Null, &json!(false)), "{channel:?}");

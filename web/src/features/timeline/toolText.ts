@@ -57,8 +57,6 @@ export function runCodeHint(tool: ToolData): string {
   ) {
     parts.push(count(writes, "{n} write done", "{n} writes done"));
   }
-  if (receipt.preflight === "skipped") parts.push(t("Preflight skipped"));
-  if (receipt.preflight === "not_run") parts.push(t("Preflight not run"));
   return parts.join(" · ");
 }
 

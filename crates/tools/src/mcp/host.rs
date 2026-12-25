@@ -301,6 +301,7 @@ impl McpHost {
     pub(super) fn rebuild_snapshot(&self) {
         // The slots stay locked until the snapshot is written, so an older one cannot replace a newer one.
         let slots = self.inner.slots.lock().expect("mcp_slots");
+        // Sorted by server and name, like the slots and the tools of a connection.
         let mut tools = Vec::new();
         let mut instructions_entries = Vec::new();
         for (server, slot) in slots.iter() {
@@ -313,7 +314,6 @@ impl McpHost {
                 }
             }
         }
-        tools.sort_by(|a, b| (&a.server, &a.name, &a.qualified_name).cmp(&(&b.server, &b.name, &b.qualified_name)));
         let mut tool_schema_values: Vec<Value> = tools.iter().map(McpToolInfo::to_tool_schema_value).collect();
         sort_mcp_tool_values(&mut tool_schema_values);
         instructions_entries.sort();

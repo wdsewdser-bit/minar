@@ -6,6 +6,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { HANG_MS } from "../../bridge/test/child.mjs";
 import { freeLoopbackPort } from "./protocol.mjs";
 import { writeNodeExecutable } from "./test/node-executable.mjs";
 
@@ -52,13 +53,15 @@ async function startGateway(t) {
     });
   const exited = once(gateway, "exit");
   t.after(async () => {
-    gateway.stdin.on("error", () => {}).end();
+    gateway.stdin.on("error", () => {}).end(); // It then stops the forwarder as well.
+    const limit = setTimeout(() => gateway.kill("SIGKILL"), HANG_MS);
     await exited;
+    clearTimeout(limit);
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
   });
   while (!output.includes('"startup"')) {
     assert.equal(gateway.exitCode, null, output);
-    await Promise.race([once(gateway.stdout, "data"), exited]);
+    await Promise.race([once(gateway.stdout, "data", { signal: AbortSignal.timeout(HANG_MS) }), exited]);
   }
   const request = (method, url, headers = {}, body = undefined) =>
     new Promise((resolve, reject) => {

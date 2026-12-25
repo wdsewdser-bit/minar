@@ -15,7 +15,9 @@ async fn help_the_version_and_wrong_arguments_need_no_server() {
         assert_eq!(help.code, Some(0), "{args:?}");
         assert!(help.output.starts_with("Harness CLI\n") && help.output.contains("harness settings"), "{args:?}");
     }
-    for args in [&["run"][..], &["settings", "nonexistent"], &["settings", "--session", "s1"]] {
+    for args in
+        [&["run"][..], &["settings", "nonexistent"], &["settings", "--session", "s1"], &["keeper", "nonexistent"]]
+    {
         let refused = client.run(args, "").await;
         assert_eq!(refused.code, Some(2), "{args:?}: {}", refused.notices);
     }

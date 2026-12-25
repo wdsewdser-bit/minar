@@ -1,6 +1,5 @@
-// Shared zero-dependency stdio MCP server for Harness (W14 / W13b).
-// The Rust loopback provides the complete per-session catalog.
-// Both catalog reads and tool calls use the same authenticated Harness loopback endpoint.
+// The MCP server that a CLI starts to get the tools of Harness. It has no dependencies: the server of Harness knows the
+// tools of the session, and this process passes the list and the calls on.
 
 import { randomUUID } from "node:crypto";
 import http from "node:http";
@@ -10,7 +9,6 @@ import { setTimeout as delay } from "node:timers/promises";
 import { isMain } from "../is-main.mjs";
 
 export const DEFAULT_CATALOG_TIMEOUT_MS = 3_000;
-// 只是兜底：工具时限由服务端管，等子代理最长 3600 秒，同步子代理没有上限；断线、取消、关闭都会立刻中止请求。
 // Backstop only. The server owns tool limits: a child wait may take 3600 s and a synchronous child has none.
 // A lost connection, a cancel or a closed pipe still ends the request at once.
 export const DEFAULT_CALL_TIMEOUT_MS = 24 * 3_600_000;
@@ -366,7 +364,7 @@ export function createMcpHandler(env = process.env, notify = null) {
       const args = params?.arguments && typeof params.arguments === "object" ? params.arguments : {};
       const controller = new AbortController();
       pending.set(id, { method, controller });
-      // 长等待期间定期报进度，让客户端知道调用还活着 / Progress tells the client that a long wait is still alive.
+      // Progress tells the client that a long wait is still alive.
       const progressToken = params?._meta?.progressToken;
       let progress = 0;
       const beat =

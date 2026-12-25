@@ -57,4 +57,5 @@ export const automations = {
   "The task is deleted": "自动化模板已删除",
   "The task has started (session {id})": "已触发自动化任务（会话 {id}）",
   "{n} at the same time": "{n} 个并发会话",
+  "Scheduled automation": "定时自动化任务",
 };

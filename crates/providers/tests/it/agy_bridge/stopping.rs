@@ -199,7 +199,7 @@ async fn shutdown_kills_live_child_processes() {
             Ok("1.5.9-long".to_owned())
         }
         fn usage(&self, _agy_bin: &Path) -> Result<String, ProviderError> {
-            Ok(read_fixture("w14p/usage.json"))
+            Ok(read_fixture("usage.json"))
         }
         fn mcp_add(&self, _agy_bin: &Path, _script_path: &str) -> Result<(), ProviderError> {
             Ok(())
@@ -404,6 +404,32 @@ async fn a_second_stop_does_not_wait_for_the_running_tool() {
     assert!(told_first.load(Ordering::SeqCst), "the tool stops before its caller is killed, not after its end");
 }
 
+/// Until its exit the program may still write to its conversation. A subagent is closed as soon as it has answered:
+/// killed at that moment, the program could leave nothing to go on with.
+#[tokio::test]
+async fn a_stop_after_the_answer_lets_the_program_end_by_itself() {
+    const ANSWER: &str =
+        r#"{"event":"result","result":{"conversation_id":"c","status":"SUCCESS","response":"All fixed."}}"#;
+    let saves =
+        || ScriptedSpawn { delay_between_lines: Duration::from_millis(300), ..ScriptedSpawn::exits(&[ANSWER], 0) };
+    let hangs = || ScriptedSpawn::hangs(&[ANSWER]);
+    let (short, long) = (Duration::from_millis(100), Duration::from_secs(600));
+    for (script, grace, stops, kills) in [(saves(), long, 1, 0), (hangs(), short, 1, 1), (hangs(), long, 2, 1)] {
+        let tmp = TempDir::new();
+        let runner = Arc::new(ScriptedAgy::new());
+        runner.spawns.lock().unwrap().push_back(script);
+        let bridge = bridge_in(&tmp, &runner, AgyBridgeConfig { tool_grace_period: grace, ..Default::default() });
+        let mut stream = start(&bridge, &tmp, None, &CancellationToken::new()).await;
+        let answered = |item: &_| matches!(item, Some(Ok(BackendEvent::Model(ModelEvent::Finished { .. }))));
+        while !answered(&next_item(&mut stream).await) {}
+        for _ in 0..stops {
+            assert!(bridge.signal_session_cancel("s"));
+        }
+        assert!(rest(&mut stream).await.is_empty(), "the answer stays the last event");
+        assert_eq!(runner.kill_count.load(Ordering::SeqCst), kills, "{grace:?}, {stops}");
+    }
+}
+
 /// Killing a process can take long under load. The next turn does not wait for that forever.
 #[tokio::test]
 async fn the_late_end_of_a_turn_leaves_the_next_one_alone() {
@@ -454,7 +480,7 @@ async fn a_stop_does_not_wait_for_the_quota() {
 async fn a_stop_ends_the_wait_before_the_next_try() {
     let tmp = TempDir::new();
     let runner = Arc::new(ScriptedAgy::new());
-    runner.usage_responses.lock().unwrap().push_back(read_fixture("w14p/usage.json"));
+    runner.usage_responses.lock().unwrap().push_back(read_fixture("usage.json"));
     runner.spawns.lock().unwrap().extend([ScriptedSpawn::exits(&[RATE_LIMITED], 1), ScriptedSpawn::hangs(&[])]);
     let backoff = Duration::from_secs(600);
     let config =

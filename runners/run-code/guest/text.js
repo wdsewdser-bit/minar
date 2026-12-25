@@ -1,65 +1,44 @@
 // TextEncoder, TextDecoder, atob and btoa.
-class GuestTextEncoder {
+const GuestTextEncoder = class TextEncoder {
   get encoding() {
     return "utf-8";
   }
-  encode(input = "") {
-    const b64 = bridge("textEncode", _String(input));
-    return base64ToBytes(b64);
+  encode(text = "") {
+    return base64ToBytes(ask("bufFromString", `${text}`).b64);
   }
   encodeInto(source, destination) {
-    if (!(destination instanceof _Uint8Array)) {
-      throw new _TypeError('The "destination" argument must be an instance of Uint8Array');
+    if (typeof source !== "string") {
+      throw new _TypeError('The "src" argument must be of type string');
     }
-    const res = _JSON_parse(bridge("textEncodeInto", _String(source), destination.length));
-    const bytes = base64ToBytes(res.b64);
-    destination.set(bytes, 0);
-    return { read: res.read, written: res.written };
+    if (!(destination instanceof _Uint8Array)) {
+      throw new _TypeError('The "dest" argument must be an instance of Uint8Array');
+    }
+    const { read, written, b64 } = ask("textEncodeInto", source, destination.length);
+    destination.set(base64ToBytes(b64));
+    return { read, written };
   }
-}
+};
 
-class GuestTextDecoder {
-  constructor(label = "utf-8", options = {}) {
-    const opts =
-      options && typeof options === "object"
-        ? { fatal: _Boolean(options.fatal), ignoreBOM: _Boolean(options.ignoreBOM) }
-        : {};
-    const res = unwrapBridgeJson(bridge("textDecoderNew", _String(label), _JSON_stringify(opts)));
-    this._id = res.id;
-    this._encoding = res.encoding;
-    this._fatal = res.fatal;
-    this._ignoreBOM = res.ignoreBOM;
+const GuestTextDecoder = class TextDecoder {
+  #held;
+
+  constructor(label = "utf-8", options = undefined) {
+    this.#held = ask("textDecoderNew", `${label}`, _JSON_stringify(options));
   }
   get encoding() {
-    return this._encoding;
+    return this.#held.encoding;
   }
   get fatal() {
-    return this._fatal;
+    return this.#held.fatal;
   }
   get ignoreBOM() {
-    return this._ignoreBOM;
+    return this.#held.ignoreBOM;
   }
-  decode(input, options) {
-    let b64 = "";
-    if (input !== undefined) {
-      b64 = bytesToBase64(viewToBytes(input));
-    }
-    const stream = _Boolean(options && typeof options === "object" && options.stream);
-    const res = unwrapBridgeJson(bridge("textDecoderDecode", this._id, b64, stream));
-    return res.value;
+  decode(input = new _Uint8Array(0), options = undefined) {
+    const b64 = bytesToBase64(viewToBytes(input));
+    return ask("textDecoderDecode", this.#held.id, b64, _JSON_stringify(options)).value;
   }
-}
+};
 
-function guestAtob(...args) {
-  if (args.length === 0) {
-    throw new _TypeError("Failed to execute 'atob': 1 argument required, but only 0 present.");
-  }
-  return unwrapBridgeJson(bridge("atob", _String(args[0]))).value;
-}
-
-function guestBtoa(...args) {
-  if (args.length === 0) {
-    throw new _TypeError("Failed to execute 'btoa': 1 argument required, but only 0 present.");
-  }
-  return unwrapBridgeJson(bridge("btoa", _String(args[0]))).value;
-}
+const guestAtob = (...args) => ask("atob", ...textsOf(args)).value;
+const guestBtoa = (...args) => ask("btoa", ...textsOf(args)).value;

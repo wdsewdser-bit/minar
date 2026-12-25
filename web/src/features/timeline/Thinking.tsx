@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, Index, Show, untrack } from "solid-js";
 import { Fold } from "../../components/Fold.tsx";
-import { rich, t } from "../../i18n/translate.ts";
+import { locale, rich, t } from "../../i18n/translate.ts";
 import type { ThinkingStatus } from "../../types.ts";
 import { thinkingBlocks, thinkingPreview } from "./thinkingText.ts";
 
@@ -25,7 +25,7 @@ export function Thinking(
 ) {
   const claude = () => props.backend === "claude-bridge" || /^(claude-|haiku$|sonnet$|opus$)/.test(props.model ?? "");
   // Without a text the line says only what the server knows: nothing when it is unknown.
-  const fallback = () => {
+  const settled = () => {
     if (props.status === "not_thought" || props.status === "unknown") return null;
     if (props.status === "text_unavailable")
       return (
@@ -41,8 +41,10 @@ export function Thinking(
       <p class="fold-line muted">{t("The provider sent no thinking text in this turn")}</p>
     ) : null;
   };
+  /** The model thinks and none of its text has come: the growing count shows that it works. */
+  const counting = () => !!props.live && !props.reasoning && (props.tokens ?? 0) > 0;
   return (
-    <Show when={props.reasoning || props.deferred} fallback={fallback()}>
+    <Show when={props.reasoning || props.deferred || counting()} fallback={props.live ? null : settled()}>
       <Fold
         class={`fold act thinking-fold${props.live ? " is-running" : ""}`}
         id={props.foldId}
@@ -52,9 +54,11 @@ export function Thinking(
             <span class="k">{t("Thoughts")}</span>
             <span class="s">
               {props.live ? t("in progress · ") : ""}
-              {thinkingPreview(props.reasoning ?? "", props.live)}
+              {counting()
+                ? t("about {n} tokens", { n: props.tokens!.toLocaleString(locale) })
+                : thinkingPreview(props.reasoning ?? "", props.live)}
             </span>
-            <Show when={(props.tokens ?? 0) > 0}>
+            <Show when={!counting() && (props.tokens ?? 0) > 0}>
               <span class="t">{props.tokens} tok</span>
             </Show>
             <span class="chev" aria-hidden="true" />
@@ -122,6 +126,9 @@ function ThinkingText(props: ThinkingTextProps) {
           </Show>
         )}
       </Index>
+      <Show when={!props.reasoning && !props.deferred}>
+        <span class="thinking-note">{t("The text of this part has not come back yet.")}</span>
+      </Show>
       <Show when={props.deferred}>
         <span class="thinking-note">
           <Show

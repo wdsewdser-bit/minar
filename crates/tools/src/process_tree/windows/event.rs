@@ -67,3 +67,23 @@ pub(crate) fn wait_process_or_stop_event(process: &OwnedHandle, stop: &WinEvent)
     let known = unsafe { GetExitCodeProcess(process, &mut code) } != 0;
     Some(if known { code as i32 } else { 1 })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::io::AsHandle;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn a_process_that_still_runs_has_no_exit_code() {
+        let waits_for_input = "set /p line= & exit 7";
+        let mut child = Command::new("cmd").args(["/d", "/c", waits_for_input]).stdin(Stdio::piped()).spawn().unwrap();
+        let process = child.as_handle().try_clone_to_owned().unwrap();
+        let stop = WinEvent::new_auto_reset().unwrap();
+        stop.signal();
+        assert_eq!(wait_process_or_stop_event(&process, &stop), None);
+        drop(child.stdin.take());
+        assert_eq!(wait_process_or_stop_event(&process, &stop), Some(7));
+        child.wait().unwrap();
+    }
+}

@@ -40,6 +40,8 @@ pub(super) async fn start(
     }
 
     let interactive = step.plan.channel == ChannelKind::ClaudeInteractive;
+    // The bridge of the SDK changes the window inside its turn. On the command line another step goes on.
+    let mut begins = interactive.then(|| step.reads(&request.messages));
     let tools = TurnTools::pin(&step, &mut request, interactive, agent_turn).await?;
     let offered = tools.window_catalog.clone().unwrap_or_else(|| tools.catalog.clone());
     step.remember_parent(&request, interactive.then_some("claude_interactive_cli_unsupported"), Some(offered));
@@ -59,12 +61,17 @@ pub(super) async fn start(
             cancel,
         )
         .await?;
+    let events = events.inspect(move |event| {
+        if let Some(begins) = begins.take_if(|_| model_answers(event)) {
+            begins();
+        }
+    });
     let resume_ref_of: backend_streams::ResumeRefOf = {
         let sid = step.ids.session.clone();
         Arc::new(move |_raw: &str| claude.claude_session_id(&sid))
     };
     let resumed = course.resumed().map(str::to_owned);
-    let answer = step.cli_events(events, resumed, resume_ref_of, course.conversation.activation);
+    let answer = step.cli_events(Box::pin(events), resumed, resume_ref_of, course.conversation.activation);
     let window = tools.window;
     let events = step.into_events(answer).map(move |event| {
         // Let the bridge capture the last prefix before the delegation is reported as incomplete.
@@ -117,8 +124,9 @@ impl TurnTools {
             (Some(parent), _) => bridge_mcp.adopt_catalog(sid, parent).map(|()| parent.clone()),
             (None, Some(_)) => bridge_mcp.pin_tools(sid, schema),
             (None, None) => {
-                let effort = plan.claude_supports_effort;
-                bridge_mcp.pin_catalog(sid, schema, CatalogOptions { effort, jobs: true, claude_sdk: !interactive })
+                let (effort, sdk) = (plan.claude_supports_effort, !interactive);
+                let options = CatalogOptions { effort, jobs: true, child_budget: sdk, claude_sdk: sdk };
+                bridge_mcp.pin_catalog(sid, schema, options)
             }
         }
         .map_err(protocol_error)?;
@@ -128,15 +136,14 @@ impl TurnTools {
             None => None,
         };
         let mistake_notes = step.store().is_some_and(machine_mistake_notes_enabled);
-        let hands_over = features.as_ref().filter(|features| {
-            !interactive
-                && features.enable_claude_in_turn_handoff
-                && features.enable_skeletal_handoff
-                && (agent_turn || plan.auto_handoff.is_some())
-        });
-        let pinned = hands_over.and_then(|features| {
+        let in_turn = features
+            .as_ref()
+            .filter(|features| features.changes_window_in_turn() && (agent_turn || plan.auto_handoff.is_some()));
+        // The bridge of the SDK opens the new window itself. The step of the command line ends for one.
+        let (by_bridge, by_actor) = if interactive { (None, in_turn) } else { (in_turn, None) };
+        let pinned = by_bridge.and_then(|features| {
             let (tools, mistake_trial) =
-                bridge_mcp.pin_window_tools(sid, &catalog, plan.channel.window_mode(), mistake_notes)?;
+                bridge_mcp.pin_window_tools(sid, &catalog, plan.channel.window_mode(true), mistake_notes)?;
             Some((features, tools, mistake_trial))
         });
         let mut window_catalog = None;
@@ -167,7 +174,7 @@ impl TurnTools {
             }
             None => {
                 let window;
-                (catalog, window) = step.window_of_client(catalog, None).await;
+                (catalog, window) = step.window_of_client(catalog, by_actor).await;
                 window
             }
         };
@@ -313,6 +320,10 @@ impl Course {
         // Earlier turns travel as ordinary prompt text, not as a system layer: the system prefix stays stable, and
         // they become normal, cacheable history of the session.
         let continues = !reset && (resume_ref.is_some() || claude.claude_session_id(sid).is_some());
+        // A step that was cut without a word leaves no answer between the messages of the user.
+        if let Some(from) = step.unread_from(&request.messages).filter(|_| continues) {
+            prompt = native_user_text(&request.messages[from..]);
+        }
         let handed_over = activation.is_some().then_some(handed_over);
         let (first_unseen, unseen) =
             unseen_history(&request.messages, handed_over, continues, &plan.entry.kind, step.context_window());
@@ -410,7 +421,12 @@ async fn turn_options(
     options.capture_cache_baseline = plan.keeper_policy.enabled && plan.keeper_policy.blocked_reason.is_none();
     options.cache_ttl_secs = Some(plan.keeper_policy.ttl_secs).filter(|ttl| matches!(ttl, 300 | 3600));
     let unseen = &request.messages[course.first_unseen.unwrap_or(0)..];
-    options.image_content = native_user_prompt(step.store(), unseen, course.first_unseen.is_some())?;
+    let images = native_user_prompt(step.store(), unseen, course.first_unseen.is_some())?;
+    if plan.channel.image_delivery() == ImageDelivery::Everywhere {
+        options.image_content = images;
+    } else if !images.is_empty() {
+        step.warn(json!({"code":"CLAUDE_IMAGES_SKIPPED", "message":"图片未送达：Claude 命令行通道不支持图片 / Images skipped: the command line of Claude takes none"})).await;
+    }
     // Idle transcript stripping must not rewrite a window owned by handoff or squash.
     options.enable_thinking_tail_strip = tools.features.as_ref().map(|features| {
         features.enable_thinking_tail_strip && !features.enable_skeletal_handoff && !features.enable_rewind_squash

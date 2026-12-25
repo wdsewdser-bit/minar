@@ -11,6 +11,7 @@ use super::write::write_lease;
 use super::ToolGateway;
 use crate::files::WriteOptions;
 use crate::journal::ChangeOperation;
+use crate::{CancelToken, ToolsError};
 
 fn test_gateway() -> (tempfile::TempDir, PathBuf, ToolGateway) {
     let tmp = tempfile::tempdir().unwrap();
@@ -56,25 +57,49 @@ fn a_write_waits_for_the_moment_in_which_another_job_writes() {
 
 #[test]
 fn a_failed_write_is_uncertain_only_when_the_file_is_not_as_before() {
-    let (_tmp, ws, mut gw) = test_gateway();
-    let (_, session) = gw.bootstrap_session().unwrap();
-    let target = ws.join("a.txt");
-    std::fs::write(&target, b"old").unwrap();
-    // Another program puts a directory in the place of the file at the last moment.
-    let _hook = crate::files::on_file_step(move |step| {
-        if step == "before_atomic_rename" {
-            std::fs::remove_file(&target).unwrap();
-            std::fs::create_dir(&target).unwrap();
-        }
-    });
-    let result = gw.write("a.txt", "new", WriteOptions { force: true, ..Default::default() });
-    let err = result.unwrap_err();
-    assert_eq!(err.rejection_code(), Some(RejectionCode::OperationUncertain));
-    let change = &gw.journal().entries()[0];
-    assert_eq!(change.phase, crate::journal::ChangePhase::Uncertain);
-    assert_eq!(err.rejection_detail().unwrap()["change_id"], json!(change.change_id.as_str()));
-    let events = gw.journal().store().list_events(session.as_str(), 0, 100).unwrap();
-    assert!(events.iter().any(|e| e.event_id.as_str().starts_with("ev-fc-uncertain-")));
+    // The store may have lost the row of the change by then; there is one that says uncertain all the same.
+    for row_is_lost in [false, true] {
+        let (_tmp, ws, mut gw) = test_gateway();
+        let (workspace, session) = gw.bootstrap_session().unwrap();
+        let store = gw.journal().store().clone();
+        let target = ws.join("a.txt");
+        std::fs::write(&target, b"old").unwrap();
+        // Another program puts a directory in the place of the file at the last moment.
+        let rows = store.clone();
+        let _hook = crate::files::on_file_step(move |step| {
+            if step == "before_atomic_rename" {
+                std::fs::remove_file(&target).unwrap();
+                std::fs::create_dir(&target).unwrap();
+                if row_is_lost {
+                    rows.write_with(|tx, _| Ok(tx.execute("DELETE FROM file_change", [])?)).unwrap();
+                }
+            }
+        });
+        let result = gw.write("a.txt", "new", WriteOptions { force: true, ..Default::default() });
+        let err = result.unwrap_err();
+        assert_eq!(err.rejection_code(), Some(RejectionCode::OperationUncertain));
+        let change = &gw.journal().entries()[0];
+        assert_eq!(change.phase, crate::journal::ChangePhase::Uncertain);
+        assert_eq!(err.rejection_detail().unwrap()["change_id"], json!(change.change_id.as_str()));
+        let events = store.list_events(session.as_str(), 0, 100).unwrap();
+        assert!(events.iter().any(|e| e.event_id.as_str().starts_with("ev-fc-uncertain-")));
+        assert_eq!(store.count_file_changes_in_phase(&workspace, "uncertain").unwrap(), 1);
+    }
+}
+
+#[test]
+fn a_gateway_that_joins_a_session_reports_its_jobs_and_daemons_there() {
+    let (_tmp, ws, mut first) = test_gateway();
+    let (workspace, session) = first.bootstrap_session().unwrap();
+    let store = first.journal().store().clone();
+    let mut second = ToolGateway::new(&ws, store.clone(), HarnessFeatures::default());
+    second.attach_session(workspace, session.clone());
+    second.bash("echo", Default::default()).unwrap();
+    second.daemon_start("web", "echo", Default::default()).unwrap();
+    let events = store.list_events(session.as_str(), 0, 100).unwrap();
+    for kind in ["job.changed", "daemon.changed"] {
+        assert!(events.iter().any(|event| event.event_type == kind), "{kind}");
+    }
 }
 
 #[test]
@@ -98,6 +123,8 @@ fn delete_locked_enforces_cas_and_rejects_symlinks_and_non_files() {
     // Non-regular directory is rejected by both delete_locked and atomic_remove_file_cas.
     let dir = ws.join("adir");
     std::fs::create_dir(&dir).unwrap();
+    let gone = gw.delete_locked("gone.txt", &orig_short).unwrap_err();
+    assert!(matches!(gone, ToolsError::NotFound { .. }), "{gone:?}");
     let dir_err = gw.delete_locked("adir", &orig_short).unwrap_err();
     assert_eq!(dir_err.rejection_code(), Some(RejectionCode::StaleRevision));
     assert!(dir.is_dir());
@@ -133,6 +160,7 @@ fn a_forced_read_is_never_clipped() {
 
     let clipped = gw.call_tool("h.read", json!({ "path": "big.txt" })).unwrap();
     assert_eq!(clipped["output_truncated"], true);
+    assert!(clipped["hint"].as_str().unwrap().contains("force: true"), "{}", clipped["hint"]);
     assert!(clipped["content"].as_str().unwrap().len() < body.len());
 
     let forced = json!({ "path": "big.txt", "force": true });
@@ -141,4 +169,35 @@ fn a_forced_read_is_never_clipped() {
     assert_eq!(full["content"].as_str().unwrap(), body);
     assert!(crate::model_view::classic_read_preview("read", &forced, &full).is_none());
     assert!(crate::model_view::classic_read_preview("read", &json!({ "path": "big.txt" }), &full).is_some());
+}
+
+#[test]
+fn a_call_that_is_cancelled_before_its_turn_does_nothing() {
+    let (_tmp, ws, mut gw) = test_gateway();
+    let cancel = CancelToken::new();
+    let call = gw.independent_call("h.daemon_start", json!({"id": "web", "cmd": "echo"}), Some(cancel.clone()));
+    cancel.cancel();
+    let result = call();
+    assert!(matches!(result, Err(ToolsError::Cancelled(_))) && gw.daemon_list().is_empty(), "{result:?}");
+    let written = gw.call_tool_with_cancel("write", json!({"path": "a.txt", "content": "x"}), Some(cancel));
+    assert!(matches!(written, Err(ToolsError::Cancelled(_))) && !ws.join("a.txt").exists(), "{written:?}");
+
+    let handed_over = || Err(ToolsError::Cancelled("handed over".to_owned()));
+    let wait = ToolGateway::keeper_daemon_ready(&Mutex::new(gw), "web", 1, Duration::from_secs(60), handed_over);
+    assert!(matches!(wait, Err(ToolsError::Cancelled(_))), "{wait:?}");
+}
+
+#[test]
+fn refused_content_is_kept_for_its_path_until_eight_others_push_it_out() {
+    let (_tmp, _root, gw) = test_gateway();
+    let long = |n: usize| format!("{n:04}{}", "x".repeat(996));
+    assert_eq!(gw.keep_refused_write("a", &long(0)[1..]), None, "short enough to send it again");
+    let id = gw.keep_refused_write("a", &long(0)).unwrap();
+    // The same refusal again takes no second place.
+    (0..9).for_each(|_| assert_eq!(gw.keep_refused_write("a", &long(0)), Some(id.clone())));
+    let others: Vec<_> = (1..8).map(|n| gw.keep_refused_write("b", &long(n)).unwrap()).collect();
+    assert_eq!(gw.kept_write("a", &id), Some(long(0)));
+    assert_eq!((gw.kept_write("b", &id), gw.kept_write("a", &others[0])), (None, None));
+    gw.keep_refused_write("a", &long(8)).unwrap();
+    assert_eq!((gw.kept_write("a", &id), gw.kept_write("b", &others[0])), (None, Some(long(1))));
 }

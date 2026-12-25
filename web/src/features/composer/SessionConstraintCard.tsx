@@ -95,21 +95,21 @@ export function SessionConstraintCard(props: {
 
   return (
     <>
-      {/* The status row of a phone has no room for a button that has nothing to offer. */}
-      <button
-        type="button"
-        class={`status-link${supported() ? "" : " desktop-only"}`}
-        onClick={() => {
-          setOpen(true);
-          setFeedback("");
-          void load();
-        }}
-        title={supported() ? t("Only for a main model that is reached through its API") : routeNote()}
-      >
-        {t("Task rules{state}", {
-          state: supported() ? "" : route() === "unknown" ? t(" · not known yet") : t(" · do not apply"),
-        })}
-      </button>
+      {/* A channel that does not read constraints has no entry for them. */}
+      <Show when={supported()}>
+        <button
+          type="button"
+          class="status-link"
+          onClick={() => {
+            setOpen(true);
+            setFeedback("");
+            void load();
+          }}
+          title={t("Only for a main model that is reached through its API")}
+        >
+          {t("Task rules")}
+        </button>
+      </Show>
       <Show when={open()}>
         <Dialog
           title={t("Task rules of the session")}

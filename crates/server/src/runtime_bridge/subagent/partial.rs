@@ -16,9 +16,6 @@ pub(super) struct SubagentPartialState {
     pub(super) actual_model: Option<String>,
     pub(super) usage_is_partial: bool,
     pub(super) step_usage: Option<(TokenUsage, bool)>,
-    /// What the CLI turns before the current one used, and whether that is only a part of it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    earlier_turns: Option<(TokenUsage, bool)>,
 }
 
 impl SubagentPartialState {
@@ -85,37 +82,6 @@ impl SubagentPartialState {
         }
     }
 
-    pub(super) fn record_agy_usage(&mut self, usage: &TokenUsage, turn_total: bool) -> bool {
-        if turn_total {
-            let all_zero = usage.input_tokens == 0
-                && usage.output_tokens == 0
-                && usage.cache_read_tokens == 0
-                && usage.reasoning_tokens.unwrap_or(0) == 0;
-            // Failed AGY results can carry placeholder zero counters.
-            if all_zero && self.usage.is_some() {
-                return false;
-            }
-            self.usage = Some(usage.clone());
-            self.usage_is_partial = false;
-        } else {
-            if self.usage.is_some() && !self.usage_is_partial {
-                return false;
-            }
-            self.add_usage(usage.clone());
-            self.usage_is_partial = true;
-        }
-        true
-    }
-
-    /// A CLI turn reports its own total at the end; set aside what the turns before it used.
-    pub(super) fn next_turn(&mut self) {
-        let partial = self.usage_is_partial();
-        self.earlier_turns = self.total_usage().map(|usage| (usage, partial));
-        self.usage = None;
-        self.step_usage = None;
-        self.usage_is_partial = false;
-    }
-
     pub(super) fn finish_step_usage(&mut self) {
         if let Some((usage, partial)) = self.step_usage.take() {
             self.add_usage(usage);
@@ -125,28 +91,14 @@ impl SubagentPartialState {
 
     pub(super) fn total_usage(&self) -> Option<TokenUsage> {
         let mut total = self.usage.clone();
-        for (usage, _) in self.step_usage.iter().chain(&self.earlier_turns) {
+        if let Some((usage, _)) = &self.step_usage {
             Self::accumulate(&mut total, usage.clone());
         }
         total
     }
 
     pub(super) fn usage_is_partial(&self) -> bool {
-        self.usage_is_partial || self.step_usage.iter().chain(&self.earlier_turns).any(|(_, partial)| *partial)
-    }
-
-    pub(super) fn render_partial(&self) -> Option<String> {
-        let texts = self.completed_texts.iter().chain(std::iter::once(&self.current_text));
-        let text = texts.filter(|text| !text.trim().is_empty()).map(String::as_str).collect::<Vec<_>>().join("\n");
-        let mut sections = Vec::new();
-        if !text.is_empty() {
-            sections.push(format!("已输出部分判断：\n{}", bounded_tail(&text, 8000)));
-        }
-        if !self.tool_findings.is_empty() {
-            sections.push(format!("已收集只读工具证据：\n{}", self.recent_findings(12_000)));
-        }
-        (!sections.is_empty())
-            .then(|| format!("[未完成：子代理达到时间上限，以下为已获取的部分调查结果]\n\n{}", sections.join("\n\n")))
+        self.usage_is_partial || self.step_usage.as_ref().is_some_and(|(_, partial)| *partial)
     }
 }
 
@@ -163,24 +115,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_unfinished_report_shows_the_latest_text_and_tool_results() {
+    fn only_the_latest_texts_and_tool_results_are_kept_in_their_order() {
         let mut state = SubagentPartialState::default();
         for step in 0..30 {
-            state.push_delta(&format!("text {step}. {}", "x".repeat(600)));
+            state.push_delta(&format!("text {step}."));
             state.push_tool_finding("read", &json!({ "step": step }), &format!("result {step}."));
             state.finish_step_text();
         }
-        state.push_delta("conclusion");
 
-        let report = state.render_partial().unwrap();
+        let findings = state.recent_findings(12_000);
 
-        for latest in ["conclusion", "text 29.", "result 29.", "result 14."] {
-            assert!(report.contains(latest), "{latest} is missing: {report}");
+        assert_eq!(state.completed_texts, (14..30).map(|step| format!("text {step}.")).collect::<Vec<_>>());
+        for latest in ["result 14.", "result 29."] {
+            assert!(findings.contains(latest), "{latest} is missing: {findings}");
         }
-        for oldest in ["text 0.", "result 0.", "result 13."] {
-            assert!(!report.contains(oldest), "{oldest} should have made room: {report}");
+        for oldest in ["result 0.", "result 13."] {
+            assert!(!findings.contains(oldest), "{oldest} should have made room: {findings}");
         }
-        assert!(report.find("result 14.") < report.find("result 29."));
+        assert!(findings.find("result 14.") < findings.find("result 29."));
     }
 
     #[test]

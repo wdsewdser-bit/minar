@@ -280,12 +280,17 @@ pub fn read_board(conn: &Connection, team: &str, recipient: &str) -> Result<Valu
 
 /// Offer a page in append order. Reading it does not mean any model request was sent.
 pub fn offer(conn: &Connection, child: &str) -> Result<Option<TeamOffer>, StoreError> {
-    offer_page(conn, child, 8)
+    offer_after(conn, child, 0)
+}
+
+/// `offer` for a recipient that already has the updates up to `handed`, but has not confirmed them yet.
+pub fn offer_after(conn: &Connection, child: &str, handed: i64) -> Result<Option<TeamOffer>, StoreError> {
+    offer_page(conn, child, handed, 8)
 }
 
 /// The new window's first request must include every pending directed update, not just one batch.
 pub fn offer_window(conn: &Connection, child: &str) -> Result<Option<TeamOffer>, StoreError> {
-    offer_page(conn, child, -1)
+    offer_page(conn, child, 0, -1)
 }
 
 #[derive(Deserialize)]
@@ -294,7 +299,7 @@ struct ContractFile {
     version: Option<String>,
 }
 
-fn offer_page(conn: &Connection, child: &str, limit: i64) -> Result<Option<TeamOffer>, StoreError> {
+fn offer_page(conn: &Connection, child: &str, handed: i64, limit: i64) -> Result<Option<TeamOffer>, StoreError> {
     // A card has one immutable producer/key dependency. Extend the normal page
     // through its newest pending notice (and include anything in between), so
     // a burst of discussion cannot delay the notice or be skipped by its receipt.
@@ -305,15 +310,15 @@ fn offer_page(conn: &Connection, child: &str, limit: i64) -> Result<Option<TeamO
         WHERE i.recipient=?1 AND (NOT EXISTS (SELECT 1 FROM team_card WHERE child=?1) OR
           EXISTS (SELECT 1 FROM team_cards WHERE child=?1 AND state='running'
             AND (kind<>'resident' OR EXISTS(SELECT 1 FROM team_residents r WHERE r.child=?1 AND r.phase<>'released'))))
-        AND f.seq>COALESCE((SELECT through_seq FROM team_card WHERE child=?1),
-            (SELECT through_seq FROM team_owner_cursor WHERE owner=?1),0)
+        AND f.seq>max(?3,COALESCE((SELECT through_seq FROM team_card WHERE child=?1),
+            (SELECT through_seq FROM team_owner_cursor WHERE owner=?1),0))
     ), page AS (SELECT seq FROM pending ORDER BY seq LIMIT ?2)
     SELECT * FROM pending WHERE seq <= max(
         COALESCE((SELECT max(seq) FROM page),0),
         COALESCE((SELECT max(seq) FROM pending WHERE kind IN ('contract_changed','quota_notice')),0)
     ) ORDER BY seq",
     )?;
-    let mut rows = stmt.query((child, limit))?;
+    let mut rows = stmt.query((child, limit, handed))?;
     let mut through = 0;
     let mut items = Vec::new();
     let mut paths = BTreeMap::new();

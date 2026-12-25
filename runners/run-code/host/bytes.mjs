@@ -1,39 +1,39 @@
 // Text to bytes and back. Bytes cross the bridge as base64.
-import { held, hold, requireMutable } from "../call.mjs";
+import { held, hold } from "../call.mjs";
 import { answering } from "./answer.mjs";
 
 const textEncoder = new TextEncoder();
 
-/** An empty target of the size that the script has room for. */
-const targetOf = (size) => Buffer.alloc(Math.max(0, Number(size) || 0));
+/** Room for a text: at most `size` bytes, and no more than any encoding needs for it. */
+const roomFor = (text, size) => Buffer.alloc(Math.min(size, 3 * text.length));
+
+/** Options of the script, which come as JSON. */
+export const optionsOf = (json) => (json === undefined ? undefined : JSON.parse(json));
 
 export const bytesOperations = {
   bufFromString: answering((_state, text, encoding) => ({ b64: Buffer.from(text, encoding).toString("base64") })),
   bufToString: answering((_state, b64, encoding) => ({ value: Buffer.from(b64, "base64").toString(encoding) })),
   bufByteLength: answering((_state, text, encoding) => ({ value: Buffer.byteLength(text, encoding) })),
   bufWrite: answering((_state, text, size, encoding) => {
-    const target = targetOf(size);
-    const written = target.write(text, 0, target.length, encoding);
-    return { written, b64: target.toString("base64", 0, written) };
+    const room = roomFor(text, size);
+    const written = room.write(text, encoding);
+    return { written, b64: room.toString("base64", 0, written) };
   }),
   bufIsEncoding: (_state, encoding) => Buffer.isEncoding(encoding),
-  atob: answering((_state, text) => ({ value: atob(text) })),
-  btoa: answering((_state, text) => ({ value: btoa(text) })),
+  atob: answering((_state, ...args) => ({ value: atob(...args) })),
+  btoa: answering((_state, ...args) => ({ value: btoa(...args) })),
 
-  textEncode: (_state, text) => Buffer.from(String(text), "utf8").toString("base64"),
-  textEncodeInto(_state, text, size) {
-    const target = targetOf(size);
-    const { read, written } = textEncoder.encodeInto(String(text), target);
-    return JSON.stringify({ read, written, b64: target.toString("base64", 0, written) });
-  },
+  textEncodeInto: answering((_state, text, size) => {
+    const room = roomFor(text, size);
+    const { read, written } = textEncoder.encodeInto(text, room);
+    return { read, written, b64: room.toString("base64", 0, written) };
+  }),
   textDecoderNew: answering((state, label, options) => {
-    requireMutable(state);
-    const decoder = new TextDecoder(label, JSON.parse(options || "{}"));
+    const decoder = new TextDecoder(label, optionsOf(options));
     const { encoding, fatal, ignoreBOM } = decoder;
-    return { id: hold(state, state.textDecoders, decoder), encoding, fatal, ignoreBOM };
+    return { id: hold(state, decoder), encoding, fatal, ignoreBOM };
   }),
-  textDecoderDecode: answering((state, id, b64, stream) => {
-    const decoder = held(state.textDecoders, id, "TextDecoder");
-    return { value: decoder.decode(Buffer.from(b64 || "", "base64"), { stream: Boolean(stream) }) };
-  }),
+  textDecoderDecode: answering((state, id, b64, options) => ({
+    value: held(state, id).decode(Buffer.from(b64, "base64"), optionsOf(options)),
+  })),
 };

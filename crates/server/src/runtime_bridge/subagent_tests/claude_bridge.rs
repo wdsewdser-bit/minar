@@ -423,8 +423,8 @@ async fn subagent_image_delivery_and_writable_tools_parity() {
     for forbidden in ["subagent", "effort", "history"] {
         assert!(!writable_names.contains(&forbidden), "unexpected {forbidden} in {writable_names:?}");
     }
-    let api_writable = subagent::api::ChildSettings { readonly: false, max_rollovers: 2, native_claude: false }
-        .schema_with_mcp(&feat, &ext);
+    let api_writable =
+        subagent::api::ChildSettings { readonly: false, max_rollovers: 2, channel: None }.schema_with_mcp(&feat, &ext);
     let api_names: Vec<&str> =
         api_writable["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
     assert!(api_names.contains(&"run_code"));

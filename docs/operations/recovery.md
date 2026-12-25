@@ -93,8 +93,8 @@ this point.
 
    ```powershell
    $before = '<backup folder>\pre-stop\data\database.sqlite'
-   node scripts\deploy-db-check.mjs $before
-   node scripts\deploy-rollback-schema.mjs $before "$env:USERPROFILE\.harness\data\database.sqlite"
+   node scripts\deploy\db.mjs check $before
+   node scripts\deploy\db.mjs compare $before "$env:USERPROFILE\.harness\data\database.sqlite"
    ```
 
    The second command ends with an error code if the structure differs.

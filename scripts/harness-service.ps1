@@ -1,5 +1,4 @@
-﻿# 按部署记录启动/关闭/查看正式 Harness 服务（桌面 bat 调用）。
-# Start/stop/status the deployed Harness release recorded in deploy-state-<port>.json.
+﻿# Start/stop/status the deployed Harness release recorded in deploy-state-<port>.json.
 param(
     [Parameter(Mandatory=$true, Position=0)][ValidateSet('start','stop','status')][string]$Action,
     [int]$Port = 8787,
@@ -7,23 +6,16 @@ param(
     [switch]$Detached   # internal: set on the rerun outside the caller's job object
 )
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'instance-tools.ps1')
+foreach ($part in @('common','instance','keeper')) { . (Join-Path $PSScriptRoot "deploy/lib/$part.ps1") }
 
-# 托管（keeper）启动/停止直接复用 deploy.ps1 里的同名函数（deploy.ps1 是脚本，不能 dot-source，故按名字取函数定义）。
-# Managed start/stop reuse deploy.ps1's own functions verbatim, loaded by name from its AST. Neither backs up anything.
+# What the functions of deploy/lib read from the script that loads them.
 $Utf8 = New-Object Text.UTF8Encoding($false)
 $RunId = "service-$(Get-Date -Format 'yyyyMMddTHHmmssfff')-$Port-$([Guid]::NewGuid().ToString('N').Substring(0,8))"
 $StatePath = Join-Path $HarnessHome "deploy-state-$Port.json"
 $DryRun = $false
+$Force = $false
 $SmokeTimeoutSeconds = 90
-$deployAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'deploy.ps1'), [ref]$null, [ref]$null)
-foreach ($name in @('Log','JsonWrite','LockFile','OptionValue','CanonicalPath','ResolveKeeperRelease','KeeperEndpoint','InvokeKeeper',
-        'InspectManaged','InspectCurrent','HasKeeperProtocol','KeeperLaunchDescriptor','RunningKeeper','StartRelease',
-        'WaitManagedOwner','WaitReleaseHealth','SaveDeployment','StopOwned')) {
-    $fn = $deployAst.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
-    if (!$fn) { throw "deploy.ps1 no longer defines $name; update harness-service.ps1" }
-    Invoke-Expression $fn.Extent.Text
-}
+$LanAddress = @()
 
 function Say([string]$Message) { Write-Host $Message }
 function ReadState {
@@ -42,12 +34,7 @@ function Owners {
     return $result
 }
 function Health {
-    try {
-        $request = [Net.HttpWebRequest]::Create("http://127.0.0.1:$Port/healthz")
-        $request.Proxy = $null; $request.Timeout = 2000
-        $response = $request.GetResponse()
-        try { $reader = New-Object IO.StreamReader($response.GetResponseStream()); return ($reader.ReadToEnd() | ConvertFrom-Json) } finally { $response.Dispose() }
-    } catch { return $null }
+    try { return (Read-HarnessHealth $Port 2000 | ConvertFrom-Json) } catch { return $null }
 }
 function ShowStatus($owners) {
     if ($owners.Count -eq 0) { Say "Harness ($Port) 未运行"; return }

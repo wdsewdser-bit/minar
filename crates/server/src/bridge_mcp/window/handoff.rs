@@ -205,7 +205,7 @@ impl WindowTurn {
         {
             standing = "(the standing field of your ledger_append call above)".into();
         }
-        Ok(prepare_prompt_with_standing(
+        Ok(prepare_prompt(
             [
                 "(the request kept in the messages above)",
                 "(carried in the system memory tower)",
@@ -451,7 +451,7 @@ impl WindowTurn {
             (.., true) => 1,
             _ => 0,
         };
-        Ok(prepare_prompt_with_standing(
+        Ok(prepare_prompt(
             [&request, &tower, &packet.ledger, &packet.snippets, &packet.actions.to_string()],
             &packet.standing,
             history.as_deref(),

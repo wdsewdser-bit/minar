@@ -287,7 +287,6 @@ export function createApp() {
     composer,
     bootstrap,
     currentTarget,
-    runningSubagents: subagents.runningSubagents,
     nowMs: usage.nowMs,
   });
   const sessionControls = createSessionControls({

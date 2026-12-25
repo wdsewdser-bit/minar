@@ -17,10 +17,6 @@
             "minimum": 1000,
             "type": "integer"
           },
-          "rationale": {
-            "description": "Operation note: purpose of this step, approaches not being used, and expected result. At least 15 non-whitespace characters when enabled.",
-            "type": "string"
-          },
           "squash_transaction": {
             "description": "Explicitly request transaction rewind-squash at Idle boundary.",
             "type": "boolean"

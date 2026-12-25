@@ -10,7 +10,6 @@ import type { MessageCommands } from "./commands.ts";
 import { copyMessageText } from "./copyMessage.ts";
 import { MessageActions } from "./MessageActions.tsx";
 import { MessageOutcome, messageFailed } from "./MessageOutcome.tsx";
-import { MessageTime } from "./MessageTime.tsx";
 import { QueuedInput } from "./QueuedInput.tsx";
 import { TurnUsageLine } from "./TurnUsageLine.tsx";
 
@@ -98,7 +97,6 @@ export function MessageItem(props: {
             <Markdown text={m().text} />
             <MessageAttachments items={m().attachments} delivery={m().attachmentDelivery} />
           </div>
-          <MessageTime at={m().at_ms} />
         </Match>
       </Switch>
       <Show when={m().contentDeferred}>

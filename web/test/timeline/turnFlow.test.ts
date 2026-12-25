@@ -48,7 +48,7 @@ test("a window card between two turns words the reason like one inside a turn", 
   assert.equal(windowSwitchDetail(events[0], events), cards(events)[0]);
 });
 
-test("live thinking follows the tool after an input that waited", () => {
+test("an input that waits stands below the live work and above the status", () => {
   // Minimal SQLite replay: original seq/gseq and relationships, anonymized IDs and display text.
   const timeline: DurableEvent[] = JSON.parse(
     readFileSync(new URL("../fixtures/streaming-reasoning-run-33.json", import.meta.url), "utf8"),
@@ -81,39 +81,43 @@ test("live thinking follows the tool after an input that waited", () => {
       onFeedback() {},
     }),
   );
-  const first = html.indexOf("first tool</span>");
   const queued = html.indexOf('data-message-id="queued"');
   const second = html.indexOf("second tool</span>");
   const thinking = html.indexOf("进行中 · After second tool: streaming reasoning.");
   const status = html.indexOf('class="run-status"');
   assert.match(html, /已排队/);
-  assert.ok(
-    first >= 0 && first < queued && queued < second,
-    `the queued card stays between the tools: ${first}, ${queued}, ${second}`,
+  assert.equal(
+    html.indexOf("first tool</span>"),
+    -1,
+    "both tools are one folded group, the message does not cut it in two",
   );
-  assert.ok(
-    second < thinking && thinking < status,
-    `the live thinking summary follows the second tool, before the status bar: ${second}, ${thinking}, ${status}`,
+  const places = [second, thinking, queued, status];
+  assert.ok(second >= 0, places.join(", "));
+  assert.deepEqual(
+    places,
+    places.toSorted((a, b) => a - b),
   );
 });
 
-test("an input during a turn splits its display and nothing else", () => {
+test("an input that a run takes splits the display of the run and nothing else", () => {
   restartEvents();
   const events = [
     nextEvent("input.enqueued", { input_id: "i1", message_id: "u1" }),
     nextEvent("run.started", { input_ids: ["i1"], run_id: "r1" }),
     nextEvent("tool.state", { call_id: "c", name: "run_code", state: "running" }),
     nextEvent("message.part", { message_id: "m", kind: "text", text: '正文<note kind="fact">内部' }, "r1"),
-    nextEvent("input.enqueued", { input_id: "i2", message_id: "u2", requested_delivery: "steer" }),
+    nextEvent("input.enqueued", { input_id: "i2", message_id: "u2", requested_delivery: "queue" }),
     nextEvent("tool.state", { call_id: "c", name: "run_code", state: "completed" }),
     nextEvent("message.part", { message_id: "m", kind: "text", text: "记录</note>" }, "r1"),
+    nextEvent("input.delivered", { input_id: "i2", message_id: "u2", effective_at: "next_step" }, "r1"),
+    nextEvent("message.part", { message_id: "m", kind: "text", text: "好的，先做这个。" }, "r1"),
     nextEvent("tool.state", { call_id: "d", name: "run_code", state: "completed" }),
     nextEvent("message.part", { message_id: "m", kind: "reasoning", text: "继续分析" }, "r1"),
   ];
   const layout = getSessionTimelineProjection([...events].reverse());
   assert.deepEqual([...layout.partTurns], ["u1"], "the whole run still belongs to its first input");
   assert.deepEqual(layout.byAnchor.get("u1"), [events[2], events[3], events[5], events[6]]);
-  assert.deepEqual(layout.byAnchor.get("u2"), events.slice(7));
+  assert.deepEqual(layout.byAnchor.get("u2"), events.slice(8));
   assert.deepEqual(turnFlow(layout.byAnchor.get("u1")!).at(-1), {
     kind: "text",
     key: "4",

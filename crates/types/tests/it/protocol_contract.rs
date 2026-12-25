@@ -307,11 +307,12 @@ fn rpc_error_codes_and_rejection_codes_unique_and_match_spec() {
 
 #[test]
 fn tool_surface_schemas_match_golden_fixtures() {
-    let expected_compact: Value = serde_json::from_str(
-        &FIXTURE_TOOL_SURFACE_COMPACT2.replace("<<HOST_COMMANDS>>", harness_types::tool_schema::RUN_CODE_HOST_NOTE),
-    )
-    .unwrap();
-    let expected_classic: Value = serde_json::from_str(FIXTURE_TOOL_SURFACE_CLASSIC).unwrap();
+    let expected = |fixture: &str| -> Value {
+        let fixture = fixture.replace("<<HOST_COMMANDS>>", harness_types::tool_schema::RUN_CODE_HOST_NOTE);
+        serde_json::from_str(&fixture).unwrap()
+    };
+    let expected_compact = expected(FIXTURE_TOOL_SURFACE_COMPACT2);
+    let expected_classic = expected(FIXTURE_TOOL_SURFACE_CLASSIC);
 
     let actual_compact = tool_surface(ToolSurfaceMode::Compact2);
     let actual_classic = tool_surface(ToolSurfaceMode::ClassicTools);
@@ -339,10 +340,10 @@ fn tool_surface_schemas_match_golden_fixtures() {
             "subagent",
             "glob",
             "effort",
-            "history",
             "report_blocker",
             "report_safety_block",
-            "ask_parent"
+            "ask_parent",
+            "run_code"
         ]
     );
 }

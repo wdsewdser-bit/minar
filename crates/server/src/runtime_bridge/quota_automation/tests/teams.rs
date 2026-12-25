@@ -58,7 +58,6 @@ async fn check_running_child_quota_wake(with_team_history: bool) {
             dispatch_seq: None,
             readonly: true,
             started_ms: 0,
-            next_turn: None,
         },
     );
     rt.registry.cache_keepalive.child_parents.lock().unwrap().insert(child.clone(), sid.clone());

@@ -107,7 +107,7 @@ test("renders report outside group as progress text (not tool card), and old ses
   openTools(eventsWithReport);
   const html = renderToString(() => ReplayTimeline({ session: makeSession(eventsWithReport) }));
   assert.match(html, /class="fold act flow-group"/);
-  assert.match(html, /2 步/);
+  assert.match(html, /2 次操作/);
   assert.match(html, /搜索符号 B/);
   assert.match(html, /class="flow-report"[^>]*>[\s\S]*?已找到问题根因，接下来运行测试。/);
   assert.ok(!/<span class="k" title="report">/.test(html), "report must not render as a tool-card");
@@ -123,7 +123,7 @@ test("renders report outside group as progress text (not tool card), and old ses
   ];
   const legacyHtml = renderToString(() => ReplayTimeline({ session: makeSession(legacyEvents) }));
   assert.match(legacyHtml, /class="fold act flow-group"/);
-  assert.match(legacyHtml, /2 步/);
+  assert.match(legacyHtml, /2 次操作/);
   assert.match(legacyHtml, /旧会话改代码/);
 });
 

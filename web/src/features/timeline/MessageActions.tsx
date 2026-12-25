@@ -83,6 +83,9 @@ export function MessageActions(props: {
           )}
         </Index>
       </div>
+      <Show when={isUser()}>
+        <MessageTime at={m().at_ms} />
+      </Show>
       <MoreMenu
         ariaLabel={t("Message actions")}
         triggerClass="icon-btn more-btn touch-ops"

@@ -4,7 +4,7 @@ import { createLogMemo } from "../../state/store.ts";
 import type { DurableEvent, LiveBlock, SessionView, TimelineMessage, TurnQuotaReadings } from "../../types.ts";
 import { modelMismatch } from "../providers/providerStatus.ts";
 import { turnTruncation } from "../runs/truncation.ts";
-import { isTurnInput, orderMessagesByRun } from "./messageOrder.ts";
+import { isTurnInput, orderMessages } from "./messageOrder.ts";
 import { getSessionTimelineProjection } from "./projection.ts";
 import { pendingTurnTails } from "./turnFlow.ts";
 import { turnQuotaByRun } from "./turnQuota.ts";
@@ -44,7 +44,7 @@ function createOrder(source: TimelineSource) {
     const visible = dismissed.size
       ? rawMessages().filter((m) => m.role !== "system_notification" || !dismissed.has(m.message_id))
       : rawMessages();
-    return orderMessagesByRun(visible, events(), projection().runIdsByUserTurn);
+    return orderMessages(visible, projection().order);
   });
   const byId = createMemo(() => new Map(messages().map((m) => [m.message_id, m])));
   /** The input whose turn an assistant or tool message belongs to. */
@@ -91,11 +91,25 @@ function createOrder(source: TimelineSource) {
   /** What streams in without a durable part so far. */
   const live = createMemo(() => {
     const { partMessageIds } = projection();
-    const shown = source.live.filter((b) => !partMessageIds.has(b.message_id) && (!!b.text || !!b.reasoning));
+    const shown = source.live.filter(
+      (b) => !partMessageIds.has(b.message_id) && (!!b.text || !!b.reasoning || !!b.thinking_tokens),
+    );
     return new Map(shown.map((b) => [b.message_id, b]));
   });
+  /** The rows from top to bottom: what streams in stands before the inputs that wait. */
+  const slots = createMemo(
+    () => {
+      const { waiting } = projection().order;
+      const waits = ids().findIndex((id) => waiting.has(id));
+      const end = waits < 0 ? ids().length : waits;
+      const streams = [...live().keys()].filter((id) => !byId().has(id));
+      return [...ids().slice(0, end), ...streams, ...ids().slice(end)];
+    },
+    [],
+    { equals: sameList },
+  );
   const pending = createMemo(() => pendingTurnTails(projection(), source.live));
-  return { byId, events, footers, ids, live, messages, owners, pending, projection };
+  return { byId, events, footers, ids, live, messages, owners, pending, projection, slots };
 }
 
 type Order = ReturnType<typeof createOrder>;

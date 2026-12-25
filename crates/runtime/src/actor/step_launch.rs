@@ -200,8 +200,8 @@ where
         turn.phase = InFlightPhase::RunningStep(tokio::spawn(execute_backend_step(backend, req, links, delivery)));
     }
 
-    /// Whether inputs that wait may go out with this request: only between two steps of a user turn of an API model
-    /// that stays the same.
+    /// Whether inputs that wait may go out with this request: only between two steps of a user turn whose model stays
+    /// the same.
     fn may_take_waiting_input(&self, turn: &mut ActiveTurn, active: &ResolvedModelTarget) -> bool {
         std::mem::take(&mut turn.tool_boundary)
             && turn.last_executed_target.as_ref() == Some(active)
@@ -209,7 +209,7 @@ where
             && !turn.cancel.is_cancelled()
             && turn.request.job_notification_meta.is_none()
             && turn.deferred_job_receipts.as_ref().is_none_or(|(_, ids)| ids.is_empty())
-            && self.backend.input_boundary(&self.session_id, &active.provider_id) == InputBoundary::Api
+            && self.steps_take_input(&active.provider_id)
             && self.tower_engine.is_some()
     }
 

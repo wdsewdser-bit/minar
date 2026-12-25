@@ -7,10 +7,15 @@ use super::*;
 const ONE: &str = "tests/test_a.py::test_one";
 const TWO: &str = "tests/test_a.py::TestCases::test_two[p1]";
 
-/// The report of `pytest -v` about these tests.
+/// The report of `pytest -v` about these tests, as it writes it to a pipe. Its configuration is in a directory above.
 fn report(cases: &[(&str, &str)], counts: &str) -> String {
     let lines: String = cases.iter().map(|(id, state)| format!("{id} {state} [ 50%]\n")).collect();
-    format!("=== test session starts ===\ncollected {} items\n\n{lines}\n=== {counts} in 0.01s ===\n", cases.len())
+    let rootdir = if cfg!(windows) { r"C:\above" } else { "/above" };
+    format!(
+        "=== test session starts ===\nrootdir: {rootdir}\nconfigfile: pytest.ini\ncollecting ... collected {} items\n\n\
+         {lines}\n=== {counts} in 0.01s ===\n",
+        cases.len()
+    )
 }
 
 /// The result of a check in `root` whose process ended as `process` says; without a word it succeeded in silence.
@@ -43,7 +48,7 @@ fn a_result_lists_every_failure_but_only_the_first_passed_tests() {
     let result = checked(json!({"targets": ["tests/test_a.py"]}), json!({"stdout": out, "exit_code": 1}));
     assert_eq!((result.counts.passed, result.counts.failed), (70, 70));
     assert_eq!((result.passed_targets.len(), result.omitted_targets), (MAX_LISTED_TARGETS, Some(6)));
-    assert_eq!(result.failed_targets, failed);
+    assert_eq!((result.failed_targets, result.failure_snippets.len()), (failed, MAX_FAILURE_ITEMS));
 }
 
 #[test]
@@ -53,6 +58,8 @@ fn an_exact_check_passes_only_if_the_report_shows_every_test_passing() {
     let good = two_is("PASSED", "2 passed");
     let without = |text: &str| good.lines().filter(|line| !line.contains(text)).collect::<Vec<_>>().join("\n");
     let out = |text: &str| json!({ "stdout": text });
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("pkg")).unwrap();
     for (name, process, status, reason) in [
         ("both passed", out(&good), "passed", None),
         ("skipped", out(&two_is("SKIPPED", "1 passed, 1 skipped")), "incomplete", Some(NotAllPassed)),
@@ -74,6 +81,7 @@ fn an_exact_check_passes_only_if_the_report_shows_every_test_passing() {
         ),
         ("no count", out(&without("passed in")), "incomplete", Some(OutputIncomplete)),
         ("cut output", json!({"stdout": good, "stdout_truncated": true}), "incomplete", Some(OutputIncomplete)),
+        ("cut errors", json!({"stdout": good, "stderr_truncated": true}), "incomplete", Some(OutputIncomplete)),
         ("report on stderr", json!({"stderr": good}), "incomplete", Some(OutputIncomplete)),
         (
             "failed",
@@ -89,9 +97,14 @@ fn an_exact_check_passes_only_if_the_report_shows_every_test_passing() {
             Some(OutputIncomplete),
         ),
     ] {
-        let result = checked(json!({"targets": [ONE, TWO], "require_exact": true}), process);
-        assert_eq!(result.status, status, "{name}: {result:?}");
-        assert_eq!(result.exact.unwrap().incomplete_reason, reason, "{name}");
+        // The names in a report start at the directory that pytest was started in, wherever that is.
+        for cwd in [".", "pkg"] {
+            let args = json!({"targets": [ONE, TWO], "require_exact": true, "cwd": cwd});
+            let result = checked_in(root.path(), &HarnessFeatures::default(), args, process.clone());
+            assert_eq!(result.status, status, "{name} in {cwd}: {result:?}");
+            assert_eq!(result.exact.unwrap().incomplete_reason, reason, "{name} in {cwd}");
+            assert_eq!(result.output_truncated, name.starts_with("cut "), "{name}");
+        }
     }
 }
 
@@ -104,13 +117,14 @@ fn a_check_by_selector_passes_with_skipped_tests() {
 
 #[test]
 fn a_selector_without_a_test_is_no_pass() {
-    for (out, exit_code) in [
-        ("collected 0 items\n\n=== no tests ran in 0.01s ===\n", 5),
-        ("collected 0 items\n", 0),
-        ("ERROR: not found: tests/test_a.py::test_one\n", 4),
+    for (out, exit_code, status, parsed_ok) in [
+        ("collected 0 items\n\n=== no tests ran in 0.01s ===\n", 5, "no_match", true),
+        ("collected 0 items\n", 0, "no_match", true),
+        ("ERROR: not found: tests/test_a.py::test_one\n", 4, "no_match", false),
+        ("collected 0 items / 1 error\n\n=== 1 error in 0.01s ===\n", 2, "failed", true),
     ] {
         let result = checked(json!({"targets": [ONE]}), json!({"stdout": out, "exit_code": exit_code}));
-        assert_eq!(result.status, "no_match", "{out}");
+        assert_eq!((result.status.as_str(), result.parsed_ok), (status, parsed_ok), "{out}");
     }
 }
 
@@ -165,7 +179,7 @@ fn the_place_of_a_failure_is_below_the_directory_that_pytest_ran_in() {
         let args = json!({"cwd": "pkg", "targets": ["tests/test_calc.py::test_x"]});
         let result = checked_in(root.path(), &features, args, json!({"stdout": out, "exit_code": 1}));
         assert_eq!(result.status, "failed", "{out}");
-        let failure = &result.failure_snippets[0];
+        let [failure] = &result.failure_snippets[..] else { panic!("{result:?}") };
         assert_eq!((failure.path.as_deref(), failure.line), (Some("pkg/tests/test_calc.py"), Some(1)), "{out}");
     }
 }
@@ -176,6 +190,8 @@ fn a_check_refuses_what_is_no_test_and_every_other_pytest() {
     for (args, reason) in [
         (json!({"targets": []}), "non-empty 'targets'"),
         (json!({"targets": [ONE], "pytest_bin": "other"}), "host's pytest executable"),
+        (json!({"targets": [ONE], "timeout_ms": 0}), "timeout_ms must be >= 1"),
+        (json!({"targets": [ONE, " "]}), "entries must be non-empty"),
         (json!({"targets": ["tests & del x"]}), "disallowed shell characters"),
         (json!({"targets": ["tests/test_a.py"], "require_exact": true}), "require_exact expects pytest node IDs"),
         (json!({"targets": [ONE, format!("./{ONE}")], "require_exact": true}), "duplicate require_exact test node"),
@@ -184,4 +200,14 @@ fn a_check_refuses_what_is_no_test_and_every_other_pytest() {
         let error = options.and_then(|options| prepare_verify_targets(root.path(), options)).err().unwrap();
         assert!(error.to_string().contains(reason), "{args}: {error}");
     }
+}
+
+#[test]
+fn pytest_is_asked_to_name_every_test() {
+    let root = tempfile::tempdir().unwrap();
+    let command =
+        |args: Value| prepare_verify_targets(root.path(), parse_verify_targets_args(&args, None).unwrap()).unwrap().0;
+    let quoted = if cfg!(windows) { format!("\"{ONE}\"") } else { format!("'{ONE}'") };
+    assert_eq!(command(json!({"targets": [format!(" {ONE} ")]})), format!("pytest -v {quoted}"));
+    assert_eq!(command(json!({"targets": [ONE], "require_exact": true})), format!("pytest -v -- {quoted}"));
 }

@@ -36,7 +36,12 @@ export function TimelineRow(props: {
       <Show
         when={props.msg.role !== "system_notification"}
         fallback={
-          <NotificationItem msg={props.msg} deliveryLabel={delivery()?.label} onLoadFull={props.commands.onLoadFull} />
+          <NotificationItem
+            msg={props.msg}
+            work={props.rows.projection().jobTitles.get(props.msg.notification?.job_id ?? "")}
+            deliveryLabel={delivery()?.label}
+            onLoadFull={props.commands.onLoadFull}
+          />
         }
       >
         <MessageItem

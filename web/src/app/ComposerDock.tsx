@@ -211,7 +211,7 @@ export function ComposerDock() {
           >
             {subagents.runningSubagents() > 0
               ? count(subagents.runningSubagents(), "{n} subagent running", "{n} subagents running")
-              : count(subagents.subagentCount(), "{n} subagent", "{n} subagents")}
+              : t("Subagents")}
           </button>
         </Show>
         <span class="spacer" />

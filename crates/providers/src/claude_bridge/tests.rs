@@ -124,16 +124,18 @@ mod review_tests {
         assert_eq!(client.pending_rpcs.lock().unwrap().len(), 1, "only the turn is still waiting");
 
         let mut lines = BufReader::new(unread.lock().unwrap().take().unwrap()).lines();
-        let usage = client.call_rpc("usage", json!({}), Duration::from_millis(50));
-        let ops = std::thread::spawn(move || {
-            [(); 2].map(|_| {
+        let asks = Arc::clone(&client);
+        let usage = tokio::spawn(async move { asks.call_rpc("usage", json!({}), Duration::from_secs(30)).await });
+        let (read, ops) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            read.send([(); 2].map(|_| {
                 let request: serde_json::Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
                 request["op"].as_str().unwrap().to_owned()
-            })
+            }))
         });
-        assert!(usage.await.is_err());
-        assert_eq!(ops.join().unwrap(), ["send_turn", "usage"]);
+        let ops = tokio::time::timeout(Duration::from_secs(30), ops).await.expect("a request does not arrive");
+        assert_eq!(ops.unwrap(), ["send_turn", "usage"]);
         client.kill().await;
-        assert!(turn.await.unwrap().is_err());
+        assert!(turn.await.unwrap().is_err() && usage.await.unwrap().is_err());
     }
 }

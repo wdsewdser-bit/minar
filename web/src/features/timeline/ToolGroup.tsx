@@ -102,7 +102,7 @@ function GroupSummary(props: { tools: ToolData[]; running: ToolData[]; failed: n
         aria-hidden="true"
       />
       <span class="chev" aria-hidden="true" />
-      <span class="k">{count(props.tools.length, "{n} step", "{n} steps")}</span>
+      <span class="k">{count(props.tools.length, "{n} action", "{n} actions")}</span>
       <span class="s">{action()}</span>
       <Show when={agents() > 0}>
         <span class="t group-agents">{count(agents(), "{n} subagent running", "{n} subagents running")}</span>

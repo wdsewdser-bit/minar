@@ -1,4 +1,4 @@
-<!-- source: docs/operations/storage.md ef3b6991eb38 -->
+<!-- source: docs/operations/storage.md e2ab69cc3c83 -->
 
 [English](../../operations/storage.md)
 
@@ -12,6 +12,7 @@ Minar 在磁盘上保存什么，哪些会自己删除，怎样腾出空间。
 | `data/blobs` | 较大的内容，例如文件的旧版本和很长的输出 | 最后一个用到它的会话删除时 |
 | `data/attachments` | 你附加的文件 | 随会话删除。没有发送出去的文件：24 小时后 |
 | `data/backups` | 上一次改变数据库结构的更新之前，留下的数据库副本 | 做下一份时。确认新版本工作正常后，你可以删掉它 |
+| `tmp/claude-transcripts` | [移除旧的思考内容](../development/claude-bridge-protocol.md#移除旧的思考内容)之前，留下的 Claude 对话副本 | 对话的下一轮正常完成时。遗留的副本：一周后 |
 | `logs` | 服务的输出 | 从不。旧文件请自己删除 |
 | `releases`、`backups` | 只有 Windows 部署才有 | 见[旧版本](#旧版本)和[备份](backup.md#更新前做的副本) |
 
@@ -47,7 +48,7 @@ harness ops clean --keep 3 --yes
 
 第二个命令只显示会删除什么。`--keep` 是保留多少个最新的版本，默认 2 个。正在运行的版本、它之前的版本，以及 keeper 还在用的一切，绝不会被删除。
 
-`.\scripts\disk-check.ps1` 显示剩余空间，以及构建目录、版本目录和临时目录的大小。`-Clean -WhatIf` 显示更彻底的清理会删除什么，`-Clean` 才真的执行：临时的构建数据、旧版本，以及临时目录里的所有东西。
+`.\scripts\disk-check.ps1` 显示剩余空间，加上 `-Report` 还显示构建目录、版本目录和临时目录的大小。`-Clean -WhatIf` 显示更彻底的清理会删除什么，`-Clean` 才真的执行：临时的构建数据、旧版本，以及临时目录里的所有东西。
 
 > `-Clean` 会把临时目录完全清空。绝不要把 `HARNESS_TMP_ROOT` 设成放着有用文件的文件夹。
 

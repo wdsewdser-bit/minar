@@ -10,9 +10,8 @@ pub use self::limits::{
 pub use self::patch::HarnessFeaturesPatch;
 // The server, the providers and the tools still use these by their old path.
 pub use crate::tool_schema::{
-    apply_rationale_schema, bridge_tool_definitions, effort_tool_schema, readonly_tool_allowed, run_code_feature_notes,
-    run_code_tool_schema, subagent_tool_schema, tool_surface, tool_surface_for_features, RUN_CODE_DESCRIPTION,
-    RUN_CODE_HOST_NOTE,
+    apply_rationale_schema, bridge_tool_definitions, effort_tool_schema, readonly_tool_allowed, subagent_tool_schema,
+    tool_surface, tool_surface_for_features, RUN_CODE_DESCRIPTION, RUN_CODE_HOST_NOTE,
 };
 
 mod limits;
@@ -290,6 +289,11 @@ impl HarnessFeatures {
             };
         }
         *self = serde_json::from_value(Value::Object(mine)).expect("merged features stay valid");
+    }
+
+    /// Whether the window of a running turn may change. Otherwise the next window begins with the next turn.
+    pub fn changes_window_in_turn(&self) -> bool {
+        self.enable_skeletal_handoff && self.enable_claude_in_turn_handoff
     }
 
     /// Resolve effective image TTL turns.

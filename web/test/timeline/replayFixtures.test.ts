@@ -241,9 +241,9 @@ test("read-rpc and prefetch-subagent: render per-turn usage lines and server-for
 test("job.bridge: render a typed, collapsed result, without changing delivery or quota text", () => {
   const { fixture } = get("job-notification");
   for (const [kind, job_kind, status, label] of [
-    ["job.bridge", "run_code", "succeeded", "执行成功"],
-    ["job.bridge", "exec", "failed", "执行失败"],
-    ["job.bridge", "exec", "cancelled", "已取消"],
+    ["job.bridge", "run_code", "succeeded", "脚本 · 执行成功"],
+    ["job.bridge", "exec", "failed", "命令 · 执行失败"],
+    ["job.bridge", "exec", "cancelled", "命令 · 已取消"],
     ["quota.wrap", "quota.wrap", "ready", ""],
   ]) {
     const raw = label ? '{"logs":["large raw output"],"ok":false}' : "额度提醒";
@@ -262,7 +262,7 @@ test("job.bridge: render a typed, collapsed result, without changing delivery or
     assert.equal(html.match(/class="turn-usage/g)?.length, 1);
     if (label) {
       assert.match(html, /后台任务/);
-      assert.ok(html.includes(job_kind + " · " + label));
+      assert.ok(html.includes(label));
       assert.match(html, /<details[^>]*class="raw"><summary[^>]*>查看原始输出/);
       assert.doesNotMatch(html, /large raw output/);
     } else {
@@ -270,6 +270,40 @@ test("job.bridge: render a typed, collapsed result, without changing delivery or
       assert.doesNotMatch(html, /查看原始输出/);
     }
   }
+});
+
+test("the card of a background job says what the job was for", () => {
+  const { fixture } = get("job-notification");
+  const card = (job_kind: string, command?: string, rationale?: string) => {
+    const [request, ...rest] = structuredClone(fixture.events);
+    const step = (type: string, data: object, run_id?: string) =>
+      ({ ...request, type, run_id, data }) as typeof request;
+    const job = { background: true, call_id: "c1", job_id: "build" };
+    // The order of a real job: it is there before its call shows, and it ends after the run that started it.
+    const events = [
+      request,
+      step("run.started", { input_ids: ["inp_request"] }, "run_build"),
+      step("job.changed", { ...job, state: "running" }),
+      step("tool.state", { call_id: "c1", name: job_kind, state: "running", rationale }),
+      step("run.finished", { status: "succeeded" }, "run_build"),
+      step("tool.state", { call_id: "c1", name: job_kind, state: "completed" }),
+      step("job.changed", { ...job, state: "succeeded" }),
+      ...rest,
+    ];
+    events.forEach((e, i) => {
+      e.event_id = `evt_${i}`;
+      e.seq = e.gseq = String(i + 1);
+      const notice = e.data.notification as object | undefined;
+      if (notice) Object.assign(notice, { kind: "job.bridge", job_kind, command });
+    });
+    const html = htmlOf(() => ReplayTimeline({ session: replaySession({ ...fixture, events }) }));
+    return visibleText(html.match(/<article\b[^>]*job-notification[\s\S]*?<\/article>/)?.[0] ?? "");
+  };
+  const code = "const r = await h.sh('npm test');";
+  assert.match(card("run_code", code, "构建并测试"), /构建并测试 · 执行成功/);
+  assert.match(card("run_code", code), /脚本 · 执行成功/);
+  assert.match(card("exec", "npm run build\nnpm test"), /npm run build · 执行成功/);
+  assert.match(card("exec"), /命令 · 执行成功/);
 });
 
 test("failed plain input may be restored, not resent; uncertain, attached, partial or busy have no retry action", async () => {

@@ -138,7 +138,8 @@ impl TurnStart {
         };
         if let Some(dir) = config.agents_dir.as_deref() {
             let TurnRequest { system_layers, workspace_root, .. } = &self.request;
-            let agent = build_agent_markdown(agent_name, system_layers, workspace_root, tools);
+            let signatures_only = turn.mcp.as_ref().is_some_and(|mcp| mcp.signatures_only);
+            let agent = build_agent_markdown(agent_name, system_layers, workspace_root, tools, signatures_only);
             write_owned_session_agent(dir, &turn.session_id, &agent, config.agent_owner.as_deref())?;
         }
         let mut rules = config.extra_allow_rules.clone();

@@ -10,8 +10,8 @@ use harness_runtime::{
 use harness_types::events::{PersistentEvent, RunStatus};
 use harness_types::message::Block;
 use harness_types::{
-    BlobRef, CallId, ChannelKind, HarnessFeatures, ModelSelector, OverrideDuration, ProviderError, RequestCapabilities,
-    SessionId, Tier,
+    BlobRef, CallId, ChannelKind, HarnessFeatures, ModelEvent, ModelSelector, OverrideDuration, ProviderError,
+    RequestCapabilities, Role, SessionId, Tier,
 };
 use serde_json::json;
 use tokio::sync::Notify;
@@ -113,7 +113,7 @@ async fn concurrent_turns_are_strictly_serialized() {
 struct DoneStream(bool);
 
 impl futures_core::Stream for DoneStream {
-    type Item = Result<harness_types::ModelEvent, ProviderError>;
+    type Item = Result<ModelEvent, ProviderError>;
 
     fn poll_next(
         mut self: std::pin::Pin<&mut Self>,
@@ -123,7 +123,7 @@ impl futures_core::Stream for DoneStream {
             std::task::Poll::Ready(None)
         } else {
             self.0 = true;
-            std::task::Poll::Ready(Some(Ok(harness_types::ModelEvent::Finished {
+            std::task::Poll::Ready(Some(Ok(ModelEvent::Finished {
                 finish_reason: "stop".to_string(),
                 native_finish_reason: None,
             })))
@@ -158,11 +158,7 @@ impl harness_runtime::RuntimeBackend for DropProbeBackend {
             dyn std::future::Future<
                     Output = Result<
                         std::pin::Pin<
-                            Box<
-                                dyn futures_core::Stream<Item = Result<harness_types::ModelEvent, ProviderError>>
-                                    + Send
-                                    + 'static,
-                            >,
+                            Box<dyn futures_core::Stream<Item = Result<ModelEvent, ProviderError>> + Send + 'static>,
                         >,
                         ProviderError,
                     >,
@@ -179,11 +175,7 @@ impl harness_runtime::RuntimeBackend for DropProbeBackend {
             release.notified().await;
             Ok(Box::pin(DoneStream(false))
                 as std::pin::Pin<
-                    Box<
-                        dyn futures_core::Stream<Item = Result<harness_types::ModelEvent, ProviderError>>
-                            + Send
-                            + 'static,
-                    >,
+                    Box<dyn futures_core::Stream<Item = Result<ModelEvent, ProviderError>> + Send + 'static>,
                 >)
         })
     }
@@ -359,6 +351,7 @@ async fn steer_and_queue_work_on_next_turn_native_boundary() {
     assert_eq!(actor2.snapshot().await.unwrap().pending_turns, 1);
     assert!(control.state().waiting, "queued input must signal waiting on NextTurn boundary");
     assert!(!control.state().steer, "queue must not mark steer");
+    assert!(!control.state().step_ends, "the input starts a turn of its own");
     tokio::time::timeout(Duration::from_secs(30), control.user_input_arrived())
         .await
         .expect("a queued message ends a wait");
@@ -367,6 +360,48 @@ async fn steer_and_queue_work_on_next_turn_native_boundary() {
     assert_eq!(disp2.await.unwrap(), InputDisposition::Prepare);
     prep2.send(TurnRequest::new("follow up")).unwrap();
     assert_eq!(second.await.unwrap().unwrap().assistant_text, "queued reply");
+}
+
+/// A command line client reads an input only when it starts, and a delegated turn does not end for one.
+#[tokio::test]
+async fn a_delegated_turn_on_a_command_line_client_takes_an_input_with_a_new_step() {
+    let [started, cut, answered] = std::array::from_fn(|_| Arc::new(Notify::new()));
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()).with_channel(ChannelKind::AgyCli));
+    let part = ModelEvent::TextDelta { text: "looked at a".into() };
+    let first = FakeStepScript::from_events(vec![Ok(part), Err(ProviderError::Cancelled)]);
+    let second = FakeStepScript::text("looked at b").open_until(answered.clone());
+    backend.push_scripts([first.with_barriers(started.clone(), cut.clone()), second]);
+    let session = SessionId::new("delegated-input");
+    let cfg = stored_config(session, HarnessFeatures::default(), agy_claude_router(Tier::Low))
+        .with_context_config(ContextAssemblyConfig::new("TASK"))
+        .with_in_turn_rollovers(2, None, json!({"tools":[]}));
+    let actor = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
+    let entered = started.notified();
+    let turn = actor.submit_turn_channel(TurnRequest::new("look at a")).await.unwrap();
+    entered.await;
+    let control = backend.input_controls()[0].clone();
+    assert!(!control.state().step_ends);
+    let (disposition, _prepare, _reply) =
+        actor.admit_turn(TurnRequest::new("also look at b"), InputPolicy::Queue).await.unwrap();
+    assert_eq!(actor.snapshot().await.unwrap().pending_turns, 1);
+    tokio::time::timeout(Duration::from_secs(30), control.step_has_to_end()).await.expect("the step has to end");
+    cut.notify_one();
+    // Who sent the input hears of it while the step still runs, which can last as long as a turn.
+    let told = tokio::time::timeout(Duration::from_secs(30), disposition).await.expect("the request went out");
+    assert_eq!(told.unwrap(), InputDisposition::Injected);
+    answered.notify_one();
+
+    let outcome = turn.await.unwrap().unwrap();
+    assert_eq!(outcome.status, RunStatus::Succeeded);
+    assert_eq!(outcome.assistant_text, "looked at a\nlooked at b");
+    let state = control.state();
+    assert!(!state.waiting && !state.user_waiting && !state.step_ends, "nothing waits any more: {state:?}");
+    let requests = backend.recorded_requests();
+    let [_, second] = &requests[..] else { panic!("two steps of one run, not {}", requests.len()) };
+    assert_eq!(second.run_id, requests[0].run_id);
+    let said: Vec<_> = second.messages.iter().map(|message| (message.role, message.blocks.clone())).collect();
+    let expected = [(Role::User, "look at a"), (Role::Assistant, "looked at a"), (Role::User, "also look at b")];
+    assert_eq!(said, expected.map(|(role, text)| (role, vec![Block::Text { text: text.into() }])));
 }
 
 #[tokio::test]
@@ -579,6 +614,8 @@ async fn accepted_queue_inputs_follow_the_whole_batch_in_fifo_order() {
         .collect();
     assert_eq!(tail, ["a", "b", "queued A", "queued B"]);
     assert_eq!(outcome.status, RunStatus::Succeeded);
+    let state = backend.input_controls()[0].state();
+    assert!(!state.waiting && !state.user_waiting, "a wait must not end for an input that is out: {state:?}");
     let actual_request = &requests[1];
     let expected = actual_request.system_layers.iter().map(|s| harness_context::estimate_tokens(s)).sum::<u64>()
         + actual_request.messages.iter().map(harness_context::estimate_message_tokens).sum::<u64>()

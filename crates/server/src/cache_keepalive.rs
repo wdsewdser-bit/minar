@@ -40,7 +40,6 @@ pub(crate) struct ParentTurnSnapshot {
     pub sealed_at_ms: i64,
     pub supports_fork: bool,
     pub fallback_reason: Option<String>,
-    pub supports_effort: bool,
     /// The tool catalog the turn of the parent sent to the Claude bridge; none for other channels.
     pub catalog: Option<crate::bridge_mcp::PinnedBridgeCatalog>,
 }

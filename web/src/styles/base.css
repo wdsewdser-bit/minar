@@ -1216,8 +1216,9 @@ fieldset[data-region="main"] > .empty-state {
   outline-offset: -2px;
 }
 
+/* An open box ends where the column ends, like the cards and the composer. */
 .fold.act[open] {
-  margin-block: 4px;
+  margin: 4px 0;
   border-color: var(--line);
   background: var(--surface);
 }

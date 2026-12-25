@@ -296,16 +296,6 @@ impl ProviderRegistry {
             .collect()
     }
 
-    pub(crate) fn expand_wire_model(
-        &self,
-        provider_id: &str,
-        provider_kind: &str,
-        model_id: &str,
-        thinking: ThinkingLevel,
-    ) -> String {
-        self.capability_table().expand_model(provider_id, provider_kind, model_id, thinking)
-    }
-
     pub fn take_message_id(&self, run_id: &str) -> Option<(String, bool, String)> {
         self.run_live_states.lock().expect("run_live").remove(run_id).map(|st| {
             let g = st.lock().expect("live_state");

@@ -55,7 +55,6 @@ impl Outline {
         let text = line.trim_start();
         if self.markdown && (text.starts_with("```") || text.starts_with("~~~")) {
             self.fenced = !self.fenced;
-            return false;
         }
         !self.fenced && self.symbol.is_match(line)
     }

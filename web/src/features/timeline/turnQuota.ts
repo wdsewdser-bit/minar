@@ -54,7 +54,7 @@ export function turnQuotaByRun(events: DurableEvent[], latest: TurnQuotaReadings
           ? "+" + quotaFormat.format(delta)
           : reason;
       return [
-        t("{name} {from}→{to} ({change})", {
+        t("{name} used {from}→{to} ({change})", {
           name: QUOTA_LABELS[w.id],
           from: quotaPercent(end ? w.start : w),
           to: quotaPercent(w.end),

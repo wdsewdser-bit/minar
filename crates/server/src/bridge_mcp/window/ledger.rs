@@ -121,6 +121,12 @@ pub(super) fn ledger_entries(store: &Store, session: &str, task: Option<&str>) -
     }).map_err(|e| e.to_string())
 }
 
+/// The ledger of a session for a model that has lost its conversation, as long as in a handoff. `None`: it is empty.
+pub(crate) fn ledger_text(store: &Store, session: &str) -> Result<Option<String>, String> {
+    let entries = ledger_entries(store, session, None)?;
+    Ok((!entries.is_empty()).then(|| budgeted_ledger(entries)))
+}
+
 /// Takes a switch of the call out of the entry: it says how to store, it is not stored.
 fn take_flag(input: &mut Value, name: &str) -> Result<bool, String> {
     let Some(value) = input.as_object_mut().and_then(|m| m.remove(name)) else { return Ok(false) };
