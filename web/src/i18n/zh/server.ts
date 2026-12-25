@@ -256,6 +256,13 @@ export const server: Record<string, string> = {
   "The command line of Claude takes no images; use the SDK channel (CHANNEL_VISION_UNSUPPORTED)":
     "Claude 命令行通道不支持图片，请改用 SDK 通道",
   "The model takes no images; choose another one (MODEL_VISION_UNSUPPORTED)": "当前模型不支持看图，请更换模型",
+  "New window: read the ledger and do the next step": "自动换窗：读账本，继续下一步",
+  "A new window starts. A message within 5 seconds stops it.": "将自动换窗；5 秒内发送消息可取消。",
+  "Not continued automatically: the reply ends by waiting for you": "没有自动继续：这条回答的结尾在等你答复",
+  'Not continued automatically: a fresh window could not be opened; say "continue" to go on':
+    "没有自动继续：还不满足换新窗口的条件，发“继续”可以接着做",
+  "The provider '{}' cannot run a child now; choose another tier or model":
+    "供应商“{1}”现在不能运行子代理，请换一个档位或模型",
   "The Claude CLI cannot open a new window inside this turn.": "Claude CLI 降级：本回合未启用回合内换窗。",
   "the request was not answered": "请求没有得到答复",
   "cache_read can only be checked if the provider returns cached_tokens; without them a hit cannot be confirmed. cache_write is not reported, so its cost is not known":
@@ -362,6 +369,14 @@ export const server: Record<string, string> = {
   "The subagent failed; the main session goes on with its model. Reason: {}":
     "子代理失败，主会话保持原模型继续；原因：{1}",
   Automation: "自动化",
+  "The model must be written as provider/model: {}": "模型格式应为 provider/model：{1}",
+  "The provider {} is not set up or not available": "供应商 {1} 未配置或不可用",
+  "The model is not known: {}": "未找到模型能力：{1}",
+  "The model is not enabled or not available: {}": "模型未启用或不可用：{1}",
+  "{} has no thinking level that fits here": "{1} 没有可用的普通档位",
+  "{} cannot use the thinking level {} here": "{1} 不支持普通模式档位 {2}",
+  "makefun_deliver {}: the check of the session records failed; the log says why: {}":
+    "makefun_deliver {1}: 会话记录检查未通过，详见日志 {2}",
   "A background subagent can only be started from a running turn": "后台子代理只能从活跃回合派发",
   "The start of the background subagent was interrupted": "后台子代理派发中断",
   "Subagent {} reports (it goes on working): {}": "子代理 {1} 上报（它在继续工作）：{2}",

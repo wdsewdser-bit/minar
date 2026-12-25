@@ -432,7 +432,7 @@ impl SessionRunCodeHost {
             let log = result["log"].as_str().unwrap_or("?");
             makefun_deliver::record_failure(
                 &self.store,
-                &format!("makefun_deliver {slug}: 会话记录检查未通过，详见日志 {log}"),
+                &format!("makefun_deliver {slug}: the check of the session records failed; the log says why: {log}"),
             );
         }
         Ok(result)

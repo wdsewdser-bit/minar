@@ -3,6 +3,7 @@ import { confirmDialog } from "../../components/ConfirmDialog.tsx";
 import { KeyedFor } from "../../components/KeyedFor.tsx";
 import { LoadError } from "../../components/LoadError.tsx";
 import { Toggle } from "../../components/Toggle.tsx";
+import { serverText } from "../../i18n/serverText.ts";
 import { count, rich, t } from "../../i18n/translate.ts";
 import { formatTime } from "../../lib/format/time.ts";
 import type { AutomationRecord } from "../../rpc/wire.ts";
@@ -126,7 +127,7 @@ function AutomationRow(props: { task: AutomationRecord; tasks: Automations; onEd
         </Show>
       </div>
 
-      <Show when={props.task.status?.last_error}>{(error) => <p class="inline-alert">{error()}</p>}</Show>
+      <Show when={props.task.status?.last_error}>{(error) => <p class="inline-alert">{serverText(error())}</p>}</Show>
 
       <div class="auto-actions">
         <Show when={props.tasks.can("run")}>

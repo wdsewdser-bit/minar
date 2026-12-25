@@ -215,17 +215,18 @@ impl RuntimeService {
                         preferred: Option<ThinkingLevel>|
          -> std::result::Result<TierBindingTarget, String> {
             let (provider, name) =
-                model.split_once('/').ok_or_else(|| format!("模型格式应为 provider/model：{model}"))?;
+                model.split_once('/').ok_or_else(|| format!("The model must be written as provider/model: {model}"))?;
             let entry = registry
                 .get_provider(provider)
                 .filter(|_| ready(provider))
-                .ok_or_else(|| format!("供应商 {provider} 未配置或不可用"))?;
-            let cap = table.resolve(provider, &entry.kind, name).ok_or_else(|| format!("未找到模型能力：{model}"))?;
+                .ok_or_else(|| format!("The provider {provider} is not set up or not available"))?;
+            let cap =
+                table.resolve(provider, &entry.kind, name).ok_or_else(|| format!("The model is not known: {model}"))?;
             let item = router
                 .enabled_pool
                 .iter()
                 .find(|m| m.provider_id.as_str() == provider && m.model_id == cap.model_id)
-                .ok_or_else(|| format!("模型未启用或不可用：{model}"))?;
+                .ok_or_else(|| format!("The model is not enabled or not available: {model}"))?;
             let levels = &cap.supported_thinking_levels;
             let supports = |effort: &ThinkingLevel| {
                 *effort != ThinkingLevel::Persistent
@@ -238,9 +239,9 @@ impl RuntimeService {
                 .or_else(|| preferred.filter(supports))
                 .or_else(|| Some(item.default_thinking).filter(supports))
                 .or_else(|| levels.iter().copied().find(supports))
-                .ok_or_else(|| format!("{model} 没有可用的普通档位"))?;
+                .ok_or_else(|| format!("{model} has no thinking level that fits here"))?;
             if !supports(&effort) {
-                return Err(format!("{model} 不支持普通模式档位 {}", effort.as_str()));
+                return Err(format!("{model} cannot use the thinking level {} here", effort.as_str()));
             }
             Ok(TierBindingTarget {
                 provider_id: item.provider_id.clone(),

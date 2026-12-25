@@ -8,7 +8,7 @@ pub(crate) const AUTO_WAKE_DELAY: std::time::Duration = std::time::Duration::fro
 pub(crate) const AUTO_WAKE_PROMPT: &str = "The window was switched. Read the ledger and do only the next_step of its latest entry in progress; without a next_step, stop and report. Do not repeat finished work and do not start other tasks.";
 // An unattended chain must have a finite budget even if a model keeps inventing next steps.
 pub(super) const AUTO_WAKE_MAX_DEPTH: u8 = 3;
-pub(super) const AUTO_WAKE_SUMMARY: &str = "自动换窗：读账本，继续下一步";
+pub(super) const AUTO_WAKE_SUMMARY: &str = "New window: read the ledger and do the next step";
 /// Check again when queuing, accepting, and opening the candidate. The optional
 /// run ID excludes only the wake's own run.started event. Only the bridge of the SDK keeps
 /// its window in `meta`; the last parameter says that the actor opens the next one.
@@ -217,7 +217,6 @@ pub(super) fn automatic_handoff_blocked(text: &str) -> bool {
         })
 }
 
-/// 明确要求接续之后，只有收尾真的在问用户、或者说要停下，才取消；进度里的“是否”“blocked”不算。
 /// After an explicit request to continue, only a close that asks the user something, or says the work stops,
 /// cancels it. The close is the last paragraph and a list after it; code is not addressed to the user.
 pub(super) fn close_waits_for_user(text: &str) -> bool {
@@ -322,15 +321,15 @@ pub(super) fn allows_automatic_handoff(text: &str) -> bool {
 }
 
 impl WindowTurn {
-    /// 模型明确要求接续却没有开始时的原因 / Why a continuation the model explicitly asked for did not start.
+    /// Why a continuation the model explicitly asked for did not start.
     pub(crate) async fn skipped_continuation(&self, final_text: &str) -> Option<&'static str> {
         if !self.state.lock().await.continue_after_turn {
             return None;
         }
         Some(if close_waits_for_user(final_text) {
-            "没有自动继续：这条回答的结尾在等你答复 / Not continued automatically: the reply ends by waiting for you"
+            "Not continued automatically: the reply ends by waiting for you"
         } else {
-            "没有自动继续：还不满足换新窗口的条件，发“继续”可以接着做 / Not continued automatically: a fresh window could not be opened; say \"continue\" to go on"
+            "Not continued automatically: a fresh window could not be opened; say \"continue\" to go on"
         })
     }
 
@@ -446,7 +445,7 @@ impl WindowTurn {
                 "context.bridge_auto_handoff_planned",
                 json!({"source":self.source(), "native":window.native,
                 "cancel_window_ms":AUTO_WAKE_DELAY.as_millis() as u64,
-                "message":"将自动换窗；5 秒内发送消息可取消。"}),
+                "message":"A new window starts. A message within 5 seconds stops it."}),
             )?;
         }
         Ok(wake)

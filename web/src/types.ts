@@ -297,6 +297,8 @@ export interface JobNotification {
   exit_code?: number;
   /** The start of what the job ran. */
   command?: string;
+  /** The notices of several jobs come in one message; these are their texts. */
+  jobs?: { summary?: string }[];
 }
 
 export interface TimelineMessage {

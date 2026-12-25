@@ -1,5 +1,6 @@
 import { createMemo, Show } from "solid-js";
 import { Fold } from "../../components/Fold.tsx";
+import { serverText } from "../../i18n/serverText.ts";
 import { t } from "../../i18n/translate.ts";
 import type { TimelineMessage } from "../../types.ts";
 import type { MessageCommands } from "./commands.ts";
@@ -25,6 +26,11 @@ function backgroundJob(m: TimelineMessage, work: string | undefined): string | u
   return `${cleanRationale(work) || kind} · ${status}${exit}`;
 }
 
+function noticeText(m: TimelineMessage): string {
+  const each = m.notification?.jobs?.map((job) => job.summary);
+  return each?.every((text) => text !== undefined) ? each.map(serverText).join(" · ") : serverText(m.text);
+}
+
 /** What the server told the model: the end of a background job, or another notice. */
 export function NotificationItem(props: {
   msg: TimelineMessage;
@@ -40,7 +46,7 @@ export function NotificationItem(props: {
         <span class="role">{job() ? t("Background job") : t("System notice")}</span>
         <MessageTime at={props.msg.at_ms} />
       </div>
-      <Show when={job()} fallback={<div>{props.msg.text}</div>}>
+      <Show when={job()} fallback={<div>{noticeText(props.msg)}</div>}>
         {(summary) => (
           <>
             <div>{summary()}</div>

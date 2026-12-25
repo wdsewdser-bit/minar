@@ -367,6 +367,6 @@ async fn an_explicit_continuation_stops_only_for_a_question_and_says_so() {
         "没有权限，无法继续。",
     ] {
         assert!(plan(text).await.unwrap().is_none(), "{text}");
-        assert!(turn.skipped_continuation(text).await.unwrap().contains("等你答复"), "{text}");
+        assert!(turn.skipped_continuation(text).await.unwrap().contains("waiting for you"), "{text}");
     }
 }

@@ -90,7 +90,7 @@ export function AgyLogin(props: AccountCardProps) {
         <>
           <div class="row-d mono">{t("Slot: {slot}", { slot: account().slot })}</div>
           <Show when={account().last_error}>
-            <div class="row-d">{rich("Last error: {error}", { error: account().last_error })}</div>
+            <div class="row-d">{rich("Last error: {error}", { error: serverText(account().last_error!) })}</div>
           </Show>
         </>
       )}

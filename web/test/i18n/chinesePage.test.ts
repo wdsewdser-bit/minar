@@ -1,15 +1,14 @@
+import "../helpers/chinese.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { quotaWarningPlan } from "../../src/features/usage/quotaWarning.ts";
+import { serverText } from "../../src/i18n/serverText.ts";
+import { explainError } from "../../src/lib/errors.ts";
+import { providerReason } from "../../src/lib/text.ts";
+import { mountServer, mountWith, textOf } from "../helpers/mountNodes.ts";
 
-// A page reads its language once, when it loads.
-Object.defineProperty(globalThis, "localStorage", {
-  configurable: true,
-  value: { getItem: (name: string) => (name === "minar.language" ? "zh" : null) },
-});
-const { serverText } = await import("../../src/i18n/serverText.ts");
-const { explainError } = await import("../../src/lib/errors.ts");
-const { providerReason } = await import("../../src/lib/text.ts");
-const { quotaWarningPlan } = await import("../../src/features/usage/quotaWarning.ts");
+const { load, nodes } = await mountServer();
+const { NotificationItem } = await load("/src/features/timeline/NotificationItem.tsx");
 
 test("the Chinese page translates what the server says, with its values", () => {
   assert.equal(serverText("Signed in"), "已登录");
@@ -33,6 +32,10 @@ test("texts that the server joins are translated one by one", () => {
   const quota = "Subscription: 5-hour quota 90.1% used; the work wraps up now and wakes by itself after the reset.";
   assert.equal(serverText(quota), "订阅额度提醒：5 小时额度已用 90.1%；已安排收尾，重置后将自动唤醒。");
   assert.equal(quotaWarningPlan(quota), "已安排收尾，重置后将自动唤醒。");
+  assert.equal(
+    serverText("Main session: a/b cannot use the thinking level max here"),
+    "主会话：a/b 不支持普通模式档位 max",
+  );
   const branch = "Subscription: a direct branch: weekly quota 90.0% used.";
   assert.equal(serverText(branch), "订阅额度提醒：一个直属分支：周额度已用 90.0%。");
 });
@@ -52,6 +55,22 @@ test("the Chinese page leaves alone what it does not know, and old texts keep th
       "后端尚未登录或缺少密钥，请到供应商 / 账户重新检测并按指引配置 / Check provider login and key configuration.",
     ),
     "后端尚未登录或缺少密钥，请到供应商 / 账户重新检测并按指引配置",
+  );
+});
+
+test("a notice card is in Chinese, also when one message brings the notices of several jobs", () => {
+  const card = (msg: object) => {
+    const { root, dispose } = mountWith(nodes, NotificationItem, { msg, onLoadFull() {} });
+    const shown = textOf(root);
+    dispose();
+    return shown;
+  };
+  const ended = "Background process web ended, status: failed, exit code 1.";
+  const failed = "Subagent a (look around) failed: Timed out: 5 s";
+  assert.equal(card({ text: ended }), "系统通知后台守护命令 web 已结束，状态：执行失败，退出码 1。");
+  assert.equal(
+    card({ text: `${ended}\n${failed}`, notification: { jobs: [{ summary: ended }, { summary: failed }] } }),
+    "系统通知后台守护命令 web 已结束，状态：执行失败，退出码 1。 · 子代理 a（look around）执行失败：超时：5 s",
   );
 });
 
