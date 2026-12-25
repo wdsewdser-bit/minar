@@ -43,6 +43,13 @@ use std::{
 #[derive(Clone, Copy)]
 struct LanIngress;
 
+/// One configured LAN address: its URL while it listens, or what the user has to solve first.
+#[derive(Clone, Default)]
+struct LanEntry {
+    base: Option<String>,
+    problem: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct Server {
     hot_ingress: Option<HotWriteGate>,
@@ -56,7 +63,7 @@ pub struct Server {
     pub runtime: Option<Arc<runtime_bridge::RuntimeService>>,
     pub web_dist: Option<PathBuf>,
     web_overlay: Option<web_release::WebOverlay>,
-    lan_entries: Arc<std::sync::RwLock<Vec<Option<String>>>>,
+    lan_entries: Arc<std::sync::RwLock<Vec<LanEntry>>>,
 }
 
 impl Server {
@@ -101,16 +108,29 @@ impl Server {
         store.read_pool_size().saturating_sub(1).max(1)
     }
 
-    /// 仅从已绑定监听器生成手机链接，保留配置顺序 / Build phone links only from bound listeners, in configuration order.
+    /// The link for a phone comes from the first configured address that listens.
     fn phone_pair_info(&self, code: &str, expires: i64) -> Value {
         let entries = self.lan_entries.read().expect("LAN entry lock");
-        let base = entries.iter().flatten().next();
+        let base = entries.iter().find_map(|entry| entry.base.as_ref());
+        let reason = match (base, entries.iter().find_map(|entry| entry.problem.as_ref())) {
+            (Some(_), _) => "手机需在同一可信 LAN 或 VPN / Use the same trusted LAN or VPN".to_owned(),
+            (None, Some(problem)) => format!("局域网入口打不开，会自动重试。电脑可继续使用。/ The LAN entry cannot be opened and is tried again. Desktop still works. {problem}"),
+            (None, None) => "未开启局域网监听或配置的网卡尚未就绪。电脑可继续使用。下次启动加 --lan 或 --lan-address <本机私网IP> --save-lan；网卡晚到会自动重试。勿开放公网端口。/ LAN is disabled or the interface is not ready. Desktop still works. Next start: --lan or --lan-address <private-IP> --save-lan; late interfaces retry automatically. Never expose a public port.".to_owned(),
+        };
         let pair_url = base.map(|base| format!("{base}/#p={}", code.replace('-', "")));
-        json!({"code":code,"pair_url":pair_url,"lan_url":base,"phone_entry_ready":base.is_some(),"phone_entry_reason":if base.is_some(){"手机需在同一可信 LAN 或 VPN / Use the same trusted LAN or VPN"}else{"未开启局域网监听或配置的网卡尚未就绪。电脑可继续使用。下次启动加 --lan 或 --lan-address <本机私网IP> --save-lan；网卡晚到会自动重试。勿开放公网端口。/ LAN is disabled or the interface is not ready. Desktop still works. Next start: --lan or --lan-address <private-IP> --save-lan; late interfaces retry automatically. Never expose a public port."},"expires_at_ms":expires})
+        json!({"code":code,"pair_url":pair_url,"lan_url":base,"phone_entry_ready":base.is_some(),"phone_entry_reason":reason,"expires_at_ms":expires})
     }
+
+    /// An address that is not there yet is normal, its network can come up late. Anything else is for the user to solve.
+    fn report_lan_problem(&self, index: usize, addr: std::net::SocketAddr, error: &std::io::Error) {
+        eprintln!("LAN pending: {addr}: {error}; tried again every 10 s");
+        let problem = (error.kind() != std::io::ErrorKind::AddrNotAvailable).then(|| format!("{addr}: {error}"));
+        self.lan_entries.write().expect("LAN entry lock")[index] = LanEntry { base: None, problem };
+    }
+
     fn register_lan_listener(&self, index: usize, listener: &tokio::net::TcpListener) -> std::io::Result<()> {
         let base = format!("http://{}", listener.local_addr()?);
-        self.lan_entries.write().expect("LAN entry lock")[index] = Some(base);
+        self.lan_entries.write().expect("LAN entry lock")[index] = LanEntry { base: Some(base), problem: None };
         Ok(())
     }
     /// 挂载已装配的运行时服务 / Attach wired runtime service.
@@ -319,12 +339,13 @@ impl Server {
                 })
                 .await
         }));
-        *self.lan_entries.write().expect("LAN entry lock") = vec![None; lan.len()];
+        *self.lan_entries.write().expect("LAN entry lock") = vec![LanEntry::default(); lan.len()];
         for (index, addr) in lan.into_iter().enumerate() {
             let server = self.clone();
             let mut stop_rx = stop_rx.clone();
             tasks.push(tokio::spawn(async move {
-                let Some(listener) = lan::bind_when_available(addr, &mut stop_rx).await else {
+                let report = |error: &std::io::Error| server.report_lan_problem(index, addr, error);
+                let Some(listener) = lan::bind_when_available(addr, &mut stop_rx, report).await else {
                     return Ok(());
                 };
                 server.register_lan_listener(index, &listener)?;
@@ -360,7 +381,7 @@ impl Server {
                         let _ = stop_rx.wait_for(|stop| *stop).await;
                     })
                     .await;
-                server.lan_entries.write().expect("LAN entry lock")[index] = None;
+                server.lan_entries.write().expect("LAN entry lock")[index] = LanEntry::default();
                 result
             }));
         }

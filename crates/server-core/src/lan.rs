@@ -10,38 +10,37 @@ pub fn is_private_lan_host(host: &str) -> bool {
     host.parse::<Ipv4Addr>().map(|ip| ip.is_private() && !ip.is_loopback()).unwrap_or(false)
 }
 
-/// 网卡未就绪不影响回环入口，重试可随服务停止取消 / Retry unavailable interfaces without blocking loopback; cancellation follows shutdown.
+/// Listens on a LAN address as soon as that works, and tries again until then: a network can come up late. Returns
+/// `None` when the server stops first. `report` gets a reason once, and again only when it is a different one.
 pub async fn bind_when_available(
     addr: SocketAddr,
     stop: &mut tokio::sync::watch::Receiver<bool>,
+    report: impl FnMut(&std::io::Error),
 ) -> Option<tokio::net::TcpListener> {
-    retry_bind(
-        stop,
-        std::time::Duration::from_secs(10),
-        || tokio::net::TcpListener::bind(addr),
-        || {
-            eprintln!("LAN pending / 等待网卡: {addr}; retry in 10s / 10 秒后重试");
-        },
-    )
-    .await
+    retry_bind(stop, std::time::Duration::from_secs(10), || tokio::net::TcpListener::bind(addr), report).await
 }
 async fn retry_bind<F, Fut>(
     stop: &mut tokio::sync::watch::Receiver<bool>,
     interval: std::time::Duration,
     mut bind: F,
-    mut pending: impl FnMut(),
+    mut report: impl FnMut(&std::io::Error),
 ) -> Option<tokio::net::TcpListener>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = std::io::Result<tokio::net::TcpListener>>,
 {
+    let mut reported = None;
     loop {
         if *stop.borrow() {
             return None;
         }
         match bind().await {
             Ok(listener) => return Some(listener),
-            Err(_) => pending(),
+            Err(error) if reported == Some(error.kind()) => {}
+            Err(error) => {
+                reported = Some(error.kind());
+                report(&error);
+            }
         }
         tokio::select! {
             _ = stop.wait_for(|stop| *stop) => return None,
@@ -163,32 +162,36 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn unavailable_address_retries_then_binds_and_can_be_cancelled() {
+    async fn an_address_is_tried_until_it_works_and_every_new_reason_is_reported_once() {
+        use std::io::ErrorKind::{AddrInUse, AddrNotAvailable};
         let (_stop, mut rx) = tokio::sync::watch::channel(false);
-        let mut attempts = 0;
+        let mut attempts = [AddrNotAvailable, AddrNotAvailable, AddrInUse, AddrInUse, AddrInUse].into_iter();
+        let mut reported = Vec::new();
         let listener = retry_bind(
             &mut rx,
             std::time::Duration::from_millis(1),
             || {
-                attempts += 1;
-                let first = attempts == 1;
+                let failure = attempts.next();
                 async move {
-                    if first {
-                        Err(std::io::Error::from(std::io::ErrorKind::AddrNotAvailable))
-                    } else {
-                        tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await
+                    match failure {
+                        Some(kind) => Err(std::io::Error::from(kind)),
+                        None => tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await,
                     }
                 }
             },
-            || {},
+            |error| reported.push(error.kind()),
         )
         .await
         .unwrap();
-        assert_eq!(attempts, 2);
         assert!(listener.local_addr().unwrap().ip().is_loopback());
+        assert_eq!(reported, [AddrNotAvailable, AddrInUse]);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_stops_does_not_wait_for_an_address() {
         let (stop, mut rx) = tokio::sync::watch::channel(false);
         stop.send(true).unwrap();
-        assert!(bind_when_available("10.255.255.254:8787".parse().unwrap(), &mut rx).await.is_none());
+        assert!(bind_when_available("10.255.255.254:8787".parse().unwrap(), &mut rx, |_| {}).await.is_none());
     }
     #[test]
     fn private_predicate_excludes_public_and_benchmark_ranges() {

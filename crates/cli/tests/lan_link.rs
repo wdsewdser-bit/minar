@@ -336,10 +336,10 @@ async fn w16c_cookie_saved_address_browser_and_missing_interface() {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let log = std::fs::read_to_string(dir.path().join("pending.log")).unwrap();
-        if log.matches("LAN pending").count() >= 2 {
+        if log.contains("LAN pending") {
             break;
         }
-        assert!(Instant::now() < deadline, "LAN retry not observed");
+        assert!(Instant::now() < deadline, "the missing address is not reported");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let (status, _, _) =
@@ -350,7 +350,7 @@ async fn w16c_cookie_saved_address_browser_and_missing_interface() {
     let path = dir.path().to_owned();
     dir.close().unwrap();
     assert!(!path.exists());
-    eprintln!("[W16c] missing 10.255.255.254: two bind attempts at 10s interval; loopback still 200; all owned CLI services stopped and temporary data removed");
+    eprintln!("[W16c] missing 10.255.255.254 reported; loopback still 200; all owned CLI services stopped and temporary data removed");
 }
 
 #[ignore = "真实局域网链路：启动 harness serve --lan 并走本机局域网 IP / real LAN chain"]

@@ -8,7 +8,7 @@ fn fixture() -> (tempfile::TempDir, Server) {
     let store = Store::open(config).unwrap();
     let allowlist = Allowlist::new(vec!["127.0.0.1:8787".into()], vec!["http://127.0.0.1:8787".into()]).unwrap();
     let server = Server::new(store, allowlist).unwrap();
-    *server.lan_entries.write().unwrap() = vec![None, None];
+    *server.lan_entries.write().unwrap() = vec![LanEntry::default(); 2];
     (dir, server)
 }
 
@@ -43,6 +43,21 @@ async fn both_unavailable_pair_entry_is_explicitly_not_ready() {
     assert_eq!(info["phone_entry_ready"], false);
     assert!(info["pair_url"].is_null());
     assert!(info["lan_url"].is_null());
+}
+
+#[tokio::test]
+async fn a_port_in_use_is_named_but_a_network_that_is_not_up_yet_is_not() {
+    let (_dir, server) = fixture();
+    let addr = "192.168.1.6:8787".parse().unwrap();
+    let reason = || server.phone_pair_info("ABCD-EFGH", 123)["phone_entry_reason"].as_str().unwrap().to_owned();
+    server.report_lan_problem(0, addr, &std::io::ErrorKind::AddrNotAvailable.into());
+    assert!(!reason().contains("192.168.1.6"), "{}", reason());
+    server.report_lan_problem(1, addr, &std::io::ErrorKind::AddrInUse.into());
+    assert!(reason().contains("192.168.1.6:8787") && reason().contains("in use"), "{}", reason());
+    // The other address works, or this one does later.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    server.register_lan_listener(1, &listener).unwrap();
+    assert!(!reason().contains("192.168.1.6"), "{}", reason());
 }
 
 #[tokio::test]
