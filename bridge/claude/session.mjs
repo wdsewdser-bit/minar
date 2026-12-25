@@ -47,6 +47,7 @@ import { mergeWindows, quotaSampleOrder, rateLimitWindow, usageWindows } from ".
 import { assertDirectExecutable, runSelfCheck, safeResolveClaudeExecutable } from "./selfcheck.mjs";
 import { ALLOWED_TRANSITIONS, InvalidStateTransitionError, SessionState } from "./states.mjs";
 import { teamUpdates } from "./team-updates.mjs";
+import { hasRewindAnchor, waitForToolResults } from "./transcript.mjs";
 import { validPrompt } from "./user-content.mjs";
 
 // Rust 按错误文字分类，任何 “429” 都会被当成限额；作业 UUID 可能含 429，所以完整原因只放 details。
@@ -69,37 +70,6 @@ function defaultCliSpawn(executable, args, options = {}) {
 async function defaultSdkQueryLoader() {
   const mod = await import("@anthropic-ai/claude-agent-sdk");
   return mod.query;
-}
-
-function transcriptHasRewindAnchor(file, sessionId, anchor) {
-  if (!file || typeof anchor !== "string" || !anchor) return false;
-  try {
-    return fs
-      .readFileSync(file, "utf8")
-      .split("\n")
-      .some((line) => {
-        let row;
-        try {
-          row = JSON.parse(line);
-        } catch {
-          return false;
-        }
-        const content = row?.message?.content;
-        return (
-          row?.uuid === anchor &&
-          row.type === "assistant" &&
-          row.isSidechain !== true &&
-          (row.sessionId == null || row.sessionId === sessionId) &&
-          Array.isArray(content) &&
-          content.some(
-            (block) => typeof block?.type === "string" && !["thinking", "redacted_thinking"].includes(block.type),
-          ) &&
-          !content.some((block) => block?.type === "tool_use")
-        );
-      });
-  } catch {
-    return false;
-  }
 }
 
 // Called once at candidate SDK submit, before any follow-up or steer enters the queue.
@@ -1033,7 +1003,7 @@ export class ClaudeBridgeSession {
         (targetSessionId === this.sessionId ? this.transcriptPath : null);
       if (
         (this.sessionId && this.sessionId !== targetSessionId) ||
-        !transcriptHasRewindAnchor(transcript, targetSessionId, resumeSessionAt)
+        !hasRewindAnchor(transcript, targetSessionId, resumeSessionAt)
       ) {
         throw new BridgeError(
           "UNSAFE_REWIND_ANCHOR",
@@ -1817,7 +1787,7 @@ export class ClaudeBridgeSession {
             msg.stop_reason === "tool_use";
           // The next turn resumes this native session: wait until the stopped
           // batch's tool results are on disk, or say explicitly that they are not.
-          if (boundaryEnd && !(await this.#awaitBatchTranscript(stoppedBatch))) {
+          if (boundaryEnd && !(await this.#batchIsRecorded(stoppedBatch))) {
             this.emit("warning", {
               code: "BATCH_TRANSCRIPT_UNCONFIRMED",
               message: "Stopped tool batch was not confirmed in the native transcript before resume",
@@ -1868,55 +1838,14 @@ export class ClaudeBridgeSession {
     }
   }
 
-  /** True once every tool_result of the stopped batch is in a complete transcript tail. */
-  async #awaitBatchTranscript(batch) {
-    const ids = (batch?.tool_calls ?? []).map((c) => c?.tool_use_id).filter(Boolean);
+  /** Whether the transcript has every result of the stopped batch. */
+  #batchIsRecorded(batch) {
     const file =
       batch?.transcript_path ||
       this.transcriptPath ||
-      (this.transcriptResolver ? this.transcriptResolver(batch?.session_id || this.sessionId, this.cwd) : null);
-    if (!file || !ids.length) return false;
-    const deadline = Date.now() + this.batchTranscriptTimeoutMs;
-    const seen = new Set();
-    let offset = 0,
-      inode;
-    for (;;) {
-      try {
-        const handle = await fs.promises.open(file, "r");
-        try {
-          const stat = await handle.stat();
-          if (stat.ino !== inode || stat.size < offset) {
-            inode = stat.ino;
-            offset = 0;
-            seen.clear();
-          }
-          if (stat.size > offset) {
-            const bytes = Buffer.alloc(stat.size - offset);
-            const { bytesRead } = await handle.read(bytes, 0, bytes.length, offset);
-            const complete = bytes.subarray(0, bytesRead).lastIndexOf(10) + 1;
-            offset += complete;
-            for (const line of bytes.toString("utf8", 0, complete).split("\n")) {
-              if (!line.includes("tool_result")) continue;
-              let row;
-              try {
-                row = JSON.parse(line);
-              } catch {
-                continue;
-              }
-              const content = row?.type === "user" && Array.isArray(row.message?.content) ? row.message.content : [];
-              for (const block of content) if (block?.type === "tool_result") seen.add(block.tool_use_id);
-            }
-            if (offset === stat.size && ids.every((id) => seen.has(id))) return true;
-          }
-        } finally {
-          await handle.close();
-        }
-      } catch {
-        /* not created yet */
-      }
-      if (Date.now() >= deadline) return false;
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
+      this.transcriptResolver?.(batch?.session_id || this.sessionId, this.cwd);
+    const ids = (batch?.tool_calls ?? []).map((call) => call?.tool_use_id).filter(Boolean);
+    return waitForToolResults(file, ids, this.batchTranscriptTimeoutMs);
   }
 
   async #executeCliTurn(p, turnGen) {
