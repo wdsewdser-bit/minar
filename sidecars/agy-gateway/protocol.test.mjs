@@ -14,7 +14,6 @@ import {
   cliModel,
   DEFAULT_IDLE_TIMEOUT_MS,
   isAgyAuthFailureStderr,
-  isCachedBinaryFresh,
   merge,
   relay,
   replaceRequest,
@@ -264,41 +263,6 @@ test("idle timer clears on close before expiry", async () => {
   assert.equal(fired, 0);
 });
 
-test("isCachedBinaryFresh checks existence, non-zero size, and mtime against sources", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-gw-cache-"));
-  try {
-    const mainGo = path.join(dir, "main.go");
-    const goMod = path.join(dir, "go.mod");
-    const bin = path.join(dir, "upstream.exe");
-    fs.writeFileSync(mainGo, "package main\n");
-    fs.writeFileSync(goMod, "module test\n");
-    const t0 = new Date("2026-01-01T00:00:10Z");
-    const t1 = new Date("2026-01-01T00:00:20Z");
-    const t2 = new Date("2026-01-01T00:00:30Z");
-    fs.utimesSync(mainGo, t0, t0);
-    fs.utimesSync(goMod, t0, t0);
-
-    assert.equal(isCachedBinaryFresh(bin, [mainGo, goMod]), false);
-
-    fs.writeFileSync(bin, "");
-    fs.utimesSync(bin, t1, t1);
-    assert.equal(isCachedBinaryFresh(bin, [mainGo, goMod]), false);
-
-    fs.writeFileSync(bin, "binary-bytes");
-    fs.utimesSync(bin, t1, t1);
-    assert.equal(isCachedBinaryFresh(bin, [mainGo, goMod]), true);
-
-    fs.utimesSync(mainGo, t2, t2);
-    assert.equal(isCachedBinaryFresh(bin, [mainGo, goMod]), false);
-
-    fs.utimesSync(mainGo, t0, t0);
-    fs.utimesSync(goMod, t2, t2);
-    assert.equal(isCachedBinaryFresh(bin, [mainGo, goMod]), false);
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 test("releases with the same Go sources share one build, also when they start together", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-gw-build-"));
   try {
@@ -337,7 +301,7 @@ test("releases with the same Go sources share one build, also when they start to
   }
 });
 
-test("without a usable Go the forwarder left by an earlier version still runs", async () => {
+test("without Go the forwarder that was built before still runs", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-gw-nogo-"));
   try {
     fs.writeFileSync(path.join(dir, "main.go"), "package main\n");
@@ -345,15 +309,9 @@ test("without a usable Go the forwarder left by an earlier version still runs", 
       throw Error("Could not execute Go (go on PATH): spawn go ENOENT");
     };
     await assert.rejects(cachedUpstream(dir, dir, noGo, ".exe"), /Could not execute Go/);
-    const legacy = path.join(dir, "upstream.exe");
-    fs.writeFileSync(legacy, "earlier");
-    const newer = new Date(Date.now() + 60_000);
-    fs.utimesSync(legacy, newer, newer);
-    assert.equal(await cachedUpstream(dir, dir, noGo, ".exe"), legacy);
-    // Being newer does not prove it was built from these sources, so Go wins when it works.
-    const built = await cachedUpstream(dir, dir, async (out) => fs.writeFileSync(out, "current"), ".exe");
-    assert.equal(fs.readFileSync(built, "utf8"), "current");
+    const built = await cachedUpstream(dir, dir, async (out) => fs.writeFileSync(out, "built"), ".exe");
     assert.equal(await cachedUpstream(dir, dir, noGo, ".exe"), built);
+    assert.deepEqual(fs.readdirSync(dir).sort(), ["main.go", path.basename(built)]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
