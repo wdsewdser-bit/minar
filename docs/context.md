@@ -82,7 +82,7 @@ one again. A question like "What did we agree on for the date format?" works aft
 
 Images and screenshots stay in view until the window changes. After that:
 
-- **API providers and ChatGPT**: images that are older than three turns are replaced by one line of text. Images in pinned messages stay. The setting
+- **API providers and ChatGPT**: an image is replaced by one line of text once it is three turns old. Images in pinned messages stay. The setting
   `历史图片跨窗留存轮数` (`image_ttl_turns`) changes the number of turns.
 - **Claude**: a new window starts with text. The assistant can open its earlier screenshots again. If it still needs an image from you, attach it again.
 
@@ -129,7 +129,11 @@ AGY and the interactive Claude CLI have no cache keepalive.
 
 ### Values for single providers and models
 
-The JSON field takes these entries. Use the IDs of the provider and the model; an entry for a model wins over one for its provider.
+The quickest way is `共享模型池` in the settings: every provider and every model there has three small fields for how long its cache lives, the time between two
+requests, and how often in a row. Point at a field to see what it does.
+
+The JSON field holds the same values, plus those of models that are not in the pool. Use the IDs of the provider and the model; an entry for a model wins
+over one for its provider.
 
 | Field | Value |
 |---|---|

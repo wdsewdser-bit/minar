@@ -150,8 +150,8 @@ server that was set up with `--service` restarts by itself.
 If you unpacked an archive by hand or built Minar yourself: stop the server, unpack the new archive or run `git pull` and build again, then start the
 server.
 
-The first start of a new version updates the database. If that changes its structure, Minar first saves a copy in `~/.harness/backups`. An older version
-cannot open an updated database, so this copy or your own [backup](operations/backup.md) is the way back.
+The first start of a new version updates the database. If that changes its structure, Minar first saves a copy in `~/.harness/data/backups`. An older
+version cannot open an updated database, so this copy or your own [backup](operations/backup.md) is the way back.
 
 ## Uninstall
 

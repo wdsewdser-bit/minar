@@ -7,8 +7,9 @@ What Minar keeps on disk, what it deletes by itself, and how to free space.
 | `data/database.sqlite` | Sessions, messages and settings | With the session. The file itself does not shrink; see [Shrink the database](#shrink-the-database) |
 | `data/blobs` | Larger contents, for example previous versions of files and long outputs | With the last session that uses them |
 | `data/attachments` | Files you attached | With the session. Files that were never sent: after 24 hours |
+| `data/backups` | The copy of the database from before the last update that changed its structure | When the next one is made. You can delete it once the new version works |
 | `logs` | Output of the server | Never. Delete old files yourself |
-| `releases`, `backups` | Only for the Windows deployment | See [Old versions](#old-versions) and [Backups](backup.md#copies-made-by-a-deployment) |
+| `releases`, `backups` | Only for the Windows deployment | See [Old versions](#old-versions) and [Backups](backup.md#copies-made-before-an-update) |
 
 Texts in `data/blobs` are packed with gzip. After the update to version 1.0, Minar also packs the files that are there already, in the background and with
 pauses, which can take an hour. Earlier versions cannot read packed files: to go back to one, use a copy of the data from before the update.

@@ -40,7 +40,7 @@ The script works in this order:
 
 1. It builds the commit in a checkout of its own. A server that is already running stays up.
 2. It waits up to 60 seconds until no work is running.
-3. It copies the database if the new version changes the structure of the database. See [Backups](backup.md#copies-made-by-a-deployment).
+3. It copies the database if the new version changes the structure of the database. See [Backups](backup.md#copies-made-before-an-update).
 4. It stops the old server and starts the new one.
 5. It checks that the right version answers, that its log shows no errors, that sessions and settings can be read, and that Claude is ready.
 
