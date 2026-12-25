@@ -6,18 +6,32 @@ import { serverText } from "../../i18n/serverText.ts";
 import { count, t } from "../../i18n/translate.ts";
 import { errorText } from "../../lib/errors.ts";
 import { stateLabel, stateMark } from "../../lib/labels.ts";
-import { ToolActivity } from "../timeline/ToolActivity.tsx";
-import { ChildProcess, childProcessCounts } from "./ChildProcess.tsx";
+import { thinkingFoldId } from "../timeline/Thinking.tsx";
+import { TurnSegments } from "../timeline/TurnSegments.tsx";
+import { toolActivity } from "../timeline/toolCalls.ts";
 import { ChildTaskText } from "./ChildTaskText.tsx";
 import type { ChildSessionViewData } from "./childView.ts";
 
 type ReadMessage = (messageId: string) => Promise<void>;
 
-/** What the subagent wrote at the end of a round. A long text comes as its beginning, and in full on request. */
-function RoundAnswer(props: { round: ChildSessionViewData; readMessage?: ReadMessage }) {
+/** The work of a round as the main session shows its own. When it went well, the text at the end is the result. */
+function RoundFlow(props: { round: ChildSessionViewData; live: boolean; readMessage?: ReadMessage }) {
+  const thinkingScroll = new Map<string, number>();
   return (
     <>
-      <Markdown text={props.round.assistantText} />
+      <Show when={props.round.events.length}>
+        <TurnSegments
+          events={props.round.events}
+          running={props.live}
+          model={props.round.modelLabel?.split(" · ").at(-1)}
+          settled={() => !props.live}
+          thinkingScroll={thinkingScroll}
+          thinkingFoldId={thinkingFoldId}
+          resultTitle={
+            !props.live && props.round.terminalStatus === "succeeded" ? t("Result of the subagent") : undefined
+          }
+        />
+      </Show>
       <Show when={props.round.deferredAssistantId} keyed>
         {(messageId) => <FullTextOffer read={props.readMessage && (() => props.readMessage!(messageId))} />}
       </Show>
@@ -25,6 +39,7 @@ function RoundAnswer(props: { round: ChildSessionViewData; readMessage?: ReadMes
   );
 }
 
+/** A long text that came whole and not in parts: only its beginning is there, the rest comes on request. */
 function FullTextOffer(props: { read?: () => Promise<void> }) {
   const [loading, setLoading] = createSignal(false);
   const [error, setError] = createSignal("");
@@ -52,6 +67,10 @@ function FullTextOffer(props: { read?: () => Promise<void> }) {
   );
 }
 
+/** A message is no tool call. */
+const toolCallCount = (round: ChildSessionViewData) =>
+  toolActivity(round.events).filter((tool) => tool.name !== "subagent.message").length;
+
 /** A round before the latest resume, closed. */
 function EarlierRound(props: { round: ChildSessionViewData; number: number; readMessage?: ReadMessage }) {
   // A round without an end was cut off.
@@ -64,7 +83,7 @@ function EarlierRound(props: { round: ChildSessionViewData; number: number; read
           <span class={"act-dot is-" + stateMark(outcome())} aria-hidden="true" />
           <span class="k">{t("Turn {n}", { n: props.number })}</span>
           <span class="s">
-            {count(childProcessCounts(props.round).count, "{state} · {n} tool call", "{state} · {n} tool calls", {
+            {count(toolCallCount(props.round), "{state} · {n} tool call", "{state} · {n} tool calls", {
               state: props.round.question ? t("ended with a question") : stateLabel(outcome()),
             })}
           </span>
@@ -75,33 +94,24 @@ function EarlierRound(props: { round: ChildSessionViewData; number: number; read
       <Show when={props.round.taskText}>
         <ChildTaskText text={props.round.taskText} earlier />
       </Show>
-      <Show when={props.round.toolEvents.length}>
-        <ToolActivity events={props.round.toolEvents} />
-      </Show>
-      <Show when={props.round.assistantText || props.round.deferredAssistantId}>
-        <div class="cs-result">
-          <RoundAnswer round={props.round} readMessage={props.readMessage} />
-        </div>
-      </Show>
+      <RoundFlow round={props.round} live={false} readMessage={props.readMessage} />
     </Fold>
   );
 }
 
 /** The records of a child session: earlier rounds, then the task, the work and the answer of the latest one. */
-export function ChildLog(props: {
-  sessionId: string;
-  data: ChildSessionViewData;
-  running: boolean;
-  readMessage?: ReadMessage;
-}) {
+export function ChildLog(props: { data: ChildSessionViewData; running: boolean; readMessage?: ReadMessage }) {
   // A round keeps its row, and whether that is open, while events rebuild the data.
   const earlierRounds = createMemo(() => new Map(props.data.earlier.map((round) => [round.lastSeq, round])));
   const earlierKeys = createMemo(() => [...earlierRounds().keys()]);
-  const number = () => props.data.earlier.length + 1;
-  const worked = () => props.data.toolEvents.length || props.data.reasoningText || props.data.reasoningDeferred;
-  const answered = () => props.data.assistantText || props.data.deferredAssistantId;
+  // The list can say that a subagent works again before the first event of the new round is here.
+  const live = () => props.running && !props.data.finished;
   const empty = () =>
-    !props.data.earlier.length && !props.data.taskText && !worked() && !answered() && !props.data.terminalReason;
+    !earlierKeys().length &&
+    !props.data.taskText &&
+    !props.data.events.length &&
+    !props.data.deferredAssistantId &&
+    !props.data.terminalReason;
   return (
     <div class="child-session-view">
       <For each={earlierKeys()}>
@@ -110,22 +120,14 @@ export function ChildLog(props: {
         )}
       </For>
       {/* What was opened in one round is not open in the next. */}
-      <Show when={props.data.taskText ? number() : undefined} keyed>
-        <section class="cs-task">
-          <strong>{t("Task")}</strong>
-          <ChildTaskText text={props.data.taskText} />
-        </section>
-      </Show>
-      <Show when={worked() ? number() : undefined} keyed>
-        {(round) => (
-          <ChildProcess round={props.data} running={props.running} foldId={`child-think:${props.sessionId}:${round}`} />
-        )}
-      </Show>
-      <Show when={answered()}>
-        <section class="cs-result">
-          <strong class="cs-result-title">{props.running ? t("Writing") : t("Result of the subagent")}</strong>
-          <RoundAnswer round={props.data} readMessage={props.readMessage} />
-        </section>
+      <Show when={props.data.earlier.length + 1} keyed>
+        <Show when={props.data.taskText}>
+          <section class="cs-task">
+            <strong>{t("Task")}</strong>
+            <ChildTaskText text={props.data.taskText} />
+          </section>
+        </Show>
+        <RoundFlow round={props.data} live={live()} readMessage={props.readMessage} />
       </Show>
       <Show when={props.data.question}>
         {(question) => (

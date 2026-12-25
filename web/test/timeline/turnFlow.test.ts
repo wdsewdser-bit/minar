@@ -27,15 +27,12 @@ const { MessageList } = await load("/src/features/timeline/MessageList.tsx");
 
 test("a window card shows only the reason of its own handoff", () => {
   const events = [windowSwitch(1, "first"), windowSwitch(2, "second"), handoff(3, "second", "force", 200_000)];
-  const second = "New window, the limit was reached · about 200k tokens before";
+  const second = "The limit was reached · about 200k tokens before";
   assert.deepEqual(cards(events), ["", second]);
 
   // The reason of the first window arrives last, and one that names no known window changes nothing.
   const late = [...events, handoff(4, "first", "requested", 90_000), handoff(5, "elsewhere", "force", 1_000)];
-  assert.deepEqual(cards(late), [
-    "New window, the model asked for it after writing the ledger · about 90k tokens before",
-    second,
-  ]);
+  assert.deepEqual(cards(late), ["The model asked for it after writing the ledger · about 90k tokens before", second]);
 });
 
 test("a window card without an epoch keeps an empty reason", () => {

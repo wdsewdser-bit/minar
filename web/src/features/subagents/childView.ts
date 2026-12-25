@@ -2,6 +2,7 @@ import { compareSeq } from "../../lib/seq.ts";
 import { asStr } from "../../lib/text.ts";
 import { createFoldCache, foldEvents } from "../../state/foldEvents.ts";
 import type { ChildNote, DurableEvent, LatestReport } from "../../types.ts";
+import { isWindowSwitch } from "../timeline/windowSwitch.ts";
 
 export function restartChildPollOnDispatch(
   event: DurableEvent,
@@ -122,10 +123,9 @@ function childNote(event: DurableEvent): ChildNote | undefined {
 
 export interface ChildSessionViewData {
   taskText: string;
-  toolEvents: DurableEvent[];
-  reasoningText: string;
-  reasoningDeferred?: boolean;
-  assistantText: string;
+  /** Texts, thoughts, tool calls, messages of the main session and new windows, in the order in which they came. */
+  events: DurableEvent[];
+  /** The message at the end whose text is only its beginning. */
   deferredAssistantId?: string;
   notes: ChildNote[];
   finished: boolean;
@@ -153,14 +153,10 @@ interface ChildRoundAcc {
   taskText: string;
   /** The first message of a round is its task. The later ones are interjections and notices. */
   taskGiven: boolean;
-  toolEvents: DurableEvent[];
-  partText: string;
-  messageParts: Map<string, string>;
+  events: DurableEvent[];
+  /** The messages, by kind of part, whose parts are in the events. */
+  streamed: Set<string>;
   deferredAssistantId?: string;
-  partReasoning: string;
-  finalizedAssistant: string;
-  finalizedReasoning: string;
-  finalizedReasoningDeferred: boolean;
   notes: ChildNote[];
   finished: boolean;
   terminalStatus?: string;
@@ -177,17 +173,27 @@ function createChildRoundAcc(): ChildRoundAcc {
   return {
     taskText: "",
     taskGiven: false,
-    toolEvents: [],
-    partText: "",
-    messageParts: new Map(),
-    partReasoning: "",
-    finalizedAssistant: "",
-    finalizedReasoning: "",
-    finalizedReasoningDeferred: false,
+    events: [],
+    streamed: new Set(),
     notes: [],
     finished: false,
     lastSeq: "0",
   };
+}
+
+const partKey = (messageId: unknown, kind: unknown) => `${kind === "reasoning" ? "reasoning" : "text"}:${messageId}`;
+
+/** An old session, or a channel that does not stream, has the text only in the whole message. It counts as one part. */
+function partsOfWholeMessage(acc: ChildRoundAcc, e: DurableEvent): DurableEvent[] {
+  const { message_id, reasoning, reasoning_deferred, text } = e.data;
+  const streamed = (kind: string) => acc.streamed.has(partKey(message_id, kind));
+  const part = (kind: string, content: unknown, more = "") =>
+    typeof content === "string" && content.trim() && !streamed(kind)
+      ? [{ ...e, type: "message.part", data: { message_id, kind, text: content + more } }]
+      : [];
+  // A thought does not come after its text.
+  const thought = streamed("text") ? [] : part("reasoning", reasoning, reasoning_deferred === true ? "…" : "");
+  return [...thought, ...part("text", text)];
 }
 
 function applyChildRoundEvent(acc: ChildRoundAcc, e: DurableEvent): void {
@@ -206,29 +212,22 @@ function applyChildRoundEvent(acc: ChildRoundAcc, e: DurableEvent): void {
         acc.taskGiven = true;
       }
     } else if (d.role === "assistant") {
-      const id = asStr(d.message_id);
-      acc.deferredAssistantId = d.content_deferred === true ? id : undefined;
-      if (typeof d.text === "string") {
-        const streamed = id ? acc.messageParts.get(id) : undefined;
-        acc.finalizedAssistant = d.content_deferred === true && streamed?.startsWith(d.text) ? streamed : d.text;
-      }
-      if (id) acc.messageParts.delete(id);
-      if (typeof d.reasoning === "string" && d.reasoning.trim()) acc.finalizedReasoning = d.reasoning;
-      if (d.reasoning_deferred !== undefined) acc.finalizedReasoningDeferred = d.reasoning_deferred === true;
+      acc.events.push(...partsOfWholeMessage(acc, e));
+      const cut = d.content_deferred === true && !acc.streamed.has(partKey(d.message_id, "text"));
+      acc.deferredAssistantId = cut ? asStr(d.message_id) : undefined;
       const actual = asStr(d.actual_model);
       if (actual) acc.modelLabel = actual;
     }
   } else if (e.type === "message.part") {
-    if (typeof d.text === "string") {
-      if (d.kind === "reasoning") acc.partReasoning += d.text;
-      else {
-        acc.partText += d.text;
-        const id = asStr(d.message_id);
-        if (id) acc.messageParts.set(id, (acc.messageParts.get(id) ?? "") + d.text);
-      }
-    }
-  } else if (e.type === "tool.state" || e.type === "subagent.message") {
-    acc.toolEvents.push(e);
+    acc.events.push(e);
+    if (d.message_id) acc.streamed.add(partKey(d.message_id, d.kind));
+  } else if (
+    e.type === "tool.state" ||
+    e.type === "subagent.message" ||
+    e.type === "context.bridge_handoff" ||
+    isWindowSwitch(e)
+  ) {
+    acc.events.push(e);
   } else if (e.type === "note.recorded") {
     const note = childNote(e);
     if (note) acc.notes.push(note);
@@ -249,17 +248,9 @@ function applyChildRoundEvent(acc: ChildRoundAcc, e: DurableEvent): void {
 }
 
 function finalizeChildRound(acc: ChildRoundAcc): ChildSessionViewData {
-  const settledTools = acc.finished
-    ? acc.toolEvents.map((e) =>
-        (e.data?.state ?? "running") === "running" ? { ...e, data: { ...e.data, state: "interrupted" } } : e,
-      )
-    : [...acc.toolEvents];
   return {
     taskText: acc.taskText,
-    toolEvents: settledTools,
-    reasoningText: acc.finalizedReasoning || acc.partReasoning,
-    reasoningDeferred: acc.finalizedReasoningDeferred || undefined,
-    assistantText: acc.finalizedAssistant || acc.partText,
+    events: [...acc.events],
     deferredAssistantId: acc.deferredAssistantId,
     notes: [...acc.notes],
     finished: acc.finished,

@@ -1159,13 +1159,13 @@ details.nested > summary {
   background: linear-gradient(90deg, transparent, var(--line-strong), transparent);
 }
 
+/* In a narrow place its text runs on over several lines. The title and the switch at the end stay whole. */
 .handoff-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
   padding: 4px 12px;
-  border-radius: var(--r-pill);
+  border-radius: 14px;
   font-size: var(--fs-xs);
+  line-height: 1.5;
+  text-wrap: balance;
   background: var(--surface);
   border: 1px solid var(--line-strong);
   color: var(--sub);
@@ -1182,6 +1182,15 @@ details.nested > summary {
 .handoff-pill b {
   color: var(--ac-text);
   font-weight: 600;
+}
+
+.handoff-pill b,
+.handoff-caret {
+  display: inline-block;
+}
+
+.handoff-pill > * + * {
+  margin-left: 8px;
 }
 
 .handoff-detail {

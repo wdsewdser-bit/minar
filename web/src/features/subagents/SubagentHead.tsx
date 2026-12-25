@@ -3,6 +3,7 @@ import { t } from "../../i18n/translate.ts";
 import { formatSubagentDuration } from "../../lib/format/time.ts";
 import type { LatestReport, SubagentItem } from "../../types.ts";
 import type { LedgerCard } from "../ledger/ledgerView.ts";
+import { plainLine } from "../timeline/toolText.ts";
 import { DeliverNote } from "./DeliverNote.tsx";
 import { StateBadge } from "./StateBadge.tsx";
 import { modelText, subagentFailureText, triggerTag } from "./subagents.ts";
@@ -108,7 +109,7 @@ export function SubagentHead(props: {
           </Show>
         }
       >
-        <Show when={props.report}>{(report) => <ReportButton text={report().text} />}</Show>
+        <Show when={props.report}>{(report) => <ReportButton text={plainLine(report().text)} />}</Show>
       </Show>
     </>
   );

@@ -29,9 +29,11 @@ Object.assign(window, {
       });
     };
     // Stay inside SLOT_INITIAL_TAIL (24) so every turn is rendered; the point is that finished turns run no clock.
+    // The clock belongs to the steps of a reply, so every turn has one.
     for (let i = 0; i <= 20; i++) {
       send(i, "input.enqueued", { input_id: "i" + i, message_id: "m" + i, text: "turn " + i });
       send(i, "run.started", { input_ids: ["i" + i] });
+      send(i, "message.part", { message_id: "a" + i, kind: "text", text: "answer " + i });
       if (i < 20) send(i, "run.finished", { status: "succeeded" });
     }
     const clocks = new Set<number>();

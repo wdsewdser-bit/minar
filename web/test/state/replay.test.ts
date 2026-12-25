@@ -107,7 +107,7 @@ test("a new window keeps the history, shows one card, and survives a later rever
   const cards = turnFlow(events.slice(0, 5)).filter((s) => s.kind === "window");
   assert.deepEqual(
     cards.map((c) => (c as { detail: string }).detail),
-    ["New window, the limit was reached · about 504k tokens before"],
+    ["The limit was reached · about 504k tokens before"],
   );
   online = reduceState(online, { type: "event.received", event: events[5] });
   assert.deepEqual(

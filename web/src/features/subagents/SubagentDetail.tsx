@@ -105,7 +105,7 @@ export function SubagentDetail(props: {
             </Show>
             <div id={id + "-log-panel"} role="tabpanel" aria-labelledby={id + "-log"} hidden={props.tab !== "log"}>
               <ToolContentReader.Provider value={props.readTool}>
-                <ChildLog sessionId={props.view.id} data={data()} running={running()} readMessage={readMessage()} />
+                <ChildLog data={data()} running={running()} readMessage={readMessage()} />
               </ToolContentReader.Provider>
             </div>
             <div

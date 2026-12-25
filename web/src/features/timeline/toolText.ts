@@ -101,11 +101,12 @@ export function firstLine(value: unknown): string {
   return line.length > 90 ? line.slice(0, 90) + "…" : line;
 }
 
-/** A row shows no Markdown: bold text loses its markers. */
+/** A row shows no Markdown: bold text and code lose their marks. What stands in code stays as it is. */
 export const plainLine = (line: string) =>
   line
-    .replace(/\*\*([^*]+?)\*\*/g, "$1")
-    .replace(/\*\*/g, "")
+    .split(/(`[^`]+`)/)
+    .map((part, i) => (i % 2 ? part.slice(1, -1) : part.replaceAll("**", "")))
+    .join("")
     .trim();
 
 export const RATIONALE_PREFIX = /^\s*操作说明\s*[:：]\s*/;

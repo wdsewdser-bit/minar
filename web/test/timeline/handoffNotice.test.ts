@@ -90,7 +90,7 @@ test("the number of the window counts handoffs of this session only and never bo
   const get = (events: DurableEvent[]) => windowLabel(getSessionTimelineProjection(events).window);
   assert.equal(get([start]), "This is window 1");
   assert.match(get([handoff, same]), /This is at least window 2/);
-  assert.match(get([start, handoff, same, revert]), /This is window 2.*New window, the limit was reached.*498k/);
+  assert.match(get([start, handoff, same, revert]), /This is window 2.*The limit was reached.*498k/);
   assert.match(
     get([start, handoff, same, revert, next, late]),
     /This is window 3.*context handed over, the reason was not recorded/,
@@ -105,6 +105,6 @@ test("the number of the window counts handoffs of this session only and never bo
       late,
       ev(7, "context.bridge_handoff", { reason: "requested", epoch_id: "b" }),
     ]),
-    /This is window 3.*New window, the model asked for it after writing the ledger/,
+    /This is window 3.*The model asked for it after writing the ledger/,
   );
 });

@@ -10,9 +10,7 @@ export const isWindowSwitch = (e: DurableEvent) =>
 export function handoffDetail(bridge: DurableEvent | undefined): string {
   if (!bridge) return "";
   const why =
-    bridge.data.reason === "force"
-      ? t("New window, the limit was reached")
-      : t("New window, the model asked for it after writing the ledger");
+    bridge.data.reason === "force" ? t("The limit was reached") : t("The model asked for it after writing the ledger");
   const tokens = Number(bridge.data.input_tokens);
   return Number.isFinite(tokens) && tokens > 0
     ? t("{why} · about {tokens} tokens before", { why, tokens: formatTokens(tokens) })

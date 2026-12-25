@@ -516,8 +516,7 @@ button.child-session-now.is-report:hover {
 }
 
 .cs-task,
-.cs-earlier,
-.cs-process {
+.cs-earlier {
   border: 1px solid var(--line);
   border-radius: var(--r1);
   background: var(--bg);
@@ -558,20 +557,14 @@ button.child-session-now.is-report:hover {
   min-height: 24px;
 }
 
-.cs-earlier,
-.cs-process {
+.cs-earlier {
   padding: var(--s2) var(--s3);
   color: var(--sub);
   font-size: var(--fs-sm);
 }
 
-.cs-earlier[open] > summary,
-.cs-process[open] > summary {
+.cs-earlier[open] > summary {
   margin-bottom: var(--s2);
-}
-
-.cs-earlier .cs-result {
-  margin-top: var(--s2);
 }
 
 .cs-result {
@@ -583,8 +576,8 @@ button.child-session-now.is-report:hover {
   color: var(--text);
 }
 
-.cs-result .markdown-body,
-.cs-result .msg-body {
+.child-session-view .markdown-body,
+.child-session-view .msg-body {
   font-size: var(--fs-sm);
 }
 
@@ -603,10 +596,6 @@ button.child-session-now.is-report:hover {
 
 .child-session-view .tool-card.is-failed > summary {
   background: var(--warn-soft);
-}
-
-.child-session-view .tool-activity {
-  gap: 0;
 }
 
 .cs-latest {
@@ -652,8 +641,7 @@ button.child-session-now.is-report:hover {
   }
 }
 
-/* Child-session process and earlier rounds: always-bordered cards. */
-.fold.act.cs-process,
+/* Earlier rounds: always-bordered cards. */
 .fold.act.cs-earlier {
   margin: 0;
   padding: 0;
@@ -662,23 +650,19 @@ button.child-session-now.is-report:hover {
   color: var(--sub);
 }
 
-.fold.act.cs-process[open] > summary,
 .fold.act.cs-earlier[open] > summary {
   margin-bottom: 0;
   border-bottom: 1px solid var(--line);
 }
 
-.fold.act.cs-process > :not(summary),
 .fold.act.cs-earlier > :not(summary) {
   margin: 8px 10px;
 }
 
-.fold.act.cs-process > .fold.act,
 .fold.act.cs-earlier > .fold.act {
   margin: 8px 10px;
 }
 
-.fold.act.cs-process .fold.act[open],
 .fold.act.cs-earlier .fold.act[open] {
   background: var(--surface);
 }

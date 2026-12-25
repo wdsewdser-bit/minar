@@ -16,6 +16,7 @@ import { turnFlow } from "../../src/features/timeline/turnFlow.ts";
 import { stateLabel } from "../../src/lib/labels.ts";
 import type { DurableEvent, SubagentItem } from "../../src/types.ts";
 import { event } from "../helpers/events.ts";
+import { htmlOf } from "../helpers/html.ts";
 import { ssrServer } from "../helpers/viteServer.ts";
 
 const { load, openTools } = await ssrServer();
@@ -28,13 +29,20 @@ const { ToolCard } = await load("/src/features/timeline/ToolCard.tsx");
 
 const { toolActivity } = await load("/src/features/timeline/toolCalls.ts");
 
-const { childProcessCounts } = await load("/src/features/subagents/ChildProcess.tsx");
-
 const { ChildLog } = await load("/src/features/subagents/ChildLog.tsx");
 
 const { cleanRationale } = await load("/src/features/timeline/toolText.ts");
 
 const finalized = (seq: string) => event(seq, "message.finalized");
+
+/** The parts of a round in their order, short. */
+const flowOf = (view: { events: DurableEvent[] }) =>
+  turnFlow(view.events).map((s) =>
+    "text" in s ? `${s.kind}: ${s.text}` : s.kind === "group" ? `${s.items.length} steps` : s.kind,
+  );
+
+const logOf = (events: DurableEvent[], running = false) =>
+  htmlOf(() => createComponent(ChildLog, { data: buildChildSessionView(events), running }));
 
 test("tool summary separates the state and cleans the rationale without changing the body text", () => {
   assert.equal(cleanRationale("  操作说明 : 检查目录\n保留下一行"), "检查目录");
@@ -384,7 +392,7 @@ test("buildChildSessionView and mergeChildEvents support incremental live stream
       type: "message.part",
       event_version: 1,
       at_ms: 13,
-      data: { kind: "reasoning", text: "thinking..." },
+      data: { message_id: "m1", kind: "reasoning", text: "thinking..." },
     },
     {
       event_id: "5",
@@ -394,15 +402,13 @@ test("buildChildSessionView and mergeChildEvents support incremental live stream
       type: "message.part",
       event_version: 1,
       at_ms: 14,
-      data: { kind: "text", text: "partial " },
+      data: { message_id: "m1", kind: "text", text: "partial " },
     },
   ];
   const liveView = buildChildSessionView(page1);
   assert.equal(liveView.finished, false);
   assert.equal(liveView.taskText, "check repo");
-  assert.equal(liveView.assistantText, "partial ");
-  assert.equal(liveView.reasoningText, "thinking...");
-  assert.equal(liveView.toolEvents.length, 1);
+  assert.deepEqual(flowOf(liveView), ["tool", "reasoning: thinking...", "text: partial"]);
   assert.equal(liveView.lastSeq, "5");
 
   const page2: DurableEvent[] = [
@@ -414,7 +420,7 @@ test("buildChildSessionView and mergeChildEvents support incremental live stream
       type: "message.part",
       event_version: 1,
       at_ms: 14,
-      data: { kind: "text", text: "partial " },
+      data: { message_id: "m1", kind: "text", text: "partial " },
     },
     {
       event_id: "6",
@@ -434,7 +440,7 @@ test("buildChildSessionView and mergeChildEvents support incremental live stream
       type: "message.finalized",
       event_version: 1,
       at_ms: 16,
-      data: { role: "assistant", text: "final conclusion" },
+      data: { message_id: "m2", role: "assistant", text: "final conclusion" },
     },
     {
       event_id: "8",
@@ -461,7 +467,7 @@ test("buildChildSessionView and mergeChildEvents support incremental live stream
   assert.equal(merged.length, 9);
   const doneView = buildChildSessionView(merged);
   assert.equal(doneView.finished, true);
-  assert.equal(doneView.assistantText, "final conclusion");
+  assert.deepEqual(flowOf(doneView), ["tool", "reasoning: thinking...", "text: partial", "text: final conclusion"]);
   assert.equal(doneView.terminalStatus, "failed");
   assert.equal(doneView.terminalReason, "deadline exceeded");
   assert.equal(doneView.lastSeq, "9");
@@ -524,28 +530,103 @@ test("resumed child session view shows the latest round and keeps earlier ones",
   const view = buildChildSessionView(events);
   assert.equal(view.finished, false);
   assert.equal(view.taskText, "follow-up task");
-  assert.equal(view.assistantText, "");
-  assert.equal(view.toolEvents.length, 0);
+  assert.deepEqual(view.events, []);
   assert.equal(view.lastSeq, "7");
   assert.equal(view.earlier.length, 1);
-  assert.equal(view.earlier[0].assistantText, "first conclusion");
-  assert.equal(view.earlier[0].toolEvents.length, 1);
+  assert.deepEqual(flowOf(view.earlier[0]), ["tool", "text: first conclusion"]);
+});
+
+/** A subagent on the Claude SDK: one message for the whole run, with its tools in between. */
+const oneMessage = (end: DurableEvent[] = []) => {
+  const part = (seq: number, text: string, kind = "text") =>
+    event(seq, "message.part", { message_id: "m1", kind, text });
+  const call = (seq: number, id: string) => event(seq, "tool.state", { call_id: id, name: "read", state: "completed" });
+  return [
+    event(1, "message.finalized", { role: "user", text: "check the parser" }),
+    event(2, "run.started"),
+    part(3, "I read the parser."),
+    call(4, "a"),
+    part(5, "The lexer is next."),
+    call(6, "b"),
+    call(7, "c"),
+    part(8, "Both are fine."),
+    ...end,
+  ];
+};
+
+test("every text of a subagent stands between the steps that it belongs to", () => {
+  const working = oneMessage();
+  assert.deepEqual(flowOf(buildChildSessionView(working)), [
+    "text: I read the parser.",
+    "tool",
+    "text: The lexer is next.",
+    "2 steps",
+    "text: Both are fine.",
+  ]);
+  const inOrder =
+    /<p>I read the parser\.<\/p>.*tool-card.*<p>The lexer is next\.<\/p>.*2 actions.*<p>Both are fine\.<\/p>/s;
+  assert.match(logOf(working, true), inOrder);
+  assert.doesNotMatch(logOf(working, true), /Result of the subagent/);
+
+  // The whole message repeats its parts, and only the text after the last step is the result.
+  const whole = "I read the parser.The lexer is next.Both are fine.";
+  const done = logOf(
+    oneMessage([
+      event(9, "message.finalized", { message_id: "m1", role: "assistant", text: whole, content_deferred: true }),
+      event(10, "run.finished", { status: "succeeded" }),
+    ]),
+  );
+  assert.match(done, inOrder);
+  assert.equal(done.split("Both are fine.").length, 2, "nothing is shown twice");
+  const result = /2 actions.*Result of the subagent.*Both are fine\./s;
+  assert.match(done, result);
+  assert.doesNotMatch(done, /The text may be incomplete/);
+  const late = { message_id: "m2", call_id: "p", child_id: "s", text: "one more", state: "ended" };
+  const end = [event(9, "run.finished", { status: "succeeded" }), event(10, "subagent.message", late)];
+  assert.match(logOf(oneMessage(end)), result, "a message that nobody read comes after the result");
+
+  const stopped = logOf(oneMessage([event(9, "run.finished", { status: "failed", reason: "stopped" })]));
+  assert.match(stopped, inOrder);
+  assert.doesNotMatch(stopped, /Result of the subagent/);
+});
+
+test("an earlier round shows its texts and steps in their order too", () => {
+  const events = oneMessage([
+    event(9, "run.finished", { status: "succeeded" }),
+    event(10, "message.finalized", { role: "user", text: "and the tests" }),
+    event(11, "run.started"),
+  ]);
+  const view = buildChildSessionView(events);
+  assert.deepEqual(view.events, []);
+  assert.equal(flowOf(view.earlier[0]).length, 5);
+  assert.match(logOf(events, true), /Turn 1.*3 tool calls/s);
 });
 
 test("what the main session tells a child at work is a line of its log, not a new task", () => {
-  const view = buildChildSessionView([
+  const told = (seq: number, id: string, text: string, state: string) =>
+    event(seq, "subagent.message", { message_id: "m" + id, call_id: "p" + id, child_id: "s", text, state });
+  const step = (seq: number, id: string) => event(seq, "tool.state", { call_id: id, name: "read", state: "completed" });
+  const events = [
     event(1, "input.enqueued", { text: "check the parser" }),
     event(2, "message.finalized", { role: "user", text: "You are a subagent.\ncheck the parser" }),
     event(3, "run.started"),
-    event(4, "tool.state", { call_id: "a", name: "read", state: "completed" }),
-    event(5, "subagent.message", { message_id: "m1", call_id: "p1", text: "skip the tests", state: "delivered" }),
-    event(6, "message.finalized", { role: "user", text: "[Message]\n\nskip the tests" }),
-    event(7, "subagent.message", { message_id: "m2", call_id: "p2", text: "one more", state: "ended" }),
-  ]);
+    step(4, "a"),
+    step(5, "b"),
+    told(6, "1", "skip the tests", "delivered"),
+    event(7, "message.finalized", { role: "user", text: "[Message]\n\nskip the tests" }),
+    step(8, "c"),
+    told(9, "2", "one more", "ended"),
+  ];
+  const view = buildChildSessionView(events);
   assert.equal(view.taskText, "You are a subagent.\ncheck the parser");
-  assert.equal(childProcessCounts(view).count, 1, "a message is no tool");
-  const html = renderToString(() => createComponent(ToolActivity, { events: view.toolEvents }));
-  assert.match(html, /Message.*skip the tests.*Message.*Not read.*one more/s);
+  assert.deepEqual(flowOf(view), ["2 steps", "message", "tool", "message"], "a closed group does not hide a message");
+  assert.match(logOf(events, true), /2 actions.*Message.*skip the tests.*Message.*Not read.*one more/s);
+
+  const next = [event(10, "run.finished", { status: "succeeded" }), event(11, "run.started")];
+  assert.match(logOf([...events, ...next]), /Turn 1.*3 tool calls/s, "a message is no tool");
+  // The main session shows the message at the call that sent it.
+  const inMain = events.map((e) => ({ ...e, stream_id: "parent" }));
+  assert.deepEqual(flowOf({ events: inMain }), ["3 steps"]);
 });
 
 test("a round that ends with a question is no failure, and shows the question until the subagent goes on", () => {
@@ -563,11 +644,9 @@ test("a round that ends with a question is no failure, and shows the question un
   ];
   const view = buildChildSessionView(asked);
   assert.deepEqual([view.terminalStatus, view.question, view.terminalReason], ["waiting", text, undefined]);
-  const log = (data: object) =>
-    renderToString(() => createComponent(ChildLog, { sessionId: "c1", data, running: false }));
+  const log = (data: object) => htmlOf(() => createComponent(ChildLog, { data, running: false }));
   assert.match(log(view), /Question of the subagent.*Which branch\?.*Both of them build\./s);
-  const work = renderToString(() => createComponent(ToolActivity, { events: view.toolEvents }));
-  assert.match(work, /Question.*Which branch\?/s);
+  assert.match(log(view), /tool-card.*Question.*Which branch\?/s);
   assert.doesNotMatch(log(view), /role="alert"/);
 
   const next = buildChildSessionView([
@@ -581,37 +660,28 @@ test("a round that ends with a question is no failure, and shows the question un
 });
 
 test("the closed thought of a subagent on Claude shows its end, also when only the start of the round names the model", () => {
-  const data = buildChildSessionView([
+  const html = logOf([
     event(1, "run.started", { tier: "med", model: "claude-opus-5-6" }),
     event(2, "message.part", { kind: "reasoning", text: "Reading the code.\nPlanning the change.\n" }),
     event(3, "tool.state", { call_id: "a", name: "read", state: "failed" }),
     event(4, "run.finished", { status: "failed", reason: "stopped" }),
   ]);
-  const html = renderToString(() => createComponent(ChildLog, { sessionId: "c1", data, running: false }));
   assert.match(html, />Planning the change\.</);
 });
 
 test("tools left running by a finished child run show as interrupted", () => {
-  const ev = (seq: number, type: string, data: Record<string, unknown>): DurableEvent => ({
-    event_id: String(seq),
-    stream_id: "c1",
-    seq: String(seq),
-    gseq: String(seq),
-    type,
-    event_version: 1,
-    at_ms: seq,
-    data,
-  });
-  const events = [ev(1, "run.started", {}), ev(2, "tool.state", { call_id: "a", name: "run_code", state: "running" })];
-  assert.equal(buildChildSessionView(events).toolEvents[0].data?.state, "running");
-  const done = buildChildSessionView([
-    ...events,
-    ev(3, "run.finished", {
-      status: "failed",
-      reason: "Interrupted by a restart of the server; it can be tried again",
-    }),
-  ]);
-  assert.equal(done.toolEvents[0].data?.state, "interrupted");
+  const events = [
+    event(1, "run.started"),
+    event(2, "tool.state", { call_id: "a", name: "run_code", state: "running" }),
+  ];
+  assert.match(logOf(events, true), /st-running/);
+  const reason = "Interrupted by a restart of the server; it can be tried again";
+  const ended = [...events, event(3, "run.finished", { status: "failed", reason })];
+  // The list can say that it works again before the new round has an event.
+  for (const running of [false, true]) {
+    assert.match(logOf(ended, running), /st-interrupted/);
+    assert.doesNotMatch(logOf(ended, running), /st-running/);
+  }
 });
 
 test("child view merges on-demand tool content back into the deferred tool event", async () => {
@@ -641,7 +711,7 @@ test("child view merges on-demand tool content back into the deferred tool event
   assert.equal(events[0].data.h_summary, "sum");
   assert.equal(events[1], other);
   assert.deepEqual(
-    buildChildSessionView(events).toolEvents.map((e) => e.seq),
+    buildChildSessionView(events).events.map((e) => e.seq),
     ["2", "3"],
   );
   const [loaded, pending] = toolActivity(events);
@@ -654,35 +724,26 @@ test("child view merges on-demand tool content back into the deferred tool event
   assert.equal(refilled[1], other);
 });
 
-test("deferred child finalization preserves matching streamed text and loaded text survives replay", () => {
-  const message = (seq: string, type: string, data: Record<string, unknown>) =>
-    ({
-      event_id: seq,
-      stream_id: "child",
-      seq,
-      gseq: seq,
-      type,
-      event_version: 1,
-      at_ms: 1,
-      data,
-    }) as unknown as DurableEvent;
-  const deferred = message("3", "message.finalized", {
-    message_id: "m1",
-    role: "assistant",
-    text: "preview",
-    content_deferred: true,
-  });
-  const part = message("2", "message.part", { message_id: "m1", kind: "text", text: "preview with tail" });
-  const unrelated = message("1", "message.part", { message_id: "m0", kind: "text", text: "unrelated" });
-  const inOrder = buildChildSessionView([unrelated, part, deferred]);
-  assert.equal(inOrder.assistantText, "preview with tail");
-  assert.deepEqual(buildChildSessionView([deferred, part, unrelated]), inOrder);
-  assert.equal(buildChildSessionView([unrelated, deferred]).assistantText, "preview");
-  assert.equal(buildChildSessionView([deferred]).deferredAssistantId, "m1");
+test("a message that came without parts counts as one, and its full text is offered when only the beginning came", () => {
+  const whole = (data: object) => event(3, "message.finalized", { message_id: "m1", role: "assistant", ...data });
+  const cut = whole({ text: "preview", content_deferred: true, reasoning: "first ideas", reasoning_deferred: true });
+  const part = event(2, "message.part", { message_id: "m1", kind: "text", text: "preview with tail" });
+  const other = event(1, "message.part", { message_id: "m0", kind: "text", text: "unrelated" });
+
+  const alone = buildChildSessionView([other, cut]);
+  assert.deepEqual(flowOf(alone), ["text: unrelated", "reasoning: first ideas…", "text: preview"]);
+  assert.equal(alone.deferredAssistantId, "m1");
+  // Parts are complete, so nothing is left to load, and a thought does not come after its text.
+  const streamed = buildChildSessionView([other, part, cut]);
+  assert.deepEqual(flowOf(streamed), ["text: unrelated", "text: preview with tail"]);
+  assert.equal(streamed.deferredAssistantId, undefined);
+  assert.deepEqual(buildChildSessionView([cut, part, other]), streamed);
+
+  const deferred = whole({ text: "preview", content_deferred: true });
   const loaded = applyChildMessageContent([deferred], "m1", "preview with full text");
   for (const events of [loaded, mergeChildEvents(loaded, [deferred]), carryLoadedChildContent(loaded, [deferred])]) {
     const view = buildChildSessionView(events);
-    assert.equal(view.assistantText, "preview with full text");
+    assert.deepEqual(flowOf(view), ["text: preview with full text"]);
     assert.equal(view.deferredAssistantId, undefined);
   }
 });

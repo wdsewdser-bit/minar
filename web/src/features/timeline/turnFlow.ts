@@ -35,6 +35,8 @@ export type FlowSegment =
   | GroupChildSegment
   | { kind: "text"; key: string; text: string; messageId: string }
   | { kind: "report"; key: string; callId: string; text: string; images?: unknown[] }
+  /** What the main session told a subagent at work. */
+  | { kind: "message"; key: string; callId: string }
   | { kind: "group"; key: string; callId: string; items: GroupChildSegment[] }
   | { kind: "window"; key: string; epochId?: string; detail: string };
 
@@ -174,6 +176,16 @@ function stepTurnFlowAcc(st: TurnFlowAcc, e: DurableEvent): void {
     st.dirtyCleaned = true;
     return;
   }
+  if (e.type === "subagent.message") {
+    // The main session shows it at the call that sent it. In the log of the subagent there is no such call.
+    if (typeof d.call_id !== "string" || d.child_id !== e.stream_id || st.seen.has(d.call_id)) return;
+    st.seen.add(d.call_id);
+    const seg: FlowSegment = { kind: "message", key: e.seq, callId: d.call_id };
+    st.rawOut.push(seg);
+    st.cleanedByRaw.push(seg);
+    st.dirtyCleaned = true;
+    return;
+  }
   if (e.type === "message.part") {
     const kind = d.kind === "reasoning" ? "reasoning" : "text";
     const text = String(d.text ?? "");
@@ -273,6 +285,7 @@ function sameSegment(a: FlowSegment, b: FlowSegment): boolean {
   if (a.kind === "text" && b.kind === "text") return a.text === b.text && a.messageId === b.messageId;
   if (a.kind === "reasoning" && b.kind === "reasoning") return a.text === b.text && a.messageId === b.messageId;
   if (a.kind === "tool" && b.kind === "tool") return a.callId === b.callId;
+  if (a.kind === "message" && b.kind === "message") return a.callId === b.callId;
   if (a.kind === "report" && b.kind === "report")
     return a.callId === b.callId && a.text === b.text && a.images === b.images;
   if (a.kind === "window" && b.kind === "window") return a.detail === b.detail;

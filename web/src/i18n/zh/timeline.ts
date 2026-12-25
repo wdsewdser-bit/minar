@@ -201,8 +201,8 @@ export const timeline = {
   "no reading": "缺少读数",
   "{name} used {from}→{to} ({change})": "{name}已用 {from}→{to}（{change}）",
   "Quota of the subscription: no reading": "订阅额度：未取得读数",
-  "New window, the limit was reached": "超过上限，自动换窗",
-  "New window, the model asked for it after writing the ledger": "模型记账后主动换窗",
+  "The limit was reached": "超过上限，自动换窗",
+  "The model asked for it after writing the ledger": "模型记账后主动换窗",
   "{why} · about {tokens} tokens before": "{why} · 换窗前约 {tokens} tokens",
   "Withdrawn · not delivered": "已撤回 · 未投递",
 };

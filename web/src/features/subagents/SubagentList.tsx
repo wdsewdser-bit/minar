@@ -6,6 +6,7 @@ import { t } from "../../i18n/translate.ts";
 import { formatSubagentDuration } from "../../lib/format/time.ts";
 import type { DurableEvent, SubagentItem, TeamBoard } from "../../types.ts";
 import { ChatImageThumbs } from "../attachments/ChatImageThumbs.tsx";
+import { plainLine } from "../timeline/toolText.ts";
 import { DeliverNote } from "./DeliverNote.tsx";
 import { StateBadge } from "./StateBadge.tsx";
 import {
@@ -126,7 +127,7 @@ export function SubagentList(props: {
         const duration = () => formatSubagentDuration(item(), props.now);
         const task = () => item().task_summary || item().trigger_reason || item().brief || t("Task of the subagent");
         const name = () => item().name || t("Subagent");
-        const report = () => item().latest_report?.text;
+        const report = () => plainLine(item().latest_report?.text ?? "");
         const resident = () => residentPhases().get(item().child_id);
         return (
           <li class="agent-item">

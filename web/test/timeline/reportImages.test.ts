@@ -47,8 +47,9 @@ test("report line renders a lazy thumbnail grid and plain text without images", 
   assert.match(html, /chat-img-grid/);
   assert.equal((html.match(/loading="lazy"/g) ?? []).length, 2);
   assert.ok(html.includes(IMG.url));
-  const plain = renderToString(() => createComponent(ReportLine, { text: "只有文字" }));
-  assert.ok(plain.includes("只有文字"));
+  const text = "**只有文字**，改了 `web/**/*.ts`";
+  const plain = renderToString(() => createComponent(ReportLine, { text }));
+  assert.ok(plain.includes("只有文字，改了 web/**/*.ts"), "a line shows no marks of Markdown");
   assert.doesNotMatch(plain, /chat-img-thumb/);
 });
 

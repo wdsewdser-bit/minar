@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildChildSessionView } from "../../src/features/subagents/childView.ts";
 import { copyMessageText } from "../../src/features/timeline/copyMessage.ts";
 import { reduceState } from "../../src/state/reducer.ts";
 import { createInitialState } from "../../src/state/selectors.ts";
-import { baselineCommit, s1Event, streamEvent } from "../helpers/events.ts";
+import { baselineCommit, s1Event } from "../helpers/events.ts";
 
 test("loaded thinking survives a replay", () => {
   const finalized = s1Event(2, "message.finalized", {
@@ -39,19 +38,6 @@ test("loaded thinking survives a replay", () => {
   msg = state.sessions.s1?.messages.find((m) => m.message_id === "m1");
   assert.equal(msg?.reasoning, "full reasoning text loaded in chunks");
   assert.equal(msg?.reasoningDeferred, false);
-});
-
-test("the thinking of a subagent that is not loaded yet is marked", () => {
-  const finalized = streamEvent(1, "child-1", "message.finalized", {
-    message_id: "cm1",
-    role: "assistant",
-    text: "done",
-    reasoning: "preview reasoning...",
-    reasoning_deferred: true,
-  });
-  const v1 = buildChildSessionView([finalized]);
-  assert.equal(v1.reasoningText, "preview reasoning...");
-  assert.equal(v1.reasoningDeferred, true);
 });
 
 test("a text and its thinking are loaded independently", async () => {

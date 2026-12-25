@@ -16,8 +16,6 @@ export function createTurnSegments(turn: {
   events: Accessor<DurableEvent[]>;
   running: Accessor<boolean>;
   pending: Accessor<TurnFlowOptions["pending"]>;
-  /** Without durable parts there is nothing to put in order. */
-  hasReply: Accessor<boolean>;
   thinkingFoldId: (messageId: string) => string;
 }) {
   const liveFoldParts = new Map<string, string>();
@@ -52,7 +50,6 @@ export function createTurnSegments(turn: {
   };
 
   const segments = createMemo(() => {
-    if (!turn.hasReply()) return new Map<string, FlowSegment>();
     for (const fold of seenOutside) if (isFoldOpen(fold)) pinnedOutside.add(fold);
     const options: TurnFlowOptions = { liveTail: turn.running(), pending: turn.pending() };
     const plain = turnFlow(turn.events(), options);
