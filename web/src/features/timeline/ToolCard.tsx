@@ -99,7 +99,7 @@ export function ToolCard(props: {
       <Match when={childAction(props.tool)}>
         {(action) => <SubagentActionCard tool={props.tool} action={action()} now={props.now} />}
       </Match>
-      <Match when={props.tool.name === "subagent.message"}>
+      <Match when={props.tool.name === "subagent.message" || props.tool.name === "ask_parent"}>
         <SubagentMessageRow tool={props.tool} />
       </Match>
       <Match when={props.tool.name === "subagent"}>

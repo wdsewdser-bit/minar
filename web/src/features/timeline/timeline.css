@@ -439,6 +439,10 @@ details.nested > summary {
   color: var(--ac-text);
 }
 
+.fold.subagent-card > summary .st-waiting {
+  color: var(--attn);
+}
+
 .fold.subagent-card > summary .st-failed,
 .fold.subagent-card > summary .st-interrupted {
   color: var(--danger);

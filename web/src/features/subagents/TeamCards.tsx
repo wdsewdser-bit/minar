@@ -8,6 +8,7 @@ const cardStateLabel = {
   running: "进行中",
   ready_to_verify: "待验收",
   needs_work: "需修改",
+  waiting: "等待回复",
   accepted: "已验收",
 } as const;
 

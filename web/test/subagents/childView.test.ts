@@ -30,6 +30,8 @@ const { toolActivity } = await load("/src/features/timeline/toolCalls.ts");
 
 const { childProcessCounts } = await load("/src/features/subagents/ChildProcess.tsx");
 
+const { ChildLog } = await load("/src/features/subagents/ChildLog.tsx");
+
 const { cleanRationale } = await load("/src/features/timeline/toolText.ts");
 
 const finalized = (seq: string) => event(seq, "message.finalized");
@@ -544,6 +546,38 @@ test("what the main session tells a child at work is a line of its log, not a ne
   assert.equal(childProcessCounts(view).count, 1, "a message is no tool");
   const html = renderToString(() => createComponent(ToolActivity, { events: view.toolEvents }));
   assert.match(html, /插话.*skip the tests.*插话.*未读到.*one more/s);
+});
+
+test("a round that ends with a question is no failure, and shows the question until the subagent goes on", () => {
+  const text = "Which branch?\nBoth of them build.";
+  const asked = [
+    event(1, "message.finalized", { role: "user", text: "merge the branch" }),
+    event(2, "run.started"),
+    event(3, "tool.state", {
+      call_id: "q",
+      name: "ask_parent",
+      arguments: { text, mode: "pause" },
+      state: "completed",
+    }),
+    event(4, "run.finished", { status: "failed", reason: "asks_parent: " + text }),
+  ];
+  const view = buildChildSessionView(asked);
+  assert.deepEqual([view.terminalStatus, view.question, view.terminalReason], ["waiting", text, undefined]);
+  const log = (data: object) =>
+    renderToString(() => createComponent(ChildLog, { sessionId: "c1", data, running: false }));
+  assert.match(log(view), /子代理的问题.*Which branch\?.*Both of them build\./s);
+  const work = renderToString(() => createComponent(ToolActivity, { events: view.toolEvents }));
+  assert.match(work, /请示.*Which branch\?/s);
+  assert.doesNotMatch(log(view), /role="alert"/);
+
+  const next = buildChildSessionView([
+    ...asked,
+    event(5, "message.finalized", { role: "user", text: "the newer one" }),
+    event(6, "run.started"),
+  ]);
+  assert.equal(next.question, undefined);
+  assert.match(log(next), /第.*1.*轮.*以提问结束/s);
+  assert.doesNotMatch(log(next), /子代理的问题/);
 });
 
 test("tools left running by a finished child run show as interrupted", () => {
