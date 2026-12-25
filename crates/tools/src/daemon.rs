@@ -521,7 +521,6 @@ struct DaemonManagerShared {
     default_cleanup_timeout: Duration,
     store: Option<Store>,
     session_ctx: Mutex<Option<DaemonSessionContext>>,
-    #[cfg(any(windows, target_os = "linux"))]
     watched: Mutex<HashMap<String, (String, i64)>>,
     registry: Mutex<DaemonRegistryInner>,
     wake_notify: Mutex<Option<Arc<tokio::sync::Notify>>>,
@@ -652,7 +651,6 @@ impl DaemonManagerShared {
 /// Managed daemon supervisor with atomic Starting slot, active exit watcher, UTF-8-safe ring buffer,
 /// lock-free bounded teardown, and zero-orphan Drop cleanup.
 pub struct DaemonManager {
-    #[cfg(target_os = "linux")]
     starts: Mutex<std::collections::HashSet<String>>,
     keeper: std::sync::OnceLock<KeeperDaemons>,
     background_breakaway: std::sync::atomic::AtomicBool,
@@ -663,7 +661,6 @@ impl DaemonManager {
     /// 创建守护进程管理器 / Create a new DaemonManager rooted at workspace_root.
     pub fn new(workspace_root: impl Into<PathBuf>, store: Option<Store>) -> Self {
         Self {
-            #[cfg(target_os = "linux")]
             starts: Mutex::default(),
             keeper: std::sync::OnceLock::new(),
             background_breakaway: Default::default(),
@@ -673,7 +670,6 @@ impl DaemonManager {
                 default_cleanup_timeout: DEFAULT_CLEANUP_TIMEOUT,
                 store,
                 session_ctx: Mutex::new(None),
-                #[cfg(any(windows, target_os = "linux"))]
                 watched: Mutex::default(),
                 registry: Mutex::new(DaemonRegistryInner { slots: HashMap::new() }),
                 wake_notify: Mutex::new(None),
@@ -685,26 +681,15 @@ impl DaemonManager {
         self.background_breakaway.store(enabled, Ordering::Release);
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
+    /// Persistent services belong to a session and are found through the data directory.
     fn persistent_owner(&self) -> Option<crate::BackgroundOwner> {
-        let owner = crate::BackgroundOwner {
+        let session = self.shared.session_ctx.lock().unwrap().as_ref()?.session_id.to_string();
+        Some(crate::BackgroundOwner {
             root: self.shared.store.as_ref()?.root_dir().to_owned(),
-            session: self
-                .shared
-                .session_ctx
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|ctx| ctx.session_id.to_string())
-                .unwrap_or_default(),
+            session,
             policy: crate::BackgroundOnSessionEnd::Keep,
             breakaway: self.background_breakaway.load(Ordering::Acquire),
-        };
-        #[cfg(target_os = "linux")]
-        if owner.session.trim().is_empty() {
-            return None;
-        }
-        Some(owner)
+        })
     }
 
     /// Set before this gateway is used. The default path keeps its existing local manager.
@@ -760,7 +745,6 @@ impl DaemonManager {
         let mut ctx = self.shared.session_ctx.lock().unwrap_or_else(|e| e.into_inner());
         *ctx = Some(DaemonSessionContext { workspace_id, session_id, device_id });
         drop(ctx);
-        #[cfg(any(windows, target_os = "linux"))]
         if let Some(owner) = self.persistent_owner() {
             if let Ok(statuses) = owner.list_daemons() {
                 for status in statuses.into_iter().filter(|s| s.state == DaemonState::Running) {
@@ -770,7 +754,6 @@ impl DaemonManager {
         }
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
     fn watch_persistent(&self, owner: crate::BackgroundOwner, status: &DaemonStatus) {
         let name = status.daemon_id.as_str().to_owned();
         let key = (owner.session.clone(), status.started_at_ms);
@@ -830,7 +813,6 @@ impl DaemonManager {
         let ring = LogRingBuffer::new(capacity)?;
         // A session and an explicit persistent launch use different registries.
         // Reserve one name across both paths without locking across process I/O.
-        #[cfg(target_os = "linux")]
         let _starting = if self.shared.store.is_some() {
             struct Starting<'a>(&'a DaemonManager, &'a str);
             impl Drop for Starting<'_> {
@@ -845,13 +827,6 @@ impl DaemonManager {
         } else {
             None
         };
-        #[cfg(not(any(windows, target_os = "linux")))]
-        if opts.persist {
-            return Err(ToolsError::CapabilityUnsupported(
-                "persistent daemons require Windows Job Objects or Linux with GNU timeout".into(),
-            ));
-        }
-        #[cfg(any(windows, target_os = "linux"))]
         if let Some(owner) = self.persistent_owner() {
             if opts.persist {
                 if self.status(id).is_ok_and(|d| d.state == DaemonState::Running) {
@@ -868,12 +843,9 @@ impl DaemonManager {
                 return Err(ToolsError::DaemonAlreadyRunning { id: id.into() });
             }
         } else if opts.persist {
-            #[cfg(target_os = "linux")]
             return Err(ToolsError::CapabilityUnsupported(
                 "persistent daemons require a data store and attached session".into(),
             ));
-            #[cfg(not(target_os = "linux"))]
-            return Err(ToolsError::CapabilityUnsupported("persistent daemons require a data store".into()));
         }
         if let Some(keeper) = self.keeper.get() {
             return keeper.start(id, cmd_str, opts, ring);
@@ -1127,7 +1099,6 @@ impl DaemonManager {
             return Err(ToolsError::InvalidArgument("daemon id must not be empty".to_owned()));
         }
 
-        #[cfg(any(windows, target_os = "linux"))]
         if let Some(owner) = self.persistent_owner() {
             if let Some((status, path)) = owner.daemon(id, false)? {
                 use std::io::{Seek, SeekFrom};
@@ -1193,7 +1164,6 @@ impl DaemonManager {
             return Err(ToolsError::InvalidArgument("daemon id must not be empty".to_owned()));
         }
 
-        #[cfg(any(windows, target_os = "linux"))]
         if let Some(owner) = self.persistent_owner() {
             if let Some((status, _)) = owner.daemon(id, true)? {
                 self.shared.emit_daemon_changed(&status);
@@ -1271,7 +1241,6 @@ impl DaemonManager {
 
     /// 查询单个守护进程状态 / Query status of a daemon.
     pub fn status(&self, id: &str) -> Result<DaemonStatus, ToolsError> {
-        #[cfg(any(windows, target_os = "linux"))]
         if let Some(owner) = self.persistent_owner() {
             if let Some((status, _)) = owner.daemon(id, false)? {
                 return Ok(status);
@@ -1293,15 +1262,11 @@ impl DaemonManager {
     /// 列出全部已登记守护进程 / List all managed daemons ordered by start time.
     pub fn list(&self) -> Vec<DaemonStatus> {
         let mut out = self.list_session_daemons();
-        #[cfg(any(windows, target_os = "linux"))]
         if let Some(owner) = self.persistent_owner() {
             match owner.list_daemons() {
                 Ok(daemons) => {
                     // A stopped local entry may predate an explicit same-ID replacement.
-                    #[cfg(target_os = "linux")]
-                    if !daemons.is_empty() {
-                        out.retain(|entry| !daemons.iter().any(|d| d.daemon_id == entry.daemon_id));
-                    }
+                    out.retain(|entry| !daemons.iter().any(|d| d.daemon_id == entry.daemon_id));
                     out.extend(daemons);
                 }
                 Err(error) => eprintln!("persistent daemon listing failed: {error}"),

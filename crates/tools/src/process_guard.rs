@@ -27,7 +27,6 @@ pub(crate) fn kill_child_bounded(child: &mut Child, deadline: Instant) -> bool {
 }
 
 /// Keep only the last `keep` bytes of a log that grew beyond `limit`.
-#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn trim_log_tail(path: &Path, limit: u64, keep: usize) -> io::Result<()> {
     use std::io::{Read, Seek, SeekFrom, Write};
     debug_assert!(keep as u64 <= limit);
@@ -129,7 +128,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn oversized_log_is_trimmed_to_its_tail() {
         let dir = std::env::temp_dir().join(format!("minar-guard-{}-{}", std::process::id(), line!()));
