@@ -94,10 +94,7 @@ async fn revert_cancels_pending_origin_jobs_before_the_checkpoint_change() {
     assert_eq!(serde_json::from_str::<Value>(&withdrawn.payload).unwrap()["withdrawn"], true);
     assert!(f.events(&sid, "input.enqueued").iter().all(|event| event["role"] != "system_notification"));
     // The independent session's turn is settled by a detached task; let it release the store first.
-    f.until("the end of the independent turn", || {
-        f.service.pending_submissions.lock().unwrap().get(&other).is_none_or(|count| *count == 0)
-    })
-    .await;
+    f.at_rest(&other).await;
     f.shutdown().await;
 }
 

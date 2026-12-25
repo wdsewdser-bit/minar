@@ -81,6 +81,7 @@ pub(super) async fn active_checkpoint(f: &Fixture, sid: &str) -> Value {
 
 /// Takes back everything that came after `checkpoint`, except for files.
 pub(super) async fn revert_to(f: &Fixture, sid: &str, checkpoint: &Value) {
+    f.at_rest(sid).await;
     let seq = f.seq(sid);
     let revert = json!({
         "session_id":sid, "expected_seq":seq, "target_checkpoint_id":checkpoint, "mode":"context_only"

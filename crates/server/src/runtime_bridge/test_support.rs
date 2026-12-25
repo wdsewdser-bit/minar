@@ -309,6 +309,12 @@ impl Fixture {
     pub(super) fn runs_finish<'a>(&'a self, sid: &'a str, count: usize) -> impl std::future::Future<Output = ()> + 'a {
         self.until("the end of a turn", move || self.events(sid, "run.finished").len() >= count)
     }
+    /// Waits until nobody works for the session any more. Only then may it be changed: a turn that a notice started
+    /// stores its last event a moment before that.
+    #[track_caller]
+    pub(super) fn at_rest<'a>(&'a self, sid: &'a str) -> impl std::future::Future<Output = ()> + 'a {
+        self.until("the session at rest", move || !self.service.pending_submissions.lock().unwrap().contains_key(sid))
+    }
     /// Like the function `until`. A failure also shows the last events of every session.
     #[track_caller]
     pub(super) fn until<'a, T: Awaited + 'a>(
