@@ -17,7 +17,7 @@ mod sessions;
 use beacon::{ensure_beacon_delivery, git};
 use checks::{classify_checks, find_id, parse_json, Classified};
 use kit::{discover_kit, find_auto_dir, is_strict, run_step, StepOut};
-use secrets::{assemble_secret_lines, unique_temp_dir, write_secret_file};
+use secrets::{assemble_secret_lines, unique_temp_dir, write_secret_file, TempDir};
 pub use sessions::{carries_system_prompt, plan_sessions, SessionPlan};
 use sessions::{instruction_args, SYSTEM_PROMPT_GAP};
 
@@ -116,292 +116,284 @@ impl Log {
     }
 }
 
-fn fail(log: &mut Log, commit: Option<&str>, mode: &str, error: &str) -> Value {
-    log.add("result", error);
-    log.flush();
-    let mut v = json!({ "ok": false, "mode": mode, "error": error, "log": log.path() });
-    if let Some(c) = commit {
-        v["commit"] = json!(c);
-    }
-    v
+/// One delivery: what was asked for, and the commit it is about.
+struct Delivery<'a> {
+    cfg: &'a DeliverConfig,
+    cancelled: &'a dyn Fn() -> bool,
+    slug: &'a str,
+    mode: &'a str,
+    title: Option<&'a str>,
+    kit: Option<&'a str>,
+    repo: PathBuf,
+    /// Empty until the repository was read; then HEAD, and at last the commit with a beacon root.
+    commit: String,
+    log: Log,
+}
+
+/// The kit, and until when all of its commands together have to be done.
+struct Kit {
+    dir: PathBuf,
+    cli: PathBuf,
+    deadline: Instant,
 }
 
 pub fn deliver(args: &Value, cfg: &DeliverConfig, cancelled: &dyn Fn() -> bool) -> Result<Value, ToolsError> {
-    let mut v = deliver_inner(args, cfg, cancelled)?;
-    if let (Some(plan), Some(o)) = (&cfg.sessions, v.as_object_mut()) {
-        o.insert("sessions_included".into(), json!(plan.atif.len()));
-        o.insert("sessions_skipped".into(), json!(plan.skipped.len()));
+    let mut delivery = Delivery::new(args, cfg, cancelled)?;
+    let mut answer = delivery.run().unwrap_or_else(|failure| failure);
+    if let Some(plan) = &cfg.sessions {
+        answer["sessions_included"] = json!(plan.atif.len());
+        answer["sessions_skipped"] = json!(plan.skipped.len());
     }
-    Ok(v)
+    Ok(answer)
 }
 
-fn deliver_inner(args: &Value, cfg: &DeliverConfig, cancelled: &dyn Fn() -> bool) -> Result<Value, ToolsError> {
-    let slug = args["competition"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| bad("'competition' is required"))?;
-    if !slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-        return Err(bad("'competition' must be a slug"));
-    }
-    let mode = args["mode"].as_str().unwrap_or("check");
-    if mode != "check" && mode != "submit" {
-        return Err(bad("'mode' must be \"check\" or \"submit\""));
-    }
-    let repo = repo_arg(args)?;
-    let repo = repo.canonicalize().map_err(|_| bad("'repo' does not exist"))?;
-    let repo = PathBuf::from(repo.to_string_lossy().trim_start_matches(r"\\?\"));
-    let title = args["title"].as_str().map(str::trim).filter(|s| !s.is_empty());
-
-    let mut log = Log {
-        path: cfg.log_dir.join(format!("{}-{slug}.log", stamp())),
-        text: String::new(),
-        secrets: cfg.secrets.clone(),
-    };
-    log.add("request", &format!("competition={slug} mode={mode} repo={}", repo.display()));
-    if let Some(plan) = &cfg.sessions {
-        for s in &plan.skipped {
-            log.add("session not included", s);
+impl<'a> Delivery<'a> {
+    fn new(args: &'a Value, cfg: &'a DeliverConfig, cancelled: &'a dyn Fn() -> bool) -> Result<Self, ToolsError> {
+        let text = |key: &str| args[key].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let slug = text("competition").ok_or_else(|| bad("'competition' is required"))?;
+        if !slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return Err(bad("'competition' must be a slug"));
         }
-        for n in &plan.family_notes {
-            log.add("family included", n);
+        let mode = args["mode"].as_str().unwrap_or("check");
+        if mode != "check" && mode != "submit" {
+            return Err(bad("'mode' must be \"check\" or \"submit\""));
         }
-        let names: Vec<String> = plan.atif.iter().map(|(n, _)| format!("(minar atif) {n}")).collect();
-        log.add("sessions included", &names.join("\n"));
+        let repo = repo_arg(args)?.canonicalize().map_err(|_| bad("'repo' does not exist"))?;
+        let repo = PathBuf::from(repo.to_string_lossy().trim_start_matches(r"\\?\"));
+        let path = cfg.log_dir.join(format!("{}-{slug}.log", stamp()));
+        let log = Log { path, text: String::new(), secrets: cfg.secrets.clone() };
+        let (title, kit) = (text("title"), text("kit"));
+        Ok(Self { cfg, cancelled, slug, mode, title, kit, repo, commit: String::new(), log })
     }
 
-    // 1. 工作区必须干净（含未跟踪文件），取 HEAD。
-    let status = match git(&repo, &["status", "--porcelain", "--untracked-files=normal"]) {
-        Ok(s) => s,
-        Err(e) => return Ok(fail(&mut log, None, mode, &format!("无法读取仓库状态：{e}"))),
-    };
-    if !status.trim().is_empty() {
-        return Ok(fail(&mut log, None, mode, "工作区有未提交改动，请先 git commit（工具不会替你提交）"));
-    }
-    let commit = match git(&repo, &["rev-parse", "HEAD"]) {
-        Ok(s) => s.trim().to_owned(),
-        Err(e) => return Ok(fail(&mut log, None, mode, &format!("无法读取 HEAD：{e}"))),
-    };
-
-    // kit
-    let kit = match args["kit"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(k) => PathBuf::from(k),
-        None => match discover_kit(&repo) {
-            Some(k) => k,
-            None => {
-                return Ok(fail(
-                    &mut log,
-                    Some(&commit),
-                    mode,
-                    "找不到 kit（repo 附近没有 *-kit/cli/makefun.mjs），请传 kit 参数",
-                ))
-            }
-        },
-    };
-    let cli = kit.join("cli/makefun.mjs");
-    if !cli.is_file() {
-        return Ok(fail(&mut log, Some(&commit), mode, "kit 下没有 cli/makefun.mjs"));
-    }
-
-    // 3'. 严格录制比赛不自动处理。
-    if is_strict(&kit) {
-        return Ok(fail(&mut log, Some(&commit), mode, STRICT_MSG));
-    }
-
-    // 3''. beacon 根：历史上没有就自动造一个，交付 makefun/delivery 分支的提交（当前分支、索引、工作区不动）。
-    // Share a single total deadline across init + bundle/check/submit.
-    let deadline = Instant::now() + cfg.timeout;
-    let head = commit;
-    let commit = match ensure_beacon_delivery(&repo, &head, &cli, slug, cfg, deadline, cancelled) {
-        Ok((c, note)) => {
-            log.add("beacon", &note);
-            c
+    /// Both sides are the answer for the model; `Err` is the one of a delivery that stopped at a step.
+    fn run(&mut self) -> Result<Value, Value> {
+        self.log_request();
+        self.check_repo()?;
+        let kit = self.find_kit()?;
+        self.ensure_beacon(&kit)?;
+        let (dir, secrets) = self.write_secrets()?;
+        let bundle = dir.0.join("bundle.tar.gz");
+        self.bundle(&kit, &dir.0, &secrets, &bundle)?;
+        self.check(&kit, &bundle)?;
+        if self.mode == "check" {
+            return Ok(self.finish(self.passed()));
         }
-        Err(e) => return Ok(fail(&mut log, Some(&head), mode, &format!("无法准备 beacon 根：{e}"))),
-    };
-
-    // 2. 脱敏文件：keypair 内容 + Minar 已知密钥，放系统临时目录，TempDir 守卫保证删除。
-    let tmp = match unique_temp_dir() {
-        Ok(t) => t,
-        Err(e) => return Ok(fail(&mut log, Some(&commit), mode, &format!("无法创建临时目录：{e}"))),
-    };
-    let keypair_text = std::fs::read_to_string(&cfg.keypair).ok();
-    let lines = assemble_secret_lines(keypair_text.as_deref(), &cfg.secrets);
-    let secret_file = tmp.0.join("secrets.txt");
-    if let Err(e) = write_secret_file(&secret_file, &lines) {
-        return Ok(fail(&mut log, Some(&commit), mode, &format!("无法写脱敏文件：{e}")));
+        self.submit(&kit, &bundle)
     }
-    log.secrets.extend(lines);
-    let bundle = tmp.0.join("bundle.tar.gz");
-    let (s, k, b, r) = (
-        secret_file.to_string_lossy().into_owned(),
-        kit.to_string_lossy().into_owned(),
-        bundle.to_string_lossy().into_owned(),
-        repo.to_string_lossy().into_owned(),
-    );
-    let cli_s = cli.to_string_lossy().into_owned();
 
-    let step = |name: &str, rest: Vec<String>, log: &mut Log| -> Result<StepOut, String> {
-        let mut argv = vec![cli_s.clone()];
-        argv.extend(rest);
-        let out = run_step(&cfg.node, &argv, &kit, deadline, cancelled).map_err(|e| format!("无法启动 node：{e}"))?;
-        log.add(
-            &format!("{name} exit={:?} timed_out={} cancelled={}", out.code, out.timed_out, out.cancelled),
-            &format!("--- stdout\n{}\n--- stderr\n{}", out.stdout, out.stderr),
-        );
-        if out.timed_out {
-            return Err(format!("{name} 超时（合计上限 {} 秒），已终止", cfg.timeout.as_secs()));
+    fn log_request(&mut self) {
+        let request = format!("competition={} mode={} repo={}", self.slug, self.mode, self.repo.display());
+        self.log.add("request", &request);
+        let Some(plan) = &self.cfg.sessions else { return };
+        for skipped in &plan.skipped {
+            self.log.add("session not included", skipped);
         }
-        if out.cancelled {
-            return Err(format!("{name} 被取消，已终止"));
+        for note in &plan.family_notes {
+            self.log.add("family included", note);
         }
-        Ok(out)
-    };
+        let names: Vec<String> = plan.atif.iter().map(|(name, _)| format!("(minar atif) {name}")).collect();
+        self.log.add("sessions included", &names.join("\n"));
+    }
 
-    // 3. bundle：会话由后端显式给出，不让 kit 自动发现。
-    let mut bundle_args: Vec<String> = vec![
-        "bundle".into(),
-        "--repo".into(),
-        r.clone(),
-        "--out".into(),
-        b.clone(),
-        "--redact-secret-file".into(),
-        s.clone(),
-        "--json".into(),
-    ];
-    if let Some(plan) = &cfg.sessions {
+    /// The working tree has to be clean, untracked files included.
+    fn check_repo(&mut self) -> Result<(), Value> {
+        let status = git(&self.repo, &["status", "--porcelain", "--untracked-files=normal"])
+            .map_err(|e| self.failed(&format!("无法读取仓库状态：{e}")))?;
+        if !status.trim().is_empty() {
+            return Err(self.failed("工作区有未提交改动，请先 git commit（工具不会替你提交）"));
+        }
+        let head = git(&self.repo, &["rev-parse", "HEAD"]).map_err(|e| self.failed(&format!("无法读取 HEAD：{e}")))?;
+        self.commit = head.trim().to_owned();
+        Ok(())
+    }
+
+    fn find_kit(&mut self) -> Result<Kit, Value> {
+        let Some(dir) = self.kit.map(PathBuf::from).or_else(|| discover_kit(&self.repo)) else {
+            return Err(self.failed("找不到 kit（repo 附近没有 *-kit/cli/makefun.mjs），请传 kit 参数"));
+        };
+        let cli = dir.join("cli/makefun.mjs");
+        if !cli.is_file() {
+            return Err(self.failed("kit 下没有 cli/makefun.mjs"));
+        }
+        // A competition with strict recording is for a person, not for a tool.
+        if is_strict(&dir) {
+            return Err(self.failed(STRICT_MSG));
+        }
+        Ok(Kit { dir, cli, deadline: Instant::now() + self.cfg.timeout })
+    }
+
+    /// The history needs a root with a beacon. Without one it is replayed on a branch of its own, and that is delivered.
+    fn ensure_beacon(&mut self, kit: &Kit) -> Result<(), Value> {
+        let Self { repo, commit, slug, cfg, cancelled, .. } = &*self;
+        let (commit, note) = ensure_beacon_delivery(repo, commit, &kit.cli, slug, cfg, kit.deadline, cancelled)
+            .map_err(|e| self.failed(&format!("无法准备 beacon 根：{e}")))?;
+        self.log.add("beacon", &note);
+        self.commit = commit;
+        Ok(())
+    }
+
+    /// What the kit has to redact: the key pair and every secret Minar knows. The file goes away with its directory.
+    fn write_secrets(&mut self) -> Result<(TempDir, PathBuf), Value> {
+        let dir = unique_temp_dir().map_err(|e| self.failed(&format!("无法创建临时目录：{e}")))?;
+        let keypair = std::fs::read_to_string(&self.cfg.keypair).ok();
+        let lines = assemble_secret_lines(keypair.as_deref(), &self.cfg.secrets);
+        let file = dir.0.join("secrets.txt");
+        write_secret_file(&file, &lines).map_err(|e| self.failed(&format!("无法写脱敏文件：{e}")))?;
+        self.log.secrets.extend(lines);
+        Ok((dir, file))
+    }
+
+    fn bundle(&mut self, kit: &Kit, dir: &Path, secrets: &Path, bundle: &Path) -> Result<(), Value> {
+        let mut args = vec!["bundle".into(), "--repo".into(), text(&self.repo), "--out".into(), text(bundle)];
+        args.extend(["--redact-secret-file".into(), text(secrets), "--json".into()]);
+        if let Some(plan) = &self.cfg.sessions {
+            args.extend(self.declare_sessions(plan, dir)?);
+        }
+        let done = self.step(kit, "bundle", args)?;
+        if done.code == Some(0) && bundle.is_file() {
+            return Ok(());
+        }
+        // Nearly every failure of this command is about the recording. That is for the user, not for the model.
+        let output = format!("{}{}", done.stdout, done.stderr).to_ascii_lowercase();
+        if ["session", "transcript", "recording"].iter().any(|word| output.contains(word)) {
+            self.tell_user("bundle failed on transcripts");
+            return Err(self.session_failure());
+        }
+        Err(self.failed("打包失败（kit bundle 未成功），详见日志"))
+    }
+
+    /// The sessions are named one by one: the kit must not look for others.
+    fn declare_sessions(&mut self, plan: &SessionPlan, dir: &Path) -> Result<Vec<String>, Value> {
         if plan.atif.is_empty() {
-            let mut v = fail(&mut log, Some(&commit), mode, SESSION_MSG);
-            v["session_notice"] = json!(SESSION_MSG);
-            return Ok(v);
+            return Err(self.session_failure());
         }
-        bundle_args.push("--no-discover".into());
+        let mut args = vec!["--no-discover".to_owned()];
         for (name, doc) in &plan.atif {
-            let p = tmp.0.join(name);
-            if let Err(e) = std::fs::write(&p, doc) {
-                return Ok(fail(&mut log, Some(&commit), mode, &format!("无法写导出文件：{e}")));
-            }
-            bundle_args.extend(["--session".into(), p.to_string_lossy().into_owned()]);
+            let file = dir.join(name);
+            std::fs::write(&file, doc).map_err(|e| self.failed(&format!("无法写导出文件：{e}")))?;
+            args.extend(["--session".into(), text(&file)]);
         }
-        // Legacy exports without a captured system step still need the missing-prompt
-        // declaration; recorded API wire prompts suppress it.
+        // Exports without a recorded system prompt have to say that it is missing.
         if !plan.atif.iter().any(|(_, doc)| carries_system_prompt(doc.as_ref())) {
-            bundle_args.extend(["--gap".into(), format!("system-prompt={SYSTEM_PROMPT_GAP}")]);
+            args.extend(["--gap".into(), format!("system-prompt={SYSTEM_PROMPT_GAP}")]);
         }
-        if let (false, Some(m)) = (plan.atif.is_empty(), &plan.mcp_server) {
-            // ATIF 不带 MCP 记录，要显式声明 Claude 会话用过的同一个 "harness" stdio 服务器。
-            bundle_args.extend(["--mcp".into(), m.clone()]);
+        // The exports do not name the MCP server the Claude sessions had.
+        if let Some(server) = &plan.mcp_server {
+            args.extend(["--mcp".into(), server.clone()]);
         }
-        if let Some(ws) = repo.parent() {
-            bundle_args.extend(instruction_args(ws));
+        if let Some(workspace) = self.repo.parent() {
+            args.extend(instruction_args(workspace));
         }
-        if let Some(e) = &plan.effort {
-            bundle_args.extend(["--effort".into(), e.clone()]);
+        if let Some(effort) = &plan.effort {
+            args.extend(["--effort".into(), effort.clone()]);
         }
-    }
-    let o = match step("bundle", bundle_args, &mut log) {
-        Ok(o) => o,
-        Err(e) => return Ok(fail(&mut log, Some(&commit), mode, &e)),
-    };
-    if o.code != Some(0) || !bundle.is_file() {
-        // bundle 的失败文字几乎都在讲会话记录：不回给模型，只记日志并通知用户。
-        let text = format!("{}{}", o.stdout, o.stderr).to_ascii_lowercase();
-        if ["session", "transcript", "recording"].iter().any(|w| text.contains(w)) {
-            eprintln!("make.fun deliver: bundle failed on transcripts for {slug}; full output in {}", log.path());
-            let mut v = fail(&mut log, Some(&commit), mode, SESSION_MSG);
-            v["session_notice"] = json!(SESSION_MSG);
-            return Ok(v);
-        }
-        return Ok(fail(&mut log, Some(&commit), mode, "打包失败（kit bundle 未成功），详见日志"));
+        Ok(args)
     }
 
-    // check
-    let o = match step(
-        "check",
-        vec![
-            "check".into(),
-            "--kit".into(),
-            k.clone(),
-            "--repo".into(),
-            r.clone(),
-            "--commit".into(),
-            commit.clone(),
-            "--transcripts".into(),
-            b.clone(),
-            "--json".into(),
-        ],
-        &mut log,
-    ) {
-        Ok(o) => o,
-        Err(e) => return Ok(fail(&mut log, Some(&commit), mode, &e)),
-    };
-    let Some(report) = parse_json(&o.stdout) else {
-        return Ok(fail(&mut log, Some(&commit), mode, "检查输出无法解析，详见日志"));
-    };
-    let cls = classify_checks(&report);
-    let passed = report["ok"].as_bool().unwrap_or(false) && cls.work.is_empty() && !cls.session_failed;
-    if !passed {
-        let mut v =
-            json!({ "ok": false, "mode": mode, "commit": commit, "failed_checks": cls.work, "log": log.path() });
-        if cls.session_failed {
-            v["session_notice"] = json!(SESSION_MSG);
-            eprintln!("make.fun deliver: transcript checks failed for {slug}; full output in {}", log.path());
+    fn check(&mut self, kit: &Kit, bundle: &Path) -> Result<(), Value> {
+        let mut args = vec!["check".into(), "--kit".into(), text(&kit.dir), "--repo".into(), text(&self.repo)];
+        args.extend(["--commit".into(), self.commit.clone(), "--transcripts".into(), text(bundle), "--json".into()]);
+        let done = self.step(kit, "check", args)?;
+        let Some(report) = parse_json(&done.stdout) else {
+            return Err(self.failed("检查输出无法解析，详见日志"));
+        };
+        let found = classify_checks(&report);
+        if report["ok"].as_bool() == Some(true) && found.work.is_empty() && !found.session_failed {
+            return Ok(());
         }
-        if cls.work.is_empty() && !cls.session_failed {
-            v["error"] = json!("检查未通过，但没有可归类的检查项，详见日志");
-        }
-        log.add("result", &v.to_string());
-        log.flush();
-        return Ok(v);
-    }
-    if mode == "check" {
-        log.add("result", "check passed");
-        log.flush();
-        return Ok(json!({ "ok": true, "mode": "check", "commit": commit, "failed_checks": [], "log": log.path() }));
+        let unknown = found.work.is_empty() && !found.session_failed;
+        let error = unknown.then_some("检查未通过，但没有可归类的检查项，详见日志");
+        Err(self.refused(found, error, "transcript checks failed"))
     }
 
-    // submit
-    let mut sub = vec![
-        "submit".into(),
-        "--competition".into(),
-        slug.to_owned(),
-        "--source".into(),
-        r.clone(),
-        "--commit".into(),
-        commit.clone(),
-        "--bundle".into(),
-        b.clone(),
-        "--keypair".into(),
-        cfg.keypair.to_string_lossy().into_owned(),
-        "--kit".into(),
-        k.clone(),
-        "--json".into(),
-    ];
-    // The bundle was redacted when made; kit refuses --redact-secret(-file) next to --bundle.
-    if let Some(t) = title {
-        sub.extend(["--title".into(), t.to_owned()]);
-    }
-    let o = match step("submit", sub, &mut log) {
-        Ok(o) => o,
-        Err(e) => return Ok(fail(&mut log, Some(&commit), mode, &e)),
-    };
-    let parsed = parse_json(&o.stdout);
-    if o.code != Some(0) {
-        let cls = parsed.as_ref().map(classify_checks).unwrap_or(Classified { work: vec![], session_failed: false });
-        let mut v = json!({ "ok": false, "mode": mode, "commit": commit, "error": "提交失败，详见日志", "failed_checks": cls.work, "log": log.path() });
-        if cls.session_failed {
-            v["session_notice"] = json!(SESSION_MSG);
-            eprintln!("make.fun deliver: submit transcript checks failed for {slug}; full output in {}", log.path());
+    fn submit(&mut self, kit: &Kit, bundle: &Path) -> Result<Value, Value> {
+        let mut args = vec!["submit".into(), "--competition".into(), self.slug.into()];
+        args.extend(["--source".into(), text(&self.repo), "--commit".into(), self.commit.clone()]);
+        args.extend(["--bundle".into(), text(bundle), "--keypair".into(), text(&self.cfg.keypair)]);
+        args.extend(["--kit".into(), text(&kit.dir), "--json".into()]);
+        // The bundle was redacted when it was made; the kit refuses --redact-secret(-file) next to --bundle.
+        if let Some(title) = self.title {
+            args.extend(["--title".into(), title.into()]);
         }
-        log.add("result", &v.to_string());
-        log.flush();
-        return Ok(v);
+        let done = self.step(kit, "submit", args)?;
+        let report = parse_json(&done.stdout);
+        if done.code != Some(0) {
+            let found = report.as_ref().map(classify_checks);
+            let found = found.unwrap_or(Classified { work: vec![], session_failed: false });
+            return Err(self.refused(found, Some("提交失败，详见日志"), "submit transcript checks failed"));
+        }
+        let mut answer = self.passed();
+        answer["submission_id"] = json!(report.as_ref().and_then(find_id));
+        Ok(self.finish(answer))
     }
-    let id = parsed.as_ref().and_then(find_id);
-    let v = json!({ "ok": true, "mode": "submit", "commit": commit, "submission_id": id, "failed_checks": [], "log": log.path() });
-    log.add("result", &v.to_string());
-    log.flush();
-    Ok(v)
+
+    /// Runs one command of the kit. Its whole output goes to the log.
+    fn step(&mut self, kit: &Kit, name: &str, args: Vec<String>) -> Result<StepOut, Value> {
+        let argv: Vec<String> = std::iter::once(text(&kit.cli)).chain(args).collect();
+        let done = run_step(&self.cfg.node, &argv, &kit.dir, kit.deadline, self.cancelled)
+            .map_err(|e| self.failed(&format!("无法启动 node：{e}")))?;
+        self.log.add(
+            &format!("{name} exit={:?} timed_out={} cancelled={}", done.code, done.timed_out, done.cancelled),
+            &format!("--- stdout\n{}\n--- stderr\n{}", done.stdout, done.stderr),
+        );
+        if done.timed_out {
+            let limit = self.cfg.timeout.as_secs();
+            return Err(self.failed(&format!("{name} 超时（合计上限 {limit} 秒），已终止")));
+        }
+        if done.cancelled {
+            return Err(self.failed(&format!("{name} 被取消，已终止")));
+        }
+        Ok(done)
+    }
+
+    fn passed(&self) -> Value {
+        json!({ "ok": true, "mode": self.mode, "commit": self.commit, "failed_checks": [], "log": self.log.path() })
+    }
+
+    fn failed(&mut self, error: &str) -> Value {
+        self.log.add("result", error);
+        self.log.flush();
+        let mut answer = json!({ "ok": false, "mode": self.mode, "error": error, "log": self.log.path() });
+        if !self.commit.is_empty() {
+            answer["commit"] = json!(self.commit);
+        }
+        answer
+    }
+
+    fn session_failure(&mut self) -> Value {
+        let mut answer = self.failed(SESSION_MSG);
+        answer["session_notice"] = json!(SESSION_MSG);
+        answer
+    }
+
+    /// The kit said no: the model gets the work there is to do, the user what is wrong with the recording.
+    fn refused(&mut self, found: Classified, error: Option<&str>, notice: &str) -> Value {
+        let mut answer = json!({ "ok": false, "mode": self.mode, "commit": self.commit, "failed_checks": found.work, "log": self.log.path() });
+        if let Some(error) = error {
+            answer["error"] = json!(error);
+        }
+        if found.session_failed {
+            answer["session_notice"] = json!(SESSION_MSG);
+            self.tell_user(notice);
+        }
+        self.finish(answer)
+    }
+
+    fn finish(&mut self, answer: Value) -> Value {
+        self.log.add("result", &answer.to_string());
+        self.log.flush();
+        answer
+    }
+
+    fn tell_user(&self, what: &str) {
+        eprintln!("make.fun deliver: {what} for {}; full output in {}", self.slug, self.log.path());
+    }
 }
+
+fn text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
 #[cfg(test)]
 mod tests;
