@@ -197,8 +197,7 @@ where
     async fn begin_turn(&mut self, mut turn: ActiveTurn) {
         // Inputs accepted before this run started must not wait for its natural end either.
         if !self.pending_turns.is_empty()
-            && self.backend.input_boundary(&self.session_id, &turn.step_provider_id, &turn.run_id)
-                != InputBoundary::NextTurn
+            && self.backend.input_boundary(&self.session_id, &turn.step_provider_id) != InputBoundary::NextTurn
         {
             turn.input_control.enqueue(false);
             if self.pending_turns.iter().any(|queued| queued.request.job_notification_meta.is_none()) {

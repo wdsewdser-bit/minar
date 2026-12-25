@@ -1,7 +1,7 @@
 use super::test_support::Fixture;
 use super::*;
 use harness_runtime::cache_keepalive::Settings;
-use harness_types::{TokenUsage, WireRequest};
+use harness_types::{ChannelKind, TokenUsage, WireRequest};
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shared_settings_persist_and_reject_unknown_fields() {
     let f = Fixture::new();
@@ -521,8 +521,8 @@ fn override_defaults_fixed_count() {
     assert_eq!(s.subagent_max_idle_keepalives, 1);
     s.providers.insert("test".into(), 300);
     s.models.entry("test".into()).or_default().insert("one".into(), 3600);
-    assert_eq!(s.resolve("test", "one", "responses", None).ttl_secs, 3600);
-    assert_eq!(s.resolve("test", "two", "responses", None).ttl_source, "provider");
+    assert_eq!(s.resolve("test", "one", ChannelKind::Responses, None).ttl_secs, 3600);
+    assert_eq!(s.resolve("test", "two", ChannelKind::Responses, None).ttl_source, "provider");
 }
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keepalive_interval_validation_and_persistence() {

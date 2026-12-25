@@ -3,15 +3,14 @@ use crate::{auth::Device, runtime_bridge::ProviderRegistry, Error, Result};
 use futures_util::StreamExt;
 use harness_providers::claude_bridge::{ClaudeCacheBaseline, CACHE_PREFIX_CHANGED};
 use harness_providers::{BoxFuture, CapabilityTable, ModelStream, RequestProvider};
-use harness_runtime::cache_keepalive::{
-    default_ttl_secs, threshold_secs, Keeper, Policy, Probe, SavedKeeper, Settings,
-};
+use harness_runtime::cache_keepalive::{threshold_secs, Keeper, Policy, Probe, SavedKeeper, Settings};
 use harness_store::{
     queries::{cache_keeper_session, CacheKeeperSession},
     Store,
 };
 use harness_types::{
-    is_agy_kind, is_claude_kind, ModelEvent, PreparedRequest, ProviderError, SessionId, TokenUsage, WireRequest,
+    is_claude_kind, ChannelKind, ModelEvent, PreparedRequest, ProviderError, QuotaSource, SessionId, TokenUsage,
+    WireRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

@@ -3,8 +3,8 @@
 use super::*;
 
 /// Rewrite only Anthropic wire cache markers, never nested application data.
-pub(crate) fn set_wire_ttl(kind: &str, payload: &mut Value, ttl: u64) {
-    if kind != "anthropic" || !matches!(ttl, 300 | 3600) {
+pub(crate) fn set_wire_ttl(channel: ChannelKind, payload: &mut Value, ttl: u64) {
+    if channel != ChannelKind::Anthropic || !matches!(ttl, 300 | 3600) {
         return;
     }
     let rewrite = |block: &mut Value| {
@@ -92,7 +92,7 @@ mod tests {
         });
 
         for ttl in [300, 3600] {
-            set_wire_ttl("anthropic", &mut wire, ttl);
+            set_wire_ttl(ChannelKind::Anthropic, &mut wire, ttl);
             let long = json!("1h");
             let expected = (ttl == 3600).then_some(&long);
             for marker in [
@@ -113,9 +113,11 @@ mod tests {
     #[test]
     fn ttl_leaves_compatible_wires_and_unsupported_settings_unchanged() {
         let orig = json!({"tools":[{"cache_control":{"type":"ephemeral","ttl":"1h"}}]});
-        for (kind, ttl) in [("openai", 300), ("chatgpt", 300), ("anthropic", 301)] {
+        for (channel, ttl) in
+            [(ChannelKind::Responses, 300), (ChannelKind::ChatGpt, 300), (ChannelKind::Anthropic, 301)]
+        {
             let mut copy = orig.clone();
-            set_wire_ttl(kind, &mut copy, ttl);
+            set_wire_ttl(channel, &mut copy, ttl);
             assert_eq!(copy, orig);
         }
     }
@@ -123,9 +125,9 @@ mod tests {
     #[test]
     fn ttl_applies_identically_without_moving_breakpoints() {
         let mut v = json!({"system":[{"text":"prefix","cache_control":{"type":"ephemeral"}}],"messages":[{"content":[{"text":"stable","cache_control":{"type":"ephemeral"}}]}]});
-        set_wire_ttl("anthropic", &mut v, 3600);
+        set_wire_ttl(ChannelKind::Anthropic, &mut v, 3600);
         assert_eq!(v["system"][0]["cache_control"]["ttl"], "1h");
-        set_wire_ttl("anthropic", &mut v, 300);
+        set_wire_ttl(ChannelKind::Anthropic, &mut v, 300);
         assert!(v["system"][0]["cache_control"].get("ttl").is_none());
         assert_eq!(v["messages"][0]["content"][0]["text"], "stable");
     }

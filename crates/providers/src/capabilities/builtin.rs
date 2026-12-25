@@ -2,7 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use harness_types::{ProviderId, QuotaBucketId, RequestCapabilities, ThinkingLevel, ThinkingTextAvailability};
+use harness_types::{
+    ChannelKind, ChannelSwitches, ProviderId, QuotaBucketId, RequestCapabilities, ThinkingLevel,
+    ThinkingTextAvailability,
+};
 use DeepSeekThinkingMode::{AlwaysOn, Toggleable};
 use ThinkingLevel::{High, Low, Medium, Off};
 
@@ -248,10 +251,8 @@ pub(super) fn default_entry_for_kind(
     channel_ttl_override: Option<u64>,
     default_max_output_tokens: u64,
 ) -> ModelCapabilityEntry {
-    let ttl = channel_ttl_override.unwrap_or(match provider_kind {
-        "claude" | "claude-bridge" | "chatgpt" => 3600,
-        _ => DEFAULT_NATIVE_CACHE_TTL_SECS,
-    });
+    let channel = ChannelKind::of(provider_kind, ChannelSwitches::default());
+    let ttl = channel_ttl_override.unwrap_or_else(|| channel.default_cache_ttl_secs());
     let mut capabilities = match provider_kind {
         "claude" | "claude-bridge" => RequestCapabilities::claude_subscription(),
         "agy" => RequestCapabilities::agy_cli(),
@@ -262,7 +263,7 @@ pub(super) fn default_entry_for_kind(
     if provider_kind == "deepseek" {
         capabilities.thinking_text_available = ThinkingTextAvailability::Always;
     }
-    let window = if provider_kind == "agy" { AGY_CONTEXT_WINDOW } else { 0 };
+    let window = if channel.is_agy() { AGY_CONTEXT_WINDOW } else { 0 };
     let thinking = default_thinking_mode(provider_kind, &model_id.to_ascii_lowercase());
     ModelCapabilityEntry {
         source: ModelCapabilitySource::Dynamic,

@@ -363,10 +363,6 @@ impl RuntimeService {
     /// What to show for a channel whose cache cannot be kept warm.
     fn unsupported_keepalive(&self, class: &str, cache: &ResolvedCacheStatus) -> Option<Value> {
         let reason = |why: &'static str| if cache.turn_running { "turn_running" } else { why };
-        let interactive_cli = || {
-            let bridge = self.registry.claude_bridge();
-            bridge.is_some_and(|b| b.channel() == harness_providers::ClaudeChannel::InteractiveCli)
-        };
         match class {
             "agy" => Some(json!({
                 "state": "stopped",
@@ -376,7 +372,7 @@ impl RuntimeService {
                 "count": 0,
                 "max_idle_keepalives": 1
             })),
-            "claude-bridge" if interactive_cli() => Some(json!({
+            "claude-bridge" if self.registry.claude_is_interactive() => Some(json!({
                 "state": "stopped",
                 "reason": reason("交互式 Claude CLI 无可验证的分叉保活，已停用"),
                 "ttl_secs": cache.ttl_secs,

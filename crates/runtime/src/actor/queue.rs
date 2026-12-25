@@ -36,7 +36,7 @@ where
                 input.origin_run = Some(turn.run_id.clone());
             }
             let steer = deferred.as_ref().is_some_and(|input| input.policy == InputPolicy::Steer);
-            let boundary = self.backend.input_boundary(&self.session_id, &turn.step_provider_id, &turn.run_id);
+            let boundary = self.backend.input_boundary(&self.session_id, &turn.step_provider_id);
             turn.announce_input(boundary, steer, from_user);
         }
         let device_id = deferred.as_ref().map_or_else(|| DeviceId::new("local-device"), |d| d.device_id.clone());

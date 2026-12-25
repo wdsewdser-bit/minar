@@ -180,8 +180,8 @@ impl harness_runtime::RuntimeBackend for NativeBackend {
     fn capabilities(&self) -> RequestCapabilities {
         self.0.capabilities()
     }
-    fn tier_cache_provider_kind(&self, _: &ProviderId) -> String {
-        "chatgpt".into()
+    fn channel(&self, _: &SessionId, _: &ProviderId) -> Option<harness_types::ChannelKind> {
+        Some(harness_types::ChannelKind::ChatGpt)
     }
     fn run_step(
         &self,
@@ -318,8 +318,8 @@ impl harness_runtime::RuntimeBackend for AnthropicBackend {
     fn capabilities(&self) -> RequestCapabilities {
         self.0.capabilities()
     }
-    fn tier_cache_provider_kind(&self, _: &ProviderId) -> String {
-        "anthropic".into()
+    fn channel(&self, _: &SessionId, _: &ProviderId) -> Option<harness_types::ChannelKind> {
+        Some(harness_types::ChannelKind::Anthropic)
     }
     fn run_step(
         &self,

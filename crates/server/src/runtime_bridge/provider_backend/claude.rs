@@ -3,7 +3,7 @@
 use super::*;
 use crate::bridge_mcp::CatalogOptions;
 use crate::bridge_mcp::{window::WindowTurn, PinnedBridgeCatalog};
-use harness_providers::{claude_bridge::ClaudeContextHandoff, ClaudeChannel};
+use harness_providers::claude_bridge::ClaudeContextHandoff;
 use harness_runtime::{ContextSpecPayload, TurnInputControl};
 use harness_types::{events::ContextActivationReason, UsageBillingProfile};
 use std::path::{Path, PathBuf};
@@ -39,7 +39,7 @@ pub(super) async fn start(
         turn_quota::on_claude_route(&step.plan.dispatcher, store, &step.ids.session, &step.ids.run, &claude).await;
     }
 
-    let interactive = claude.channel() == ClaudeChannel::InteractiveCli;
+    let interactive = step.plan.channel == ChannelKind::ClaudeInteractive;
     let tools = TurnTools::pin(&step, &mut request, interactive, agent_turn)?;
     let offered = tools.window_catalog.clone().unwrap_or_else(|| tools.catalog.clone());
     step.remember_parent(&request, interactive.then_some("claude_interactive_cli_unsupported"), Some(offered));
@@ -191,7 +191,7 @@ impl TurnTools {
     ) -> StepResult<(ClaudeMcpSessionEnv, Option<String>)> {
         let bridge_mcp = Arc::clone(&step.plan.bridge_mcp);
         let child = step.child.as_ref().and_then(|child| child.claude.as_ref());
-        let interactive = claude.channel() == ClaudeChannel::InteractiveCli;
+        let interactive = step.plan.channel == ChannelKind::ClaudeInteractive;
         // A managed child needs the same short-lived call identity as its parent, so that an Ultra lead that waits for
         // a member can attach again after a hot switch. It still has no input boundary of its own.
         let managed_child = child.is_some() && claude.supports_hot_attach() && bridge_mcp.hot_managed_callbacks();
