@@ -67,8 +67,7 @@ where
             self.last_assembled = None;
             return Ok(serde_json::json!({"epoch_id": out.handoff.new_epoch_id}));
         }
-        let mut preview = engine.clone();
-        let handoff = preview.execute_handoff(&self.features, &self.window_messages, HandoffReason::UrgeThreshold);
+        let handoff = engine.preview_bridge_handoff(&self.features, &self.window_messages);
         Ok(serde_json::json!({"epoch_id": engine.state().epoch_id, "tower": handoff.tower.rendered_text,
             "user_request": turn.request.user_input, "has_steer": !turn.request.user_steer_notes.is_empty()}))
     }

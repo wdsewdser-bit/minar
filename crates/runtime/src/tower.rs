@@ -225,6 +225,22 @@ fn is_job_notification_message(msg: &Message) -> bool {
             .any(|item| item.backend == "harness" && item.kind == "job_notification")
 }
 
+/// 只留最近几条后台通知：结果已写进助手的回复和账本，更早的通知只占位置。
+/// Keep only the latest background notices: replies and the ledger already state what came of older ones.
+const RECENT_NOTICES: usize = 5;
+
+fn without_old_notices(messages: &[Message]) -> Vec<Message> {
+    let mut left = RECENT_NOTICES;
+    let mut kept: Vec<Message> = messages.iter().rev().filter(|msg| {
+        if msg.is_pinned || !is_job_notification_message(msg) { return true; }
+        let keep = left > 0;
+        left = left.saturating_sub(1);
+        keep
+    }).cloned().collect();
+    kept.reverse();
+    kept
+}
+
 /// 骨架历史只留能渲染进塔的消息。工具原始输出没有骨架，永远不会被淘汰，却会让之后每回合的快照都再存一份。
 /// Keep only what the tower can render: raw tool output has no skeleton, so nothing would ever
 /// evict it and every later snapshot would store it again.
@@ -243,9 +259,12 @@ fn is_active_turn_trigger(msg: &Message) -> bool {
                 .any(|b| matches!(b, Block::Text { .. } | Block::Image { .. })))
 }
 
+/// 换窗时近期对话（用户和助手消息）的上限 / Limit for the recent conversation carried across a window switch.
+const CONVERSATION_TOKENS: u64 = 7_000;
+
 /// 回合中途换窗保留的触发请求上的说明：请求已在前面窗口处理过，防止模型把它当新请求重做。
 /// Note on a turn trigger kept across an in-turn rollover so the model resumes instead of restarting.
-pub(crate) const RESUMED_TURN_TRIGGER_NOTE: &str = "[Harness 换窗说明] 上面是本回合开始时的请求，不是新消息。前面的窗口已经处理过它并执行了若干步骤（已执行步骤见上下文中的「已执行」列表，最后一步及其结果在下方）。不要从头重做、不要重读已读过的文件，从最后一步之后接着做。";
+pub(crate) const RESUMED_TURN_TRIGGER_NOTE: &str = "[Harness 换窗说明] 上面是本回合开始时的请求，不是新消息。前面的窗口已经处理过它并执行了若干步骤（做过什么见上下文里的任务账本，最后一步及其结果在下方）。不要从头重做、不要重读已读过的文件，从最后一步之后接着做。";
 
 /// Annotate the kept turn trigger when earlier steps of the same turn were dropped from the window.
 fn mark_resumed_turn_trigger(source: &[Message], retained: &mut [Message]) {
@@ -265,7 +284,7 @@ fn mark_resumed_turn_trigger(source: &[Message], retained: &mut [Message]) {
     }
     let trigger_id = source[t_idx].id.clone();
     if let Some(msg) = retained.iter_mut().find(|m| m.id == trigger_id) {
-        let already = msg.blocks.iter().any(|b| matches!(b, Block::Text { text } if text == RESUMED_TURN_TRIGGER_NOTE));
+        let already = msg.blocks.iter().any(|b| matches!(b, Block::Text { text } if text.starts_with("[Harness 换窗说明]")));
         if !already {
             msg.blocks.push(Block::Text { text: RESUMED_TURN_TRIGGER_NOTE.to_string() });
         }
@@ -425,8 +444,8 @@ pub struct TowerEngine {
     // request restores this cache after restart without a second copy in snapshots.
     epoch_prefix: Option<EpochPrefixCache>,
     delegation_tools_schema: Option<serde_json::Value>,
-    /// Set for a handoff whose first message already carries the ledger's standing rules.
-    omit_standing_notes: bool,
+    /// Set for a handoff whose first message carries the latest ledger entry of each task itself.
+    ledger_in_handoff: bool,
     state: TowerStateSnapshot,
 }
 
@@ -444,7 +463,7 @@ impl TowerEngine {
             allow_canonical_prefix_hydration: true,
             epoch_prefix: None,
             delegation_tools_schema: None,
-            omit_standing_notes: false,
+            ledger_in_handoff: false,
             state: TowerStateSnapshot::default(),
         }
     }
@@ -466,7 +485,7 @@ impl TowerEngine {
             state,
             epoch_prefix: None,
             delegation_tools_schema: None,
-            omit_standing_notes: false,
+            ledger_in_handoff: false,
         }
     }
 
@@ -587,7 +606,11 @@ impl TowerEngine {
             self.config.model_window,
             self.config.max_output_reserve,
         );
-        TowerBudget::for_effective_limit(effective_limit)
+        let mut budget = TowerBudget::for_effective_limit(effective_limit);
+        // Bare tool signposts and full notices no longer take conversation room; keep what they used out of the prompt.
+        budget.tier3_tokens = budget.tier3_tokens.min(CONVERSATION_TOKENS);
+        budget.total_tokens = budget.tier1_tokens + budget.tier2_tokens + budget.tier3_tokens;
+        budget
     }
 
     /// Upgrade compatibility: old epochs reuse their actual persisted prefix, never reconstructed literals.
@@ -1060,8 +1083,9 @@ impl TowerEngine {
             final_tower = build_skeletal_tower_with_live_pins(&next_input, features, &live_pins);
         }
 
-        tier3_retained.retain(stays_in_skeletal_history);
-        self.state.recent_skeletal_history = tier3_retained;
+        let mut history = without_old_notices(&tier3_retained);
+        history.retain(stays_in_skeletal_history);
+        self.state.recent_skeletal_history = history;
 
         let new_epoch_no = previous_epoch_no + 1;
         let new_epoch_id = EpochId(format!("epoch-{}", new_epoch_no));
@@ -1296,8 +1320,34 @@ impl TowerEngine {
         BlobRef::from_bytes(&bytes, "application/json")
     }
 
-    pub(crate) fn set_omit_standing_notes(&mut self, omit: bool) {
-        self.omit_standing_notes = omit;
+    pub(crate) fn set_ledger_in_handoff(&mut self, carried: bool) {
+        self.ledger_in_handoff = carried;
+    }
+
+    /// 桥接换窗正文要用的塔。只预览，不改动引擎：封存的塔仍带账本，供之后换通道时使用。
+    /// The tower for a bridge handoff message, which has its own ledger section. A preview only: the
+    /// sealed tower still carries the ledger for a later switch to another channel.
+    pub fn preview_bridge_handoff(&self, features: &HarnessFeatures, window_messages: &[Message]) -> SkeletalHandoffResult {
+        let mut preview = self.clone();
+        preview.ledger_in_handoff = true;
+        preview.execute_handoff(features, window_messages, HandoffReason::UrgeThreshold)
+    }
+
+    /// 交接正文自带每个任务的最新账本，塔里就不再重复；只有更早的“决定”是塔独有的。
+    /// The handoff message lists the latest entry of each task, so the tower does not repeat it. Turning
+    /// that entry into a tombstone still marks the task's older entries historical: settled decisions stay.
+    fn tower_notes(&self) -> Vec<LedgerNoteEntry> {
+        let mut notes = self.state.notes.clone();
+        if !self.ledger_in_handoff { return notes; }
+        let mut listed = BTreeSet::new();
+        for note in notes.iter_mut().rev() {
+            let Some(task) = note.task_key.clone() else { continue };
+            // An inline progress note older than the task's ledger entry is out of date as well.
+            let covered = if note.id.starts_with("bridge-ledger-") { listed.insert(task) }
+                else { note.kind == "progress" && listed.contains(&task) };
+            if covered && !note.is_pinned { note.status = Some("revoked".into()); }
+        }
+        notes
     }
 
     fn build_tower_input(
@@ -1310,21 +1360,10 @@ impl TowerEngine {
             budget,
             core_ledger_summary: self.state.core_ledger_summary.clone(),
             pinned_items: self.state.pinned_items.clone(),
-            notes: self.state.notes.iter().cloned().map(|mut note| {
-                // Only open tasks: the handoff message carries theirs, not a finished task's.
-                let open = self.state.notes.iter().rev().find(|n| n.task_key == note.task_key)
-                    .is_some_and(|n| matches!(n.status.as_deref(), Some("active" | "blocked")));
-                if self.omit_standing_notes && open && note.id.starts_with("bridge-ledger-") {
-                    if let Ok(serde_json::Value::Object(mut entry)) = serde_json::from_str(&note.content) {
-                        entry.remove("standing");
-                        note.content = serde_json::Value::Object(entry).to_string();
-                    }
-                }
-                note
-            }).collect(),
+            notes: self.tower_notes(),
             hot_files: self.state.hot_files.clone(),
             chapter_cards: self.state.chapter_cards.clone(),
-            messages: window_messages.to_vec(),
+            messages: without_old_notices(window_messages),
             image_ttl_turns,
         }
     }

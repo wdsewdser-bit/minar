@@ -2040,12 +2040,12 @@ where
             self.window_messages.append(&mut turn.messages);
         }
         let engine = self.tower_engine.as_mut().expect("checked above");
-        // The new window's first message carries the standing rules.
-        engine.set_omit_standing_notes(managed);
+        // The new window's first message carries the task ledger.
+        engine.set_ledger_in_handoff(managed);
         let handoff = if let Some(store) = &self.store {
             let outcome = crate::rewind::execute_store_api_delegation_handoff(store, &self.session_id,
                 engine, &self.features, &self.window_messages, reason, self.last_file_change_cut);
-            if outcome.is_err() { engine.set_omit_standing_notes(false); }
+            if outcome.is_err() { engine.set_ledger_in_handoff(false); }
             let outcome = outcome?;
             turn.events.extend(outcome.persisted_events.into_iter().map(|(_, event)| event));
             apply_checkpoint_sealed(&mut self.checkpoints, &mut self.active_checkpoint,
@@ -2054,7 +2054,7 @@ where
         } else {
             engine.execute_api_delegation_handoff(&self.features, &self.window_messages, reason)
         };
-        self.tower_engine.as_mut().expect("checked above").set_omit_standing_notes(false);
+        self.tower_engine.as_mut().expect("checked above").set_ledger_in_handoff(false);
         turn.rollovers += 1;
         turn.note_only_without_rollover = false;
         self.window_messages = handoff.retained_messages;

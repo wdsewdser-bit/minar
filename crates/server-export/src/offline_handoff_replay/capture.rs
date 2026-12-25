@@ -1,5 +1,5 @@
 //! Optional measurement of locally captured SDK prompts, independent of reconstructed text.
-use super::{cuts, percentiles, HANDOFF_INTRO, HANDOFF_SECTIONS, SESSION_KINDS};
+use super::{cuts, handoff_intro, percentiles, HANDOFF_SECTIONS, SESSION_KINDS};
 use harness_store::Store;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -35,7 +35,7 @@ struct Row {
 }
 
 fn overlap(prompt: &str) -> Option<Overlap> {
-    let mut tail = prompt.strip_prefix(HANDOFF_INTRO)?;
+    let mut tail = prompt.strip_prefix(handoff_intro()?.as_str())?;
     let mut parts = [""; 5];
     for (i, (_, label)) in HANDOFF_SECTIONS[..5].iter().enumerate() {
         tail = tail.strip_prefix(label)?;
@@ -143,8 +143,8 @@ mod tests {
     #[test]
     fn captured_framing_does_not_guess_ambiguous_sections() {
         let packet = format!(
-            "{HANDOFF_INTRO}{}fixture request{}fixture tower{}[]{}{}[]",
-            HANDOFF_SECTIONS[0].1, HANDOFF_SECTIONS[1].1, HANDOFF_SECTIONS[2].1,
+            "{}{}fixture request{}fixture tower{}[]{}{}[]",
+            handoff_intro().unwrap(), HANDOFF_SECTIONS[0].1, HANDOFF_SECTIONS[1].1, HANDOFF_SECTIONS[2].1,
             HANDOFF_SECTIONS[3].1, HANDOFF_SECTIONS[4].1,
         );
         assert_eq!(overlap(&packet).unwrap().either, 0);

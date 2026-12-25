@@ -4817,6 +4817,39 @@ async fn bridge_task_append_order_survives_sealed_checkpoint_and_replayed_tail()
     assert_eq!(after, render(live));
 }
 
+#[test]
+fn bridge_preview_leaves_the_ledger_to_the_handoff_message() {
+    let note = |id: &str, kind: &str, text: &str| LedgerNoteEntry {
+        id: format!("bridge-ledger-{id}"), kind: kind.into(), task_key: Some("task".into()),
+        status: Some("active".into()), evidence_seq: None, is_pinned: false,
+        content: json!({"text":text, "status":"in_progress", "next_step":format!("next-{id}"),
+            "standing":"RULES", "work_style":"METHOD"}).to_string(),
+    };
+    let features = HarnessFeatures::default();
+    let mut engine = TowerEngine::new(test_context_config(200_000, ContextLimits::default()));
+    let inline = |id: &str, text: &str| LedgerNoteEntry { id: id.into(), content: text.into(), ..note("x", "progress", "") };
+    engine.upsert_note(inline("inline-old", "inline before the ledger"));
+    engine.upsert_note(note("a", "decision", "Decision: keep the old API"));
+    engine.upsert_note(note("b", "progress", "older progress"));
+    engine.upsert_note(note("c", "progress", "current progress"));
+
+    engine.upsert_note(inline("inline-new", "inline after the ledger"));
+
+    // Only the earlier decision and later inline notes are missing from the message's own ledger section.
+    let preview = engine.preview_bridge_handoff(&features, &[]).tower.tier1_text;
+    assert!(preview.contains("inline after the ledger") && !preview.contains("inline before the ledger"), "{preview}");
+    assert!(!preview.contains("Standing requirements"), "{preview}");
+    assert!(preview.contains("status=historical") && preview.contains("keep the old API"), "{preview}");
+    for gone in ["current progress", "older progress", "next-", "RULES", "METHOD"] {
+        assert!(!preview.contains(gone), "{gone}: {preview}");
+    }
+    // The sealed tower keeps it for a later switch to another channel.
+    assert_eq!(engine.state().epoch_no, 1);
+    let sealed = engine.execute_handoff(&features, &[], harness_context::HandoffReason::UrgeThreshold).tower.tier1_text;
+    assert!(sealed.contains("current progress") && sealed.contains("RULES") && !sealed.contains("older progress"), "{sealed}");
+    assert_eq!(sealed.matches("RULES").count(), 1);
+}
+
 #[tokio::test]
 async fn hot_actor_refuses_fence_after_failed_meter_write_without_interrupting_turn() {
     use harness_runtime::{FakeBackend, FakeStepScript, FakeToolRunner};

@@ -539,6 +539,8 @@ impl LineTokenTracker {
     }
 }
 
+/// 未钉住的热文件最多列几个 / Most unpinned hot files to list.
+const HOT_FILES_SHOWN: usize = 20;
 const TIER1_HEADER: &str = "[L3.1 核心账本与 Pin 永驻]";
 /// The tower travels in the system/developer role, so rules the model noted for itself must not
 /// outrank a later change the user made or assigned.
@@ -834,7 +836,7 @@ fn build_tier1(
     });
     // Label the notes only when one carries standing rules and both still fit.
     let labelled = notes.iter()
-        .find(|(n, _)| n.id.starts_with("bridge-ledger-") && has_standing_rules(&n.content))
+        .find(|(n, old)| !old && n.id.starts_with("bridge-ledger-") && has_standing_rules(&n.content))
         .is_some_and(|(n, old)| {
             tracker.tokens_if_push(&format!("{STANDING_LABEL}\n{}", format_note_line(n, *old))) <= limit
         });
@@ -865,7 +867,8 @@ fn build_tier1(
             .then_with(|| a.path_display.cmp(&b.path_display))
             .then_with(|| a.rev_short.cmp(&b.rev_short))
     });
-    for f in hot_files {
+    // Without a cap the list grew to fill whatever room the notes left.
+    for f in hot_files.into_iter().take(HOT_FILES_SHOWN) {
         let line = format!(
             "- [HOT] {} (rev: {}, seq: #{})",
             normalize_newlines(&f.path_display),
@@ -1144,8 +1147,8 @@ fn format_note_line(n: &LedgerNoteEntry, historical: bool) -> String {
     if historical || is_bridge {
         if let Ok(serde_json::Value::Object(mut entry)) = serde_json::from_str(&n.content) {
             if historical {
-                entry.remove("status");
-                entry.remove("next_step");
+                // The task's latest entry carries its current state, rules and experience.
+                for key in ["status", "next_step", "standing", "work_style"] { entry.remove(key); }
             }
             if is_bridge {
                 entry.retain(|k, v| match v {
@@ -1218,40 +1221,43 @@ fn build_tier2(cards: &[ChapterCard], budget_tokens: u64) -> (String, u64) {
             .then_with(|| a.outcome_summary.cmp(&b.outcome_summary))
     });
 
-    let header = "[L3.2 远古历史章节卡]".to_string();
+    let header = "[L3.2 更早的用户原话]".to_string();
     let (h_ascii, h_non_ascii) = count_token_chars(&header);
     let mut ascii_acc = h_ascii;
     let mut non_ascii_acc = h_non_ascii;
     let mut selected_rev = Vec::new();
 
-    // 倒序滑动窗口遇到第一条放不下的章节卡立即 break，保证连续后缀无时间空洞。
-    // Reverse window breaks on first card exceeding budget to preserve contiguous suffix.
-    for card in sorted.iter().rev() {
-        let quotes = if card.user_quotes.is_empty() {
-            String::new()
-        } else {
-            let norm_quotes: Vec<String> =
-                card.user_quotes.iter().map(|q| normalize_newlines(q)).collect();
-            format!(" | 用户原话: {}", norm_quotes.join(" / "))
-        };
-        let line = format!(
-            "- [#{}-#{}] {}: {}{}",
-            card.start_seq,
-            card.end_seq,
-            normalize_newlines(&card.title),
-            normalize_newlines(&card.outcome_summary),
-            quotes
-        );
-        let (la, lna) = count_token_chars(&line);
-        let next_tokens =
-            (ascii_acc + 1 + la).div_ceil(4) + (non_ascii_acc + lna);
-        let declared_tokens = (ascii_acc.div_ceil(4) + non_ascii_acc).saturating_add(card.token_count);
-        if next_tokens.max(declared_tokens) <= budget_tokens {
+    // 旧轮次只留用户原话，一条一行：截断过的步骤摘要换窗后几乎用不上。
+    // Old rounds keep only the user's words, one per line; clipped step summaries were almost never used again.
+    // 从新到旧，遇到第一条放不下的就停，保证没有时间空洞。
+    // Newest first, stopping at the first that does not fit, so there is no gap in time.
+    let mut seqs = HashSet::new();
+    let mut openings = HashSet::new();
+    'cards: for card in sorted.iter().rev() {
+        for quote in card.user_quotes.iter().rev() {
+            let quote = quote.split_whitespace().collect::<Vec<_>>().join(" ");
+            // Cards written before quotes carried their number only have a range.
+            let numbered = quote.strip_prefix('#').and_then(|rest| rest.split_once(' '))
+                .and_then(|(n, text)| Some((n.parse::<u64>().ok()?, text)));
+            let text = numbered.map_or(quote.as_str(), |(_, text)| text);
+            if text.is_empty() { continue; }
+            // Repeated compaction can list one message in several cards.
+            let opening: String = text.chars().take(24).collect();
+            let repeated = match numbered {
+                Some((seq, _)) => !seqs.insert(seq),
+                None => openings.contains(&opening),
+            };
+            openings.insert(opening);
+            if repeated { continue; }
+            let line = match numbered {
+                Some((seq, _)) => format!("- #{seq} {text}"),
+                None => format!("- [#{}-#{}] {text}", card.start_seq, card.end_seq),
+            };
+            let (la, lna) = count_token_chars(&line);
+            if (ascii_acc + 1 + la).div_ceil(4) + (non_ascii_acc + lna) > budget_tokens { break 'cards; }
             ascii_acc += 1 + la;
             non_ascii_acc += lna;
             selected_rev.push(line);
-        } else {
-            break;
         }
     }
 
@@ -1350,9 +1356,46 @@ pub fn has_skeleton(msg: &Message) -> bool {
     skeletonize_message(msg).is_some()
 }
 
+/// 后台通知在塔里只占一行：哪个任务、怎样结束、结果的第一行。全文按编号在历史里。
+/// A background notice takes one line: which job, how it ended, the first line of its result.
+/// The full text stays in history under the same number.
+fn job_notice_line(msg: &Message) -> Option<String> {
+    let first_line = |text: &str, max: usize| {
+        let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+        let mut out: String = line.chars().take(max).collect();
+        if line.chars().nth(max).is_some() { out.push('…'); }
+        out
+    };
+    let payload = msg.native_items.iter()
+        .find(|item| item.backend == "harness" && item.kind == "job_notification").map(|item| &item.payload)?;
+    let jobs = payload["jobs"].as_array().map_or_else(|| std::slice::from_ref(payload), Vec::as_slice);
+    let lines: Vec<String> = jobs.iter().filter_map(|job| {
+        let text = |key: &str| job[key].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let summary = text("summary");
+        // A script's summary is its raw JSON result; its command says more in one line.
+        let body = match (summary, text("command")) {
+            (Some(s), Some(command)) if s.starts_with('{') => format!("{} {}: {}",
+                text("job_kind").unwrap_or("job"), text("status").unwrap_or("finished"), first_line(command, 160)),
+            (Some(s), _) => first_line(s, 200),
+            _ => return None,
+        };
+        Some(match text("error").filter(|e| !body.contains(e)) {
+            Some(error) => format!("{body} ({})", first_line(error, 120)),
+            None => body,
+        })
+    }).collect();
+    if !lines.is_empty() { return Some(lines.join(" · ")); }
+    msg.blocks.iter().find_map(|block| match block {
+        Block::Text { text } => Some(first_line(&normalize_newlines(text), 200)).filter(|l| !l.is_empty()),
+        _ => None,
+    })
+}
+
 fn skeletonize_message(msg: &Message) -> Option<String> {
     let role_label = match msg.role {
-        Role::User if is_job_notice(msg) => "NOTICE",
+        Role::User if is_job_notice(msg) => {
+            return job_notice_line(msg).map(|line| format!("[#{} NOTICE] {line}", msg.seq));
+        }
         Role::User => "USER",
         Role::Assistant => "ASSISTANT",
         Role::System => "SYSTEM",
@@ -1381,17 +1424,14 @@ fn skeletonize_message(msg: &Message) -> Option<String> {
                 }
             }
             Block::ToolUse { name, rationale, .. } => {
-                // 单行工具路标 / Single-line tool signpost.
-                let rat = rationale
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| format!(" ({})", normalize_newlines(s)))
-                    .unwrap_or_default();
-                parts.push(format!(
-                    "[已执行 #{}: {}{} -> 查详情调 h.history({{seq:{}}})]",
-                    msg.seq, name, rat, msg.seq
-                ));
+                // 单行工具路标，只在说明了做什么时才留；否则只有工具名和编号，占位而没有内容。
+                // Single-line tool signpost, only when it says what was done: a bare tool name and number tells nothing.
+                if let Some(rat) = rationale.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    parts.push(format!(
+                        "[已执行 #{}: {} ({}) -> 查详情调 h.history({{seq:{}}})]",
+                        msg.seq, name, normalize_newlines(rat), msg.seq
+                    ));
+                }
             }
             Block::Image { blob, alt_text } => {
                 let summary = alt_text
@@ -1434,6 +1474,10 @@ fn skeletonize_message(msg: &Message) -> Option<String> {
     }
 }
 
+/// 一条用户原话和一张卡全部原话的上限 / Limits for one user quote and for all quotes of one card.
+const CARD_QUOTE_TOKENS: u64 = 120;
+const CARD_QUOTES_TOKENS: u64 = 330;
+
 /// 将被 Tier 3 逐出的历史消息序列确定性压缩为一张 ~350 Token 章节卡（保留 `user_quotes`）。
 /// Deterministically compress evicted Tier 3 messages into a ~350-token ChapterCard preserving `user_quotes`.
 pub fn compress_messages_to_chapter_card(
@@ -1459,7 +1503,7 @@ pub fn compress_messages_to_chapter_card(
     let start_seq = selected.iter().map(|m| m.seq).min().unwrap_or(0);
     let end_seq = selected.iter().map(|m| m.seq).max().unwrap_or(start_seq);
 
-    let mut user_quotes: Vec<String> = Vec::new();
+    let mut user_quotes: std::collections::VecDeque<(String, u64)> = Default::default();
     let mut summary_parts: Vec<String> = Vec::new();
     // Keep the opening pair and a rolling closing pair, including late conclusions.
     let mut remember = |part: String| {
@@ -1477,12 +1521,15 @@ pub fn compress_messages_to_chapter_card(
                         continue;
                     }
                     if msg.is_real_user_input() {
-                        let quote = truncate_to_token_budget(&norm, 48);
                         if first_user_title.is_none() {
                             first_user_title = Some(truncate_to_token_budget(&norm, 16));
                         }
-                        if user_quotes.len() < 3 && !quote.is_empty() {
-                            user_quotes.push(quote);
+                        let quote = format!("#{} {}", msg.seq, truncate_to_token_budget(&norm, CARD_QUOTE_TOKENS));
+                        let tokens = estimate_tokens(&quote);
+                        user_quotes.push_back((quote, tokens));
+                        // Over budget the oldest words go first; their originals stay in history.
+                        while user_quotes.iter().map(|(_, n)| n).sum::<u64>() > CARD_QUOTES_TOKENS {
+                            user_quotes.pop_front();
                         }
                     } else if msg.role == Role::Assistant {
                         let snippet = truncate_to_token_budget(&dehydrate_long_code_blocks(&norm, msg.seq), 64);
@@ -1521,6 +1568,7 @@ pub fn compress_messages_to_chapter_card(
         summary_parts.iter().map(|s| truncate_to_token_budget(s, per_part)).collect::<Vec<_>>().join("; ")
     };
     let outcome_summary = truncate_to_token_budget(&raw_summary, 200);
+    let user_quotes: Vec<String> = user_quotes.into_iter().map(|(quote, _)| quote).collect();
     let token_count = estimate_tokens(&title)
         + estimate_tokens(&outcome_summary)
         + user_quotes.iter().map(|q| estimate_tokens(q)).sum::<u64>();
