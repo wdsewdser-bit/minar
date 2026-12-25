@@ -3,7 +3,7 @@
 use harness_types::{DeviceScope::*, RpcMethod::*};
 
 use super::registry::Route;
-use crate::system_health::{collect_system_health, read_frontend_commit_sync, RuntimeHealthSnapshot};
+use crate::system_health::{collect_system_health, RuntimeHealthSnapshot};
 
 pub(super) const ROUTES: &[Route] = &[Route::core(
     SystemHealth,
@@ -13,26 +13,11 @@ pub(super) const ROUTES: &[Route] = &[Route::core(
             Some(rt) => rt.hot_deploy_health(),
             None => RuntimeHealthSnapshot { hot_deploy_ready: true, ..Default::default() },
         };
-        let frontend_commit = server
-            .web_overlay
-            .as_ref()
-            .and_then(|o| {
-                let pointer = std::fs::read_to_string(o.root.join("current")).ok()?;
-                let commit = pointer.trim();
-                if commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    let dist = o.root.join("builds").join(commit);
-                    if dist.join("index.html").is_file() {
-                        return read_frontend_commit_sync(&dist);
-                    }
-                }
-                None
-            })
-            .or_else(|| server.web_dist.as_deref().and_then(read_frontend_commit_sync));
         collect_system_health(
             &server.store,
             &server.rpc.instance_id,
             server.rpc_read_slots().available_permits(),
-            frontend_commit,
+            server.web_commit_now(),
             runtime,
         )
     }),
