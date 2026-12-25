@@ -40,7 +40,6 @@ use harness_tools::{
 };
 use harness_types::{
     events::{Block, PreflightCompileStatus, RunStatus},
-    features::FeaturePreset,
     ids::{CallId, CommandId, DeviceId, InputId, ProviderId, QuotaBucketId, RunId, SessionId, StepId, WorkspaceId},
     tiers::{ModelPoolItem, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget},
     BackendEvent, HarnessFeatures, HarnessFeaturesPatch, Message, ModelEvent, PersistentEvent, PreparedRequest,
