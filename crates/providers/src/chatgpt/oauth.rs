@@ -1,5 +1,4 @@
 //! PKCE S256 and a one-time state check. Opens no browser and performs no login itself.
-//! PKCE S256 and single-use state validation; never opens a browser or performs a real login.
 use super::auth::AuthError;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use reqwest::Url;

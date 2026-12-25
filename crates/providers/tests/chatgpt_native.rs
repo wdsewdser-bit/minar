@@ -394,7 +394,6 @@ fn import_is_explicit_validated_and_does_not_accept_api_key_only_auth() {
 }
 /// A paid account: Plus has 5 hours and a week. The numbers have the shape of CLIProxyAPI's codex_quota_test.go, in the
 /// second fields of /wham/usage. Some plans only have the weekly window, in the primary position.
-/// Paid-plan shapes from CLIProxyAPI fixtures: 5h + weekly, and weekly-only in the primary slot.
 #[test]
 fn usage_json_paid_plan_five_hour_weekly_and_weekly_only() {
     let mut q = QuotaSnapshot::default();
@@ -409,7 +408,6 @@ fn usage_json_paid_plan_five_hour_weekly_and_weekly_only() {
 }
 
 /// Plus became Pro on the same login: only the weekly window is left, nothing of the old 5 hours or the old secondary.
-/// Plus -> Pro without re-login: only the weekly window remains; no stale 5h or secondary.
 #[test]
 fn usage_json_plan_change_to_pro_drops_stale_five_hour_window() {
     let mut q = QuotaSnapshot::default();

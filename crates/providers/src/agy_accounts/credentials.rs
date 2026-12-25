@@ -162,7 +162,8 @@ pub(super) fn read_slot_token_info(dir: &Path) -> Option<SlotTokenInfo> {
     None
 }
 
-/// Puts the login in `staging` in place of the one in `target`. The old one stays until every file of the new one is there.
+/// Puts the login in `staging` in place of the one in `target`. The old one stays until every file of the new one is
+/// there.
 pub(super) fn copy_credentials_into_slot(staging: &Path, target: &Path) -> Result<(), AgyAccountError> {
     let storage =
         |e: std::io::Error| AgyAccountError::Storage(format!("copying the login into {}: {e}", target.display()));

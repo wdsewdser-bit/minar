@@ -154,7 +154,6 @@ pub(super) fn default_thinking_for(levels: &[ThinkingLevel], preferred: Thinking
 }
 
 /// The value of `reasoning.effort` or `reasoning_effort`, if the model has this level.
-/// Validate and map OpenAI `ThinkingLevel` according to `OpenAiReasoningMode`.
 pub fn resolve_openai_reasoning_effort(
     model_id: &str,
     mode: OpenAiReasoningMode,

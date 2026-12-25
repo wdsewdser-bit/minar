@@ -1,4 +1,5 @@
-//! The models of a configured provider: what it reports, what the user overrides, and names that only differ in the level.
+//! The models of a configured provider: what it reports, what the user overrides, and names that only differ in the
+//! level.
 
 use std::collections::BTreeMap;
 
@@ -119,8 +120,8 @@ impl Draft {
 }
 
 impl CapabilityTable {
-    /// All names on the wire of a provider: one per level where levels have names, and without the Claude models that are
-    /// only known to work.
+    /// All names on the wire of a provider: one per level where levels have names, and without the Claude models that
+    /// are only known to work.
     pub fn provider_wire_models(&self, provider_id: &str) -> Vec<String> {
         let mut out = Vec::new();
         for entry in self.entries.iter().filter(|e| e.provider_id.as_str() == provider_id) {

@@ -96,7 +96,8 @@ impl AgyAccountSession {
         self.begin_login(LoginKind::Manual).await
     }
 
-    /// Import an exported CPA or AGY OAuth credential JSON into an isolated slot after validating it with `agy login --status`.
+    /// Import an exported CPA or AGY OAuth credential JSON into an isolated slot after validating it with `agy login
+    /// --status`.
     pub async fn import_credentials(self: &Arc<Self>, raw_json: &str) -> Result<Value, AgyAccountError> {
         // An unusable index is dealt with once there are credentials to store.
         let _ = self.ensure_loaded();

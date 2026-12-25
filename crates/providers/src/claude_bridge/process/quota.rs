@@ -63,9 +63,8 @@ pub(crate) fn update_quota_cache(cache: &Mutex<QuotaCache>, value: &Value) {
     }
     let current = &mut cache.reading;
     if !windows.is_empty() {
-        // claude:usage is a full snapshot: it replaces all windows, so that none stays that the plan does not have (Ultra 20x has
-        // no 5 hours). A rate_limit_event has a single window and merges by id.
-        // A claude:usage update is a full snapshot (Ultra 20x has no five_hour); rate_limit_event stays a per-id merge.
+        // claude:usage is a full snapshot: it replaces all windows, so that none stays that the plan does not have
+        // (Ultra 20x has no 5 hours). A rate_limit_event has a single window and merges by id.
         let snapshot = windows.iter().any(|w| w["source"] == "claude:usage");
         let mut merged: std::collections::BTreeMap<String, Value> = if snapshot {
             Default::default()
@@ -106,8 +105,8 @@ mod tests {
         assert_eq!(v["observed_at_ms"], 100);
         assert_eq!(v["stale"], true);
     }
-    /// Ultra 20x only has a weekly quota: a new claude:usage snapshot without five_hour removes the old one. Rate limit events
-    /// still merge by id.
+    /// Ultra 20x only has a weekly quota: a new claude:usage snapshot without five_hour removes the old one. Rate limit
+    /// events still merge by id.
     #[test]
     fn ultra_snapshot_without_five_hour_drops_stale_window() {
         let cache = Mutex::new(QuotaCache::default());
