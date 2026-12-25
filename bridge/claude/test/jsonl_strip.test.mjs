@@ -7,18 +7,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import {
-  isRealUserEntry,
-  parseTranscriptJsonl,
-  StripConcurrentWriteError,
-  StripForbiddenError,
-  StripVerificationError,
-  stripTailFile,
-  stripTailFromEntries,
-  verifyPostStripCacheHit,
-} from "../jsonl_strip.mjs";
 import { ClaudeBridgeSession } from "../session.mjs";
 import { SessionState } from "../states.mjs";
+import { stripTailFile } from "../tail-strip/apply.mjs";
+import { StripConcurrentWriteError, StripForbiddenError, StripVerificationError } from "../tail-strip/errors.mjs";
+import { isRealUserEntry, parseTranscriptJsonl, stripTailFromEntries } from "../tail-strip/plan.mjs";
+import { verifyPostStripCacheHit } from "../tail-strip/verify.mjs";
 
 const OK_SELFCHECK = async () => ({
   checked_at: Date.now(),

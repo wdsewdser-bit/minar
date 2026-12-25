@@ -3,8 +3,8 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import test from "node:test";
-import { stripTailFromEntries } from "../jsonl_strip.mjs";
 import { ClaudeBridgeSession } from "../session.mjs";
+import { stripTailFromEntries } from "../tail-strip/plan.mjs";
 
 const entry = (type, uuid, parentUuid, content) => ({ type, uuid, parentUuid, message: { role: type, content } });
 function fixture() {

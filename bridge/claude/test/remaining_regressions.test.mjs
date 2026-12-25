@@ -7,10 +7,10 @@ import path from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import test from "node:test";
 import { startNode } from "../../test/child.mjs";
-import { stripTailFile } from "../jsonl_strip.mjs";
 import { createBridgeServer, finishBridgeOnEof } from "../main.mjs";
 import { ClaudeBridgeSession } from "../session.mjs";
 import { SessionState } from "../states.mjs";
+import { stripTailFile } from "../tail-strip/apply.mjs";
 import { writeRewindFixture } from "./rewind_fixture.mjs";
 
 const selfCheckFn = async () => ({

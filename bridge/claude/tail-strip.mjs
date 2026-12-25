@@ -1,15 +1,11 @@
 // Removes the thinking of the last turn from the transcript, and checks that the prompt cache survives it.
 
 import { BridgeError } from "./errors.mjs";
-import {
-  StripConcurrentWriteError,
-  StripForbiddenError,
-  StripVerificationError,
-  stripTailFile,
-  verifyPostStripCacheHit,
-} from "./jsonl_strip.mjs";
 import { CLAUDE_FIXED_OVERHEAD } from "./launch-options.mjs";
 import { SessionState } from "./states.mjs";
+import { stripTailFile } from "./tail-strip/apply.mjs";
+import { StripConcurrentWriteError, StripForbiddenError, StripVerificationError } from "./tail-strip/errors.mjs";
+import { verifyPostStripCacheHit } from "./tail-strip/verify.mjs";
 
 const COOLDOWN_TURNS = 3;
 const CACHE_LIFETIME_MS = 240_000;

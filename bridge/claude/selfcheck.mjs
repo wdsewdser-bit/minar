@@ -9,8 +9,8 @@ import { fileURLToPath } from "node:url";
 import { claudeChannel, claudeProcessEnv, INTERACTIVE } from "./channel.mjs";
 import { execFileHidden } from "./child-process.mjs";
 import { checkPtyPython, INTERACTIVE_LOGIN, interactiveEnv } from "./interactive-env.mjs";
-import { stripTailFromEntries } from "./jsonl_strip.mjs";
 import { LEAN_ENV } from "./launch-options.mjs";
+import { stripTailFromEntries } from "./tail-strip/plan.mjs";
 
 const require = createRequire(import.meta.url);
 
@@ -394,7 +394,7 @@ export async function runSelfCheck(options = {}) {
       process.version,
       options.channel ?? claudeChannel(),
       stamp(new URL(import.meta.url)),
-      stamp(new URL("./jsonl_strip.mjs", import.meta.url)),
+      stamp(new URL("./tail-strip/plan.mjs", import.meta.url)),
       stamp(path.join(locateInstalledSdkDir(), "package.json")),
       stamp(executable),
     ]);
