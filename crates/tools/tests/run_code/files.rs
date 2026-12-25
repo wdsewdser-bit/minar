@@ -5,9 +5,14 @@ use std::sync::{Arc, Mutex};
 
 use harness_tools::{BatchOptions, CancelToken, RunCodeConfig, RunCodeHost, RunCodeRunner, ToolsError};
 
-#[cfg(unix)]
-use super::support::write_executable_script;
 use super::support::{new_gateway_harness, RecordingHost};
+
+#[cfg(unix)]
+fn write_executable_script(path: &std::path::Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
 
 #[test]
 fn gateway_ipc_read_grep_glob_edit_write_and_boundaries() {

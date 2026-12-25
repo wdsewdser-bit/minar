@@ -532,29 +532,4 @@ pub(crate) fn finish_verify_targets(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn a_result_lists_every_failure_but_only_the_first_passed_tests() {
-        let line = |i: usize, state: &str| format!("tests/test_a.py::test_{i} {state} [ 50%]");
-        let mut out: Vec<_> = (0..MAX_LISTED_TARGETS + 6).map(|i| line(i, "PASSED")).collect();
-        out.extend((100..170).map(|i| line(i, "FAILED")));
-        out.push("==== 70 failed, 70 passed in 0.10s ====".to_owned());
-        let bash = json!({"job_id":"j", "status":"failed", "exit_code":1, "timed_out":false, "cancelled":false,
-            "compressed":false, "stdout":out.join("\n"), "stderr":"", "output":"", "stdout_lossy":false,
-            "stderr_lossy":false, "duration_ms":5});
-        let plan = VerifyPlan {
-            normalized_targets: vec!["tests/test_a.py".to_owned()],
-            cwd: std::path::PathBuf::from("."),
-            exact_expected: None,
-            baseline_failures: None,
-        };
-        let bash = serde_json::from_value(bash).unwrap();
-        let result = finish_verify_targets(Path::new("."), &HarnessFeatures::default(), plan, bash).unwrap();
-        assert_eq!((result.counts.passed, result.counts.failed), (70, 70));
-        assert_eq!((result.passed_targets.len(), result.omitted_targets), (MAX_LISTED_TARGETS, Some(6)));
-        assert_eq!(result.failed_targets.len(), 70);
-    }
-}
+mod tests;

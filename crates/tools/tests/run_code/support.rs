@@ -1,6 +1,7 @@
 //! A gateway on a temporary workspace, and hosts and runners with a twist.
 
 use std::fs;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use harness_store::{Store, StoreConfig};
@@ -9,15 +10,7 @@ use harness_tools::{
 };
 use harness_types::HarnessFeatures;
 use serde_json::Value;
-use std::path::PathBuf;
 use tempfile::TempDir;
-
-#[cfg(unix)]
-pub(super) fn write_executable_script(path: &Path, script: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::write(path, script).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-}
 
 pub(super) fn new_gateway_harness() -> (TempDir, PathBuf, ToolGateway) {
     let dir = tempfile::tempdir().unwrap();
@@ -59,6 +52,20 @@ pub(super) fn runner_after(dir: &TempDir, first: &str) -> RunCodeConfig {
     RunCodeConfig { runner_script: Some(script), ..RunCodeConfig::default() }
 }
 
+/// A pytest that does what `report.json` beside it says: it adds a line to the file `changes`, prints `out` and ends
+/// with `exit`. With `waits` it writes `started` and reports only once there is a file `go`.
+const PYTEST: &str = r"
+const fs = require('node:fs'), beside = (name) => require('node:path').join(__dirname, name);
+const { changes, out = '', exit = 0, waits } = JSON.parse(fs.readFileSync(beside('report.json'), 'utf8'));
+if (changes) fs.appendFileSync(changes, '# changed during the check');
+const report = () => { process.stdout.write(out); process.exitCode = exit; };
+if (!waits) report();
+else {
+    fs.writeFileSync(beside('started'), '');
+    const timer = setInterval(() => { if (fs.existsSync(beside('go'))) { clearInterval(timer); report(); } }, 10);
+}
+";
+
 /// One runner for several scripts, on a workspace of its own.
 pub(super) struct Scripts {
     pub(super) dir: TempDir,
@@ -71,6 +78,42 @@ impl Scripts {
     pub(super) fn new() -> Self {
         let (dir, workspace, gateway) = new_gateway_harness();
         Self { dir, workspace, gateway, runner: RunCodeRunner::new(RunCodeConfig::default()) }
+    }
+
+    /// Scripts that may check and prove patches, with a pytest that reports what the test wants.
+    pub(super) fn with_pytest() -> Self {
+        let mut scripts = Self::new();
+        scripts.gateway.set_features(HarnessFeatures {
+            targeted_verify: true,
+            proof_carrying_patch: true,
+            trace_bundling: true,
+            ..scripts.gateway.features().clone()
+        });
+        let script = scripts.dir.path().join("pytest.cjs");
+        fs::write(&script, PYTEST).unwrap();
+        let (name, start) = if cfg!(windows) {
+            ("pytest.cmd", format!("@node \"{}\" %*\r\n", script.display()))
+        } else {
+            ("pytest", format!("#!/bin/sh\nexec node '{}' \"$@\"\n", script.display()))
+        };
+        let command = scripts.dir.path().join(name);
+        fs::write(&command, start).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&command, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        scripts.gateway.set_pytest_bin(Some(command.to_str().unwrap().to_owned()));
+        scripts
+    }
+
+    /// What the pytest does from now on, see [`PYTEST`].
+    pub(super) fn pytest_reports(&self, report: Value) {
+        fs::write(self.dir.path().join("report.json"), report.to_string()).unwrap();
+    }
+
+    /// Writes a file of the workspace.
+    pub(super) fn write(&self, path: &str, text: &str) {
+        let path = self.workspace.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
     }
 
     pub(super) fn run(&mut self, code: &str) -> RunCodeExecOutcome {
