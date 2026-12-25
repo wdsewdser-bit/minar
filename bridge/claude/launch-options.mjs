@@ -25,6 +25,7 @@ export const LEAN_SDK_BASELINE = Object.freeze({
   // After a reply that the safeguards stopped, the CLI would go on with another model and stay with it. The host tries
   // again with the model that the user has chosen (crates/runtime/src/actor/safety.rs).
   settings: Object.freeze({ switchModelsOnFlag: false }),
+  settingsDelivery: "argv", // the other way needs Claude Code 2.1.327
   strictMcpConfig: true,
   permissionMode: "dontAsk",
   allowedTools: Object.freeze(["mcp__harness__*"]),
@@ -150,6 +151,7 @@ export function buildSdkOptions(overrides = {}) {
     skills: [...LEAN_SDK_BASELINE.skills],
     settingSources: [...LEAN_SDK_BASELINE.settingSources],
     settings: { ...LEAN_SDK_BASELINE.settings },
+    settingsDelivery: LEAN_SDK_BASELINE.settingsDelivery,
     strictMcpConfig: LEAN_SDK_BASELINE.strictMcpConfig,
     permissionMode: LEAN_SDK_BASELINE.permissionMode,
     allowedTools: mergedAllowedTools,
