@@ -34,7 +34,7 @@ impl BridgeMcpServer {
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");
         let reg = sessions.get(sid)?;
         // A command line client calls its tools over MCP, and that looks for the window in the other place.
-        let of_client = reg.window.as_ref().filter(|w| w.is_automatic() && w.in_turn);
+        let of_client = reg.window.as_ref().filter(|w| w.kind() == WindowKind::ApiInTurn);
         let turn = reg.api_window.as_ref().or(of_client).filter(|w| w.api_run(run))?;
         Some((reg.clone(), Arc::clone(turn)))
     }

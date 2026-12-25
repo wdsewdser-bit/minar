@@ -84,9 +84,10 @@ struct State {
 pub(super) enum WindowKind {
     /// The Claude SDK does, after the model has asked for it.
     ClaudeSdk,
-    /// The actor does, between two steps of a turn: it owns the tool loop of a native API.
+    /// The actor does, between two steps of a turn: it runs the tools of a native API, or it ends the step of a client
+    /// that runs them by itself (AGY).
     ApiInTurn,
-    /// The server does, between two turns: the program (AGY) has a tool loop of its own.
+    /// The server does, between two turns of a client that cannot open one before its turn is over.
     CliAutomatic,
 }
 

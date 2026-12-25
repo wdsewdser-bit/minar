@@ -124,8 +124,8 @@ impl WindowTurn {
                 window.tokens = tokens;
             }
         }
-        // The actor counts the requests of an API window. A command line client sends them by itself.
-        if self.is_automatic() {
+        // The actor counts the requests of an API window. A command line client, which has a catalog, sends them by itself.
+        if !self.catalog.is_empty() {
             if let Ok((requests, opening)) = self.client_requests() {
                 window.requests = requests;
                 window.opening_tokens = opening;

@@ -12,6 +12,7 @@ pub(super) const STANDING_FULL_HINT: &str = "near the limit, do not drop any: me
 pub(super) const ANCHOR_PATH_MAX_BYTES: usize = 350;
 pub(super) const ANCHOR_TEXT_MAX_BYTES: usize = 600;
 
+/// Every enum names its type as well: some services with an API of the OpenAI kind refuse it otherwise.
 pub(super) fn definitions() -> Vec<Value> {
     let def = |name, description, properties, required| {
         json!({"name":name,"description":description,
@@ -27,7 +28,7 @@ pub(super) fn definitions() -> Vec<Value> {
         def(
             "context",
             "Inspect the current native context window or request a fresh one. For new, record current progress in ledger_append; both calls can go in one reply, decided after all of that reply's tools finish, and rejected if any ledger_append in it fails (except at the hard limit). At a phase boundary where the next step will not fit, do not spend separate replies deciding, recording and switching: send both with the window's last work calls if those only finish or check something with short output (their full output is not read before the switch, so next_step says what to verify). Results you still need to read come first. If usage can be estimated, skip the status call.",
-            json!({"action":{"enum":["status","new"]}}),
+            json!({"action":{"type":"string","enum":["status","new"]}}),
             json!(["action"]),
         ),
         def(
@@ -36,7 +37,7 @@ pub(super) fn definitions() -> Vec<Value> {
             json!({
                 "task_id": byte_string(TASK_ID_MAX_BYTES),
                 "title": byte_string(TITLE_MAX_BYTES),
-                "status": {"enum":["in_progress","done","blocked","superseded"]},
+                "status": {"type":"string","enum":["in_progress","done","blocked","superseded"]},
                 "text": byte_string(TEXT_MAX_BYTES),
                 "add": {"type":"boolean","description":"true: text, work_style and standing hold only new lines, which are added below what this task already has; do not repeat it. Omit it to replace those fields, for example to condense them or drop outdated lines. Omitted work_style and standing are always kept."},
                 "next_step": byte_string(NEXT_STEP_MAX_BYTES),
@@ -63,7 +64,7 @@ pub(super) fn definitions() -> Vec<Value> {
             "history",
             "Read this session's original messages or tool records by seq [#N] (not consecutive). For large records, set max_bytes or offset_bytes for a text-only page. Search uses a case-insensitive literal substring, not regex. If search_truncated, repeat with the same query and before_seq=next_before_seq even on an empty page.",
             json!({
-                "action":{"enum":["read","search"]},
+                "action":{"type":"string","enum":["read","search"]},
                 "seq":{"type":"integer","minimum":1},
                 "query":byte_string(HISTORY_QUERY_BYTES),
                 "before_seq":{"type":"integer","minimum":1},
@@ -88,12 +89,7 @@ pub(super) fn extend(tools: &mut Vec<Value>, schema_key: &str, mode: WindowMode,
             def["inputSchema"]["properties"]["action"]["enum"] = json!(["status"]);
         }
         if mode != WindowMode::ClaudeSdk {
-            let properties = def["inputSchema"]["properties"].as_object_mut().unwrap();
-            properties.remove("continue_after_turn");
-            // OpenAI-compatible validators require a type even for string enums.
-            for prop in properties.values_mut().filter(|prop| prop.get("enum").is_some()) {
-                prop["type"] = json!("string");
-            }
+            def["inputSchema"]["properties"].as_object_mut().unwrap().remove("continue_after_turn");
         }
         if schema_key != "inputSchema" {
             let schema = def.as_object_mut().unwrap().remove("inputSchema").unwrap();
