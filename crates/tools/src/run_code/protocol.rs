@@ -23,19 +23,14 @@ pub struct RunCodeErrorInfo {
 }
 
 /// Outcome of a single `run_code` invocation.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RunCodeExecOutcome {
     pub ok: bool,
     pub value: Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<RunCodeErrorInfo>,
-    #[serde(default)]
     pub logs: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logs_truncated: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dropped_log_calls: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dropped_error_calls: Option<u64>,
     pub duration_ms: u64,
     pub wall_ms: u64,

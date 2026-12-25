@@ -352,6 +352,54 @@ pub fn project_trace_bundle<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    /// A workspace with one file of 14 numbered lines.
+    fn workspace_with(file: &str) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, (1..=14).map(|i| format!("line {i}\n")).collect::<String>()).unwrap();
+        root
+    }
+
+    #[test]
+    fn a_bundle_shows_source_of_the_workspace_and_only_counts_the_rest() {
+        let root = workspace_with("src/app.py");
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.py");
+        fs::write(&secret, "TOKEN = 'do-not-leak'\n").unwrap();
+        let output = format!(
+            "  File \"{}\", line 1, in <module>\n  File \"/usr/lib/python3/site-packages/pkg/helper.py\", line 12, in \
+             wrap\n  File \"src/app.py\", line 7, in divide\nZeroDivisionError: division by zero\n",
+            secret.display()
+        );
+        let output_ref = BlobRef::from_bytes(output.as_bytes(), "text/plain; charset=utf-8");
+        let raw = json!({"status": "failed", "exit_code": 1, "stdout": "", "stderr": output, "output_ref": output_ref});
+        let view = project_trace_bundle("bash", &raw, Cow::Borrowed(&raw), Some(root.path()));
+        let bundle: TraceBundle = serde_json::from_value(view["trace_bundle"].clone()).unwrap();
+        assert_eq!((bundle.folded_external_frames, bundle.rejected_outside_frames), (1, 1));
+        assert_eq!(bundle.evidence_ref, Some(output_ref));
+        let [frame] = &bundle.frames[..] else { panic!("{bundle:?}") };
+        assert_eq!((frame.path.as_str(), frame.line, frame.symbol.as_deref()), ("src/app.py", 7, Some("divide")));
+        assert_eq!(frame.rev_short, compute_blake3(&fs::read(root.path().join("src/app.py")).unwrap()).1);
+        assert_eq!(frame.lines, (4..=10).map(|i| format!("{i}: line {i}")).collect::<Vec<_>>());
+        assert!(!view.to_string().replace(raw["stderr"].as_str().unwrap(), "").contains("do-not-leak"));
+    }
+
+    #[test]
+    fn the_place_of_a_failed_test_is_not_read_from_its_message() {
+        let root = workspace_with("tests/test_calc.py");
+        let raw = json!({"status": "failed", "failure_snippets": [
+            {"id": "tests/test_calc.py::test_x", "path": "tests/test_calc.py", "line": 12, "snippet": "assert 1 == 2"},
+            {"id": "tests/test_calc.py::test_y", "path": "tests/test_calc.py",
+             "snippet": "tests/test_calc.py:1: an assertion string, not a frame"}]});
+        let view = project_trace_bundle("verify_targets", &raw, Cow::Borrowed(&raw), Some(root.path()));
+        let bundle: TraceBundle = serde_json::from_value(view["trace_bundle"].clone()).unwrap();
+        let [frame] = &bundle.frames[..] else { panic!("{bundle:?}") };
+        assert_eq!((frame.path.as_str(), frame.line), ("tests/test_calc.py", 12));
+        assert!(frame.lines.contains(&"12: line 12".to_owned()), "{frame:?}");
+    }
 
     #[test]
     fn a_bundle_stays_within_its_limits() {

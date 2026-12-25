@@ -1,9 +1,9 @@
 //! Which paths belong to the workspace, also through links and in the forms of Windows.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use harness_tools::{resolve_workspace_path, GrepOptions, ReadOptions, ToolGateway, ToolsError, WriteOptions};
+use harness_tools::{GrepOptions, ReadOptions, ToolGateway, ToolsError, WriteOptions};
 use harness_types::{HarnessFeatures, RejectionCode};
 
 use super::support::TestFixture;
@@ -31,31 +31,19 @@ fn link_dir_as_junction(link: &Path, target: &Path) -> Result<(), String> {
 }
 
 #[test]
-fn path_escape_and_workspace_locked_are_rejected() {
+fn a_write_while_somebody_else_holds_the_write_lock_is_refused() {
     let fx = TestFixture::new();
-    fx.seed_file("src/lib.rs", b"pub fn ok() {}\n");
-
-    let store = fx.open_store();
-    let mut gw = ToolGateway::new(&fx.workspace_root, store, HarnessFeatures::default());
-
-    let esc = gw.read("../outside.txt", ReadOptions::default()).expect_err("path traversal must fail");
-    assert!(matches!(esc, ToolsError::PathEscape { .. }));
-
-    // Simulate another active write lease holding workspace lock -> WORKSPACE_LOCKED.
-    let lock_handle = gw.write_lock();
-    let _held = lock_handle.lock().expect("acquire external lock");
-    let locked_err = gw
-        .write("src/other.rs", "x", WriteOptions::default())
-        .expect_err("concurrent write under active lease must fail");
-    assert_eq!(locked_err.rejection_code(), Some(RejectionCode::WorkspaceLocked));
+    let mut gw = fx.gateway();
+    let lock = gw.write_lock();
+    let _held = lock.lock().unwrap();
+    let error = gw.write("src/other.rs", "x", WriteOptions::default()).unwrap_err();
+    assert_eq!(error.rejection_code(), Some(RejectionCode::WorkspaceLocked));
 }
 
-// PATH_ESCAPE message carries workspace root and a hint; variant unchanged.
 #[test]
-fn path_escape_message_has_workspace_root_and_hint() {
+fn a_path_outside_the_workspace_is_refused_with_the_root_and_a_hint() {
     let fx = TestFixture::new();
-    let store = fx.open_store();
-    let gw = ToolGateway::new(&fx.workspace_root, store, HarnessFeatures::default());
+    let gw = fx.gateway();
     for bad in ["../outside.txt", "/tmp/claude-0/x/scratchpad/a.txt"] {
         let err = gw.read(bad, ReadOptions::default()).expect_err("escape must fail");
         assert!(matches!(err, ToolsError::PathEscape { .. }), "{bad}");
@@ -88,7 +76,7 @@ fn symlink_and_junction_are_skipped_by_grep_and_checked_against_workspace_root()
     link_dir(&link_dangling, &gone_dir).expect("create dangling link/junction");
     fs::remove_dir(&gone_dir).expect("remove gone_dir to make link dangling");
 
-    let gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+    let gw = fx.gateway();
 
     // 1. grep follows no link or junction to content outside, and walks no linked folder twice.
     let grep_res = gw.grep("TOP_SECRET|marker_inside", GrepOptions::default()).expect("grep with links");
@@ -109,117 +97,42 @@ fn symlink_and_junction_are_skipped_by_grep_and_checked_against_workspace_root()
 }
 
 #[test]
-fn resolve_workspace_path_rejects_two_hop_dangling_symlink_escape_and_physical_dotdot() {
+fn a_write_through_a_chain_of_links_to_a_folder_that_is_gone_is_refused() {
     let fx = TestFixture::new();
-    let outside_dir = fx._tmp.path().join("outside_hop_root");
-    let outside_sub = outside_dir.join("sub");
-    fs::create_dir_all(&outside_sub).expect("create outside_hop_root/sub");
+    let outside = fx._tmp.path().join("outside");
+    fs::create_dir_all(outside.join("sub")).unwrap();
+    let first = fx.workspace_root.join("first");
+    link_dir(&first, &outside).unwrap();
+    link_dir(&fx.workspace_root.join("second"), &first.join("sub")).unwrap();
+    fs::remove_dir_all(&outside).unwrap();
 
-    // Two hops: workspace/hop1 -> outside_hop_root, workspace/hop2 -> hop1/sub. Then outside_hop_root/sub is deleted,
-    // which leaves a dangling chain.
-    let hop1 = fx.workspace_root.join("hop1");
-    let hop2 = fx.workspace_root.join("hop2");
-    if let Err(reason) = link_dir(&hop1, &outside_dir) {
-        eprintln!("skip symlink test on host without link privilege (hop1): {reason}");
-        return;
-    }
-    if let Err(reason) = link_dir(&hop2, &hop1.join("sub")) {
-        eprintln!("skip symlink test on host without link privilege (hop2): {reason}");
-        return;
-    }
-
-    // A .. after a link must not be resolved by text alone: workspace/hop1/../outside_secret.txt goes into outside_dir
-    // first and from there to the parent.
-    let err_dotdot = resolve_workspace_path(&fx.workspace_root, "hop1/../outside_secret.txt")
-        .expect_err("physical '..' after symlink must not collapse lexically into workspace");
-    assert!(matches!(err_dotdot, ToolsError::PathEscape { .. }));
-
-    // Without outside_sub and outside_dir, hop2 -> hop1/sub is a dangling chain of two hops; then hop2/new_escape.txt
-    // is asked for.
-    fs::remove_dir(&outside_sub).expect("remove outside_sub");
-    fs::remove_dir(&outside_dir).expect("remove outside_dir");
-
-    let err_dangling = resolve_workspace_path(&fx.workspace_root, "hop2/new_escape.txt")
-        .expect_err("two-hop dangling symlink escaping workspace must be rejected with PathEscape");
-    assert!(matches!(err_dangling, ToolsError::PathEscape { .. }));
+    let error = fx.gateway().write("second/new.txt", "x", WriteOptions::default()).unwrap_err();
+    assert!(matches!(error, ToolsError::PathEscape { .. }), "{error:?}");
+    assert!(!outside.exists(), "the folder was created through the links");
 }
 
+/// `link/../x` is beside the folder that the link points to, not beside the link.
 #[test]
-fn round3_two_hop_dangling_symlink_gw_write_rejected() {
+fn two_dots_after_a_link_start_from_where_the_link_points() {
     let fx = TestFixture::new();
-    let outside_dir = fx._tmp.path().join("outside_nonexistent_dir");
-    let outside_sub = outside_dir.join("sub");
-    fs::create_dir_all(&outside_sub).expect("create temp dirs to construct dangling chain");
+    let outside = fx._tmp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    link_dir(&fx.workspace_root.join("link"), &outside).unwrap();
 
-    let escape_dir = fx.workspace_root.join("escape_dir");
-    let chain = fx.workspace_root.join("chain");
-    if let Err(reason) = link_dir(&escape_dir, &outside_dir) {
-        eprintln!("skip round3_two_hop_dangling_symlink_gw_write_rejected (escape_dir): {reason}");
-        return;
-    }
-    if let Err(reason) = link_dir(&chain, &escape_dir.join("sub")) {
-        eprintln!("skip round3_two_hop_dangling_symlink_gw_write_rejected (chain): {reason}");
-        return;
-    }
-
-    // Without the target folder this is a dangling chain of two hops: chain -> escape_dir/sub -> outside_nonexistent_dir/sub.
-    fs::remove_dir(&outside_sub).expect("remove outside_sub");
-    fs::remove_dir(&outside_dir).expect("remove outside_dir");
-
-    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
-    let err = gw
-        .write("chain/evil.txt", "pwned", WriteOptions::default())
-        .expect_err("gw.write through two-hop dangling symlink must reject with PathEscape");
-    assert!(matches!(err, ToolsError::PathEscape { .. }));
-    assert!(
-        !outside_dir.exists() && !outside_sub.exists(),
-        "outside target directory must not be created through two-hop dangling symlink"
-    );
+    let error = fx.gateway().write("link/../secret.txt", "x", WriteOptions::default()).unwrap_err();
+    assert!(matches!(error, ToolsError::PathEscape { .. }), "{error:?}");
+    assert!(!fx._tmp.path().join("secret.txt").exists());
 }
 
+#[cfg(windows)]
 #[test]
-fn round3_relative_dotdot_after_symlink_not_collapsed_lexically() {
-    let fx = TestFixture::new();
-    let outside_dir = fx._tmp.path().join("outside_anchor_dir");
-    fs::create_dir_all(&outside_dir).expect("create outside_anchor_dir");
-    let hop1 = fx.workspace_root.join("hop1");
-    if let Err(reason) = link_dir(&hop1, &outside_dir) {
-        eprintln!("skip round3_relative_dotdot_after_symlink_not_collapsed_lexically: {reason}");
-        return;
-    }
-
-    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
-    let err = gw
-        .write("hop1/../outside_secret.txt", "escaped_via_dotdot", WriteOptions::default())
-        .expect_err("hop1/../outside_secret.txt must expand hop1 before resolving '..'");
-    assert!(matches!(err, ToolsError::PathEscape { .. }));
-    assert!(
-        !fx._tmp.path().join("outside_secret.txt").exists(),
-        "physical '..' after symlink must not write outside workspace"
-    );
-}
-
-#[test]
-fn windows_verbatim_prefix_and_case_consistent_path_resolution() {
+fn a_root_in_the_verbatim_form_of_windows_still_gives_relative_paths() {
     let fx = TestFixture::new();
     fx.seed_file("src/SubDir/ModFile.rs", b"pub fn v() -> i32 { 7 }\n");
+    let root = fs::canonicalize(&fx.workspace_root).unwrap();
+    assert!(root.to_string_lossy().starts_with(r"\\?\"));
 
-    #[cfg(windows)]
-    let gw_root = {
-        let canon = fs::canonicalize(&fx.workspace_root).expect("canon");
-        let s = canon.to_string_lossy();
-        if s.starts_with(r"\\?\") {
-            canon
-        } else {
-            PathBuf::from(format!(r"\\?\{s}"))
-        }
-    };
-    #[cfg(not(windows))]
-    let gw_root = fx.workspace_root.clone();
-
-    let gw = ToolGateway::new(&gw_root, fx.open_store(), HarnessFeatures::default());
-    let read_res = gw
-        .read("src/SubDir/ModFile.rs", ReadOptions::default())
-        .expect("verbatim root prefix must not cause PathEscape");
-    assert_eq!(read_res.path, "src/SubDir/ModFile.rs");
+    let gw = ToolGateway::new(&root, fx.open_store(), HarnessFeatures::default());
+    let read = gw.read("src/SubDir/ModFile.rs", ReadOptions::default()).unwrap();
+    assert_eq!(read.path, "src/SubDir/ModFile.rs");
 }

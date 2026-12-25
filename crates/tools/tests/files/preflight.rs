@@ -5,13 +5,13 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use harness_tools::{
-    compute_blake3, BatchOptions, ChangeOperation, EditHunk, PreflightDiagnostic, PreflightStatus, ReadOptions,
-    SyntaxCheck, SyntaxPreflightChecker, SyntaxToolOutcome, SyntaxToolRunner, TierCheckResult, ToolGateway,
-    TouchedFile, WriteOptions,
+    compute_blake3, BatchOptions, ChangeOperation, PreflightDiagnostic, PreflightStatus, ReadOptions, SyntaxCheck,
+    SyntaxPreflightChecker, SyntaxToolOutcome, SyntaxToolRunner, TierCheckResult, ToolGateway, TouchedFile,
+    WriteOptions,
 };
 use harness_types::{HarnessFeatures, RejectionCode};
 
-use super::support::{in_batch, syntax_gate, FakePreflightChecker, TestFixture};
+use super::support::{in_batch, one_hunk, syntax_gate, FakePreflightChecker, TestFixture};
 
 #[test]
 fn cross_file_batch_preflight_runs_once_at_commit_and_respects_feature_toggle() {
@@ -20,27 +20,17 @@ fn cross_file_batch_preflight_runs_once_at_commit_and_respects_feature_toggle() 
     fx.seed_file("src/b.rs", b"pub fn b() -> i32 { 2 }\n");
 
     let checker = Arc::new(FakePreflightChecker::new(TierCheckResult::Passed, TierCheckResult::Passed));
-    let store = fx.open_store();
-    let features = HarnessFeatures { enable_silent_preflight: true, ..Default::default() };
-    let mut gw = ToolGateway::with_checker(&fx.workspace_root, store, features, checker.clone());
+    let mut gw = fx.gateway_checked_by(checker.clone());
 
     let report = in_batch(&mut gw, BatchOptions::with_two_tier(), |batch| {
         let ra = batch.read("src/a.rs", ReadOptions::default())?;
         let rb = batch.read("src/b.rs", ReadOptions::default())?;
-        batch.edit(
-            "src/a.rs",
-            vec![EditHunk { start: 1, end: 1, old_anchor: "1".to_owned(), new_text: "10".to_owned() }],
-            &ra.rev_short,
-        )?;
+        batch.edit("src/a.rs", one_hunk(1, 1, "1", "10"), &ra.rev_short)?;
         // Preflight must NOT run mid-batch.
         assert_eq!(checker.tier1_count(), 0);
         assert_eq!(checker.tier2_count(), 0);
 
-        batch.edit(
-            "src/b.rs",
-            vec![EditHunk { start: 1, end: 1, old_anchor: "{ 2 }".to_owned(), new_text: "{ 20 }".to_owned() }],
-            &rb.rev_short,
-        )?;
+        batch.edit("src/b.rs", one_hunk(1, 1, "{ 2 }", "{ 20 }"), &rb.rev_short)?;
         batch.write("src/c.rs", "pub fn c() -> i32 { 30 }\n", WriteOptions::default())?;
         Ok(())
     })
@@ -75,11 +65,7 @@ fn cross_file_batch_preflight_runs_once_at_commit_and_respects_feature_toggle() 
     );
     let off_report = in_batch(&mut gw_off, BatchOptions::with_two_tier(), |batch| {
         let ra = batch.read("src/a.rs", ReadOptions::default())?;
-        batch.edit(
-            "src/a.rs",
-            vec![EditHunk { start: 1, end: 1, old_anchor: "10".to_owned(), new_text: "11".to_owned() }],
-            &ra.rev_short,
-        )?;
+        batch.edit("src/a.rs", one_hunk(1, 1, "10", "11"), &ra.rev_short)?;
         Ok(())
     })
     .expect("vanilla_classic skips preflight");
@@ -99,25 +85,15 @@ fn batch_preflight_failure_keeps_writes_disallows_squash_and_reports_diagnostics
     {
         fx.seed_file("src/a.rs", orig_a);
         fx.seed_file("src/b.rs", orig_b);
-        let features = HarnessFeatures { enable_silent_preflight: true, ..Default::default() };
-        let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), features);
+        let mut gw = fx.gateway();
         let report = in_batch(&mut gw, BatchOptions::default(), |batch| {
             let ra = batch.read("src/a.rs", ReadOptions::default())?;
             let rb = batch.read("src/b.rs", ReadOptions::default())?;
-            batch.edit(
-                "src/a.rs",
-                vec![EditHunk { start: 2, end: 2, old_anchor: "    1".to_owned(), new_text: "    100".to_owned() }],
-                &ra.rev_short,
-            )?;
+            batch.edit("src/a.rs", one_hunk(2, 2, "    1", "    100"), &ra.rev_short)?;
             // Introduce unclosed '{' in src/b.rs.
             batch.edit(
                 "src/b.rs",
-                vec![EditHunk {
-                    start: 1,
-                    end: 3,
-                    old_anchor: "pub fn b() -> i32 {\n    2\n}".to_owned(),
-                    new_text: "pub fn b() -> i32 {\n    200".to_owned(),
-                }],
+                one_hunk(1, 3, "pub fn b() -> i32 {\n    2\n}", "pub fn b() -> i32 {\n    200"),
                 &rb.rev_short,
             )?;
             batch.write("src/created_tmp.rs", "pub fn tmp() {}\n", WriteOptions::default())?;
@@ -157,27 +133,14 @@ fn batch_preflight_failure_keeps_writes_disallows_squash_and_reports_diagnostics
                 }],
             },
         ));
-        let features = HarnessFeatures { enable_silent_preflight: true, ..Default::default() };
-        let mut gw = ToolGateway::with_checker(&fx.workspace_root, fx.open_store(), features, checker);
+        let mut gw = fx.gateway_checked_by(checker);
         let report = in_batch(&mut gw, BatchOptions::with_two_tier(), |batch| {
             let ra1 = batch.read("src/a.rs", ReadOptions::default())?;
-            let e1 = batch.edit(
-                "src/a.rs",
-                vec![EditHunk { start: 2, end: 2, old_anchor: "    1".to_owned(), new_text: "    10".to_owned() }],
-                &ra1.rev_short,
-            )?;
+            let e1 = batch.edit("src/a.rs", one_hunk(2, 2, "    1", "    10"), &ra1.rev_short)?;
             // Second edit to src/a.rs within same batch.
-            batch.edit(
-                "src/a.rs",
-                vec![EditHunk { start: 2, end: 2, old_anchor: "    10".to_owned(), new_text: "    20".to_owned() }],
-                &e1.after_rev_short,
-            )?;
+            batch.edit("src/a.rs", one_hunk(2, 2, "    10", "    20"), &e1.after_rev_short)?;
             let rb = batch.read("src/b.rs", ReadOptions::default())?;
-            batch.edit(
-                "src/b.rs",
-                vec![EditHunk { start: 2, end: 2, old_anchor: "    2".to_owned(), new_text: "    \"bad\"".to_owned() }],
-                &rb.rev_short,
-            )?;
+            batch.edit("src/b.rs", one_hunk(2, 2, "    2", "    \"bad\""), &rb.rev_short)?;
             batch.write("src/new_file.rs", "pub fn x() {}\n", WriteOptions::default())?;
             Ok(())
         })
@@ -214,22 +177,13 @@ fn batch_preflight_timeout_marked_skipped_without_failing_or_rolling_back() {
     fx.seed_file("src/b.rs", b"pub fn b() -> i32 { 2 }\n");
 
     let checker = Arc::new(FakePreflightChecker::new(TierCheckResult::Passed, TierCheckResult::TimedOut));
-    let features = HarnessFeatures { enable_silent_preflight: true, ..Default::default() };
-    let mut gw = ToolGateway::with_checker(&fx.workspace_root, fx.open_store(), features, checker.clone());
+    let mut gw = fx.gateway_checked_by(checker.clone());
 
     let report = in_batch(&mut gw, BatchOptions::with_two_tier(), |batch| {
         let ra = batch.read("src/a.rs", ReadOptions::default())?;
         let rb = batch.read("src/b.rs", ReadOptions::default())?;
-        batch.edit(
-            "src/a.rs",
-            vec![EditHunk { start: 1, end: 1, old_anchor: "1".to_owned(), new_text: "99".to_owned() }],
-            &ra.rev_short,
-        )?;
-        batch.edit(
-            "src/b.rs",
-            vec![EditHunk { start: 1, end: 1, old_anchor: "{ 2 }".to_owned(), new_text: "{ 88 }".to_owned() }],
-            &rb.rev_short,
-        )?;
+        batch.edit("src/a.rs", one_hunk(1, 1, "1", "99"), &ra.rev_short)?;
+        batch.edit("src/b.rs", one_hunk(1, 1, "{ 2 }", "{ 88 }"), &rb.rev_short)?;
         Ok(())
     })
     .expect("timeout must be marked skipped and NOT fail or roll back");
@@ -257,7 +211,7 @@ fn repeated_tool_sessions_and_preflights_reuse_one_internal_device() {
         let mut gw = ToolGateway::with_checker(
             root,
             store.clone(),
-            HarnessFeatures { enable_silent_preflight: true, ..Default::default() },
+            HarnessFeatures::default(),
             Arc::new(FakePreflightChecker::new(TierCheckResult::Passed, TierCheckResult::Passed)),
         );
         let (workspace_id, session_id) = gw.bootstrap_session().unwrap();
@@ -290,7 +244,7 @@ fn readonly_batch_without_squash_reports_readonly_tx_no_auto_squash() {
     let fx = TestFixture::new();
     fx.seed_file("src/lib.rs", b"pub fn keep() {}\n");
 
-    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+    let mut gw = fx.gateway();
     let _b1 = gw.begin_batch(BatchOptions::default()).expect("begin readonly batch");
     let _r = gw.read("src/lib.rs", ReadOptions::default()).expect("read during batch");
     let rep1 = gw.commit_batch().expect("commit readonly batch");
@@ -339,7 +293,7 @@ fn default_preflight_persists_a_real_syntax_pass_without_a_compiler() {
 #[test]
 fn default_preflight_real_failure_is_not_hidden_by_a_later_unsupported_file() {
     let fx = TestFixture::new();
-    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::ultra_saver());
+    let mut gw = fx.gateway();
     gw.begin_batch(BatchOptions::with_two_tier()).unwrap();
     gw.write("bad.json", "{]", WriteOptions::default()).unwrap();
     gw.write("notes.txt", "no checker", WriteOptions::default()).unwrap();
@@ -356,9 +310,27 @@ fn default_preflight_real_failure_is_not_hidden_by_a_later_unsupported_file() {
 }
 
 #[test]
+fn a_file_that_no_tool_can_check_is_skipped_with_a_reason_and_is_no_pass() {
+    struct NoTools;
+    impl SyntaxToolRunner for NoTools {
+        fn check_syntax(&self, _: &SyntaxCheck) -> SyntaxToolOutcome {
+            SyntaxToolOutcome::Unavailable
+        }
+    }
+    let fx = TestFixture::new();
+    let mut gw = fx.gateway_checked_by(Arc::new(SyntaxPreflightChecker::with_runner(Arc::new(NoTools))));
+    gw.begin_batch(BatchOptions::with_two_tier()).unwrap();
+    gw.write("broken.py", "def f()\n    pass\n", WriteOptions::default()).unwrap();
+    let pf = gw.commit_batch().unwrap().preflight.unwrap();
+    assert_eq!((pf.status, pf.tier1_status), (PreflightStatus::Skipped, PreflightStatus::Skipped));
+    assert_eq!(pf.tier2_status, PreflightStatus::NotRun);
+    assert!(pf.diagnostics.iter().any(|found| found.message.contains("PRECHECK_SKIPPED")));
+}
+
+#[test]
 fn default_preflight_does_not_pass_a_batch_with_a_missing_input() {
     let fx = TestFixture::new();
-    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::ultra_saver());
+    let mut gw = fx.gateway();
     gw.begin_batch(BatchOptions::with_two_tier()).unwrap();
     gw.write("ok.json", "{}", WriteOptions::default()).unwrap();
     gw.write("gone.json", "[]", WriteOptions::default()).unwrap();
@@ -375,7 +347,7 @@ fn default_preflight_does_not_pass_a_batch_with_a_missing_input() {
 #[test]
 fn mixed_preflight_persists_independent_results_without_weakening_the_gate() {
     let fx = TestFixture::new();
-    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::ultra_saver());
+    let mut gw = fx.gateway();
     gw.bootstrap_session().unwrap();
     gw.begin_batch(BatchOptions::with_two_tier()).unwrap();
     for (path, text) in [("ok.json", "{}"), ("notes.md", "# notes"), ("bad.json", "{")] {
@@ -443,9 +415,8 @@ fn check_broken_files(
 ) -> (usize, Vec<String>, Vec<PreflightStatus>, bool) {
     let fx = TestFixture::new();
     let runner = Arc::new(BrokenFiles { first_waits_for, seen: Default::default(), changed: Condvar::new() });
-    let features = HarnessFeatures { enable_silent_preflight: true, ..Default::default() };
     let checker = SyntaxPreflightChecker::with_runner(runner.clone());
-    let mut gw = ToolGateway::with_checker(&fx.workspace_root, fx.open_store(), features, Arc::new(checker));
+    let mut gw = fx.gateway_checked_by(Arc::new(checker));
     gw.begin_batch(BatchOptions { tier1_timeout, ..Default::default() }).unwrap();
     for index in 0..count {
         gw.write(&format!("{index}.rs"), "pub fn f() {\n", WriteOptions::default()).unwrap();

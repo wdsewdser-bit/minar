@@ -827,6 +827,28 @@ mod tests {
     }
 
     #[test]
+    fn source_and_facts_are_added_only_with_their_features() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.py"), "one\ntwo\n").unwrap();
+        let mut raw = bash_fixture();
+        raw["status"] = json!("failed");
+        raw["exit_code"] = json!(1);
+        raw["stdout"] = json!("  File \"a.py\", line 2, in f\n=== 1 failed, 2 passed in 0.05s ===\n");
+        let view = |features: &HarnessFeatures| {
+            project_tool_result_with_context("bash", &raw, features, Some(root.path())).into_owned()
+        };
+        let plain = project_tool_result("bash", &raw).into_owned();
+        assert_eq!(view(&HarnessFeatures::default()), plain);
+
+        let both = HarnessFeatures { trace_bundling: true, receipt_facts: true, ..HarnessFeatures::default() };
+        let mut result = view(&both);
+        let mut added = |name: &str| result.as_object_mut().unwrap().remove(name).unwrap();
+        assert_eq!(added("trace_bundle")["frames"][0]["lines"], json!(["1: one", "2: two"]));
+        assert_eq!(added("receipt_facts")["verified_coverage"][0]["counts"]["passed"], 2);
+        assert_eq!(result, plain);
+    }
+
+    #[test]
     fn a_command_that_did_not_succeed_shows_its_streams_once() {
         for status in ["failed", "timed_out", "cancelled"] {
             let mut raw = bash_fixture();
