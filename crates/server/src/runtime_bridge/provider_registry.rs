@@ -57,7 +57,7 @@ impl ProviderRegistry {
             mcp_settings_error: Mutex::new(None),
             config_model_overrides: Mutex::new(BTreeMap::new()),
             prefetch_controls: Default::default(),
-            makefun: Default::default(),
+            automation: Default::default(),
             subagent_runs: Default::default(),
             child_messages: Default::default(),
             waiting_daemons: Default::default(),
@@ -265,12 +265,13 @@ impl ProviderRegistry {
     }
 
     pub fn list_entries(&self) -> Vec<ProviderEntry> {
+        let switches = self.switches();
         self.providers
             .lock()
             .expect("providers")
             .values()
             .map(|p| &p.entry)
-            .filter(|entry| !self.provider_deleted(&entry.id))
+            .filter(|entry| !switches.provider_deleted(&entry.id))
             .cloned()
             .collect()
     }
@@ -412,17 +413,18 @@ impl RuntimeService {
     pub fn model_list(&self, params: Value) -> Value {
         let filter_provider = params.get("provider_id").and_then(Value::as_str);
         let capabilities = self.registry.capabilities();
+        let switches = self.registry.switches();
         let items: Vec<Value> = capabilities
             .available_models()
             .into_iter()
-            .filter(|m| !self.registry.provider_deleted(m.provider_id.as_str()))
+            .filter(|m| !switches.provider_deleted(m.provider_id.as_str()))
             .filter(|m| {
                 params["include_disabled"].as_bool() == Some(true)
-                    || self.registry.model_enabled(m.provider_id.as_str(), &m.model_id)
+                    || switches.model_enabled(m.provider_id.as_str(), &m.model_id)
             })
             .filter(|m| filter_provider.is_none_or(|p| m.provider_id.as_str() == p))
             .map(|m| {
-                let enabled = self.registry.model_enabled(m.provider_id.as_str(), &m.model_id);
+                let enabled = switches.model_enabled(m.provider_id.as_str(), &m.model_id);
                 let mut v = capabilities.pool_item_json(&m);
                 v["enabled"] = json!(enabled);
                 v
@@ -431,9 +433,6 @@ impl RuntimeService {
         let global_window = self.registry.global_context_window();
         let mut provider_windows = serde_json::Map::new();
         for entry in self.registry.list_entries() {
-            if self.registry.provider_deleted(&entry.id) {
-                continue;
-            }
             if filter_provider.is_some_and(|p| p != entry.id) {
                 continue;
             }

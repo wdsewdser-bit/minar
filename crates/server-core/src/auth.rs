@@ -36,7 +36,7 @@ pub fn rejection_response(
     if navigation {
         return (axum::http::StatusCode::FORBIDDEN,
             [("cache-control", "no-store"), ("x-content-type-options", "nosniff"), ("content-security-policy", "default-src 'none'; frame-ancestors 'none'")],
-            axum::response::Html(r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Harness — Access denied</title><h1>访问被拒绝 / Access denied</h1><p>Host 或 Origin 不在允许列表中。请使用启动日志中的本机地址及正确端口。 / Host or Origin is not allowed. Use the local address and exact port shown in the server log.</p></html>"#)).into_response();
+            axum::response::Html(r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Minar — Access denied</title><h1>访问被拒绝 / Access denied</h1><p>Host 或 Origin 不在允许列表中。请使用启动日志中的本机地址及正确端口。 / Host or Origin is not allowed. Use the local address and exact port shown in the server log.</p></html>"#)).into_response();
     }
     error.into_response()
 }

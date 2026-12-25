@@ -221,7 +221,7 @@ impl RuntimeService {
 
         waiting_for("terminal_commit");
         let Some(outcome) = self.store_outcome(&sid, &user, outcome, pending).await else { return };
-        automation::TurnLifecycleHook::on_turn_finished(&registry.makefun, store, &sid, &outcome);
+        automation::TurnLifecycleHook::on_turn_finished(&registry.automation, store, &sid, &outcome);
         // A hot continuation is admitted only after the durable terminal event.
         // The actor can become idle before its server supervisor writes that event.
         let continues = |event: &PersistentEvent| match event {

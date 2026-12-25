@@ -98,7 +98,7 @@ impl Store {
         let features_str = serde_json::to_string(&req.features_json)?;
         let policy_str = serde_json::to_string(&req.policy_json)?;
         let settings_str = serde_json::to_string(&req.settings_json)?;
-        let tier_str = tier_to_str(req.baseline_tier);
+        let tier_str = req.baseline_tier.as_str();
 
         self.write_with_config(move |tx, _, _| {
             if let Some(cmd) = &req.command {
@@ -162,14 +162,5 @@ impl Store {
 
             Ok(CommandOutcome { replayed: false, accepted_gseq: gseq, result: res })
         })
-    }
-}
-
-fn tier_to_str(tier: Tier) -> &'static str {
-    match tier {
-        Tier::Low => "low",
-        Tier::Med => "med",
-        Tier::High => "high",
-        Tier::XHigh => "xhigh",
     }
 }

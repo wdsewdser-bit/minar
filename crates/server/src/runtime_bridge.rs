@@ -133,6 +133,7 @@ mod usage_receipt;
 #[cfg(test)]
 use turns::cancel_with_agy_fallback;
 mod persistence;
+pub(crate) use persistence::check_command_age;
 pub(crate) use persistence::commit_event;
 use persistence::commit_persistent_event;
 use persistence::insert_dedupe_in_tx;
@@ -191,7 +192,7 @@ pub struct ProviderRegistry {
     store: Mutex<Option<Store>>,
     config_model_overrides: Mutex<BTreeMap<String, BTreeMap<String, harness_providers::ModelCapabilityOverride>>>,
     prefetch_controls: Arc<Mutex<HashMap<String, (String, CancellationToken)>>>,
-    makefun: automation::AutomationEngine,
+    automation: automation::AutomationEngine,
     subagent_runs: Mutex<HashMap<String, subagent_background::LiveRun>>,
     /// The child of every message that is on its way to one.
     child_messages: Mutex<Vec<String>>,

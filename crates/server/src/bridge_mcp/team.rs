@@ -1,4 +1,4 @@
-use super::{authorized_session, BridgeMcpInner, McpHttpReply, SessionMcpRegistration};
+use super::{authorized_session, jobs::failure, BridgeMcpInner, McpHttpReply, SessionMcpRegistration};
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
@@ -180,10 +180,6 @@ pub(super) fn tool_definition(child: bool, lead: bool) -> Value {
         "evidence":{"type":"string","description":"Exact Evidence handle printed after a successful read. Pass with read to inspect the artifact, or accept to accept a judgment card."}
     },"required":["action"],"additionalProperties":false});
     json!({"name":"team","description":"Read Ultra cards, publish facts, or ask and decide a specific question. Owners can accept judgment deliverables from current-job artifact evidence. Reading never marks updates as delivered.","inputSchema":schema})
-}
-
-fn failure(error: impl std::fmt::Display) -> ToolExecResult {
-    ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly(error.to_string()) }
 }
 
 pub(super) fn execute(reg: &SessionMcpRegistration, args: Value) -> ToolExecResult {

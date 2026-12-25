@@ -161,9 +161,10 @@ impl RuntimeService {
                 }),
             );
         }
+        let switches = self.registry.switches();
         for item in &mut items {
             if let Some(id) = item["backend"].as_str().map(str::to_owned) {
-                item["selection_status"] = json!(self.registry.selection_status(&id));
+                item["selection_status"] = json!(switches.selection_status(&id));
             }
         }
         Ok(json!({ "items": items, "workspaces": workspaces, "directory_gseq": directory_gseq.to_string() }))

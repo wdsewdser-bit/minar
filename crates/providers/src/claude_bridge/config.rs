@@ -305,7 +305,7 @@ pub fn thinking_level_to_bridge_params(model_id: &str, thinking: ThinkingLevel) 
 
 /// For a level the model is known to have.
 pub(super) fn bridge_effort_params(level: ThinkingLevel) -> (Option<&'static str>, Option<u64>) {
-    let effort = (level != ThinkingLevel::Off).then(|| crate::capabilities::thinking_level_suffix(level));
+    let effort = (level != ThinkingLevel::Off).then(|| level.as_str());
     (effort, Some(crate::capabilities::claude_thinking_budget(level)))
 }
 
