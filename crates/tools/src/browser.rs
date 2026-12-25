@@ -55,13 +55,10 @@ pub fn default_profile() -> Option<PathBuf> {
     profile_from(|key| std::env::var_os(key))
 }
 fn profile_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
-    if let Some(profile) = var("HARNESS_BROWSER_PROFILE") {
-        return Some(profile.into());
+    match var("HARNESS_BROWSER_PROFILE").filter(|profile| !profile.is_empty()) {
+        Some(profile) => Some(profile.into()),
+        None => Some(harness_process::harness_home_in(var)?.join("browser-profile")),
     }
-    var("HARNESS_HOME")
-        .map(PathBuf::from)
-        .or_else(|| var("USERPROFILE").or_else(|| var("HOME")).map(|home| PathBuf::from(home).join(".harness")))
-        .map(|home| home.join("browser-profile"))
 }
 
 #[derive(Clone)]
@@ -617,6 +614,8 @@ mod tests {
         assert_eq!(profile_from(env(&moved)), Some(PathBuf::from("h2").join("browser-profile")));
         let explicit = [("HARNESS_BROWSER_PROFILE", "p"), ("HARNESS_HOME", "h2")];
         assert_eq!(profile_from(env(&explicit)), Some(PathBuf::from("p")));
+        let empty = [("HARNESS_BROWSER_PROFILE", ""), ("HARNESS_HOME", ""), ("HOME", "u")];
+        assert_eq!(profile_from(env(&empty)), profile_from(env(&user)), "an empty variable is none");
         assert_eq!(profile_from(env(&[])), None);
     }
 
