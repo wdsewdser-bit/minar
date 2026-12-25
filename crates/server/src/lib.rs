@@ -21,7 +21,7 @@ pub mod rpc;
 pub mod runtime_bridge;
 mod supervise;
 mod usage;
-use auth::{Allowlist, Auth};
+use auth::{Allowlist, Auth, PairSource};
 use axum::{
     extract::{DefaultBodyLimit, Extension, Request, State},
     http::{header, HeaderMap, StatusCode},
@@ -356,7 +356,7 @@ impl Server {
                         return Ok(None);
                     };
                     Ok(auth
-                        .create_pair_short(
+                        .create_pair(
                             &actor,
                             vec![
                                 harness_types::DeviceScope::Read,
@@ -366,6 +366,7 @@ impl Server {
                             ],
                             120,
                             auth::now_ms(),
+                            None,
                         )
                         .ok()
                         .map(|(code, _)| code))
@@ -699,9 +700,13 @@ async fn consume(
     Json(input): Json<Consume>,
 ) -> Result<Response> {
     let origin = server.allowlist.check(&headers)?;
-    // 主密钥只在真实回环入口 + 回环 Origin 下生效；局域网入口一律先配对 / Master key only on a real loopback ingress with a loopback Origin.
-    let lan = ingress.map(|Extension(i)| i.lan).unwrap_or(false);
-    let local = !lan && origin.as_deref().is_some_and(auth::is_loopback_origin);
+    let source = if ingress.is_some_and(|Extension(ingress)| ingress.lan) {
+        PairSource::Lan
+    } else if origin.as_deref().is_some_and(auth::is_loopback_origin) {
+        PairSource::LocalPage
+    } else {
+        PairSource::Loopback
+    };
     if input.client_kind == "web" && origin.is_none() {
         return Err(Error::forbidden());
     }
@@ -710,14 +715,7 @@ async fn consume(
     }
     // 无 Origin 原生配对仍必须提供一次性码；主密钥不经 HTTP 返回 / Native pairing needs a one-shot code; the master key is never returned over HTTP.
     let (mut grant, token) = tokio::task::spawn_blocking(move || {
-        server.auth.consume_at_ingress(
-            &input.code_or_token,
-            &input.label,
-            &input.client_kind,
-            local,
-            !lan,
-            auth::now_ms(),
-        )
+        server.auth.consume(&input.code_or_token, &input.label, &input.client_kind, source, auth::now_ms())
     })
     .await
     .map_err(|_| Error::internal())??;

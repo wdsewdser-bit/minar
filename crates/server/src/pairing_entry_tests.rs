@@ -203,7 +203,8 @@ async fn local_browser_reuses_persisted_identity_rotates_credentials_and_preserv
     let at = auth::now_ms();
     let master = auth::random_secret().unwrap();
     server.auth.bootstrap(&master, at).unwrap();
-    let (legacy, legacy_token) = server.auth.consume(&master, "Local browser", "web", true, at).unwrap();
+    let (legacy, legacy_token) =
+        server.auth.consume(&master, "Local browser", "web", PairSource::LocalPage, at).unwrap();
     let (first, mut session, mut browser) =
         browser_grant(browser_login(&server, "/auth/local/browser", None, json!({}), false).await).await;
     for _ in 0..26 {
@@ -334,7 +335,7 @@ async fn local_cli_login_reuses_device_rotates_token_and_rejects_lan_and_cross_s
         assert!(!request(&server, lan, origin, site).await.status().is_success());
     }
     // A revoked identity is not resurrected; the next local login establishes one new active identity.
-    server.auth.revoke(&server.auth.local_admin().unwrap(), device.id.as_str(), auth::now_ms()).unwrap();
+    server.auth.revoke(&server.auth.local_admin().unwrap(), device.id.as_str(), auth::now_ms(), None).unwrap();
     let (replacement, _) = server.auth.login_local_cli(auth::now_ms()).unwrap();
     assert_ne!(replacement.device_id, device.id);
 }

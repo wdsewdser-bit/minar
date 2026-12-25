@@ -40,15 +40,15 @@ pub(super) const ROUTES: &[Route] = &[
                 if recent && (after != 0 || before.is_none_or(|seq| seq == 0)) {
                     return Err(Error::invalid());
                 }
-                return server.dispatcher.history_page_with_window(
+                return server.dispatcher.history_page(crate::replay::HistoryRequest {
                     session,
                     after,
                     before,
-                    limit as usize,
+                    limit: limit as usize,
                     timeline_v1,
                     recent,
                     child_view,
-                );
+                });
             }
             let bounds = harness_store::part_compaction::EventBounds {
                 after_seq: after,

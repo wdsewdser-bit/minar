@@ -798,18 +798,7 @@ impl AgyMcpServer {
             .unwrap_or_default()
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_bridge_turn(
-        &self,
-        session: &str,
-        run: String,
-        parent: &CancellationToken,
-        native: CancellationToken,
-    ) {
-        self.set_bridge_turn_with_control(session, run, parent, native, None);
-    }
-
-    pub(crate) fn set_bridge_turn_with_control(
         &self,
         session: &str,
         run: String,
@@ -1629,7 +1618,7 @@ mod tests {
         {
             let parent = CancellationToken::new();
             let native = CancellationToken::new();
-            srv.set_bridge_turn("jobs", format!("origin-{name}"), &parent, native.clone());
+            srv.set_bridge_turn("jobs", format!("origin-{name}"), &parent, native.clone(), None);
             let mut args = json!({"cmd":"build","code":"console.log('build')"});
             let should_cancel = name == "run_code";
             if let Some(ms) = wait {
@@ -1651,7 +1640,13 @@ mod tests {
             let id = result["job_id"].as_str().unwrap().to_owned();
             parent.cancel();
             native.cancel();
-            srv.set_bridge_turn("jobs", format!("follow-{name}"), &CancellationToken::new(), CancellationToken::new());
+            srv.set_bridge_turn(
+                "jobs",
+                format!("follow-{name}"),
+                &CancellationToken::new(),
+                CancellationToken::new(),
+                None,
+            );
             let status = invoke(json!({"tool":"job","arguments":{"job_id":id,"action":"status"}})).await;
             assert_eq!(status["job"]["state"], "running");
             let bounded = invoke(json!({"tool":"job","arguments":{"job_id":id,"action":"wait","wait_ms":1}})).await;
@@ -1686,7 +1681,7 @@ mod tests {
         }
         assert_eq!(runner.launches.load(Ordering::SeqCst), 3);
         let parent = CancellationToken::new();
-        srv.set_bridge_turn("jobs", "origin-run_code".into(), &parent, CancellationToken::new());
+        srv.set_bridge_turn("jobs", "origin-run_code".into(), &parent, CancellationToken::new(), None);
         // A wait budget next to background:true is the auto-promoting foreground wait, not an error.
         assert!(jobs::dispatch(
             runner.clone(),

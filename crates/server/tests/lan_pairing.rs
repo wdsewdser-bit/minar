@@ -5,7 +5,7 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use harness_server::{
-    auth::{self, Allowlist, Device, COOKIE_NAME},
+    auth::{self, Allowlist, Device, PairSource},
     rpc::CLOSE_UNAUTHENTICATED,
     Ingress, Server,
 };
@@ -21,6 +21,8 @@ use tokio_tungstenite::{
 };
 use tower::ServiceExt;
 
+/// Sessions of servers on different ports of one host do not overwrite each other: the port is in the name.
+const COOKIE_NAME: &str = "harness_session_8787";
 const LAN_HOST: &str = "192.168.1.6:8787";
 const LAN_ORIGIN: &str = "http://192.168.1.6:8787";
 const LOOPBACK_HOST: &str = "127.0.0.1:8787";
@@ -91,7 +93,7 @@ impl Fixture {
     }
 
     fn pair(&self, scopes: Vec<DeviceScope>, ttl: i64, at: i64) -> String {
-        let (code, _) = self.server.auth.create_pair_short(&self.admin, scopes, ttl, at).unwrap();
+        let (code, _) = self.server.auth.create_pair(&self.admin, scopes, ttl, at, None).unwrap();
         code
     }
 }
@@ -215,7 +217,7 @@ async fn durable_cookie_renews_daily_and_revocation_is_immediate() {
     let mut headers = HeaderMap::new();
     headers.insert("cookie", format!("{COOKIE_NAME}={token}").parse().unwrap());
     assert!(restarted.renew_cookie(&headers, Ingress { lan: true }, auth::now_ms()).unwrap().is_none());
-    f.server.auth.revoke(&f.admin, &id, auth::now_ms()).unwrap();
+    f.server.auth.revoke(&f.admin, &id, auth::now_ms(), None).unwrap();
     let (status, headers, _) = f.http(true, "GET", "/auth/session", LAN_HOST, None, Some(token), Value::Null).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert!(!headers.contains_key("set-cookie"));
@@ -557,7 +559,7 @@ async fn lan_pair_code_is_short_one_shot_expiring_and_cookie_is_http_only() {
     let f = Fixture::new();
     let now = auth::now_ms();
     let (code, expires) =
-        f.server.auth.create_pair_short(&f.admin, vec![DeviceScope::Read, DeviceScope::Send], 60, now).unwrap();
+        f.server.auth.create_pair(&f.admin, vec![DeviceScope::Read, DeviceScope::Send], 60, now, None).unwrap();
     assert_eq!(code.len(), 9, "XXXX-XXXX: {code}");
     assert_eq!(expires, now + 60_000);
     assert!(auth::format_pair_code(&code) == code);
@@ -601,10 +603,17 @@ async fn lan_pair_code_is_short_one_shot_expiring_and_cookie_is_http_only() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     // 过期码失败
     let code = f.pair(vec![DeviceScope::Read], 1, now);
-    assert_eq!(f.server.auth.consume(&code, "late", "web", false, now + 1_000).err().map(|e| e.code), Some(-32001));
+    assert_eq!(
+        f.server.auth.consume(&code, "late", "web", PairSource::Lan, now + 1_000).err().map(|e| e.code),
+        Some(-32001)
+    );
     // 畸形码是 INVALID_PARAMS，不进入查表
     for bad in ["", "abc", "123456789", "UUUUUUUU", "abcdefgh-1234"] {
-        assert_eq!(f.server.auth.consume(bad, "bad", "web", false, now).err().map(|e| e.code), Some(-32602), "{bad}");
+        assert_eq!(
+            f.server.auth.consume(bad, "bad", "web", PairSource::Lan, now).err().map(|e| e.code),
+            Some(-32602),
+            "{bad}"
+        );
     }
 }
 
@@ -615,7 +624,7 @@ async fn paired_lan_device_gets_ws_and_revocation_cuts_it_immediately() {
     let (code, _) = f
         .server
         .auth
-        .create_pair_short(&f.admin, vec![DeviceScope::Read, DeviceScope::Send, DeviceScope::Approve], 120, now)
+        .create_pair(&f.admin, vec![DeviceScope::Read, DeviceScope::Send, DeviceScope::Approve], 120, now, None)
         .unwrap();
     let (status, headers, body) = f
         .http(
@@ -645,7 +654,7 @@ async fn paired_lan_device_gets_ws_and_revocation_cuts_it_immediately() {
     assert_eq!(sub["result"]["mode"], json!("baseline"));
 
     // 电脑端撤销后连接立即以 4401 关闭
-    f.server.auth.revoke(&f.admin, &device_id, auth::now_ms()).unwrap();
+    f.server.auth.revoke(&f.admin, &device_id, auth::now_ms(), None).unwrap();
     loop {
         let m = tokio::time::timeout(Duration::from_secs(30), ws.next()).await.unwrap().unwrap().unwrap();
         if let Message::Close(Some(frame)) = m {

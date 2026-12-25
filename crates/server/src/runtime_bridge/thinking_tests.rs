@@ -53,6 +53,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
                         mode: "baseline".into(),
                         cursor: None,
                     },
+                    Default::default(),
                 )
                 .unwrap();
             if replay

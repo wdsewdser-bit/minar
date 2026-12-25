@@ -63,14 +63,14 @@ async fn a_message_shows_the_original_text_and_the_history_keeps_the_expansion_f
 }
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replay_stream_batch_publishes_before_commit_and_flushes_on_end_or_drop() {
-    use crate::replay::Subscribe;
+    use crate::replay::{Subscribe, SubscribeOptions};
     use std::sync::mpsc::sync_channel;
     for end in ["eof", "finished", "interrupt"] {
         let f = Fixture::new();
         let sid = f.create();
         let dispatcher = f.service.dispatcher.clone();
         let mut sub = dispatcher
-            .begin_with_live_deltas(
+            .begin(
                 &f.admin,
                 Subscribe {
                     session_ids: vec![sid.clone()],
@@ -78,7 +78,7 @@ async fn replay_stream_batch_publishes_before_commit_and_flushes_on_end_or_drop(
                     mode: "baseline".into(),
                     cursor: None,
                 },
-                true,
+                SubscribeOptions { live_deltas: true, ..Default::default() },
             )
             .unwrap()
             .subscription;
@@ -233,7 +233,7 @@ async fn thinking_progress_updates_live_block_without_persisting_empty_parts() {
     let sid = f.create();
     let dispatcher = f.service.dispatcher.clone();
     let mut sub = dispatcher
-        .begin_with_live_deltas(
+        .begin(
             &f.admin,
             crate::replay::Subscribe {
                 session_ids: vec![sid.clone()],
@@ -241,7 +241,7 @@ async fn thinking_progress_updates_live_block_without_persisting_empty_parts() {
                 mode: "baseline".into(),
                 cursor: None,
             },
-            true,
+            crate::replay::SubscribeOptions { live_deltas: true, ..Default::default() },
         )
         .unwrap()
         .subscription;

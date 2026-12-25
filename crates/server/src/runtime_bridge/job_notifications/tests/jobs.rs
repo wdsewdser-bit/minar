@@ -10,7 +10,7 @@ async fn real_bash_jobs_report_terminal_status_and_queued_cancel_does_not_wait_f
     f.service.ensure_session(&sid).unwrap();
     seed_origin(&f, &sid, "bash-origin");
     let mcp = f.service.registry.agy_mcp();
-    mcp.set_bridge_turn(&sid, "bash-origin".into(), &CancellationToken::new(), CancellationToken::new());
+    mcp.set_bridge_turn(&sid, "bash-origin".into(), &CancellationToken::new(), CancellationToken::new(), None);
     let (url, token, _) = mcp.session_env(&sid).unwrap();
     let addr = url.trim_start_matches("http://").trim_end_matches("/mcp/tool");
     let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();

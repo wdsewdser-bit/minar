@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     auth::{self, Device},
-    replay::{BaselineResume, Replay, Subscribe},
+    replay::{BaselineResume, Replay, Subscribe, SubscribeOptions},
     Error, Server,
 };
 use axum::extract::ws::{Message, WebSocket};
@@ -232,23 +232,26 @@ async fn subscribe(server: &Server, device: &Device, client: &Client, mut params
             rt.registry.decision.warm();
         }
     }
-    let (live_deltas, timeline, compact) = (client.live_deltas, client.timeline, client.compact_baseline);
+    let mut options = SubscribeOptions {
+        live_deltas: client.live_deltas,
+        timeline_v1: client.timeline,
+        compact_baseline: client.compact_baseline,
+        baseline_resume: None,
+    };
     let resumable = client.resumable_baseline;
     let dispatcher = server.dispatcher.clone();
     let device = device.clone();
     crate::blocking(move || {
-        let resume = if resumable {
+        if resumable {
             let checkpoint = params.as_object_mut().and_then(|params| params.remove("baseline_checkpoint"));
             let checkpoint = checkpoint.map(|token| {
                 let token = token.as_str().filter(|token| token.len() <= 512).ok_or_else(Error::invalid)?;
                 serde_json::from_str(token).map_err(|_| Error::invalid())
             });
-            Some(BaselineResume { checkpoint: checkpoint.transpose()? })
-        } else {
-            None
-        };
+            options.baseline_resume = Some(BaselineResume { checkpoint: checkpoint.transpose()? });
+        }
         let request: Subscribe = serde_json::from_value(params)?;
-        dispatcher.begin_with_timeline(&device, request, live_deltas, timeline, compact, resume)
+        dispatcher.begin(&device, request, options)
     })
     .await
 }
