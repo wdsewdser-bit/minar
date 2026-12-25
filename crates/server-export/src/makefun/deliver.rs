@@ -429,9 +429,10 @@ fn find_auto_dir(repo: &Path) -> PathBuf {
             return cand;
         }
     }
-    harness_server_core::harness_home()
-        .map(|home| home.join("makefun").join(".auto"))
-        .unwrap_or_else(|_| repo.parent().unwrap_or(repo).join(".auto"))
+    match harness_process::harness_home() {
+        Some(home) => home.join("makefun").join(".auto"),
+        None => repo.parent().unwrap_or(repo).join(".auto"),
+    }
 }
 
 pub fn repo_arg(args: &Value) -> Result<PathBuf, ToolsError> {

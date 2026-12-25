@@ -436,7 +436,7 @@ pub fn mark_pending(tx: &Transaction<'_>, sid: &str, run: &str) -> Result<()> {
 /// Fold one page of a finished turn. Commit, then call again from the returned position until it is
 /// `None`: a long turn has tens of thousands of rows, and every other write waits for the transaction.
 /// The mark goes with the last page, so a restart in between starts over and skips what is folded.
-pub fn compact_pending(tx: &Transaction<'_>, sid: &str, run: &str, after: u64) -> Result<Option<u64>> {
+pub fn pack_pending(tx: &Transaction<'_>, sid: &str, run: &str, after: u64) -> Result<Option<u64>> {
     let pending: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM part_compaction_pending WHERE stream_id=?1 AND run_id=?2)",
         (sid, run),
@@ -453,7 +453,7 @@ pub fn compact_pending(tx: &Transaction<'_>, sid: &str, run: &str, after: u64) -
     if !terminal {
         return Ok(None);
     }
-    let (_, next) = compact_page(tx, sid, run, after)?;
+    let (_, next) = pack_page(tx, sid, run, after)?;
     if next.is_none() {
         tx.execute("DELETE FROM part_compaction_pending WHERE stream_id=?1 AND run_id=?2", (sid, run))?;
     }
@@ -511,11 +511,11 @@ fn page_sql() -> String {
     format!("SELECT {EVENT_COLS},({PROTECTED}) FROM event e INDEXED BY event_run WHERE stream_id=?1 AND run_id=?2 AND gseq>?3 AND gseq<?4 AND type='message.part' ORDER BY gseq LIMIT {GROUP_ROWS}")
 }
 
-/// Fold a whole finished run in one transaction (offline copies). Live turns use `compact_pending`.
-pub fn compact_run(tx: &Transaction<'_>, sid: &str, run: &str) -> Result<usize> {
+/// Fold a whole finished run in one transaction (offline copies). Live turns use `pack_pending`.
+pub fn pack_run(tx: &Transaction<'_>, sid: &str, run: &str) -> Result<usize> {
     let (mut removed, mut after) = (0, Some(0));
     while let Some(from) = after {
-        let (count, next) = compact_page(tx, sid, run, from)?;
+        let (count, next) = pack_page(tx, sid, run, from)?;
         removed += count;
         after = next;
     }
@@ -524,7 +524,7 @@ pub fn compact_run(tx: &Transaction<'_>, sid: &str, run: &str) -> Result<usize> 
 
 /// Fold up to one page of rows after `after`; returns where the next page starts, or `None` at the end.
 /// A group the page cuts short is left to the next one, so pages end with the same rows as a single pass.
-fn compact_page(tx: &Transaction<'_>, sid: &str, run: &str, mut after: u64) -> Result<(usize, Option<u64>)> {
+fn pack_page(tx: &Transaction<'_>, sid: &str, run: &str, mut after: u64) -> Result<(usize, Option<u64>)> {
     let terminal: Option<u64> = tx.query_row(
         "SELECT min(gseq) FROM event WHERE stream_id=?1 AND run_id=?2 AND type='run.finished'",
         (sid, run),

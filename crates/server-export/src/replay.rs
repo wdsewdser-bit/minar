@@ -5,7 +5,7 @@ use harness_server_core::{
 };
 use harness_store::{
     event_log::{append_in_tx, AppendedEvent, NewEvent},
-    part_compaction::{self, coalesce_part, slice_event, EventBounds},
+    part_packing::{self, coalesce_part, slice_event, EventBounds},
     Store, StoreError,
 };
 pub use harness_types::events::LiveBlock;
@@ -27,7 +27,7 @@ const MAX_SCAN_ROWS: usize = 8192;
 pub const CHILD_VIEW_EXCLUDED_TYPES: [&str; 4] = ["job.changed", "file.change", "file.preflight", "preflight.checked"];
 pub const PAGE_BYTES: usize = 256 * 1024;
 pub const BATCH_BYTES: usize = 512 * 1024;
-const ROW_BYTES: usize = part_compaction::REPLAY_ROW_BYTES;
+const ROW_BYTES: usize = part_packing::REPLAY_ROW_BYTES;
 /// 基线页最多扫描的行数倍数与单个合并分块的正文上限 / Baseline scan multiplier and merged part text cap.
 const PART_SCAN_FACTOR: usize = 64;
 
@@ -627,7 +627,7 @@ impl Dispatcher {
                 [],
                 |r| r.get(0),
             )?;
-            let floor: u64 = part_compaction::floor(&snapshot, h + 1)?;
+            let floor: u64 = part_packing::floor(&snapshot, h + 1)?;
             let mut retired = Vec::new();
             if !active.is_empty() {
                 let mut q = snapshot.prepare_cached("SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND gseq<=?2 AND type='message.finalized' AND json_extract(payload_json,'$.message_id')=?3)")?;
@@ -743,7 +743,7 @@ impl Dispatcher {
             cp.window
         } else if timeline_v1 && mode == Mode::Baseline && subscription.sessions.len() == 1 {
             let session = subscription.sessions.first().expect("one session");
-            self.store.read_with(|c| part_compaction::recent_window(c, session, h, true, RECENT_TURNS))?
+            self.store.read_with(|c| part_packing::recent_window(c, session, h, true, RECENT_TURNS))?
         } else {
             None
         };
@@ -877,10 +877,10 @@ impl Dispatcher {
     /// or below `through` equals a direct read, because rows cover disjoint, ordered seq ranges.
     fn note_seqs(&self, cache: &mut Option<NoteSeqs>, sid: &str, through: u64) -> Result<BTreeSet<u64>> {
         if !cache.as_ref().is_some_and(|c| c.sid == sid && c.through >= through) {
-            let all = self.store.read_with(|c| part_compaction::session_seqs(c, sid, u64::MAX))?;
+            let all = self.store.read_with(|c| part_packing::session_seqs(c, sid, u64::MAX))?;
             let covered = all.last().copied().unwrap_or(0);
             if covered < through {
-                return Ok(self.store.read_with(|c| part_compaction::session_seqs(c, sid, through))?);
+                return Ok(self.store.read_with(|c| part_packing::session_seqs(c, sid, through))?);
             }
             *cache = Some(NoteSeqs { sid: sid.to_owned(), through: covered, all });
         }
@@ -1094,16 +1094,16 @@ impl Dispatcher {
                     return Ok(None);
                 };
                 let cut =
-                    part_compaction::gseq_at_seq(&snapshot, session, before.map_or(through, |n| n.saturating_sub(1)))?;
+                    part_packing::gseq_at_seq(&snapshot, session, before.map_or(through, |n| n.saturating_sub(1)))?;
                 let window = if recent {
-                    part_compaction::recent_window(&snapshot, session, cut, false, RECENT_TURNS)?
+                    part_packing::recent_window(&snapshot, session, cut, false, RECENT_TURNS)?
                 } else {
                     None
                 };
                 let after = window.map_or(after, |(seq, _)| seq - 1);
                 Ok(Some((
                     through,
-                    part_compaction::gseq_at_seq(&snapshot, session, after)?,
+                    part_packing::gseq_at_seq(&snapshot, session, after)?,
                     cut,
                     window.map(|(seq, _)| seq),
                 )))
@@ -1177,7 +1177,7 @@ impl Dispatcher {
         let scan = if merge { (row_limit * PART_SCAN_FACTOR).min(MAX_SCAN_ROWS).max(row_limit) } else { row_limit };
         let (events,last,done,read,decoded,requested,floor)=self.store.read_with(move |c| {
             let snapshot=c.unchecked_transaction()?;
-            let floor=part_compaction::floor(&snapshot,h+1)?;
+            let floor=part_packing::floor(&snapshot,h+1)?;
             // 先用 stream 索引限制行和切点，再构造有大小上限的 JSON；SQL LIMIT 也限制排序缓冲 / Index-filter rows/cut before size-limited JSON construction; LIMIT also bounds the sorter.
             let mut q=snapshot.prepare("WITH selected AS MATERIALIZED (
                 SELECT gseq FROM event INDEXED BY event_stream_gseq

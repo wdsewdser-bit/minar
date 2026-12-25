@@ -3,7 +3,7 @@ pub mod agy_mcp;
 pub mod attachments;
 pub mod image_resolver;
 pub use harness_server_core::{
-    auth, backend_build_commit, blocking, draining_response, harness_home, lan, message_projection, prefetch_contract,
+    auth, backend_build_commit, blocking, draining_response, lan, message_projection, prefetch_contract,
     set_backend_build_commit, system_health, web_release, Error, HotPermit, HotWriteGate, Ingress, Result,
     HOLDS_HOT_PERMIT,
 };

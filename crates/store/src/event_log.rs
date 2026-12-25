@@ -3,7 +3,7 @@
 //! An append takes the next sequence number of its stream and writes the row in the caller's
 //! transaction, so an event and the rows it describes commit together.
 
-use crate::{link_event_blobs_in_tx, metering, part_compaction, StoreError};
+use crate::{link_event_blobs_in_tx, metering, part_packing, StoreError};
 use rusqlite::{OptionalExtension, Transaction};
 use serde_json::Value;
 
@@ -55,7 +55,7 @@ pub fn append_projected_in_tx(tx: &Transaction<'_>, event: &NewEvent<'_>) -> Res
     let appended = append_in_tx(tx, event)?;
     link_event_blobs_in_tx(tx, event.event_id, event.payload)?;
     if let ("message.part", Some(run_id)) = (event.kind, event.run_id) {
-        part_compaction::mark_pending(tx, event.stream_id, run_id)?;
+        part_packing::mark_pending(tx, event.stream_id, run_id)?;
     }
     metering::project_event_in_tx(tx, event.stream_id, event.kind, event.run_id, event.payload, event.at_ms)?;
     Ok(appended)

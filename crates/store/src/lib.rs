@@ -15,7 +15,7 @@ pub mod message_cleanup;
 pub mod meta;
 pub mod metering;
 pub mod migrate;
-pub mod part_compaction;
+pub mod part_packing;
 pub mod queries;
 mod request_meter;
 pub mod response_observations;

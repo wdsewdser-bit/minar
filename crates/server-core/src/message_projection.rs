@@ -106,7 +106,7 @@ impl ProjectionBatchCache {
                     if entry.0.is_none() {
                         continue;
                     }
-                    let first = harness_store::part_compaction::first_seq(seq, gseq, packed, &part)?;
+                    let first = harness_store::part_packing::first_seq(seq, gseq, packed, &part)?;
                     if packed {
                         if let Some(data) = part.as_object_mut() {
                             data.remove("coalesced_from_gseq");
@@ -240,7 +240,7 @@ pub fn project_message(store: &Store, sid: &str, data: &mut Value) -> Result<()>
                 let seq: u64 = row.get(0)?;
                 let raw: String = row.get(3)?;
                 let mut part: Value = serde_json::from_str(&raw)?;
-                let first = harness_store::part_compaction::first_seq(seq,row.get(1)?,row.get(2)?,&part)?;
+                let first = harness_store::part_packing::first_seq(seq,row.get(1)?,row.get(2)?,&part)?;
                 if row.get::<_,bool>(2)? {
                     if let Some(data) = part.as_object_mut() { data.remove("coalesced_from_gseq"); }
                 }

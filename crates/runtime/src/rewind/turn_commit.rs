@@ -109,7 +109,7 @@ fn renumber_citations(
         return Ok(());
     }
     let sid = session.session_id.as_str();
-    in_use.extend(harness_store::part_compaction::session_seqs(session.tx, sid, u64::MAX)?);
+    in_use.extend(harness_store::part_packing::session_seqs(session.tx, sid, u64::MAX)?);
     let mut stored =
         session.tx.prepare("SELECT finalized_seq FROM message WHERE session_id = ?1 AND finalized_seq > 0")?;
     for seq in stored.query_map([sid], |row| row.get::<_, u64>(0))? {

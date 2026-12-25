@@ -22,7 +22,7 @@ fn create(f: &Fixture, id: &str) -> String {
 
 #[test]
 fn legacy_settings_and_blank_root_use_harness_home() {
-    let expected = std::path::absolute(crate::harness_home().unwrap().join("makefun")).unwrap();
+    let expected = std::path::absolute(harness_process::harness_home().unwrap().join("makefun")).unwrap();
     for raw in [
         json!({"enabled":false,"limit":3}),
         json!({"enabled":false,"limit":3,"root":null}),

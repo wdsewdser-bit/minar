@@ -46,7 +46,7 @@ fn a_deleted_note_is_revoked_for_everyone_who_replays_the_session() {
 #[test]
 fn a_new_note_restores_its_packed_evidence_in_the_same_transaction() {
     use harness_runtime::rewind::execute_store_record_note;
-    use harness_store::part_compaction::compact_run;
+    use harness_store::part_packing::pack_run;
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("workspace");
     fs::create_dir_all(&root).unwrap();
@@ -58,7 +58,7 @@ fn a_new_note_restores_its_packed_evidence_in_the_same_transaction() {
             ('evidence-b','evidence',3,'message.part',1,3,'r','{"text":"🙂"}'),
             ('evidence-done','evidence',4,'run.finished',1,4,'r','{}');
             UPDATE stream SET last_seq=4 WHERE id='evidence';"#)?;
-        assert_eq!(compact_run(tx, "evidence", "r")?, 1);
+        assert_eq!(pack_run(tx, "evidence", "r")?, 1);
         tx.execute_batch("CREATE TEMP TRIGGER fail_note BEFORE INSERT ON ledger_note BEGIN SELECT RAISE(ABORT,'test note failure'); END;")?;
         Ok(())
     }).unwrap();
@@ -91,7 +91,7 @@ fn a_new_note_restores_its_packed_evidence_in_the_same_transaction() {
         .unwrap();
     execute_store_record_note(&store, &sid, &note).unwrap();
     assert_eq!(read(), 1);
-    assert_eq!(store.write_with(|tx, _| compact_run(tx, "evidence", "r")).unwrap(), 0);
+    assert_eq!(store.write_with(|tx, _| pack_run(tx, "evidence", "r")).unwrap(), 0);
 }
 
 #[tokio::test]

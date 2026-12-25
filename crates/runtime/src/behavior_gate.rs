@@ -207,13 +207,10 @@ pub struct BehaviorSoftReject {
     pub grant_id: u64,
 }
 
-/// Pre-execution check context.
+/// What the gate knows about a call besides the call itself. Only calls that passed the checks of permissions, paths and
+/// arguments get here, and never a call inside a `run_code` program: a reject would leave the program half done.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrecheckContext {
-    pub permission_ok: bool,
-    pub params_and_rationale_ok: bool,
-    /// Inside PTC `run_code` batch.
-    pub in_ptc_inner: bool,
     /// User explicitly forbids delegation.
     pub user_forbids_delegation: bool,
     /// User explicitly asked for a read-only session.
@@ -222,15 +219,8 @@ pub struct PrecheckContext {
 }
 
 impl PrecheckContext {
-    pub fn ok(now_ms: u64) -> Self {
-        Self {
-            permission_ok: true,
-            params_and_rationale_ok: true,
-            in_ptc_inner: false,
-            user_forbids_delegation: false,
-            user_readonly_intent: false,
-            now_ms,
-        }
+    pub fn at(now_ms: u64) -> Self {
+        Self { user_forbids_delegation: false, user_readonly_intent: false, now_ms }
     }
 }
 
@@ -239,10 +229,6 @@ impl PrecheckContext {
 pub enum PreExecDecision {
     /// `features.soft_gate` is off: no state and no output changes.
     Disabled,
-    /// Permission or path check failed. Never spends a retry grant, never becomes a soft reject.
-    BlockedBySafetyOrPermission,
-    /// Invalid arguments. Never spends a retry grant.
-    BlockedByParamsOrRationale,
     /// Run the tool. May have spent the one-time retry grant, or carry a hint for the result.
     Allow { consumed_retry_grant: bool, pending_hint: Option<SoftGateHint> },
     /// Rejected once before it ran, without side effects.
@@ -354,19 +340,7 @@ impl BehaviorGate {
         if !features.soft_gate {
             return PreExecDecision::Disabled;
         }
-        // Permission and path checks, then arguments, then this gate.
-        if !ctx.permission_ok {
-            return PreExecDecision::BlockedBySafetyOrPermission;
-        }
-        if !ctx.params_and_rationale_ok {
-            return PreExecDecision::BlockedByParamsOrRationale;
-        }
         let allow = |pending_hint| PreExecDecision::Allow { consumed_retry_grant: false, pending_hint };
-        // An `h.*` call inside a running `run_code` program is never rejected half way.
-        if ctx.in_ptc_inner {
-            return allow(None);
-        }
-
         let state = self.states.entry((session_id.to_owned(), rule_id.clone())).or_default();
         state.expire(ctx.now_ms);
         if let Some(grant) = state.pending_retry.as_ref().filter(|_| state.phase == GatePhase::PendingRetry) {
