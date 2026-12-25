@@ -140,7 +140,8 @@ fn the_current_account_is_the_one_the_next_request_uses() {
     let (_root, session, key_a, key_b) = two_accounts();
     let current = || session.current_account().unwrap().unwrap();
     let limit = |key: &str| {
-        session.handle_rate_limit(key, Some(now_ms() + 3_600_000), "HTTP 429");
+        let now = now_ms();
+        session.handle_rate_limit_at(key, Some(now + 3_600_000), "HTTP 429", now);
     };
     assert_eq!(current().key, key_a);
     assert!(session.account_dir(&current().slot).is_dir());
