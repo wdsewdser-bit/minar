@@ -143,6 +143,7 @@ use persistence::parse_idempotent_command;
 use persistence::query_dedupe_in_tx;
 use persistence::record_runtime_error;
 use persistence::runtime_rpc_error;
+pub(crate) use session_constraint::rule_text;
 pub(crate) use sessions::build_child_history_fallback_summary;
 /// 供应商公开元数据（不含密钥）/ Public provider metadata (no secrets).
 #[derive(Clone)]

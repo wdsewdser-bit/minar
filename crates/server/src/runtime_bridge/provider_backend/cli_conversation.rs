@@ -10,6 +10,8 @@ pub(super) struct Conversation {
     pub(super) resume_ref: Option<String>,
     /// The accepted change of the context (rewind, squash, window) that this turn hands to the CLI: its event number.
     pub(super) activation: Option<u64>,
+    /// What the prompt says about the rule of the session.
+    pub(super) rule: rule::RuleNews,
 }
 
 impl Step {

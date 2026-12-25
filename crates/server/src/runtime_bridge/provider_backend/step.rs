@@ -14,6 +14,8 @@ pub(super) struct Step {
     live_state: Arc<Mutex<TurnLiveState>>,
     /// The session itself runs in Ultra mode. Always false for a child.
     pub(super) ultra_root: bool,
+    /// The rule that the user confirmed for the session. Always none for a child.
+    pub(super) rule: Option<session_constraint::SessionConstraint>,
 }
 
 impl Step {
@@ -33,7 +35,7 @@ impl Step {
         };
         let (live_state, first_step) = join_turn(&plan, &ids);
         let identity = identity_of(&plan, request);
-        let step = Self { plan, child, ids, identity, live_state, ultra_root };
+        let mut step = Self { plan, child, ids, identity, live_state, ultra_root, rule: None };
         step.place_images(request);
         if let Some(reason) = &step.plan.fallback_reason {
             step.warn(json!({"code":"PROVIDER_FALLBACK","message":reason})).await;
@@ -41,6 +43,7 @@ impl Step {
         if first_step {
             step.record_run_start(request).await?;
         }
+        step.load_rule()?;
         if let Some(dispatch) = dispatch {
             step.place_inputs(dispatch, request);
         }

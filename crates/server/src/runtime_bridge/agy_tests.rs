@@ -23,7 +23,7 @@ struct AgyScript {
 pub(super) struct AgyMock {
     scripts: Mutex<VecDeque<AgyScript>>,
     calls: Mutex<Vec<String>>,
-    stdin: Mutex<Vec<String>>,
+    pub(super) stdin: Mutex<Vec<String>>,
     env: Mutex<Vec<HashMap<String, String>>>,
     started: Mutex<Vec<StartedProcess>>,
     killed: Arc<std::sync::atomic::AtomicUsize>,

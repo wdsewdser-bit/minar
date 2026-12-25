@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::bridge_mcp::{team::TeamNews, CatalogOptions};
+use rule::confirm_rule;
 use team::confirm_news;
 
 pub(super) async fn start(
@@ -56,6 +57,7 @@ pub(super) async fn start(
         .await?;
     let events = end_for_input(events, input_control, activity, cancel, begins);
     let events = confirm_news(events, news);
+    let events = confirm_rule(events, conversation.rule, move || agy.session_conversation_id(&sid));
     let resume_ref_of: backend_streams::ResumeRefOf =
         Arc::new(|raw: &str| Some(raw.trim().to_owned()).filter(|s| !s.is_empty()));
     let answer = step.cli_events(events, conversation.resume_ref, resume_ref_of, conversation.activation);
@@ -149,6 +151,8 @@ async fn go_on(
     if let Some(from) = unread.filter(|_| continues) {
         prompt = native_user_text(&request.messages[from..]);
     }
+    let goes_on = agy.session_conversation_id(sid).or_else(|| resume_ref.clone()).filter(|_| continues);
+    let rule = step.tell_rule(&mut prompt, goes_on, false)?;
     let kind = &step.plan.entry.kind;
     let (_, unseen) = unseen_history(&request.messages, handed_over, continues, kind, step.context_window());
     prompt = with_unseen_history(prompt, &unseen);
@@ -166,5 +170,5 @@ async fn go_on(
             })).await;
         }
     }
-    Ok(Conversation { prompt, resume_ref, activation: activation.map(|(seq, _)| seq) })
+    Ok(Conversation { prompt, resume_ref, activation: activation.map(|(seq, _)| seq), rule })
 }

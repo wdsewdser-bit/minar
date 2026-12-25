@@ -35,6 +35,9 @@ pub(super) async fn start(
     );
     let team_note = native_api::team_offer(&step, &mut request)?;
     step.remember_parent(&request, None, None);
+    if let Some(rule) = step.rule.take() {
+        rule.attach(&mut request);
+    }
     let provider: Arc<dyn RequestProvider> = gateway;
     let wire = provider.prepare_with_capability_table(request, &step.plan.cap_table)?;
     let prompt = harness_providers::wire_system_prompt(&wire.payload);

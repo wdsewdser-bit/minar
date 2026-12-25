@@ -15,6 +15,7 @@ mod cli_conversation;
 mod history_text;
 mod native_api;
 mod plan;
+mod rule;
 mod stable_tools;
 mod step;
 mod team;

@@ -16,7 +16,8 @@ pub(super) async fn start(
     })?;
     let team_note = team_offer(&step, &mut request)?;
     step.remember_parent(&request, None, None);
-    let constrained = attach_constraint(&mut step, &mut request)?;
+    // Only the real request has the rule: no fork of it, no transcript of a bridge and no shadow consultation.
+    let constrained = step.rule.take().map(|rule| rule.attach(&mut request)).is_some();
     request.model_id = step.plan.expanded_model.clone();
     let plan = &step.plan;
     let mut wire = match (plan.channel, stable_prefix) {
@@ -113,21 +114,4 @@ pub(in crate::runtime_bridge) fn append_team_offer(
     let offer = offer?;
     let id = format!("team-{}-{}", request.session_id.as_str(), offer.through);
     Some((offer.through, push_note(request, id, "team", offer.text)))
-}
-
-/// Only the real API step of the session itself sees the confirmed rule of the user: no fork of it, no transcript of a
-/// bridge and no shadow consultation. Returns whether there is one.
-fn attach_constraint(step: &mut Step, request: &mut PreparedRequest) -> StepResult<bool> {
-    let applies = step.child.is_none() && session_constraint::compatible_route(&step.plan.entry.kind);
-    let Some(store) = step.store().filter(|_| applies) else {
-        return Ok(false);
-    };
-    let constraint = session_constraint::load(store, &step.ids.session, None)
-        .map_err(|_| ProviderError::Protocol { message: "Could not load confirmed session constraint".into() })?;
-    let Some(constraint) = constraint else {
-        return Ok(false);
-    };
-    step.identity.session_constraint_revision = Some(constraint.revision().to_owned());
-    constraint.attach(request);
-    Ok(true)
 }

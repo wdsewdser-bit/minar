@@ -14,6 +14,7 @@ mod deploy;
 mod images;
 mod ledger;
 mod new_window;
+mod rule;
 mod team;
 mod windows;
 
@@ -147,6 +148,8 @@ struct Channels {
     f: Fixture,
     agy: Arc<AgyMock>,
     gateway: tokio::task::JoinHandle<()>,
+    /// The requests that the gateway of AGY got.
+    gateway_got: Arc<Mutex<Vec<String>>>,
 }
 
 impl Channels {
@@ -173,7 +176,10 @@ impl Channels {
         }
         let answer =
             json!({"candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}]});
-        let replies = axum::Router::new().fallback(move || {
+        let gateway_got = Arc::new(Mutex::new(Vec::new()));
+        let got = gateway_got.clone();
+        let replies = axum::Router::new().fallback(move |request: String| {
+            got.lock().unwrap().push(request);
             let answer = format!("data: {answer}\n\n");
             async move { ([("content-type", "text/event-stream")], answer) }
         });
@@ -181,7 +187,7 @@ impl Channels {
         registry.set_agy_gateway_url(format!("http://{}", listener.local_addr().unwrap()));
         let gateway = tokio::spawn(async move { axum::serve(listener, replies).await.unwrap() });
         registry.bridge_mcp().set_hot_deployer(|_, _| Box::pin(async { Err("not in this test".into()) }));
-        Self { f, agy, gateway }
+        Self { f, agy, gateway, gateway_got }
     }
 
     fn use_claude(&self, channel: Channel) {

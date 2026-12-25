@@ -5,6 +5,7 @@ use crate::bridge_mcp::{team::TeamNews, window::WindowTurn, CatalogOptions, Pinn
 use harness_providers::claude_bridge::ClaudeContextHandoff;
 use harness_runtime::{ContextSpecPayload, TurnInputControl};
 use harness_types::{events::ContextActivationReason, UsageBillingProfile};
+use rule::confirm_rule;
 use std::path::{Path, PathBuf};
 use team::{confirm_news, Team};
 
@@ -72,11 +73,16 @@ pub(super) async fn start(
         None => events,
     };
     let events = confirm_news(events, news);
-    let resume_ref_of: backend_streams::ResumeRefOf = {
+    let conversation = {
         let sid = step.ids.session.clone();
-        Arc::new(move |_raw: &str| claude.claude_session_id(&sid))
+        move || claude.claude_session_id(&sid)
+    };
+    let resume_ref_of: backend_streams::ResumeRefOf = {
+        let conversation = conversation.clone();
+        Arc::new(move |_raw: &str| conversation())
     };
     let resumed = course.resumed().map(str::to_owned);
+    let events = confirm_rule(events, course.conversation.rule, conversation);
     let answer = step.cli_events(events, resumed, resume_ref_of, course.conversation.activation);
     let window = tools.window;
     let events = step.into_events(answer).then(move |event| {
@@ -313,6 +319,8 @@ impl Course {
         if let Some(from) = unread.filter(|_| continues) {
             prompt = native_user_text(&request.messages[from..]);
         }
+        let goes_on = claude.claude_session_id(sid).or_else(|| resume_ref.clone()).filter(|_| continues);
+        let rule = step.tell_rule(&mut prompt, goes_on, rewind.is_some())?;
         let handed_over = activation.is_some().then_some(handed_over);
         let (first_unseen, unseen) =
             unseen_history(&request.messages, handed_over, continues, &plan.entry.kind, step.context_window());
@@ -330,7 +338,7 @@ impl Course {
             keep_opening_prompt(step, claude, request, resume_ref.as_deref())?;
         }
         let activation = activation.map(|(seq, _)| seq);
-        Ok(Self { conversation: Conversation { prompt, resume_ref, activation }, reset, rewind, first_unseen })
+        Ok(Self { conversation: Conversation { prompt, resume_ref, activation, rule }, reset, rewind, first_unseen })
     }
 }
 

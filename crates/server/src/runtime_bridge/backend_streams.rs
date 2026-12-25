@@ -226,7 +226,7 @@ fn warning_payload(message: &str) -> Value {
     }
 }
 
-fn is_claude_item(item: &harness_types::NativeItem, kind: &str) -> bool {
+pub(super) fn is_claude_item(item: &harness_types::NativeItem, kind: &str) -> bool {
     item.backend == "claude-bridge" && item.kind == kind
 }
 
