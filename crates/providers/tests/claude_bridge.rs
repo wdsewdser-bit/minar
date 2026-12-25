@@ -1539,13 +1539,14 @@ async fn a_parked_turn_goes_on_in_the_next_server_which_replaces_the_process_onc
     let mut drained_long_ago = old_bridge.clone();
     drained_long_ago["last_turn_summary"] = json!({"at_ms":1});
     let cases = [
-        (json!({"session_id":"cs-regression","hot_replace_ready":true}), true),
-        (json!({"session_id":"cs-regression","hot_replace_ready":false}), false),
-        (json!({"session_id":"another","hot_replace_ready":true}), false),
-        (drained_long_ago, true),
-        (old_bridge, false),
+        (json!({"session_id":"cs-regression","hot_replace_ready":true}), false, true),
+        (json!({"session_id":"cs-regression","hot_replace_ready":false}), false, false),
+        (json!({"session_id":"another","hot_replace_ready":true}), false, false),
+        (drained_long_ago.clone(), false, true),
+        (drained_long_ago, true, false),
+        (old_bridge, false, false),
     ];
-    for (status, replaced) in cases {
+    for (status, background_task, replaced) in cases {
         let answer = status.clone();
         let runner = Arc::new(HotRunner(MockClaudeBridgeRunner::new(Arc::new(move |req, emit| {
             match req["op"].as_str().unwrap() {
@@ -1586,7 +1587,13 @@ async fn a_parked_turn_goes_on_in_the_next_server_which_replaces_the_process_onc
         let rest = rest.await.unwrap();
         assert_eq!(new.active_turn_run_id("hot").as_deref(), Some("first"));
         let stdout = runner.0.stdout_control.lock().unwrap().clone().unwrap();
-        regression_complete(&|frame| stdout.send(format!("{frame}\n").into_bytes()).unwrap(), "last");
+        let emit = |frame: Value| stdout.send(format!("{frame}\n").into_bytes()).unwrap();
+        emit(assistant_text("middle"));
+        if background_task {
+            emit(json!({"type":"event","event":"stream_message","data":{"type":"system","session_id":"cs-regression",
+                "subtype":"background_tasks_changed","tasks":[{"task_id":"still-running"}]}}));
+        }
+        regression_complete(&emit, "last");
         let events = regression_drain(rest).await;
         assert!(matches!(events.last(), Some(Ok(BackendEvent::Model(ModelEvent::Finished { .. })))), "{events:?}");
         assert_eq!(new.session_observed_anchors("hot"), ["middle", "last"]);
