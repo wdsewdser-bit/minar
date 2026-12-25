@@ -300,7 +300,7 @@ mod tests {
                 assert_eq!((s + base, e + base, t), (a, b, expected));
             }
         }
-        let packed = crate::blob_file::pack(text.as_bytes());
+        let packed = crate::blob_file::pack(text.as_bytes()).unwrap();
         fs::write(&path, &packed).unwrap();
         let whole = evidence_window(&path, text.len(), &hash, EvidenceAnchor::Tail, 100_000).unwrap();
         assert_eq!(whole, Some((text.clone().into_bytes(), 0)));

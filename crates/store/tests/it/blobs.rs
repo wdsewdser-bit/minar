@@ -241,13 +241,13 @@ fn orphans_and_temporary_files_go_and_a_damaged_body_is_repaired() {
     let big_data = vec![0xCDu8; INLINE_BLOB_THRESHOLD + 512];
     let r1 = store.put_blob(&big_data, "application/octet-stream").expect("put valid");
     let blob_path = blobs_dir.join(&r1.blake3);
-    assert_eq!(fs::read(&blob_path).expect("read").len(), big_data.len());
+    let stored = fs::read(&blob_path).expect("read");
 
     fs::write(&blob_path, b"").expect("corrupt to 0 bytes");
     let r2 =
         store.put_blob(&big_data, "application/octet-stream").expect("re-put must detect 0-byte corruption and repair");
     assert_eq!(r2, r1);
-    assert_eq!(fs::read(&blob_path).expect("repaired"), big_data);
+    assert_eq!(fs::read(&blob_path).expect("repaired"), stored);
     let meta = store.get_blob_meta(&r1.blake3).expect("meta").expect("some");
     assert_eq!(meta.storage, BlobStorageKind::File);
 }
@@ -271,7 +271,7 @@ fn a_tampered_body_of_the_same_length_is_repaired_and_a_rollback_removes_it() {
     // Re-putting must verify blake3 (not just length) and repair disk file.
     let r2 = store.put_blob(&data, "application/octet-stream").expect("put must repair same-length tampered blob");
     assert_eq!(r2, r1);
-    assert_eq!(fs::read(&blob_path).expect("read repaired"), data);
+    assert_eq!(store.get_blob(&r1.blake3).expect("read repaired").as_ref(), Some(&data));
 
     // 2. If a corrupted orphan file exists on disk (no DB record), and rewriting it is followed by tx rollback,
     //    the rewritten file must also be cleaned up (not left behind because existed_before was true).

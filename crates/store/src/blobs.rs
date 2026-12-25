@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use harness_types::{clock, BlobRef};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
-use crate::blob_file::{is_valid_disk_blob, read_blob_file};
+use crate::blob_file::{is_valid_disk_blob, pack, read_blob_file};
 use crate::cached_sql::CachedSql;
 use crate::disk_space::{check_disk_space_budget, DiskSpaceBudget};
 use crate::event_links::link_event_blob_in_tx;
@@ -311,8 +311,14 @@ pub(crate) fn cleanup_stale_tmp_files(blobs_dir: &Path) {
     }
 }
 
+/// Writes the content to a new file, packed if that saves space.
+fn write_staged_tmp_file(blobs_dir: &Path, blake3_hex: &str, content: &[u8]) -> Result<PathBuf, StoreError> {
+    let packed = pack(content);
+    write_tmp_file(blobs_dir, blake3_hex, packed.as_deref().unwrap_or(content))
+}
+
 /// Writes the bytes through to the disk: the row that names the file can survive a power loss, so the file must too.
-fn write_staged_tmp_file(blobs_dir: &Path, blake3_hex: &str, bytes: &[u8]) -> Result<PathBuf, StoreError> {
+pub(crate) fn write_tmp_file(blobs_dir: &Path, blake3_hex: &str, bytes: &[u8]) -> Result<PathBuf, StoreError> {
     let tmp_path = create_unique_tmp_path(blobs_dir, blake3_hex)?;
     let write_result = (|| -> Result<(), StoreError> {
         let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp_path)?;

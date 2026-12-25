@@ -6,7 +6,6 @@ use harness_types::{EventId, HarnessFeatures, SessionId, Tier, WorkspaceId};
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -126,14 +125,13 @@ fn missing_and_same_size_corrupt_attachments_are_distinct() {
     assert_eq!(missing["checked"]["missing"], 1, "{missing}");
 }
 #[test]
-fn a_packed_attachment_counts_and_half_of_it_is_corrupt() {
+fn a_plain_attachment_of_an_earlier_version_counts_and_half_of_a_packed_one_is_corrupt() {
     let f = snapshot(1, |_| {});
-    let mut packed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    packed.write_all(&fs::read(&f.own).unwrap()).unwrap();
-    let packed = packed.finish().unwrap();
-    fs::write(&f.own, &packed).unwrap();
-    let whole = invoke(&f.db, SID);
-    assert_eq!(whole["status"], "verified", "{whole}");
+    let packed = fs::read(&f.own).unwrap();
+    assert!(packed.len() < 40_000);
+    fs::write(&f.own, [b'x'; 40_000]).unwrap();
+    let plain = invoke(&f.db, SID);
+    assert_eq!(plain["status"], "verified", "{plain}");
     fs::write(&f.own, &packed[..packed.len() / 2]).unwrap();
     let half = invoke(&f.db, SID);
     assert_eq!(half["checked"]["corrupt"], 1, "{half}");
