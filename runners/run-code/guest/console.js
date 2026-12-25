@@ -24,13 +24,17 @@ function formatArg(val) {
   if (val instanceof _Error) {
     return val.stack ? bridge("errorText", val.stack, val.message) : val.message || _String(val);
   }
+  // Always the same copy of a result: one that contains itself has to end as a circle.
+  const copies = new _Map();
   try {
     const s = _JSON_stringify(val, (_key, v) => {
-      if (v !== null && typeof v === "object") {
-        const omit = bridge("omitToolKeys", v);
-        if (omit) return cloneOmit(v, _JSON_parse(omit));
-      }
-      return v;
+      if (v === null || typeof v !== "object") return v;
+      if (copies.has(v)) return copies.get(v);
+      const omit = bridge("omitToolKeys", v);
+      if (!omit) return v;
+      const copy = cloneOmit(v, _JSON_parse(omit));
+      copies.set(v, copy);
+      return copy;
     });
     return s === undefined ? _String(val) : s;
   } catch {

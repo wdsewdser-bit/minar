@@ -85,11 +85,15 @@ function fail(state, error, drainedRpcs) {
 
 /** What the script returned, with its tool results shortened, as the outcome of the call. */
 function returnOutcome(state, returned) {
+  // Always the same view of a result: one that contains itself has to end as a circle.
+  const views = new Map();
   let json;
   try {
     json = JSON.stringify(returned ?? null, (_key, v) => {
       const tool = v !== null && typeof v === "object" ? state.toolResultViews.get(v) : undefined;
-      return tool ? projectToolResult(tool, v) : v;
+      if (!tool) return v;
+      if (!views.has(v)) views.set(v, projectToolResult(tool, v));
+      return views.get(v);
     });
   } catch (err) {
     const message = `return value is not JSON-serializable: ${err?.message || err}`;

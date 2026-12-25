@@ -154,11 +154,12 @@ test("what a script changed in a result is shown", async (t) => {
 
 test("a result that contains itself can be logged but not returned", async (t) => {
   const runner = await startRunner(t, () => readResult());
-  const { logs } = await runner.fails(
+  const { logs, error } = await runner.fails(
     "SERIALIZATION_ERROR",
     'const r = await h.read("sample.rs"); r.self = r; console.log(r); return r;',
   );
   assert.deepEqual(logs, ["[object Object]"]);
+  assert.match(error.message, /circular structure[\s\S]*'self'/);
 });
 
 test("the projection leaves values alone that it does not understand", () => {
