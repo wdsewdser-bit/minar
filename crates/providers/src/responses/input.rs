@@ -1,9 +1,9 @@
 //! The conversation as input items. The encrypted reasoning of the running turn goes back with it.
 
-use harness_types::{Block, Message, NativeItem, PreparedRequest, ProviderError, Role};
+use harness_types::{Block, CallId, Message, NativeItem, PreparedRequest, ProviderError, Role, ToolImage};
 use serde_json::{json, Value};
 
-use crate::{prefetched_text, ImageResolver};
+use crate::{prefetched_text, tool_images, ImageResolver};
 
 /// The reasoning items of an answer as they came, to be sent back in front of it. A summary never becomes an item.
 fn replayed_reasoning(msg: &Message) -> impl Iterator<Item = Value> + '_ {
@@ -49,127 +49,117 @@ pub(super) fn convert_responses_messages(
     req: &PreparedRequest,
     strip_historical_thinking: bool,
     vision: bool,
-    image_resolver: Option<&dyn ImageResolver>,
+    images: Option<&dyn ImageResolver>,
 ) -> Result<Vec<Value>, ProviderError> {
-    let mut items = Vec::new();
+    let mut input = Input { items: Vec::new(), vision, images };
     let running_turn = Message::active_user_turn_start(&req.messages);
-
     for (index, msg) in req.messages.iter().enumerate() {
         match msg.role {
-            Role::System => continue,
-            Role::User => {
-                let mut content = Vec::new();
-                for block in &msg.blocks {
-                    match block {
-                        Block::Text { text } => {
-                            content.push(json!({ "type": "input_text", "text": text }));
-                        }
-                        Block::Image { blob, .. } => {
-                            content.push(crate::tool_images::responses_image(image_resolver, blob)?);
-                        }
-                        Block::PrefetchedContext { slices } => {
-                            let texts = slices.iter().map(prefetched_text);
-                            content.extend(texts.map(|text| json!({ "type": "input_text", "text": text })));
-                        }
-                        Block::SystemSquash { summary, .. } => {
-                            content.push(json!({ "type": "input_text", "text": summary }));
-                        }
-                        Block::HarnessNote { source, text } => {
-                            content.push(json!({
-                                "type": "input_text",
-                                "text": harness_types::format_harness_note(source, text),
-                            }));
-                        }
-                        Block::ToolResult { call_id, content: out, images, .. } => {
-                            if !content.is_empty() {
-                                items.push(json!({
-                                    "type": "message",
-                                    "role": "user",
-                                    "content": std::mem::take(&mut content),
-                                }));
-                            }
-                            items.push(json!({
-                                "type": "function_call_output",
-                                "call_id": call_id.as_str(),
-                                "output": crate::tool_images::responses(out, images, vision, image_resolver)?,
-                            }));
-                        }
-                        Block::Reasoning { .. } | Block::ToolUse { .. } => {}
-                    }
-                }
-                if !content.is_empty() {
-                    items.push(json!({
-                        "type": "message",
-                        "role": "user",
-                        "content": content,
-                    }));
-                }
-            }
-            Role::Tool => {
-                for block in &msg.blocks {
-                    if let Block::ToolResult { call_id, content, images, .. } = block {
-                        items.push(json!({
-                            "type": "function_call_output",
-                            "call_id": call_id.as_str(),
-                            "output": crate::tool_images::responses(content, images, vision, image_resolver)?,
-                        }));
-                    }
-                }
-            }
+            Role::System => {}
+            Role::User => input.push_user(msg)?,
+            Role::Tool => input.push_tool_results(msg)?,
             Role::Assistant => {
                 if !strip_historical_thinking {
-                    items.extend(replayed_reasoning(msg));
+                    input.items.extend(replayed_reasoning(msg));
                 } else if index >= running_turn && reasoning_continues(msg, req.provider_id.as_str()) {
                     let encrypted =
                         |item: &Value| item["encrypted_content"].as_str().is_some_and(|text| !text.is_empty());
-                    items.extend(replayed_reasoning(msg).filter(encrypted));
+                    input.items.extend(replayed_reasoning(msg).filter(encrypted));
                 }
-
-                let mut assistant_content = Vec::new();
-                for block in &msg.blocks {
-                    match block {
-                        Block::Text { text } => {
-                            assistant_content.push(json!({
-                                "type": "output_text",
-                                "text": text,
-                            }));
-                        }
-                        Block::ToolUse { call_id, name, input, .. } => {
-                            if !assistant_content.is_empty() {
-                                items.push(json!({
-                                    "type": "message",
-                                    "role": "assistant",
-                                    "content": std::mem::take(&mut assistant_content),
-                                }));
-                            }
-                            let arguments = serde_json::to_string(input).map_err(|err| ProviderError::Protocol {
-                                message: format!("failed to serialize tool arguments: {err}"),
-                            })?;
-                            items.push(json!({
-                                "type": "function_call",
-                                "call_id": call_id.as_str(),
-                                "name": name,
-                                "arguments": arguments,
-                            }));
-                        }
-                        Block::Reasoning { .. }
-                        | Block::ToolResult { .. }
-                        | Block::Image { .. }
-                        | Block::PrefetchedContext { .. }
-                        | Block::SystemSquash { .. }
-                        | Block::HarnessNote { .. } => {}
-                    }
-                }
-                if !assistant_content.is_empty() {
-                    items.push(json!({
-                        "type": "message",
-                        "role": "assistant",
-                        "content": assistant_content,
-                    }));
-                }
+                input.push_assistant(msg)?;
             }
         }
     }
+    Ok(input.items)
+}
 
-    Ok(items)
+/// The input while it is written. What a message says goes in as one item; calls and results are items of their own
+/// between two of them.
+struct Input<'a> {
+    items: Vec<Value>,
+    vision: bool,
+    images: Option<&'a dyn ImageResolver>,
+}
+
+impl Input<'_> {
+    /// Takes what was collected for a message of `role`, if there is any.
+    fn push_message(&mut self, role: &str, content: &mut Vec<Value>) {
+        if !content.is_empty() {
+            self.items.push(json!({ "type": "message", "role": role, "content": std::mem::take(content) }));
+        }
+    }
+
+    fn push_user(&mut self, msg: &Message) -> Result<(), ProviderError> {
+        let mut content = Vec::new();
+        for block in &msg.blocks {
+            match block {
+                Block::Text { text } | Block::SystemSquash { summary: text, .. } => content.push(input_text(text)),
+                Block::PrefetchedContext { slices } => {
+                    content.extend(slices.iter().map(|slice| input_text(&prefetched_text(slice))));
+                }
+                Block::HarnessNote { source, text } => {
+                    content.push(input_text(&harness_types::format_harness_note(source, text)));
+                }
+                Block::Image { blob, .. } => content.push(tool_images::responses_image(self.images, blob)?),
+                Block::ToolResult { call_id, content: output, images, .. } => {
+                    self.push_message("user", &mut content);
+                    self.push_tool_result(call_id, output, images)?;
+                }
+                Block::Reasoning { .. } | Block::ToolUse { .. } => {}
+            }
+        }
+        self.push_message("user", &mut content);
+        Ok(())
+    }
+
+    fn push_tool_results(&mut self, msg: &Message) -> Result<(), ProviderError> {
+        for block in &msg.blocks {
+            if let Block::ToolResult { call_id, content, images, .. } = block {
+                self.push_tool_result(call_id, content, images)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn push_tool_result(&mut self, call_id: &CallId, output: &str, images: &[ToolImage]) -> Result<(), ProviderError> {
+        self.items.push(json!({
+            "type": "function_call_output",
+            "call_id": call_id.as_str(),
+            "output": tool_images::responses(output, images, self.vision, self.images)?,
+        }));
+        Ok(())
+    }
+
+    fn push_assistant(&mut self, msg: &Message) -> Result<(), ProviderError> {
+        let mut content = Vec::new();
+        for block in &msg.blocks {
+            match block {
+                Block::Text { text } => content.push(json!({ "type": "output_text", "text": text })),
+                Block::ToolUse { call_id, name, input, .. } => {
+                    self.push_message("assistant", &mut content);
+                    let arguments = serde_json::to_string(input).map_err(|err| ProviderError::Protocol {
+                        message: format!("failed to serialize tool arguments: {err}"),
+                    })?;
+                    self.items.push(json!({
+                        "type": "function_call",
+                        "call_id": call_id.as_str(),
+                        "name": name,
+                        "arguments": arguments,
+                    }));
+                }
+                Block::Reasoning { .. }
+                | Block::ToolResult { .. }
+                | Block::Image { .. }
+                | Block::PrefetchedContext { .. }
+                | Block::SystemSquash { .. }
+                | Block::HarnessNote { .. } => {}
+            }
+        }
+        self.push_message("assistant", &mut content);
+        Ok(())
+    }
+}
+
+fn input_text(text: &str) -> Value {
+    json!({ "type": "input_text", "text": text })
 }

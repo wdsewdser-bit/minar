@@ -662,5 +662,150 @@
       "anthropic-version: 2023-06-01"
     ],
     "url": "https://api.anthropic.com/v1/messages"
+  },
+  "text_between_calls_and_results": {
+    "body": {
+      "max_tokens": 32000,
+      "messages": [
+        {
+          "content": [
+            {
+              "text": "Fix the build.",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        },
+        {
+          "content": [
+            {
+              "text": "First the source.",
+              "type": "text"
+            },
+            {
+              "id": "call_1",
+              "input": {
+                "path": "src/main.rs"
+              },
+              "name": "read_file",
+              "type": "tool_use"
+            },
+            {
+              "text": "Then the tests.",
+              "type": "text"
+            },
+            {
+              "id": "call_2",
+              "input": {
+                "path": "tests/it.rs"
+              },
+              "name": "read_file",
+              "type": "tool_use"
+            }
+          ],
+          "role": "assistant"
+        },
+        {
+          "content": [
+            {
+              "text": "Summary of 2 messages.",
+              "type": "text"
+            },
+            {
+              "content": "fn main() {}\n",
+              "is_error": false,
+              "tool_use_id": "call_1",
+              "type": "tool_result"
+            },
+            {
+              "text": "The tests come next.",
+              "type": "text"
+            },
+            {
+              "content": "mod it;\n",
+              "is_error": false,
+              "tool_use_id": "call_2",
+              "type": "tool_result"
+            },
+            {
+              "cache_control": {
+                "type": "ephemeral"
+              },
+              "text": "Go on.",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "model": "claude-opus-5-6",
+      "output_config": {
+        "effort": "high"
+      },
+      "stream": true,
+      "system": [
+        {
+          "cache_control": {
+            "type": "ephemeral"
+          },
+          "text": "Rules.",
+          "type": "text"
+        },
+        {
+          "text": "Project.",
+          "type": "text"
+        },
+        {
+          "cache_control": {
+            "type": "ephemeral"
+          },
+          "text": "Handoff.",
+          "type": "text"
+        }
+      ],
+      "thinking": {
+        "display": "summarized",
+        "type": "adaptive"
+      },
+      "tools": [
+        {
+          "description": "Read a file.",
+          "input_schema": {
+            "properties": {
+              "limit": {
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          },
+          "name": "read_file"
+        },
+        {
+          "cache_control": {
+            "type": "ephemeral"
+          },
+          "description": "Report progress.",
+          "input_schema": {
+            "properties": {},
+            "type": "object"
+          },
+          "name": "report"
+        }
+      ]
+    },
+    "body_blake3": "a09e0acd34993dd862406d5546d244625d2abed81d625da8eee628340fd056d8",
+    "bytes": 1382,
+    "headers": [
+      "content-type: application/json",
+      "x-api-key: <key>",
+      "anthropic-version: 2023-06-01"
+    ],
+    "url": "https://api.anthropic.com/v1/messages"
   }
 }

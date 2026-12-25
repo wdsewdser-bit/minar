@@ -20,6 +20,9 @@ pub mod extra_body;
 #[cfg(test)]
 extern crate self as harness_providers;
 #[cfg(test)]
+#[path = "../tests/it/support/conversation.rs"]
+mod conversation;
+#[cfg(test)]
 #[path = "../tests/it/support/fake_transport.rs"]
 mod fake_transport;
 #[cfg(test)]
