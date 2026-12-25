@@ -174,12 +174,13 @@ impl SessionToolRunner {
 
 /// Whether children of this provider can hold a team card: SDK and native API sessions, not a CLI.
 fn runs_team_members(registry: &ProviderRegistry, provider: &str) -> bool {
-    registry.get_provider(provider).is_some_and(|entry| match entry.kind.as_str() {
-        kind if harness_types::is_claude_kind(kind) => registry
-            .claude_bridge()
-            .is_some_and(|bridge| bridge.channel() != harness_providers::ClaudeChannel::InteractiveCli),
-        "agy" => false,
-        _ => entry.provider.is_some(),
+    use harness_types::ChannelKind;
+    registry.get_provider(provider).is_some_and(|entry| match registry.channel_of(&entry.kind, None) {
+        ChannelKind::ClaudeSdk => registry.claude_bridge().is_some(),
+        ChannelKind::ClaudeInteractive | ChannelKind::AgyCli | ChannelKind::AgyGateway => false,
+        ChannelKind::Anthropic | ChannelKind::Responses | ChannelKind::Chat | ChannelKind::ChatGpt => {
+            entry.provider.is_some()
+        }
     })
 }
 

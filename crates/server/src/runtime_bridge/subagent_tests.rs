@@ -98,7 +98,9 @@ impl RequestProvider for RecordingSubagentProvider {
         wire: WireRequest,
         cancel: CancellationToken,
     ) -> harness_providers::BoxFuture<std::result::Result<harness_providers::ModelStream, ProviderError>> {
-        if let (Some(_), Some(sid)) = (wire.payload.get("max_tokens"), wire.payload["fixture_sid"].as_str()) {
+        // Only the probe of a cache limits the answer. The name of the limit depends on the channel.
+        let limited = ["max_tokens", "max_output_tokens"].iter().any(|limit| wire.payload.get(limit).is_some());
+        if let (true, Some(sid)) = (limited, wire.payload["fixture_sid"].as_str()) {
             self.probe_starts.lock().unwrap().push(sid.to_owned());
         }
         let tier = wire.request_key.split(':').next().unwrap_or("low");

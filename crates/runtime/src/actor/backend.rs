@@ -86,10 +86,10 @@ pub trait RuntimeBackend: Send + Sync + 'static {
         false
     }
 
-    /// Disabled by default; semantic classification belongs to the shared host decision backend.
-    /// Host supplies trusted backend kind; provider names and model IDs cannot imply subscription.
-    fn tier_cache_provider_kind(&self, _provider: &ProviderId) -> String {
-        "unknown".into()
+    /// The way requests to this provider take. The host knows it; the name of a provider or of a model says nothing
+    /// about it. `None`: the provider is gone, or it has no key.
+    fn channel(&self, _session: &SessionId, _provider: &ProviderId) -> Option<ChannelKind> {
+        Some(ChannelKind::Chat)
     }
     fn auto_thresholds(&self) -> (f64, f64, u8) {
         (0.6, 0.85, 3)
@@ -174,9 +174,9 @@ pub trait RuntimeBackend: Send + Sync + 'static {
     }
     fn cache_keepalive_invalidate(&self, _session: &SessionId) {}
 
-    /// Whether the actor or the native backend owns the tool loop for this route.
-    fn input_boundary(&self, _session: &SessionId, _provider: &ProviderId, _run: &RunId) -> InputBoundary {
-        InputBoundary::Api
+    /// When a message that arrives during a turn reaches the model. A provider that is gone takes none.
+    fn input_boundary(&self, session: &SessionId, provider: &ProviderId) -> InputBoundary {
+        self.channel(session, provider).map_or(InputBoundary::NextTurn, ChannelKind::input_boundary)
     }
 
     fn run_step_with_dispatch(

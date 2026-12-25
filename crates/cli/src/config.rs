@@ -272,7 +272,7 @@ impl AppConfig {
         let claude_bridge = Arc::new(ClaudeBridge::new(ClaudeBridgeConfig::default()));
         registry.set_claude_bridge(claude_bridge);
         for p in &self.providers {
-            if p.kind == "agy" || p.kind == "claude-bridge" || p.kind == "claude" {
+            if harness_types::is_agy_kind(&p.kind) || harness_types::is_claude_kind(&p.kind) {
                 registry.register(ProviderEntry {
                     id: p.id.clone(),
                     kind: p.kind.clone(),

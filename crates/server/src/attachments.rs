@@ -11,7 +11,7 @@ use harness_store::{
     attachments::{Attachment, MAX_FILE_BYTES, UNCLAIMED_TTL_MS},
     Store,
 };
-use harness_types::{events::Block, DeviceScope};
+use harness_types::{events::Block, DeviceScope, ImageDelivery};
 use serde_json::{json, Value};
 
 fn authenticate(server: &Server, headers: &HeaderMap, ingress: Ingress, write: bool) -> Result<auth::Device> {
@@ -189,17 +189,13 @@ pub async fn validate_model(
         }
     }
     let entry = service.registry.get_provider(&provider).ok_or_else(Error::not_found)?;
-    // AGY native batches cannot carry images; only the gateway route can.
-    if entry.kind == "agy" && !service.registry.session_agy_gateway_enabled(session) {
+    let channel = service.registry.channel_of(&entry.kind, Some(session));
+    if channel.image_delivery() == ImageDelivery::Nowhere {
         return Ok("skipped");
     }
     let table = service.registry.capability_table();
     let supports = table.resolve(&provider, &entry.kind, &id).map(|e| e.supports_vision()).unwrap_or_else(|| {
-        entry
-            .provider
-            .as_ref()
-            .map(|p| p.capabilities().supports_vision)
-            .unwrap_or(entry.kind == "claude" || entry.kind == "claude-bridge")
+        entry.provider.as_ref().map(|p| p.capabilities().supports_vision).unwrap_or(channel.is_claude())
     });
     if !supports {
         return Err(Error::rpc(-32019, "当前模型不支持看图，请更换模型 / MODEL_VISION_UNSUPPORTED"));

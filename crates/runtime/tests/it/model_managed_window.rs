@@ -60,8 +60,8 @@ async fn review_running_background_work_defers_handoff_at_end_and_next_start() {
         fn capabilities(&self) -> RequestCapabilities {
             RequestCapabilities::claude_subscription()
         }
-        fn tier_cache_provider_kind(&self, _: &ProviderId) -> String {
-            "claude-bridge".into()
+        fn channel(&self, _: &SessionId, _: &ProviderId) -> Option<harness_types::ChannelKind> {
+            Some(harness_types::ChannelKind::ClaudeSdk)
         }
         fn run_step(
             &self,

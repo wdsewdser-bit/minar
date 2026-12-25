@@ -1,6 +1,7 @@
 //! The low tier as the judge: a small model reads the request and the file list, and answers in JSON.
 
 use super::*;
+use harness_types::ChannelKind;
 
 /// A session that only answers this one question. It never touches the main conversation.
 struct JudgeSession {
@@ -61,9 +62,9 @@ impl ProviderPrefetchModel {
         prompt: &PrefetchPrompt,
     ) -> std::result::Result<ModelStream, String> {
         let question = question(prompt);
-        let agy = harness_types::is_agy_kind(&entry.kind);
-        let gateway = (agy && self.registry.session_agy_gateway_enabled(&self.session_id))
-            .then(|| self.registry.agy_gateway() as Arc<dyn RequestProvider>);
+        let channel = self.registry.channel_of(&entry.kind, Some(&self.session_id));
+        let gateway =
+            (channel == ChannelKind::AgyGateway).then(|| self.registry.agy_gateway() as Arc<dyn RequestProvider>);
         if let Some(provider) = gateway.or(entry.provider) {
             let preparing = std::time::Instant::now();
             let wire = provider.prepare(request(&session.id, prompt, question)).map_err(|e| e.to_string())?;
@@ -80,10 +81,10 @@ impl ProviderPrefetchModel {
         let (id, model) = (session.id.as_str(), &prompt.target.model_id);
         let cwd = self.workspace_root.to_string_lossy().into_owned();
         let cancel = session.cancel.clone();
-        let events = if harness_types::is_claude_kind(&entry.kind) {
+        let events = if channel.is_claude() {
             let bridge = self.registry.claude_bridge().ok_or("Claude bridge unavailable")?;
             bridge.run_turn(id, id, model, cwd, system, question, None, ThinkingLevel::Off, cancel).await
-        } else if agy {
+        } else if channel.is_agy() {
             let bridge = self.registry.agy_bridge().ok_or("AGY bridge unavailable")?;
             let model = harness_providers::catalog::agy_model(model, ThinkingLevel::Off);
             bridge.run_turn(id, id, model, cwd, system, question, None, cancel).await

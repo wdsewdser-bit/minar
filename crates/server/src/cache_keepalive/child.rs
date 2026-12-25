@@ -93,7 +93,7 @@ impl ProviderRegistry {
             return false;
         };
         let baseline_policy = self.keeper_policy(&b.request);
-        let estimate_prefix = self.get_provider(b.request.provider_id.as_str()).is_some_and(|p| p.kind == "agy");
+        let estimate_prefix = self.channel(b.request.provider_id.as_str(), None).is_some_and(ChannelKind::is_agy);
         if !baseline_policy.enabled {
             return false;
         }
@@ -229,8 +229,7 @@ impl ProviderRegistry {
     async fn probe_child_cache(self: &Arc<Self>, request: &Arc<PreparedRequest>, keeper: &mut Keeper) {
         let clock = self.clock.as_ref();
         let started = clock_util::now(clock);
-        let claude =
-            self.get_provider(request.provider_id.as_str()).is_some_and(|provider| is_claude_kind(&provider.kind));
+        let claude = self.channel(request.provider_id.as_str(), None).is_some_and(ChannelKind::is_claude);
         let result = self.keeper_probe(PreparedRequest::clone(request), CancellationToken::new()).await;
         keeper.apply_probe(started, clock_util::now(clock), &result, claude);
         if let Some(saved) = keeper.snapshot(clock) {

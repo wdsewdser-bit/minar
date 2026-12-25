@@ -3,7 +3,7 @@ use crate::runtime_bridge::{ProviderEntry, SessionToolRunner};
 use harness_providers::ImageResolver;
 use harness_runtime::actor::ToolExecResult;
 use harness_store::Store;
-use harness_types::{Block, PreparedRequest, ProviderError, ToolImage};
+use harness_types::{Block, ChannelKind, ImageDelivery, PreparedRequest, ProviderError, ToolImage};
 use serde_json::{json, Value};
 fn id(session: &str, image: &ToolImage) -> String {
     format!("att_tool_{}", blake3::hash(format!("{session}:{}", image.blob.blake3).as_bytes()).to_hex())
@@ -11,19 +11,14 @@ fn id(session: &str, image: &ToolImage) -> String {
 pub fn visible_with_table(
     table: &harness_providers::CapabilityTable,
     entry: &ProviderEntry,
+    channel: ChannelKind,
     model: &str,
-    agy_gateway: bool,
 ) -> bool {
-    // AGY native batches carry no images; only the Gemini gateway route does.
-    if entry.kind == "agy" && !agy_gateway {
+    if channel.image_delivery() == ImageDelivery::Nowhere {
         return false;
     }
     table.resolve(&entry.id, &entry.kind, model).map(|m| m.supports_vision()).unwrap_or_else(|| {
-        entry
-            .provider
-            .as_ref()
-            .map(|p| p.capabilities().supports_vision)
-            .unwrap_or(entry.kind == "claude" || entry.kind == "claude-bridge")
+        entry.provider.as_ref().map(|p| p.capabilities().supports_vision).unwrap_or(channel.is_claude())
     })
 }
 pub fn downgrade(request: &mut PreparedRequest) {
@@ -153,9 +148,9 @@ mod gateway_tests {
             has_key: true,
             provider: None,
         };
-        assert!(!visible_with_table(&table, &entry, "gemini-3-pro", false));
+        assert!(!visible_with_table(&table, &entry, ChannelKind::AgyCli, "gemini-3-pro"));
         // Gateway on: resolution falls through to the normal model lookup.
         let expected = table.resolve("agy", "agy", "gemini-3-pro").map(|m| m.supports_vision()).unwrap_or(false);
-        assert_eq!(visible_with_table(&table, &entry, "gemini-3-pro", true), expected);
+        assert_eq!(visible_with_table(&table, &entry, ChannelKind::AgyGateway, "gemini-3-pro"), expected);
     }
 }

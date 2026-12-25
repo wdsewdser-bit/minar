@@ -25,7 +25,7 @@ impl RuntimeBackend for B {
         self.fake.run_step(r, c)
     }
     fn cache_keepalive_policy(&self, _: &PreparedRequest) -> Option<Policy> {
-        Some(Settings::default().resolve("p", "m", "anthropic", None))
+        Some(Settings::default().resolve("p", "m", ChannelKind::Anthropic, None))
     }
     fn cache_keepalive(&self, _: PreparedRequest, _: CancellationToken) -> BoxFuture<Result<Probe, ProviderError>> {
         self.n.fetch_add(1, Ordering::SeqCst);

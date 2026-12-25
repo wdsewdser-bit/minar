@@ -235,12 +235,7 @@ pub enum InputPolicy {
     Steer,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InputBoundary {
-    Api,
-    ClaudeSdk,
-    NextTurn,
-}
+pub use harness_types::InputBoundary;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputDisposition {

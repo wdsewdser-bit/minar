@@ -600,7 +600,7 @@ async fn machine_agy_gateway_propagates_to_existing_sessions_and_step_one_bounda
         observations: Default::default(),
     };
     assert_eq!(
-        backend.input_boundary(&SessionId::new(&sid), &ProviderId::new("agy"), &RunId::new("unpinned-step-1")),
+        backend.input_boundary(&SessionId::new(&sid), &ProviderId::new("agy")),
         harness_runtime::InputBoundary::Api
     );
 
@@ -614,7 +614,7 @@ async fn machine_agy_gateway_propagates_to_existing_sessions_and_step_one_bounda
         .unwrap();
     assert!(!f.service.registry.session_agy_gateway_enabled(&sid));
     assert_eq!(
-        backend.input_boundary(&SessionId::new(&sid), &ProviderId::new("agy"), &RunId::new("unpinned-step-2")),
+        backend.input_boundary(&SessionId::new(&sid), &ProviderId::new("agy")),
         harness_runtime::InputBoundary::NextTurn
     );
 }

@@ -2,6 +2,7 @@
 
 pub mod backend;
 pub mod browser;
+pub mod channel;
 pub mod clock;
 pub mod tool_images;
 pub use tool_images::ToolImage;
@@ -25,6 +26,7 @@ pub use backend::{
     BackendEvent, ModelEvent, PreparedRequest, ProviderError, RequestCapabilities, SquashStrategy,
     ThinkingTextAvailability, TokenUsage, UsageBillingProfile, WireRequest,
 };
+pub use channel::{ChannelKind, ChannelSwitches, ImageDelivery, InputBoundary, QuotaSource, WindowMode};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use errors::{RejectionCode, RejectionError, RpcErrorCode};
 pub use events::{
