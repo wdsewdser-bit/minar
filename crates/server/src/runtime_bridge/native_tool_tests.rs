@@ -75,7 +75,11 @@ async fn native_window_catalog_ledger_panel_and_automatic_handoff() {
         n["task_key"] == "native-task" && n["status"] == "active" && n["content"].as_str().unwrap().contains("CHECK_NEXT_WINDOW")));
     assert!(f.events(&sid, "context.activated").iter().any(|e| e["reason"] == "skeletal_handoff"));
     let requests = f.model.requests.lock().unwrap();
-    assert!(requests[2].system_layers.join("\n").contains("CHECK_NEXT_WINDOW"));
+    // The new window's first message carries the ledger, so the system tower does not repeat it.
+    assert!(!requests[2].system_layers.join("\n").contains("CHECK_NEXT_WINDOW"));
+    let messages = serde_json::to_string(&requests[2].messages).unwrap();
+    let (_, ledger) = messages.split_once("Task ledger (latest per task)").expect("ledger section");
+    assert!(ledger.contains("CHECK_NEXT_WINDOW"));
     // The prompt's tool list must match the schema actually sent, window tools included.
     for request in requests.iter() {
         let names: Vec<_> = request.tools_schema["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
