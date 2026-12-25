@@ -297,7 +297,7 @@ impl TurnPump {
             state.safe_rewind_anchors.clear();
         }
         if let Some(native) = parser.claude_session_id() {
-            state.claude_session_id = Some(native.to_owned());
+            self.turn.entry.set_native_id(Some(native.to_owned()));
         }
         if let Some(uuid) = parser.last_assistant_uuid() {
             state.last_assistant_uuid = Some(uuid.to_owned());

@@ -23,27 +23,27 @@ pub(in crate::claude_bridge::bridge) fn initialize_params(config: &ClaudeBridgeC
     params
 }
 
-/// The conversation, which a new process needs to know as much as a turn.
-fn add_conversation(params: &mut Value, model: &str, state: &ClaudeSessionState, mcp: Option<&McpBundle>) {
-    params["model"] = json!(model);
-    let system = state.system_layers.join("\n\n");
-    if !system.trim().is_empty() {
-        params["system_prompt"] = json!(system);
-    }
-    if let Some(native) = &state.claude_session_id {
-        params["session_id"] = json!(native);
-    }
-    if let Some(mcp) = mcp {
-        params["mcp_servers"] = mcp.mcp_servers.clone();
-        params["mcp_config_path"] = json!(mcp.mcp_config_path.to_string_lossy());
-    }
-}
-
 impl TurnStart {
+    /// The conversation, which a new process needs to know as much as a turn.
+    fn add_conversation(&self, params: &mut Value, model: &str, state: &ClaudeSessionState, mcp: Option<&McpBundle>) {
+        params["model"] = json!(model);
+        let system = state.system_layers.join("\n\n");
+        if !system.trim().is_empty() {
+            params["system_prompt"] = json!(system);
+        }
+        if let Some(native) = self.turn.entry.native_id() {
+            params["session_id"] = json!(native);
+        }
+        if let Some(mcp) = mcp {
+            params["mcp_servers"] = mcp.mcp_servers.clone();
+            params["mcp_config_path"] = json!(mcp.mcp_config_path.to_string_lossy());
+        }
+    }
+
     /// For the `initialize` of a new process of this session.
     pub(super) fn process_params(&self, state: &ClaudeSessionState, mcp: Option<&McpBundle>) -> Value {
         let mut params = initialize_params(&self.turn.config, Path::new(&state.workspace_root));
-        add_conversation(&mut params, &normalize_claude_model(&state.model_id), state, mcp);
+        self.add_conversation(&mut params, &normalize_claude_model(&state.model_id), state, mcp);
         params
     }
 
@@ -67,7 +67,7 @@ impl TurnStart {
         } else {
             params["prompt"] = json!(prompt);
         }
-        add_conversation(&mut params, &model, state, mcp);
+        self.add_conversation(&mut params, &model, state, mcp);
 
         let advertised = options.effort_levels.as_deref();
         let (effort, thinking_tokens) = advertised
@@ -76,11 +76,10 @@ impl TurnStart {
             .unwrap_or_else(|| thinking_level_to_bridge_params(&model, state.thinking));
         let strip_guard = *turn.entry.tail_strip_guard.lock().expect("tail_strip_guard");
         let handoff = options.context_handoff.as_ref().filter(|_| turn.channel != ClaudeChannel::InteractiveCli);
-        let transcript =
-            options.resume_session_at.as_ref().and(state.claude_session_id.as_deref()).and_then(|native| {
-                let profile = turn.config.effective_claude_config_dir();
-                resolve_claude_transcript_path(native, Path::new(&state.workspace_root), profile)
-            });
+        let transcript = options.resume_session_at.as_ref().and_then(|_| turn.entry.native_id()).and_then(|native| {
+            let profile = turn.config.effective_claude_config_dir();
+            resolve_claude_transcript_path(&native, Path::new(&state.workspace_root), profile)
+        });
         let cache_ttl = |ttl| json!({"CLAUDE_CODE_PROMPT_CACHE_TTL": if ttl == 3600 { "1h" } else { "5m" }});
         let optional = [
             ("turn_id", turn.runner.supports_hot_attach().then(|| json!(turn.run_id))),
