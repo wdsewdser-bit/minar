@@ -1,7 +1,7 @@
 //! One model call over HTTP: sends the request, starts over while nothing of the answer was used, and turns the SSE
 //! answer into model events.
 
-pub(super) mod decode;
+mod decode;
 mod errors;
 mod opening;
 mod retry;
