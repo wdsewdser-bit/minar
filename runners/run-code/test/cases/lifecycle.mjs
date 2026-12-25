@@ -5,7 +5,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { never, RUNNER_PATH, RunnerHarness, sleep, startRunner, toolError } from "../helpers.mjs";
+import { RUNNER_PATH, RunnerHarness, sleep, startRunner, toolError } from "../helpers.mjs";
 
 /** A runner with a worker that does what the real one never should. */
 async function runnerWithWorker(t, code) {
@@ -176,10 +176,6 @@ test("a result waits for the calls the script did not await, and their failure i
   const done = await runner.run(code);
   assert.equal(done.value, "done");
   assert.equal(written, true);
-  assert.deepEqual(
-    done.drained_rpcs.map(({ ok }) => ok),
-    [true],
-  );
 
   write = async () => {
     await sleep(35);
@@ -188,8 +184,13 @@ test("a result waits for the calls the script did not await, and their failure i
   const denied = await runner.fails("PERMISSION_DENIED", code);
   assert.equal(denied.error.detail.path, "a.txt");
 
-  write = never;
+  // An answer that comes after the end of its call is for nobody, and the next script goes on.
+  const late = Promise.withResolvers();
+  write = () => late.promise;
   await runner.fails("TIMEOUT", code, 80);
+  const next = runner.run('await new Promise((resolve) => setTimeout(resolve, 50)); return "unharmed";');
+  late.resolve({ ok: true });
+  assert.equal((await next).value, "unharmed");
 });
 
 test("after its return a script can neither log nor change its result", async (t) => {
@@ -215,7 +216,7 @@ test("after its return a script can neither log nor change its result", async (t
   `);
   assert.deepEqual(res.value, { status: "clean" });
   assert.deepEqual(res.logs, ["before-return"]);
-  assert.equal(res.drained_rpcs.length, 2);
+  assert.match(res.warnings[0], /^2 h\.\* call.*\(h\.read, h\.write\)/);
 });
 
 test("a failed or never issued h.* call is reported even when the script did not await it", async (t) => {
@@ -260,6 +261,10 @@ test("a failed or never issued h.* call is reported even when the script did not
     `,
   );
   assert.match(never.error.message, /^h\.edit was called after the script had returned/);
+  await runner.fails(
+    "CALL_NOT_AWAITED",
+    'queueMicrotask(() => queueMicrotask(() => h.edit("a.txt", [], "r1"))); return "done";',
+  );
   assert.equal(runner.rpcCalls.length, issued);
 
   // The reads land, but the code waiting for them never resumes.

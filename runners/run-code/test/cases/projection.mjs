@@ -104,7 +104,8 @@ test("a failed, cut or compressed command keeps the streams the summary leaves o
     truncated: bashResult({ stdout_truncated: true }),
     lossy: bashResult({ stderr_lossy: true }),
     compressed: bashResult({ compressed: true, output: "build [folded]" }),
-    oneStream: bashResult({ stdout: "", output: "lint notice" }),
+    onlyOutput: bashResult({ stderr: "", output: "build complete" }),
+    onlyErrors: bashResult({ stdout: "", output: "lint notice" }),
   };
   const runner = await startRunner(t, ({ args }) => {
     if (args.cmd === "denied") throw toolError("PERMISSION_DENIED", "command denied");
@@ -124,7 +125,8 @@ test("a failed, cut or compressed command keeps the streams the summary leaves o
     truncated: ["stdout_truncated", "output"],
     lossy: ["stderr_lossy", "output"],
     compressed: ["compressed", "stdout", "stderr", "output"],
-    oneStream: ["output"],
+    onlyOutput: ["output"],
+    onlyErrors: ["output"],
   });
   await runner.fails("PERMISSION_DENIED", 'await h.bash("denied");');
 });

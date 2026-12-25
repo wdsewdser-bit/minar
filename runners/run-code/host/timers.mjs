@@ -30,9 +30,7 @@ export const timerOperations = {
     stop(state.timers.get(id));
     state.timers.delete(id);
   },
-  queueMicrotask(state, callback) {
-    queueMicrotask(() => {
-      if (isCallMutable(state)) callGuest(callback);
-    });
+  queueMicrotask(_state, callback) {
+    queueMicrotask(() => callGuest(callback));
   },
 };

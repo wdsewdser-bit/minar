@@ -134,6 +134,9 @@ test("an error names the line of the script, without the frames of the runner", 
   assert.equal(outside.error.message, "out");
 
   // A printed error keeps its text as well, even where that looks like a frame.
-  const printed = await runner.run('console.log(new Error("boom\\n    at home"));');
-  assert.deepEqual(printed.logs, ["Error: boom\n    at home\n    at run_code.mjs:1:13"]);
+  const printed = await runner.run(`
+    console.log(new Error("boom\\n    at home"));
+    console.log(Object.assign(new Error("no frames"), { stack: "Error: no frames" }));
+  `);
+  assert.deepEqual(printed.logs, ["Error: boom\n    at home\n    at run_code.mjs:2:17", "Error: no frames"]);
 });

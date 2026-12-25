@@ -20,10 +20,9 @@ function countTools(tools) {
 }
 
 /** Ends the call and sends its result, `{ ok: true, value }` or `{ ok: false, error }`. */
-function finish(state, outcome, drainedRpcs = []) {
+function finish(state, outcome) {
   state.phase = "ended";
   clearTimeout(state.timer);
-  clearTimers(state);
   activeCall = null;
   const [droppedLogCalls, droppedErrorCalls] = state.dropped;
   sendToParent({
@@ -32,7 +31,6 @@ function finish(state, outcome, drainedRpcs = []) {
     ...outcome,
     logs: state.logs,
     duration_ms: Number((process.hrtime.bigint() - state.startNs) / 1_000_000n),
-    ...(drainedRpcs.length > 0 ? { drained_rpcs: drainedRpcs } : {}),
     // Cut short by its timeout.
     ...(state.isLoose ? { abandoned: true } : {}),
     ...(outcome.ok && state.warnings.length > 0 ? { warnings: state.warnings } : {}),
@@ -42,8 +40,8 @@ function finish(state, outcome, drainedRpcs = []) {
   });
 }
 
-function fail(state, error, drainedRpcs) {
-  finish(state, { ok: false, error }, drainedRpcs);
+function fail(state, error) {
+  finish(state, { ok: false, error });
 }
 
 /** What the script returned, with its tool results shortened, as the outcome of the call. */
@@ -53,7 +51,7 @@ function returnOutcome(state, returned) {
   let json;
   try {
     json = JSON.stringify(returned ?? null, (_key, v) => {
-      const tool = v !== null && typeof v === "object" ? state.toolResultViews.get(v) : undefined;
+      const tool = state.toolResultViews.get(v);
       if (!tool) return v;
       if (!views.has(v)) views.set(v, projectToolResult(tool, v));
       return views.get(v);
@@ -100,9 +98,9 @@ function completeDrain(state) {
   const { returned, outcome, settledRpcs } = state.drainTarget;
   state.isLoose = false;
   if (returned) {
-    const error = settledRpcs.find((rpc) => !rpc.ok)?.error ?? notAwaitedError(state);
+    const error = settledRpcs.find((rpc) => rpc.error)?.error ?? notAwaitedError(state);
     if (error) {
-      fail(state, error, settledRpcs);
+      fail(state, error);
       return;
     }
     if (settledRpcs.length > 0) {
@@ -111,7 +109,7 @@ function completeDrain(state) {
       );
     }
   }
-  finish(state, outcome, settledRpcs);
+  finish(state, outcome);
 }
 
 /** The script has returned or thrown. Tool calls under way go on to their end; nothing new starts. */
@@ -203,8 +201,7 @@ function handleRpcResult(msg) {
   state.pendingRpc.delete(msg.req_id);
   const error = msg.ok ? null : toolError(tool, msg.error);
   if (state.phase === "draining") {
-    const outcome = error ? { ok: false, error } : { ok: true, value: msg.value ?? null };
-    state.drainTarget.settledRpcs.push({ req_id: msg.req_id, tool, ...outcome });
+    state.drainTarget.settledRpcs.push({ tool, error });
     completeDrain(state);
   } else if (error) {
     callGuest(callback, undefined, JSON.stringify(error));

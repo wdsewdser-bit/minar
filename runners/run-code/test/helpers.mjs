@@ -47,7 +47,7 @@ export class RunnerHarness {
       return;
     }
     const key = msg.type === "exec_result" ? `exec:${msg.call_id}` : msg.type;
-    if (msg.type === "exec_result" && !this.waiters.has(key)) this.giveUp(`${msg.call_id} ended twice`);
+    if (!this.waiters.has(key)) this.giveUp(`nobody waits for ${key}`);
     this.waiters.get(key)?.resolve(msg);
     this.waiters.delete(key);
   }
