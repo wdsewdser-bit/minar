@@ -231,7 +231,7 @@ test("Buffer compares and finds as in node", (t) =>
     },
     () => {
       const text = Buffer.from("xabab", "utf16le");
-      return each([undefined, 0, 1, 2, 3, 5, -1, -4, -99], (start) => [
+      return each([undefined, 0, 1, 2, 5, -1, -4, -99], (start) => [
         text.indexOf("ab", start, "utf16le"),
         text.lastIndexOf("ab", start, "ucs2"),
         text.indexOf("\u6100", start, "utf16le"),
@@ -241,6 +241,13 @@ test("Buffer compares and finds as in node", (t) =>
     },
     () => Buffer.from([1, 2, 3]).lastIndexOf("abc"),
   ]));
+
+// Not in the table above: some versions of node 24 begin before an odd start and find what stands there.
+test("a search for text of 16-bit units begins at the next even place", async (t) => {
+  const runner = await startRunner(t);
+  const { value } = await runner.run('return Buffer.from("xabab", "utf16le").indexOf("ab", 3, "utf16le");');
+  assert.equal(value, 6);
+});
 
 // biome-ignore format: a table, one case per line
 test("Buffer reads and writes numbers as in node", (t) =>
