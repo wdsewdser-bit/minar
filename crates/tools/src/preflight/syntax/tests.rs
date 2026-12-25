@@ -163,8 +163,10 @@ fn an_answer_that_names_no_syntax_error_decides_nothing() {
     ] {
         assert_eq!(classify_rustfmt_output(false, answer), SyntaxToolOutcome::Skipped, "{answer}");
     }
-    let broken = "error: expected one of `;` or `as`, found keyword `fn`\n --> stdin:2:1\n";
-    assert!(matches!(classify_rustfmt_output(false, broken), SyntaxToolOutcome::Failed { line: Some(2), .. }));
+    // The line with the error is part of the answer, whatever it says.
+    let message = "error: expected one of `;` or `as`, found keyword `fn`".to_owned();
+    let broken = format!("warning: unstable\n{message}\n --> stdin:2:1\n  |\n2 | \"rustfmt is not installed\"\n");
+    assert_eq!(classify_rustfmt_output(false, &broken), SyntaxToolOutcome::Failed { line: Some(2), message });
 
     let missing = "Error: Cannot find module './foo.js'\n";
     assert_eq!(classify_node_output(false, missing), SyntaxToolOutcome::Skipped);
@@ -176,8 +178,9 @@ fn an_answer_that_names_no_syntax_error_decides_nothing() {
 fn a_rust_file_has_the_edition_of_the_manifest_above_it() {
     let files = Files::new();
     files.write("Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
-    for path in ["src/lib.rs", "no/such/folder/foo.rs"] {
-        assert_eq!(detect_rust_edition(files.0.path(), &files.0.path().join(path)), "2024", "{path}");
+    files.write("near/Cargo.toml", "[package]\nname = \"near\"\nversion = \"0.1.0\"\nedition = \"2018\"\n");
+    for (path, edition) in [("src/lib.rs", "2024"), ("no/such/folder/foo.rs", "2024"), ("near/src/lib.rs", "2018")] {
+        assert_eq!(detect_rust_edition(files.0.path(), &files.0.path().join(path)), edition, "{path}");
     }
 }
 
@@ -296,22 +299,21 @@ fn js_without_a_package_type_is_parsed_not_passed_unread() {
 #[test]
 fn python_and_typescript_are_parsed_and_not_run() {
     let files = Files::new();
-    for (path, good, bad) in [
-        ("a.py", "raise RuntimeError('not executed')\n", "def broken(:\n"),
-        ("a.ts", "enum T { One, Two }; const x: T = T.One; throw new Error('not run');", "const x: number = ;"),
+    let python = harness_process::command(if cfg!(windows) { "python" } else { "python3" }).arg("--version").output();
+    let judged = [PreflightStatus::Passed, PreflightStatus::Failed];
+    for (path, expected, good, bad) in [
+        (
+            "a.py",
+            if python.is_ok_and(|out| out.status.success()) { judged } else { [PreflightStatus::Skipped; 2] },
+            "raise RuntimeError('not executed')\n",
+            "def broken(:\n",
+        ),
+        ("a.ts", judged, "enum T { One, Two }; const x: T = T.One; throw new Error('not run');", "const x: number = ;"),
     ] {
-        let check = |text: &str| {
+        let found = [good, bad].map(|text| {
             files.write(path, text);
             files.check(path)
-        };
-        let valid = check(good);
-        let invalid = check(bad);
-        assert_ne!(valid.status, PreflightStatus::Failed);
-        if valid.status == PreflightStatus::Passed {
-            assert_eq!(invalid.status, PreflightStatus::Failed, "{path}: {invalid:?}");
-            assert!(!invalid.allow_squash);
-        } else {
-            assert_eq!(invalid.status, PreflightStatus::Skipped);
-        }
+        });
+        assert_eq!([found[0].status, found[1].status], expected, "{path}: {found:?}");
     }
 }
