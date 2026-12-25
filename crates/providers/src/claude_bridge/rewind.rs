@@ -21,7 +21,7 @@ impl ClaudeBridge {
     pub fn validate_transcript_rewind(&self, native: &str, cwd: &Path, anchor: &str) -> Result<(), ProviderError> {
         let unsafe_anchor =
             |reason: &str| ProviderError::Protocol { message: format!("UNSAFE_REWIND_ANCHOR: {reason}") };
-        let path = resolve_claude_transcript_path(native, cwd, self.rewind_config_dir())
+        let path = resolve_claude_transcript_path(native, cwd, self.config.effective_claude_config_dir())
             .ok_or_else(|| unsafe_anchor("no transcript path for the current Claude session"))?;
         let file = std::fs::File::open(path)
             .map_err(|err| unsafe_anchor(&format!("cannot open the current Claude transcript: {err}")))?;
@@ -48,10 +48,6 @@ impl ClaudeBridge {
         Err(unsafe_anchor("checkpoint UUID is not in the current Claude transcript"))
     }
 
-    pub(super) fn rewind_config_dir(&self) -> Option<&Path> {
-        self.config.effective_claude_config_dir()
-    }
-
     /// The last completed SDK prefix, without prompts or credentials.
     pub fn cache_baseline(&self, session_id: &str) -> Option<ClaudeCacheBaseline> {
         let entry = self.sessions.lock().expect("sessions").get(session_id).cloned()?;
@@ -67,7 +63,7 @@ impl ClaudeBridge {
         remaining: Duration,
         cancel: CancellationToken,
     ) -> BoxFuture<Result<(TokenUsage, Option<f64>, Option<u64>), ProviderError>> {
-        let selected = Arc::clone(&self.channel);
+        let selected = Arc::clone(&self.selected);
         let cfg = self.config.clone();
         let runner = Arc::clone(&self.runner);
         let env = self.build_spawn_env(baseline.channel);
@@ -82,18 +78,14 @@ impl ClaudeBridge {
             let _gate = gate.lock().await;
             {
                 let state = entry.state.lock().await;
-                if active
-                    .lock()
-                    .expect("active turns")
-                    .get(&session)
-                    .is_some_and(|turn| !turn.finished.load(Ordering::Acquire))
+                if active.lock().expect("active turns").get(&session).is_some_and(|turn| !turn.control.is_over())
                     || state.claude_session_id.as_ref().is_some_and(|id| id != &baseline.native_id)
                 {
                     return Err(mismatch());
                 }
             }
             if baseline.channel == ClaudeChannel::InteractiveCli
-                || *selected.lock().expect("Claude channel") != baseline.channel
+                || selected.lock().expect("channel state").channel != baseline.channel
             {
                 return Err(mismatch());
             }
@@ -139,7 +131,7 @@ impl ClaudeBridge {
         session_id: &str,
     ) -> BoxFuture<Result<(TokenUsage, Option<f64>, Option<u64>), ProviderError>> {
         let entry = self.sessions.lock().expect("sessions").get(session_id).cloned();
-        let selected = Arc::clone(&self.channel);
+        let selected = Arc::clone(&self.selected);
         Box::pin(async move {
             let entry = entry
                 .ok_or_else(|| ProviderError::Protocol { message: "keepalive has no live SDK baseline".into() })?;
@@ -147,7 +139,7 @@ impl ClaudeBridge {
             let _lock = gate.lock().await;
             let client = {
                 let state = entry.state.lock().await;
-                let channel = *selected.lock().expect("Claude channel");
+                let channel = selected.lock().expect("channel state").channel;
                 if channel == ClaudeChannel::InteractiveCli {
                     return Err(ProviderError::CapabilityUnsupported {
                         capability: "Interactive Claude CLI has no verified ephemeral fork; keepalive unavailable"
@@ -187,12 +179,10 @@ impl ClaudeBridge {
         // even during cancellation; never target a replacement turn.
         let client = if op == "hot_release" {
             let turns = self.active_turns.lock().expect("active_turns");
-            let Some(turn) = turns.get(session_id).filter(|t| t.run_id == run_id) else {
+            let Some(turn) = turns.get(session_id).filter(|turn| turn.control.run_id() == run_id) else {
                 return Ok(json!({"released":false}));
             };
-            turn.process
-                .clone()
-                .ok_or_else(|| ProviderError::Protocol { message: "Claude release has no transport".into() })?
+            Arc::clone(&turn.process)
         } else {
             self.hot_turn(session_id, run_id)?.0
         };
@@ -245,13 +235,14 @@ impl ClaudeBridge {
             .lock()
             .unwrap()
             .get(sid)
-            .filter(|t| t.run_id == run && !t.cancel_started.load(Ordering::Acquire))
-            .and_then(|t| Some((t.process.clone()?, t.parked.clone())))
+            .filter(|turn| turn.control.run_id() == run && !turn.control.is_stopping())
+            .map(|turn| (Arc::clone(&turn.process), Arc::clone(&turn.parked)))
             .ok_or_else(|| ProviderError::Protocol { message: "Claude turn no longer active".into() })
     }
 
     pub fn hot_active_turns(&self) -> Vec<(String, String)> {
-        self.active_turns.lock().unwrap().iter().map(|(sid, t)| (sid.clone(), t.run_id.clone())).collect()
+        let turns = self.active_turns.lock().unwrap();
+        turns.iter().map(|(sid, turn)| (sid.clone(), turn.control.run_id().to_owned())).collect()
     }
 
     pub fn hot_is_parked(&self, sid: &str, run: &str, id: u64) -> bool {
