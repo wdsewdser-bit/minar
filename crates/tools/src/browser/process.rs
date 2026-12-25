@@ -139,8 +139,9 @@ impl LocalProcess {
             self.child.try_wait().ok().flatten().is_none()
         }
     }
+    /// Waits as long as the caller permits.
     pub(crate) async fn endpoint(&mut self, profile: &Path) -> Result<String> {
-        for _ in 0..120 {
+        loop {
             if !self.alive() {
                 let log = std::fs::read_to_string(profile.join(browser::LOG)).unwrap_or_default();
                 return Err(format!(
@@ -153,7 +154,6 @@ impl LocalProcess {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        Err("Timed out reading DevToolsActivePort".into())
     }
 }
 impl Drop for LocalProcess {
@@ -295,7 +295,9 @@ impl Drop for Starting {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{BrowserService, Limits, LIMITS};
     use super::*;
+    use serde_json::json;
 
     fn write_launcher(path: &Path) {
         std::fs::write(path, "").unwrap();
@@ -347,27 +349,44 @@ mod tests {
 
     /// A browser on its way out still holds the lock file open.
     #[cfg(windows)]
-    #[tokio::test(start_paused = true)]
-    async fn a_new_browser_waits_for_the_one_ended_here_but_not_for_that_of_somebody_else() {
+    fn lock(profile: &Path) -> std::fs::File {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_SHARE_READ: u32 = 1;
+        let mut open = std::fs::File::options();
+        open.write(true).create(true).truncate(true).share_mode(FILE_SHARE_READ);
+        open.open(profile.join("lockfile")).unwrap()
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(start_paused = true)]
+    async fn a_new_browser_waits_for_the_one_ended_here_but_not_for_that_of_somebody_else() {
         let profile = tempfile::tempdir().unwrap();
-        let lock = || {
-            let mut open = std::fs::File::options();
-            open.write(true).create(true).truncate(true).share_mode(FILE_SHARE_READ);
-            open.open(profile.path().join("lockfile")).unwrap()
-        };
         let ready = || tokio::time::timeout(Duration::from_secs(60), wait_for_profile(profile.path()));
 
-        let foreign = lock();
+        let foreign = lock(profile.path());
         assert!(ready().await.is_ok(), "the start goes on, and the browser reports that its profile is in use");
         drop(foreign);
         assert!(ready().await.is_ok());
 
-        let own = lock();
+        let own = lock(profile.path());
         assert!(ready().await.is_err(), "a browser started now would exit at once");
         drop(own);
         assert!(ready().await.is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_start_that_takes_too_long_says_that_nothing_was_done() {
+        let profile = tempfile::tempdir().unwrap();
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(wait_for_profile(profile.path()));
+        let _browser_that_does_not_go = lock(profile.path());
+        let limits = Limits { start: Duration::from_secs(1), ..LIMITS };
+        let service = BrowserService::make(profile.path().to_owned(), Duration::from_secs(60), None, limits);
+        let open = json!({"steps": [{"action": "open", "url": "about:blank"}]});
+        let result = service.session(true).call(open, None, None).unwrap();
+        assert_eq!(result["completed"], json!([]));
+        let error = result["error"].as_str().unwrap();
+        assert!(error.contains("did not start within 1 s, so no step was done"), "{error}");
     }
 
     /// Under load Windows reports the launcher as running for half a minute after the last process has left the job.
