@@ -378,5 +378,106 @@
       "authorization: Bearer <key>"
     ],
     "url": "https://api.deepseek.com/v1/chat/completions"
+  },
+  "text_between_calls_and_results": {
+    "body": {
+      "max_tokens": 32000,
+      "messages": [
+        {
+          "content": "Rules.\n\nProject.\n\nHandoff.",
+          "role": "system"
+        },
+        {
+          "content": "Fix the build.",
+          "role": "user"
+        },
+        {
+          "content": "First the source.Then the tests.",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"path\":\"src/main.rs\"}",
+                "name": "read_file"
+              },
+              "id": "call_1",
+              "type": "function"
+            },
+            {
+              "function": {
+                "arguments": "{\"path\":\"tests/it.rs\"}",
+                "name": "read_file"
+              },
+              "id": "call_2",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "fn main() {}\n",
+          "role": "tool",
+          "tool_call_id": "call_1"
+        },
+        {
+          "content": "mod it;\n",
+          "role": "tool",
+          "tool_call_id": "call_2"
+        },
+        {
+          "content": "Summary of 2 messages.\nThe tests come next.\nGo on.",
+          "role": "user"
+        }
+      ],
+      "model": "deepseek-v4-pro",
+      "reasoning_effort": "high",
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      },
+      "thinking": {
+        "type": "enabled"
+      },
+      "tools": [
+        {
+          "function": {
+            "description": "Read a file.",
+            "name": "read_file",
+            "parameters": {
+              "properties": {
+                "limit": {
+                  "type": "integer"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Report progress.",
+            "name": "report",
+            "parameters": {
+              "properties": {},
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
+    },
+    "body_blake3": "413fa421e74229ab1d76d53b9e2352cfe6991caf975f649183f1f18dd129f18e",
+    "bytes": 1116,
+    "headers": [
+      "content-type: application/json",
+      "authorization: Bearer <key>"
+    ],
+    "url": "https://api.deepseek.com/v1/chat/completions"
   }
 }

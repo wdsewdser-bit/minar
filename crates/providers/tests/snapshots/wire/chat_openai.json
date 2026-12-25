@@ -455,5 +455,104 @@
       "authorization: Bearer <key>"
     ],
     "url": "https://api.openai.com/v1/chat/completions"
+  },
+  "text_between_calls_and_results": {
+    "body": {
+      "max_completion_tokens": 32000,
+      "messages": [
+        {
+          "content": "Rules.\n\nProject.\n\nHandoff.",
+          "role": "system"
+        },
+        {
+          "content": "Fix the build.",
+          "role": "user"
+        },
+        {
+          "content": "First the source.Then the tests.",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"path\":\"src/main.rs\"}",
+                "name": "read_file"
+              },
+              "id": "call_1",
+              "type": "function"
+            },
+            {
+              "function": {
+                "arguments": "{\"path\":\"tests/it.rs\"}",
+                "name": "read_file"
+              },
+              "id": "call_2",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "fn main() {}\n",
+          "role": "tool",
+          "tool_call_id": "call_1"
+        },
+        {
+          "content": "mod it;\n",
+          "role": "tool",
+          "tool_call_id": "call_2"
+        },
+        {
+          "content": "Summary of 2 messages.\nThe tests come next.\nGo on.",
+          "role": "user"
+        }
+      ],
+      "model": "gpt-6-astra",
+      "prompt_cache_key": "minar-20972630e1f614a83f2ad4dd273f7707",
+      "reasoning_effort": "high",
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      },
+      "tools": [
+        {
+          "function": {
+            "description": "Read a file.",
+            "name": "read_file",
+            "parameters": {
+              "properties": {
+                "limit": {
+                  "type": "integer"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Report progress.",
+            "name": "report",
+            "parameters": {
+              "properties": {},
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
+    },
+    "body_blake3": "24c42d9db1237f7d682cb554f01369d209a84bd51e7134c8a08610dc37dd0ef3",
+    "bytes": 1153,
+    "headers": [
+      "content-type: application/json",
+      "authorization: Bearer <key>"
+    ],
+    "url": "https://api.openai.com/v1/chat/completions"
   }
 }

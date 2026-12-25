@@ -236,6 +236,33 @@ fn conversations() -> Vec<(&'static str, Vec<Message>)> {
                 ),
             ],
         ),
+        (
+            "text_between_calls_and_results",
+            vec![
+                message(1, Role::User, vec![text("Fix the build.")]),
+                message(
+                    2,
+                    Role::Assistant,
+                    vec![
+                        text("First the source."),
+                        tool_use("call_1", "read_file", json!({"path":"src/main.rs"})),
+                        text("Then the tests."),
+                        tool_use("call_2", "read_file", json!({"path":"tests/it.rs"})),
+                    ],
+                ),
+                message(
+                    3,
+                    Role::User,
+                    vec![
+                        Block::SystemSquash { summary: "Summary of 2 messages.".to_owned(), squashed_through_seq: 2 },
+                        tool_result("call_1", "fn main() {}\n", false, Vec::new()),
+                        text("The tests come next."),
+                        tool_result("call_2", "mod it;\n", false, Vec::new()),
+                        text("Go on."),
+                    ],
+                ),
+            ],
+        ),
     ]
 }
 
