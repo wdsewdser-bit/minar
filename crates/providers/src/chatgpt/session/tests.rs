@@ -8,8 +8,6 @@ use std::sync::atomic::Ordering;
 
 use harness_types::{PreparedRequest, ProviderError};
 use serde_json::json;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 use tokio::time::{timeout, Duration};
 
 use super::accounts::quota_now_ms;

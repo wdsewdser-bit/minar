@@ -1,6 +1,12 @@
+use std::{
+    fs,
+    time::{Duration, SystemTime},
+};
+
 use serde_json::json;
 
 use super::*;
+use crate::temp_dir::TempDir;
 
 #[test]
 fn the_agent_file_shows_the_parameters_of_a_tool_as_a_short_signature() {
@@ -61,4 +67,42 @@ fn a_turn_starts_with_an_empty_prompt_an_explicit_model_and_the_harness_tools_al
     let line: Value = serde_json::from_str(encode_stdin_user_message("hello world").trim()).unwrap();
     assert_eq!(line["event"], "user");
     assert_eq!(line["message"]["content"], "hello world");
+}
+
+#[test]
+fn an_exhausted_quota_names_the_reset_of_its_last_empty_window() {
+    let window = |remaining_fraction, reset_time: &str| {
+        let [id, name, window] = [(); 3].map(|()| String::new());
+        Some(QuotaWindow { id, name, window, remaining_fraction, reset_time: reset_time.into() })
+    };
+    let quota = |five_hour, weekly| AgyBucketQuota { bucket_id: bucket_for_model("gemini"), five_hour, weekly };
+    let (soon, late) = ("2026-11-16T05:00:00Z", "2026-11-16T04:00:00-08:00");
+    assert_eq!(quota(window(0.0, soon), window(0.0, late)).usable_again_at(), Some(late));
+    assert_eq!(quota(window(0.0, late), window(0.0, soon)).usable_again_at(), Some(late));
+    assert_eq!(quota(window(0.0, soon), window(0.5, late)).usable_again_at(), Some(soon));
+    assert_eq!(quota(window(0.5, soon), window(0.0, late)).usable_again_at(), Some(late));
+    assert_eq!(quota(window(0.5, soon), window(0.5, late)).usable_again_at(), Some(soon));
+    assert_eq!(quota(None, None).usable_again_at(), None);
+}
+
+#[test]
+fn finds_agy_in_msix_local_cache_and_prefers_newest_mtime() {
+    let dir = TempDir::new();
+    let write = |path: &str, age_secs| {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = fs::File::create(&path).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(age_secs)).unwrap();
+        path
+    };
+    // Without a copy in %LOCALAPPDATA%\agy, the one an MSIX package has in its cache is found.
+    let cached = "Packages/Claude_pzs8sxrjxfjjc/LocalCache/Local/agy/bin/agy.exe";
+    let msix = write(cached, 60);
+    assert_eq!(resolve_agy_bin_in_local_app_data(&dir), Some(msix.clone()));
+
+    // With both, the newer one wins.
+    let direct = write("agy/bin/agy.exe", 120);
+    assert_eq!(resolve_agy_bin_in_local_app_data(&dir), Some(msix));
+    write("agy/bin/agy.exe", 30);
+    assert_eq!(resolve_agy_bin_in_local_app_data(&dir), Some(direct));
 }

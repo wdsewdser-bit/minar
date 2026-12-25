@@ -1,4 +1,5 @@
 //! Direct HTTP contracts. Only loopback mock endpoints and synthetic credentials.
+use crate::support::chatgpt_login::{login, memory_keyring};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use harness_providers::{
     chatgpt::{
@@ -16,20 +17,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio_util::sync::CancellationToken;
-#[derive(Default)]
-struct Memory(Mutex<Option<TokenSet>>);
-impl TokenKeyring for Memory {
-    fn load(&self) -> Result<Option<TokenSet>, AuthError> {
-        Ok(self.0.lock().unwrap().clone())
-    }
-    fn store(&self, t: &TokenSet) -> Result<(), AuthError> {
-        *self.0.lock().unwrap() = Some(t.clone());
-        Ok(())
-    }
-    fn delete(&self) -> Result<(), AuthError> {
-        *self.0.lock().unwrap() = None;
-        Ok(())
-    }
+fn tokens(issuer: &str, expires_at_secs: u64) -> TokenSet {
+    let (access_token, refresh_token) = ("access-a".into(), "refresh-a".into());
+    TokenSet { access_token, refresh_token, ..login(issuer, "alice", expires_at_secs) }
 }
 fn jwt(value: Value) -> String {
     format!("e30.{}.signature", URL_SAFE_NO_PAD.encode(serde_json::to_vec(&value).unwrap()))
@@ -158,24 +148,11 @@ async fn a_passing_network_or_server_error_does_not_end_a_device_login() {
 }
 #[tokio::test]
 async fn only_an_unclear_answer_to_a_refresh_costs_the_login() {
-    let tokens = |base: &str| TokenSet {
-        issuer: base.to_owned(),
-        account_id: "alice".into(),
-        chatgpt_account_user_id: None,
-        email: None,
-        display_name: None,
-        plan_type: None,
-        workspace_id: None,
-        workspace_name: None,
-        access_token: "access-a".into(),
-        refresh_token: "refresh-a".into(),
-        expires_at_secs: 0,
-    };
     for (status, expected) in
         [(429, AuthError::Temporary), (503, AuthError::Temporary), (500, AuthError::RefreshUncertain)]
     {
         let (base, _) = server(vec![response(status, json!({}))]);
-        assert_eq!(NativeOAuth::new(&base).refresh(tokens(&base)).await.unwrap_err(), expected, "{status}");
+        assert_eq!(NativeOAuth::new(&base).refresh(tokens(&base, 0)).await.unwrap_err(), expected, "{status}");
     }
 }
 #[tokio::test]
@@ -183,22 +160,8 @@ async fn permanent_refresh_errors_are_sanitized_and_not_replayed() {
     let (base, requests) =
         server(vec![response(400, json!({"error":"invalid_grant","description":"PRIVATE refresh-secret"}))]);
     let oauth = NativeOAuth::new(&base);
-    let error = oauth
-        .refresh(TokenSet {
-            issuer: base.clone(),
-            account_id: "alice".into(),
-            chatgpt_account_user_id: None,
-            email: None,
-            display_name: None,
-            plan_type: None,
-            workspace_id: None,
-            workspace_name: None,
-            access_token: "access-a".into(),
-            refresh_token: "refresh-secret".into(),
-            expires_at_secs: 0,
-        })
-        .await
-        .unwrap_err();
+    let error =
+        oauth.refresh(TokenSet { refresh_token: "refresh-secret".into(), ..tokens(&base, 0) }).await.unwrap_err();
     assert_eq!(error, AuthError::Permanent);
     assert!(!error.to_string().contains("PRIVATE"));
     assert_eq!(requests.join().unwrap().len(), 1);
@@ -210,22 +173,7 @@ async fn refresh_connect_failure_is_temporary_and_does_not_lock_the_account() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         format!("http://{}", listener.local_addr().unwrap())
     };
-    let keyring = Arc::new(Memory::default());
-    keyring
-        .store(&TokenSet {
-            issuer: base.clone(),
-            account_id: "alice".into(),
-            chatgpt_account_user_id: None,
-            email: None,
-            display_name: None,
-            plan_type: None,
-            workspace_id: None,
-            workspace_name: None,
-            access_token: "access-a".into(),
-            refresh_token: "refresh-a".into(),
-            expires_at_secs: 0,
-        })
-        .unwrap();
+    let keyring = memory_keyring(Some(tokens(&base, 0)));
     let auth =
         AuthManager::new(true, base.clone(), "alice".into(), keyring, Arc::new(NativeOAuth::new(&base))).unwrap();
     assert_eq!(auth.access_token(1).await.unwrap_err(), AuthError::Temporary);
@@ -269,19 +217,7 @@ fn prepared() -> PreparedRequest {
 async fn http_401_refresh_replay_headers_payload_and_quota_are_end_to_end() {
     let sse="event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
     let(base,requests)=server(vec![response(401,json!({"private":"never propagate"})),response(200,json!({"access_token":"access-b","refresh_token":"refresh-b","expires_in":3600})),(200,"Content-Type: text/event-stream\r\nx-codex-primary-used-percent: 12.5\r\nx-codex-primary-window-minutes: 300\r\nx-codex-primary-reset-at: 1900000000\r\nx-codex-secondary-used-percent: 67\r\nx-codex-secondary-window-minutes: 10080\r\nx-codex-secondary-reset-at: 1900500000\r\n".into(),sse.into())]);
-    let memory = Arc::new(Memory(Mutex::new(Some(TokenSet {
-        issuer: base.clone(),
-        account_id: "alice".into(),
-        chatgpt_account_user_id: None,
-        email: None,
-        display_name: None,
-        plan_type: None,
-        workspace_id: None,
-        workspace_name: None,
-        access_token: "access-a".into(),
-        refresh_token: "refresh-a".into(),
-        expires_at_secs: auth::unix_now() + 3600,
-    }))));
+    let memory = memory_keyring(Some(tokens(&base, auth::unix_now() + 3600)));
     let auth = Arc::new(
         AuthManager::new(true, base.clone(), "alice".into(), memory.clone(), Arc::new(NativeOAuth::new(&base)))
             .unwrap(),
@@ -456,7 +392,7 @@ fn subscription_images_reuse_a1_resolver_and_missing_bytes_fail_closed() {
             true,
             native::ISSUER.into(),
             "alice".into(),
-            Arc::new(Memory::default()),
+            memory_keyring(None),
             Arc::new(NativeOAuth::default()),
         )
         .unwrap(),

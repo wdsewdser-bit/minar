@@ -458,33 +458,10 @@ fn built_in_model_table_is_unchanged() {
 
 mod chatgpt {
     use super::*;
+    use crate::support::chatgpt_login::{login, memory_keyring};
     use harness_providers::chatgpt::{
-        AuthError, AuthManager, ChatGptConfig, ChatGptProvider, CodeExchange, OAuthTransport, TokenKeyring, TokenSet,
+        AuthError, AuthManager, ChatGptConfig, ChatGptProvider, CodeExchange, OAuthTransport, TokenSet,
     };
-
-    struct FixedKeyring;
-
-    impl TokenKeyring for FixedKeyring {
-        fn load(&self) -> Result<Option<TokenSet>, AuthError> {
-            Ok(Some(TokenSet {
-                issuer: "https://issuer.example".into(),
-                account_id: "account".into(),
-                chatgpt_account_user_id: None,
-                email: None,
-                display_name: None,
-                plan_type: None,
-                workspace_id: None,
-                workspace_name: None,
-                access_token: "access-old".into(),
-                refresh_token: "refresh-old".into(),
-                expires_at_secs: u64::MAX,
-            }))
-        }
-
-        fn store(&self, _tokens: &TokenSet) -> Result<(), AuthError> {
-            Ok(())
-        }
-    }
 
     struct NoOAuth;
 
@@ -505,7 +482,7 @@ mod chatgpt {
             true,
             "https://issuer.example".into(),
             "account".into(),
-            Arc::new(FixedKeyring),
+            memory_keyring(Some(login("https://issuer.example", "account", u64::MAX))),
             Arc::new(NoOAuth),
         );
         let provider = ChatGptProvider::with_transport(

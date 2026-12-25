@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use super::cli_probe::{probe_cli, CliProbeOutput};
+use super::cli_probe::{probe_cli, timed_out, CliProbeOutput};
 
 pub fn agy_login_reason(version_ok: bool, credentials: bool, timed_out: bool) -> Option<&'static str> {
     if timed_out {
@@ -83,7 +83,7 @@ pub async fn discover_agy_models() -> Result<Vec<String>, String> {
 /// The models that `agy models` printed, or why there are none in words for the user.
 pub(super) fn agy_models_from(answer: Result<CliProbeOutput, String>) -> Result<Vec<String>, String> {
     match answer {
-        Err(reason) if reason.contains("超时") => {
+        Err(reason) if timed_out(&reason) => {
             Err("AGY 模型列表拉取超时，请检查 AGY 服务或网络 / AGY model discovery timed out".into())
         }
         Err(reason) => Err(format!("AGY 不可用，无法执行 agy models：{reason} / AGY unavailable")),

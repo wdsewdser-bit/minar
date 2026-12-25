@@ -13,7 +13,7 @@ mod review_tests {
     #[test]
     fn stderr_redaction_strips_both_api_key_and_oauth_token() {
         let line = "err key=sk-ant-secret-123 oauth=sk-ant-oat01-token-999 done";
-        let safe = redact_claude_stderr_line(line, Some("sk-ant-secret-123"), Some("sk-ant-oat01-token-999"));
+        let safe = redact_claude_stderr_line(line, ["sk-ant-secret-123", "sk-ant-oat01-token-999"]);
         assert_eq!(safe, "err key=[REDACTED] oauth=[REDACTED] done");
         assert!(!safe.contains("sk-ant-secret-123"));
         assert!(!safe.contains("sk-ant-oat01-token-999"));

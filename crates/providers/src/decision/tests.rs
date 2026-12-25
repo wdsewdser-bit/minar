@@ -1,3 +1,8 @@
+use super::questions::normalize_score;
+use super::request::{answers_to, rest_after_quota};
+use super::*;
+use crate::scripted_api::{header, ScriptedApi};
+
 /// Knows these keys only, and waits for an answer until something must be hanging.
 fn patient_backend(keys: &[&str]) -> DecisionBackend {
     let backend = DecisionBackend::default();
@@ -43,9 +48,6 @@ async fn stale_key_cache_is_served_immediately_and_refreshed_in_background() {
     assert!(backend.stale_keys_refreshing(&config).is_none());
 }
 
-use super::questions::normalize_score;
-use super::*;
-
 #[test]
 fn pacific_reset_uses_dst_rules_not_a_fixed_utc_offset() {
     for (at, expected) in [
@@ -57,6 +59,7 @@ fn pacific_reset_uses_dst_rules_not_a_fixed_utc_offset() {
         assert_eq!(next_pacific_midnight_ms(parse(at)), parse(expected));
     }
 }
+
 #[test]
 fn score_normalization_validates_and_clamps_to_unit_interval() {
     let q3 = json!({"type":"score","instructions":"rel","criteria":["Irrelevant","Supporting","Necessary"]});
@@ -69,25 +72,17 @@ fn score_normalization_validates_and_clamps_to_unit_interval() {
     let q4 = json!({"type":"score","instructions":"rel","criteria":["0","1","2","3"]});
     assert!((normalize_score(&q4, &json!({"type":"score","score":1.5})).unwrap() - 0.5).abs() < 1e-12);
 }
+
 #[tokio::test]
 async fn decide_turn_and_audit_record_normalized_unit_scores_and_reject_out_of_range() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    async fn serve_once(body_json: String) -> (String, tokio::task::JoinHandle<()>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}/v1beta/decisions", listener.local_addr().unwrap());
-        let task = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 4096];
-            let _ = sock.read(&mut buf).await;
-            let resp=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body_json.len(),body_json);
-            let _ = sock.write_all(resp.as_bytes()).await;
-        });
-        (endpoint, task)
-    }
     let payload=json!({"answers":{"prefetch":{"type":"noul","noul":0.92},"file_3":{"type":"score","score":1.969},"anchor_0":{"type":"score","score":2.0+5e-7}}}).to_string();
-    let (ep, task) = serve_once(payload).await;
+    let api = ScriptedApi::new([("200 OK", payload)]).await;
     let backend = patient_backend(&["fixture-unit-key"]);
-    backend.configure(DecisionConfig { endpoint: ep, prefetch_backend: "gemini".into(), ..Default::default() });
+    backend.configure(DecisionConfig {
+        endpoint: api.url.clone(),
+        prefetch_backend: "gemini".into(),
+        ..Default::default()
+    });
     let audits = Arc::new(Mutex::new(Vec::new()));
     let sink = audits.clone();
     backend.set_audit_sink(Arc::new(move |a| sink.lock().unwrap().push(a)));
@@ -99,7 +94,7 @@ async fn decide_turn_and_audit_record_normalized_unit_scores_and_reject_out_of_r
             [("anchor_0".into(), "a0".into())].into(),
         )
         .await;
-    task.abort();
+    api.requests().await;
     let DecisionResult::Available(td) = res else {
         panic!("expected available");
     };
@@ -114,12 +109,16 @@ async fn decide_turn_and_audit_record_normalized_unit_scores_and_reject_out_of_r
 
     let bad_payload =
         json!({"answers":{"prefetch":{"type":"noul","noul":0.9},"file_3":{"type":"score","score":2.5}}}).to_string();
-    let (ep2, task2) = serve_once(bad_payload).await;
-    backend.configure(DecisionConfig { endpoint: ep2, prefetch_backend: "gemini".into(), ..Default::default() });
+    let api = ScriptedApi::new([("200 OK", bad_payload)]).await;
+    backend.configure(DecisionConfig {
+        endpoint: api.url.clone(),
+        prefetch_backend: "gemini".into(),
+        ..Default::default()
+    });
     let bad = backend
         .decide_turn("s1".into(), "inspect".into(), [("file_3".into(), "f3".into())].into(), BTreeMap::new())
         .await;
-    task2.abort();
+    api.requests().await;
     assert!(matches!(&bad, DecisionResult::Unavailable(reason) if reason == "决策响应格式无效"), "{bad:?}");
 }
 
@@ -187,75 +186,18 @@ fn a_key_state_is_saved_without_blocking_its_readers() {
 
 #[tokio::test]
 async fn tier_score_question_populates_and_401_rotates_keys() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}/v1beta/decisions", listener.local_addr().unwrap());
-    let seen_keys = Arc::new(Mutex::new(Vec::<String>::new()));
-    let seen_clone = Arc::clone(&seen_keys);
-    let hits = Arc::new(AtomicUsize::new(0));
-    let hits_clone = Arc::clone(&hits);
-    let task = tokio::spawn(async move {
-        for attempt in 0..2 {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut raw = Vec::new();
-            loop {
-                let mut buf = [0u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                raw.extend_from_slice(&buf[..n]);
-                if let Some(at) = raw.windows(4).position(|s| s == b"\r\n\r\n") {
-                    let head = String::from_utf8_lossy(&raw[..at]);
-                    let len = head
-                        .lines()
-                        .find_map(|l| {
-                            l.to_lowercase()
-                                .strip_prefix("content-length:")
-                                .and_then(|v| v.trim().parse::<usize>().ok())
-                        })
-                        .unwrap_or(0);
-                    if raw.len() >= at + 4 + len {
-                        break;
-                    }
-                }
-            }
-            hits_clone.fetch_add(1, Ordering::SeqCst);
-            let at = raw.windows(4).position(|s| s == b"\r\n\r\n").unwrap();
-            let head = String::from_utf8_lossy(&raw[..at]);
-            let key = head
-                .lines()
-                .find_map(|l| {
-                    l.to_lowercase()
-                        .strip_prefix("x-goog-api-key:")
-                        .map(|_| l.split_once(':').unwrap().1.trim().to_owned())
-                })
-                .unwrap_or_default();
-            seen_clone.lock().unwrap().push(key);
-            let body: Value = serde_json::from_slice(&raw[at + 4..]).unwrap();
-            assert_eq!(body["questions"]["tier_score"]["type"], "score");
-            if attempt == 0 {
-                let _ = sock
-                    .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
-                    .await;
-            } else {
-                let resp = json!({
-                    "answers": {
-                        "prefetch": { "type": "noul", "noul": 0.2 },
-                        "tier": { "type": "choice", "choice": "up" },
-                        "confidence": { "type": "noul", "noul": 0.85 },
-                        "tier_score": { "type": "score", "score": 1.5 }
-                    }
-                })
-                .to_string();
-                let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", resp.len(), resp).as_bytes()).await;
-            }
+    let answers = json!({
+        "answers": {
+            "prefetch": { "type": "noul", "noul": 0.2 },
+            "tier": { "type": "choice", "choice": "up" },
+            "confidence": { "type": "noul", "noul": 0.85 },
+            "tier_score": { "type": "score", "score": 1.5 }
         }
     });
+    let api = ScriptedApi::new([("401 Unauthorized", "{}".into()), ("200 OK", answers.to_string())]).await;
     let backend = patient_backend(&["bad-key-1", "good-key-2"]);
     backend.configure(DecisionConfig {
-        endpoint,
+        endpoint: format!("{}/v1beta/decisions", api.url),
         prefetch_backend: "gemini".into(),
         auto_tier: true,
         ..Default::default()
@@ -269,9 +211,14 @@ async fn tier_score_question_populates_and_401_rotates_keys() {
             Some(harness_types::auto_tier::AutoTierMode::Tier),
         )
         .await;
-    tokio::time::timeout(Duration::from_secs(60), task).await.expect("two requests").unwrap();
-    assert_eq!(hits.load(Ordering::SeqCst), 2);
-    assert_eq!(*seen_keys.lock().unwrap(), vec!["bad-key-1", "good-key-2"]);
+    let requests = api.requests().await;
+    let keys: Vec<_> = requests.iter().filter_map(|request| header(request, "x-goog-api-key")).collect();
+    assert_eq!(keys, ["bad-key-1", "good-key-2"]);
+    for request in &requests {
+        assert!(request.starts_with("POST /v1beta/decisions "), "{request}");
+        let body: Value = serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["questions"]["tier_score"]["type"], "score");
+    }
     let DecisionResult::Available(td) = res else {
         panic!("expected Available after 401 rotation, got {res:?}");
     };
@@ -288,4 +235,75 @@ fn long_unicode_and_escaped_text_keeps_only_tail_within_api_byte_limit() {
     assert_eq!(data["user_request"].as_str().unwrap().chars().count(), EARLY_STOP_USER_CHARS);
     assert!(input.len() < 65536);
     assert!(early_stop_input(&"\0".repeat(100000), &"\0".repeat(100000)).len() < 65536);
+}
+
+/// A key that ran into its quota rests; only the daily quota lasts until midnight in California.
+#[test]
+fn a_key_rests_as_long_as_its_quota_says() {
+    let now = 1_782_907_200_000;
+    let quota = |id: &str| json!({"error": {"details": [{"violations": [{"quotaId": id}]}, {"retryDelay": "7s"}]}});
+    let rest = |answer: String| {
+        let state = rest_after_quota(answer.as_bytes(), now);
+        (state.exhausted_until_ms, state.cooldown_until_ms)
+    };
+    assert_eq!(rest(quota("RequestsPerDayPerProject").to_string()), (next_pacific_midnight_ms(now), 0));
+    assert_eq!(rest(quota("RequestsPerMinute").to_string()), (0, now + 7_000));
+    assert_eq!(rest("no JSON".into()), (0, now + 60_000));
+}
+
+/// Each of these keys is asked once; one that rests is not asked again.
+#[tokio::test]
+async fn a_question_goes_to_the_next_key_until_all_rest() {
+    let api = ScriptedApi::new([("429 Too Many Requests", "{}"), ("403 Forbidden", "{}")]).await;
+    let backend = patient_backend(&["first-key", "second-key"]);
+    backend.configure(DecisionConfig { endpoint: api.url.clone(), ..Default::default() });
+    let audits = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&audits);
+    backend.set_audit_sink(Arc::new(move |audit| sink.lock().unwrap().push(audit)));
+    let question = || json!({"q": {"type": "noul"}});
+    let reason = |answer| match answer {
+        DecisionResult::Unavailable(reason) => reason,
+        DecisionResult::Available(answers) => panic!("no key can answer: {answers}"),
+    };
+    assert_eq!(reason(backend.request("text".into(), question()).await), "key 无效（403）");
+    assert_eq!(api.requests().await.len(), 2);
+    let rest = reason(backend.request("text".into(), question()).await);
+    assert_eq!(rest, "所有 key 均在冷却中或今日已用完，已回退");
+
+    let seen = std::mem::take(&mut *audits.lock().unwrap());
+    let seen: Vec<_> =
+        seen.iter().map(|a| (a.phase, a.key_index, a.rotated, a.result["http_status"].as_u64())).collect();
+    let attempts = [("attempt", Some(1), false, Some(429)), ("attempt", Some(2), true, Some(403))];
+    assert_eq!(seen[..2], attempts);
+    assert_eq!(seen[2..], [("completed", Some(2), true, None), ("completed", None, false, None)]);
+}
+
+#[test]
+fn an_answer_that_does_not_fit_its_question_is_refused() {
+    let questions = json!({
+        "yes": {"type": "noul"},
+        "size": {"type": "score", "criteria": ["small", "large"]},
+        "way": {"type": "choice", "criteria": {"up": "", "down": ""}},
+    });
+    let good = json!({
+        "yes": {"type": "noul", "noul": 0.5},
+        "size": {"type": "score", "score": 1.0},
+        "way": {"type": "choice", "choice": "up"},
+    });
+    let check = |answer: Value| answers_to(&questions, answer.to_string().as_bytes());
+    assert_eq!(check(json!({"answers": good})), Ok(good.clone()));
+    for (path, wrong) in [
+        ("/yes/noul", json!(2)),
+        ("/size/score", json!(3)),
+        ("/way/choice", json!("sideways")),
+        ("/way/type", json!("noul")),
+        ("/yes", Value::Null),
+    ] {
+        let mut answers = good.clone();
+        *answers.pointer_mut(path).unwrap() = wrong;
+        assert_eq!(check(json!({"answers": answers})), Err("决策响应格式无效"), "{path}");
+    }
+    assert_eq!(check(json!({"answers": []})), Err("决策响应缺少答案"));
+    assert_eq!(check(json!({"prompt_feedback": {"block_reason": "SAFETY"}})), Err("决策输入被服务拒绝"));
+    assert_eq!(answers_to(&questions, b"{"), Err("决策响应格式无效"));
 }
