@@ -1367,6 +1367,16 @@ fn unix_replacement_stages_private_file_contents_with_private_permissions() {
     assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o7777, 0o600);
 }
 
+/// Gives a file that a move wrote anew the read, write and execute bits of the old one.
+pub(crate) fn copy_mode(from: &Path, to: &Path) -> Result<(), ToolsError> {
+    #[cfg(unix)]
+    fs::set_permissions(to, fs::Permissions::from_mode(fs::metadata(from)?.permissions().mode() & 0o777))?;
+    // On Windows a file has the rights of its directory.
+    #[cfg(not(unix))]
+    let _ = (from, to);
+    Ok(())
+}
+
 /// 原子删除磁盘文件（不存在则忽略）/ Remove a file on disk if it exists.
 pub fn atomic_remove_file(abs_path: &Path) -> Result<(), ToolsError> {
     match harness_process::retry_while_held(|| fs::remove_file(abs_path)) {
