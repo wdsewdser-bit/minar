@@ -1,30 +1,16 @@
 ﻿function Read-DeployBusy([int]$TimeoutMs) {
-    $program = (Get-Command node -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
-    $info = New-Object Diagnostics.ProcessStartInfo
-    $info.FileName = $program
-    $info.Arguments = "$(QuoteArg (Join-Path $PSScriptRoot '../../deploy-busy.mjs')) $(QuoteArg $HarnessHome)"
-    $info.UseShellExecute = $false
-    $info.CreateNoWindow = $true
-    $info.RedirectStandardOutput = $true
-    $info.RedirectStandardError = $true
-    $p = [Diagnostics.Process]::Start($info)
-    try {
-        $stdout = $p.StandardOutput.ReadToEndAsync()
-        $stderr = $p.StandardError.ReadToEndAsync()
-        if (!$p.WaitForExit($TimeoutMs)) {
-            $p.Kill()
-            throw 'Busy probe timed out; deployment postponed'
+    $node = (Get-Command node -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $probe = Invoke-Captured $node @((Join-Path $PSScriptRoot '../../deploy-busy.mjs'), $HarnessHome) $TimeoutMs
+    if (!$probe) { throw 'Busy probe timed out; deployment postponed' }
+    if ($probe.exit -ne 0) { throw 'Cannot read live activity from the instance database; deployment postponed' }
+    $counts = $probe.stdout | ConvertFrom-Json
+    foreach ($key in @('parent_runs','child_runs','background_jobs','pending_inputs')) {
+        $field = $counts.PSObject.Properties[$key]
+        if (!$field -or (($field.Value -isnot [int]) -and ($field.Value -isnot [long])) -or $field.Value -lt 0) {
+            throw 'Invalid busy probe result; deployment postponed'
         }
-        if ($p.ExitCode -ne 0) { throw 'Cannot read live activity from the instance database; deployment postponed' }
-        $counts = $stdout.GetAwaiter().GetResult() | ConvertFrom-Json
-        foreach ($key in @('parent_runs','child_runs','background_jobs','pending_inputs')) {
-            $field = $counts.PSObject.Properties[$key]
-            if (!$field -or (($field.Value -isnot [int]) -and ($field.Value -isnot [long])) -or $field.Value -lt 0) {
-                throw 'Invalid busy probe result; deployment postponed'
-            }
-        }
-        return $counts
-    } finally { $p.Dispose() }
+    }
+    return $counts
 }
 function Wait-DeployIdle($Owner, [int]$Seconds) {
     if (!$Owner -or $Force) { return }

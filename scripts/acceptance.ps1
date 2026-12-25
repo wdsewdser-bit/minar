@@ -23,7 +23,7 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'deploy/lib/instance.ps1')
+foreach ($part in @('common','instance')) { . (Join-Path $PSScriptRoot "deploy/lib/$part.ps1") }
 $Repo = Split-Path $PSScriptRoot -Parent
 if (!$TargetDir) { $TargetDir = Join-Path $Repo 'target' }
 $TargetDir = [IO.Path]::GetFullPath($TargetDir)
@@ -45,19 +45,10 @@ function RejectLink([string]$Path) {
     $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
     if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Refusing reparse point: $Path" }
 }
-function Native([string]$Program, [string[]]$Arguments) {
-    & $Program @Arguments | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw "$Program failed (exit $LASTEXITCODE)" }
-}
-function GitValue([string[]]$Arguments) {
-    $value = & git @Arguments
-    if ($LASTEXITCODE -ne 0) { throw "git failed: $($Arguments -join ' ')" }
-    return ($value -join "`n").Trim()
-}
 function SaveState($State) {
     $temp = "$StateFile.$([Guid]::NewGuid().ToString('N')).tmp"
     [IO.File]::WriteAllText($temp, ($State | ConvertTo-Json), (New-Object Text.UTF8Encoding($false)))
-    if ([IO.File]::Exists($StateFile)) { [IO.File]::Replace($temp, $StateFile, "$temp.previous") }
+    if ([IO.File]::Exists($StateFile)) { [IO.File]::Replace($temp, $StateFile, [NullString]::Value) }
     else { [IO.File]::Move($temp, $StateFile) }
 }
 function FindOwned($State) {
@@ -81,7 +72,7 @@ function FindOwned($State) {
     if ($proc.ExecutablePath -ine $expected) { throw 'Stored PID does not match the staged acceptance executable' }
     return [pscustomobject]@{id=$p.Id; ticks=$ticks; process=$p}
 }
-function StopOwned($State) {
+function StopInstance($State) {
     $proc = FindOwned $State
     if (!$proc) { return }
     Native 'taskkill.exe' @('/PID',"$($proc.id)",'/T','/F')
@@ -145,7 +136,7 @@ try {
             throw 'No acceptance instance'
         }
         if ($PSBoundParameters.ContainsKey('Port') -and $Port -ne $state.port) { throw 'Requested port does not match the tracked acceptance instance' }
-        if ($Action -eq 'Stop') { StopOwned $state; exit 0 }
+        if ($Action -eq 'Stop') { StopInstance $state; exit 0 }
         $owned = FindOwned $state
         if (!$owned) { throw 'Acceptance instance is not running' }
         Assert-HarnessListener $owned $state.port
@@ -206,7 +197,7 @@ try {
 } catch {
     Write-Host "Acceptance failed: $($_.Exception.Message)"
     if (Get-Variable starting -ErrorAction SilentlyContinue) {
-        try { StopOwned $state } catch { Write-Host "Acceptance cleanup failed: $($_.Exception.Message)" }
+        try { StopInstance $state } catch { Write-Host "Acceptance cleanup failed: $($_.Exception.Message)" }
     }
     exit 1
 } finally { if ($lock) { $lock.Dispose() } }

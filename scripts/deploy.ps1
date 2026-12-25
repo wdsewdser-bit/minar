@@ -26,8 +26,8 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-foreach ($part in @('common','instance','keeper','build','backup','idle','cli')) { . (Join-Path $PSScriptRoot "deploy/lib/$part.ps1") }
-# 会冷启动服务的路径要脱离调用者的作业对象 / Cold starts must not stay in the caller's job object.
+foreach ($part in @('common','instance','keeper','caches','build','backup','idle','cli')) { . (Join-Path $PSScriptRoot "deploy/lib/$part.ps1") }
+# Cold starts must not stay in the caller's job object.
 if (!$DryRun -and !$StageOnly -and !$Hot -and !$WebOnly) {
     $detachedExit = Invoke-HarnessOutsideJob $PSCommandPath $PSBoundParameters (Join-Path $HarnessHome 'logs')
     if ($null -ne $detachedExit) { exit $detachedExit }
@@ -66,7 +66,7 @@ $Target = $null
 $Locks = @()
 $StatePath = Join-Path $HarnessHome "deploy-state-$Port.json"
 $HistoryPath = Join-Path $HarnessHome 'deploy-history.jsonl'
-# 未显式传参时：先用环境变量，否则沿用上次部署的地址 / Default: env var, else reuse the previously deployed addresses.
+# Default: env var, else reuse the previously deployed addresses.
 if (!$PSBoundParameters.ContainsKey('LanAddress')) {
     if ($env:HARNESS_LAN_ADDRESS) { $LanAddress = @($env:HARNESS_LAN_ADDRESS -split ',') }
     elseif (Test-Path -LiteralPath $StatePath) {
@@ -74,7 +74,7 @@ if (!$PSBoundParameters.ContainsKey('LanAddress')) {
         $LanAddress = @([regex]::Matches($last, '--lan-address\s+"?([0-9.]+)') | ForEach-Object { $_.Groups[1].Value })
     }
 }
-# -File 传不了数组，多个地址按逗号分隔传入 / -File cannot pass arrays; accept comma-separated addresses.
+# -File cannot pass arrays; accept comma-separated addresses.
 $LanAddress = @($LanAddress -split ',' | Where-Object { $_ })
 if (!$PSBoundParameters.ContainsKey('Keep') -and $env:HARNESS_DEPLOY_KEEP_BACKUPS) {
     $parsedKeep = 0

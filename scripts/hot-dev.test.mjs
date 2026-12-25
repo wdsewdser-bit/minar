@@ -206,7 +206,9 @@ test(
     $TargetDir=${quote(targetDir)}
     $RunId='cachetest'
     $Utf8=[Text.UTF8Encoding]::new($false)
-    ${functionsOf("deploy.ps1", ["LockFile", "JsonWrite", "AssertReleaseBuild", "BuildRelease"])}
+    ${load("deploy/lib/common.ps1")}
+    ${load("deploy/lib/caches.ps1")}
+    ${functionsOf("deploy.ps1", ["AssertReleaseBuild", "BuildRelease"])}
     function Log($Message) { Write-Host $Message }
     function CheckBridge($Directory) {}
     function NewReleaseDescriptor($Hash,$Directory) { [pscustomobject]@{commit=$Hash; release=$Directory} }
@@ -265,7 +267,7 @@ test(
 );
 
 test(
-  "deploy-web-only.ps1 caches web/node_modules via junction and safely unlinks junction without touching cache",
+  "two checkouts with the same package-lock.json share one installation, and removing a link does not touch it",
   windowsOnly,
   async () => {
     const root = tempDir("webonly-cache");
@@ -278,11 +280,11 @@ test(
       writeFileSync(path.join(w, "package-lock.json"), '{"lockfileVersion":3,"web":true}');
     }
     await powerShellOutput(`
-    $HarnessHome=${quote(path.join(root, "home"))}
     $ReleaseRoot=${quote(releaseRoot)}
-    $RunId='webonlytest'
     $Utf8=[Text.UTF8Encoding]::new($false)
     $script:ciCalls=0
+    ${load("deploy/lib/common.ps1")}
+    ${load("deploy/lib/caches.ps1")}
     function Log($m){}
     function Native($Program,$Arguments) {
       if ($Program -ne 'npm.cmd' -or $Arguments[2] -ne 'ci') { throw "unexpected: $Program $Arguments" }
@@ -291,11 +293,10 @@ test(
       $null = [IO.Directory]::CreateDirectory($nm)
       [IO.File]::WriteAllText((Join-Path $nm 'vite.txt'), 'cached-vite')
     }
-    ${load("deploy/lib/web-only.ps1")}
-    $link1 = Install-WebOnlyCachedModules ${quote(web1)}
-    $link2 = Install-WebOnlyCachedModules ${quote(web2)}
+    Install-CachedNodeModules 'web' ${quote(web1)}
+    Install-CachedNodeModules 'web' ${quote(web2)}
     if ($script:ciCalls -ne 1) { throw "expected 1 npm ci, got $script:ciCalls" }
-    Remove-JunctionSafe $link1
+    Remove-JunctionSafe ${quote(path.join(web1, "node_modules"))}
   `);
     assert.equal(existsSync(path.join(web1, "node_modules")), false);
     assert.equal(lstatSync(path.join(web2, "node_modules")).isSymbolicLink(), true);

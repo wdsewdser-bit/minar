@@ -34,7 +34,9 @@ function runBuild(root, id, hash, { actual = hash, pauseCopy = false } = {}) {
     $Utf8=[Text.UTF8Encoding]::new($false)
     $ActualBuild=${quote(actual)}
     $PauseCopy=${pauseCopy ? "$true" : "$false"}
-    ${functionsOf("deploy.ps1", ["LockFile", "JsonWrite", "AssertReleaseBuild", "BuildRelease"])}
+    ${load("deploy/lib/common.ps1")}
+    ${load("deploy/lib/caches.ps1")}
+    ${functionsOf("deploy.ps1", ["AssertReleaseBuild", "BuildRelease"])}
     function Log($Message) {}
     function CheckBridge($Directory) {}
     function NewReleaseDescriptor($Hash,$Directory) { [pscustomobject]@{commit=$Hash; release=$Directory} }
@@ -65,10 +67,16 @@ function runBuild(root, id, hash, { actual = hash, pauseCopy = false } = {}) {
         [IO.File]::WriteAllText((Join-Path $dir 'crates/cli/src/build_identity.rs'),'fixture')
         $null=[IO.Directory]::CreateDirectory((Join-Path $dir 'web/dist'))
         [IO.File]::WriteAllText((Join-Path $dir 'web/dist/index.html'),'fixture')
+        foreach ($part in @('web','bridge/claude')) {
+          $null=[IO.Directory]::CreateDirectory((Join-Path $dir $part))
+          [IO.File]::WriteAllText((Join-Path $dir "$part/package-lock.json"),'{}')
+        }
       } elseif ($Program -eq 'cargo') {
         $null=[IO.Directory]::CreateDirectory((Join-Path $TargetDir 'release'))
         [IO.File]::WriteAllText((Join-Path $TargetDir 'release/harness.exe'),$ActualBuild)
-      } elseif ($Program -ne 'npm.cmd') { throw "Unexpected native command: $Program" }
+      } elseif ($Program -eq 'npm.cmd') {
+        $null=[IO.Directory]::CreateDirectory((Join-Path $Arguments[1] 'node_modules'))
+      } else { throw "Unexpected native command: $Program" }
     }
     function Copy-Item($LiteralPath,$Destination) {
       if ($PauseCopy) {

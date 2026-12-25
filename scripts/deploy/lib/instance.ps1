@@ -1,11 +1,6 @@
 # Starting, finding and checking a server process on this computer.
-function QuoteArg([string]$Value) {
-    if ($Value.Contains('"') -or $Value.Contains([char]10) -or $Value.Contains([char]13)) { throw 'Quotes/newlines are not supported in paths/arguments' }
-    return '"' + $Value.TrimEnd('\') + '"'
-}
-# Claude 桌面版自动更新会结束它自己作业对象里的进程，从会话里冷启动的服务因此一起停掉；
-# 该作业不允许子进程脱离，只能经 WMI 在作业外重跑整个脚本。
-# A desktop app update takes down everything in its job object, which forbids breakaway.
+# An update of the Claude desktop app ends every process in its job object, so also a service that was started from one
+# of its sessions. The job does not let a child process leave: only a rerun through WMI starts outside of it.
 function Test-HarnessInJob {
     if ($env:OS -ne 'Windows_NT') { return $false }
     if (!('Harness.Native.Job' -as [type])) {
@@ -62,7 +57,6 @@ function Test-HarnessPortInUse([int]$InstancePort) {
     return $false
 }
 function Wait-HarnessPortBindable([int]$InstancePort, [int]$TimeoutSeconds = 30) {
-    # 旧进程被杀后，端口可能已无监听者但短时间内仍拒绝绑定（WSAEACCES 10013），这里用真实绑定探测。
     # After a kill the port can have no listener yet still refuse bind (10013); probe with a real bind.
     $until = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
     while ($true) {
@@ -102,8 +96,6 @@ function Get-HarnessListenerIds([int]$InstancePort) {
     Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq $InstancePort | Select-Object -ExpandProperty OwningProcess -Unique
 }
 function Start-HarnessInstance($Descriptor, [string]$LogBase) {
-    # 从 Claude Code 会话里启动时，会继承宿主的 CLAUDE_* 变量（入口、会话 ID、消息管道等），
-    # 导致 Harness 拉起的 claude.exe 冒充宿主会话。启动前临时移除，启动后恢复。
     # Strip host Claude Code env (entrypoint, session id, messaging pipe) so children are not mistaken for the host session.
     $saved = @{}
     foreach ($item in @(Get-ChildItem Env: | Where-Object { $_.Name -match '^CLAUDE' })) {

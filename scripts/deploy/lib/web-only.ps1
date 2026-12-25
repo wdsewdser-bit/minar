@@ -7,21 +7,6 @@ function Get-WebOnlyHealth($Owner) {
     }
     return $health
 }
-# Commits with the same tree for web/ have the same frontend. $null for an unknown commit.
-function Get-WebTreeHash([string]$Commit) {
-    if ($Commit -cnotmatch '^[0-9a-f]{40}$') { return $null }
-    $oldEap = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        $tree = & git -C $Repo rev-parse --verify --quiet "${Commit}:web" 2>$null
-        if ($LASTEXITCODE -ne 0) { return $null }
-    } finally {
-        $ErrorActionPreference = $oldEap
-    }
-    $tree = "$($tree | Select-Object -Last 1)".Trim()
-    if ($tree -cmatch '^[0-9a-f]{40}$') { return $tree }
-    return $null
-}
 # Returns the commit compiled into the page, which is another one when web/ did not change since that
 # build. Never rewrite the marker: /healthz reports it and the page warns if its own commit differs.
 function Assert-WebOnlyBuild([string]$Dist, [string]$Hash) {
@@ -62,74 +47,6 @@ function Set-WebOnlyPointer([string]$Root, [string]$Hash) {
         Remove-Item -LiteralPath $temp,$backup -Force -ErrorAction SilentlyContinue
     }
 }
-function Get-WebOnlyDepsCacheRoot {
-    $configured = Get-Variable -Name ReleaseRoot -ValueOnly -ErrorAction SilentlyContinue
-    $base = if ($configured) { [IO.Path]::GetFullPath($configured) } else { Join-Path $HarnessHome 'releases' }
-    return (Join-Path $base '.deps-cache')
-}
-function Remove-JunctionSafe([string]$Path) {
-    if (!(Test-Path -LiteralPath $Path)) { return }
-    $item = Get-Item -LiteralPath $Path -Force
-    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-        [IO.Directory]::Delete($Path, $false)
-    } else {
-        [IO.Directory]::Delete($Path, $true)
-    }
-}
-function Install-WebOnlyCachedModules([string]$WebDir) {
-    $lockFile = Join-Path $WebDir 'package-lock.json'
-    if (!(Test-Path -LiteralPath $lockFile -PathType Leaf)) {
-        Native 'npm.cmd' @('--prefix',$WebDir,'ci','--no-audit','--no-fund')
-        return $null
-    }
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try {
-        $fullSha = [BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($lockFile))).Replace('-','').ToLowerInvariant()
-    } finally { $sha.Dispose() }
-    $sha16 = $fullSha.Substring(0,16)
-    $cacheRoot = Get-WebOnlyDepsCacheRoot
-    $null = [IO.Directory]::CreateDirectory($cacheRoot)
-    $entryDir = Join-Path $cacheRoot "web-$sha16"
-    $cachedModules = Join-Path $entryDir 'node_modules'
-    $readyMarker = Join-Path $entryDir '.ready'
-    $lockPath = Join-Path $cacheRoot ".lock-web-$sha16"
-    $entryLock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
-    try {
-        if ((Test-Path -LiteralPath $readyMarker -PathType Leaf) -and (Test-Path -LiteralPath $cachedModules -PathType Container)) {
-            Log "Reuse cached web node_modules ($sha16)"
-        } else {
-            Log "Populate web node_modules cache ($sha16)"
-            if (Test-Path -LiteralPath $entryDir) { [IO.Directory]::Delete($entryDir, $true) }
-            $stage = Join-Path $cacheRoot ".tmp-web-$sha16-$RunId-$([Guid]::NewGuid().ToString('N').Substring(0,6))"
-            try {
-                $null = [IO.Directory]::CreateDirectory($stage)
-                foreach ($f in @('package.json','package-lock.json','.npmrc')) {
-                    $srcFile = Join-Path $WebDir $f
-                    if (Test-Path -LiteralPath $srcFile -PathType Leaf) {
-                        Copy-Item -LiteralPath $srcFile -Destination (Join-Path $stage $f) -Force
-                    }
-                }
-                Native 'npm.cmd' @('--prefix',$stage,'ci','--no-audit','--no-fund')
-                if (!(Test-Path -LiteralPath (Join-Path $stage 'node_modules') -PathType Container)) {
-                    throw "npm ci did not produce node_modules in $stage"
-                }
-                [IO.Directory]::Move($stage, $entryDir)
-                [IO.File]::WriteAllText($readyMarker, $fullSha, $Utf8)
-            } finally {
-                if (Test-Path -LiteralPath $stage) { try { [IO.Directory]::Delete($stage, $true) } catch {} }
-            }
-        }
-    } finally { $entryLock.Dispose() }
-    $targetModules = Join-Path $WebDir 'node_modules'
-    Remove-JunctionSafe $targetModules
-    $cmdLine = 'mklink /J "' + $targetModules + '" "' + $cachedModules + '"'
-    & cmd.exe /d /c $cmdLine | Out-Host
-    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $targetModules)) {
-        Log "WARNING: NTFS junction failed for $targetModules -> $cachedModules; falling back to directory copy"
-        Copy-Item -LiteralPath $cachedModules -Destination $targetModules -Recurse -Force
-    }
-    return $targetModules
-}
 function Publish-WebOnly([string]$Hash, $Owner) {
     if (!(RunningKeeper $Owner) -or !$Owner.brain_id) {
         throw '-WebOnly requires a serving managed brain; nothing was restarted'
@@ -142,64 +59,20 @@ function Publish-WebOnly([string]$Hash, $Owner) {
         [IO.Directory]::CreateDirectory($builds) | Out-Null
         $scratch = Join-Path $root "build-$RunId"
         Native 'git' @('-C',$Repo,'worktree','add','--detach',$scratch,$Hash)
-        $linkedModules = $null
+        $webDir = Join-Path $scratch 'web'
+        $dist = Join-Path $webDir 'dist'
         try {
             Log "Building frontend $Hash only; the serving brain stays up"
-            $webDir = Join-Path $scratch 'web'
-            $dist = Join-Path $scratch 'web/dist'
-            $reusedDist = $false
-            $webTreeHash = $null
-            if (Test-Path -LiteralPath (Join-Path $webDir 'package-lock.json') -PathType Leaf) { $webTreeHash = Get-WebTreeHash $Hash }
-            if ($webTreeHash) {
-                $cacheRoot = Get-WebOnlyDepsCacheRoot
-                $entryDir = Join-Path $cacheRoot ("web-dist-" + $webTreeHash.Substring(0,16))
-                $cachedDist = Join-Path $entryDir 'dist'
-                $readyMarker = Join-Path $entryDir '.ready'
-                $markerFile = Join-Path $cachedDist 'build-info.json'
-                if ((Test-Path -LiteralPath $readyMarker -PathType Leaf) -and (Test-Path -LiteralPath $markerFile -PathType Leaf)) {
-                    $cachedInfo = Get-Content -Raw -LiteralPath $markerFile | ConvertFrom-Json
-                    if ($webTreeHash -ceq (Get-WebTreeHash $cachedInfo.web_commit)) {
-                        Copy-Item -LiteralPath $cachedDist -Destination $dist -Recurse -Force
-                        Log "Reuse cached web/dist for $Hash (web tree $($webTreeHash.Substring(0,16)))"
-                        $reusedDist = $true
-                    }
-                }
-            }
-            if (!$reusedDist) {
-                $linkedModules = Install-WebOnlyCachedModules $webDir
-                Native 'npm.cmd' @('--prefix',$webDir,'run','build')
-            }
+            Build-WebDist $Hash $webDir
             $null = Assert-WebOnlyBuild $dist $Hash
-            if ($webTreeHash -and !$reusedDist) {
-                $cacheRoot = Get-WebOnlyDepsCacheRoot
-                $null = [IO.Directory]::CreateDirectory($cacheRoot)
-                $sha16 = $webTreeHash.Substring(0,16)
-                $entryDir = Join-Path $cacheRoot "web-dist-$sha16"
-                $readyMarker = Join-Path $entryDir '.ready'
-                $distLock = [IO.File]::Open((Join-Path $cacheRoot ".lock-web-dist-$sha16"), 'OpenOrCreate', 'ReadWrite', 'None')
-                try {
-                    if (!(Test-Path -LiteralPath $readyMarker -PathType Leaf)) {
-                        if (Test-Path -LiteralPath $entryDir) { [IO.Directory]::Delete($entryDir, $true) }
-                        $stageDist = Join-Path $cacheRoot ".tmp-web-dist-$sha16-$RunId-$([Guid]::NewGuid().ToString('N').Substring(0,6))"
-                        try {
-                            $null = [IO.Directory]::CreateDirectory($stageDist)
-                            Copy-Item -LiteralPath $dist -Destination (Join-Path $stageDist 'dist') -Recurse -Force
-                            [IO.Directory]::Move($stageDist, $entryDir)
-                            [IO.File]::WriteAllText($readyMarker, $webTreeHash, $Utf8)
-                        } finally {
-                            if (Test-Path -LiteralPath $stageDist) { try { [IO.Directory]::Delete($stageDist, $true) } catch {} }
-                        }
-                    }
-                } finally { $distLock.Dispose() }
-            }
             Add-WebOnlyAssets $dist $root
             [IO.Directory]::Move($dist, $published)
         } finally {
-            if ($linkedModules) {
-                try { Remove-JunctionSafe $linkedModules } catch { Log "Could not remove node_modules link $linkedModules`: $_" }
-            }
-            & git -C $Repo worktree remove --force $scratch | Out-Host
-            if ($LASTEXITCODE -ne 0) { Log "Could not remove temporary worktree: $scratch" }
+            try {
+                Remove-JunctionSafe (Join-Path $webDir 'node_modules') # git would follow the link and empty the cache
+                & git -C $Repo worktree remove --force $scratch | Out-Host
+                if ($LASTEXITCODE -ne 0) { throw "git exit $LASTEXITCODE" }
+            } catch { Log "Could not remove the temporary worktree ${scratch}: $_" }
         }
     }
     $built = Assert-WebOnlyBuild $published $Hash

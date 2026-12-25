@@ -1,5 +1,4 @@
-﻿# 按部署记录启动/关闭/查看正式 Harness 服务（桌面 bat 调用）。
-# Start/stop/status the deployed Harness release recorded in deploy-state-<port>.json.
+﻿# Start/stop/status the deployed Harness release recorded in deploy-state-<port>.json.
 param(
     [Parameter(Mandatory=$true, Position=0)][ValidateSet('start','stop','status')][string]$Action,
     [int]$Port = 8787,
@@ -14,6 +13,7 @@ $Utf8 = New-Object Text.UTF8Encoding($false)
 $RunId = "service-$(Get-Date -Format 'yyyyMMddTHHmmssfff')-$Port-$([Guid]::NewGuid().ToString('N').Substring(0,8))"
 $StatePath = Join-Path $HarnessHome "deploy-state-$Port.json"
 $DryRun = $false
+$Force = $false
 $SmokeTimeoutSeconds = 90
 $LanAddress = @()
 

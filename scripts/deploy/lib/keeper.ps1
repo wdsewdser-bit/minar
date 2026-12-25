@@ -78,8 +78,6 @@ function StopOwned($Owner) {
     & taskkill.exe /PID "$($Owner.id)" /T /F | Out-Host
     $killExit = $LASTEXITCODE
     $until = [DateTime]::UtcNow.AddSeconds(15)
-    # 进程树里个别子进程可能报 "operation not supported"（正在退出的进程等），taskkill 返回 255；
-    # 只要主进程已退出、端口已释放就算停止成功，否则才判失败。
     # A child that cannot be terminated makes taskkill exit 255; succeed if the owner is gone and the port frees.
     while (Get-Process -Id $Owner.id -ErrorAction SilentlyContinue) {
         if ([DateTime]::UtcNow -gt $until) { throw "taskkill.exe returned $killExit but PID $($Owner.id) is still running" }
@@ -112,25 +110,12 @@ function KeeperEndpoint {
     return "\\.\pipe\minar-deploy-$Port-$id"
 }
 function InvokeKeeper([string]$Exe, [string[]]$Arguments) {
-    $info = New-Object Diagnostics.ProcessStartInfo
-    $info.FileName = $Exe
-    $info.Arguments = ($Arguments | ForEach-Object { QuoteArg $_ }) -join ' '
-    $info.UseShellExecute = $false
-    $info.CreateNoWindow = $true
-    $info.RedirectStandardOutput = $true
-    $info.RedirectStandardError = $true
-    $info.StandardOutputEncoding = $Utf8
-    $info.StandardErrorEncoding = $Utf8
-    $p = [Diagnostics.Process]::Start($info)
-    try {
-        $stdout = $p.StandardOutput.ReadToEndAsync()
-        $stderr = $p.StandardError.ReadToEndAsync()
-        if (!$p.WaitForExit(5000)) { $p.Kill(); throw 'Keeper request timed out' }
-        if ($p.ExitCode -ne 0) { throw "Keeper request failed: $($stderr.GetAwaiter().GetResult().Trim())" }
-        $result = $stdout.GetAwaiter().GetResult() | ConvertFrom-Json
-        if (!$result -or $result.ok -ne $true) { throw 'Invalid keeper response' }
-        return $result
-    } finally { $p.Dispose() }
+    $answer = Invoke-Captured $Exe $Arguments 10000
+    if (!$answer) { throw 'Keeper request timed out' }
+    if ($answer.exit -ne 0) { throw "Keeper request failed: $($answer.stderr)" }
+    $result = $answer.stdout | ConvertFrom-Json
+    if (!$result -or $result.ok -ne $true) { throw 'Invalid keeper response' }
+    return $result
 }
 function ResolveKeeperRelease([string]$CommitHash, [string]$Directory, $Remembered) {
     if ($CommitHash -notmatch '^[a-f0-9]{40}$' -or ![IO.Path]::IsPathRooted($Directory)) {
@@ -173,12 +158,11 @@ function InspectManaged($State, $KeeperProcess) {
     if ($status.keeper_pid -ne $keeper.id -or !$status.live_deploy_enabled) { throw 'Managed keeper status does not match deploy state' }
     $takeover = $false
     $stray = $null
-    $forced = [bool](Get-Variable -Name Force -ValueOnly -ErrorAction SilentlyContinue)
     if ($status.PSObject.Properties['deployment_in_progress'] -and $status.deployment_in_progress) {
         # A hot deployment stuck after GO (committed_unconfirmed, or a brain that no longer answers
         # /healthz) must not block recovery forever. Only -Force may take it over.
         $last = if ($status.PSObject.Properties['last_deploy_status']) { [string]$status.last_deploy_status } else { '' }
-        if (!$forced -or ($last -ne 'committed_unconfirmed' -and (Test-HarnessResponsive $Port))) {
+        if (!$Force -or ($last -ne 'committed_unconfirmed' -and (Test-HarnessResponsive $Port))) {
             throw 'Keeper has a hot deployment in progress; cold deployment postponed'
         }
         Log "WARNING: -Force takes over a stuck hot deployment (keeper status '$last', healthz responsive: $(Test-HarnessResponsive $Port)); the whole keeper process tree will be stopped"
@@ -209,7 +193,7 @@ function InspectManaged($State, $KeeperProcess) {
             # -Force may kill a dead brain from this deployment's releases directory: a harness.exe
             # that holds the port but does not answer /healthz, unknown to the keeper and deploy state.
             $stray = $null
-            if ($forced -and $ids.Count -eq 1) {
+            if ($Force -and $ids.Count -eq 1) {
                 $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$($ids[0])"
                 $releases = $ReleaseRoot.TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar
                 if ($proc -and $proc.Name -ieq 'harness.exe' -and $proc.ExecutablePath -and

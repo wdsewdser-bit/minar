@@ -119,7 +119,7 @@ test("retention preserves unresolved and last verified migration points across r
   for (const n of [1, 2, 3, 4, 5]) make(join(root, name(n), "pre-stop", "data", "database.sqlite"), n < 4 ? 31 : 32);
   await powerShellOutput(`
     ${withDeploy("Log", "PrepareRecoveryPoint", "CompleteRecoveryPoint", "Retention")}
-    $HarnessHome=${quote(root)}; $ReleaseRoot=$HarnessHome; $Port=8787; $Keep=1
+    $HarnessHome=${quote(root)}; $BackupRoot=$HarnessHome; $ReleaseRoot=$HarnessHome; $Port=8787; $Keep=1
     $one=${quote(join(root, name(1)))}; $two=${quote(join(root, name(2)))}; $three=${quote(join(root, name(3)))}
     $four=${quote(join(root, name(4)))}; $five=${quote(join(root, name(5)))}
     PrepareRecoveryPoint $one

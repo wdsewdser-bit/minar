@@ -50,8 +50,7 @@ function AssertBackupDiskSpace([string]$HomePath, [string]$TargetBackupRoot = $H
     Log ("Pre-stop backup space check on {0} (backup root {1}): database={2}, required(1.2x)={3}, available={4}" -f $rootPath, $TargetBackupRoot, (FormatByteSize $sourceBytes), (FormatByteSize $requiredBytes), (FormatByteSize $freeBytes))
     if ($freeBytes -lt $requiredBytes) {
         $enMsg = "Insufficient disk space on {0} for pre-stop backup: required {1} (database {2} * 1.2), available {3}. Clean up old backups under {4} or free disk space before deploying."
-        # UTF-8 encoded Chinese message for PowerShell 5.1 compatibility without file BOM:
-        $cnMsg = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('5aSH5Lu95omA5Zyo55uYIHswfSDlj6/nlKjnqbrpl7TkuI3otrPvvJrpooTorqHpnIDopoEgezF977yI5rqQ5pWw5o2uIHsyfSDnmoQgMS4yIOWAje+8ie+8jOW9k+WJjeWPr+eUqCB7M33jgILor7flhYjmuIXnkIYgezR9IOS4i+eahOaXp+Wkh+S7veaIlumHiuaUvuejgeebmOepuumXtOWQjuWGjemDqOe9suOAgg=='))
+        $cnMsg = '备份所在盘 {0} 可用空间不足：预计需要 {1}（源数据 {2} 的 1.2 倍），当前可用 {3}。请先清理 {4} 下的旧备份或释放磁盘空间后再部署。'
         throw (("$enMsg / $cnMsg") -f $rootPath, (FormatByteSize $requiredBytes), (FormatByteSize $sourceBytes), (FormatByteSize $freeBytes), $TargetBackupRoot)
     }
 }
@@ -147,8 +146,7 @@ function AssertAutoRollbackSchema([string]$Snapshot) {
         } catch { $reason = $_.Exception.Message }
     } else {
         # No snapshot: either no migration was pending (schema unchanged) or the backup was skipped/unavailable.
-        $pendingFlag = Get-Variable -Name MigrationsPending -ValueOnly -ErrorAction SilentlyContinue
-        if ($pendingFlag -eq $false) { Log 'No pre-stop backup and no pending migration: schema unchanged, rollback target can use the database'; return }
+        if (!$MigrationsPending) { Log 'No pre-stop backup and no pending migration: schema unchanged, rollback target can use the database'; return }
         $reason = 'no pre-stop backup to compare migration ledgers'
     }
     # A different ledger is not necessarily incompatible. Only the previous
@@ -182,9 +180,8 @@ function PruneDeploymentCopies {
 function Retention {
     # Only this port's script-generated backups are pruned; other names (manual, other ports) stay.
     $pattern = "^backup-pre-\d{8}T\d{9}-[0-9a-f]{12}-\d{8}T\d{9}-$Port-[0-9a-f]{8}$"
-    $effectiveBackupRoot = if (Get-Variable -Name BackupRoot -ErrorAction SilentlyContinue) { $BackupRoot } else { $HarnessHome }
     $dirsToPrune = New-Object 'System.Collections.Generic.List[string]'
-    $dirsToPrune.Add([IO.Path]::GetFullPath($effectiveBackupRoot).TrimEnd('\','/'))
+    $dirsToPrune.Add([IO.Path]::GetFullPath($BackupRoot).TrimEnd('\','/'))
     $normalizedHome = [IO.Path]::GetFullPath($HarnessHome).TrimEnd('\','/')
     if ($dirsToPrune -notcontains $normalizedHome) { $dirsToPrune.Add($normalizedHome) }
     Log "Retention: keep newest $Keep database backup(s) for port $Port; delete older ones (a new backup must have succeeded and the deployment is healthy)"

@@ -21,7 +21,8 @@ import { tempDir } from "./test/temp-dir.mjs";
 const root = tempDir("managed");
 /** Defines functions of deploy.ps1 and the settings that they read. */
 const setup = (...functions) => `
-    ${load("deploy/lib/instance.ps1")}
+    ${load("deploy/lib/common.ps1")}
+${load("deploy/lib/instance.ps1")}
     $Force=$false; $ReleaseRoot=${quote(path.join(root, "releases"))}; $Port=18899; $LanAddress=@('none')
     $HarnessHome=${quote(path.join(root, "profile with spaces"))}; $Utf8=[Text.UTF8Encoding]::new($false)
     ${functionsOf("deploy.ps1", functions)}`;

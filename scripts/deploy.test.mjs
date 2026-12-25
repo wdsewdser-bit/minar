@@ -203,7 +203,7 @@ test("retention deletes only older deploy backups of the same port", windowsOnly
   await powerShellOutput(`
     ${functionsOf("deploy.ps1", ["Retention"])}
     function Log($m) {}
-    $HarnessHome = ${quote(home)}; $ReleaseRoot = ${quote(releases)}; $Port = 8787; $Keep = 2
+    $HarnessHome = ${quote(home)}; $BackupRoot = $HarnessHome; $ReleaseRoot = ${quote(releases)}; $Port = 8787; $Keep = 2
     Retention
   `);
   assert.deepEqual(readdirSync(home).sort(), [...all.slice(1), "releases"].sort());

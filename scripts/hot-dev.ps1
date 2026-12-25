@@ -19,7 +19,7 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'deploy/lib/instance.ps1')
+foreach ($part in @('common','instance','keeper','caches')) { . (Join-Path $PSScriptRoot "deploy/lib/$part.ps1") }
 
 $env:GIT_TERMINAL_PROMPT = '0'
 $env:npm_config_yes = 'true'
@@ -36,108 +36,8 @@ $StatePath = Join-Path $HarnessHome "deploy-state-$Port.json"
 $Utf8 = New-Object Text.UTF8Encoding($false)
 $Locks = @()
 
-function Log([string]$Message) { Write-Host "[$([DateTime]::UtcNow.ToString('o'))] $Message" }
-function Native([string]$Program, [string[]]$Arguments) {
-    & $Program @Arguments | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw "$Program failed (exit $LASTEXITCODE): $($Arguments -join ' ')" }
-}
-function LockFile([string]$Path) {
-    try { return [IO.File]::Open($Path, 'OpenOrCreate', 'ReadWrite', 'None') }
-    catch { throw "Deployment lock is held (or inaccessible): $Path" }
-}
-function Get-HeadCommit([string]$RepoPath) {
-    $raw = & git -C $RepoPath rev-parse HEAD
-    if ($LASTEXITCODE -ne 0 -or !$raw) { throw "git rev-parse HEAD failed in $RepoPath" }
-    $hash = ($raw | Select-Object -Last 1).Trim().ToLowerInvariant()
-    if ($hash -notmatch '^[0-9a-f]{40}$') { throw "Unexpected HEAD commit hash: $hash" }
-    return $hash
-}
 function Format-DevStamp([string]$HeadCommit, [DateTime]$Now = [DateTime]::UtcNow) {
     return "$($HeadCommit.Substring(0,8))-dev-$($Now.ToString('yyyyMMddTHHmmss'))"
-}
-function Remove-JunctionSafe([string]$Path) {
-    if (!(Test-Path -LiteralPath $Path)) { return }
-    $item = Get-Item -LiteralPath $Path -Force
-    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-        [IO.Directory]::Delete($Path, $false)
-    } else {
-        [IO.Directory]::Delete($Path, $true)
-    }
-}
-function Link-DirOrCopy([string]$LinkPath, [string]$TargetPath) {
-    Remove-JunctionSafe $LinkPath
-    $parent = Split-Path -Parent $LinkPath
-    if ($parent) { $null = [IO.Directory]::CreateDirectory($parent) }
-    $cmdLine = 'mklink /J "' + $LinkPath + '" "' + $TargetPath + '"'
-    & cmd.exe /d /c $cmdLine | Out-Host
-    if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $LinkPath)) { return }
-    Log "WARNING: NTFS junction failed for $LinkPath -> $TargetPath; falling back to directory copy"
-    Copy-Item -LiteralPath $TargetPath -Destination $LinkPath -Recurse -Force
-}
-function Ensure-CachedNodeModules([string]$CacheName, [string]$SubDir, [string]$CacheBase) {
-    $targetModules = Join-Path $SubDir 'node_modules'
-    if (Test-Path -LiteralPath $targetModules -PathType Container) { return }
-    $lockFile = Join-Path $SubDir 'package-lock.json'
-    if (!(Test-Path -LiteralPath $lockFile -PathType Leaf)) {
-        Native 'npm.cmd' @('--prefix',$SubDir,'ci','--no-audit','--no-fund')
-        return
-    }
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try {
-        $fullSha = [BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($lockFile))).Replace('-','').ToLowerInvariant()
-    } finally { $sha.Dispose() }
-    $sha16 = $fullSha.Substring(0,16)
-    $depsCache = Join-Path $CacheBase '.deps-cache'
-    $null = [IO.Directory]::CreateDirectory($depsCache)
-    $entryDir = Join-Path $depsCache "$CacheName-$sha16"
-    $cachedModules = Join-Path $entryDir 'node_modules'
-    $readyMarker = Join-Path $entryDir '.ready'
-    $entryLock = LockFile (Join-Path $depsCache ".lock-$CacheName-$sha16")
-    try {
-        if ((Test-Path -LiteralPath $readyMarker -PathType Leaf) -and (Test-Path -LiteralPath $cachedModules -PathType Container)) {
-            Log "Reuse cached $CacheName node_modules ($sha16)"
-        } else {
-            Log "Populate $CacheName node_modules cache ($sha16)"
-            if (Test-Path -LiteralPath $entryDir) { [IO.Directory]::Delete($entryDir, $true) }
-            $stage = Join-Path $depsCache ".tmp-$CacheName-$sha16-$([Guid]::NewGuid().ToString('N').Substring(0,8))"
-            try {
-                $null = [IO.Directory]::CreateDirectory($stage)
-                foreach ($f in @('package.json','package-lock.json','.npmrc')) {
-                    $src = Join-Path $SubDir $f
-                    if (Test-Path -LiteralPath $src -PathType Leaf) {
-                        Copy-Item -LiteralPath $src -Destination (Join-Path $stage $f) -Force
-                    }
-                }
-                Native 'npm.cmd' @('--prefix',$stage,'ci','--no-audit','--no-fund')
-                [IO.Directory]::Move($stage, $entryDir)
-                [IO.File]::WriteAllText($readyMarker, $fullSha, $Utf8)
-            } finally {
-                if (Test-Path -LiteralPath $stage) { try { [IO.Directory]::Delete($stage, $true) } catch {} }
-            }
-        }
-    } finally { $entryLock.Dispose() }
-    Link-DirOrCopy $targetModules $cachedModules
-}
-function Invoke-KeeperJson([string]$Exe, [string[]]$Arguments) {
-    $info = New-Object Diagnostics.ProcessStartInfo
-    $info.FileName = $Exe
-    $info.Arguments = ($Arguments | ForEach-Object { QuoteArg $_ }) -join ' '
-    $info.UseShellExecute = $false
-    $info.CreateNoWindow = $true
-    $info.RedirectStandardOutput = $true
-    $info.RedirectStandardError = $true
-    $info.StandardOutputEncoding = $Utf8
-    $info.StandardErrorEncoding = $Utf8
-    $p = [Diagnostics.Process]::Start($info)
-    try {
-        $stdout = $p.StandardOutput.ReadToEndAsync()
-        $stderr = $p.StandardError.ReadToEndAsync()
-        if (!$p.WaitForExit(10000)) { $p.Kill(); throw 'Keeper request timed out' }
-        if ($p.ExitCode -ne 0) { throw "Keeper request failed: $($stderr.GetAwaiter().GetResult().Trim())" }
-        $result = $stdout.GetAwaiter().GetResult() | ConvertFrom-Json
-        if (!$result -or $result.ok -ne $true) { throw 'Invalid keeper response' }
-        return $result
-    } finally { $p.Dispose() }
 }
 function Get-RunningKeeper($StateFile) {
     if (!(Test-Path -LiteralPath $StateFile -PathType Leaf)) {
@@ -152,7 +52,7 @@ function Get-RunningKeeper($StateFile) {
     if (!$proc -or $proc.StartTime.ToUniversalTime().Ticks -ne $keeper.ticks) {
         throw "Recorded keeper PID $($keeper.id) is not running"
     }
-    $status = Invoke-KeeperJson $keeper.exe @('keeper','status',$keeper.endpoint)
+    $status = InvokeKeeper $keeper.exe @('keeper','status',$keeper.endpoint)
     if ($status.keeper_pid -ne $keeper.id -or !$status.live_deploy_enabled -or !$status.brain_pid) {
         throw 'Managed keeper is not actively serving a brain'
     }
@@ -189,25 +89,6 @@ function New-SlimDevStage([string]$RepoPath, [string]$BuiltExe, [string]$StageDi
     $manifestPath = Join-Path $StageDir 'deploy-release.json'
     [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 6), $Utf8)
     return $stagedExe
-}
-function Wait-HotVerdict($Keeper, [long]$DeployId) {
-    $clock = [Diagnostics.Stopwatch]::StartNew()
-    do {
-        $status = Invoke-KeeperJson $Keeper.exe @('keeper','status',$Keeper.endpoint,[string]$DeployId)
-        if ($status.deploy_id -ne $DeployId -or ($status.PSObject.Properties['keeper_pid'] -and $status.keeper_pid -ne $Keeper.id)) {
-            throw "Hot deploy $DeployId lost its keeper identity; no cold fallback"
-        }
-        switch ($status.status.status) {
-            'queued' { Start-Sleep -Milliseconds 100 }
-            'switched' { return $status }
-            'not_switched' { return $status }
-            'recovery_failed' { return $status }
-            'rolled_back' { return $status }
-            'committed_unconfirmed' { return $status }
-            default { throw "Hot deploy $DeployId returned unexpected status: $($status.status.status)" }
-        }
-    } while ($clock.Elapsed.TotalSeconds -lt 450)
-    throw "Hot deploy $DeployId verdict timed out"
 }
 function Invoke-DevLightSmoke([int]$InstancePort, [string]$HomeDir, [string]$ExpectedCommit, [switch]$CheckClaude) {
     if ($CheckClaude) {
@@ -291,7 +172,7 @@ function Remove-OldDevReleases([string]$DevRoot, [string[]]$ProtectedDirs, [int]
 
 try {
     $totalTimer = [Diagnostics.Stopwatch]::StartNew()
-    $headCommit = Get-HeadCommit $Repo
+    $headCommit = GitValue @('rev-parse','HEAD')
     $devStamp = Format-DevStamp $headCommit
     $devRoot = Join-Path $ReleaseRoot 'dev'
     $stageDir = Join-Path $devRoot $devStamp
@@ -315,10 +196,10 @@ try {
     $Locks += LockFile (Join-Path $TargetDir '.minar-deploy-build.lock')
 
     # Ensure runtime deps exist in working tree before staging junctions.
-    Ensure-CachedNodeModules 'bridge-claude' (Join-Path $Repo 'bridge/claude') $ReleaseRoot
+    Install-CachedNodeModules 'bridge-claude' (Join-Path $Repo 'bridge/claude')
     $webDistIndex = Join-Path $Repo 'web/dist/index.html'
     if (!$SkipWebBuild -and ($BuildWeb -or !(Test-Path -LiteralPath $webDistIndex -PathType Leaf))) {
-        Ensure-CachedNodeModules 'web' (Join-Path $Repo 'web') $ReleaseRoot
+        Install-CachedNodeModules 'web' (Join-Path $Repo 'web')
         Log 'Building web/dist from working tree'
         Native 'npm.cmd' @('--prefix',(Join-Path $Repo 'web'),'run','build')
     }
@@ -363,12 +244,12 @@ try {
 
     # Trigger keeper hot switch (never cold fallback).
     $switchTimer = [Diagnostics.Stopwatch]::StartNew()
-    $queued = Invoke-KeeperJson $keeper.exe @('deploy','--hot',$stageDir,'--keeper-ipc',$keeper.endpoint)
+    $queued = InvokeKeeper $keeper.exe @('deploy','--hot',$stageDir,'--keeper-ipc',$keeper.endpoint)
     if ($queued.status -ne 'queued' -or !$queued.deploy_id) {
         throw 'Invalid hot queue acknowledgement from keeper'
     }
     Log "Hot-dev deploy $($queued.deploy_id) queued ($devStamp)"
-    $terminal = Wait-HotVerdict $keeper ([long]$queued.deploy_id)
+    $terminal = WaitHotResult $keeper $queued.deploy_id
     $verdict = $terminal.status
     if ($verdict.status -ne 'switched') {
         throw "Hot-dev deploy $($queued.deploy_id) $($verdict.status): $($verdict.reason)"
@@ -382,7 +263,7 @@ try {
     }
     $smokeTimer.Stop()
 
-    $afterStatus = Invoke-KeeperJson $keeper.exe @('keeper','status',$keeper.endpoint)
+    $afterStatus = InvokeKeeper $keeper.exe @('keeper','status',$keeper.endpoint)
     Remove-OldDevReleases $devRoot @($stageDir, $afterStatus.brain_release, $afterStatus.previous_brain_release) $KeepDevReleases
 
     $totalTimer.Stop()
