@@ -1,4 +1,4 @@
-<!-- source: docs/cli.md 4825fa837083 -->
+<!-- source: docs/cli.md 4e17b7bbc6e6 -->
 
 [English](../cli.md)
 
@@ -218,6 +218,7 @@ harness cache-keepalive '{"max_idle_keepalives":0}'
 | `harness keeper status ENDPOINT [ID]` | keeper 的状态，或者某一次部署的状态 |
 | `harness keeper preflight RELEASE DATA_DIR CONFIG` | 检查能不能不重启就切换到某个版本 |
 | `harness keeper run ENDPOINT --brain RELEASE -- SERVE_OPTIONS` | 启动一个看管服务的 keeper |
+| `harness build-commit` | 输出程序是从哪个提交构建的，供部署脚本使用 |
 
 `ops` 只能在 Windows 上用。它运行仓库里的脚本，所以要在仓库里运行，或者传入 `--repo PATH`。它还接受 `--home PATH`、`--release-root PATH` 和 `--port PORT`。见[在 Windows 上部署](operations/deploy-windows.md)。
 

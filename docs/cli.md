@@ -228,6 +228,7 @@ harness cache-keepalive '{"max_idle_keepalives":0}'
 | `harness keeper status ENDPOINT [ID]` | State of the keeper, or of one deployment |
 | `harness keeper preflight RELEASE DATA_DIR CONFIG` | Checks whether a release can be switched to without a restart |
 | `harness keeper run ENDPOINT --brain RELEASE -- SERVE_OPTIONS` | Starts a keeper that supervises the server |
+| `harness build-commit` | Prints the commit the program was built from. The deployment scripts use it |
 
 `ops` works on Windows only and runs scripts of the repository: start it inside a checkout or pass `--repo PATH`. It also takes `--home PATH`,
 `--release-root PATH` and `--port PORT`. See [Deploying on Windows](operations/deploy-windows.md).

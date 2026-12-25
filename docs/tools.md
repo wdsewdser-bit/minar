@@ -127,6 +127,7 @@ These names show up in such a program:
 | `h.verify_targets` | Run chosen tests |
 | `h.history`, `h.ledger` | Look up earlier parts of the session, read or change the ledger |
 | `h.subagent_wait` | Wait for subagents |
+| `h.evidence_slice` | Read the part that was left out of a long result |
 
 The description that the model gets is in `crates/types/src/run_code_desc.md`.
 
