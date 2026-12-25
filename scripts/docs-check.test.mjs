@@ -86,8 +86,8 @@ function pages(t, changes = {}) {
 }
 
 /** The findings after a line of the guide is replaced in one or both languages. */
-function changed(t, english, chinese) {
-  const guide = pages(t);
+function changed(t, english, chinese, files) {
+  const guide = pages(t, files);
   const change = (file, [from, to]) => {
     const text = readFileSync(join(guide.root, file), "utf8");
     assert.ok(text.includes(from), file + " has no " + from);
@@ -156,6 +156,18 @@ test("headings, code, tables and code spans are the same in both languages", (t)
   ]);
   assert.deepEqual(finding(["`保存`", "保存"]), ["docs/zh-CN/guide.md:1: `保存` of docs/guide.md:5 is missing"]);
   assert.deepEqual(finding(["# 指南", "# 指南 `main`"]), ["docs/zh-CN/guide.md:5: `main` is not in docs/guide.md"]);
+});
+
+test("each page has the labels of the web interface in its own language", (t) => {
+  const texts = 'export const common = {\n  Save: "保存",\n  "Save as {name}": "存为 {name}",\n};\n';
+  const finding = (english, chinese) =>
+    changed(t, ["`保存`", english], ["`保存`", chinese], { "web/src/i18n/zh/common.ts": texts });
+  assert.deepEqual(finding("`Save`", "`保存`"), []);
+  assert.deepEqual(finding("`Save as …`", "`存为…`"), [], "the beginning of a label");
+  assert.deepEqual(finding("`Save`", "`存为…`"), [
+    "docs/zh-CN/guide.md:1: `Save` of docs/guide.md:5 is missing",
+    "docs/zh-CN/guide.md:7: `存为…` is not in docs/guide.md",
+  ]);
 });
 
 test("the texts of a diagram and the words of a formula may be translated, the signs may not differ", (t) => {

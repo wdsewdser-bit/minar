@@ -10,7 +10,7 @@ You change almost everything on the settings page. Three places hold settings:
 
 ## Feature switches
 
-The settings page shows them under `预设` (presets) and in the feature section under `高级` (advanced). The tables below list the name used by the command line
+The settings page shows them under `Presets` and in the feature section under `Advanced`. The tables below list the name used by the command line
 and the label on the page.
 
 A new session copies the switches of this computer. When you change a switch in the settings, existing sessions follow, unless you gave that session its
@@ -19,46 +19,46 @@ own value. A subagent keeps the switches it was started with. Three switches wor
 - `enable_browser` is fixed when a session is created.
 - `enable_mistake_notes` and `enable_turn_quota` have one value for the whole computer.
 
-The columns show the three presets: `ultra_saver` (`节省上下文`, the default), `balanced` (`均衡模式`) and `vanilla_classic` (`原生经典模式`).
+The columns show the three presets: `ultra_saver` (`Save context`, the default), `balanced` (`Balanced`) and `vanilla_classic` (`Classic`).
 
 | Switch | ultra_saver | balanced | vanilla_classic | What it does |
 |---|---|---|---|---|
-| `tool_surface_mode`<br>`工具面模式` | compact_2 | classic_tools | classic_tools | `compact_2` gives the model `run_code` and a few control tools; `classic_tools` lists every tool |
-| `enable_skeletal_handoff`<br>`长对话自动换窗与历史压缩` | on | on | off | Compress old history and continue in a new window when the context fills up |
-| `enable_claude_in_turn_handoff`<br>`Claude 回合内自动换窗` | on | on | on | Let a long Claude turn change windows between two tool calls. Needs `enable_skeletal_handoff` |
-| `handoff_soft_remind_percent`<br>`换窗软提醒阈值（%）` | empty | empty | empty | When to start asking for a handoff, 10 to 95. Empty means 75 on Claude and 65 elsewhere |
-| `handoff_force_percent`<br>`自动换窗阈值（%）` | empty | empty | empty | The upper handoff line, 15 to 99 and above the soft one. Empty means 90 on Claude and 75 elsewhere |
-| `image_ttl_turns`<br>`历史图片跨窗留存轮数` | 3 | 3 | 3 | Turns an unpinned image survives when the window changes |
-| `enable_rewind_squash`<br>`检查点回退与中间步骤折叠` | on | on | off | Fold the attempts between two checkpoints of a finished task into a summary |
-| `enable_rationale`<br>`回合结束后清掉旧的思考内容` | on | off | off | Leave the thinking of finished turns out of later requests |
-| `enable_thinking_tail_strip`<br>`空闲边界剥离尾部历史思考` | on | on | off | Strip old thinking from the end of the transcript while the session is idle |
-| `enable_inline_notes`<br>`正文要点自动记入账本` | on | on | off | Store `<note>` marks in a reply in the ledger |
-| `enable_silent_preflight`<br>`文件写入静默语法预检` | on | on | off | Check the syntax of files after a batch of writes |
-| `enable_tier2_preflight`<br>`二层编译与类型静默预检` | off | off | off | Also compile or type-check after a batch. Needs `enable_silent_preflight` |
-| `enable_bash_compress`<br>`成功命令长输出自动折叠` | on | on | off | Fold long output of commands that exit with 0. The full text stays available |
-| `enable_browser`<br>`内置浏览器工具` | on | on | on | Offer the built-in browser |
-| `enable_chat_image_preview`<br>`聊天内图片与截图预览` | on | on | on | Show screenshots and images in the chat. Display only |
-| `enable_subagents`<br>`允许派发子代理与团队协作` | on | on | on | Allow subagents and teams. Can also be set for one session |
-| `enable_anti_slump`<br>`轻量档防滑坡保护` | on | on | off | Help the low tier when it keeps hitting the same error |
-| `anti_slump_mode`<br>`防滑坡接手方式` | subagent | subagent | subagent | How to help: `subagent` asks a stronger model, `borrow` raises the tier for a while |
-| `soft_gate`<br>`无进展循环软提醒` | on | off | off | Remind the model when it repeats itself without progress |
-| `enable_prefetch`<br>`回答前源码切片预取` | off | off | off | Look up likely source files before the model answers |
-| `enable_turn_quota`<br>`按回合记录订阅额度变化` | on | on | on | Record how much subscription quota each turn used |
-| `agy_resident`<br>`AGY 后台常驻交互进程` | on | on | off | Keep one AGY process running between turns. Falls back to single runs |
-| `agy_gateway`<br>`AGY 本地 Gemini 原生网关` | off | off | off | Send AGY through the local Gemini gateway. Errors are reported, with no fallback to the CLI |
+| `tool_surface_mode`<br>`Tool surface` | compact_2 | classic_tools | classic_tools | `compact_2` gives the model `run_code` and a few control tools; `classic_tools` lists every tool |
+| `enable_skeletal_handoff`<br>`New windows for long conversations` | on | on | off | Compress old history and continue in a new window when the context fills up |
+| `enable_claude_in_turn_handoff`<br>`New windows inside a Claude turn` | on | on | on | Let a long Claude turn change windows between two tool calls. Needs `enable_skeletal_handoff` |
+| `handoff_soft_remind_percent`<br>`Reminder before a new window (%)` | empty | empty | empty | When to start asking for a handoff, 10 to 95. Empty means 75 on Claude and 65 elsewhere |
+| `handoff_force_percent`<br>`Automatic new window (%)` | empty | empty | empty | The upper handoff line, 15 to 99 and above the soft one. Empty means 90 on Claude and 75 elsewhere |
+| `image_ttl_turns`<br>`Turns whose images are kept` | 3 | 3 | 3 | Turns an unpinned image survives when the window changes |
+| `enable_rewind_squash`<br>`Fold the steps between checkpoints` | on | on | off | Fold the attempts between two checkpoints of a finished task into a summary |
+| `enable_rationale`<br>`Drop old thinking after a turn` | on | off | off | Leave the thinking of finished turns out of later requests |
+| `enable_thinking_tail_strip`<br>`Drop the last thinking when idle` | on | on | off | Strip old thinking from the end of the transcript while the session is idle |
+| `enable_inline_notes`<br>`Notes in answers go to the ledger` | on | on | off | Store `<note>` marks in a reply in the ledger |
+| `enable_silent_preflight`<br>`Silent syntax check after writing` | on | on | off | Check the syntax of files after a batch of writes |
+| `enable_tier2_preflight`<br>`Silent check of types and build` | off | off | off | Also compile or type-check after a batch. Needs `enable_silent_preflight` |
+| `enable_bash_compress`<br>`Shorten long output of successful commands` | on | on | off | Fold long output of commands that exit with 0. The full text stays available |
+| `enable_browser`<br>`Built-in browser` | on | on | on | Offer the built-in browser |
+| `enable_chat_image_preview`<br>`Images and screenshots in the chat` | on | on | on | Show screenshots and images in the chat. Display only |
+| `enable_subagents`<br>`Allow subagents and teams` | on | on | on | Allow subagents and teams. Can also be set for one session |
+| `enable_anti_slump`<br>`Help when the low tier gets stuck` | on | on | off | Help the low tier when it keeps hitting the same error |
+| `anti_slump_mode`<br>`How the low tier gets help` | subagent | subagent | subagent | How to help: `subagent` asks a stronger model, `borrow` raises the tier for a while |
+| `soft_gate`<br>`Hint when there is no progress` | on | off | off | Remind the model when it repeats itself without progress |
+| `enable_prefetch`<br>`Look up code before the answer` | off | off | off | Look up likely source files before the model answers |
+| `enable_turn_quota`<br>`Record the quota of each turn` | on | on | on | Record how much subscription quota each turn used |
+| `agy_resident`<br>`Keep AGY running in the background` | on | on | off | Keep one AGY process running between turns. Falls back to single runs |
+| `agy_gateway`<br>`Local Gemini gateway for AGY` | off | off | off | Send AGY through the local Gemini gateway. Errors are reported, with no fallback to the CLI |
 
 Experiments. They are off in every preset:
 
 | Switch | What it does |
 |---|---|
-| `enable_mistake_notes`<br>`自动记错笔记` | Write a short note when the model fixes its own tool error, and carry it into new windows. Needs `enable_skeletal_handoff` |
-| `targeted_verify`<br>`写后定向测试验证工具` | Offer a tool that runs chosen pytest cases and compares them with a baseline |
-| `trace_bundling`<br>`失败堆栈源码上下文抽取` | Attach the source around the failing lines when output contains a stack trace |
-| `proof_carrying_patch`<br>`补丁与验证证据版本绑定` | Reject a passing test result as evidence once the files it covered have changed |
-| `receipt_facts`<br>`工具执行事实摘要投影` | Add the changed files and what was verified to supported command results |
-| `compact_edit_ack`<br>`精简文件写入回执` | Shorter receipts for file writes. Took more turns in our benchmark, with no better score |
-| `object_object_hint`<br>`脚本对象序列化提示` | Point out repeated `[object Object]` in script output. No gain in our benchmark |
-| `edit_by_string`<br>`按唯一原文匹配编辑` | Let `h.edit` find its target by unique text, without line numbers or a revision |
+| `enable_mistake_notes`<br>`Notes about mistakes` | Write a short note when the model fixes its own tool error, and carry it into new windows. Needs `enable_skeletal_handoff` |
+| `targeted_verify`<br>`Tool for single tests after writing` | Offer a tool that runs chosen pytest cases and compares them with a baseline |
+| `trace_bundling`<br>`Source lines with a failed command` | Attach the source around the failing lines when output contains a stack trace |
+| `proof_carrying_patch`<br>`Tie test results to file versions` | Reject a passing test result as evidence once the files it covered have changed |
+| `receipt_facts`<br>`Facts in command results` | Add the changed files and what was verified to supported command results |
+| `compact_edit_ack`<br>`Short receipts for written files` | Shorter receipts for file writes. Took more turns in our benchmark, with no better score |
+| `object_object_hint`<br>`Hint about [object Object]` | Point out repeated `[object Object]` in script output. No gain in our benchmark |
+| `edit_by_string`<br>`Edit by unique text` | Let `h.edit` find its target by unique text, without line numbers or a revision |
 
 ## `config.json`
 
@@ -96,7 +96,7 @@ format.
 | `high` | `claude-opus-5-5` | high |
 | `xhigh` | `claude-opus-5-5` | xhigh |
 
-If you use other providers, choose their models under `模型与档位` (models and tiers) before you start.
+If you use other providers, choose their models under `Models and tiers` before you start.
 
 ## Environment variables
 

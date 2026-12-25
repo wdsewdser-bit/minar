@@ -1,4 +1,4 @@
-<!-- source: SECURITY.md 77c7a9acae08 -->
+<!-- source: SECURITY.md 2e73a98b36b7 -->
 
 [English](SECURITY.md)
 
