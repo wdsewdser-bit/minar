@@ -98,10 +98,10 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
   if (prompt === 'keeper-weekly-only') emit({type:'event',event:'quota',data:{stale:false,observed_at_ms:Date.now(),windows:[observed('seven_day',99,NEXT_RESET)]}});
   if (prompt === 'next-high') meter(97, NEXT_RESET);
   if (prompt === 'arm-resume-rejection') rejectResume = true;
-  const retry = rejectResume && prompt.includes('额度已恢复，请读账本继续');
+  const retry = rejectResume && prompt.includes('The quota is back. Read the ledger');
   if (retry) rejectResume = false;
   const rejected = prompt === 'reject' || retry;
-  if (!rejected) emit({type:'event',event:'stream_message',data:{type:'assistant',session_id:'quota-fixture',uuid:'reply-'+(++n),message:{content:[{type:'text',text:prompt.includes('额度已恢复，请读账本继续')?'mock-resumed':'ok'}]}}});
+  if (!rejected) emit({type:'event',event:'stream_message',data:{type:'assistant',session_id:'quota-fixture',uuid:'reply-'+(++n),message:{content:[{type:'text',text:prompt.includes('The quota is back. Read the ledger')?'mock-resumed':'ok'}]}}});
   emit({type:'event',event:'turn_completed',data:{session_id:'quota-fixture',is_error:rejected,result_text:rejected?'HTTP 429 '+ JSON.stringify({error:{reset_at_ms:retry ? NEXT_RESET : FIRST_RESET}}):undefined}});
   emit({type:'event',event:'state_changed',data:{to:'Idle'}});
 });
@@ -137,8 +137,7 @@ pub(super) async fn finished(f: &Fixture, sid: &str, count: usize) -> Vec<Value>
 }
 
 async fn turn_ultra_off(f: &Fixture, sid: &str) {
-    // 上一回合的收尾事件可能还在落盘，版本冲突就按最新序号重试。
-    // The previous turn may still be appending events; retry on a revision conflict.
+    // The last events of the turn before may still arrive: on a version conflict, try again with the new number.
     tokio::time::timeout(Duration::from_secs(30), async {
         for attempt in 0.. {
             let params = command(
@@ -156,6 +155,14 @@ async fn turn_ultra_off(f: &Fixture, sid: &str) {
     .expect("session kept changing while turning Ultra off");
 }
 
+/// Ticks while another connection holds the write lock of the database, so a tick that writes fails.
+/// While a quota is high there is a tick every few seconds, and every write keeps the sessions waiting.
+pub(super) fn tick_without_writing(f: &Fixture, now: i64) {
+    let other = rusqlite::Connection::open(f._dir.path().join("data/database.sqlite")).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    f.service.quota_tick(now).expect("a tick without news must not write");
+}
+
 pub(super) fn wait_reset(store: &Store, sid: &str) -> Option<i64> {
     store
         .read_with(|c| {
@@ -171,7 +178,7 @@ pub(super) fn child_notices(f: &Fixture, sid: &str) -> Vec<Value> {
     f.events(sid, "provider.warning").into_iter().filter(|e| e["code"] == "QUOTA_CHILD_NOTICE").collect()
 }
 
-fn notices(f: &Fixture, sid: &str, kind: &str) -> Vec<Value> {
+pub(super) fn notices(f: &Fixture, sid: &str, kind: &str) -> Vec<Value> {
     f.events(sid, "input.enqueued").into_iter().filter(|e| e["notification"]["kind"] == kind).collect()
 }
 

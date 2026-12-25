@@ -43,7 +43,7 @@ async fn hard_quota_rejection_holds_receipts_for_one_main_wake_after_reset() {
             c,
             &other,
             &[],
-            Some((&account, PROVIDER, MODEL)),
+            Some((&account.to_string(), PROVIDER, MODEL)),
             false,
             auth::now_ms()
         ))
@@ -110,7 +110,7 @@ async fn peer_cooldown_is_limited_to_the_rejected_model() {
                     c,
                     session,
                     &[],
-                    Some((&account, PROVIDER, model)),
+                    Some((&account.to_string(), PROVIDER, model)),
                     false,
                     auth::now_ms(),
                 )
@@ -120,7 +120,7 @@ async fn peer_cooldown_is_limited_to_the_rejected_model() {
     assert!(allowed(&other, "another-model"));
     assert!(!allowed(&other, MODEL));
     assert!(!allowed(&sid, "another-model"), "a session's own rejection still covers its account");
-    assert!(!hold_shared_job_wake(&rt.store, &other, &account, PROVIDER, "another-model").unwrap());
+    assert!(!hold_shared_job_wake(&rt.store, &other, &account.to_string(), PROVIDER, "another-model").unwrap());
     assert_eq!(wait_reset(&rt.store, &other), None);
     f.shutdown().await;
 }
@@ -133,7 +133,7 @@ async fn successful_retry_before_reset_lifts_the_peer_cooldown() {
     let failed = finished(&f, &sid, 1).await;
     assert_eq!(failed[0]["status"], "failed");
     let account = current_account(&rt.registry, PROVIDER, MODEL).unwrap();
-    assert!(hold_shared_job_wake(&rt.store, &other, &account, PROVIDER, MODEL).unwrap());
+    assert!(hold_shared_job_wake(&rt.store, &other, &account.to_string(), PROVIDER, MODEL).unwrap());
     let receipt = json!({"job_id":"held-receipt","job_kind":"daemon","status":"succeeded","summary":"held"});
     assert!(rt
         .store
@@ -154,7 +154,7 @@ async fn successful_retry_before_reset_lifts_the_peer_cooldown() {
             c,
             &sid,
             &[],
-            Some((&account, PROVIDER, MODEL)),
+            Some((&account.to_string(), PROVIDER, MODEL)),
             false,
             auth::now_ms()
         ))
@@ -207,7 +207,7 @@ async fn rejected_turn_persists_across_restart_and_obeys_pause_and_deadline() {
     assert_eq!(wait_reset(&restarted.store, &sid), None);
     let cards = notices(&f, &sid, "quota.resume");
     assert_eq!(cards.len(), 1);
-    assert!(cards[0]["notification"]["summary"].as_str().unwrap().contains("额度已恢复，请读账本继续"));
+    assert!(cards[0]["notification"]["summary"].as_str().unwrap().contains(RESUME));
     assert!(f.events(&sid, "message.finalized").iter().any(|e| e["text"] == "mock-resumed"));
     restarted.quota_tick(reset + RESUME_SAFETY_MS + 10_000).unwrap();
     assert_eq!(notices(&f, &sid, "quota.resume").len(), 1);
@@ -251,7 +251,7 @@ async fn foreign_subscription_recovery_runs_on_receivers_route() {
     });
     let gpt = current_account(&rt.registry, "fixture-gpt", "member").unwrap();
     let claude = current_account(&rt.registry, PROVIDER, MODEL).unwrap();
-    assert!(gpt.starts_with("gpt:") && claude.starts_with("claude:"));
+    assert!(matches!(gpt, QuotaAccount::Gpt(_)) && claude == QuotaAccount::ClaudeSdk);
     assert_ne!(gpt, claude);
     send(&f, rt, &root, "below").await;
     assert_eq!(finished(&f, &root, 1).await[0]["status"], "succeeded");
@@ -278,13 +278,13 @@ fn the_resume_text_names_the_subagents_when_only_they_were_paused() {
     let names = vec!["art12".to_owned()];
     let child_only = wake::resume_summary(false, &names);
     assert!(
-        child_only.starts_with("子代理 art12")
-            && child_only.contains("本会话自身没有暂停")
+        child_only.starts_with("The subagents art12")
+            && child_only.contains("This session itself did not stop")
             && child_only.contains("resume"),
         "{child_only}"
     );
-    assert!(!child_only.contains("请读账本继续"));
+    assert!(!child_only.contains("Read the ledger"));
     let own = wake::resume_summary(true, &names);
-    assert!(own.starts_with(RESUME) && own.contains("以下子代理因额度收尾暂停：art12"));
+    assert!(own.starts_with(RESUME) && own.contains("These subagents wrapped up for the quota: art12"));
     assert_eq!(wake::resume_summary(false, &[]), RESUME);
 }

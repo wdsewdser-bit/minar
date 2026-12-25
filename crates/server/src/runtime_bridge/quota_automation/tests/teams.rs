@@ -96,7 +96,10 @@ async fn check_running_child_quota_wake(with_team_history: bool) {
     let wake = notices(&f, &sid, "quota.resume");
     assert_eq!(wake.len(), 1);
     let summary = wake[0]["notification"]["summary"].as_str().unwrap();
-    assert!(summary.contains("以下子代理因额度收尾暂停：scan") && summary.contains("resume"), "{summary}");
+    assert!(
+        summary.contains("These subagents wrapped up for the quota: scan") && summary.contains("resume"),
+        "{summary}"
+    );
     assert!(!summary.contains("old-lead") && !summary.contains("completed-team-once"), "{summary}");
     assert!(f.events(&child, "run.started").is_empty());
 }
@@ -254,7 +257,7 @@ async fn quota_team_warning_keeps_model_details_out_of_the_banner() {
         assert_eq!(warnings[0]["message"], banner);
         assert_eq!(warnings[0]["reset_at_ms"], reset);
         let inbox = rt.store.read_with(|db| harness_store::team::offer_window(db, sid)).unwrap().unwrap().text;
-        assert!(inbox.contains("提醒生成时的读数"), "{inbox}");
+        assert!(inbox.contains("when this notice was made"), "{inbox}");
         assert!(inbox.contains(&harness_types::clock::utc_iso(reset)), "{inbox}");
     }
 }

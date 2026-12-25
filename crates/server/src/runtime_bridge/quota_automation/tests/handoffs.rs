@@ -41,7 +41,7 @@ async fn persistent_wrap_needs_a_real_handoff_not_just_an_available_alternate() 
     let now = auth::now_ms();
     let reset = now + 600_000;
     let target = Target { sid: sid.clone(), account: account.clone(), provider: "chatgpt".into(), model: model.into() };
-    record_notice(&rt.dispatcher, &target, Window { period: Period::FiveHour, used: 90.0, reset }, now, false).unwrap();
+    record_notice(rt, &target, Window { period: Period::FiveHour, used: 90.0, reset }, now, false).unwrap();
     let wrap = json!({"kind":"quota.wrap","provider_id":"chatgpt","model_id":model,"quota_account":account,"reset_at_ms":reset});
     let paused = |thinking| {
         quota_pause_confirmed(registry, &sid, "run", &pause_target("chatgpt", model, thinking), Some(&wrap)).unwrap()
@@ -237,7 +237,7 @@ async fn persistent_quota_tick_does_not_transfer_another_sessions_reading_after_
         [&other_sid], |r| r.get(0))?)
         })
         .unwrap();
-    assert!(wrap.contains("等额度重置"));
+    assert!(wrap.contains("wait for the reset"));
     assert!(!wrap.contains(persistent::SWITCH_NOTICE));
     assert!(schedule_rejection(
         &rt.registry,
@@ -362,7 +362,7 @@ async fn persistent_quota_wrap_holds_background_receipts_until_switch_resume() {
             db,
             &sid,
             &["receipt".into()],
-            Some((&account, "chatgpt", harness_providers::chatgpt::persistent::MODEL)),
+            Some((&account.to_string(), "chatgpt", harness_providers::chatgpt::persistent::MODEL)),
             false,
             now,
         ))
@@ -519,7 +519,7 @@ async fn credits_persistent_tick(fallback: bool, credits: bool, alternate: bool,
         now,
     );
     let account = gpt_account(&rt.registry).unwrap();
-    rt.quota_tick_with_switch(now, switch.then_some(account.as_str())).unwrap();
+    rt.quota_tick_with_switch(now, switch.then_some(&account)).unwrap();
     let owner = sid.clone();
     let rows = rt
         .store

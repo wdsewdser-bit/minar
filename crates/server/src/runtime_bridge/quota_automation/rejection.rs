@@ -1,10 +1,24 @@
 //! A provider refused a turn because the quota is used up, or accepts turns again.
 
 use super::*;
+use harness_store::{meta, StoreError};
+use rusqlite::{OptionalExtension, Transaction};
 
-/// Called only for the terminal provider failure of an actual session turn, never for an isolated probe.
-fn rejected_at_key(account: &str, provider: &str, model: &str) -> String {
-    format!("quota_rejected_at:{}", json!([account, provider, model]))
+/// The route of a refused turn: the limits of two models of one account can differ.
+struct Route {
+    account: QuotaAccount,
+    provider: String,
+    model: String,
+}
+
+impl Route {
+    fn rejected_at_key(&self) -> String {
+        format!("quota_rejected_at:{}", json!([self.account, self.provider, self.model]))
+    }
+
+    fn backoff_key(&self) -> String {
+        format!("quota_backoff:{}", json!([self.account, self.provider, self.model]))
+    }
 }
 
 /// A run that started after the latest rejection and succeeded proves this route has quota again.
@@ -16,10 +30,14 @@ pub(in crate::runtime_bridge) fn recover_after_success(
     run: &str,
 ) -> Result<()> {
     let found: Option<(String, String, i64)> = store.read_with(|c| {
-        let mut q = c.prepare("SELECT backend_id,model_id,started_at_ms FROM run WHERE id=?1 AND session_id=?2
-            AND (EXISTS(SELECT 1 FROM quota_wait WHERE rejected=1) OR EXISTS(SELECT 1 FROM meta WHERE key GLOB 'quota_backoff:*'))")?;
-        let mut rows = q.query((run, sid))?;
-        Ok(if let Some(r) = rows.next()? { Some((r.get(0)?, r.get(1)?, r.get(2)?)) } else { None })
+        Ok(c.query_row(
+            "SELECT backend_id,model_id,started_at_ms FROM run WHERE id=?1 AND session_id=?2
+            AND (EXISTS(SELECT 1 FROM quota_wait WHERE rejected=1)
+                OR EXISTS(SELECT 1 FROM meta WHERE key GLOB 'quota_backoff:*'))",
+            (run, sid),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?)
     })?;
     let Some((provider, model, started)) = found else {
         return Ok(());
@@ -28,30 +46,29 @@ pub(in crate::runtime_bridge) fn recover_after_success(
     else {
         return Ok(());
     };
+    let route = Route { account, provider, model };
     let (sid, now) = (sid.to_owned(), auth::now_ms());
     Ok(store.write_with(move |tx, _| {
-        let stale: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM meta WHERE key=?1 AND CAST(value_json AS INTEGER)>=?2)",
-            (rejected_at_key(&account, &provider, &model), started),
-            |r| r.get(0),
-        )?;
-        if stale {
+        if meta::get::<i64>(tx, &route.rejected_at_key())?.is_some_and(|at| at >= started) {
             return Ok(());
         }
-        tx.execute("DELETE FROM meta WHERE key=?1", [format!("quota_backoff:{}", json!([account, provider, model]))])?;
+        meta::delete(tx, &route.backoff_key())?;
+        let Route { account, provider, model } = &route;
         tx.execute(
             "UPDATE quota_wait SET rejected=0 WHERE session_id=?1 AND account=?2 AND provider_id=?3 AND model_id=?4",
-            (&sid, &account, &provider, &model),
+            (&sid, account, provider, model),
         )?;
         tx.execute(
             "UPDATE quota_wait SET reset_at_ms=?4 WHERE account=?1 AND provider_id=?2 AND model_id=?3
             AND rejected=1 AND reset_at_ms>?4",
-            (&account, &provider, &model, now.saturating_sub(RESUME_SAFETY_MS)),
+            (account, provider, model, now.saturating_sub(RESUME_SAFETY_MS)),
         )?;
         Ok(())
     })?)
 }
 
+/// Records the wait of a session whose turn was refused, and returns whether a wake is scheduled.
+/// Called only for the last provider failure of a real turn, never for an isolated probe.
 pub(in crate::runtime_bridge) fn schedule_rejection(
     registry: &ProviderRegistry,
     sid: &str,
@@ -64,13 +81,12 @@ pub(in crate::runtime_bridge) fn schedule_rejection(
     let Some(store) = registry.store() else {
         return Ok(false);
     };
-    if !store.read_with(|c| Ok(c.query_row(ENABLED, [], |r| r.get::<_, bool>(0))?))? {
-        return Ok(false);
-    }
     let route: Option<(String, String)> = store.read_with(|c| {
-        let mut q = c.prepare("SELECT backend_id,model_id FROM run WHERE id=?1 AND session_id=?2")?;
-        let mut rows = q.query((run, sid))?;
-        Ok(if let Some(r) = rows.next()? { Some((r.get(0)?, r.get(1)?)) } else { None })
+        if !enabled(c)? {
+            return Ok(None);
+        }
+        let sql = "SELECT backend_id,model_id FROM run WHERE id=?1 AND session_id=?2";
+        Ok(c.query_row(sql, (run, sid), |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
     })?;
     let Some((provider, model)) = route else {
         return Ok(false);
@@ -94,50 +110,71 @@ pub(in crate::runtime_bridge) fn schedule_rejection(
     if reset.is_none() && !confirmed {
         return Ok(false);
     }
-    let sid = sid.to_owned();
-    let run = run.to_owned();
+    let route = Route { account, provider, model };
+    let (sid, run) = (sid.to_owned(), run.to_owned());
     Ok(store.write_with(move |tx, _| {
-        if !tx.query_row(ENABLED, [], |r| r.get::<_, bool>(0))? { return Ok(false); }
-        let key = format!("quota_backoff:{}", json!([account,provider,model]));
+        if !enabled(tx)? {
+            return Ok(false);
+        }
         let reset = if let Some(reset) = reset {
-            tx.execute("DELETE FROM meta WHERE key=?1", [&key])?;
+            meta::delete(tx, &route.backoff_key())?;
             reset
         } else {
-            // Same route, same cooling period: concurrent sessions share a single attempt.
-            let (attempt, until): (u8, i64) = tx.query_row(
-                "SELECT COALESCE(MAX(json_extract(value_json,'$.attempt')),0), COALESCE(MAX(json_extract(value_json,'$.until')),0) FROM meta WHERE key=?1",
-                [&key], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            if until > now { until } else {
-                let attempt = attempt.saturating_add(1);
-                let until = now.saturating_add(harness_providers::quota_backoff_ms(attempt));
-                tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
-                    (&key, json!({"attempt":attempt,"until":until}).to_string()))?;
-                until
-            }
+            next_attempt_at(tx, &route.backoff_key(), now)?
         };
-        tx.execute(WAIT, (&sid,&account,&provider,&model,reset,true))?;
+        tx.execute(WAIT, (&sid, &route.account, &route.provider, &route.model, reset, true))?;
         // A typed quota rejection after a failed-wake pause means quota (not the earlier provider
         // fault) is what blocks the session now: hand the pause to quota recovery. The pause stays
         // (job notifications remain held); only quota READY/due checks stop honouring it.
         tx.execute("UPDATE meta SET value_json='\"quota\"' WHERE key=?1", [format!("job_wake_paused:{sid}")])?;
         if confirmed {
-            tx.execute("INSERT INTO meta(key,value_json)
+            tx.execute(
+                "INSERT INTO meta(key,value_json)
                 SELECT ?1,json_object('run',?2,'account',?3,'reset',reset_at_ms) FROM quota_wait
                 WHERE session_id=?4 AND account=?3 ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
-                (persistent::rejection_key(&sid), run, &account, &sid))?;
+                (persistent::rejection_key(&sid), run, &route.account, &sid),
+            )?;
         }
-        tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
-            (rejected_at_key(&account, &provider, &model), now.to_string()))?;
-        // Team recovery already consumed the members' waits. Keep their
-        // branch IDs with the superseded receipt; the receiving route's new
-        // wait will carry them forward even when the trigger account differed.
-        tx.execute("UPDATE job_notification
-            SET delivered_at=?3,payload=json_set(payload,'$.team_retry_account',?2)
-            WHERE session_id=?1 AND kind='quota.resume' AND delivered_at IS NULL
-            AND json_type(payload,'$.team_branches')='object'", (&sid,&account,now))?;
-        // If an earlier wake was already queued, the new provider reset supersedes it.
-        tx.execute("UPDATE job_notification SET delivered_at=?3 WHERE session_id=?1 AND delivered_at IS NULL
-            AND kind='quota.resume' AND json_extract(payload,'$.quota_account')=?2", (sid,account,now))?;
+        meta::set(tx, &route.rejected_at_key(), &now)?;
+        supersede_wakes(tx, &sid, &route.account, now)?;
         Ok(true)
     })?)
+}
+
+/// How often a provider without a known reset was tried again, and until when all sessions wait.
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+struct Backoff {
+    attempt: u8,
+    until: i64,
+}
+
+/// The provider named no reset. Sessions on the same route share one attempt per cooling period.
+fn next_attempt_at(tx: &Transaction<'_>, key: &str, now: i64) -> std::result::Result<i64, StoreError> {
+    let last: Backoff = meta::get(tx, key)?.unwrap_or_default();
+    if last.until > now {
+        return Ok(last.until);
+    }
+    let attempt = last.attempt.saturating_add(1);
+    let until = now.saturating_add(harness_providers::quota_backoff_ms(attempt));
+    meta::set(tx, key, &Backoff { attempt, until })?;
+    Ok(until)
+}
+
+/// A wake that was already queued for this account is void: the new wait replaces it.
+fn supersede_wakes(tx: &Transaction<'_>, sid: &str, account: &QuotaAccount, now: i64) -> rusqlite::Result<()> {
+    // Team recovery already consumed the members' waits. Keep their
+    // branch IDs with the superseded receipt; the receiving route's new
+    // wait will carry them forward even when the trigger account differed.
+    tx.execute(
+        "UPDATE job_notification SET delivered_at=?3,payload=json_set(payload,'$.team_retry_account',?2)
+        WHERE session_id=?1 AND kind='quota.resume' AND delivered_at IS NULL
+        AND json_type(payload,'$.team_branches')='object'",
+        (sid, account, now),
+    )?;
+    tx.execute(
+        "UPDATE job_notification SET delivered_at=?3 WHERE session_id=?1 AND delivered_at IS NULL
+        AND kind='quota.resume' AND json_extract(payload,'$.quota_account')=?2",
+        (sid, account, now),
+    )?;
+    Ok(())
 }

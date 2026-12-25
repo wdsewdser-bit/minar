@@ -114,9 +114,8 @@ impl StepPlan {
 fn withdraw_stale_wraps(registry: &ProviderRegistry, request: &mut PreparedRequest, persistent: bool) {
     let has_other_account = |payload: &Value| {
         !persistent
-            && payload["quota_account"]
-                .as_str()
-                .is_some_and(|account| quota_automation::has_quota_alternate(registry, "chatgpt", account))
+            && quota_automation::QuotaAccount::of_notice(payload)
+                .is_some_and(|account| quota_automation::has_quota_alternate(registry, "chatgpt", &account))
     };
     for message in request.messages.iter_mut().filter(|message| message.role == Role::User) {
         let before = message.native_items.len();

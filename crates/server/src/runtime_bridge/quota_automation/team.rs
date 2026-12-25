@@ -1,6 +1,9 @@
 //! Team quota uses the existing wait rows and the directed team inbox.
 //! Only the five-hour notice of a running member goes to the member itself, like for every other child.
 use super::*;
+use rusqlite::{Connection, OptionalExtension, Transaction};
+
+type StoreResult<T> = std::result::Result<T, harness_store::StoreError>;
 
 const ACTIVE_RUN: &str = "r.state IN ('starting','running','gated','stopping')";
 
@@ -21,7 +24,17 @@ pub(in crate::runtime_bridge) fn is_member(store: &Store, sid: &str) -> Result<b
     })?)
 }
 
-pub(super) fn tick(runtime: &RuntimeService, cache: &HashMap<String, Vec<Window>>, now: i64) -> Result<()> {
+/// One session whose account runs low, as its team sees it.
+struct Branch<'a> {
+    target: &'a Target,
+    /// The card of a member. A root has none.
+    producer: Option<&'a str>,
+    running: bool,
+    /// The session goes on with another account right after its current step.
+    switch: bool,
+}
+
+pub(super) fn tick(runtime: &RuntimeService, nearly_used: &NearlyUsed, now: i64) -> Result<()> {
     let sql = format!(
         "SELECT c.child,c.owner,lead.owner,COALESCE(r.backend_id,s.backend_id),
         COALESCE(r.model_id,s.model_id),r.id IS NOT NULL
@@ -32,47 +45,39 @@ pub(super) fn tick(runtime: &RuntimeService, cache: &HashMap<String, Vec<Window>
             (c.state='running' OR resident.phase IN ('standby','quota_paused'))
         ORDER BY (lead.child IS NOT NULL),c.admitted"
     );
-    let branches = runtime.store.read_with(|db| {
+    let members: Vec<(String, String, Option<String>, String, String, bool)> = runtime.store.read_with(|db| {
         let mut q = db.prepare(&sql)?;
-        let rows = q.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, bool>(5)?,
-            ))
-        })?;
-        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     })?;
-    let routes: Vec<_> = branches
+    let routes: Vec<_> = members
         .into_iter()
         .filter_map(|(sid, owner, root, provider, model, running)| {
             let account = current_account(&runtime.registry, &provider, &model)?;
-            let windows = cache.get(&account)?;
-            let warn_only = has_quota_alternate(&runtime.registry, &provider, &account);
-            Some((Target { sid, account, provider, model }, owner, root, running, warn_only, windows))
+            let windows = nearly_used.get(&account)?;
+            let has_alternate = has_quota_alternate(&runtime.registry, &provider, &account);
+            Some((Target { sid, account, provider, model }, owner, root, running, has_alternate, windows))
         })
         .collect();
     // `wrap_child` asks these to stop. News about a member on the same account adds nothing to that.
-    let asked: BTreeSet<(&str, &str)> = routes
+    let asked: BTreeSet<(&str, &QuotaAccount)> = routes
         .iter()
-        .filter(|(.., running, warn_only, _)| *running && !warn_only)
-        .map(|(target, ..)| (target.sid.as_str(), target.account.as_str()))
+        .filter(|(.., running, has_alternate, _)| *running && !has_alternate)
+        .map(|(target, ..)| (target.sid.as_str(), &target.account))
         .collect();
-    for (target, owner, root, running, warn_only, windows) in &routes {
+    for (target, owner, root, running, has_alternate, windows) in &routes {
         for &window in *windows {
-            if *warn_only {
-                record_notice(&runtime.dispatcher, target, window, now, true)?;
+            if *has_alternate {
+                warn_about_pool(runtime, target, window, now)?;
                 continue;
             }
-            let recipients = [Some(owner.as_str()), root.as_deref()].map(|recipient| {
-                recipient.filter(|sid| {
-                    window.period != Period::FiveHour || !asked.contains(&(*sid, target.account.as_str()))
-                })
-            });
-            notice(&runtime.dispatcher, target, Some(&target.sid), &recipients, window, now, *running, false)?;
+            let ancestors: Vec<&str> = std::iter::once(owner)
+                .chain(root)
+                .map(String::as_str)
+                .filter(|sid| window.period != Period::FiveHour || !asked.contains(&(*sid, &target.account)))
+                .collect();
+            let branch = Branch { target, producer: Some(&target.sid), running: *running, switch: false };
+            notice(runtime, &branch, &ancestors, window, now)?;
         }
     }
     Ok(())
@@ -85,120 +90,115 @@ pub(super) fn root_notice(
     now: i64,
     switch: bool,
 ) -> Result<()> {
-    let running = runtime.store.read_with(|db| {
-        Ok(db.query_row(
-            &format!("SELECT EXISTS(SELECT 1 FROM run r WHERE r.session_id=?1 AND {ACTIVE_RUN})"),
-            [&target.sid],
-            |r| r.get::<_, bool>(0),
-        )?)
-    })?;
-    notice(&runtime.dispatcher, target, None, &[], window, now, running, switch)
+    let running = runtime.store.read_with(|db| Ok(active_run(db, &target.sid)?.is_some()))?;
+    notice(runtime, &Branch { target, producer: None, running, switch }, &[], window, now)
 }
 
-fn notice(
-    dispatcher: &Dispatcher,
-    target: &Target,
-    source: Option<&str>,
-    ancestors: &[Option<&str>],
-    window: Window,
-    now: i64,
-    running: bool,
-    switch: bool,
-) -> Result<()> {
-    let target = target.clone();
-    let source = source.map(str::to_owned);
-    let ancestors: Vec<_> = ancestors.iter().flatten().map(|s| s.to_string()).collect();
-    let Window { period, used, reset } = window;
-    let reset_at = harness_types::clock::utc_iso(reset);
-    let own_reading = format!("{}已用 {used:.1}%", period.label());
-    let branch_reading = format!("一个直属分支的{own_reading}");
-    let own_text = if switch && running {
-        persistent::SWITCH_NOTICE.to_owned()
-    } else {
-        format!(
-            "{own_reading}（提醒生成时的读数）；当时预计于 {reset_at}（UTC）重置。{}",
-            match period {
-                Period::Week => "请更新台账后继续；不安排暂停或保活。",
-                Period::FiveHour if running => CHILD_WRAP,
-                Period::FiveHour => "当前没有运行中的回合；不会为了此提醒新开一轮。",
+fn active_run(db: &Connection, sid: &str) -> rusqlite::Result<Option<String>> {
+    db.query_row(
+        &format!("SELECT (SELECT r.id FROM run r WHERE r.session_id=?1 AND {ACTIVE_RUN} LIMIT 1)"),
+        [sid],
+        |r| r.get(0),
+    )
+}
+
+/// Tells a session and those above it in the team that a window is nearly used up: a fact in the inbox of each.
+fn notice(runtime: &RuntimeService, branch: &Branch<'_>, ancestors: &[&str], window: Window, now: i64) -> Result<()> {
+    let Branch { target, running, .. } = *branch;
+    let Window { period, reset, .. } = window;
+    let waits = running && period == Period::FiveHour;
+    // A running member reads this notice as an input of its own, which `wrap_child` records.
+    let own = (!waits || branch.producer.is_none()).then_some(target.sid.as_str());
+    let recipients: Vec<String> = own.into_iter().chain(ancestors.iter().copied()).map(str::to_owned).collect();
+    let news = runtime.store.read_with(|c| {
+        if waits && !has_wait(c, target)? {
+            return Ok(true);
+        }
+        for sid in &recipients {
+            if !announced(c, sid, &target.account, period, now)? {
+                return Ok(true);
             }
-        )
-    };
+        }
+        Ok(false)
+    })?;
+    if !news {
+        return Ok(());
+    }
+    let own_text = own_text(branch, window);
     let branch_text =
-        format!("{branch_reading}（提醒生成时的读数）；当时预计于 {reset_at}（UTC）重置。只有受影响的路由需要收尾。");
-    dispatcher.commit(|store| {
+        format!("{} Only the work on that account has to wrap up.", at_that_time("one of your branches", window));
+    let (target, producer) = (target.clone(), branch.producer.map(str::to_owned));
+    runtime.dispatcher.commit(|store| {
         Ok(store.write_with(move |tx, _| {
-            if !tx.query_row(ENABLED, [], |r| r.get::<_, bool>(0))? {
+            if !enabled(tx)? {
                 return Ok(());
             }
-            for (sid, message, reading) in std::iter::once((&target.sid, &own_text, &own_reading))
-                .chain(ancestors.iter().map(|s| (s, &branch_text, &branch_reading)))
-            {
-                // Even when a descendant already warned the lead/root about this account,
-                // its own running route still needs an independent wait.
-                if sid == &target.sid && running && period == Period::FiveHour {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO quota_wait(session_id,account,provider_id,model_id,reset_at_ms,rejected)
+            if waits {
+                // Its route needs a wait of its own, even when another member already told everyone about this account.
+                tx.execute(
+                    "INSERT OR IGNORE INTO quota_wait(session_id,account,provider_id,model_id,reset_at_ms,rejected)
                     VALUES (?1,?2,?3,?4,?5,0)",
-                        (sid, &target.account, &target.provider, &target.model, reset),
-                    )?;
-                    // A running member reads the notice as an input of its own; `wrap_child` records it.
-                    if source.is_some() {
-                        continue;
-                    }
-                }
-                let fresh = tx.execute(
-                    "INSERT INTO quota_notice(session_id,account,window,reset_at_ms)
-                SELECT ?1,?2,?3,?4 WHERE EXISTS(SELECT 1 FROM session WHERE id=?1 AND state IN ('idle','running'))
-                ON CONFLICT(session_id,account,window) DO UPDATE SET reset_at_ms=excluded.reset_at_ms
-                WHERE quota_notice.reset_at_ms<=?5",
-                    (sid, &target.account, period.id(), reset, now),
+                    (&target.sid, &target.account, &target.provider, &target.model, reset),
                 )?;
-                if fresh == 0 {
+            }
+            for sid in &recipients {
+                if !claim_notice(tx, sid, &target.account, period.id(), reset, now)? {
                     continue;
                 }
+                let own = *sid == target.sid;
                 // A root has no producer card. It can still receive this system
                 // fact via the same next-request/SDK tool-batch inbox.
                 tx.execute(
                     "INSERT INTO team_fact(producer,body,owner_fallback,kind,actor,recipient)
-                VALUES (?1,?2,0,'quota_notice','harness',?3)",
-                    (source.as_deref(), message, sid),
+                    VALUES (?1,?2,0,'quota_notice','harness',?3)",
+                    (&producer, if own { &own_text } else { &branch_text }, sid),
                 )?;
-                let banner = format!("订阅额度提醒：{reading}。");
-                let mut warning = warning_payload("QUOTA_HIGH", &target.provider, &target.account, window, &banner);
-                if source.is_none() && sid == &target.sid && period == Period::FiveHour && running {
+                let fact = tx.last_insert_rowid();
+                let whose = if own { "" } else { "一个直属分支的" };
+                let mut warning = high_warning(&target, window, &format!("{whose}{}", window.reading()));
+                if producer.is_none() && own && waits {
                     // Capture the actual recipient and cursor; a pending (unread)
                     // notice must not mark a completed task as quota-paused.
-                    warning["wrap_fact"] = json!(tx.last_insert_rowid());
-                    let run: Option<String> = tx.query_row(
-                        &format!("SELECT (SELECT r.id FROM run r WHERE r.session_id=?1 AND {ACTIVE_RUN} LIMIT 1)"),
-                        [sid],
-                        |r| r.get(0),
-                    )?;
-                    warning["wrap_run"] = json!(run);
+                    warning["wrap_fact"] = json!(fact);
+                    warning["wrap_run"] = json!(active_run(tx, sid)?);
                 }
-                let mut target = target.clone();
-                target.sid = sid.clone();
-                let (id, _) = notification(&target, period.notice(), reset, message);
-                let seq: i64 =
-                    tx.query_row("UPDATE stream SET last_seq=last_seq+1 WHERE id=?1 RETURNING last_seq", [sid], |r| {
-                        r.get(0)
-                    })?;
-                tx.execute(
-                    "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
-                VALUES (?1,?2,?3,'provider.warning',1,?4,?5)",
-                    (format!("evt_{id}"), sid, seq, now, warning.to_string()),
-                )?;
+                let recipient = Target { sid: sid.clone(), ..target.clone() };
+                let (id, _) = notification(&recipient, period.notice(), reset, "");
+                append_warning(tx, sid, &format!("evt_{id}"), now, &warning)?;
             }
             Ok(())
         })?)
     })
 }
 
+/// A fact can wait in the inbox for long, so it says when it was true.
+fn at_that_time(whose: &str, window: Window) -> String {
+    let Window { period, used, reset } = window;
+    let (name, reset_at) = (period.name(), harness_types::clock::utc_iso(reset));
+    format!("[Harness] Quota notice: when this notice was made, the {name} of {whose} was {used:.1}% used and expected to reset at {reset_at} (UTC).")
+}
+
+fn own_text(branch: &Branch<'_>, window: Window) -> String {
+    if branch.switch && branch.running {
+        return persistent::SWITCH_NOTICE.to_owned();
+    }
+    let what_to_do = match window.period {
+        Period::Week => "Update the ledger and go on. No pause is planned.",
+        Period::FiveHour if branch.running => CHILD_WRAP,
+        Period::FiveHour => "No turn is running, and none is started for this notice.",
+    };
+    format!("{} {what_to_do}", at_that_time("this session", window))
+}
+
+fn has_wait(c: &Connection, target: &Target) -> rusqlite::Result<bool> {
+    let sql = "SELECT EXISTS(SELECT 1 FROM quota_wait WHERE session_id=?1 AND account=?2)";
+    c.query_row(sql, (&target.sid, &target.account), |r| r.get(0))
+}
+
 pub(super) fn release(store: &Store, due: Vec<(Target, i64)>, now: i64) -> Result<()> {
     // Exact recorded waits, not notices or a timestamp heuristic. Includes a
     // grandchild's direct rejection even if its lead uses a different account.
-    let mut groups = BTreeMap::<(String, String), Vec<(Target, i64)>>::new();
+    let mut groups = BTreeMap::<(String, QuotaAccount), Vec<(Target, i64)>>::new();
     for (target, reset) in due {
         let (root, owns_team_recovery) = store.read_with(|db| {
             Ok(db.query_row(
@@ -220,86 +220,112 @@ pub(super) fn release(store: &Store, due: Vec<(Target, i64)>, now: i64) -> Resul
         }
     }
     for ((root, _), waits) in groups {
-        store.write_with(move |tx, _| {
-            if !tx.query_row(ENABLED, [], |r| r.get::<_, bool>(0))?
-                || harness_store::job_notifications::job_wakes_paused_for_quota(tx, &root)? { return Ok(()); }
-            let own = waits.iter().any(|(target, _)| target.sid == root);
-            let mut branches = BTreeMap::<String, String>::new();
-            let mut paused = Vec::new();
-            let mut trigger = None;
-            for (target, reset) in &waits {
-                let taken = tx.execute("DELETE FROM quota_wait WHERE session_id=?1 AND account=?2 AND reset_at_ms=?3",
-                    (&target.sid,&target.account,reset))?;
-                if taken == 0 { continue; }
-                if target.sid == root {
-                    trigger = Some((target, *reset));
-                    // Ordinary children have a wrap-up notice but no individual wait.
-                    let mut q = tx.prepare(PAUSED_SUBAGENTS)?;
-                    paused = q.query_map(paused_subagent_params(target, *reset, true), |r| r.get(0))?
-                        .collect::<std::result::Result<Vec<String>, _>>()?;
-                    let mut retry = tx.prepare("SELECT DISTINCT c.child,COALESCE(c.label,c.child)
-                        FROM job_notification n JOIN json_each(n.payload,'$.team_branches') b
-                        JOIN team_cards c ON c.child=b.key AND c.owner=?1
-                        WHERE n.session_id=?1 AND n.kind='quota.resume'
-                        AND json_extract(n.payload,'$.team_retry_account')=?2
-                        AND c.state<>'cancelled' AND c.card_state<>'accepted'
-                        AND (c.kind NOT IN ('one_shot','review') OR c.state<>'succeeded')")?;
-                    let rows = retry.query_map((&root,&target.account), |r| Ok((r.get(0)?,r.get(1)?)))?;
-                    for row in rows {
-                        let (id,label) = row?;
-                        branches.insert(id,label);
-                    }
-                    // Atomically consume the carried branches with the wait.
-                    tx.execute("UPDATE job_notification SET payload=json_remove(payload,'$.team_retry_account')
-                        WHERE session_id=?1 AND kind='quota.resume' AND json_extract(payload,'$.team_retry_account')=?2",
-                        (&root,&target.account))?;
-                    continue;
-                }
-                // A completed one-shot/review has no work to restart. A lead
-                // awaiting verification can be resumed to recover a member.
-                let mut stmt = tx.prepare("SELECT c.owner,lead.child,COALESCE(lead.label,lead.child),
-                    COALESCE(c.label,c.child) FROM team_cards c LEFT JOIN team_cards lead ON lead.child=c.owner
-                    LEFT JOIN team_residents resident ON resident.child=c.child
-                    WHERE c.child=?1 AND c.state<>'cancelled' AND c.card_state<>'accepted'
-                    AND (c.kind='lead' OR (c.kind='resident' AND resident.phase<>'released')
-                        OR (c.kind IN ('one_shot','review') AND c.state<>'succeeded'))
-                    AND (lead.child IS NULL OR (lead.state<>'cancelled' AND lead.card_state<>'accepted'))")?;
-                let mut rows = stmt.query([&target.sid])?;
-                let Some(row) = rows.next()? else { continue };
-                let owner: String = row.get(0)?;
-                let lead: Option<String> = row.get(1)?;
-                let lead_label: Option<String> = row.get(2)?;
-                let label: String = row.get(3)?;
-                if let (Some(lead), Some(lead_label)) = (lead,lead_label) {
-                    branches.insert(lead, lead_label);
-                    let detail = format!("额度已恢复。检查成员 {label} ({}) 的报告，只在还有任务时用 subagent resume；不要换路由。",target.sid);
-                    tx.execute("INSERT INTO team_fact(producer,body,owner_fallback,kind,actor,recipient)
-                        VALUES (?1,?2,0,'quota_resume','harness',?3)", (&target.sid, detail, &owner))?;
-                } else {
-                    branches.insert(target.sid.clone(), label);
-                }
-                if trigger.is_none_or(|(_, old)| *reset > old) { trigger = Some((target, *reset)); }
-            }
-            if branches.is_empty() && !own { return Ok(()); }
-            let Some((trigger, reset)) = trigger else { return Ok(()); };
-            let target = Target { sid: root.clone(), ..trigger.clone() };
-            let mut summary = RESUME.to_owned();
-            if !branches.is_empty() {
-                let labels = branches.iter().map(|(id,label)|format!("{label} ({id})")).collect::<Vec<_>>().join("、");
-                summary.push_str(&format!("\n受影响的直属分支：{labels}。只用 subagent resume 恢复仍有工作的直属卡，组长再处理它的成员；不要换路由。"));
-            }
-            append_paused_subagents(&mut summary, &paused);
-            let (id,payload) = notification(&target,"quota.resume",reset,&summary);
-            let mut payload: Value = serde_json::from_str(&payload)?;
-            if !branches.is_empty() { payload["team_branches"] = json!(branches); }
-            harness_store::enqueue_job_notification_in_tx(tx,&id,&root,"quota.resume",&payload.to_string(),now)?;
-            Ok(())
-        })?;
+        store.write_with(move |tx, _| release_team(tx, &root, &waits, now))?;
     }
     Ok(())
 }
 
-pub(in crate::runtime_bridge) fn wait_at(store: &Store, sid: &str, account: &str) -> Result<Option<i64>> {
+/// Ends the waits of one team with one wake of its root.
+fn release_team(tx: &Transaction<'_>, root: &str, waits: &[(Target, i64)], now: i64) -> StoreResult<()> {
+    if !enabled(tx)? || harness_store::job_notifications::job_wakes_paused_for_quota(tx, root)? {
+        return Ok(());
+    }
+    let own = waits.iter().any(|(target, _)| target.sid == root);
+    // The direct branches that still have work, by id, with their names.
+    let mut branches = BTreeMap::<String, String>::new();
+    let mut paused = Vec::new();
+    let mut trigger: Option<(&Target, i64)> = None;
+    for (target, reset) in waits {
+        let taken = tx.execute(
+            "DELETE FROM quota_wait WHERE session_id=?1 AND account=?2 AND reset_at_ms=?3",
+            (&target.sid, &target.account, reset),
+        )?;
+        if taken == 0 {
+            continue;
+        }
+        if target.sid == root {
+            trigger = Some((target, *reset));
+            // Ordinary children have a wrap-up notice but no individual wait.
+            paused = paused_subagents(tx, target, *reset, true)?;
+            branches.extend(take_retried_branches(tx, target)?);
+        } else if let Some((id, label)) = affected_branch(tx, &target.sid)? {
+            branches.insert(id, label);
+            if trigger.is_none_or(|(_, old)| *reset > old) {
+                trigger = Some((target, *reset));
+            }
+        }
+    }
+    if branches.is_empty() && !own {
+        return Ok(());
+    }
+    let Some((trigger, reset)) = trigger else {
+        return Ok(());
+    };
+    let mut summary = RESUME.to_owned();
+    if !branches.is_empty() {
+        let names = branches.iter().map(|(id, label)| format!("{label} ({id})")).collect::<Vec<_>>().join(", ");
+        summary.push_str(&format!("\nYour branches that were affected: {names}. Resume with the subagent tool only those that still have work; a lead then takes care of its own members. Do not change their route."));
+    }
+    append_paused_subagents(&mut summary, &paused);
+    let target = Target { sid: root.to_owned(), ..trigger.clone() };
+    let (id, mut payload) = notification(&target, "quota.resume", reset, &summary);
+    if !branches.is_empty() {
+        payload["team_branches"] = json!(branches);
+    }
+    harness_store::enqueue_job_notification_in_tx(tx, &id, root, "quota.resume", &payload.to_string(), now)?;
+    Ok(())
+}
+
+/// The branches of an earlier wake that failed because the root itself was refused. They go with the next wake.
+fn take_retried_branches(tx: &Transaction<'_>, root: &Target) -> StoreResult<Vec<(String, String)>> {
+    let mut q = tx.prepare(
+        "SELECT DISTINCT c.child,COALESCE(c.label,c.child)
+        FROM job_notification n JOIN json_each(n.payload,'$.team_branches') b
+        JOIN team_cards c ON c.child=b.key AND c.owner=?1
+        WHERE n.session_id=?1 AND n.kind='quota.resume'
+        AND json_extract(n.payload,'$.team_retry_account')=?2
+        AND c.state<>'cancelled' AND c.card_state<>'accepted'
+        AND (c.kind NOT IN ('one_shot','review') OR c.state<>'succeeded')",
+    )?;
+    let rows = q.query_map((&root.sid, &root.account), |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let branches = rows.collect::<rusqlite::Result<_>>()?;
+    // Atomically consume the carried branches with the wait.
+    tx.execute(
+        "UPDATE job_notification SET payload=json_remove(payload,'$.team_retry_account')
+        WHERE session_id=?1 AND kind='quota.resume' AND json_extract(payload,'$.team_retry_account')=?2",
+        (&root.sid, &root.account),
+    )?;
+    Ok(branches)
+}
+
+/// The direct branch of the root that has to be resumed for this member: its lead, or the member itself.
+/// A finished one-shot or review has no work left. A lead that awaits verification can recover a member.
+fn affected_branch(tx: &Transaction<'_>, member: &str) -> StoreResult<Option<(String, String)>> {
+    let found: Option<(String, Option<String>, Option<String>, String)> = tx
+        .query_row(
+            "SELECT c.owner,lead.child,COALESCE(lead.label,lead.child),
+            COALESCE(c.label,c.child) FROM team_cards c LEFT JOIN team_cards lead ON lead.child=c.owner
+            LEFT JOIN team_residents resident ON resident.child=c.child
+            WHERE c.child=?1 AND c.state<>'cancelled' AND c.card_state<>'accepted'
+            AND (c.kind='lead' OR (c.kind='resident' AND resident.phase<>'released')
+                OR (c.kind IN ('one_shot','review') AND c.state<>'succeeded'))
+            AND (lead.child IS NULL OR (lead.state<>'cancelled' AND lead.card_state<>'accepted'))",
+            [member],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((owner, lead, lead_label, label)) = found else { return Ok(None) };
+    let (Some(lead), Some(lead_label)) = (lead, lead_label) else { return Ok(Some((member.to_owned(), label))) };
+    let detail = format!("[Harness] The quota is back. Check the report of the member {label} ({member}). If it still has work, resume it with the subagent tool on the same route.");
+    tx.execute(
+        "INSERT INTO team_fact(producer,body,owner_fallback,kind,actor,recipient)
+        VALUES (?1,?2,0,'quota_resume','harness',?3)",
+        (member, detail, &owner),
+    )?;
+    Ok(Some((lead, lead_label)))
+}
+
+pub(super) fn wait_at(store: &Store, sid: &str, account: &QuotaAccount) -> Result<Option<i64>> {
     Ok(store.read_with(|db| {
         Ok(db.query_row(
             &format!(

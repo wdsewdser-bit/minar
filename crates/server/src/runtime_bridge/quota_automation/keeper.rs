@@ -61,7 +61,6 @@ impl ProviderRegistry {
             .map(|reset| reset.saturating_add(RESUME_SAFETY_MS))
     }
 
-    /// 子代理保活要等到的唤醒时间：父会话在同一账号上的等待，或子代理自己收到过的收尾记录。
     /// Wake a child's keeper waits for: the parent's wait on the same account, or the child's own wrap record.
     pub(crate) fn child_quota_wake_at_ms(&self, child: &str, parent: &str, provider: &str, model: &str) -> Option<i64> {
         let account = current_account(self, provider, model)?;

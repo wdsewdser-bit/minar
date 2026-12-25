@@ -19,7 +19,10 @@ async fn crosses_once_per_period_and_ignores_inactive_sessions() {
     assert_eq!(notices(&f, &sid, "quota.wrap").len(), 1);
     assert_eq!(notices(&f, &sid, "quota.handoff").len(), 1);
     assert!(notices(&f, &sid, "quota.handoff")[0]["notification"]["summary"].as_str().unwrap().contains("HANDOFF.md"));
-    assert!(notices(&f, &sid, "quota.wrap")[0]["notification"]["summary"].as_str().unwrap().contains("台账"));
+    assert!(notices(&f, &sid, "quota.wrap")[0]["notification"]["summary"]
+        .as_str()
+        .unwrap()
+        .contains("update the ledger"));
     let warnings = || {
         let events = f.events(&sid, "provider.warning");
         events.iter().filter(|e| e["code"] == "QUOTA_HIGH" && e["quota_bucket_id"] == "claude:weekly").count()
@@ -47,8 +50,10 @@ async fn a_warning_names_a_bucket_of_the_usage_report() {
     let f = Fixture::new();
     let report = f.service.usage_get(json!({})).unwrap();
     let ids: Vec<_> = report["quota_buckets"].as_array().unwrap().iter().map(|b| &b["quota_bucket_id"]).collect();
-    for account in ["claude:sdk", "claude:cli", "gpt:key", "agy:gemini"] {
-        assert!(ids.contains(&&json!(usage_bucket(account))), "{account}: {ids:?}");
+    for name in ["claude:sdk", "claude:cli", "gpt:key", "agy:gemini"] {
+        let account: QuotaAccount = name.parse().unwrap();
+        assert_eq!(account.to_string(), name, "the text form that rows and events carry");
+        assert!(ids.contains(&&json!(account.usage_bucket())), "{name}: {ids:?}");
     }
 }
 
@@ -56,7 +61,7 @@ async fn a_warning_names_a_bucket_of_the_usage_report() {
 async fn gpt_reads_only_five_hour_and_weekly_codex_windows() {
     let f = Fixture::new();
     f.service.registry.chatgpt.set_test_account("fixture");
-    let account = format!("gpt:{}", blake3::hash(b"fixture").to_hex());
+    let account = gpt_account(&f.service.registry).unwrap();
     let now = 1_000;
     f.service.registry.chatgpt.test_quota().lock().unwrap().observe_usage(
         &json!({"rate_limit":{
@@ -107,10 +112,10 @@ async fn account_switch_withdraws_the_queued_old_wrap_even_if_its_wait_was_rejec
             .unwrap();
         assert!(job_notifications::accept_notification(&rt.store, &rt.dispatcher, &row).unwrap().is_some());
     };
-    add_wrap("old-wrap", &old);
+    add_wrap("old-wrap", &old.to_string());
     registry.chatgpt.set_test_account("new");
     let new = current_account(registry, "chatgpt", "fixture").unwrap();
-    add_wrap("new-wrap", &new);
+    add_wrap("new-wrap", &new.to_string());
     assert_eq!(notices(&f, &sid, "quota.wrap").len(), 2);
     let (sid_tx, old_tx, new_tx) = (sid.clone(), old.clone(), new);
     rt.store
@@ -249,8 +254,7 @@ async fn available_alternate_at_quota_threshold_warns_without_telling_the_model_
 
     registry.chatgpt.set_test_quota_alternate(false);
     let target = Target { sid: sid.clone(), account, provider: "chatgpt".into(), model: "fixture".into() };
-    record_notice(&rt.dispatcher, &target, Window { period: Period::FiveHour, used: 90.0, reset }, now + 2, false)
-        .unwrap();
+    record_notice(rt, &target, Window { period: Period::FiveHour, used: 90.0, reset }, now + 2, false).unwrap();
     assert_eq!(wait_reset(&rt.store, &sid), Some(reset));
     assert_eq!(rt.store.list_undelivered_job_notifications(Some(&sid)).unwrap()[0].kind, "quota.wrap");
     f.shutdown().await;

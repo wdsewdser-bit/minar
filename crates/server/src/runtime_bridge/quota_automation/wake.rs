@@ -1,14 +1,38 @@
 //! The recorded waits for a reset, and the wake that ends one.
 
 use super::*;
+use harness_store::StoreError;
+use rusqlite::Connection;
 
-// Kept separate from job_notification until due: ordinary users and restart recovery
-// must not consume or deliver a future quota wake early.
+/// A wait stays out of job_notification until it is due: an ordinary user turn and the recovery after a restart
+/// must not deliver a future wake early.
 pub(super) const WAIT: &str = "INSERT INTO quota_wait(session_id,account,provider_id,model_id,reset_at_ms,rejected)
     VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(session_id,account) DO UPDATE SET
         provider_id=excluded.provider_id, model_id=excluded.model_id,
         reset_at_ms=MAX(quota_wait.reset_at_ms,excluded.reset_at_ms),
         rejected=MAX(quota_wait.rejected,excluded.rejected)";
+
+pub(super) const RESUME: &str = "The quota is back. Read the ledger and go on: compare the ledger or the handoff document with the state of the work, then continue at the step where you stopped. Do not repeat work that is verified.";
+
+/// Records that a session is woken after `reset`, although it was not asked to stop.
+pub(super) fn record_wait(store: &Store, target: &Target, reset: i64) -> Result<()> {
+    let known: bool = store.read_with(|c| {
+        Ok(c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM quota_wait WHERE session_id=?1 AND account=?2
+                AND provider_id=?3 AND model_id=?4 AND reset_at_ms>=?5)",
+            (&target.sid, &target.account, &target.provider, &target.model, reset),
+            |r| r.get(0),
+        )?)
+    })?;
+    if known {
+        return Ok(());
+    }
+    let target = target.clone();
+    Ok(store.write_with(move |tx, _| {
+        tx.execute(WAIT, (&target.sid, &target.account, &target.provider, &target.model, reset, false))?;
+        Ok(())
+    })?)
+}
 
 /// Sessions with queued results on the same rejected account need their own durable resume.
 pub(in crate::runtime_bridge) fn hold_shared_job_wake(
@@ -67,13 +91,13 @@ pub(in crate::runtime_bridge) fn quota_pause_confirmed(
             |row| row.get(0),
         )?;
         let Some(reset) = reset else { return Ok(false) };
-        if !db.query_row(ENABLED, [], |row| row.get::<_, bool>(0))? {
+        if !enabled(db)? {
             return Ok(false);
         }
         if let Some(notice) = wrap {
             return Ok(notice_kind(notice) == Some("quota.wrap")
                 && notice["reset_at_ms"] == reset
-                && notice["quota_account"] == account
+                && QuotaAccount::of_notice(notice).as_ref() == Some(&account)
                 && notice["provider_id"] == provider
                 && notice["model_id"] == model);
         }
@@ -93,33 +117,41 @@ pub(in crate::runtime_bridge) fn quota_pause_confirmed(
     })?)
 }
 
-pub(super) const RESUME: &str =
-    "额度已恢复，请读账本继续。先核对台账或交接文档和当前工作状态，从停下的步骤接续；不要重做已验证的工作。";
-
-// The legacy path keeps its original lookup. On the team path, cards
-// already follow their own wait and completion rules, so omit them here.
-pub(super) const PAUSED_SUBAGENTS: &str =
-    "SELECT COALESCE(json_extract(s.settings_json,'$.subagent_name'),s.id) FROM session s
-     JOIN quota_notice n ON n.session_id=s.id WHERE s.parent_session_id=?1 AND n.account=?2
-     AND n.window IN ('five_hour','five_hour_missed') AND n.reset_at_ms BETWEEN ?3 AND ?4 AND s.state<>'deleted'
-     AND (NOT ?5 OR NOT EXISTS(SELECT 1 FROM team_card WHERE child=s.id))
-     ORDER BY s.created_at_ms";
-
-pub(super) fn paused_subagent_params(target: &Target, reset: i64, ordinary_only: bool) -> (&str, &str, i64, i64, bool) {
-    (&target.sid, &target.account, reset.saturating_sub(3_600_000), reset.saturating_add(600_000), ordinary_only)
+/// The names of the subagents that wrapped up before this reset.
+/// On the team path, cards already follow their own wait and completion rules, so `ordinary_only` omits them.
+pub(super) fn paused_subagents(
+    c: &Connection,
+    target: &Target,
+    reset: i64,
+    ordinary_only: bool,
+) -> rusqlite::Result<Vec<String>> {
+    let mut q = c.prepare(
+        "SELECT COALESCE(json_extract(s.settings_json,'$.subagent_name'),s.id) FROM session s
+         JOIN quota_notice n ON n.session_id=s.id WHERE s.parent_session_id=?1 AND n.account=?2
+         AND n.window IN ('five_hour','five_hour_missed') AND n.reset_at_ms BETWEEN ?3 AND ?4 AND s.state<>'deleted'
+         AND (NOT ?5 OR NOT EXISTS(SELECT 1 FROM team_card WHERE child=s.id))
+         ORDER BY s.created_at_ms",
+    )?;
+    let (from, to) = (reset.saturating_sub(3_600_000), reset.saturating_add(600_000));
+    let rows = q.query_map((&target.sid, &target.account, from, to, ordinary_only), |r| r.get(0))?;
+    rows.collect()
 }
+
+const RESUME_THEM: &str = "Check their reports. Resume each one that still has open points with `resume` of the subagent tool; the finished ones need nothing.";
 
 pub(super) fn append_paused_subagents(summary: &mut String, paused: &[String]) {
     if !paused.is_empty() {
-        summary.push_str(&format!("\n以下子代理因额度收尾暂停：{}。核对它们的报告后，对还有未完成事项的逐个用 subagent 的 resume 唤醒继续；已完成的不用唤醒。", paused.join("、")));
+        let names = paused.join(", ");
+        summary.push_str(&format!("\nThese subagents wrapped up for the quota: {names}. {RESUME_THEM}"));
     }
 }
 
 /// Wake text. When the session itself runs on another provider, only its subagents were paused:
-/// say so, instead of the generic "resume from the ledger" that reads as if the main session stopped.
+/// say so, instead of the generic "read the ledger" that reads as if the main session had stopped.
 pub(super) fn resume_summary(own_route: bool, paused: &[String]) -> String {
     if !own_route && !paused.is_empty() {
-        return format!("子代理 {} 之前因额度用完收尾暂停，现在额度已恢复；本会话自身没有暂停，照常继续当前工作即可。核对这些子代理的报告后，对还有未完成事项的逐个用 subagent 的 resume 唤醒继续；已完成的不用唤醒。", paused.join("、"));
+        let names = paused.join(", ");
+        return format!("The subagents {names} wrapped up because their quota ran out, and it is back now. This session itself did not stop: go on with your work. {RESUME_THEM}");
     }
     let mut summary = RESUME.to_owned();
     append_paused_subagents(&mut summary, paused);
@@ -127,21 +159,15 @@ pub(super) fn resume_summary(own_route: bool, paused: &[String]) -> String {
 }
 
 pub(super) fn release_due(store: &Store, target: &Target, reset: i64, now: i64) -> Result<()> {
-    let (paused, own_route): (Vec<String>, bool) = store.read_with(|c| {
-        let mut q = c.prepare(PAUSED_SUBAGENTS)?;
-        let rows = q.query_map(paused_subagent_params(target, reset, false), |r| r.get(0))?;
-        let paused = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+    let (paused, own_route) = store.read_with(|c| {
         let backend: Option<String> =
             c.query_row("SELECT backend_id FROM session WHERE id=?1", [&target.sid], |r| r.get(0)).ok();
-        Ok((paused, backend.is_none_or(|b| b == target.provider)))
+        Ok((paused_subagents(c, target, reset, false)?, backend.is_none_or(|b| b == target.provider)))
     })?;
-    let summary = resume_summary(own_route, &paused);
-    let (id, payload) = notification(target, "quota.resume", reset, &summary);
+    let (id, payload) = notification(target, "quota.resume", reset, &resume_summary(own_route, &paused));
     let target = target.clone();
-    store.write_with(move |tx, _| {
-        if !tx.query_row(ENABLED, [], |r| r.get::<_, bool>(0))?
-            || harness_store::job_notifications::job_wakes_paused_for_quota(tx, &target.sid)?
-        {
+    Ok(store.write_with(move |tx, _| {
+        if !enabled(tx)? || harness_store::job_notifications::job_wakes_paused_for_quota(tx, &target.sid)? {
             return Ok(());
         }
         let taken = tx.execute(
@@ -150,36 +176,36 @@ pub(super) fn release_due(store: &Store, target: &Target, reset: i64, now: i64) 
             (&target.sid, &target.account, reset),
         )?;
         if taken > 0 {
+            let payload = payload.to_string();
             harness_store::enqueue_job_notification_in_tx(tx, &id, &target.sid, "quota.resume", &payload, now)?;
         }
         Ok(())
-    })?;
-    Ok(())
+    })?)
+}
+
+/// The waits whose reset has passed, except those of a session whose wakes the user paused.
+fn due_waits(c: &Connection, now: i64) -> std::result::Result<Vec<(Target, i64)>, StoreError> {
+    let mut q = c.prepare(
+        "SELECT w.session_id,w.account,w.provider_id,w.model_id,w.reset_at_ms
+        FROM quota_wait w JOIN session s ON s.id=w.session_id WHERE w.reset_at_ms<=?1
+        AND s.state IN ('idle','running')
+        AND (EXISTS(SELECT 1 FROM team_card WHERE child=w.session_id)
+            OR NOT EXISTS(SELECT 1 FROM meta WHERE key='job_wake_paused:'||w.session_id AND value_json<>json_quote('quota')))",
+    )?;
+    let mut rows = q.query([now.saturating_sub(RESUME_SAFETY_MS)])?;
+    let mut due = Vec::new();
+    while let Some(r) = rows.next()? {
+        // No request can spend an account that this version does not know.
+        let Ok(account) = r.get::<_, String>(1)?.parse() else { continue };
+        due.push((Target { sid: r.get(0)?, account, provider: r.get(2)?, model: r.get(3)? }, r.get(4)?));
+    }
+    Ok(due)
 }
 
 impl RuntimeService {
+    /// Turns the waits whose reset has passed into wakes and starts the sessions that have a notice to read.
     pub(super) fn quota_deliver_due(&self, now: i64) -> Result<()> {
-        let due = self.store.read_with(|c| {
-            let mut q = c.prepare(
-                "SELECT w.session_id,w.account,w.provider_id,w.model_id,w.reset_at_ms
-                FROM quota_wait w JOIN session s ON s.id=w.session_id WHERE w.reset_at_ms<=?1
-                AND s.state IN ('idle','running')
-                AND (EXISTS(SELECT 1 FROM team_card WHERE child=w.session_id)
-                    OR NOT EXISTS(SELECT 1 FROM meta WHERE key='job_wake_paused:'||w.session_id AND value_json<>json_quote('quota')))",
-            )?;
-            let rows = q.query_map([now.saturating_sub(RESUME_SAFETY_MS)], |r| {
-                Ok((
-                    Target {
-                        sid: r.get(0)?,
-                        account: r.get(1)?,
-                        provider: r.get(2)?,
-                        model: r.get(3)?,
-                    },
-                    r.get::<_, i64>(4)?,
-                ))
-            })?;
-            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
-        })?;
+        let mut due = self.store.read_with(|c| due_waits(c, now))?;
         // An unadmitted handoff may have lost its target on restart or a
         // manual switch. At the original reset, retire that reservation and
         // release the intact wait through the ordinary resume path exactly once.
@@ -188,28 +214,46 @@ impl RuntimeService {
                 persistent::expire_reservation(&self.store, target, *reset, now)?;
             }
         }
-        // Keep the original wait key for receipts, but a due ChatGPT wake can use the pool.
-        let due = due
-            .into_iter()
-            .filter(|(target, _)| {
-                if is_chatgpt_route(&self.registry, &target.provider, &target.account) {
-                    self.registry.chatgpt.has_available_account()
-                } else {
-                    current_account(&self.registry, &target.provider, &target.model).as_deref()
-                        == Some(target.account.as_str())
-                }
-            })
-            .collect();
+        // The wait keeps the account it was recorded for, but any account of the ChatGPT pool can end it.
+        due.retain(|(target, _)| {
+            if is_chatgpt_route(&self.registry, &target.provider, &target.account) {
+                self.registry.chatgpt.has_available_account()
+            } else {
+                current_account(&self.registry, &target.provider, &target.model).as_ref() == Some(&target.account)
+            }
+        });
         team::release(&self.store, due, now)?;
-        let pending = self.store.read_with(|c| {
-            let mut q = c.prepare("SELECT n.session_id,n.payload,n.id,
-               NOT EXISTS(SELECT 1 FROM meta WHERE key='job_wake_paused:'||n.session_id AND value_json<>json_quote('quota'))
-               AND NOT EXISTS(SELECT 1 FROM quota_wait w WHERE w.session_id=n.session_id AND w.rejected=1
-                   AND w.account=json_extract(n.payload,'$.quota_account'))
-               FROM job_notification n JOIN session s ON s.id=n.session_id
-               WHERE n.delivered_at IS NULL AND n.kind IN ('quota.wrap','quota.handoff','quota.resume') AND s.state IN ('idle','running')")?;
-            let rows = q.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,bool>(3)?)))?;
-            Ok(rows.collect::<std::result::Result<Vec<_>,_>>()?)
+        for sid in self.sessions_with_quota_notices(now)? {
+            // An automatic wake must not rebuild an exited actor, or a lasting fault would start turn after turn.
+            if self.actor_exited(&sid) {
+                continue;
+            }
+            if let Err(error) = self.ensure_session(&sid) {
+                eprintln!("could not wake quota notification for {sid}: {error}");
+                continue;
+            }
+            if let Some(st) = self.sessions.lock().expect("sessions").get(&sid) {
+                st.session_tool_runner.jobs.wake_notifications();
+                // The idle wake only fires between turns; a notice to wrap up must reach a long turn.
+                st._job_notifications.wake_urgent();
+            }
+        }
+        Ok(())
+    }
+
+    fn sessions_with_quota_notices(&self, now: i64) -> Result<BTreeSet<String>> {
+        let pending: Vec<(String, String, String, bool)> = self.store.read_with(|c| {
+            let mut q = c.prepare(
+                "SELECT n.session_id,n.payload,n.id,
+                NOT EXISTS(SELECT 1 FROM meta WHERE key='job_wake_paused:'||n.session_id AND value_json<>json_quote('quota'))
+                AND NOT EXISTS(SELECT 1 FROM quota_wait w WHERE w.session_id=n.session_id AND w.rejected=1
+                    AND w.account=json_extract(n.payload,'$.quota_account'))
+                FROM job_notification n JOIN session s ON s.id=n.session_id
+                WHERE n.delivered_at IS NULL AND n.kind IN ('quota.wrap','quota.handoff','quota.resume')
+                AND s.state IN ('idle','running')",
+            )?;
+            let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
         })?;
         let mut sessions = BTreeSet::new();
         for (sid, payload, id, can_wake) in pending {
@@ -224,22 +268,6 @@ impl RuntimeService {
                 sessions.insert(sid);
             }
         }
-        for sid in sessions {
-            // 自动唤醒不重建执行体已退出的会话：原因没消除时会反复开回合、反复退出。等用户操作时再重建。
-            // An automatic wake must not rebuild an exited actor, or a lasting fault would start turn after turn.
-            if self.actor_exited(&sid) {
-                continue;
-            }
-            if let Err(error) = self.ensure_session(&sid) {
-                eprintln!("could not wake quota notification for {sid}: {error}");
-                continue;
-            }
-            if let Some(st) = self.sessions.lock().expect("sessions").get(&sid) {
-                st.session_tool_runner.jobs.wake_notifications();
-                st._job_notifications.wake_urgent();
-                // The idle wake only fires between turns; a wrap-up notice must reach a long turn.
-            }
-        }
-        Ok(())
+        Ok(sessions)
     }
 }

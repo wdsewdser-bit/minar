@@ -402,7 +402,7 @@ impl Drain {
         let route = quota_automation::notification_session_route(&self.store, &self.sid)?;
         Ok(route.and_then(|(provider, model)| {
             quota_automation::current_account(&self.registry, &provider, &model)
-                .map(|account| (account, provider, model))
+                .map(|account| (account.to_string(), provider, model))
         }))
     }
 
