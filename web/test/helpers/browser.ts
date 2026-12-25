@@ -19,8 +19,9 @@ export const SCENARIO_MS = 300_000;
 /** Stands in for every attachment, because no session has stored any here. */
 const PICTURE =
   '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="72"><rect width="160" height="72" fill="#7aa2c8"/></svg>';
+/** The module may still wait for its texts when the page has loaded, so it says itself when it is done. */
 const fixturePage = (entry: string) =>
-  `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover"><div id="root"></div><script type="module" src="${entry}"></script>`;
+  `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover"><div id="root"></div><script type="module">import "${entry}"; window.moduleDone = true;</script>`;
 
 async function browserPath() {
   if (process.env.HARNESS_REPLAY_BROWSER) {
@@ -273,7 +274,9 @@ export async function inBrowser(
       await page("Input.dispatchKeyEvent", { type: "keyDown", ...event });
       await page("Input.dispatchKeyEvent", { type: "keyUp", ...event, text: undefined });
     };
-    const url = new URL(source.endsWith(".tsx") ? `${FIXTURE}?entry=${source}` : source, origin);
+    const fixture = source.endsWith(".tsx");
+    const url = new URL(fixture ? `${FIXTURE}?entry=${source}` : source, origin);
+    const loaded = `location.origin === "${url.origin}" && document.readyState === "complete"${fixture ? " && window.moduleDone" : ""}`;
     let size: [width: number, height: number] | undefined;
     const resize = async (width: number, height: number) => {
       size = [width, height];
@@ -296,10 +299,7 @@ export async function inBrowser(
       const navigation = await page("Page.navigate", { url: url.href });
       assert.equal(navigation.errorText, undefined);
       // The first visit compiles the module and all its imports.
-      await until(
-        () => evaluate(`location.origin === "${url.origin}" && document.readyState === "complete"`).catch(() => false),
-        "page load",
-      );
+      await until(() => evaluate(loaded).catch(() => false), "page load");
     };
     await load();
     const keyboard: Keyboard = {
