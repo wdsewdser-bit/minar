@@ -147,7 +147,7 @@ impl RuntimeService {
             || method == "chatgpt.status" && result["logged_in"] == true && self.registry.chatgpt.models().is_empty()
         {
             self.registry.check_chatgpt().await;
-            self.refresh_catalog_sessions().await?;
+            self.refresh_catalog_sessions().await;
         }
         Ok(result)
     }

@@ -172,7 +172,7 @@ impl RuntimeService {
             }
             Ok(())
         })?;
-        self.refresh_catalog_sessions().await?;
+        self.refresh_catalog_sessions().await;
         let enabled_now = self.registry.model_enabled(provider, &model);
         let capabilities = self.registry.capabilities();
         let cap = capabilities.table.resolve(provider, capabilities.kind(provider), &model);

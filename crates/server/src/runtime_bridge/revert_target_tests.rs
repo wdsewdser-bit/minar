@@ -500,7 +500,7 @@ async fn explicit_model_survives_failed_turn_catalog_refresh_revert_and_window_c
     }
     send_failing(&f, &sid, "failed-explicit").await;
     assert_eq!(f.events(&sid, "run.finished")[0]["status"], "failed");
-    f.service.refresh_catalog_sessions().await.unwrap();
+    f.service.refresh_catalog_sessions().await;
     f.service
         .session_context_mutate(
             &f.admin,

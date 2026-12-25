@@ -3,6 +3,36 @@
 use super::test_support::{command, Fixture};
 use super::*;
 
+/// The settings of one session cannot be read. That session keeps its models, the others get the new ones.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_broken_session_does_not_keep_the_others_from_new_models() {
+    let f = Fixture::new();
+    let create = |id: &str| {
+        let created = f.service.session_create(&f.admin, command(id, json!({"workspace_id":"isolated"}))).unwrap();
+        created["session_id"].as_str().unwrap().to_owned()
+    };
+    let broken = create("broken");
+    let sound: Vec<String> = (0..6).map(|n| create(&format!("sound-{n}"))).collect();
+    for sid in sound.iter().chain([&broken]) {
+        f.service.ensure_session(sid).unwrap();
+    }
+    f.service
+        .store
+        .write_with(move |tx, _| {
+            tx.execute("UPDATE session SET settings_json='{\"explicit_model\":7}' WHERE id=?1", [&broken])?;
+            tx.execute("UPDATE tier_binding SET primary_model_id='two'", [])?;
+            Ok(())
+        })
+        .unwrap();
+
+    f.service.refresh_catalog_sessions().await;
+
+    for sid in &sound {
+        let snapshot = f.service.ensure_session(sid).unwrap().snapshot().await.unwrap();
+        assert_eq!(snapshot.baseline.model_id, "two");
+    }
+}
+
 // Uses only fixture keys in an isolated config-path namespace, never real credentials.
 #[cfg(windows)]
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]

@@ -335,7 +335,7 @@ impl RuntimeService {
                 }
             }
             if has_model_overrides {
-                self.refresh_catalog_sessions().await?;
+                self.refresh_catalog_sessions().await;
             }
         }
         if scope == "session" {
