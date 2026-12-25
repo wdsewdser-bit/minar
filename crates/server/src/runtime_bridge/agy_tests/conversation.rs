@@ -271,29 +271,30 @@ async fn agy_cancel_handoff_during_actor_await_does_not_cancel_replacement() {
             entered_rx.await.unwrap();
             assert!(bridge.signal_run_cancel(sid, "A"));
             while a.next().await.is_some() {}
+            // A stop during the start ends the turn at once, and its process a moment later.
+            f.until("the process of run A is killed", || mock.killed_count() == 1).await;
             let b = bridge
                 .run_turn(sid, "B", "gemini-4-hydrogen-low", ".", vec![], "B", None, CancellationToken::new())
                 .await
                 .unwrap();
             assert_eq!(bridge.active_turn_run_id(sid).as_deref(), Some("B"));
-            let kills = mock.killed_count();
             resume_tx.send(()).unwrap();
-            (b, kills)
+            b
         };
-        let (result, (mut b, kills)) =
+        let (result, mut b) =
             tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(request, handoff) }).await.unwrap();
         assert_eq!(result.unwrap(), (actor_cancelled, false), "stale request must enqueue no cancel to B");
         // The send result above proves no cancel was enqueued, independently of
         // when the consumer runs; also check its state and the process kill count.
         assert!(!bridge.is_turn_cancelling(sid));
-        assert_eq!(mock.killed_count(), kills);
+        assert_eq!(mock.killed_count(), 1);
         assert_eq!(bridge.active_turn_run_id(sid).as_deref(), Some("B"));
         let current = cancel_with_agy_fallback(Some(&bridge), sid, Some("B"), false, async { Ok::<_, Error>(false) })
             .await
             .unwrap();
         assert_eq!(current, (false, true), "current run must receive a cancel");
         tokio::time::timeout(Duration::from_secs(30), async { while b.next().await.is_some() {} }).await.unwrap();
-        assert!(mock.killed_count() > kills, "matching current run must still be killed");
+        f.until("the process of run B is killed", || mock.killed_count() == 2).await;
     }
 }
 
