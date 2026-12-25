@@ -145,6 +145,19 @@ fn explicit_sessions_are_passed_with_no_discover_and_counted() {
 }
 
 #[test]
+fn hundreds_of_sessions_do_not_hit_the_command_line_limit() {
+    let mut fx = fixture(ok_report(), |_| {});
+    let atif = (0..600).map(|n| (format!("minar-{n:03}-{}.claude.atif.json", "x".repeat(40)), "{}".into())).collect();
+    fx.cfg.sessions = Some(SessionPlan { atif, ..Default::default() });
+    let v = call(&fx, "check");
+    assert_eq!(v["ok"], true, "{v}");
+    let calls = std::fs::read_to_string(fx.kit.join("calls.log")).unwrap();
+    let bundle = calls.lines().find(|l| l.starts_with("bundle ")).unwrap();
+    assert!(bundle.len() > 32_767);
+    assert_eq!(bundle.matches("--session ").count(), 600);
+}
+
+#[test]
 fn makefun_system_step_omits_missing_prompt_gap() {
     let mut fx = fixture(ok_report(), |_| {});
     let prompt =
