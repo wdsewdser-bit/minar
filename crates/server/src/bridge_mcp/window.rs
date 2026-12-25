@@ -15,6 +15,7 @@ const FALLBACK_LIMIT: u64 = 256_000;
 const DEFAULT_GROWTH_TOKENS: u64 = 60_000;
 mod anchors;
 mod auto_wake;
+mod bind;
 mod handoff;
 mod history;
 mod ledger;
