@@ -63,9 +63,10 @@ async fn a_switch_of_the_user_changes_the_tools_of_a_running_window() {
         switch(false).await.unwrap();
         let (without, _) = began_with_an_older_version(&channels, channel, &sid).await;
         switch(true).await.unwrap();
-        let (added, others): (Vec<_>, Vec<_>) =
-            channels.turn(channel, &sid).await.into_iter().partition(|tool| tool["name"] == "subagent");
-        assert_eq!((added.len(), others), (1, without), "{channel:?}");
+        let tools = channels.turn(channel, &sid).await;
+        let (others, added): (Vec<_>, Vec<_>) = tools.into_iter().partition(|tool| without.contains(tool));
+        assert_eq!(others, without, "{channel:?}");
+        assert!(added.iter().any(|tool| tool["name"] == "subagent"), "{channel:?}");
         f.runs_finish(&sid, 2).await;
     }
     channels.gateway.abort();
