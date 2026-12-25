@@ -677,6 +677,36 @@ async fn subagent_event_query_uses_the_type_index() {
     }
 }
 
+/// The page asks for the children of every session it shows. While the long history of one is read, the others must not
+/// wait.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_of_children_does_not_wait_for_the_list_of_another_session() {
+    let f = Fixture::new();
+    let [slow, other] = ["slow", "other"].map(|name| create_named(&f, name, name));
+    let limit = Duration::from_secs(60);
+    let list = |sid: &str| {
+        let (service, params) = (f.service.clone(), json!({"session_id": sid}));
+        let (done, listed) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(service.session_subagents(params).unwrap()));
+        listed
+    };
+    list(&slow).recv_timeout(limit).unwrap();
+    let projection = f.service.registry.subagent_projections.lock().unwrap()[&slow].clone();
+    let still_reading = projection.lock().unwrap();
+    let first = list(&slow);
+    // Held by the registry, by this test, and by the list that now waits for the lock.
+    let deadline = std::time::Instant::now() + limit;
+    while Arc::strong_count(&projection) < 3 {
+        assert!(std::time::Instant::now() < deadline, "the first list has not started");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let second = list(&other).recv_timeout(limit).expect("the other list has to wait");
+    drop(still_reading);
+    assert_eq!(second, json!({"items": []}));
+    assert_eq!(first.recv_timeout(limit).unwrap(), second);
+}
+
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn archived_session_rejects_new_input_until_unarchived() {
     let f = Fixture::new();
