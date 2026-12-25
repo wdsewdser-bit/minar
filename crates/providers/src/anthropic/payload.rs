@@ -22,57 +22,23 @@ pub fn build_anthropic_payload_with_options(
     payload.insert("model".to_owned(), json!(req.model_id));
     payload.insert("max_tokens".to_owned(), json!(req.max_output_tokens));
     payload.insert("stream".to_owned(), json!(true));
-
     apply_anthropic_thinking_config(&mut payload, req, table)?;
 
-    // clear_thinking_20251015 only when stripping is asked for, because the cache ends at the first cleared block, and
-    // only while thinking is on: with thinking off Anthropic refuses the edit, and the history is stripped here
-    // instead.
-    let thinking_active = matches!(
-        payload.get("thinking").and_then(|t| t.get("type")).and_then(Value::as_str),
-        Some("adaptive" | "enabled")
-    );
-    let use_server_clear_thinking =
-        config.strip_historical_thinking && config.emit_clear_thinking_edit && thinking_active;
-    if use_server_clear_thinking {
-        payload.insert(
-            "context_management".to_owned(),
-            json!({
-                "edits": [{
-                    "type": "clear_thinking_20251015",
-                    "keep": {
-                        "type": "thinking_turns",
-                        "value": 1
-                    }
-                }]
-            }),
-        );
+    // Only when stripping is asked for, because the cache ends at the first cleared block, and only while thinking is
+    // on: with thinking off Anthropic refuses the edit, and the history is stripped here instead.
+    let kind = payload.get("thinking").and_then(|thinking| thinking["type"].as_str());
+    let thinks = matches!(kind, Some("adaptive" | "enabled"));
+    let api_strips = config.strip_historical_thinking && config.emit_clear_thinking_edit && thinks;
+    if api_strips {
+        let keep = json!({ "type": "thinking_turns", "value": 1 });
+        let edit = json!({ "type": "clear_thinking_20251015", "keep": keep });
+        payload.insert("context_management".to_owned(), json!({ "edits": [edit] }));
     }
-    let strip_client_before_active = config.strip_historical_thinking && !use_server_clear_thinking;
 
-    // System & handoff layers.
-    let mut system_blocks: Vec<Value> =
-        req.system_layers.iter().filter(|s| !s.is_empty()).map(|s| json!({ "type": "text", "text": s })).collect();
-
-    let stable_system_len = system_blocks.len();
-
-    // Preserve native system squashes before role filtering.
-    system_blocks.extend(
-        req.messages
-            .iter()
-            .filter(|m| m.role == Role::System)
-            .flat_map(|m| {
-                m.blocks.iter().filter_map(|b| match b {
-                    Block::Text { text } => Some(text),
-                    Block::SystemSquash { summary, .. } => Some(summary),
-                    _ => None,
-                })
-            })
-            .map(|text| json!({"type":"text","text":text})),
-    );
-
-    // Tool definitions.
-    let mut tools_arr: Vec<Value> = extract_tool_definitions(&req.tools_schema)
+    let mut layers = text_blocks(req.system_layers.iter().filter(|layer| !layer.is_empty()));
+    let stable_layers = layers.len();
+    layers.extend(text_blocks(system_messages(&req.messages)));
+    let mut tools: Vec<Value> = extract_tool_definitions(&req.tools_schema)
         .into_iter()
         .map(|tool| {
             json!({
@@ -82,39 +48,46 @@ pub fn build_anthropic_payload_with_options(
             })
         })
         .collect();
-
-    let active_turn_start = Message::active_user_turn_start(&req.messages);
-    let vision = table.supports_vision(req.provider_id.as_str(), "anthropic", &req.model_id);
-    let mut wire_messages = convert_anthropic_messages(
+    let mut messages = convert_anthropic_messages(
         &req.messages,
-        active_turn_start,
-        strip_client_before_active,
-        vision,
+        Message::active_user_turn_start(&req.messages),
+        config.strip_historical_thinking && !api_strips,
+        table.supports_vision(req.provider_id.as_str(), "anthropic", &req.model_id),
         image_resolver,
     )?;
-
-    // At most 4 breakpoints at the borders of the stable layers, never on a thinking block, the last one at the end of
-    // the request. 3600 s needs ttl "1h".
     inject_anthropic_cache_breakpoints(
-        &mut tools_arr,
-        &mut system_blocks,
-        stable_system_len,
-        &mut wire_messages,
+        &mut tools,
+        &mut layers,
+        stable_layers,
+        &mut messages,
         config.max_cache_breakpoints,
         config.cache_ttl_secs,
     );
 
-    if !system_blocks.is_empty() {
-        payload.insert("system".to_owned(), Value::Array(system_blocks));
+    if !layers.is_empty() {
+        payload.insert("system".to_owned(), Value::Array(layers));
     }
-    if !tools_arr.is_empty() {
-        payload.insert("tools".to_owned(), Value::Array(tools_arr));
+    if !tools.is_empty() {
+        payload.insert("tools".to_owned(), Value::Array(tools));
     }
-    payload.insert("messages".to_owned(), Value::Array(wire_messages));
+    payload.insert("messages".to_owned(), Value::Array(messages));
 
     let mut payload = Value::Object(payload);
     config.extra_body.apply(&mut payload, &req.model_id);
     Ok(payload)
+}
+
+/// What system messages say, for example the summary of a squash.
+fn system_messages(messages: &[Message]) -> impl Iterator<Item = &String> {
+    let blocks = messages.iter().filter(|msg| msg.role == Role::System).flat_map(|msg| &msg.blocks);
+    blocks.filter_map(|block| match block {
+        Block::Text { text } | Block::SystemSquash { summary: text, .. } => Some(text),
+        _ => None,
+    })
+}
+
+fn text_blocks<'a>(texts: impl Iterator<Item = &'a String>) -> Vec<Value> {
+    texts.map(|text| json!({ "type": "text", "text": text })).collect()
 }
 
 fn apply_anthropic_thinking_config(
