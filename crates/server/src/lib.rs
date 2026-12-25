@@ -13,6 +13,7 @@ mod agy_accounts;
 mod cache_keepalive;
 mod chatgpt;
 mod codex_companion;
+mod config_file;
 mod decision_settings;
 mod mcp_settings;
 pub mod provider_catalog;

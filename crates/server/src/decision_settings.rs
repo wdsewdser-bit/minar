@@ -1,5 +1,5 @@
 //! Shared decision backend settings. Persist only a key reference or Windows DPAPI ciphertext.
-use crate::{auth::Device, runtime_bridge::ProviderRegistry, Error, Result};
+use crate::{auth::Device, config_file::ConfigFile, runtime_bridge::ProviderRegistry, Error, Result};
 use harness_providers::decision::{protect_key, DecisionConfig, PrefetchAutoOffStatus};
 use serde_json::{json, Value};
 impl ProviderRegistry {
@@ -125,64 +125,16 @@ impl ProviderRegistry {
         if !config.valid() {
             return Err(Error::invalid());
         }
-        self.update_decision_file(true, |value| {
-            value["decision_api"] = serde_json::to_value(&config)?;
-            Ok(())
-        })?;
+        let path = self.catalog.config_path()?;
+        let mut file = ConfigFile::read(&path)?;
+        let backup = path.with_extension("json.bak-decision-settings");
+        if let Some(text) = file.before().filter(|_| !backup.exists()) {
+            std::fs::write(&backup, text).map_err(|_| Error::internal())?;
+        }
+        file.value["decision_api"] = serde_json::to_value(&config)?;
+        file.save()?;
         self.decision.configure(config);
         Ok(self.decision_get())
-    }
-
-    // Caller holds the shared config save lock from reading runtime settings through publication.
-    fn update_decision_file(&self, backup: bool, update: impl FnOnce(&mut Value) -> Result<()>) -> Result<()> {
-        fn read(path: &std::path::Path) -> Result<Option<Vec<u8>>> {
-            match std::fs::read(path) {
-                Ok(bytes) => Ok(Some(bytes)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(_) => Err(Error::internal()),
-            }
-        }
-        let path = self.catalog.path.lock().expect("config path").clone().ok_or_else(Error::internal)?;
-        let original = read(&path)?;
-        let mut value: Value = match &original {
-            Some(bytes) => serde_json::from_slice(bytes)?,
-            None => json!({"schema_version":20}),
-        };
-        if !value.is_object() {
-            return Err(Error::invalid());
-        }
-        if backup {
-            if let Some(bytes) = &original {
-                let backup = path.with_extension("json.bak-decision-settings");
-                if !backup.exists() {
-                    std::fs::write(&backup, bytes).map_err(|_| Error::internal())?;
-                }
-            }
-        }
-        value["schema_version"] = json!(value["schema_version"].as_u64().unwrap_or(20).max(20));
-        update(&mut value)?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|_| Error::internal())?;
-        }
-        let tmp = path.with_extension("json.decision-tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&value)?).map_err(|_| Error::internal())?;
-        // Detect a concurrent external edit before replacement as well (external editors do not take the lock).
-        match read(&path) {
-            Ok(current) if current == original => {}
-            Ok(_) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(Error::rpc(-32000, "CONFIG_CHANGED"));
-            }
-            Err(err) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(err);
-            }
-        }
-        if std::fs::rename(&tmp, &path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(Error::internal());
-        }
-        Ok(())
     }
 
     /// 统计近 N 轮 prefetch.outcome 净收益；为负时自动将决策 API 分流降级为关闭（low），并写事件与持久化状态。
@@ -243,28 +195,7 @@ impl ProviderRegistry {
             }
             next.prefetch_backend = "low".into();
             next.prefetch_auto_off = Some(status.clone());
-            let saved = self.update_decision_file(false, |value| {
-                if let Some(settings) = value.get_mut("decision_api") {
-                    // A present but malformed decision section is not equivalent to an absent one.
-                    let _: DecisionConfig = serde_json::from_value(settings.clone())?;
-                    let settings = settings.as_object_mut().ok_or_else(Error::invalid)?;
-                    if settings.get("prefetch_backend").is_some_and(|v| v != "gemini")
-                        || settings
-                            .get("prefetch_auto_off_window")
-                            .is_some_and(|v| v.as_u64() != Some(current.prefetch_auto_off_window as u64))
-                        || settings
-                            .get("prefetch_auto_off_since_gseq")
-                            .is_some_and(|v| v.as_u64() != Some(current.prefetch_auto_off_since_gseq))
-                    {
-                        return Err(Error::rpc(-32000, "CONFIG_CHANGED"));
-                    }
-                    settings.insert("prefetch_backend".into(), json!("low"));
-                    settings.insert("prefetch_auto_off".into(), serde_json::to_value(&status)?);
-                } else {
-                    value["decision_api"] = serde_json::to_value(&next)?;
-                }
-                Ok(())
-            });
+            let saved = self.save_auto_off(&current, &next, &status);
             self.decision.configure(next);
             saved.is_ok()
         };
@@ -291,5 +222,33 @@ impl ProviderRegistry {
             at_ms,
         );
         Some(status)
+    }
+
+    /// Switches the backend off in the config file, unless the file says something else than the settings in use.
+    /// The caller holds the save lock.
+    fn save_auto_off(
+        &self,
+        current: &DecisionConfig,
+        next: &DecisionConfig,
+        status: &PrefetchAutoOffStatus,
+    ) -> Result<()> {
+        let mut file = ConfigFile::read(&self.catalog.config_path()?)?;
+        if let Some(settings) = file.value.get_mut("decision_api") {
+            // A present but malformed decision section is not equivalent to an absent one.
+            let _: DecisionConfig = serde_json::from_value(settings.clone())?;
+            let settings = settings.as_object_mut().ok_or_else(Error::invalid)?;
+            let differs = |key: &str, value: Value| settings.get(key).is_some_and(|stored| *stored != value);
+            if differs("prefetch_backend", json!("gemini"))
+                || differs("prefetch_auto_off_window", json!(current.prefetch_auto_off_window))
+                || differs("prefetch_auto_off_since_gseq", json!(current.prefetch_auto_off_since_gseq))
+            {
+                return Err(Error::rpc(-32000, "CONFIG_CHANGED"));
+            }
+            settings.insert("prefetch_backend".into(), json!("low"));
+            settings.insert("prefetch_auto_off".into(), serde_json::to_value(status)?);
+        } else {
+            file.value["decision_api"] = serde_json::to_value(next)?;
+        }
+        file.save()
     }
 }
