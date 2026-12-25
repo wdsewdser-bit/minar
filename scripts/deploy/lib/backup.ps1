@@ -56,7 +56,7 @@ function AssertBackupDiskSpace([string]$HomePath, [string]$TargetBackupRoot = $H
 }
 function CopySnapshot([string]$Destination) {
     # Database only (online SQLite snapshot, verified with quick_check); no attachments/blobs/config.
-    Native 'node' @((Join-Path $PSScriptRoot '../../deploy-snapshot.mjs'),$HarnessHome,$Destination,'--db-only')
+    Native 'node' @((Join-Path $PSScriptRoot '../db.mjs'),'snapshot',$HarnessHome,$Destination,'--db-only')
 }
 # Decide whether the pre-stop database backup is needed. True when the target release ships migrations
 # that the live database has not applied, or when that cannot be determined (conservative).
@@ -71,7 +71,7 @@ function PlanPreStopBackup($Desc) {
     $pending = $null
     try {
         $dir = Join-Path $Desc.working_dir 'crates/store/migrations'
-        $raw = & node (Join-Path $PSScriptRoot '../../deploy-pending-migrations.mjs') $live $dir
+        $raw = & node (Join-Path $PSScriptRoot '../db.mjs') pending $live $dir
         if ($LASTEXITCODE -ne 0) { throw "migration check failed: $raw" }
         $pending = @((($raw | Select-Object -Last 1) | ConvertFrom-Json).pending)
     } catch {
@@ -136,7 +136,7 @@ function PrepareRecoveryPoint([string]$Snapshot) {
         }
         return
     }
-    $info = & node (Join-Path $Repo 'scripts/deploy-db-check.mjs') $before
+    $info = & node (Join-Path $PSScriptRoot '../db.mjs') check $before
     if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect pre-stop database; no process stopped' }
     $db = $info | ConvertFrom-Json
     Log "Snapshot: $($db.bytes) bytes, schema $($db.version)"
@@ -148,7 +148,7 @@ function CompleteRecoveryPoint([string]$Snapshot) {
     if (!(Test-Path -LiteralPath $pin)) { return }
     $before = Join-Path $Snapshot 'pre-stop/data/database.sqlite'
     $live = Join-Path $HarnessHome 'data/database.sqlite'
-    $null = & node (Join-Path $Repo 'scripts/deploy-rollback-schema.mjs') $before $live
+    $null = & node (Join-Path $PSScriptRoot '../db.mjs') compare $before $live
     if ($LASTEXITCODE -eq 0) { [IO.File]::Delete($pin) }
     elseif ($LASTEXITCODE -eq 2) {
         # Preserve the most recent pre-migration snapshot beyond -Keep.
@@ -162,7 +162,7 @@ function AssertAutoRollbackSchema([string]$Snapshot) {
     if ($Snapshot) {
         $before = Join-Path $Snapshot 'pre-stop/data/database.sqlite'
         try {
-            $reason = & node (Join-Path $Repo 'scripts/deploy-rollback-schema.mjs') $before $live
+            $reason = & node (Join-Path $PSScriptRoot '../db.mjs') compare $before $live
             if ($LASTEXITCODE -eq 0) { return }
         } catch { $reason = $_.Exception.Message }
     } else {

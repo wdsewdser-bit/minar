@@ -1,6 +1,6 @@
 ﻿function Read-DeployBusy([int]$TimeoutMs) {
     $node = (Get-Command node -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
-    $probe = Invoke-Captured $node @((Join-Path $PSScriptRoot '../../deploy-busy.mjs'), $HarnessHome) $TimeoutMs
+    $probe = Invoke-Captured $node @((Join-Path $PSScriptRoot '../db.mjs'), 'busy', $HarnessHome) $TimeoutMs
     if (!$probe) { throw 'Busy probe timed out; deployment postponed' }
     if ($probe.exit -ne 0) { throw 'Cannot read live activity from the instance database; deployment postponed' }
     $counts = $probe.stdout | ConvertFrom-Json
