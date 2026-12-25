@@ -4,14 +4,14 @@ use super::*;
 use harness_providers::chatgpt::persistent::MODEL;
 
 const CUE: &str = "[Harness] The task was paused by the quota of the old account. Its notices to wrap up and to wait for the reset no longer apply. The session goes on with another subscription account in a new persistent (∞) turn of GPT-6.3 Astra, which has neither the native reasoning nor the cache of the old account. Check the ledger, the finished tool results and the current files, and go on where the task stopped. Do not repeat an action that ran or whose result is unknown.";
-pub(super) const SWITCH_NOTICE: &str = "你的额度即将用尽，请收尾当前一步。接下来会自动切换账号并继续。";
+pub(super) const SWITCH_NOTICE: &str = "Your quota is nearly used up. Finish only the step you are in. The session then switches to another account and goes on by itself.";
 const PREFIX: &str = "quota.resume:persistent:";
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Boundary {
     sid: String,
     run: String,
-    from: String,
+    from: QuotaAccount,
     reset: i64,
 }
 
@@ -19,15 +19,14 @@ fn wake_id(b: &Boundary) -> String {
     format!("{PREFIX}{}", blake3::hash(json!([b.sid, b.from, b.reset]).to_string().as_bytes()).to_hex())
 }
 
-pub(super) fn run_account(registry: &ProviderRegistry, run: &str) -> Option<String> {
-    registry.chatgpt.persistent_account_key(run).map(|key| format!("gpt:{key}"))
+/// The account that a persistent run is bound to.
+pub(super) fn run_account(registry: &ProviderRegistry, run: &str) -> Option<QuotaAccount> {
+    registry.chatgpt.persistent_account_key(run).map(QuotaAccount::Gpt)
 }
 
 pub(super) fn target_ready(registry: &ProviderRegistry, payload: &Value) -> bool {
-    payload["persistent_handoff"]["to"]
-        .as_str()
-        .and_then(|to| to.strip_prefix("gpt:"))
-        .is_some_and(|key| registry.chatgpt.persistent_target_ready(key))
+    let to = payload["persistent_handoff"]["to"].as_str().and_then(|to| to.parse().ok());
+    matches!(to, Some(QuotaAccount::Gpt(key)) if registry.chatgpt.persistent_target_ready(&key))
 }
 
 pub(super) fn rejection_key(sid: &str) -> String {
@@ -40,7 +39,7 @@ pub(super) fn rejection_key(sid: &str) -> String {
 // uncertain operation, or a changed session choice must stop the handoff.
 // SQLite otherwise starts with SCAN first USING INDEX event_run even when
 // quota_wait is empty. Keep the small candidate set ahead of both event lookups.
-const READY: &str = "
+pub(super) const READY: &str = "
     SELECT w.session_id,r.id,w.reset_at_ms
     FROM quota_wait w CROSS JOIN session s ON s.id=w.session_id
     CROSS JOIN run r ON r.session_id=s.id AND r.id=CASE WHEN w.rejected THEN (
@@ -103,34 +102,14 @@ const READY: &str = "
                            OR json_extract(n.payload,'$.team_retry_account')=w.account))
     ORDER BY e.gseq LIMIT 1";
 
-#[cfg(test)]
-#[harness_fixture_test::test]
-async fn persistent_quota_boundary_does_not_scan_event_history() {
-    let f = test_support::Fixture::new();
-    let plan = f
-        .service
-        .store
-        .read_with(|db| {
-            let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {READY}"))?;
-            let rows =
-                stmt.query_map(("gpt:test", MODEL, 0_i64, None::<&str>, None::<&str>), |row| row.get::<_, String>(3))?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-        })
-        .unwrap();
-    for alias in ["e", "first"] {
-        assert!(plan.iter().any(|step| step.starts_with(&format!("SEARCH {alias} "))), "{plan:#?}");
-    }
-    f.shutdown().await;
-}
-
 fn boundary(
     db: &rusqlite::Connection,
-    from: &str,
+    from: &QuotaAccount,
     now: i64,
     admission: Option<(&str, &str)>,
 ) -> std::result::Result<Option<Boundary>, harness_store::StoreError> {
     use rusqlite::OptionalExtension;
-    if !db.query_row(ENABLED, [], |r| r.get::<_, bool>(0))? {
+    if !enabled(db)? {
         return Ok(None);
     }
     Ok(db
@@ -140,6 +119,7 @@ fn boundary(
         .optional()?)
 }
 
+/// The keys of the accounts that a handoff must not choose.
 fn blocked_targets(
     db: &rusqlite::Connection,
     now: i64,
@@ -154,8 +134,8 @@ fn blocked_targets(
     let rows = q.query_map([now], |r| r.get::<_, String>(0))?;
     let mut blocked = BTreeSet::new();
     for row in rows {
-        if let Some(key) = row?.strip_prefix("gpt:") {
-            blocked.insert(key.to_owned());
+        if let Ok(QuotaAccount::Gpt(key)) = row?.parse() {
+            blocked.insert(key);
         }
     }
     Ok(blocked)
@@ -172,16 +152,15 @@ impl RuntimeService {
 
     /// Verify a backup's quota and native catalog before promising a switch.
     /// This is metadata only; the actual idle handoff independently rechecks it.
-    pub(super) async fn preview_persistent_handoff(&self, now: i64) -> Result<Option<String>> {
-        let config: String = self.store.read_with(|db| Ok(db.query_row(SETTINGS, [], |r| r.get(0))?))?;
-        let config: Settings = serde_json::from_str(&config)?;
+    pub(super) async fn preview_persistent_handoff(&self, now: i64) -> Result<Option<QuotaAccount>> {
+        let config = self.quota_settings()?;
         if !config.enabled || !self.registry.chatgpt.can_rotate_to_another_account() {
             return Ok(None);
         }
         let Some(from) = gpt_account(&self.registry) else {
             return Ok(None);
         };
-        let Some(source) = from.strip_prefix("gpt:") else {
+        let QuotaAccount::Gpt(source) = &from else {
             return Ok(None);
         };
         let credits_back = config.credits_fallback && self.registry.chatgpt.credits_switch_back_ready();
@@ -203,7 +182,7 @@ impl RuntimeService {
             let rows = q.query_map((MODEL, &from, now), |r| r.get::<_, String>(0))?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
         })?;
-        if !pending.iter().any(|run| run_account(&self.registry, run).as_deref() == Some(&from)) {
+        if !pending.iter().any(|run| run_account(&self.registry, run).as_ref() == Some(&from)) {
             return Ok(None);
         }
         let blocked = self.store.read_with(|db| blocked_targets(db, now))?;
@@ -217,12 +196,11 @@ impl RuntimeService {
     }
 
     pub(super) async fn try_persistent_handoff(&self, b: Boundary) -> Result<()> {
-        let config: String = self.store.read_with(|c| Ok(c.query_row(SETTINGS, [], |r| r.get(0))?))?;
-        let config: Settings = serde_json::from_str(&config)?;
+        let config = self.quota_settings()?;
         if !config.enabled || !self.registry.chatgpt.can_rotate_to_another_account() {
             return Ok(());
         }
-        let Some(source) = b.from.strip_prefix("gpt:") else {
+        let QuotaAccount::Gpt(source) = &b.from else {
             return Ok(());
         };
         let blocked = self.store.read_with(|db| blocked_targets(db, auth::now_ms()))?;
@@ -258,7 +236,7 @@ impl RuntimeService {
         }
         let now = auth::now_ms();
         let id = wake_id(&b);
-        let to = format!("gpt:{target}");
+        let to = QuotaAccount::Gpt(target.clone());
         let payload = json!({"job_id":id, "job_kind":"quota.resume", "status":"ready","summary":CUE,
             "quota_account":to, "provider_id":"chatgpt", "model_id":MODEL, "reset_at_ms":b.reset,
             "persistent_handoff":{"from":b.from,"to":to,"source_run":b.run}})
@@ -299,7 +277,7 @@ pub(in crate::runtime_bridge) fn admit(
     payload: &Value,
 ) -> std::result::Result<bool, harness_store::StoreError> {
     let p = &payload["persistent_handoff"];
-    let Some(from) = p["from"].as_str() else {
+    let Some(from) = p["from"].as_str().and_then(|from| from.parse().ok()) else {
         return Ok(false);
     };
     let Some(reset) = payload["reset_at_ms"].as_i64() else {
@@ -328,7 +306,7 @@ pub(in crate::runtime_bridge) fn admit(
             |r| r.get(0),
         )?);
     }
-    if !boundary(tx, from, auth::now_ms(), Some((id, sid)))?
+    if !boundary(tx, &from, auth::now_ms(), Some((id, sid)))?
         .is_some_and(|b| b.run == run && b.reset == reset && wake_id(&b) == id)
     {
         return Ok(false);

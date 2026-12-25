@@ -30,7 +30,7 @@ pub(in crate::runtime_bridge) fn accept_lead_notifications(
     rows: &[JobNotificationRecord],
 ) -> Result<Option<TurnRequest>> {
     let route = quota_automation::current_account(registry, provider, model)
-        .map(|account| (account, provider.to_owned(), model.to_owned()));
+        .map(|account| (account.to_string(), provider.to_owned(), model.to_owned()));
     if let Some((account, provider, model)) = &route {
         if quota_automation::hold_shared_job_wake(store, sid, account, provider, model)? {
             return Ok(None);
@@ -190,7 +190,7 @@ impl Candidate {
         if !self.kind.starts_with("quota.") {
             return Ok(Check::Ready);
         }
-        if !tx.query_row(quota_automation::ENABLED, [], |r| r.get::<_, bool>(0))? {
+        if !quota_automation::enabled(tx)? {
             return Ok(Check::Wait);
         }
         let payload = &self.notice.payload;
