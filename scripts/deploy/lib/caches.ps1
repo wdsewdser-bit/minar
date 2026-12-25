@@ -21,7 +21,9 @@ function Set-CacheEntry([string]$Entry, [string]$Key, [scriptblock]$Fill) {
 function Install-CachedNodeModules([string]$Name, [string]$Directory) {
     $modules = Join-Path $Directory 'node_modules'
     if (Test-Path -LiteralPath $modules -PathType Container) { return }
-    $key = (Get-FileHash -LiteralPath (Join-Path $Directory 'package-lock.json') -Algorithm SHA256).Hash.ToLowerInvariant()
+    # Not with Get-FileHash: a Windows PowerShell that was started by a program of PowerShell 7 does not find it.
+    $content = [IO.File]::ReadAllBytes((Join-Path $Directory 'package-lock.json'))
+    $key = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($content)).Replace('-','').ToLowerInvariant()
     $entry = Get-CacheEntryPath $Name $key
     $cached = Join-Path $entry 'node_modules'
     if ((Test-Path -LiteralPath (Join-Path $entry '.ready') -PathType Leaf) -and (Test-Path -LiteralPath $cached -PathType Container)) {

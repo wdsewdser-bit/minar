@@ -35,6 +35,11 @@ param(
         if ($LASTEXITCODE -ne 0) { throw "Cannot download $url" }
     }
 
+    # Not with Get-FileHash: a Windows PowerShell that was started by a program of PowerShell 7 does not find it.
+    function Get-Sha256([string]$file) {
+        [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([IO.File]::ReadAllBytes($file))) -replace '-'
+    }
+
     # Downloads an archive, checks it and returns its path.
     function Save-Archive([string]$folder) {
         if ($Version) {
@@ -50,7 +55,7 @@ param(
         Write-Host "Downloading $name"
         Save-File "$from/$name" "$folder\$name"
         Save-File "$from/SHA256SUMS" "$folder\SHA256SUMS"
-        $sum = (Get-FileHash "$folder\$name").Hash
+        $sum = Get-Sha256 "$folder\$name"
         if ((Get-Content "$folder\SHA256SUMS") -notcontains "$sum  $name") { throw "The checksum of $name is wrong." }
         "$folder\$name"
     }
@@ -90,7 +95,7 @@ param(
     # The packages that the Claude bridge needs. Versions with the same lock file share them: they take 350 MB.
     function Install-Packages([string]$directory) {
         $bridge = "$directory\bridge\claude"
-        $packages = "$root\packages\$((Get-FileHash "$bridge\package-lock.json").Hash.Substring(0, 16).ToLower())"
+        $packages = "$root\packages\$((Get-Sha256 "$bridge\package-lock.json").Substring(0, 16).ToLower())"
         if (-not (Test-Path $packages)) {
             Write-Host 'Installing the packages for Claude'
             $new = "$packages.new"
