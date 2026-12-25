@@ -6,25 +6,10 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { createHarnessDb } from "../test/harness-db.mjs";
 import { compare, observe, plan } from "./eval-manifest.mjs";
 
 const script = fileURLToPath(new URL("./eval-manifest.mjs", import.meta.url));
-const migrationDir = fileURLToPath(new URL("../../crates/store/migrations/", import.meta.url));
-const migrationSql = fs
-  .readdirSync(migrationDir)
-  .filter((f) => f.endsWith(".sql"))
-  .sort()
-  .map((f) => {
-    const sql = fs.readFileSync(path.join(migrationDir, f), "utf8");
-    // Match the session rebuild in crates/store/src/migrate.rs: keep views
-    // referencing session while its replacement has a temporary table name.
-    return f === "0032_thinking_persistent.sql"
-      ? "PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON;\n" +
-          sql +
-          "\nPRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON;"
-      : sql;
-  })
-  .join("\n");
 const ROOT_SESSION = "ses_local_should_not_appear";
 const spec = (on = false) => ({
   task_id: "tinyledger-v6s",
@@ -56,11 +41,7 @@ function fixture(t, { on = false, route = "claude-sonnet-fixture", cache = "spli
     fs.writeFileSync(path.join(root, name), value);
   }
   const dbFile = path.join(root, "private.sqlite");
-  const db = new DatabaseSync(dbFile);
-  // A fixture need not survive a power loss, and the migrations wait for the disk at every statement.
-  db.exec("PRAGMA synchronous=OFF");
-  db.exec(migrationSql);
-  assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+  const db = createHarnessDb(dbFile);
   db.exec("INSERT INTO workspace(id,path_display,path_key,created_at_ms) VALUES('w','/secret/private/task','w',0)");
   db.prepare("INSERT INTO stream(id,kind) VALUES(?,'session')").run(ROOT_SESSION);
   db.prepare(`INSERT INTO session(id,workspace_id,title,backend_id,model_id,features_json,policy_json,settings_json,state,created_at_ms,updated_at_ms)
