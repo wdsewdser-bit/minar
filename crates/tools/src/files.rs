@@ -1446,21 +1446,16 @@ pub fn prepare_edit(
             None => h.clone(),
         })
         .collect();
-    let mut indexed_edits: Vec<(usize, &EditHunk)> = relocated.iter().enumerate().collect();
-    indexed_edits.sort_by_key(|(_, h)| (h.start, h.end));
-    for w in indexed_edits.windows(2) {
-        let a = w[0].1;
-        let b = w[1].1;
-        if b.start <= a.end {
-            return Err(ToolsError::InvalidArgument(format!(
-                "overlapping edit ranges [{}, {}] and [{}, {}]",
-                a.start, a.end, b.start, b.end
-            )));
-        }
+    let mut sorted_edits: Vec<&EditHunk> = relocated.iter().collect();
+    sorted_edits.sort_by_key(|h| (h.start, h.end));
+    let mut line_offsets = vec![0usize];
+    for line in &lines {
+        line_offsets.push(line_offsets[line_offsets.len() - 1] + line.len());
     }
 
-    let mut replacements: Vec<(usize, usize, String)> = Vec::with_capacity(indexed_edits.len());
-    for (_, hunk) in &indexed_edits {
+    // 每块按锚点在全文中的字节范围替换 / Each hunk replaces the byte span of its anchor in the whole text.
+    let mut replacements: Vec<(std::ops::Range<usize>, String, &EditHunk)> = Vec::with_capacity(sorted_edits.len());
+    for hunk in sorted_edits {
         if hunk.start == 0 || hunk.end < hunk.start || hunk.end > total_lines {
             let numbered = if total_lines == 0 {
                 String::new()
@@ -1500,28 +1495,27 @@ pub fn prepare_edit(
             ));
         }
 
-        let range_text = lines[(hunk.start - 1)..hunk.end].concat();
-        let (match_count, _) = anchor_matches(&range_text, &hunk.old_anchor);
-
-        let updated_slice = if match_count == 1 {
-            let new_text = if crlf { hunk.new_text.replace("\r\n", "\n").replace('\n', "\r\n") } else { hunk.new_text.clone() };
-            range_text.replacen(&hunk.old_anchor, &new_text, 1)
-        } else if match_count == 0 {
-            if let Some(fallback_slice) =
-                replace_anchor_with_eol_fallback(&range_text, &hunk.old_anchor, &hunk.new_text)
-            {
-                fallback_slice
-            } else {
-                return Err(build_anchor_mismatch_error(
-                    &wp.display,
-                    hunk,
-                    match_count,
-                    &lines,
-                    total_lines,
-                    &before_rev_short,
-                ));
+        let range_start = line_offsets[hunk.start - 1];
+        let range_text = &before_text[range_start..line_offsets[hunk.end]];
+        let (match_count, positions) = anchor_matches(range_text, &hunk.old_anchor);
+        let located = match match_count {
+            1 => {
+                let (mut start, mut new_text) = (positions[0], hunk.new_text.as_str());
+                let end = start + hunk.old_anchor.len();
+                // 锚点以 \n 开头而此处是 \r\n：保留换行就原样不动，去掉换行就连 \r 一起去掉，不留孤立的 \r。
+                // An anchor starting with \n on a \r\n break: keep the break untouched, or drop its \r as well.
+                if hunk.old_anchor.starts_with('\n') && range_text[..start].ends_with('\r') {
+                    match new_text.strip_prefix("\r\n").or_else(|| new_text.strip_prefix('\n')) {
+                        Some(rest) => { start += 1; new_text = rest; }
+                        None => start -= 1,
+                    }
+                }
+                Some((start..end, if crlf { new_text.replace("\r\n", "\n").replace('\n', "\r\n") } else { new_text.to_owned() }))
             }
-        } else {
+            0 => locate_anchor_with_eol_fallback(range_text, &hunk.old_anchor, &hunk.new_text),
+            _ => None,
+        };
+        let Some((span, new_text)) = located else {
             return Err(build_anchor_mismatch_error(
                 &wp.display,
                 hunk,
@@ -1531,22 +1525,31 @@ pub fn prepare_edit(
                 &before_rev_short,
             ));
         };
-        replacements.push((hunk.start - 1, hunk.end, updated_slice));
+        replacements.push((range_start + span.start..range_start + span.end, new_text, hunk));
     }
 
-    // 顺序重组替换后的全文 / Reassemble updated text from non-overlapping line slices.
-    let mut out_text = String::new();
-    let mut cursor = 0usize;
-    for (s_idx, e_idx, replacement) in replacements {
-        for line in &lines[cursor..s_idx] {
-            out_text.push_str(line);
+    // 改到同一段文字才算重叠；同一行上互不相交的两处可以一起改。
+    // Only edits of the same text overlap; two separate places on one line are fine.
+    replacements.sort_by_key(|(span, ..)| span.start);
+    for w in replacements.windows(2) {
+        let ((a, _, a_hunk), (b, _, b_hunk)) = (&w[0], &w[1]);
+        if b.start < a.end {
+            return Err(ToolsError::InvalidArgument(format!(
+                "overlapping edits: lines [{}, {}] and [{}, {}] change the same text; merge them into one edit",
+                a_hunk.start, a_hunk.end, b_hunk.start, b_hunk.end
+            )));
         }
-        out_text.push_str(&replacement);
-        cursor = e_idx;
     }
-    for line in &lines[cursor..] {
-        out_text.push_str(line);
+
+    // 顺序重组替换后的全文 / Reassemble updated text from non-overlapping spans.
+    let mut out_text = String::with_capacity(before_text.len());
+    let mut cursor = 0usize;
+    for (span, new_text, _) in &replacements {
+        out_text.push_str(&before_text[cursor..span.start]);
+        out_text.push_str(new_text);
+        cursor = span.end;
     }
+    out_text.push_str(&before_text[cursor..]);
 
     let after_bytes = encoding.encode(&out_text)?;
     let (after_blake3, after_rev_short) = compute_blake3(&after_bytes);
@@ -2126,11 +2129,13 @@ fn anchor_matches(hay: &str, needle: &str) -> (usize, Vec<usize>) {
     (count, offsets)
 }
 
-fn replace_anchor_with_eol_fallback(
+/// 换行归一后定位锚点，返回它在原文中的字节范围和按该处换行风格写好的新文本。
+/// Locate an anchor after EOL normalisation: its byte span in the original text and the new text in that place's EOL style.
+fn locate_anchor_with_eol_fallback(
     range_text: &str,
     old_anchor: &str,
     new_text: &str,
-) -> Option<String> {
+) -> Option<(std::ops::Range<usize>, String)> {
     if old_anchor.is_empty() {
         return None;
     }
@@ -2152,14 +2157,7 @@ fn replace_anchor_with_eol_fallback(
     } else {
         new_text.replace("\r\n", "\n")
     };
-
-    let mut out = String::with_capacity(
-        range_text.len() - (orig_end - orig_start) + normalized_new.len(),
-    );
-    out.push_str(&range_text[..orig_start]);
-    out.push_str(&normalized_new);
-    out.push_str(&range_text[orig_end..]);
-    Some(out)
+    Some((orig_start..orig_end, normalized_new))
 }
 
 /// 锚点在 [start, end] 内找不到（含越界、含 CRLF 归一后仍找不到），但在全文恰好出现一次时，
@@ -2680,11 +2678,26 @@ mod tests {
         assert!(bad_line.is_err());
         assert_eq!(fs::read(tmp.path().join("m.py")).unwrap(), initial);
 
-        // 2. 同一行两个互不相交的子串：定位成功，但按行区间重叠被拒绝。
+        // 2. 同一行两个互不相交的子串可以一起改（先后顺序、紧挨着都行）；改到同一段文字才报重叠。
         fs::write(tmp.path().join("o.py"), b"x = 1; y = 2\n").unwrap();
-        let (h, r) = resolve_edit_args(tmp.path(), "o.py", json!([{"old": "x = 1", "new": "x = 9"}, {"old": "y = 2", "new": "y = 8"}]), None, true).unwrap();
-        let err = prepare_edit(tmp.path(), "o.py", h, &r).unwrap_err();
-        assert!(err.to_string().contains("overlapping"), "{err}");
+        let edit = |edits: Value| {
+            let (h, r) = resolve_edit_args(tmp.path(), "o.py", edits, None, true).unwrap();
+            prepare_edit(tmp.path(), "o.py", h, &r).map(|p| String::from_utf8(p.after_bytes).unwrap())
+        };
+        assert_eq!(edit(json!([{"old": "y = 2", "new": "y = 8"}, {"old": "x = 1", "new": "x = 9"}])).unwrap(), "x = 9; y = 8\n");
+        assert_eq!(edit(json!([{"old": "x = 1;", "new": "x = 9,"}, {"old": " y = 2", "new": ""}])).unwrap(), "x = 9,\n");
+        for same in [json!([{"old": "x = 1; y", "new": "a"}, {"old": "y = 2", "new": "b"}]), json!([{"old": "x = 1", "new": "a"}, {"old": "x = 1", "new": "b"}])] {
+            let err = edit(same).unwrap_err();
+            assert!(err.to_string().contains("overlapping edits: lines [1, 1] and [1, 1]"), "{err}");
+        }
+        // 行号块的行范围可以相交，只要锚点不相交；CRLF 文件里跨行的块也按原文位置算。
+        fs::write(tmp.path().join("w.py"), b"a\r\nb; c\r\nd\r\n").unwrap();
+        let (_, r) = compute_blake3(b"a\r\nb; c\r\nd\r\n");
+        let out = prepare_edit(tmp.path(), "w.py", vec![
+            EditHunk { start: 1, end: 3, old_anchor: "c\nd".into(), new_text: "C\nD".into() },
+            EditHunk { start: 1, end: 2, old_anchor: "a\nb".into(), new_text: "A\nB".into() },
+        ], &r).unwrap().after_bytes;
+        assert_eq!(out, b"A\r\nB; C\r\nD\r\n".to_vec());
 
         // 3. 混合 CRLF/LF：只改命中区域，范围外字节原样保留，不整体换行。
         let mixed: &[u8] = b"a\r\nb\nc = 1\r\nd\ne\r\n";
@@ -2707,6 +2720,20 @@ mod tests {
         assert_eq!((h[0].start, h[0].end), (2, 3));
         let (h, _) = resolve_edit_args(tmp.path(), "z.md", json!([{"old": "第一行。\n", "new": "x\n"}]), None, true).unwrap();
         assert_eq!((h[0].start, h[0].end), (2, 2));
+    }
+
+    #[test]
+    fn crlf_anchor_starting_with_a_newline_replaces_the_whole_line_break() {
+        let tmp = TempDir::new().expect("tempdir");
+        fs::write(tmp.path().join("n.py"), b"a\r\nb\r\nc\r\n").unwrap();
+        let (h, r) = resolve_edit_args(tmp.path(), "n.py", json!([{"old": "\nb", "new": "\nB"}]), None, true).unwrap();
+        assert_eq!(String::from_utf8(prepare_edit(tmp.path(), "n.py", h, &r).unwrap().after_bytes).unwrap(), "a\r\nB\r\nc\r\n");
+        let (h, r) = resolve_edit_args(tmp.path(), "n.py", json!([{"old": "\nb", "new": " b"}]), None, true).unwrap();
+        assert_eq!(String::from_utf8(prepare_edit(tmp.path(), "n.py", h, &r).unwrap().after_bytes).unwrap(), "a b\r\nc\r\n");
+        // 换行风格混用的文件：命中处原来的换行不变。
+        fs::write(tmp.path().join("n.py"), b"a\r\nb\nc\n").unwrap();
+        let (h, r) = resolve_edit_args(tmp.path(), "n.py", json!([{"old": "\nb", "new": "\nB"}]), None, true).unwrap();
+        assert_eq!(String::from_utf8(prepare_edit(tmp.path(), "n.py", h, &r).unwrap().after_bytes).unwrap(), "a\r\nB\nc\n");
     }
 
     #[test]
