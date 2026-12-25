@@ -103,7 +103,7 @@ impl LocalProcess {
         #[cfg(windows)]
         {
             let job = crate::JobObject::new().map_err(|e| e.to_string())?;
-            let child = crate::windows_process::spawn_in_job(&mut cmd, &job).map_err(|e| e.to_string())?;
+            let child = crate::process_tree::spawn_in_job(&mut cmd, &job).map_err(|e| e.to_string())?;
             Ok(Self { child, job })
         }
         #[cfg(not(windows))]
@@ -145,7 +145,7 @@ impl LocalProcess {
                 let log = std::fs::read_to_string(profile.join(browser::LOG)).unwrap_or_default();
                 return Err(format!(
                     "Browser exited before DevToolsActivePort was written (profile may be in use): {}",
-                    log.chars().take(2000).collect::<String>()
+                    crate::output_limit::first_chars(&log, 2000)
                 ));
             }
             if let Some(endpoint) = browser::endpoint(profile) {
@@ -168,7 +168,7 @@ impl Drop for LocalProcess {
         }
         #[cfg(not(windows))]
         let _ = self.child.kill();
-        let _ = crate::windows_process::bounded_wait_child(&mut self.child, deadline);
+        let _ = crate::process_tree::bounded_wait_child(&mut self.child, deadline);
     }
 }
 
@@ -377,7 +377,7 @@ mod tests {
         let elsewhere = crate::JobObject::new().unwrap();
         let mut launcher = harness_process::command("ping");
         launcher.args(["-n", "120", "127.0.0.1"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        let child = crate::windows_process::spawn_in_job(&mut launcher, &elsewhere).unwrap();
+        let child = crate::process_tree::spawn_in_job(&mut launcher, &elsewhere).unwrap();
         let mut browser = LocalProcess { child, job: crate::JobObject::new().unwrap() };
         assert!(!browser.alive(), "the browser is what runs in the job");
 

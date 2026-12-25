@@ -1,4 +1,4 @@
-use super::w11_review_tests::Fixture;
+use super::test_support::Fixture;
 use super::*;
 use harness_runtime::cache_keepalive::Settings;
 use harness_types::{TokenUsage, WireRequest};
@@ -355,7 +355,7 @@ async fn capture_real_wire(registry: &ProviderRegistry, sid: &str, tag: &str) ->
     }
     // This fixture uses the real dispatch path without a session actor.
     // Settle that run before changing its route or starting the next turn.
-    append_internal_event(
+    commit_event(
         &registry.dispatcher,
         sid,
         "run.finished",
@@ -393,7 +393,7 @@ async fn provider_delete_revokes_main_and_child_wires_and_unpolled_probes() {
         .service
         .session_create(
             &f.admin,
-            w11_review_tests::command("create-keeper-revoke-child", json!({"workspace_id":"isolated"})),
+            test_support::command("create-keeper-revoke-child", json!({"workspace_id":"isolated"})),
         )
         .unwrap()["session_id"]
         .as_str()
@@ -564,6 +564,21 @@ async fn keepalive_interval_validation_and_persistence() {
     assert_eq!(cfg["config"]["provider_keepalive_intervals"]["test"], 90);
     assert_eq!(cfg["config"]["model_keepalive_intervals"]["test"]["one"], 45);
 }
+/// The view of a finished child shows why its keeper stopped. That must not grow with every child there ever was.
+#[harness_fixture_test::test]
+async fn the_states_of_stopped_keepers_do_not_pile_up() {
+    let f = Fixture::new();
+    let registry = &f.service.registry;
+    let publish = |id: &str, state: &str| registry.keeper_status(&SessionId::new(id), json!({"state":state}));
+    publish("alive", "keeping_alive");
+    for n in 0..5_000 {
+        publish(&format!("child-{n}"), "stopped");
+    }
+    let states = registry.cache_keepalive.status.lock().unwrap();
+    assert!(states.len() <= 1_000, "{} states", states.len());
+    assert!(states.contains_key("alive") && states.contains_key("child-4999"));
+}
+
 #[harness_fixture_test::test(start_paused = true)]
 async fn subagent_keeper_uses_custom_interval() {
     let clock = Arc::new(harness_types::ManualClock::new(1_000));
@@ -641,7 +656,7 @@ async fn sqlite_cache_keepalive_restart_probe_expiry_and_child_quota() {
     let clock = Arc::new(harness_types::ManualClock::new(now));
     let f = Fixture::with_clock(clock.clone());
     let create = |id| {
-        f.service.session_create(&f.admin, w11_review_tests::command(id, json!({"workspace_id":"isolated"}))).unwrap()
+        f.service.session_create(&f.admin, test_support::command(id, json!({"workspace_id":"isolated"}))).unwrap()
             ["session_id"]
             .as_str()
             .unwrap()

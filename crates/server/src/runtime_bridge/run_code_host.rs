@@ -12,7 +12,7 @@ mod summary;
 #[cfg(test)]
 mod tests;
 
-pub(super) use abort::AbortHook;
+pub(super) use abort::cancel_with;
 pub(super) use output::{
     annotate_log_truncation, cap_model_output, dedup_preflight_diagnostics, format_run_code_failure_json,
     model_view_applied_changes, model_view_run_code_logs, output_cap,
@@ -46,6 +46,8 @@ pub(super) struct SessionRunCodeHost {
     pub(super) gateway: Arc<Mutex<ToolGateway>>,
     pub(super) browser: harness_tools::browser::BrowserSession,
     pub(super) store: Store,
+    /// Knows the actor of this session, which holds the notes while the session runs.
+    pub(super) window_server: std::sync::Weak<crate::agy_mcp::AgyMcpServer>,
     pub(super) tokio_handle: tokio::runtime::Handle,
     pub(super) async_cancel: CancellationToken,
     pub(super) tracked_op_succeeded: bool,
@@ -178,10 +180,7 @@ impl SessionRunCodeHost {
         let read_only = self.readonly_tool_access;
         match name {
             "history" => return workbench::history_tool_from_store(&self.store, &self.session_id, args),
-            "ledger" => {
-                let (dispatcher, session) = (self.permissions.dispatcher(), &self.session_id);
-                return workbench::ledger_tool_from_store(&self.store, dispatcher, session, args, read_only.is_some());
-            }
+            "ledger" => return self.ledger(args),
             _ => (),
         }
         // Exists for scripts only, and is nothing but a number of ordinary checked reads.
@@ -254,6 +253,21 @@ impl SessionRunCodeHost {
         self.observe_callback(tool, args, result)
     }
 
+    fn ledger(&self, args: &Value) -> Served {
+        let actor = self.window_server.upgrade().and_then(|server| server.session_actor(&self.session_id));
+        let (dispatcher, readonly) = (self.permissions.dispatcher(), self.readonly_tool_access.is_some());
+        let answer = workbench::ledger_tool(&self.store, dispatcher, &self.session_id, actor, args, readonly);
+        self.tokio_handle.block_on(async {
+            tokio::select! { biased;
+                answer = answer => answer,
+                // An actor that ends waits for its tools, so no tool waits for it without an end.
+                () = self.async_cancel.cancelled() => {
+                    Err(ToolsError::Cancelled("CANCELLED: run_code call cancelled during h.ledger".to_owned()))
+                }
+            }
+        })
+    }
+
     /// Refuses a call that cannot run, before anybody is asked about it.
     fn check(&self, tool: &str, args: &Value) -> Served<()> {
         if canonical_permission_action(tool) == "bash" {
@@ -306,7 +320,7 @@ impl SessionRunCodeHost {
         let preview = tool_permission_preview(&root, tool, args);
         // Not a child of the script's token: the message tells which of the two ended the wait.
         let call_over = CancellationToken::new();
-        let _hook = AbortHook::cancels(cancel, &call_over);
+        let _hook = cancel_with(cancel, &call_over);
         let decision = if let Some(keeper) = keeper {
             let answer = keeper.permission(self, tool, resources, preview, &self.async_cancel, Some(&call_over));
             self.tokio_handle.block_on(answer)?
@@ -356,7 +370,7 @@ impl SessionRunCodeHost {
         let mut input = args.clone();
         input["action"] = json!("wait");
         let wait = self.async_cancel.child_token();
-        let _hook = AbortHook::cancels(cancel, &wait);
+        let _hook = cancel_with(cancel, &wait);
         let (value, changes) = self
             .tokio_handle
             .block_on(runner.child_results(&input, &wait, keeper.map(|keeper| (keeper, &*self))))
@@ -368,7 +382,7 @@ impl SessionRunCodeHost {
     fn image_gen(&self, args: &Value, cancel: Option<&CancelToken>) -> Served {
         let root = self.workspace_root();
         let wait = self.async_cancel.child_token();
-        let _hook = AbortHook::cancels(cancel, &wait);
+        let _hook = cancel_with(cancel, &wait);
         let result = self.tokio_handle.block_on(image_gen::generate(&root, self.chatgpt.as_deref(), args, &wait))?;
         if let Some(job) = &self.h_summary.receipt_job {
             job.record_write()?;

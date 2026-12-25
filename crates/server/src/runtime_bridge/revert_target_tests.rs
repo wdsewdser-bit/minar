@@ -1,4 +1,4 @@
-use super::w11_review_tests::{command, Fixture};
+use super::test_support::{command, Fixture};
 use super::*;
 pub(super) async fn send(f: &Fixture, sid: &str, id: &str) {
     let count = f.events(sid, "run.finished").len();
@@ -10,13 +10,7 @@ pub(super) async fn send(f: &Fixture, sid: &str, id: &str) {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(sid, "run.finished").len() == count {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(sid, count + 1).await;
 }
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn decision_request_and_prefetch_history_exclude_reverted_reply() {
@@ -237,16 +231,27 @@ fn admit_rewind_team_child(f: &Fixture, parent: &str, child: &str, kind: harness
 
     // Use the real team/session admission, but leave workers idle. The rewind
     // must use their durable ancestry even without a live agent to enumerate.
-    sessions::insert_api_child_session(
+    let run = sessions::ChildRun {
+        provider: "test",
+        model: "one",
+        tier: Tier::Med,
+        thinking: ThinkingLevel::Off,
+        features: &HarnessFeatures::default(),
+        api: Some(subagent::api::ChildSettings { readonly: false, max_rollovers: 0, native_claude: false }),
+        job: Some(BackgroundSubagentJob {
+            id: format!("job-{child}"),
+            parent: parent.into(),
+            origin_run: format!("run-{parent}"),
+            child: child.into(),
+            call: child.into(),
+            team: Some(TeamCardSpec { task: "write fixture files".into(), needs: None, acceptance: None }),
+        }),
+    };
+    sessions::insert_child_session(
         &f.service.dispatcher,
         parent,
         child,
-        "test",
-        "one",
-        Tier::Med,
-        ThinkingLevel::Off,
-        &HarnessFeatures::default(),
-        subagent::api::ChildSettings { readonly: false, max_rollovers: 0, native_claude: false },
+        run,
         sessions::ChildSessionMeta {
             name_base: child,
             task_summary: "write fixture files",
@@ -257,14 +262,6 @@ fn admit_rewind_team_child(f: &Fixture, parent: &str, child: &str, kind: harness
             readonly: false,
             automatic: false,
         },
-        Some(BackgroundSubagentJob {
-            id: format!("job-{child}"),
-            parent: parent.into(),
-            origin_run: format!("run-{parent}"),
-            child: child.into(),
-            call: child.into(),
-            team: Some(TeamCardSpec { task: "write fixture files".into(), needs: None, acceptance: None }),
-        }),
         Some(kind),
     )
     .unwrap();
@@ -429,13 +426,7 @@ async fn send_failing(f: &Fixture, sid: &str, id: &str) {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(sid, "run.finished").len() == count {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(sid, count + 1).await;
 }
 fn user_ids(f: &Fixture, sid: &str) -> Vec<String> {
     f.service
@@ -512,7 +503,7 @@ async fn explicit_model_survives_failed_turn_catalog_refresh_revert_and_window_c
     }
     send_failing(&f, &sid, "failed-explicit").await;
     assert_eq!(f.events(&sid, "run.finished")[0]["status"], "failed");
-    f.service.refresh_catalog_sessions().await.unwrap();
+    f.service.refresh_catalog_sessions().await;
     f.service
         .session_context_mutate(
             &f.admin,
@@ -589,6 +580,7 @@ async fn failed_api_run_finalizes_once_and_retry_discards_abandoned_text() {
                     mode: "baseline".into(),
                     cursor: None,
                 },
+                Default::default(),
             )
             .unwrap();
         assert!(replay
@@ -652,4 +644,109 @@ async fn revert_before_user_message_of_failed_run_after_window_change_succeeds()
         )
         .unwrap_err();
     assert_ne!(unknown.message, "NOTHING_TO_REVERT");
+}
+
+// 配对设备确实没有 exec；仅文件/双回退拒绝不是供应商问题，不能放宽安全边界。
+// Paired phone scopes lack exec; file revert denial is real authorization, not provider health.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reverting_files_requires_exec_but_reverting_the_context_does_not() {
+    let f = Fixture::new();
+    let sid = f.create();
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "revert-seed",
+                json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"seed"}]}),
+            ),
+        )
+        .await
+        .unwrap();
+    f.finalized(&sid).await;
+    let mut paired = f.admin.clone();
+    paired.scopes =
+        vec![harness_types::DeviceScope::Read, harness_types::DeviceScope::Send, harness_types::DeviceScope::Approve];
+    let cp = f.service.session_get(json!({"session_id":sid})).unwrap()["active_checkpoint_id"].clone();
+    for mode in ["files_only", "both"] {
+        let error = f
+            .service
+            .session_context_mutate(
+                &paired,
+                "session.revert",
+                command(
+                    mode,
+                    json!({"session_id":sid,"expected_seq":f.seq(&sid),"target_checkpoint_id":cp,"mode":mode}),
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.message, "FORBIDDEN");
+    }
+    f.service
+        .session_context_mutate(
+            &paired,
+            "session.revert",
+            command(
+                "context",
+                json!({"session_id":sid,"expected_seq":f.seq(&sid),"target_checkpoint_id":cp,"mode":"context_only"}),
+            ),
+        )
+        .await
+        .unwrap();
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paired_device_can_revert_the_files_and_both() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let now = auth::now_ms();
+    let (code, _) = auth::Auth::new(f.service.store.clone())
+        .create_pair(
+            &f.admin,
+            vec![
+                harness_types::DeviceScope::Read,
+                harness_types::DeviceScope::Send,
+                harness_types::DeviceScope::Approve,
+                harness_types::DeviceScope::Exec,
+            ],
+            120,
+            now,
+            None,
+        )
+        .unwrap();
+    let auth = auth::Auth::new(f.service.store.clone());
+    let (_, token) = auth.consume(&code, "own phone", "web", auth::PairSource::Lan, now).unwrap();
+    let phone = auth.by_token(&token, now).unwrap();
+    assert!(phone.scopes.contains(&harness_types::DeviceScope::Exec));
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "exec-seed",
+                json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"seed"}]}),
+            ),
+        )
+        .await
+        .unwrap();
+    f.finalized(&sid).await;
+    let cp = f.service.session_get(json!({"session_id":sid})).unwrap()["active_checkpoint_id"].clone();
+    for mode in ["files_only", "both"] {
+        let root = f.service.resolve_workspace_path("isolated").unwrap();
+        let mut gateway = ToolGateway::new(&root, f.service.store.clone(), HarnessFeatures::vanilla_classic());
+        gateway.attach_session(WorkspaceId::new("isolated"), SessionId::new(&sid));
+        gateway.write("paired-revert.txt", "own file", harness_tools::WriteOptions::default()).unwrap();
+        assert!(root.join("paired-revert.txt").exists());
+        f.service
+            .session_context_mutate(
+                &phone,
+                "session.revert",
+                command(
+                    mode,
+                    json!({"session_id":sid,"expected_seq":f.seq(&sid),"target_checkpoint_id":cp,"mode":mode}),
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(!root.join("paired-revert.txt").exists());
+    }
 }

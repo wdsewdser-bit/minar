@@ -7,9 +7,14 @@
 //! which is ended directly, without starting `taskkill`.
 
 use std::process::{Child, Command};
+use std::time::Duration;
 
 #[cfg(windows)]
 use std::sync::{Arc, OnceLock};
+
+/// Until a model process has started and answered. Two seconds as a rule, but on a machine under full load it can take
+/// half a minute, and to give up then fails the whole turn.
+pub(crate) const START_LIMIT: Duration = Duration::from_secs(90);
 
 #[cfg(windows)]
 fn shared_job() -> Option<Arc<harness_tools::JobObject>> {

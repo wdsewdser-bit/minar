@@ -19,7 +19,7 @@ use self::read_pool::ReadPool;
 use self::slow_log::{report_slow, slow_write_line};
 use crate::blobs::cleanup_stale_tmp_files;
 use crate::cached_sql::STATEMENT_CACHE;
-use crate::disk_space::{available_disk_bytes, DiskSpaceBudget};
+use crate::disk_space::{volume_space, DiskSpaceBudget};
 use crate::migrate::apply_migrations;
 use crate::StoreError;
 
@@ -171,6 +171,10 @@ impl Store {
         let mut write_conn = open_writer(&db_path, !hot, WRITER_CHECKPOINT_PAGES)?;
         if !hot {
             write_conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+            if let Err(e) = crate::update_copy::copy_before_update(&write_conn, &config.root_dir) {
+                // The update itself needs little room and is undone as a whole when it fails.
+                eprintln!("Warning: there is no copy of the database from before this update: {e}");
+            }
             apply_migrations(&mut write_conn)?;
             crate::message_cleanup::cleanup_duplicate_user_messages(&mut write_conn, &config.root_dir)?;
         }
@@ -365,7 +369,7 @@ impl Store {
     pub fn disk_space_status(&self) -> Result<DiskSpaceStatus, StoreError> {
         let available_bytes = match self.inner.config.simulated_free_bytes {
             Some(v) => v,
-            None => available_disk_bytes(&self.inner.config.root_dir)?,
+            None => volume_space(&self.inner.config.root_dir)?.available,
         };
         Ok(DiskSpaceStatus {
             available_bytes,

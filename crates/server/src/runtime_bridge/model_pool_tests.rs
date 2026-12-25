@@ -1,7 +1,7 @@
 use super::*;
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn discovery_fallback_never_removes_configured_or_saved_subscription_models() {
-    let f = w11_review_tests::Fixture::new();
+    let f = test_support::Fixture::new();
     let sid = f.create();
     let stored_sid = sid.clone();
     f.service.store.write_with(move|tx,_|{tx.execute("UPDATE session SET backend_id='test',model_id='claude-sonnet-5-5',settings_json=json_set(settings_json,'$.explicit_model','test/custom-saved-model') WHERE id=?1",[&sid])?;Ok(())}).unwrap();
@@ -28,7 +28,7 @@ async fn discovery_fallback_never_removes_configured_or_saved_subscription_model
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_saved_model_belongs_to_every_provider_whose_id_starts_its_name() {
-    let f = w11_review_tests::Fixture::new();
+    let f = test_support::Fixture::new();
     let sid = f.create();
     let explicit =
         "UPDATE session SET settings_json=json_set(settings_json,'$.explicit_model','team/a/custom') WHERE id=?1";

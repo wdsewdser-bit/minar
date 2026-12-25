@@ -4,8 +4,9 @@ use harness_server_core::{
     message_projection, prefetch_contract, text_decode, Error, Result,
 };
 use harness_store::{
-    part_compaction::{self, coalesce_part, slice_event, EventBounds},
-    Store,
+    event_log::{append_in_tx, AppendedEvent, NewEvent},
+    part_packing::{self, coalesce_part, slice_event, EventBounds},
+    Store, StoreError,
 };
 pub use harness_types::events::LiveBlock;
 use harness_types::DeviceScope;
@@ -26,7 +27,7 @@ const MAX_SCAN_ROWS: usize = 8192;
 pub const CHILD_VIEW_EXCLUDED_TYPES: [&str; 4] = ["job.changed", "file.change", "file.preflight", "preflight.checked"];
 pub const PAGE_BYTES: usize = 256 * 1024;
 pub const BATCH_BYTES: usize = 512 * 1024;
-const ROW_BYTES: usize = part_compaction::REPLAY_ROW_BYTES;
+const ROW_BYTES: usize = part_packing::REPLAY_ROW_BYTES;
 /// 基线页最多扫描的行数倍数与单个合并分块的正文上限 / Baseline scan multiplier and merged part text cap.
 const PART_SCAN_FACTOR: usize = 64;
 
@@ -63,6 +64,34 @@ pub struct BaselineCheckpoint {
 
 pub struct BaselineResume {
     pub checkpoint: Option<BaselineCheckpoint>,
+}
+
+/// What the client of a subscription understands beyond whole events and whole live blocks.
+#[derive(Default)]
+pub struct SubscribeOptions {
+    /// A live block that grows is sent as its new end.
+    pub live_deltas: bool,
+    /// The baseline of a single session starts at its last turns; older ones are read as history.
+    pub timeline_v1: bool,
+    /// The stream parts of a finished message are joined in a baseline.
+    pub compact_baseline: bool,
+    /// The client can go on with a baseline that was cut off.
+    pub baseline_resume: Option<BaselineResume>,
+}
+
+/// Which events of a session [`Dispatcher::history_page`] reads, and in which form.
+#[derive(Clone, Copy, Default)]
+pub struct HistoryRequest<'a> {
+    pub session: &'a str,
+    /// Session numbers, both exclusive.
+    pub after: u64,
+    pub before: Option<u64>,
+    pub limit: usize,
+    pub timeline_v1: bool,
+    /// Start at the last turns before `before` instead of at `after`.
+    pub recent: bool,
+    /// The view of a subagent's session: event types it does not draw are left out, tool output is read on demand.
+    pub child_view: bool,
 }
 
 // Only a frozen page needs to retain a whole block. After it is sent, the
@@ -127,9 +156,27 @@ struct ContentCursor {
     text: String,
 }
 
+/// How far the event log went when it was read last, for everybody who polls.
+struct Cut {
+    generation: u64,
+    read_at: std::time::Instant,
+    high: u64,
+    floor: u64,
+}
+
 struct State {
     live: BTreeMap<String, Arc<LiveFrame>>,
-    cut: Option<(u64, std::time::Instant, u64, u64)>,
+    cut: Option<Cut>,
+}
+
+impl State {
+    /// A slow reader can arrive after a faster one that read later. With its older cut the next poll of the others would
+    /// find them ahead of the log, and they would have to load everything again.
+    fn remember_cut(&mut self, cut: Cut) {
+        if self.cut.as_ref().is_none_or(|known| known.high <= cut.high) {
+            self.cut = Some(cut);
+        }
+    }
 }
 #[derive(Clone)]
 pub struct Dispatcher {
@@ -293,6 +340,21 @@ fn notify(method: &str, params: Value) -> Value {
 fn budget() -> Error {
     Error::rpc(-32008, "BUDGET_EXHAUSTED")
 }
+/// Puts a new session on the global stream, so that the devices that follow it (phones) subscribe to the session too.
+pub fn list_session_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    event_id: &str,
+    session_id: &str,
+    title: &str,
+    at_ms: i64,
+) -> std::result::Result<AppendedEvent, StoreError> {
+    let title: String = title.chars().take(200).collect();
+    let payload = json!({ "session_id": session_id, "title": title });
+    let kind = "session.listed";
+    let event =
+        NewEvent { event_id, stream_id: "global", kind, at_ms, operation_id: None, run_id: None, payload: &payload };
+    append_in_tx(tx, &event)
+}
 /// Historical/reconnected clients get the persisted turn quota reading with the terminal event.
 pub fn project_run_quota_end(store: &Store, event: &mut Value) {
     let (Some(sid), Some(run)) = (event["stream_id"].as_str(), event["run_id"].as_str()) else {
@@ -384,8 +446,8 @@ impl Dispatcher {
 
     pub fn enqueue_stream_part(
         &self,
-        op: impl Fn(&rusqlite::Transaction<'_>) -> std::result::Result<(), harness_store::StoreError> + Send + 'static,
-        done: impl FnOnce(std::result::Result<(), harness_store::StoreError>) + Send + 'static,
+        op: impl Fn(&rusqlite::Transaction<'_>) -> std::result::Result<(), StoreError> + Send + 'static,
+        done: impl FnOnce(std::result::Result<(), StoreError>) + Send + 'static,
     ) -> Result<()> {
         // Do not capture a Store handle in its own writer callback.
         let changes = self.changes.clone();
@@ -402,11 +464,7 @@ impl Dispatcher {
 
     // Only the bridge calls this with append-only, consecutive turn state.
     // A reader still holding a frozen page gets its own immutable revision.
-    pub fn append_live(&self, session: &str, id: &str, rev: u64, text: &str, reasoning: &str) -> Result<()> {
-        self.append_live_with_meta(session, id, rev, text, reasoning, None, None)
-    }
-
-    pub fn append_live_with_meta(
+    pub fn append_live(
         &self,
         session: &str,
         id: &str,
@@ -542,10 +600,6 @@ impl Dispatcher {
         self.notify_change();
         Ok(result)
     }
-    /// 会话目录变更：在新会话自己的 stream 之外，再往 global 里放一条 session.listed，
-    /// 让订阅了 global 的其他设备（手机）知道要补订阅这个会话。同一会话只写一次。
-    /// Session directory event: besides the session's own stream, mirror a session.listed into
-    /// global so other devices (phones) subscribed to global learn about the new session. Idempotent.
     pub fn remove_session_live(&self, session_id: &str) {
         let mut state = self.state.lock().expect("dispatcher");
         state.live.retain(|_, b| b.session_id != session_id);
@@ -553,44 +607,14 @@ impl Dispatcher {
         self.content_cursor.lock().expect("content cursor").take_if(|c| c.sid == session_id);
         self.notify_change();
     }
-    pub fn publish_session_listed(&self, session_id: &str, title: &str, at_ms: i64) -> Result<()> {
-        if session_id.is_empty() || session_id == "global" {
-            return Err(Error::invalid());
-        }
-        let id = session_id.to_owned();
-        let title: String = title.chars().take(200).collect();
-        let event_id = random_secret()?;
-        self.store.write_with(move |tx, _| {
-            let exists: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM event WHERE stream_id='global' AND type='session.listed' AND json_extract(payload_json,'$.session_id')=?1)",
-                [&id],
-                |r| r.get(0),
-            )?;
-            if !exists {
-                tx.execute("UPDATE stream SET last_seq=last_seq+1 WHERE id='global'", [])?;
-                let seq: i64 =
-                    tx.query_row("SELECT last_seq FROM stream WHERE id='global'", [], |r| {
-                        r.get(0)
-                    })?;
-                tx.execute(
-                    "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json) VALUES (?1,'global',?2,'session.listed',1,?3,?4)",
-                    (&event_id, seq, at_ms, json!({"session_id": id, "title": title}).to_string()),
-                )?;
-            }
-            Ok(())
-        })?;
-        Ok(())
-    }
     fn cut(&self, force_fresh: bool) -> Result<(u64, u64)> {
         let generation = self.store.write_generation();
         let active: Vec<_> = {
-            let mut state = self.state.lock().expect("dispatcher");
-            if force_fresh {
-                state.cut = None;
-            } else if let Some((version, at, high, floor)) = state.cut {
+            let state = self.state.lock().expect("dispatcher");
+            if let Some(cut) = state.cut.as_ref().filter(|_| !force_fresh) {
                 // Also refresh occasionally for writers on independent connections.
-                if version == generation && at.elapsed() < std::time::Duration::from_secs(2) {
-                    return Ok((high, floor));
+                if cut.generation == generation && cut.read_at.elapsed() < std::time::Duration::from_secs(2) {
+                    return Ok((cut.high, cut.floor));
                 }
             }
             state.live.values().map(|b| (b.session_id.clone(), b.message_id.clone())).collect()
@@ -603,7 +627,7 @@ impl Dispatcher {
                 [],
                 |r| r.get(0),
             )?;
-            let floor: u64 = part_compaction::floor(&snapshot, h + 1)?;
+            let floor: u64 = part_packing::floor(&snapshot, h + 1)?;
             let mut retired = Vec::new();
             if !active.is_empty() {
                 let mut q = snapshot.prepare_cached("SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND gseq<=?2 AND type='message.finalized' AND json_extract(payload_json,'$.message_id')=?3)")?;
@@ -619,7 +643,7 @@ impl Dispatcher {
         for id in retired {
             state.live.remove(&id);
         }
-        state.cut = Some((generation, std::time::Instant::now(), h, floor));
+        state.remember_cut(Cut { generation, read_at: std::time::Instant::now(), high: h, floor });
         Ok((h, floor))
     }
     fn freeze_live(state: &State, subscription: &Subscription, changed: bool) -> Result<VecDeque<Arc<LiveFrame>>> {
@@ -637,23 +661,8 @@ impl Dispatcher {
         }
         Ok(out)
     }
-    pub fn begin(&self, device: &Device, request: Subscribe) -> Result<Replay> {
-        self.begin_with_live_deltas(device, request, false)
-    }
-
-    pub fn begin_with_live_deltas(&self, device: &Device, request: Subscribe, live_deltas: bool) -> Result<Replay> {
-        self.begin_with_timeline(device, request, live_deltas, false, false, None)
-    }
-
-    pub fn begin_with_timeline(
-        &self,
-        device: &Device,
-        request: Subscribe,
-        live_deltas: bool,
-        timeline_v1: bool,
-        compact_baseline: bool,
-        baseline_resume: Option<BaselineResume>,
-    ) -> Result<Replay> {
+    pub fn begin(&self, device: &Device, request: Subscribe, options: SubscribeOptions) -> Result<Replay> {
+        let SubscribeOptions { live_deltas, timeline_v1, compact_baseline, baseline_resume } = options;
         device.require(DeviceScope::Read)?;
         if request.session_ids.len() > 500 || request.session_ids.iter().any(|s| s.is_empty() || s == "global") {
             return Err(Error::invalid());
@@ -734,7 +743,7 @@ impl Dispatcher {
             cp.window
         } else if timeline_v1 && mode == Mode::Baseline && subscription.sessions.len() == 1 {
             let session = subscription.sessions.first().expect("one session");
-            self.store.read_with(|c| part_compaction::recent_window(c, session, h, true, RECENT_TURNS))?
+            self.store.read_with(|c| part_packing::recent_window(c, session, h, true, RECENT_TURNS))?
         } else {
             None
         };
@@ -868,10 +877,10 @@ impl Dispatcher {
     /// or below `through` equals a direct read, because rows cover disjoint, ordered seq ranges.
     fn note_seqs(&self, cache: &mut Option<NoteSeqs>, sid: &str, through: u64) -> Result<BTreeSet<u64>> {
         if !cache.as_ref().is_some_and(|c| c.sid == sid && c.through >= through) {
-            let all = self.store.read_with(|c| part_compaction::session_seqs(c, sid, u64::MAX))?;
+            let all = self.store.read_with(|c| part_packing::session_seqs(c, sid, u64::MAX))?;
             let covered = all.last().copied().unwrap_or(0);
             if covered < through {
-                return Ok(self.store.read_with(|c| part_compaction::session_seqs(c, sid, through))?);
+                return Ok(self.store.read_with(|c| part_packing::session_seqs(c, sid, through))?);
             }
             *cache = Some(NoteSeqs { sid: sid.to_owned(), through: covered, all });
         }
@@ -1074,21 +1083,9 @@ impl Dispatcher {
         Ok(json!({"text": &text[offset..end], "next_offset": (end < text.len()).then_some(end)}))
     }
 
-    pub fn history_page(&self, session: &str, after: u64, before: Option<u64>, limit: usize) -> Result<Value> {
-        self.history_page_with_window(session, after, before, limit, false, false, false)
-    }
-
     /// A read-only timeline page with the same byte budget and projections as baseline replay.
-    pub fn history_page_with_window(
-        &self,
-        session: &str,
-        after: u64,
-        before: Option<u64>,
-        limit: usize,
-        timeline_v1: bool,
-        recent: bool,
-        child_view: bool,
-    ) -> Result<Value> {
+    pub fn history_page(&self, request: HistoryRequest<'_>) -> Result<Value> {
+        let HistoryRequest { session, after, before, limit, timeline_v1, recent, child_view } = request;
         let (through, after, cut, earlier) = self
             .store
             .read_with(|c| {
@@ -1097,16 +1094,16 @@ impl Dispatcher {
                     return Ok(None);
                 };
                 let cut =
-                    part_compaction::gseq_at_seq(&snapshot, session, before.map_or(through, |n| n.saturating_sub(1)))?;
+                    part_packing::gseq_at_seq(&snapshot, session, before.map_or(through, |n| n.saturating_sub(1)))?;
                 let window = if recent {
-                    part_compaction::recent_window(&snapshot, session, cut, false, RECENT_TURNS)?
+                    part_packing::recent_window(&snapshot, session, cut, false, RECENT_TURNS)?
                 } else {
                     None
                 };
                 let after = window.map_or(after, |(seq, _)| seq - 1);
                 Ok(Some((
                     through,
-                    part_compaction::gseq_at_seq(&snapshot, session, after)?,
+                    part_packing::gseq_at_seq(&snapshot, session, after)?,
                     cut,
                     window.map(|(seq, _)| seq),
                 )))
@@ -1180,7 +1177,7 @@ impl Dispatcher {
         let scan = if merge { (row_limit * PART_SCAN_FACTOR).min(MAX_SCAN_ROWS).max(row_limit) } else { row_limit };
         let (events,last,done,read,decoded,requested,floor)=self.store.read_with(move |c| {
             let snapshot=c.unchecked_transaction()?;
-            let floor=part_compaction::floor(&snapshot,h+1)?;
+            let floor=part_packing::floor(&snapshot,h+1)?;
             // 先用 stream 索引限制行和切点，再构造有大小上限的 JSON；SQL LIMIT 也限制排序缓冲 / Index-filter rows/cut before size-limited JSON construction; LIMIT also bounds the sorter.
             let mut q=snapshot.prepare("WITH selected AS MATERIALIZED (
                 SELECT gseq FROM event INDEXED BY event_stream_gseq
@@ -1253,7 +1250,7 @@ impl Dispatcher {
                         let event=event?;
                         let size=if meta.is_some() {serde_json::to_vec(&event)?.len()} else {raw.len()};
                         if bytes+size>PAGE_BYTES-2048 {return Ok((Some(out),last,false,read+1,decoded,requested,floor));}
-                        let gseq=event["gseq"].as_str().and_then(|s|s.parse::<u64>().ok()).ok_or_else(|| harness_store::StoreError::InvalidArgument("invalid stored gseq".into()))?;
+                        let gseq=event["gseq"].as_str().and_then(|s|s.parse::<u64>().ok()).ok_or_else(|| StoreError::InvalidArgument("invalid stored gseq".into()))?;
                         let added=event["data"]["text"].as_str().map_or(0,str::len);
                         if merge && out.last_mut().is_some_and(|previous|coalesce_part(previous,&event)) {
                             bytes+=added;
@@ -1453,5 +1450,20 @@ impl Dispatcher {
             });
         }
         self.advance(sub)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_older_cut_does_not_replace_a_newer_one() {
+        let cut = |high| Cut { generation: 1, read_at: std::time::Instant::now(), high, floor: 0 };
+        let mut state = State { live: BTreeMap::new(), cut: None };
+        for (arrives, known) in [(7, 7), (5, 7), (7, 7), (9, 9)] {
+            state.remember_cut(cut(arrives));
+            assert_eq!(state.cut.as_ref().unwrap().high, known);
+        }
     }
 }

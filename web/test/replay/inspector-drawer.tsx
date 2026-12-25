@@ -1,8 +1,7 @@
 import { createSignal, Show } from "solid-js";
 import { render } from "solid-js/web";
 import { InspectorShell } from "../../src/features/inspector/InspectorShell.tsx";
-import "../../src/styles/base.css";
-import "../../src/styles/studio-v2.css";
+import "../../src/styles/index.css";
 
 const [open, setOpen] = createSignal(false);
 const [docked, setDocked] = createSignal(false);
@@ -23,6 +22,8 @@ render(
           active="agents"
           counts={{}}
           onTab={() => {}}
+          approvals={0}
+          onApprovals={() => {}}
           onClose={() => setOpen(false)}
           onBack={() => detail() && !setDetail(false)}
         >

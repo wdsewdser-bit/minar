@@ -1,4 +1,4 @@
-use super::w11_review_tests::{command, Fixture};
+use super::test_support::{command, Fixture};
 use super::*;
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn permission_modes_persist_and_apply_to_the_next_tool_call() {
@@ -13,7 +13,7 @@ async fn permission_modes_persist_and_apply_to_the_next_tool_call() {
             .await
             .unwrap();
         assert_eq!(f.service.session_get(json!({"session_id":sid})).unwrap()["summary"]["policy_id"], policy);
-        let runner = f.service.sessions.lock().unwrap()[&sid].tool_runner.clone();
+        let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
         let sid2 = sid.clone();
         let (name, args) = if policy == "auto_edits" {
             (
@@ -31,13 +31,7 @@ async fn permission_modes_persist_and_apply_to_the_next_tool_call() {
             runner.execute(CallId::new(format!("{sid2}-{id}")), name.into(), args, CancellationToken::new()).await
         });
         if policy == "default" {
-            tokio::time::timeout(Duration::from_secs(30), async {
-                while f.events(&sid, "permission.requested").len() == count {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .unwrap();
+            f.until("another question", || f.events(&sid, "permission.requested").len() != count).await;
             let pid = f.events(&sid, "permission.requested").last().unwrap()["permission_id"].clone();
             f.service
                 .permission_reply(&f.admin, command("allow-ask", json!({"permission_id":pid,"decision":"once"})))

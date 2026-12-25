@@ -149,7 +149,7 @@ async fn references_go_to_the_edit_endpoint() {
 }
 
 /// Spends image quota on the real subscription. Read-only: never refreshes or rewrites a stored login.
-/// IMAGE_PROBE_OUT=dir cargo test -p harness-providers --features chatgpt-experimental live_image -- --ignored --nocapture
+/// IMAGE_PROBE_OUT=dir cargo test -p harness-providers live_image -- --ignored --nocapture
 #[tokio::test]
 #[ignore = "real subscription request"]
 async fn live_image_probe() {

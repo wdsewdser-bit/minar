@@ -14,7 +14,7 @@ function keys(name: string) {
 }
 const events = source("../../../crates/types/src/events.rs");
 const live = source("../../../crates/types/src/live.rs");
-const features = source("../../../crates/types/src/features/mod.rs");
+const features = source("../../../crates/types/src/features.rs");
 const replay = source("../../../crates/server-export/src/replay.rs");
 function fields(file: string, name: string) {
   const body = file.split("pub struct " + name + " {")[1]?.split(/^}/m)[0];
@@ -48,7 +48,7 @@ for (const [name, preset] of Object.entries(PRESET_FEATURES)) {
 }
 
 test("every state of a job and of a daemon has a name", () => {
-  const jobs = source("../../../crates/tools/src/jobs.rs")
+  const jobs = source("../../../crates/tools/src/jobs/record.rs")
     .split("impl JobState {")[1]
     ?.split(/^}/m)[0]
     .matchAll(/Self::\w+ => "(\w+)"/g);

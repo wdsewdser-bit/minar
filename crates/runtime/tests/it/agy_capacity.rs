@@ -1,9 +1,10 @@
-//! 模型容量与字节上限交接 / Model capacity and byte-limit handoff.
+//! Model capacity and byte-limit handoff.
 use harness_context::HandoffAction;
 use harness_runtime::{ContextAssemblyConfig, TowerEngine};
 use harness_types::{HarnessFeatures, RequestCapabilities};
 
 use crate::support::stored_config;
+
 #[test]
 fn agy_handoff_uses_model_capacity_and_leaves_headroom() {
     let mut engine = TowerEngine::new(ContextAssemblyConfig::default());
@@ -52,11 +53,9 @@ fn soft_watermarks_preserve_status_without_advice_and_hard_watermark_still_force
 
 #[tokio::test]
 async fn actor_refreshes_context_from_the_routed_model() {
+    use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
     use harness_runtime::actor::{BoxFuture, ModelStream};
-    use harness_runtime::{
-        fake::{FakeBackend, FakeStepScript, FakeToolRunner},
-        RuntimeBackend, SessionActorHandle, TierRouterConfig, TurnRequest,
-    };
+    use harness_runtime::{RuntimeBackend, SessionActorHandle, TierRouterConfig, TurnRequest};
     use harness_types::{
         ModelEvent, PreparedRequest, ProviderError, ProviderId, SessionId, ThinkingLevel, Tier, TierBindingInfo,
         TierBindingTarget, TokenUsage,

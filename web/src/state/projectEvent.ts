@@ -6,6 +6,7 @@ import type {
   JobNotification,
   PermissionRule,
   SessionView,
+  ThinkingStatus,
   Tier,
   TimelineMessage,
 } from "../types.ts";
@@ -76,7 +77,7 @@ function humanInputId(event: DurableEvent): string | undefined {
   return String(event.data.message_id ?? event.data.input_id ?? "") || undefined;
 }
 
-/** 哪些通知消息开出的回合有可见产出（文字、思考或工具调用）/ Notification messages whose run produced visible output. */
+/** Notifications whose turn had something to show: text, thinking or a tool call. */
 function notificationTurnsWithOutput(events: readonly DurableEvent[]): Set<string> {
   const byInput = new Map<string, string>();
   const byRun = new Map<string, string>();
@@ -97,7 +98,7 @@ function notificationTurnsWithOutput(events: readonly DurableEvent[]): Set<strin
       event.type === "message.part" ||
       (event.type === "tool.state" && !String(d.call_id ?? "").startsWith("prefetch"))
     ) {
-      // 工具事件不带回合号，算在当时开着的回合上 / Tool events carry no run id; they count for the open run.
+      // Tool events carry no run id; they count for the open run.
       const owner = byRun.get(event.run_id ?? openRun ?? "");
       if (owner) out.add(owner);
     }
@@ -189,7 +190,6 @@ function contextUsed(next: SessionView, evt: DurableEvent, d: EventData): Sessio
 }
 
 function inputEnqueued(next: SessionView, evt: DurableEvent, d: EventData): SessionView {
-  // 标题只来自服务端会话字段；用户消息事件不再本地推导标题。
   // Titles come only from the server session field; input events never derive titles locally.
   const id = String(d.message_id ?? d.input_id ?? "");
   next = {
@@ -238,28 +238,6 @@ function runFinished(next: SessionView, evt: DurableEvent, d: EventData): Sessio
   return next;
 }
 
-function messageStarted(next: SessionView, d: EventData): SessionView {
-  const messageId = String(d.message_id ?? "");
-  const role = String(d.role ?? "assistant");
-  const alreadyFinalized = next.messages.some((m) => m.message_id === messageId && m.finalized);
-  if (messageId && !alreadyFinalized && !next.liveBlocks[messageId]) {
-    next = {
-      ...next,
-      liveBlocks: {
-        ...next.liveBlocks,
-        [messageId]: {
-          session_id: next.session_id,
-          message_id: messageId,
-          rev: "0",
-          text: "",
-          role,
-        },
-      },
-    };
-  }
-  return next;
-}
-
 function messageFinalized(next: SessionView, evt: DurableEvent, d: EventData): SessionView {
   const messageId = String(d.message_id ?? "");
   const role = String(d.role ?? "assistant");
@@ -289,7 +267,7 @@ function messageFinalized(next: SessionView, evt: DurableEvent, d: EventData): S
       notification: jobNotification(d),
       text,
       reasoning: typeof d.reasoning === "string" ? d.reasoning : undefined,
-      thinkingStatus: d.thinking_status as import("../types.ts").ThinkingStatus | undefined,
+      thinkingStatus: d.thinking_status as ThinkingStatus | undefined,
       parts: Array.isArray(d.parts) ? d.parts : undefined,
       orderSource: d.order_source as TimelineMessage["orderSource"],
       attachments: Array.isArray(d.attachments) ? d.attachments : undefined,
@@ -408,7 +386,7 @@ function pinChanged(next: SessionView, d: EventData): SessionView {
   return next;
 }
 
-// 同一不可变激活投影用于在线和重连 / The same immutable activation projection drives live and replay.
+// The same immutable activation projection drives live and replay.
 function contextActivated(next: SessionView, evt: DurableEvent, d: EventData): SessionView {
   if (
     ["skeletal_handoff", "rewind_squash", "revert"].includes(String(d.reason)) &&
@@ -417,8 +395,8 @@ function contextActivated(next: SessionView, evt: DurableEvent, d: EventData): S
     next = { ...next, contextUsage: undefined, contextUsageSeq: evt.seq };
   }
   if (d.reason === "skeletal_handoff") {
-    // 换窗只换模型上下文：界面保留全部历史与进行中的流式块，另记下已折叠的消息供之后回退使用 /
-    // A window switch changes only the model context; keep history and live blocks, remembering folded ids for later reverts.
+    // A window switch changes only the model context; keep history and live blocks, remembering folded ids for
+    // later reverts.
     if (Array.isArray(d.active_message_ids)) {
       const active = new Set(d.active_message_ids as string[]);
       next = {
@@ -434,7 +412,7 @@ function contextActivated(next: SessionView, evt: DurableEvent, d: EventData): S
     return next;
   }
   if (Array.isArray(d.active_message_ids)) {
-    // 历史定稿事件是保留索引；回退可重新激活已折叠消息 / Retained finalizations index messages that a revert may reactivate.
+    // Retained finalizations index messages that a revert may reactivate.
     const index = new Map(next.messages.map((message) => [message.message_id, message]));
     const userInputs = new Map<string, DurableEvent>();
     const finalizedIds = new Set<string>();
@@ -474,7 +452,7 @@ function contextActivated(next: SessionView, evt: DurableEvent, d: EventData): S
       const message = index.get(id);
       return message ? [message] : [];
     });
-    // 早于回退点的已折叠消息仍属于可见历史 / Folded messages older than the revert point remain visible history.
+    // Folded messages older than the revert point remain visible history.
     const activeIds = new Set(active.map((m) => m.message_id));
     const cut = typeof d.through_seq === "string" ? d.through_seq : "0";
     const folded = (next.foldedMessageIds ?? [])
@@ -487,10 +465,9 @@ function contextActivated(next: SessionView, evt: DurableEvent, d: EventData): S
     // Other activations still keep unfinalized inputs only before the revert cut.
     const messages = [...folded, ...active];
     const kept = new Set(messages.map((m) => m.message_id));
-    // 通知开的回合，工具卡和回复都挂在通知这条消息下面：压缩后丢掉通知，整个回合就从历史里消失。
-    // 没有产出的通知（比如刚开始就被打断）照旧不留。
     // A run started by a notification hangs its tool cards and reply under the notification message, so dropping
-    // the notification at a squash removes the whole run from the transcript. One with no output is still dropped.
+    // the notification at a squash removes the whole run from the transcript. One with no output is still
+    // dropped.
     let notificationsWithOutput: Set<string> | undefined;
     for (const m of next.messages) {
       if (kept.has(m.message_id)) continue;
@@ -558,8 +535,6 @@ export function projectEvent(session: SessionView, events: DurableEvent[], evt: 
       return runStarted(next, evt, d);
     case "run.finished":
       return runFinished(next, evt, d);
-    case "message.started":
-      return messageStarted(next, d);
     case "message.finalized":
       return messageFinalized(next, evt, d);
     case "permission.requested":
@@ -572,7 +547,7 @@ export function projectEvent(session: SessionView, events: DurableEvent[], evt: 
       return noteRecorded(next, d);
     case "pin.changed":
       return pinChanged(next, d);
-    // 同一不可变激活投影用于在线和重连 / The same immutable activation projection drives live and replay.
+    // The same immutable activation projection drives live and replay.
     case "context.activated":
       return contextActivated(next, evt, d);
     case "checkpoint.sealed":

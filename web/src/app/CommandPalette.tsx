@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { Backdrop } from "../components/Backdrop.tsx";
-import { Icon } from "../components/ui.tsx";
+import { Icon } from "../components/Icon.tsx";
 import { registerModal } from "../lib/modalStack.ts";
 import type { CommandPaletteItem } from "./commands.ts";
 

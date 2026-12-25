@@ -2,13 +2,17 @@
 use crate::{auth::Device, runtime_bridge::ProviderRegistry, Error, Result};
 use futures_util::StreamExt;
 use harness_providers::claude_bridge::{ClaudeCacheBaseline, CACHE_PREFIX_CHANGED};
-use harness_providers::{BoxFuture, ModelStream, RequestProvider};
-use harness_runtime::cache_keepalive::{Keeper, Policy, Probe, SavedKeeper, Settings};
+use harness_providers::{BoxFuture, CapabilityTable, ModelStream, RequestProvider};
+use harness_runtime::cache_keepalive::{
+    default_ttl_secs, threshold_secs, Keeper, Policy, Probe, SavedKeeper, Settings,
+};
 use harness_store::{
     queries::{cache_keeper_session, CacheKeeperSession},
     Store,
 };
-use harness_types::{ModelEvent, PreparedRequest, ProviderError, SessionId, TokenUsage, WireRequest};
+use harness_types::{
+    is_agy_kind, is_claude_kind, ModelEvent, PreparedRequest, ProviderError, SessionId, TokenUsage, WireRequest,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -86,6 +90,7 @@ pub(crate) struct NativeBaseline {
     wire: WireRequest,
 }
 
+#[derive(Default)]
 pub(crate) struct State {
     pub(crate) hot_probes: crate::HotWriteGate,
     pub parents: Mutex<HashMap<String, ParentTurnSnapshot>>,
@@ -100,7 +105,6 @@ pub(crate) struct State {
     pub status: Mutex<HashMap<String, Value>>,
     pub subagents: Mutex<HashMap<String, usize>>,
     pub active_subagents: Mutex<HashSet<String>>,
-    pub claude_verified: std::sync::atomic::AtomicBool,
 }
 impl State {
     pub(crate) fn remember_native(&self, sid: String, registration: Arc<ProviderRegistration>, wire: WireRequest) {
@@ -117,27 +121,6 @@ impl State {
     }
 }
 
-impl Default for State {
-    fn default() -> Self {
-        Self {
-            hot_probes: Default::default(),
-            settings: Default::default(),
-            native: Default::default(),
-            status: Default::default(),
-            subagents: Default::default(),
-            active_subagents: Default::default(),
-            parents: Default::default(),
-            children: Default::default(),
-            child_parents: Default::default(),
-            child_notices: Default::default(),
-            child_tasks: Default::default(),
-            child_task_gens: Default::default(),
-            // Haiku 5.5 acceptance 2026-11-17: original unchanged, read=43873/write=0,
-            // next real read=43877. No private interface or original-session writes.
-            claude_verified: std::sync::atomic::AtomicBool::new(true),
-        }
-    }
-}
 /// Rewrite only Anthropic wire cache markers, never nested application data.
 pub(crate) fn set_wire_ttl(kind: &str, payload: &mut Value, ttl: u64) {
     if kind != "anthropic" || !matches!(ttl, 300 | 3600) {
@@ -768,76 +751,39 @@ impl ProviderRegistry {
         drop(guard);
         Ok(self.cache_keepalive_get())
     }
-    /// Effective prompt-cache TTL in seconds for `(provider_id, model_id)` matching `keeper_policy`.
+    /// How long the provider keeps the prompt cache of this model.
     pub(crate) fn effective_cache_ttl_secs(&self, provider_id: &str, model_id: &str) -> u64 {
-        let entry = self.get_provider(provider_id);
-        let kind = entry.as_ref().map(|e| e.kind.as_str()).unwrap_or("unknown");
-        let table = self.capability_table();
-        let table_ttl =
-            table.resolve(provider_id, kind, model_id).map(|e| e.default_cache_ttl_secs()).filter(|&t| t > 0);
-        let explicit = entry
-            .as_ref()
-            .and_then(|e| e.provider.as_ref())
-            .filter(|p| p.capabilities().supports_explicit_cache_breakpoints)
-            .map(|p| p.capabilities().cache_ttl_secs)
-            .filter(|t| *t == 3600)
-            .or_else(|| table_ttl.filter(|t| *t == 3600));
-        let mut p = self.cache_keepalive.settings.lock().expect("cache settings").resolve(
-            provider_id,
-            model_id,
-            kind,
-            table_ttl.or(explicit),
-        );
-        if matches!(kind, "claude" | "claude-bridge") && harness_providers::claude_bridge::claude_api_key_mode() {
-            p.ttl_secs = 300;
-        }
-        let explicit_protocol = entry
-            .as_ref()
-            .and_then(|e| e.provider.as_ref())
-            .is_some_and(|v| v.capabilities().supports_explicit_cache_breakpoints);
-        if p.ttl_secs == 0 || ((kind.starts_with("claude") || explicit_protocol) && !matches!(p.ttl_secs, 300 | 3600)) {
-            table_ttl
-                .filter(|t| !kind.starts_with("claude") && !explicit_protocol || matches!(t, 300 | 3600))
-                .or(explicit)
-                .unwrap_or(if matches!(kind, "claude" | "claude-bridge" | "chatgpt" | "codex" | "codex-bridge") {
-                    3600
-                } else {
-                    300
-                })
-        } else {
-            p.ttl_secs
-        }
+        self.model_policy(&self.capability_table(), provider_id, model_id).ttl_secs
     }
 
     pub(crate) fn keeper_policy(&self, req: &PreparedRequest) -> Policy {
         self.keeper_policy_with(&self.capability_table(), req)
     }
 
-    pub(crate) fn keeper_policy_with(
-        &self,
-        table: &harness_providers::CapabilityTable,
-        req: &PreparedRequest,
-    ) -> Policy {
-        let entry = self.get_provider(req.provider_id.as_str());
+    pub(crate) fn keeper_policy_with(&self, table: &CapabilityTable, req: &PreparedRequest) -> Policy {
+        self.model_policy(table, req.provider_id.as_str(), &req.model_id)
+    }
+
+    fn model_policy(&self, table: &CapabilityTable, provider_id: &str, model_id: &str) -> Policy {
+        let entry = self.get_provider(provider_id);
         let kind = entry.as_ref().map(|e| e.kind.as_str()).unwrap_or("unknown");
-        let table_ttl = table
-            .resolve(req.provider_id.as_str(), kind, &req.model_id)
-            .map(|e| e.default_cache_ttl_secs())
-            .filter(|&t| t > 0);
-        let explicit = entry
+        let claude = is_claude_kind(kind);
+        let breakpoints = entry
             .as_ref()
             .and_then(|e| e.provider.as_ref())
-            .filter(|p| p.capabilities().supports_explicit_cache_breakpoints)
-            .map(|p| p.capabilities().cache_ttl_secs)
-            .filter(|t| *t == 3600)
-            .or_else(|| table_ttl.filter(|t| *t == 3600));
+            .map(|provider| provider.capabilities())
+            .filter(|capabilities| capabilities.supports_explicit_cache_breakpoints);
+        let table_ttl =
+            table.resolve(provider_id, kind, model_id).map(|e| e.default_cache_ttl_secs()).filter(|&t| t > 0);
+        let one_hour =
+            [breakpoints.as_ref().map(|c| c.cache_ttl_secs), table_ttl].into_iter().flatten().find(|&ttl| ttl == 3600);
         let mut p = self.cache_keepalive.settings.lock().expect("cache settings").resolve(
-            req.provider_id.as_str(),
-            &req.model_id,
+            provider_id,
+            model_id,
             kind,
-            table_ttl.or(explicit),
+            table_ttl.or(one_hour),
         );
-        if matches!(kind, "claude" | "claude-bridge") && harness_providers::claude_bridge::claude_api_key_mode() {
+        if claude && harness_providers::claude_bridge::claude_api_key_mode() {
             p.ttl_secs = 300;
             p.ttl_source = "api_key".into();
         }
@@ -847,19 +793,17 @@ impl ProviderRegistry {
                     .into(),
             );
         }
-        if kind == "agy" {
+        if is_agy_kind(kind) {
             p.enabled = false;
             p.blocked_reason = Some("AGY 不支持已验证的无历史续期，已停用保活；禁止向原会话追加保活问答".into());
         }
-        if kind.starts_with("claude") && !matches!(p.ttl_secs, 0 | 300 | 3600) {
+        // The Anthropic protocol has two lifetimes, five minutes and one hour.
+        let two_lifetimes = claude || breakpoints.is_some();
+        let unsupported = two_lifetimes && !matches!(p.ttl_secs, 0 | 300 | 3600);
+        if claude && unsupported {
             p.blocked_reason = Some("Claude SDK 仅支持 5m/1h 请求 TTL".into());
         }
-        if kind.starts_with("claude")
-            && !self.cache_keepalive.claude_verified.load(std::sync::atomic::Ordering::Acquire)
-        {
-            p.blocked_reason = Some("Claude 分叉保活尚未通过三项真实验收".into());
-        }
-        if kind.starts_with("claude")
+        if claude
             && self
                 .claude_bridge()
                 .is_some_and(|bridge| bridge.channel() == harness_providers::ClaudeChannel::InteractiveCli)
@@ -867,39 +811,32 @@ impl ProviderRegistry {
             p.enabled = false;
             p.blocked_reason = Some("交互式 Claude CLI 无可验证的分叉保活，已停用".into());
         }
-        if entry
-            .as_ref()
-            .and_then(|e| e.provider.as_ref())
-            .is_some_and(|p| p.capabilities().supports_explicit_cache_breakpoints)
-            && !matches!(p.ttl_secs, 0 | 300 | 3600)
-        {
+        if breakpoints.is_some() && unsupported {
             p.blocked_reason = Some("Anthropic cache_control 仅支持 5m/1h TTL".into());
         }
         // Off disables protection, not the provider's normal prompt cache. Unsupported
         // wire TTLs also retain the real provider default while the keeper stays blocked.
-        let explicit_protocol = entry
-            .as_ref()
-            .and_then(|e| e.provider.as_ref())
-            .is_some_and(|v| v.capabilities().supports_explicit_cache_breakpoints);
-        if p.ttl_secs == 0 || ((kind.starts_with("claude") || explicit_protocol) && !matches!(p.ttl_secs, 300 | 3600)) {
+        if p.ttl_secs == 0 || unsupported {
             p.ttl_secs = table_ttl
-                .filter(|t| !kind.starts_with("claude") && !explicit_protocol || matches!(t, 300 | 3600))
-                .or(explicit)
-                .unwrap_or(if matches!(kind, "claude" | "claude-bridge" | "chatgpt" | "codex" | "codex-bridge") {
-                    3600
-                } else {
-                    300
-                });
+                .filter(|ttl| !two_lifetimes || matches!(ttl, 300 | 3600))
+                .or(one_hour)
+                .unwrap_or_else(|| default_ttl_secs(kind));
             p.ttl_source = "default".into();
             if p.interval_secs < 30 || p.interval_secs >= p.ttl_secs {
-                p.interval_secs = harness_runtime::cache_keepalive::threshold_secs(p.ttl_secs);
+                p.interval_secs = threshold_secs(p.ttl_secs);
                 p.interval_source = "auto".into();
             }
         }
         p
     }
+    /// The view of a finished child shows why its keeper stopped. That answer goes when there are too many of them.
     pub(crate) fn keeper_status(&self, session: &SessionId, status: Value) {
-        self.cache_keepalive.status.lock().expect("cache status").insert(session.as_str().into(), status);
+        const KEPT: usize = 1_000;
+        let mut states = self.cache_keepalive.status.lock().expect("cache status");
+        if states.len() >= KEPT {
+            states.retain(|_, state| state["state"] != "stopped");
+        }
+        states.insert(session.as_str().into(), status);
     }
     /// 订阅通道且会话有待唤醒 quota_wait 时，返回距唤醒（重置+90s）的秒数；按量通道恒为 None。
     /// Seconds until the session's pending subscription quota wake; always None for metered API providers.
@@ -926,7 +863,7 @@ impl ProviderRegistry {
     }
     fn keeper_wake_secs(&self, provider: &str, wake: Option<i64>, grace_ms: i64) -> Option<u64> {
         let kind = self.get_provider(provider)?.kind;
-        if !matches!(kind.as_str(), "claude" | "claude-bridge" | "chatgpt" | "codex" | "codex-bridge" | "agy") {
+        if !is_claude_kind(&kind) && !is_agy_kind(&kind) && !matches!(kind.as_str(), "chatgpt" | "codex") {
             return None;
         }
         let wake = wake?;
@@ -1096,7 +1033,7 @@ impl ProviderRegistry {
             let target_stream = parent.unwrap_or_else(|| req.session_id.as_str().to_owned());
             let observed_at = crate::auth::now_ms();
             let _ = tokio::task::spawn_blocking(move || {
-                crate::runtime_bridge::append_observed_event(
+                crate::runtime_bridge::observe_event(
                     &dispatcher,
                     &target_stream,
                     "cache.keepalive",

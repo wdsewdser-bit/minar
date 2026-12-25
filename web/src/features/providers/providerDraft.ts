@@ -1,4 +1,4 @@
-import type { ProviderSave } from "../../rpc/wire.ts";
+import type { ProviderSave, ProviderStatus } from "../../rpc/wire.ts";
 
 export interface ProviderDraft {
   id: string;
@@ -8,17 +8,17 @@ export interface ProviderDraft {
   key?: string;
   keepKey?: boolean;
   kind: string;
-  /** 手动添加的模型 ID（与自动拉取的分开） / Manually added model ids. */
+  /** Manually added model ids. */
   customModels?: string[];
-  /** 自动获取模型列表，缺省为开启 / Auto-discover models from /models; default on. */
+  /** Auto-discover models from /models; default on. */
   discoverModels?: boolean;
-  /** 渠道级自定义请求参数（JSON 文本） / Channel-level custom request JSON text. */
+  /** Channel-level custom request JSON text. */
   extraBodyText?: string;
-  /** 模型级自定义请求参数：{模型ID: {...}} 的 JSON 文本 / Per-model custom JSON text. */
+  /** Per-model custom JSON text. */
   modelExtraText?: string;
 }
 
-/** 由 harness 管理、不允许自定义覆盖的顶层键 / Harness-owned keys that custom parameters may not set. */
+/** Harness-owned keys that custom parameters may not set. */
 export const PROTECTED_BODY_KEYS = [
   "model",
   "messages",
@@ -31,12 +31,12 @@ export const PROTECTED_BODY_KEYS = [
   "instructions",
 ];
 
-/** 模型 ID：非空、至多 200 字符、不含空白和控制字符；允许 @ / : . 等。 */
+/** A model id: 1 to 200 characters without spaces or control characters; @ / : . are allowed. */
 export function isValidModelId(id: string): boolean {
   return id.length > 0 && [...id].length <= 200 && !/[\s\u0000-\u001f\u007f]/.test(id);
 }
 
-/** 添加一个手动模型 ID；返回新列表或错误 / Add one manual model id. */
+/** Add one manual model id. */
 export function addCustomModel(list: string[], raw: string): { list: string[]; error?: string } {
   const id = raw.trim();
   if (!isValidModelId(id)) return { list, error: "模型 ID 不能为空、不能含空白或控制字符，最长 200 个字符" };
@@ -53,7 +53,7 @@ function protectedKey(o: Record<string, unknown>): string | undefined {
   return Object.keys(o).find((k) => PROTECTED_BODY_KEYS.includes(k));
 }
 
-/** 渠道级参数：空文本表示未设置；必须是 JSON 对象且不含受保护键。 */
+/** Parameters of the whole channel: empty means not set; else a JSON object without protected keys. */
 export function parseExtraBody(text: string | undefined): JsonObjectResult {
   const t = (text ?? "").trim();
   if (!t) return { ok: true, value: undefined };
@@ -69,7 +69,7 @@ export function parseExtraBody(text: string | undefined): JsonObjectResult {
   return { ok: true, value: v };
 }
 
-/** 模型级参数：{模型ID: {...}}，每项都是不含受保护键的对象。 */
+/** Parameters per model: {model id: {...}}, each an object without protected keys. */
 export function parseModelExtraBody(text: string | undefined): JsonObjectResult {
   const t = (text ?? "").trim();
   if (!t) return { ok: true, value: undefined };
@@ -89,19 +89,22 @@ export function parseModelExtraBody(text: string | undefined): JsonObjectResult 
   return { ok: true, value: v };
 }
 
-/** 编辑已有供应商时，把后端状态转成表单里的三项自定义字段。 */
-export function customDraftFields(p: {
-  discover_models?: boolean;
-  custom_models?: string[];
-  extra_body?: Record<string, unknown>;
-  model_extra_body?: Record<string, unknown>;
-}) {
+const jsonText = (value: Record<string, unknown> | undefined) =>
+  value && Object.keys(value).length ? JSON.stringify(value, null, 2) : "";
+
+/** The form of a provider that exists. The key itself never comes back from the server. */
+export function savedProviderDraft(p: ProviderStatus): ProviderDraft {
   return {
+    id: p.provider_id,
+    url: p.base_url,
+    keyEnv: p.api_key_env,
+    keyMode: p.key_source ?? (p.api_key_env ? "env" : "direct"),
+    keepKey: !p.api_key_env && p.key_set,
+    kind: p.kind,
     discoverModels: p.discover_models !== false,
     customModels: [...(p.custom_models ?? [])],
-    extraBodyText: p.extra_body && Object.keys(p.extra_body).length ? JSON.stringify(p.extra_body, null, 2) : "",
-    modelExtraText:
-      p.model_extra_body && Object.keys(p.model_extra_body).length ? JSON.stringify(p.model_extra_body, null, 2) : "",
+    extraBodyText: jsonText(p.extra_body),
+    modelExtraText: jsonText(p.model_extra_body),
   };
 }
 
@@ -161,3 +164,30 @@ export function validateProviderDraft(d: ProviderDraft): string | null {
     return "密钥环境变量名只能包含字母、数字和下划线（填变量名，不是密钥值）";
   return null;
 }
+
+export const KIND_OPTIONS = [
+  { value: "chat_completions", label: "OpenAI chat" },
+  { value: "responses", label: "OpenAI responses" },
+  { value: "deepseek", label: "DeepSeek" },
+  { value: "anthropic", label: "Anthropic" },
+];
+
+/** A provider this program calls itself, with an address and a key from the user. */
+export const isNativeApi = (kind: string) => KIND_OPTIONS.some((option) => option.value === kind);
+
+/**
+ * Only discovered models go back; manual ones are stored apart, so that none stays behind after it was
+ * deleted.
+ */
+export function discoveredModels(p: ProviderStatus | undefined): string[] {
+  const custom = new Set(p?.custom_models ?? []);
+  return (p?.models ?? []).filter((m) => !custom.has(m));
+}
+
+export const EMPTY_PROVIDER_DRAFT: ProviderDraft = {
+  id: "",
+  url: "",
+  keyEnv: "",
+  keyMode: "direct",
+  kind: "chat_completions",
+};

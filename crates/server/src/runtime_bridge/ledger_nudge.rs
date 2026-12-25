@@ -145,8 +145,8 @@ pub(super) fn reminder(store: &Store, sid: &str, new_turn: bool) -> Result<Optio
 #[cfg(test)]
 mod tests {
     use super::super::{
-        append_internal_event,
-        w11_review_tests::{command, Fixture},
+        commit_event,
+        test_support::{command, Fixture},
         Block, CallId, ModelEvent, SessionId,
     };
     use super::*;
@@ -168,7 +168,7 @@ mod tests {
 
     fn start(f: &Fixture, sid: &str, prefix: &str) {
         let seq = f.seq(sid);
-        append_internal_event(
+        commit_event(
             &f.service.dispatcher,
             sid,
             "run.started",
@@ -178,7 +178,7 @@ mod tests {
             crate::auth::now_ms(),
         )
         .unwrap();
-        append_internal_event(
+        commit_event(
             &f.service.dispatcher,
             sid,
             "run.finished",

@@ -57,6 +57,8 @@ function fixture(t, { on = false, route = "claude-sonnet-fixture", cache = "spli
   }
   const dbFile = path.join(root, "private.sqlite");
   const db = new DatabaseSync(dbFile);
+  // A fixture need not survive a power loss, and the migrations wait for the disk at every statement.
+  db.exec("PRAGMA synchronous=OFF");
   db.exec(migrationSql);
   assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
   db.exec("INSERT INTO workspace(id,path_display,path_key,created_at_ms) VALUES('w','/secret/private/task','w',0)");

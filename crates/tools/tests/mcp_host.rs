@@ -1,19 +1,19 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use harness_store::{Store, StoreConfig};
 use harness_tools::jobs::CancelToken;
 use harness_tools::mcp::{
     qualify_mcp_tool_name, validate_mcp_config, McpConfig, McpConnectionState, McpHost, McpServerConfig,
 };
-use harness_tools::windows_process::is_process_alive;
+use harness_tools::process_tree::is_process_alive;
 use serde_json::json;
 
 fn fake_server_script() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("fake_mcp_server.mjs")
 }
 
-fn make_server(tag: &str, srv_arg: &str, state_file: Option<&std::path::Path>) -> McpServerConfig {
+fn make_server(tag: &str, srv_arg: &str, state_file: Option<&Path>) -> McpServerConfig {
     let mut env = BTreeMap::new();
     env.insert("FAKE_MCP_TAG".to_owned(), tag.to_owned());
     if let Some(p) = state_file {
@@ -32,31 +32,19 @@ fn make_server(tag: &str, srv_arg: &str, state_file: Option<&std::path::Path>) -
 }
 
 #[test]
-fn anode_default_example_matches_spec_and_validates() {
-    let cfg = McpConfig::default_with_anode_example();
-    assert!(validate_mcp_config(&cfg).is_ok());
-    let anode = cfg.servers.get("anode").expect("anode example present");
-    assert!(!anode.enabled);
-    assert!(anode.command.is_empty());
-    assert_eq!(anode.args, vec!["mcp"]);
-    assert!(anode.env.is_empty());
-    assert_eq!(anode.timeout_secs, 120);
-    assert_eq!(anode.allowed_tools.len(), 15);
-    assert!(anode.blocked_tools.contains(&"seat_stop".to_owned()));
-    assert!(anode.blocked_tools.contains(&"host_real_input".to_owned()));
+fn a_server_that_is_switched_off_needs_no_command() {
+    let config = |enabled: bool| -> McpConfig {
+        serde_json::from_value(json!({"servers": {"docs": {"enabled": enabled, "command": ""}}})).unwrap()
+    };
+    assert_eq!(config(false).servers["docs"].timeout_secs, 120);
+    assert!(validate_mcp_config(&config(false)).is_ok());
+    assert!(validate_mcp_config(&config(true)).is_err());
 }
 
-#[tokio::test]
-async fn timed_out_mcp_call_sends_cancellation_without_retry() {
-    use harness_tools::{
-        mcp::{McpConfig, McpHost, McpServerConfig},
-        CancelToken,
-    };
-    use serde_json::json;
-    let dir = tempfile::tempdir().unwrap();
-    let script = dir.path().join("timeout.mjs");
-    let record = dir.path().join("calls.log");
-    std::fs::write(&script, r#"
+/// A server with one tool, "demo". `on_message` handles everything but the start.
+fn demo_server(dir: &Path, timeout_secs: u64, on_message: &str) -> McpServerConfig {
+    let script = dir.join("server.mjs");
+    let start = r#"
 import readline from 'node:readline';
 import { appendFileSync } from 'node:fs';
 const log = line => appendFileSync(process.argv[2], line + '\n');
@@ -66,27 +54,44 @@ for await (const line of readline.createInterface({input: process.stdin})) {
   const {id,method,params} = JSON.parse(line);
   if (method === 'initialize') reply(id,{protocolVersion:params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'fixture',version:'1'}});
   if (method === 'tools/list') reply(id,{tools:[{name:'demo',inputSchema:{type:'object'}}]});
-  if (method === 'tools/call') { current = id; log('call'); }
-  if (method === 'notifications/cancelled') log(params.requestId === current && params.reason === 'timeout' ? 'cancelled' : 'invalid');
-}
-"#).unwrap();
-    let host = McpHost::new();
-    let cfg = McpServerConfig {
+"#;
+    std::fs::write(&script, format!("{start}{on_message}\n}}\n")).unwrap();
+    McpServerConfig {
         enabled: true,
         command: "node".into(),
-        args: vec![script.display().to_string(), record.display().to_string()],
+        args: vec![script.display().to_string(), dir.join("calls.log").display().to_string()],
         env: Default::default(),
         cwd: None,
-        timeout_secs: 1,
+        timeout_secs,
         allowed_tools: vec![],
         blocked_tools: vec![],
-    };
-    assert_eq!(host.apply_config_sync(McpConfig { servers: [("fixture".into(), cfg)].into() }).tools.len(), 1);
+    }
+}
+
+fn only(server: McpServerConfig) -> McpConfig {
+    McpConfig { servers: [("fixture".into(), server)].into() }
+}
+
+#[tokio::test]
+async fn timed_out_mcp_call_sends_cancellation_without_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = demo_server(
+        dir.path(),
+        1,
+        "  if (method === 'tools/call') { current = id; log('call'); }
+  if (method === 'notifications/cancelled') log(params.requestId === current && params.reason === 'timeout' ? 'cancelled' : 'invalid');",
+    );
+    let host = McpHost::new();
+    // The one second is also the limit for the start of node, which a busy machine can miss.
+    let started = std::time::Instant::now();
+    while host.apply_config_sync(only(server.clone())).tools.is_empty() {
+        assert!(started.elapsed() < std::time::Duration::from_secs(60), "{}", host.status_json());
+    }
     let err = host.call_tool("fixture", "demo", json!({}), None, CancelToken::new()).await.unwrap_err();
     assert!(err.contains("outcome unknown, not retried"), "{err}");
     let log = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
-            let log = std::fs::read_to_string(&record).unwrap_or_default();
+            let log = std::fs::read_to_string(dir.path().join("calls.log")).unwrap_or_default();
             if log.lines().count() >= 2 {
                 break log;
             }
@@ -96,6 +101,24 @@ for await (const line of readline.createInterface({input: process.stdin})) {
     .await
     .unwrap();
     assert_eq!(log, "call\ncancelled\n");
+    host.shutdown();
+}
+
+#[tokio::test]
+async fn the_last_words_of_a_crashed_server_reach_the_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let crash = "  if (method === 'tools/call') throw new Error('no such table: users');";
+    let host = McpHost::new();
+    assert_eq!(host.apply_config_sync(only(demo_server(dir.path(), 60, crash))).tools.len(), 1);
+    let err = host.call_tool("fixture", "demo", json!({}), None, CancelToken::new()).await.unwrap_err();
+    assert!(err.contains("disconnected during tool call") && err.contains("no such table: users"), "{err}");
+
+    // The same for a server that never gets up.
+    let mut server = demo_server(dir.path(), 60, "");
+    server.args = vec![dir.path().join("no-such-file.mjs").display().to_string()];
+    host.apply_config_sync(only(server));
+    let status = host.status_json().to_string();
+    assert!(status.contains("Cannot find module") && status.contains("no-such-file.mjs"), "{status}");
     host.shutdown();
 }
 
@@ -170,7 +193,7 @@ async fn e2e_fake_node_mcp_list_call_reconnect_and_byte_stability() {
     let snap3 = host.reconnect_server_sync(Some("a")).unwrap();
     let bytes3 = serde_json::to_vec(&snap3.tool_schema_values).unwrap();
     assert_ne!(bytes1, bytes3, "tool table must change when server tool list changes");
-    assert!(snap3.by_qualified_name.contains_key(&qualify_mcp_tool_name("a", "extra_op")));
+    assert!(snap3.tools.iter().any(|tool| tool.qualified_name == qualify_mcp_tool_name("a", "extra_op")));
 
     let pid_a_now = host.statuses().iter().find(|s| s.name == "a").unwrap().pid.unwrap();
 

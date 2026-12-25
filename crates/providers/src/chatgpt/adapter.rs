@@ -54,9 +54,6 @@ impl ChatGptProvider {
         transport: Arc<dyn HttpTransport>,
     ) -> Result<Self, AuthError> {
         if config.enabled {
-            if !cfg!(feature = "chatgpt-experimental") {
-                return Err(AuthError::Disabled);
-            }
             let url = reqwest::Url::parse(&config.responses_url).map_err(|_| AuthError::InvalidConfig)?;
             if url.scheme() != "https"
                 || url.host_str().is_none()
@@ -79,7 +76,7 @@ impl ChatGptProvider {
         request: &PreparedRequest,
         table: &CapabilityTable,
     ) -> Result<WireRequest, ProviderError> {
-        if !self.config.enabled || !cfg!(feature = "chatgpt-experimental") {
+        if !self.config.enabled {
             return Err(AuthError::Disabled.into());
         }
         if request.provider_id.0 != "chatgpt"
@@ -125,7 +122,7 @@ impl ChatGptProvider {
     }
 
     fn attempts(&self, request: &WireRequest) -> Result<Attempts, ProviderError> {
-        if !self.config.enabled || !cfg!(feature = "chatgpt-experimental") {
+        if !self.config.enabled {
             return Err(AuthError::Disabled.into());
         }
         if request.provider_id.0 != "chatgpt" {

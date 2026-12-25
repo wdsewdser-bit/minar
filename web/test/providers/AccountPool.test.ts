@@ -125,10 +125,10 @@ for (const channel of channels) {
       [],
     );
     assert.deepEqual(
-      fields.items().map((item: { label: string }) => item.label),
+      fields.saveItems().map((item: { label: string }) => item.label),
       [`${channel.name} 自动轮换`],
     );
-    await fields.items()[0].run();
+    await fields.saveItems()[0].run();
     assert.deepEqual(calls.at(-1), ["set_auto_rotate", { enabled: false }]);
   });
 }
@@ -234,4 +234,41 @@ test("AGY: credential files are imported one by one, and a bad file does not sto
   assert.match(textOf(root), /成功导入 1 个账号；部分失败：one.json: 凭证无效/);
   await choose([file("one.json", "bad")]);
   assert.match(textOf(findAll(root, (node) => node.props.role === "alert")[0]), /导入失败：one.json: 凭证无效/);
+});
+
+test("AGY: the code field is empty again for the next login", async (t) => {
+  const { root, press, server } = await pool(t, channels[0]);
+  const waiting = { accounts, auto_rotate: true, login_state: "pending_manual" };
+  server.status = waiting;
+  await press("手动粘贴码添加（远程）");
+  type(labelled(root, "授权码或回调 URL"), "4/first");
+  server.status = { ...waiting, login_state: "complete" };
+  await press("刷新");
+  assert.equal(labelled(root, "授权码或回调 URL"), undefined);
+  server.status = waiting;
+  await press("手动粘贴码添加（远程）");
+  assert.equal(labelled(root, "授权码或回调 URL").props.value, "");
+});
+
+test("AGY: pasted credentials survive folding the field, and go once they are imported", async (t) => {
+  let broken = true;
+  const { root, press, calls } = await pool(t, channels[0], {
+    import: () => {
+      if (broken) throw new Error("credentials expired");
+      return {};
+    },
+  });
+  await press("粘贴 JSON");
+  type(labelled(root, "凭证 JSON"), ' {"refresh_token":"r"} ');
+  await press("收起粘贴框");
+  await press("粘贴 JSON");
+  await press("校验并导入");
+  assert.match(textOf(root), /credentials expired/);
+  assert.equal(labelled(root, "凭证 JSON").props.value, ' {"refresh_token":"r"} ', "a failed import can be repeated");
+  broken = false;
+  await press("校验并导入");
+  assert.deepEqual(calls.filter(([name]) => name === "import").at(-1), ["import", { json: '{"refresh_token":"r"}' }]);
+  assert.equal(labelled(root, "凭证 JSON"), undefined);
+  await press("粘贴 JSON");
+  assert.equal(labelled(root, "凭证 JSON").props.value, "");
 });

@@ -1,6 +1,6 @@
 {
   "name": "harness-web",
-  "version": "0.2.4",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -9,17 +9,18 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p test",
     "preview": "vite preview",
     "test": "node --test --test-timeout=120000 --import ./test/helpers/watchdog.ts \"test/**/*.test.ts\"",
-    "test:offline": "node --test --test-timeout=120000 --import ./test/helpers/watchdog.ts \"test/*.test.ts\" \"test/!(browser|e2e)/**/*.test.ts\"",
+    "test:offline": "node --test --test-timeout=120000 --import ./test/helpers/watchdog.ts \"test/!(browser|e2e)/**/*.test.ts\"",
     "test:browser": "node --test --test-timeout=120000 --import ./test/helpers/watchdog.ts test/browser/index.test.ts",
-    "test:server": "node --test --test-timeout=120000 --import ./test/helpers/watchdog.ts test/e2e/serve.test.ts"
+    "test:server": "node --test --test-timeout=120000 --import ./test/helpers/watchdog.ts \"test/e2e/*.test.ts\""
   },
   "dependencies": {
     "solid-js": "^1.9.5"
   },
   "devDependencies": {
+    "@types/node": "^22.20.8",
     "typescript": "^5.8.2",
     "vite": "^6.2.0",
     "vite-plugin-solid": "^2.11.6"

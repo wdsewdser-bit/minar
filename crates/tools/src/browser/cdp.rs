@@ -1,5 +1,6 @@
 //! Bounded CDP transport. One reader task handles unsolicited events even while idle.
-use super::{domain, is_loopback_host, is_ssrf_ip, valid_url_with_policy, Result};
+use super::policy::{domain, is_loopback_host, is_ssrf_ip, valid_url};
+use super::Result;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{
@@ -38,7 +39,7 @@ pub struct Cdp {
 fn push(q: &mut VecDeque<Value>, v: Value) {
     let encoded = v.to_string();
     let v = if encoded.len() > 8192 {
-        json!({"truncated":true,"preview":encoded.chars().take(2048).collect::<String>()})
+        json!({"truncated":true,"preview":crate::output_limit::first_chars(&encoded, 2048)})
     } else {
         v
     };
@@ -206,7 +207,7 @@ impl Cdp {
                                     let u = p["request"]["url"].as_str().unwrap_or("");
                                     let session_root = e.roots.get(&sid).map(|r| r.as_path());
                                     // Enforce URL validity (SSRF/scheme/workspace-file confinement) and domain allowlist on ALL resource types.
-                                    let allowed = valid_url_with_policy(u, session_root, true).is_ok()
+                                    let allowed = valid_url(u, session_root).is_ok()
                                         && domain(u).is_none_or(|d| e.allowed.get(&sid).is_some_and(|a| a.contains(&d)));
                                     let request = p["requestId"].clone();
                                     if !allowed {

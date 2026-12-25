@@ -1,21 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { DurableEvent } from "../../src/types.ts";
+import { event } from "../helpers/events.ts";
 import { mountServer } from "../helpers/mountNodes.ts";
 
 const { load } = await mountServer();
 const { createAppStore } = await load("/src/state/store.ts");
 
 const ev = (seq: number, type: string, data: Record<string, unknown>) =>
-  ({
-    event_id: `${type}-${seq}`,
-    stream_id: "s",
-    seq: String(seq),
-    gseq: String(seq),
-    at_ms: seq,
-    type,
-    data,
-  }) as DurableEvent;
+  event(seq, type, data, { event_id: type + seq });
 const usage = (context_tokens: number) => ({
   context_tokens,
   context_window: 1000,

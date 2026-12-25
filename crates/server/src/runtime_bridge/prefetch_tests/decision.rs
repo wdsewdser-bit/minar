@@ -42,9 +42,16 @@ async fn skip_rules_only_reject_empty_workset_never_keywords() {
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn optional_decision_backend_falls_back_to_low_and_batches_scoring_once() {
-    use super::decision_settings_tests::{config, mock};
-    for mode in ["missing", "invalid", "timeout", "exhausted", "positive", "pass"] {
+    use super::decision_settings_tests::{config, mock, GROWING_LIMITS, NEVER};
+    let patient = Duration::from_secs(60);
+    let cases = ["missing", "invalid", "exhausted", "positive", "pass"].map(|mode| (mode, patient));
+    let mut timed_out = false;
+    for (mode, limit) in cases.into_iter().chain(GROWING_LIMITS.map(|limit| ("timeout", limit))) {
+        if timed_out {
+            break;
+        }
         let f = Fixture::new();
+        f.service.registry.decision.set_request_limit(limit);
         let sid = f.create();
         let router = TierRouter::new(f.service.load_tier_config(&sid, Tier::Low, None).unwrap()).unwrap();
         // The target sits in the second half of the file: local locate must center on it, not 1..200.
@@ -67,7 +74,7 @@ async fn optional_decision_backend_falls_back_to_low_and_batches_scoring_once() 
             } else {
                 200
             },
-            if mode == "timeout" { 800 } else { 0 },
+            if mode == "timeout" { NEVER } else { 0 },
             if mode == "pass" { 0.1 } else { 0.9 },
         )
         .await;
@@ -120,6 +127,10 @@ async fn optional_decision_backend_falls_back_to_low_and_batches_scoring_once() 
             assert!(matches!(decision, PrefetchDecision::Prefetch { .. }));
             assert!(f.model.scripts.lock().unwrap().is_empty());
         }
+        if mode == "timeout" && hits.load(Ordering::SeqCst) == 0 {
+            continue; // The time was up before the request arrived: again with more.
+        }
+        timed_out = mode == "timeout";
         assert_eq!(hits.load(Ordering::SeqCst), usize::from(mode != "missing"));
         if mode == "positive" {
             assert_eq!(seen.lock().unwrap()["questions"].as_object().unwrap().len(), 4);
@@ -130,13 +141,14 @@ async fn optional_decision_backend_falls_back_to_low_and_batches_scoring_once() 
         task.abort();
         let _ = task.await;
     }
+    assert!(timed_out, "no request arrived before its time was up");
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cli_classifier_exceeding_ten_seconds_is_skipped_and_turn_can_continue() {
+async fn a_cli_classifier_that_does_not_answer_is_given_up_and_the_turn_can_continue() {
     let f = Fixture::new();
     let sid = f.create();
-    let script = f._dir.path().join("slow-classifier.mjs");
+    let script = f._dir.path().join("silent-classifier.mjs");
     let marker = f._dir.path().join("classifier-started");
     std::fs::write(&script, format!(r#"
 import readline from 'node:readline';import fs from 'node:fs';
@@ -145,12 +157,7 @@ readline.createInterface({{input:process.stdin}}).on('line',line=>{{
  const r=JSON.parse(line);
  if(r.op==='initialize'){{emit({{type:'response',id:r.id,ok:true,result:{{state:'Idle',selfcheck:{{sdk:{{available:true,resume_session_at_supported:true}},cli:{{available:false}},preferred_transport:'sdk',warnings:[]}}}}}});return;}}
  emit({{type:'response',id:r.id,ok:true,result:{{accepted:true}}}});
- if(r.op!=='send_turn')return;
- fs.writeFileSync({},'called');
- setTimeout(()=>{{
-  emit({{type:'event',event:'stream_message',data:{{type:'assistant',session_id:'slow',uuid:'a',message:{{content:[{{type:'text',text:'{{"action":"pass"}}'}}]}}}}}});
-  emit({{type:'event',event:'turn_completed',data:{{session_id:'slow',is_error:false}}}});
- }},11500);
+ if(r.op==='send_turn')fs.writeFileSync({},'called');
 }});
 "#, serde_json::to_string(&marker).unwrap())).unwrap();
     let bridge = Arc::new(ClaudeBridge::new(harness_providers::ClaudeBridgeConfig {
@@ -175,29 +182,30 @@ readline.createInterface({{input:process.stdin}}).on('line',line=>{{
         timings: Default::default(),
         tool_runner: None,
     });
-    assert_eq!(model.decision_budget(router.active()), harness_runtime::prefetch::HARD_TIMEOUT);
-    let start = tokio::time::Instant::now();
-    let out = SmartSlicePrefetcher::new(model, Arc::new(NoopPrefetchEvents))
-        .run(
-            &HarnessFeatures { enable_prefetch: true, ..HarnessFeatures::ultra_saver() },
-            &router,
-            PrefetchInput {
-                input_id: InputId::new("slow"),
-                skip_prefetch: false,
-                workspace_root: f._dir.path().to_owned(),
-                ledger_and_notes: String::new(),
-                hot_files: vec![HotFile { path: "source.rs".into(), current_blob_hash: "a".repeat(64) }],
-                recent_text_turns: vec![],
-                recent_tool_outputs: vec![],
-                user_text: "inspect source.rs".into(),
-                screenshots: vec![],
-                main_supports_vision: true,
-            },
-        )
-        .await;
-    assert!(marker.exists(), "real CLI transport must have received the classifier request");
-    assert!(start.elapsed() >= Duration::from_secs(10));
-    assert!(start.elapsed() < Duration::from_millis(11500), "must not await the late CLI reply");
+    let clock = Arc::new(harness_types::ManualClock::new(0));
+    let prefetcher = SmartSlicePrefetcher::new(model, Arc::new(NoopPrefetchEvents)).with_clock(clock.clone());
+    let input = PrefetchInput {
+        input_id: InputId::new("silent"),
+        skip_prefetch: false,
+        workspace_root: f._dir.path().to_owned(),
+        ledger_and_notes: String::new(),
+        hot_files: vec![HotFile { path: "source.rs".into(), current_blob_hash: "a".repeat(64) }],
+        recent_text_turns: vec![],
+        recent_tool_outputs: vec![],
+        user_text: "inspect source.rs".into(),
+    };
+    let run = tokio::spawn(async move {
+        let features = HarnessFeatures { enable_prefetch: true, ..HarnessFeatures::ultra_saver() };
+        prefetcher.run(&features, &router, input).await
+    });
+    let asked = async {
+        while !marker.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), asked).await.expect("the real CLI transport gets the request");
+    clock.advance_ms(harness_runtime::prefetch::HARD_TIMEOUT.as_millis() as i64);
+    let out = run.await.unwrap();
     assert!(
         matches!(out.event, PersistentEvent::PrefetchCompleted { action:harness_types::events::PrefetchAction::Skipped, reason:Some(ref reason), .. } if reason.contains("deadline exceeded"))
     );
@@ -249,7 +257,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         tool_runner: None,
     };
     let decision = tokio::time::timeout(
-        Duration::from_secs(30),
+        Duration::from_secs(60),
         model.decide(PrefetchPrompt {
             target,
             ledger_and_notes: "task active".into(),
@@ -361,7 +369,6 @@ async fn auto_tier_and_prefetch_share_exactly_one_batched_api_request() {
         api_key_env: "HARNESS_AUTO_TIER_UNIT_KEY".into(),
         auto_tier: true,
         prefetch_backend: "gemini".into(),
-        timeout_ms: 3000,
         ..Default::default()
     });
     let router = TierRouter::new(f.service.load_tier_config(&sid, Tier::Low, None).unwrap()).unwrap();
@@ -382,10 +389,10 @@ async fn auto_tier_and_prefetch_share_exactly_one_batched_api_request() {
     };
     model.timings.lock().unwrap().auto_mode = Some(harness_types::auto_tier::AutoTierMode::Tier);
     let result = model.request_merged(&prompt).await;
-    server.await.unwrap();
     let DecisionResult::Available(ref decision) = result else {
-        panic!("available");
+        panic!("{result:?}");
     };
+    server.await.unwrap();
     assert_eq!(decision.direction.as_deref(), Some("up"));
     assert_eq!(decision.confidence, Some(0.9));
     assert!(
@@ -447,8 +454,6 @@ async fn rule_a_explicit_file_path_skips_decision_api_and_locates_locally() {
                     recent_text_turns: vec![],
                     recent_tool_outputs: vec![],
                     user_text: "请看 src/worker.rs:40-44 为什么报错".into(),
-                    screenshots: vec![],
-                    main_supports_vision: false,
                 },
             )
             .await;
@@ -500,8 +505,6 @@ async fn rule_b_empty_candidates_skips_decision_api_and_records_reason_code() {
                 recent_text_turns: vec![],
                 recent_tool_outputs: vec![],
                 user_text: "解释一下为什么这样设计".into(),
-                screenshots: vec![],
-                main_supports_vision: false,
             },
         )
         .await;
@@ -543,7 +546,7 @@ async fn net_negative_outcomes_auto_disable_decision_api_and_can_reenable() {
     f.service.registry.configure_decision(cfg);
 
     // Older positive outcome outside the 3-turn window must not prevent auto-off.
-    append_observed_event(
+    observe_event(
         &f.service.dispatcher,
         &sid,
         "prefetch.outcome",
@@ -554,7 +557,7 @@ async fn net_negative_outcomes_auto_disable_decision_api_and_can_reenable() {
     );
     // Latest 3 outcomes have covered=1, redundant=2, miss=2 => net = -3 < 0.
     for (cov, red, mis) in [(1, 0, 1), (0, 1, 1), (0, 1, 0)] {
-        append_observed_event(
+        observe_event(
             &f.service.dispatcher,
             &sid,
             "prefetch.outcome",
@@ -594,8 +597,6 @@ async fn net_negative_outcomes_auto_disable_decision_api_and_can_reenable() {
                         recent_text_turns: vec![],
                         recent_tool_outputs: vec![],
                         user_text: "trace helper behavior".into(),
-                        screenshots: vec![],
-                        main_supports_vision: false,
                     },
                 )
                 .await;

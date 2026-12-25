@@ -456,7 +456,6 @@ fn built_in_model_table_is_unchanged() {
     assert_snapshot("capability_table.jsonl", &out);
 }
 
-#[cfg(feature = "chatgpt-experimental")]
 mod chatgpt {
     use super::*;
     use harness_providers::chatgpt::{

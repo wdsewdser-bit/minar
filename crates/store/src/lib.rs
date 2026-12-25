@@ -1,6 +1,7 @@
-//! harness-store: SQLite persistence, content-addressed blobs and migrations (W02).
+//! harness-store: SQLite persistence, content-addressed blobs and migrations.
 
 pub mod attachments;
+mod blob_file;
 pub mod blobs;
 mod cached_sql;
 mod commands;
@@ -15,7 +16,7 @@ pub mod message_cleanup;
 pub mod meta;
 pub mod metering;
 pub mod migrate;
-pub mod part_compaction;
+pub mod part_packing;
 pub mod queries;
 mod request_meter;
 pub mod response_observations;
@@ -23,14 +24,17 @@ pub mod session_cleanup;
 mod sessions;
 pub mod team;
 mod tx_blobs;
+mod update_copy;
 pub mod writer;
 
 use harness_types::RpcErrorCode;
 use thiserror::Error;
 
-pub use blobs::{is_bare_blake3_hex, is_valid_disk_blob, BlobRecord, BlobStorageKind, INLINE_BLOB_THRESHOLD};
+pub use blob_file::read_blob_file;
+pub use blobs::{is_bare_blake3_hex, BlobRecord, BlobStorageKind, INLINE_BLOB_THRESHOLD};
 pub use cached_sql::CachedSql;
 pub use commands::{AppendEventRequest, AppendEventResult, CommandOutcome, IdempotentCommand};
+pub use disk_space::{volume_space, VolumeSpace};
 pub use event_links::{link_event_blob_in_tx, link_event_blobs_in_tx};
 pub use evidence::{
     EvidenceAnchor, EvidenceHandleMeta, EvidenceSlice, EvidenceSliceRequest, HandleEvidenceSlice,

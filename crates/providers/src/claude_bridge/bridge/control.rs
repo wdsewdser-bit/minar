@@ -8,10 +8,8 @@ use super::ClaudeBridge;
 use crate::{BackendControl, BoxFuture};
 
 impl ClaudeBridge {
-    /// The turn of this session, unless it is over. A turn whose task panicked stays in the map.
     fn running_turn(&self, session_id: &str) -> Option<ActiveClaudeTurn> {
-        let turns = self.active_turns.lock().expect("active_turns");
-        turns.get(session_id).filter(|turn| !turn.control.is_over()).cloned()
+        self.active_turns.lock().expect("active_turns").get(session_id).cloned()
     }
 
     pub fn has_active_turn(&self, session_id: &str) -> bool {

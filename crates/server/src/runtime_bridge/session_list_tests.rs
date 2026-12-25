@@ -1,6 +1,16 @@
-use super::w11_review_tests::{command, Fixture};
+use super::test_support::{command, Fixture};
 use super::*;
 use harness_types::DeviceScope;
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_session_is_listed_once_for_the_devices_that_follow_all_sessions() {
+    let f = Fixture::new();
+    let create = command("create-listed", json!({"workspace_id": "isolated", "title": "Desktop session"}));
+    let id = f.service.session_create(&f.admin, create.clone()).unwrap()["session_id"].clone();
+    // A client that did not see the answer sends the same command again.
+    assert_eq!(f.service.session_create(&f.admin, create).unwrap()["session_id"], id);
+    assert_eq!(f.events("global", "session.listed"), [json!({"session_id": id, "title": "Desktop session"})]);
+}
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn backdated_job_advances_directory_cursor_without_regressing_activity() {
@@ -23,7 +33,7 @@ async fn backdated_job_advances_directory_cursor_without_regressing_activity() {
     let sid = created["session_id"].as_str().unwrap();
     let workspace_id = &created["workspace_id"];
     let recent = auth::now_ms() + 60_000;
-    append_internal_event(
+    commit_event(
         &f.service.dispatcher,
         sid,
         "message.part",
@@ -45,7 +55,7 @@ async fn backdated_job_advances_directory_cursor_without_regressing_activity() {
         })
         .unwrap();
     let before = f.service.session_list(json!({})).unwrap();
-    append_internal_event(
+    commit_event(
         &f.service.dispatcher,
         sid,
         "job.changed",
@@ -66,7 +76,7 @@ async fn backdated_job_advances_directory_cursor_without_regressing_activity() {
     let custom = workspaces.iter().position(|ws| ws["workspace_id"] == *workspace_id).unwrap();
     let isolated = workspaces.iter().position(|ws| ws["workspace_id"] == "isolated").unwrap();
     // The synthetic default workspace can be prepended when there is no default workspace row.
-    assert!(custom < isolated, "the backfill must not regress workspace order");
+    assert!(custom < isolated, "a backdated event must not regress workspace order");
     assert_eq!(workspaces[custom]["last_active_at_ms"], recent);
 }
 
@@ -270,13 +280,7 @@ async fn running_session_cannot_be_deleted_and_delete_leaves_no_orphans() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&s1, "run.finished").is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&s1, 1).await;
     gate.notify_waiters();
 
     // Non-manage device must be rejected with FORBIDDEN (-32002).
@@ -598,143 +602,6 @@ async fn session_list_workspaces_follow_recent_activity_include_archived_and_mar
     let _ = older;
 }
 
-fn insert_legacy_user_message(f: &Fixture, sid: &str, text: &str) {
-    // 模拟 0920590 之前的旧会话数据：首条用户消息已在库里，但标题仍是占位符。
-    // Simulate pre-0920590 data: the first user message exists while the title is still a placeholder.
-    let blob = f.service.store.put_blob(text.as_bytes(), "text/plain").unwrap();
-    let body_hash = blob.blake3.clone();
-    let evt_id = format!("evt_legacy_{sid}");
-    let msg_id = format!("umsg_legacy_{sid}");
-    let now = auth::now_ms();
-    let summary = text.to_owned();
-    let payload = json!({
-        "input_id": format!("inp_legacy_{sid}"),
-        "message_id": &msg_id,
-        // 与真实数据一致：正文只在 blob 里，payload 没有 text 字段。
-        // Matches real data: the body is only in the blob, no text field in the payload.
-        "content_deferred": false,
-        "content_ref": blob,
-        "requested_delivery": "next_turn",
-        "device_id": "dev-legacy",
-    })
-    .to_string();
-    let sid = sid.to_owned();
-    f.service
-        .store
-        .write_with(move |tx, _| {
-            let current: i64 = tx.query_row("SELECT last_seq FROM stream WHERE id=?1", [&sid], |r| r.get(0))?;
-            let seq = current + 1;
-            tx.execute("UPDATE stream SET last_seq=?1 WHERE id=?2", (seq, &sid))?;
-            tx.execute(
-                "INSERT INTO event (event_id,stream_id,seq,type,event_version,at_ms,payload_json)
-                 VALUES (?1,?2,?3,'input.enqueued',1,?4,?5)",
-                (&evt_id, &sid, seq, now, &payload),
-            )?;
-            tx.execute(
-                "INSERT INTO message (
-                    id, session_id, run_id, role, finalized_seq, body_hash,
-                    skeletal_summary, is_pinned, complete, source_event_id
-                 ) VALUES (?1, ?2, NULL, 'user', ?3, ?4, ?5, 0, 1, ?6)",
-                (&msg_id, &sid, seq, &body_hash, &summary, &evt_id),
-            )?;
-            Ok(())
-        })
-        .unwrap();
-}
-
-/// 去掉完成标记，让下一次启动看到“尚未回填”的旧库。
-/// Drop the completion marker so the next startup sees a legacy database.
-fn clear_title_backfill_marker(f: &Fixture) {
-    f.service
-        .store
-        .write_with(|tx, _| {
-            tx.execute("DELETE FROM meta WHERE key='session_title_backfill_v2'", [])?;
-            Ok(())
-        })
-        .unwrap();
-}
-
-fn title_of(svc: &RuntimeService, sid: &str) -> String {
-    svc.session_list(json!({})).unwrap()["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["session_id"] == sid)
-        .expect("session listed")["title"]
-        .as_str()
-        .unwrap()
-        .to_owned()
-}
-
-#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn legacy_session_with_first_message_is_backfilled_on_startup() {
-    let f = Fixture::new();
-    let sid = create_named(&f, "legacy-title-1", "会话 7");
-    insert_legacy_user_message(&f, &sid, "Fix the worker startup\nwith the long path C:/repo/src/main.rs");
-    clear_title_backfill_marker(&f);
-
-    let restarted = f.restart();
-    assert_eq!(title_of(&restarted, &sid), "Fix the worker startup");
-
-    let changed = f.events(&sid, "session.changed");
-    assert_eq!(changed.len(), 1, "backfill emits exactly one session.changed");
-    assert_eq!(changed[0]["patch"]["title"], "Fix the worker startup");
-    assert_eq!(changed[0]["revision_reason"], "legacy_title_backfill");
-}
-
-#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn renamed_session_is_not_overwritten_by_backfill() {
-    let f = Fixture::new();
-    let sid = create_named(&f, "legacy-title-2", "Deploy fix");
-    insert_legacy_user_message(&f, &sid, "automatic title text");
-    clear_title_backfill_marker(&f);
-
-    let restarted = f.restart();
-    assert_eq!(title_of(&restarted, &sid), "Deploy fix");
-    assert!(f.events(&sid, "session.changed").is_empty());
-}
-
-#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn title_backfill_is_marked_done_and_never_runs_twice() {
-    let f = Fixture::new();
-    let sid = create_named(&f, "legacy-title-3", "Session 3");
-    insert_legacy_user_message(&f, &sid, "Backfill me once");
-    clear_title_backfill_marker(&f);
-
-    let first = f.restart();
-    assert_eq!(title_of(&first, &sid), "Backfill me once");
-    assert_eq!(f.events(&sid, "session.changed").len(), 1);
-
-    // 再把标题改成占位符并新增一个旧会话：完成标记存在时第二次启动必须原样放过。
-    // Reset the title and add another legacy session: with the completion marker set, a second
-    // startup must leave both alone.
-    let sid_reset = sid.clone();
-    f.service
-        .store
-        .write_with(move |tx, _| {
-            tx.execute("UPDATE session SET title='Session 3' WHERE id=?1", [&sid_reset])?;
-            Ok(())
-        })
-        .unwrap();
-    let late = create_named(&f, "legacy-title-3b", "会话 4");
-    insert_legacy_user_message(&f, &late, "must not be backfilled");
-
-    let second = f.restart();
-    assert_eq!(title_of(&second, &sid), "Session 3");
-    assert_eq!(title_of(&second, &late), "会话 4");
-    assert_eq!(f.events(&sid, "session.changed").len(), 1);
-    assert!(f.events(&late, "session.changed").is_empty());
-    let marked: bool = second
-        .store
-        .read_with(|c| {
-            Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='session_title_backfill_v2')", [], |r| {
-                r.get(0)
-            })?)
-        })
-        .unwrap();
-    assert!(marked);
-}
-
 /// 线上曾因这两条语句对每个会话扫一遍事件再排序，一次目录请求近 1 秒并占满读池。
 /// These two statements once scanned and sorted every session's events, costing about a second
 /// per directory request and exhausting the read pool.
@@ -808,6 +675,36 @@ async fn subagent_event_query_uses_the_type_index() {
             "{plan:#?}"
         );
     }
+}
+
+/// The page asks for the children of every session it shows. While the long history of one is read, the others must not
+/// wait.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_of_children_does_not_wait_for_the_list_of_another_session() {
+    let f = Fixture::new();
+    let [slow, other] = ["slow", "other"].map(|name| create_named(&f, name, name));
+    let limit = Duration::from_secs(60);
+    let list = |sid: &str| {
+        let (service, params) = (f.service.clone(), json!({"session_id": sid}));
+        let (done, listed) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(service.session_subagents(params).unwrap()));
+        listed
+    };
+    list(&slow).recv_timeout(limit).unwrap();
+    let projection = f.service.registry.subagent_projections.lock().unwrap()[&slow].clone();
+    let still_reading = projection.lock().unwrap();
+    let first = list(&slow);
+    // Held by the registry, by this test, and by the list that now waits for the lock.
+    let deadline = std::time::Instant::now() + limit;
+    while Arc::strong_count(&projection) < 3 {
+        assert!(std::time::Instant::now() < deadline, "the first list has not started");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let second = list(&other).recv_timeout(limit).expect("the other list has to wait");
+    drop(still_reading);
+    assert_eq!(second, json!({"items": []}));
+    assert_eq!(first.recv_timeout(limit).unwrap(), second);
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]

@@ -13,7 +13,7 @@ use rusqlite::OptionalExtension;
 mod tests;
 
 /// The parent hears about a notice that has been waiting this long behind a running step.
-const WAITING_REPORT_AFTER: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
+pub(in crate::runtime_bridge) const WAITING_REPORT_AFTER: Duration = Duration::from_secs(60);
 /// The parent hears about a child that still works this long after it was told.
 const OVERDUE_MS: i64 = 300_000;
 /// `quota_notice.window` of a child that could not be told yet: the failure is reported once per
@@ -272,11 +272,11 @@ fn append(
         ),
         _ => format!("子代理「{name}」还没有收到额度收尾通知：{}。会自动重试。", reason.unwrap_or("原因未知")),
     };
-    let payload = json!({
-        "code": "QUOTA_CHILD_NOTICE", "state": state, "provider_id": child.provider, "message": message,
-        "child_id": child.id, "child_name": name, "window": window.period.id(), "used_percent": window.used,
-        "reset_at_ms": window.reset, "reason": reason,
-    });
+    let mut payload = warning_payload("QUOTA_CHILD_NOTICE", &child.provider, &child.account, window, &message);
+    payload["state"] = json!(state);
+    payload["child_id"] = json!(child.id);
+    payload["child_name"] = json!(name);
+    payload["reason"] = json!(reason);
     let id = event_id(state, stream, child, window.reset);
     append_in_tx(
         tx,

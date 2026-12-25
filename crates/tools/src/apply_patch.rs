@@ -1,10 +1,10 @@
-//! Codex apply_patch 补丁解析与规划：支持统一 diff 头、乱序/渐进匹配、近似源码诊断与逐文件部分提交。
 //! Codex apply_patch parsing and planning: unified diff headers, out-of-order/fuzzy fallback,
 //! rich mismatch diagnostics, and optional per-file partial planning.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
@@ -26,6 +26,14 @@ pub(crate) struct Hunk {
     /// (index in `old`, index in `new`) of every context line.
     pub context: Vec<(usize, usize)>,
     pub eof: bool,
+}
+
+impl Hunk {
+    fn push_context(&mut self, line: &str) {
+        self.context.push((self.old.len(), self.new.len()));
+        self.old.push(line.to_owned());
+        self.new.push(line.to_owned());
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,21 +63,34 @@ pub fn patch_paths(patch: &str) -> Option<Vec<String>> {
     Some(paths)
 }
 
-/// 规划后的单文件动作 / One planned file action.
+/// One planned file action.
 #[derive(Debug)]
 pub(crate) enum Planned {
     Write(crate::files::PreparedWrite),
-    Delete { path: String, expected_rev: String },
+    Delete {
+        path: String,
+        expected_rev: String,
+    },
+    /// Between the write and the delete of a move: the new file gets the access rights of the old one.
+    CopyMode {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    /// After the write of a move that only changes the case of the name on a file system that ignores it.
+    Rename {
+        from: PathBuf,
+        to: PathBuf,
+    },
 }
 
-/// 单个 PatchOp 的规划单元（Move 会展开为 Write + Delete 两个动作）。
+/// The plan of one PatchOp (a move becomes several actions).
 #[derive(Debug)]
 pub(crate) struct PlannedOp {
     pub path: String,
     pub actions: Vec<Planned>,
 }
 
-/// 单个 PatchOp 的校验失败信息。
+/// Why one PatchOp failed.
 #[derive(Debug, Clone)]
 pub(crate) struct PatchOpError {
     pub path: String,
@@ -78,7 +99,7 @@ pub(crate) struct PatchOpError {
     pub detail: Option<serde_json::Value>,
 }
 
-/// 逐文件规划结果：保留通过的文件与全部失败诊断。
+/// The result per file: the files that passed, and every failure.
 #[derive(Debug)]
 pub(crate) struct PlanBatch {
     pub valid: Vec<PlannedOp>,
@@ -89,11 +110,11 @@ fn bad(msg: impl Into<String>) -> ToolsError {
     ToolsError::InvalidArgument(format!("apply_patch: {}", msg.into()))
 }
 
-/// 解析 '@@ ...' 行头：
-/// - 标准 unified diff 范围头 '@@ -old[,len] +new[,len] @@ [optional ctx]'
-///   -> 返回 (trailing_ctx, soft_header=true, hint_line=Some(old.saturating_sub(1)), insert_at=len 为 0 时的 old)
-/// - Codex 风格 '@@ fn main'
-///   -> 返回 (Some("fn main"), soft_header=false, hint_line=None, insert_at=None)
+/// Parses the line '@@ ...':
+/// - a range header of a unified diff '@@ -old[,len] +new[,len] @@ [optional ctx]'
+///   -> (trailing_ctx, soft_header=true, hint_line=Some(old.saturating_sub(1)), insert_at=old if len is 0)
+/// - the Codex form '@@ fn main'
+///   -> (Some("fn main"), soft_header=false, hint_line=None, insert_at=None)
 fn parse_hunk_header(raw: &str) -> (Option<String>, bool, Option<usize>, Option<usize>) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -123,6 +144,9 @@ fn parse_hunk_header(raw: &str) -> (Option<String>, bool, Option<usize>, Option<
     }
     (Some(trimmed.to_owned()), false, None, None)
 }
+
+/// Git writes "\ No newline at end of file" below the last line; an update keeps the ending of the file anyway.
+const NO_NEWLINE: &str = "\\ ";
 
 pub(crate) fn parse(patch: &str) -> Result<Vec<PatchOp>, ToolsError> {
     let text = patch.replace("\r\n", "\n");
@@ -155,6 +179,10 @@ pub(crate) fn parse(patch: &str) -> Result<Vec<PatchOp>, ToolsError> {
                 content.push('\n');
                 i += 1;
             }
+            if body.get(i).is_some_and(|l| l.starts_with(NO_NEWLINE)) {
+                content.pop();
+                i += 1;
+            }
             ops.push(PatchOp::Add { path: p.trim().to_owned(), content });
         } else if let Some(p) = line.strip_prefix("*** Delete File: ") {
             ops.push(PatchOp::Delete { path: p.trim().to_owned() });
@@ -168,34 +196,33 @@ pub(crate) fn parse(patch: &str) -> Result<Vec<PatchOp>, ToolsError> {
             }
             let mut hunks: Vec<Hunk> = Vec::new();
             let mut cur: Option<Hunk> = None;
+            // Lines without even the leading space. Between lines of a hunk they are blank context,
+            // before a header they only separate the sections.
+            let mut blank = 0;
             while i < body.len() {
                 let l = body[i];
                 if l == "*** End of File" {
                     if let Some(h) = cur.as_mut() {
+                        (0..std::mem::take(&mut blank)).for_each(|_| h.push_context(""));
                         h.eof = true;
                     }
                 } else if l.starts_with("*** ") {
                     break;
                 } else if l == "@@" || l.starts_with("@@ ") {
                     hunks.extend(cur.take());
+                    blank = 0;
                     let (header, soft_header, hint_line, insert_at) = parse_hunk_header(&l[2..]);
                     cur = Some(Hunk { header, soft_header, hint_line, insert_at, ..Default::default() });
-                } else {
+                } else if l.is_empty() {
+                    blank += 1;
+                } else if !l.starts_with(NO_NEWLINE) {
                     let h = cur.get_or_insert_with(Hunk::default);
+                    (0..std::mem::take(&mut blank)).for_each(|_| h.push_context(""));
                     match l.chars().next() {
-                        None => {
-                            h.context.push((h.old.len(), h.new.len()));
-                            h.old.push(String::new());
-                            h.new.push(String::new());
-                        }
-                        Some(' ') => {
-                            h.context.push((h.old.len(), h.new.len()));
-                            h.old.push(l[1..].to_owned());
-                            h.new.push(l[1..].to_owned());
-                        }
+                        Some(' ') => h.push_context(&l[1..]),
                         Some('-') => h.old.push(l[1..].to_owned()),
                         Some('+') => h.new.push(l[1..].to_owned()),
-                        Some(_) => return Err(bad(format!("unexpected line in hunk of {p}: {l:?}"))),
+                        _ => return Err(bad(format!("unexpected line in hunk of {p}: {l:?}"))),
                     }
                 }
                 i += 1;
@@ -268,7 +295,8 @@ fn find_header_in_range(lines: &[String], header: &str, start: usize, end: usize
     (0..=3).find_map(|level| (start..end).find(|&i| line_eq(&lines[i], header, level)))
 }
 
-/// 当 hunk 找不到匹配时，构造最接近的带行号源码切片与第一失配行提示（有界，不超过 10 行 / ~700 字符）。
+/// For a hunk that fits nowhere: the closest source lines with their numbers and the first line that differs
+/// (at most 10 lines, about 700 characters).
 fn build_mismatch_diagnostic(
     lines: &[String],
     pat: &[String],
@@ -339,8 +367,8 @@ fn build_mismatch_diagnostic(
     let win_start = start.saturating_sub(1);
     let win_end = (start + pat.len().min(8) + 1).min(lines.len());
     let mut snippet = String::new();
-    for idx in win_start..win_end {
-        let line_str = format!("{}: {}\n", idx + 1, lines[idx]);
+    for (idx, line) in lines.iter().enumerate().take(win_end).skip(win_start) {
+        let line_str = format!("{}: {line}\n", idx + 1);
         if snippet.len() + line_str.len() > 700 {
             snippet.push_str("...\n");
             break;
@@ -531,6 +559,16 @@ pub(crate) fn apply_hunks(path: &str, text: &str, hunks: &[Hunk]) -> Result<Stri
     Ok(out)
 }
 
+/// The new path if `dest` is the same file under a name that differs only in case (Windows, macOS).
+fn recased(root: &Path, file: &Path, dest: &str) -> Result<Option<PathBuf>, ToolsError> {
+    if resolve_workspace_path(root, dest)?.abs != file {
+        return Ok(None);
+    }
+    let lower = |name: &OsStr| name.to_string_lossy().to_lowercase();
+    let (Some(old), Some(new)) = (file.file_name(), Path::new(dest).file_name()) else { return Ok(None) };
+    Ok((old != new && lower(old) == lower(new)).then(|| file.with_file_name(new)))
+}
+
 fn plan_single_op(root: &Path, op: PatchOp, touched: &mut BTreeSet<String>) -> Result<PlannedOp, ToolsError> {
     let mut claim = |p: &str| -> Result<crate::files::WorkspacePath, ToolsError> {
         let wp = resolve_workspace_path(root, p)?;
@@ -577,6 +615,17 @@ fn plan_single_op(root: &Path, op: PatchOp, touched: &mut BTreeSet<String>) -> R
                     Ok(PlannedOp { path, actions: vec![Planned::Write(prepared)] })
                 }
                 Some(dest) => {
+                    if let Some(to) = recased(root, &wp.abs, &dest)? {
+                        let prepared = crate::files::prepare_write_bytes(
+                            root,
+                            &path,
+                            &new_text,
+                            crate::files::WriteOptions { expected_rev: Some(full), force: false },
+                            Some(bytes),
+                        )?;
+                        let actions = vec![Planned::Write(prepared), Planned::Rename { from: wp.abs, to }];
+                        return Ok(PlannedOp { path, actions });
+                    }
                     let dwp = claim(&dest)?;
                     if dwp.abs.exists() {
                         return Err(bad(format!("Move to {dest}: destination already exists")));
@@ -585,7 +634,11 @@ fn plan_single_op(root: &Path, op: PatchOp, touched: &mut BTreeSet<String>) -> R
                         crate::files::prepare_write_bytes(root, &dest, &new_text, Default::default(), Some(bytes))?;
                     Ok(PlannedOp {
                         path: path.clone(),
-                        actions: vec![Planned::Write(prepared), Planned::Delete { path, expected_rev: full }],
+                        actions: vec![
+                            Planned::Write(prepared),
+                            Planned::CopyMode { from: wp.abs, to: dwp.abs },
+                            Planned::Delete { path, expected_rev: full },
+                        ],
                     })
                 }
             }
@@ -593,7 +646,8 @@ fn plan_single_op(root: &Path, op: PatchOp, touched: &mut BTreeSet<String>) -> R
     }
 }
 
-/// 逐文件规划整个补丁，不提前中止，便于默认模式一次报出所有失败文件，或 partial=true 逐文件提交。
+/// Plans every file of the patch without stopping at the first failure: all failures are reported at once,
+/// and partial=true can commit file by file.
 pub(crate) fn plan_batch(root: &Path, ops: Vec<PatchOp>) -> PlanBatch {
     let mut touched = BTreeSet::new();
     let mut valid = Vec::with_capacity(ops.len());
@@ -617,7 +671,8 @@ pub(crate) fn plan_batch(root: &Path, ops: Vec<PatchOp>) -> PlanBatch {
     PlanBatch { valid, errors }
 }
 
-/// 校验所有文件操作并产出原子规划：任何一个文件失败都会拒绝整个补丁且不写入，同时一次性汇总所有失败诊断。
+/// Checks every file and returns one plan. A single failure refuses the whole patch before anything is written,
+/// with all failures in one message.
 pub(crate) fn plan(root: &Path, ops: Vec<PatchOp>) -> Result<Vec<Planned>, ToolsError> {
     let batch = plan_batch(root, ops);
     if batch.errors.is_empty() {

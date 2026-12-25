@@ -2,18 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { groupLedger, ledgerStatusLabel, parseLedgerEntry } from "../../src/features/ledger/ledgerGroups.ts";
 import { buildChildSessionView } from "../../src/features/subagents/childView.ts";
-import type { DurableEvent } from "../../src/types.ts";
+import { event } from "../helpers/events.ts";
 
-const event = (seq: string, type: string, data: DurableEvent["data"]): DurableEvent => ({
-  event_id: seq,
-  seq,
-  gseq: seq,
-  stream_id: "child",
-  type,
-  event_version: 1,
-  at_ms: 0,
-  data,
-});
+const childEvent = (seq: string, type: string, data: Record<string, unknown>) =>
+  event(seq, type, data, { stream_id: "child", at_ms: 0 });
 const entry = (status: string, text = status) =>
   JSON.stringify({
     task_id: "one",
@@ -28,27 +20,27 @@ const entry = (status: string, text = status) =>
 test("Claude ledger payload survives both replay paths and folds across resumed rounds", () => {
   const content = entry("in_progress");
   const first = [
-    event("1", "note.recorded", {
+    childEvent("1", "note.recorded", {
       note_id: "bridge-ledger-example",
       kind: "progress",
       task_key: "one",
       status: "active",
       content,
     }),
-    event("2", "note.recorded", { task_key: "one", status: "blocked", content: "纯文本更新" }),
-    event("3", "run.finished", { status: "succeeded" }),
+    childEvent("2", "note.recorded", { task_key: "one", status: "blocked", content: "纯文本更新" }),
+    childEvent("3", "run.finished", { status: "succeeded" }),
   ];
   buildChildSessionView(first);
   const all = [
     ...first,
-    event("4", "run.started", {}),
+    childEvent("4", "run.started", {}),
     ...["5", "6", "10"].map((seq, i) =>
-      event(seq, "note.recorded", {
+      childEvent(seq, "note.recorded", {
         status: "revoked",
         content: entry(i === 2 ? "superseded" : "in_progress", seq),
       }),
     ),
-    event("11", "note.recorded", { content: "  ledger note\n   indented line" }),
+    childEvent("11", "note.recorded", { content: "  ledger note\n   indented line" }),
   ];
   const incremental = buildChildSessionView(all);
   assert.deepEqual(incremental, buildChildSessionView([...all].reverse()));

@@ -40,17 +40,17 @@ pub(super) const ROUTES: &[Route] = &[
                 if recent && (after != 0 || before.is_none_or(|seq| seq == 0)) {
                     return Err(Error::invalid());
                 }
-                return server.dispatcher.history_page_with_window(
+                return server.dispatcher.history_page(crate::replay::HistoryRequest {
                     session,
                     after,
                     before,
-                    limit as usize,
+                    limit: limit as usize,
                     timeline_v1,
                     recent,
                     child_view,
-                );
+                });
             }
-            let bounds = harness_store::part_compaction::EventBounds {
+            let bounds = harness_store::part_packing::EventBounds {
                 after_seq: after,
                 through_seq: before.map(|n| n.saturating_sub(1)),
                 ..Default::default()
@@ -67,17 +67,20 @@ pub(super) const ROUTES: &[Route] = &[
                 json!({"events":events,"through_seq":through.to_string(),"next_cursor":events.last().and_then(|e|e.get("seq"))}),
             )
         }),
-    ),
+    )
+    .parallel(),
     Route::core(
         HistorySearch,
         Read,
         handler!(|server, _, _, params| super::history::search(&server.auth.store, params)),
-    ),
+    )
+    .parallel(),
     Route::core(
         LedgerEvidence,
         Read,
         handler!(|server, _, _, params| super::history::evidence(&server.auth.store, params)),
-    ),
-    Route::core(ToolContent, Read, handler!(|server, _, _, params| server.dispatcher.tool_content(params))),
-    Route::core(MessageContent, Read, handler!(|server, _, _, params| server.dispatcher.message_content(params))),
+    )
+    .parallel(),
+    Route::core(ToolContent, Read, handler!(|server, _, _, params| server.dispatcher.tool_content(params))).parallel(),
+    Route::core(MessageContent, Read, handler!(|server, _, _, params| server.dispatcher.message_content(params))).parallel(),
 ];

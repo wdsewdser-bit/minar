@@ -3,7 +3,7 @@
 use super::*;
 use harness_providers::chatgpt::persistent::MODEL;
 
-const CUE: &str = "【Harness】原任务因额度暂停，旧账号的收尾和等重置提示已失效。已切换订阅账号，在同一会话开启新的 GPT-6.3 Astra 持久（∞）回合；不继承原账号的原生推理或缓存。请核对台账、已完成的工具结果和当前文件，从未完成处继续原任务。不要重放已执行或结果不明的操作。";
+const CUE: &str = "[Harness] The task was paused by the quota of the old account. Its notices to wrap up and to wait for the reset no longer apply. The session goes on with another subscription account in a new persistent (∞) turn of GPT-6.3 Astra, which has neither the native reasoning nor the cache of the old account. Check the ledger, the finished tool results and the current files, and go on where the task stopped. Do not repeat an action that ran or whose result is unknown.";
 pub(super) const SWITCH_NOTICE: &str = "你的额度即将用尽，请收尾当前一步。接下来会自动切换账号并继续。";
 const PREFIX: &str = "quota.resume:persistent:";
 
@@ -106,7 +106,7 @@ const READY: &str = "
 #[cfg(test)]
 #[harness_fixture_test::test]
 async fn persistent_quota_boundary_does_not_scan_event_history() {
-    let f = w11_review_tests::Fixture::new();
+    let f = test_support::Fixture::new();
     let plan = f
         .service
         .store

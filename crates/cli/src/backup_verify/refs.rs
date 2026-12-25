@@ -3,14 +3,10 @@
 use super::{is_link, Check, Counts, Stop, MIB};
 use harness_context::ChapterCard;
 use harness_runtime::ContextSpecPayload;
-use harness_store::{is_bare_blake3_hex, BlobStorageKind, Store};
+use harness_store::{is_bare_blake3_hex, read_blob_file, BlobStorageKind, Store};
 use harness_types::{BlobRef, Block, Message, PersistentEvent};
 use serde_json::{json, Value};
-use std::{
-    collections::BTreeMap,
-    fs,
-    io::{self, Read},
-};
+use std::{collections::BTreeMap, fs, io};
 
 const MAX_REFS: usize = 131_072;
 const MAX_BLOB: u64 = 16 * MIB;
@@ -227,12 +223,10 @@ fn blob(
         BlobStorageKind::File => {
             let dir = store.root_dir().join("blobs");
             let path = dir.join(hash);
-            let classify = |e: io::Error| {
-                if e.kind() == io::ErrorKind::NotFound {
-                    Missing
-                } else {
-                    Unreadable
-                }
+            let classify = |e: io::Error| match e.kind() {
+                io::ErrorKind::NotFound => Missing,
+                io::ErrorKind::InvalidData => Corrupt,
+                _ => Unreadable,
             };
             if meta.relpath.as_deref() != Some(format!("blobs/{hash}").as_str()) {
                 return Err(Corrupt);
@@ -245,12 +239,7 @@ fn blob(
             if !m.is_file() || is_link(&m) {
                 return Err(Unreadable);
             }
-            if m.len() != size {
-                return Err(Corrupt);
-            }
-            let mut bytes = Vec::new();
-            fs::File::open(path).map_err(classify)?.take(size + 1).read_to_end(&mut bytes).map_err(classify)?;
-            bytes
+            read_blob_file(&path, size).map_err(classify)?
         }
         BlobStorageKind::Evicted => return Err(Evicted),
     };

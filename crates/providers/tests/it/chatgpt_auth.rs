@@ -440,21 +440,6 @@ async fn adapter_default_disabled_blocks_prepare_and_start_without_network() {
     assert!(!p.capabilities().rewind_available);
     assert_eq!(p.capabilities().cache_ttl_secs, 3600);
 }
-#[cfg(not(feature = "chatgpt-experimental"))]
-#[test]
-fn enabling_adapter_requires_compile_time_opt_in() {
-    let a = manager(true, memory(None), Arc::new(OAuthFake::new(Err(AuthError::Permanent))));
-    assert!(matches!(
-        ChatGptProvider::with_transport(
-            ChatGptConfig { enabled: true, responses_url: "https://approved.example/responses".into() },
-            a,
-            http()
-        ),
-        Err(AuthError::Disabled)
-    ));
-    assert!(matches!(OsTokenKeyring::new("test"), Err(AuthError::Disabled)));
-}
-#[cfg(feature = "chatgpt-experimental")]
 #[tokio::test]
 async fn enabled_pre_cancelled_request_never_refreshes_or_sends() {
     let h = http();
@@ -472,7 +457,6 @@ async fn enabled_pre_cancelled_request_never_refreshes_or_sends() {
     assert_eq!(t.refreshes.load(Ordering::SeqCst), 0);
     assert_eq!(h.requests().len(), 0);
 }
-#[cfg(feature = "chatgpt-experimental")]
 #[tokio::test]
 async fn experimental_adapter_reuses_responses_and_401_is_permanent_without_identity_fallback() {
     let h = http();
@@ -507,7 +491,6 @@ async fn experimental_adapter_reuses_responses_and_401_is_permanent_without_iden
 }
 
 /// Structured HTTP states and changes of the authorization.
-#[cfg(feature = "chatgpt-experimental")]
 mod status_and_generation {
     use super::*;
     use futures_core::Stream;
@@ -734,7 +717,6 @@ mod status_and_generation {
     }
 }
 
-#[cfg(feature = "chatgpt-experimental")]
 #[test]
 fn stable_developer_prefix_hint_does_not_change_oauth_wire() {
     use harness_types::backend::StableDeveloperPrefix;

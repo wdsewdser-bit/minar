@@ -209,7 +209,7 @@ export interface ProviderStatus {
   account?: string | null;
 }
 
-/** session.revert 的回包里与文件恢复有关的部分 / The file-restore part of a session.revert reply. */
+/** The file-restore part of a session.revert reply. */
 export interface RevertReply {
   file_report?: {
     restored_paths?: string[];
@@ -232,12 +232,6 @@ export interface RunReceipt {
   excluded_purposes: string[];
   coverage: { total: number } & Record<ReceiptAttemptStatus, number>;
   totals: Record<TokenField, { tokens: number | null; reported_attempts: number }>;
-  charges: {
-    basis: "not_reconciled";
-    billed_usd: null;
-    estimated_usd: null;
-    subscription_units: null;
-  };
   diagnostics?: Diagnostics;
   attempts: ReceiptAttempt[];
   attempts_truncated: boolean;
@@ -288,7 +282,7 @@ export interface DecisionSettings {
     exhausted_until_ms: number;
     cooldown_until_ms: number;
   }>;
-  /** 可删除的稳定引用：保存态与环境变量态 / Stable deletable references (saved and environment keys). */
+  /** Stable deletable references (saved and environment keys). */
   saved_keys?: Array<{ key_id: string; source: "saved"; suffix: string }>;
   environment_keys?: Array<{ key_id: string; source: "environment"; name: string }>;
   configured: boolean;
@@ -302,6 +296,8 @@ export interface McpConfig {
 export interface McpStateResponse {
   config: McpConfig;
   runtime: McpRuntimeState;
+  /** Why the stored settings cannot be read. No server runs then. */
+  config_error?: string;
 }
 
 export interface CacheKeepaliveConfig {

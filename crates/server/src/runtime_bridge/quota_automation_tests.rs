@@ -1,5 +1,5 @@
 use super::*;
-use crate::runtime_bridge::w11_review_tests::{command, Fixture};
+use crate::runtime_bridge::test_support::{command, until, Fixture};
 
 pub(super) const PROVIDER: &str = "claude-fixture";
 pub(super) const MODEL: &str = "claude-haiku-5-5";
@@ -187,7 +187,10 @@ async fn crosses_once_per_period_and_ignores_inactive_sessions() {
     assert_eq!(notices(&f, &sid, "quota.handoff").len(), 1);
     assert!(notices(&f, &sid, "quota.handoff")[0]["notification"]["summary"].as_str().unwrap().contains("HANDOFF.md"));
     assert!(notices(&f, &sid, "quota.wrap")[0]["notification"]["summary"].as_str().unwrap().contains("台账"));
-    let warnings = || f.events(&sid, "provider.warning").into_iter().filter(|e| e["code"] == "QUOTA_HIGH").count();
+    let warnings = || {
+        let events = f.events(&sid, "provider.warning");
+        events.iter().filter(|e| e["code"] == "QUOTA_HIGH" && e["quota_bucket_id"] == "claude:weekly").count()
+    };
     assert_eq!(warnings(), 2);
     assert!(f.events(&inactive, "provider.warning").is_empty());
     assert_eq!(wait_reset(&rt.store, &sid), Some(first_reset));
@@ -204,6 +207,16 @@ async fn crosses_once_per_period_and_ignores_inactive_sessions() {
     assert_eq!(notices(&f, &sid, "quota.handoff").len(), 1);
     assert_eq!(warnings(), 3);
     assert_eq!(wait_reset(&rt.store, &sid), Some(next_reset));
+}
+
+#[harness_fixture_test::test]
+async fn a_warning_names_a_bucket_of_the_usage_report() {
+    let f = Fixture::new();
+    let report = f.service.usage_get(json!({})).unwrap();
+    let ids: Vec<_> = report["quota_buckets"].as_array().unwrap().iter().map(|b| &b["quota_bucket_id"]).collect();
+    for account in ["claude:sdk", "claude:cli", "gpt:key", "agy:gemini"] {
+        assert!(ids.contains(&&json!(usage_bucket(account))), "{account}: {ids:?}");
+    }
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -286,13 +299,7 @@ async fn check_running_child_quota_wake(with_team_history: bool) {
     finished(&f, &sid, 1).await;
     rt.quota_tick(auth::now_ms()).unwrap();
     // No turn runs behind this entry, so the parent learns that the child could not be told.
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while child_notices(&f, &sid).is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the parent hears about the child");
+    until("the parent hears about the child", || !child_notices(&f, &sid).is_empty()).await;
     assert_eq!(child_notices(&f, &sid)[0]["state"], "not_reached");
     finished(&f, &sid, 3).await;
     rt.quota_tick(auth::now_ms()).unwrap();
@@ -717,7 +724,9 @@ async fn available_alternate_at_quota_threshold_warns_without_telling_the_model_
         .unwrap();
     rt.quota_tick(now).unwrap();
     rt.quota_tick(now + 1).unwrap();
-    assert_eq!(f.events(&sid, "provider.warning").len(), 1);
+    let warnings = f.events(&sid, "provider.warning");
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0]["quota_bucket_id"], "gpt:subscription");
     assert_eq!(wait_reset(&rt.store, &sid), None);
     assert!(rt.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty());
     assert!(f.model.requests.lock().unwrap().is_empty());
@@ -789,14 +798,13 @@ async fn chatgpt_quota_wrap_is_ignored_after_account_switch_but_resume_runs() {
             })
             .unwrap();
     }
-    let started = f.model.requests.lock().unwrap();
+    let started = f.model.requests.lock().unwrap().clone();
     assert_eq!(started.len(), 2);
     assert!(started[0].messages.iter().all(|m| m.native_items.iter().all(|i| i.kind != "job_notification")));
     let switched = serde_json::to_string(&started[0].messages).unwrap();
-    assert!(switched.contains("已切换 ChatGPT 订阅账号"));
+    assert!(switched.contains("The notice to wrap up for the quota of the old ChatGPT account is withdrawn"));
     assert!(!switched.contains("quota recovery test"));
     assert!(started[1].messages.iter().any(|m| m.native_items.iter().any(|i| i.kind == "job_notification")));
-    drop(started);
     f.shutdown().await;
 }
 
@@ -962,13 +970,7 @@ async fn quota_wrap_notice_steers_into_a_long_turn_and_is_delivered() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.model.started_requests.lock().unwrap().is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    until("a request to the model", || !f.model.started_requests.lock().unwrap().is_empty()).await;
     let payload = json!({"job_id":"quota.wrap:t","job_kind":"quota.wrap","status":"ready","summary":"QUOTA wrap up",
         "quota_account":"claude:sdk","provider_id":PROVIDER,"model_id":MODEL,"reset_at_ms":reset})
     .to_string();
@@ -1216,6 +1218,7 @@ async fn quota_team_warning_keeps_model_details_out_of_the_banner() {
         let warnings = f.events(sid, "provider.warning");
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert_eq!(warnings[0]["code"], "QUOTA_HIGH");
+        assert_eq!(warnings[0]["quota_bucket_id"], "claude:weekly");
         assert_eq!(warnings[0]["message"], banner);
         assert_eq!(warnings[0]["reset_at_ms"], reset);
         let inbox = rt.store.read_with(|db| harness_store::team::offer_window(db, sid)).unwrap().unwrap().text;
@@ -1443,7 +1446,10 @@ async fn persistent_quota_handoff_rejection_reserves_once_then_wakes_fresh_nativ
     assert_eq!(wait_reset(&rt2.store, &sid), None);
     let cards = notices(&f, &sid, "quota.resume");
     assert_eq!(cards.len(), 1);
-    assert!(cards[0]["notification"]["summary"].as_str().unwrap().contains("新的 GPT-6.3 Astra 持久"));
+    assert!(cards[0]["notification"]["summary"]
+        .as_str()
+        .unwrap()
+        .contains("in a new persistent (∞) turn of GPT-6.3 Astra"));
     {
         let reqs = f.model.requests.lock().unwrap();
         assert_eq!(reqs.len(), 2);
@@ -1452,7 +1458,7 @@ async fn persistent_quota_handoff_rejection_reserves_once_then_wakes_fresh_nativ
         assert_eq!(reqs[1].thinking, ThinkingLevel::Persistent);
         assert_eq!(reqs[1].model_id, harness_providers::chatgpt::persistent::MODEL);
         let prompt = serde_json::to_string(&reqs[1].messages).unwrap();
-        assert!(prompt.contains("不要重放"));
+        assert!(prompt.contains("Do not repeat an action that ran"));
         assert!(prompt.contains("continue-work"));
     }
     assert!(f.events(&sid, "cache.keepalive").is_empty());
@@ -1543,13 +1549,7 @@ async fn persistent_quota_wrap_holds_background_receipts_until_switch_resume() {
         .extend(["saved-pause", "continuation"].map(|s| vec![ModelEvent::TextDelta { text: s.to_owned() }]));
     let account = gpt_account(&rt.registry).unwrap();
     rt.quota_tick_with_switch(now, Some(&account)).unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while notices(&f, &sid, "quota.wrap").is_empty() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    f.until("the quota notice", || !notices(&f, &sid, "quota.wrap").is_empty()).await;
     gate.notify_one();
     let runs = finished(&f, &sid, 2).await;
     // The paused original and the wrap turn can record run.finished in either order.
@@ -1630,16 +1630,9 @@ async fn persistent_quota_wrap_holds_background_receipts_until_switch_resume() {
         .unwrap());
     // Mirror the real sequence: the quota wrap succeeds, then the ordinary
     // skeletal handoff advances the session epoch and seals a new checkpoint.
-    let event_seq = append_internal_event(
-        &rt.dispatcher,
-        &sid,
-        "context.activated",
-        None,
-        json!({"reason":"skeletal_handoff"}),
-        None,
-        now,
-    )
-    .unwrap();
+    let event_seq =
+        commit_event(&rt.dispatcher, &sid, "context.activated", None, json!({"reason":"skeletal_handoff"}), None, now)
+            .unwrap();
     let owner = sid.clone();
     rt.store
         .write_with(move |tx, _| {
@@ -1814,4 +1807,20 @@ async fn persistent_run_on_credits_stays_until_subscription_recovers() {
     let (rows, wait) = credits_persistent_tick(true, true, true, true).await;
     assert_eq!(rows, 1);
     assert!(wait.is_some());
+}
+
+#[test]
+fn the_resume_text_names_the_subagents_when_only_they_were_paused() {
+    let names = vec!["art12".to_owned()];
+    let child_only = resume_summary(false, &names);
+    assert!(
+        child_only.starts_with("子代理 art12")
+            && child_only.contains("本会话自身没有暂停")
+            && child_only.contains("resume"),
+        "{child_only}"
+    );
+    assert!(!child_only.contains("请读账本继续"));
+    let own = resume_summary(true, &names);
+    assert!(own.starts_with(RESUME) && own.contains("以下子代理因额度收尾暂停：art12"));
+    assert_eq!(resume_summary(false, &[]), RESUME);
 }

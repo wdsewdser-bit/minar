@@ -101,7 +101,7 @@ pub(super) fn call_sync(
 ) -> std::result::Result<Value, ToolsError> {
     let ac = host.async_cancel.child_token();
     let c = cancel.unwrap_or_default();
-    let _hook = run_code_host::AbortHook::cancels(Some(&c), &ac);
+    let _hook = run_code_host::cancel_with(Some(&c), &ac);
     let policy = ApprovalPolicy::from(host.policy.lock().expect("policy").as_str());
     host.tokio_handle.block_on(approve(
         &host.browser,
@@ -191,7 +191,7 @@ impl Drop for BrowserShutdown {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime_bridge::w11_review_tests::Fixture;
+    use crate::runtime_bridge::test_support::{no_browser, Fixture};
     #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn approval_is_once_per_session_domain_not_per_click() {
         let f = Fixture::new();
@@ -215,13 +215,7 @@ mod tests {
             )
             .await
         });
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while f.events(&sid, "permission.requested").is_empty() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        f.until("the question", || !f.events(&sid, "permission.requested").is_empty()).await;
         let event = f.events(&sid, "permission.requested")[0].clone();
         assert!(event.to_string().contains("example.test"));
         f.service
@@ -271,6 +265,7 @@ mod tests {
         assert_eq!(service.shutdown()["cleanup_complete"], true);
     }
     #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+    #[expect(clippy::await_holding_lock, reason = "the browser must work while the gateway is busy")]
     async fn synchronous_browser_host_does_not_hold_gateway_and_preserves_partial_timeout() {
         let f = Fixture::new();
         let sid = f.create();
@@ -304,6 +299,7 @@ mod tests {
             gateway: runner.gateway.clone(),
             browser: runner.browser.clone(),
             store: runner.store.clone(),
+            window_server: runner.window_server.clone(),
             tokio_handle: tokio::runtime::Handle::current(),
             async_cancel: CancellationToken::new(),
             tracked_op_succeeded: false,
@@ -317,6 +313,9 @@ mod tests {
         });
         let result = tokio::time::timeout(Duration::from_secs(30), task).await.unwrap().unwrap().unwrap();
         drop(gateway_guard);
+        if no_browser(&result.to_string()) {
+            return;
+        }
         assert_eq!(result["completed"].as_array().unwrap().len(), 2, "{result}");
         assert!(result["error"].as_str().unwrap().contains("timeout"));
         let (asked, status) = (std::time::Instant::now(), service.shutdown());

@@ -1,9 +1,19 @@
 //! Shared constructor for child processes, including those started by a windowless parent.
 
 pub mod browser;
+mod held_files;
 mod home;
+mod identity;
 pub mod keeper;
+mod node;
+mod private;
+mod resource;
+pub use held_files::{is_held, retry_while_held};
 pub use home::{harness_home, harness_home_in, user_home, user_home_in};
+pub use identity::process_start;
+pub use node::node_bin;
+pub use private::{restrict_to_user, Access};
+pub use resource::resource;
 use std::{borrow::Cow, ffi::OsStr, path::Path, process::Command};
 
 #[cfg(windows)]
@@ -83,21 +93,24 @@ pub fn resolve_program<'a>(program: &'a str, path: Option<&OsStr>) -> Cow<'a, Os
 
 /// Kill `pid` and its descendants: `taskkill /T` on Windows, the process group elsewhere
 /// (children must have been started as group leaders).
+#[cfg(windows)]
 pub fn kill_process_tree(pid: u32) {
     use std::process::Stdio;
-    #[cfg(windows)]
-    let mut cmd = {
-        let mut cmd = command("taskkill");
-        cmd.args(["/T", "/F", "/PID", &pid.to_string()]);
-        cmd
-    };
-    #[cfg(not(windows))]
-    let mut cmd = {
-        let mut cmd = command("kill");
-        cmd.args(["-9", "--", &format!("-{pid}")]);
-        cmd
-    };
-    let _ = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let mut kill = command("taskkill");
+    kill.args(["/T", "/F", "/PID", &pid.to_string()]);
+    let _ = kill.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
+/// Not with the program `kill`: small container images have none.
+#[cfg(not(windows))]
+pub fn kill_process_tree(pid: u32) {
+    use rustix::process::{kill_process_group, Pid, Signal};
+    let group = i32::try_from(pid).ok().and_then(Pid::from_raw);
+    // The group of process 1 would be every process that we may signal.
+    if let Some(group) = group.filter(|group| *group != Pid::INIT) {
+        // It fails when the group has ended already.
+        let _ = kill_process_group(group, Signal::KILL);
+    }
 }
 
 /// Set additional Windows flags without overwriting the no-window policy.
@@ -186,5 +199,34 @@ mod tests {
             .output()
             .unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use std::{
+        io::{BufRead, BufReader, Read},
+        os::unix::process::{CommandExt, ExitStatusExt},
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn a_killed_tree_has_no_process_left() {
+        let mut child = super::command("sh")
+            .args(["-c", "sleep 60 & echo started; wait"])
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let killed = Instant::now();
+        super::kill_process_tree(child.id());
+        // Both processes hold the pipe, so it ends with the last of them.
+        assert_eq!(output.read_to_string(&mut line).unwrap(), 0);
+        assert!(killed.elapsed() < Duration::from_secs(30));
+        assert_eq!(child.wait().unwrap().signal(), Some(9));
     }
 }

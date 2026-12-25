@@ -43,6 +43,27 @@ pub(super) fn insert_dedupe_in_tx(
     )?)
 }
 
+/// Keeps the reply of a command whose work is done, for a repeat of the command, and returns it.
+pub(super) fn accept(dispatcher: &Dispatcher, cmd: &IdempotentCommand, reply: Value) -> Result<Value> {
+    let cmd = cmd.clone();
+    dispatcher
+        .commit(move |store| store.write_with(move |tx, _| accept_in_tx(tx, &cmd, |_| Ok(reply))).map_err(Error::from))
+}
+
+/// Runs the write of a command that adds no event. A repeat of the command writes nothing and gets the first reply.
+pub(super) fn accept_in_tx(
+    tx: &Transaction<'_>,
+    cmd: &IdempotentCommand,
+    write: impl FnOnce(&Transaction<'_>) -> std::result::Result<Value, StoreError>,
+) -> std::result::Result<Value, StoreError> {
+    if let Some(reply) = query_dedupe_in_tx(tx, cmd)? {
+        return Ok(reply);
+    }
+    let reply = write(tx)?;
+    insert_dedupe_only_in_tx(tx, cmd, &reply.to_string())?;
+    Ok(reply)
+}
+
 /// Like `insert_dedupe_in_tx`, for a command that wrote no event: it refers to the newest event of all streams.
 pub(super) fn insert_dedupe_only_in_tx(
     tx: &Transaction<'_>,
@@ -62,7 +83,7 @@ pub(super) fn record_runtime_error(
     error: &str,
 ) {
     eprintln!("runtime {phase} failed for {session_id}: {error}");
-    if let Err(e) = append_internal_event(
+    if let Err(e) = commit_event(
         dispatcher,
         session_id,
         "error.recorded",
@@ -122,8 +143,8 @@ pub(super) async fn lookup_dedupe_async(store: &Store, cmd: &IdempotentCommand) 
     crate::blocking(move || lookup_dedupe(&store, &cmd)).await
 }
 
-// Best-effort events must still leave a diagnostic when persistence fails.
-pub(crate) fn append_observed_event(
+/// Write an event that nothing depends on: a failure is recorded, not returned.
+pub(crate) fn observe_event(
     dispatcher: &Dispatcher,
     stream_id: &str,
     event_type: &str,
@@ -132,12 +153,13 @@ pub(crate) fn append_observed_event(
     event_id: Option<String>,
     at_ms: i64,
 ) {
-    if let Err(e) = append_internal_event(dispatcher, stream_id, event_type, run_id, payload, event_id, at_ms) {
+    if let Err(e) = commit_event(dispatcher, stream_id, event_type, run_id, payload, event_id, at_ms) {
         record_runtime_error(dispatcher, stream_id, run_id, event_type, &e.to_string());
     }
 }
 
-pub(crate) fn append_internal_event(
+/// Write an event: durable when it returns, or an error.
+pub(crate) fn commit_event(
     dispatcher: &Dispatcher,
     stream_id: &str,
     event_type: &str,
@@ -234,7 +256,7 @@ pub(super) async fn flush_queued_events(dispatcher: &Dispatcher) -> Result<()> {
     crate::blocking(move || dispatcher.flush_stream_parts()).await
 }
 
-/// `append_internal_event` for a running turn: durable when it returns, and the worker stays free meanwhile.
+/// `commit_event` for a running turn: durable when it returns, and the worker stays free meanwhile.
 pub(super) async fn commit_stream_event(
     dispatcher: &Dispatcher,
     sid: &str,
@@ -250,7 +272,7 @@ pub(super) async fn commit_stream_event(
     Ok(committed.await.unwrap_or(Err(StoreError::ChannelClosed))?)
 }
 
-/// `append_observed_event` for a running turn: in order with its other writes, and the worker stays free.
+/// `observe_event` for a running turn: in order with its other writes, and the worker stays free.
 pub(super) async fn observe_stream_event(
     dispatcher: &Dispatcher,
     sid: &str,
@@ -295,13 +317,12 @@ pub(super) async fn write_in_order(
 }
 
 /// One write per page, so other sessions' writes go in between instead of waiting for a whole long turn.
-pub(super) fn compact_turn_parts(dispatcher: &Dispatcher, sid: &str, run: &str) -> Result<()> {
+pub(super) fn pack_turn_parts(dispatcher: &Dispatcher, sid: &str, run: &str) -> Result<()> {
     dispatcher.commit(|store| {
         let mut after = Some(0);
         while let Some(from) = after {
             let (sid, run) = (sid.to_owned(), run.to_owned());
-            after =
-                store.write_with(move |tx, _| harness_store::part_compaction::compact_pending(tx, &sid, &run, from))?;
+            after = store.write_with(move |tx, _| harness_store::part_packing::pack_pending(tx, &sid, &run, from))?;
         }
         Ok(())
     })
@@ -309,16 +330,16 @@ pub(super) fn compact_turn_parts(dispatcher: &Dispatcher, sid: &str, run: &str) 
 
 /// Persist an ordinary run terminal event. Notification turns commit in the actor.
 /// The terminal goes first: folding can take a while, and a failure there only leaves the retry mark.
-pub(super) fn append_finished_event(
+pub(super) fn commit_run_finished(
     dispatcher: &Dispatcher,
     sid: &str,
     run: &str,
     payload: Value,
     at_ms: i64,
 ) -> Result<()> {
-    append_internal_event(dispatcher, sid, "run.finished", Some(run), payload, None, at_ms)?;
-    if let Err(error) = compact_turn_parts(dispatcher, sid, run) {
-        eprintln!("part compaction failed for {sid}/{run}; will retry at startup: {error}");
+    commit_event(dispatcher, sid, "run.finished", Some(run), payload, None, at_ms)?;
+    if let Err(error) = pack_turn_parts(dispatcher, sid, run) {
+        eprintln!("part packing failed for {sid}/{run}; will retry at startup: {error}");
     }
     Ok(())
 }
@@ -333,7 +354,7 @@ pub(super) fn persist_terminal(
         return Ok(());
     };
     let payload = serde_json::to_value(event)?["data"].take();
-    append_finished_event(dispatcher, sid, run, payload, auth::now_ms())
+    commit_run_finished(dispatcher, sid, run, payload, auth::now_ms())
 }
 
 pub(super) fn commit_persistent_event(
@@ -346,7 +367,7 @@ pub(super) fn commit_persistent_event(
     let event_type = val.get("type").and_then(Value::as_str).unwrap_or("unknown");
     let payload = val.get("data").cloned().unwrap_or_else(|| json!({}));
     let at = auth::now_ms();
-    append_internal_event(dispatcher, session_id, event_type, run_id, payload, None, at)?;
+    commit_event(dispatcher, session_id, event_type, run_id, payload, None, at)?;
     Ok(())
 }
 

@@ -1,6 +1,6 @@
 //! Switching a live session between API and native backends keeps the conversation.
 
-use super::w11_review_tests::{command, Fixture};
+use super::test_support::{command, Fixture};
 use super::*;
 use harness_providers::{ClaudeBridge, ClaudeBridgeConfig};
 use std::time::Duration;
@@ -93,13 +93,7 @@ impl Switching {
             )
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while self.f.events(&self.sid, "run.finished").len() < self.sent {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
+        self.f.runs_finish(&self.sid, self.sent).await;
         self.f.events(&self.sid, "run.finished").pop().unwrap()
     }
 

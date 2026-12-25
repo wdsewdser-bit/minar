@@ -6,7 +6,10 @@ export function toolDisplayName(name: string): string {
   return anode ? `mcp__anode__${anode[1]}` : unwrapped;
 }
 
-/** 活动行最左的两字动作；认不出的工具统一写“工具”，原名放悬停提示 / Two-character verb that leads an activity row. */
+/**
+ * The short verb at the start of an activity row. Unknown tools share one word; the tooltip has their real
+ * name.
+ */
 export function toolVerb(name: string): string {
   const shown = toolDisplayName(name).toLowerCase();
   if (shown.startsWith("mcp__")) return "工具";

@@ -263,13 +263,7 @@ async fn subagent_claude_sdk_fork_rollovers_keep_private_ledger_and_resume_lates
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").len() < 2 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 2).await;
     let options: Value =
         serde_json::from_slice(&std::fs::read(f._dir.path().join("resume-window-options")).unwrap()).unwrap();
     assert_eq!(options["tokens"], 10_000_000, "host must avoid transcript sampling on SDK resume");

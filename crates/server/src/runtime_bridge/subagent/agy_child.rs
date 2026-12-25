@@ -12,18 +12,20 @@ impl SessionToolRunner {
             Some(fork) => fork.prefix.1.clone(),
             None => settings.schema_with_mcp(&features, &self.mcp_tools_schema()),
         };
-        match self.open_agy_session(&dispatch, &features) {
+        match dispatch.store_child(self, &features, None) {
             Ok((seq, name)) => {
                 dispatch.terminal.child_name = name;
                 set_dispatch_seq(&registry, child_id, seq);
             }
             Err(error) => return api::Report::error(error),
         }
+        let mcp = registry.agy_mcp();
+        if let Err(error) = mcp.register_session(child_id, self.workspace_root.clone(), Arc::new(runner)) {
+            return api::Report::error(error.to_string());
+        }
         let run_id = format!("{child_id}-run-{}", dispatch.run_seq);
         self.record_agy_start(&dispatch, &run_id);
 
-        let mcp = registry.agy_mcp();
-        mcp.register_session(child_id, self.workspace_root.clone(), Arc::new(runner));
         let vision = registry.get_provider(&dispatch.route.provider_id).is_some_and(|entry| {
             let through_gateway = entry.kind == "agy" && registry.session_agy_gateway_enabled(&self.session_id);
             let model = &dispatch.route.model_id;
@@ -35,7 +37,7 @@ impl SessionToolRunner {
         mcp.set_is_subagent(child_id, true);
         let activity = mcp.tool_activity(child_id);
         let (started, now) = (dispatch.started_event(), auth::now_ms());
-        append_observed_event(&self.dispatcher, &self.session_id, "subagent.started", None, started, None, now);
+        observe_event(&self.dispatcher, &self.session_id, "subagent.started", None, started, None, now);
         if let Some(bg) = dispatch.background.as_deref_mut() {
             let receipt = self.makefun_receipt(dispatch.route.context);
             bg.admit(&dispatch.terminal.child_name, &plan.request.task_summary, receipt);
@@ -149,44 +151,6 @@ impl SessionToolRunner {
         (child, features)
     }
 
-    /// Writes the session row of the child, or refreshes it for a resume. Returns the dispatch number and the name.
-    fn open_agy_session(
-        &self,
-        dispatch: &api::Dispatch<'_>,
-        features: &HarnessFeatures,
-    ) -> Result<(Option<u64>, String)> {
-        let (plan, route) = (dispatch.plan, &dispatch.route);
-        let job = dispatch.background.as_ref().and_then(|bg| bg.job.clone());
-        if !plan.insert_row {
-            return sessions::touch_resumed_child_session(
-                &self.dispatcher,
-                &plan.child_id,
-                &route.provider_id,
-                &route.model_id,
-                route.tier,
-                route.thinking,
-                features,
-                plan.readonly,
-                None,
-                &plan.request.task,
-                &plan.request.task_summary,
-                job,
-            );
-        }
-        sessions::insert_bridge_child_session(
-            &self.dispatcher,
-            &self.session_id,
-            &plan.child_id,
-            &route.provider_id,
-            &route.model_id,
-            route.tier,
-            route.thinking,
-            features,
-            dispatch.session_meta(),
-            job,
-        )
-    }
-
     fn record_agy_start(&self, dispatch: &api::Dispatch<'_>, run_id: &str) {
         let (child_id, route, now) = (&dispatch.plan.child_id, &dispatch.route, auth::now_ms());
         let message_id = if dispatch.run_seq == 1 { format!("umsg_{child_id}") } else { format!("umsg_{run_id}") };
@@ -199,7 +163,7 @@ impl SessionToolRunner {
             "finish": "stop",
             "complete": true,
         });
-        let _ = append_internal_event(&self.dispatcher, child_id, "message.finalized", None, task, None, now);
+        let _ = commit_event(&self.dispatcher, child_id, "message.finalized", None, task, None, now);
         let run = json!({
             "run_id": run_id,
             "input_ids": [],
@@ -211,7 +175,7 @@ impl SessionToolRunner {
             "budget_ref": harness_types::BlobRef::from_bytes(b"{}", "application/json"),
             "authorization_ref": "local",
         });
-        let _ = append_internal_event(&self.dispatcher, child_id, "run.started", Some(run_id), run, None, now);
+        let _ = commit_event(&self.dispatcher, child_id, "run.started", Some(run_id), run, None, now);
     }
 
     fn record_agy_end(
@@ -226,7 +190,7 @@ impl SessionToolRunner {
         let now = auth::now_ms();
         let complete = output.is_ok() && !timed_out;
         let record = |kind: &str, payload: Value| {
-            let _ = append_internal_event(&self.dispatcher, child_id, kind, Some(run_id), payload, None, now);
+            let _ = commit_event(&self.dispatcher, child_id, kind, Some(run_id), payload, None, now);
         };
         let text = output.as_deref().unwrap_or(streamed);
         if !text.trim().is_empty() {
@@ -280,7 +244,7 @@ impl SessionToolRunner {
             "succeeded"
         };
         let end = json!({"run_id": run_id, "status": status, "reason": reason, "pending_input_ids": []});
-        let _ = persistence::append_finished_event(&self.dispatcher, child_id, run_id, end, now);
+        let _ = persistence::commit_run_finished(&self.dispatcher, child_id, run_id, end, now);
     }
 
     /// Talks to the CLI until the child has its report. An input that arrives meanwhile starts another turn.

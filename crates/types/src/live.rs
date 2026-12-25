@@ -20,8 +20,7 @@ pub struct LiveBlock {
     pub updated_at_ms: Option<i64>,
 }
 
-/// RPC stream.delta params for live_block_delta_v1, distinct from the
-/// original channel-based EphemeralNotification::StreamDelta envelope.
+/// RPC stream.delta params for live_block_delta_v1.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveBlockDelta {
     pub session_id: String,
@@ -85,7 +84,7 @@ impl LiveBlock {
     }
 }
 
-/// Non-persistent ephemeral notifications (SPEC 1.5).
+/// Notifications that are sent once and never stored.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]
 #[non_exhaustive]

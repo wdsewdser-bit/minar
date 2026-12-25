@@ -140,7 +140,7 @@ pub struct NativeItem {
     pub payload: Value,
 }
 
-/// Full persistent message record (SPEC 3.1).
+/// A message as it is stored.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub id: MessageId,

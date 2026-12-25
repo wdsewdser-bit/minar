@@ -159,6 +159,8 @@ test("the settings page", { timeout: SCENARIO_MS }, async (t) => {
       await seen(`${project} && !${project}.disabled`, "the project can be chosen");
       await click(project);
       await click(button("添加备选", "document.querySelector('[data-tier=low]')"));
+      await click(labelled("作用范围"));
+      await click("[...document.querySelectorAll('[role=option]')].find((o) => o.textContent.includes('本机'))");
       await save();
       await saved();
       assert.deepEqual(await evaluate("probe.tierWrites.map(({ scope, id, tier }) => [scope, id, tier])"), [
@@ -212,12 +214,31 @@ test("the settings page", { timeout: SCENARIO_MS }, async (t) => {
       );
       assert.ok(await evaluate("parseFloat(getComputedStyle(document.querySelector('.pair-code')).fontSize) >= 32"));
       await tab.resize(390, 844);
-      assert.ok((await evaluate(`${button("重新生成")}.offsetWidth`)) > 60, "the button keeps its text in one line");
+      const lines = `((text) => {
+        text.selectNodeContents(${button("重新生成")});
+        return new Set([...text.getClientRects()].map((box) => box.top)).size;
+      })(document.createRange())`;
+      assert.equal(await evaluate(lines), 1, "the button keeps its text in one line");
       await tab.resize(1440, 900);
       await section("advanced");
       await section("devices");
       await seen(button("生成配对码"), "the devices again");
       assert.equal(await evaluate("probe.pairRequests"), 1);
+    });
+
+    await t.test("the bar names an unsaved provider form, does not save it, and can close it", async () => {
+      await restart();
+      await section("providers");
+      await click(button("编辑"));
+      await fill("供应商地址", "http://localhost:9");
+      const bar = (text: string) => `document.querySelector('.savebar').textContent.includes('${text}')`;
+      await seen(bar("供应商编辑表单"), "the form in the bar");
+      await save();
+      await seen(bar("请点表单里的“保存并检测”"), "where to save it");
+      assert.equal(await fieldValue("供应商地址"), "http://localhost:9", "the form stays open");
+      await click(button("放弃"));
+      await saved();
+      assert.equal(await evaluate(`!${labelled("供应商地址")}`), true, "the form is closed");
     });
 
     await t.test("the appearance is a preview until it is saved", async () => {
@@ -229,7 +250,7 @@ test("the settings page", { timeout: SCENARIO_MS }, async (t) => {
         ]`);
       const choose = async () => {
         await click("document.querySelector('[aria-label=主题] button:nth-child(2)')");
-        await click("document.querySelector('[data-swatch=indigo] input')");
+        await click("document.querySelector('input[name=settings-accent][value=indigo]')");
       };
       await section("appearance");
       const before = await appearance();

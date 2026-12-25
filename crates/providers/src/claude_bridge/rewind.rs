@@ -78,7 +78,7 @@ impl ClaudeBridge {
             let _gate = gate.lock().await;
             {
                 let state = entry.state.lock().await;
-                if active.lock().expect("active turns").get(&session).is_some_and(|turn| !turn.control.is_over())
+                if active.lock().expect("active turns").contains_key(&session)
                     || state.claude_session_id.as_ref().is_some_and(|id| id != &baseline.native_id)
                 {
                     return Err(mismatch());

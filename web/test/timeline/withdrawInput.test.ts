@@ -5,6 +5,7 @@ import { withdrawInput } from "../../src/features/timeline/withdrawInput.ts";
 import type { HarnessRpcClient } from "../../src/rpc/client.ts";
 import { RpcError } from "../../src/rpc/codec.ts";
 import type { DurableEvent } from "../../src/types.ts";
+import { event } from "../helpers/events.ts";
 
 test("a cancel is bound to the specific input: not-pending and no confirmation differ from a success", async () => {
   const client = (value: unknown, error?: unknown) =>
@@ -24,10 +25,6 @@ test("a cancel is bound to the specific input: not-pending and no confirmation d
     "not_pending",
   );
 });
-
-function event(n: number, type: string, data: Record<string, unknown>): DurableEvent {
-  return { at_ms: n, seq: String(n), gseq: String(n), type, event_version: 1, stream_id: "s", event_id: "e" + n, data };
-}
 
 test("only certified pending user text is cancelable, until its claim/start or terminal", () => {
   const queue = event(1, "input.enqueued", {

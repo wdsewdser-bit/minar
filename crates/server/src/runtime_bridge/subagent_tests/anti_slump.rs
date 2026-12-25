@@ -69,13 +69,7 @@ anchor line 2
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").len() < 2 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 2).await;
 
     let reqs = provider.take_requests();
     let main_reqs: Vec<_> = reqs.iter().filter(|r| !r.run_id.as_str().contains("subagent")).collect();
@@ -441,7 +435,7 @@ fn harness_note_block_stays_out_of_tool_output_and_preserves_anthropic_and_chat_
     let w_note = anth.prepare(mk_req(with_note_msgs.clone())).unwrap();
     assert_eq!(w_base.payload["system"], w_note.payload["system"], "Anthropic system prefix must remain identical");
     assert_eq!(w_base.payload["tools"], w_note.payload["tools"], "Anthropic tools prefix must remain identical");
-    let breakpoints = |payload: &serde_json::Value| payload.to_string().matches("\"cache_control\":").count();
+    let breakpoints = |payload: &Value| payload.to_string().matches("\"cache_control\":").count();
     assert_eq!(breakpoints(&w_base.payload), breakpoints(&w_note.payload));
     let anth_last = w_note.payload["messages"].as_array().unwrap().last().unwrap();
     let anth_last_blocks = anth_last["content"].as_array().unwrap();

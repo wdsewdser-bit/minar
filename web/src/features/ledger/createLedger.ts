@@ -2,7 +2,6 @@ import { createEffect, createSignal, type Setter } from "solid-js";
 import type { HarnessRpcClient } from "../../rpc/client.ts";
 import type { SafeRpc } from "../../rpc/safeRpc.ts";
 import type { SessionView } from "../../types.ts";
-import type { TowerSnapshot } from "./Ledger.tsx";
 import { towerAutoLoad } from "./towerAutoLoad.ts";
 
 export function createLedgerReader({
@@ -22,8 +21,8 @@ export function createLedgerReader({
 }) {
   const [tower, setTower] = createSignal<TowerSnapshot | null>(null);
   const [towerBusy, setTowerBusy] = createSignal(false);
-  // 账本读失败的会话记在这里（连同当时的连接）；不用 signal，免得被下面的 effect 追踪。
-  // The session whose ledger read failed, with its connection; a plain variable so the effect below does not track it.
+  // The session whose ledger read failed, with its connection; a plain variable so the effect below does not
+  // track it.
   let towerFailed: { sessionId: string; connection: unknown } | undefined;
   const refreshTower = async () => {
     const s = activeSession();
@@ -49,12 +48,12 @@ export function createLedgerReader({
       setTowerBusy(false);
     }
   };
-  // 打开账本时若还没有当前会话的快照，自动读一次（只读）/ Fetch a read-only tower snapshot when the ledger opens.
+  // Fetch a read-only tower snapshot when the ledger opens.
   createEffect(() => {
     const open = ledgerOpen();
     const s = activeSession();
-    // 读失败后忙碌标志复位会让这里重跑；失败过的会话不再自动重读，否则请求和提示会无限重复。
-    // The busy flag resetting reruns this effect; a failed session is not re-read, or the request and its notice repeat forever.
+    // The busy flag resetting reruns this effect; a failed session is not re-read, or the request and its notice
+    // repeat forever.
     if (
       towerAutoLoad({
         open,
@@ -69,4 +68,11 @@ export function createLedgerReader({
   });
 
   return { tower, towerBusy, refreshTower };
+}
+
+export interface TowerSnapshot {
+  sessionId: string;
+  revision: string;
+  raw: unknown;
+  text: string;
 }

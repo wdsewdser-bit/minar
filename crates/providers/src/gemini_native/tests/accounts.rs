@@ -186,6 +186,20 @@ async fn a_busy_gateway_says_nothing_about_the_account() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn answers_that_break_off_use_up_the_retries() {
+    let breaks_off = |_| {
+        let reset = ProviderError::Transport { message: "connection reset".into(), retryable: true };
+        Ok(HttpSseResponse { status: 200, stream: Box::pin(VecChunkStream(VecDeque::from([Err(reset)]))) })
+    };
+    for through_keeper in [false, true] {
+        let sent = send(through_keeper, 2, (0..9).map(breaks_off).collect()).await;
+        let err = sent.text.unwrap_err();
+        assert!(matches!(err, ProviderError::Transport { .. }), "{err}");
+        assert_eq!(sent.senders, "aaa");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn slow_upstream_header_timeout_caps_at_one_retry_and_notifies_observer() {
     use std::sync::atomic::AtomicUsize;
 

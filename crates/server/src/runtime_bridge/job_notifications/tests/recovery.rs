@@ -170,13 +170,7 @@ async fn session_whose_actor_exited(f: &Fixture) -> (String, String) {
     script_reply(f);
     let job = jobs.register_job(JobKind::Exec, "lost receipt", CancelToken::default());
     jobs.finish_job(&job, JobState::Succeeded, Some(0), vec![], None);
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.model.requests.lock().unwrap().is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.until("a request to the model", || !f.model.requests.lock().unwrap().is_empty()).await;
     f.service.turn_send(&f.admin, plain_message("queued-before-exit", &sid, "queued before the exit")).await.unwrap();
     release.notify_one();
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -199,10 +193,7 @@ async fn session_whose_actor_exited(f: &Fixture) -> (String, String) {
 }
 
 fn plain_message(id: &str, sid: &str, text: &str) -> Value {
-    w11_review_tests::command(
-        id,
-        json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":text}]}),
-    )
+    test_support::command(id, json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":text}]}))
 }
 
 /// Every send to a session whose actor had exited used to fail until the server restarted.
@@ -253,7 +244,7 @@ async fn stop_ends_the_run_left_open_by_an_exited_actor() {
     let f = Fixture::new();
     let (sid, lost) = session_whose_actor_exited(&f).await;
     f.service
-        .turn_interrupt(&f.admin, w11_review_tests::command("stop-exited", json!({"session_id":sid,"run_id":lost})))
+        .turn_interrupt(&f.admin, test_support::command("stop-exited", json!({"session_id":sid,"run_id":lost})))
         .await
         .unwrap();
     let ended = f.events(&sid, "run.finished");

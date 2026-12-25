@@ -1,606 +1,253 @@
-//! D4 动态软闸门离线验收矩阵（路线图 §23.11、§24.3、§25.3）。
-//! Offline acceptance matrix for D4 Dynamic Soft Gate (no real model calls).
+//! The gate that first hints and then once rejects a call that gets nowhere.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use harness_runtime::actor::{BoxFuture, ModelStream, RuntimeBackend};
+use harness_runtime::actor::{BoxFuture, ModelStream};
 use harness_runtime::behavior_gate::{
     apply_hint_to_output, ActionSignature, BehaviorGate, GatePhase, PreExecDecision, PrecheckContext, RuleId,
-    BEHAVIOR_SOFT_REJECT_CODE, DEFAULT_GRACE_DURATION_MS, MICRO_HINT_MAX_PER_SESSION,
+    RuleState, BEHAVIOR_SOFT_REJECT_CODE, DEFAULT_GRACE_DURATION_MS, MICRO_HINT_MAX_PER_SESSION,
 };
 use harness_runtime::{
-    FakeBackend, FakeStepScript, FakeToolRunner, SessionActorHandle, SlumpSignal, TierRouterConfig, ToolExecResult,
-    TurnRequest,
+    BehaviorSoftReject, RuntimeBackend, SessionActorConfig, SessionActorHandle, SlumpSignal, SoftGateHint,
+    TierRouterConfig, ToolExecResult, TurnRequest,
 };
+use harness_types::features::AntiSlumpMode;
+use harness_types::tool_schema::tool_surface_for_features;
 use harness_types::{
-    tool_schema::tool_surface_for_features, CallId, FeaturePreset, HarnessFeatures, HarnessFeaturesPatch,
-    PreparedRequest, ProviderError, ProviderId, RequestCapabilities, SessionId, ThinkingLevel, Tier, TierBindingInfo,
-    TierBindingTarget,
+    CallId, FeaturePreset, HarnessFeatures, HarnessFeaturesPatch, PreparedRequest, ProviderError, ProviderId,
+    RequestCapabilities, SessionId, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget,
 };
 use serde_json::Value;
-use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
 use crate::support::stored_config;
 
+const SESSION: &str = "session";
+const PLAIN: PreExecDecision = PreExecDecision::Allow { consumed_retry_grant: false, pending_hint: None };
+const RETRY: PreExecDecision = PreExecDecision::Allow { consumed_retry_grant: true, pending_hint: None };
+
 fn soft_gate_on() -> HarnessFeatures {
-    let mut f = HarnessFeatures::ultra_saver();
-    f.soft_gate = true;
-    f
+    let mut features = HarnessFeatures::ultra_saver();
+    features.soft_gate = true;
+    features
 }
 
-/// 1. 首次命中、再次命中：首次工具正常执行并提示；再次软拒绝前无工具副作用。
-#[test]
-fn matrix_01_first_hit_warns_second_hit_soft_rejects_no_side_effect() {
-    let features = soft_gate_on();
-    let mut gate = BehaviorGate::new();
-    let sig = ActionSignature::new("read_file", "src/lib.rs");
-    let mut tool_side_effects = 0usize;
+/// A gate that is switched on, with one rule under test.
+struct Subject {
+    features: HarnessFeatures,
+    gate: BehaviorGate,
+    rule: RuleId,
+}
 
-    // 首次命中：Normal -> Warned，工具正常执行并附带简短提示
-    let d1 = gate.evaluate_pre_exec(
-        &features,
-        "s1",
-        RuleId::NoStateChangeRepeat,
-        sig.clone(),
-        true,
-        "请使用 h.grep(context_lines=4) 替代重复整段读取",
-        Some("h.grep({ path, pattern, context_lines: 4 })".to_owned()),
-        PrecheckContext::ok(1_000),
-    );
-    let hint = match d1 {
-        PreExecDecision::Allow { consumed_retry_grant, pending_hint } => {
-            assert!(!consumed_retry_grant);
-            tool_side_effects += 1;
-            pending_hint.expect("first hit should emit hint")
-        }
-        other => panic!("unexpected decision: {other:?}"),
-    };
+impl Subject {
+    fn new(rule: RuleId) -> Self {
+        Self { features: soft_gate_on(), gate: BehaviorGate::new(), rule }
+    }
+
+    /// The rule hinted at `at_ms` and rejected one second later: one retry is free now.
+    fn after_reject(rule: RuleId, action: &ActionSignature, at_ms: u64) -> Self {
+        let mut subject = Self::new(rule);
+        assert_eq!(hint_of(subject.hit(action, at_ms)).phase, GatePhase::Warned);
+        let second = subject.hit(action, at_ms + 1_000);
+        assert!(matches!(second, PreExecDecision::BehaviorSoftReject(_)), "{second:?}");
+        subject
+    }
+
+    /// A call the rule applies to.
+    fn hit(&mut self, action: &ActionSignature, at_ms: u64) -> PreExecDecision {
+        self.check(action, true, PrecheckContext::at(at_ms))
+    }
+
+    fn check(&mut self, action: &ActionSignature, applies: bool, context: PrecheckContext) -> PreExecDecision {
+        self.gate.evaluate_pre_exec(
+            &self.features,
+            SESSION,
+            self.rule.clone(),
+            action.clone(),
+            applies,
+            "do it another way",
+            Some("h.grep({ context_lines: 4 })".to_owned()),
+            context,
+        )
+    }
+
+    fn state(&self) -> &RuleState {
+        self.gate.state(SESSION, &self.rule).expect("the rule was hit")
+    }
+}
+
+fn hint_of(decision: PreExecDecision) -> SoftGateHint {
+    match decision {
+        PreExecDecision::Allow { consumed_retry_grant: false, pending_hint: Some(hint) } => hint,
+        other => panic!("expected a hint, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_first_hit_hints_and_the_second_is_rejected_before_it_runs() {
+    let action = ActionSignature::new("read_file", "src/lib.rs");
+    let mut subject = Subject::new(RuleId::NoStateChangeRepeat);
+    let hint = hint_of(subject.hit(&action, 1_000));
     assert_eq!(hint.phase, GatePhase::Warned);
-    let out1 = apply_hint_to_output(&features, r#"{"ok":true}"#, Some(&hint), false);
-    let v1: Value = serde_json::from_str(&out1).expect("valid json");
-    assert_eq!(v1["ok"], true);
-    assert_eq!(v1["_harness_hint"]["rule"], "no_state_change_repeat");
-    assert_eq!(tool_side_effects, 1);
+    let output = apply_hint_to_output(&subject.features, r#"{"ok":true}"#, Some(&hint), false);
+    let output: Value = serde_json::from_str(&output).expect("valid json");
+    assert_eq!(output["ok"], true);
+    assert_eq!(output["_harness_hint"]["rule"], "no_state_change_repeat");
 
-    // 再次命中：Warned -> PendingRetry，顶层执行前返回 BehaviorSoftReject，无工具副作用
-    let d2 = gate.evaluate_pre_exec(
-        &features,
-        "s1",
-        RuleId::NoStateChangeRepeat,
-        sig,
-        true,
-        "持续无状态变化重复调用，建议改用更高效组合",
-        None,
-        PrecheckContext::ok(2_000),
-    );
-    match d2 {
-        PreExecDecision::BehaviorSoftReject(rej) => {
-            assert_eq!(rej.code, BEHAVIOR_SOFT_REJECT_CODE);
-            assert_eq!(rej.rule_id, RuleId::NoStateChangeRepeat);
+    match subject.hit(&action, 2_000) {
+        PreExecDecision::BehaviorSoftReject(reject) => {
+            assert_eq!(reject.code, BEHAVIOR_SOFT_REJECT_CODE);
+            assert_eq!(reject.rule_id, RuleId::NoStateChangeRepeat);
             // The model reads this text: it has to say that the same call works now, and for how long.
-            assert!(rej.retry_hint.contains("send it again"), "{}", rej.retry_hint);
-            assert!(rej.retry_hint.contains(" 30 minutes"), "{}", rej.retry_hint);
+            assert!(reject.retry_hint.contains("send it again"), "{}", reject.retry_hint);
+            assert!(reject.retry_hint.contains(" 30 minutes"), "{}", reject.retry_hint);
         }
-        other => panic!("expected BehaviorSoftReject, got {other:?}"),
+        other => panic!("expected a soft reject, got {other:?}"),
     }
-    assert_eq!(tool_side_effects, 1);
-    assert_eq!(gate.state("s1", &RuleId::NoStateChangeRepeat).unwrap().phase, GatePhase::PendingRetry);
+    assert_eq!(subject.state().phase, GatePhase::PendingRetry);
 }
 
-/// 2. 同类调用合理重试：正常安全/参数校验后一次性消费许可，执行并进入 30 分钟宽限。
+/// The model may correct the arguments: the retry has to be the same kind of call, not the same bytes.
 #[test]
-fn matrix_02_retry_consumes_grant_atomically_and_enters_grace() {
-    let features = soft_gate_on();
-    let mut gate = BehaviorGate::new();
-    let sig = ActionSignature::new("bash_exec", "cargo test");
-
-    // 1st -> Warned, 2nd -> PendingRetry
-    let _ = gate.evaluate_pre_exec(
-        &features,
-        "s2",
-        RuleId::HighContextStall,
-        sig.clone(),
-        true,
-        "hint",
-        None,
-        PrecheckContext::ok(10_000),
-    );
-    let d2 = gate.evaluate_pre_exec(
-        &features,
-        "s2",
-        RuleId::HighContextStall,
-        sig.clone(),
-        true,
-        "hint",
-        None,
-        PrecheckContext::ok(11_000),
-    );
-    assert!(matches!(d2, PreExecDecision::BehaviorSoftReject(_)));
-
-    // 模型按提示修正参数后重试同类逻辑操作（签名兼容匹配，不要求字节级一致）
-    let refined_sig = ActionSignature::new("bash_exec", "cargo test --lib");
-    let d3 = gate.evaluate_pre_exec(
-        &features,
-        "s2",
-        RuleId::HighContextStall,
-        refined_sig,
-        true,
-        "hint",
-        None,
-        PrecheckContext::ok(12_000),
-    );
-    assert_eq!(d3, PreExecDecision::Allow { consumed_retry_grant: true, pending_hint: None });
-    let st = gate.state("s2", &RuleId::HighContextStall).unwrap();
-    assert_eq!(st.phase, GatePhase::Grace);
-    assert!(st.pending_retry.is_none());
-    assert_eq!(st.grace_until_ms, Some(12_000 + DEFAULT_GRACE_DURATION_MS));
+fn a_retry_uses_the_grant_and_starts_the_grace_period() {
+    let mut subject =
+        Subject::after_reject(RuleId::HighContextStall, &ActionSignature::new("bash_exec", "cargo test"), 10_000);
+    assert_eq!(subject.hit(&ActionSignature::new("bash_exec", "cargo test --lib"), 12_000), RETRY);
+    let state = subject.state();
+    assert_eq!(state.phase, GatePhase::Grace);
+    assert!(state.pending_retry.is_none());
+    assert_eq!(state.grace_until_ms, Some(12_000 + DEFAULT_GRACE_DURATION_MS));
 }
 
-/// 3. 缺 rationale 后补参：缺参拒绝不提前消费许可，补齐后再评价 BehaviorGate。
 #[test]
-fn matrix_03_missing_rationale_does_not_consume_grant() {
-    let features = soft_gate_on();
-    let mut gate = BehaviorGate::new();
-    let sig = ActionSignature::new("edit_file", "src/main.rs");
+fn parallel_calls_use_a_grant_once_and_others_leave_it_alone() {
+    let action = ActionSignature::new("bash_exec", "pytest");
+    let mut subject = Subject::after_reject(RuleId::HighContextStall, &action, 1_000);
+    let other = ActionSignature::new("read_file", "README.md");
+    assert_eq!(subject.check(&other, false, PrecheckContext::at(2_500)), PLAIN);
+    assert!(subject.state().pending_retry.is_some());
 
-    let _ = gate.evaluate_pre_exec(
-        &features,
-        "s3",
-        RuleId::NoStateChangeRepeat,
-        sig.clone(),
-        true,
-        "hint",
-        None,
-        PrecheckContext::ok(1_000),
-    );
-    let _ = gate.evaluate_pre_exec(
-        &features,
-        "s3",
-        RuleId::NoStateChangeRepeat,
-        sig.clone(),
-        true,
-        "hint",
-        None,
-        PrecheckContext::ok(2_000),
-    );
-
-    // 缺 rationale 的重试：被参数校验拦截，绝不提前消费许可
-    let mut missing_rat = PrecheckContext::ok(3_000);
-    missing_rat.params_and_rationale_ok = false;
-    let d_missing = gate.evaluate_pre_exec(
-        &features,
-        "s3",
-        RuleId::NoStateChangeRepeat,
-        sig.clone(),
-        true,
-        "hint",
-        None,
-        missing_rat,
-    );
-    assert_eq!(d_missing, PreExecDecision::BlockedByParamsOrRationale);
-    assert!(gate.state("s3", &RuleId::NoStateChangeRepeat).unwrap().pending_retry.is_some());
-
-    // 补齐 rationale 后重试：一次性消费许可并进入 Grace
-    let d_ok = gate.evaluate_pre_exec(
-        &features,
-        "s3",
-        RuleId::NoStateChangeRepeat,
-        sig,
-        true,
-        "hint",
-        None,
-        PrecheckContext::ok(4_000),
-    );
-    assert_eq!(d_ok, PreExecDecision::Allow { consumed_retry_grant: true, pending_hint: None });
-    assert_eq!(gate.state("s3", &RuleId::NoStateChangeRepeat).unwrap().phase, GatePhase::Grace);
+    assert_eq!(subject.hit(&action, 3_000), RETRY);
+    let second = subject.hit(&action, 3_001);
+    assert!(matches!(second, PreExecDecision::Allow { consumed_retry_grant: false, .. }), "{second:?}");
 }
 
-/// 4. PermissionDenied / CAS 冲突：无任何重试放行旁路，错误分类不被 BehaviorGate 替换。
 #[test]
-fn matrix_04_permission_denied_and_cas_conflict_never_bypassed() {
-    let features = soft_gate_on();
-    let mut gate = BehaviorGate::new();
-    let sig = ActionSignature::new("edit_file", "protected/secret.key");
-
-    // 即使已经处于 PendingRetry，权限拒绝仍必须在前置第一关拦截，绝不放行、绝不消耗凭证
-    let _ = gate.evaluate_pre_exec(
-        &features,
-        "s4",
-        RuleId::NoStateChangeRepeat,
-        sig.clone(),
-        true,
-        "hint",
-        None,
-        PrecheckContext::ok(1_000),
-    );
-    let _ = gate.evaluate_pre_exec(
-        &features,
-        "s4",
-        RuleId::NoStateChangeRepeat,
-        sig.clone(),
-        true,
-        "hint",
-        None,
-        PrecheckContext::ok(2_000),
-    );
-
-    let mut perm_denied = PrecheckContext::ok(3_000);
-    perm_denied.permission_ok = false;
-    let d_perm =
-        gate.evaluate_pre_exec(&features, "s4", RuleId::NoStateChangeRepeat, sig, true, "hint", None, perm_denied);
-    assert_eq!(d_perm, PreExecDecision::BlockedBySafetyOrPermission);
-    // 凭证未被旁路消耗，仍处于 PendingRetry
-    assert_eq!(gate.state("s4", &RuleId::NoStateChangeRepeat).unwrap().phase, GatePhase::PendingRetry);
-}
-
-/// 5. 同一轮多工具并发：放行凭证原子消费，无关调用不误过期，无重放或重复消费。
-#[test]
-fn matrix_05_concurrent_multi_tool_calls_atomic_grant_no_replay() {
-    let features = soft_gate_on();
-    let mut gate = BehaviorGate::new();
-    let target_sig = ActionSignature::new("bash_exec", "pytest");
-    let unrelated_sig = ActionSignature::new("read_file", "README.md");
-
-    let _ = gate.evaluate_pre_exec(
-        &features,
-        "s5",
-        RuleId::HighContextStall,
-        target_sig.clone(),
-        true,
-        "hint",
-        None,
-        PrecheckContext::ok(1_000),
-    );
-    let _ = gate.evaluate_pre_exec(
-        &features,
-        "s5",
-        RuleId::HighContextStall,
-        target_sig.clone(),
-        true,
-        "hint",
-        None,
-        PrecheckContext::ok(2_000),
-    );
-
-    // 同一轮并发：模型先做了一次无关读取 README.md -> 凭证不得误过期
-    let d_unrelated = gate.evaluate_pre_exec(
-        &features,
-        "s5",
-        RuleId::HighContextStall,
-        unrelated_sig,
-        false,
-        "hint",
-        None,
-        PrecheckContext::ok(2_500),
-    );
-    assert_eq!(d_unrelated, PreExecDecision::Allow { consumed_retry_grant: false, pending_hint: None });
-    assert!(gate.state("s5", &RuleId::HighContextStall).unwrap().pending_retry.is_some());
-
-    // 并发中的首次重试消费凭证
-    let d_retry1 = gate.evaluate_pre_exec(
-        &features,
-        "s5",
-        RuleId::HighContextStall,
-        target_sig.clone(),
-        true,
-        "hint",
-        None,
-        PrecheckContext::ok(3_000),
-    );
-    assert_eq!(d_retry1, PreExecDecision::Allow { consumed_retry_grant: true, pending_hint: None });
-
-    // 同一轮并发的第二个相同调用不能重放消费凭证
-    let d_retry2 = gate.evaluate_pre_exec(
-        &features,
-        "s5",
-        RuleId::HighContextStall,
-        target_sig,
-        true,
-        "hint",
-        None,
-        PrecheckContext::ok(3_001),
-    );
-    match d_retry2 {
-        PreExecDecision::Allow { consumed_retry_grant, .. } => {
-            assert!(!consumed_retry_grant, "grant must be consumed at most once")
-        }
-        other => panic!("unexpected decision: {other:?}"),
+fn the_grace_period_hints_but_does_not_reject() {
+    let action = ActionSignature::new("bash_exec", "npm test");
+    let mut subject = Subject::after_reject(RuleId::HighContextStall, &action, 8_000);
+    assert_eq!(subject.hit(&action, 10_000), RETRY);
+    for later in [60_000, 600_000, 1_799_000] {
+        assert_eq!(hint_of(subject.hit(&action, 10_000 + later)).phase, GatePhase::Grace);
     }
 }
 
-/// 6. PTC 部分写入场景：run_code 内部 h.* 不突然发生行为软拒绝；已有写入保留语义不改变。
 #[test]
-fn matrix_06_ptc_partial_writes_never_soft_rejected_mid_batch() {
-    let features = soft_gate_on();
-    let mut gate = BehaviorGate::new();
-    let sig = ActionSignature::new("edit_file", "src/a.rs");
+fn after_the_grace_period_the_rule_hints_before_it_rejects_again() {
+    let action = ActionSignature::new("bash_exec", "cargo check");
+    let mut subject = Subject::after_reject(RuleId::HighContextStall, &action, 1_000);
+    assert_eq!(subject.hit(&action, 3_000), RETRY);
 
-    // 即使外层已经 Warned，进入 PTC run_code 内部 h.* 时绝不中途软拒绝
-    let _ = gate.evaluate_pre_exec(
-        &features,
-        "s6",
-        RuleId::NoStateChangeRepeat,
-        sig.clone(),
-        true,
-        "hint",
-        None,
-        PrecheckContext::ok(1_000),
-    );
-    let mut ptc_inner = PrecheckContext::ok(2_000);
-    ptc_inner.in_ptc_inner = true;
-
-    let d_inner =
-        gate.evaluate_pre_exec(&features, "s6", RuleId::NoStateChangeRepeat, sig, true, "hint", None, ptc_inner);
-    assert_eq!(d_inner, PreExecDecision::Allow { consumed_retry_grant: false, pending_hint: None });
+    let expired = 3_000 + DEFAULT_GRACE_DURATION_MS + 1;
+    assert_eq!(hint_of(subject.hit(&action, expired)).phase, GatePhase::Warned);
+    let again = subject.hit(&action, expired + 1_000);
+    assert!(matches!(again, PreExecDecision::BehaviorSoftReject(_)), "{again:?}");
 }
 
-/// 7. 后续 30 分钟：允许提示、绝不触发同规则再次软拒绝。
 #[test]
-fn matrix_07_grace_30_min_allows_hints_never_soft_rejects() {
-    let features = soft_gate_on();
-    let mut gate = BehaviorGate::new();
-    let sig = ActionSignature::new("bash_exec", "npm test");
+fn a_grant_nobody_used_expires_and_the_rule_starts_over() {
+    const WEEK_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+    let mut subject =
+        Subject::after_reject(RuleId::NoStateChangeRepeat, &ActionSignature::new("read_file", "old.rs"), 1_000);
+    let new_task = ActionSignature::new("read_file", "new_task.rs");
+    assert_eq!(hint_of(subject.hit(&new_task, WEEK_MS)).phase, GatePhase::Warned);
+    let again = subject.hit(&new_task, WEEK_MS + 5_000);
+    assert!(matches!(again, PreExecDecision::BehaviorSoftReject(_)), "{again:?}");
+}
 
-    // Normal -> Warned -> PendingRetry -> Grace (at t = 10_000)
-    let _ = gate.evaluate_pre_exec(
-        &features,
-        "s7",
-        RuleId::HighContextStall,
-        sig.clone(),
-        true,
-        "hint",
-        None,
-        PrecheckContext::ok(8_000),
-    );
-    let _ = gate.evaluate_pre_exec(
-        &features,
-        "s7",
-        RuleId::HighContextStall,
-        sig.clone(),
-        true,
-        "hint",
-        None,
-        PrecheckContext::ok(9_000),
-    );
-    let _ = gate.evaluate_pre_exec(
-        &features,
-        "s7",
-        RuleId::HighContextStall,
-        sig.clone(),
-        true,
-        "hint",
-        None,
-        PrecheckContext::ok(10_000),
-    );
-
-    // 在 30 分钟宽限期内多次命中：允许提示，绝不再次软拒绝
-    for dt in [60_000, 600_000, 1_799_000] {
-        let d = gate.evaluate_pre_exec(
-            &features,
-            "s7",
-            RuleId::HighContextStall,
-            sig.clone(),
-            true,
-            "grace hint",
-            None,
-            PrecheckContext::ok(10_000 + dt),
-        );
-        match d {
-            PreExecDecision::Allow { consumed_retry_grant, pending_hint } => {
-                assert!(!consumed_retry_grant);
-                assert_eq!(pending_hint.unwrap().phase, GatePhase::Grace);
-            }
-            PreExecDecision::BehaviorSoftReject(_) => {
-                panic!("must never soft-reject during 30-min grace")
-            }
-            other => panic!("unexpected decision: {other:?}"),
-        }
+#[test]
+fn a_user_who_forbids_delegation_hears_nothing_about_it() {
+    let action = ActionSignature::new("subagent", "explore");
+    let mut subject = Subject::new(RuleId::SubagentDelegation);
+    for second in 1..=5 {
+        let context = PrecheckContext { user_forbids_delegation: true, ..PrecheckContext::at(second * 1_000) };
+        assert_eq!(subject.check(&action, true, context), PLAIN);
     }
 }
 
-/// 8. 30 分钟届满：按提醒优先的节律重新允许纠偏，不突袭、不永久封禁。
 #[test]
-fn matrix_08_grace_expiry_resets_to_warn_first_no_ambush() {
-    let features = soft_gate_on();
-    let mut gate = BehaviorGate::new();
-    let sig = ActionSignature::new("bash_exec", "cargo check");
-
-    let _ = gate.evaluate_pre_exec(
-        &features,
-        "s8",
-        RuleId::HighContextStall,
-        sig.clone(),
-        true,
-        "hint",
-        None,
-        PrecheckContext::ok(1_000),
-    );
-    let _ = gate.evaluate_pre_exec(
-        &features,
-        "s8",
-        RuleId::HighContextStall,
-        sig.clone(),
-        true,
-        "hint",
-        None,
-        PrecheckContext::ok(2_000),
-    );
-    let _ = gate.evaluate_pre_exec(
-        &features,
-        "s8",
-        RuleId::HighContextStall,
-        sig.clone(),
-        true,
-        "hint",
-        None,
-        PrecheckContext::ok(3_000),
-    );
-
-    // 30 分钟届满后首次命中：先提醒 (Normal -> Warned)，绝不突袭软拒绝
-    let after_grace = 3_000 + DEFAULT_GRACE_DURATION_MS + 1;
-    let d1 = gate.evaluate_pre_exec(
-        &features,
-        "s8",
-        RuleId::HighContextStall,
-        sig.clone(),
-        true,
-        "re-warn after grace",
-        None,
-        PrecheckContext::ok(after_grace),
-    );
-    match d1 {
-        PreExecDecision::Allow { pending_hint, .. } => {
-            assert_eq!(pending_hint.unwrap().phase, GatePhase::Warned);
-        }
-        other => panic!("expected warn-first after grace expiry, got {other:?}"),
+fn a_read_only_request_switches_off_the_stall_rule_alone() {
+    let action = ActionSignature::new("run_code", "read");
+    let mut subject = Subject::new(RuleId::HighContextStall);
+    let context = |second: u64| PrecheckContext { user_readonly_intent: true, ..PrecheckContext::at(second * 1_000) };
+    for second in 1..=5 {
+        assert_eq!(subject.check(&action, true, context(second)), PLAIN);
     }
-
-    // 再次持续命中才允许重新软拒绝（证明未永久封禁）
-    let d2 = gate.evaluate_pre_exec(
-        &features,
-        "s8",
-        RuleId::HighContextStall,
-        sig,
-        true,
-        "re-reject after re-warn",
-        None,
-        PrecheckContext::ok(after_grace + 1_000),
-    );
-    assert!(matches!(d2, PreExecDecision::BehaviorSoftReject(_)));
+    subject.rule = RuleId::NoStateChangeRepeat;
+    hint_of(subject.check(&action, true, context(5)));
 }
 
-/// 9. 一周后新任务：旧 Override 不积累永久惩罚，规则可重新激活。
-#[test]
-fn matrix_09_one_week_later_new_task_no_permanent_penalty() {
-    let features = soft_gate_on();
-    let mut gate = BehaviorGate::new();
-    let sig = ActionSignature::new("read_file", "old.rs");
-
-    let _ = gate.evaluate_pre_exec(
-        &features,
-        "s9",
-        RuleId::NoStateChangeRepeat,
-        sig.clone(),
-        true,
-        "hint",
-        None,
-        PrecheckContext::ok(1_000),
-    );
-    let _ = gate.evaluate_pre_exec(
-        &features,
-        "s9",
-        RuleId::NoStateChangeRepeat,
-        sig,
-        true,
-        "hint",
-        None,
-        PrecheckContext::ok(2_000),
-    );
-
-    // 7 天后新任务（即使之前处于 PendingRetry 且未消费，窗口已自然过期）
-    let one_week_ms: u64 = 7 * 24 * 60 * 60 * 1000;
-    let new_sig = ActionSignature::new("read_file", "new_task.rs");
-    let d_week_1 = gate.evaluate_pre_exec(
-        &features,
-        "s9",
-        RuleId::NoStateChangeRepeat,
-        new_sig.clone(),
-        true,
-        "new task warn",
-        None,
-        PrecheckContext::ok(one_week_ms),
-    );
-    match d_week_1 {
-        PreExecDecision::Allow { pending_hint, .. } => {
-            assert_eq!(pending_hint.unwrap().phase, GatePhase::Warned);
-        }
-        other => panic!("expected fresh Warned one week later, got {other:?}"),
-    }
-
-    let d_week_2 = gate.evaluate_pre_exec(
-        &features,
-        "s9",
-        RuleId::NoStateChangeRepeat,
-        new_sig,
-        true,
-        "new task reject",
-        None,
-        PrecheckContext::ok(one_week_ms + 5_000),
-    );
-    assert!(matches!(d_week_2, PreExecDecision::BehaviorSoftReject(_)));
-}
-
-/// 10. 用户明确不委派：规则尊重明确用户要求，不反复强制卸载。
-#[test]
-fn matrix_10_user_forbids_delegation_respected() {
-    let features = soft_gate_on();
-    let mut gate = BehaviorGate::new();
-    let sig = ActionSignature::new("subagent", "explore");
-
-    let mut ctx = PrecheckContext::ok(1_000);
-    ctx.user_forbids_delegation = true;
-
-    for i in 0..5 {
-        ctx.now_ms = 1_000 + i * 1_000;
-        let d = gate.evaluate_pre_exec(
-            &features,
-            "s10",
-            RuleId::SubagentDelegation,
-            sig.clone(),
-            true,
-            "consider delegating",
-            None,
-            ctx,
-        );
-        assert_eq!(d, PreExecDecision::Allow { consumed_retry_grant: false, pending_hint: None });
-    }
-}
-
-/// 10b. 用户明确要求只读时，HighContextStall 既不提示也不软拒绝；其他规则不受影响。
-#[test]
-fn matrix_10b_readonly_intent_exempts_high_context_stall() {
-    let features = soft_gate_on();
-    let mut gate = BehaviorGate::new();
-    let sig = ActionSignature::new("run_code", "read");
-    let mut ctx = PrecheckContext::ok(1_000);
-    ctx.user_readonly_intent = true;
-    for i in 0..5 {
-        ctx.now_ms = 1_000 + i * 1_000;
-        let d =
-            gate.evaluate_pre_exec(&features, "s10b", RuleId::HighContextStall, sig.clone(), true, "stall", None, ctx);
-        assert_eq!(d, PreExecDecision::Allow { consumed_retry_grant: false, pending_hint: None });
-    }
-    let d =
-        gate.evaluate_pre_exec(&features, "s10b", RuleId::NoStateChangeRepeat, sig.clone(), true, "repeat", None, ctx);
-    assert!(matches!(d, PreExecDecision::Allow { pending_hint: Some(_), .. }), "{d:?}");
-}
-
-struct MatrixBackend {
+/// A backend that runs its tools itself and reports `results` with the first step.
+struct NativeToolBackend {
     fake: FakeBackend,
     results: Mutex<Vec<(CallId, String, ToolExecResult)>>,
 }
 
-impl RuntimeBackend for MatrixBackend {
-    fn capabilities(&self) -> RequestCapabilities {
-        RequestCapabilities::default()
-    }
-    fn take_completed_tools(&self, _: &SessionId) -> Vec<(CallId, String, ToolExecResult)> {
-        std::mem::take(&mut *self.results.lock().unwrap())
-    }
-    fn run_step(&self, r: PreparedRequest, c: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
-        self.fake.run_step(r, c)
+impl NativeToolBackend {
+    fn new(result: &ToolExecResult) -> Arc<Self> {
+        let results = ["c1", "c2"].map(|id| (CallId::new(id), "bash".to_owned(), result.clone()));
+        let backend = Self { fake: FakeBackend::default(), results: Mutex::new(results.into()) };
+        backend.fake.push_scripts([FakeStepScript::text("two bad calls"), FakeStepScript::text("next turn")]);
+        Arc::new(backend)
     }
 }
 
-/// 11. 正常工具失败 vs 行为软拒绝：observe_tool_slump 仅记录真正失败，完全隔离 BehaviorSoftReject。
-#[tokio::test]
-async fn matrix_11_normal_tool_failure_vs_behavior_soft_reject_isolation() {
+impl RuntimeBackend for NativeToolBackend {
+    fn capabilities(&self) -> RequestCapabilities {
+        RequestCapabilities::default()
+    }
+
+    fn take_completed_tools(&self, _: &SessionId) -> Vec<(CallId, String, ToolExecResult)> {
+        std::mem::take(&mut *self.results.lock().unwrap())
+    }
+
+    fn run_step(
+        &self,
+        request: PreparedRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<Result<ModelStream, ProviderError>> {
+        self.fake.run_step(request, cancel)
+    }
+}
+
+/// A session on the low tier that moves up to med when tools keep failing.
+fn low_tier_with_slump_guard() -> SessionActorConfig {
     let mut features = soft_gate_on();
     features.enable_anti_slump = true;
-    features.anti_slump_mode = harness_types::features::AntiSlumpMode::Borrow;
+    features.anti_slump_mode = AntiSlumpMode::Borrow;
+    let session = SessionId::new(SESSION);
+    let binding = |(tier, model): (Tier, &str)| TierBindingInfo {
+        tier,
+        primary: TierBindingTarget {
+            provider_id: ProviderId::new("test"),
+            model_id: model.to_owned(),
+            default_thinking: ThinkingLevel::Off,
+        },
+        fallback: None,
+    };
+    let router = TierRouterConfig {
+        session_id: session.clone(),
+        baseline_tier: Tier::Low,
+        tier_bindings: [(Tier::Low, "low"), (Tier::Med, "med")].map(binding).into(),
+        enabled_pool: vec![],
+    };
+    stored_config(session, features, router)
+}
 
-    let reject = harness_runtime::BehaviorSoftReject {
+#[tokio::test]
+async fn a_soft_reject_does_not_count_as_a_failed_tool() {
+    let reject = BehaviorSoftReject {
         code: BEHAVIOR_SOFT_REJECT_CODE.to_owned(),
         rule_id: RuleId::HighContextStall,
         message: "soft reject".to_owned(),
@@ -608,120 +255,41 @@ async fn matrix_11_normal_tool_failure_vs_behavior_soft_reject_isolation() {
         signature: ActionSignature::new("bash_exec", "test"),
         grant_id: 1,
     };
-
-    let cfg = stored_config(
-        SessionId::new("s11"),
-        features,
-        TierRouterConfig {
-            session_id: SessionId::new("s11"),
-            baseline_tier: Tier::Low,
-            tier_bindings: [(Tier::Low, "low"), (Tier::Med, "med")]
-                .into_iter()
-                .map(|(tier, model)| TierBindingInfo {
-                    tier,
-                    primary: TierBindingTarget {
-                        provider_id: ProviderId::new("test"),
-                        model_id: model.into(),
-                        default_thinking: ThinkingLevel::Off,
-                    },
-                    fallback: None,
-                })
-                .collect(),
-            enabled_pool: vec![],
-        },
-    );
-
-    let backend = Arc::new(MatrixBackend {
-        fake: FakeBackend::default(),
-        results: Mutex::new(vec![
-            (CallId::new("c1"), "bash".into(), ToolExecResult::behavior_soft_reject(&reject)),
-            (CallId::new("c2"), "bash".into(), ToolExecResult::behavior_soft_reject(&reject)),
-        ]),
-    });
-    backend.fake.push_scripts([FakeStepScript::text("soft rejected twice"), FakeStepScript::text("still low")]);
-
-    let actor =
-        SessionActorHandle::spawn(cfg.clone(), backend.clone(), Arc::new(FakeToolRunner::new())).expect("spawn actor");
-    let t1 = actor.submit_turn(TurnRequest::new("turn 1")).await.expect("t1");
-    assert!(t1.slump_escalations.is_empty(), "BehaviorSoftReject must never escalate");
-    let t2 = actor.submit_turn(TurnRequest::new("turn 2")).await.expect("t2");
-    assert_eq!(t2.effective_target.tier, Tier::Low, "must stay on Low after BehaviorSoftReject");
-    actor.shutdown().await.unwrap();
-
-    // 对照：真正工具失败（BashNonZeroExit x 2）仍正常触发 observe_tool_slump 提档
-    let backend_real = Arc::new(MatrixBackend {
-        fake: FakeBackend::default(),
-        results: Mutex::new(vec![
-            (
-                CallId::new("r1"),
-                "bash".into(),
-                ToolExecResult {
-                    is_error: true,
-                    slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 2 }),
-                    ..ToolExecResult::ok_readonly("exit 2")
-                },
-            ),
-            (
-                CallId::new("r2"),
-                "bash".into(),
-                ToolExecResult {
-                    is_error: true,
-                    slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 2 }),
-                    ..ToolExecResult::ok_readonly("exit 2")
-                },
-            ),
-        ]),
-    });
-    backend_real.fake.push_scripts([FakeStepScript::text("real fail twice"), FakeStepScript::text("escalated to med")]);
-    let actor_real =
-        SessionActorHandle::spawn(cfg, backend_real, Arc::new(FakeToolRunner::new())).expect("spawn actor real");
-    let r1 = actor_real.submit_turn(TurnRequest::new("real fail")).await.expect("r1");
-    assert_eq!(r1.slump_escalations.len(), 1, "real failures must still trigger slump escalation");
-    let r2 = actor_real.submit_turn(TurnRequest::new("next turn")).await.expect("r2");
-    assert_eq!(r2.effective_target.tier, Tier::Med);
-    actor_real.shutdown().await.unwrap();
+    let failure = ToolExecResult {
+        is_error: true,
+        slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 2 }),
+        ..ToolExecResult::ok_readonly("exit 2")
+    };
+    for (result, escalations, next_tier) in
+        [(ToolExecResult::behavior_soft_reject(&reject), 0, Tier::Low), (failure, 1, Tier::Med)]
+    {
+        let backend = NativeToolBackend::new(&result);
+        let actor =
+            SessionActorHandle::spawn(low_tier_with_slump_guard(), backend, Arc::new(FakeToolRunner::new())).unwrap();
+        let first = actor.submit_turn(TurnRequest::new("turn 1")).await.unwrap();
+        assert_eq!(first.slump_escalations.len(), escalations, "{}", result.output);
+        let second = actor.submit_turn(TurnRequest::new("turn 2")).await.unwrap();
+        assert_eq!(second.effective_target.tier, next_tier, "{}", result.output);
+        actor.shutdown().await.unwrap();
+    }
 }
 
-/// 12. JSON 合法性 + 历史恢复不双重注入 + Claude/AGY/GPT 跨后端事件规范化与块序稳定。
 #[test]
-fn matrix_12_json_validity_history_replay_and_cross_backend_normalization() {
-    let features = soft_gate_on();
-    let mut gate = BehaviorGate::new();
-    let sig = ActionSignature::new("grep_search", "src/");
-
-    let d = gate.evaluate_pre_exec(
-        &features,
-        "s12",
-        RuleId::MicroHintOnly,
-        sig,
-        true,
-        "请加 context_lines: 4",
-        Some("h.grep({ context_lines: 4 })".to_owned()),
-        PrecheckContext::ok(1_000),
-    );
-    let hint = match d {
-        PreExecDecision::Allow { pending_hint, .. } => pending_hint.unwrap(),
-        other => panic!("unexpected: {other:?}"),
-    };
-
-    // 首次发出：注入 _harness_hint，JSON 合法
-    let raw_json = r#"{"matches":3,"file":"a.rs"}"#;
-    let first_emit = apply_hint_to_output(&features, raw_json, Some(&hint), false);
-    let parsed: Value = serde_json::from_str(&first_emit).expect("must remain valid JSON");
+fn a_hint_keeps_the_output_valid_json_and_is_added_once() {
+    let mut subject = Subject::new(RuleId::MicroHintOnly);
+    let hint = hint_of(subject.hit(&ActionSignature::new("grep_search", "src/"), 1_000));
+    let raw = r#"{"matches":3,"file":"a.rs"}"#;
+    let first = apply_hint_to_output(&subject.features, raw, Some(&hint), false);
+    let parsed: Value = serde_json::from_str(&first).expect("valid json");
     assert_eq!(parsed["matches"], 3);
     assert_eq!(parsed["_harness_hint"]["rule"], "micro_hint_only");
-
-    // 历史恢复/重放：is_replay=true 不双重注入，逐字节不变
-    let replayed = apply_hint_to_output(&features, &first_emit, Some(&hint), true);
-    assert_eq!(replayed, first_emit);
-    // 即使误传 is_replay=false 对已含 _harness_hint 的结果也不重复注入
-    let no_double = apply_hint_to_output(&features, &first_emit, Some(&hint), false);
-    assert_eq!(no_double, first_emit);
+    for is_replay in [true, false] {
+        assert_eq!(apply_hint_to_output(&subject.features, &first, Some(&hint), is_replay), first);
+    }
 }
 
-/// 13. 默认开启开关：default/ultra_saver 为 true，balanced/vanilla 为 false；显式关闭时输出逐字节不变，缓存前缀稳定。
 #[test]
-fn matrix_13_default_off_byte_for_byte_and_cache_prefix_stable() {
+fn a_gate_that_is_switched_off_changes_neither_output_nor_tools() {
     assert!(HarnessFeatures::default().soft_gate);
     assert!(HarnessFeatures::ultra_saver().soft_gate);
     assert!(!HarnessFeatures::balanced().soft_gate);
@@ -732,83 +300,45 @@ fn matrix_13_default_off_byte_for_byte_and_cache_prefix_stable() {
     let mut off = on.clone();
     off.apply_patch(&HarnessFeaturesPatch { soft_gate: Some(false), ..Default::default() });
     assert!(!off.soft_gate);
-
-    // 缓存前缀（工具面 Schema）完全一致
+    // The tools are part of the cached prefix.
     assert_eq!(tool_surface_for_features(&off), tool_surface_for_features(&on));
 
-    // 默认关闭路径下，evaluate_pre_exec 返回 Disabled，apply_hint_to_output 逐字节不变
-    let mut gate = BehaviorGate::new();
-    let d = gate.evaluate_pre_exec(
-        &off,
-        "s13",
-        RuleId::HighContextStall,
-        ActionSignature::new("bash_exec", "ls"),
-        true,
-        "hint",
-        None,
-        PrecheckContext::ok(1_000),
-    );
-    assert_eq!(d, PreExecDecision::Disabled);
-
+    let mut subject = Subject::new(RuleId::HighContextStall);
+    subject.features = off;
+    assert_eq!(subject.hit(&ActionSignature::new("bash_exec", "ls"), 1_000), PreExecDecision::Disabled);
     let raw = r#"{"a":1,"b":"raw"}"#;
-    let hint = harness_runtime::SoftGateHint {
+    let hint = SoftGateHint {
         rule_id: RuleId::HighContextStall,
         phase: GatePhase::Warned,
         message: "should not appear".to_owned(),
         suggested_api: None,
     };
-    assert_eq!(apply_hint_to_output(&off, raw, Some(&hint), false), raw);
+    assert_eq!(apply_hint_to_output(&subject.features, raw, Some(&hint), false), raw);
 }
 
-/// 14. 微观行为仅提示（绝不软拒绝）& 正向替代清零 streak。
 #[test]
-fn matrix_14_micro_behavior_is_hint_only_and_positive_adoption_resets_streak() {
-    let features = soft_gate_on();
-    let mut gate = BehaviorGate::new();
-    let micro_sig = ActionSignature::new("grep_search", "src/");
-
-    for i in 0..5u64 {
-        let d = gate.evaluate_pre_exec(
-            &features,
-            "s14",
-            RuleId::MicroHintOnly,
-            micro_sig.clone(),
-            true,
-            "micro hint",
-            None,
-            PrecheckContext::ok(1_000 + i * 1_000),
-        );
-        if i < MICRO_HINT_MAX_PER_SESSION as u64 {
-            assert!(
-                matches!(d, PreExecDecision::Allow { pending_hint: Some(_), .. }),
-                "micro behavior must hint before cap on step {i}"
-            );
+fn small_habits_get_a_few_hints_and_no_reject() {
+    let action = ActionSignature::new("grep_search", "src/");
+    let mut subject = Subject::new(RuleId::MicroHintOnly);
+    for hit in 0..5 {
+        let decision = subject.hit(&action, 1_000 + u64::from(hit) * 1_000);
+        if hit < MICRO_HINT_MAX_PER_SESSION {
+            hint_of(decision);
         } else {
-            assert!(
-                matches!(d, PreExecDecision::Allow { pending_hint: None, .. }),
-                "micro behavior must suppress hint after cap on step {i}, never soft-reject"
-            );
+            assert_eq!(decision, PLAIN, "hit {hit}");
         }
     }
-    let micro_state = gate.state("s14", &RuleId::MicroHintOnly).unwrap();
-    assert_eq!(micro_state.streak, 5);
-    assert_eq!(micro_state.hint_emit_count, MICRO_HINT_MAX_PER_SESSION);
+    assert_eq!(subject.state().streak, 5);
+    assert_eq!(subject.state().hint_emit_count, MICRO_HINT_MAX_PER_SESSION);
+}
 
-    // 正向替代清零 streak
-    let macro_sig = ActionSignature::new("read_file", "big.rs");
-    let _ = gate.evaluate_pre_exec(
-        &features,
-        "s14",
-        RuleId::NoStateChangeRepeat,
-        macro_sig.clone(),
-        true,
-        "hint",
-        None,
-        PrecheckContext::ok(10_000),
-    );
-    assert_eq!(gate.state("s14", &RuleId::NoStateChangeRepeat).unwrap().streak, 1);
-    gate.record_positive_adoption("s14", &RuleId::NoStateChangeRepeat);
-    assert_eq!(gate.state("s14", &RuleId::NoStateChangeRepeat).unwrap().streak, 0);
+#[test]
+fn a_better_call_ends_the_streak() {
+    let mut subject = Subject::new(RuleId::NoStateChangeRepeat);
+    subject.hit(&ActionSignature::new("read_file", "big.rs"), 10_000);
+    assert_eq!(subject.state().streak, 1);
+    subject.gate.record_positive_adoption(SESSION, &RuleId::NoStateChangeRepeat);
+    assert_eq!(subject.state().streak, 0);
 }
 
 #[test]
@@ -863,4 +393,23 @@ fn sdk_guard_uses_native_message_not_individual_tool_ids() {
     assert_eq!(gate.no_write_streak(sid), 6);
     assert!(gate.stalled(sid, 23_000, &RuleId::HighContextStall));
     assert!(!gate.stalled(sid, 22_000, &RuleId::HighContextStall));
+}
+
+#[test]
+fn behavior_gate_matches_an_action_key_only_at_a_separator() {
+    assert!(
+        ActionSignature::new("bash_exec", "cargo test").matches(&ActionSignature::new("bash_exec", "cargo test --lib"))
+    );
+    assert!(ActionSignature::new("grep_search", "src/").matches(&ActionSignature::new("grep_search", "src/lib.rs")));
+    assert!(
+        ActionSignature::new("read_file", "src/lib.rs").matches(&ActionSignature::new("read_file", "src/lib.rs:10-20"))
+    );
+    assert!(
+        !ActionSignature::new("read_file", "src/app").matches(&ActionSignature::new("read_file", "src/app_v2.rs")),
+        "prefix without separator must NOT match sibling path"
+    );
+    assert!(
+        !ActionSignature::new("read_file", "").matches(&ActionSignature::new("read_file", "src/a.rs")),
+        "empty key must NOT wildcard-match non-empty path"
+    );
 }

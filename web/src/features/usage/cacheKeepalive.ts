@@ -43,7 +43,7 @@ export function mergeKeepalive(
   return next;
 }
 
-/** 与后端一致的自动保活阈值计算 / Auto keepalive threshold matching backend threshold_secs. */
+/** Auto keepalive threshold matching backend threshold_secs. */
 export function thresholdSecs(ttl: number): number {
   if (ttl <= 0) return 0;
   const margin = Math.max(30, Math.min(480, 55 + Math.trunc(((ttl - 300) * 425) / 3300)));
@@ -65,7 +65,7 @@ export function formatDurationInput(secs: number | null | undefined): string {
   return String(secs);
 }
 
-/** 解析时间输入（支持 5m / 1h / 纯秒数），留空返回 null / Parse duration input (5m, 1h, or seconds); empty returns null. */
+/** Reads a duration (5m, 1h or seconds); empty is null. */
 export function parseDurationInput(
   raw: string,
   opts: { allowZero?: boolean; min: number; max: number },
@@ -157,7 +157,7 @@ export function cacheKeepaliveText(
   ctx: { turnRunning?: boolean } = {},
 ): string {
   const ttlNote = s?.ttl_secs ? " · TTL " + s.ttl_secs + "s" : "";
-  // 回合进行中保活本来就不发请求，真实请求在续缓存 / During a run real requests refresh the cache.
+  // During a run real requests refresh the cache.
   if (ctx.turnRunning || s?.reason === "turn_running") return "回合进行中，缓存由真实请求维持" + ttlNote;
   if (!s) return "保活：等待状态";
   if (s.reason === "awaiting_baseline")

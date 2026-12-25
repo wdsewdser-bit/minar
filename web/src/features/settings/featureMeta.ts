@@ -40,14 +40,15 @@ export type FeatureCategory = "context" | "tooling" | "routing" | "subagents" | 
 export interface FeatureCategoryMeta {
   id: FeatureCategory;
   title: string;
+  sub: string;
 }
 
 export const FEATURE_CATEGORIES: ReadonlyArray<FeatureCategoryMeta> = [
-  { id: "context", title: "上下文与换窗" },
-  { id: "tooling", title: "工具面与安全预检" },
-  { id: "routing", title: "路由与防滑坡" },
-  { id: "subagents", title: "子代理与用量追踪" },
-  { id: "experimental", title: "实验功能" },
+  { id: "context", title: "上下文与换窗", sub: "管理上下文窗口上限、自动换窗阈值、图片跨窗留存与历史压缩。" },
+  { id: "tooling", title: "工具面与安全预检", sub: "控制工具暴露形式、写后语法/编译预检、命令输出折叠与内置浏览器。" },
+  { id: "routing", title: "路由与防滑坡", sub: "在轻量档连续报错或停滞时提供自动支援与前置代码切片预取。" },
+  { id: "subagents", title: "子代理与用量追踪", sub: "控制子代理协作权限、回合额度采样，以及当前选中会话的单独覆盖。" },
+  { id: "experimental", title: "实验功能", sub: "面向特定通道或实验性工作流的可选增强，默认保持精简稳定。" },
 ];
 
 export interface FeatureFlagMeta {
@@ -60,7 +61,7 @@ export interface FeatureFlagMeta {
 }
 
 export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
-  // ---- 上下文与换窗 ----
+  // Context and handoff
   {
     key: "enable_skeletal_handoff",
     zh: "长对话自动换窗与历史压缩",
@@ -110,7 +111,7 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
     category: "context",
   },
 
-  // ---- 工具面与安全预检 ----
+  // Tool surface and safety check
   {
     key: "enable_silent_preflight",
     zh: "文件写入静默语法预检",
@@ -152,7 +153,7 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
     category: "tooling",
   },
 
-  // ---- 路由与防滑坡 ----
+  // Routing and guard rails
   {
     key: "enable_anti_slump",
     zh: "轻量档防滑坡保护",
@@ -178,7 +179,7 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
     category: "routing",
   },
 
-  // ---- 子代理与用量追踪 ----
+  // Subagents and usage
   {
     key: "enable_subagents",
     zh: "允许派发子代理与团队协作",
@@ -196,7 +197,7 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
     category: "subagents",
   },
 
-  // ---- 实验功能 ----
+  // Experiments
   {
     key: "agy_resident",
     zh: "AGY 后台常驻交互进程",

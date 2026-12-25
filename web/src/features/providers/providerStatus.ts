@@ -1,3 +1,4 @@
+import { errorText } from "../../lib/errors.ts";
 import type { ProviderModelCapability, ProviderStatus } from "../../rpc/wire.ts";
 import type { ModelPoolItem, ThinkingLevel, TierBindingTarget } from "../../types.ts";
 
@@ -228,7 +229,7 @@ export function normalizeTarget(t: TierBindingTarget, p?: ProviderStatus, pool?:
   return { ...t, model_id: model, default_thinking: levels.includes(level) ? level : fallback };
 }
 
-/** 记住的档位在目标模型上可用就沿用，否则保持归一化结果 / Reuse a remembered level when the target offers it. */
+/** Reuse a remembered level when the target offers it. */
 export function restoreThinking(
   t: TierBindingTarget,
   remembered: string | undefined,
@@ -238,4 +239,15 @@ export function restoreThinking(
   if (!remembered || remembered === t.default_thinking) return t;
   const candidate = normalizeTarget({ ...t, default_thinking: remembered as ThinkingLevel }, p, pool);
   return candidate.default_thinking === remembered ? candidate : t;
+}
+
+/** Chinese text for provider.delete errors. */
+export function providerDeleteError(err: unknown): string {
+  const raw = errorText(err);
+  const code = (err as { codeName?: string } | null)?.codeName ?? raw;
+  if (/PROVIDER_BUSY/.test(code + raw)) return "有回合正在运行或待提交，等回合完成后再删除";
+  if (/BUILTIN_CHATGPT/.test(code + raw)) return "ChatGPT 是内置供应商，不能删除；可在上方管理订阅账号";
+  if (/KEY_DELETE_FAILED/.test(code + raw)) return "本地密钥清理失败，供应商未删除";
+  if (/FORBIDDEN/.test(raw)) return "当前设备没有管理权限";
+  return "删除失败：" + raw.split(/\r?\n/)[0];
 }

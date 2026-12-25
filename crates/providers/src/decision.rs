@@ -1,4 +1,5 @@
 //! Shared optional typed decision backend. Callers own fallback policy; never log credentials or response bodies.
+use crate::{key_store, user_env};
 use harness_types::text::tail_chars;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -177,115 +178,36 @@ impl DecisionConfig {
             && self.prefetch_auto_off_window <= 500
             && self.api_keys_encrypted.len() <= 32
     }
+    /// The saved keys, then those in the environment of the user, each key once.
     fn keys(&self) -> Vec<String> {
-        let mut keys = Vec::new();
-        for encrypted in &self.api_keys_encrypted {
-            if let Ok(key) = protect_key(encrypted, false) {
-                if !key.trim().is_empty() {
-                    keys.push(key.trim().to_owned());
-                }
-            }
-        }
-        let prefix = if self.api_key_env.is_empty() { "GEMINI_API_KEY" } else { &self.api_key_env };
-        #[cfg(windows)]
-        {
-            let script=format!("$a=@();for($i=1;$i -le 32;$i++){{$n=if($i -eq 1){{'{prefix}'}}else{{'{prefix}_'+$i}};$v=[Environment]::GetEnvironmentVariable($n,'User');if([string]::IsNullOrWhiteSpace($v)){{continue}};$a+=,$v}};[Console]::Write((ConvertTo-Json -InputObject @($a) -Compress))");
-            if let Ok(out) = harness_process::command("powershell.exe")
-                .env_remove("PSModulePath")
-                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-                .output()
-            {
-                if out.status.success() {
-                    if let Ok(found) = serde_json::from_slice::<Vec<String>>(&out.stdout) {
-                        keys.extend(found);
-                    }
-                }
-            }
-        }
-        // Process fallback supports non-Windows deployments and inherited test credentials.
+        let mut keys = self.saved_keys();
+        keys.extend(user_env::saved_keys(self.key_prefix()));
         if keys.is_empty() {
-            for i in 1..=32 {
-                let name = if i == 1 { prefix.to_owned() } else { format!("{prefix}_{i}") };
-                match std::env::var(name).ok().filter(|v| !v.trim().is_empty()) {
-                    Some(key) => keys.push(key),
-                    None => continue,
-                }
-            }
+            keys = self.process_keys();
         }
-        let mut seen = std::collections::BTreeSet::new();
-        keys.retain(|key| seen.insert(blake3::hash(key.as_bytes()).to_hex().to_string()));
-        keys
+        unique(keys)
     }
-}
-static DPAPI_DECRYPT_CACHE: std::sync::OnceLock<Mutex<std::collections::HashMap<String, String>>> =
-    std::sync::OnceLock::new();
-
-fn dpapi_cache() -> &'static Mutex<std::collections::HashMap<String, String>> {
-    DPAPI_DECRYPT_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
-}
-
-fn cache_decrypted_dpapi(cipher: &str, plaintext: &str) {
-    let key = blake3::hash(cipher.as_bytes()).to_hex().to_string();
-    if let Ok(mut guard) = dpapi_cache().lock() {
-        if guard.len() >= 256 && !guard.contains_key(&key) {
-            guard.clear();
-        }
-        guard.insert(key, plaintext.to_owned());
+    /// The keys that are encrypted in the settings.
+    fn saved_keys(&self) -> Vec<String> {
+        let readable = self.api_keys_encrypted.iter().filter_map(|encrypted| key_store::decrypt(encrypted).ok());
+        readable.map(|key| key.trim().to_owned()).filter(|key| !key.is_empty()).collect()
     }
-}
-
-/// Only ciphertext crosses the persistence boundary; plaintext travels on stdin, never command arguments.
-pub fn protect_key(value: &str, encrypt: bool) -> Result<String, String> {
-    if !encrypt {
-        let key = blake3::hash(value.as_bytes()).to_hex().to_string();
-        if let Ok(guard) = dpapi_cache().lock() {
-            if let Some(cached) = guard.get(&key) {
-                return Ok(cached.clone());
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::{io::Write, process::Stdio};
-        let script = if encrypt {
-            "$v=[Console]::In.ReadToEnd();$s=ConvertTo-SecureString -String $v -AsPlainText -Force;[Console]::Write((ConvertFrom-SecureString $s))"
+    fn key_prefix(&self) -> &str {
+        if self.api_key_env.is_empty() {
+            "GEMINI_API_KEY"
         } else {
-            "$s=ConvertTo-SecureString ([Console]::In.ReadToEnd());$p=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($s);try{[Console]::Write([Runtime.InteropServices.Marshal]::PtrToStringBSTR($p))}finally{[Runtime.InteropServices.Marshal]::ZeroFreeBSTR($p)}"
-        };
-        // A pwsh -> Cargo/app -> Windows PowerShell launch otherwise inherits
-        // PowerShell 7 modules incompatible with Windows PowerShell 5.1. Let
-        // this child reconstruct its own module path; keep DPAPI mandatory.
-        let mut child = harness_process::command("powershell.exe")
-            .env_remove("PSModulePath")
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| "密钥加密存储不可用")?;
-        child
-            .stdin
-            .take()
-            .ok_or("密钥加密存储不可用")?
-            .write_all(value.as_bytes())
-            .map_err(|_| "密钥加密存储不可用")?;
-        let out = child.wait_with_output().map_err(|_| "密钥加密存储不可用")?;
-        if !out.status.success() {
-            return Err("密钥加密存储不可用".into());
+            &self.api_key_env
         }
-        let result = String::from_utf8(out.stdout).map_err(|_| "密钥加密存储不可用".to_owned())?;
-        if encrypt {
-            cache_decrypted_dpapi(&result, value);
-        } else {
-            cache_decrypted_dpapi(value, &result);
-        }
-        Ok(result)
     }
-    #[cfg(not(windows))]
-    {
-        let _ = (value, encrypt);
-        Err("此平台请使用环境变量引用密钥".into())
+    /// The keys in the environment of this process: `NAME`, `NAME_2` to `NAME_32`.
+    pub fn process_keys(&self) -> Vec<String> {
+        user_env::process_keys(self.key_prefix())
     }
+}
+fn unique(mut keys: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    keys.retain(|key| seen.insert(blake3::hash(key.as_bytes()).to_hex().to_string()));
+    keys
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum DecisionResult<T> {
@@ -347,6 +269,7 @@ pub struct KeyState {
 }
 pub type KeyStates = BTreeMap<String, KeyState>;
 type StateSink = Arc<dyn Fn(&KeyStates) -> Result<(), String> + Send + Sync>;
+type KeySource = Arc<dyn Fn(&DecisionConfig) -> Vec<String> + Send + Sync>;
 type ModelPriceSource = Arc<dyn Fn() -> BTreeMap<String, crate::prefetch_cost::TokenPrices> + Send + Sync>;
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -421,8 +344,30 @@ pub struct DecisionBackend {
     key_refreshing: Arc<std::sync::atomic::AtomicBool>,
     client: Arc<Mutex<Option<reqwest::Client>>>,
     warm_at: Arc<Mutex<Option<Instant>>>,
+    key_source: Mutex<Option<KeySource>>,
+    request_limit: Mutex<Option<Duration>>,
 }
 impl DecisionBackend {
+    /// Asks `source` for the keys that are not in the settings, not the environment of the user.
+    pub fn set_key_source(&self, source: KeySource) {
+        *self.key_source.lock().expect("key source") = Some(source);
+    }
+    /// Replaces the time limits of every request. For tests: an answer that has to come may take as long as a busy
+    /// machine needs.
+    pub fn set_request_limit(&self, limit: Duration) {
+        *self.request_limit.lock().expect("request limit") = Some(limit);
+    }
+    fn limit_or(&self, limit: Duration) -> Duration {
+        self.request_limit.lock().expect("request limit").unwrap_or(limit)
+    }
+    /// The lookup starts PowerShell on Windows (about 300 ms): run it on a blocking thread.
+    fn key_lookup(&self, config: DecisionConfig) -> impl FnOnce() -> Vec<String> + Send + 'static {
+        let source = self.key_source.lock().expect("key source").clone();
+        move || match source {
+            Some(source) => unique([config.saved_keys(), source(&config)].concat()),
+            None => config.keys(),
+        }
+    }
     pub fn stored_config(&self) -> DecisionConfig {
         self.config.lock().expect("decision config").clone()
     }
@@ -441,7 +386,7 @@ impl DecisionBackend {
     }
     pub fn configure(&self, config: DecisionConfig) {
         let should_warm = (config.prefetch_backend == "gemini" || config.early_stop) && config.valid();
-        let warm_cfg = config.clone();
+        let lookup = self.key_lookup(config.clone());
         let endpoint_changed = {
             let mut guard = self.config.lock().expect("decision config");
             let changed = guard.endpoint != config.endpoint;
@@ -459,7 +404,7 @@ impl DecisionBackend {
                 let cache = Arc::clone(&self.key_cache);
                 let gen_ref = Arc::clone(&self.config_gen);
                 rt.spawn_blocking(move || {
-                    let keys = warm_cfg.keys();
+                    let keys = lookup();
                     if gen_ref.load(std::sync::atomic::Ordering::SeqCst) == gen {
                         *cache.lock().expect("key cache") = Some((gen, Instant::now(), keys));
                     }
@@ -489,16 +434,16 @@ impl DecisionBackend {
             .filter(|(g, _, _)| *g == gen)
             .map(|(_, _, keys)| keys.clone())?;
         if !self.key_refreshing.swap(true, Ordering::SeqCst) {
-            let (cache, gen_ref, flag, config) = (
+            let (cache, gen_ref, flag, lookup) = (
                 Arc::clone(&self.key_cache),
                 Arc::clone(&self.config_gen),
                 Arc::clone(&self.key_refreshing),
-                config.clone(),
+                self.key_lookup(config.clone()),
             );
             match tokio::runtime::Handle::try_current() {
                 Ok(rt) => {
                     rt.spawn_blocking(move || {
-                        let keys = config.keys();
+                        let keys = lookup();
                         if gen_ref.load(Ordering::SeqCst) == gen {
                             *cache.lock().expect("key cache") = Some((gen, Instant::now(), keys));
                         }
@@ -514,7 +459,7 @@ impl DecisionBackend {
         let config = self.config();
         let gen = self.config_gen.load(std::sync::atomic::Ordering::SeqCst);
         let keys = self.cached_keys().unwrap_or_else(|| {
-            let keys = config.keys();
+            let keys = self.key_lookup(config.clone())();
             if self.config_gen.load(std::sync::atomic::Ordering::SeqCst) == gen {
                 *self.key_cache.lock().expect("key cache") = Some((gen, Instant::now(), keys.clone()));
             }
@@ -525,8 +470,8 @@ impl DecisionBackend {
         let states = self.states.lock().expect("key states");
         let key_status:Vec<_>=keys.iter().enumerate().map(|(i,key)|{let fingerprint=blake3::hash(key.as_bytes()).to_hex().to_string();let state=states.get(&fingerprint).cloned().unwrap_or_default();
             json!({"index":i+1,"suffix":key.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>(),"status":if state.exhausted_until_ms>now{"今日已用完"}else if state.cooldown_until_ms>now{"冷却中"}else{"可用"},"exhausted_until_ms":state.exhausted_until_ms,"cooldown_until_ms":state.cooldown_until_ms})}).collect();
-        let saved_keys:Vec<_>=config.api_keys_encrypted.iter().map(|cipher|json!({"key_id":format!("saved:{}",blake3::hash(cipher.as_bytes()).to_hex()),"source":"saved","suffix":protect_key(cipher,false).ok().map(|s|s.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>())})).collect();
-        let environment_keys: Vec<_> = crate::catalog::user_key_names(&config.api_key_env)
+        let saved_keys:Vec<_>=config.api_keys_encrypted.iter().map(|cipher|json!({"key_id":format!("saved:{}",blake3::hash(cipher.as_bytes()).to_hex()),"source":"saved","suffix":key_store::decrypt(cipher).ok().map(|s|s.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>())})).collect();
+        let environment_keys: Vec<_> = user_env::key_names(&config.api_key_env)
             .into_iter()
             .map(|name| json!({"key_id":format!("env:{name}"),"source":"environment","name":name}))
             .collect();
@@ -587,8 +532,12 @@ impl DecisionBackend {
             *last = Some(now);
         }
         let runtime = tokio::runtime::Handle::try_current().ok()?;
+        let limit = self.limit_or(Duration::from_millis(config.timeout_ms.clamp(200, 1500)));
+        let lookup = self.key_lookup(config.clone());
         Some(runtime.spawn(warm_connection(
-            config,
+            config.endpoint,
+            limit,
+            lookup,
             Arc::clone(&self.client),
             Arc::clone(&self.key_cache),
             Arc::clone(&self.config_gen),
@@ -632,7 +581,7 @@ impl DecisionBackend {
             },
         };
         let result = match tokio::time::timeout(
-            Duration::from_secs(10),
+            self.limit_or(Duration::from_secs(10)),
             self.request_inner(input, questions.clone(), &mut guard, timeout_ms),
         )
         .await
@@ -675,15 +624,15 @@ impl DecisionBackend {
         if input.len() > 65536 || questions.as_object().is_none_or(|q| q.is_empty() || q.len() > 1000) {
             return self.unavailable("决策请求超出上限");
         }
-        let key_config = config.clone();
+        let limit = self.limit_or(Duration::from_millis(timeout_ms.unwrap_or(config.timeout_ms)));
         let key_start = Instant::now();
         let gen = self.config_gen.load(std::sync::atomic::Ordering::SeqCst);
         let keys = if let Some(keys) = self.cached_keys() {
             keys
-        } else if let Some(keys) = self.stale_keys_refreshing(&key_config) {
+        } else if let Some(keys) = self.stale_keys_refreshing(&config) {
             keys
         } else {
-            let keys = tokio::task::spawn_blocking(move || key_config.keys()).await.unwrap_or_default();
+            let keys = tokio::task::spawn_blocking(self.key_lookup(config.clone())).await.unwrap_or_default();
             if self.config_gen.load(std::sync::atomic::Ordering::SeqCst) == gen {
                 *self.key_cache.lock().expect("key cache") = Some((gen, Instant::now(), keys.clone()));
             }
@@ -718,7 +667,7 @@ impl DecisionBackend {
             header.set_sensitive(true);
             let request = client
                 .post(&config.endpoint)
-                .timeout(Duration::from_millis(timeout_ms.unwrap_or(config.timeout_ms)))
+                .timeout(limit)
                 .header("x-goog-api-key", header)
                 .header("Content-Type", "application/json")
                 .body(body.clone());
@@ -1018,7 +967,9 @@ fn warm_audit(sink: &Mutex<Option<AuditSink>>, result: Value, reason: Option<Str
     }
 }
 async fn warm_connection(
-    config: DecisionConfig,
+    endpoint: String,
+    limit: Duration,
+    lookup: impl FnOnce() -> Vec<String> + Send + 'static,
     client: Arc<Mutex<Option<reqwest::Client>>>,
     key_cache: Arc<Mutex<Option<(u64, Instant, Vec<String>)>>>,
     config_gen: Arc<std::sync::atomic::AtomicU64>,
@@ -1035,8 +986,7 @@ async fn warm_connection(
     let keys = match cached {
         Some(keys) => keys,
         None => {
-            let lookup = config.clone();
-            let keys = tokio::task::spawn_blocking(move || lookup.keys()).await.unwrap_or_default();
+            let keys = tokio::task::spawn_blocking(lookup).await.unwrap_or_default();
             if config_gen.load(Ordering::SeqCst) == gen {
                 *key_cache.lock().expect("key cache") = Some((gen, Instant::now(), keys.clone()));
             }
@@ -1047,7 +997,7 @@ async fn warm_connection(
     if keys.is_empty() {
         return;
     }
-    let Some(url) = warm_url(&config.endpoint) else {
+    let Some(url) = warm_url(&endpoint) else {
         return;
     };
     let client = {
@@ -1062,7 +1012,7 @@ async fn warm_connection(
         return;
     };
     let started = Instant::now();
-    match client.head(&url).timeout(Duration::from_millis(config.timeout_ms.clamp(200, 1500))).send().await {
+    match client.head(&url).timeout(limit).send().await {
         Ok(response) => {
             let ms = started.elapsed().as_millis() as u64;
             warm_audit(&sink, json!({"status":"warm","http_status":response.status().as_u16()}), None, ms);
@@ -1085,42 +1035,52 @@ async fn warm_connection(
 
 #[cfg(test)]
 mod tests {
+    /// Knows these keys only, and waits for an answer until something must be hanging.
+    fn patient_backend(keys: &[&str]) -> DecisionBackend {
+        let backend = DecisionBackend::default();
+        let keys: Vec<String> = keys.iter().map(|key| key.to_string()).collect();
+        backend.set_key_source(Arc::new(move |_| keys.clone()));
+        backend.set_request_limit(Duration::from_secs(60));
+        backend
+    }
+
+    #[test]
+    fn keys_of_the_process_count_when_the_user_has_none() {
+        std::env::set_var("HARNESS_TEST_PROCESS_KEY", "first");
+        std::env::set_var("HARNESS_TEST_PROCESS_KEY_2", " ");
+        std::env::set_var("HARNESS_TEST_PROCESS_KEY_3", "third");
+        std::env::set_var("HARNESS_TEST_PROCESS_KEY_4", "first");
+        let config = DecisionConfig { api_key_env: "HARNESS_TEST_PROCESS_KEY".into(), ..Default::default() };
+        assert_eq!(config.keys(), ["first", "third"]);
+    }
+
     /// After the cache expired nobody waits for the key: the old one is used and the new one read in the background.
     #[tokio::test]
     async fn stale_key_cache_is_served_immediately_and_refreshed_in_background() {
-        let backend = DecisionBackend::default();
-        let mut config = DecisionConfig::default();
-        config.api_key_env = "HARNESS_TEST_UNSET_DECISION_KEY".into();
+        let backend = patient_backend(&["new-key"]);
+        let config = DecisionConfig::default();
         let gen = backend.config_gen.load(std::sync::atomic::Ordering::SeqCst);
         let old = Instant::now().checked_sub(Duration::from_secs(120)).unwrap();
         *backend.key_cache.lock().unwrap() = Some((gen, old, vec!["stale-key".into()]));
         assert!(backend.cached_keys().is_none(), "fresh path must treat it as expired");
-        // The old key can only come from the cache: a lookup would have found none.
+        // The old key can only come from the cache: a lookup finds the new one.
         assert_eq!(backend.stale_keys_refreshing(&config), Some(vec!["stale-key".to_owned()]));
-        // Reading the key starts PowerShell, which can take seconds on a busy machine.
         let refreshed = async {
             while backend.key_refreshing.load(std::sync::atomic::Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         };
-        tokio::time::timeout(Duration::from_secs(30), refreshed).await.expect("background refresh");
+        tokio::time::timeout(Duration::from_secs(60), refreshed).await.expect("the refresh ends");
         let (g, at, keys) = backend.key_cache.lock().unwrap().clone().unwrap();
         assert_eq!(g, gen);
         assert!(at.elapsed() < Duration::from_secs(60), "background refresh must restamp the cache");
-        assert!(!keys.contains(&"stale-key".to_owned()));
-        // A new config generation never serves the old cache.
+        assert_eq!(keys, ["new-key"]);
+        // The keys of older settings are never served.
         backend.config_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         assert!(backend.stale_keys_refreshing(&config).is_none());
     }
 
     use super::*;
-
-    /// Reading a key would start PowerShell.
-    fn use_keys(backend: &DecisionBackend, keys: &[&str]) {
-        let generation = backend.config_gen.load(std::sync::atomic::Ordering::SeqCst);
-        *backend.key_cache.lock().unwrap() =
-            Some((generation, Instant::now(), keys.iter().map(|k| k.to_string()).collect()));
-    }
     #[test]
     fn pacific_reset_uses_dst_rules_not_a_fixed_utc_offset() {
         for (at, expected) in [
@@ -1161,15 +1121,8 @@ mod tests {
         }
         let payload=json!({"answers":{"prefetch":{"type":"noul","noul":0.92},"file_3":{"type":"score","score":1.969},"anchor_0":{"type":"score","score":2.0+5e-7}}}).to_string();
         let (ep, task) = serve_once(payload).await;
-        let backend = DecisionBackend::default();
-        backend.configure(DecisionConfig {
-            endpoint: ep,
-            api_key_env: "HARNESS_DECISION_UNIT_TEST_KEY".into(),
-            prefetch_backend: "gemini".into(),
-            timeout_ms: 3000,
-            ..Default::default()
-        });
-        use_keys(&backend, &["fixture-unit-key"]);
+        let backend = patient_backend(&["fixture-unit-key"]);
+        backend.configure(DecisionConfig { endpoint: ep, prefetch_backend: "gemini".into(), ..Default::default() });
         let audits = Arc::new(Mutex::new(Vec::new()));
         let sink = audits.clone();
         backend.set_audit_sink(Arc::new(move |a| sink.lock().unwrap().push(a)));
@@ -1198,14 +1151,7 @@ mod tests {
             json!({"answers":{"prefetch":{"type":"noul","noul":0.9},"file_3":{"type":"score","score":2.5}}})
                 .to_string();
         let (ep2, task2) = serve_once(bad_payload).await;
-        backend.configure(DecisionConfig {
-            endpoint: ep2,
-            api_key_env: "HARNESS_DECISION_UNIT_TEST_KEY".into(),
-            prefetch_backend: "gemini".into(),
-            timeout_ms: 3000,
-            ..Default::default()
-        });
-        use_keys(&backend, &["fixture-unit-key"]);
+        backend.configure(DecisionConfig { endpoint: ep2, prefetch_backend: "gemini".into(), ..Default::default() });
         let bad = backend
             .decide_turn("s1".into(), "inspect".into(), [("file_3".into(), "f3".into())].into(), BTreeMap::new())
             .await;
@@ -1241,15 +1187,9 @@ mod tests {
             (url, hits, task)
         }
         let (endpoint, hits, task) = counting_server().await;
-        let enabled = DecisionBackend::default();
-        *enabled.config.lock().unwrap() = DecisionConfig {
-            endpoint: endpoint.clone(),
-            api_key_env: "HARNESS_DECISION_WARM_UNIT_KEY".into(),
-            prefetch_backend: "gemini".into(),
-            timeout_ms: 3000,
-            ..Default::default()
-        };
-        use_keys(&enabled, &["warm-unit-key"]);
+        let enabled = patient_backend(&["warm-unit-key"]);
+        *enabled.config.lock().unwrap() =
+            DecisionConfig { endpoint: endpoint.clone(), prefetch_backend: "gemini".into(), ..Default::default() };
         enabled.warm_spawn().expect("enabled backend warms once").await.unwrap();
         assert_eq!(hits.load(Ordering::SeqCst), 1, "the warm request must reach the decision host once");
         for _ in 0..4 {
@@ -1257,14 +1197,8 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(hits.load(Ordering::SeqCst), 1, "throttled calls must not open a second connection");
-        let disabled = DecisionBackend::default();
-        *disabled.config.lock().unwrap() = DecisionConfig {
-            endpoint,
-            api_key_env: "HARNESS_DECISION_WARM_UNIT_KEY".into(),
-            timeout_ms: 3000,
-            ..Default::default()
-        };
-        use_keys(&disabled, &["warm-unit-key"]);
+        let disabled = patient_backend(&["warm-unit-key"]);
+        *disabled.config.lock().unwrap() = DecisionConfig { endpoint, ..Default::default() };
         assert!(disabled.warm_spawn().is_none(), "a disabled decision backend must not warm");
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(hits.load(Ordering::SeqCst), 1, "a disabled backend must never issue a request");
@@ -1355,16 +1289,13 @@ mod tests {
                 }
             }
         });
-        let backend = DecisionBackend::default();
+        let backend = patient_backend(&["bad-key-1", "good-key-2"]);
         backend.configure(DecisionConfig {
             endpoint,
-            api_key_env: "HARNESS_TEST_ROTATE_UNSET".into(),
             prefetch_backend: "gemini".into(),
             auto_tier: true,
-            timeout_ms: 3000,
             ..Default::default()
         });
-        use_keys(&backend, &["bad-key-1", "good-key-2"]);
         let res = backend
             .decide_turn_with_selection(
                 "s-rot".into(),
@@ -1374,7 +1305,7 @@ mod tests {
                 Some(harness_types::auto_tier::AutoTierMode::Tier),
             )
             .await;
-        tokio::time::timeout(Duration::from_secs(30), task).await.expect("two requests").unwrap();
+        tokio::time::timeout(Duration::from_secs(60), task).await.expect("two requests").unwrap();
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         assert_eq!(*seen_keys.lock().unwrap(), vec!["bad-key-1", "good-key-2"]);
         let DecisionResult::Available(td) = res else {

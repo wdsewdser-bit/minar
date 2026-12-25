@@ -100,19 +100,9 @@ pub(super) async fn wait_ready(
     Err(format!("{reason} on 127.0.0.1:{port}{}", child.log_tail()))
 }
 
-pub(super) fn gateway_dir(exe: &Path, repo: &Path) -> PathBuf {
-    let relative = Path::new("sidecars/agy-gateway");
-    let packaged = exe.with_file_name("sidecars").join("agy-gateway");
-    if packaged.join("server.mjs").is_file() {
-        packaged
-    } else {
-        repo.join(relative)
-    }
-}
-
 pub fn resolve_current_gateway_dir() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("locating Harness executable: {e}"))?;
-    Ok(gateway_dir(&exe, Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").as_path()))
+    harness_process::resource("sidecars/agy-gateway")
+        .ok_or_else(|| "this installation has no sidecars/agy-gateway next to the executable".to_owned())
 }
 
 /// The internal ports are those of the MITM proxy and of the Go forwarder.
@@ -134,7 +124,7 @@ pub(super) fn gateway_command(dir: &Path, port: u16, internal: Option<(u16, u16)
     if !script.is_file() {
         return Err(format!("sidecar entry point not found: {}", script.display()));
     }
-    let mut command = harness_process::command("node");
+    let mut command = harness_process::command(harness_process::node_bin());
     command.arg(&script).arg("--harness-managed").env("AGY_GW_PORT", port.to_string());
     if let Some((proxy, forwarder)) = internal {
         command.env("AGY_GW_PROXY_PORT", proxy.to_string());

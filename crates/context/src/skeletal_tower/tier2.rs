@@ -26,7 +26,6 @@ pub(super) fn build_tier2(cards: &[ChapterCard], budget_tokens: u64) -> (String,
     let mut non_ascii_acc = h_non_ascii;
     let mut selected_rev = Vec::new();
 
-    // 倒序滑动窗口遇到第一条放不下的章节卡立即 break，保证连续后缀无时间空洞。
     // Reverse window breaks on first card exceeding budget to preserve contiguous suffix.
     for card in sorted.iter().rev() {
         let quotes = if card.user_quotes.is_empty() {
@@ -66,7 +65,6 @@ pub(super) fn build_tier2(cards: &[ChapterCard], budget_tokens: u64) -> (String,
     (text, tokens)
 }
 
-/// 将被 Tier 3 逐出的历史消息序列确定性压缩为一张 ~350 Token 章节卡（保留 `user_quotes`）。
 /// Deterministically compress evicted Tier 3 messages into a ~350-token ChapterCard preserving `user_quotes`.
 pub fn compress_messages_to_chapter_card(
     id: impl Into<String>,

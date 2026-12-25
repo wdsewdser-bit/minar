@@ -1,7 +1,7 @@
 import { Show } from "solid-js";
-import { Icon } from "../components/ui.tsx";
+import { Icon } from "../components/Icon.tsx";
 import { SettingsNav } from "../features/settings/SettingsNav.tsx";
-import { connectionLabel } from "../features/usage/TopBar.tsx";
+import { connectionLabel } from "../lib/labels.ts";
 import { setSidebarCollapsed } from "../lib/prefs.ts";
 import { shortcut } from "../lib/shortcut.ts";
 import type { AuthSessionInfo } from "../types.ts";
@@ -38,7 +38,6 @@ export function AppSidebar() {
             M
           </span>
           <span class="brand-name">Minar</span>
-          <span class="brand-ver mono">Studio v2</span>
           <span
             class={`status-dot status-${state().connection.status}`}
             role="img"

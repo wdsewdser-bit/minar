@@ -1,5 +1,5 @@
 import { createSignal, onCleanup, onMount, Show } from "solid-js";
-import { Dialog } from "../../components/ui.tsx";
+import { Dialog } from "../../components/Dialog.tsx";
 import { visibleTimer } from "../../lib/visibility.ts";
 import {
   activeCompanionRun,

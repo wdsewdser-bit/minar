@@ -147,7 +147,7 @@ impl SessionToolRunner {
             card.extend(details);
         }
         let session = self.tool_event_session_id();
-        append_observed_event(&self.dispatcher, session, "tool.state", None, card, None, auth::now_ms());
+        observe_event(&self.dispatcher, session, "tool.state", None, card, None, auth::now_ms());
     }
 
     /// What a call does to the workspace, for its card and the soft gate: `read`, `mutate` or `exec`.

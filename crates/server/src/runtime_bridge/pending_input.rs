@@ -136,18 +136,8 @@ fn commit_withdrawal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime_bridge::w11_review_tests::{command, Fixture};
+    use crate::runtime_bridge::test_support::{command, Fixture};
     use tokio::sync::Notify;
-
-    async fn wait_for(mut ready: impl FnMut() -> bool) {
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while !ready() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("scripted queue barrier");
-    }
 
     fn send(sid: &str, label: &str, text: &str) -> Value {
         command(
@@ -173,7 +163,7 @@ mod tests {
             vec![ModelEvent::TextDelta { text: "current turn finished".into() }],
         ]);
         f.service.turn_send(&f.admin, send(sid, "initial", "stay on this run")).await.unwrap();
-        wait_for(|| f.model.started_requests.lock().unwrap().len() == 1).await;
+        f.until("the next request to the model", || f.model.started_requests.lock().unwrap().len() == 1).await;
         gate
     }
 
@@ -232,7 +222,7 @@ mod tests {
         assert_eq!(f.events(&sid, "input.cancelled").len(), 1);
         assert_eq!(f.events(&sid, "input.cancelled")[0]["reason"], CANCEL_REASON);
         gate.notify_one();
-        wait_for(|| f.events(&sid, "run.finished").len() == 1).await;
+        f.runs_finish(&sid, 1).await;
         assert_eq!(f.events(&sid, "run.finished")[0]["status"], "succeeded");
         assert_eq!(f.events(&sid, "input.delivered")[0]["input_id"], keep["input_id"]);
         assert!(observed(&f, "KEEP_IN_PROMPT"));
@@ -243,7 +233,7 @@ mod tests {
         assert_eq!(restarted.input_cancel(&send_only, params).await.unwrap(), accepted);
         f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "post restart".into() }]);
         restarted.turn_send(&f.admin, send(&sid, "after-restart", "new input")).await.unwrap();
-        wait_for(|| f.events(&sid, "run.finished").len() == 2).await;
+        f.runs_finish(&sid, 2).await;
         assert!(!observed(&f, "NEVER_PUT_IN_PROMPT"));
         assert_eq!(f.events(&sid, "input.cancelled").len(), 1);
     }
@@ -257,14 +247,17 @@ mod tests {
         *f.model.pause_after_first.lock().unwrap() = Some(Arc::clone(&in_progress));
         let input = f.service.turn_send(&f.admin, send(&sid, "selected", "IN_STEP_PROMPT")).await.unwrap();
         gate.notify_one();
-        wait_for(|| f.events(&sid, "input.dispatching").iter().any(|e| e["input_id"] == input["input_id"])).await;
+        f.until("the input on its way", || {
+            f.events(&sid, "input.dispatching").iter().any(|e| e["input_id"] == input["input_id"])
+        })
+        .await;
         assert_eq!(
             f.service.input_cancel(&f.admin, withdraw(&sid, "already-started", &input)).await.unwrap_err().message,
             NOT_PENDING
         );
         assert!(f.events(&sid, "input.cancelled").is_empty());
         in_progress.notify_one();
-        wait_for(|| f.events(&sid, "run.finished").len() == 1).await;
+        f.runs_finish(&sid, 1).await;
         assert_eq!(f.events(&sid, "input.delivered")[0]["input_id"], input["input_id"]);
         assert!(observed(&f, "IN_STEP_PROMPT"));
     }
@@ -286,7 +279,7 @@ mod tests {
         assert!(f.events(&sid, "input.cancelled").is_empty());
         assert_eq!(f.service.ensure_session(&sid).unwrap().snapshot().await.unwrap().pending_turns, 1);
         gate.notify_one();
-        wait_for(|| f.events(&sid, "run.finished").len() == 1).await;
+        f.runs_finish(&sid, 1).await;
         assert!(observed(&f, "KEEP_UNTIL_DURABLE"));
         assert_eq!(f.events(&sid, "input.delivered")[0]["input_id"], input["input_id"]);
     }

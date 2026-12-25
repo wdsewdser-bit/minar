@@ -1,15 +1,13 @@
-import { createEffect, createSignal, on, Show } from "solid-js";
+import { createEffect, on, Show } from "solid-js";
 import { confirmDialog } from "../../components/ConfirmDialog.tsx";
 import { KeyedFor } from "../../components/KeyedFor.tsx";
 import { LoadError } from "../../components/LoadError.tsx";
-import { SettingsCard } from "../../components/SettingsCard.tsx";
-import { Icon, Toggle } from "../../components/ui.tsx";
+import { Toggle } from "../../components/Toggle.tsx";
 import { formatTime } from "../../lib/format/time.ts";
 import type { AutomationRecord } from "../../rpc/wire.ts";
 import { AutomationEditor, type ModelSource } from "./AutomationEditor.tsx";
 import { displayAutomationName } from "./automationName.ts";
 import type { Automations } from "./createAutomations.ts";
-import "./automations.css";
 
 export interface AutomationViewProps extends ModelSource {
   tasks: Automations;
@@ -17,63 +15,9 @@ export interface AutomationViewProps extends ModelSource {
   workspaceRoot?: string;
 }
 
-const NEW = "new";
+export const NEW = "new";
 
-/** The list as a card of the settings page. */
-export function AutomationsCard(props: AutomationViewProps) {
-  const [editing, setEditing] = createSignal("");
-  return (
-    <SettingsCard
-      title="定时自动化任务"
-      sub="按定时计划或手动触发自动创建会话执行任务，支持独立工作目录、并发上限与模型覆盖。"
-      aside={
-        <div class="sv2-head-actions">
-          <button
-            type="button"
-            class="btn-secondary btn-sm"
-            disabled={props.tasks.loading()}
-            onClick={() => void props.tasks.refresh()}
-          >
-            {props.tasks.loading() ? "刷新中…" : "刷新"}
-          </button>
-          <Show when={props.tasks.can("save")}>
-            <button type="button" class="btn-primary btn-sm" onClick={() => setEditing(NEW)}>
-              <Icon name="plus" size={14} />
-              <span>新建任务</span>
-            </button>
-          </Show>
-        </div>
-      }
-    >
-      <AutomationList {...props} editing={editing()} onEdit={setEditing} />
-    </SettingsCard>
-  );
-}
-
-/** The list as a tab of the inspector. */
-export function AutomationsTab(props: AutomationViewProps & { onOpenSettings: () => void }) {
-  const [editing, setEditing] = createSignal("");
-  return (
-    <>
-      <div class="sec-head">
-        <span>定时自动化</span>
-        <div class="sv2-head-actions">
-          <Show when={props.tasks.can("save")}>
-            <button type="button" class="usage-link" onClick={() => setEditing((id) => (id === NEW ? "" : NEW))}>
-              {editing() === NEW ? "收起" : "+ 新建"}
-            </button>
-          </Show>
-          <button type="button" class="op-link" onClick={() => props.onOpenSettings()}>
-            设置
-          </button>
-        </div>
-      </div>
-      <AutomationList {...props} editing={editing()} onEdit={setEditing} />
-    </>
-  );
-}
-
-function AutomationList(
+export function AutomationList(
   props: AutomationViewProps & {
     /** The task with an open form, NEW, or nothing. */
     editing: string;

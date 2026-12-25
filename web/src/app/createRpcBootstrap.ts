@@ -1,7 +1,7 @@
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { providerAvailability } from "../features/providers/providerStatus.ts";
 import { adjustTimelineScroll } from "../features/timeline/followScroll.ts";
-import { revealNearSlots } from "../features/timeline/Messages.tsx";
+import { revealNearSlots } from "../features/timeline/WindowSlot.tsx";
 import { visibleTimer } from "../lib/visibility.ts";
 import type { HarnessRpcClient } from "../rpc/client.ts";
 import { readArchivedSession, readOlderTimeline, refreshProviderCatalog } from "../rpc/history.ts";

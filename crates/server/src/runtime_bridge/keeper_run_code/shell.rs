@@ -1,7 +1,7 @@
 //! One call of a program that the keeper serves itself: a nested shell, or a wait (waits.rs).
 
 use super::*;
-use harness_tools::{exec::keeper::KeeperBash, BashOptions};
+use harness_tools::{exec::keeper::KeeperBash, gateway::write_lease, BashOptions};
 use harness_types::JobId;
 pub(in crate::runtime_bridge) struct KeeperCallback<'a> {
     pub(super) runner: &'a SessionToolRunner,
@@ -34,13 +34,7 @@ impl KeeperCallback<'_> {
             let gw = host.gateway.lock().unwrap();
             (gw.workspace_root().to_owned(), gw.write_lock(), gw.jobs().background_owner())
         };
-        let _write = write.try_lock().map_err(|_| {
-            ToolsError::rejected(
-                harness_types::RejectionCode::WorkspaceLocked,
-                "workspace write lease is held; cannot execute h.bash",
-                json!({"cmd":a.cmd}),
-            )
-        })?;
+        let _write = write_lease(&write, "cannot execute h.bash", json!({ "cmd": a.cmd }))?;
         let id = JobId::new(format!("{}:bash:{}", self.cfg.job.record.job_id, self.req.req_id));
         let shell = KeeperBash::start_nested(
             &root,
@@ -53,7 +47,6 @@ impl KeeperCallback<'_> {
                 timeout_ms: Some(
                     a.timeout_ms.unwrap_or(self.cfg.timeout_ms).min(self.guest.remaining().as_millis().max(1) as u64),
                 ),
-                cleanup_timeout: Some(Duration::from_secs(2)),
                 ..Default::default()
             },
             &self.cfg.features,

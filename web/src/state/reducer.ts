@@ -1,4 +1,4 @@
-import type { AppState, QuotaBucketStatus } from "../types.ts";
+import type { AppState } from "../types.ts";
 import type { ActionOf, StateAction } from "./actions.ts";
 import { applyEventToSession } from "./applyEvent.ts";
 import { directorySynced, withoutSession } from "./directory.ts";
@@ -16,20 +16,6 @@ import {
 function eventReceived(state: AppState, action: ActionOf<"event.received">): AppState {
   const evt = action.event;
   let nextState = state;
-
-  // Global quota update
-  if (evt.type === "quota.updated") {
-    const qb = evt.data as unknown as QuotaBucketStatus;
-    if (qb.quota_bucket_id) {
-      nextState = {
-        ...nextState,
-        quotaBuckets: {
-          ...nextState.quotaBuckets,
-          [qb.quota_bucket_id]: qb,
-        },
-      };
-    }
-  }
 
   if (evt.type === "usage.recorded" && typeof evt.data?.cache_ttl_remaining_ms === "number") {
     nextState = {
@@ -99,7 +85,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
           logEpoch: action.logEpoch,
           device: action.device,
           advertisedMethods: action.advertisedMethods,
-          // 重连后服务端可能已换版本，之前的“不支持”标记作废 / The server may have changed, so drop earlier marks.
+          // The server may have changed, so drop earlier marks.
           unsupportedMethods: {},
           lastError: null,
         },
@@ -198,7 +184,6 @@ export function reduceState(state: AppState, action: StateAction): AppState {
       };
     }
     case "notice.push": {
-      // 同一条提示只留一份：断线重连期间每次失败的调用都会再推一次，会刷出一整屏相同的提示。
       // One copy per message: while reconnecting every failed call pushes it again and floods the page.
       const notices = pushNotice(state.notices, action.message);
       return notices === state.notices ? state : { ...state, notices };

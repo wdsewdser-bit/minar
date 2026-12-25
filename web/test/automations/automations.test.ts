@@ -17,7 +17,8 @@ const { load, nodes } = await mountServer();
 const { createRoot, createSignal } = await load("solid-js");
 const { createSafeRpc } = await load("/src/rpc/safeRpc.ts");
 const { createAutomations } = await load("/src/features/automations/createAutomations.ts");
-const { AutomationsCard, AutomationsTab } = await load("/src/features/automations/AutomationList.tsx");
+const { AutomationsCard } = await load("/src/features/automations/AutomationsCard.tsx");
+const { AutomationsTab } = await load("/src/features/automations/AutomationsTab.tsx");
 const { ConfirmHost } = await load("/src/components/ConfirmDialog.tsx");
 
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));

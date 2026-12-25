@@ -1,30 +1,23 @@
 import { createEffect, createMemo, type JSX, on, onCleanup, Show } from "solid-js";
 import { Dynamic } from "solid-js/web";
-import { AutomationsTab } from "../features/automations/AutomationList.tsx";
+import { AutomationsTab } from "../features/automations/AutomationsTab.tsx";
 import { ContextTab } from "../features/inspector/ContextTab.tsx";
 import { DiffTab } from "../features/inspector/DiffTab.tsx";
 import { JobsTab } from "../features/inspector/JobsTab.tsx";
 import { LedgerTab } from "../features/inspector/LedgerTab.tsx";
 import type { WorkbenchTab } from "../features/inspector/types.ts";
-import { LedgerPanel } from "../features/ledger/Ledger.tsx";
-import { thinkingLabel } from "../features/models/ModelChoice.tsx";
-import { SubagentDetail, SubagentList, TeamCards } from "../features/subagents/SubagentPanel.tsx";
+import { LedgerPanel } from "../features/ledger/LedgerPanel.tsx";
+import { thinkingLabel } from "../features/models/modelLabels.ts";
+import { SubagentDetail } from "../features/subagents/SubagentDetail.tsx";
+import { SubagentList } from "../features/subagents/SubagentList.tsx";
 import { boardChanged } from "../features/subagents/subagentPoll.ts";
+import { TeamCards } from "../features/subagents/TeamCards.tsx";
 import { inspectorTabPref } from "../lib/prefs.ts";
 import { effectiveHandoffPercent } from "../state/features.ts";
 import { useApp } from "./context.ts";
 
 function DiffView() {
-  const {
-    activeSession,
-    inspectorData,
-    isUnsupported,
-    resetRevertReview,
-    setActionFeedback,
-    setRevertMode,
-    setRevertProblem,
-    setRevertTarget,
-  } = useApp();
+  const { activeSession, inspectorData, isUnsupported, revert, setActionFeedback } = useApp();
   const openLatestRevertPreview = () => {
     const s = activeSession();
     if (!s) return;
@@ -34,15 +27,10 @@ function DiffView() {
       setActionFeedback("当前会话暂无可回退的用户回合");
       return;
     }
-    resetRevertReview();
-    setRevertMode("both");
-    setRevertProblem("");
-    setRevertTarget({
-      sessionId: s.session_id,
-      messageId: lastUser.message_id,
-      turn: users.length,
-      text: lastUser.text,
-    });
+    revert.open(
+      { sessionId: s.session_id, messageId: lastUser.message_id, turn: users.length, text: lastUser.text },
+      "both",
+    );
   };
   return (
     <DiffTab
@@ -60,6 +48,7 @@ function DiffView() {
 
 function ContextView() {
   const {
+    cacheState,
     activeSession,
     bootstrap,
     currentWindow,
@@ -67,13 +56,14 @@ function ContextView() {
     lastRunUsage,
     liveActiveTurnUsage,
     running,
-    sessionCrud,
+    currentTarget,
     shortModel,
     state,
+    systemHealth,
     usage,
   } = useApp();
   const handoffPercent = createMemo(() => {
-    const provider = bootstrap.providers().find((p) => p.provider_id === sessionCrud.currentTarget().provider_id);
+    const provider = bootstrap.providers().find((p) => p.provider_id === currentTarget().provider_id);
     const { handoff_soft_remind_percent: soft, handoff_force_percent: force } = state().features;
     return effectiveHandoffPercent(
       soft ?? null,
@@ -82,7 +72,7 @@ function ContextView() {
     );
   });
   const modelLabel = () => {
-    const { model_id, default_thinking } = sessionCrud.currentTarget();
+    const { model_id, default_thinking } = currentTarget();
     return model_id ? `${shortModel(model_id)} · ${thinkingLabel(default_thinking)}` : undefined;
   };
   return (
@@ -94,13 +84,13 @@ function ContextView() {
       lastRunUsage={lastRunUsage()}
       isLiveRunUsage={!!liveActiveTurnUsage()}
       sessionUsage={usage.sessionUsage()}
-      cacheState={usage.promptCacheState()}
+      cacheState={cacheState()}
       cacheKeepalive={usage.cacheKeepalive()}
       turnRunning={running()}
       activeModelLabel={modelLabel()}
       handoffUrgePercent={handoffPercent().urge}
       handoffForcePercent={handoffPercent().force}
-      systemHealth={usage.systemHealth()}
+      systemHealth={systemHealth()}
     />
   );
 }
@@ -243,7 +233,7 @@ function LedgerView() {
     pinUnsupported,
     ready,
     refreshTower,
-    sessionCrud,
+    sessionActions,
     state,
     subagents,
     tower,
@@ -290,7 +280,7 @@ function LedgerView() {
         }
         noteActions={inspectorData.ledgerNoteActions()}
         onRefreshTower={() => void refreshTower()}
-        onTogglePin={(kind, id, pinned) => void sessionCrud.handleTogglePin(kind, id, pinned)}
+        onTogglePin={(kind, id, pinned) => void sessionActions.togglePin(kind, id, pinned)}
       />
     </LedgerTab>
   );

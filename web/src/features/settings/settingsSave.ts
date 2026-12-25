@@ -1,7 +1,23 @@
 import { errorText } from "../../lib/errors.ts";
 import type { SaveItem } from "../../lib/fieldDrafts.ts";
 import { applyPreset, normalizeFeatures } from "../../state/features.ts";
-import type { FeaturePreset, HarnessFeatures, TierBindingInfo } from "../../types.ts";
+import type { FeaturePreset, HarnessFeatures } from "../../types.ts";
+
+/** Settings that are edited as a draft and saved with the bar at the bottom of the page. */
+export interface DraftGroup {
+  /** The names of what is not saved yet. */
+  dirtyLabels: () => string[];
+  /** One item per request. */
+  saveItems: () => SaveItem[];
+  discard: () => void;
+  /** A request of its own is on its way: neither save nor discard now. */
+  busy?: () => boolean;
+}
+
+/** An unsaved form with a save button of its own. The bar can only close it. */
+export interface OpenForm {
+  close: () => void;
+}
 
 export interface SaveResult {
   key: string;
@@ -10,7 +26,7 @@ export interface SaveResult {
   message: string;
 }
 
-/** 顺序执行，单项失败不影响其他项 / Run sequentially; one failure does not stop the rest. */
+/** Run sequentially; one failure does not stop the rest. */
 export async function runSaveItems(items: SaveItem[]): Promise<SaveResult[]> {
   const results: SaveResult[] = [];
   for (const item of items) {
@@ -52,7 +68,7 @@ export interface SaveSummary {
   text: string;
 }
 
-/** 只有全部成功才说“已保存”；部分成功必须点名失败项 / Only all-success says saved; partial names failures. */
+/** Only all-success says saved; partial names failures. */
 export function summarizeSave(results: SaveResult[]): SaveSummary {
   if (results.length === 0) return { tone: "idle", text: "" };
   const failed = results.filter((r) => !r.ok);
@@ -65,7 +81,7 @@ export function summarizeSave(results: SaveResult[]): SaveSummary {
   };
 }
 
-/** 草稿与已保存值的差异 / Keys that differ between saved and draft features. */
+/** Keys that differ between saved and draft features. */
 export function featurePatch(saved: HarnessFeatures, draft: HarnessFeatures): Partial<HarnessFeatures> {
   const s = normalizeFeatures(saved);
   const d = normalizeFeatures(draft);
@@ -76,20 +92,16 @@ export function featurePatch(saved: HarnessFeatures, draft: HarnessFeatures): Pa
   return patch as Partial<HarnessFeatures>;
 }
 
-/**
- * 预设原样未改时按预设保存，否则只提交改动的键 / Save as a preset only when the draft still equals it,
- * otherwise submit just the changed keys.
- */
+export type FeatureSaveRequest =
+  { kind: "preset"; preset: FeaturePreset } | { kind: "patch"; patch: Partial<HarnessFeatures> };
+
+/** Save as a preset only when the draft still equals it, otherwise submit just the changed keys. */
 export function featureSaveRequest(
   saved: HarnessFeatures,
   draft: HarnessFeatures,
   preset: FeaturePreset | null,
-): { kind: "preset"; preset: FeaturePreset } | { kind: "patch"; patch: Partial<HarnessFeatures> } | null {
+): FeatureSaveRequest | null {
   if (preset && Object.keys(featurePatch(applyPreset(preset), draft)).length === 0) return { kind: "preset", preset };
   const patch = featurePatch(saved, draft);
   return Object.keys(patch).length > 0 ? { kind: "patch", patch } : null;
-}
-
-export function sameBinding(a: TierBindingInfo | undefined, b: TierBindingInfo | undefined): boolean {
-  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 }

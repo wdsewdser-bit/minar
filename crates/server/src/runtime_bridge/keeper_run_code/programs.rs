@@ -32,10 +32,14 @@ impl SessionToolRunner {
 
     /// Latch the request until each worker reaches a safe point. Sampling an
     /// instantaneous gap between callbacks would starve a tight polling loop.
-    pub(in crate::runtime_bridge) fn request_keeper_pause(&self) -> bool {
+    ///
+    /// The program of a child can only stop once its call is frozen, which comes late in a switch. Until then
+    /// (`calls_open`) it is enough that the call can be frozen.
+    pub(in crate::runtime_bridge) fn request_keeper_pause(&self, calls_open: bool) -> bool {
+        let may_hold = calls_open && self.keeps_calls_of("run_code");
         let mut programs = self.keeper_run_code.states.lock().unwrap();
         for (id, state) in programs.iter_mut() {
-            if !self.jobs.is_bridge_background(id) {
+            if !self.jobs.is_detached_call(id) {
                 continue;
             }
             match state {
@@ -45,7 +49,11 @@ impl SessionToolRunner {
             }
             *state = Program::Requested;
         }
-        programs.values().all(|state| matches!(state, Program::Parked(_)))
+        programs.iter().all(|(id, state)| match state {
+            Program::Parked(_) => true,
+            Program::Running | Program::Reading(_) => may_hold && self.jobs.can_hold(id),
+            _ => false,
+        })
     }
 
     pub(in crate::runtime_bridge) fn paused_keeper_programs(&self) -> Vec<RunCodeHandoff> {

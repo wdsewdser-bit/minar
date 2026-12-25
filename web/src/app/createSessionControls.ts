@@ -1,7 +1,7 @@
 import type { createComposerSubmit } from "../features/composer/createComposerSubmit.ts";
-import { thinkingLabel } from "../features/models/ModelChoice.tsx";
+import { thinkingLabel } from "../features/models/modelLabels.ts";
 import { displayTarget, modelLabel, restoreThinking } from "../features/providers/providerStatus.ts";
-import type { createSessionCrud } from "../features/sessions/createSessionCrud.ts";
+import type { createSessionChoice } from "../features/sessions/createSessionChoice.ts";
 import type { SettingsSection } from "../features/settings/settingsIndex.ts";
 import type { createUsagePolling } from "../features/usage/createUsagePolling.ts";
 import type { HarnessRpcClient } from "../rpc/client.ts";
@@ -18,7 +18,7 @@ export function createSessionControls(deps: {
   running: () => boolean;
   activeSession: () => SessionView | null;
   bootstrap: ReturnType<typeof createRpcBootstrap>;
-  sessionCrud: ReturnType<typeof createSessionCrud>;
+  choice: ReturnType<typeof createSessionChoice>;
   composer: Pick<ReturnType<typeof createComposerSubmit>, "delivery" | "setDelivery">;
   currentProvider: ReturnType<typeof createUsagePolling>["currentProvider"];
   openSettings: (section: SettingsSection) => void;
@@ -31,13 +31,13 @@ export function createSessionControls(deps: {
     running,
     activeSession,
     bootstrap,
-    sessionCrud,
+    choice,
     composer,
     currentProvider,
     openSettings,
   } = deps;
   const shortModel = (id: string) =>
-    modelLabel(id, state().availableModels, sessionCrud.currentTarget().provider_id).replace(/\s\(.*\)$/, "");
+    modelLabel(id, state().availableModels, choice.currentTarget().provider_id).replace(/\s\(.*\)$/, "");
   const selection = () =>
     activeSession()?.autoTierSelection ?? {
       tier_auto: false,
@@ -48,7 +48,7 @@ export function createSessionControls(deps: {
   const mobileSummary = () => {
     const s = activeSession();
     if (!s) return "未选择会话";
-    const t = sessionCrud.currentTarget();
+    const t = choice.currentTarget();
     const tier =
       bootstrap.autoConfig()?.auto_tier && bootstrap.autoConfig()?.auto_tier_mode === "tier" && selection().tier_auto
         ? "自动"
@@ -61,7 +61,7 @@ export function createSessionControls(deps: {
     !!bootstrap.autoConfig()?.auto_tier && (bootstrap.autoConfig()?.auto_tier_mode ?? "effort") === "effort";
   const targetInvalid = () =>
     currentProvider()?.selection_status === "provider_deleted" ||
-    sessionCrud.currentTarget().selection_status === "provider_deleted";
+    choice.currentTarget().selection_status === "provider_deleted";
 
   const controls = {
     get hasSession() {
@@ -81,7 +81,7 @@ export function createSessionControls(deps: {
       return selection();
     },
     get target() {
-      return sessionCrud.currentTarget();
+      return choice.currentTarget();
     },
     get providers() {
       return bootstrap.providers();
@@ -90,7 +90,7 @@ export function createSessionControls(deps: {
       return state().availableModels;
     },
     get updating() {
-      return sessionCrud.updatingSession();
+      return choice.updatingSession();
     },
     get running() {
       return running();
@@ -103,8 +103,8 @@ export function createSessionControls(deps: {
     },
     onTier: (v: string) =>
       void (v === "auto"
-        ? sessionCrud.changeSession({ auto_tier_selection: { ...selection(), tier_auto: true } })
-        : sessionCrud.changeSession({ baseline_tier: v, explicit_model: null, thinking: null })),
+        ? choice.changeSession({ auto_tier_selection: { ...selection(), tier_auto: true } })
+        : choice.changeSession({ baseline_tier: v, explicit_model: null, thinking: null })),
     onModel: (picked: TierBindingTarget) => {
       const key = picked.provider_id + "/" + picked.model_id;
       const t = restoreThinking(
@@ -113,20 +113,19 @@ export function createSessionControls(deps: {
         bootstrap.providers().find((p) => p.provider_id === picked.provider_id),
         state().availableModels,
       );
-      void sessionCrud.changeSession({ explicit_model: key, thinking: t.default_thinking }, t);
+      void choice.changeSession({ explicit_model: key, thinking: t.default_thinking }, t);
     },
-    onAutoThinking: () =>
-      void sessionCrud.changeSession({ auto_tier_selection: { ...selection(), effort_auto: true } }),
+    onAutoThinking: () => void choice.changeSession({ auto_tier_selection: { ...selection(), effort_auto: true } }),
     onBaseline: (v: string) => {
       const s = selection();
-      void sessionCrud.changeSession({
+      void choice.changeSession({
         auto_tier_selection: {
           ...s,
           ...(bootstrap.autoConfig()?.auto_tier_mode === "tier" ? { baseline_tier: v } : { baseline_effort: v }),
         },
       });
     },
-    onPolicy: (v: string) => void sessionCrud.changeSession({ policy_id: v }),
+    onPolicy: (v: string) => void choice.changeSession({ policy_id: v }),
     onDelivery: composer.setDelivery,
     onRecheck: async (id: string) => {
       await safeRpc(() => client.call("provider.check", { provider_id: id }));
@@ -137,7 +136,7 @@ export function createSessionControls(deps: {
 
   const pill = {
     get target() {
-      return sessionCrud.currentTarget();
+      return choice.currentTarget();
     },
     get providers() {
       return bootstrap.providers();
@@ -168,7 +167,7 @@ export function createSessionControls(deps: {
       return selection().baseline_effort;
     },
     get disabled() {
-      return !ready() || sessionCrud.updatingSession() || running() || !activeSession();
+      return !ready() || choice.updatingSession() || running() || !activeSession();
     },
     get invalid() {
       return targetInvalid();
@@ -178,7 +177,7 @@ export function createSessionControls(deps: {
     },
     onModel: controls.onModel,
     onThinking: (level: ThinkingLevel) => {
-      const raw = sessionCrud.currentTarget();
+      const raw = choice.currentTarget();
       const t = displayTarget(
         raw,
         bootstrap.providers().find((p) => p.provider_id === raw.provider_id),
@@ -187,7 +186,7 @@ export function createSessionControls(deps: {
         level === "persistent" || t.model_id !== raw.model_id
           ? { explicit_model: t.provider_id + "/" + t.model_id }
           : {};
-      void sessionCrud.changeSession(
+      void choice.changeSession(
         {
           ...explicit,
           thinking: level,

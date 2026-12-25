@@ -2,13 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   addCustomModel,
-  customDraftFields,
   isValidModelId,
   parseExtraBody,
   parseModelExtraBody,
   providerPayload,
+  savedProviderDraft,
   validateProviderDraft,
 } from "../../src/features/providers/providerDraft.ts";
+import { provider } from "../helpers/provider.ts";
 
 const base = {
   id: "or",
@@ -68,8 +69,8 @@ test("payload carries custom fields; invalid JSON blocks save; empty fields are 
 });
 
 test("discovery switch: default on, off drops discovered models and needs a manual id", () => {
-  assert.equal(customDraftFields({}).discoverModels, true);
-  assert.equal(customDraftFields({ discover_models: false }).discoverModels, false);
+  assert.equal(savedProviderDraft(provider()).discoverModels, true);
+  assert.equal(savedProviderDraft(provider({ discover_models: false })).discoverModels, false);
   const on = providerPayload({ ...base, customModels: ["m"] }, ["api-a"]) as any;
   assert.equal("discover_models" in on, false);
   assert.deepEqual(on.models, ["api-a"]);
@@ -80,9 +81,14 @@ test("discovery switch: default on, off drops discovered models and needs a manu
   assert.equal(validateProviderDraft({ ...base, discoverModels: false, customModels: ["m"] }), null);
 });
 
-test("customDraftFields round-trips backend state", () => {
-  const f = customDraftFields({ custom_models: ["m"], extra_body: { a: 1 }, model_extra_body: {} });
+test("the form of a saved provider starts with what the server knows, without the key", () => {
+  const f = savedProviderDraft(
+    provider({ api_key_env: "OR_KEY", custom_models: ["m"], extra_body: { a: 1 }, model_extra_body: {} }),
+  );
   assert.deepEqual(f.customModels, ["m"]);
-  assert.deepEqual(JSON.parse(f.extraBodyText), { a: 1 });
+  assert.deepEqual(JSON.parse(f.extraBodyText ?? ""), { a: 1 });
   assert.equal(f.modelExtraText, "");
+  assert.deepEqual([f.keyMode, f.keyEnv, f.keepKey, f.key], ["env", "OR_KEY", false, undefined]);
+  const typed = savedProviderDraft(provider({ api_key_env: "", key_set: true }));
+  assert.deepEqual([typed.keyMode, typed.keyEnv, typed.keepKey, typed.key], ["direct", "", true, undefined]);
 });

@@ -1,4 +1,4 @@
-/** 旧 Cookie 探测不得覆盖较新的登录结果 / Stale cookie probes must not overwrite a newer login attempt. */
+/** Stale cookie probes must not overwrite a newer login attempt. */
 export class AuthGeneration {
   private version = 0;
   begin() {

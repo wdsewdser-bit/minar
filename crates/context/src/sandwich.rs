@@ -1,5 +1,4 @@
-//! 四层三明治确定性上下文拼装管线（SPEC 4.1 & DESIGN 5.3）。
-//! 4-layer deterministic sandwich context assembler (SPEC 4.1 & DESIGN 5.3).
+//! Assembles a request in four layers, the most stable one first: rules, project, tower, live messages.
 
 use std::collections::BTreeMap;
 use std::io::BufWriter;
@@ -22,13 +21,13 @@ pub use crate::ultra_review::{
     build_review_subagent_brief, find_ultra_review_perspective, ultra_system_suffix, ULTRA_ORCHESTRATION_RULES,
 };
 
-/// Layer 1 推荐体积上限（SPEC 4.1：<= 1,800 Tokens）/ Layer 1 recommended budget ceiling.
+/// Layer 1 recommended budget ceiling.
 pub const LAYER1_SOFT_CAP_TOKENS: u64 = 1_800;
-/// Layer 2 推荐体积上限（SPEC 4.1：<= 1,200 Tokens）/ Layer 2 recommended budget ceiling.
+/// Layer 2 recommended budget ceiling.
 pub const LAYER2_SOFT_CAP_TOKENS: u64 = 1_200;
-/// claude-bridge 首轮不可控固定前缀开销（Tokens）/ claude-bridge first-turn fixed prefix overhead.
+/// Claude-bridge first-turn fixed prefix overhead.
 pub const CLAUDE_BRIDGE_FIRST_TURN_OVERHEAD_TOKENS: u64 = 870;
-/// claude-bridge 第 2 轮起续接尾部固定差（Tokens）/ claude-bridge continuation tail delta.
+/// Claude-bridge continuation tail delta.
 pub const CLAUDE_BRIDGE_CONTINUATION_DELTA_TOKENS: u64 = 620;
 
 /// Everything one request is assembled from.
@@ -68,7 +67,7 @@ pub struct SandwichInput {
     pub extra_tools: Vec<Value>,
 }
 
-/// 订阅桥接固定开销与最小前缀缓存报告 / Bridge fixed overhead & min-cacheable prefix report.
+/// Bridge fixed overhead & min-cacheable prefix report.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BridgeOverheadReport {
     pub first_turn_fixed_tokens: u64,
@@ -78,7 +77,7 @@ pub struct BridgeOverheadReport {
     pub meets_min_cacheable_prefix: bool,
 }
 
-/// 各层体积统计 / Per-layer token budget report.
+/// Per-layer token budget report.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayerBudgetUsage {
     pub effective_limit_tokens: u64,
@@ -127,16 +126,15 @@ impl LayerBudgetUsage {
     }
 }
 
-/// 确定性拼装结果 / Deterministic assembled context output.
+/// An assembled request.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AssembledContext {
     pub epoch_no: u64,
-    /// 严格按 Layer 1, Layer 2, (若开启且非空) Layer 3 排列的系统前缀层。
     /// System prefix layers strictly ordered as [Layer 1, Layer 2, (optional) Layer 3].
     pub system_layers: Vec<String>,
-    /// Layer 4 窗口内活跃消息流 / Layer 4 active window messages.
+    /// Layer 4 active window messages.
     pub messages: Vec<Message>,
-    /// 随请求挂载的顶层工具 Schema / Top-level tool surface schema.
+    /// Top-level tool surface schema.
     pub tools_schema: Value,
     /// Always empty. Releases before 1.0 kept the serialized request here and still expect the field when
     /// they take over a running turn.
@@ -144,10 +142,9 @@ pub struct AssembledContext {
     canonical_bytes: [u8; 0],
     /// Hash of the whole request as JSON ([`CanonicalEnvelope`]).
     pub canonical_blob: BlobRef,
-    /// 前缀锁定区（system_layers + tools_schema）BLAKE3 引用，用于校验同窗口前缀字节锁定。
     /// BLAKE3 BlobRef of locked prefix (system_layers + tools_schema) for epoch stability checks.
     pub prefix_blob: BlobRef,
-    /// 各层 Token 统计与桥接开销报告 / Layer budget & bridge overhead report.
+    /// Layer budget & bridge overhead report.
     pub budget: LayerBudgetUsage,
 }
 
@@ -196,7 +193,7 @@ fn split_mcp_sort_key(name: &str) -> (&str, &str) {
     ("", name)
 }
 
-/// 将额外工具（如 MCP 工具）按 (server, tool) 稳定排序后追加到工具表。
+/// Appends the extra tools (MCP) sorted by server and name: the prefix must not depend on who connected first.
 pub fn append_sorted_extra_tools(tools_schema: &mut Value, extra_tools: &[Value]) {
     if extra_tools.is_empty() {
         return;
@@ -304,7 +301,6 @@ fn build_layer1(core_discipline: &str, features: &HarnessFeatures, tools_schema:
         sections.push(core);
     }
 
-    // 附带工具面摘要（按 tool_surface_mode 切换）/ Include active tool surface mode & tool names.
     let mode_name = tools_schema.get("mode").and_then(|v| v.as_str()).unwrap_or("unknown");
     let tool_names: Vec<&str> = tools_schema
         .get("tools")
@@ -316,7 +312,6 @@ fn build_layer1(core_discipline: &str, features: &HarnessFeatures, tools_schema:
         sections.push("[REPORT_SPEC] 多步任务中每隔几步调用一次 report，用 1-2 句说明已完成什么、下一步做什么，使用用户的语言（不确定时用简体中文）；与其他工具在同一批里并发调用，不单独占一个回合。有可视成果（截图、渲染页面、图表、生成的图片）时，在 images 里附上工作区内的图片路径。".to_string());
     }
 
-    // 按 HarnessFeatures 开关注入或裁剪 <note> 规范 / Inline note spec is feature-gated.
     if features.enable_inline_notes {
         sections.push(
             "[INLINE_NOTES_SPEC] 可在非代码正文末尾附带 <note kind=\"decision|progress|constraint\" task=\"...\" status=\"todo|active|done|blocked\" evidence=\"<seq>\">...</note> 记录阶段结论与证据序号。".to_string()

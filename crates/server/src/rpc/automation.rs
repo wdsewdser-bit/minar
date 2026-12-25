@@ -1,50 +1,22 @@
-//! Extension RPC routes not in `harness_types::RpcMethod`:
-//! `session.fork`, `automation.list`, `automation.save`, `automation.delete`, `automation.run`.
+//! Automations, and what happens when a quota runs out.
 
-use harness_types::DeviceScope::*;
+use harness_types::{DeviceScope::*, RpcMethod::*};
 
-use super::registry::ExtRoute;
-use crate::Error;
+use super::registry::Route;
 
-pub(super) const EXT_ROUTES: &[ExtRoute] = &[
-    ExtRoute::runtime(
-        "session.fork",
+pub(super) const ROUTES: &[Route] = &[
+    Route::runtime(AutomationList, Read, handler!(|rt, _, _, _| rt.automation_list())).parallel(),
+    Route::runtime(AutomationSave, Manage, handler!(|rt, device, _, params| rt.automation_save(device, params))),
+    Route::runtime(AutomationDelete, Manage, handler!(|rt, device, _, params| rt.automation_delete(device, params))),
+    Route::runtime(
+        AutomationRun,
         Send,
-        handler!(async |server, device, _, params| match &server.runtime {
-            Some(rt) => rt.session_fork(device, params).await,
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        }),
+        handler!(async |rt, device, _, params| rt.automation_run(device, params).await),
     ),
-    ExtRoute::runtime(
-        "automation.list",
-        Read,
-        handler!(|server, _, _, _| match &server.runtime {
-            Some(rt) => rt.automation_list(),
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        }),
-    ),
-    ExtRoute::runtime(
-        "automation.save",
+    Route::runtime(QuotaAutomationGet, Read, handler!(|rt, _, _, _| rt.quota_automation_get())),
+    Route::runtime(
+        QuotaAutomationSet,
         Manage,
-        handler!(|server, device, _, params| match &server.runtime {
-            Some(rt) => rt.automation_save(device, params),
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        }),
-    ),
-    ExtRoute::runtime(
-        "automation.delete",
-        Manage,
-        handler!(|server, device, _, params| match &server.runtime {
-            Some(rt) => rt.automation_delete(device, params),
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        }),
-    ),
-    ExtRoute::runtime(
-        "automation.run",
-        Send,
-        handler!(async |server, device, _, params| match &server.runtime {
-            Some(rt) => rt.automation_run(device, params).await,
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        }),
+        handler!(|rt, device, _, params| rt.quota_automation_set(device, params)),
     ),
 ];

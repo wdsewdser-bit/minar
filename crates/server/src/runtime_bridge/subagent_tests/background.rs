@@ -1,18 +1,5 @@
 use super::*;
 
-async fn wait_for<T>(mut ready: impl FnMut() -> Option<T>) -> T {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            if let Some(result) = ready() {
-                return result;
-            }
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-    })
-    .await
-    .expect("subagent test condition did not become ready")
-}
-
 #[harness_fixture_test::test]
 async fn subagent_wait_reads_mid_turn_report_without_a_second_delivery() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
@@ -34,7 +21,7 @@ async fn subagent_wait_reads_mid_turn_report_without_a_second_delivery() {
     provider.push_low(vec![ModelEvent::TextDelta { text: "parent received it".into() }]);
     send(&f, &sid, "wait-in-turn").await;
     // The subagent tool owns its lifecycle events; wait/list do not emit dispatch events.
-    wait_for(|| {
+    f.until("the next request to the model", || {
         (provider.requests.lock().unwrap().iter().filter(|r| r.session_id.as_str() == sid).count() == 2).then_some(())
     })
     .await;
@@ -76,7 +63,10 @@ async fn subagent_list_acknowledges_pending_reports_and_foreground_resume_replac
     provider.push_med(vec![ModelEvent::TextDelta { text: "OLD_REPORT".into() }]);
     let dispatched = exec("old", json!({"name":"review", "task":"review", "context":"fresh"})).await;
     assert!(!dispatched.is_error, "{}", dispatched.output);
-    wait_for(|| (panel()["resumable"] == true && panel()["result_pending"] == true).then_some(())).await;
+    f.until("the state of the child in the panel", || {
+        panel()["resumable"] == true && panel()["result_pending"] == true
+    })
+    .await;
     let old = pending()[0].id.clone();
     provider.push_med(vec![ModelEvent::TextDelta { text: "NEW_REPORT".into() }]);
     let resumed = exec("new", json!({"resume":"review", "task":"again", "background":false})).await;
@@ -95,7 +85,10 @@ async fn subagent_list_acknowledges_pending_reports_and_foreground_resume_replac
     provider.push_med(vec![ModelEvent::TextDelta { text: "FINAL_REPORT".into() }]);
     let last = exec("last", json!({"resume":"review", "task":"final"})).await;
     assert!(!last.is_error, "{}", last.output);
-    wait_for(|| (panel()["resumable"] == true && panel()["result_pending"] == true).then_some(())).await;
+    f.until("the state of the child in the panel", || {
+        panel()["resumable"] == true && panel()["result_pending"] == true
+    })
+    .await;
     let list = exec("list-final", json!({"action":"list"})).await;
     assert!(list.output.contains("FINAL_REPORT"), "{}", list.output);
     assert!(pending().is_empty());
@@ -117,7 +110,7 @@ async fn reading_a_child_report_leaves_the_worker_free_during_a_slow_commit() {
     provider.push_med(vec![ModelEvent::TextDelta { text: "CHILD_REPORT".into() }]);
     let dispatched = exec("child", json!({"name":"review", "task":"review", "context":"fresh"})).await;
     assert!(!dispatched.is_error, "{}", dispatched.output);
-    wait_for(|| {
+    f.until("the state of the child in the panel", || {
         let child = f.service.session_subagents(json!({"session_id":sid})).unwrap()["items"][0].clone();
         (child["resumable"] == true && child["result_pending"] == true).then_some(())
     })
@@ -213,14 +206,14 @@ async fn subagent_tool_rejects_empty_task_and_lists_named_children_in_all_states
 
     provider.push_low(vec![ModelEvent::TextDelta { text: "received success".into() }]);
     finish_success.notify_one();
-    let success = wait_for(|| notice(&f, &sid, "succeeded")).await;
+    let success = f.until("the notice about the child: succeeded", || notice(&f, &sid, "succeeded")).await;
     assert_eq!(success["notification"]["summary"], format!("子代理 fx-js（fx.js.）成功：{}", "验".repeat(200)));
     provider.push_low(vec![ModelEvent::TextDelta { text: "received stop".into() }]);
     assert_eq!(
         f.service.session_stop_subagent(json!({"session_id":sid,"subagent_id":second})).unwrap()["status"],
         "requested"
     );
-    let interruption = wait_for(|| notice(&f, &sid, "interrupted")).await;
+    let interruption = f.until("the notice about the child: interrupted", || notice(&f, &sid, "interrupted")).await;
     assert_eq!(interruption["notification"]["child_id"], second);
     assert!(interruption["notification"]["summary"]
         .as_str()
@@ -241,16 +234,19 @@ async fn subagent_tool_rejects_empty_task_and_lists_named_children_in_all_states
     provider.push_low(vec![ModelEvent::TextDelta { text: "parent waiting for notice".into() }]);
     provider.push_low(vec![ModelEvent::TextDelta { text: "received failure".into() }]);
     // Let the previous wake turn settle before submitting a real user turn.
-    wait_for(|| (f.events(&sid, "run.finished").len() >= 3).then_some(())).await;
+    f.runs_finish(&sid, 3).await;
     send(&f, &sid, "named-fail-turn").await;
-    let failed = wait_for(|| notice(&f, &sid, "failed")).await;
+    let failed = f.until("the notice about the child: failed", || notice(&f, &sid, "failed")).await;
     let failed = &failed["notification"];
     assert_eq!(failed["task_summary"], "查".repeat(40));
     let prefix = format!("子代理 fleet-js（{}）失败：传输错误：", "查".repeat(40));
     assert!(failed["summary"].as_str().unwrap().starts_with(&prefix), "{failed}");
     assert!(failed["error"].as_str().unwrap().contains("mid-stream network fixture failure"), "{failed}");
 
-    wait_for(|| f.service.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty().then_some(())).await;
+    f.until("the delivery of all notices", || {
+        f.service.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty()
+    })
+    .await;
     let via_script = runner
         .execute(
             CallId::new("wait-script"),
@@ -299,7 +295,7 @@ async fn upstream_safeguard_notice_keeps_model_tag_and_original_excerpt_without_
     provider.push_low(vec![ModelEvent::TextDelta { text: "parent continues".into() }]);
     provider.push_low(vec![ModelEvent::TextDelta { text: "parent sees error".into() }]);
     send(&f, &sid, "safeguard-parent").await;
-    let failed = wait_for(|| notice(&f, &sid, "failed")).await;
+    let failed = f.until("the notice about the child: failed", || notice(&f, &sid, "failed")).await;
     let failed = &failed["notification"];
     let terminal = f.events(&sid, "subagent.failed").pop().unwrap();
     let provider_error = terminal["error"].as_str().unwrap();
@@ -419,7 +415,7 @@ async fn hot_deploy_parks_background_api_subagent_and_notifies_parent_once_on_ne
     f.finalized(&sid).await;
     let child = f.events(&sid, "subagent.started")[0]["child_id"].as_str().unwrap().to_owned();
     let child_requests = || provider.requests.lock().unwrap().iter().filter(|r| r.session_id.as_str() == child).count();
-    wait_for(|| (child_requests() == 1).then_some(())).await;
+    f.until("the next request to the model", || child_requests() == 1).await;
     let manifest = parked_manifest(&old, 61, &[release]).await;
     let packed: Value = serde_json::from_slice(&manifest).unwrap();
     assert_eq!(packed["native_turns"][0]["child"]["child_id"], child.as_str());
@@ -431,9 +427,9 @@ async fn hot_deploy_parks_background_api_subagent_and_notifies_parent_once_on_ne
     new.hot_attach_after_go(&manifest).await.unwrap();
     provider.push_low(vec![ModelEvent::TextDelta { text: "PARENT_SAW_CHILD".into() }]);
     new.hot_resume_native(61, None, Some("[部署 61] 已切换到 next。")).await.unwrap();
-    let done = wait_for(|| notice(&f, &sid, "succeeded")).await;
+    let done = f.until("the notice about the child: succeeded", || notice(&f, &sid, "succeeded")).await;
     assert!(done["notification"]["output"].as_str().unwrap().contains("CHILD_DONE_ON_NEW"));
-    wait_for(|| (f.events(&sid, "run.finished").len() >= 2).then_some(())).await;
+    f.runs_finish(&sid, 2).await;
     assert_eq!(child_requests(), 2);
     assert_eq!(
         f.events(&sid, "input.enqueued").iter().filter(|e| e["notification"]["status"] == "succeeded").count(),
@@ -476,7 +472,7 @@ async fn hot_deploy_refused_at_commit_keeps_the_other_subagent_on_the_old_versio
     let started = f.events(&sid, "subagent.started");
     let [kept, stopped] = [0, 1].map(|i| started[i]["child_id"].as_str().unwrap().to_owned());
     let child_requests = || provider.requests.lock().unwrap().iter().filter(|r| r.session_id.as_str() != sid).count();
-    wait_for(|| (child_requests() == 2).then_some(())).await;
+    f.until("the next request to the model", || child_requests() == 2).await;
     let manifest = parked_manifest(&old, 62, &gates).await;
     let mut packed: Value = serde_json::from_slice(&manifest).unwrap();
     // The stopped child comes last, so an early change to the other one would show.
@@ -490,8 +486,10 @@ async fn hot_deploy_refused_at_commit_keeps_the_other_subagent_on_the_old_versio
     }
     old.hot_abort(62, None, "[部署 62] 未切换").await.unwrap();
     // Both children end at about the same time. Then one message tells the parent about both.
-    wait_for(|| f.events(&sid, "input.enqueued").into_iter().find(|e| e.to_string().contains("KEPT_DONE_ON_OLD")))
-        .await;
+    f.until("the input of the parent", || {
+        f.events(&sid, "input.enqueued").into_iter().find(|e| e.to_string().contains("KEPT_DONE_ON_OLD"))
+    })
+    .await;
     let done = f.events(&sid, "subagent.completed");
     assert_eq!(done.iter().map(|e| e["child_id"].as_str().unwrap()).collect::<Vec<_>>(), [kept.as_str()]);
     f.shutdown().await;
@@ -517,7 +515,10 @@ async fn hot_deploy_reports_a_subagent_that_the_new_version_cannot_adopt() {
     send(&f, &sid, "hot-refused-child").await;
     f.finalized(&sid).await;
     let child = f.events(&sid, "subagent.started")[0]["child_id"].as_str().unwrap().to_owned();
-    wait_for(|| provider.requests.lock().unwrap().iter().any(|r| r.session_id.as_str() == child).then_some(())).await;
+    f.until("the next request to the model", || {
+        provider.requests.lock().unwrap().iter().any(|r| r.session_id.as_str() == child)
+    })
+    .await;
     let manifest = parked_manifest(&old, 63, &[gate]).await;
     old.hot_commit_detach(63, &manifest).await.unwrap();
     let new = next_brain(&old);
@@ -532,9 +533,9 @@ async fn hot_deploy_reports_a_subagent_that_the_new_version_cannot_adopt() {
     if let Err(error) = new.hot_resume_native(63, None, Some("[部署 63] 已切换到 next。")).await {
         assert!(error.contains(&child), "the broken session is named: {error}");
     }
-    let ended = wait_for(|| notice(&f, &sid, "failed")).await;
+    let ended = f.until("the notice about the child: failed", || notice(&f, &sid, "failed")).await;
     assert_eq!(ended["notification"]["child_id"], child.as_str());
-    wait_for(|| (f.events(&sid, "run.finished").len() >= 2).then_some(())).await;
+    f.runs_finish(&sid, 2).await;
     let notices =
         f.events(&sid, "input.enqueued").into_iter().filter(|e| e["notification"]["child_id"] == child.as_str());
     assert_eq!(notices.count(), 1);
@@ -574,7 +575,7 @@ async fn a_running_native_subagent_reads_the_quota_notice_as_a_user_message() {
     let requests = || -> Vec<PreparedRequest> {
         provider.requests.lock().unwrap().iter().filter(|r| r.session_id.as_str() == child).cloned().collect()
     };
-    wait_for(|| (requests().len() == 1).then_some(())).await;
+    f.until("the next request to the model", || requests().len() == 1).await;
     // A blocked task asks a user's reply to be weighed; the notice is no such reply.
     let blocked = harness_context::LedgerNoteEntry {
         id: "child-blocked".into(),
@@ -599,16 +600,27 @@ async fn a_running_native_subagent_reads_the_quota_notice_as_a_user_message() {
         events.iter().filter(|e| e["code"] == "QUOTA_CHILD_NOTICE").map(|e| e["state"].clone()).collect()
     };
     rt.quota_tick(now).unwrap();
-    wait_for(|| (states(&sid) == ["not_reached"]).then_some(())).await;
-    rt.quota_tick(now + 5_000).unwrap();
     let actor = rt.registry.agy_mcp().session_actor(&child).unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while actor.snapshot().await.unwrap().pending_turns == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the notice waits behind the running step");
+    assert!(states(&sid).is_empty(), "a short wait is not reported");
+    tokio::time::pause();
+    tokio::time::advance(quota_automation::child::WAITING_REPORT_AFTER).await;
+    tokio::time::resume();
+    f.until("the states of the children", || states(&sid) == ["not_reached"]).await;
+    rt.quota_tick(now + 5_000).unwrap();
     assert_eq!(actor.snapshot().await.unwrap().pending_turns, 1, "a waiting notice is not sent twice");
     drop(actor);
     release.notify_one();
     // The paused parent reads the result after the reset, so its card is not there yet.
-    wait_for(|| f.events(&sid, "subagent.completed").pop()).await;
+    f.until("the end of the child", || f.events(&sid, "subagent.completed").pop()).await;
     for stream in [&sid, &child] {
-        wait_for(|| (states(stream) == ["not_reached", "told"]).then_some(())).await;
+        f.until("the states of the children", || states(stream) == ["not_reached", "told"]).await;
     }
 
     let requests = requests();
@@ -670,12 +682,12 @@ async fn background_subagents_return_before_children_and_wake_parent_with_result
     provider.push_low(tool_call_events("busy-resume", "subagent", json!({"resume":one, "brief":"too early"})));
     provider.push_low(vec![ModelEvent::TextDelta { text: "PARENT_RESUME_REJECTED".into() }]);
     send(&f, &sid, "bg-busy-resume-turn").await;
-    wait_for(|| (f.events(&sid, "run.finished").len() == 2).then_some(())).await;
+    f.runs_finish(&sid, 2).await;
     assert!(provider.take_requests().iter().any(|r| has_tool_result(r, "busy-resume", "SUBAGENT_STILL_RUNNING", true)));
 
     provider.push_low(vec![ModelEvent::TextDelta { text: "PARENT_WOKE".into() }]);
     release.notify_one();
-    wait_for(|| (f.events(&sid, "run.finished").len() == 3).then_some(())).await;
+    f.runs_finish(&sid, 3).await;
     let card = notice(&f, &sid, "succeeded").unwrap();
     assert_eq!(card["notification"]["job_id"], one);
     assert_eq!(card["notification"]["output_truncated"], true);
@@ -700,10 +712,11 @@ async fn background_subagents_return_before_children_and_wake_parent_with_result
         f.service.session_stop_subagent(json!({"session_id":sid,"subagent_id":two})).unwrap()["status"],
         "requested"
     );
-    let ended = wait_for(|| {
-        f.events(&sid, "subagent.failed").into_iter().find(|e| e["child_id"] == two && e["state"] == "cancelled")
-    })
-    .await;
+    let ended = f
+        .until("the end of the child", || {
+            f.events(&sid, "subagent.failed").into_iter().find(|e| e["child_id"] == two && e["state"] == "cancelled")
+        })
+        .await;
     assert_eq!(ended["status"], "interrupted");
     f.shutdown().await;
 }
@@ -723,10 +736,10 @@ async fn stopping_a_subagent_job_stops_the_child_and_reports_to_the_parent() {
     let reply =
         f.service.job_cancel(&f.admin, command("stop-child-job", json!({"job_id":job,"session_id":sid}))).unwrap();
     assert_eq!(reply["cancelled"], true);
-    wait_for(|| f.service.registry.subagent_runs.lock().unwrap().is_empty().then_some(())).await;
-    let ended = wait_for(|| f.events(&sid, "subagent.failed").into_iter().next()).await;
+    f.until("the end of the run of the child", || f.service.registry.subagent_runs.lock().unwrap().is_empty()).await;
+    let ended = f.until("the end of the child", || f.events(&sid, "subagent.failed").into_iter().next()).await;
     assert_eq!(ended["state"], "cancelled");
-    wait_for(|| notice(&f, &sid, "interrupted")).await;
+    f.until("the notice about the child: interrupted", || notice(&f, &sid, "interrupted")).await;
     f.shutdown().await;
 }
 
@@ -739,7 +752,7 @@ async fn background_subagent_restart_marks_failure_and_same_id_is_resumable() {
     send(&f, &sid, "before-restart").await;
     assert_eq!(f.finalized(&sid).await["text"], "PARENT_BEFORE_RESTART");
     let child = f.events(&sid, "subagent.started")[0]["child_id"].as_str().unwrap().to_owned();
-    wait_for(|| (!f.events(&child, "run.started").is_empty()).then_some(())).await;
+    f.until("the start of a turn", || !f.events(&child, "run.started").is_empty()).await;
     assert!(f.service.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty());
 
     // Reopen the same durable state without gracefully settling the old child.
@@ -753,7 +766,7 @@ async fn background_subagent_restart_marks_failure_and_same_id_is_resumable() {
         f.service.default_bindings.lock().unwrap().clone(),
     )
     .unwrap();
-    wait_for(|| (f.events(&sid, "run.finished").len() == 2).then_some(())).await;
+    f.runs_finish(&sid, 2).await;
     let card = notice(&f, &sid, "interrupted").unwrap();
     let recovered = &f.events(&sid, "subagent.failed")[0];
     let dispatched = &f.events(&sid, "subagent.started")[0];
@@ -795,7 +808,7 @@ async fn background_subagent_restart_marks_failure_and_same_id_is_resumable() {
         )
         .await
         .unwrap();
-    let second = wait_for(|| notice(&f, &sid, "succeeded")).await;
+    let second = f.until("the notice about the child: succeeded", || notice(&f, &sid, "succeeded")).await;
     assert_eq!(second["notification"]["job_id"], child);
     assert!(second["notification"]["output"].as_str().unwrap().contains("RESUMED_RESULT"));
     assert_eq!(f.events(&sid, "subagent.failed").iter().filter(|e| e["child_id"] == child).count(), 1);
@@ -892,7 +905,7 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
                 })
                 .unwrap()
         };
-        wait_for(|| {
+        f.until("the settled ledger", || {
             (ledger() == [(child.clone(), "uncertain".into(), "reported".into(), Some(30), Some(7), true)])
                 .then_some(())
         })
@@ -902,7 +915,7 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
             // and terminal job notification still belong to the admitted child supervisor.
             let live = bridge.hot_active_turns();
             assert!(live.iter().any(|(s, _)| s == &child));
-            wait_for(|| (!f.service.hot_user_epilogue_unsettled(&live)).then_some(())).await;
+            f.until("the stored end of the turn", || !f.service.hot_user_epilogue_unsettled(&live)).await;
             let blocker = f.service.transient_hot_blocker(&live).await.unwrap().unwrap();
             assert!(
                 blocker.starts_with("subagent cannot be hot-migrated: ")
@@ -911,7 +924,7 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
                 "{blocker}"
             );
             std::fs::write(f._dir.path().join("allow-meter-final"), b"").unwrap();
-            wait_for(|| (!f.events(&sid, "subagent.completed").is_empty()).then_some(())).await;
+            f.until("the end of the child", || !f.events(&sid, "subagent.completed").is_empty()).await;
             assert_eq!(ledger(), [(child.clone(), "succeeded".into(), "reported".into(), Some(30), Some(13), false)]);
         } else {
             let registry = Arc::new(ProviderRegistry::new(f.service.dispatcher.clone()));
@@ -937,7 +950,7 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
 
 #[harness_fixture_test::test]
 async fn background_subagent_permission_survives_parent_stop_and_rewind_withdraws_result() {
-    let (f, provider, sid) = setup_tiered_fixture("ask").await;
+    let (f, provider, sid) = setup_tiered_fixture("default").await;
     provider.push_low(vec![ModelEvent::TextDelta { text: "rewind anchor".into() }]);
     send(&f, &sid, "bg-rewind-anchor").await;
     assert_eq!(f.finalized(&sid).await["text"], "rewind anchor");
@@ -953,7 +966,7 @@ async fn background_subagent_permission_survives_parent_stop_and_rewind_withdraw
     ));
     provider.low_scripts.lock().unwrap().push_back(ScriptAction::Wait(Arc::new(tokio::sync::Notify::new()), vec![]));
     send(&f, &sid, "bg-parent-stopped").await;
-    let permission = wait_for(|| f.events(&sid, "permission.requested").into_iter().next()).await;
+    let permission = f.until("the question", || f.events(&sid, "permission.requested").into_iter().next()).await;
     let child = f.events(&sid, "subagent.started")[0]["child_id"].as_str().unwrap().to_owned();
     assert_eq!(permission["background_child_id"], child);
     let run = f.events(&sid, "run.started").last().unwrap()["run_id"].clone();
@@ -961,7 +974,7 @@ async fn background_subagent_permission_survives_parent_stop_and_rewind_withdraw
         .turn_interrupt(&f.admin, command("bg-stop-parent", json!({"session_id":sid,"run_id":run})))
         .await
         .unwrap();
-    wait_for(|| (f.events(&sid, "run.finished").len() == 2).then_some(())).await;
+    f.runs_finish(&sid, 2).await;
     assert!(f.events(&sid, "permission.resolved").is_empty());
     assert_eq!(f.service.session_subagents(json!({"session_id":sid})).unwrap()["items"][0]["state"], "running");
     f.service
@@ -970,7 +983,7 @@ async fn background_subagent_permission_survives_parent_stop_and_rewind_withdraw
             command("bg-approve", json!({"permission_id":permission["permission_id"],"decision":"once"})),
         )
         .unwrap();
-    wait_for(|| f._dir.path().join("data/workspaces/isolated/bg-approval.txt").exists().then_some(())).await;
+    f.until("the file of the child", || f._dir.path().join("data/workspaces/isolated/bg-approval.txt").exists()).await;
 
     f.service.session_context_mutate(&f.admin, "session.revert", command("bg-rewind", json!({
         "session_id":sid, "expected_seq":f.seq(&sid), "target_checkpoint_id":checkpoint, "mode":"context_only"
@@ -1016,8 +1029,10 @@ async fn files_only_restores_running_child_writes_and_keeps_its_notification() {
         .unwrap()
         .push_back(ScriptAction::Hang { cancelled: cancelled.clone(), started: Some(started.clone()) });
     send(&f, &sid, "write-bg-turn").await;
-    wait_for(|| (reader_started.load(Ordering::SeqCst) && f.events(&sid, "run.finished").len() == 2).then_some(()))
-        .await;
+    f.until("the start of the tool", || {
+        reader_started.load(Ordering::SeqCst) && f.events(&sid, "run.finished").len() == 2
+    })
+    .await;
     let noop = f
         .service
         .session_context_mutate(
@@ -1043,7 +1058,7 @@ async fn files_only_restores_running_child_writes_and_keeps_its_notification() {
             == 2
     );
     release.notify_one();
-    wait_for(|| started.load(Ordering::SeqCst).then_some(())).await;
+    f.until("the start of the tool", || started.load(Ordering::SeqCst)).await;
     let disk = f._dir.path().join("data/workspaces/isolated/bg-created.txt");
     assert_eq!(std::fs::read_to_string(&disk).unwrap(), "temporary");
     let child = f.events(&sid, "subagent.started")[0]["child_id"].as_str().unwrap().to_owned();
@@ -1070,7 +1085,7 @@ async fn files_only_restores_running_child_writes_and_keeps_its_notification() {
         .unwrap()
         .iter()
         .any(|item| item["readonly"] == true && item["state"] == "running"));
-    let card = wait_for(|| notice(&f, &sid, "interrupted")).await;
+    let card = f.until("the notice about the child: interrupted", || notice(&f, &sid, "interrupted")).await;
     assert_eq!(card["notification"]["job_id"], child);
     let row = f.service.store.get_job_notification(card["notification"]["id"].as_str().unwrap()).unwrap().unwrap();
     assert_ne!(serde_json::from_str::<Value>(&row.payload).unwrap()["withdrawn"], true);
@@ -1097,7 +1112,7 @@ async fn both_reverts_sync_child_files_without_overwriting_external_changes() {
     }
     provider.push_med(vec![ModelEvent::TextDelta { text: "child written".into() }]);
     send(&f, &sid, "sync-write").await;
-    wait_for(|| (f.events(&sid, "run.finished").len() == 2).then_some(())).await;
+    f.runs_finish(&sid, 2).await;
     let ws = f._dir.path().join("data/workspaces/isolated");
     assert_eq!(std::fs::read_to_string(ws.join("child-clean.txt")).unwrap(), "owned");
     std::fs::write(ws.join("child-conflict.txt"), "external").unwrap();
@@ -1128,7 +1143,7 @@ async fn queued_dispatch_uses_invocation_origin_even_before_its_run_row_exists()
     let shared = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
     let registry = &f.service.registry;
     let seed = |rid: &str| {
-        append_internal_event(
+        commit_event(
             &f.service.dispatcher,
             &sid,
             "run.started",
@@ -1159,7 +1174,7 @@ async fn queued_dispatch_uses_invocation_origin_even_before_its_run_row_exists()
     assert!(!result.is_error, "{}", result.output);
     let bridge = "actual-bridge-run";
     let mcp = registry.agy_mcp();
-    mcp.set_bridge_turn(&sid, bridge.into(), &CancellationToken::new(), CancellationToken::new());
+    mcp.set_bridge_turn(&sid, bridge.into(), &CancellationToken::new(), CancellationToken::new(), None);
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (endpoint, token, _) = mcp.session_env(&sid).unwrap();
     let addr = endpoint.trim_start_matches("http://").trim_end_matches("/mcp/tool");
@@ -1176,7 +1191,7 @@ async fn queued_dispatch_uses_invocation_origin_even_before_its_run_row_exists()
         Ok(rows.collect::<std::result::Result<Vec<_>,_>>()?)
     }).unwrap();
     assert_eq!(origins, vec![(native.to_string(), None), (bridge.to_owned(), None)]);
-    append_internal_event(
+    commit_event(
         &f.service.dispatcher,
         &sid,
         "run.finished",

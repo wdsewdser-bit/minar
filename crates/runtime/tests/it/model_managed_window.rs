@@ -1,4 +1,4 @@
-//! 模型自己管理窗口时仅超限强制 / Model-managed windows force only past the limit.
+//! Model-managed windows force only past the limit.
 use harness_context::HandoffAction;
 use harness_runtime::{ContextAssemblyConfig, TowerEngine};
 use harness_types::{HarnessFeatures, RequestCapabilities};
@@ -41,11 +41,9 @@ fn review_cache_expiry_survives_force_threshold_overlap() {
 
 #[tokio::test]
 async fn review_running_background_work_defers_handoff_at_end_and_next_start() {
+    use crate::fake::{FakeBackend, FakeStepScript};
     use harness_runtime::actor::{BoxFuture, ModelStream, ToolExecResult};
-    use harness_runtime::{
-        fake::{FakeBackend, FakeStepScript},
-        RuntimeBackend, SessionActorHandle, TierRouterConfig, ToolRunner, TurnRequest,
-    };
+    use harness_runtime::{RuntimeBackend, SessionActorHandle, TierRouterConfig, ToolRunner, TurnRequest};
     use harness_types::{
         CallId, ModelEvent, PreparedRequest, ProviderError, ProviderId, SessionId, ThinkingLevel, Tier,
         TierBindingInfo, TierBindingTarget,

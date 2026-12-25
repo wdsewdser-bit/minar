@@ -1,11 +1,9 @@
 //! What the start of a step owes the database: everything is saved, in order, and no worker thread waits for it.
 
 use super::super::{
+    agy_tests::{agy_init_line, agy_result_line, create_agy_session, install_agy, register_mcp, user_message, AgyMock},
     backend_streams::tests::{poll_with_a_busy_writer, SlowCommit},
-    w11_review_tests::{
-        agy_init_line, agy_result_line, command, create_agy_session, install_agy, register_mcp, user_message, AgyMock,
-        Fixture,
-    },
+    test_support::{command, Fixture},
 };
 use super::*;
 
@@ -107,7 +105,7 @@ async fn a_cancelled_step_writes_nothing_after_the_end_of_its_run() {
     let (dispatcher, stream) = (f.service.dispatcher.clone(), sid.clone());
     let end = tokio::task::spawn_blocking(move || {
         let finished = json!({"run_id": "run", "status": "cancelled", "reason": "cancelled"});
-        append_internal_event(&dispatcher, &stream, "run.finished", Some("run"), finished, None, auth::now_ms())
+        commit_event(&dispatcher, &stream, "run.finished", Some("run"), finished, None, auth::now_ms())
     });
     slow.finish();
     end.await.unwrap().unwrap();

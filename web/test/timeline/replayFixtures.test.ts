@@ -10,7 +10,7 @@ import { type ReplayFixture, replaySession } from "../replay/replay.ts";
 
 const { load, openTools } = await ssrServer();
 const { ReplayTimeline } = await load("/test/replay/ReplayTimeline.tsx");
-const { ToolCard } = await load("/src/features/timeline/ToolActivity.tsx");
+const { ToolCard } = await load("/src/features/timeline/ToolCard.tsx");
 
 test("MCP card renders the text of tool.state display and legacy output", () => {
   const name = "mcp__anode_seat_status";
@@ -83,7 +83,7 @@ test("job-notification: the unique system card owns its model reply and per-turn
   assert.equal(messages.length, 1);
   assert.equal(messages[0].role, "system_notification");
   assert.equal(messages[0].notification?.exit_code, 0);
-  assert.equal(turnFlow(getSessionTimelineProjection(session.events).byOwner.get(id) ?? [])[0]?.kind, "text");
+  assert.equal(turnFlow(getSessionTimelineProjection(session.events).byAnchor.get(id) ?? [])[0]?.kind, "text");
   const html = render("job-notification");
   assert.match(
     html,
@@ -131,7 +131,7 @@ test("read-rpc: first durable tool occupies its seq slot in the reply", () => {
   const { session } = get("read-rpc");
   const firstUser = session.messages.find((m) => m.role === "user");
   assert.ok(firstUser);
-  const events = getSessionTimelineProjection(session.events).byOwner.get(firstUser.message_id);
+  const events = getSessionTimelineProjection(session.events).byAnchor.get(firstUser.message_id);
   assert.ok(events);
   const flow = turnFlow(events);
   assert.deepEqual(
@@ -252,7 +252,7 @@ test("job.bridge: render a typed, collapsed result, without changing delivery or
       if (e.data.role !== "system_notification") continue;
       e.data.text = raw;
       // A replay can have metadata only on enqueue, not on finalization.
-      if (e.type === "input.enqueued") Object.assign(e.data.notification, { kind, job_kind, status });
+      if (e.type === "input.enqueued") Object.assign(e.data.notification as object, { kind, job_kind, status });
       else delete e.data.notification;
     }
     const session = replaySession(copy);
@@ -273,7 +273,7 @@ test("job.bridge: render a typed, collapsed result, without changing delivery or
 });
 
 test("failed plain input may be restored, not resent; uncertain, attached, partial or busy have no retry action", async () => {
-  const { MessageList } = await load("/src/features/timeline/Messages.tsx");
+  const { MessageList } = await load("/src/features/timeline/MessageList.tsx");
   const base = get("job-notification").session;
   for (const variant of ["failed", "uncertain", "partial", "attachment", "busy", "deferred"]) {
     const message = {

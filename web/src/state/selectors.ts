@@ -30,7 +30,7 @@ export function safetyBlockReason(reason: unknown): string | undefined {
   return typeof reason === "string" && reason.startsWith(prefix) ? reason.slice(prefix.length) || undefined : undefined;
 }
 
-/** 自动重试提示 / Automatic safety-retry warnings shown in the turn, not in the alert bar. */
+/** Automatic safety-retry warnings shown in the turn, not in the alert bar. */
 export const SAFETY_RETRY_CODES: ReadonlySet<string> = new Set(["SAFETY_BLOCK_RETRY", "SAFETY_BLOCK_RETRY_EXHAUSTED"]);
 
 export function isMethodUnsupported(
@@ -87,7 +87,7 @@ export function canApplyContextUsage(current: ContextUsage | null | undefined, i
   return isReportedContextUsage(incoming) && incoming.context_tokens! >= current.context_tokens!;
 }
 
-/** 正常流程的进度提示，不算告警 / Normal-flow progress codes; not warnings. */
+/** Normal-flow progress codes; not warnings. */
 export const INFO_PROVIDER_CODES: ReadonlySet<string> = new Set([
   "AGY_HANDOFF_REBUILD",
   "AGY_ROUTE_SWITCH",
@@ -115,7 +115,7 @@ const backendNoticesCache = createFoldCache<{
   out: string[];
 }>();
 
-/** 被服务重启或会话异常退出打断的回合：状态记的是 cancelled，但不是用户自己停的 / Runs cut short by a restart or a crashed session are stored as cancelled, though nobody stopped them. */
+/** Runs cut short by a restart or a crashed session are stored as cancelled, though nobody stopped them. */
 export function wasInterrupted(reason: unknown): boolean {
   return reason === "宿主重启中断，可重试" || reason === "会话意外中断，可重试";
 }
@@ -149,7 +149,10 @@ export function eventNoticeMessage(event: DurableEvent): string | null {
   return null;
 }
 
-/** 后端告警和失败必须在线/重放一致可见；正常流程提示不进告警条。 */
+/**
+ * Warnings and failures of the backend look the same live and after a replay; routine notices never become
+ * warnings.
+ */
 export function backendNotices(events: DurableEvent[]): string[] {
   return foldEvents(
     backendNoticesCache,
@@ -195,7 +198,7 @@ export function latestLiveBlockSeq(blocks: readonly SessionLiveBlock[]): string 
   return best;
 }
 
-/** 活动回合的阶段说明，并入“正在思考”状态行；回合结束或恢复输出即消失。 */
+/** What the running turn is doing, for the thinking line; gone when the turn ends or writes again. */
 export function runPhaseLabel(
   events: DurableEvent[],
   activeRunId: string | null,
@@ -210,8 +213,7 @@ export function runPhaseLabel(
     if (
       event.type === "message.part" ||
       event.type === "tool.state" ||
-      ((event.type === "message.started" || event.type === "message.finalized") &&
-        String(event.data?.role ?? "assistant") !== "user")
+      (event.type === "message.finalized" && String(event.data?.role ?? "assistant") !== "user")
     ) {
       return null;
     }

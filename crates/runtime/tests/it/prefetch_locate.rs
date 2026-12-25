@@ -1,9 +1,9 @@
-//! 本地确定性行段定位契约；临时工作区、无网络、无模型调用。
 //! Local deterministic locate contracts; temp workspace, no network, no model call.
+use std::path::Path;
+
 use harness_runtime::prefetch_locate::{
     locate_in_workspace, terms, FALLBACK_HEAD_LINES, MAX_FILE_LINES, MAX_WINDOW_LINES,
 };
-use std::path::Path;
 use tempfile::TempDir;
 
 fn write(dir: &TempDir, name: &str, content: &str) {
@@ -68,14 +68,14 @@ fn multiple_hits_merge_windows_and_stay_within_caps() {
         "alpha_marker beta_marker delta_marker epsilon_marker all fail",
         "",
     );
-    // 100 与 110 的窗口重叠，合并成一个 60..150 的切片 / Overlapping windows merge into 60..150.
+    // Overlapping windows merge into 60..150.
     assert_eq!(slices.len(), 2, "{slices:?}");
     assert_eq!((slices[0].start_line, slices[0].end_line), (60, 150));
     assert_eq!((slices[1].start_line, slices[1].end_line), (860, 940));
     let used: u32 = slices.iter().map(|s| s.end_line - s.start_line + 1).sum();
     assert!(used <= MAX_FILE_LINES as u32, "per-file cap exceeded: {used}");
     assert!(slices.iter().all(|s| s.end_line - s.start_line < MAX_WINDOW_LINES as u32));
-    // 超出单文件上限的后续命中不再切片 / Hits past the per-file cap are dropped.
+    // Hits past the per-file cap are dropped.
     assert!(!contains(&slices, 1500), "{slices:?}");
     for pair in slices.windows(2) {
         assert!(pair[0].end_line < pair[1].start_line, "{slices:?}");
@@ -99,7 +99,7 @@ fn remaining_budget_truncates_a_later_window_around_its_match() {
     assert_eq!(slices.len(), 3, "{slices:?}");
     let used: u32 = slices.iter().map(|s| s.end_line - s.start_line + 1).sum();
     assert_eq!(used, MAX_FILE_LINES as u32, "{slices:?}");
-    // 剩余预算不足时围绕命中行截断，目标行必须留在切片内 / Truncation keeps the matched line.
+    // Truncation keeps the matched line.
     assert!(contains(&slices, 700), "{slices:?}");
     assert!(slices[2].end_line - slices[2].start_line + 1 < 81, "{slices:?}");
 }
@@ -192,7 +192,6 @@ fn unknown_and_empty_candidates_are_skipped_with_diagnostics() {
     assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
 }
 
-/// 回归（8787 测试 B）：文件名词干在每行注释里都出现时，只出现一次的目标函数名必须先拿到窗口。
 /// Regression: a file-name stem in every comment line must not starve the once-only identifier.
 #[test]
 fn rare_identifier_beats_dense_file_stem() {
@@ -219,4 +218,15 @@ fn rare_identifier_beats_dense_file_stem() {
     assert!(slices[0].reason.contains("settle_timeout_window"), "{}", slices[0].reason);
     let used: u32 = slices.iter().map(|s| s.end_line - s.start_line + 1).sum();
     assert!(used <= MAX_FILE_LINES as u32, "{slices:?}");
+}
+
+#[test]
+fn prefetch_locate_matches_lines_with_non_ascii_text_case_insensitively() {
+    let dir = tempfile::tempdir().unwrap();
+    let content = "// 中文注释: 初始化 SessionActor 配置\nfn init_sessionactor() {}\n";
+    std::fs::write(dir.path().join("cn.rs"), content).unwrap();
+    let (slices, _) = locate_in_workspace(dir.path(), &["cn.rs".to_owned()], "sessionactor", "");
+    assert_eq!(slices.len(), 1, "{slices:?}");
+    assert_eq!(slices[0].start_line, 1);
+    assert_eq!(slices[0].reason, "local match: sessionactor");
 }

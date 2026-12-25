@@ -46,13 +46,7 @@ async fn send(f: &Fixture, sid: &str, id: &str) {
 }
 
 async fn wait_for_requests(provider: &RecordingSubagentProvider, count: usize) {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while provider.requests.lock().unwrap().len() < count {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    until("the next request to the model", || provider.requests.lock().unwrap().len() >= count).await;
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -136,13 +130,7 @@ async fn ultra_api_failed_transport_does_not_commit_delivery_cursor() {
         .unwrap()
         .push_back(ScriptAction::Error(ProviderError::Protocol { message: "synthetic send rejected".into() }));
     send(&f, &sid, "failure").await;
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").is_empty() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 1).await;
     assert_eq!(team_note_count(&p.take_requests()[0], "NOT_SENT"), 1);
     assert!(f.service.store.read_with(|db| harness_store::team::offer(db, &sid)).unwrap().is_some());
 }
@@ -348,25 +336,16 @@ async fn ultra_stop_lead_after_its_first_turn_stops_its_running_member() {
     send(&f, &sid, "stop-tree").await;
     let lead = wait_for_ultra_card(&f, &sid, "lead").await;
     let member = wait_for_ultra_card(&f, &lead, "resident").await;
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while !started.load(Ordering::SeqCst) || f.events(&lead, "run.finished").is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    f.until("the end of the first turn of the lead while the member runs", || {
+        started.load(Ordering::SeqCst) && !f.events(&lead, "run.finished").is_empty()
     })
-    .await
-    .expect("lead ended its first turn, member still running");
+    .await;
     assert!(!cancelled.load(Ordering::SeqCst));
     assert_eq!(
         f.service.session_stop_subagent(json!({"session_id":sid,"subagent_id":lead})).unwrap()["status"],
         "requested"
     );
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while !cancelled.load(Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("member cancelled");
+    f.until("the cancelled member", || cancelled.load(Ordering::SeqCst)).await;
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let phase = f.service.store.read_with(|db| harness_store::team::resident_phase(db, &member)).unwrap();
@@ -565,21 +544,15 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
     })
     .await
     .expect("readonly member posted its result");
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while !f.events(&lead, "message.finalized").iter().any(|e| e["text"] == "lead consumed member report") {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    f.until("the report of the member in the bridge of the Claude lead", || {
+        f.events(&lead, "message.finalized").iter().any(|e| e["text"] == "lead consumed member report")
     })
-    .await
-    .expect("Claude lead received the same member completion through its bridge");
+    .await;
     if resident {
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while f.service.registry.subagent_runs.lock().unwrap().contains_key(&lead) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+        f.until("the first job of the lead before the rework", || {
+            !f.service.registry.subagent_runs.lock().unwrap().contains_key(&lead)
         })
-        .await
-        .expect("first lead job completed before rework");
+        .await;
         let (job_state, card_state, phase) = f
             .service
             .store
@@ -608,13 +581,10 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
             )
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while !f.events(&member, "message.finalized").iter().any(|e| e["text"] == "resumed same native") {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+        f.until("the second job of the lead in the same native thread", || {
+            f.events(&member, "message.finalized").iter().any(|e| e["text"] == "resumed same native")
         })
-        .await
-        .expect("second lead job resumed the original resident native thread");
+        .await;
         assert_eq!(load_backend_resume(&f.service.store, "claude-bridge", &member).unwrap(), native);
         assert_eq!(f.events(&lead, "subagent.started").iter().filter(|e| e["child_id"] == member).count(), 2);
     }
@@ -623,7 +593,7 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
 
 #[harness_fixture_test::test]
 async fn ultra_nested_write_approval_still_reaches_the_main_session() {
-    let (f, _, sid) = setup_tiered_fixture("prompt").await;
+    let (f, _, sid) = setup_tiered_fixture("default").await;
     let root_permissions = &f.service.permissions;
     let lead = root_permissions.for_background_child(&sid, "fixture-lead");
     let member = lead.for_background_child("fixture-lead", "fixture-member");
@@ -681,13 +651,7 @@ async fn ultra_member_result_wakes_the_idle_direct_lead_before_reporting_to_main
     send(&f, &sid, "idle-lead-wake").await;
     let lead = wait_for_ultra_card(&f, &sid, "lead").await;
     let member = wait_for_ultra_card(&f, &lead, "one_shot").await;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while f.events(&lead, "run.finished").is_empty() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("first lead turn ended without waiting in a tool");
+    f.runs_finish(&lead, 1).await;
     assert!(f.events(&lead, "input.enqueued").iter().all(|e| e["role"] != "system_notification"));
     assert_eq!(
         f.service
@@ -711,13 +675,10 @@ async fn ultra_member_result_wakes_the_idle_direct_lead_before_reporting_to_main
     );
 
     release.notify_one();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while !f.events(&lead, "input.enqueued").iter().any(|e| e["role"] == "system_notification") {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+    f.until("the result of the member in the queue of the lead", || {
+        f.events(&lead, "input.enqueued").iter().any(|e| e["role"] == "system_notification")
     })
-    .await
-    .expect("member result enqueued directly to lead");
+    .await;
     assert!(
         f.service.store.read_with(|db| harness_store::team::lead_has_pending_members(db, &lead)).unwrap(),
         "enqueueing a result is not the same as the lead processing it"
@@ -801,15 +762,10 @@ async fn ultra_api_resident_first_resume_request_keeps_transcript_and_delivers_s
     start.notify_one();
     let child = wait_for_ultra_card(&f, &lead, "resident").await;
     let phase = || f.service.store.read_with(|db| harness_store::team::resident_phase(db, &child)).unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while phase().as_deref() != Some("standby")
-            || f.service.registry.subagent_runs.lock().unwrap().contains_key(&child)
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    f.until("the resident on standby while the lead runs", || {
+        phase().as_deref() == Some("standby") && !f.service.registry.subagent_runs.lock().unwrap().contains_key(&child)
     })
-    .await
-    .expect("resident reached standby while lead is still running");
+    .await;
     let first_count = || p.requests.lock().unwrap().iter().filter(|r| r.session_id.as_str() == child).count();
     assert_eq!(first_count(), 1);
     f.service
@@ -842,13 +798,10 @@ async fn ultra_api_resident_first_resume_request_keeps_transcript_and_delivers_s
     assert_eq!(phase().as_deref(), Some("standby"));
     assert_eq!(first_count(), 1, "board changes do not dispatch another request");
     follow_up.notify_one();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.service.registry.subagent_runs.lock().unwrap().contains_key(&lead) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    f.until("the second report of the member to the lead", || {
+        !f.service.registry.subagent_runs.lock().unwrap().contains_key(&lead)
     })
-    .await
-    .expect("lead finished its second member report");
+    .await;
     let requests = p.take_requests();
     let own = requests.iter().filter(|r| r.session_id.as_str() == child).collect::<Vec<_>>();
     assert_eq!(own.len(), 2);
@@ -905,20 +858,6 @@ async fn ultra_stopping_failed_lead_releases_standby_resident_without_an_actor()
     );
     assert_eq!(phase().as_deref(), Some("released"));
     assert_eq!(f.events(&sid, "team.changed").len(), 1);
-}
-
-#[track_caller]
-fn until(mut ready: impl FnMut() -> bool) -> impl std::future::Future<Output = ()> {
-    let location = std::panic::Location::caller();
-    async move {
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while !ready() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("offline quota fixture did not reach checkpoint {location}"));
-    }
 }
 
 // Wait through a real idle drain, not just the synchronous quota tick. An
@@ -1029,8 +968,11 @@ async fn ultra_quota_root_then_lead_then_member_and_bills_each_real_resume() {
     send(&f, &root, "quota-chain-start").await;
     let lead = wait_for_ultra_card(&f, &root, "lead").await;
     let child = wait_for_ultra_card(&f, &lead, "resident").await;
-    until(|| p.requests.lock().unwrap().iter().any(|r| r.session_id.as_str() == child)).await;
-    until(|| !f.events(&root, "run.finished").is_empty()).await;
+    f.until("the next request to the model", || {
+        p.requests.lock().unwrap().iter().any(|r| r.session_id.as_str() == child)
+    })
+    .await;
+    f.runs_finish(&root, 1).await;
     let initial_root_requests = p.requests.lock().unwrap().iter().filter(|r| r.session_id.as_str() == root).count();
 
     // Weekly-only threshold has a durable recipient but cannot schedule a wait or a probe.
@@ -1057,7 +999,7 @@ async fn ultra_quota_root_then_lead_then_member_and_bills_each_real_resume() {
 
     // No threshold pause is needed to register the member's actual 429.
     start_child.notify_one();
-    until(|| !rt.registry.subagent_runs.lock().unwrap().contains_key(&lead)).await;
+    f.until("the end of the run of the child", || !rt.registry.subagent_runs.lock().unwrap().contains_key(&lead)).await;
     let (paused_reset, rejected) = rt
         .store
         .read_with(|db| {
@@ -1088,8 +1030,14 @@ async fn ultra_quota_root_then_lead_then_member_and_bills_each_real_resume() {
     let paused_keeper = rt.registry.cache_keepalive.status.lock().unwrap().get(&child).cloned();
     assert_eq!(paused_keeper.as_ref().and_then(|s| s["state"].as_str()), Some("keeping_alive"), "{paused_keeper:?}");
     clock.advance_ms(30_000);
-    until(|| p.probe_starts.lock().unwrap().contains(&child)).await;
-    until(|| f.events(&lead, "cache.keepalive").iter().any(|e| e["child_session_id"] == child)).await;
+    f.until("the probe of the cache", || p.probe_starts.lock().unwrap().contains(&child)).await;
+    f.until("the refreshed cache", || {
+        f.events(&lead, "cache.keepalive").iter().any(|e| e["child_session_id"] == child)
+    })
+    .await;
+    // The report of the lead wakes the root once more. That turn asks the model too, and must not get a script meant
+    // for the recovery below.
+    f.runs_finish(&root, 2).await;
     p.take_requests();
     let complete = || vec![ModelEvent::TextDelta { text: "done".into() }];
     p.push_low(tool_call_events(
@@ -1135,12 +1083,18 @@ async fn ultra_quota_root_then_lead_then_member_and_bills_each_real_resume() {
             })
             .unwrap()
     };
-    until(|| usage_rows().iter().filter(|(_, partial, _)| *partial == Some(true)).count() == 1).await;
+    f.until("the usage of the attempt", || {
+        usage_rows().iter().filter(|(_, partial, _)| *partial == Some(true)).count() == 1
+    })
+    .await;
     let first_key = usage_rows().into_iter().find(|(_, p, _)| *p == Some(true)).unwrap().0;
     first_final.notify_one();
-    until(|| usage_rows().iter().any(|(key, partial, _)| key != &first_key && *partial == Some(true))).await;
+    f.until("the usage of the attempt", || {
+        usage_rows().iter().any(|(key, partial, _)| key != &first_key && *partial == Some(true))
+    })
+    .await;
     second_final.notify_one();
-    until(|| !rt.registry.subagent_runs.lock().unwrap().contains_key(&lead)).await;
+    f.until("the end of the run of the child", || !rt.registry.subagent_runs.lock().unwrap().contains_key(&lead)).await;
     let req = p.take_requests();
     let at = |sid: &str| req.iter().position(|r| r.session_id.as_str() == sid).unwrap();
     assert!(
@@ -1243,7 +1197,7 @@ async fn ultra_team_standby_and_finished_cards_make_no_keeper_requests_across_tt
     let lead = wait_for_ultra_card(&f, &root, "lead").await;
     let resident = wait_for_ultra_card(&f, &lead, "resident").await;
     let mut ordinary = None;
-    until(|| {
+    f.until("the end of the run of the child", || {
         ordinary = f
             .events(&root, "subagent.completed")
             .into_iter()
@@ -1261,9 +1215,12 @@ async fn ultra_team_standby_and_finished_cards_make_no_keeper_requests_across_tt
     // Step to the live probe window before crossing TTL, so a false positive
     // cannot hide behind an expired baseline. A comparable non-team task fires.
     clock.advance_ms(30_000);
-    until(|| p.probe_starts.lock().unwrap().contains(&ordinary)).await;
+    f.until("the probe of the cache", || p.probe_starts.lock().unwrap().contains(&ordinary)).await;
     clock.advance_ms(271_000);
-    until(|| f.events(&root, "cache.keepalive").iter().any(|e| e["child_session_id"] == ordinary)).await;
+    f.until("the refreshed cache", || {
+        f.events(&root, "cache.keepalive").iter().any(|e| e["child_session_id"] == ordinary)
+    })
+    .await;
     let protected = [&once, &review, &resident];
     assert!(!p.probe_starts.lock().unwrap().iter().any(|sid| protected.contains(&sid)));
     let keeper_rows = rt
@@ -1281,7 +1238,7 @@ async fn ultra_team_standby_and_finished_cards_make_no_keeper_requests_across_tt
 
     // Settle the already-completed jobs' legitimate receipts before counting.
     // Job absence alone does not mean the root has drained those receipts.
-    until(|| {
+    f.until("the delivery of all notices", || {
         rt.store.list_undelivered_job_notifications(Some(&root)).unwrap().is_empty()
             && !rt.pending_submissions.lock().unwrap().contains_key(&root)
     })
@@ -1358,7 +1315,7 @@ async fn check_root_quota_notice_at_next_request(with_card: bool) {
     ));
     p.push_low(vec![ModelEvent::TextDelta { text: "successful response after warning boundary".into() }]);
     send(&f, &sid, "ultra-root-warning").await;
-    until(|| !p.requests.lock().unwrap().is_empty()).await;
+    f.until("the next request to the model", || !p.requests.lock().unwrap().is_empty()).await;
     let now = auth::now_ms();
     rt.registry.chatgpt.test_quota().lock().unwrap().observe_usage(
         &json!({"rate_limit":{

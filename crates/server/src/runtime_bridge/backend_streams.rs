@@ -65,7 +65,7 @@ impl TurnLiveState {
     /// Show the current text to the subscribers.
     fn publish(&mut self, dispatcher: &Dispatcher) {
         self.rev += 1;
-        let _ = dispatcher.append_live_with_meta(
+        let _ = dispatcher.append_live(
             &self.session_id,
             &self.message_id,
             self.rev,

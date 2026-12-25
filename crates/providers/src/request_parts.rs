@@ -83,3 +83,52 @@ pub fn compute_wire_hash(payload: &Value) -> Result<String, ProviderError> {
         .map_err(|err| ProviderError::Protocol { message: format!("failed to serialize wire payload: {err}") })?;
     Ok(blake3::hash(&bytes).to_hex().to_string())
 }
+
+/// The system and developer text that a prepared request really carries, whatever its API. `None` when it has none.
+pub fn wire_system_prompt(payload: &Value) -> Option<String> {
+    let standing = |messages: &'static str| {
+        let messages = payload[messages].as_array().into_iter().flatten();
+        messages.filter(|m| m["role"] == "system" || m["role"] == "developer").map(|m| &m["content"])
+    };
+    let places = standing("messages")
+        .chain([&payload["system"], &payload["systemInstruction"]["parts"]])
+        .chain(standing("input"))
+        .chain([&payload["instructions"]]);
+    let texts: Vec<_> = places.flat_map(texts).filter(|text| !text.is_empty()).collect();
+    (!texts.is_empty()).then(|| texts.join("\n\n"))
+}
+
+/// A content is a text, or a list of blocks that can have one.
+fn texts(content: &Value) -> Vec<&str> {
+    match content {
+        Value::String(text) => vec![text],
+        Value::Array(blocks) => blocks.iter().filter_map(|block| block["text"].as_str()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_system_prompt_is_found_where_each_api_has_it() {
+        for (payload, prompt) in [
+            (json!({"messages":[{"role":"system","content":"primary"},{"role":"user","content":"no"}]}), "primary"),
+            (json!({"messages":[{"role":"system","content":[{"type":"text","text":"in a block"}]}]}), "in a block"),
+            (
+                json!({"system":[{"type":"text","text":"a"},{"type":"text","text":""},{"type":"text","text":"b"}]}),
+                "a\n\nb",
+            ),
+            (json!({"system":"one text"}), "one text"),
+            (
+                json!({"input":[{"role":"developer","content":[{"type":"input_text","text":"standing"}]}],"instructions":"of this run"}),
+                "standing\n\nof this run",
+            ),
+            (json!({"systemInstruction":{"parts":[{"text":"Gemini rules"}]}}), "Gemini rules"),
+        ] {
+            assert_eq!(wire_system_prompt(&payload).as_deref(), Some(prompt), "{payload}");
+        }
+        assert_eq!(wire_system_prompt(&json!({"messages":[{"role":"user","content":"hi"}]})), None);
+    }
+}

@@ -304,17 +304,6 @@ impl ContextChange {
     }
 }
 
-struct RewindBarrier<'a> {
-    service: &'a RuntimeService,
-    sid: &'a str,
-}
-impl Drop for RewindBarrier<'_> {
-    fn drop(&mut self) {
-        self.service.rewinding.lock().unwrap().remove(self.sid);
-        self.service.registry.agy_mcp.wake_jobs(self.sid);
-    }
-}
-
 impl RuntimeService {
     pub(super) fn reject_while_rewinding(&self, sid: &str) -> Result<()> {
         if self.rewinding.lock().unwrap().contains(sid) {
@@ -408,9 +397,7 @@ impl RuntimeService {
         if let Some(prior) = persistence::lookup_dedupe_async(&self.store, &cmd).await? {
             return Ok(prior);
         }
-        self.reject_while_rewinding(sid)?;
-        self.rewinding.lock().unwrap().insert(sid.to_owned());
-        let _barrier = RewindBarrier { service: self, sid };
+        let _seal = self.seal_session(sid)?;
         let expected = params["expected_seq"].as_str().ok_or_else(Error::invalid).and_then(decimal)?;
         if self.pending_submissions.lock().expect("pending").get(sid).copied().unwrap_or(0) > 0 {
             return Err(Error::rpc(-32006, "SESSION_BUSY"));
@@ -519,7 +506,7 @@ impl RuntimeService {
             let warning = json!({"code":"SQUASH_HANDOFF_ONLY","message":warning});
             let expected = crate::blocking(move || {
                 let at = auth::now_ms();
-                append_internal_event(&service.dispatcher, &warned, "provider.warning", None, warning, None, at)?;
+                commit_event(&service.dispatcher, &warned, "provider.warning", None, warning, None, at)?;
                 service.store.get_stream_last_seq(&warned)?.ok_or_else(Error::not_found)
             })
             .await?;
@@ -660,7 +647,7 @@ impl RuntimeService {
         drop(gate);
         // A shell started before the checkpoint can still overwrite a restored file.
         let rewinds_files = plan.is_some_and(|req| req.mode != harness_types::rpc::RevertMode::ContextOnly);
-        self.registry.agy_mcp.cancel_background(sid, (!rewinds_files).then_some(&runs)).await;
+        self.registry.agy_mcp.cancel_background(sid, (!rewinds_files).then_some(&runs)).await?;
         if let Some(plan) = plan {
             let (store, plan) = (self.store.clone(), plan.clone());
             crate::blocking(move || {
@@ -710,5 +697,4 @@ impl RuntimeService {
 }
 
 #[cfg(test)]
-#[path = "checkpoints_tests.rs"]
 mod tests;

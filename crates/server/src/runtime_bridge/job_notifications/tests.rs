@@ -1,5 +1,5 @@
 use super::*;
-use crate::runtime_bridge::w11_review_tests::Fixture;
+use crate::runtime_bridge::test_support::Fixture;
 use harness_runtime::actor::SessionActorState;
 use harness_tools::{JobKind, JobRegistry, JobState};
 use harness_types::TokenUsage;
@@ -20,10 +20,24 @@ fn worker_state(svc: &RuntimeService, sid: &str) -> (JobRegistry, watch::Receive
 }
 
 async fn wait_round(rounds: &mut watch::Receiver<u64>, round: u64) {
-    tokio::time::timeout(Duration::from_secs(10), rounds.wait_for(|n| *n >= round))
+    tokio::time::timeout(Duration::from_secs(60), rounds.wait_for(|n| *n >= round))
         .await
         .expect("job wake did not drain the queue")
         .unwrap();
+}
+
+/// The receipt of a notice, once a turn has taken it. `rounds` does not count a delivery to a busy session.
+async fn delivered(f: &Fixture, id: &str) -> JobNotificationRecord {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            match f.service.store.get_job_notification(id).unwrap() {
+                Some(notice) if notice.delivered_at.is_some() => return notice,
+                _ => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{id} was not delivered"))
 }
 
 /// Wait until the notice is queued behind the running turn, whose request is out by then.
@@ -60,17 +74,9 @@ fn script_metered_reply(f: &Fixture) {
 }
 
 fn seed_origin(f: &Fixture, sid: &str, run: &str) {
-    append_internal_event(
-        &f.service.dispatcher,
-        sid,
-        "run.started",
-        Some(run),
-        json!({"tier":"med"}),
-        None,
-        auth::now_ms(),
-    )
-    .unwrap();
-    append_internal_event(
+    commit_event(&f.service.dispatcher, sid, "run.started", Some(run), json!({"tier":"med"}), None, auth::now_ms())
+        .unwrap();
+    commit_event(
         &f.service.dispatcher,
         sid,
         "run.finished",
@@ -117,7 +123,7 @@ async fn submit_deferred_results_turn(f: &Fixture, sid: &str, label: &str) {
     f.service
         .turn_send(
             &f.admin,
-            w11_review_tests::command(
+            test_support::command(
                 label,
                 json!({
                     "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":label}]
@@ -126,13 +132,7 @@ async fn submit_deferred_results_turn(f: &Fixture, sid: &str, label: &str) {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(sid, "run.finished").len() < expected {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(sid, expected).await;
     assert_eq!(f.events(sid, "run.finished").last().unwrap()["status"], "succeeded");
 }
 

@@ -135,7 +135,7 @@ test("rapid changes, close and session disposal discard stale responses", async 
 
 test("the rendered main ledger advertises evidence on demand only; older servers keep plain references", async () => {
   const { load } = await ssrServer();
-  const { LedgerPanel } = await load("/src/features/ledger/Ledger.tsx");
+  const { LedgerPanel } = await load("/src/features/ledger/LedgerPanel.tsx");
   const note = {
     session_id: "s",
     task_key: "t",

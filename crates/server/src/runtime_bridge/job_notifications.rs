@@ -10,7 +10,7 @@ use harness_types::{
 };
 use rusqlite::OptionalExtension;
 use std::collections::BTreeSet;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicI64, AtomicU32};
 use tokio::sync::mpsc;
 
 mod accept;
@@ -31,7 +31,7 @@ impl RuntimeService {
         let sessions: BTreeSet<_> =
             self.store.list_undelivered_job_notifications(None)?.into_iter().map(|row| row.session_id).collect();
         for sid in sessions {
-            if sessions::is_api_child(&self.store, &sid)? {
+            if sessions::is_child_session(&self.store, &sid)? {
                 continue;
             }
             if let Err(error) = self.ensure_session(&sid) {
@@ -67,8 +67,6 @@ impl Drop for NotificationWorker {
 /// The account, provider and model of a turn.
 type JobRoute = (String, String, String);
 
-type Reply = oneshot::Receiver<std::result::Result<harness_runtime::TurnOutcome, RuntimeError>>;
-
 /// Notices held in flight until the run that carries them ends. No other round delivers them meanwhile.
 #[derive(Default)]
 pub(super) struct CarriedNotices {
@@ -83,7 +81,7 @@ impl CarriedNotices {
     }
 
     /// Release the notices once the adopted run has replied.
-    pub(super) fn until(self, reply: Reply) -> Reply {
+    pub(super) fn until(self, reply: turns::TurnReply) -> turns::TurnReply {
         if self.ids.is_empty() {
             return reply;
         }
@@ -128,6 +126,8 @@ struct Drain {
     /// A delayed re-wake for a skipped resume cue is pending (at most one per session).
     retry_armed: Arc<AtomicBool>,
     retry_attempt: AtomicU32,
+    /// The end of the pause after a failed wake for which a timer runs, else 0.
+    pause_timer: Arc<AtomicI64>,
 }
 
 pub(super) fn backoff(attempt: u32, base_ms: u64, cap_ms: u64) -> Duration {

@@ -107,19 +107,15 @@ async fn ultra_dispatch_snapshots_actual_route_and_resume_never_reapplies_defaul
         assert!(!result.is_error, "{}", result.output);
         let id = result.output.rsplit("[subagent_id: ").next().unwrap().trim_end_matches(']').to_owned();
         let reports = "SELECT COUNT(*) FROM job_notification WHERE session_id=?1";
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while f.service.registry.subagent_runs.lock().unwrap().contains_key(&id)
-                || f.service
+        f.until("the end of the synthetic child", || {
+            !f.service.registry.subagent_runs.lock().unwrap().contains_key(&id)
+                && f.service
                     .store
                     .read_with(|db| Ok(db.query_row(reports, [parent], |r| r.get::<_, usize>(0))?))
                     .unwrap()
-                    > f.events(parent, "run.finished").len()
-            {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+                    <= f.events(parent, "run.finished").len()
         })
-        .await
-        .expect("synthetic child settled");
+        .await;
         id
     }
     let snapshots = |id: &str| {
@@ -355,17 +351,9 @@ async fn ultra_failed_member_wake_is_not_acknowledged_and_explicit_resume_retrie
     let call = |id: &str, args: Value| {
         runner.dispatch_subagent(CallId::new(id), args, CancellationToken::new(), Some(RunId::new("synthetic-board")))
     };
-    let wait = |lead: String| {
-        let registry = f.service.registry.clone();
-        async move {
-            tokio::time::timeout(Duration::from_secs(30), async {
-                while registry.subagent_runs.lock().unwrap().contains_key(&lead) {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .expect("lead settled");
-        }
+    let (f, registry) = (&f, &f.service.registry);
+    let wait = |lead: String| async move {
+        f.until("the end of the lead", || !registry.subagent_runs.lock().unwrap().contains_key(&lead)).await;
     };
     p.push_med(tool_call_events(
         "member",

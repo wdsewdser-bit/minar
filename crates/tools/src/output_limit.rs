@@ -6,9 +6,14 @@ pub const MARK: &str = "\n[output truncated: middle omitted]\n";
 pub const READ_MARK: &str = "\n[h.read omitted the middle of this file]\n";
 pub const MODEL_CHARS: usize = 16_000;
 
+/// The first `n` characters of a text.
+pub(crate) fn first_chars(text: &str, n: usize) -> &str {
+    &text[..text.char_indices().nth(n).map_or(text.len(), |(i, _)| i)]
+}
+
 pub fn bounds(text: &str, cap: usize) -> (usize, usize) {
     let head = cap * 7 / 10;
-    let left = text.char_indices().nth(head).map_or(text.len(), |(i, _)| i);
+    let left = first_chars(text, head).len();
     let right = text.char_indices().rev().nth(cap - head).map_or(0, |(i, c)| i + c.len_utf8());
     (left, right)
 }
@@ -32,12 +37,6 @@ pub fn bash_model_output(raw: &str) -> String {
     let Ok(Value::Object(mut value)) = serde_json::from_str(raw) else {
         return clip(raw, MODEL_CHARS);
     };
-    if value.get("error_context").is_some_and(Value::is_object)
-        && ["stdout", "stderr"].iter().any(|k| value.get(*k).and_then(Value::as_str).is_some_and(|s| !s.is_empty()))
-    {
-        value.remove("error_context");
-        value.remove("output");
-    }
     let text = serde_json::to_string(&value).unwrap_or_else(|_| raw.to_owned());
     if text.len() <= MODEL_CHARS || text.chars().nth(MODEL_CHARS).is_none() {
         return text;
@@ -50,7 +49,6 @@ pub fn bash_model_output(raw: &str) -> String {
         "timed_out",
         "cancelled",
         "evidence_handle",
-        "output_ref",
         "stdout_truncated",
         "stderr_truncated",
     ] {

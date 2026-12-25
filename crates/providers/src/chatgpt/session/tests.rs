@@ -1,9 +1,6 @@
 mod accounts;
-#[cfg(feature = "chatgpt-experimental")]
 mod images;
-#[cfg(feature = "chatgpt-experimental")]
 mod provider;
-#[cfg(feature = "chatgpt-experimental")]
 mod rotation;
 mod usage;
 

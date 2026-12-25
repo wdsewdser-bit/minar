@@ -1,10 +1,10 @@
 import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
-import { Dialog, Icon } from "../../components/ui.tsx";
+import { Dialog } from "../../components/Dialog.tsx";
+import { Icon } from "../../components/Icon.tsx";
 import { formatTime } from "../../lib/format/time.ts";
 import type { HarnessRpcClient } from "../../rpc/client.ts";
 import type { ApprovalInboxSnapshot, InboxSession } from "../../rpc/wire.ts";
 import { readApprovalInbox } from "./approvals.ts";
-import "./approval-inbox.css";
 
 export function ApprovalInbox(props: {
   client: Pick<HarnessRpcClient, "call">;

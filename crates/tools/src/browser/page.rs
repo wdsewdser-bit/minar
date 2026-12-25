@@ -1,4 +1,5 @@
-use super::{cdp::AttachState, valid_url_with_policy, Browser, Result};
+use super::{cdp::AttachState, domain, valid_url, Browser, Result};
+use crate::output_limit::first_chars;
 use base64::Engine;
 use harness_store::Store;
 use serde_json::{json, Value};
@@ -37,9 +38,6 @@ pub(super) struct Page {
 }
 fn str_arg<'a>(s: &'a Value, k: &str) -> Result<&'a str> {
     s[k].as_str().ok_or_else(|| format!("Missing string: {k}"))
-}
-fn trim(s: &str, n: usize) -> String {
-    s.chars().take(n).collect()
 }
 impl Browser {
     pub(super) async fn attach(
@@ -109,7 +107,7 @@ impl Browser {
             .call(Some(sid), "Runtime.evaluate", json!({"expression":js,"returnByValue":true,"awaitPromise":true}))
             .await?;
         if let Some(e) = result.get("exceptionDetails") {
-            return Err(format!("JavaScript exception: {}", trim(&e.to_string(), 2000)));
+            return Err(format!("JavaScript exception: {}", thrown_text(e)));
         }
         let value = result["result"].get("value").cloned().unwrap_or(Value::Null);
         if value.to_string().len() > 128 * 1024 {
@@ -133,8 +131,8 @@ impl Browser {
         let result=self.cdp.call(Some(sid),"Runtime.callFunctionOn",json!({"objectId":object,"functionDeclaration":function,"arguments":args,"returnByValue":true,"awaitPromise":true,"userGesture":true})).await;
         let _ = self.cdp.call(Some(sid), "Runtime.releaseObject", json!({"objectId":object})).await;
         let result = result?;
-        if result.get("exceptionDetails").is_some() {
-            return Err(format!("Element action failed: {}", trim(&result["exceptionDetails"].to_string(), 1000)));
+        if let Some(e) = result.get("exceptionDetails") {
+            return Err(format!("Element action failed: {}", thrown_text(e)));
         }
         Ok(result["result"]["value"].clone())
     }
@@ -223,7 +221,7 @@ impl Browser {
                 r
             };
             let value = n["value"]["value"].as_str().unwrap_or("");
-            let details = if value.is_empty() { String::new() } else { format!(" value={}", trim(value, 120)) };
+            let details = if value.is_empty() { String::new() } else { format!(" value={}", first_chars(value, 120)) };
             let states = n["properties"]
                 .as_array()
                 .into_iter()
@@ -235,7 +233,7 @@ impl Browser {
                 })
                 .map(|v| format!(" {}={}", v["name"].as_str().unwrap_or(""), v["value"]["value"]))
                 .collect::<String>();
-            rows.push((reference, format!("{role} {}{details}{states}", trim(name, 240))));
+            rows.push((reference, format!("{role} {}{details}{states}", first_chars(name, 240))));
         }
         let total = rows.len();
         let mut used = 0;
@@ -243,7 +241,7 @@ impl Browser {
         let mut lines = Vec::new();
         let mut next = offset;
         for (reference, line) in rows.into_iter().skip(offset) {
-            let full = trim(&format!("[{reference}] {line}"), limit.saturating_sub(1));
+            let full = first_chars(&format!("[{reference}] {line}"), limit.saturating_sub(1)).to_owned();
             let count = full.chars().count() + 1;
             if used + count > limit {
                 break;
@@ -270,7 +268,7 @@ impl Browser {
         let has_frames =
             self.eval(&sid, "document.querySelectorAll('iframe,frame').length > 0").await?.as_bool().unwrap_or(false);
         Ok(
-            json!({"title":title,"changed":lines,"removed":removed,"total":total,"next_offset":if next<total {Some(next)}else{None},"unread_frames":frames||has_frames,"frame_note":if frames||has_frames {Some("有未读取的框架（第一版不读取跨域 iframe）")}else{None}}),
+            json!({"title":title,"changed":lines,"removed":removed,"total":total,"next_offset":if next<total {Some(next)}else{None},"unread_frames":frames||has_frames,"frame_note":if frames||has_frames {Some("some frames were not read: only the main document is")}else{None}}),
         )
     }
     pub(super) async fn step(
@@ -296,7 +294,7 @@ impl Browser {
                     .flatten()
                     .filter(|t| t["targetId"].as_str().is_some_and(|id| self.pages.contains_key(id)))
                     .filter_map(|t| t["url"].as_str().map(str::to_owned))
-                    .filter(|u| valid_url_with_policy(u, root, true).is_ok())
+                    .filter(|u| valid_url(u, root).is_ok())
                     .collect();
                 self.shutdown().await;
                 if !self.process.terminate() {
@@ -346,8 +344,8 @@ impl Browser {
         let result = match action {
             "open" => {
                 let url = str_arg(s, "url")?;
-                valid_url_with_policy(url, root, true)?;
-                if super::domain(url).is_some_and(|d| !allowed.contains(&d)) {
+                valid_url(url, root)?;
+                if domain(url).is_some_and(|d| !allowed.contains(&d)) {
                     return Err("Domain not approved".into());
                 }
                 self.pages.get_mut(&id).unwrap().refs.clear();
@@ -401,7 +399,7 @@ impl Browser {
                         self.object_call(&id,r,"function(v){this.focus(); if(this.isContentEditable){this.textContent=v}else{let proto=this.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;Object.getOwnPropertyDescriptor(proto,'value').set.call(this,v)}this.dispatchEvent(new Event('input',{bubbles:true}));this.dispatchEvent(new Event('change',{bubbles:true}))}",json!([{"value":str_arg(s,"text")?}])).await?;
                     }
                     "select" => {
-                        self.object_call(&id,r,"function(v){this.value=v;this.dispatchEvent(new Event('input',{bubbles:true}));this.dispatchEvent(new Event('change',{bubbles:true}))}",json!([{"value":str_arg(s,"value")?}])).await?;
+                        self.object_call(&id, r, SELECT_OPTION, json!([{ "value": str_arg(s, "value")? }])).await?;
                     }
                     "press" => {
                         self.object_call(&id, r, "function(){this.focus()}", json!([])).await?;
@@ -532,7 +530,7 @@ impl Browser {
         let blob = store
             .map(|store| store.put_blob(&bytes, format!("image/{format}")).map_err(|e| e.to_string()))
             .transpose()?;
-        let (width, height) = image_dimensions(&bytes).ok_or("Invalid screenshot dimensions")?;
+        let (_, width, height) = crate::images::sniff_image(&bytes).ok_or("Invalid screenshot dimensions")?;
         if let Some(blob) = blob.as_ref() {
             images.lock().unwrap().push(harness_types::ToolImage {
                 blob: blob.clone(),
@@ -542,10 +540,28 @@ impl Browser {
             });
         }
         Ok(
-            json!({"path":path,"width":width,"height":height,"blob":blob,"media_type":format!("image/{format}"),"note":"Screenshot saved. Image is delivered separately when the selected backend supports vision; otherwise a model-invisible placeholder is returned. No base64 is included."}),
+            json!({"path":path,"width":width,"height":height,"blob":blob,"media_type":format!("image/{format}"),"note":"Shown to you as a picture if this model can see images."}),
         )
     }
 }
+
+/// An unknown value would clear the field without an error, so it is refused before anything changes.
+const SELECT_OPTION: &str = "function(v){
+if(this.tagName!=='SELECT')throw 'this is not a <select>; use click or type';
+const all=[...this.options];
+if(!all.some(o=>o.value===v))throw 'no option has the value '+JSON.stringify(v)+'; values (labels): '+all.slice(0,50).map(o=>JSON.stringify(o.value)+' ('+o.text+')').join(', ');
+this.value=v;
+for(const type of ['input','change'])this.dispatchEvent(new Event(type,{bubbles:true}))}";
+
+/// What the page threw, without the identifiers and positions that the protocol puts around it.
+fn thrown_text(details: &Value) -> String {
+    let thrown = &details["exception"];
+    match thrown["description"].as_str().or_else(|| thrown["value"].as_str()) {
+        Some(text) => first_chars(text, 2000).to_owned(),
+        None => first_chars(&details.to_string(), 2000).to_owned(),
+    }
+}
+
 pub(crate) fn prune_screenshots_dir(directory: &Path, max_files: usize, max_bytes: u64, protect: Option<&Path>) {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
@@ -583,37 +599,6 @@ pub(crate) fn prune_screenshots_dir(directory: &Path, max_files: usize, max_byte
             total_bytes = total_bytes.saturating_sub(len);
         }
     }
-}
-
-pub fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.len() >= 24 {
-        return Some((
-            u32::from_be_bytes(bytes[16..20].try_into().ok()?),
-            u32::from_be_bytes(bytes[20..24].try_into().ok()?),
-        ));
-    }
-    if !bytes.starts_with(&[0xff, 0xd8]) {
-        return None;
-    }
-    let mut i = 2;
-    while i + 9 < bytes.len() {
-        if bytes[i] != 0xff {
-            return None;
-        }
-        let marker = bytes[i + 1];
-        let len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
-        if len < 2 || i + 2 + len > bytes.len() {
-            return None;
-        }
-        if matches!(marker,0xc0..=0xc3|0xc5..=0xc7|0xc9..=0xcb|0xcd..=0xcf) {
-            return Some((
-                u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]) as u32,
-                u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32,
-            ));
-        }
-        i += 2 + len;
-    }
-    None
 }
 
 #[cfg(test)]
@@ -666,8 +651,8 @@ mod tests {
 
         let inside_url = url::Url::from_file_path(&inside_file).unwrap().to_string();
         let outside_url = url::Url::from_file_path(&outside_file).unwrap().to_string();
-        assert!(valid_url_with_policy(&inside_url, Some(ws.path()), true).is_ok());
-        assert!(valid_url_with_policy(&outside_url, Some(ws.path()), true).is_err());
-        assert!(valid_url_with_policy(&inside_url, None, true).is_err());
+        assert!(valid_url(&inside_url, Some(ws.path())).is_ok());
+        assert!(valid_url(&outside_url, Some(ws.path())).is_err());
+        assert!(valid_url(&inside_url, None).is_err());
     }
 }

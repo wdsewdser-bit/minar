@@ -54,13 +54,13 @@ async fn revert_cancels_pending_origin_jobs_before_the_checkpoint_change() {
         exec_jobs.finish_job(&exec_id, JobState::Cancelled, None, vec![], None);
         exec_jobs.finish_job(&race_id, JobState::Succeeded, Some(0), vec![], None);
     });
-    let params = w11_review_tests::command(
+    let params = test_support::command(
         "revert-job-origin",
         json!({"session_id":sid,"target_checkpoint_id":checkpoint,"expected_seq":f.seq(&sid),"mode":"context_only"}),
     );
     let other = f
         .service
-        .session_create(&f.admin, w11_review_tests::command("create-independent", json!({"workspace_id":"isolated"})))
+        .session_create(&f.admin, test_support::command("create-independent", json!({"workspace_id":"isolated"})))
         .unwrap()["session_id"]
         .as_str()
         .unwrap()
@@ -70,7 +70,7 @@ async fn revert_cancels_pending_origin_jobs_before_the_checkpoint_change() {
     let concurrent = async {
         stopping_rx.await.unwrap();
         let input = |id: &str, session: &str| {
-            w11_review_tests::command(
+            test_support::command(
                 id,
                 json!({"session_id":session,"skip_prefetch":true,"content":[{"type":"text","text":"independent submission"}]}),
             )
@@ -94,13 +94,10 @@ async fn revert_cancels_pending_origin_jobs_before_the_checkpoint_change() {
     assert_eq!(serde_json::from_str::<Value>(&withdrawn.payload).unwrap()["withdrawn"], true);
     assert!(f.events(&sid, "input.enqueued").iter().all(|event| event["role"] != "system_notification"));
     // The independent session's turn is settled by a detached task; let it release the store first.
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.service.pending_submissions.lock().unwrap().get(&other).is_some_and(|count| *count > 0) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    f.until("the end of the independent turn", || {
+        f.service.pending_submissions.lock().unwrap().get(&other).is_none_or(|count| *count == 0)
     })
-    .await
-    .expect("the independent turn did not settle");
+    .await;
     f.shutdown().await;
 }
 
@@ -109,7 +106,7 @@ async fn no_op_files_rewind_preserves_cancelled_job_notification() {
     let f = Fixture::new();
     let sid = f.create();
     let handle = f.service.ensure_session(&sid).unwrap();
-    let (jobs, mut rounds) = worker_state(&f.service, &sid);
+    let (jobs, _) = worker_state(&f.service, &sid);
     script_reply(&f);
     assert_eq!(
         handle.submit_turn_channel(TurnRequest::new("before job")).await.unwrap().await.unwrap().unwrap().status,
@@ -137,7 +134,7 @@ async fn no_op_files_rewind_preserves_cancelled_job_notification() {
         stopping.await.unwrap();
         jobs.finish_job(&job, JobState::Cancelled, None, vec![], None);
     };
-    let params = w11_review_tests::command(
+    let params = test_support::command(
         "no-op-job-revert",
         json!({"session_id":sid,"target_checkpoint_id":target,"expected_seq":f.seq(&sid),"mode":"files_only"}),
     );
@@ -147,9 +144,7 @@ async fn no_op_files_rewind_preserves_cancelled_job_notification() {
     .await
     .unwrap();
     assert_eq!(outcome.unwrap_err().message, "NOTHING_TO_REVERT");
-    wait_round(&mut rounds, 1).await;
-    let receipt = f.service.store.get_job_notification(&format!("notif-job-{job}")).unwrap().unwrap();
-    assert!(receipt.delivered_at.is_some());
+    let receipt = delivered(&f, &format!("notif-job-{job}")).await;
     let payload: Value = serde_json::from_str(&receipt.payload).unwrap();
     assert_eq!(payload["status"], "cancelled");
     assert_eq!(payload["origin_run_id"], later.run_id.as_str());
@@ -228,7 +223,7 @@ async fn failed_wake_keeps_late_writes_revertible_without_acknowledging_receipt(
     assert_eq!(membership, wake_cut);
     let workspace = f.service.sessions.lock().unwrap()[&sid].workspace_root.clone();
     assert!(workspace.join("late.txt").is_file());
-    let params = w11_review_tests::command(
+    let params = test_support::command(
         "late-revert",
         json!({"session_id":sid,"target_checkpoint_id":checkpoint,"expected_seq":f.seq(&sid),"mode":"files_only"}),
     );
@@ -239,7 +234,7 @@ async fn failed_wake_keeps_late_writes_revertible_without_acknowledging_receipt(
         CancellationToken::new()).await;
     assert_eq!(result.applied_file_changes, 1, "{}", result.output);
     assert!(workspace.join("another.txt").is_file());
-    let params = w11_review_tests::command(
+    let params = test_support::command(
         "late-revert-again",
         json!({"session_id":sid,"target_checkpoint_id":checkpoint,"expected_seq":f.seq(&sid),"mode":"files_only"}),
     );
@@ -280,13 +275,7 @@ async fn queued_user_checkpoint_follows_failed_wake_and_keeps_its_write() {
     script_reply(&f);
     script_reply(&f);
     jobs.finish_job_with_result(&job, JobState::Succeeded, Some(0), vec![], None, Some("wrote wake.txt".into()), 1);
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.model.requests.lock().unwrap().is_empty() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    f.until("a request to the model", || !f.model.requests.lock().unwrap().is_empty()).await;
     let mut request = TurnRequest::new("queued user input C").with_input_id("input-C");
     request.accepted_message_id = Some(MessageId::new("accepted-input-C"));
     let c = handle.submit_turn_channel(request).await.unwrap();
@@ -313,7 +302,7 @@ async fn queued_user_checkpoint_follows_failed_wake_and_keeps_its_write() {
         json!({"code":"return await h.write('after-c.txt', 'revert this');","rationale":"Verify C keeps the background write while reverting a later regular write"}),
         CancellationToken::new()).await;
     assert_eq!(result.applied_file_changes, 1, "{}", result.output);
-    let params = w11_review_tests::command(
+    let params = test_support::command(
         "revert-to-c",
         json!({"session_id":sid,"target_checkpoint_id":checkpoint_c,"expected_seq":f.seq(&sid),"mode":"files_only"}),
     );
@@ -377,7 +366,7 @@ async fn provider_failed_wake_pauses_all_notifications_across_restart_until_user
     *f.model.failure_after_script.lock().unwrap() =
         Some(ProviderError::Transport { message: "still offline".into(), retryable: false });
     let submit = |command_id| {
-        w11_review_tests::command(
+        test_support::command(
             command_id,
             json!({
                 "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"Check saved results"}]
@@ -385,24 +374,12 @@ async fn provider_failed_wake_pauses_all_notifications_across_restart_until_user
         )
     };
     restarted.turn_send(&f.admin, submit("user-retry-failed")).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").len() < 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 2).await;
     assert!(paused());
     assert_eq!(store.list_undelivered_job_notifications(Some(&sid)).unwrap().len(), 4);
     script_reply(&f);
     restarted.turn_send(&f.admin, submit("user-retry-ok")).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").len() < 3 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 3).await;
     assert!(!paused());
     for id in ["first-child", "daemon", "command", "next-child"] {
         assert!(delivered(id), "{id}");
@@ -419,13 +396,7 @@ async fn provider_failed_wake_pauses_all_notifications_across_restart_until_user
     script_reply(&f);
     enqueue("normal-daemon", "daemon", "AFTER_RECOVERY_NOTICE");
     jobs.wake_notifications();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while !delivered("normal-daemon") {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.until("the notice of the daemon", || delivered("normal-daemon")).await;
     assert_eq!(f.model.requests.lock().unwrap().len(), 4);
     f.shutdown().await;
 }
@@ -453,13 +424,7 @@ async fn failed_delivery_receipt_rolls_back_the_metered_terminal_event() {
     }]);
     let job = jobs.register_job(JobKind::Exec, "metered job", CancelToken::default());
     jobs.finish_job(&job, JobState::Succeeded, Some(0), vec![], None);
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.model.requests.lock().unwrap().is_empty() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    f.until("a request to the model", || !f.model.requests.lock().unwrap().is_empty()).await;
     let queued = handle.submit_turn_channel(TurnRequest::new("must not start before receipt")).await.unwrap();
     assert_eq!(handle.snapshot().await.unwrap().pending_turns, 1);
     // One usage item, followed by the gated terminal item.
@@ -487,13 +452,7 @@ async fn cancelled_wake_seals_checkpoint_with_receipt() {
     *f.model.pause_after_first.lock().unwrap() = Some(Arc::new(tokio::sync::Notify::new()));
     script_reply(&f);
     jobs.finish_job(&job, JobState::Succeeded, Some(0), vec![], None);
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.model.requests.lock().unwrap().is_empty() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    f.until("a request to the model", || !f.model.requests.lock().unwrap().is_empty()).await;
     assert!(handle.cancel_active_turn().await.unwrap());
     wait_round(&mut rounds, 1).await;
     assert!(f.service.store.get_job_notification(&format!("notif-job-{job}")).unwrap().unwrap().delivered_at.is_some());
@@ -518,13 +477,7 @@ async fn user_stop_keeps_old_and_late_receipts_without_starting_turns() {
     *f.model.pause_after_first.lock().unwrap() = Some(release);
     script_reply(&f);
     let stopped = handle.submit_turn_channel(TurnRequest::new("stopped work")).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.started").is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.until("the start of a turn", || !f.events(&sid, "run.started").is_empty()).await;
     let run = f.events(&sid, "run.started")[0]["run_id"].as_str().unwrap().to_owned();
     let enqueue = |i: u32| {
         let id = format!("old-receipt-{i}");
@@ -542,7 +495,7 @@ async fn user_stop_keeps_old_and_late_receipts_without_starting_turns() {
     f.service
         .turn_interrupt(
             &f.admin,
-            w11_review_tests::command(
+            test_support::command(
                 "explicit-stop",
                 json!({
                     "session_id":sid,"run_id":run,"reason":"user_stop"
@@ -578,5 +531,81 @@ async fn user_stop_keeps_old_and_late_receipts_without_starting_turns() {
             ["deferred_until_user"],
         true
     );
+    f.shutdown().await;
+}
+
+/// A session whose job notice `child` started a turn that failed because the model could not be reached.
+async fn session_with_a_failed_wake() -> (Fixture, String) {
+    let f = Fixture::new();
+    let sid = f.create();
+    f.service.ensure_session(&sid).unwrap();
+    let (jobs, _) = worker_state(&f.service, &sid);
+    *f.model.failure_after_script.lock().unwrap() =
+        Some(ProviderError::Transport { message: "bridge start timed out".into(), retryable: true });
+    let data = json!({"job_id":"child","job_kind":"job.subagent","status":"succeeded","summary":"CHILD_RESULT"});
+    let store = &f.service.store;
+    assert!(store.enqueue_job_notification("child", &sid, "job.subagent", &data.to_string(), 1).unwrap());
+    jobs.wake_notifications();
+    runs_finish(&f, &sid, 1).await;
+    (f, sid)
+}
+
+async fn runs_finish(f: &Fixture, sid: &str, runs: usize) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while f.events(sid, "run.finished").len() < runs {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the run starts and ends by itself");
+}
+
+fn wake_retry_at(f: &Fixture, sid: &str) -> Option<i64> {
+    f.service.store.read_with(|db| harness_store::job_notifications::wake_retry_at(db, sid)).unwrap()
+}
+
+/// Instead of in half a minute.
+fn end_pause_soon(f: &Fixture, sid: &str) {
+    let (key, value) = (format!("job_wake_paused:{sid}"), json!({"retry_at_ms": auth::now_ms() + 300}));
+    f.service.store.write_with(move |tx, _| meta::set(tx, &key, &value)).unwrap();
+}
+
+/// The second try delivered the notice, and nothing of the failure is left.
+async fn assert_second_try_worked(f: &Fixture, sid: &str) {
+    runs_finish(f, sid, 2).await;
+    let second = &f.events(sid, "run.finished")[1];
+    assert_eq!((&second["status"], &second["retry_at_ms"]), (&json!("succeeded"), &Value::Null));
+    assert!(delivered(f, "child").await.delivered_at.is_some());
+    assert_eq!(f.events(sid, "input.enqueued").len(), 1, "both tries belong to the same card");
+    assert_eq!(wake_retry_at(f, sid), None);
+    let failures = f.service.store.read_with(|db| meta::get_raw(db, &format!("job_wake_failures:{sid}")));
+    assert_eq!(failures.unwrap(), None, "the next failure is the first one again");
+}
+
+#[harness_fixture_test::test]
+async fn a_wake_that_failed_for_a_passing_reason_is_tried_again_without_the_user() {
+    let before = auth::now_ms();
+    let (f, sid) = session_with_a_failed_wake().await;
+    let at_ms = wake_retry_at(&f, &sid).expect("the pause has an end");
+    assert!((before + 30_000..=auth::now_ms() + 30_000).contains(&at_ms));
+    assert_eq!(f.events(&sid, "run.finished")[0]["retry_at_ms"], at_ms, "the page can say when");
+    assert_eq!(f.service.store.get_job_notification("child").unwrap().unwrap().delivered_at, None);
+
+    // One round during the pause sets the timer. Nobody wakes the session after that.
+    script_reply(&f);
+    end_pause_soon(&f, &sid);
+    worker_state(&f.service, &sid).0.wake_notifications();
+    assert_second_try_worked(&f, &sid).await;
+    f.shutdown().await;
+}
+
+#[harness_fixture_test::test]
+async fn a_failed_wake_is_tried_again_after_a_restart() {
+    let (f, sid) = session_with_a_failed_wake().await;
+    f.service.shutdown().await;
+    script_reply(&f);
+    end_pause_soon(&f, &sid);
+    f.restart();
+    assert_second_try_worked(&f, &sid).await;
     f.shutdown().await;
 }

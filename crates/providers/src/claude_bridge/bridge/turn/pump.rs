@@ -3,7 +3,7 @@
 use std::ops::ControlFlow::{self, Break, Continue};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use harness_types::{BackendEvent, ModelEvent, NativeItem, ProviderError};
@@ -103,7 +103,14 @@ impl TurnPump {
                 break end;
             }
         };
-        self.release(end).await;
+        self.turn.tool_cancel.cancel();
+        if end == End::Broken || self.client.is_closed() {
+            self.client.kill().await;
+            let mut state = self.turn.entry.state.lock().await;
+            if state.process.as_ref().is_some_and(|process| Arc::ptr_eq(process, &self.client)) {
+                state.cleanup_process_and_files().await;
+            }
+        }
     }
 
     async fn step(&mut self) -> ControlFlow<End> {
@@ -393,19 +400,19 @@ impl TurnPump {
             Err(error) => eprintln!("claude cache baseline {native}: {error}"),
         }
     }
+}
 
-    /// Leaves the session ready for its next turn.
-    async fn release(&self, end: End) {
-        self.turn.tool_cancel.cancel();
-        if end == End::Broken || self.client.is_closed() {
-            self.client.kill().await;
-            let mut state = self.turn.entry.state.lock().await;
-            if state.process.as_ref().is_some_and(|process| Arc::ptr_eq(process, &self.client)) {
-                state.cleanup_process_and_files().await;
-            }
+/// Leaves the session ready for its next turn. Runs before the signals say that this one is over.
+impl Drop for TurnPump {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            // Nobody follows the process any more. The next turn starts a new one.
+            self.turn.tool_cancel.cancel();
+            self.client.kill_detached();
         }
         self.client.clear_turn_channel(self.channel_owner);
-        let mut turns = self.turn.active_turns.lock().expect("active_turns");
+        // A second panic would end the whole program.
+        let mut turns = self.turn.active_turns.lock().unwrap_or_else(PoisonError::into_inner);
         if turns.get(&self.turn.session_id).is_some_and(|active| active.control.run_id() == self.turn.run_id) {
             turns.remove(&self.turn.session_id);
         }

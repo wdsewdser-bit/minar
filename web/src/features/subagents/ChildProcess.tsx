@@ -1,0 +1,49 @@
+import { createMemo, Show } from "solid-js";
+import { Fold } from "../../components/Fold.tsx";
+import { Thinking } from "../timeline/Thinking.tsx";
+import { ToolActivity } from "../timeline/ToolActivity.tsx";
+import { toolActivity } from "../timeline/toolCalls.ts";
+import type { ChildSessionViewData } from "./childView.ts";
+
+export function childProcessCounts(round: ChildSessionViewData) {
+  const tools = toolActivity(round.toolEvents);
+  return {
+    count: tools.length,
+    failed: tools.filter((tool) => tool.state === "failed").length,
+    running: tools.filter((tool) => tool.state === "running").length,
+  };
+}
+
+export function ChildProcess(props: { round: ChildSessionViewData; running: boolean; foldId: string }) {
+  const counts = createMemo(() => childProcessCounts(props.round));
+  const state = () => (counts().running ? "running" : counts().failed ? "failed" : "done");
+  return (
+    <Fold
+      class={`fold act cs-process is-${state()}`}
+      initial={props.running || counts().failed > 0}
+      summary={
+        <>
+          <span class={`act-dot is-${state()}`} aria-hidden="true" />
+          <span class="k">过程</span>
+          <span class="s">
+            {counts().count} 次工具{counts().running ? " · 进行中 " + counts().running : ""}
+          </span>
+          <Show when={counts().failed}>
+            <span class="t group-fail-badge">{counts().failed} 失败</span>
+          </Show>
+          <span class="chev" aria-hidden="true" />
+        </>
+      }
+    >
+      <ToolActivity events={props.round.toolEvents} />
+      <Show when={props.round.reasoningText || props.round.reasoningDeferred}>
+        <Thinking
+          reasoning={props.round.reasoningText}
+          deferred={props.round.reasoningDeferred}
+          live={props.running}
+          foldId={props.foldId}
+        />
+      </Show>
+    </Fold>
+  );
+}

@@ -121,6 +121,25 @@ pub(super) fn current_account(registry: &ProviderRegistry, provider: &str, model
     }
 }
 
+/// The bucket of `usage.get` that holds the readings of this account. An AGY account is named after its bucket.
+fn usage_bucket(account: &str) -> &str {
+    if account.starts_with("claude:") {
+        "claude:weekly"
+    } else if account.starts_with("gpt:") {
+        "gpt:subscription"
+    } else {
+        account
+    }
+}
+
+/// A `provider.warning` about a window that is nearly used up.
+fn warning_payload(code: &str, provider: &str, account: &str, window: Window, message: &str) -> Value {
+    json!({
+        "code": code, "provider_id": provider, "quota_bucket_id": usage_bucket(account), "message": message,
+        "window": window.period.id(), "used_percent": window.used, "reset_at_ms": window.reset,
+    })
+}
+
 pub(super) fn notification_session_route(store: &Store, sid: &str) -> Result<Option<(String, String)>> {
     Ok(store.read_with(|c| {
         let mut q = c.prepare(
@@ -406,7 +425,7 @@ fn record_notice_with_switch(
     switch: bool,
 ) -> Result<()> {
     let Window { period, used, reset } = window;
-    let warning = format!(
+    let banner = format!(
         "订阅额度提醒：{}已用 {used:.1}%，已安排{}。",
         period.label(),
         if warn_only {
@@ -431,43 +450,69 @@ fn record_notice_with_switch(
     };
     let (id, payload) =
         notification(target, if warn_only { "quota.pool_warning" } else { period.notice() }, reset, &summary);
+    let warning = warning_payload("QUOTA_HIGH", &target.provider, &target.account, window, &banner).to_string();
     let target = target.clone();
-    dispatcher.commit(|store| Ok(store.write_with(move |tx, _| {
-        if !tx.query_row(ENABLED, [], |r| r.get::<_, bool>(0))? { return Ok(()); }
-        // A still-high reading must not replace an earlier recovery that has come due.
-        if !warn_only && period == Period::FiveHour && tx.query_row("SELECT EXISTS(SELECT 1 FROM quota_wait
+    dispatcher.commit(|store| {
+        Ok(store.write_with(move |tx, _| {
+            if !tx.query_row(ENABLED, [], |r| r.get::<_, bool>(0))? {
+                return Ok(());
+            }
+            // A still-high reading must not replace an earlier recovery that has come due.
+            if !warn_only
+                && period == Period::FiveHour
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM quota_wait
             WHERE session_id=?1 AND account=?2 AND reset_at_ms<=?3) OR EXISTS(SELECT 1 FROM job_notification
             WHERE session_id=?1 AND kind='quota.resume' AND delivered_at IS NULL
-            AND json_extract(payload,'$.quota_account')=?2)", (&target.sid,&target.account,now), |r| r.get::<_,bool>(0))? {
-            return Ok(());
-        }
-        if warn_only {
-            // A pool warning is not a pause receipt. In particular it must not be
-            // counted as a paused child or suppress a later genuine wrap.
-            let inserted = tx.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
+            AND json_extract(payload,'$.quota_account')=?2)",
+                    (&target.sid, &target.account, now),
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                return Ok(());
+            }
+            if warn_only {
+                // A pool warning is not a pause receipt. In particular it must not be
+                // counted as a paused child or suppress a later genuine wrap.
+                let inserted = tx.execute(
+                    "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
                 SELECT ?1,id,last_seq+1,'provider.warning',1,?3,?4 FROM stream WHERE id=?2
-                ON CONFLICT(event_id) DO NOTHING", (format!("evt_{id}"), &target.sid, now,
-                json!({"code":"QUOTA_HIGH","provider_id":target.provider,"message":warning,"window":period.id(),
-                    "used_percent":used,"reset_at_ms":reset}).to_string()))?;
-            if inserted != 0 { tx.execute("UPDATE stream SET last_seq=last_seq+1 WHERE id=?1", [&target.sid])?; }
-            return Ok(());
-        }
-        // Never use a changed reset timestamp to re-notify before the prior period expires.
-        let fresh = tx.execute("INSERT INTO quota_notice(session_id,account,window,reset_at_ms)
+                ON CONFLICT(event_id) DO NOTHING",
+                    (format!("evt_{id}"), &target.sid, now, &warning),
+                )?;
+                if inserted != 0 {
+                    tx.execute("UPDATE stream SET last_seq=last_seq+1 WHERE id=?1", [&target.sid])?;
+                }
+                return Ok(());
+            }
+            // Never use a changed reset timestamp to re-notify before the prior period expires.
+            let fresh = tx.execute(
+                "INSERT INTO quota_notice(session_id,account,window,reset_at_ms)
              SELECT ?1,?2,?3,?4 WHERE EXISTS(SELECT 1 FROM session WHERE id=?1 AND state IN ('idle','running'))
              ON CONFLICT(session_id,account,window) DO UPDATE SET reset_at_ms=excluded.reset_at_ms
-             WHERE quota_notice.reset_at_ms<=?5", (&target.sid,&target.account,period.id(),reset,now))?;
-        if fresh == 0 { return Ok(()); }
-        let seq: i64 = tx.query_row("UPDATE stream SET last_seq=last_seq+1 WHERE id=?1 RETURNING last_seq", [&target.sid], |r| r.get(0))?;
-        tx.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
-            VALUES (?1,?2,?3,'provider.warning',1,?4,?5)", (format!("evt_{id}"),&target.sid,seq,now,
-            json!({"code":"QUOTA_HIGH","provider_id":target.provider,"message":warning,"window":period.id(),"used_percent":used,"reset_at_ms":reset}).to_string()))?;
-        harness_store::enqueue_job_notification_in_tx(tx,&id,&target.sid,period.notice(),&payload,now)?;
-        if period == Period::FiveHour {
-            tx.execute(WAIT, (&target.sid,&target.account,&target.provider,&target.model,reset,false))?;
-        }
-        Ok(())
-    })?))
+             WHERE quota_notice.reset_at_ms<=?5",
+                (&target.sid, &target.account, period.id(), reset, now),
+            )?;
+            if fresh == 0 {
+                return Ok(());
+            }
+            let seq: i64 = tx.query_row(
+                "UPDATE stream SET last_seq=last_seq+1 WHERE id=?1 RETURNING last_seq",
+                [&target.sid],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
+            VALUES (?1,?2,?3,'provider.warning',1,?4,?5)",
+                (format!("evt_{id}"), &target.sid, seq, now, &warning),
+            )?;
+            harness_store::enqueue_job_notification_in_tx(tx, &id, &target.sid, period.notice(), &payload, now)?;
+            if period == Period::FiveHour {
+                tx.execute(WAIT, (&target.sid, &target.account, &target.provider, &target.model, reset, false))?;
+            }
+            Ok(())
+        })?)
+    })
 }
 
 /// Called only for the terminal provider failure of an actual session turn, never for an isolated probe.
@@ -1047,21 +1092,4 @@ impl RuntimeService {
             }
         }
     }
-}
-
-#[cfg(test)]
-#[test]
-fn resume_summary_names_subagents_when_only_they_paused() {
-    let names = vec!["art12".to_owned()];
-    let child_only = resume_summary(false, &names);
-    assert!(
-        child_only.starts_with("子代理 art12")
-            && child_only.contains("本会话自身没有暂停")
-            && child_only.contains("resume"),
-        "{child_only}"
-    );
-    assert!(!child_only.contains("请读账本继续"));
-    let own = resume_summary(true, &names);
-    assert!(own.starts_with(RESUME) && own.contains("以下子代理因额度收尾暂停：art12"));
-    assert_eq!(resume_summary(false, &[]), RESUME);
 }

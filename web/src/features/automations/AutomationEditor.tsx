@@ -1,5 +1,5 @@
 import { createSignal, type JSX, Show } from "solid-js";
-import { Select } from "../../components/ui.tsx";
+import { Select } from "../../components/Select.tsx";
 import type { AutomationInput, AutomationRecord, AutomationSchedule, ProviderStatus } from "../../rpc/wire.ts";
 import type { ModelPoolItem, ThinkingLevel, TierBindingTarget } from "../../types.ts";
 import { ModelChoice } from "../models/ModelChoice.tsx";
@@ -89,7 +89,7 @@ export function AutomationEditor(
 
   return (
     <form class="auto-editor" onSubmit={(event) => void submit(event)}>
-      <div class="sv2-subblock-h">{initial.id ? "编辑定时任务" : "新建定时任务"}</div>
+      <div class="settings-subblock-h">{initial.id ? "编辑定时任务" : "新建定时任务"}</div>
       <div class="auto-grid">
         <label class="field">
           <span>任务名称</span>

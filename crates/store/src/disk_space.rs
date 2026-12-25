@@ -28,7 +28,7 @@ pub(crate) fn check_disk_space_budget(
 ) -> Result<(), StoreError> {
     let available = match budget.simulated_free_bytes {
         Some(v) => v,
-        None => available_disk_bytes(root_dir)?,
+        None => volume_space(root_dir)?.available,
     };
     if available < budget.fail_closed_free_bytes
         || required > available
@@ -39,8 +39,16 @@ pub(crate) fn check_disk_space_budget(
     Ok(())
 }
 
+/// The volume that holds a path, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VolumeSpace {
+    pub available: u64,
+    pub total: u64,
+}
+
+/// Space on the volume of `path`, which has to exist.
 #[cfg(windows)]
-pub(crate) fn available_disk_bytes(path: &Path) -> Result<u64, StoreError> {
+pub fn volume_space(path: &Path) -> Result<VolumeSpace, StoreError> {
     use std::os::windows::ffi::OsStrExt;
 
     #[link(name = "kernel32")]
@@ -62,11 +70,12 @@ pub(crate) fn available_disk_bytes(path: &Path) -> Result<u64, StoreError> {
     if ok == 0 {
         return Err(StoreError::Io(std::io::Error::last_os_error()));
     }
-    Ok(free_available)
+    Ok(VolumeSpace { available: free_available, total: total_bytes })
 }
 
+/// Space on the volume of `path`, which has to exist.
 #[cfg(unix)]
-pub(crate) fn available_disk_bytes(path: &Path) -> Result<u64, StoreError> {
+pub fn volume_space(path: &Path) -> Result<VolumeSpace, StoreError> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -78,11 +87,11 @@ pub(crate) fn available_disk_bytes(path: &Path) -> Result<u64, StoreError> {
     if rc != 0 {
         return Err(StoreError::Io(std::io::Error::last_os_error()));
     }
-    let avail = (stat.f_bavail as u128).saturating_mul(stat.f_frsize as u128);
-    Ok(avail.min(u64::MAX as u128) as u64)
+    let bytes = |blocks: u128| blocks.saturating_mul(stat.f_frsize as u128).min(u64::MAX as u128) as u64;
+    Ok(VolumeSpace { available: bytes(stat.f_bavail as u128), total: bytes(stat.f_blocks as u128) })
 }
 
 #[cfg(not(any(windows, unix)))]
-pub(crate) fn available_disk_bytes(_path: &Path) -> Result<u64, StoreError> {
-    Ok(u64::MAX)
+pub fn volume_space(_path: &Path) -> Result<VolumeSpace, StoreError> {
+    Ok(VolumeSpace { available: u64::MAX, total: u64::MAX })
 }

@@ -1,6 +1,5 @@
-import { createEffect, createSignal, For, on, Show } from "solid-js";
+import { createSignal, For, Show } from "solid-js";
 import { SettingsRow } from "../../components/SettingsCard.tsx";
-import { errorText } from "../../lib/errors.ts";
 import {
   type AccountCardProps,
   AccountPool,
@@ -9,6 +8,7 @@ import {
   type PoolAccount,
   type PoolStatus,
 } from "./AccountPool.tsx";
+import { type AgyImport, createAgyImport } from "./createAgyImport.ts";
 
 interface AgyAccount extends PoolAccount {
   slot: string;
@@ -30,11 +30,7 @@ const LOGIN_STATE: Record<string, string> = {
 
 export function AgyLogin(props: AccountCardProps) {
   const pool = createAccountPool<AgyStatus>("agy", props);
-  const [code, setCode] = createSignal("");
-  const [pasting, setPasting] = createSignal(false);
-  const [json, setJson] = createSignal("");
-  let fileInput: HTMLInputElement | undefined;
-  createEffect(on(pool.pending, (pending) => !pending && setCode("")));
+  const credentials = createAgyImport(pool);
 
   const loginState = () => pool.status()?.login_state ?? "idle";
   const state = () => {
@@ -43,13 +39,6 @@ export function AgyLogin(props: AccountCardProps) {
     return pool.status()?.accounts.length
       ? ""
       : "当前使用全局默认 agy 凭据；点击下方按钮用浏览器逐个登录即可开启多号轮换。";
-  };
-  const loginPage = () => {
-    try {
-      return authorizationUrl(pool.status()?.authorization_url, "https://accounts.google.com");
-    } catch {
-      return "";
-    }
   };
   /** Named plans, or numbers when the CLI only said how many there are. */
   const plans = () => {
@@ -73,39 +62,11 @@ export function AgyLogin(props: AccountCardProps) {
       await call("cancel_login");
       return "已取消当前 AGY 登录。";
     });
-  const importFiles = (list: FileList | null) => {
-    const files = [...(list ?? [])];
-    // Without this, choosing the same file again would not be a change.
-    if (fileInput) fileInput.value = "";
-    if (!files.length) return;
-    return pool.run(async (call) => {
-      const failed: string[] = [];
-      for (const file of files) {
-        try {
-          await call("import", { json: await file.text() });
-        } catch (reason) {
-          failed.push(`${file.name}: ${errorText(reason)}`);
-        }
-      }
-      const done = files.length - failed.length;
-      if (!done) throw new Error(`导入失败：${failed.join("；")}`);
-      return failed.length
-        ? `成功导入 ${done} 个账号；部分失败：${failed.join("；")}`
-        : `已成功导入 ${done} 个 AGY 账号并完成凭证校验。`;
-    });
-  };
-  const importText = () =>
-    pool.run(async (call) => {
-      await call("import", { json: json().trim() });
-      setJson("");
-      setPasting(false);
-      return "已成功导入 AGY 账号并完成凭证校验。";
-    });
 
   return (
     <AccountPool
       title="AGY 账号池（agy_gateway）"
-      sub="每个账号独立隔离在 ~/.harness/agy-accounts/ 下，按 --gemini_dir 切换而不改动 Windows 凭据管理器。未添加任何账号时沿用本机全局 agy 登录。"
+      sub="每个账号单独保存在 ~/.harness/agy-accounts/ 下，切换账号不会改动本机 agy 自己的登录。未添加任何账号时沿用本机的 agy 登录。"
       aria-label="AGY 账号池"
       name="AGY"
       pool={pool}
@@ -122,55 +83,13 @@ export function AgyLogin(props: AccountCardProps) {
         </>
       )}
     >
-      <SettingsRow
-        title="添加 / 重登账号"
-        desc="支持浏览器直登、手动粘贴授权码，或直接导入 CPA / AGY 导出的 OAuth JSON 凭证（可一次多选多个文件）。同一邮箱会自动覆盖更新。"
-        note={
-          <Show when={loginPage()}>
-            <p>
-              <a href={loginPage()} target="_blank" rel="noopener noreferrer">
-                {pool.status()?.browser_opened_by_cli
-                  ? "打开 Google 授权页（浏览器未自动弹出时点此）"
-                  : "打开 Google 授权页"}
-              </a>
-            </p>
-          </Show>
-        }
-      >
-        <div class="settings-actions">
-          <button type="button" class="btn-primary btn-sm" disabled={pool.busy()} onClick={() => void add("browser")}>
-            用浏览器添加账号
-          </button>
-          <button type="button" class="btn-secondary btn-sm" disabled={pool.busy()} onClick={() => void add("manual")}>
-            手动粘贴码添加（远程）
-          </button>
-          <button type="button" class="btn-secondary btn-sm" disabled={pool.busy()} onClick={() => fileInput?.click()}>
-            导入 CPA 凭证（JSON）
-          </button>
-          <button
-            type="button"
-            class="btn-ghost btn-sm"
-            aria-expanded={pasting()}
-            disabled={pool.busy()}
-            onClick={() => setPasting((open) => !open)}
-          >
-            {pasting() ? "收起粘贴框" : "粘贴 JSON"}
-          </button>
-          <input
-            ref={fileInput}
-            type="file"
-            accept=".json,application/json"
-            multiple
-            hidden
-            onChange={(event) => void importFiles(event.currentTarget.files)}
-          />
-          <Show when={pool.pending()}>
-            <button type="button" class="btn-ghost btn-sm" disabled={pool.busy()} onClick={() => void cancel()}>
-              取消登录
-            </button>
-          </Show>
-        </div>
-      </SettingsRow>
+      <AddAccount
+        status={pool.status()}
+        busy={pool.busy()}
+        credentials={credentials}
+        onAdd={(method) => void add(method)}
+        onCancel={pool.pending() ? () => void cancel() : undefined}
+      />
       <Show when={loginState() === "pending_plan"}>
         <SettingsRow title="选择 AGY 计划" desc="请选择此 Google 账号对应的 AGY 计划：">
           <div class="settings-actions">
@@ -190,58 +109,147 @@ export function AgyLogin(props: AccountCardProps) {
         </SettingsRow>
       </Show>
       <Show when={loginState() === "pending_manual"}>
-        <SettingsRow
-          stack
-          title="粘贴回调授权码"
-          desc="在授权页完成登录后，把页面给出的授权码或完整回调 URL 粘贴到这里。"
-        >
-          <form
-            class="settings-entry"
-            onSubmit={(event) => {
-              event.preventDefault();
-              if (code().trim()) void submit(code().trim(), "已提交授权码，正在等待 AGY 完成凭据落盘…");
-            }}
-          >
-            <input
-              aria-label="授权码或回调 URL"
-              placeholder="粘贴授权码或回调 URL"
-              autocomplete="off"
-              value={code()}
-              onInput={(event) => setCode(event.currentTarget.value)}
-            />
-            <button type="submit" class="btn-primary btn-sm" disabled={pool.busy() || !code().trim()}>
-              提交授权码
-            </button>
-          </form>
-        </SettingsRow>
+        <LoginCode
+          busy={pool.busy()}
+          onSubmit={(code) => void submit(code, "已提交授权码，正在等待 AGY 完成凭据落盘…")}
+        />
       </Show>
-      <Show when={pasting()}>
-        <SettingsRow
-          stack
-          title="粘贴 CPA / AGY 凭证 JSON"
-          desc="支持 CPA 导出的 antigravity-*.json 或 AGY StoredToken JSON，提交后自动调用 agy 校验并落槽。"
-        >
-          <textarea
-            class="code-input"
-            aria-label="凭证 JSON"
-            rows={4}
-            spellcheck={false}
-            placeholder='{"access_token":"...","refresh_token":"...","email":"...","expired":"..."}'
-            value={json()}
-            onInput={(event) => setJson(event.currentTarget.value)}
-          />
-          <div class="settings-actions">
-            <button
-              type="button"
-              class="btn-primary btn-sm"
-              disabled={pool.busy() || !json().trim()}
-              onClick={() => void importText()}
-            >
-              校验并导入
-            </button>
-          </div>
-        </SettingsRow>
+      <Show when={credentials.pasting()}>
+        <PastedCredentials busy={pool.busy()} credentials={credentials} />
       </Show>
     </AccountPool>
+  );
+}
+
+/** The ways to add an account, and the login page while a login waits for it. */
+function AddAccount(props: {
+  status: AgyStatus | undefined;
+  busy: boolean;
+  credentials: AgyImport;
+  onAdd: (method: "browser" | "manual") => void;
+  /** Set while a login is pending. */
+  onCancel?: () => void;
+}) {
+  let fileInput: HTMLInputElement | undefined;
+  const loginPage = () => {
+    try {
+      return authorizationUrl(props.status?.authorization_url, "https://accounts.google.com");
+    } catch {
+      return "";
+    }
+  };
+  const importFiles = (list: FileList | null) => {
+    const files = [...(list ?? [])];
+    // Without this, choosing the same file again would not be a change.
+    if (fileInput) fileInput.value = "";
+    if (files.length) void props.credentials.importFiles(files);
+  };
+  return (
+    <SettingsRow
+      title="添加 / 重登账号"
+      desc="支持浏览器直登、手动粘贴授权码，或直接导入 CPA / AGY 导出的 OAuth JSON 凭证（可一次多选多个文件）。同一邮箱会自动覆盖更新。"
+      note={
+        <Show when={loginPage()}>
+          <p>
+            <a href={loginPage()} target="_blank" rel="noopener noreferrer">
+              {props.status?.browser_opened_by_cli
+                ? "打开 Google 授权页（浏览器未自动弹出时点此）"
+                : "打开 Google 授权页"}
+            </a>
+          </p>
+        </Show>
+      }
+    >
+      <div class="settings-actions">
+        <button type="button" class="btn-primary btn-sm" disabled={props.busy} onClick={() => props.onAdd("browser")}>
+          用浏览器添加账号
+        </button>
+        <button type="button" class="btn-secondary btn-sm" disabled={props.busy} onClick={() => props.onAdd("manual")}>
+          手动粘贴码添加（远程）
+        </button>
+        <button type="button" class="btn-secondary btn-sm" disabled={props.busy} onClick={() => fileInput?.click()}>
+          导入 CPA 凭证（JSON）
+        </button>
+        <button
+          type="button"
+          class="btn-ghost btn-sm"
+          aria-expanded={props.credentials.pasting()}
+          disabled={props.busy}
+          onClick={() => props.credentials.setPasting((open) => !open)}
+        >
+          {props.credentials.pasting() ? "收起粘贴框" : "粘贴 JSON"}
+        </button>
+        <input
+          ref={fileInput}
+          type="file"
+          accept=".json,application/json"
+          multiple
+          hidden
+          onChange={(event) => importFiles(event.currentTarget.files)}
+        />
+        <Show when={props.onCancel}>
+          <button type="button" class="btn-ghost btn-sm" disabled={props.busy} onClick={() => props.onCancel?.()}>
+            取消登录
+          </button>
+        </Show>
+      </div>
+    </SettingsRow>
+  );
+}
+
+/** The field for what the login page answered. It is empty again for the next login. */
+function LoginCode(props: { busy: boolean; onSubmit: (code: string) => void }) {
+  const [code, setCode] = createSignal("");
+  return (
+    <SettingsRow stack title="粘贴回调授权码" desc="在授权页完成登录后，把页面给出的授权码或完整回调 URL 粘贴到这里。">
+      <form
+        class="settings-entry"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (code().trim()) props.onSubmit(code().trim());
+        }}
+      >
+        <input
+          aria-label="授权码或回调 URL"
+          placeholder="粘贴授权码或回调 URL"
+          autocomplete="off"
+          value={code()}
+          onInput={(event) => setCode(event.currentTarget.value)}
+        />
+        <button type="submit" class="btn-primary btn-sm" disabled={props.busy || !code().trim()}>
+          提交授权码
+        </button>
+      </form>
+    </SettingsRow>
+  );
+}
+
+function PastedCredentials(props: { busy: boolean; credentials: AgyImport }) {
+  return (
+    <SettingsRow
+      stack
+      title="粘贴 CPA / AGY 凭证 JSON"
+      desc="支持 CPA 导出的 antigravity-*.json 或 AGY StoredToken JSON，提交后自动调用 agy 校验并落槽。"
+    >
+      <textarea
+        class="code-input"
+        aria-label="凭证 JSON"
+        rows={4}
+        spellcheck={false}
+        placeholder='{"access_token":"...","refresh_token":"...","email":"...","expired":"..."}'
+        value={props.credentials.text()}
+        onInput={(event) => props.credentials.setText(event.currentTarget.value)}
+      />
+      <div class="settings-actions">
+        <button
+          type="button"
+          class="btn-primary btn-sm"
+          disabled={props.busy || !props.credentials.text().trim()}
+          onClick={() => void props.credentials.importText()}
+        >
+          校验并导入
+        </button>
+      </div>
+    </SettingsRow>
   );
 }

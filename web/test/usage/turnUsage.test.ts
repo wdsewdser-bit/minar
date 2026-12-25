@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToString } from "solid-js/web";
 import { getSessionTimelineProjection } from "../../src/features/timeline/projection.ts";
+import { latestChatGptFast } from "../../src/features/usage/quota.ts";
 import { formatTurnUsage } from "../../src/features/usage/turnUsage.ts";
-import { latestChatGptFast } from "../../src/features/usage/usage.ts";
 import { reduceState } from "../../src/state/reducer.ts";
 import { createInitialState } from "../../src/state/selectors.ts";
 import type { DurableEvent } from "../../src/types.ts";
@@ -24,7 +24,7 @@ test("Fast reflects the latest Codex request tier, regardless of the response ti
 });
 
 const { load } = await ssrServer();
-const { MessageList } = await load("/src/features/timeline/Messages.tsx");
+const { MessageList } = await load("/src/features/timeline/MessageList.tsx");
 
 const visible = (html: string) =>
   html

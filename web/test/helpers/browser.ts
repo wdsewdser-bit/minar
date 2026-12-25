@@ -210,6 +210,9 @@ async function startBrowser(exe: string) {
     socket.addEventListener("message", ({ data }) => {
       const message = JSON.parse(data);
       waiting.get(message.id)?.(message);
+      // A page with unsent text asks before it is left. Nobody else would answer, and the next page would never load.
+      if (message.method === "Page.javascriptDialogOpening" && message.params.type === "beforeunload")
+        command("Page.handleJavaScriptDialog", { accept: true }, message.sessionId).catch(() => undefined);
     });
     socket.addEventListener("close", () => {
       for (const settle of waiting.values()) settle({ error: { message: "the browser closed" } });
@@ -258,10 +261,9 @@ export async function inBrowser(
   const { command, origin } = await stage;
   const { browserContextId } = await command("Target.createBrowserContext");
   try {
-    const { targetId } = await command("Target.createTarget", { url: "about:blank", browserContextId });
-    const { sessionId } = await command("Target.attachToTarget", { targetId, flatten: true });
+    let targetId: string | undefined;
+    let sessionId: string;
     const page = (method: string, params = {}) => command(method, params, sessionId);
-    await page("Page.bringToFront");
     const evaluate = async (expression: string) => {
       const result = await page("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
       if (result.exceptionDetails) throw new Error(result.result.description ?? result.exceptionDetails.text);
@@ -272,18 +274,30 @@ export async function inBrowser(
       await page("Input.dispatchKeyEvent", { type: "keyUp", ...event, text: undefined });
     };
     const url = new URL(source.endsWith(".tsx") ? `${FIXTURE}?entry=${source}` : source, origin);
-    let visit = 0;
+    let size: [width: number, height: number] | undefined;
+    const resize = async (width: number, height: number) => {
+      size = [width, height];
+      const mobile = width < 500;
+      await page("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile });
+      await page("Emulation.setTouchEmulationEnabled", { enabled: mobile });
+    };
+    // Every visit gets a tab of its own: a step back that the last page still has to do would take the new page away.
     const load = async () => {
-      if (visit) await page("Storage.clearDataForOrigin", { origin: url.origin, storageTypes: "all" });
-      url.searchParams.set("visit", String(++visit));
+      const last = targetId;
+      ({ targetId } = await command("Target.createTarget", { url: "about:blank", browserContextId }));
+      ({ sessionId } = await command("Target.attachToTarget", { targetId, flatten: true }));
+      await page("Page.enable");
+      await page("Page.bringToFront");
+      if (size) await resize(...size);
+      if (last) {
+        await command("Target.closeTarget", { targetId: last });
+        await page("Storage.clearDataForOrigin", { origin: url.origin, storageTypes: "all" });
+      }
       const navigation = await page("Page.navigate", { url: url.href });
       assert.equal(navigation.errorText, undefined);
       // The first visit compiles the module and all its imports.
       await until(
-        () =>
-          evaluate(
-            `new URLSearchParams(location.search).get("visit") === "${visit}" && document.readyState === "complete"`,
-          ).catch(() => false),
+        () => evaluate(`location.origin === "${url.origin}" && document.readyState === "complete"`).catch(() => false),
         "page load",
       );
     };
@@ -303,11 +317,7 @@ export async function inBrowser(
     };
     const tab: Tab = {
       reload: load,
-      resize: async (width, height) => {
-        const mobile = width < 500;
-        await page("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile });
-        await page("Emulation.setTouchEmulationEnabled", { enabled: mobile });
-      },
+      resize,
       hover: ([x, y]) => page("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }),
       drag: async (from, to) => {
         const mouse = (type: string, [x, y]: [number, number], buttons: number) =>

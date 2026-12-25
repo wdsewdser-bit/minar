@@ -1,16 +1,16 @@
-//! report 工具附图：只读会话工作区内的图片文件，复制进 blob 存储，展示不依赖原文件之后的变化。
 //! Report images: workspace-only image files copied into blob storage so later file edits do not change what was shown.
+use crate::images::sniff_image;
 use harness_store::Store;
 use harness_types::ToolImage;
 use serde_json::Value;
 use std::path::Path;
 
-/// 防呆上限，不是产品限制 / A sanity guard, not a product limit.
+/// A sanity guard, not a product limit.
 pub const MAX_REPORT_IMAGES: usize = 32;
-/// 单张上限 / Per-image size limit.
+/// Per-image size limit.
 pub const MAX_REPORT_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 
-/// 解析 report 的 images 参数；缺省或 null 表示不附图 / Parse the optional images argument.
+/// Parse the optional images argument.
 pub fn parse_report_image_paths(value: Option<&Value>) -> Result<Vec<String>, String> {
     let Some(value) = value.filter(|v| !v.is_null()) else { return Ok(Vec::new()) };
     let items = value
@@ -34,7 +34,7 @@ pub fn parse_report_image_paths(value: Option<&Value>) -> Result<Vec<String>, St
         .collect()
 }
 
-/// 校验并复制图片进 blob 存储 / Validate each path and copy its bytes into the blob store.
+/// Validate each path and copy its bytes into the blob store.
 pub fn load_report_images(workspace_root: &Path, store: &Store, paths: &[String]) -> Result<Vec<ToolImage>, String> {
     if paths.len() > MAX_REPORT_IMAGES {
         return Err(format!(
@@ -70,40 +70,6 @@ pub fn load_report_images(workspace_root: &Path, store: &Store, paths: &[String]
         out.push(ToolImage { blob, path: resolved.to_string_lossy().into_owned(), width, height });
     }
     Ok(out)
-}
-
-/// 按文件头识别类型与尺寸 / Detect media type and dimensions from the header bytes.
-pub fn sniff_image(bytes: &[u8]) -> Option<(&'static str, u32, u32)> {
-    let dims = |w: u32, h: u32| (w > 0 && h > 0).then_some((w, h));
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        let (w, h) = crate::browser::image_dimensions(bytes)?;
-        let mime = if bytes[0] == 0x89 { "image/png" } else { "image/jpeg" };
-        return dims(w, h).map(|(w, h)| (mime, w, h));
-    }
-    if (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) && bytes.len() >= 10 {
-        let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
-        let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
-        return dims(w, h).map(|(w, h)| ("image/gif", w, h));
-    }
-    if bytes.len() >= 30 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        let (w, h) = match &bytes[12..16] {
-            b"VP8 " => (
-                (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3fff) as u32,
-                (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3fff) as u32,
-            ),
-            b"VP8L" => {
-                let b = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
-                ((b & 0x3fff) + 1, ((b >> 14) & 0x3fff) + 1)
-            }
-            b"VP8X" => (
-                u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]) + 1,
-                u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]) + 1,
-            ),
-            _ => return None,
-        };
-        return dims(w, h).map(|(w, h)| ("image/webp", w, h));
-    }
-    None
 }
 
 #[cfg(test)]

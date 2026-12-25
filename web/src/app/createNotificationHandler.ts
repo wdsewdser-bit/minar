@@ -3,7 +3,6 @@ import type { createComposerSubmit } from "../features/composer/createComposerSu
 import { restartChildPollOnDispatch } from "../features/subagents/childView.ts";
 import type { createSubagentSync } from "../features/subagents/createSubagentSync.ts";
 import { boardChanged } from "../features/subagents/subagentPoll.ts";
-import type { createUsagePolling } from "../features/usage/createUsagePolling.ts";
 import { notifyPref } from "../lib/prefs.ts";
 import type { HarnessRpcClient, RpcNotification } from "../rpc/client.ts";
 import type { SafeRpc } from "../rpc/safeRpc.ts";
@@ -29,7 +28,8 @@ export function createNotificationHandler(deps: {
     client: HarnessRpcClient;
     composer: Pick<ReturnType<typeof createComposerSubmit>, "keepHome" | "reconcileUnconfirmedSends">;
     subagents: Pick<ReturnType<typeof createSubagentSync>, "childView" | "refreshSubagents" | "restartChildPoll">;
-    usage: Pick<ReturnType<typeof createUsagePolling>, "noteStreamActivity" | "setUsageRefreshPending">;
+    readUsageSoon: () => void;
+    noteStreamActivity: (sessionId: string) => void;
     refreshProviders: () => Promise<unknown>;
   };
 }) {
@@ -65,7 +65,7 @@ export function createNotificationHandler(deps: {
   };
 
   const onEvent = (event: DurableEvent) => {
-    const { client, composer, subagents, usage, refreshProviders } = later();
+    const { client, composer, subagents, readUsageSoon, refreshProviders } = later();
     if (needsPartBaseline(state().sessions[event.stream_id], event)) {
       void safeRpc(() => client.rebaselineTimeline());
       return;
@@ -97,7 +97,7 @@ export function createNotificationHandler(deps: {
     )
       void safeRpc(refreshProviders);
     if (event.type === "run.finished" || event.type === "context.activated" || event.type === "context.usage")
-      usage.setUsageRefreshPending(true);
+      readUsageSoon();
   };
 
   return (note: RpcNotification) => {
@@ -111,7 +111,7 @@ export function createNotificationHandler(deps: {
         onEvent(note.event);
         break;
       case "stream.snapshot":
-        later().usage.noteStreamActivity(note.block.session_id);
+        later().noteStreamActivity(note.block.session_id);
         dispatch({ type: "stream.snapshot", block: note.block });
         break;
       case "server.warning":

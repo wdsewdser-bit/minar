@@ -7,18 +7,33 @@ where
     B: RuntimeBackend,
     T: ToolRunner,
 {
-    pub(super) async fn record_note(&mut self, note: LedgerNoteEntry) -> Result<(), RuntimeError> {
+    /// Returns the position of the event.
+    pub(super) async fn record_note(&mut self, note: LedgerNoteEntry) -> Result<u64, RuntimeError> {
         if self.tower_engine.is_none() {
             return Err(RuntimeError::InvalidArgument("context_config is required for record_note".to_string()));
         }
         let (store, sid, stored) = (Arc::clone(&self.store), self.session_id.clone(), note.clone());
-        tokio::task::spawn_blocking(move || execute_store_record_note(&store, &sid, &stored))
+        let events = tokio::task::spawn_blocking(move || execute_store_record_note(&store, &sid, &stored))
             .await
             .map_err(|err| RuntimeError::Store(format!("record_note task failed: {err}")))??;
         if let Some(engine) = self.tower_engine.as_mut() {
             engine.upsert_note(note);
         }
-        Ok(())
+        Ok(events.last().map_or(0, |(seq, _)| *seq))
+    }
+
+    /// The tower keeps the note as revoked, as it would after a replay of the events. Returns whether the session had
+    /// the note, and its newest position.
+    pub(super) async fn delete_note(&mut self, note_id: String) -> Result<(bool, u64), RuntimeError> {
+        let (store, sid) = (Arc::clone(&self.store), self.session_id.clone());
+        let (note, seq) = tokio::task::spawn_blocking(move || execute_store_delete_note(&store, &sid, &note_id))
+            .await
+            .map_err(|err| RuntimeError::Store(format!("delete_note task failed: {err}")))??;
+        let deleted = note.is_some();
+        if let (Some(engine), Some(note)) = (self.tower_engine.as_mut(), note) {
+            engine.upsert_note(note);
+        }
+        Ok((deleted, seq))
     }
 
     pub(super) fn extract_turn_notes(
@@ -81,7 +96,6 @@ where
                     let res = extract_notes_with_seqs(text, &self.features, &valid_seqs);
                     rejections.extend(res.diagnostics);
                     for mut tag in res.notes {
-                        // 与服务端旧路径一致地规范化枚举，避免笔记使整回合事务失败。
                         // Normalize enums like the legacy server path so notes cannot abort a turn transaction.
                         if !matches!(
                             tag.kind.as_str(),
@@ -118,7 +132,7 @@ where
 /// Sequence numbers of the session's stored messages. When they cannot be read the set is empty,
 /// and a note that points at one of them is stored as unverified.
 fn stored_message_seqs(store: &Store, session: &str) -> BTreeSet<u64> {
-    store.read_with(|c| harness_store::part_compaction::session_seqs(c, session, u64::MAX)).unwrap_or_else(|err| {
+    store.read_with(|c| harness_store::part_packing::session_seqs(c, session, u64::MAX)).unwrap_or_else(|err| {
         eprintln!(
             "session {session}: could not read the stored sequence numbers, note evidence stays unverified: {err}"
         );

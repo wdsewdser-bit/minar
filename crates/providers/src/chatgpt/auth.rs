@@ -32,7 +32,7 @@ pub enum AuthError {
     ExpiredAttempt,
     #[error("OAuth authorization denied")]
     AuthorizationDenied,
-    #[error("OS keyring unavailable or corrupted; no plaintext fallback")]
+    #[error("the saved login cannot be read or written; the log of the server has the reason")]
     KeyringUnavailable,
     #[error("ChatGPT login required; no other account/provider fallback")]
     LoginRequired,

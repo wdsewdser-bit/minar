@@ -1,100 +1,58 @@
-//! 常驻预热 Node.js `run_code` 执行器与 IPC 宿主桥接（W12）。
-//! Persistent pre-warmed Node.js `run_code` runner lifecycle, cancellation/process-tree teardown,
-//! and NDJSON IPC host callback bridge (W12).
+//! The resident Node process of a session that runs `run_code` programs, and the loop that serves their `h.*` calls.
 
-use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::jobs::CancelToken;
-use crate::windows_process::{
-    bounded_wait_child, spawn_reaper_thread, spawn_tree_with_hooks, terminate_process_tree_toolhelp, JobObject,
-    ProcessControlHooks, SpawnTreeOutcome, DEFAULT_CLEANUP_TIMEOUT,
+use crate::process_tree::DEFAULT_CLEANUP_TIMEOUT;
+use crate::{CancelToken, ToolGateway, ToolsError};
+
+mod process;
+mod protocol;
+
+pub use process::resolve_runner_script;
+use process::{KillHandle, RunnerEvent, RunnerProcess};
+pub use protocol::{
+    cancelled, decode_exec_result, encode_tools_error_info, exec_frame, frame_line, parse_frame, reply_frame,
+    runner_exited, runner_not_started, stderr_summary, timed_out, RunCodeErrorInfo, RunCodeExecOutcome,
 };
-use crate::{ToolGateway, ToolsError};
 
-#[cfg(not(windows))]
-use crate::windows_process::join_until;
-
-static PING_SEQ: AtomicU64 = AtomicU64::new(1);
-const MAX_STDERR_TAIL: usize = 32;
-
-/// 常驻 Node Runner 配置 / Configuration for the persistent Node `run_code` runner.
+/// Configuration for the persistent Node `run_code` runner.
 #[derive(Clone, Debug)]
 pub struct RunCodeConfig {
-    /// Node.js 可执行文件路径（默认读取 `HARNESS_NODE_BIN` 或 `node`）。
+    /// The node program (`HARNESS_NODE_BIN`, or `node`).
     pub node_binary: PathBuf,
-    /// `runners/run-code/runner.mjs` 路径；为 None 时自动发现。
+    /// `runners/run-code/runner.mjs`; found by itself if None.
     pub runner_script: Option<PathBuf>,
-    /// 单次 `run_code` 默认执行超时 / Default execution timeout.
+    /// Default execution timeout.
     pub default_timeout: Duration,
-    /// 启动等待 `ready` 握手超时 / Startup timeout awaiting `ready` handshake.
+    /// How long the runner may take until it is ready. This is no part of the time of a program: a slow machine must
+    /// not look like a slow program.
     pub startup_timeout: Duration,
-    /// 杀进程树与回收子进程的有界等待 / Bounded cleanup timeout for tree teardown.
+    /// Bounded cleanup timeout for tree teardown.
     pub cleanup_timeout: Duration,
-    /// 超出 JS 超时后 Rust 强杀失控进程树的宽限期 / Grace period before Rust force-kills wedged runner.
+    /// Grace period before Rust force-kills wedged runner.
     pub extra_grace_timeout: Duration,
 }
 
 impl Default for RunCodeConfig {
     fn default() -> Self {
-        let node_binary = std::env::var_os("HARNESS_NODE_BIN")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("node"));
         Self {
-            node_binary,
+            node_binary: harness_process::node_bin(),
             runner_script: None,
             default_timeout: Duration::from_secs(30),
-            startup_timeout: Duration::from_secs(10),
+            startup_timeout: Duration::from_secs(60),
             cleanup_timeout: DEFAULT_CLEANUP_TIMEOUT,
             extra_grace_timeout: Duration::from_millis(1500),
         }
     }
 }
 
-/// JS 沙箱返回的结构化错误 / Structured error returned from the Node sandbox.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunCodeErrorInfo {
-    pub code: String,
-    pub message: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stack: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<Value>,
-}
-
-/// 单次 `run_code` 执行结果 / Outcome of a single `run_code` invocation.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct RunCodeExecOutcome {
-    pub ok: bool,
-    pub value: Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<RunCodeErrorInfo>,
-    #[serde(default)]
-    pub logs: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub logs_truncated: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dropped_log_calls: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dropped_error_calls: Option<u64>,
-    pub duration_ms: u64,
-    pub wall_ms: u64,
-    pub revoked_late_timers: u64,
-    pub reused_warm_process: bool,
-    pub runner_pid: u32,
-}
-
-/// `globalThis.h.*` 回调 Rust 宿主接口 / Host callback interface for `globalThis.h.*` IPC calls.
+/// Host callback interface for `globalThis.h.*` IPC calls.
 pub trait RunCodeHost: Send {
     fn call_tool(&mut self, tool: &str, args: Value, cancel: Option<CancelToken>) -> Result<Value, ToolsError>;
 }
@@ -118,7 +76,6 @@ impl RunCodeHost for ToolGateway {
     }
 }
 
-/// 仅拒绝所有 `h.*` 调用的空宿主（用于纯 JS 隔离/基准测试）。
 /// No-op host that rejects all `h.*` callbacks with `CapabilityUnsupported`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoopRunCodeHost;
@@ -129,262 +86,47 @@ impl RunCodeHost for NoopRunCodeHost {
     }
 }
 
-enum RunnerEvent {
-    Message(Value),
-    Eof(Vec<String>),
-    Cancelled,
-}
-
-struct KillHandle {
-    root_pid: u32,
-    job: Option<Arc<JobObject>>,
-    cleanup_timeout: Duration,
-    killed: AtomicBool,
-    event_tx: mpsc::Sender<RunnerEvent>,
-}
-
-impl KillHandle {
-    fn kill_tree(&self) {
-        if self.killed.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let _ = self.event_tx.send(RunnerEvent::Cancelled);
-        let deadline = Instant::now() + self.cleanup_timeout;
-        if let Some(job) = &self.job {
-            let _ = job.terminate(1);
-            #[cfg(windows)]
-            let _ = job.wait_until_empty_deadline(deadline);
-        } else {
-            let _ = terminate_process_tree_toolhelp(self.root_pid, 1, deadline);
-        }
-    }
-}
-
-struct CancelHookGuard {
-    cancel: Option<CancelToken>,
-    hook_id: Option<u64>,
-}
-
-impl Drop for CancelHookGuard {
-    fn drop(&mut self) {
-        if let (Some(c), Some(id)) = (self.cancel.as_ref(), self.hook_id.take()) {
-            c.unregister_abort_hook(id);
-        }
-    }
-}
-
-struct WatchdogGuard {
-    done: Arc<(Mutex<bool>, Condvar)>,
-    handle: Option<JoinHandle<()>>,
-}
-
-impl Drop for WatchdogGuard {
-    fn drop(&mut self) {
-        {
-            let (lock, cvar) = &*self.done;
-            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
-            *done = true;
-            cvar.notify_all();
-        }
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-struct ActiveRunnerProcess {
-    child: Option<Child>,
-    stdin: Option<BufWriter<ChildStdin>>,
-    root_pid: u32,
-    job: Option<Arc<JobObject>>,
-    event_rx: mpsc::Receiver<RunnerEvent>,
-    stderr_tail: Arc<Mutex<VecDeque<String>>>,
-    kill_handle: Arc<KillHandle>,
-    stdout_thread: Option<JoinHandle<()>>,
-    stderr_thread: Option<JoinHandle<()>>,
-}
-
-impl ActiveRunnerProcess {
-    fn is_alive(&mut self) -> bool {
-        if self.kill_handle.killed.load(Ordering::Acquire) {
-            return false;
-        }
-        let Some(child) = self.child.as_mut() else {
-            return false;
-        };
-        matches!(child.try_wait(), Ok(None))
-    }
-
-    fn write_json_line(&mut self, value: &Value) -> Result<(), ToolsError> {
-        let Some(stdin) = self.stdin.as_mut() else {
-            return Err(ToolsError::RunCode {
-                code: "RUNNER_NOT_READY".to_owned(),
-                message: "runner stdin is closed".to_owned(),
-            });
-        };
-        let mut line = serde_json::to_vec(value)?;
-        line.push(b'\n');
-        stdin.write_all(&line)?;
-        stdin.flush()?;
-        Ok(())
-    }
-
-    fn stderr_summary(&self) -> String {
-        let guard = self.stderr_tail.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_empty() {
-            String::new()
-        } else {
-            guard.iter().cloned().collect::<Vec<_>>().join(" | ")
-        }
-    }
-
-    fn terminate_and_reap(mut self) {
-        self.stdin.take();
-        self.kill_handle.kill_tree();
-
-        let deadline = Instant::now() + self.kill_handle.cleanup_timeout;
-        let mut child = self.child.take();
-        if let Some(ref mut c) = child {
-            let _ = c.kill();
-            if bounded_wait_child(c, deadline).is_some() {
-                child = None;
-            }
-        }
-        if child.is_some() {
-            spawn_reaper_thread(child, self.job.take(), None, None, self.root_pid);
-        }
-
-        self.join_output(deadline);
-    }
-
-    fn join_output(&mut self, _deadline: Instant) {
-        for thread in [self.stdout_thread.take(), self.stderr_thread.take()].into_iter().flatten() {
-            #[cfg(windows)]
-            let _ = thread.join();
-            #[cfg(not(windows))]
-            let _ = join_until(thread, _deadline);
-        }
-    }
-
-    fn shutdown_gracefully(mut self) {
-        let _ = self.write_json_line(&json!({ "type": "shutdown" }));
-        self.stdin.take();
-
-        let deadline = Instant::now() + Duration::from_millis(250);
-        if let Some(ref mut c) = self.child {
-            if bounded_wait_child(c, deadline).is_some() {
-                self.child = None;
-                #[cfg(not(windows))]
-                if let Some(job) = &self.job {
-                    let _ = job.terminate(0);
-                }
-                self.join_output(deadline);
-                return;
-            }
-        }
-        self.terminate_and_reap();
-    }
-}
-
-/// 常驻预热 Node.js `run_code` 管理器（懒启动、复用、崩溃重启、取消杀进程树）。
-/// Persistent pre-warmed Node.js `run_code` runner manager.
+/// Runs programs one after the other in one Node process, which it starts when it is first needed.
 pub struct RunCodeRunner {
     config: RunCodeConfig,
-    process: Option<ActiveRunnerProcess>,
+    process: Option<RunnerProcess>,
     spawn_count: u64,
     exec_count: u64,
 }
 
 impl RunCodeRunner {
-    /// 创建懒启动执行器（不立即拉起 Node 子进程）。
-    /// Create a lazy-start runner (does not spawn Node until first `exec` or `warm_up`).
     pub fn new(config: RunCodeConfig) -> Self {
         Self { config, process: None, spawn_count: 0, exec_count: 0 }
     }
 
-    /// 获取累计拉起的 Runner 进程次数 / Total number of spawned runner processes.
+    /// How often Node was started.
     pub fn spawn_count(&self) -> u64 {
         self.spawn_count
     }
 
-    /// 获取累计执行的 `run_code` 次数 / Total number of `run_code` executions.
+    /// How many programs were run.
     pub fn exec_count(&self) -> u64 {
         self.exec_count
     }
 
-    /// 若当前已有常驻进程，返回其 PID / Return current runner PID if active.
     pub fn runner_pid(&mut self) -> Option<u32> {
-        if self.is_running() {
-            self.process.as_ref().map(|p| p.root_pid)
-        } else {
-            None
-        }
+        self.is_running().then(|| self.process.as_ref().map(RunnerProcess::pid))?
     }
 
-    /// 检查常驻进程是否存活 / Check whether the persistent runner is currently alive.
     pub fn is_running(&mut self) -> bool {
-        let alive = self.process.as_mut().is_some_and(ActiveRunnerProcess::is_alive);
+        let alive = self.process.as_mut().is_some_and(RunnerProcess::is_alive);
         if !alive {
-            self.clear_dead_process();
+            self.kill();
         }
         alive
     }
 
-    /// 预热启动常驻 Node Runner（若已运行则直接复用）。
-    /// Pre-warm (or reuse) the persistent Node runner and return its PID.
+    /// Starts Node before the first program and returns its PID.
     pub fn warm_up(&mut self) -> Result<u32, ToolsError> {
-        self.ensure_started()?;
-        Ok(self.process.as_ref().map(|p| p.root_pid).unwrap_or(0))
+        Ok(self.started(&CancelToken::new())?.pid())
     }
 
-    /// 发送 `ping` 并测量常驻进程往返延迟（微秒）。
-    /// Send a `ping` over NDJSON IPC and measure round-trip wakeup latency in microseconds.
-    pub fn ping_micros(&mut self) -> Result<u128, ToolsError> {
-        self.ensure_started()?;
-        let ping_id = format!("p_{}", PING_SEQ.fetch_add(1, Ordering::Relaxed));
-        let proc = self.process.as_mut().expect("runner started");
-        let start = Instant::now();
-        proc.write_json_line(&json!({ "type": "ping", "id": ping_id }))?;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                self.force_kill_process();
-                return Err(ToolsError::RunCode {
-                    code: "PING_TIMEOUT".to_owned(),
-                    message: "runner ping timed out".to_owned(),
-                });
-            }
-            match proc.event_rx.recv_timeout(rem) {
-                Ok(RunnerEvent::Message(val)) => {
-                    if val["type"].as_str() == Some("pong") && val["id"].as_str() == Some(ping_id.as_str()) {
-                        return Ok(start.elapsed().as_micros());
-                    }
-                }
-                Ok(RunnerEvent::Eof(tail)) => {
-                    self.force_kill_process();
-                    return Err(ToolsError::RunCode {
-                        code: "RUNNER_CRASHED".to_owned(),
-                        message: format!("runner exited during ping: {}", tail.join(" | ")),
-                    });
-                }
-                Ok(RunnerEvent::Cancelled) => {
-                    self.force_kill_process();
-                    return Err(ToolsError::Cancelled("ping cancelled".to_owned()));
-                }
-                Err(_) => {
-                    self.force_kill_process();
-                    return Err(ToolsError::RunCode {
-                        code: "PING_TIMEOUT".to_owned(),
-                        message: "runner ping timed out".to_owned(),
-                    });
-                }
-            }
-        }
-    }
-
-    /// 在独立 `vm.createContext` 中执行 JS，并将 `h.*` IPC 回调到 `host`。
-    /// Execute JS inside a fresh `vm.createContext` sandbox and dispatch `h.*` IPC via `host`.
+    /// Runs a program in a sandbox of its own; `host` answers its `h.*` calls.
     pub fn exec(
         &mut self,
         call_id: &str,
@@ -393,380 +135,73 @@ impl RunCodeRunner {
         cancel: Option<CancelToken>,
         host: &mut dyn RunCodeHost,
     ) -> Result<RunCodeExecOutcome, ToolsError> {
-        if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
-            return Err(ToolsError::Cancelled("CANCELLED: run_code cancelled before start".to_owned()));
+        let caller = cancel.unwrap_or_default();
+        if caller.is_cancelled() {
+            return Err(cancelled());
         }
-
-        let was_alive = self.is_running();
-        self.ensure_started()?;
+        let timeout_ms = timeout_ms.filter(|&ms| ms > 0).unwrap_or(self.config.default_timeout.as_millis() as u64);
+        let frame = exec_frame(call_id, code, timeout_ms, caller.job_output.is_some());
+        let mut reused_warm_process = self.is_running();
+        if self.started(&caller)?.send(&frame).is_err() {
+            // The pipe broke before the runner read the program, so a new one can run it.
+            self.kill();
+            reused_warm_process = false;
+            self.started(&caller)?.send(&frame)?;
+        }
         self.exec_count += 1;
 
-        let js_timeout_ms = timeout_ms.filter(|&v| v > 0).unwrap_or(self.config.default_timeout.as_millis() as u64);
-        let exec_msg = json!({
-            "type": "exec",
-            "call_id": call_id,
-            "code": code,
-            "timeout_ms": js_timeout_ms,
-            "live_logs": cancel.as_ref().is_some_and(|token| token.job_output.is_some()),
-        });
-
-        let mut reused_warm_process = was_alive;
-        if let Err(_err) = self.process.as_mut().expect("runner started").write_json_line(&exec_msg) {
-            // Pipe broke before child processed the message -> transparent crash recovery respawn once.
-            self.force_kill_process();
-            self.ensure_started()?;
-            reused_warm_process = false;
-            self.process.as_mut().expect("runner started").write_json_line(&exec_msg)?;
-        }
-
-        let proc = self.process.as_mut().expect("runner started");
-        let runner_pid = proc.root_pid;
-        let kill_handle = Arc::clone(&proc.kill_handle);
-        let exec_cancel = cancel.as_ref().map(CancelToken::nested).unwrap_or_default();
-        let timed_out_by_watchdog = Arc::new(AtomicBool::new(false));
-        let hook_id = cancel.as_ref().and_then(|c| {
-            let kh = Arc::clone(&kill_handle);
-            let ec = exec_cancel.clone();
-            c.register_abort_hook(move || {
-                ec.cancel();
-                kh.kill_tree();
+        let process = self.process.as_mut().expect("it got the program");
+        let started = Instant::now();
+        let time_up = started + Duration::from_millis(timeout_ms);
+        let call = Call {
+            id: call_id,
+            timeout_ms,
+            kill_at: time_up + self.config.extra_grace_timeout,
+            caller: &caller,
+            token: caller.nested(),
+            timed_out: Arc::default(),
+        };
+        let _on_cancel = {
+            let (token, kill) = (call.token.clone(), process.kill_handle());
+            caller.on_cancel(move || {
+                token.cancel();
+                kill.kill_tree();
             })
-        });
-        let _cancel_guard = CancelHookGuard { cancel: cancel.clone(), hook_id };
-
-        let call_start = Instant::now();
-        let js_deadline = call_start + Duration::from_millis(js_timeout_ms);
-        let _job_execution = cancel.as_ref().and_then(|token| token.start_job_execution(js_deadline));
-        let outer_deadline = js_deadline + self.config.extra_grace_timeout;
-
-        let watchdog_done = Arc::new((Mutex::new(false), Condvar::new()));
-        let watchdog_handle = {
-            let done_pair = Arc::clone(&watchdog_done);
-            let ec = exec_cancel.clone();
-            let kh = Arc::clone(&kill_handle);
-            let caller_cancel = cancel.clone();
-            let to_flag = Arc::clone(&timed_out_by_watchdog);
-            std::thread::Builder::new().name("harness-runcode-watchdog".to_owned()).spawn(move || {
-                let (lock, cvar) = &*done_pair;
-                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                while !*guard {
-                    let rem = js_deadline.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        break;
-                    }
-                    let (g, _) = cvar.wait_timeout(guard, rem).unwrap_or_else(|e| e.into_inner());
-                    guard = g;
-                }
-                if *guard {
-                    return;
-                }
-                if !caller_cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
-                    to_flag.store(true, Ordering::Release);
-                }
-                ec.cancel();
-
-                while !*guard {
-                    let rem = outer_deadline.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        break;
-                    }
-                    let (g, _) = cvar.wait_timeout(guard, rem).unwrap_or_else(|e| e.into_inner());
-                    guard = g;
-                }
-                if !*guard {
-                    kh.kill_tree();
-                }
-            })?
         };
-        let _watchdog_guard = WatchdogGuard { done: watchdog_done, handle: Some(watchdog_handle) };
-
-        loop {
-            if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
-                self.force_kill_process();
-                return Err(ToolsError::Cancelled(
-                    "CANCELLED: run_code cancelled; runner process tree terminated".to_owned(),
-                ));
+        let _job_execution = caller.start_job_execution(time_up);
+        let result = Watchdog::arm(&call, time_up, process.kill_handle())
+            .and_then(|_armed| call.serve(process, host))
+            .map(|frame| (frame, process.pid()));
+        match result {
+            Ok((frame, pid)) => {
+                Ok(decode_exec_result(&frame, started.elapsed().as_millis() as u64, reused_warm_process, pid))
             }
-            let remaining = outer_deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                self.force_kill_process();
-                return Err(ToolsError::RunCode {
-                    code: "TIMEOUT".to_owned(),
-                    message: format!(
-                        "TIMEOUT: run_code exceeded outer deadline ({js_timeout_ms}ms) and runner was terminated"
-                    ),
-                });
-            }
-
-            let event = {
-                let proc_ref = self.process.as_ref().expect("runner active");
-                proc_ref.event_rx.recv_timeout(remaining)
-            };
-
-            match event {
-                Ok(RunnerEvent::Message(msg)) => match msg["type"].as_str() {
-                    Some("exec_log") if msg["call_id"].as_str() == Some(call_id) => {
-                        if let (Some(tail), Some(text)) =
-                            (cancel.as_ref().and_then(|token| token.job_output.as_ref()), msg["text"].as_str())
-                        {
-                            tail.push(text.as_bytes());
-                            tail.push(b"\n");
-                        }
-                    }
-                    Some("rpc_call") => {
-                        let msg_call_id = msg["call_id"].as_str().unwrap_or("");
-                        if msg_call_id != call_id {
-                            continue;
-                        }
-                        let req_id = msg["req_id"].as_str().unwrap_or("").to_owned();
-                        let tool = msg["tool"].as_str().unwrap_or("").to_owned();
-                        let args = msg.get("args").cloned().unwrap_or_else(|| json!({}));
-
-                        if timed_out_by_watchdog.load(Ordering::Acquire) {
-                            if let Some(proc_mut) = self.process.as_mut() {
-                                let _ = proc_mut.write_json_line(&json!({
-                                    "type": "cancel",
-                                    "call_id": call_id,
-                                    "code": "TIMEOUT",
-                                    "reason": format!("run_code exceeded timeout of {js_timeout_ms}ms"),
-                                }));
-                            }
-                            continue;
-                        }
-
-                        let call_res = host.call_tool(&tool, args, Some(exec_cancel.clone()));
-                        if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
-                            self.force_kill_process();
-                            return Err(ToolsError::Cancelled(
-                                "CANCELLED: run_code cancelled during host tool callback".to_owned(),
-                            ));
-                        }
-                        if timed_out_by_watchdog.load(Ordering::Acquire) {
-                            if let Some(proc_mut) = self.process.as_mut() {
-                                let _ = proc_mut.write_json_line(&json!({
-                                    "type": "cancel",
-                                    "call_id": call_id,
-                                    "code": "TIMEOUT",
-                                    "reason": format!("run_code exceeded timeout of {js_timeout_ms}ms"),
-                                }));
-                            }
-                            continue;
-                        }
-
-                        let reply = match call_res {
-                            Ok(val) => json!({
-                                "type": "rpc_result",
-                                "req_id": req_id,
-                                "call_id": call_id,
-                                "ok": true,
-                                "value": val,
-                            }),
-                            Err(err) => {
-                                let (code, message, detail) = encode_tools_error(&err);
-                                json!({
-                                    "type": "rpc_result",
-                                    "req_id": req_id,
-                                    "call_id": call_id,
-                                    "ok": false,
-                                    "error": {
-                                        "code": code,
-                                        "message": message,
-                                        "detail": detail,
-                                    },
-                                })
-                            }
-                        };
-
-                        if let Some(proc_mut) = self.process.as_mut() {
-                            if let Err(io_err) = proc_mut.write_json_line(&reply) {
-                                let tail = proc_mut.stderr_summary();
-                                self.force_kill_process();
-                                return Err(ToolsError::RunCode {
-                                    code: "RUNNER_CRASHED".to_owned(),
-                                    message: format!("failed writing rpc_result to runner: {io_err} ({tail})"),
-                                });
-                            }
-                        }
-                    }
-                    Some("unreadable_line") => {
-                        // The lost line may be the result itself or an h.* request; no wait can recover it.
-                        self.force_kill_process();
-                        return Err(ToolsError::RunCode {
-                            code: "RUNNER_PROTOCOL_ERROR".to_owned(),
-                            message: format!(
-                                "run_code runner sent a line that is not valid JSON ({}); its result is lost, but writes it already made remain",
-                                msg["error"].as_str().unwrap_or("unknown error")
-                            ),
-                        });
-                    }
-                    Some("exec_result") => {
-                        if msg["call_id"].as_str() != Some(call_id) {
-                            continue;
-                        }
-                        return Ok(decode_exec_result(
-                            &msg,
-                            call_start.elapsed().as_millis() as u64,
-                            reused_warm_process,
-                            runner_pid,
-                        ));
-                    }
-                    _ => {}
-                },
-                Ok(RunnerEvent::Cancelled) => {
-                    self.force_kill_process();
-                    if !cancel.as_ref().is_some_and(CancelToken::is_cancelled)
-                        && timed_out_by_watchdog.load(Ordering::Acquire)
-                    {
-                        return Err(ToolsError::RunCode {
-                            code: "TIMEOUT".to_owned(),
-                            message: format!(
-                                "TIMEOUT: run_code exceeded outer deadline ({js_timeout_ms}ms) and runner was terminated"
-                            ),
-                        });
-                    }
-                    return Err(ToolsError::Cancelled(
-                        "CANCELLED: run_code cancelled; runner process tree terminated".to_owned(),
-                    ));
-                }
-                Ok(RunnerEvent::Eof(tail)) => {
-                    self.force_kill_process();
-                    return Err(ToolsError::RunCode {
-                        code: "RUNNER_CRASHED".to_owned(),
-                        message: format!(
-                            "run_code runner exited unexpectedly{}",
-                            if tail.is_empty() { String::new() } else { format!(": {}", tail.join(" | ")) }
-                        ),
-                    });
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    self.force_kill_process();
-                    return Err(ToolsError::RunCode {
-                        code: "TIMEOUT".to_owned(),
-                        message: format!(
-                            "TIMEOUT: run_code exceeded outer deadline ({js_timeout_ms}ms) and runner was terminated"
-                        ),
-                    });
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    self.force_kill_process();
-                    return Err(ToolsError::RunCode {
-                        code: "RUNNER_CRASHED".to_owned(),
-                        message: "runner stdout channel disconnected".to_owned(),
-                    });
-                }
+            Err(error) => {
+                self.kill();
+                Err(error)
             }
         }
     }
 
-    /// 优雅停止常驻 Node Runner（若超时则强杀进程树）。
+    /// Ends the runner in good order, and kills its process tree if that takes too long.
     pub fn shutdown(&mut self) {
-        if let Some(proc) = self.process.take() {
-            proc.shutdown_gracefully();
+        if let Some(process) = self.process.take() {
+            process.shutdown();
         }
     }
 
-    fn force_kill_process(&mut self) {
-        if let Some(proc) = self.process.take() {
-            proc.terminate_and_reap();
+    fn kill(&mut self) {
+        if let Some(process) = self.process.take() {
+            process.terminate();
         }
     }
 
-    fn clear_dead_process(&mut self) {
-        if let Some(proc) = self.process.take() {
-            proc.terminate_and_reap();
+    fn started(&mut self, caller: &CancelToken) -> Result<&mut RunnerProcess, ToolsError> {
+        if !self.is_running() {
+            self.process = Some(RunnerProcess::start(&self.config, caller)?);
+            self.spawn_count += 1;
         }
-    }
-
-    fn ensure_started(&mut self) -> Result<(), ToolsError> {
-        if self.process.as_mut().is_some_and(ActiveRunnerProcess::is_alive) {
-            return Ok(());
-        }
-        self.clear_dead_process();
-
-        let script_path = resolve_runner_script(self.config.runner_script.as_deref())?;
-        let mut cmd = harness_process::command(&self.config.node_binary);
-        cmd.arg(&script_path).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-
-        let (mut child, job_opt) = spawn_runner_process(&mut cmd)?;
-        let root_pid = child.id();
-
-        let stdin = child.stdin.take().ok_or_else(|| ToolsError::Io(std::io::Error::other("missing runner stdin")))?;
-        let stdout =
-            child.stdout.take().ok_or_else(|| ToolsError::Io(std::io::Error::other("missing runner stdout")))?;
-        let stderr =
-            child.stderr.take().ok_or_else(|| ToolsError::Io(std::io::Error::other("missing runner stderr")))?;
-
-        let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_TAIL)));
-        let stderr_tail_clone = Arc::clone(&stderr_tail);
-        let stderr_thread = std::thread::Builder::new()
-            .name("harness-runcode-stderr".to_owned())
-            .spawn(move || drain_stderr_lines(stderr, stderr_tail_clone))?;
-
-        let (event_tx, event_rx) = mpsc::channel();
-        let event_tx_stdout = event_tx.clone();
-        let stderr_tail_stdout = Arc::clone(&stderr_tail);
-        let stdout_thread = std::thread::Builder::new()
-            .name("harness-runcode-stdout".to_owned())
-            .spawn(move || read_stdout_ndjson(stdout, event_tx_stdout, stderr_tail_stdout))?;
-
-        let kill_handle = Arc::new(KillHandle {
-            root_pid,
-            job: job_opt.clone(),
-            cleanup_timeout: self.config.cleanup_timeout,
-            killed: AtomicBool::new(false),
-            event_tx,
-        });
-
-        let active = ActiveRunnerProcess {
-            child: Some(child),
-            stdin: Some(BufWriter::new(stdin)),
-            root_pid,
-            job: job_opt,
-            event_rx,
-            stderr_tail,
-            kill_handle,
-            stdout_thread: Some(stdout_thread),
-            stderr_thread: Some(stderr_thread),
-        };
-
-        let ready_deadline = Instant::now() + self.config.startup_timeout;
-        loop {
-            let rem = ready_deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                active.terminate_and_reap();
-                return Err(ToolsError::RunCode {
-                    code: "STARTUP_TIMEOUT".to_owned(),
-                    message: "timed out waiting for node run_code runner ready handshake".to_owned(),
-                });
-            }
-            match active.event_rx.recv_timeout(rem) {
-                Ok(RunnerEvent::Message(msg)) => {
-                    if msg["type"].as_str() == Some("ready") {
-                        self.process = Some(active);
-                        self.spawn_count += 1;
-                        return Ok(());
-                    }
-                }
-                Ok(RunnerEvent::Eof(tail)) => {
-                    active.terminate_and_reap();
-                    return Err(ToolsError::RunCode {
-                        code: "STARTUP_FAILED".to_owned(),
-                        message: format!("node run_code runner exited before ready: {}", tail.join(" | ")),
-                    });
-                }
-                Ok(RunnerEvent::Cancelled) => {
-                    active.terminate_and_reap();
-                    return Err(ToolsError::Cancelled("runner startup cancelled".to_owned()));
-                }
-                Err(_) => {
-                    active.terminate_and_reap();
-                    return Err(ToolsError::RunCode {
-                        code: "STARTUP_TIMEOUT".to_owned(),
-                        message: "timed out waiting for node run_code runner ready handshake".to_owned(),
-                    });
-                }
-            }
-        }
+        Ok(self.process.as_mut().expect("it runs"))
     }
 }
 
@@ -776,160 +211,114 @@ impl Drop for RunCodeRunner {
     }
 }
 
-fn spawn_runner_process(cmd: &mut Command) -> Result<(Child, Option<Arc<JobObject>>), ToolsError> {
-    match spawn_tree_with_hooks(cmd, &ProcessControlHooks::default())? {
-        SpawnTreeOutcome::InJob { child, job } => Ok((child, Some(job))),
-        SpawnTreeOutcome::DegradedToolHelp { child, .. } => Ok((child, None)),
-    }
+/// A program while it runs.
+struct Call<'a> {
+    id: &'a str,
+    timeout_ms: u64,
+    /// The runner ends a program itself when its time is up. One that has not done so by now is killed.
+    kill_at: Instant,
+    caller: &'a CancelToken,
+    /// For the `h.*` calls: ends with the token of the caller, or when the time is up.
+    token: CancelToken,
+    timed_out: Arc<AtomicBool>,
 }
 
-fn read_stdout_ndjson<R: Read>(stdout: R, tx: mpsc::Sender<RunnerEvent>, stderr_tail: Arc<Mutex<VecDeque<String>>>) {
-    let reader = BufReader::new(stdout);
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else {
-            break;
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let val = match serde_json::from_str::<Value>(trimmed) {
-            Ok(val) => val,
-            Err(err) if trimmed.starts_with('{') => {
-                json!({ "type": "unreadable_line", "error": err.to_string() })
+impl Call<'_> {
+    fn timed_out(&self) -> bool {
+        self.timed_out.load(Ordering::Acquire)
+    }
+
+    /// Serves the calls of the program until its result arrives. After an error the runner is of no more use.
+    fn serve(&self, process: &mut RunnerProcess, host: &mut dyn RunCodeHost) -> Result<Value, ToolsError> {
+        loop {
+            if self.caller.is_cancelled() {
+                return Err(cancelled());
             }
-            // Anything else on stdout is stray output, not a protocol message.
-            Err(_) => continue,
-        };
-        if tx.send(RunnerEvent::Message(val)).is_err() {
-            return;
-        }
-    }
-    let tail = stderr_tail.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
-    let _ = tx.send(RunnerEvent::Eof(tail));
-}
-
-fn drain_stderr_lines<R: Read>(stderr: R, tail: Arc<Mutex<VecDeque<String>>>) {
-    let reader = BufReader::new(stderr);
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else {
-            break;
-        };
-        let mut guard = tail.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= MAX_STDERR_TAIL {
-            guard.pop_front();
-        }
-        guard.push_back(line);
-    }
-}
-
-pub fn decode_exec_result(msg: &Value, wall_ms: u64, reused_warm_process: bool, runner_pid: u32) -> RunCodeExecOutcome {
-    let ok = msg["ok"].as_bool().unwrap_or(false);
-    let value = msg.get("value").cloned().unwrap_or(Value::Null);
-    let error = if ok {
-        None
-    } else {
-        let err_obj = &msg["error"];
-        Some(RunCodeErrorInfo {
-            code: err_obj["code"].as_str().unwrap_or("EXEC_ERROR").to_owned(),
-            message: err_obj["message"].as_str().unwrap_or("run_code failed").to_owned(),
-            stack: err_obj["stack"].as_str().map(str::to_owned),
-            detail: err_obj.get("detail").cloned().filter(|v| !v.is_null()),
-        })
-    };
-    let mut logs: Vec<String> = msg["logs"]
-        .as_array()
-        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
-        .unwrap_or_default();
-    // Calls the script never awaited. Logs are the only part of the result every surface shows the model.
-    logs.extend(
-        msg["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|w| format!("[warning] {w}")),
-    );
-    let logs_truncated = msg.get("logs_truncated").and_then(Value::as_bool);
-    let dropped_log_calls = msg.get("dropped_log_calls").and_then(Value::as_u64);
-    let dropped_error_calls = msg.get("dropped_error_calls").and_then(Value::as_u64);
-    let duration_ms = msg["duration_ms"].as_u64().unwrap_or(wall_ms);
-    let revoked_late_timers = msg["revoked_late_timers"].as_u64().unwrap_or(0);
-
-    RunCodeExecOutcome {
-        ok,
-        value,
-        error,
-        logs,
-        logs_truncated,
-        dropped_log_calls,
-        dropped_error_calls,
-        duration_ms,
-        wall_ms,
-        revoked_late_timers,
-        reused_warm_process,
-        runner_pid,
-    }
-}
-
-/// Encode ToolsError into structured RunCodeErrorInfo preserving code, message, and detail.
-pub fn encode_tools_error_info(err: &ToolsError) -> RunCodeErrorInfo {
-    let (code, message, detail) = encode_tools_error(err);
-    RunCodeErrorInfo { code, message, stack: None, detail: if detail.is_null() { None } else { Some(detail) } }
-}
-
-fn encode_tools_error(err: &ToolsError) -> (String, String, Value) {
-    if let Some(code) = err.rejection_code() {
-        return (code.code_name().to_owned(), err.to_string(), err.rejection_detail().cloned().unwrap_or(Value::Null));
-    }
-    match err {
-        ToolsError::PermissionDenied(msg) => ("PERMISSION_DENIED".to_owned(), msg.clone(), Value::Null),
-        ToolsError::Cancelled(msg) => ("CANCELLED".to_owned(), msg.clone(), Value::Null),
-        ToolsError::CapabilityUnsupported(msg) => ("CAPABILITY_UNSUPPORTED".to_owned(), msg.clone(), Value::Null),
-        ToolsError::PathEscape { path, .. } => ("PATH_ESCAPE".to_owned(), err.to_string(), json!({ "path": path })),
-        ToolsError::NotFound { path } => ("NOT_FOUND".to_owned(), err.to_string(), json!({ "path": path })),
-        ToolsError::InvalidArgument(msg) => ("INVALID_ARGUMENT".to_owned(), msg.clone(), Value::Null),
-        ToolsError::DaemonNotFound { id } => ("DAEMON_NOT_FOUND".to_owned(), err.to_string(), json!({ "id": id })),
-        ToolsError::DaemonAlreadyRunning { id } => {
-            ("DAEMON_ALREADY_RUNNING".to_owned(), err.to_string(), json!({ "id": id }))
-        }
-        ToolsError::RunCode { code, message } => (code.clone(), message.clone(), Value::Null),
-        _ => ("TOOL_ERROR".to_owned(), err.to_string(), Value::Null),
-    }
-}
-
-/// 解析 `runners/run-code/runner.mjs` 路径 / Resolve `runners/run-code/runner.mjs` path.
-pub fn resolve_runner_script(explicit: Option<&Path>) -> Result<PathBuf, ToolsError> {
-    if let Some(p) = explicit {
-        if p.is_file() {
-            return Ok(p.to_path_buf());
-        }
-        return Err(ToolsError::NotFound { path: p.display().to_string() });
-    }
-    if let Some(env_path) = std::env::var_os("HARNESS_RUN_CODE_RUNNER").filter(|v| !v.is_empty()) {
-        let p = PathBuf::from(env_path);
-        if p.is_file() {
-            return Ok(p);
-        }
-        return Err(ToolsError::NotFound { path: p.display().to_string() });
-    }
-
-    let rel = Path::new("runners").join("run-code").join("runner.mjs");
-    if let Ok(cwd) = std::env::current_dir() {
-        for ancestor in cwd.ancestors().take(5) {
-            let candidate = ancestor.join(&rel);
-            if candidate.is_file() {
-                return Ok(candidate);
+            let frame = match process.next_event(self.kill_at) {
+                Some(RunnerEvent::Frame(frame)) => frame?,
+                Some(RunnerEvent::Exited) => return Err(runner_exited(&process.last_words())),
+                Some(RunnerEvent::Killed) if self.caller.is_cancelled() => return Err(cancelled()),
+                Some(RunnerEvent::Killed) | None => return Err(timed_out(self.timeout_ms)),
+            };
+            if frame["call_id"].as_str() != Some(self.id) {
+                continue;
+            }
+            match frame["type"].as_str() {
+                Some("exec_log") => {
+                    if let (Some(tail), Some(text)) = (&self.caller.job_output, frame["text"].as_str()) {
+                        tail.push(text.as_bytes());
+                        tail.push(b"\n");
+                    }
+                }
+                Some("rpc_call") => self.answer(&frame, process, host)?,
+                Some("exec_result") => return Ok(frame),
+                _ => {}
             }
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        for ancestor in exe.ancestors().take(6) {
-            let candidate = ancestor.join(&rel);
-            if candidate.is_file() {
-                return Ok(candidate);
+
+    fn answer(
+        &self,
+        request: &Value,
+        process: &mut RunnerProcess,
+        host: &mut dyn RunCodeHost,
+    ) -> Result<(), ToolsError> {
+        let result = (!self.timed_out()).then(|| {
+            let args = request.get("args").cloned().unwrap_or_else(|| json!({}));
+            host.call_tool(request["tool"].as_str().unwrap_or(""), args, Some(self.token.clone()))
+        });
+        if self.caller.is_cancelled() {
+            return Err(cancelled());
+        }
+        match result {
+            Some(result) if !self.timed_out() => {
+                let reply = reply_frame(self.id, request["req_id"].as_str().unwrap_or(""), result);
+                process.send(&reply).map_err(|_| runner_exited(&process.last_words()))
+            }
+            // Too late: the program ends here, whatever the call brought.
+            _ => {
+                let _ = process.send(&protocol::timeout_frame(self.id, self.timeout_ms));
+                Ok(())
             }
         }
     }
-    let manifest_fallback = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join(&rel);
-    if manifest_fallback.is_file() {
-        return Ok(manifest_fallback);
-    }
+}
 
-    Err(ToolsError::NotFound { path: rel.display().to_string() })
+/// Ends the calls of a program when its time is up, and later the runner if it did not react.
+struct Watchdog {
+    stop: Option<mpsc::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Watchdog {
+    fn arm(call: &Call, time_up: Instant, kill: Arc<KillHandle>) -> Result<Self, ToolsError> {
+        let (stop, stopped) = mpsc::channel();
+        let (caller, token) = (call.caller.clone(), call.token.clone());
+        let (timed_out, kill_at) = (Arc::clone(&call.timed_out), call.kill_at);
+        let thread = std::thread::Builder::new().name("harness-runcode-watchdog".to_owned()).spawn(move || {
+            let reached = |at: Instant| {
+                let left = at.saturating_duration_since(Instant::now());
+                stopped.recv_timeout(left) == Err(mpsc::RecvTimeoutError::Timeout)
+            };
+            if reached(time_up) {
+                if !caller.is_cancelled() {
+                    timed_out.store(true, Ordering::Release);
+                }
+                token.cancel();
+                if reached(kill_at) {
+                    kill.kill_tree();
+                }
+            }
+        })?;
+        Ok(Self { stop: Some(stop), thread: Some(thread) })
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        self.stop.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }

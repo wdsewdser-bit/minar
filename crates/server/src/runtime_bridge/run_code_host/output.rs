@@ -21,19 +21,9 @@ pub(in crate::runtime_bridge) fn model_view_applied_changes(
                     }
                     return ack;
                 }
-                let (mut added, mut removed) = (0usize, 0usize);
-                let mut hunks: Vec<String> = Vec::new();
-                for line in c.unified_diff.lines() {
-                    if let Some(rest) = line.strip_prefix("@@") {
-                        if let Some(end) = rest.find("@@") {
-                            hunks.push(rest[..end].trim().to_owned());
-                        }
-                    } else if line.starts_with('+') && !line.starts_with("+++") {
-                        added += 1;
-                    } else if line.starts_with('-') && !line.starts_with("---") {
-                        removed += 1;
-                    }
-                }
+                let (added, removed) = harness_types::text::diff_line_counts(&c.unified_diff);
+                let headers = c.unified_diff.lines().filter_map(|line| line.strip_prefix("@@")?.split_once("@@"));
+                let hunks: Vec<&str> = headers.map(|(ranges, _)| ranges.trim()).collect();
                 let mut o = serde_json::Map::new();
                 o.insert("change_id".to_owned(), json!(c.change_id));
                 o.insert("path".to_owned(), json!(c.path));
@@ -183,27 +173,6 @@ pub(in crate::runtime_bridge) fn output_cap(input: &Value) -> usize {
 /// Bound the entire serialized model response. Keep structural fields where possible
 /// and save the full omitted body (including oversized metadata) under a handle.
 pub(in crate::runtime_bridge) fn cap_model_output(store: &Store, session_id: &str, out: String, cap: usize) -> String {
-    let out = if out.contains("error_context") {
-        // The JS program keeps the raw BashResult. Only its direct return is a model view.
-        if let Ok(mut response) = serde_json::from_str::<Value>(&out) {
-            if let Some(bash) = response.get_mut("value").and_then(Value::as_object_mut) {
-                if bash.get("status").is_some_and(|s| s == "failed")
-                    && bash.contains_key("job_id")
-                    && bash.contains_key("stderr")
-                    && bash.contains_key("stdout")
-                    && bash.contains_key("error_context")
-                {
-                    bash.remove("error_context");
-                    bash.remove("output");
-                }
-            }
-            response.to_string()
-        } else {
-            out
-        }
-    } else {
-        out
-    };
     if out.chars().count() <= cap {
         return out;
     }

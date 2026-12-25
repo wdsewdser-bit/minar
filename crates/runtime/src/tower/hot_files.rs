@@ -20,10 +20,8 @@ fn path_key(path: &str, ignore_case: bool) -> String {
 }
 
 impl TowerEngine {
-    /// 在线合并逻辑：按规范化路径幂等更新并保留既有 Pin。这是热文件 Pin 的唯一合并点，
-    /// 其返回值即为持久化与事件重放采用的权威载荷。
-    /// Live merge helper preserving the existing Pin; its return value is the single source of truth
-    /// that both the Store row and the event payload carry.
+    /// Adds or updates a file and keeps its pin. The only place that merges: table row and event take the returned entry
+    /// as it is.
     pub fn merge_hot_file_entry(hot_files: &mut Vec<HotFileEntry>, mut file: HotFileEntry) -> HotFileEntry {
         let target_key = hot_file_path_key(&file.path_display);
         if let Some(existing) = hot_files.iter_mut().find(|f| hot_file_path_key(&f.path_display) == target_key) {
@@ -36,7 +34,6 @@ impl TowerEngine {
         }
     }
 
-    /// 事件重放专用：按规范化路径原样写入事件载荷（含 is_pinned），不再与既有条目合并。
     /// Replay-only: adopt the event payload verbatim; the live actor already performed the merge.
     pub fn apply_hot_file_event(hot_files: &mut Vec<HotFileEntry>, file: HotFileEntry) {
         let target_key = hot_file_path_key(&file.path_display);

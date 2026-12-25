@@ -9,7 +9,7 @@ pub(crate) fn next_uid(prefix: &str) -> String {
     format!("{prefix}-{ts_nanos:x}-{pid:x}-{n}")
 }
 
-/// 三向回退目标定位方式 / Target locator for three-way revert.
+/// Target locator for three-way revert.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum RevertTarget {
@@ -17,13 +17,13 @@ pub enum RevertTarget {
     Seq(u64),
 }
 
-/// 对话回退时对目标点之后历史的处理方式 / Context handling mode on context/both revert.
+/// Context handling mode on context/both revert.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "strategy", rename_all = "snake_case")]
 pub enum ContextRevertMode {
-    /// 直接截断到目标 seq（不额外插入折叠块）/ Truncate window strictly to <= target seq.
+    /// Truncate window strictly to <= target seq.
     Truncate,
-    /// 截断目标 seq 之后的历史并追加一条 SystemSquash 摘要块 / Truncate and append a SystemSquash summary block.
+    /// Truncate and append a SystemSquash summary block.
     FoldToSquash {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
@@ -36,7 +36,7 @@ impl Default for ContextRevertMode {
     }
 }
 
-/// 独立 Store 回退执行请求 / Store-backed three-way revert execution request.
+/// Store-backed three-way revert execution request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevertRequest {
     pub session_id: SessionId,
@@ -52,7 +52,7 @@ pub struct RevertRequest {
     pub operation_id: Option<OperationId>,
 }
 
-/// 单个文件的外部修改冲突报告（SPEC 1.8 RESTORE_EXTERNAL_MODIFIED）/ Per-file restore conflict report.
+/// Per-file restore conflict report.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileRestoreConflict {
     pub change_id: ChangeId,
@@ -66,7 +66,7 @@ pub struct FileRestoreConflict {
     pub code: RejectionCode,
 }
 
-/// 工作区文件回退报告 / Workspace file rollback report.
+/// Workspace file rollback report.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileRestoreReport {
     pub restored_paths: Vec<String>,
@@ -113,7 +113,7 @@ impl FileRestoreReport {
     }
 }
 
-/// 三向回退执行结果 / Result of executing a three-way revert.
+/// Result of executing a three-way revert.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RevertOutcome {
     pub session_id: SessionId,
@@ -169,7 +169,7 @@ pub struct RevertPreviewConflict {
     pub reason: String,
 }
 
-/// 存入 context.activated.context_spec_ref 的自描述上下文纪元快照 / Self-describing context epoch spec blob.
+/// Self-describing context epoch spec blob.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ContextSpecPayload {
     pub epoch_no: u64,
@@ -209,7 +209,7 @@ pub struct ContextSpecPayload {
     pub last_canonical_input_usage: Option<HandoffInputUsage>,
 }
 
-/// 检查点索引条目 / Checkpoint index entry kept in memory and reconstructed from events.
+/// Checkpoint index entry kept in memory and reconstructed from events.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointEntry {
     pub checkpoint_id: CheckpointId,
@@ -303,7 +303,7 @@ fn find_native_ref(store: &Store, session: &str, checkpoint: &str) -> Result<Opt
     }
 }
 
-/// RPC 与 Actor 使用相同的显式/隐式折叠边界 / RPC and actor share explicit/implicit squash boundary selection.
+/// RPC and actor share explicit/implicit squash boundary selection.
 pub fn resolve_squash_checkpoint(
     checkpoints: &[CheckpointEntry],
     tx_start: Option<&CheckpointId>,
@@ -330,7 +330,7 @@ pub fn resolve_squash_checkpoint(
     }))
 }
 
-/// 在线与事件重放共用的检查点索引更新 / Shared checkpoint index updates for live actors and replay.
+/// Shared checkpoint index updates for live actors and replay.
 pub fn apply_checkpoint_sealed(
     checkpoints: &mut Vec<CheckpointEntry>,
     active_checkpoint: &mut Option<CheckpointEntry>,
@@ -348,7 +348,7 @@ pub fn apply_checkpoint_sealed(
     }
 }
 
-/// 从事件与 Blob 完全重建的会话上下文状态 / Full session context state rebuilt purely from events & blobs.
+/// Full session context state rebuilt purely from events & blobs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReconstructedSessionContext {
     pub session_id: SessionId,
@@ -368,7 +368,7 @@ pub struct ReconstructedSessionContext {
     pub last_canonical_input_usage: Option<HandoffInputUsage>,
 }
 
-/// Store 级 Rewind-Squash 执行请求 / Store-backed Rewind-Squash execution request.
+/// Store-backed Rewind-Squash execution request.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct StoreRewindSquashRequest {
     pub session_id: SessionId,
@@ -377,7 +377,7 @@ pub(crate) struct StoreRewindSquashRequest {
     pub file_change_cut: u64,
 }
 
-/// Store 级 Rewind-Squash 执行结果 / Result of Store-backed Rewind-Squash execution.
+/// Result of Store-backed Rewind-Squash execution.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct StoreRewindSquashOutcome {
     pub outcome: SquashOutcome,
@@ -388,7 +388,7 @@ pub(crate) struct StoreRewindSquashOutcome {
     pub persisted_events: Vec<(u64, PersistentEvent)>,
 }
 
-/// Store 级抽骨换窗结果 / Result of Store-backed skeletal handoff execution.
+/// Result of Store-backed skeletal handoff execution.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StoreHandoffOutcome {
     pub handoff: SkeletalHandoffResult,
@@ -397,7 +397,7 @@ pub struct StoreHandoffOutcome {
     pub persisted_events: Vec<(u64, PersistentEvent)>,
 }
 
-/// Pin 切换执行结果 / Result of toggling a permanent Pin.
+/// Result of toggling a permanent Pin.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PinToggleOutcome {
     pub session_id: SessionId,
@@ -409,7 +409,7 @@ pub struct PinToggleOutcome {
     pub persisted_events: Vec<(u64, PersistentEvent)>,
 }
 
-/// 回合提交单写事务载荷 / Single-write-tx turn commit payload.
+/// Single-write-tx turn commit payload.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StoreTurnCommitRequest {
     pub session_id: SessionId,
@@ -434,7 +434,7 @@ pub struct StoreTurnCommitRequest {
     pub at_ms: i64,
 }
 
-/// 回合提交单写事务结果 / Result of committing a turn to Store.
+/// Result of committing a turn to Store.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TurnCommitOutcome {
     pub(crate) job_wakes_resumed: bool,
@@ -457,14 +457,13 @@ pub(super) fn checked_preflight_status(
     }
 }
 
-/// 目标微事务的真实文件变更与预检审计状态 / Real applied-writes & batch preflight audit for a micro-tx.
+/// Real applied-writes & batch preflight audit for a micro-tx.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TxAuditStatus {
     pub has_applied_file_writes: bool,
     pub preflight_status: PreflightGateStatus,
 }
 
-/// 恢复写入/删除及提交阶段的钩子（供同步竞态、中途 I/O 故障及事务失败补偿测试使用）。
 /// Pre-apply & commit barrier hook for deterministic race, partial-I/O, and tx-failure compensation testing.
 pub trait RestoreApplyHook: Send + Sync + 'static {
     fn before_apply(&self, abs_path: &Path) -> Result<(), std::io::Error>;

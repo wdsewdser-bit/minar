@@ -7,8 +7,15 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[lib]
+doctest = false
+
 [lints]
 workspace = true
+
+[features]
+# The fake backend and tool runner, for the tests of other crates.
+test-support = []
 
 [dependencies]
 harness-context.workspace = true

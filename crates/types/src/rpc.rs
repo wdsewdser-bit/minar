@@ -10,7 +10,7 @@ pub const RPC_SUBPROTOCOL: &str = "harness.rpc.v1";
 /// Maximum WebSocket frame size (1 MiB).
 pub const MAX_WS_FRAME_BYTES: usize = 1024 * 1024;
 
-/// Device authorization scopes (SPEC 1.1).
+/// What a paired device may do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DeviceScope {
@@ -48,10 +48,10 @@ pub struct InitializeParams {
 
 macro_rules! rpc_methods {
     ($( $(#[$meta:meta])* $variant:ident => $method:literal, )*) => {
-        /// Complete list of SPEC 1.3 RPC methods.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        /// Every RPC method.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum RpcMethod {
-            $( $(#[$meta])* #[serde(rename = $method)] $variant, )*
+            $( $(#[$meta])* $variant, )*
         }
 
         impl RpcMethod {
@@ -71,6 +71,7 @@ rpc_methods! {
     EventSubscribe => "event.subscribe",
     SessionList => "session.list",
     SessionCreate => "session.create",
+    SessionFork => "session.fork",
     SessionGet => "session.get",
     SessionSubagents => "session.subagents",
     SessionStopSubagent => "session.subagent_stop",
@@ -82,7 +83,6 @@ rpc_methods! {
     SessionRevert => "session.revert",
     SessionRevertPreview => "session.revert.preview",
     SessionCompact => "session.compact",
-    SessionArchive => "session.archive",
     SessionDelete => "session.delete",
     TurnSend => "turn.send",
     TurnInterrupt => "turn.interrupt",
@@ -130,32 +130,27 @@ rpc_methods! {
     ClaudeChannelSet => "claude.channel.set",
     CacheKeepaliveGet => "cache.keepalive.get",
     CacheKeepaliveSet => "cache.keepalive.set",
+    AutomationList => "automation.list",
+    AutomationSave => "automation.save",
+    AutomationDelete => "automation.delete",
+    AutomationRun => "automation.run",
     QuotaAutomationGet => "quota.automation.get",
     QuotaAutomationSet => "quota.automation.set",
-    AuthLoginStart => "auth.login.start",
-    AuthLoginSubmit => "auth.login.submit",
-    AuthLoginCancel => "auth.login.cancel",
-    AuthStatus => "auth.status",
-    ConfigGet => "config.get",
-    ConfigSet => "config.set",
     DevicePairCreate => "device.pair.create",
     DeviceList => "device.list",
     DeviceRevoke => "device.revoke",
     JobList => "job.list",
-    JobGet => "job.get",
     JobCancel => "job.cancel",
-    ArtifactGet => "artifact.get",
     HistorySearch => "history.search",
     LedgerEvidence => "ledger.evidence",
     LedgerGet => "ledger.get",
     LedgerUpdate => "ledger.update",
-    WorkspaceRestorePlan => "workspace.restore.plan",
-    WorkspaceRestoreApply => "workspace.restore.apply",
     UsageGet => "usage.get",
     UsageReceipt => "usage.receipt",
     McpGet => "mcp.get",
     McpSet => "mcp.set",
     McpReconnect => "mcp.reconnect",
+    SystemHealth => "system.health",
 }
 
 /// Three-way revert mode for session.revert.

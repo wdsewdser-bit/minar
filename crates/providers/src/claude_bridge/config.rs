@@ -8,8 +8,6 @@ use harness_types::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
-/// Default timeout for initialize + self-check RPC.
-pub const DEFAULT_CLAUDE_INIT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Default timeout for control RPCs (strip_tail, interrupt, steer, shutdown).
 pub const DEFAULT_CLAUDE_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 /// Default turn stream timeout.
@@ -81,7 +79,7 @@ impl Default for ClaudeBridgeConfig {
             claude_config_dir: None,
             enable_thinking_tail_strip: true,
             auto_strip_tail_on_idle: true,
-            init_timeout: DEFAULT_CLAUDE_INIT_TIMEOUT,
+            init_timeout: crate::process_job::START_LIMIT,
             rpc_timeout: DEFAULT_CLAUDE_RPC_TIMEOUT,
             turn_timeout: DEFAULT_CLAUDE_TURN_TIMEOUT,
             shutdown_timeout: DEFAULT_CLAUDE_SHUTDOWN_TIMEOUT,
@@ -234,16 +232,7 @@ impl ClaudeSelfCheckReport {
 
 /// Resolve Node.js binary path.
 pub fn resolve_node_bin(configured: Option<&Path>) -> PathBuf {
-    if let Some(p) = configured {
-        return p.to_path_buf();
-    }
-    if let Ok(env_bin) = std::env::var("HARNESS_NODE_BIN") {
-        let trimmed = env_bin.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-    PathBuf::from("node")
+    configured.map(Path::to_path_buf).unwrap_or_else(harness_process::node_bin)
 }
 
 pub const CLAUDE_BRIDGE_DEPS_MISSING_HINT: &str = "Claude 桥依赖未安装：在 bridge/claude 下运行 npm ci";
@@ -257,19 +246,9 @@ pub fn check_bridge_dependencies(bridge_script: Option<&Path>) -> Option<String>
     None
 }
 
-/// Locate `bridge/claude/main.mjs`.
+/// The entry point of the Claude bridge in this installation.
 pub fn default_claude_bridge_script() -> Option<PathBuf> {
-    let candidates = [
-        PathBuf::from("bridge/claude/main.mjs"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bridge/claude/main.mjs"),
-    ];
-    for c in candidates {
-        if c.is_file() {
-            let resolved = std::fs::canonicalize(&c).unwrap_or(c);
-            return Some(harness_process::path_for_node(&resolved).into_owned());
-        }
-    }
-    None
+    harness_process::resource("bridge/claude/main.mjs")
 }
 
 /// The Claude configuration directory, `~/.claude` by default.

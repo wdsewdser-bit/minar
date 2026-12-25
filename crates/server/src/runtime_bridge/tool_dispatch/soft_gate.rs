@@ -41,9 +41,6 @@ impl SessionToolRunner {
     /// What the gate may assume about a call that passed the checks before it.
     fn gate_context(&self) -> harness_runtime::PrecheckContext {
         harness_runtime::PrecheckContext {
-            permission_ok: true,
-            params_and_rationale_ok: true,
-            in_ptc_inner: false,
             user_forbids_delegation: self.behavior_gate_forbids_delegation.load(Ordering::Relaxed),
             user_readonly_intent: self.behavior_gate_readonly_intent.load(Ordering::Relaxed),
             now_ms: self.behavior_gate_now_ms(),
@@ -304,7 +301,7 @@ fn emit_behavior_soft_reject_state(
     effect_class: &str,
     reject: &harness_runtime::BehaviorSoftReject,
 ) {
-    append_observed_event(
+    observe_event(
         dispatcher,
         session_id,
         "tool.state",

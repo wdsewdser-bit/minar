@@ -173,7 +173,7 @@ pub(super) fn on_turn_start(registry: &ProviderRegistry, sid: &str, run: &str, e
                 let mut start = snapshot(&q.map(|q| chatgpt_raw(&q)).unwrap_or_default(), at, false);
                 start["source"] = json!("chatgpt");
                 start["account_key"] = json!(key);
-                append_observed_event(&dispatcher, &sid, STARTED, Some(&run), start, None, at);
+                observe_event(&dispatcher, &sid, STARTED, Some(&run), start, None, at);
             });
         }
         return;
@@ -204,7 +204,7 @@ pub(super) async fn on_claude_route(
 fn record_start(dispatcher: &Dispatcher, sid: &str, run: &str, bridge: Option<&ClaudeBridge>) {
     let at = auth::now_ms();
     let raw = bridge.map(ClaudeBridge::cached_usage).unwrap_or_default();
-    append_observed_event(dispatcher, sid, STARTED, Some(run), snapshot(&raw, at, false), None, at);
+    observe_event(dispatcher, sid, STARTED, Some(run), snapshot(&raw, at, false), None, at);
 }
 
 fn load_start(store: &Store, sid: &str, run: &str) -> Option<Value> {
@@ -490,7 +490,7 @@ mod tests {
 
     #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn records_runs_and_leaves_next_turn_unblocked() {
-        use super::super::w11_review_tests::{command, Fixture};
+        use super::super::test_support::{command, Fixture};
 
         let f = Fixture::new();
         let script = f._dir.path().join("quota-bridge.mjs");

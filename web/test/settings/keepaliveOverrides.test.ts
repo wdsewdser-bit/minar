@@ -6,6 +6,7 @@ import {
   overrideOf,
   overridePlaceholder,
 } from "../../src/features/settings/keepaliveOverrides.ts";
+import { mergeKeepalive } from "../../src/features/usage/cacheKeepalive.ts";
 import type { CacheKeepaliveConfig } from "../../src/rpc/wire.ts";
 
 const config: CacheKeepaliveConfig = {
@@ -21,8 +22,11 @@ const config: CacheKeepaliveConfig = {
   provider_max_idle_keepalives: {},
   model_max_idle_keepalives: {},
 };
+
 const provider = { provider: "claude", defaultTtl: 3600 };
+
 const model = { ...provider, model: "opus" };
+
 const FIELDS: KeepaliveField[] = ["ttl", "interval", "count"];
 
 const edit = (from: CacheKeepaliveConfig, ...change: [KeepaliveField, typeof provider | typeof model, string]) => {
@@ -81,4 +85,21 @@ test("an empty field shows what it stands for", () => {
   assert.deepEqual(shown(next, model), ["继承 1h", "继承 10m", "继承 9"]);
   next = edit(next, "ttl", provider, "5m");
   assert.deepEqual(shown(next, model), ["继承 5m", "自动 245s", "继承 9"], "10 minutes do not fit into 5");
+});
+
+test("newer limits of a model stay unless they were edited", () => {
+  const before: CacheKeepaliveConfig = { ...config, providers: { p: 300 }, models: {} };
+  const latest = { ...before, providers: { p: 600 }, models: { p: { m: 300 } } };
+  const edited = { ...before, enabled: false };
+  assert.deepEqual(mergeKeepalive(latest, before, edited), { ...latest, enabled: false });
+  assert.deepEqual(mergeKeepalive(latest, before, edited, "{}").providers, {});
+});
+
+test("editing one limit keeps newer values and deletions of the others", () => {
+  const before: CacheKeepaliveConfig = { ...config, providers: { p: 300 }, models: { p: { a: 300, b: 600 } } };
+  const latest = { ...before, providers: { p: 900 }, models: { p: { a: 300, c: 200 } } };
+  const draft = JSON.stringify({ providers: before.providers, models: { p: { a: 120, b: 600 } } });
+  const result = mergeKeepalive(latest, before, before, draft);
+  assert.deepEqual(result.providers, latest.providers);
+  assert.deepEqual(result.models, { p: { a: 120, c: 200 } });
 });

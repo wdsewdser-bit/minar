@@ -122,6 +122,7 @@ impl Drain {
             running: Default::default(),
             retry_armed: Default::default(),
             retry_attempt: AtomicU32::new(0),
+            pause_timer: Default::default(),
         }
     }
 
@@ -175,10 +176,33 @@ impl Drain {
 
     /// What a round starts with, or None while the session is paused.
     fn due(&self, scope: Scope) -> Result<Option<Vec<JobNotificationRecord>>> {
-        if self.paused()? {
+        if self.paused()? && !self.end_pause()? {
             return Ok(None);
         }
         self.pending(scope).map(Some)
+    }
+
+    /// Ends the pause after a failed wake when its time is over. Before that, plans a round for then.
+    fn end_pause(&self) -> Result<bool> {
+        use harness_store::job_notifications::{end_due_wake_pause_in_tx, wake_retry_at};
+        let Some(at_ms) = self.store.read_with(|conn| wake_retry_at(conn, &self.sid))? else { return Ok(false) };
+        let now = auth::now_ms();
+        if at_ms <= now {
+            let sid = self.sid.clone();
+            return Ok(self.store.write_with(move |tx, _| end_due_wake_pause_in_tx(tx, &sid, now))?);
+        }
+        // One timer for each pause, however many rounds ask.
+        if self.pause_timer.swap(at_ms, Ordering::AcqRel) != at_ms {
+            let (jobs, timer) = (self.jobs.clone(), Arc::clone(&self.pause_timer));
+            let delay = Duration::from_millis((at_ms - now) as u64);
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                // If the clock was set back meanwhile, the round finds the pause not over and needs another timer.
+                let _ = timer.compare_exchange(at_ms, 0, Ordering::AcqRel, Ordering::Acquire);
+                jobs.wake_notifications();
+            });
+        }
+        Ok(false)
     }
 
     /// The undelivered notices this scope may admit, oldest first.

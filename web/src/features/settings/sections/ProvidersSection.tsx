@@ -1,32 +1,45 @@
-import { For, Show } from "solid-js";
+import { createSignal, For, Show } from "solid-js";
 import { SettingsCard } from "../../../components/SettingsCard.tsx";
-import type { createFieldDrafts } from "../../../lib/fieldDrafts.ts";
+import { errorText } from "../../../lib/errors.ts";
+import type { FieldDrafts } from "../../../lib/fieldDrafts.ts";
 import type { ProviderSave, ProviderStatus } from "../../../rpc/wire.ts";
 import type { ProviderDeleteResult } from "../../../types.ts";
 import type { AccountAction, AccountCardProps } from "../../providers/AccountPool.tsx";
 import { AgyLogin } from "../../providers/AgyLogin.tsx";
 import { ChatGptLogin } from "../../providers/ChatGptLogin.tsx";
-import { ProvidersSection } from "../../providers/Providers.tsx";
-import { ClaudeChannelSettings, type createChannelDraft } from "../cards/ClaudeChannelCard.tsx";
+import { ProviderList } from "../../providers/ProviderList.tsx";
+import { ClaudeChannelCard } from "../cards/ClaudeChannelCard.tsx";
+import type { ChannelDraft } from "../drafts/createChannelDraft.ts";
+import { type OpenForm, saveSetting } from "../settingsSave.ts";
 
-export function ProvidersSettingsSection(props: {
+export function ProvidersSection(props: {
   providers: ProviderStatus[];
   accountAction?: AccountAction;
   onAccountsChanged?: AccountCardProps["onChanged"];
-  fields: ReturnType<typeof createFieldDrafts>;
-  channel: ReturnType<typeof createChannelDraft>;
-  hasClaudeChannel: boolean;
+  fields: FieldDrafts;
+  channel: ChannelDraft;
   canManage: boolean;
   saving: boolean;
-  checkBusy: string;
-  checkError: string;
-  onRecheck: (id: string) => void;
-  onDirtyChange: (dirty: boolean) => void;
+  onRecheck: (id: string) => Promise<void>;
+  onUnsavedForm: (form?: OpenForm) => void;
   onSaveProvider: (provider: ProviderSave) => Promise<string>;
   onDeleteProvider?: (providerId: string, force: boolean) => Promise<ProviderDeleteResult>;
 }) {
+  const [checking, setChecking] = createSignal("");
+  const [checkError, setCheckError] = createSignal("");
+  const recheck = async (id: string) => {
+    setChecking(id);
+    setCheckError("");
+    try {
+      await props.onRecheck(id);
+    } catch (error) {
+      setCheckError(errorText(error));
+    } finally {
+      setChecking("");
+    }
+  };
   return (
-    <div class="settings-v2-stack">
+    <div class="settings-stack">
       <Show when={props.accountAction}>
         {(action) => (
           <For each={[ChatGptLogin, AgyLogin]}>
@@ -42,9 +55,9 @@ export function ProvidersSettingsSection(props: {
           </For>
         )}
       </Show>
-      <Show when={props.hasClaudeChannel}>
-        <section class="sv2-card sv2-card-embed">
-          <ClaudeChannelSettings state={props.channel} saving={props.saving} canManage={props.canManage} />
+      <Show when={props.channel.available()}>
+        <section class="settings-card settings-card-embed">
+          <ClaudeChannelCard state={props.channel} saving={props.saving} canManage={props.canManage} />
         </section>
       </Show>
       <SettingsCard
@@ -52,14 +65,14 @@ export function ProvidersSettingsSection(props: {
         sub="检测连通性、配置环境变量或加密凭据、管理手动模型列表与请求参数。"
         embed
       >
-        <ProvidersSection
+        <ProviderList
           items={props.providers}
-          onRecheck={props.onRecheck}
-          busyId={props.checkBusy}
-          checkError={props.checkError}
+          onRecheck={(id) => void recheck(id)}
+          busyId={checking()}
+          checkError={checkError()}
           canManage={props.canManage}
-          onDirtyChange={props.onDirtyChange}
-          onSave={props.onSaveProvider}
+          onUnsavedForm={props.onUnsavedForm}
+          onSave={(provider) => saveSetting("provider", () => props.onSaveProvider(provider))}
           onDelete={props.onDeleteProvider}
         />
       </SettingsCard>

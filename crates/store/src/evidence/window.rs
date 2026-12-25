@@ -7,6 +7,7 @@ use std::time::SystemTime;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{EvidenceAnchor, MAX_EVIDENCE_SLICE_BYTES};
+use crate::blob_file::read_blob_file;
 use crate::blobs::{get_blob_meta_with_conn, BlobRecord, BlobStorageKind};
 use crate::cached_sql::CachedSql;
 use crate::StoreError;
@@ -150,6 +151,12 @@ pub(super) fn evidence_window(
 
     let mut file = fs::File::open(path)?;
     let meta = file.metadata()?;
+    if meta.len() < len as u64 {
+        // A packed file has no pages, so it is read as a whole.
+        let content = read_blob_file(path, len as u64).ok();
+        let content = content.filter(|content| blake3::hash(content).to_hex().as_str() == hash);
+        return Ok(content.map(|content| (content, 0)));
+    }
     if meta.len() != len as u64 {
         return Ok(None);
     }
@@ -293,8 +300,14 @@ mod tests {
                 assert_eq!((s + base, e + base, t), (a, b, expected));
             }
         }
-        fs::write(&path, vec![b'x'; text.len()]).unwrap();
-        assert!(evidence_window(&path, text.len(), &hash, EvidenceAnchor::Head, 0).unwrap().is_none());
+        let packed = crate::blob_file::pack(text.as_bytes());
+        fs::write(&path, &packed).unwrap();
+        let whole = evidence_window(&path, text.len(), &hash, EvidenceAnchor::Tail, 100_000).unwrap();
+        assert_eq!(whole, Some((text.clone().into_bytes(), 0)));
+        for damaged in [&packed[..packed.len() / 2], &vec![b'x'; text.len()]] {
+            fs::write(&path, damaged).unwrap();
+            assert!(evidence_window(&path, text.len(), &hash, EvidenceAnchor::Head, 0).unwrap().is_none());
+        }
     }
 
     #[test]

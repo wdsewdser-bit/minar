@@ -203,7 +203,7 @@ impl SessionToolRunner {
 
     pub(super) fn resident_board_changed(&self) {
         if let Ok(Some(root)) = self.store.read_with(|db| harness_store::team::owner_for_card(db, &self.session_id)) {
-            append_observed_event(&self.dispatcher, &root, "team.changed", None, json!({}), None, auth::now_ms());
+            observe_event(&self.dispatcher, &root, "team.changed", None, json!({}), None, auth::now_ms());
         }
     }
 
@@ -404,7 +404,7 @@ impl SessionToolRunner {
             "trigger": plan.trigger,
             "brief": bounded(&plan.brief, 12000),
         });
-        append_observed_event(&self.dispatcher, &self.session_id, "tool.state", None, card, None, auth::now_ms());
+        observe_event(&self.dispatcher, &self.session_id, "tool.state", None, card, None, auth::now_ms());
     }
 
     /// Claims the child, so that only one run of it is live, and lets it work until it reports.
@@ -435,7 +435,13 @@ impl SessionToolRunner {
                 next_turn: None,
             });
         }
-        let run_seq = if plan.resumes() { sessions::next_run_seq_for_stream(&self.store, child) } else { 1 };
+        let run_seq = match plan.resumes().then(|| session_actor::next_run_seq(&self.store, child)).transpose() {
+            Ok(seq) => seq.unwrap_or(1),
+            Err(error) => {
+                registry.subagent_runs.lock().expect("subagent runs").remove(child);
+                return api::Report::error(error);
+            }
+        };
         // Provider tool call IDs may repeat across turns; each dispatch invocation is unique.
         terminal.usage_request_key = if run_seq == 1 { child.clone() } else { format!("{child}-run-{run_seq}") };
         let keepalive = &registry.cache_keepalive;

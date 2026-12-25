@@ -4,9 +4,13 @@ use super::*;
 use harness_process::keeper::{OutputStream, ProcessOutput, SpawnProcess};
 use harness_tools::{
     exec::keeper::Silence,
-    run_code::{decode_exec_result, encode_tools_error_info, resolve_runner_script, RunCodeConfig, RunCodeExecOutcome},
+    run_code::{
+        decode_exec_result, exec_frame, frame_line, parse_frame, reply_frame, resolve_runner_script, runner_exited,
+        runner_not_started, stderr_summary, timed_out, RunCodeConfig, RunCodeExecOutcome,
+    },
 };
 use serde::{Deserialize, Serialize};
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Guest {
     pub(super) id: String,
@@ -43,9 +47,7 @@ impl Guest {
         code: &str,
         cancel: &CancellationToken,
     ) -> std::result::Result<Self, ToolsError> {
-        if cancel.is_cancelled() {
-            return Err(ToolsError::Cancelled("run_code cancelled before spawn".into()));
-        }
+        not_cancelled(cancel)?;
         let settings = RunCodeConfig::default();
         let script = resolve_runner_script(settings.runner_script.as_deref())?;
         let id = format!("{}:node", cfg.job.record.job_id);
@@ -73,20 +75,8 @@ impl Guest {
             idle: Pause::default(),
         };
         let started = (|| {
-            loop {
-                stopped(cancel, &guest)?;
-                if let Some(msg) = guest.next(processes)? {
-                    if msg["type"] == "ready" {
-                        break;
-                    }
-                }
-            }
-            send(
-                processes,
-                &guest.id,
-                &json!({"type":"exec", "call_id":cfg.job.call_id,
-                "code":code,"timeout_ms":cfg.timeout_ms,"live_logs":true}),
-            )?;
+            guest.wait_ready(processes, cancel, settings.startup_timeout)?;
+            send(processes, &guest.id, &exec_frame(cfg.job.call_id.as_str(), code, cfg.timeout_ms, true))?;
             guest.started_ms = now_ms();
             guest.deadline_ms = guest.started_ms + cfg.timeout_ms as i64;
             Ok(())
@@ -98,15 +88,32 @@ impl Guest {
         Ok(guest)
     }
 
+    /// `limit` is the one behind `deadline_ms`; the program gets its own time after this.
+    pub(super) fn wait_ready(
+        &mut self,
+        processes: &dyn KeeperProcesses,
+        cancel: &CancellationToken,
+        limit: Duration,
+    ) -> std::result::Result<(), ToolsError> {
+        loop {
+            not_cancelled(cancel)?;
+            match self.look(processes) {
+                Ok((Some(msg), _)) if msg["type"] == "ready" => return Ok(()),
+                Ok(_) => (),
+                Err(_) if self.remaining().is_zero() => return Err(runner_not_started(limit)),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     pub(super) fn remaining(&self) -> Duration {
         Duration::from_millis(self.deadline_ms.saturating_sub(now_ms()).max(0) as u64)
     }
 
     pub(super) fn next(&mut self, processes: &dyn KeeperProcesses) -> std::result::Result<Option<Value>, ToolsError> {
         if let Some(newline) = self.pending.iter().position(|b| *b == b'\n') {
-            let frame = serde_json::from_slice::<Value>(&self.pending[..newline]);
-            self.pending.drain(..=newline);
-            return Ok(Some(frame?));
+            let line: Vec<u8> = self.pending.drain(..=newline).collect();
+            return parse_frame(&line).transpose();
         }
         let read = processes.read(&self.id, OutputStream::Stdout, self.offset);
         if self.silence.forgives(&read) {
@@ -120,10 +127,7 @@ impl Guest {
         self.offset = read.end;
         if read.data.is_empty() {
             if read.eof {
-                return Err(ToolsError::RunCode {
-                    code: "RUNNER_CRASHED".into(),
-                    message: "keeper run_code closed stdout".into(),
-                });
+                return Err(runner_exited(&self.last_words(processes)));
             }
             std::thread::sleep(self.idle.next(15));
         } else {
@@ -131,6 +135,31 @@ impl Guest {
             self.pending.extend(read.data);
         }
         Ok(None)
+    }
+
+    /// The end of its stderr, which often names the reason of a crash.
+    fn last_words(&self, processes: &dyn KeeperProcesses) -> String {
+        let stderr = processes.read(&self.id, OutputStream::Stderr, 0).map(|chunk| chunk.data).unwrap_or_default();
+        stderr_summary(&String::from_utf8_lossy(&stderr))
+    }
+
+    fn timeout(&self) -> ToolsError {
+        timed_out((self.deadline_ms - self.started_ms).max(0) as u64)
+    }
+
+    /// The next frame, or `None` to look again; `true`: the deadline had passed before this look. What a script wrote in
+    /// time counts, however late this thread is and however slowly the keeper answers.
+    pub(super) fn look(
+        &mut self,
+        processes: &dyn KeeperProcesses,
+    ) -> std::result::Result<(Option<Value>, bool), ToolsError> {
+        let expired = self.remaining().is_zero();
+        let offset = self.offset;
+        match self.next(processes) {
+            Ok(None) if expired && self.offset == offset && !self.silence.lasts() => Err(self.timeout()),
+            Err(_) if expired => Err(self.timeout()),
+            next => Ok((next?, expired)),
+        }
     }
 
     pub(super) fn drive(
@@ -156,20 +185,10 @@ impl Guest {
         }
         loop {
             runner.checkpoint(cfg, self, host, || Boundary::Poll)?;
-            if cancel.is_cancelled() {
-                return Err(ToolsError::Cancelled("keeper run_code cancelled".into()));
-            }
+            not_cancelled(cancel)?;
             // JS may have finished on time while neither brain was reading. Drain
             // already buffered frames, but never start another RPC past deadline.
-            let expired = self.remaining().is_zero();
-            let offset = self.offset;
-            let msg = match self.next(processes) {
-                Ok(Some(msg)) => msg,
-                Ok(None) if !expired || self.offset != offset => continue,
-                Ok(None) => return Err(timeout()),
-                Err(_) if expired => return Err(timeout()),
-                Err(e) => return Err(e),
-            };
+            let (Some(msg), expired) = self.look(processes)? else { continue };
             if msg["call_id"].as_str() != Some(cfg.job.call_id.as_str()) {
                 continue;
             }
@@ -180,14 +199,14 @@ impl Guest {
                         output.push(b"\n");
                     }
                 }
-                Some("rpc_call") if expired => return Err(timeout()),
+                Some("rpc_call") if expired => return Err(self.timeout()),
                 Some("rpc_call") => {
                     let req: Request = serde_json::from_value(msg)?;
                     self.call(runner, processes, cfg, host, inner, cancel, req, HostWait::BeforeCall)?;
                 }
                 Some("exec_result") => {
                     if expired && !msg["duration_ms"].as_u64().is_some_and(|ms| ms <= cfg.timeout_ms) {
-                        return Err(timeout());
+                        return Err(self.timeout());
                     }
                     return Ok(decode_exec_result(
                         &msg,
@@ -230,17 +249,7 @@ impl Guest {
             host.call_tool_with_keeper(&req.name, req.args.clone(), Some(inner.clone()), Some(&callback))
         };
         stopped(cancel, self)?;
-        let mut msg = json!({"type":"rpc_result", "req_id":req.req_id, "call_id":cfg.job.call_id});
-        match result {
-            Ok(value) => {
-                msg["ok"] = json!(true);
-                msg["value"] = value;
-            }
-            Err(err) => {
-                msg["ok"] = json!(false);
-                msg["error"] = json!(encode_tools_error_info(&err));
-            }
-        }
+        let msg = reply_frame(cfg.job.call_id.as_str(), &req.req_id, result);
         // The callback and its observations are complete. Transfer only its
         // unsent response; the next writer must never execute the call again.
         runner.checkpoint(cfg, self, host, || Boundary::Reply(msg.clone()))?;
@@ -256,26 +265,24 @@ pub(super) fn stop_guest(processes: &dyn KeeperProcesses, id: &str) {
 }
 
 fn send(processes: &dyn KeeperProcesses, id: &str, msg: &Value) -> std::result::Result<(), ToolsError> {
-    let mut line = serde_json::to_vec(msg)?;
-    line.push(b'\n');
-    processes.write(id, &line)?;
-    Ok(())
+    Ok(processes.write(id, &frame_line(msg)?)?)
 }
 
 pub(super) fn now_ms() -> i64 {
     auth::now_ms()
 }
 
-fn timeout() -> ToolsError {
-    ToolsError::RunCode { code: "TIMEOUT".into(), message: "keeper run_code reached its original deadline".into() }
+fn not_cancelled(cancel: &CancellationToken) -> std::result::Result<(), ToolsError> {
+    if cancel.is_cancelled() {
+        return Err(harness_tools::run_code::cancelled());
+    }
+    Ok(())
 }
 
 pub(super) fn stopped(cancel: &CancellationToken, guest: &Guest) -> std::result::Result<(), ToolsError> {
-    if cancel.is_cancelled() {
-        return Err(ToolsError::Cancelled("keeper run_code cancelled".into()));
-    }
+    not_cancelled(cancel)?;
     if guest.remaining().is_zero() {
-        return Err(timeout());
+        return Err(guest.timeout());
     }
     Ok(())
 }

@@ -91,13 +91,7 @@ async function turn(p, env) {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").len() < 2 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 2).await;
     let msgs2 = f.events(&sid, "message.finalized");
     let fin2 = msgs2.into_iter().rfind(|m| m["role"] == "assistant" && m["complete"] == true).unwrap();
     let txt2 = fin2["text"].as_str().unwrap();
@@ -118,7 +112,7 @@ async function turn(p, env) {
     // Pre-upgrade legacy <session>-subagent-<random> without session row / backend_resume
     let legacy_id = format!("{sid}-subagent-legacy999");
     let now = auth::now_ms();
-    append_observed_event(
+    observe_event(
         &f.service.dispatcher,
         &sid,
         "subagent.started",
@@ -135,7 +129,7 @@ async function turn(p, env) {
         None,
         now,
     );
-    append_observed_event(
+    observe_event(
         &f.service.dispatcher,
         &sid,
         "tool.state",
@@ -151,7 +145,7 @@ async function turn(p, env) {
         None,
         now + 1,
     );
-    append_observed_event(
+    observe_event(
         &f.service.dispatcher,
         &sid,
         "subagent.completed",
@@ -179,13 +173,7 @@ async function turn(p, env) {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while f.events(&sid, "run.finished").len() < 3 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 3).await;
     let msgs3 = f.events(&sid, "message.finalized");
     let fin3 = msgs3.into_iter().rfind(|m| m["role"] == "assistant" && m["complete"] == true).unwrap();
     let txt3 = fin3["text"].as_str().unwrap();
@@ -219,15 +207,20 @@ async function turn(p, env) {
                 .map(|raw| serde_json::from_str::<Value>(&raw).unwrap())
                 .unwrap()
         };
-        sessions::insert_bridge_child_session(
+        let run = sessions::ChildRun {
+            provider: "cb",
+            model: "claude-med",
+            tier: Tier::Med,
+            thinking: ThinkingLevel::Medium,
+            features: &HarnessFeatures::default(),
+            api: None,
+            job: None,
+        };
+        sessions::insert_child_session(
             &f.service.dispatcher,
             &sid,
             &old_id,
-            "cb",
-            "claude-med",
-            Tier::Med,
-            ThinkingLevel::Medium,
-            &HarnessFeatures::default(),
+            run,
             sessions::ChildSessionMeta {
                 name_base: "old-bridge",
                 task_summary: "Old direct body",
@@ -247,7 +240,7 @@ async function turn(p, env) {
             [("user", "OLD_DIRECT_BRIEF", None), ("assistant", "OLD_DIRECT_REPORT", Some(old_run.as_str()))]
         {
             if run.is_some() {
-                append_internal_event(
+                commit_event(
                     &f.service.dispatcher,
                     &old_id,
                     "run.started",
@@ -259,7 +252,7 @@ async function turn(p, env) {
                 .unwrap();
             }
             let blob = f.service.store.put_blob(text.as_bytes(), "text/plain").unwrap();
-            append_internal_event(
+            commit_event(
                 &f.service.dispatcher,
                 &old_id,
                 "message.finalized",
@@ -271,7 +264,7 @@ async function turn(p, env) {
             )
             .unwrap();
         }
-        persistence::append_finished_event(
+        persistence::commit_run_finished(
             &f.service.dispatcher,
             &old_id,
             &old_run,
@@ -290,13 +283,7 @@ async function turn(p, env) {
         service2.turn_send(&f.admin, command(&format!("res-old-direct-{idx}"), json!({
             "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":format!("RESUME:{old_id}:FOLLOWUP_OLD_DIRECT")}]
         }))).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while f.events(&sid, "run.finished").len() < idx {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
+        f.runs_finish(&sid, idx).await;
         let text = f
             .events(&sid, "message.finalized")
             .into_iter()
@@ -336,6 +323,44 @@ async function turn(p, env) {
     service2.shutdown().await;
     bridge2.shutdown(Duration::from_secs(2)).await;
     f.shutdown().await;
+}
+
+/// Old children have no session row. All that is known of them are the events of their parent.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_without_a_session_row_is_found_in_the_events_of_its_parent() {
+    let f = Fixture::new();
+    let parent = f.create();
+    let child = "legacy-child-0123456789ab";
+    for (kind, payload) in [
+        (
+            "subagent.started",
+            json!({
+                "child_id": child, "call_id": "call", "brief": "Read the parser", "readonly": false, "trigger_reason": "asked",
+                "tier": "low", "provider": "old-provider", "model": "old-model", "thinking": "high",
+            }),
+        ),
+        ("subagent.completed", json!({"child_id": child, "call_id": "call", "output": "The parser is fine"})),
+    ] {
+        commit_event(&f.service.dispatcher, &parent, kind, None, payload, None, auth::now_ms()).unwrap();
+    }
+    let find = |session: &str, selector: &str| sessions::lookup_resumable_child(&f.service.store, session, selector);
+
+    let found = find(&parent, "旧子代理#0123456789ab").unwrap();
+    assert_eq!((found.child_id.as_str(), found.parent_session_id), (child, None));
+    assert_eq!((found.provider_id.as_str(), found.model_id.as_str()), ("old-provider", "old-model"));
+    assert_eq!((found.tier, found.thinking, found.readonly), (Tier::Low, ThinkingLevel::High, false));
+    assert_eq!(found.trigger_reason.as_deref(), Some("asked"));
+    assert_eq!(found.legacy_events.len(), 2);
+    assert_eq!(find(&parent, child).unwrap().child_id, child);
+    for (session, selector) in [(parent.as_str(), "nobody"), ("another-session", child)] {
+        assert!(find(session, selector).err().unwrap().starts_with("UNKNOWN_SUBAGENT_ID"), "{session} {selector}");
+    }
+
+    // The tools of the parent see it, the page does not.
+    let listed = sessions::list_subagents(&f.service.store, Some(&f.service.registry), &parent, None).unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!((&listed[0]["name"], &listed[0]["status"]), (&json!("旧子代理#0123456789ab"), &json!("succeeded")));
+    assert_eq!(f.service.session_subagents(json!({"session_id": parent})).unwrap()["items"], json!([]));
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -530,7 +555,7 @@ async fn resume_fallback_summary_keeps_the_task_and_the_latest_entries() {
     // 1. Session events: a long history keeps the first task and the newest entries, in order.
     let sid = f.create();
     let ev = |kind: &str, payload: Value| {
-        append_internal_event(&f.service.dispatcher, &sid, kind, Some("r1"), payload, None, auth::now_ms()).unwrap();
+        commit_event(&f.service.dispatcher, &sid, kind, Some("r1"), payload, None, auth::now_ms()).unwrap();
     };
     ev(
         "message.finalized",
@@ -569,7 +594,7 @@ async fn resume_fallback_summary_keeps_the_task_and_the_latest_entries() {
         ("tool.state", json!({"state": "failed", "name": "bash", "call_id": "c", "error": "命令失败"})),
         ("message.finalized", json!({"message_id": "m2", "role": "assistant", "text": "已处理"})),
     ] {
-        append_internal_event(&f.service.dispatcher, &short, kind, Some("r1"), payload, None, auth::now_ms()).unwrap();
+        commit_event(&f.service.dispatcher, &short, kind, Some("r1"), payload, None, auth::now_ms()).unwrap();
     }
     assert_eq!(
         build_child_history_fallback_summary(&f.service.store, &short, &[]),
@@ -581,7 +606,7 @@ async fn resume_fallback_summary_keeps_the_task_and_the_latest_entries() {
         .session_create(&f.admin, command("create-oversized-brief", json!({"workspace_id":"isolated"})))
         .unwrap();
     let huge = huge["session_id"].as_str().unwrap();
-    append_internal_event(
+    commit_event(
         &f.service.dispatcher,
         huge,
         "message.finalized",

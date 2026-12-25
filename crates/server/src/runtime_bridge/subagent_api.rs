@@ -54,19 +54,47 @@ impl Dispatch<'_> {
         })
     }
 
-    /// What the session row of a new child remembers about its dispatch.
-    pub fn session_meta(&self) -> sessions::ChildSessionMeta<'_> {
-        let plan = self.plan;
-        sessions::ChildSessionMeta {
+    /// Stores the session row of a new child, or what changes for one that goes on. `api`: the settings of a child with
+    /// an actor. Returns the dispatch number of its job and its name.
+    pub fn store_child(
+        &self,
+        runner: &SessionToolRunner,
+        features: &HarnessFeatures,
+        api: Option<ChildSettings>,
+    ) -> Result<(Option<u64>, String)> {
+        let (plan, route, request) = (self.plan, &self.route, &self.plan.request);
+        let run = sessions::ChildRun {
+            provider: &route.provider_id,
+            model: &route.model_id,
+            tier: route.tier,
+            thinking: route.thinking,
+            features,
+            api,
+            job: self.job().cloned(),
+        };
+        if !plan.insert_row {
+            let (task, summary) = (&request.task, &request.task_summary);
+            return sessions::touch_resumed_child_session(
+                &runner.dispatcher,
+                &plan.child_id,
+                run,
+                plan.readonly,
+                task,
+                summary,
+            );
+        }
+        let meta = sessions::ChildSessionMeta {
+            name_base: &plan.name,
+            task_summary: &request.task_summary,
             call_id: self.terminal.call_id.as_str(),
             trigger: &plan.trigger,
             trigger_reason: plan.trigger_reason.as_deref(),
-            brief: &plan.request.task,
+            brief: &request.task,
             readonly: plan.readonly,
-            automatic: plan.request.automatic,
-            name_base: &plan.name,
-            task_summary: &plan.request.task_summary,
-        }
+            automatic: request.automatic,
+        };
+        let parent = &runner.session_id;
+        sessions::insert_child_session(&runner.dispatcher, parent, &plan.child_id, run, meta, route.team_kind)
     }
 }
 
@@ -271,40 +299,8 @@ impl SessionToolRunner {
     ) -> std::result::Result<Option<String>, String> {
         let (plan, route) = (dispatch.plan, &dispatch.route);
         let child_id = &plan.child_id;
-        let job = dispatch.job().cloned();
-        let job_id = job.as_ref().map(|job| job.id.clone());
-        let opened = if plan.insert_row {
-            sessions::insert_api_child_session(
-                &self.dispatcher,
-                &self.session_id,
-                child_id,
-                &route.provider_id,
-                &route.model_id,
-                route.tier,
-                route.thinking,
-                features,
-                settings,
-                dispatch.session_meta(),
-                job,
-                route.team_kind,
-            )
-        } else {
-            sessions::touch_resumed_child_session(
-                &self.dispatcher,
-                child_id,
-                &route.provider_id,
-                &route.model_id,
-                route.tier,
-                route.thinking,
-                features,
-                plan.readonly,
-                Some(settings),
-                &plan.request.task,
-                &plan.request.task_summary,
-                job,
-            )
-        };
-        let (seq, name) = opened.map_err(|error| error.to_string())?;
+        let job_id = dispatch.job().map(|job| job.id.clone());
+        let (seq, name) = dispatch.store_child(self, features, Some(settings)).map_err(|error| error.to_string())?;
         dispatch.terminal.child_name = name;
         set_dispatch_seq(&route.registry, child_id, seq);
         let team_job = job_id.filter(|_| {
@@ -322,7 +318,7 @@ impl SessionToolRunner {
     /// Shows the child in its parent and answers a caller that does not wait for it.
     fn announce_child(&self, dispatch: &mut Dispatch<'_>) {
         let (started, now) = (dispatch.started_event(), auth::now_ms());
-        append_observed_event(&self.dispatcher, &self.session_id, "subagent.started", None, started, None, now);
+        observe_event(&self.dispatcher, &self.session_id, "subagent.started", None, started, None, now);
         if dispatch.route.team_kind == Some(TeamKind::Resident) {
             self.resident_board_changed();
         }
@@ -534,6 +530,9 @@ impl SessionToolRunner {
             approvals,
         );
         registry.configure_keeper_tool_runner(&mut runner);
+        if settings.native_claude {
+            registry.configure_keeper_bash(&runner);
+        }
         runner.window_server = Arc::downgrade(&registry.agy_mcp());
         settings.apply_runner(&mut runner, self.session_id.clone());
         if team_lead {
@@ -563,7 +562,8 @@ impl SessionToolRunner {
 
         let mcp = registry.agy_mcp();
         mcp.unregister_session(child_id);
-        mcp.register_session(child_id, self.workspace_root.clone(), runner.clone());
+        mcp.register_session(child_id, self.workspace_root.clone(), runner.clone())
+            .map_err(|error| error.to_string())?;
         mcp.attach_actor(child_id, &handle);
         mcp.set_browser_enabled(child_id, features.enable_browser);
         mcp.set_disable_subagent(child_id, !team_lead);

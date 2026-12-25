@@ -1,5 +1,5 @@
 use super::*;
-use crate::runtime_bridge::w11_review_tests::Fixture;
+use crate::runtime_bridge::test_support::Fixture;
 
 fn admitted(f: &Fixture, parent: &str, background: bool) -> HotChild {
     let id = "synthetic-child";
@@ -15,16 +15,20 @@ fn admitted(f: &Fixture, parent: &str, background: bool) -> HotChild {
     let settings = ChildSettings { readonly: true, max_rollovers: 2, native_claude: true };
     let mut features = HarnessFeatures::ultra_saver();
     settings.restrict(&mut features);
-    let (dispatch_seq, name) = sessions::insert_api_child_session(
+    let run = sessions::ChildRun {
+        provider: "test",
+        model: "one",
+        tier: Tier::Low,
+        thinking: ThinkingLevel::Medium,
+        features: &features,
+        api: Some(settings),
+        job: job.clone(),
+    };
+    let (dispatch_seq, name) = sessions::insert_child_session(
         &f.service.dispatcher,
         parent,
         id,
-        "test",
-        "one",
-        Tier::Low,
-        ThinkingLevel::Medium,
-        &features,
-        settings,
+        run,
         sessions::ChildSessionMeta {
             name_base: "audit",
             task_summary: "read fixture",
@@ -35,7 +39,6 @@ fn admitted(f: &Fixture, parent: &str, background: bool) -> HotChild {
             readonly: true,
             automatic: false,
         },
-        job.clone(),
         None,
     )
     .unwrap();

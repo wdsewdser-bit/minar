@@ -3,7 +3,7 @@ import { render } from "solid-js/web";
 import { Settings } from "../../src/features/settings/Settings.tsx";
 import type { SettingsSection } from "../../src/features/settings/settingsIndex.ts";
 import { buildTierSetParams, normalizeFeatures } from "../../src/state/features.ts";
-import "../../src/styles/base.css";
+import "../../src/styles/index.css";
 
 // The settings page against a server that only records what it is asked to save.
 const decision = {
@@ -53,6 +53,7 @@ render(
             section={section()}
             onSection={setSection}
             workspaceId={workspaceId()}
+            canManage
             providers={[
               {
                 provider_id: "mock",

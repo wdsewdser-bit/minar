@@ -1,19 +1,18 @@
-use harness_runtime::{
-    actor::{BoxFuture, ModelStream},
-    cache_keepalive::*,
-    *,
-};
+//! A cache keeper after the model of the session changed.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use harness_runtime::actor::{BoxFuture, ModelStream};
+use harness_runtime::cache_keepalive::*;
+use harness_runtime::*;
 use harness_types::*;
-use std::{
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
-    time::Duration,
-};
 use tokio_util::sync::CancellationToken;
 
+use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
 use crate::support::stored_config;
+
 struct B {
     fake: FakeBackend,
     n: Arc<AtomicUsize>,

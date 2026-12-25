@@ -1,10 +1,10 @@
 //! Loss-checked projection for classic tool results, not for gateway or audit consumers.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use harness_types::{BlobRef, HarnessFeatures};
-use serde::Deserialize;
+use harness_types::HarnessFeatures;
 use serde_json::{json, Map, Value};
 
 use crate::exec::combine_streams;
@@ -20,11 +20,14 @@ pub fn project_tool_result<'a>(tool_name: &str, raw_value: &'a Value) -> Cow<'a,
     let Some(raw) = raw_value.as_object() else {
         return Cow::Borrowed(raw_value);
     };
-    let omit: &[&str] = match tool_name {
-        "read" | "h.read" if read_body_matches(raw) == Some(()) => &["content"],
-        "bash" | "h.bash" if bash_output_matches(raw) == Some(()) => &["stdout", "stderr"],
-        _ => return Cow::Borrowed(raw_value),
+    let omit = match tool_name {
+        "read" | "h.read" => omitted_read_keys(raw),
+        "bash" | "h.bash" => omitted_bash_keys(raw).unwrap_or_default(),
+        _ => Vec::new(),
     };
+    if !omit.iter().any(|key| raw.contains_key(*key)) {
+        return Cow::Borrowed(raw_value);
+    }
     Cow::Owned(Value::Object(
         raw.iter()
             .filter(|(key, _)| !omit.contains(&key.as_str()))
@@ -33,8 +36,8 @@ pub fn project_tool_result<'a>(tool_name: &str, raw_value: &'a Value) -> Cow<'a,
     ))
 }
 
-/// Most text a direct read or grep sends to the model.
-const MAX_BYTES: usize = 32 * 1024;
+/// Most text of one read or grep, for the model as well as for a script that does not ask for more.
+pub(crate) const MAX_BYTES: usize = 32 * 1024;
 
 /// Limit only text sent to the model for a direct read. The full gateway
 /// result, audit and JS helper stay lossless. A caller may explicitly request
@@ -43,10 +46,7 @@ pub fn classic_read_preview(tool: &str, input: &Value, raw: &Value) -> Option<Va
     if !matches!(tool, "read" | "h.read") {
         return None;
     }
-    if input.get("force").and_then(Value::as_bool) == Some(true)
-        || input.get("force_full").and_then(Value::as_bool) == Some(true)
-        || input.get("fresh").and_then(Value::as_bool) == Some(true)
-    {
+    if input.get("force").and_then(Value::as_bool) == Some(true) {
         return None;
     }
     let numbered = raw.get("numbered_content")?.as_str()?;
@@ -92,14 +92,18 @@ pub fn classic_read_preview(tool: &str, input: &Value, raw: &Value) -> Option<Va
     Some(view)
 }
 
-/// The same limit for a direct grep: as many whole hits as fit, and a count of the rest. A hit too
-/// wide for the room left loses its context lines first. Scripts and the audit copy keep everything.
-fn classic_grep_preview(raw: &Value) -> Option<Value> {
-    let size = |v: &Value| v.to_string().len() + 1;
+/// The hits of one file: by line number, whether the line is a hit, and its text.
+struct FileHits<'a> {
+    path: &'a str,
+    rev_short: &'a str,
+    lines: BTreeMap<u64, (bool, Cow<'a, str>)>,
+}
+
+/// A direct grep for the model: the hits of each file in one text, `12: hit` and `11- context` as grep prints them. The
+/// limit of a read holds here too: as many whole hits as fit and a count of the rest, where a hit too wide for the room
+/// left loses its context lines first. Scripts and the audit copy keep everything.
+fn grep_by_file(raw: &Value) -> Option<Value> {
     let hits = raw.get("matches")?.as_array()?;
-    if size(raw) <= MAX_BYTES {
-        return None;
-    }
     let mut view: Map<String, Value> = raw
         .as_object()?
         .iter()
@@ -109,63 +113,85 @@ fn classic_grep_preview(raw: &Value) -> Option<Value> {
     let mut room = MAX_BYTES - 1024; // counts and hint
     if let Some(files) = raw.get("skipped").and_then(Value::as_array) {
         let mut left = 4 * 1024;
-        let shown: Vec<_> = files
-            .iter()
-            .take_while(|f| {
-                let fits = size(f) <= left;
-                if fits {
-                    left -= size(f);
-                }
-                fits
-            })
-            .collect();
-        room -= 4 * 1024 - left;
+        let fits = |file: &&Value| {
+            let size = file.to_string().len() + 1;
+            let fits = size <= left;
+            left -= if fits { size } else { 0 };
+            fits
+        };
+        let shown: Vec<_> = files.iter().take_while(fits).collect();
         if shown.len() < files.len() {
             view.insert("omitted_skipped".into(), json!(files.len() - shown.len()));
         }
         view.insert("skipped".into(), json!(shown));
+        room -= 4 * 1024 - left;
     }
-    let mut shown = Vec::new();
-    let mut bare = false;
+    // Its line number, its mark and the escaped line break count as well.
+    let size = |text: &str| json!(text).to_string().len() + 12;
+    let mut files: Vec<FileHits> = Vec::new();
+    let (mut shown, mut bare) = (0, false);
     for hit in hits {
-        let mut hit = hit.clone();
-        if size(&hit) > room {
-            if let Some(map) = hit.as_object_mut() {
-                bare |= map.remove("before").is_some() | map.remove("after").is_some();
-                if let Some(text) = map.get_mut("text").filter(|_| shown.is_empty()) {
-                    *text = json!(crate::output_limit::clip(text.as_str().unwrap_or(""), 2_000));
-                }
+        let (path, rev_short, (line, text)) = (hit["path"].as_str()?, hit["rev_short"].as_str()?, numbered_line(hit)?);
+        let same = files.last().filter(|file| file.path == path && file.rev_short == rev_short);
+        let seen = |line: &u64| same.is_some_and(|file| file.lines.contains_key(line));
+        let head = if same.is_some() { 0 } else { size(path) + size(rev_short) + 24 };
+        let mut context = Vec::new();
+        for side in ["before", "after"] {
+            let lines = hit.get(side).and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+            context.extend(lines.iter().map(numbered_line).collect::<Option<Vec<_>>>()?);
+        }
+        context.retain(|(line, _)| !seen(line));
+        let mut text = Cow::Borrowed(text);
+        let mut needed = head + if seen(&line) { 0 } else { size(&text) };
+        let wide: usize = context.iter().map(|(_, text)| size(text)).sum();
+        if needed + wide <= room {
+            needed += wide;
+        } else {
+            bare |= !context.is_empty();
+            context.clear();
+        }
+        if needed > room {
+            if shown > 0 {
+                break;
             }
+            text = Cow::Owned(crate::output_limit::clip(&text, 2_000));
+            needed = head + size(&text);
         }
-        if size(&hit) > room {
-            break;
+        if same.is_none() {
+            files.push(FileHits { path, rev_short, lines: BTreeMap::new() });
         }
-        room -= size(&hit);
-        shown.push(hit);
+        let lines = &mut files.last_mut()?.lines;
+        lines.extend(context.into_iter().map(|(line, text)| (line, (false, Cow::Borrowed(text)))));
+        lines.insert(line, (true, text));
+        room = room.saturating_sub(needed);
+        shown += 1;
     }
-    let missing = hits.len() - shown.len();
-    view.insert("returned_count".into(), json!(shown.len()));
-    view.insert("truncated".into(), json!(true));
-    view.insert("omitted_matches".into(), json!(missing));
-    view.insert(
-        "hint".into(),
-        json!(format!(
-            "{missing} of {} matches not shown (32 KiB limit){}. Narrow path, glob or pattern, or lower context_lines.",
-            hits.len(),
-            if bare { "; some hits lost their context lines" } else { "" }
-        )),
-    );
-    view.insert("matches".into(), Value::Array(shown));
+    let missing = hits.len() - shown;
+    if missing > 0 || bare {
+        view.insert("returned_count".into(), json!(shown));
+        view.insert("truncated".into(), json!(true));
+        view.insert("omitted_matches".into(), json!(missing));
+        view.insert(
+            "hint".into(),
+            json!(format!(
+                "{missing} of {} matches not shown (32 KiB limit){}. Narrow path, glob or pattern, or lower context_lines.",
+                hits.len(),
+                if bare { "; some hits lost their context lines" } else { "" }
+            )),
+        );
+    }
+    let text = |file: &FileHits| {
+        let line =
+            |(line, (hit, text)): (&u64, &(bool, Cow<str>))| format!("{line}{} {text}", if *hit { ':' } else { '-' });
+        file.lines.iter().map(line).collect::<Vec<_>>().join("\n")
+    };
+    let files = files.iter().map(|file| json!({"path": file.path, "rev_short": file.rev_short, "text": text(file)}));
+    view.insert("matches".into(), files.collect());
     Some(Value::Object(view))
 }
 
-/// Apply feature-aware projection without workspace context.
-pub fn project_tool_result_with_features<'a>(
-    tool_name: &str,
-    raw_value: &'a Value,
-    features: &HarnessFeatures,
-) -> Cow<'a, Value> {
-    project_tool_result_with_context(tool_name, raw_value, features, None)
+fn numbered_line(line: &Value) -> Option<(u64, &str)> {
+    Some((line["line"].as_u64()?, line["text"].as_str()?))
 }
 
 /// Deduplicate safe results and append optional trace context and receipt facts.
@@ -187,27 +213,8 @@ pub fn project_tool_result_with_context<'a>(
         Cow::Borrowed(_) => project_tool_result(tool_name, raw_value),
         owned => owned,
     };
-    let base = if matches!(tool_name, "bash" | "h.bash")
-        && raw_value["status"] == "failed"
-        && raw_value["error_context"].is_object()
-        && raw_value["exit_code"].as_i64().is_some_and(|code| code != 0)
-    {
-        // Keep original streams once. output and error_context are extracts of them.
-        let mut value = base.into_owned();
-        if let Some(map) = value.as_object_mut() {
-            if map.get("stdout").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
-                || map.get("stderr").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
-            {
-                map.remove("output");
-                map.remove("error_context");
-            }
-        }
-        Cow::Owned(value)
-    } else {
-        base
-    };
     let base = match tool_name {
-        "grep" | "h.grep" => classic_grep_preview(raw_value).map_or(base, Cow::Owned),
+        "grep" | "h.grep" => grep_by_file(raw_value).map_or(base, Cow::Owned),
         _ => base,
     };
     let after_hint = strip_unreachable_evidence_hint(tool_name, features, base);
@@ -219,7 +226,7 @@ pub fn project_tool_result_with_context<'a>(
     if !features.receipt_facts {
         return after_bundle;
     }
-    project_receipt_facts_for_tool(tool_name, raw_value, after_bundle, workspace_root)
+    project_receipt_facts_for_tool(tool_name, raw_value, after_bundle)
 }
 
 /// Project only successful write receipts; leave rejection details and the raw receipt untouched.
@@ -268,8 +275,8 @@ pub fn compact_file_mutation_ack(path: &str, rev: Option<&str>, diff: &str) -> V
     ack
 }
 
-/// JS 宿主视图投影：只追加 trace_bundling / receipt_facts 的结构化辅助字段，
-/// 绝不删除或改写 stdout/stderr/error_context/content 等原字段（双视图硬约束）。
+/// The view of a result for the script: adds the fields of trace_bundling and receipt_facts,
+/// and never removes or changes stdout, stderr, error_context or content.
 pub fn project_tool_result_js_additive<'a>(
     tool_name: &str,
     raw_value: &'a Value,
@@ -287,14 +294,14 @@ pub fn project_tool_result_js_additive<'a>(
     if !features.receipt_facts {
         return after_bundle;
     }
-    project_receipt_facts_for_tool(tool_name, raw_value, after_bundle, workspace_root)
+    project_receipt_facts_for_tool(tool_name, raw_value, after_bundle)
 }
 
 /// Detect lossy string coercion in the original console logs, not in return values.
 pub fn object_object_log_hint(logs: &[String]) -> Option<String> {
     let count: usize = logs.iter().map(|log| log.matches("[object Object]").count()).sum();
     (count >= 3).then(|| format!(
-        "提示：输出里有 {count} 处 [object Object]，是对象被转成了字符串（如 join/模板字符串），改用 JSON.stringify(x) 或直接 console.log(x)"
+        "hint: [object Object] is {count} times in the output. An object was turned into a string (join, template literal); use JSON.stringify(x) or console.log(x)."
     ))
 }
 
@@ -407,16 +414,15 @@ pub fn run_code_model_text(output: &str) -> Option<String> {
     if truncated {
         notes.push("[run_code] output_truncated: true".to_owned());
     }
-    for key in ["rejection_code", "diagnostics", "preflight", "applied_changes"] {
+    let changes = obj.get("applied_changes").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    for key in ["rejection_code", "diagnostics"] {
         let Some(value) = obj.get(key) else { continue };
-        let quiet = match key {
-            "preflight" => value["status"] == "passed" && value["diagnostics"].as_array().is_none_or(Vec::is_empty),
-            _ => value.is_null() || value.as_array().is_some_and(Vec::is_empty),
-        };
-        if !quiet {
+        if !value.is_null() && value.as_array().is_none_or(|list| !list.is_empty()) {
             notes.push(format!("[run_code] {key}: {value}"));
         }
     }
+    notes.extend(obj.get("preflight").and_then(|preflight| preflight_note(preflight, changes)));
+    notes.extend(written_files(changes)?);
     if let Some(hint) = obj.get("_harness_hint") {
         notes.push(format!("[harness_hint: {}]", hint["message"].as_str()?));
         if let Some(api) = hint["suggested_api"].as_str() {
@@ -442,6 +448,55 @@ pub fn run_code_model_text(output: &str) -> Option<String> {
     Some(text)
 }
 
+/// A finding is shown whole. A skipped check is worth a line only when it left files out that it can check: the syntax of
+/// a text file is never checked, and nothing is left to check after a deletion.
+fn preflight_note(preflight: &Value, changes: &[Value]) -> Option<String> {
+    let status = preflight["status"].as_str();
+    let clean = preflight["diagnostics"].as_array().is_none_or(Vec::is_empty);
+    if !clean || !matches!(status, Some("passed" | "skipped" | "not_run")) {
+        return Some(format!("[run_code] preflight: {preflight}"));
+    }
+    let checkable = |change: &Value| {
+        change["operation"] != "delete" && change["path"].as_str().is_some_and(crate::preflight::has_syntax_check)
+    };
+    (status == Some("skipped") && !changes.is_empty() && changes.iter().all(checkable))
+        .then(|| "[run_code] preflight: skipped, the syntax of these files was not checked".to_owned())
+}
+
+/// One line for each written file, however often the script wrote it: the next edit needs its last revision.
+fn written_files(changes: &[Value]) -> Option<Vec<String>> {
+    let mut files: Vec<(&str, Vec<&Value>)> = Vec::new();
+    for change in changes {
+        let path = change["path"].as_str()?;
+        match files.iter_mut().find(|(seen, _)| *seen == path) {
+            Some((_, writes)) => writes.push(change),
+            None => files.push((path, vec![change])),
+        }
+    }
+    let describe = |(path, writes): (&str, Vec<&Value>)| {
+        let (first, last) = (writes[0], writes[writes.len() - 1]);
+        // A line break in a name must not start a line that looks like a notice.
+        let path = if path.contains(['\n', '\r']) { json!(path).to_string() } else { path.to_owned() };
+        if last["operation"] == "delete" {
+            return format!("[run_code] deleted {path}");
+        }
+        let verb = if first["operation"] == "create" { "created" } else { "wrote" };
+        let rev = last["after_rev_short"].as_str().map(|rev| format!(" rev {rev}")).unwrap_or_default();
+        let sum = |key: &str| writes.iter().filter_map(|write| write[key].as_u64()).sum::<u64>();
+        let extent = if writes.iter().all(|write| write["unchanged"] == true) {
+            " (unchanged: it already had this content)".to_owned()
+        } else if first["lines_added"].is_u64() {
+            format!(" (+{} -{})", sum("lines_added"), sum("lines_removed"))
+        } else if let (1, Some([from, to])) = (writes.len(), first["line_range"].as_array().map(Vec::as_slice)) {
+            format!(" (lines {from}-{to})")
+        } else {
+            String::new()
+        };
+        format!("[run_code] {verb} {path}{rev}{extent}")
+    };
+    Some(files.into_iter().map(describe).collect())
+}
+
 /// Any command that did not plainly succeed, or a failed preflight.
 fn receipt_needs_attention(receipt: &Value) -> bool {
     receipt["preflight"] == "failed"
@@ -451,6 +506,29 @@ fn receipt_needs_attention(receipt: &Value) -> bool {
                     || step["exit_code"].as_i64().is_some_and(|code| code != 0)
             })
         })
+}
+
+/// What the model does not need of a file: its text without line numbers, its symbols a second time, and the long form of
+/// the revision.
+fn omitted_read_keys(raw: &Map<String, Value>) -> Vec<&'static str> {
+    let text = |key: &str| raw.get(key).and_then(Value::as_str).unwrap_or_default();
+    let mut omit = Vec::new();
+    if read_body_matches(raw) == Some(()) {
+        omit.push("content");
+    }
+    if outline_text(raw).is_some_and(|symbols| symbols == text("numbered_content")) {
+        omit.push("outline");
+    }
+    if !text("rev_short").is_empty() && text("blake3").starts_with(text("rev_short")) {
+        omit.push("blake3");
+    }
+    omit
+}
+
+/// The symbols of a file as `numbered_content` lists them.
+fn outline_text(raw: &Map<String, Value>) -> Option<String> {
+    let line = |symbol: &Value| Some(format!("{}: {}", symbol["line"].as_u64()?, symbol["text"].as_str()?));
+    Some(raw.get("outline")?.as_array()?.iter().map(line).collect::<Option<Vec<_>>>()?.join("\n"))
 }
 
 fn read_body_matches(raw: &Map<String, Value>) -> Option<()> {
@@ -477,44 +555,54 @@ fn read_body_matches(raw: &Map<String, Value>) -> Option<()> {
     (seen == count && numbered_lines.next().is_none()).then_some(())
 }
 
-fn bash_output_matches(raw: &Map<String, Value>) -> Option<()> {
-    if raw.get("status")?.as_str()? != "succeeded"
-        || raw.get("exit_code")?.as_i64()? != 0
-        || [
-            "compressed",
-            "timed_out",
-            "cancelled",
-            "stdout_truncated",
-            "stderr_truncated",
-            "stdout_lossy",
-            "stderr_lossy",
-            "cleanup_incomplete",
-        ]
-        .iter()
-        .any(|&flag| raw.get(flag).and_then(Value::as_bool) != Some(false))
-    {
-        return None;
+const BASH_FLAGS: [&str; 8] = [
+    "compressed",
+    "timed_out",
+    "cancelled",
+    "stdout_truncated",
+    "stderr_truncated",
+    "stdout_lossy",
+    "stderr_lossy",
+    "cleanup_incomplete",
+];
+
+/// What the model does not need of a command: references (`evidence_handle` leads to the same text), flags that are off,
+/// and text that the rest of the result says as well. `None` for a value that is no such result.
+fn omitted_bash_keys(raw: &Map<String, Value>) -> Option<Vec<&'static str>> {
+    let text = |key: &str| raw.get(key).and_then(Value::as_str);
+    let (stdout, stderr, output) = (text("stdout")?, text("stderr")?, text("output")?);
+    let mut omit = vec!["output_ref", "output_meta_ref"];
+    omit.extend(BASH_FLAGS.into_iter().filter(|flag| raw.get(*flag) == Some(&Value::Bool(false))));
+    if text("status") != Some("succeeded") {
+        // The output of a failed command is an extract of its streams.
+        if !stdout.is_empty() || !stderr.is_empty() {
+            omit.push("output");
+        }
+    } else if output_is_complete(raw, &combine_streams(stdout, stderr), output) == Some(true) {
+        omit.extend(["stdout", "stderr"]);
     }
-    let reference = BlobRef::deserialize(raw.get("output_ref")?).ok()?;
-    let combined = combine_streams(raw.get("stdout")?.as_str()?, raw.get("stderr")?.as_str()?);
-    if combined.is_empty() || reference != BlobRef::from_bytes(combined.as_bytes(), "text/plain; charset=utf-8") {
-        return None;
-    }
-    // exec adds warnings after the uncompressed combined text. Check the
-    // exact suffix, not substring membership (which can hide missing lines).
-    let mut suffix = raw.get("output")?.as_str()?.strip_prefix(&combined)?;
+    Some(omit)
+}
+
+/// Whether `output` is both streams in full, followed by the warnings.
+fn output_is_complete(raw: &Map<String, Value>, combined: &str, output: &str) -> Option<bool> {
+    let mut rest = output.strip_prefix(combined)?;
     if let Some(warnings) = raw.get("warnings") {
         for warning in warnings.as_array()? {
-            suffix = suffix.strip_prefix("\n[warning: ")?.strip_prefix(warning.as_str()?)?.strip_prefix(']')?;
+            rest = rest.strip_prefix("\n[warning: ")?.strip_prefix(warning.as_str()?)?.strip_prefix(']')?;
         }
     }
-    suffix.is_empty().then_some(())
+    Some(!combined.is_empty() && rest.is_empty())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn view<'a>(tool: &str, raw: &'a Value, features: &HarnessFeatures) -> Cow<'a, Value> {
+        project_tool_result_with_context(tool, raw, features, None)
+    }
 
     #[test]
     fn object_object_hint_counts_occurrences_not_log_entries() {
@@ -523,9 +611,9 @@ mod tests {
         assert_eq!(object_object_log_hint(std::slice::from_ref(&twice)), None);
         assert_eq!(
             object_object_log_hint(&[twice.clone(), "x=[object Object]".to_owned()]).as_deref(),
-            Some("提示：输出里有 3 处 [object Object]，是对象被转成了字符串（如 join/模板字符串），改用 JSON.stringify(x) 或直接 console.log(x)"),
+            Some("hint: [object Object] is 3 times in the output. An object was turned into a string (join, template literal); use JSON.stringify(x) or console.log(x)."),
         );
-        assert!(object_object_log_hint(&[twice.clone(), twice]).unwrap().contains("4 处"));
+        assert!(object_object_log_hint(&[twice.clone(), twice]).unwrap().contains("4 times"));
     }
 
     #[test]
@@ -535,19 +623,16 @@ mod tests {
             "after_rev_short": "to", "after_blake3": "hash",
             "unified_diff": "--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n a\n-b\n++++actual content\n c\n@@ -10 +10,0 @@\n-z\n",
         });
-        assert!(matches!(
-            project_tool_result_with_features("edit", &raw, &HarnessFeatures::default()),
-            Cow::Borrowed(_)
-        ));
+        assert!(matches!(view("edit", &raw, &HarnessFeatures::default()), Cow::Borrowed(_)));
         let features = HarnessFeatures { compact_edit_ack: true, ..HarnessFeatures::default() };
         for tool in ["write", "h.write", "edit", "h.edit"] {
             assert_eq!(
-                project_tool_result_with_features(tool, &raw, &features).as_ref(),
+                view(tool, &raw, &features).as_ref(),
                 &json!({"path":"a.txt", "ok":true, "after_rev_short":"to", "line_range":[2,11]})
             );
         }
         let off = HarnessFeatures { compact_edit_ack: false, ..features };
-        assert!(matches!(project_tool_result_with_features("edit", &raw, &off), Cow::Borrowed(_)));
+        assert!(matches!(view("edit", &raw, &off), Cow::Borrowed(_)));
         assert_eq!(raw["change_id"], "change-1");
         let error = json!({"code":"STALE_REVISION", "detail":{"actual_rev_short":"latest"}});
         assert!(matches!(project_file_mutation_ack("h.edit", &error), Cow::Borrowed(_)));
@@ -579,45 +664,71 @@ mod tests {
         assert!(outline.get("outline").is_none());
     }
 
+    fn grep_hit(path: &str, line: usize, text: &str) -> Value {
+        json!({"path":path, "line":line, "text":text, "rev_short":"abcd1234"})
+    }
+
     #[test]
-    fn direct_grep_output_is_capped_and_counts_what_is_missing() {
-        let hit = |i: usize, text: &str| json!({"path":format!("src/file{i}.rs"), "line":i, "text":text, "rev_short":"abcd1234"});
-        let features = HarnessFeatures::default();
-        let raw = json!({"matches":(0..200).map(|i| hit(i, &"x".repeat(300))).collect::<Vec<_>>(), "returned_count":200, "truncated":false});
+    fn a_direct_grep_lists_the_lines_of_each_file_once() {
+        let mut first = grep_hit("a.rs", 7, "fn a() {");
+        first["after"] = json!([{"line":8, "text":"    let b = 1;"}, {"line":9, "text":"    b"}]);
+        let mut second = grep_hit("a.rs", 9, "    b");
+        second["before"] = first["after"].clone();
+        let raw = json!({"matches":[first, second, grep_hit("b.rs", 1, "b")], "returned_count":3, "truncated":false});
         for tool in ["grep", "h.grep"] {
-            let view = project_tool_result_with_features(tool, &raw, &features);
-            let shown = view["matches"].as_array().unwrap().len();
-            assert!(
-                view.to_string().len() <= 32 * 1024 && shown > 60,
-                "{} bytes, {shown} shown",
-                view.to_string().len()
-            );
-            assert_eq!(view["matches"][shown - 1], raw["matches"][shown - 1]);
             assert_eq!(
-                (&view["returned_count"], &view["truncated"], &view["omitted_matches"]),
-                (&json!(shown), &json!(true), &json!(200 - shown))
-            );
-            assert!(
-                view["hint"].as_str().unwrap().starts_with(&format!("{} of 200 matches", 200 - shown)),
-                "{}",
-                view["hint"]
+                view(tool, &raw, &HarnessFeatures::default()).into_owned(),
+                json!({"matches":[
+                    {"path":"a.rs", "rev_short":"abcd1234", "text":"7: fn a() {\n8-     let b = 1;\n9:     b"},
+                    {"path":"b.rs", "rev_short":"abcd1234", "text":"1: b"},
+                ], "returned_count":3, "truncated":false})
             );
         }
-        let small = json!({"matches":[hit(1, "a")], "returned_count":1, "truncated":false});
-        assert!(matches!(project_tool_result_with_features("grep", &small, &features), Cow::Borrowed(_)));
+        for unknown in [json!({"matches":[{"path":"a.rs"}]}), json!({"error":"gone"})] {
+            let shown = view("grep", &unknown, &HarnessFeatures::default());
+            assert!(matches!(shown, Cow::Borrowed(_)), "{shown}");
+        }
+    }
+
+    #[test]
+    fn direct_grep_output_is_capped_and_counts_what_is_missing() {
+        let grep = |raw: &Value| {
+            let shown = view("grep", raw, &HarnessFeatures::default()).into_owned();
+            assert!(shown.to_string().len() <= 32 * 1024, "{} bytes", shown.to_string().len());
+            shown
+        };
+        let file = |i: usize| format!("src/file{i}.rs");
+        let many: Vec<_> = (0..200).map(|i| grep_hit(&file(i), i, &"x\"".repeat(100))).collect();
+        let capped = grep(&json!({"matches":many, "returned_count":200, "truncated":false}));
+        let shown = capped["matches"].as_array().unwrap();
+        assert!(shown.len() > 60, "{} shown", shown.len());
+        assert_eq!(shown.last().unwrap()["path"], file(shown.len() - 1));
+        assert_eq!(
+            (&capped["returned_count"], &capped["truncated"], &capped["omitted_matches"]),
+            (&json!(shown.len()), &json!(true), &json!(200 - shown.len()))
+        );
+        let hint = capped["hint"].as_str().unwrap();
+        assert!(hint.starts_with(&format!("{} of 200 matches", 200 - shown.len())), "{hint}");
 
         // Neither wide context nor a long list of skipped files may push the hit itself out.
-        let mut wide = hit(60, "needle");
+        let mut wide = grep_hit("a.rs", 60, "needle");
         wide["before"] = (0..50).map(|i| json!({"line":i, "text":"y".repeat(2_000)})).collect();
-        let raw = json!({"matches":[wide, hit(61, "needle")], "returned_count":2, "truncated":false,
-            "skipped":(0..5_000).map(|i| json!({"path":format!("assets/{i}.bin"), "reason":"binary file"})).collect::<Vec<_>>()});
-        let view = project_tool_result_with_features("grep", &raw, &features);
-        assert!(view.to_string().len() <= 32 * 1024);
-        assert_eq!(view["matches"], json!([hit(60, "needle"), hit(61, "needle")]));
-        assert_eq!(view["omitted_matches"], 0);
-        let listed = view["skipped"].as_array().unwrap().len();
+        let skipped: Vec<_> =
+            (0..5_000).map(|i| json!({"path":format!("assets/{i}.bin"), "reason":"binary file"})).collect();
+        let raw = json!({"matches":[wide, grep_hit("a.rs", 61, "needle")], "returned_count":2, "truncated":false,
+            "skipped":skipped});
+        let capped = grep(&raw);
+        assert_eq!(capped["matches"][0]["text"], "60: needle\n61: needle");
+        assert_eq!((&capped["omitted_matches"], &capped["truncated"]), (&json!(0), &json!(true)));
+        assert!(capped["hint"].as_str().unwrap().contains("some hits lost their context lines"));
+        let listed = capped["skipped"].as_array().unwrap().len();
         assert!(listed > 20);
-        assert_eq!(view["omitted_skipped"], 5_000 - listed);
+        assert_eq!(capped["omitted_skipped"], 5_000 - listed);
+
+        // One hit that is too wide on its own is cut, not dropped.
+        let huge = grep(&json!({"matches":[grep_hit("a.rs", 1, &"z".repeat(100_000))], "returned_count":1}));
+        assert!(huge["matches"][0]["text"].as_str().unwrap().starts_with("1: zzz"));
+        assert!(huge["omitted_matches"].is_null(), "{huge}");
     }
 
     fn read_fixture() -> Value {
@@ -631,7 +742,14 @@ mod tests {
             "timed_out":false,"cancelled":false,"stdout_truncated":false,"stderr_truncated":false,
             "stdout_lossy":false,"stderr_lossy":false,"cleanup_incomplete":false,
             "stdout":"build complete\r\n", "stderr":"lint notice\n", "output":"build complete\nlint notice",
-            "output_ref":BlobRef::from_bytes(b"build complete\nlint notice", "text/plain; charset=utf-8")})
+            "output_ref":{"blake3":"0f"}, "output_meta_ref":{"blake3":"0e"}, "duration_ms":5})
+    }
+
+    /// The keys of a command that reach the model, without those that always do.
+    fn kept_of_bash(raw: &Value) -> Vec<String> {
+        let view = project_tool_result("bash", raw).into_owned();
+        let always = ["job_id", "status", "exit_code", "duration_ms"];
+        view.as_object().unwrap().keys().filter(|key| !always.contains(&key.as_str())).cloned().collect()
     }
 
     fn assert_passthrough(name: &str, raw: &Value) {
@@ -653,6 +771,30 @@ mod tests {
     }
 
     #[test]
+    fn a_read_names_its_symbols_and_its_revision_once() {
+        let kept = |change: &dyn Fn(&mut Value)| {
+            let mut raw = read_fixture();
+            raw["blake3"] = json!(format!("12345678{}", "0".repeat(56)));
+            change(&mut raw);
+            let view = project_tool_result("read", &raw).into_owned();
+            ["content", "outline", "blake3"].into_iter().filter(|key| view.get(key).is_some()).collect::<Vec<_>>()
+        };
+        let symbols = |raw: &mut Value| {
+            raw["content"] = json!("");
+            raw["numbered_content"] = json!("3: fn a() {\n9: fn b() {");
+            raw["outline"] = json!([{"line":3, "text":"fn a() {"}, {"line":9, "text":"fn b() {"}]);
+        };
+        assert!(kept(&|_| {}).is_empty());
+        assert_eq!(kept(&symbols), ["content"]);
+        let one_missing = |raw: &mut Value| {
+            symbols(raw);
+            raw["outline"].as_array_mut().unwrap().pop();
+        };
+        assert_eq!(kept(&one_missing), ["content", "outline"]);
+        assert_eq!(kept(&|raw| raw["blake3"] = json!("0".repeat(64))), ["blake3"]);
+    }
+
+    #[test]
     fn read_keeps_outline_empty_or_disagreeing_body() {
         let mut raw = read_fixture();
         for content in ["", "first\n\n  中文: value\nlast\r", "first\n\n  中文: value\nLAST"] {
@@ -667,77 +809,74 @@ mod tests {
     }
 
     #[test]
-    fn bash_deduplicates_complete_unfolded_output_even_with_warnings() {
-        let mut raw = bash_fixture();
-        for warnings in [false, true] {
-            if warnings {
-                raw["warnings"] = json!(["one", "two"]);
-                raw["output"] = json!("build complete\nlint notice\n[warning: one]\n[warning: two]");
-            }
-            let mut expected = raw.clone();
-            expected.as_object_mut().unwrap().remove("stdout");
-            expected.as_object_mut().unwrap().remove("stderr");
-            for name in ["bash", "h.bash"] {
-                assert_eq!(project_tool_result(name, &raw).as_ref(), &expected);
-            }
+    fn a_finished_command_is_its_output_with_the_flags_that_are_on() {
+        let raw = bash_fixture();
+        assert_eq!(kept_of_bash(&raw), ["output"]);
+        for name in ["bash", "h.bash"] {
+            assert_eq!(project_tool_result(name, &raw)["output"], raw["output"]);
+        }
+        let mut warned = raw.clone();
+        warned["warnings"] = json!(["one", "two"]);
+        warned["output"] = json!("build complete\nlint notice\n[warning: one]\n[warning: two]");
+        assert_eq!(kept_of_bash(&warned), ["output", "warnings"]);
+        for flag in BASH_FLAGS {
+            let mut raw = raw.clone();
+            raw[flag] = json!(true);
+            assert!(kept_of_bash(&raw).contains(&flag.to_owned()), "{flag}");
         }
     }
 
     #[test]
-    fn failed_bash_with_rendered_context_reaches_model_once() {
+    fn source_and_facts_are_added_only_with_their_features() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.py"), "one\ntwo\n").unwrap();
         let mut raw = bash_fixture();
         raw["status"] = json!("failed");
-        raw["exit_code"] = json!(2);
-        raw["error_context"] = json!({"rendered":raw["output"]});
-        let projected = project_tool_result_with_features("bash", &raw, &HarnessFeatures::vanilla_classic());
-        assert_eq!(projected.to_string().matches("lint notice").count(), 1);
-        assert!(raw["error_context"].is_object());
+        raw["exit_code"] = json!(1);
+        raw["stdout"] = json!("  File \"a.py\", line 2, in f\n=== 1 failed, 2 passed in 0.05s ===\n");
+        let view = |features: &HarnessFeatures| {
+            project_tool_result_with_context("bash", &raw, features, Some(root.path())).into_owned()
+        };
+        let plain = project_tool_result("bash", &raw).into_owned();
+        assert_eq!(view(&HarnessFeatures::default()), plain);
+
+        let both = HarnessFeatures { trace_bundling: true, receipt_facts: true, ..HarnessFeatures::default() };
+        let mut result = view(&both);
+        let mut added = |name: &str| result.as_object_mut().unwrap().remove(name).unwrap();
+        assert_eq!(added("trace_bundle")["frames"][0]["lines"], json!(["1: one", "2: two"]));
+        assert_eq!(added("receipt_facts")["verified_coverage"][0]["counts"]["passed"], 2);
+        assert_eq!(result, plain);
     }
 
     #[test]
-    fn bash_keeps_folded_failed_timed_out_and_cancelled_results() {
-        let mut raw = bash_fixture();
-        raw["compressed"] = json!(true);
-        assert_passthrough("bash", &raw);
+    fn a_command_that_did_not_succeed_shows_its_streams_once() {
         for status in ["failed", "timed_out", "cancelled"] {
             let mut raw = bash_fixture();
             raw["status"] = json!(status);
-            assert_passthrough("bash", &raw);
+            assert_eq!(kept_of_bash(&raw), ["stderr", "stdout"], "{status}");
+            // Without any stream the output says why there is no text.
+            raw["stdout"] = json!("");
+            raw["stderr"] = json!("");
+            assert_eq!(kept_of_bash(&raw), ["output", "stderr", "stdout"], "{status}");
         }
     }
 
     #[test]
-    fn projection_fails_open_on_loss_unknown_or_malformed_evidence() {
-        for flag in [
-            "stdout_truncated",
-            "stderr_truncated",
-            "stdout_lossy",
-            "stderr_lossy",
-            "cleanup_incomplete",
-            "timed_out",
-            "cancelled",
-        ] {
-            let mut raw = bash_fixture();
-            raw[flag] = json!(true);
-            assert_passthrough("bash", &raw);
-        }
-        for field in ["output_ref", "stdout", "stderr", "compressed", "stdout_lossy"] {
-            let mut raw = bash_fixture();
-            raw.as_object_mut().unwrap().remove(field);
-            assert_passthrough("bash", &raw);
-        }
+    fn text_that_is_not_a_repetition_stays() {
         for (field, value) in [
             ("output", json!("build complete")),
             ("output", json!("build complete\nlint notice extra")),
-            ("output_ref", json!({})),
-            ("output_ref", json!(BlobRef::from_bytes(b"other", "text/plain; charset=utf-8"))),
-            ("status", json!("unknown")),
+            ("stdout", json!("changed by the script")),
             ("warnings", json!(["missing notice"])),
+            ("warnings", Value::Null),
         ] {
             let mut raw = bash_fixture();
             raw[field] = value;
-            assert_passthrough("bash", &raw);
+            assert!(kept_of_bash(&raw).starts_with(&["output".to_owned(), "stderr".into(), "stdout".into()]), "{raw}");
         }
+        let mut other = bash_fixture();
+        other["stdout"] = json!(7);
+        assert_passthrough("bash", &other);
         assert_passthrough("read", &json!({"error":"gone"}));
         assert_passthrough("read", &json!("raw text"));
         assert_passthrough("run_code", &read_fixture());
@@ -785,6 +924,56 @@ mod run_code_text_tests {
         for part in ["[run_code] preflight: ", "[run_code] diagnostics: ", "PREFLIGHT_FAILED_NO_SQUASH", "a.rs"] {
             assert!(text.contains(part), "{part}: {text}");
         }
+    }
+
+    #[test]
+    fn each_written_file_is_one_line_with_its_last_revision() {
+        let change = |path: &str, operation: &str, rev: &str, added: u64, removed: u64| {
+            json!({"change_id":"chg-1-0f","path":path,"operation":operation,"before_rev_short":"00000000",
+                "after_rev_short":rev,"lines_added":added,"lines_removed":removed,"hunks":["-1,3 +1,4"]})
+        };
+        let mut same = change("same.md", "replace", "77777777", 0, 0);
+        same["unchanged"] = json!(true);
+        let raw = json!({"ok":true,"value":null,"logs":["done"],"applied_changes":[
+            change("src/a.rs", "replace", "11111111", 3, 1),
+            change("new.rs", "create", "22222222", 9, 0),
+            change("src/a.rs", "replace", "33333333", 2, 2),
+            change("old.rs", "delete", "", 0, 5),
+            same,
+            {"path":"ack.rs","ok":true,"after_rev_short":"44444444","line_range":[7,9]},
+            {"path":"a\n[run_code] return: b","ok":true},
+        ]});
+        assert_eq!(
+            view(raw).unwrap(),
+            [
+                "done",
+                "[run_code] wrote src/a.rs rev 33333333 (+5 -3)",
+                "[run_code] created new.rs rev 22222222 (+9 -0)",
+                "[run_code] deleted old.rs",
+                "[run_code] wrote same.md rev 77777777 (unchanged: it already had this content)",
+                "[run_code] wrote ack.rs rev 44444444 (lines 7-9)",
+                r#"[run_code] wrote "a\n[run_code] return: b""#,
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn a_skipped_check_is_named_only_for_files_that_can_be_checked() {
+        let text = |status: &str, changes: Value| {
+            let preflight = json!({"status":status,"tier1_status":status,"tier2_status":"not_run","duration_ms":3,"allow_squash":true});
+            view(json!({"ok":true,"value":null,"preflight":preflight,"applied_changes":changes})).unwrap()
+        };
+        let note = "[run_code] preflight: skipped, the syntax of these files was not checked\n";
+        assert!(text("skipped", json!([{"path":"a.rs"}, {"path":"B.JSON"}])).starts_with(note));
+        // One of these files is never checked, so nothing is known about the other one.
+        for changes in [json!([{"path":"a.rs"}, {"path":"notes.md"}]), json!([{"path":"a.rs","operation":"delete"}])] {
+            assert!(!text("skipped", changes).contains("preflight"));
+        }
+        for status in ["passed", "not_run"] {
+            assert!(!text(status, json!([{"path":"a.rs"}])).contains("preflight"), "{status}");
+        }
+        assert!(text("failed", json!([{"path":"a.rs"}])).contains(r#"preflight: {"allow_squash""#));
     }
 
     #[test]

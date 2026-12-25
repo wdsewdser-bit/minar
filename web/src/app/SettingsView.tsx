@@ -1,4 +1,4 @@
-import { LogoutButton } from "../features/sessions/Sidebar.tsx";
+import { LogoutButton } from "../features/auth/LogoutButton.tsx";
 import { Settings } from "../features/settings/Settings.tsx";
 import { zhReason } from "../lib/text.ts";
 import { buildTierSetParams } from "../state/features.ts";
@@ -31,6 +31,7 @@ export function SettingsView() {
     settingsDirty,
     settingsSection,
     state,
+    systemHealth,
     usage,
   } = useApp();
   return (
@@ -43,7 +44,7 @@ export function SettingsView() {
       <Settings
         section={settingsSection()}
         onSection={setSettingsSection}
-        systemHealth={usage.systemHealth()}
+        systemHealth={systemHealth()}
         providers={bootstrap.providers()}
         accountAction={(method, params) => client.call(method, params)}
         onAccountsChanged={() => safeRpc(bootstrap.refreshProviders)}
@@ -82,7 +83,6 @@ export function SettingsView() {
         loadMcp={async () => await client.call("mcp.get")}
         saveMcp={async (config) => await client.call("mcp.set", { config })}
         reconnectMcp={async (server) => await client.call("mcp.reconnect", server ? { server } : {})}
-        pool={state().availableModels}
         listModels={async () => await client.call("model.list", { include_disabled: true })}
         setModelEnabled={async (provider_id, model_id, enabled) => {
           await client.call("model.set_enabled", { provider_id, model_id, enabled });
@@ -156,7 +156,7 @@ export function SettingsView() {
               tiers: state().tiers.map((t) => (t.tier === binding.tier ? binding : t)),
             });
         }}
-        sessionExperiment={
+        session={
           activeSession()
             ? {
                 id: activeSession()!.session_id,
@@ -166,8 +166,8 @@ export function SettingsView() {
               }
             : undefined
         }
-        loadSessionExperiment={async (id) => (await client.call("features.get", { scope: "session", id })).features}
-        saveSessionExperiment={async (id, patch) => {
+        loadSessionOverrides={async (id) => (await client.call("features.get", { scope: "session", id })).features}
+        saveSessionOverrides={async (id, patch) => {
           await client.mutate("features.set", { scope: "session", id, patch });
         }}
         onSaveFeatures={async (req, next) => {
@@ -184,6 +184,7 @@ export function SettingsView() {
               : { type: "features.updated", features: next },
           );
         }}
+        canManage={canManage()}
         onDirtyChange={setSettingsDirty}
         devices={{
           connected: state().connection.status === "connected",

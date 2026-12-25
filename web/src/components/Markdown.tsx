@@ -2,12 +2,12 @@ import type { JSX } from "solid-js";
 import { createEffect, createMemo, createSignal, For, Index, onCleanup, Show } from "solid-js";
 import { copyText } from "../lib/clipboard.ts";
 import { createHighlighter, fenceLanguage } from "../lib/highlight.ts";
+import { sameList } from "../lib/sameList.ts";
 
 function safeLink(href: string): string | undefined {
   if (/[\u0000-\u0020\u007f]/.test(href)) return;
   return /^(https?:|mailto:)/i.test(href) || /^(#|\/|\.\.?\/)/.test(href) ? href : undefined;
 }
-// 一次扫描找出同行下一个等长反引号串；流式文本末尾未闭合也只扫描一次。
 // Match whole backtick runs by width without backtracking over an unfinished stream.
 function codeClosers(text: string) {
   const last = new Map<number, number>(),
@@ -26,8 +26,7 @@ function codeClosers(text: string) {
 }
 function inline(text: string, depth = 0): JSX.Element {
   if (depth > 8) return text;
-  // 链接地址允许一层成对括号（如维基百科词条）/ Link URLs may hold one level of balanced parentheses (e.g. Wikipedia titles).
-  // 行内代码两端反引号个数相同，"```npm i```" 也是行内代码 / A code span closes with a backtick run as long as its opener, so "```npm i```" is inline code too.
+  // A code span closes with a backtick run as long as its opener, so "```npm i```" is inline code too.
   const pieces: JSX.Element[] = [];
   const pattern = /\x60+|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\((?:[^\s()]|\([^\s()]*\))+\)/g;
   let at = 0;
@@ -81,7 +80,7 @@ const HEADING = /^ {0,3}(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/,
   QUOTE = /^ {0,3}>\s?/,
   FENCE = /^\s*(\x60{3,})([^\x60]*)$/,
   LIST = /^(\s*)(?:([-+*])|([0-9]+)[.)])\s+(.+)$/;
-// 行内代码里的竖线和转义竖线不分列 / Pipes inside code spans or escaped pipes do not split cells.
+// Pipes inside code spans or escaped pipes do not split cells.
 const cells = (line: string) => {
   const parts = line.trim().match(/(?:\\\||\x60[^\x60]*\x60|[^|])+|\|/g) ?? [];
   const out: string[] = [""];
@@ -112,8 +111,9 @@ function blocks(source: string, starts?: number[]): Block[] {
     }
     starts?.push(n);
     const fence = lines[n].match(FENCE);
-    // 信息串里有反引号的行是行内代码而非围栏 / A line whose info string contains a backtick is inline code, not a fence.
-    // 闭围栏只含反引号，且不短于开围栏：四个反引号里可以放三个反引号的示例 / A closing fence is bare and at least as long as its opener.
+    // A line whose info string contains a backtick is inline code, not a fence.
+    // A closing fence is bare and at least as long as its opener, so four backticks can hold an example with
+    // three.
     if (fence) {
       const size = fence[1].length,
         lang = fenceLanguage(fence[2]);
@@ -161,9 +161,9 @@ function blocks(source: string, starts?: number[]): Block[] {
     }
     const list = lines[n].match(LIST);
     if (list) {
-      // 条目保持扁平字符串（流式复用按 === 比较），层级另存在 depths；只有顶层类型变了才断开列表。
-      // Items stay flat strings (stream reuse compares with ===) and nesting lives in depths; only a top-level type change ends the list.
-      // 有序列表记下首项编号，被代码块等打断后从原编号接着显示 / An ordered list keeps its first number, so a list resumed after a code block shows the right step.
+      // Items stay flat strings (stream reuse compares with ===) and nesting lives in depths; only a top-level
+      // type change ends the list.
+      // An ordered list keeps its first number, so a list resumed after a code block shows the right step.
       const ordered = !!list[3],
         start = ordered ? Number(list[3]) : undefined,
         items: string[] = [],
@@ -171,12 +171,12 @@ function blocks(source: string, starts?: number[]): Block[] {
         orders: boolean[] = [];
       let stack: number[] = [];
       while (n < lines.length) {
-        // 空行后若是嵌套条目或同类顶层条目，仍属同一个（松散）列表 / After blank lines, a nested item or a same-type top-level item continues the (loose) list.
+        // After blank lines, a nested item or a same-type top-level item continues the (loose) list.
         if (!lines[n].trim()) {
           n++;
           continue;
         }
-        // 分隔线和表格优先级高于列表 / Keep block precedence even between list items.
+        // Keep block precedence even between list items.
         const m = lines[n].match(LIST);
         if (!m || RULE.test(lines[n]) || isTable(lines, n)) break;
         const indent = m[1].replace(/\t/g, "    ").length,
@@ -294,7 +294,7 @@ function CodeBlock(props: { block: Block; streaming?: boolean }) {
   );
 }
 type ListNode = { text: string; ordered: boolean; children: ListNode[] };
-/** 把扁平条目按 depths 还原成树；depths 每次最多加深一层 / Rebuild the tree from flat items; depths deepen one level at a time. */
+/** Rebuild the tree from flat items; depths deepen one level at a time. */
 function listTree(block: Block): ListNode[] {
   const root: ListNode[] = [],
     levels: ListNode[][] = [root];
@@ -358,8 +358,6 @@ function render(block: Block): JSX.Element {
       return <p>{inline(block.text ?? "")}</p>;
   }
 }
-const sameList = (a?: readonly unknown[], b?: readonly unknown[]) =>
-  a === b || (!!a && !!b && a.length === b.length && a.every((v, i) => v === b[i]));
 const sameBlock = (a: Block, b: Block) =>
   a.kind === b.kind &&
   a.text === b.text &&
@@ -374,11 +372,9 @@ const sameBlock = (a: Block, b: Block) =>
   (a.rows === b.rows ||
     (!!a.rows && !!b.rows && a.rows.length === b.rows.length && a.rows.every((row, i) => sameList(row, b.rows![i]))));
 /**
- * 同一位置内容没变的块沿用上一次的对象，<For> 就保留它的节点；流式追加时只重建变化的尾块。
- * 按位置比对而不按内容查表：两段相同的文字不能拿到同一个对象。
- * Keep the previous object for a block whose content at that position is unchanged, so <For>
- * keeps its DOM node and a streamed append rebuilds only the changed tail. Matching is by
- * position, never by content lookup: two identical paragraphs must stay two objects.
+ * Keep the previous object for a block whose content at that position is unchanged, so <For> keeps its DOM
+ * node and a streamed append rebuilds only the changed tail. Matching is by position, never by content
+ * lookup: two identical paragraphs must stay two objects.
  */
 export function reuseBlocks(previous: readonly Block[], next: Block[]): Block[] {
   return next.map((block, i) => (previous[i] && sameBlock(previous[i], block) ? previous[i] : block));
@@ -415,7 +411,6 @@ export function createBlockParser() {
 export function Markdown(props: { text: string; streaming?: boolean }) {
   const parse = createBlockParser();
   const list = createMemo(() => parse(props.text));
-  // 每块只跟踪自己的内容；在这里直接读 list() 会让每个增量重建全部块。
   // Each block tracks only its own content; reading list() here would rebuild every block on each delta.
   return (
     <div class="markdown-body">

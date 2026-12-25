@@ -18,26 +18,6 @@ pub(crate) fn execute_store_rewind_squash_with_job_withdrawal(
     execute_store_rewind_squash_inner(store, req, Some(cutoff))
 }
 
-// Count only hunk bodies: the two file headers are not edits.
-fn squash_line_counts(diff: &str) -> (u32, u32) {
-    let mut counts = (0, 0);
-    for line in diff.lines().skip_while(|line| !line.starts_with("@@ ")) {
-        if line.starts_with('+') {
-            counts.0 += 1;
-        }
-        if line.starts_with('-') {
-            counts.1 += 1;
-        }
-    }
-    counts
-}
-
-#[test]
-fn squash_counts_changed_lines_only() {
-    let diff = harness_tools::files::build_unified_diff("a", "a\n--- old\nz\n", "a\n+++ new\nx\nz\n");
-    assert_eq!(squash_line_counts(&diff), (2, 1));
-}
-
 fn execute_store_rewind_squash_inner(
     store: &Store,
     req: &StoreRewindSquashRequest,
@@ -57,14 +37,14 @@ fn execute_store_rewind_squash_inner(
             let before = String::from_utf8_lossy(&before);
             let after = String::from_utf8_lossy(&after);
             let diff = harness_tools::files::build_unified_diff(&change.path_display, &before, &after);
-            let (lines_added, lines_removed) = squash_line_counts(&diff);
+            let (added, removed) = harness_types::text::diff_line_counts(&diff);
             input.file_diffs.push(harness_context::SquashedFileDiff {
                 path: change.path_display,
                 operation: change.operation,
                 pre_rev_short: change.before_blake3.unwrap_or_else(|| "absent".into()).chars().take(12).collect(),
                 post_rev_short: change.after_blake3.unwrap_or_else(|| "absent".into()).chars().take(12).collect(),
-                lines_added,
-                lines_removed,
+                lines_added: added as u32,
+                lines_removed: removed as u32,
                 unified_diff_excerpt: diff.chars().take(2 * harness_context::SQUASH_EXCERPT_SIDE_CHARS).collect(),
             });
         }
@@ -198,7 +178,6 @@ fn window_tokens(messages: &[Message]) -> u64 {
     messages.iter().map(|m| (serde_json::to_string(m).unwrap_or_default().len() as u64).div_ceil(4)).sum()
 }
 
-/// 在 Store 单写事务中执行 15k 抽骨换窗（可选封口 ChapterCard + ContextActivated + CheckpointSealed）。
 /// Execute 15k skeletal handoff and persist chapter/context/checkpoint events via single write tx.
 pub fn execute_store_skeletal_handoff(
     store: &Store,
@@ -337,7 +316,7 @@ fn execute_store_handoff_inner(
     api_delegation: bool,
     trigger: Option<harness_types::HandoffTrigger>,
 ) -> Result<StoreHandoffOutcome, RuntimeError> {
-    // 写时复制：在副本上执行抽骨计算，仅当 Store 事务提交成功后才替换在线状态。
+    // Works on a copy: the running state must not change if the store fails.
     let prev_epoch_id = tower_engine.state().epoch_id.clone();
     let mut working_engine = tower_engine.clone();
     let handoff = if api_delegation {
@@ -395,7 +374,6 @@ fn execute_store_handoff_inner(
     });
     let (sealed_checkpoint, persisted_events) = change?;
 
-    // 事务已持久化成功后，再原子替换在线 TowerEngine 状态。
     *tower_engine = working_engine;
 
     let sealed_checkpoint_id = sealed_checkpoint.checkpoint_id.clone();

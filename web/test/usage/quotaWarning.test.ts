@@ -1,24 +1,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { currentQuotaWarning, quotaWarningPlan, quotaWarnings } from "../../src/features/usage/quotaWarning.ts";
-import type { CurrentProvider, DurableEvent, QuotaBucketStatus } from "../../src/types.ts";
+import type { DurableEvent, QuotaBucketStatus } from "../../src/types.ts";
+import { event } from "../helpers/events.ts";
 
 const HOUR = 3_600_000;
-const event = (seq: number, type: string, data: Record<string, unknown>): DurableEvent => ({
-  event_id: `e${seq}`,
-  stream_id: "s",
-  seq: String(seq),
-  gseq: String(seq),
-  type,
-  event_version: 1,
-  at_ms: seq * 1000,
-  data,
-});
-const run = (seq: number, backend: string) => event(seq, "run.started", { backend, input_ids: [] });
+const secondEvent = (seq: number, type: string, data: Record<string, unknown>) =>
+  event(seq, type, data, { at_ms: seq * 1000 });
+const run = (seq: number, backend: string) => secondEvent(seq, "run.started", { backend, input_ids: [] });
 const high = (seq: number, fields: Record<string, unknown> = {}) =>
-  event(seq, "provider.warning", {
+  secondEvent(seq, "provider.warning", {
     code: "QUOTA_HIGH",
     provider_id: "claude-bridge",
+    quota_bucket_id: "claude:weekly",
     message: "订阅额度提醒：5 小时额度已用 90.1%，已安排收尾，重置后将自动唤醒。",
     window: "five_hour",
     used_percent: 90.1,
@@ -26,10 +20,11 @@ const high = (seq: number, fields: Record<string, unknown> = {}) =>
     ...fields,
   });
 const child = (seq: number, id: string, state: string, fields: Record<string, unknown> = {}) =>
-  event(seq, "provider.warning", {
+  secondEvent(seq, "provider.warning", {
     code: "QUOTA_CHILD_NOTICE",
     state,
     provider_id: "claude-bridge",
+    quota_bucket_id: "claude:weekly",
     message: "子代理的状态",
     child_id: id,
     child_name: `agent ${id}`,
@@ -48,28 +43,34 @@ const claude = (reading?: { used_percent: number; observed_at_ms: number }): Rec
   },
 });
 
-test("the latest warning of each provider and window counts", () => {
+test("the latest warning of each bucket and window counts", () => {
   const events = [
     run(1, "claude-bridge"),
     high(2),
     high(3, { window: "seven_day", used_percent: 92 }),
-    high(4, { provider_id: "chatgpt" }),
-    event(5, "provider.warning", { code: "PROVIDER_RETRYING", message: "retry" }),
-    high(6, { used_percent: 95 }),
+    high(4, { provider_id: "agy", quota_bucket_id: "agy:argon" }),
+    high(5, { provider_id: "agy", quota_bucket_id: "agy:gemini" }),
+    secondEvent(6, "provider.warning", { code: "PROVIDER_RETRYING", message: "retry" }),
+    high(7, { used_percent: 95 }),
   ];
   assert.deepEqual(
-    quotaWarnings(events).map((w) => [w.id, w.providerId, w.window, w.usedPercent]),
+    quotaWarnings(events).map((w) => [w.id, w.bucketId, w.window, w.usedPercent]),
     [
-      ["e3", "claude-bridge", "seven_day", 92],
-      ["e4", "chatgpt", "five_hour", 90.1],
-      ["e6", "claude-bridge", "five_hour", 95],
+      ["e3", "claude:weekly", "seven_day", 92],
+      ["e4", "agy:argon", "five_hour", 90.1],
+      ["e5", "agy:gemini", "five_hour", 90.1],
+      ["e7", "claude:weekly", "five_hour", 95],
     ],
   );
 });
 
 test("a warning goes while the session runs on another provider and comes back with it", () => {
   // The chatgpt warning is about a subagent, so the provider of the session does not matter for it.
-  const events = [run(1, "claude-bridge"), high(2), high(3, { provider_id: "chatgpt" })];
+  const events = [
+    run(1, "claude-bridge"),
+    high(2),
+    high(3, { provider_id: "chatgpt", quota_bucket_id: "gpt:subscription" }),
+  ];
   const ids = () => quotaWarnings(events).map((w) => w.id);
   assert.deepEqual(ids(), ["e2", "e3"]);
   events.push(run(4, "agy"));
@@ -80,8 +81,7 @@ test("a warning goes while the session runs on another provider and comes back w
 
 test("a warning ends with its window and follows newer readings", () => {
   const [warning] = quotaWarnings([high(2)]);
-  const at = (nowMs: number, buckets = claude(), current: CurrentProvider | null = null) =>
-    currentQuotaWarning(warning, { buckets, current, nowMs });
+  const at = (nowMs: number, buckets = claude()) => currentQuotaWarning(warning, { buckets, nowMs });
 
   assert.deepEqual(at(HOUR - 1), { label: "Claude", usedPercent: 90.1 });
   assert.equal(at(HOUR), null, "the window was reset");
@@ -97,18 +97,24 @@ test("a warning ends with its window and follows newer readings", () => {
   assert.equal(at(newer, claude({ used_percent: 90, observed_at_ms: newer }))?.usedPercent, 90.1, "only rounding");
 });
 
-test("a warning finds the reading of a provider with its own name", () => {
-  const [warning] = quotaWarnings([high(2, { provider_id: "my-claude" })]);
-  const now = { buckets: claude({ used_percent: 95, observed_at_ms: 3000 }), nowMs: 3000 };
-  const current: CurrentProvider = {
-    provider_id: "my-claude",
-    provider_class: "claude-bridge",
-    quota_bucket_ids: ["claude:weekly"],
-    cache_only: false,
-    selection_status: "available",
+test("a warning takes its reading from its own bucket", () => {
+  const says = (fields: Record<string, unknown>, reading: number) => {
+    const [warning] = quotaWarnings([high(2, fields)]);
+    return currentQuotaWarning(warning, {
+      buckets: claude({ used_percent: reading, observed_at_ms: 3000 }),
+      nowMs: 3000,
+    });
   };
-  assert.deepEqual(currentQuotaWarning(warning, { ...now, current }), { label: "Claude", usedPercent: 95 });
-  assert.deepEqual(currentQuotaWarning(warning, { ...now, current: null }), { label: "my-claude", usedPercent: 90.1 });
+  assert.deepEqual(
+    says({ provider_id: "my-claude" }, 95),
+    { label: "Claude", usedPercent: 95 },
+    "any name of the provider",
+  );
+  assert.deepEqual(
+    says({ quota_bucket_id: "claude:other" }, 12),
+    { label: "claude-bridge", usedPercent: 90.1 },
+    "a low reading of another bucket of the provider does not end it",
+  );
 });
 
 const withChildren = (events: DurableEvent[]) =>

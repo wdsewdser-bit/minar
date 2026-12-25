@@ -1,102 +1,18 @@
-use harness_runtime::{
-    actor::{BoxFuture, ModelStream},
-    early_stop::*,
-    *,
-};
+//! A model that stops before its work is done gets one chance to go on.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use harness_runtime::actor::{BoxFuture, ModelStream};
+use harness_runtime::early_stop::*;
+use harness_runtime::*;
 use harness_types::*;
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc, Mutex,
-};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
+use crate::support::config::agy_claude_router;
 use crate::support::stored_config;
-
-fn test_router_config(baseline_tier: Tier) -> TierRouterConfig {
-    let agy = ProviderId("agy".to_string());
-    let claude = ProviderId("claude".to_string());
-    TierRouterConfig {
-        session_id: SessionId("sess-test".to_string()),
-        baseline_tier,
-        tier_bindings: vec![
-            TierBindingInfo {
-                tier: Tier::Low,
-                primary: TierBindingTarget {
-                    provider_id: agy.clone(),
-                    model_id: "gemini-flash".to_string(),
-                    default_thinking: ThinkingLevel::Off,
-                },
-                fallback: None,
-            },
-            TierBindingInfo {
-                tier: Tier::Med,
-                primary: TierBindingTarget {
-                    provider_id: agy.clone(),
-                    model_id: "4h".to_string(),
-                    default_thinking: ThinkingLevel::Medium,
-                },
-                fallback: None,
-            },
-            TierBindingInfo {
-                tier: Tier::High,
-                primary: TierBindingTarget {
-                    provider_id: claude.clone(),
-                    model_id: "opus".to_string(),
-                    default_thinking: ThinkingLevel::High,
-                },
-                fallback: None,
-            },
-            TierBindingInfo {
-                tier: Tier::XHigh,
-                primary: TierBindingTarget {
-                    provider_id: claude.clone(),
-                    model_id: "fable".to_string(),
-                    default_thinking: ThinkingLevel::XHigh,
-                },
-                fallback: None,
-            },
-        ],
-        enabled_pool: vec![
-            ModelPoolItem {
-                provider_id: agy.clone(),
-                model_id: "gemini-flash".to_string(),
-                alias: "agy/flash".to_string(),
-                default_thinking: ThinkingLevel::Off,
-                supports_vision: false,
-                context_window: 128_000,
-                max_output_tokens: 8_192,
-            },
-            ModelPoolItem {
-                provider_id: agy,
-                model_id: "4h".to_string(),
-                alias: "agy/4h".to_string(),
-                default_thinking: ThinkingLevel::Medium,
-                supports_vision: true,
-                context_window: 200_000,
-                max_output_tokens: 16_384,
-            },
-            ModelPoolItem {
-                provider_id: claude.clone(),
-                model_id: "opus".to_string(),
-                alias: "claude/opus".to_string(),
-                default_thinking: ThinkingLevel::High,
-                supports_vision: true,
-                context_window: 200_000,
-                max_output_tokens: 16_384,
-            },
-            ModelPoolItem {
-                provider_id: claude,
-                model_id: "fable".to_string(),
-                alias: "claude/fable".to_string(),
-                default_thinking: ThinkingLevel::XHigh,
-                supports_vision: true,
-                context_window: 200_000,
-                max_output_tokens: 32_768,
-            },
-        ],
-    }
-}
 
 struct Backend {
     fake: FakeBackend,
@@ -157,7 +73,7 @@ impl RuntimeBackend for Backend {
 }
 fn spawn(backend: Arc<Backend>) -> SessionActorHandle {
     SessionActorHandle::spawn(
-        stored_config(SessionId("sess-test".into()), HarnessFeatures::ultra_saver(), test_router_config(Tier::Low)),
+        stored_config(SessionId("sess-test".into()), HarnessFeatures::ultra_saver(), agy_claude_router(Tier::Low)),
         backend,
         Arc::new(FakeToolRunner::new()),
     )
@@ -307,7 +223,7 @@ async fn empty_response_and_step_budget_do_not_call_decider() {
         let b = Arc::new(Backend::new(Some(1.0)));
         b.fake.push_scripts([FakeStepScript::text(text)]);
         let mut config =
-            stored_config(SessionId("sess-test".into()), HarnessFeatures::ultra_saver(), test_router_config(Tier::Low));
+            stored_config(SessionId("sess-test".into()), HarnessFeatures::ultra_saver(), agy_claude_router(Tier::Low));
         config.max_steps_per_turn = 1;
         let actor = SessionActorHandle::spawn(config, b.clone(), Arc::new(FakeToolRunner::new())).unwrap();
         let out = actor.submit_turn(TurnRequest::new("work")).await.unwrap();

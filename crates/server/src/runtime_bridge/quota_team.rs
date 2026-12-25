@@ -164,9 +164,8 @@ fn notice(
                 VALUES (?1,?2,0,'quota_notice','harness',?3)",
                     (source.as_deref(), message, sid),
                 )?;
-                let mut warning = json!({"code":"QUOTA_HIGH","provider_id":target.provider,
-                "message":format!("订阅额度提醒：{reading}。"),"window":period.id(),
-                "used_percent":used,"reset_at_ms":reset});
+                let banner = format!("订阅额度提醒：{reading}。");
+                let mut warning = warning_payload("QUOTA_HIGH", &target.provider, &target.account, window, &banner);
                 if source.is_none() && sid == &target.sid && period == Period::FiveHour && running {
                     // Capture the actual recipient and cursor; a pending (unread)
                     // notice must not mark a completed task as quota-paused.

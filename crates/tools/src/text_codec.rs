@@ -136,6 +136,12 @@ fn gbk_encode(text: &str) -> Option<Vec<u8>> {
     convert(text.as_bytes(), c"GBK", c"UTF-8")
 }
 
+/// Line diff in bounded time. The exact one takes time with the square of the change: 1 s for 4,000 rewritten
+/// lines, minutes for a regenerated lock file. After the limit the rest is one coarse block, still a valid diff.
+pub(crate) fn diff_lines<'a>(before: &'a str, after: &'a str) -> similar::TextDiff<'a, 'a, 'a, str> {
+    similar::TextDiff::configure().timeout(std::time::Duration::from_millis(250)).diff_lines(before, after)
+}
+
 pub(crate) fn match_eol(original: &str, new: &str) -> String {
     if !original.contains('\n') {
         return new.to_owned();
@@ -154,7 +160,7 @@ pub(crate) fn match_eol(original: &str, new: &str) -> String {
     let endings: Vec<_> = original.split_inclusive('\n').map(|s| s.ends_with("\r\n")).collect();
     let lines: Vec<_> = lf.split_inclusive('\n').collect();
     let mut out = String::with_capacity(new.len());
-    for op in similar::TextDiff::from_lines(&before, &lf).ops() {
+    for op in diff_lines(&before, &lf).ops() {
         let old = op.old_range();
         for (offset, index) in op.new_range().enumerate() {
             let line = lines[index];

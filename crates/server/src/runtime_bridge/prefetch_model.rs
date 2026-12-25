@@ -64,7 +64,7 @@ fn rank_files(prompt: &PrefetchPrompt, decision: &TurnDecision, threshold: f64) 
 }
 
 impl ProviderPrefetchModel {
-    fn timings(&self) -> std::sync::MutexGuard<'_, PrefetchStageTimings> {
+    pub(super) fn timings(&self) -> std::sync::MutexGuard<'_, PrefetchStageTimings> {
         self.timings.lock().expect("timings")
     }
 
@@ -253,16 +253,6 @@ impl PrefetchModel for ProviderPrefetchModel {
         if config.prefetch_backend == "gemini" && config.prefetch_mode == "agent" {
             Duration::from_millis(config.prefetch_subagent_timeout_ms.saturating_add(5_000))
                 .max(harness_runtime::prefetch::HARD_TIMEOUT)
-        } else {
-            harness_runtime::prefetch::HARD_TIMEOUT
-        }
-    }
-    fn decision_budget(&self, target: &harness_runtime::ResolvedModelTarget) -> Duration {
-        if self.registry.decision.config().prefetch_backend == "gemini" {
-            return self.total_budget();
-        }
-        if self.registry.get_provider(target.provider_id.as_str()).is_some_and(|p| p.provider.is_some()) {
-            harness_runtime::prefetch::FAST_PASS_BUDGET
         } else {
             harness_runtime::prefetch::HARD_TIMEOUT
         }

@@ -208,6 +208,21 @@ impl ToolCall {
 }
 
 impl SessionToolRunner {
+    /// The result of a shell that an earlier process started, for the call that waits for it.
+    pub(in crate::runtime_bridge) fn adopted_shell_result(
+        &self,
+        call: &CallId,
+        command: &str,
+        done: std::result::Result<Value, ToolsError>,
+    ) -> ToolExecResult {
+        let input = json!({"cmd": command});
+        let call = ToolCall::start(self.clone(), call.clone(), "bash".into(), input, CancellationToken::new());
+        match done {
+            Ok(value) => call.succeeded(value.into(), None),
+            Err(error) => call.errored(&error),
+        }
+    }
+
     /// Records what the checks said about a batch of changes.
     pub(super) fn record_preflight(
         &self,
@@ -216,7 +231,7 @@ impl SessionToolRunner {
     ) -> Option<PreflightCompileStatus> {
         let report = report?;
         let compiled = map_preflight_status(report.tier2_status);
-        append_observed_event(
+        observe_event(
             &self.dispatcher,
             &self.session_id,
             "preflight.checked",
@@ -228,7 +243,7 @@ impl SessionToolRunner {
                 "tier1_syntax_failed": report.tier1_status == PreflightStatus::Failed,
                 "tier2_compile_status": compiled,
                 "diagnostics_summary": report.diagnostics.first().map(|d| &d.message),
-                "duration_ms": report.elapsed_ms,
+                "duration_ms": report.duration_ms,
             }),
             None,
             auth::now_ms(),

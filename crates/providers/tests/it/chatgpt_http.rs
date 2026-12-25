@@ -265,7 +265,6 @@ fn prepared() -> PreparedRequest {
         max_output_tokens: 16,
     }
 }
-#[cfg(feature = "chatgpt-experimental")]
 #[tokio::test]
 async fn http_401_refresh_replay_headers_payload_and_quota_are_end_to_end() {
     let sse="event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
@@ -444,7 +443,6 @@ fn equal_duration_windows_remain_distinct_and_invalid_reset_stays_unknown() {
     assert_eq!(q.windows[0].reset_at_ms, None);
     assert_ne!(q.windows[0].window_kind, q.windows[1].window_kind);
 }
-#[cfg(feature = "chatgpt-experimental")]
 #[test]
 fn subscription_images_reuse_a1_resolver_and_missing_bytes_fail_closed() {
     struct Image;

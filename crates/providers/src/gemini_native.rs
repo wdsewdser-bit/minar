@@ -354,7 +354,6 @@ async fn post_gemini_sse(
     };
     loop {
         rotation.set_account_header(&mut spec.headers);
-        budget.lock().unwrap().reset();
         let err = match post_within_budget(transport, &spec, budget, &cancel, classify_account_refusal).await {
             Ok(resp) => {
                 rotation.served();
@@ -363,7 +362,8 @@ async fn post_gemini_sse(
             Err(err) => err,
         };
         match rotation.refused(err) {
-            AfterRefusal::NextAccount => {}
+            // It has retries of its own.
+            AfterRefusal::NextAccount => budget.lock().unwrap().reset(),
             AfterRefusal::GiveUp(err) | AfterRefusal::SameAccount(err) => return Err(err),
         }
     }

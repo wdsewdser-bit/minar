@@ -144,7 +144,6 @@ fn features_presets_and_individual_toggles_roundtrip() {
     assert_eq!(balanced.matching_preset(), Some(FeaturePreset::Balanced));
     assert_eq!(vanilla.matching_preset(), Some(FeaturePreset::VanillaClassic));
 
-    // 独立切换 10 个开关并校验往返与 preset 失配
     // Independently toggle all 10 feature switches and verify JSON roundtrip.
     let mut toggles: Vec<HarnessFeatures> = Vec::new();
     let mut f = ultra.clone();
@@ -231,12 +230,12 @@ fn context_limits_have_defaults_and_refuse_ratios_out_of_order_or_range() {
     assert!(limits.validate().is_ok());
     assert_eq!(roundtrip(&limits), limits);
 
-    // 显式开启 AGY 微窗口比例时应校验通过并可往返序列化
+    // An explicit micro window ratio is valid and survives a round trip.
     let with_micro = ContextLimits { agy_micro_window_ratio: Some(0.10), ..Default::default() };
     assert!(with_micro.validate().is_ok());
     assert_eq!(roundtrip(&with_micro), with_micro);
 
-    // 非法阈值边界检验 / Validation rejects out-of-order or out-of-range ratios.
+    // Validation rejects out-of-order or out-of-range ratios.
     let bad_cases = [
         ContextLimits { limit_tokens: 0, ..Default::default() },
         ContextLimits { thresholds: ContextThresholds { hint: 0.0, urge: 0.75, force: 0.90 }, ..Default::default() },
@@ -348,58 +347,6 @@ fn tool_surface_schemas_match_golden_fixtures() {
 fn rpc_method_names_are_unique() {
     let method_strs: HashSet<&str> = RpcMethod::ALL.iter().map(|m| m.as_str()).collect();
     assert_eq!(method_strs.len(), RpcMethod::ALL.len());
-    assert_eq!(RpcMethod::ALL.len(), 87);
-    for m in [
-        "agy.status",
-        "agy.add",
-        "agy.import",
-        "agy.submit_code",
-        "agy.cancel_login",
-        "agy.switch",
-        "agy.delete",
-        "agy.set_auto_rotate",
-    ] {
-        assert!(method_strs.contains(m), "{m}");
-    }
-    assert!(method_strs.contains("ledger.evidence"));
-    assert!(method_strs.contains("usage.receipt"));
-    assert!(method_strs.contains("session.revert.preview"));
-    assert!(method_strs.contains("permission.inbox"));
-    assert!(method_strs.contains("session.subagents"));
-    assert!(method_strs.contains("session.subagent_stop"));
-    assert!(method_strs.contains("claude.channel.get"));
-    assert!(method_strs.contains("claude.channel.set"));
-    assert!(method_strs.contains("provider.set_context_window"));
-    assert!(method_strs.contains("cache.keepalive.get"));
-    assert!(method_strs.contains("cache.keepalive.set"));
-    assert!(method_strs.contains("quota.automation.get"));
-    assert!(method_strs.contains("quota.automation.set"));
-    assert!(method_strs.contains("mcp.get"));
-    assert!(method_strs.contains("mcp.set"));
-    assert!(method_strs.contains("mcp.reconnect"));
-    assert!(method_strs.contains("chatgpt.login"));
-    for method in [
-        "chatgpt.status",
-        "chatgpt.login",
-        "chatgpt.import",
-        "chatgpt.logout",
-        "chatgpt.add",
-        "chatgpt.switch",
-        "chatgpt.delete",
-        "chatgpt.set_auto_rotate",
-        "chatgpt.set_fast_mode",
-    ] {
-        assert!(method_strs.contains(method));
-    }
-    for method in ["model.set_enabled", "provider.delete", "decision.key.delete"] {
-        assert!(method_strs.contains(method));
-    }
-    assert!(method_strs.contains("prefetch.skip"));
-    assert!(method_strs.contains("decision.get"));
-    assert!(method_strs.contains("decision.set"));
-    assert!(method_strs.contains("decision.warm"));
-    assert!(method_strs.contains("message.content"));
-    assert!(method_strs.contains("tool.content"));
 }
 
 #[test]

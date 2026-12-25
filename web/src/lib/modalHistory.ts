@@ -1,10 +1,8 @@
 /**
- * 弹层（对话框、底部弹层）进浏览历史：每打开一层压一个历史条目，手机按返回键关掉最上面一层，而不是离开应用。
- * 界面里关掉的弹层，下一拍确认当前条目还是它自己才退一格；同一拍里先关后开（换成另一个弹层）时旧条目留作“孤儿”，
- * 之后退到孤儿条目上会自动再退一格。忙碌中的弹层不能被返回键关掉，就把它的条目补压回去。
- * Modal layers mirrored into history: one entry per open layer, so Back closes the top layer instead of leaving the app.
- * A layer closed from the UI goes back only if its entry is still current on the next tick; a close-then-open in one tick
- * leaves an orphan entry that is skipped when reached. A busy layer re-pushes its entry instead of closing.
+ * Modal layers mirrored into history: one entry per open layer, so Back closes the top layer instead of
+ * leaving the app. A layer closed from the UI goes back only if its entry is still current on the next tick;
+ * a close-then-open in one tick leaves an orphan entry that is skipped when reached. A busy layer re-pushes
+ * its entry instead of closing.
  */
 
 export const MODAL_STATE_KEY = "minarModal";
@@ -31,7 +29,10 @@ interface Layer {
   popped: boolean;
 }
 
-/** 历史条目里的弹层序号；别的页面加载（令牌不同）或没有弹层时为 0 / Serial of the modal owning an entry, 0 if none or foreign. */
+/**
+ * Serial of the modal that owns a history entry; 0 without one or when another page load (another token) made
+ * it.
+ */
 export function modalSerial(state: unknown, token?: string): number {
   if (!state || typeof state !== "object") return 0;
   const saved = (state as Record<string, unknown>)[MODAL_STATE_KEY] as
@@ -70,7 +71,7 @@ export function createModalHistory(options: ModalHistoryOptions) {
     options.history.pushState(modalHistoryState(options.history.state, options.token, serial), "");
 
   return {
-    /** 打开一层，返回释放函数（弹层卸载时调用）/ Open a layer; call the returned release when the layer unmounts. */
+    /** Open a layer; call the returned release when the layer unmounts. */
     open(close: () => void, busy?: () => boolean): () => void {
       const layer: Layer = { serial: ++next, close, busy, popped: false };
       push(layer.serial);
@@ -82,7 +83,8 @@ export function createModalHistory(options: ModalHistoryOptions) {
         closed.add(layer.serial);
         if (layer.popped) return;
         defer(() => {
-          if (modalSerial(options.history.state, options.token) === layer.serial) stepBack();
+          // A step back that is still under way goes on over closed entries. A second one would leave the page.
+          if (!returning && modalSerial(options.history.state, options.token) === layer.serial) stepBack();
         });
       };
     },
@@ -95,7 +97,7 @@ export function createModalHistory(options: ModalHistoryOptions) {
         for (const layer of opened) push(layer.serial);
         return;
       }
-      // 退到这一格以上的弹层都要关，从最上面开始 / Close every layer above the entry we landed on, top first.
+      // Close every layer above the entry we landed on, top first.
       for (let i = layers.length - 1; i >= 0; i--) {
         const layer = layers[i];
         if (layer.serial <= serial) break;
@@ -105,7 +107,7 @@ export function createModalHistory(options: ModalHistoryOptions) {
         }
         layer.popped = true;
         layer.close();
-        // close() 通常会同步卸载并释放；没有释放的也从栈里拿掉 / Drop it even if close() did not release synchronously.
+        // Drop it even if close() did not release synchronously.
         const still = layers.indexOf(layer);
         if (still >= 0) {
           layers.splice(still, 1);

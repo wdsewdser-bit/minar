@@ -346,7 +346,7 @@ impl AgyCommandRunner for SystemAgyCommandRunner {
                 cmd
             },
             &CancellationToken::new(),
-            Duration::from_secs(10),
+            crate::process_job::START_LIMIT,
         )
     }
 
@@ -400,11 +400,11 @@ impl AgyCommandRunner for SystemAgyCommandRunner {
             "mcp add",
             || {
                 let mut cmd = harness_process::command(agy_bin);
-                cmd.args(["mcp", "add", HARNESS_MCP_SERVER_NAME, "node", script_path]);
+                cmd.args(["mcp", "add", HARNESS_MCP_SERVER_NAME]).arg(harness_process::node_bin()).arg(script_path);
                 cmd
             },
             &CancellationToken::new(),
-            Duration::from_secs(10),
+            crate::process_job::START_LIMIT,
         )
         .map(|_| ())
     }

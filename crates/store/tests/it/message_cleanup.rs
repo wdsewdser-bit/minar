@@ -21,7 +21,7 @@ fn seed(conn: &Connection, id: &str, seq: i64, role: &str, kind: &str, text: &st
 }
 
 #[test]
-fn r2_cleanup_only_adjacent_accepted_finalized_copies_and_is_idempotent() {
+fn cleanup_removes_only_adjacent_accepted_copies_and_only_once() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = Connection::open(dir.path().join("database.sqlite")).unwrap();
     apply_migrations(&mut c).unwrap();
@@ -59,7 +59,7 @@ fn r2_cleanup_only_adjacent_accepted_finalized_copies_and_is_idempotent() {
 }
 
 #[test]
-fn r2_cleanup_survives_leftover_snapshot_files_from_an_interrupted_start() {
+fn cleanup_survives_leftover_snapshot_files_from_an_interrupted_start() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = Connection::open(dir.path().join("database.sqlite")).unwrap();
     apply_migrations(&mut c).unwrap();
@@ -84,32 +84,6 @@ fn r2_cleanup_survives_leftover_snapshot_files_from_an_interrupted_start() {
     assert_eq!(std::fs::read(backup.with_extension("sqlite.partial")).unwrap(), b"interrupted");
     let fresh = Connection::open(dir.path().join("before-w16d-r2-message-cleanup-1.sqlite")).unwrap();
     assert_eq!(fresh.query_row("SELECT COUNT(*) FROM message", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
-}
-
-#[test]
-fn r2_cleanup_evidence_copy_twice() {
-    let Ok(root) = std::env::var("HARNESS_CLEANUP_EVIDENCE_COPY") else {
-        return;
-    };
-    let tmp = std::env::var_os("HARNESS_TMP_ROOT")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let tmp = tmp.canonicalize().expect("evidence temp root");
-    let copy = std::path::Path::new(&root).canonicalize().expect("evidence copy");
-    let relative = copy.strip_prefix(&tmp).expect("evidence must be inside the temp root");
-    assert!(
-        relative.iter().next().is_some_and(|name| name.to_string_lossy().starts_with("w16d-r2-cleanup-")),
-        "only explicit evidence copies may be repaired"
-    );
-    let root = std::path::Path::new(&root);
-    let mut c = Connection::open(root.join("database.sqlite")).unwrap();
-    apply_migrations(&mut c).unwrap();
-    let first = cleanup_duplicate_user_messages(&mut c, root).unwrap();
-    let second = cleanup_duplicate_user_messages(&mut c, root).unwrap();
-    assert_eq!(second, 0);
-    assert_eq!(c.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
-    println!("cleanup first={first}, second={second}");
 }
 
 #[test]

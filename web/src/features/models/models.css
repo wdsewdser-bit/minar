@@ -1,0 +1,174 @@
+/* Picker pill */
+.mc {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.mc-warn {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px var(--s3);
+  font-size: var(--fs-xs);
+  padding: 2px var(--s2);
+}
+
+@media (max-width: 767px) {
+  .sheet .mc {
+    gap: 6px;
+  }
+
+  .sheet .mc-recheck {
+    width: 44px;
+    height: 44px;
+  }
+}
+
+.mt-models .select-option:hover:not(:disabled),
+.mt-models .select-option:focus-visible {
+  background: transparent;
+}
+
+.mt-models .select-option.active:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+  outline: none;
+}
+
+.mc .select-trigger {
+  border-color: transparent;
+  background: transparent;
+}
+
+.mc .select-trigger:hover {
+  border-color: var(--line);
+}
+
+/* A tier row shows its choice as a box of its own. */
+.tier-v .select-trigger {
+  border-color: var(--line);
+  background: var(--panel);
+}
+
+/* Model and thinking pill */
+.mt-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: var(--r1);
+  max-width: 260px;
+  min-width: 0;
+  color: var(--sub);
+  font-size: var(--fs-sm);
+  border: 1px solid transparent;
+}
+
+.mt-pill:hover:not(:disabled),
+.mt-pill[aria-expanded="true"] {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.mt-pill.invalid {
+  color: var(--warn-text);
+  border-color: color-mix(in srgb, var(--warn) 40%, transparent);
+}
+
+.mt-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.mt-sec {
+  padding: 4px 2px 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.mt-sec:last-child {
+  border-bottom: 0;
+}
+
+.mt-h {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px 4px;
+  font-size: var(--fs-xs);
+  color: var(--mute);
+}
+
+.mt-h > span:first-child {
+  color: var(--sub);
+  font-weight: 600;
+}
+
+.mt-models {
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.mt-recheck {
+  width: 22px;
+  height: 22px;
+  margin-left: auto;
+}
+
+.mt-levels {
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  margin: 2px 6px;
+  border-radius: var(--r1);
+  background: var(--hover);
+}
+
+.mt-levels button {
+  flex: 1;
+  min-height: 28px;
+  border-radius: var(--r1);
+  color: var(--sub);
+  font-size: var(--fs-sm);
+}
+
+.mt-levels button.on {
+  background: var(--raised);
+  color: var(--text);
+  box-shadow:
+    0 1px 2px rgb(0 0 0 / 0.25),
+    inset 0 -2px 0 var(--ac);
+}
+
+.mt-levels button:hover:not(:disabled):not(.on) {
+  color: var(--text);
+}
+
+.mt-note {
+  margin: 4px 8px 0;
+  font-size: var(--fs-xs);
+  color: var(--mute);
+}
+
+@media (max-width: 767px) {
+  .mt-pill {
+    flex: 0 1 auto;
+    min-width: 30px;
+    max-width: 150px;
+    height: 36px;
+    padding: 0 8px;
+    overflow: hidden;
+  }
+
+  .mt-pill .select-caret {
+    display: none;
+  }
+}
+
+.mc-compact .mc-model select {
+  max-width: 170px;
+}

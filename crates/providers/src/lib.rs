@@ -26,10 +26,11 @@ mod conversation;
 #[path = "../tests/it/support/fake_transport.rs"]
 mod fake_transport;
 #[cfg(test)]
-#[path = "../../cli/tests/support/free_port.rs"]
+#[path = "../../cli/tests/it/support/free_port.rs"]
 mod free_port;
 pub mod gemini_native;
 pub mod keeper_http;
+pub mod key_store;
 mod native;
 mod optional_part;
 pub mod prefetch_cost;
@@ -47,6 +48,7 @@ pub mod stream;
 mod temp_dir;
 pub mod tool_activity;
 mod tool_images;
+pub mod user_env;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -88,7 +90,7 @@ pub(crate) use quota_bucket::PreparedBucketStore;
 pub use quota_reset::{parse_quota_reset_time, quota_backoff_ms, quota_reset_from_message};
 pub use request_body::RequestBody;
 pub use request_parts::{
-    build_request_key, compute_wire_hash, encode_base64, extract_tool_definitions, ToolDefinition,
+    build_request_key, compute_wire_hash, encode_base64, extract_tool_definitions, wire_system_prompt, ToolDefinition,
 };
 pub(crate) use request_parts::{cache_cohort, prefetched_text, prompt_cache_key, resolve_image_base64};
 pub use responses::{ResponsesConfig, ResponsesProvider, ResponsesStreamDecoder};

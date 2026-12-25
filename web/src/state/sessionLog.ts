@@ -1,5 +1,5 @@
 import { compareSeq, laterSeq } from "../lib/seq.ts";
-import type { AppState, DurableEvent, QuotaBucketStatus, SessionView } from "../types.ts";
+import type { AppState, DurableEvent, SessionView } from "../types.ts";
 import type { ActionOf } from "./actions.ts";
 import { applyEventToSession } from "./applyEvent.ts";
 import {
@@ -53,17 +53,10 @@ export function commitBaseline(state: AppState, action: ActionOf<"baseline.commi
       delete nextSessions[evt.data.session_id];
     }
   }
-  const nextQuotaBuckets = { ...state.quotaBuckets };
   let nextCacheTtlRemainingMs = state.cacheTtlRemainingMs;
   let nextCacheTtlObservedAtMs = state.cacheTtlObservedAtMs;
 
   for (const evt of sortedTimeline) {
-    if (evt.type === "quota.updated") {
-      const qb = evt.data as unknown as QuotaBucketStatus;
-      if (qb.quota_bucket_id) {
-        nextQuotaBuckets[qb.quota_bucket_id] = qb;
-      }
-    }
     if (evt.type === "usage.recorded" && typeof evt.data?.cache_ttl_remaining_ms === "number") {
       nextCacheTtlRemainingMs = evt.data.cache_ttl_remaining_ms;
       nextCacheTtlObservedAtMs = evt.at_ms ?? Date.now();
@@ -104,7 +97,6 @@ export function commitBaseline(state: AppState, action: ActionOf<"baseline.commi
     ...state,
     sessions: nextSessions,
     activeSessionId,
-    quotaBuckets: nextQuotaBuckets,
     cacheTtlRemainingMs: nextCacheTtlRemainingMs,
     cacheTtlObservedAtMs: nextCacheTtlObservedAtMs,
   };
@@ -198,7 +190,7 @@ export function historyLoaded(state: AppState, action: ActionOf<"session.history
         activeRunId: null,
         title: current.title,
         liveBlocks: {},
-        // 目录可能已同步到更新的修订号，旧快照不得让它倒退 / A newer directory revision must survive an older snapshot.
+        // A newer directory revision must survive an older snapshot.
         lastSeq: laterSeq(current.lastSeq, history.lastSeq),
         lastEventGseq:
           compareSeq(current.lastEventGseq, history.lastEventGseq) > 0 ? current.lastEventGseq : history.lastEventGseq,

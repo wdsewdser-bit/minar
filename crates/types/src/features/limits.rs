@@ -6,12 +6,11 @@ use thiserror::Error;
 use super::HarnessFeatures;
 
 impl HarnessFeatures {
-    /// 是否显式配置了自定义上下文换窗阈值 / Whether user-configured handoff thresholds are active.
+    /// Whether user-configured handoff thresholds are active.
     pub fn has_custom_handoff_thresholds(&self) -> bool {
         self.handoff_soft_remind_percent.is_some() || self.handoff_force_percent.is_some()
     }
 
-    /// 按用户配置的软提醒 / 强制换窗百分比解析安全的 `ContextThresholds`（始终满足 `0 < hint < urge < force < 1`）。
     /// Apply user-configured soft-remind and force handoff percentages onto `base` while preserving `0 < hint < urge < force < 1`.
     pub fn apply_handoff_thresholds(&self, base: ContextThresholds) -> ContextThresholds {
         if !self.has_custom_handoff_thresholds() {
@@ -56,24 +55,24 @@ impl HarnessFeatures {
     }
 }
 
-/// 换窗软提醒百分比允许范围 / Allowed range for soft-remind handoff threshold percentage.
+/// Allowed range for soft-remind handoff threshold percentage.
 pub const MIN_HANDOFF_SOFT_REMIND_PERCENT: u8 = 10;
 pub const MAX_HANDOFF_SOFT_REMIND_PERCENT: u8 = 95;
-/// 强制换窗百分比允许范围 / Allowed range for force handoff threshold percentage.
+/// Allowed range for force handoff threshold percentage.
 pub const MIN_HANDOFF_FORCE_PERCENT: u8 = 15;
 pub const MAX_HANDOFF_FORCE_PERCENT: u8 = 99;
 
-/// 换窗安全预留 Token 数 / Reserved token headroom for skeletal handoff execution.
+/// Reserved token headroom for skeletal handoff execution.
 pub const HANDOFF_RESERVE_TOKENS: u64 = 20_000;
 
-/// 上下文换窗比例阈值（相对有效上限）/ Relative context handoff thresholds.
+/// Relative context handoff thresholds.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ContextThresholds {
-    /// 默认 0.50：Idle 边界提示“可以换窗” / Hint threshold (default 0.50).
+    /// Hint threshold (default 0.50).
     pub hint: f32,
-    /// 默认 0.75：每个 Idle 边界提示并要求下一断点换窗 / Urge threshold (default 0.75).
+    /// Urge threshold (default 0.75).
     pub urge: f32,
-    /// 默认 0.90：回合内要求补账的线；强制换窗只在达到上限时 / Final warning (default 0.90); forcing happens at the limit.
+    /// Final warning (default 0.90); forcing happens at the limit.
     pub force: f32,
 }
 
@@ -83,16 +82,16 @@ impl Default for ContextThresholds {
     }
 }
 
-/// 上下文上限与换窗阈值配置（SPEC 3.1）/ Context limits and handoff ratios (SPEC 3.1).
+/// Context limits and handoff ratios.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ContextLimits {
-    /// 全局软上限 Token 数，默认 256_000 / Configured context ceiling (default 256_000).
+    /// Configured context ceiling (default 256_000).
     pub limit_tokens: u64,
-    /// hint / urge / force 三级比例阈值 / Three-stage handoff thresholds.
+    /// Three-stage handoff thresholds.
     pub thresholds: ContextThresholds,
-    /// 默认 0.25：闲置超过缓存 TTL 且用量超该比例时换窗 / Cache-expiry handoff ratio.
+    /// Cache-expiry handoff ratio.
     pub cache_expiry_handoff_ratio: f32,
-    /// 默认 None（关闭）：显式配置 (0, 1) 时启用 agy-bridge 微窗口重建 / Optional agy-bridge micro-window rebuild ratio (default None).
+    /// Optional agy-bridge micro-window rebuild ratio (default None).
     pub agy_micro_window_ratio: Option<f32>,
 }
 
@@ -107,7 +106,7 @@ impl Default for ContextLimits {
     }
 }
 
-/// ContextLimits 校验错误 / Validation error for ContextLimits.
+/// Validation error for ContextLimits.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Error)]
 #[error("invalid context limits: {reason}")]
 pub struct ContextLimitsError {
@@ -115,7 +114,6 @@ pub struct ContextLimitsError {
 }
 
 impl ContextLimits {
-    /// 校验阈值与比例合法性：要求 0 < hint < urge < force < 1 且各比例在 (0, 1)。
     /// Validate thresholds (0 < hint < urge < force < 1) and ratios in (0, 1).
     pub fn validate(&self) -> Result<(), ContextLimitsError> {
         if self.limit_tokens == 0 {
