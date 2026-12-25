@@ -191,6 +191,9 @@ pub fn fence_stopped_job_wakes_in_tx(
     Ok(())
 }
 
+/// A notice about a message between a session and one of its children, apart from the results of children.
+pub const SUBAGENT_MESSAGE_KIND: &str = "job.subagent_message";
+
 /// Enqueue notification in tx, deduplicated by id.
 pub fn enqueue_job_notification_in_tx(
     tx: &Transaction<'_>,

@@ -4,8 +4,10 @@ mod anti_slump;
 #[path = "subagent_api.rs"]
 pub(super) mod api;
 mod child_guard;
+pub(super) mod control;
 mod execution;
 mod hot_child;
+pub(super) mod message;
 mod partial;
 mod plan;
 mod prompt;
@@ -18,6 +20,7 @@ mod wait;
 use super::*;
 pub(super) use anti_slump::SlumpContext;
 use child_guard::{ChildGuard, LiveChild};
+use control::Acted;
 use harness_store::{meta, team::TeamKind};
 use harness_types::features::tool_surface_for_features;
 use harness_types::TokenUsage;
@@ -80,6 +83,16 @@ fn set_dispatch_seq(registry: &ProviderRegistry, child: &str, seq: Option<u64>) 
 
 fn subagent_error(error: impl ToString) -> ToolExecResult {
     ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly(error.to_string()) }
+}
+
+/// The result of an action on children that run already, and how many files they changed.
+fn answered(answer: std::result::Result<(Value, usize), String>) -> ToolExecResult {
+    match answer {
+        Ok((value, changes)) => {
+            ToolExecResult { applied_file_changes: changes, ..ToolExecResult::ok_readonly(value.to_string()) }
+        }
+        Err(error) => subagent_error(error),
+    }
 }
 
 /// The result of a delegation that did not work, for the model that asked for it.
@@ -218,26 +231,14 @@ impl SessionToolRunner {
     pub(super) async fn dispatch_subagent(
         &self,
         call_id: CallId,
-        input: Value,
+        mut input: Value,
         cancel: CancellationToken,
         origin: Option<RunId>,
     ) -> ToolExecResult {
-        match input.get("action") {
-            Some(action) if action == "list" || action == "wait" => {
-                return match self.child_results(&input, &cancel, None).await {
-                    Ok((value, changes)) => {
-                        let mut result = ToolExecResult::ok_readonly(value.to_string());
-                        result.applied_file_changes = changes;
-                        result
-                    }
-                    Err(error) => subagent_error(error),
-                };
-            }
-            None => {}
-            Some(_) => {
-                return subagent_error(
-                    "INVALID_ARGUMENT: subagent 'action' must be list or wait (omit to dispatch or resume)",
-                )
+        if input.get("action").is_some() {
+            match self.act_on_children(&call_id, &input, &cancel, origin.as_ref()).await {
+                Acted::Answer(result) => return result,
+                Acted::Resume(dispatch) => input = dispatch,
             }
         }
         if self.is_subagent

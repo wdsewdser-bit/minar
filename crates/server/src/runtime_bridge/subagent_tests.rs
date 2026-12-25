@@ -15,6 +15,7 @@ mod claude_catalog;
 mod claude_windows;
 mod lifecycle;
 mod main_window;
+mod messages;
 mod resume;
 mod routing;
 mod ultra;
@@ -330,4 +331,62 @@ async fn connect_claude_bridge(service: &RuntimeService, f: &Fixture) -> Arc<Cla
         provider: None,
     });
     bridge
+}
+
+async fn send(f: &Fixture, sid: &str, id: &str) {
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                id,
+                json!({
+                    "session_id": sid, "skip_prefetch": true,
+                    "content": [{"type":"text", "text":"Work independently"}]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+}
+
+fn has_tool_result(request: &PreparedRequest, id: &str, expected: &str, is_error: bool) -> bool {
+    request.messages.iter().flat_map(|m| &m.blocks).any(|block| {
+        matches!(block, Block::ToolResult { call_id, content, is_error: error, .. }
+            if call_id.as_str() == id && content.contains(expected) && *error == is_error)
+    })
+}
+
+/// The card that brings the parent a child's result. Results that are ready together share one card: it is
+/// narrowed to the matching one.
+fn notice(f: &Fixture, parent: &str, status: &str) -> Option<Value> {
+    f.events(parent, "input.enqueued").into_iter().find_map(|mut card| {
+        let jobs = card["notification"]["jobs"].as_array().cloned().unwrap_or_default();
+        if let Some(job) = jobs.into_iter().find(|job| job["status"] == status) {
+            card["notification"] = job;
+        }
+        (card["notification"]["status"] == status).then_some(card)
+    })
+}
+
+/// Start the fence while the children still wait at their gates, then let them run into it.
+async fn parked_manifest(old: &Arc<RuntimeService>, deploy: u64, gates: &[Arc<tokio::sync::Notify>]) -> Vec<u8> {
+    let fence = {
+        let old = old.clone();
+        tokio::spawn(async move { old.hot_fence_manifest(deploy, &crate::HotWriteGate::default()).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    gates.iter().for_each(|gate| gate.notify_one());
+    tokio::time::timeout(Duration::from_secs(30), fence).await.unwrap().unwrap().unwrap()
+}
+
+/// Waits until an input of a running child waits behind its step.
+async fn input_is_queued(f: &Fixture, child: &str) {
+    let actor = f.service.registry.bridge_mcp().session_actor(child).unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while actor.snapshot().await.unwrap().pending_turns == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("an input waits behind the running step");
 }

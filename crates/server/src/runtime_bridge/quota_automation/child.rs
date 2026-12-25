@@ -1,14 +1,13 @@
 //! Quota wrap-up of running subagents, delivered as a real input on the child's own channel.
 //!
-//! The notice never travels inside a tool result: a model rightly distrusts instructions there.
 //! The delivery is stored only after it happened, so a child without that record is told again on
 //! the next tick. That also covers a restart or a hot switch in the middle of a delivery.
 use super::*;
-use harness_runtime::{InputDisposition, InputPolicy};
+use crate::runtime_bridge::subagent::message::{deliver, Outcome};
 use rusqlite::OptionalExtension;
 
 #[cfg(test)]
-mod tests;
+pub(in crate::runtime_bridge) mod tests;
 
 /// The parent hears about a notice that has been waiting this long behind a running step.
 pub(in crate::runtime_bridge) const WAITING_REPORT_AFTER: Duration = Duration::from_secs(60);
@@ -18,14 +17,6 @@ const OVERDUE_MS: i64 = 300_000;
 /// window, and the child stays in the parent's list of subagents to check after the reset.
 pub(super) const MISSED: &str = "five_hour_missed";
 
-/// How one attempt to tell a child ended.
-enum Outcome {
-    Told,
-    /// The turn ended first. A child that goes on gets its next attempt with the next tick.
-    Ended,
-    Failed(String),
-}
-
 /// A running subagent whose account reached the threshold.
 #[derive(Clone)]
 pub(super) struct RunningChild {
@@ -34,13 +25,6 @@ pub(super) struct RunningChild {
     pub provider: String,
     pub account: QuotaAccount,
     pub started_ms: i64,
-}
-
-/// An input for a child whose CLI reads input only at the start of a turn.
-pub(in crate::runtime_bridge) struct NextTurnInput {
-    pub text: String,
-    /// Answered once a turn has started with the text; dropped when the child ends first.
-    pub started: oneshot::Sender<()>,
 }
 
 /// One delivery at a time per child. The mark goes away with the task, however it ends.
@@ -69,7 +53,7 @@ impl RuntimeService {
         }
         let dispatcher = self.dispatcher.clone();
         tokio::spawn(async move {
-            let attempt = deliver(&in_flight.0, &child, quota_text(window, now, CHILD_WRAP));
+            let attempt = deliver(&in_flight.0, &child.id, &child.provider, quota_text(window, now, CHILD_WRAP));
             tokio::pin!(attempt);
             let outcome = match tokio::time::timeout(WAITING_REPORT_AFTER, &mut attempt).await {
                 Ok(outcome) => outcome,
@@ -85,42 +69,6 @@ impl RuntimeService {
             }
         });
         Ok(())
-    }
-}
-
-/// Resolves once the child has the text as an input of its own, or cannot get it any more.
-async fn deliver(registry: &ProviderRegistry, child: &RunningChild, text: String) -> Outcome {
-    let next_turn =
-        registry.subagent_runs.lock().expect("subagent runs").get(&child.id).and_then(|run| run.next_turn.clone());
-    if let Some(next_turn) = next_turn {
-        let (started, confirmed) = oneshot::channel();
-        let _ = next_turn.send(NextTurnInput { text, started });
-        return confirmed.await.map_or(Outcome::Ended, |()| Outcome::Told);
-    }
-    if registry.get_provider(&child.provider).is_some_and(|entry| harness_types::is_claude_kind(&entry.kind)) {
-        let Some(bridge) = registry.claude_bridge() else { return Outcome::Failed("Claude 桥接不可用".into()) };
-        return match bridge.signal_session_steer(&child.id, text).await {
-            Ok(true) => Outcome::Told,
-            Ok(false) => Outcome::Failed("它当前没有可以插话的回合".into()),
-            Err(error) => Outcome::Failed(error.to_string()),
-        };
-    }
-    let Some(actor) = registry.bridge_mcp().session_actor(&child.id) else {
-        return Outcome::Failed("它当前没有可以插话的回合".into());
-    };
-    let admitted = actor.admit_turn(TurnRequest::new(text), InputPolicy::Queue).await;
-    // Waiting can take as long as a tool call; it must not keep a finished child's actor alive.
-    drop(actor);
-    let (disposition, _prepare, _reply) = match admitted {
-        Ok(channels) => channels,
-        Err(error) => return Outcome::Failed(error.to_string()),
-    };
-    match disposition.await {
-        Ok(InputDisposition::Injected) => Outcome::Told,
-        // Dropping the prepare channel withdraws the input: a finished child gets no extra run.
-        Ok(InputDisposition::Prepare) | Err(_) => Outcome::Ended,
-        // The request failed on its way, and the child's history does not contain the notice.
-        Ok(InputDisposition::Uncertain) => Outcome::Failed("带着通知的请求没有得到确认".into()),
     }
 }
 
@@ -154,6 +102,7 @@ async fn record(dispatcher: &Dispatcher, child: &RunningChild, window: Window, o
     let saved = crate::blocking(move || match outcome {
         Outcome::Told => record_told(&dispatcher, child, window, auth::now_ms()),
         Outcome::Failed(reason) => record_missed(&dispatcher, child, window, auth::now_ms(), reason),
+        // A child that goes on gets its next attempt with the next tick.
         Outcome::Ended => Ok(()),
     })
     .await;

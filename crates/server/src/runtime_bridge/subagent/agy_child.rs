@@ -375,7 +375,7 @@ impl SessionToolRunner {
         let mut persisted_resume_ref = false;
         // The CLI reads input only when a turn starts. An input that arrives meanwhile ends the turn
         // between two tool calls, and the next turn of the same conversation begins with it.
-        let mut input: Option<quota_automation::child::NextTurnInput> = None;
+        let mut input: Option<message::NextTurnInput> = None;
         let stream_error = loop {
             let turn_cancel = cancel.child_token();
             let stream = agy

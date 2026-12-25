@@ -193,6 +193,8 @@ pub struct ProviderRegistry {
     prefetch_controls: Arc<Mutex<HashMap<String, (String, CancellationToken)>>>,
     makefun: automation::AutomationEngine,
     subagent_runs: Mutex<HashMap<String, subagent_background::LiveRun>>,
+    /// The child of every message that is on its way to one.
+    child_messages: Mutex<Vec<String>>,
     subagent_projections: Mutex<HashMap<String, Arc<Mutex<sessions::SubagentEventProjection>>>>,
     pending_submissions: Mutex<std::sync::Weak<Mutex<HashMap<String, usize>>>>,
     pub clock: Arc<dyn harness_types::Clock>,

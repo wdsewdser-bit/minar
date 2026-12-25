@@ -1,6 +1,7 @@
 //! Turn queued notices into one accepted turn: its prompt, its card and the admission checks.
 
 use super::*;
+use harness_store::job_notifications::SUBAGENT_MESSAGE_KIND;
 
 const MID_WORK_NOTICE_HINT: &str =
     "If this arrived while other work was in progress, take it into account and continue that work.\n";
@@ -61,7 +62,8 @@ fn render(rows: &[JobNotificationRecord]) -> Result<Notice> {
             .summary
             .clone()
             .unwrap_or_else(|| format!("后台作业 {} 已结束，状态：{}。", payload.job_id, payload.status));
-        let result = (completion.kind == "job.subagent").then(|| raw["output"].as_str()).flatten();
+        let from_child = matches!(completion.kind.as_str(), "job.subagent" | SUBAGENT_MESSAGE_KIND);
+        let result = from_child.then(|| raw["output"].as_str()).flatten();
         push_completion(&mut prompt, &completion.kind, &payload, &summary, result);
         summaries.push(summary);
         payloads.push(raw);

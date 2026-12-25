@@ -249,6 +249,13 @@ impl Fixture {
             .unwrap()
             .to_owned()
     }
+    /// Calls the tool `subagent` the way the model of `parent` does.
+    pub(super) async fn subagent(&self, parent: &str, input: Value) -> ToolExecResult {
+        self.service.ensure_session(parent).unwrap();
+        let runner = self.service.sessions.lock().unwrap()[parent].session_tool_runner.clone();
+        let (call, origin) = (CallId::new(auth::random_secret().unwrap()), Some(RunId::new("test-origin")));
+        runner.dispatch_subagent(call, input, CancellationToken::new(), origin).await
+    }
     pub(super) fn restart(&self) -> Arc<RuntimeService> {
         let svc = Arc::new(
             RuntimeService::new(

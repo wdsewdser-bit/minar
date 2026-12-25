@@ -95,6 +95,15 @@ impl RuntimeService {
         }
     }
 
+    /// The children with a message on its way. Their input queue stays behind, so the message would be lost.
+    pub(super) fn unread_child_messages(&self) -> Option<String> {
+        let mut children = self.registry.child_messages.lock().unwrap().clone();
+        children.sort();
+        children.dedup();
+        let children: Vec<_> = children.iter().map(|sid| format!("session_id={sid} kind=subagent")).collect();
+        (!children.is_empty()).then(|| format!("subagent has not read a message yet: {}", blocker_detail(&children)))
+    }
+
     pub(in crate::runtime_bridge) async fn transient_hot_blocker(
         &self,
         live: &[(String, String)],
@@ -124,6 +133,9 @@ impl RuntimeService {
         if !waiting.is_empty() {
             waiting.sort();
             return Ok(Some(format!("subagent has not reached a step boundary: {}", blocker_detail(&waiting))));
+        }
+        if let Some(unread) = self.unread_child_messages() {
+            return Ok(Some(unread));
         }
         if !self.registry.prefetch_controls.lock().unwrap().is_empty() {
             return Ok(Some("prefetch has not settled".to_owned()));
