@@ -151,3 +151,6 @@ fn retains_both_ends_across_chunks() {
     let preview = clip(&text, 80);
     assert!(preview.starts_with("开始") && preview.ends_with("终止") && preview.contains(MARK));
 }
+
+#[cfg(test)]
+mod tests;
