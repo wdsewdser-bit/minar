@@ -31,7 +31,7 @@ test("PlanPreStopBackup: backs up only for pending/unknown migrations; -SkipBack
   const release = join(root, "rel");
   const plan = async (skip, expect) => {
     const out = await powerShellOutput(`
-      ${functionsOf("deploy.ps1", ["PlanPreStopBackup"])}
+      ${functionsOf(["PlanPreStopBackup"])}
       ${log}
       $HarnessHome = ${quote(home)}; $SkipBackup = ${skip}; $MigrationsPending = $true
       'RESULT:' + (PlanPreStopBackup ([pscustomobject]@{working_dir = ${quote(release)}})) + ':' + $MigrationsPending
@@ -53,7 +53,7 @@ test("PlanPreStopBackup: backs up only for pending/unknown migrations; -SkipBack
 test("AssertAutoRollbackSchema with no backup: schema unchanged passes, unknown refuses", windowsOnly, async () => {
   const check = (pending) =>
     powerShellOutput(`
-      ${functionsOf("deploy.ps1", ["AssertAutoRollbackSchema"])}
+      ${functionsOf(["AssertAutoRollbackSchema"])}
       ${log}
       $HarnessHome = 'C:\\nonexistent-home'; $Repo = 'C:\\nonexistent-repo'; $Previous = [pscustomobject]@{release = 'old'}
       $MigrationsPending = ${pending}
@@ -65,7 +65,7 @@ test("AssertAutoRollbackSchema with no backup: schema unchanged passes, unknown 
 
 test("without a backup there is no recovery point to complete", windowsOnly, async () => {
   const out = await powerShellOutput(`
-    ${functionsOf("deploy.ps1", ["CompleteRecoveryPoint"])}
+    ${functionsOf(["CompleteRecoveryPoint"])}
     $HarnessHome = 'C:\\x'; $Snapshot = ''; CompleteRecoveryPoint ''; 'OK'
   `);
   assert.match(out, /OK/);

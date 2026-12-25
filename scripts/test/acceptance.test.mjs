@@ -55,7 +55,7 @@ test("a start deletes the folders of earlier runs, but nothing else", windowsOnl
     writeFileSync(join(runs, name, "harness.exe"), "program");
   }
   await powerShellOutput(`
-    ${functionsOf("acceptance.ps1", ["RemoveOldRuns"])}
+    ${functionsOf(["RemoveOldRuns"])}
     $Runs = ${quote(runs)}
     RemoveOldRuns
   `);
@@ -79,7 +79,7 @@ test("a start with -Commit keeps only the checkout of that commit and those with
   for (const hash of [old, edited]) git("worktree", "add", "--quiet", "--detach", join(sources, hash), hash);
   writeFileSync(join(sources, edited, "file"), "my change");
   await powerShellOutput(`
-    ${functionsOf("acceptance.ps1", ["RejectLink", "GitValue", "RemoveOldSources", "PrepareSource"])}
+    ${functionsOf(["RejectLink", "GitValue", "RemoveOldSources", "PrepareSource"])}
     $Repo = ${quote(repo)}; $Sources = ${quote(sources)}; $TargetDir = 'target'; $Profile = 'debug'
     function Native($Program, $Arguments) { if ($Program -eq 'git') { & git @Arguments } }
     PrepareSource '${wanted}'

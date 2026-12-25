@@ -110,7 +110,7 @@ test("the light check from PowerShell reports a wrong build as an error", window
   const { port, home, seen } = await instance(t);
   const check = (build) =>
     runPowerShell(`
-      ${functionsOf("deploy.ps1", ["Invoke-HarnessSmoke"])}
+      ${functionsOf(["Invoke-HarnessSmoke"])}
       Invoke-HarnessSmoke ${port} ${quote(home)} ${build} -Light
     `);
   const ok = await check("build-1");

@@ -7,7 +7,7 @@ import { functionsOf, load, powerShellOutput, quote, windowsOnly } from "./power
 import { tempDir } from "./temp-dir.mjs";
 
 const setup = `
-  ${functionsOf("deploy.ps1", ["Wait-DeployIdle", "InspectCurrent", "RecordedKeeper", "StopWhenIdle"])}
+  ${functionsOf(["Wait-DeployIdle", "InspectCurrent", "RecordedKeeper", "StopWhenIdle"])}
   $Force=$false; $Backup=$null; $Stopped=$false; $IdleWaitSeconds=2; $Target='new'; $script:reads=0; $script:kills=0
   function Log($Message) {}
   function PlanPreStopBackup($Desc) { $true }
@@ -99,7 +99,7 @@ test("PowerShell reads the real probe with a spaced home path and rejects an unr
   `);
   await powerShellOutput(`
     ${load("deploy/lib/common.ps1")}
-    ${functionsOf("deploy.ps1", ["Read-DeployBusy"])}
+    ${functionsOf(["Read-DeployBusy"])}
     $HarnessHome=${quote(home)}
     $counts=Read-DeployBusy 30000
     if ($counts.background_jobs -ne 1) { throw 'Real probe did not report the running job' }
@@ -111,7 +111,7 @@ test("PowerShell reads the real probe with a spaced home path and rejects an unr
 
 test("a postponed deployment names the jobs that block it", windowsOnly, async () => {
   const out = await powerShellOutput(`
-    ${functionsOf("deploy.ps1", ["Wait-DeployIdle"])}
+    ${functionsOf(["Wait-DeployIdle"])}
     $Force = $false
     function Read-DeployBusy {
       '{"parent_runs":0,"child_runs":0,"background_jobs":3,"pending_inputs":0,

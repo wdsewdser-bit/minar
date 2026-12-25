@@ -25,7 +25,7 @@ const setup = (...functions) => `
 ${load("deploy/lib/instance.ps1")}
     $Force=$false; $ReleaseRoot=${quote(path.join(root, "releases"))}; $Port=18899; $LanAddress=@('none')
     $HarnessHome=${quote(path.join(root, "profile with spaces"))}; $Utf8=[Text.UTF8Encoding]::new($false)
-    ${functionsOf("deploy.ps1", functions)}`;
+    ${functionsOf(functions)}`;
 
 test(
   "managed launch passes flags rather than a nested serve command, with stable per-home pipe",
@@ -339,7 +339,7 @@ test("hot verification reads the keeper state and rejects a stale PID without re
 // Every step of a hot deployment that touches the system is replaced by a line of output.
 const hotDeploy = (verdict) =>
   runPowerShell(`
-    ${functionsOf("deploy.ps1", ["RunningKeeper", "InvokeHotDeploy"])}
+    ${functionsOf(["RunningKeeper", "InvokeHotDeploy"])}
     $script:serving = 'old'
     function Log($text) { Write-Host "log: $text" }
     function HasKeeperProtocol { $true }
@@ -393,7 +393,7 @@ test("pruning keeps the newest copy, no matter which script wrote it", windowsOn
   for (const name of [copy("20260101T000000000"), copy("service-20260102T000000000"), newest, unrelated])
     writeFileSync(path.join(dir, name), "{}");
   const run = await runPowerShell(`
-    ${functionsOf("deploy.ps1", ["PrunePreviousCopies"])}
+    ${functionsOf(["PrunePreviousCopies"])}
     function Log($text) { Write-Host $text }
     PrunePreviousCopies ${quote(path.join(dir, "state.json"))}
   `);

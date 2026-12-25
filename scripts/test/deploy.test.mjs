@@ -120,7 +120,7 @@ test(
   async () => {
     const target = path.join(root, "state-atomic.json");
     await powerShellOutput(`
-    ${functionsOf("deploy.ps1", ["JsonWrite"])}
+    ${functionsOf(["JsonWrite"])}
     $RunId = 'test'; $Utf8 = [Text.UTF8Encoding]::new($false)
     JsonWrite ${quote(target)} @{value = 1}
     JsonWrite ${quote(target)} @{value = 2}
@@ -142,7 +142,7 @@ test(
     writeFileSync(exe, "new executable");
     writeFileSync(path.join(bin, "harness.exe"), "old locked executable placeholder");
     await powerShellOutput(`
-    ${functionsOf("deploy.ps1", ["InstallCli"])}
+    ${functionsOf(["InstallCli"])}
     $DryRun = $false; $SkipCliInstall = $false; $RunId = 'test'; $script:user = 'existing-user-dir'; $script:sets = 0
     function Log($m) {}
     function GetUserPath { return $script:user }
@@ -164,7 +164,7 @@ for (const [name, listeners, expected] of [
 ])
   test(name, windowsOnly, async () => {
     const run = await runPowerShell(`
-      ${functionsOf("deploy.ps1", ["InspectCurrent", "RecordedKeeper"])}
+      ${functionsOf(["InspectCurrent", "RecordedKeeper"])}
       $Port = 18899
       function Get-HarnessListenerIds { ${listeners} }
       function Get-CimInstance($ClassName, $Filter) {
@@ -193,7 +193,7 @@ test("retention deletes only older deploy backups of the same port", windowsOnly
   ];
   for (const dir of all) mkdirSync(path.join(home, dir, "pre-stop"), { recursive: true });
   await powerShellOutput(`
-    ${functionsOf("deploy.ps1", ["Retention"])}
+    ${functionsOf(["Retention"])}
     function Log($m) {}
     $HarnessHome = ${quote(home)}; $BackupRoot = $HarnessHome; $ReleaseRoot = ${quote(releases)}; $Port = 8787; $Keep = 2
     Retention
@@ -212,7 +212,7 @@ test("retention prunes both BackupRoot and legacy HarnessHome without moving old
   for (const name of [backupName("04", 8787), backupName("05", 8787), backupName("06", 8787), backupName("01", 18900)])
     mkdirSync(path.join(backupRoot, name, "pre-stop"), { recursive: true });
   await powerShellOutput(`
-    ${functionsOf("deploy.ps1", ["Retention"])}
+    ${functionsOf(["Retention"])}
     function Log($m) {}
     $HarnessHome = ${quote(legacyHome)}; $BackupRoot = ${quote(backupRoot)}; $ReleaseRoot = ${quote(releases)}
     $Port = 8787; $Keep = 2
@@ -253,7 +253,7 @@ test("AssertBackupDiskSpace aborts with bilingual error when free space is insuf
   const withFreeSpace = (kilobytes) =>
     runPowerShell(`
       [Console]::OutputEncoding = [Text.Encoding]::UTF8
-      ${functionsOf("deploy.ps1", ["FormatByteSize", "AssertBackupDiskSpace"])}
+      ${functionsOf(["FormatByteSize", "AssertBackupDiskSpace"])}
       function Log($m) {}
       AssertBackupDiskSpace ${quote(home)} ${quote(backupRoot)} ${kilobytes * 1024}
       'SPACE_OK'
@@ -276,7 +276,7 @@ test("CopySnapshot failure cleans up incomplete backup directory before stop", w
     $HarnessHome = ${quote(home)}; $BackupRoot = ${quote(home)}
     $Stamp = '20261202T000000000'; $Hash = 'abcdef0123456789'; $RunId = 'test'; $Port = 18899
     $Target = [pscustomobject]@{}; $Previous = $null; $Backup = $null; $Stopped = $false; $IdleWaitSeconds = 0
-    ${functionsOf("deploy.ps1", ["StopWhenIdle", "BackupDatabase"])}
+    ${functionsOf(["StopWhenIdle", "BackupDatabase"])}
     function Log($m) { Write-Host $m }
     function Wait-DeployIdle($Owner, $Seconds) {}
     function PlanPreStopBackup($Desc) { $true }
@@ -311,7 +311,7 @@ test(
     mkdirSync(home);
     const resolve = (configured) =>
       powerShellOutput(`
-      ${functionsOf("deploy.ps1", ["ResolveBackupRoot"])}
+      ${functionsOf(["ResolveBackupRoot"])}
       function Log($m) { Write-Host $m }
       'ROOT=' + (ResolveBackupRoot ${quote(home)} ${quote(configured)} -CreateIfMissing)
     `);

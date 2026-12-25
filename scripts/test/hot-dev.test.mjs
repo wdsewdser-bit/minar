@@ -1,5 +1,4 @@
-// Offline unit tests for scripts/hot-dev.ps1 and deploy.ps1 / deploy-web-only.ps1 deps/dist caching.
-// No production paths, real cargo builds, or live keeper mutations.
+// hot-dev.ps1, and the caches of node_modules and web/dist that it shares with deploy.ps1. No real build and no keeper.
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -50,7 +49,7 @@ test("hot-dev.ps1 stages slim release with NTFS junctions and prunes old dev dir
 
   await powerShellOutput(`
     $Utf8=[Text.UTF8Encoding]::new($false)
-    ${functionsOf("hot-dev.ps1", ["Log", "Remove-JunctionSafe", "Link-DirOrCopy", "New-SlimDevStage", "Remove-OldDevReleases"])}
+    ${functionsOf(["Log", "Remove-JunctionSafe", "Link-DirOrCopy", "New-SlimDevStage", "Remove-OldDevReleases"])}
     $null = New-SlimDevStage ${quote(fakeRepo)} ${quote(builtExe)} ${quote(stage1)} ${quote(head)} ${quote(stamp1)} 1
     Start-Sleep -Milliseconds 50
     $null = New-SlimDevStage ${quote(fakeRepo)} ${quote(builtExe)} ${quote(stage2)} ${quote(head)} ${quote(stamp2)} 1
@@ -125,7 +124,7 @@ test(
     $Utf8=[Text.UTF8Encoding]::new($false)
     ${load("deploy/lib/common.ps1")}
     ${load("deploy/lib/caches.ps1")}
-    ${functionsOf("deploy.ps1", ["AssertReleaseBuild", "BuildRelease"])}
+    ${functionsOf(["AssertReleaseBuild", "BuildRelease"])}
     function Log($Message) { Write-Host $Message }
     function CheckBridge($Directory) {}
     function NewReleaseDescriptor($Hash,$Directory) { [pscustomobject]@{commit=$Hash; release=$Directory} }

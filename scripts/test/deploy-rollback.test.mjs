@@ -9,8 +9,7 @@ import { functionsOf, parse, powerShellOutput, quote, repo, runPowerShell, windo
 import { tempDir } from "./temp-dir.mjs";
 
 /** Defines functions of deploy.ps1. Its syntax tree stays in `$ast`, for the steps that are not functions. */
-const withDeploy = (...functions) =>
-  `$Repo = ${quote(repo)}\n${parse("deploy.ps1")}\n${functionsOf("deploy.ps1", functions)}`;
+const withDeploy = (...functions) => `$Repo = ${quote(repo)}\n${parse("deploy.ps1")}\n${functionsOf(functions)}`;
 
 /** Mocks of the steps that start and record a release. Each one prints its name. */
 const steps = (smoke) => `

@@ -34,7 +34,7 @@ function runBuild(root, id, hash, { actual = hash, pauseCopy = false } = {}) {
     $PauseCopy=${pauseCopy ? "$true" : "$false"}
     ${load("deploy/lib/common.ps1")}
     ${load("deploy/lib/caches.ps1")}
-    ${functionsOf("deploy.ps1", ["AssertReleaseBuild", "BuildRelease"])}
+    ${functionsOf(["AssertReleaseBuild", "BuildRelease"])}
     function Log($Message) {}
     function CheckBridge($Directory) {}
     function NewReleaseDescriptor($Hash,$Directory) { [pscustomobject]@{commit=$Hash; release=$Directory} }
@@ -149,7 +149,7 @@ test(
       writeFileSync(manifest(release), JSON.stringify(meta));
       return runPowerShell(`
       ${load("deploy/lib/instance.ps1")}
-      ${functionsOf("deploy.ps1", ["RunningKeeper", "WaitReleaseHealth"])}
+      ${functionsOf(["RunningKeeper", "WaitReleaseHealth"])}
       $Port = ${new URL(origin).port}; $SmokeTimeoutSeconds = 5
       $started = [pscustomobject]@{process = (Get-Process -Id $PID); stderr = 'unused.err'}
       $null = WaitReleaseHealth $started ([pscustomobject]@{commit = '${one}'; release = ${quote(release)}})
