@@ -55,7 +55,7 @@ impl AgyRotation {
                 let now = now_ms();
                 let after_wait = |ms: u64| now.saturating_add(i64::try_from(ms).unwrap_or(i64::MAX));
                 let reset_at_ms = quota_reset_from_message(message, now).or(retry_after_ms.map(after_wait));
-                self.accounts.handle_rate_limit(&self.account.key, reset_at_ms, message)
+                self.accounts.handle_rate_limit_at(&self.account.key, reset_at_ms, message, now)
             }
             ProviderError::AuthRequired { message } => self.accounts.handle_auth_failure(&self.account.key, message),
             _ => return AfterRefusal::SameAccount(err),

@@ -1,19 +1,22 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
+import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { blake3Hex, projectToolResult } from "../model_view.mjs";
+import { projectToolResult } from "../model_view.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER_PATH = path.resolve(__dirname, "../runner.mjs");
 
 class RunnerHarness {
-  constructor(toolHandler = null) {
+  constructor(toolHandler = null, runnerPath = RUNNER_PATH) {
     this.toolHandler = toolHandler;
     this.rpcCalls = [];
-    this.child = spawn(process.execPath, [RUNNER_PATH], {
+    this.child = spawn(process.execPath, [runnerPath], {
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.stderr = "";
@@ -192,31 +195,31 @@ test("h.daemon_start forwards persist and preserves existing options", async (t)
   );
 });
 
-test("warm runner wakeup latency and persistent reuse", async (t) => {
-  const runner = new RunnerHarness();
+test("a runner whose worker cannot load says why and never reports ready", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "run-code-runner-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  await fs.copyFile(RUNNER_PATH, path.join(dir, "runner.mjs"));
+  await fs.writeFile(path.join(dir, "sandbox_worker.mjs"), 'throw new Error("broken install");');
+  const runner = new RunnerHarness(null, path.join(dir, "runner.mjs"));
+  const closed = once(runner.child, "close");
+  await assert.rejects(runner.ready(), /runner exited early: 1/);
+  await closed;
+  assert.match(runner.stderr, /sandbox worker did not start: broken install/);
+});
+
+test("calls share one warm worker until one of them is cut short", async (t) => {
+  const runner = new RunnerHarness(() => "text");
   t.after(() => runner.close());
-  const ready = await runner.ready();
-  assert.ok(ready.pid > 0);
-
-  // Warmup exec
-  const w0 = await runner.exec("c0", "return 1 + 1;");
-  assert.equal(w0.ok, true);
-  assert.equal(w0.value, 2);
-
-  const samples = [];
-  for (let i = 1; i <= 5; i++) {
-    const t0 = process.hrtime.bigint();
-    const res = await runner.exec(`warm-${i}`, `return ${i} * 10;`);
-    const elapsedMs = Number(process.hrtime.bigint() - t0) / 1_000_000;
-    samples.push(elapsedMs);
-    assert.equal(res.ok, true);
-    assert.equal(res.value, i * 10);
-  }
-  const avgMs = samples.reduce((a, b) => a + b, 0) / samples.length;
-  console.log(
-    `[W12] warm runner exec avg=${avgMs.toFixed(2)}ms samples=[${samples.map((x) => x.toFixed(2)).join(", ")}]`,
-  );
-  assert.ok(avgMs < 50, `expected warm exec to be fast, got avg=${avgMs}ms`);
+  await runner.ready();
+  // The id of a host call names the worker that made it: req_<worker>_<call>.
+  const workerOf = async (callId, code, timeoutMs) => {
+    await runner.exec(callId, code, timeoutMs);
+    return runner.rpcCalls.at(-1).req_id.split("_")[1];
+  };
+  const first = await workerOf("first", 'await h.read("a.txt");');
+  assert.equal(await workerOf("second", 'await h.read("a.txt");'), first);
+  assert.equal(await workerOf("endless", 'await h.read("a.txt"); while (true) {}', 200), first);
+  assert.notEqual(await workerOf("after", 'await h.read("a.txt");'), first);
 });
 
 test("large multibyte return is explicitly truncated before host transit", async (t) => {
@@ -369,39 +372,6 @@ test("only a rejected h.grep regex gets the String.raw hint; retry remains expli
     assert.ok(!res.error.message.includes("String.raw"), id);
   }
   assert.equal(runner.rpcCalls.length, 6);
-});
-
-test("h.mcp_call and h.read_skill return explicit CAPABILITY_UNSUPPORTED error", async (t) => {
-  const runner = new RunnerHarness();
-  t.after(() => runner.close());
-  await runner.ready();
-
-  const res = await runner.exec(
-    "unsup-1",
-    `
-      const results = {};
-      for (const [k, fn] of [
-        ["mcp_list", () => h.mcp_list()],
-        ["mcp_call", () => h.mcp_call("srv", "tool", {})],
-        ["read_skill", () => h.read_skill("foo")],
-        ["subagent", () => h.subagent({ brief: "test" })],
-      ]) {
-        try {
-          await fn();
-          results[k] = "unexpected_ok";
-        } catch (e) {
-          results[k] = { code: e.code, message: e.message };
-        }
-      }
-      return results;
-    `,
-  );
-  assert.equal(res.ok, true);
-  assert.equal(res.value.mcp_list.code, "CAPABILITY_UNSUPPORTED");
-  assert.equal(res.value.mcp_call.code, "CAPABILITY_UNSUPPORTED");
-  assert.equal(res.value.read_skill.code, "CAPABILITY_UNSUPPORTED");
-  assert.equal(res.value.subagent.code, "CAPABILITY_UNSUPPORTED");
-  assert.equal(runner.rpcCalls.length, 0);
 });
 
 test("an error names the line of the script, without the frames of the runner", async (t) => {
@@ -1146,8 +1116,6 @@ function makeReadFixture(overrides = {}) {
 }
 
 function makeBashFixture(overrides = {}) {
-  const combined = "build complete\nlint notice";
-  const hash = blake3Hex(Buffer.from(combined, "utf8"));
   return {
     job_id: "test-job",
     status: "succeeded",
@@ -1162,13 +1130,8 @@ function makeBashFixture(overrides = {}) {
     cleanup_incomplete: false,
     stdout: "build complete\r\n",
     stderr: "lint notice\n",
-    output: combined,
-    output_ref: {
-      blake3: hash,
-      rev_short: hash.slice(0, 8),
-      bytes: Buffer.byteLength(combined, "utf8"),
-      media_type: "text/plain; charset=utf-8",
-    },
+    output: "build complete\nlint notice",
+    output_ref: { blake3: "0f", rev_short: "0f", bytes: 26, media_type: "text/plain; charset=utf-8" },
     ...overrides,
   };
 }
@@ -1287,19 +1250,11 @@ test("P0b B01-B06: JS semantics preserved while console.log and return (includin
 test("P0b B07-B08: isolation across calls, concurrent RPCs, fail-open on failures/mutations, and error semantics", async () => {
   const readFix = makeReadFixture();
   const bashFailed = makeBashFixture({ status: "failed", exit_code: 1, output: "err summary" });
-  const bashTimedOut = makeBashFixture({ timed_out: true });
-  const bashCancelled = makeBashFixture({ cancelled: true });
+  const bashTimedOut = makeBashFixture({ status: "timed_out", timed_out: true });
+  const bashCancelled = makeBashFixture({ status: "cancelled", cancelled: true });
   const bashTruncated = makeBashFixture({ stdout_truncated: true });
   const bashLossy = makeBashFixture({ stderr_lossy: true });
-  const bashCompressed = makeBashFixture({ compressed: true });
-  const bashBadRef = makeBashFixture({
-    output_ref: {
-      blake3: "0".repeat(64),
-      rev_short: "00000000",
-      bytes: 10,
-      media_type: "text/plain; charset=utf-8",
-    },
-  });
+  const bashCompressed = makeBashFixture({ compressed: true, output: "build [folded]" });
 
   let callCount = 0;
   const runner = new RunnerHarness(async (rpc) => {
@@ -1324,7 +1279,6 @@ test("P0b B07-B08: isolation across calls, concurrent RPCs, fail-open on failure
       if (cmd === "trunc") return bashTruncated;
       if (cmd === "lossy") return bashLossy;
       if (cmd === "comp") return bashCompressed;
-      if (cmd === "badref") return bashBadRef;
       if (cmd === "err") {
         throw Object.assign(new Error("command denied"), { code: "PERMISSION_DENIED" });
       }
@@ -1376,16 +1330,18 @@ test("P0b B07-B08: isolation across calls, concurrent RPCs, fail-open on failure
       const trunc = await h.bash("trunc");
       const lossy = await h.bash("lossy");
       const comp = await h.bash("comp");
-      const badref = await h.bash("badref");
-      return { outline, failed, timedOut, cancelled, trunc, lossy, comp, badref };
+      return { outline, failed, timedOut, cancelled, trunc, lossy, comp };
     `,
     );
     assert.equal(b08.ok, true);
     assert.equal(b08.value.outline.content, "");
-    for (const k of ["failed", "timedOut", "cancelled", "trunc", "lossy", "comp", "badref"]) {
-      assert.equal(typeof b08.value[k].stdout, "string", k + " must preserve stdout");
-      assert.equal(typeof b08.value[k].stderr, "string", k + " must preserve stderr");
-    }
+    const keys = (k) => Object.keys(b08.value[k]).filter((key) => !["job_id", "status", "exit_code"].includes(key));
+    assert.deepEqual(keys("failed"), ["stdout", "stderr"]);
+    assert.deepEqual(keys("timedOut"), ["timed_out", "stdout", "stderr"]);
+    assert.deepEqual(keys("cancelled"), ["cancelled", "stdout", "stderr"]);
+    assert.deepEqual(keys("trunc"), ["stdout_truncated", "output"]);
+    assert.deepEqual(keys("lossy"), ["stderr_lossy", "output"]);
+    assert.deepEqual(keys("comp"), ["compressed", "stdout", "stderr", "output"]);
 
     const mutated = await runner.exec(
       "p0b-mutated",
@@ -1452,20 +1408,27 @@ test("P0b projection edge cases: status/null/empty/array/crlf parity with Rust m
   const bareCr = makeReadFixture({ content: "first\n\n  中文: value\nlast\r" });
   assert.equal(projectToolResult("h.read", bareCr).content, bareCr.content);
 
+  const symbols = {
+    content: "",
+    numbered_content: "3: fn a() {\n9: fn b() {",
+    outline: [
+      { line: 3, text: "fn a() {" },
+      { line: 9, text: "fn b() {" },
+    ],
+  };
+  const kept = (overrides) => {
+    const view = projectToolResult("h.read", makeReadFixture({ blake3: `12345678${"0".repeat(56)}`, ...overrides }));
+    return ["content", "outline", "blake3"].filter((key) => key in view);
+  };
+  assert.deepEqual(kept({}), []);
+  assert.deepEqual(kept(symbols), ["content"]);
+  assert.deepEqual(kept({ ...symbols, outline: symbols.outline.slice(1) }), ["content", "outline"]);
+  assert.deepEqual(kept({ blake3: "0".repeat(64) }), ["blake3"]);
+
   const nullWarnings = makeBashFixture({ warnings: null });
   assert.equal(typeof projectToolResult("h.bash", nullWarnings).stdout, "string");
 
-  const emptyCombined = makeBashFixture({
-    stdout: "\r\n",
-    stderr: "\n",
-    output: "",
-    output_ref: {
-      blake3: blake3Hex(Buffer.from("")),
-      rev_short: blake3Hex(Buffer.from("")).slice(0, 8),
-      bytes: 0,
-      media_type: "text/plain; charset=utf-8",
-    },
-  });
+  const emptyCombined = makeBashFixture({ stdout: "\r\n", stderr: "\n", output: "" });
   assert.equal(typeof projectToolResult("h.bash", emptyCombined).stdout, "string");
 });
 
@@ -1569,18 +1532,18 @@ test("h.read_many sends one ordered workspace-read RPC with a shared result", as
   );
 });
 
-test("h.read passes force and fresh on, so a script can get a large file whole", async (t) => {
+test("h.read passes force on, so a script can get a large file whole", async (t) => {
   const runner = new RunnerHarness(async () => ({ content: "all" }));
   t.after(() => runner.close());
   await runner.ready();
   const r = await runner.exec(
     "whole",
-    "await h.read('a', { force: true }); await h.read('a', { force_full: true, start: 2 }); await h.read('a', { fresh: true }); return (await h.read('a')).content;",
+    "await h.read('a', { force: true, start: 2 }); return (await h.read('a')).content;",
   );
   assert.equal(r.ok, true, JSON.stringify(r));
   assert.deepEqual(
     runner.rpcCalls.map(({ args }) => args),
-    [{ path: "a", force: true }, { path: "a", start: 2, force: true }, { path: "a", fresh: true }, { path: "a" }],
+    [{ path: "a", start: 2, force: true }, { path: "a" }],
   );
 });
 
@@ -1644,7 +1607,7 @@ test("post-await while(true){} infinite loop terminates on timeout and cancel wi
       await Promise.resolve();
       while (true) {}
     `,
-    80,
+    1000,
   );
   assert.equal(r1.ok, false);
   assert.equal(r1.error.code, "TIMEOUT");

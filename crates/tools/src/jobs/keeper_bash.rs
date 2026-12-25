@@ -177,12 +177,6 @@ impl JobRegistry {
         Some(host.clone())
     }
 
-    /// Return whether `id` is a foreground bridge job backed by the keeper (`Exec` or `RunCode`)
-    /// that can safely yield/promote for a non-blocking hot switch.
-    pub fn is_hot_yieldable_job(&self, id: &JobId) -> bool {
-        self.keeper_for_promotable_bash(id).is_some() || self.keeper_for_promotable_run_code(id).is_some()
-    }
-
     pub(crate) fn keeper_for_bash(&self, id: &JobId) -> Option<&Arc<dyn KeeperProcesses>> {
         let host = self.keeper_processes.get()?;
         let durable = self.has_durable_owner();
@@ -343,10 +337,9 @@ mod routing_tests {
             .unwrap();
         assert!(managed.keeper_for_promotable_bash(&fg_id).is_some());
         assert!(managed.keeper_for_bash(&fg_id).is_some());
-        assert!(managed.is_hot_yieldable_job(&fg_id));
         let unmanaged_fg = managed.register_foreground_job(JobKind::Exec, "local", CancelToken::new());
         assert!(managed.keeper_for_bash(&unmanaged_fg).is_none());
-        assert!(!managed.is_hot_yieldable_job(&unmanaged_fg));
+        assert!(!managed.keeper_for_promotable_bash(&unmanaged_fg).is_some());
     }
 
     struct StatefulKeeper {
@@ -458,7 +451,7 @@ mod routing_tests {
                 &CallId::new("call-fg-bash"),
             )
             .unwrap();
-        assert!(jobs.is_hot_yieldable_job(&bash_id));
+        assert!(jobs.keeper_for_promotable_bash(&bash_id).is_some());
         let mut kb = KeeperBash::start_nested(
             dir.path(),
             "echo test",
@@ -514,7 +507,6 @@ mod routing_tests {
             )
             .unwrap();
         assert!(jobs.keeper_for_promotable_run_code(&rc_id).is_some());
-        assert!(jobs.is_hot_yieldable_job(&rc_id));
         let _rc_guard = rc_exec.start_until(Instant::now() + Duration::from_secs(60));
 
         // While protected (e.g. mid-file-transaction / permission prompt), hot_update waits safely.

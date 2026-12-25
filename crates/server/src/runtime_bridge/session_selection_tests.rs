@@ -34,10 +34,9 @@ async fn model_and_thinking_persist_validate_and_restore() {
         .unwrap();
     let restored = f.restart();
     restored.ensure_session(&sid).unwrap().submit_turn(TurnRequest::new("restored")).await.unwrap();
-    let requests = f.model.requests.lock().unwrap();
+    let requests = f.model.requests.lock().unwrap().clone();
     assert_eq!(requests.last().unwrap().model_id, "two");
     assert_eq!(requests.last().unwrap().thinking, ThinkingLevel::High);
-    drop(requests);
     let created = f
         .service
         .session_create(

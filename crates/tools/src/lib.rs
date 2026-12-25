@@ -9,6 +9,7 @@ pub mod daemon;
 pub mod exec;
 pub mod files;
 mod image_reads;
+pub mod images;
 pub mod output_limit;
 mod text_codec;
 pub use apply_patch::patch_paths;
@@ -24,13 +25,13 @@ mod read_many;
 pub use read_many::read_many;
 pub mod output_summary;
 pub mod preflight;
+pub mod process_tree;
 pub mod proof_carrying_patch;
 pub mod receipt_facts;
 pub mod report_images;
 pub mod run_code;
 pub mod targeted_verify;
 pub mod trace_bundling;
-pub mod windows_process;
 
 use harness_store::StoreError;
 use harness_types::{RejectionCode, RejectionError};
@@ -51,7 +52,7 @@ pub use files::{
     GlobResult, GrepContextLine, GrepMatch, GrepOptions, GrepResult, OutlineEntry, ReadOptions, ReadResult,
     WorkspacePath, WriteOptions,
 };
-pub use gateway::{BashCall, BatchOptions, BatchOutcome, BatchReport, BatchSession, FileMutationResult, ToolGateway};
+pub use gateway::{BashCall, BatchOptions, BatchReport, FileMutationResult, ToolGateway};
 pub use harness_store::{
     EvidenceAnchor, EvidenceHandleMeta, EvidenceSlice, EvidenceSliceRequest, HandleEvidenceSlice,
     DEFAULT_MAX_HANDLE_READ_BYTES, DEFAULT_MAX_SESSION_EVIDENCE_READ_BYTES, MAX_EVIDENCE_SLICE_BYTES,
@@ -61,7 +62,7 @@ pub use journal::{ChangeJournal, ChangeOperation, ChangePhase, JournalEntry, Rol
 pub use model_view::{
     classic_read_preview, compact_file_mutation_ack, logs_truncated_hint, object_object_log_hint,
     project_file_mutation_ack, project_run_code_logs_for_model, project_tool_result, project_tool_result_js_additive,
-    project_tool_result_with_context, project_tool_result_with_features, run_code_model_text,
+    project_tool_result_with_context, run_code_model_text,
 };
 pub use output_summary::{
     clamp_snippet_chars, normalize_summary_path, FailureSnippet, SummaryCounts, MAX_FAILURE_ITEMS,
@@ -70,23 +71,21 @@ pub use output_summary::{
 pub use preflight::{
     broken_json_since, classify_node_output, classify_rustfmt_output, detect_rust_edition,
     parse_cargo_short_diagnostics, parse_tsc_diagnostics, run_command_with_deadline, run_command_with_deadline_cancel,
-    run_command_with_timeout, run_command_with_timeout_clock, run_preflight_gate, run_preflight_gate_arc,
-    run_preflight_gate_arc_with_cancel, run_preflight_gate_with_timeouts, run_tier2_compile_check, safe_cli_path_arg,
-    CommandExecOutcome, DefaultPreflightChecker, PreflightChecker, PreflightDiagnostic, PreflightOutcome,
-    PreflightStatus, SyntaxPreflightChecker, SyntaxToolOutcome, SyntaxToolRunner, SystemSyntaxToolRunner,
-    TierCheckResult, TouchedFile, UnavailableSyntaxToolRunner, DEFAULT_SYNTAX_TOOL_TIMEOUT,
+    run_command_with_timeout, run_command_with_timeout_clock, run_preflight_gate, run_preflight_gate_with_cancel,
+    safe_cli_path_arg, CommandExecOutcome, DefaultPreflightChecker, PreflightChecker, PreflightDiagnostic,
+    PreflightOutcome, PreflightStatus, SyntaxPreflightChecker, SyntaxToolOutcome, SyntaxToolRunner,
+    SystemSyntaxToolRunner, TierCheckResult, TouchedFile, UnavailableSyntaxToolRunner, DEFAULT_SYNTAX_TOOL_TIMEOUT,
+};
+pub use process_tree::{
+    decode_raw_output, is_process_alive, run_command_in_job, spawn_in_job, spawn_tree_with_hooks,
+    terminate_process_tree_toolhelp, DecodedOutput, JobAssigner, JobObject, ProcessControlHooks, ProcessTreeOutcome,
+    ProcessTreeRunConfig, ProcessTreeStatus, SpawnTreeOutcome, SystemJobAssigner, SystemThreadResumer, ThreadResumer,
+    DEFAULT_CLEANUP_TIMEOUT, DEFAULT_MAX_CAPTURE_BYTES,
 };
 pub use proof_carrying_patch::{
     create_patch_proof, exact_pytest_fixtures, verification_receipt_is_current, verify_patch_proof,
     CreatePatchProofOptions, FileVersionStamp, PatchProof, PatchProofCheckResult, PatchVerifyBinding, StaleFileInfo,
     VerifyPatchProofOptions,
-};
-pub use receipt_facts::{
-    capture_workspace_snapshot, detect_selector_flags, is_generated_or_env_artifact, project_receipt_facts_for_tool,
-    rebuild_receipt_facts, rebuild_receipt_facts_from_tool_states, sanitize_command, sanitize_env_map, AccessedRange,
-    ChangeAttribution, ExecutionEnvironmentFact, FactBackedReceipt, FactCertainty, FileChangeFact,
-    ModelVisibilityStatus, ModelVisibleRange, PtcHostCallRecord, ReceiptFacts, ReceiptJudgment, ReceiptRebuildInput,
-    ReceiptToolRecord, VerifiedCoverageFact, WorkspaceTreeSnapshot,
 };
 pub use run_code::{
     encode_tools_error_info, NoopRunCodeHost, RunCodeConfig, RunCodeErrorInfo, RunCodeExecOutcome, RunCodeHost,
@@ -95,17 +94,8 @@ pub use run_code::{
 pub use targeted_verify::{
     execute_verify_targets, BaselineChanges, VerifyTargetsOptions, VerifyTargetsResult,
     DEFAULT_VERIFY_MAX_CAPTURE_BYTES, DEFAULT_VERIFY_TARGETS_TIMEOUT_MS, MAX_VERIFY_TARGETS_TIMEOUT_MS,
-    TARGETED_VERIFY_SCOPE, TARGETED_VERIFY_SCOPE_NOTE,
 };
-pub use trace_bundling::{
-    build_trace_bundle, extract_trace_frames, project_trace_bundle, TraceBundle, TraceBundleOptions, TraceFrameSnippet,
-};
-pub use windows_process::{
-    decode_raw_output, is_process_alive, run_command_in_job, spawn_in_job, spawn_tree_with_hooks,
-    terminate_process_tree_toolhelp, DecodedOutput, JobAssigner, JobObject, ProcessControlHooks, ProcessTreeOutcome,
-    ProcessTreeRunConfig, ProcessTreeStatus, SpawnTreeOutcome, SystemJobAssigner, SystemThreadResumer, ThreadResumer,
-    DEFAULT_CLEANUP_TIMEOUT, DEFAULT_MAX_CAPTURE_BYTES,
-};
+pub use trace_bundling::{extract_trace_frames, project_trace_bundle, TraceBundle, TraceFrameSnippet};
 
 /// PATH_ESCAPE 提示后缀（含工作区根与建议）/ Hint suffix for PATH_ESCAPE messages.
 fn path_escape_hint(root: &Option<String>) -> String {

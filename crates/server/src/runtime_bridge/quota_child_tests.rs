@@ -99,6 +99,7 @@ async fn a_running_claude_child_is_told_once_through_its_own_input() {
     assert!(text.contains("没做完的改动先提交") && text.contains("账本") && text.contains("结束本回合"), "{text}");
     let told = &child_notices(&run.f, &run.parent)[0];
     assert_eq!((&told["child_id"], &told["child_name"]), (&json!(run.child), &json!("scan")));
+    assert_eq!(told["quota_bucket_id"], "claude:weekly");
 
     let result: Value = until("a tool answers after the notice", || {
         serde_json::from_slice(&std::fs::read(run.path("tool-result.json")).ok()?).ok()

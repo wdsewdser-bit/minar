@@ -1,7 +1,7 @@
 //! What an account has left, as the backend reports it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use tokio::time::{timeout, Duration};
 
@@ -63,7 +63,7 @@ impl ChatGptSession {
     }
 
     #[cfg(feature = "test-support")]
-    pub fn test_quota(&self) -> &Mutex<QuotaSnapshot> {
+    pub fn test_quota(&self) -> &std::sync::Mutex<QuotaSnapshot> {
         &self.test_quota
     }
 

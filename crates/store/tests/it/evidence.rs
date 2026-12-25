@@ -17,11 +17,12 @@ const FILE_BODY_BYTES: usize = 40_000;
 
 /// Two sessions of one workspace.
 struct Fixture {
-    tmp: TempDir,
     store: Store,
     device: DeviceId,
     owner: SessionId,
     stranger: SessionId,
+    /// Last, so that the database is closed before the directory is deleted.
+    tmp: TempDir,
 }
 
 impl Fixture {

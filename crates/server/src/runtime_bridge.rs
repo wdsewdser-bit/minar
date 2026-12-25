@@ -511,7 +511,6 @@ impl RuntimeService {
 
     fn delete_background_session(&self, session: &str) {
         self.close_background_session(session);
-        #[cfg(target_os = "linux")]
         if let Err(error) = self.background_owner(session).delete_session_daemons() {
             eprintln!("deleted session daemon cleanup failed: {error}");
         }

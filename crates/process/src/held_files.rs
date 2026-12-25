@@ -41,7 +41,11 @@ mod tests {
         let mut calls = 0;
         let freed = retry_while_held(|| {
             calls += 1;
-            if calls < 4 { Err(io::Error::from_raw_os_error(32)) } else { Ok(calls) }
+            if calls < 4 {
+                Err(io::Error::from_raw_os_error(32))
+            } else {
+                Ok(calls)
+            }
         });
         assert_eq!(freed.unwrap(), 4);
 

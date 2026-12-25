@@ -116,6 +116,7 @@ async fn bridge_safety_block_switches_to_a_new_window_then_retry_succeeds() {
     assert_eq!(backend.recorded_requests().len(), 3);
     assert_eq!(tools.executed_calls().len(), 1);
     assert_eq!(out.tool_outputs[0].output, "first result");
+    handle.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -147,6 +148,7 @@ async fn failed_step_after_a_handoff_does_not_report_the_old_window_size() {
         "the new window was reported with the old window's {} tokens",
         after.effective_window_tokens
     );
+    handle.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -180,6 +182,7 @@ async fn assert_safety_retry_stops_in_new_window(mut blocked: FakeStepScript) {
     assert_eq!(warning_codes_of(&out.events), vec!["SAFETY_BLOCK_RETRY", "SAFETY_BLOCK_RETRY_EXHAUSTED"]);
     assert!(out.events.iter().any(|e| matches!(e, PersistentEvent::ProviderWarning { message, .. }
         if message.contains("新窗口仍被拦截，已停止"))));
+    handle.shutdown().await.unwrap();
 }
 
 fn refusal_script(text: &str, native: &str, call: Option<&str>) -> FakeStepScript {

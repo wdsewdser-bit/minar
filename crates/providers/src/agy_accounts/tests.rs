@@ -37,9 +37,10 @@ fn an_instance_with_its_own_home_has_its_own_accounts() {
     let root = |vars: &[(&str, &str)]| {
         accounts_root_in(|name| vars.iter().find(|(key, _)| *key == name).map(|(_, value)| value.into()))
     };
-    assert_eq!(root(&[("HARNESS_HOME", "own"), ("USERPROFILE", "user")]), Path::new("own").join("agy-accounts"));
+    let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    assert_eq!(root(&[("HARNESS_HOME", "own"), (home, "user")]), Path::new("own").join("agy-accounts"));
     assert_eq!(root(&[("AGY_GW_ACCOUNTS_ROOT", "set"), ("HARNESS_HOME", "own")]), Path::new("set"));
-    assert_eq!(root(&[("USERPROFILE", "user")]), Path::new("user").join(".harness").join("agy-accounts"));
+    assert_eq!(root(&[(home, "user")]), Path::new("user").join(".harness").join("agy-accounts"));
 }
 
 #[test]
@@ -139,7 +140,8 @@ fn the_current_account_is_the_one_the_next_request_uses() {
     let (_root, session, key_a, key_b) = two_accounts();
     let current = || session.current_account().unwrap().unwrap();
     let limit = |key: &str| {
-        session.handle_rate_limit(key, Some(now_ms() + 3_600_000), "HTTP 429");
+        let now = now_ms();
+        session.handle_rate_limit_at(key, Some(now + 3_600_000), "HTTP 429", now);
     };
     assert_eq!(current().key, key_a);
     assert!(session.account_dir(&current().slot).is_dir());

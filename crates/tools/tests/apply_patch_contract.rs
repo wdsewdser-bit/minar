@@ -10,9 +10,10 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 
 struct Fx {
-    _tmp: TempDir,
     ws: PathBuf,
     gw: ToolGateway,
+    /// Last, so that the database is closed before the directory is deleted.
+    _tmp: TempDir,
 }
 
 fn fx() -> Fx {
@@ -23,7 +24,7 @@ fn fx() -> Fx {
     fs::create_dir_all(&ws).unwrap();
     let store = Store::open(StoreConfig::new(&store_root)).unwrap();
     let gw = ToolGateway::new(&ws, store, HarnessFeatures::default());
-    Fx { _tmp: tmp, ws, gw }
+    Fx { ws, gw, _tmp: tmp }
 }
 
 fn run(f: &mut Fx, patch: &str) -> Result<Value, harness_tools::ToolsError> {
@@ -201,6 +202,30 @@ fn move_renames_and_edits_keeping_crlf() {
     assert!(!f.ws.join("from.txt").exists());
     assert_eq!(fs::read(f.ws.join("dir/to.txt")).unwrap(), b"a\r\nc\r\n");
     assert_eq!(out.as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn a_move_can_change_only_the_case_of_the_name() {
+    let mut f = fx();
+    fs::write(f.ws.join("readme.md"), "a\nb\n").unwrap();
+    let patch = "*** Begin Patch\n*** Update File: readme.md\n*** Move to: README.md\n a\n-b\n+c\n*** End Patch";
+    run(&mut f, patch).unwrap();
+    let names: Vec<_> = fs::read_dir(&f.ws).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(names, ["README.md"]);
+    assert_eq!(fs::read_to_string(f.ws.join("README.md")).unwrap(), "a\nc\n");
+    let same = patch.replace("readme.md", "README.md").replace("+c", "+d").replace("-b", "-c");
+    assert!(run(&mut f, &same).unwrap_err().to_string().contains("duplicate path"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_moved_script_stays_executable() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut f = fx();
+    fs::write(f.ws.join("a.sh"), "a\nb\n").unwrap();
+    fs::set_permissions(f.ws.join("a.sh"), fs::Permissions::from_mode(0o750)).unwrap();
+    run(&mut f, "*** Begin Patch\n*** Update File: a.sh\n*** Move to: bin/b.sh\n a\n-b\n+c\n*** End Patch").unwrap();
+    assert_eq!(fs::metadata(f.ws.join("bin/b.sh")).unwrap().permissions().mode() & 0o777, 0o750);
 }
 
 #[test]

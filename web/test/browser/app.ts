@@ -327,8 +327,8 @@ test("the App in a browser", { timeout: SCENARIO_MS }, async (t) => {
 
         const warn = (window: string, resetIn: number) =>
           evaluate(`backend.emit("one", "provider.warning", {
-            code: "QUOTA_HIGH", provider_id: "claude-bridge", window: "${window}", used_percent: 90.1,
-            reset_at_ms: Date.now() + ${resetIn}, message: "订阅额度提醒：额度已用 90.1%，已安排收尾。",
+            code: "QUOTA_HIGH", provider_id: "claude-bridge", quota_bucket_id: "claude:weekly",
+            window: "${window}", used_percent: 90.1, reset_at_ms: Date.now() + ${resetIn}, message: "订阅额度提醒：额度已用 90.1%，已安排收尾。",
           }); undefined`);
         /** Texts of the warnings a user sees now: inside the window and not covered by anything. */
         const visible = `[...document.querySelectorAll(".banner")].filter((banner) => {
@@ -350,8 +350,9 @@ test("the App in a browser", { timeout: SCENARIO_MS }, async (t) => {
         assert.match((await evaluate(visible))[0], /5 小时/);
 
         await evaluate(`backend.emit("one", "provider.warning", {
-          code: "QUOTA_CHILD_NOTICE", state: "told", provider_id: "claude-bridge", child_id: "c1", child_name: "docs",
-          window: "five_hour", used_percent: 90.4, reset_at_ms: Date.now() + 3_600_000, message: "told",
+          code: "QUOTA_CHILD_NOTICE", state: "told", provider_id: "claude-bridge", quota_bucket_id: "claude:weekly",
+          child_id: "c1", child_name: "docs", message: "told",
+          window: "five_hour", used_percent: 90.4, reset_at_ms: Date.now() + 3_600_000,
         }); undefined`);
         await seen(`${visible}.join().includes("已通知子代理：docs")`, "the subagent that was told");
         assert.equal((await evaluate(visible)).length, 1, "the notice joins the warning of its window");

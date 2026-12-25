@@ -18,7 +18,7 @@ pub fn reason_code(raw: &str, action: &str) -> &'static str {
         "net_negative_auto_off" => "net_negative_auto_off",
         s if s.starts_with("rule:net_negative_auto_off") => "net_negative_auto_off",
         s if s.contains("skip_prefetch") => "explicit_skip",
-        s if s == "prefetch disabled" => "disabled",
+        "prefetch disabled" => "disabled",
         s if s.starts_with("rule:no_source_workset") => "no_source_workset",
         s if s.contains("deadline exceeded") => "timeout",
         s if s.contains("classifier request or response failed") => "classifier_failed",

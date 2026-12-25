@@ -62,7 +62,7 @@ export function ProviderList(props: {
   return (
     <>
       <div class="note-box">
-        原生 API 直连上游，不经过 CPA。直接填写的密钥保存在服务端本机的系统凭据库中，保存后不会回显。
+        原生 API 直连上游，不经过 CPA。直接填写的密钥只保存在运行服务的电脑上，保存后不会回显。
       </div>
       <Show when={props.checkError}>
         <p class="inline-alert" role="alert">

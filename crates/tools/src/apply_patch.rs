@@ -3,8 +3,9 @@
 //! rich mismatch diagnostics, and optional per-file partial planning.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
@@ -67,10 +68,23 @@ pub fn patch_paths(patch: &str) -> Option<Vec<String>> {
 #[derive(Debug)]
 pub(crate) enum Planned {
     Write(crate::files::PreparedWrite),
-    Delete { path: String, expected_rev: String },
+    Delete {
+        path: String,
+        expected_rev: String,
+    },
+    /// Between the write and the delete of a move: the new file gets the access rights of the old one.
+    CopyMode {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    /// After the write of a move that only changes the case of the name on a file system that ignores it.
+    Rename {
+        from: PathBuf,
+        to: PathBuf,
+    },
 }
 
-/// 单个 PatchOp 的规划单元（Move 会展开为 Write + Delete 两个动作）。
+/// 单个 PatchOp 的规划单元（Move 会展开为多个动作）。
 #[derive(Debug)]
 pub(crate) struct PlannedOp {
     pub path: String,
@@ -353,8 +367,8 @@ fn build_mismatch_diagnostic(
     let win_start = start.saturating_sub(1);
     let win_end = (start + pat.len().min(8) + 1).min(lines.len());
     let mut snippet = String::new();
-    for idx in win_start..win_end {
-        let line_str = format!("{}: {}\n", idx + 1, lines[idx]);
+    for (idx, line) in lines.iter().enumerate().take(win_end).skip(win_start) {
+        let line_str = format!("{}: {line}\n", idx + 1);
         if snippet.len() + line_str.len() > 700 {
             snippet.push_str("...\n");
             break;
@@ -545,6 +559,16 @@ pub(crate) fn apply_hunks(path: &str, text: &str, hunks: &[Hunk]) -> Result<Stri
     Ok(out)
 }
 
+/// The new path if `dest` is the same file under a name that differs only in case (Windows, macOS).
+fn recased(root: &Path, file: &Path, dest: &str) -> Result<Option<PathBuf>, ToolsError> {
+    if resolve_workspace_path(root, dest)?.abs != file {
+        return Ok(None);
+    }
+    let lower = |name: &OsStr| name.to_string_lossy().to_lowercase();
+    let (Some(old), Some(new)) = (file.file_name(), Path::new(dest).file_name()) else { return Ok(None) };
+    Ok((old != new && lower(old) == lower(new)).then(|| file.with_file_name(new)))
+}
+
 fn plan_single_op(root: &Path, op: PatchOp, touched: &mut BTreeSet<String>) -> Result<PlannedOp, ToolsError> {
     let mut claim = |p: &str| -> Result<crate::files::WorkspacePath, ToolsError> {
         let wp = resolve_workspace_path(root, p)?;
@@ -591,6 +615,17 @@ fn plan_single_op(root: &Path, op: PatchOp, touched: &mut BTreeSet<String>) -> R
                     Ok(PlannedOp { path, actions: vec![Planned::Write(prepared)] })
                 }
                 Some(dest) => {
+                    if let Some(to) = recased(root, &wp.abs, &dest)? {
+                        let prepared = crate::files::prepare_write_bytes(
+                            root,
+                            &path,
+                            &new_text,
+                            crate::files::WriteOptions { expected_rev: Some(full), force: false },
+                            Some(bytes),
+                        )?;
+                        let actions = vec![Planned::Write(prepared), Planned::Rename { from: wp.abs, to }];
+                        return Ok(PlannedOp { path, actions });
+                    }
                     let dwp = claim(&dest)?;
                     if dwp.abs.exists() {
                         return Err(bad(format!("Move to {dest}: destination already exists")));
@@ -599,7 +634,11 @@ fn plan_single_op(root: &Path, op: PatchOp, touched: &mut BTreeSet<String>) -> R
                         crate::files::prepare_write_bytes(root, &dest, &new_text, Default::default(), Some(bytes))?;
                     Ok(PlannedOp {
                         path: path.clone(),
-                        actions: vec![Planned::Write(prepared), Planned::Delete { path, expected_rev: full }],
+                        actions: vec![
+                            Planned::Write(prepared),
+                            Planned::CopyMode { from: wp.abs, to: dwp.abs },
+                            Planned::Delete { path, expected_rev: full },
+                        ],
                     })
                 }
             }

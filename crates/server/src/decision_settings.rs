@@ -1,6 +1,10 @@
-//! Shared decision backend settings. Persist only a key reference or Windows DPAPI ciphertext.
+//! Shared decision backend settings. Persist only a key reference or an encrypted key.
 use crate::{auth::Device, config_file::ConfigFile, runtime_bridge::ProviderRegistry, Error, Result};
-use harness_providers::decision::{protect_key, DecisionConfig, PrefetchAutoOffStatus};
+use harness_providers::{
+    decision::{DecisionConfig, PrefetchAutoOffStatus},
+    key_store::encrypt,
+    user_env::{delete_key, DeleteKeyError},
+};
 use serde_json::{json, Value};
 impl ProviderRegistry {
     pub fn configure_decision(&self, config: DecisionConfig) {
@@ -31,7 +35,12 @@ impl ProviderRegistry {
             if !(name == prefix || (1..=32).any(|i| name == format!("{prefix}_{i}"))) {
                 return Err(Error::invalid());
             }
-            harness_providers::catalog::delete_user_key(name).map_err(|_| Error::rpc(-32000, "KEY_DELETE_FAILED"))?;
+            delete_key(name).map_err(|error| match error {
+                DeleteKeyError::Inherited(_) => {
+                    Error::rpc(-32000, "此密钥来自启动 Harness 时的环境变量，请在设置它的地方删除，再重新启动 Harness")
+                }
+                _ => Error::rpc(-32000, "KEY_DELETE_FAILED"),
+            })?;
             self.decision.configure(self.decision.stored_config());
             return Ok(self.decision_get());
         }
@@ -108,9 +117,7 @@ impl ProviderRegistry {
             }
             config.api_keys_encrypted = keys
                 .into_iter()
-                .map(|key| {
-                    protect_key(key, true).map_err(|_| Error::rpc(-32000, "密钥加密存储不可用，请使用环境变量引用"))
-                })
+                .map(|key| encrypt(key).map_err(|_| Error::rpc(-32000, "密钥加密存储不可用，请使用环境变量引用")))
                 .collect::<Result<Vec<_>>>()?;
         }
         if let Some(id) = params["delete_saved_key_id"].as_str() {
@@ -164,7 +171,7 @@ impl ProviderRegistry {
             .ok()?;
         let summary = crate::prefetch_outcome::summarize_recent_outcomes(&payloads);
         // 样本太少时一两轮未命中就会误关，至少攒够 min(窗口, 20) 轮再判断。
-        let min_samples = current.prefetch_auto_off_window.min(20).max(1);
+        let min_samples = current.prefetch_auto_off_window.clamp(1, 20);
         if summary.samples < min_samples || summary.net >= 0 {
             return None;
         }

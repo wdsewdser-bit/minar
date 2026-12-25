@@ -50,13 +50,22 @@ pub(crate) async fn entry(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         let relay = tokio::spawn(serve_with(listener, broker.clone(), processes, http, book, manager.clone(), async {
             let _ = ended.await;
         }));
-        let result = match startup.await {
-            Ok(active) => {
-                active.supervise();
-                let _ = manager.set(active);
-                tokio::signal::ctrl_c().await
-            }
-            Err(reason) => Err(io::Error::other(reason)),
+        let stop = crate::shutdown::requested();
+        tokio::pin!(stop);
+        let result = tokio::select! {
+            result = &mut stop => result,
+            started = startup => match started {
+                Ok(active) => {
+                    let _ = manager.set(active.clone());
+                    let result = tokio::select! {
+                        result = &mut stop => result,
+                        reason = brain_lost(active.clone()) => Err(reason),
+                    };
+                    active.stop().await;
+                    result
+                }
+                Err(reason) => Err(io::Error::other(reason)),
+            },
         };
         let _ = end.send(());
         relay.await??;
@@ -66,7 +75,7 @@ pub(crate) async fn entry(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         ["run", endpoint] => {
             let listener = hot_ipc::bind(endpoint)?;
             serve(listener, BridgeBroker::default(), Arc::new(StatusBook::default()), async {
-                let _ = tokio::signal::ctrl_c().await;
+                let _ = crate::shutdown::requested().await;
             })
             .await?;
         }
@@ -87,6 +96,15 @@ pub(crate) async fn entry(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         _ => return Err(HELP.into()),
     }
     Ok(())
+}
+
+/// Ends when no brain serves any more: a service manager has to see that. The outcome of a failed deployment stays
+/// readable for a while, because whoever started it asks this keeper.
+async fn brain_lost(manager: Arc<crate::hot_managed::Manager>) -> io::Error {
+    let reason = manager.supervise().await;
+    eprintln!("The keeper stops soon: {reason}");
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    io::Error::other(reason)
 }
 
 pub(crate) fn preflight(release: &Path, data: &Path, config: &Path) -> Result<(), Box<dyn Error>> {
@@ -219,28 +237,32 @@ pub(crate) async fn request(endpoint: &str, msg: &impl Serialize) -> io::Result<
 }
 
 pub(crate) async fn request_within(limit: Duration, endpoint: &str, msg: &impl Serialize) -> io::Result<Value> {
-    tokio::time::timeout(limit, request_inner(endpoint, msg))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "keeper response deadline"))?
+    open_link(limit, endpoint, msg).await.map(|(_, answer)| answer)
 }
 
-async fn request_inner(endpoint: &str, msg: &impl Serialize) -> io::Result<Value> {
-    let mut link = BufReader::new(hot_ipc::connect(endpoint).await?);
+/// Sends a request. The connection comes back with the answer: after some requests it goes on carrying data.
+pub(crate) async fn open_link(
+    limit: Duration,
+    endpoint: &str,
+    msg: &impl Serialize,
+) -> io::Result<(BufReader<hot_ipc::Stream>, Value)> {
     let mut command = serde_json::to_vec(msg)?;
     command.push(b'\n');
-    link.get_mut().write_all(&command).await?;
-    let mut line = String::new();
-    link.read_line(&mut line).await?;
-    checked_response(&line)
-}
-
-fn checked_response(line: &str) -> io::Result<Value> {
-    let result: Value = serde_json::from_str(line)?;
-    if result["ok"] == true {
-        Ok(result)
-    } else {
-        Err(io::Error::other(result["error"].as_str().unwrap_or("keeper rejected request")))
-    }
+    tokio::time::timeout(limit, async {
+        let mut link = BufReader::new(hot_ipc::connect(endpoint).await?);
+        link.get_mut().write_all(&command).await?;
+        let mut line = String::new();
+        if link.read_line(&mut line).await? == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the keeper gave no answer"));
+        }
+        let answer: Value = serde_json::from_str(&line)?;
+        if answer["ok"] != true {
+            return Err(io::Error::other(answer["error"].as_str().unwrap_or("keeper rejected request")));
+        }
+        Ok((link, answer))
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "keeper response deadline"))?
 }
 
 /// Production Claude spawn can opt into keeper ownership without enabling live adoption.
@@ -255,24 +277,8 @@ impl KeeperClaudeRunner {
     }
 }
 
-async fn open_link(endpoint: &str, command: &Value) -> io::Result<BufReader<hot_ipc::Stream>> {
-    let limit = if command["op"] == "bridge_spawn" { SPAWN_LIMIT } else { ANSWER_LIMIT };
-    tokio::time::timeout(limit, open_link_inner(endpoint, command))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "keeper response deadline"))?
-}
-
-async fn open_link_inner(endpoint: &str, command: &Value) -> io::Result<BufReader<hot_ipc::Stream>> {
-    let mut link = BufReader::new(hot_ipc::connect(endpoint).await?);
-    link.get_mut().write_all(format!("{command}\n").as_bytes()).await?;
-    let mut line = String::new();
-    link.read_line(&mut line).await?;
-    checked_response(&line)?;
-    Ok(link)
-}
-
 pub(crate) async fn register_cold_brain(endpoint: &str) -> io::Result<BufReader<hot_ipc::Stream>> {
-    open_link(endpoint, &json!({"op":"brain_register_cold"})).await
+    open_link(ANSWER_LIMIT, endpoint, &json!({"op":"brain_register_cold"})).await.map(|(link, _)| link)
 }
 
 struct BridgeInput(mpsc::UnboundedSender<Vec<u8>>);
@@ -380,16 +386,16 @@ impl KeeperClaudeRunner {
                 rt.block_on(async {
                     let just_spawned = spawn.is_some();
                     if let Some(spawn) = spawn {
-                        if let Err(e) = open_link(&endpoint, &spawn).await {
+                        if let Err(e) = request_within(SPAWN_LIMIT, &endpoint, &spawn).await {
                             let _ = started.send(Err(e));
                             return;
                         }
                     }
-                    let link = match open_link(&endpoint, &attach).await {
-                        Ok(link) => link,
+                    let link = match open_link(ANSWER_LIMIT, &endpoint, &attach).await {
+                        Ok((link, _)) => link,
                         Err(e) => {
                             if just_spawned {
-                                let _ = open_link(&endpoint, &stop).await;
+                                let _ = request(&endpoint, &stop).await;
                             }
                             let _ = started.send(Err(e));
                             return;
@@ -398,7 +404,7 @@ impl KeeperClaudeRunner {
                     if started.send(Ok(())).is_err() {
                         drop(link);
                         if just_spawned {
-                            let _ = open_link(&endpoint, &stop).await;
+                            let _ = request(&endpoint, &stop).await;
                         }
                         return;
                     }
@@ -434,7 +440,7 @@ impl KeeperClaudeRunner {
                 let stop = stop_command.clone();
                 let _ = std::thread::spawn(move || {
                     if let Ok(rt) = ipc_runtime() {
-                        let _ = rt.block_on(open_link(&endpoint, &stop));
+                        let _ = rt.block_on(request(&endpoint, &stop));
                     }
                 })
                 .join();

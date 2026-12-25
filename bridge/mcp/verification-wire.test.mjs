@@ -70,7 +70,7 @@ test("offline verification wire preserves tool-call identity and inner verdict a
       return JSON.parse(received.result.content[0].text);
     }),
   );
-  assert.equal(results[0].value.is_full_suite, false);
+  assert.equal(results[0].value.status, "passed");
   assert.equal(results[1].value.status, "incomplete");
   assert.equal(results[2].value.valid, false);
   assert.equal(results[3].error.code, "PERMISSION_DENIED");

@@ -1,6 +1,6 @@
 //! Bash state stays with the brain; the keeper owns the process tree and byte tails.
 use super::*;
-use crate::windows_process::{decode_raw_output, ProcessTreeOutcome};
+use crate::process_tree::{decode_raw_output, ProcessTreeOutcome};
 use harness_process::keeper::{KeeperProcesses, OutputStream, ProcessOutput, SpawnProcess};
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -33,7 +33,7 @@ impl Silence {
 }
 
 /// Whether a request or its answer got lost on the way, unlike one the keeper refused.
-fn unanswered(err: &io::Error) -> bool {
+pub(crate) fn unanswered(err: &io::Error) -> bool {
     match err.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => false, // the keeper is gone
         io::ErrorKind::TimedOut | io::ErrorKind::UnexpectedEof => true,
@@ -101,7 +101,7 @@ struct Capture {
 }
 
 impl Capture {
-    fn decoded(&self) -> crate::windows_process::DecodedOutput {
+    fn decoded(&self) -> crate::process_tree::DecodedOutput {
         if !self.truncated {
             return decode_raw_output(&self.data);
         }

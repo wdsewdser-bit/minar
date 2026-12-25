@@ -463,6 +463,7 @@ async fn http_boundary_health_and_csrf_cookie_logout_contract() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["ok"], true);
     assert_eq!(v["protocol_major"], 1);
+    assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(v["backend_commit"], harness_server::backend_build_commit());
     assert_eq!(f.http("GET", "/healthz", Some("null"), None, None, Value::Null).await.0, StatusCode::FORBIDDEN);
     let origin = "http://127.0.0.1:8787";

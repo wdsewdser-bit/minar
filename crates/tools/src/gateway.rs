@@ -14,6 +14,7 @@ use harness_types::{BlobRef, HarnessFeatures, JobId, RejectionCode, RunId, Sessi
 use serde::{de::IgnoredAny, Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::apply_patch::Planned;
 use crate::daemon::{DaemonLogs, DaemonLogsOptions, DaemonManager, DaemonStartOptions, DaemonStatus};
 use crate::exec::{execute_bash, BashOptions, BashResult, BashShell};
 use crate::files::{
@@ -24,7 +25,7 @@ use crate::files::{
 use crate::jobs::JobRegistry;
 use crate::journal::{ChangeJournal, ChangeOperation, RollbackReport};
 use crate::preflight::{
-    run_preflight_gate_arc, DefaultPreflightChecker, PreflightChecker, PreflightDiagnostic, PreflightOutcome,
+    run_preflight_gate, DefaultPreflightChecker, PreflightChecker, PreflightDiagnostic, PreflightOutcome,
     PreflightStatus, TouchedFile, DEFAULT_SYNTAX_TOOL_TIMEOUT,
 };
 use crate::ToolsError;
@@ -140,13 +141,6 @@ pub struct BatchReport {
     pub diagnostics: Vec<PreflightDiagnostic>,
 }
 
-/// 闭包式批次执行结果 / Return wrapper for closure-based batch execution.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BatchOutcome<T> {
-    pub value: T,
-    pub report: BatchReport,
-}
-
 /// Take the write lease of a workspace. Another job of the session holds it for the moment of one write, so wait for a
 /// quarter of a second; a verification holds it for minutes, and then the call is refused.
 pub fn write_lease<'a>(lock: &'a Mutex<()>, refused: &str, detail: Value) -> Result<MutexGuard<'a, ()>, ToolsError> {
@@ -200,11 +194,8 @@ pub struct ToolGateway {
     pub(crate) attachment_session: Option<String>,
     pub(crate) fallback_attachment_session: Option<String>,
     browser: crate::browser::BrowserSession,
-    baseline_failures: Option<Vec<String>>,
     pytest_bin: Option<String>,
     last_verify_result: Option<crate::targeted_verify::VerifyTargetsResult>,
-    evidence_max_handle_bytes: Option<usize>,
-    evidence_max_session_bytes: Option<usize>,
     kept_writes: Arc<Mutex<VecDeque<KeptWrite>>>,
 }
 
@@ -333,11 +324,8 @@ impl ToolGateway {
             daemons: Arc::new(daemons),
             attachment_session: None,
             fallback_attachment_session: None,
-            baseline_failures: None,
             pytest_bin: None,
             last_verify_result: None,
-            evidence_max_handle_bytes: None,
-            evidence_max_session_bytes: None,
             kept_writes: Default::default(),
         }
     }
@@ -383,11 +371,8 @@ impl ToolGateway {
             attachment_session: self.attachment_session.clone(),
             fallback_attachment_session: self.fallback_attachment_session.clone(),
             browser: self.browser.clone(),
-            baseline_failures: self.baseline_failures.clone(),
             pytest_bin: self.pytest_bin.clone(),
             last_verify_result: self.last_verify_result.clone(),
-            evidence_max_handle_bytes: self.evidence_max_handle_bytes,
-            evidence_max_session_bytes: self.evidence_max_session_bytes,
             kept_writes: self.kept_writes.clone(),
         }
     }
@@ -417,9 +402,6 @@ impl ToolGateway {
     /// Clone before waiting on browser I/O; callers must release the gateway mutex.
     pub fn browser(&self) -> crate::browser::BrowserSession {
         self.browser.clone()
-    }
-    pub fn browser_store(&self) -> Store {
-        self.store.clone()
     }
 
     pub fn workspace_root(&self) -> &Path {
@@ -467,14 +449,6 @@ impl ToolGateway {
         self.daemons.set_wake_notify(notify);
     }
 
-    /// h.bash：在工作区写租约与 Windows Job Object 保护下执行受控命令（支持超时、取消、exit 0 折叠与前后 10 行栈提取）。
-    /// h.bash: admit a shell command under workspace write lease and Windows Job Object isolation.
-    /// 设置或清除当前会话/工作区已知基线失败集合 / Set or clear known baseline failures for TargetedVerify.
-    pub fn set_evidence_read_quota(&mut self, max_handle_bytes: Option<usize>, max_session_bytes: Option<usize>) {
-        self.evidence_max_handle_bytes = max_handle_bytes;
-        self.evidence_max_session_bytes = max_session_bytes;
-    }
-
     pub fn evidence_read_meter(&self) -> Result<Option<Value>, ToolsError> {
         let Some(sid) = self.attachment_session.as_deref() else {
             return Ok(None);
@@ -520,15 +494,6 @@ impl ToolGateway {
         self.pytest_bin = executable;
     }
 
-    pub fn set_baseline_failures(&mut self, failures: Option<Vec<String>>) {
-        self.baseline_failures = failures;
-    }
-
-    /// 获取当前已记录的基线失败集合 / Get recorded baseline failures if known.
-    pub fn baseline_failures(&self) -> Option<&[String]> {
-        self.baseline_failures.as_deref()
-    }
-
     /// h.verify_targets：写后受控定向验证（复用 exec.rs 执行器与工作区写租约）。
     /// h.verify_targets: controlled post-write targeted pytest verification.
     pub fn verify_targets(
@@ -557,9 +522,6 @@ impl ToolGateway {
         // Do not fall back implicitly to an older green attempt after a new
         // check fails before it can return a receipt.
         self.last_verify_result = None;
-        if opts.baseline_failures.is_none() {
-            opts.baseline_failures = self.baseline_failures.clone();
-        }
         Ok((
             guard,
             VerificationContext {
@@ -834,9 +796,8 @@ impl ToolGateway {
         limit: Option<usize>,
         caller: &str,
     ) -> Result<EvidenceSlice, ToolsError> {
-        self.store
-            .read_evidence_slice_metered(session_id, blob_hash, offset, limit, caller, self.evidence_max_session_bytes)
-            .map_err(|err| match err {
+        self.store.read_evidence_slice_metered(session_id, blob_hash, offset, limit, caller, None).map_err(|err| {
+            match err {
                 StoreError::InvalidArgument(msg)
                     if msg.starts_with("PERMISSION_DENIED:") || msg.starts_with("QUOTA_EXCEEDED:") =>
                 {
@@ -847,7 +808,8 @@ impl ToolGateway {
                     "EVIDENCE_BLOB_MISSING: {entity} not found for evidence ref '{id}'"
                 )),
                 other => ToolsError::Store(other),
-            })
+            }
+        })
     }
 
     pub fn evidence_slice_by_handle_for_session(
@@ -867,8 +829,8 @@ impl ToolGateway {
                 offset,
                 limit,
                 caller,
-                max_handle_bytes: self.evidence_max_handle_bytes,
-                max_session_bytes: self.evidence_max_session_bytes,
+                max_handle_bytes: None,
+                max_session_bytes: None,
             })
             .map_err(|err| match err {
                 StoreError::InvalidArgument(msg)
@@ -879,10 +841,6 @@ impl ToolGateway {
                 StoreError::InvalidArgument(msg) => ToolsError::InvalidArgument(msg),
                 other => ToolsError::Store(other),
             })
-    }
-
-    pub fn evidence_slice_from_args(&self, session_override: Option<&str>, args: &Value) -> Result<Value, ToolsError> {
-        self.evidence_slice_from_args_with_caller(session_override, args, "classic")
     }
 
     pub fn evidence_slice_from_args_with_caller(
@@ -1127,10 +1085,8 @@ impl ToolGateway {
         operation: ChangeOperation,
         before: Option<&[u8]>,
     ) -> Result<usize, ToolsError> {
-        let (batch_id, origin) =
-            self.active_batch.as_ref().map(|b| (b.batch_id, b.bridge_origin.clone())).unzip();
-        let entry_idx =
-            self.journal.prepare_change_with_origin(batch_id, wp, operation, before, origin.flatten())?;
+        let (batch_id, origin) = self.active_batch.as_ref().map(|b| (b.batch_id, b.bridge_origin.clone())).unzip();
+        let entry_idx = self.journal.prepare_change(batch_id, wp, operation, before, origin.flatten())?;
         if let Some(batch) = self.active_batch.as_mut() {
             batch.entry_indices.push(entry_idx);
         }
@@ -1202,7 +1158,7 @@ impl ToolGateway {
                 ToolsError::Io(err)
             }
         })?;
-        if !meta.is_file() || crate::files::is_reparse_or_symlink(&meta) {
+        if !meta.is_file() || meta.is_symlink() {
             return Err(ToolsError::rejected(
                 RejectionCode::StaleRevision,
                 format!("target {} is not a regular file (symlink or reparse point rejected)", wp.display),
@@ -1337,16 +1293,17 @@ impl ToolGateway {
         ))
     }
 
-    fn commit_planned_actions(
-        &mut self,
-        planned: Vec<crate::apply_patch::Planned>,
-    ) -> Result<Vec<FileMutationResult>, ToolsError> {
+    fn commit_planned_actions(&mut self, planned: Vec<Planned>) -> Result<Vec<FileMutationResult>, ToolsError> {
         let first_entry = self.journal.entries().len();
         let mut results = Vec::with_capacity(planned.len());
         for action in planned {
             let result = match action {
-                crate::apply_patch::Planned::Write(prepared) => self.commit_write(prepared),
-                crate::apply_patch::Planned::Delete { path, expected_rev } => self.delete_locked(&path, &expected_rev),
+                Planned::Write(prepared) => self.commit_write(prepared).map(Some),
+                Planned::Delete { path, expected_rev } => self.delete_locked(&path, &expected_rev).map(Some),
+                Planned::CopyMode { from, to } => crate::files::copy_mode(&from, &to).map(|()| None),
+                Planned::Rename { from, to } => {
+                    harness_process::retry_while_held(|| std::fs::rename(&from, &to)).map(|()| None).map_err(Into::into)
+                }
             }
             .map_err(|err| {
                 // A store failure can occur after the mutation. Include that path
@@ -1365,7 +1322,7 @@ impl ToolGateway {
                     json!({"written":written,"cause":err.rejection_detail()}),
                 )
             })?;
-            results.push(result);
+            results.extend(result);
         }
         Ok(results)
     }
@@ -1463,7 +1420,7 @@ impl ToolGateway {
         let reporting =
             self.checker.reporting_files_with_tier2(Arc::clone(&file_results), self.features.enable_tier2_preflight);
         let tracked = reporting.is_some();
-        let outcome = run_preflight_gate_arc(
+        let outcome = run_preflight_gate(
             reporting.unwrap_or_else(|| Arc::clone(&self.checker)),
             &self.workspace_root,
             &batch.touched_files,
@@ -1512,43 +1469,6 @@ impl ToolGateway {
     /// Explicitly undo/rewind a previously committed batch using preserved BLAKE3 snapshots (with external-edit guard).
     pub fn rollback_committed_batch(&mut self, batch_id: u64) -> Result<RollbackReport, ToolsError> {
         self.journal.rollback_batch(batch_id)
-    }
-
-    /// 闭包式执行事务性多文件修改批次：
-    /// 若闭包内报错则先回滚已写步骤（保留外部修改）并返回原错误；
-    /// 若闭包成功则自动触发 commit_batch 执行双层静默预检门禁。
-    ///
-    /// Execute a transactional multi-file batch via closure:
-    /// rolls back partial writes on closure error, or runs commit_batch preflight gate on success.
-    pub fn execute_batch<T, F>(&mut self, options: BatchOptions, f: F) -> Result<BatchOutcome<T>, ToolsError>
-    where
-        F: FnOnce(&mut BatchSession<'_>) -> Result<T, ToolsError>,
-    {
-        self.begin_batch(options)?;
-        let res = {
-            let mut session = BatchSession { gateway: self };
-            f(&mut session)
-        };
-        match res {
-            Ok(value) => {
-                let report = self.commit_batch()?;
-                Ok(BatchOutcome { value, report })
-            }
-            Err(err) => {
-                let rb = self.rollback_batch()?;
-                if !rb.all_restored {
-                    return Err(ToolsError::rejected(
-                        RejectionCode::RestoreExternalModified,
-                        format!("batch aborted ({err}) and rollback refused to overwrite externally modified file(s)"),
-                        json!({
-                            "cause": err.to_string(),
-                            "rollback": rb,
-                        }),
-                    ));
-                }
-                Err(err)
-            }
-        }
     }
 
     /// Copy only the handles required for I/O; never wait on a process under the gateway lock.
@@ -1756,10 +1676,8 @@ impl ToolGateway {
                     end: Option<usize>,
                     #[serde(default)]
                     outline_only: bool,
-                    #[serde(default, alias = "force_full")]
-                    force: bool,
                     #[serde(default)]
-                    fresh: bool,
+                    force: bool,
                 }
                 let a: Args = serde_json::from_value(args)?;
                 let res = self.read_with_cancel(
@@ -1768,7 +1686,7 @@ impl ToolGateway {
                     cancel.as_ref(),
                 )?;
                 let mut value = serde_json::to_value(res)?;
-                if !(a.force || a.fresh) {
+                if !a.force {
                     let cap = 32 * 1024;
                     for key in ["content", "numbered_content"] {
                         if let Some(text) =
@@ -1852,35 +1770,6 @@ impl ToolGateway {
     }
 }
 
-/// 活动批次作用域句柄，暴露 h.read / h.grep / h.edit / h.write。
-/// Scoped handle for an active batch exposing h.read / h.grep / h.edit / h.write.
-pub struct BatchSession<'a> {
-    gateway: &'a mut ToolGateway,
-}
-
-impl<'a> BatchSession<'a> {
-    pub fn read(&self, path: &str, opts: ReadOptions) -> Result<ReadResult, ToolsError> {
-        self.gateway.read(path, opts)
-    }
-
-    pub fn grep(&self, pattern: &str, opts: GrepOptions) -> Result<GrepResult, ToolsError> {
-        self.gateway.grep(pattern, opts)
-    }
-
-    pub fn edit(
-        &mut self,
-        path: &str,
-        edits: Vec<EditHunk>,
-        expected_rev: &str,
-    ) -> Result<FileMutationResult, ToolsError> {
-        self.gateway.edit(path, edits, expected_rev)
-    }
-
-    pub fn write(&mut self, path: &str, content: &str, opts: WriteOptions) -> Result<FileMutationResult, ToolsError> {
-        self.gateway.write(path, content, opts)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1935,16 +1824,13 @@ mod tests {
         let target = ws.join("a.txt");
         std::fs::write(&target, b"old").unwrap();
         // Another program puts a directory in the place of the file at the last moment.
-        crate::files::TEST_CANCEL_HOOK.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move |stage| {
-                if stage == "before_atomic_rename" {
-                    std::fs::remove_file(&target).unwrap();
-                    std::fs::create_dir(&target).unwrap();
-                }
-            }));
+        let _hook = crate::files::on_file_step(move |step| {
+            if step == "before_atomic_rename" {
+                std::fs::remove_file(&target).unwrap();
+                std::fs::create_dir(&target).unwrap();
+            }
         });
         let result = gw.write("a.txt", "new", WriteOptions { force: true, ..Default::default() });
-        crate::files::TEST_CANCEL_HOOK.with(|slot| *slot.borrow_mut() = None);
         let err = result.unwrap_err();
         assert_eq!(err.rejection_code(), Some(RejectionCode::OperationUncertain));
         let change = &gw.journal().entries()[0];
@@ -2003,43 +1889,20 @@ mod tests {
     }
 
     #[test]
-    fn read_honors_force_force_full_and_fresh_flags() {
+    fn a_forced_read_is_never_clipped() {
         let (_tmp, ws, mut gw) = test_gateway();
         let body = format!("HEAD\n{}\nTAIL\n", "a".repeat(40_000));
         std::fs::write(ws.join("big.txt"), body.as_bytes()).unwrap();
 
-        // Default read clips > 32 KiB.
         let clipped = gw.call_tool("h.read", json!({ "path": "big.txt" })).unwrap();
         assert_eq!(clipped["output_truncated"], true);
         assert!(clipped["content"].as_str().unwrap().len() < body.len());
 
-        // force: true, force_full: true, and fresh: true bypass the 32 KiB clipping shortcut.
-        for flag in [
-            json!({ "path": "big.txt", "force": true }),
-            json!({ "path": "big.txt", "force_full": true }),
-            json!({ "path": "big.txt", "fresh": true }),
-        ] {
-            let full = gw.call_tool("read", flag.clone()).unwrap();
-            assert!(full.get("output_truncated").is_none(), "flag {flag} must bypass truncation");
-            assert_eq!(full["content"].as_str().unwrap(), body);
-        }
-
-        // fresh: true reflects immediate disk updates and bypasses classic_read_preview truncation.
-        let updated = format!("UPDATED\n{}\nEND\n", "b".repeat(40_000));
-        std::fs::write(ws.join("big.txt"), updated.as_bytes()).unwrap();
-        let fresh_val = gw.call_tool("h.read", json!({ "path": "big.txt", "fresh": true })).unwrap();
-        assert_eq!(fresh_val["content"].as_str().unwrap(), updated);
-        assert!(crate::model_view::classic_read_preview(
-            "h.read",
-            &json!({ "path": "big.txt", "fresh": true }),
-            &fresh_val,
-        )
-        .is_none());
-        assert!(crate::model_view::classic_read_preview(
-            "read",
-            &json!({ "path": "big.txt", "force": true }),
-            &fresh_val,
-        )
-        .is_none());
+        let forced = json!({ "path": "big.txt", "force": true });
+        let full = gw.call_tool("read", forced.clone()).unwrap();
+        assert!(full.get("output_truncated").is_none());
+        assert_eq!(full["content"].as_str().unwrap(), body);
+        assert!(crate::model_view::classic_read_preview("read", &forced, &full).is_none());
+        assert!(crate::model_view::classic_read_preview("read", &json!({ "path": "big.txt" }), &full).is_some());
     }
 }

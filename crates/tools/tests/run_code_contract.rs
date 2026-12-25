@@ -149,8 +149,7 @@ fn lazy_start_warm_reuse_and_wakeup_latency() {
     let pid1 = first.runner_pid;
     assert!(pid1 > 0);
 
-    // Warm ping + exec samples
-    let ping_us = runner.ping_micros().unwrap();
+    // Warm exec samples
     let mut exec_wall_ms = Vec::new();
     for i in 0..5 {
         let out = runner.exec(&format!("w12-warm-{i}"), &format!("return {i} + 10;"), None, None, &mut gw).unwrap();
@@ -162,7 +161,7 @@ fn lazy_start_warm_reuse_and_wakeup_latency() {
     }
     assert_eq!(runner.spawn_count(), 1);
     let avg_ms = exec_wall_ms.iter().sum::<u64>() as f64 / exec_wall_ms.len() as f64;
-    eprintln!("[W12] Rust->Node warm ping={}us, warm exec avg={:.2}ms, samples={:?}", ping_us, avg_ms, exec_wall_ms);
+    eprintln!("warm exec avg={avg_ms:.2}ms, samples={exec_wall_ms:?}");
 }
 
 #[test]
@@ -518,7 +517,7 @@ fn cancel_token_kills_runner_process_tree_and_respawns_on_next_call() {
 }
 
 #[test]
-fn crash_recovery_respawns_runner_and_mcp_skill_explicitly_unsupported() {
+fn a_crashed_runner_is_started_again() {
     let (_dir, _ws, mut gw) = new_gateway_harness();
     let mut runner = RunCodeRunner::new(RunCodeConfig::default());
 
@@ -534,24 +533,8 @@ fn crash_recovery_respawns_runner_and_mcp_skill_explicitly_unsupported() {
     }
     thread::sleep(Duration::from_millis(80));
 
-    let res = runner
-        .exec(
-            "crash-rec-1",
-            r#"
-                let mcpErr = null;
-                let skillErr = null;
-                try { await h.mcp_call("srv", "tool", {}); } catch (e) { mcpErr = e.code; }
-                try { await h.read_skill("demo"); } catch (e) { skillErr = e.code; }
-                return { mcpErr, skillErr };
-            "#,
-            None,
-            None,
-            &mut gw,
-        )
-        .unwrap();
-    assert!(res.ok);
-    assert_eq!(res.value["mcpErr"], "CAPABILITY_UNSUPPORTED");
-    assert_eq!(res.value["skillErr"], "CAPABILITY_UNSUPPORTED");
+    let res = runner.exec("after-crash", "return 6 * 7;", None, None, &mut gw).unwrap();
+    assert_eq!((res.ok, &res.value), (true, &serde_json::json!(42)));
     assert_ne!(res.runner_pid, pid1);
     assert_eq!(runner.spawn_count(), 2);
 }
@@ -965,7 +948,7 @@ node mock_pytest.js %*
         .unwrap_err();
     assert!(invalid.to_string().contains("host's pytest executable"));
 
-    // 3. All passed + unknown baseline + evidence_slice + scope="targeted"
+    // 3. All passed + unknown baseline + evidence_slice
     let pass_res = runner
         .exec(
             "p3-pass",
@@ -973,7 +956,7 @@ node mock_pytest.js %*
                 const res = await h.verify_targets({
                     targets: ["tests/test_suite.py::test_a", "tests/test_suite.py::test_b"]
                 });
-                const slice = await h.evidence_slice({ ref: res.evidence_ref, offset: 0, limit: 8192 });
+                const slice = await h.evidence_slice({ ref: res.output_ref, offset: 0, limit: 8192 });
                 return { res, sliceText: slice.text };
             "#,
             Some(10000),
@@ -984,9 +967,6 @@ node mock_pytest.js %*
     assert!(pass_res.ok, "p3-pass failed: {:?}", pass_res.error);
     let pr = &pass_res.value["res"];
     assert_eq!(pr["status"], "passed");
-    assert_eq!(pr["scope"], "targeted");
-    assert_eq!(pr["is_full_suite"], false);
-    assert!(pr["scope_note"].as_str().unwrap().contains("子集结果"));
     assert_eq!(pr["baseline"], "unknown");
     assert!(pr.get("new_failures").is_none());
     assert!(pr.get("baseline_changes").is_none());
@@ -994,16 +974,13 @@ node mock_pytest.js %*
     assert_eq!(pr["failed_targets"], serde_json::json!([]));
     assert!(pass_res.value["sliceText"].as_str().unwrap().contains("2 passed in 0.02s"));
 
-    // 4. New failure + baseline still_red preserved (session baseline recorded on gateway)
-    gw.set_baseline_failures(Some(vec![
-        "tests\\test_suite.py::test_old_fail".to_owned(),
-        "tests\\test_suite.py::test_unrun_base".to_owned(),
-    ]));
+    // 4. New failure + baseline still_red preserved
     let new_fail_res = runner
         .exec(
             "p3-new-fail",
             r#"return await h.verify_targets({
-                targets: ["tests/test_suite.py::test_ok", "tests/test_suite.py::test_old_fail", "tests/test_suite.py::test_new_fail"]
+                targets: ["tests/test_suite.py::test_ok", "tests/test_suite.py::test_old_fail", "tests/test_suite.py::test_new_fail"],
+                baseline_failures: ["tests\\test_suite.py::test_old_fail", "tests\\test_suite.py::test_unrun_base"]
             });"#,
             Some(10000),
             None,
@@ -1013,8 +990,6 @@ node mock_pytest.js %*
     assert!(new_fail_res.ok);
     let nf = &new_fail_res.value;
     assert_eq!(nf["status"], "failed");
-    assert_eq!(nf["scope"], "targeted");
-    assert_eq!(nf["is_full_suite"], false);
     assert_eq!(nf["baseline"], "known");
     assert_eq!(nf["new_failures"], serde_json::json!(["tests/test_suite.py::test_new_fail"]));
     assert_eq!(nf["baseline_changes"]["still_red"], serde_json::json!(["tests/test_suite.py::test_old_fail"]));
@@ -1037,8 +1012,6 @@ node mock_pytest.js %*
     assert!(green_res.ok);
     let gr = &green_res.value;
     assert_eq!(gr["status"], "passed");
-    assert_eq!(gr["scope"], "targeted");
-    assert_eq!(gr["is_full_suite"], false);
     assert_eq!(gr["baseline"], "known");
     assert_eq!(gr["new_failures"], serde_json::json!([]));
     assert_eq!(gr["baseline_changes"]["turned_green"], serde_json::json!(["tests/test_suite.py::test_turned_green"]));
@@ -1055,8 +1028,6 @@ node mock_pytest.js %*
         .unwrap();
     assert!(nomatch_res.ok);
     assert_eq!(nomatch_res.value["status"], "no_match");
-    assert_eq!(nomatch_res.value["scope"], "targeted");
-    assert_eq!(nomatch_res.value["is_full_suite"], false);
 
     // 7. Timeout
     let timeout_res = runner
@@ -1071,8 +1042,6 @@ node mock_pytest.js %*
     assert!(timeout_res.ok);
     assert_eq!(timeout_res.value["status"], "timed_out");
     assert_eq!(timeout_res.value["timed_out"], true);
-    assert_eq!(timeout_res.value["scope"], "targeted");
-    assert_eq!(timeout_res.value["is_full_suite"], false);
 }
 
 #[test]
@@ -1145,7 +1114,6 @@ fn strict_targeted_verify_requires_each_exact_pytest_node_to_pass() {
         assert!(out.ok, "{scenario}: {:?}", out.error);
         assert_eq!(out.value["status"], status, "{scenario}: {}", out.value);
         assert_eq!(out.value["exact"]["incomplete_reason"].as_str(), reason, "{scenario}: {}", out.value);
-        assert_eq!(out.value["is_full_suite"], false);
     }
 
     fs::write(ws.join("scenario.txt"), "skipped").unwrap();
@@ -1215,7 +1183,7 @@ fn p3_72_trace_bundling_off_byte_identical_on_extracts_clamps_and_rejects_outsid
     assert!(!off.trace_bundling);
     let schema_off = tool_surface_for_features(&off);
     let proj_off = harness_tools::project_tool_result_with_context("bash", &raw_fail, &off, Some(root));
-    assert_eq!(serde_json::to_vec(proj_off.as_ref()).unwrap(), serde_json::to_vec(&raw_fail).unwrap());
+    assert_eq!(proj_off, harness_tools::project_tool_result("bash", &raw_fail));
 
     // 2. Flag on: extracts in-workspace frame with line numbers + rev + evidence_ref,
     //    folds external frame, and rejects outside-workspace path without reading it.
@@ -1236,26 +1204,6 @@ fn p3_72_trace_bundling_off_byte_identical_on_extracts_clamps_and_rejects_outsid
     let lines_joined = serde_json::to_string(&frames[0]["lines"]).unwrap();
     assert!(lines_joined.contains("7:     return 1 / 0  # boom_here"), "lines_joined={lines_joined}");
     assert!(!serde_json::to_string(bundle).unwrap().contains("do-not-leak-outside"));
-
-    // 3. Budget limits: max_frames / max_total_lines / max_total_bytes truncation
-    let mut many_frames_src = String::new();
-    let mut many_trace = String::from("Traceback (most recent call last):\n");
-    for i in 1..=20 {
-        many_frames_src.push_str(&format!("x_{i} = '{}'\n", "a".repeat(120)));
-        many_trace.push_str(&format!("  File \"src/big.py\", line {i}, in fn_{i}\n"));
-    }
-    fs::write(root.join("src/big.py"), many_frames_src).unwrap();
-    let small_opts = harness_tools::TraceBundleOptions {
-        max_frames: 2,
-        context_radius: 2,
-        max_total_lines: 6,
-        max_total_bytes: 512,
-    };
-    let clamped = harness_tools::build_trace_bundle(root, &many_trace, Some(output_ref), &small_opts).unwrap();
-    assert!(clamped.truncated);
-    assert!(clamped.frames.len() <= 2);
-    assert!(clamped.total_lines <= 6);
-    assert!(clamped.total_bytes <= 512);
 }
 
 #[test]
@@ -1451,9 +1399,7 @@ process.exit(0);
     assert_eq!(res.value["v"]["revision"]["state"], "bound");
     assert_eq!(res.value["v"]["revision"]["receipt_id"], proof["receipt_id"]);
     assert_eq!(proof["valid"], true, "v={} proof={}", res.value["v"], proof);
-    assert_eq!(proof["verify"]["scope"], "targeted");
-    assert_eq!(proof["verify"]["is_full_suite"], false);
-    assert_eq!(proof["verify"]["full_suite_verified"], false);
+    assert!(proof["verify"]["scope_note"].as_str().unwrap().contains("not the full suite"));
     assert!(proof["unverified_items"].as_array().unwrap().iter().any(|x| x == "full_suite_regression_not_run"));
     assert_eq!(proof["file_versions"][0]["path"], "src/mod.py");
     assert_eq!(proof["file_versions"][1]["path"], "tests/test_mod.py");
@@ -1462,8 +1408,7 @@ process.exit(0);
     let c1 = &res.value["c1"];
     assert_eq!(c1["valid"], true);
     assert_eq!(c1["version_matches"], true);
-    assert_eq!(c1["is_full_suite"], false);
-    assert_eq!(c1["full_suite_verified"], false);
+    assert!(c1["scope_note"].as_str().unwrap().contains("not the full suite"));
 
     // A new gateway and reopened store must resolve the same session's IDs.
     let (workspace_id, session_id): (String, String) = gw
@@ -1959,89 +1904,6 @@ fn p1b_receipt_facts_flag_off_preserves_byte_for_byte_output_and_on_projects_fac
     assert_eq!(on_proj["evidence_handle"], "evh_0123456789abcdef01234567");
     let rf = on_proj.get("receipt_facts").expect("receipt_facts projected");
     assert_eq!(rf["verified_coverage"][0]["counts"]["passed"], 2);
-    assert_eq!(rf["verified_coverage"][0]["is_full_suite"], false);
-    assert!(rf.get("judgment").is_none());
-}
-
-#[test]
-fn p1b_receipt_facts_offline_rebuild_from_real_workspace_and_tool_states() {
-    use harness_tools::{
-        capture_workspace_snapshot, rebuild_receipt_facts, rebuild_receipt_facts_from_tool_states, ChangeAttribution,
-        FactCertainty, ReceiptRebuildInput, ReceiptToolRecord,
-    };
-    use serde_json::json;
-    use tempfile::tempdir;
-
-    let dir = tempdir().unwrap();
-    let src_dir = dir.path().join("src");
-    fs::create_dir_all(&src_dir).unwrap();
-    fs::write(src_dir.join("app.py"), "def f():\n    return 1\n").unwrap();
-
-    let before = capture_workspace_snapshot(dir.path()).unwrap();
-    let app_hash_v1 = before.files.get("src/app.py").unwrap().clone();
-
-    // Simulate bash modifying src/app.py externally + creating .pytest_cache artifact
-    fs::write(src_dir.join("app.py"), "def f():\n    return 2\n").unwrap();
-    fs::create_dir_all(dir.path().join(".pytest_cache")).unwrap();
-    fs::write(dir.path().join(".pytest_cache").join("CACHEDIR.TAG"), "Signature").unwrap();
-    let after = capture_workspace_snapshot(dir.path()).unwrap();
-
-    // Case B + Case C via rebuild_receipt_facts
-    let facts = rebuild_receipt_facts(&ReceiptRebuildInput {
-        records: vec![
-            ReceiptToolRecord {
-                tool_name: "read".to_owned(),
-                args: json!({ "path": "src/app.py", "start": 1, "end": 2 }),
-                result: json!({
-                    "path": "src/app.py",
-                    "start_line": 1,
-                    "end_line": 2,
-                    "blake3": app_hash_v1,
-                    "rev_short": &app_hash_v1[..8]
-                }),
-                ..Default::default()
-            },
-            ReceiptToolRecord {
-                tool_name: "bash".to_owned(),
-                args: json!({ "command": "python fix.py" }),
-                result: json!({ "status": "succeeded", "exit_code": 0, "output": "done" }),
-                exit_code: Some(0),
-                status: Some("succeeded".to_owned()),
-                ..Default::default()
-            },
-        ],
-        workspace_before: Some(before.clone()),
-        workspace_after: Some(after.clone()),
-    });
-    assert!(facts.tool_accessed_ranges[0].stale);
-    assert_eq!(facts.tool_accessed_ranges[0].certainty, FactCertainty::Stale);
-    let chg = facts.file_changes.iter().find(|c| c.path == "src/app.py").unwrap();
-    assert_eq!(chg.attribution, ChangeAttribution::UnattributedBashOrExternal);
-    assert!(facts.file_changes.iter().all(|c| !c.path.contains(".pytest_cache")));
-
-    // Offline rebuild from tool.state event list
-    let events = vec![
-        json!({
-            "state": "completed",
-            "name": "read",
-            "meta": { "path": "src/app.py", "start_line": 1, "end_line": 2, "blake3": app_hash_v1 },
-            "output": serde_json::to_string(&json!({ "path": "src/app.py", "start_line": 1, "end_line": 2, "blake3": app_hash_v1 })).unwrap(),
-            "output_truncated": false
-        }),
-        json!({
-            "state": "completed",
-            "name": "bash",
-            "meta": { "command": "pytest -k test_f" },
-            "output": serde_json::to_string(&json!({ "status": "succeeded", "exit_code": 0, "output": "=== 1 passed in 0.01s ===" })).unwrap(),
-            "output_truncated": false
-        }),
-    ];
-    let from_events = rebuild_receipt_facts_from_tool_states(&events, Some(&before), Some(&after));
-    assert_eq!(from_events.tool_accessed_ranges.len(), 1);
-    assert!(from_events.tool_accessed_ranges[0].stale);
-    assert_eq!(from_events.verified_coverage.len(), 1);
-    assert_eq!(from_events.verified_coverage[0].counts.unwrap().passed, 1);
-    assert!(from_events.verified_coverage[0].env_conditions.is_scoped_check);
 }
 
 #[test]

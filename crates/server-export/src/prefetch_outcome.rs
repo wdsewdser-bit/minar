@@ -8,7 +8,7 @@
 //!      covered_used: the final answer cites a line number inside the slice, or any identifier
 //!      (>= 4 chars, non-keyword) from the slice body appears in this turn's tool inputs.
 //!    - unused：两者都没有 / neither signal is present.
-//!    只有实际使用才算命中 / Only covered_used counts as coverage.
+//!      只有实际使用才算命中 / Only covered_used counts as coverage.
 //! 2. 读了该文件且读取行段全部落在切片内 → redundant_read（重复读取已注入的内容）。
 //!    Read again, and every read span lies inside the slices → redundant_read: the injected
 //!    content was not trusted and had to be re-read.

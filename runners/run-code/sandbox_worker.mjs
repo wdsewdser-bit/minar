@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import path from "node:path";
 import vm from "node:vm";
 import { parentPort, workerData } from "node:worker_threads";
-import { getOmittedToolKeysKind, projectToolResult } from "./model_view.mjs";
+import { omittedKeys, projectToolResult } from "./model_view.mjs";
 import { SANDBOX_BOOTSTRAP_SCRIPT } from "./sandbox_bootstrap.mjs";
 
 const hostTextEncoder = new TextEncoder();
@@ -635,13 +635,10 @@ function buildSandbox(state) {
       }
 
       case "omitToolKeys": {
-        if (a !== null && typeof a === "object") {
-          const tool = state.toolResultViews.get(a);
-          if (tool) {
-            return getOmittedToolKeysKind(tool, a);
-          }
-        }
-        return 0;
+        // As text: the sandbox must not get an object of this realm.
+        const tool = a !== null && typeof a === "object" ? state.toolResultViews.get(a) : undefined;
+        const omit = tool ? omittedKeys(tool, a) : [];
+        return omit.length === 0 ? "" : JSON.stringify(Object.fromEntries(omit.map((key) => [key, true])));
       }
 
       default:
@@ -1095,3 +1092,5 @@ parentPort?.on("message", (msg) => {
       break;
   }
 });
+
+sendToParent({ type: "ready" });

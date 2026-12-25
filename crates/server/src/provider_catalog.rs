@@ -6,8 +6,9 @@ use crate::{
     Error, Result,
 };
 use harness_providers::{
-    catalog::{assemble_with_images, inspect_with_key, user_key, ProviderConfig},
-    chatgpt::keyring::ProviderKeySlot,
+    catalog::{assemble_with_images, inspect_with_key, ProviderConfig},
+    key_store::{KeyStoreError, ProviderKeySlot},
+    user_env::{self, DeleteKeyError},
 };
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -97,8 +98,9 @@ fn configurable(specs: &BTreeMap<String, ProviderConfig>) -> impl Iterator<Item 
     specs.values().filter(|p| p.id != "chatgpt")
 }
 
-fn keyring_error(_: harness_providers::chatgpt::AuthError) -> Error {
-    Error::rpc(-32000, "本机凭据库不可用，请检查系统凭据管理器或改用环境变量")
+fn keyring_error(error: KeyStoreError) -> Error {
+    eprintln!("[providers] a key is not available: {error}");
+    Error::rpc(-32000, "本机无法读取或保存密钥，原因见服务端日志；也可以改用环境变量")
 }
 
 impl ProviderRegistry {
@@ -122,8 +124,11 @@ impl ProviderRegistry {
                 .and_then(|slot| slot.update(None))
                 .map_err(|_| Error::rpc(-32000, "KEY_DELETE_FAILED"))?;
         } else if !p.api_key_env.is_empty() && !shared_provider_key(&p.api_key_env, &decision_prefix, other_refs) {
-            harness_providers::catalog::delete_user_key(&p.api_key_env)
-                .map_err(|_| Error::rpc(-32000, "KEY_DELETE_FAILED"))?;
+            match user_env::delete_key(&p.api_key_env) {
+                // The variable is not ours to delete, and the provider goes without it.
+                Ok(()) | Err(DeleteKeyError::Inherited(_)) => {}
+                Err(_) => return Err(Error::rpc(-32000, "KEY_DELETE_FAILED")),
+            }
         }
         let key = format!("provider_deleted:{id}");
         let auth_key = format!("provider_auth:{id}");
@@ -598,7 +603,7 @@ pub(crate) fn known_secrets() -> Vec<String> {
         if let Some(d) = decision {
             let prefix = d.stored_config().api_key_env;
             let prefix = if prefix.is_empty() { "GEMINI_API_KEY".to_owned() } else { prefix };
-            out.extend(harness_providers::catalog::user_key_names(&prefix).iter().filter_map(|n| user_key(n)));
+            out.extend(user_env::key_names(&prefix).iter().filter_map(|n| user_env::key(n)));
         }
     }
     for (name, value) in std::env::vars() {
@@ -626,7 +631,7 @@ impl Catalog {
             let path = self.path.lock().ok()?.clone()?;
             ProviderKeySlot::new(&path, &p.id).ok()?.load().ok().flatten()
         } else {
-            user_key(&p.api_key_env)
+            user_env::key(&p.api_key_env)
         }
     }
     pub(crate) fn state_of(&self, id: &str) -> Option<Value> {

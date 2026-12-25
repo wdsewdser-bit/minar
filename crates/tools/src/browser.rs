@@ -1,8 +1,8 @@
 //! Shared lazy browser service. Sync callers only wait on a bounded channel, never a gateway lock.
 mod cdp;
-mod page;
-pub(crate) use page::image_dimensions;
 mod handoff;
+mod page;
+mod policy;
 mod process;
 pub use handoff::BrowserHandoff;
 use harness_process::keeper::KeeperProcesses;
@@ -10,6 +10,7 @@ use harness_process::keeper::KeeperProcesses;
 use crate::{CancelToken, ToolsError};
 use cdp::Cdp;
 use harness_store::Store;
+use policy::{domain, requested_domains, valid_url};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
@@ -42,163 +43,6 @@ fn profile_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<Path
         .map(|home| home.join("browser-profile"))
 }
 
-pub fn valid_url(url: &str) -> Result<()> {
-    valid_url_in(url, None)
-}
-/// file: URLs are allowed only when `root` is set and the canonical target lies inside it.
-/// Blocks loopback, RFC1918 private, link-local, unique-local, unspecified, IPv4-mapped IPv6,
-/// and cloud metadata SSRF targets.
-pub fn valid_url_in(url: &str, root: Option<&std::path::Path>) -> Result<()> {
-    valid_url_with_policy(url, root, false)
-}
-/// With `loopback`, pages on this machine pass as well. The caller must then check that the user
-/// approved their `domain()`, which includes the port.
-pub(super) fn valid_url_with_policy(url: &str, root: Option<&std::path::Path>, loopback: bool) -> Result<()> {
-    if url == "about:blank" {
-        return Ok(());
-    }
-    let u = url::Url::parse(url).map_err(|e| e.to_string())?;
-    if u.scheme() == "file" {
-        return check_file_url(&u, root);
-    }
-    if !matches!(u.scheme(), "http" | "https")
-        || u.host().is_none()
-        || !u.username().is_empty()
-        || u.password().is_some()
-    {
-        return Err("Only http, https, about:blank and workspace file URLs without credentials are permitted".into());
-    }
-    let host = u.host().expect("checked host above");
-    if is_ssrf_host(&host) && !(loopback && is_loopback_host(&host)) {
-        let host_str = u.host_str().unwrap_or("").to_ascii_lowercase();
-        return Err(format!("Blocked private, loopback, or metadata URL host: {host_str}"));
-    }
-    Ok(())
-}
-fn is_ssrf_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => is_ssrf_ipv4(v4),
-        std::net::IpAddr::V6(v6) => is_ssrf_ipv6(v6),
-    }
-}
-fn is_ssrf_ipv4(ip: std::net::Ipv4Addr) -> bool {
-    let [a, b, _, _] = ip.octets();
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_unspecified()
-        || a == 0
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || (a == 100 && (64..=127).contains(&b))
-}
-fn is_ssrf_ipv6(ip: std::net::Ipv6Addr) -> bool {
-    let seg0 = ip.segments()[0];
-    // NAT64 and 6to4 addresses contain the IPv4 address they lead to.
-    let inner = match ip.segments() {
-        [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] | [0x2002, hi, lo, ..] => {
-            Some(std::net::Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)))
-        }
-        _ => None,
-    };
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || (seg0 & 0xffc0) == 0xfe80
-        || (seg0 & 0xfe00) == 0xfc00
-        || ip.to_ipv4_mapped().is_some()
-        || ip.to_ipv4().is_some_and(is_ssrf_ipv4)
-        || inner.is_some_and(is_ssrf_ipv4)
-}
-fn is_loopback_host(host: &url::Host<&str>) -> bool {
-    match host {
-        url::Host::Ipv4(v4) => v4.is_loopback(),
-        url::Host::Ipv6(v6) => v6.is_loopback(),
-        url::Host::Domain(d) => {
-            let h = d.trim_end_matches('.').to_ascii_lowercase();
-            h == "localhost" || h.ends_with(".localhost")
-        }
-    }
-}
-fn is_ssrf_host(host: &url::Host<&str>) -> bool {
-    match host {
-        url::Host::Ipv4(v4) => is_ssrf_ipv4(*v4),
-        url::Host::Ipv6(v6) => is_ssrf_ipv6(*v6),
-        url::Host::Domain(d) => {
-            let h = d.trim_end_matches('.').to_ascii_lowercase();
-            if h.is_empty()
-                || h == "localhost"
-                || h.ends_with(".localhost")
-                || h == "localhost.localdomain"
-                || h == "ip6-localhost"
-                || h == "ip6-loopback"
-                || h == "metadata.google.internal"
-                || h.ends_with(".metadata.google.internal")
-                || h == "metadata.goog"
-                || h.ends_with(".metadata.goog")
-            {
-                return true;
-            }
-            if let Ok(ip) = h.parse::<std::net::IpAddr>() {
-                return is_ssrf_ip(ip);
-            }
-            false
-        }
-    }
-}
-fn check_file_url(u: &url::Url, root: Option<&std::path::Path>) -> Result<()> {
-    let root = root.ok_or("file URLs are not permitted without a workspace root")?;
-    // file://host/... (UNC) is refused before any filesystem access.
-    if u.host_str().is_some_and(|h| !h.is_empty()) || !u.username().is_empty() || u.password().is_some() {
-        return Err("file URLs with a host are not permitted".into());
-    }
-    let root = std::fs::canonicalize(root).map_err(|e| format!("workspace root unavailable: {e}"))?;
-    let path = u.to_file_path().map_err(|_| "invalid file URL".to_string())?;
-    let target =
-        std::fs::canonicalize(&path).map_err(|_| "file URL does not resolve to an existing file".to_string())?;
-    if !target.starts_with(&root) {
-        return Err("file URL is outside the workspace".into());
-    }
-    Ok(())
-}
-/// What the user approves for `url`: its host, and on this machine also the port, as in
-/// `localhost:5173`. One dev server says nothing about the other services running here.
-pub fn domain(url: &str) -> Option<String> {
-    let u = url::Url::parse(url).ok()?;
-    if u.scheme() == "file" {
-        return None;
-    }
-    let host = u.host_str()?.to_ascii_lowercase();
-    if u.host().is_some_and(|h| is_loopback_host(&h)) {
-        return Some(format!("{host}:{}", u.port_or_known_default().unwrap_or(0)));
-    }
-    Some(host)
-}
-pub fn requested_domains(args: &Value) -> Result<Vec<String>> {
-    requested_domains_in(args, None)
-}
-pub fn requested_domains_in(args: &Value, root: Option<&std::path::Path>) -> Result<Vec<String>> {
-    requested_domains_with_policy(args, root, false)
-}
-fn requested_domains_with_policy(args: &Value, root: Option<&std::path::Path>, loopback: bool) -> Result<Vec<String>> {
-    let steps = args["steps"].as_array().ok_or("browser requires a steps array")?;
-    if steps.is_empty() || steps.len() > 64 {
-        return Err("browser requires 1..64 steps".into());
-    }
-    let mut domains = Vec::new();
-    for s in steps {
-        if s["action"] == "open" {
-            let u = s["url"].as_str().ok_or("open requires url")?;
-            valid_url_with_policy(u, root, loopback)?;
-            if let Some(d) = domain(u) {
-                if !domains.contains(&d) {
-                    domains.push(d);
-                }
-            }
-        }
-    }
-    Ok(domains)
-}
 #[derive(Clone)]
 pub struct BrowserService {
     tx: channel::UnboundedSender<BrowserMessage>,
@@ -550,10 +394,7 @@ impl BrowserSession {
     }
     pub fn unapproved(&self, args: &Value) -> Result<Vec<String>> {
         let approved = self.approved.lock().unwrap();
-        Ok(requested_domains_with_policy(args, self.root.as_deref(), true)?
-            .into_iter()
-            .filter(|d| !approved.contains(d))
-            .collect())
+        Ok(requested_domains(args, self.root.as_deref())?.into_iter().filter(|d| !approved.contains(d)).collect())
     }
     pub fn approve(&self, domains: &[String]) {
         self.approved.lock().unwrap().extend(domains.iter().cloned());
@@ -588,7 +429,7 @@ impl BrowserSession {
         if !self.enabled {
             return Err(ToolsError::CapabilityUnsupported("browser disabled for this session".into()));
         }
-        requested_domains_with_policy(&args, self.root.as_deref(), true).map_err(ToolsError::InvalidArgument)?;
+        requested_domains(&args, self.root.as_deref()).map_err(ToolsError::InvalidArgument)?;
         let cancel = cancel.unwrap_or_default();
         if cancel.is_cancelled() {
             return Err(ToolsError::Cancelled("browser cancelled".into()));

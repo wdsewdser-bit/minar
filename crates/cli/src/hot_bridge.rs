@@ -17,28 +17,17 @@ use tokio::{
 };
 
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op")]
 pub(crate) enum BridgeCommand {
-    BridgeSpawn {
-        bridge_id: String,
-        node_bin: PathBuf,
-        script_path: PathBuf,
-        cwd: PathBuf,
-        env_vars: Vec<(String, String)>,
-    },
-    BridgeAttach {
-        bridge_id: String,
-    },
+    #[serde(rename = "bridge_spawn")]
+    Spawn { bridge_id: String, node_bin: PathBuf, script_path: PathBuf, cwd: PathBuf, env_vars: Vec<(String, String)> },
+    #[serde(rename = "bridge_attach")]
+    Attach { bridge_id: String },
     /// Only the keeper needs this when the brain is no longer serving.
-    BridgeGate {
-        bridge_id: String,
-        deploy_id: u64,
-        decision: GateDecision,
-        line: Option<String>,
-    },
-    BridgeStop {
-        bridge_id: String,
-    },
+    #[serde(rename = "bridge_gate")]
+    Gate { bridge_id: String, deploy_id: u64, decision: GateDecision, line: Option<String> },
+    #[serde(rename = "bridge_stop")]
+    Stop { bridge_id: String },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -46,6 +35,16 @@ pub(crate) enum BridgeCommand {
 pub(crate) enum GateDecision {
     Release,
     Terminate,
+}
+
+impl GateDecision {
+    /// The request to the bridge that carries the decision.
+    fn op(self) -> &'static str {
+        match self {
+            Self::Release => "hot_release",
+            Self::Terminate => "hot_terminate",
+        }
+    }
 }
 
 const CHUNK: usize = 8192;
@@ -217,10 +216,7 @@ impl BridgeBroker {
             .iter()
             .filter_map(|(key, c)| key.strip_prefix("session:").map(|sid| (sid.to_owned(), c.io.clone())))
             .collect();
-        let op = match decision {
-            GateDecision::Release => "hot_release",
-            GateDecision::Terminate => "hot_terminate",
-        };
+        let op = decision.op();
         // A stuck child's bounded stdin must not prevent every other session
         // from seeing the verdict (including during the termination grace).
         futures_util::future::join_all(children.into_iter().map(|(sid, io)| async move {
@@ -239,7 +235,7 @@ impl BridgeBroker {
         mut link: BufReader<impl AsyncRead + AsyncWrite + Unpin>,
     ) -> io::Result<()> {
         match cmd {
-            BridgeCommand::BridgeSpawn { bridge_id, node_bin, script_path, cwd, env_vars } => {
+            BridgeCommand::Spawn { bridge_id, node_bin, script_path, cwd, env_vars } => {
                 let (children, id) = (self.0.clone(), bridge_id.clone());
                 let result = tokio::task::spawn_blocking(move || {
                     let exists = || "bridge already exists".to_string();
@@ -269,15 +265,12 @@ impl BridgeBroker {
                 }
                 answered
             }
-            BridgeCommand::BridgeGate { bridge_id, deploy_id, decision, line } => {
+            BridgeCommand::Gate { bridge_id, deploy_id, decision, line } => {
                 let io = self.0.lock().unwrap().get(&bridge_id).map(|child| child.io.clone());
                 let Some(io) = io else {
                     return status(&mut link, Some("unknown bridge".into())).await;
                 };
-                let op = match decision {
-                    GateDecision::Release => "hot_release",
-                    GateDecision::Terminate => "hot_terminate",
-                };
+                let op = decision.op();
                 let frame = serde_json::json!({"op":op,"id":format!("keeper-{op}-{deploy_id}"),
                     "params":{"deploy_id":deploy_id,"line":line}});
                 let result = io.stdin.send(format!("{frame}\n").into_bytes()).await;
@@ -286,7 +279,7 @@ impl BridgeBroker {
                 }
                 status(&mut link, result.err().map(|_| "bridge stdin closed".to_owned())).await
             }
-            BridgeCommand::BridgeStop { bridge_id } => {
+            BridgeCommand::Stop { bridge_id } => {
                 let removed = self.0.lock().unwrap().remove(&bridge_id);
                 if let Some(child) = removed {
                     tokio::task::spawn_blocking(move || drop(child)).await.map_err(io::Error::other)?;
@@ -295,7 +288,7 @@ impl BridgeBroker {
                     status(&mut link, Some("unknown bridge".into())).await
                 }
             }
-            BridgeCommand::BridgeAttach { bridge_id } => {
+            BridgeCommand::Attach { bridge_id } => {
                 let io = self.0.lock().unwrap().get(&bridge_id).map(|child| child.io.clone());
                 let Some(io) = io else {
                     return status(&mut link, Some("unknown bridge".into())).await;
@@ -419,6 +412,20 @@ mod tests {
         buf
     }
 
+    #[test]
+    fn requests_keep_the_form_that_an_older_keeper_knows() {
+        for request in [
+            serde_json::json!({"op":"bridge_spawn","bridge_id":"a","node_bin":"node","script_path":"main.mjs","cwd":"w",
+                "env_vars":[["NAME","value"]]}),
+            serde_json::json!({"op":"bridge_attach","bridge_id":"a"}),
+            serde_json::json!({"op":"bridge_gate","bridge_id":"a","deploy_id":7,"decision":"terminate","line":null}),
+            serde_json::json!({"op":"bridge_stop","bridge_id":"a"}),
+        ] {
+            let parsed: BridgeCommand = serde_json::from_value(request.clone()).unwrap();
+            assert_eq!(serde_json::to_value(parsed).unwrap(), request);
+        }
+    }
+
     #[tokio::test]
     async fn hot_fence_stops_suffix_across_attachments_until_release() {
         let data = br#"{"type":"event","event":"delta","text":"not a marker: hot_fence"}
@@ -432,7 +439,7 @@ mod tests {
             kill: Arc::new(|| {}),
         };
         broker.0.lock().unwrap().insert("session:fixture".into(), OwnedChild::new(child));
-        let attach = || BridgeCommand::BridgeAttach { bridge_id: "session:fixture".into() };
+        let attach = || BridgeCommand::Attach { bridge_id: "session:fixture".into() };
         let (mut old, closed) = open(&broker, attach()).await;
         assert_eq!(line(&mut old).await, "{\"ok\":true}\n");
         assert!(line(&mut old).await.contains("not a marker"));
@@ -536,10 +543,10 @@ const t = setInterval(()=>{
             )
             .unwrap();
             let broker = BridgeBroker::default();
-            let attach = || BridgeCommand::BridgeAttach { bridge_id: "child".into() };
+            let attach = || BridgeCommand::Attach { bridge_id: "child".into() };
             let (mut handshake, task) = open(
                 &broker,
-                BridgeCommand::BridgeSpawn {
+                BridgeCommand::Spawn {
                     bridge_id: "child".into(),
                     node_bin: "node".into(),
                     script_path: script,

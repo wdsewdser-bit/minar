@@ -12,7 +12,7 @@ use serde_json::json;
 
 use crate::files::resolve_workspace_path;
 use crate::jobs::{CancelToken, JobKind, JobRegistry, JobState};
-use crate::windows_process::{
+use crate::process_tree::{
     run_command_in_job, ProcessControlHooks, ProcessTreeRunConfig, ProcessTreeStatus, DEFAULT_CLEANUP_TIMEOUT,
     DEFAULT_MAX_CAPTURE_BYTES,
 };
@@ -149,11 +149,8 @@ pub struct BashResult {
     /// 非致命运行时告警（Job 降级、输出截断、清理超时）/ Non-fatal warnings (Job fallback, truncation, incomplete cleanup).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Not in the result that scripts and the model get: `output` is its text.
     #[serde(skip)]
-    pub raw_stdout: Vec<u8>,
-    #[serde(skip)]
-    pub raw_stderr: Vec<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_context: Option<ErrorExtract>,
     pub duration_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -492,7 +489,7 @@ pub fn execute_bash(
 }
 
 fn render_bash(
-    outcome: crate::windows_process::ProcessTreeOutcome,
+    outcome: crate::process_tree::ProcessTreeOutcome,
     opts: BashOptions,
     features: &HarnessFeatures,
     jobs: &JobRegistry,
@@ -641,8 +638,6 @@ fn render_bash(
         stderr_truncated: outcome.stderr_truncated,
         cleanup_incomplete: outcome.cleanup_incomplete,
         warnings,
-        raw_stdout: outcome.stdout.raw,
-        raw_stderr: outcome.stderr.raw,
         error_context,
         duration_ms: outcome.duration_ms,
         output_ref,

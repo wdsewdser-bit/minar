@@ -66,7 +66,7 @@ export function AgyLogin(props: AccountCardProps) {
   return (
     <AccountPool
       title="AGY 账号池（agy_gateway）"
-      sub="每个账号独立隔离在 ~/.harness/agy-accounts/ 下，按 --gemini_dir 切换而不改动 Windows 凭据管理器。未添加任何账号时沿用本机全局 agy 登录。"
+      sub="每个账号单独保存在 ~/.harness/agy-accounts/ 下，切换账号不会改动本机 agy 自己的登录。未添加任何账号时沿用本机的 agy 登录。"
       aria-label="AGY 账号池"
       name="AGY"
       pool={pool}

@@ -365,10 +365,7 @@ impl AgyAccountSession {
         }
     }
 
-    fn handle_rate_limit(&self, failed_key: &str, reset_at_ms: Option<i64>, message: &str) -> AgyRotateOutcome {
-        self.handle_rate_limit_at(failed_key, reset_at_ms, message, now_ms())
-    }
-
+    /// `now` is the time that `reset_at_ms` was computed from: a later one could take a short wait for a missing one.
     fn handle_rate_limit_at(
         &self,
         failed_key: &str,

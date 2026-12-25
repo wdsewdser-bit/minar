@@ -1,13 +1,12 @@
 //! harness-providers: native API adapters, SSE parsing, the capability table and the traits of the backends.
-//! harness-providers: Native API adapters, SSE parser, capability table, and async backend traits (SPEC 3.2, W07).
 
 pub mod agy_accounts;
 pub mod agy_bridge;
-pub mod agy_fork;
 pub mod agy_gateway_sidecar;
 pub mod agy_usage;
 pub mod anthropic;
 pub mod auto_effort;
+mod bridge_turn;
 pub mod capabilities;
 pub mod catalog;
 pub mod chat_completions;
@@ -23,10 +22,11 @@ extern crate self as harness_providers;
 #[path = "../tests/it/support/fake_transport.rs"]
 mod fake_transport;
 #[cfg(test)]
-#[path = "../../cli/tests/support/free_port.rs"]
+#[path = "../../cli/tests/it/support/free_port.rs"]
 mod free_port;
 pub mod gemini_native;
 pub mod keeper_http;
+pub mod key_store;
 mod native;
 mod optional_part;
 pub mod prefetch_cost;
@@ -44,6 +44,7 @@ pub mod stream;
 mod temp_dir;
 pub mod tool_activity;
 mod tool_images;
+pub mod user_env;
 
 use std::future::Future;
 use std::pin::Pin;

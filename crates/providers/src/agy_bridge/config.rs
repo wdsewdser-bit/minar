@@ -7,8 +7,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-use super::resident::{DEFAULT_TRANSCRIPT_POLL_INTERVAL, DEFAULT_TRANSCRIPT_STALL_TIMEOUT};
 use crate::resolve_quota_bucket;
+
+/// How long to wait for the structured `user_input` confirmation; a turn that was accepted has no such limit.
+const DEFAULT_TRANSCRIPT_STALL_TIMEOUT: Duration = Duration::from_secs(45);
+const DEFAULT_TRANSCRIPT_POLL_INTERVAL: Duration = Duration::from_millis(80);
 /// Default max concurrent agy turn processes.
 pub const DEFAULT_AGY_MAX_CONCURRENT_TURNS: usize = 16;
 /// Default grace period while a tool step is ACTIVE.
@@ -54,7 +57,7 @@ impl Default for AgyBridgeConfig {
         Self {
             context_windows: std::collections::BTreeMap::new(),
             usage_timeout: Duration::from_secs(20),
-            // A probe takes about 200 MB; cache keepalive trusts samples of up to 5 minutes, so leave time to refresh.
+            // A probe is a process that takes about 200 MB.
             usage_cache_ttl: Duration::from_secs(180),
             startup_timeout: crate::process_job::START_LIMIT,
             idle_timeout: Duration::from_secs(30 * 60),

@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -15,16 +15,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::jobs::CancelToken;
-use crate::windows_process::{
-    bounded_wait_child, spawn_reaper_thread, spawn_tree_with_hooks, terminate_process_tree_toolhelp, JobObject,
-    ProcessControlHooks, SpawnTreeOutcome, DEFAULT_CLEANUP_TIMEOUT,
+use crate::process_tree::{
+    bounded_wait_child, join_until, spawn_reaper_thread, spawn_tree_with_hooks, terminate_process_tree_toolhelp,
+    JobObject, ProcessControlHooks, SpawnTreeOutcome, DEFAULT_CLEANUP_TIMEOUT,
 };
 use crate::{ToolGateway, ToolsError};
 
-#[cfg(not(windows))]
-use crate::windows_process::join_until;
-
-static PING_SEQ: AtomicU64 = AtomicU64::new(1);
 const MAX_STDERR_TAIL: usize = 32;
 
 /// 常驻 Node Runner 配置 / Configuration for the persistent Node `run_code` runner.
@@ -259,18 +255,15 @@ impl ActiveRunnerProcess {
             }
         }
         if child.is_some() {
-            spawn_reaper_thread(child, self.job.take(), None, None, self.root_pid);
+            spawn_reaper_thread(child, self.job.take(), self.root_pid);
         }
 
         self.join_output(deadline);
     }
 
-    fn join_output(&mut self, _deadline: Instant) {
+    fn join_output(&mut self, deadline: Instant) {
         for thread in [self.stdout_thread.take(), self.stderr_thread.take()].into_iter().flatten() {
-            #[cfg(windows)]
-            let _ = thread.join();
-            #[cfg(not(windows))]
-            let _ = join_until(thread, _deadline);
+            let _ = join_until(thread, deadline);
         }
     }
 
@@ -343,52 +336,6 @@ impl RunCodeRunner {
     pub fn warm_up(&mut self) -> Result<u32, ToolsError> {
         self.ensure_started()?;
         Ok(self.process.as_ref().map(|p| p.root_pid).unwrap_or(0))
-    }
-
-    /// 发送 `ping` 并测量常驻进程往返延迟（微秒）。
-    /// Send a `ping` over NDJSON IPC and measure round-trip wakeup latency in microseconds.
-    pub fn ping_micros(&mut self) -> Result<u128, ToolsError> {
-        self.ensure_started()?;
-        let ping_id = format!("p_{}", PING_SEQ.fetch_add(1, Ordering::Relaxed));
-        let proc = self.process.as_mut().expect("runner started");
-        let start = Instant::now();
-        proc.write_json_line(&json!({ "type": "ping", "id": ping_id }))?;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                self.force_kill_process();
-                return Err(ToolsError::RunCode {
-                    code: "PING_TIMEOUT".to_owned(),
-                    message: "runner ping timed out".to_owned(),
-                });
-            }
-            match proc.event_rx.recv_timeout(rem) {
-                Ok(RunnerEvent::Message(val)) => {
-                    if val["type"].as_str() == Some("pong") && val["id"].as_str() == Some(ping_id.as_str()) {
-                        return Ok(start.elapsed().as_micros());
-                    }
-                }
-                Ok(RunnerEvent::Eof(tail)) => {
-                    self.force_kill_process();
-                    return Err(ToolsError::RunCode {
-                        code: "RUNNER_CRASHED".to_owned(),
-                        message: format!("runner exited during ping: {}", tail.join(" | ")),
-                    });
-                }
-                Ok(RunnerEvent::Cancelled) => {
-                    self.force_kill_process();
-                    return Err(ToolsError::Cancelled("ping cancelled".to_owned()));
-                }
-                Err(_) => {
-                    self.force_kill_process();
-                    return Err(ToolsError::RunCode {
-                        code: "PING_TIMEOUT".to_owned(),
-                        message: "runner ping timed out".to_owned(),
-                    });
-                }
-            }
-        }
     }
 
     /// 在独立 `vm.createContext` 中执行 JS，并将 `h.*` IPC 回调到 `host`。
@@ -785,12 +732,16 @@ fn spawn_runner_process(cmd: &mut Command) -> Result<(Child, Option<Arc<JobObjec
     }
 }
 
+/// The lines of a pipe, whatever bytes they hold: one that is not UTF-8 must not end the reading.
+fn lossy_lines(pipe: impl Read) -> impl Iterator<Item = String> {
+    BufReader::new(pipe)
+        .split(b'\n')
+        .map_while(Result::ok)
+        .map(|line| String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(&line)).into_owned())
+}
+
 fn read_stdout_ndjson<R: Read>(stdout: R, tx: mpsc::Sender<RunnerEvent>, stderr_tail: Arc<Mutex<VecDeque<String>>>) {
-    let reader = BufReader::new(stdout);
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else {
-            break;
-        };
+    for line in lossy_lines(stdout) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -812,11 +763,7 @@ fn read_stdout_ndjson<R: Read>(stdout: R, tx: mpsc::Sender<RunnerEvent>, stderr_
 }
 
 fn drain_stderr_lines<R: Read>(stderr: R, tail: Arc<Mutex<VecDeque<String>>>) {
-    let reader = BufReader::new(stderr);
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else {
-            break;
-        };
+    for line in lossy_lines(stderr) {
         let mut guard = tail.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() >= MAX_STDERR_TAIL {
             guard.pop_front();
@@ -913,4 +860,19 @@ pub fn resolve_runner_script(explicit: Option<&Path>) -> Result<PathBuf, ToolsEr
 
     const RUNNER: &str = "runners/run-code/runner.mjs";
     harness_process::resource(RUNNER).ok_or_else(|| ToolsError::NotFound { path: RUNNER.to_owned() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_byte_that_is_not_text_does_not_end_the_reading() {
+        let tail = Arc::default();
+        drain_stderr_lines(&b"first\r\nbad \xff byte\nlast"[..], Arc::clone(&tail));
+        assert_eq!(*tail.lock().unwrap(), ["first", "bad \u{fffd} byte", "last"]);
+        let (tx, rx) = mpsc::channel();
+        read_stdout_ndjson(&b"\xff\n{\"type\":\"ready\"}\n"[..], tx, tail);
+        assert!(matches!(rx.recv().unwrap(), RunnerEvent::Message(message) if message["type"] == "ready"));
+    }
 }

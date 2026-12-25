@@ -282,7 +282,6 @@ impl Server {
         }
         let (stop, stop_rx) = tokio::sync::watch::channel(false);
         let mut tasks = Vec::new();
-        #[cfg(any(windows, target_os = "linux"))]
         {
             let root = self.store.root_dir().to_owned();
             // Cleanup is scoped to this data directory and never runs before hot GO.
@@ -487,6 +486,7 @@ async fn healthz(State(server): State<Server>) -> Json<Value> {
     let mut body = json!({
         "ok": true,
         "protocol_major": 1,
+        "version": env!("CARGO_PKG_VERSION"),
         "backend_commit": backend_build_commit(),
     });
     let page = server.clone();
