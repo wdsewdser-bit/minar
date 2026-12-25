@@ -212,7 +212,9 @@ function placeEvent(st: ProjectionAcc, e: DurableEvent, d: DurableEvent["data"],
     e.type === "context.activated" ||
     e.type === "context.bridge_handoff" ||
     e.type.startsWith("subagent.");
-  const late = inlineTool && !explicitRun && isLateResult(st, d, callId);
+  // What became of a message to a subagent is known when the subagent has read it, and by then another run can be open.
+  const ofItsCall = e.type === "subagent.message" || (inlineTool && isLateResult(st, d, callId));
+  const late = !explicitRun && ofItsCall;
   const runId = explicitRun ?? (inline && !late ? st.openRun : undefined);
   const key = callKey(runId, callId);
   const known = callId ? (st.calls.get(key) ?? (runId ? undefined : st.latestCallById.get(callId))) : undefined;

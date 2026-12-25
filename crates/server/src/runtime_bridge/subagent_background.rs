@@ -156,7 +156,7 @@ pub(super) struct LiveRun {
     /// When this process started or took over the run.
     pub started_ms: i64,
     /// Only for a child whose CLI reads input at the start of a turn: starts its next turn.
-    pub next_turn: Option<tokio::sync::mpsc::UnboundedSender<quota_automation::child::NextTurnInput>>,
+    pub next_turn: Option<tokio::sync::mpsc::UnboundedSender<subagent::message::NextTurnInput>>,
 }
 
 impl ProviderRegistry {
@@ -221,7 +221,20 @@ impl ProviderRegistry {
         cutoff: Option<u64>,
         writable_only: bool,
     ) -> Result<bool> {
-        Self::stop_live_children(self.matching_subagents(parent, cutoff, writable_only)).await
+        let stopped = Self::stop_live_children(self.matching_subagents(parent, cutoff, writable_only)).await;
+        self.messages_to_ended_children_settle().await;
+        stopped
+    }
+
+    /// What became of a message to a child is written a moment after the child has ended.
+    async fn messages_to_ended_children_settle(&self) {
+        let unsettled = || {
+            let running = self.subagent_runs.lock().expect("subagent runs");
+            self.child_messages.lock().expect("child messages").iter().any(|child| !running.contains_key(child))
+        };
+        while unsettled() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     fn matching_subagents(&self, parent: Option<&str>, cutoff: Option<u64>, writable_only: bool) -> Vec<LiveRun> {
@@ -283,49 +296,62 @@ async fn stuck_child_stop_deadline() {
     assert!(cancel.is_cancelled());
 }
 
+/// Asks a child of `parent` to stop, and the members of a lead with it. The answer says whether there was anything to
+/// stop; it does not wait for the end.
+pub(super) fn request_stop(
+    registry: &ProviderRegistry,
+    store: &Store,
+    dispatcher: &Dispatcher,
+    parent: &str,
+    child: &str,
+) -> Result<bool> {
+    let is_owned_lead = store.read_with(|db| {
+        Ok(harness_store::team::kind_for_card(db, child)? == Some(harness_store::team::TeamKind::Lead)
+            && harness_store::team::owner_for_card(db, child)?.as_deref() == Some(parent))
+    })?;
+    // Stop also closes residents of a submitted lead whose actor already
+    // exited. These standby residents have no process or keeper to stop.
+    let detached = if is_owned_lead {
+        let child = child.to_owned();
+        let parent = parent.to_owned();
+        store.write_with(move |tx, _| {
+            Ok(tx.execute(
+                "UPDATE team_card SET resident_owner_job=NULL WHERE resident_owner_job=(
+                SELECT job_id FROM team_cards WHERE child=?1 AND owner=?2 AND kind='lead'
+                  AND state IN ('succeeded','failed','uncertain') AND card_state<>'accepted')",
+                (&child, &parent),
+            )? > 0)
+        })?
+    } else {
+        false
+    };
+    let runs = registry.subagent_runs.lock().expect("subagent runs");
+    let mut requested = runs.get(child).is_some_and(|run| {
+        if run.parent != parent {
+            return false;
+        }
+        run.cancel.cancel();
+        true
+    });
+    if is_owned_lead {
+        for member in runs.values().filter(|member| member.parent == child) {
+            member.cancel.cancel();
+            requested = true;
+        }
+    }
+    drop(runs);
+    if detached {
+        observe_event(dispatcher, parent, "team.changed", None, json!({}), None, auth::now_ms());
+        requested = true;
+    }
+    Ok(requested)
+}
+
 impl RuntimeService {
     pub fn session_stop_subagent(&self, params: Value) -> Result<Value> {
         let parent = params["session_id"].as_str().filter(|s| !s.is_empty()).ok_or_else(Error::invalid)?;
         let child = params["subagent_id"].as_str().filter(|s| !s.is_empty()).ok_or_else(Error::invalid)?;
-        let is_owned_lead = self.store.read_with(|db| {
-            Ok(harness_store::team::kind_for_card(db, child)? == Some(harness_store::team::TeamKind::Lead)
-                && harness_store::team::owner_for_card(db, child)?.as_deref() == Some(parent))
-        })?;
-        // Stop also closes residents of a submitted lead whose actor already
-        // exited. These standby residents have no process or keeper to stop.
-        let detached = if is_owned_lead {
-            let child = child.to_owned();
-            let parent = parent.to_owned();
-            self.store.write_with(move |tx, _| {
-                Ok(tx.execute(
-                    "UPDATE team_card SET resident_owner_job=NULL WHERE resident_owner_job=(
-                    SELECT job_id FROM team_cards WHERE child=?1 AND owner=?2 AND kind='lead'
-                      AND state IN ('succeeded','failed','uncertain') AND card_state<>'accepted')",
-                    (&child, &parent),
-                )? > 0)
-            })?
-        } else {
-            false
-        };
-        let runs = self.registry.subagent_runs.lock().expect("subagent runs");
-        let mut requested = runs.get(child).is_some_and(|run| {
-            if run.parent != parent {
-                return false;
-            }
-            run.cancel.cancel();
-            true
-        });
-        if is_owned_lead {
-            for member in runs.values().filter(|member| member.parent == child) {
-                member.cancel.cancel();
-                requested = true;
-            }
-        }
-        drop(runs);
-        if detached {
-            observe_event(&self.dispatcher, parent, "team.changed", None, json!({}), None, auth::now_ms());
-            requested = true;
-        }
+        let requested = request_stop(&self.registry, &self.store, &self.dispatcher, parent, child)?;
         Ok(json!({"status":if requested { "requested" } else { "already_terminal" }}))
     }
 }

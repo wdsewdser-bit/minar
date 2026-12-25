@@ -28,6 +28,8 @@ const { ToolCard } = await load("/src/features/timeline/ToolCard.tsx");
 
 const { toolActivity } = await load("/src/features/timeline/toolCalls.ts");
 
+const { childProcessCounts } = await load("/src/features/subagents/ChildProcess.tsx");
+
 const { cleanRationale } = await load("/src/features/timeline/toolText.ts");
 
 const finalized = (seq: string) => event(seq, "message.finalized");
@@ -329,6 +331,17 @@ test("mergeSubagentItems merges earlier server items with live events and marks 
   assert.equal(stateLabel(idleMerged[0].state), "已中断");
 });
 
+test("a call that waits for subagents is not in the list of subagents, a message that became a task is", () => {
+  const call = (seq: number, callId: string, action: string) =>
+    event(seq, "tool.state", { call_id: callId, name: "subagent", state: "running", arguments: { action } });
+  assert.deepEqual(mergeSubagentItems([], [call(1, "w1", "wait")], false), []);
+  const resumed = [call(1, "m1", "send"), event(2, "subagent.started", { call_id: "m1", child_id: "c1" })];
+  assert.deepEqual(
+    mergeSubagentItems([], resumed, false).map((item) => item.child_id),
+    ["c1"],
+  );
+});
+
 test("buildChildSessionView and mergeChildEvents support incremental live streaming and terminal state", () => {
   const page1: DurableEvent[] = [
     {
@@ -515,6 +528,22 @@ test("resumed child session view shows the latest round and keeps earlier ones",
   assert.equal(view.earlier.length, 1);
   assert.equal(view.earlier[0].assistantText, "first conclusion");
   assert.equal(view.earlier[0].toolEvents.length, 1);
+});
+
+test("what the main session tells a child at work is a line of its log, not a new task", () => {
+  const view = buildChildSessionView([
+    event(1, "input.enqueued", { text: "check the parser" }),
+    event(2, "message.finalized", { role: "user", text: "You are a subagent.\ncheck the parser" }),
+    event(3, "run.started"),
+    event(4, "tool.state", { call_id: "a", name: "read", state: "completed" }),
+    event(5, "subagent.message", { message_id: "m1", call_id: "p1", text: "skip the tests", state: "delivered" }),
+    event(6, "message.finalized", { role: "user", text: "[Message]\n\nskip the tests" }),
+    event(7, "subagent.message", { message_id: "m2", call_id: "p2", text: "one more", state: "ended" }),
+  ]);
+  assert.equal(view.taskText, "You are a subagent.\ncheck the parser");
+  assert.equal(childProcessCounts(view).count, 1, "a message is no tool");
+  const html = renderToString(() => createComponent(ToolActivity, { events: view.toolEvents }));
+  assert.match(html, /插话.*skip the tests.*插话.*未读到.*one more/s);
 });
 
 test("tools left running by a finished child run show as interrupted", () => {

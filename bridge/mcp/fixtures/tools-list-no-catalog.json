@@ -181,7 +181,7 @@
       },
       {
         "name": "subagent",
-        "description": "Dispatch isolated or parallel work, resume a child in this session, or inspect children with action: list. Dispatch and resume require a non-empty task (or legacy brief) with the goal and acceptance criteria. Background dispatch (default) immediately reports name, child_id and task_summary. Results will arrive after you end this turn. If you have no other work, end the turn immediately; do not sleep or poll. For results within this turn use action: wait or run_code h.subagent_wait({names, mode, timeout_ms}). Do not write the same files in parallel. Use background: false only when your next step requires the result. Prefer resume by name or ID to reuse history and inherit model/tier/permissions; task becomes the follow-up message. Do simple local lookups or edits yourself.",
+        "description": "Dispatch isolated or parallel work, resume a child in this session, or inspect, message or stop children with an action. Dispatch and resume require a non-empty task (or legacy brief) with the goal and acceptance criteria. Background dispatch (default) immediately reports name, child_id and task_summary. Results will arrive after you end this turn. If you have no other work, end the turn immediately; do not sleep or poll. For results within this turn use action: wait or run_code h.subagent_wait({names, mode, timeout_ms}). Do not write the same files in parallel. Use background: false only when your next step requires the result. Prefer resume by name or ID to reuse history and inherit model/tier/permissions; task becomes the follow-up message. Do simple local lookups or edits yourself.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -189,16 +189,18 @@
               "type": "string",
               "enum": [
                 "list",
-                "wait"
+                "wait",
+                "send",
+                "stop"
               ],
-              "description": "Omit to dispatch or resume. list returns children with status and reports; wait returns selected children when any/all finish or timeout_ms expires (default 30000), without stopping them. Both acknowledge returned reports."
+              "description": "Omit to dispatch or resume. list returns children with status and reports; wait returns selected children when any/all finish or timeout_ms expires (default 30000), without stopping them; send gives running children the message in task at their next step, and resumes a child that has ended with it; stop ends running children and returns what they have so far. list, wait and stop acknowledge returned reports."
             },
             "names": {
               "type": "array",
               "items": {
                 "type": "string"
               },
-              "description": "Child names or IDs to wait for. Omit for running children and unread results."
+              "description": "Child names or IDs. Required for send and stop. Omit with wait for running children and unread results."
             },
             "mode": {
               "type": "string",
@@ -214,7 +216,7 @@
             },
             "task": {
               "type": "string",
-              "description": "Non-empty task prompt or follow-up message. Required unless action is list or wait."
+              "description": "Non-empty task prompt, follow-up message, or the message to send. Required unless action is list, wait or stop."
             },
             "brief": {
               "type": "string",
@@ -226,7 +228,7 @@
             },
             "resume": {
               "type": "string",
-              "description": "Existing child name or ID from this parent session. Unknown, cross-parent, or still-running children are rejected."
+              "description": "Existing child name or ID from this parent session. Unknown, cross-parent, or still-running children are rejected; use action: send for a running one."
             },
             "context": {
               "type": "string",

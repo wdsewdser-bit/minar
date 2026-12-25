@@ -1,0 +1,269 @@
+//! Messages to running children, and stopping them. An AGY child is covered in `agy_tests/children.rs`.
+
+use super::*;
+use crate::runtime_bridge::quota_automation::child::tests::Running;
+use crate::runtime_bridge::subagent::control::{FROM_PARENT, SEND_ANSWER_AFTER};
+
+const MESSAGE: &str = "Look at b.rs too";
+
+fn send_to(names: &[&str]) -> Value {
+    json!({"action":"send", "names":names, "task":MESSAGE})
+}
+
+fn answer(result: &ToolExecResult) -> Value {
+    assert!(!result.is_error, "{}", result.output);
+    serde_json::from_str(&result.output).unwrap()
+}
+
+/// Both sessions show the message once, with this end.
+fn both_show(f: &Fixture, parent: &str, child: &str, state: &str) -> Value {
+    let [in_parent, in_child] = [parent, child].map(|sid| f.events(sid, "subagent.message"));
+    assert_eq!(in_parent, in_child);
+    let [message] = &in_parent[..] else { panic!("{in_parent:?}") };
+    let expected = json!([MESSAGE, state, "to_child", child, "scan"]);
+    assert_eq!(json!(["text", "state", "direction", "child_id", "child_name"].map(|key| &message[key])), expected);
+    assert!(message["call_id"].is_string(), "the page finds the card of the call by it: {message}");
+    message.clone()
+}
+
+fn requests(provider: &RecordingSubagentProvider, sid: &str) -> Vec<PreparedRequest> {
+    provider.requests.lock().unwrap().iter().filter(|r| r.session_id.as_str() == sid).cloned().collect()
+}
+
+fn says(text: &str) -> Vec<ModelEvent> {
+    vec![ModelEvent::TextDelta { text: text.into() }]
+}
+
+/// The end of a step that another one follows.
+fn reads_a_file() -> Vec<ModelEvent> {
+    tool_call_events("child-read", "read", json!({"path":"missing.txt", "rationale":"look at a file"}))
+}
+
+/// Dispatches a background child named `name`.
+async fn dispatch(f: &Fixture, sid: &str, name: &str) -> String {
+    let earlier = f.events(sid, "subagent.started").len();
+    let dispatched = f.subagent(sid, json!({"name":name, "task":name, "context":"fresh"})).await;
+    assert!(!dispatched.is_error, "{}", dispatched.output);
+    let started = || f.events(sid, "subagent.started").get(earlier)?["child_id"].as_str().map(str::to_owned);
+    f.until("the start of the child", started).await
+}
+
+/// The child counts as running until its run is taken off the list, a moment after its report.
+async fn run_ends(f: &Fixture, child: &str) {
+    let over = || !f.service.registry.subagent_runs.lock().unwrap().contains_key(child);
+    f.until("the end of the run of the child", over).await;
+}
+
+/// The child "scan" in its first step, which ends with `events` as soon as the gate opens.
+async fn child_in_a_step(
+    f: &Fixture,
+    provider: &RecordingSubagentProvider,
+    sid: &str,
+    events: Vec<ModelEvent>,
+) -> (String, Arc<tokio::sync::Notify>) {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    provider.med_scripts.lock().unwrap().push_back(ScriptAction::Wait(gate.clone(), events));
+    let child = dispatch(f, sid, "scan").await;
+    f.until("the first request of the child", || !requests(provider, &child).is_empty()).await;
+    (child, gate)
+}
+
+/// Lets the time pass after which `send` answers, although the message still waits behind the step.
+async fn an_answer_is_due(f: &Fixture, child: &str) {
+    input_is_queued(f, child).await;
+    tokio::time::pause();
+    tokio::time::advance(SEND_ANSWER_AFTER).await;
+    tokio::time::resume();
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_to_a_running_claude_child_is_an_input_of_its_own() {
+    let run = Running::start().await;
+    // Named twice, it hears the message once.
+    let sent = answer(&run.f.subagent(&run.parent, send_to(&["SCAN", &run.child])).await);
+    assert_eq!(sent, json!({"items":[{"name":"scan", "child_id":run.child, "state":"delivered"}]}));
+    let steers = run.steers();
+    assert_eq!(steers.len(), 1);
+    assert_eq!(steers[0]["content"], format!("{FROM_PARENT}\n\n{MESSAGE}"));
+    both_show(&run.f, &run.parent, &run.child, "delivered");
+    run.f.shutdown().await;
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_that_a_claude_child_cannot_take_is_answered_with_the_reason() {
+    let run = Running::start().await;
+    std::fs::write(run.path("refuse-steer"), b"").unwrap();
+    let sent = answer(&run.f.subagent(&run.parent, send_to(&["scan"])).await);
+    let item = &sent["items"][0];
+    assert_eq!(item["state"], "failed");
+    assert!(item["note"].as_str().unwrap().contains("Context window is switching"), "{item}");
+    assert_eq!(both_show(&run.f, &run.parent, &run.child, "failed")["reason"], item["note"]);
+    assert!(notice(&run.f, &run.parent, "not_delivered").is_none(), "the caller knows already");
+    run.f.shutdown().await;
+}
+
+/// The message waits behind the running step and then joins the next request as a message of its own.
+#[harness_fixture_test::test]
+async fn a_message_to_a_running_native_child_joins_its_next_request() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    let old = dispatch(&f, &sid, "old").await;
+    run_ends(&f, &old).await;
+    let (child, gate) = child_in_a_step(&f, &provider, &sid, reads_a_file()).await;
+    let step_ends = async {
+        input_is_queued(&f, &child).await;
+        gate.notify_one();
+    };
+    let (sent, ()) = tokio::join!(f.subagent(&sid, send_to(&["scan", "old"])), step_ends);
+    let sent = answer(&sent);
+    assert_eq!(sent["items"][0], json!({"name":"scan", "child_id":child, "state":"delivered"}));
+    assert_eq!(json!([sent["items"][1]["name"], sent["items"][1]["state"]]), json!(["old", "ended"]));
+    both_show(&f, &sid, &child, "delivered");
+    let requests = requests(&provider, &child);
+    let [before, after] = &requests[..] else { panic!("{} requests", requests.len()) };
+    assert_eq!((&after.system_layers, &after.tools_schema), (&before.system_layers, &before.tools_schema));
+    let last = after.messages.last().unwrap();
+    assert_eq!(last.role, Role::User);
+    let expected = format!("{FROM_PARENT}\n\n{MESSAGE}");
+    assert!(matches!(&last.blocks[..], [Block::Text { text }] if *text == expected), "{last:?}");
+    f.shutdown().await;
+}
+
+/// A step can take as long as a build: the answer does not wait for it, and a notice follows when the child ends first.
+#[harness_fixture_test::test]
+async fn a_message_that_a_child_never_read_comes_back_to_the_parent() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    let (child, gate) = child_in_a_step(&f, &provider, &sid, says("done")).await;
+    let (sent, ()) = tokio::join!(f.subagent(&sid, send_to(&["scan"])), an_answer_is_due(&f, &child));
+    assert_eq!(answer(&sent)["items"][0]["state"], "queued");
+    assert!(f.events(&sid, "subagent.message").is_empty(), "nobody knows yet what becomes of it");
+    gate.notify_one();
+    let card = f.until("the notice about the message", || notice(&f, &sid, "not_delivered")).await;
+    let about = ["job_kind", "child_id", "output"].map(|key| &card["notification"][key]);
+    assert_eq!(json!(about), json!(["subagent_message", child, MESSAGE]));
+    both_show(&f, &sid, &child, "ended");
+    let returned = |request: &PreparedRequest| {
+        let text = format!("{:?}", request.messages);
+        text.contains(MESSAGE) && text.contains("它先结束了")
+    };
+    f.until("the turn of the parent", || requests(&provider, &sid).iter().any(returned)).await;
+    f.shutdown().await;
+}
+
+/// A revert ends the children of the turns that it takes back. What becomes of a message to one of them is no change
+/// that stops the revert, and no news for a session that has forgotten the message.
+#[harness_fixture_test::test]
+async fn a_revert_takes_back_a_message_that_still_waits() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    provider.push_low(says("anchor"));
+    send(&f, &sid, "anchor-turn").await;
+    f.finalized(&sid).await;
+    let handle = f.service.ensure_session(&sid).unwrap();
+    let checkpoint = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
+    let (child, _gate) = child_in_a_step(&f, &provider, &sid, reads_a_file()).await;
+    provider.push_low(tool_call_events("tell", "subagent", send_to(&["scan"])));
+    provider.push_low(says("told"));
+    send(&f, &sid, "tell-turn").await;
+    an_answer_is_due(&f, &child).await;
+    f.runs_finish(&sid, 2).await;
+    let revert = json!({
+        "session_id":sid, "expected_seq":f.seq(&sid), "target_checkpoint_id":checkpoint, "mode":"context_only"
+    });
+    f.service.session_context_mutate(&f.admin, "session.revert", command("revert", revert)).await.unwrap();
+    both_show(&f, &sid, &child, "ended");
+    assert!(f.service.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty());
+    assert!(notice(&f, &sid, "not_delivered").is_none());
+    f.shutdown().await;
+}
+
+#[harness_fixture_test::test]
+async fn stop_ends_a_running_child_and_returns_what_it_has() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    let stop = json!({"action":"stop", "names":["scan"]});
+    let gate = Arc::new(tokio::sync::Notify::new());
+    provider.push_low(tool_call_events("go", "subagent", json!({"name":"scan", "task":"scan", "context":"fresh"})));
+    let stops = ScriptAction::Wait(gate.clone(), tool_call_events("stop", "subagent", stop.clone()));
+    provider.low_scripts.lock().unwrap().push_back(stops);
+    provider.push_low(tool_call_events("stop-again", "subagent", stop));
+    provider.push_low(says("PARENT_DONE"));
+    provider.push_med([says("The bug is in a.rs."), reads_a_file()].concat());
+    provider.push_med_hang(Arc::new(AtomicBool::new(false)));
+    send(&f, &sid, "stop-turn").await;
+    let at_work = || {
+        let child = f.events(&sid, "subagent.started").first()?["child_id"].as_str()?.to_owned();
+        (requests(&provider, &child).len() == 2).then_some(())
+    };
+    f.until("the second step of the child", at_work).await;
+    gate.notify_one();
+    assert_eq!(f.finalized(&sid).await["text"], "PARENT_DONE");
+    let last = requests(&provider, &sid).pop().unwrap();
+    assert!(has_tool_result(&last, "stop", "The bug is in a.rs.", false), "{:?}", last.messages);
+    let nothing_left = r#"{"items":[],"not_running":["scan"],"timed_out":false}"#;
+    assert!(has_tool_result(&last, "stop-again", nothing_left, false), "{:?}", last.messages);
+    let cards = f.events(&sid, "tool.state");
+    let card = |call: &str, state: &str| {
+        let shown = cards.iter().find(|card| card["call_id"] == call && card["state"] == state);
+        shown.unwrap_or_else(|| panic!("no card {call} {state}: {cards:?}"))
+    };
+    assert_eq!(card("stop", "running")["arguments"], json!({"action":"stop", "names":["scan"], "text":null}));
+    let stopped = &card("stop", "completed")["children"][0];
+    assert_eq!(json!([stopped["name"], stopped["state"]]), json!(["scan", "interrupted"]));
+    assert_eq!(card("stop-again", "completed")["children"], json!([{"name":"scan", "state":"not_running"}]));
+    let ended: Vec<_> = f.events(&sid, "subagent.failed").iter().map(|e| e["state"].clone()).collect();
+    assert_eq!(ended, ["cancelled"]);
+    // The answer was the report, so no notice wakes the parent for it.
+    assert!(f.service.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty());
+    let inputs = f.events(&sid, "input.enqueued");
+    assert!(inputs.iter().all(|input| input["role"] != "system_notification"), "{inputs:?}");
+    f.shutdown().await;
+}
+
+#[harness_fixture_test::test]
+async fn a_message_to_a_child_that_has_ended_starts_its_next_run() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    let child = dispatch(&f, &sid, "scan").await;
+    run_ends(&f, &child).await;
+    let sent = f.subagent(&sid, send_to(&["scan"])).await;
+    assert!(!sent.is_error && sent.output.contains(&child), "{}", sent.output);
+    f.until("the end of its second run", || f.events(&sid, "subagent.completed").len() == 2).await;
+    let last = requests(&provider, &child).pop().unwrap();
+    assert!(format!("{:?}", last.messages.last()).contains(MESSAGE), "{:?}", last.messages);
+    assert!(f.events(&sid, "subagent.message").is_empty(), "it is the task of a run and no interjection");
+    f.shutdown().await;
+}
+
+#[harness_fixture_test::test]
+async fn send_and_stop_say_what_is_missing() {
+    let (f, _, sid) = setup_tiered_fixture("auto_approve").await;
+    for (input, reason) in [
+        (json!({"action":"send", "task":MESSAGE}), "in 'names'"),
+        (json!({"action":"send", "names":["scan"]}), "in 'task'"),
+        (json!({"action":"send", "names":["scan"], "task":" "}), "in 'task'"),
+        (send_to(&["scan"]), "unknown child scan"),
+        (json!({"action":"stop"}), "in 'names'"),
+        (json!({"action":"stop", "names":["scan"]}), "unknown child scan"),
+        (json!({"action":"pause", "names":["scan"]}), "must be list, wait, send or stop"),
+    ] {
+        let result = f.subagent(&sid, input.clone()).await;
+        assert!(result.is_error && result.output.contains(reason), "{input}: {}", result.output);
+    }
+    f.shutdown().await;
+}
+
+/// A child that is held for the switch reads nothing, so its message has to arrive before that.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hot_switch_lets_a_child_read_its_message_first() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    f.service.registry.set_claude_bridge(Arc::new(ClaudeBridge::new(Default::default())));
+    let (child, gate) = child_in_a_step(&f, &provider, &sid, reads_a_file()).await;
+    let next_step = Arc::new(tokio::sync::Notify::new());
+    provider.med_scripts.lock().unwrap().push_back(ScriptAction::Wait(next_step.clone(), reads_a_file()));
+    let switch = async {
+        input_is_queued(&f, &child).await;
+        parked_manifest(&f.service, 64, &[gate, next_step]).await
+    };
+    let (sent, _manifest) = tokio::join!(f.subagent(&sid, send_to(&["scan"])), switch);
+    assert_eq!(answer(&sent)["items"][0]["state"], "delivered");
+    both_show(&f, &sid, &child, "delivered");
+    f.service.hot_abort(64, None, "").await.unwrap();
+    f.shutdown().await;
+}

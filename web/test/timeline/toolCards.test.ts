@@ -66,6 +66,10 @@ function mounted(t: TestContext, component: unknown, props: object) {
 const dispatch = (callId: string, data: object = {}) =>
   call(callId, { name: "subagent", state: "running", child_id: "c1", child_session: true, ...data });
 
+/** A call about subagents that are already there. */
+const action = (callId: string, name: string, data: object = {}) =>
+  call(callId, { name: "subagent", arguments: { action: name, names: ["scan"], text: null }, ...data });
+
 const { load: loadHtml } = await ssrServer();
 
 const { MessageList } = await loadHtml("/src/features/timeline/MessageList.tsx");
@@ -210,6 +214,113 @@ test("the button of a subagent row opens its session", (t) => {
   );
   click(findAll(root, (node) => node.props.class === "sa-open")[0]);
   assert.deepEqual(opened, ["c1"]);
+});
+
+test("a call about subagents at work names them, and says what came of each", (t) => {
+  const started = action("w1", "wait", { state: "running" });
+  const answer = { items: [{ child_id: "c1", report: "The parser drops the last line." }, { child_id: "c2" }] };
+  const children = [
+    { name: "scan", child_id: "c1", state: "completed", note: null },
+    { name: "build", child_id: "c2", state: "failed", note: "no space left" },
+  ];
+  const ended = (output: string) => call("w1", { name: "subagent", children, output, duration_ms: 2000 });
+  const [events, setEvents] = createSignal([started]);
+  const root = mounted(t, ToolActivity, {
+    get events() {
+      return events();
+    },
+  });
+  const card = () => textOf(cards(root)[0]);
+  assert.match(card(), /等待.*进行中.*scan/s);
+
+  setFoldOpen("tool:w1", true);
+  setEvents([started, ended(JSON.stringify(answer))]);
+  assert.match(card(), /scan、build.*scan · 完成.*The parser drops.*build · 失败.*no space left/s);
+  assert.doesNotMatch(card(), /child_id/);
+
+  // An answer that was cut is no JSON any more: it is shown as far as it goes.
+  setEvents([started, ended(JSON.stringify(answer).slice(0, -9))]);
+  assert.match(card(), /scan · 完成.*build · 失败.*child_id/s);
+
+  setEvents([started, call("w1", { name: "subagent", state: "failed", children: null, error: "unknown child scan" })]);
+  assert.match(card(), /等待.*失败.*unknown child scan/s);
+});
+
+test("a message that a subagent has not read yet says so until its outcome is known", (t) => {
+  const text = "Leave the README alone.\nThe rest as planned.";
+  const sending = action("m1", "send", { state: "running", arguments: { action: "send", names: ["scan"], text } });
+  const queued = { name: "scan", child_id: "c1", state: "queued", note: "The child is in the middle of a step" };
+  const sent = [sending, call("m1", { name: "subagent", children: [queued], output: "{}" })];
+  const outcome = (state: string, reason: string | null = null) => ({
+    type: "subagent.message",
+    data: { message_id: "msg-1", call_id: "m1", child_id: "c1", child_name: "scan", text, state, reason },
+  });
+  const [events, setEvents] = createSignal(sent as object[]);
+  const root = mounted(t, ToolActivity, {
+    get events() {
+      return events();
+    },
+  });
+  setFoldOpen("tool:m1", true);
+  const card = () => textOf(cards(root)[0]);
+  assert.match(card(), /插话.*排队中.*scan · Leave the README alone\..*The rest as planned\..*scan · 排队中/s);
+  assert.doesNotMatch(card(), /in the middle of a step/, "the note is for the model");
+
+  setEvents([...sent, outcome("ended")]);
+  assert.match(card(), /插话.*未读到.*scan · 未读到/s);
+  setEvents([...sent, outcome("failed", "the bridge is closed")]);
+  assert.match(card(), /未送达.*the bridge is closed/s);
+  setEvents([...sent, outcome("delivered")]);
+  assert.match(card(), /scan · 已送达/);
+  assert.doesNotMatch(card(), /排队中/);
+  assert.equal(cards(root).length, 1, "the outcome has no row of its own");
+
+  // The turn was stopped while the call waited: there is no answer, but the message went its way.
+  setEvents([sending, outcome("ended")]);
+  assert.match(card(), /scan · 未读到/);
+});
+
+test("a message to a subagent that has ended is its next task, and shows as a dispatch", (t) => {
+  const started = { type: "subagent.started", data: { call_id: "m1", child_id: "c1", child_session: true } };
+  const root = mounted(t, ToolActivity, { events: [action("m1", "send", { state: "running" }), started] });
+  assert.match(textOf(cards(root)[0]), /派发/);
+});
+
+test("a group counts the subagents at work, not the calls that wait for them", (t) => {
+  const calls = { d1: dispatch("d1"), w1: action("w1", "wait", { state: "running" }) };
+  const root = mounted(t, ToolGroup, {
+    foldId: "group:d1",
+    items: Object.keys(calls).map((callId) => ({ kind: "tool", key: callId, callId })),
+    callData: new Map(Object.entries(calls).map(([callId, event]) => [callId, [event]])),
+    settled: () => false,
+    inBackground: () => false,
+    now: 0,
+    streaming: true,
+    thinkingScroll: new Map(),
+    layoutOrder: [],
+    reasoningFoldId: () => "",
+  });
+  assert.match(textOf(root), /1 个子代理运行中/);
+});
+
+test("the outcome of a message to a subagent reaches the call that sent it, also in a later run", () => {
+  restartEvents();
+  const call = { call_id: "m1", name: "subagent", arguments: { action: "send", names: ["scan"], text: "stop" } };
+  const children = [{ name: "scan", child_id: "c1", state: "queued" }];
+  const events = [
+    nextEvent("input.enqueued", { message_id: "u1", input_id: "i1", text: "q1" }),
+    nextEvent("run.started", { input_ids: ["i1"] }, "r1"),
+    nextEvent("tool.state", { ...call, state: "running" }),
+    nextEvent("tool.state", { ...call, state: "completed", children }),
+    nextEvent("run.finished", { status: "succeeded" }, "r1"),
+    nextEvent("input.enqueued", { message_id: "u2", input_id: "i2", text: "q2" }),
+    nextEvent("run.started", { input_ids: ["i2"] }, "r2"),
+    nextEvent("subagent.message", { message_id: "msg-1", call_id: "m1", child_id: "c1", state: "ended" }),
+  ];
+  assert.match(sessionHtml(MessageList, events.slice(0, -1), "r2"), /排队中/);
+  const html = sessionHtml(MessageList, events, "r2");
+  assert.match(html, /未读到/);
+  assert.doesNotMatch(html, /排队中/);
 });
 
 // Seen live: a restart cut the turn off, the tool never got its last event, and in the history it kept spinning

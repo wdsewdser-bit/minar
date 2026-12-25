@@ -2,6 +2,22 @@
 
 use super::*;
 
+/// The children that the caller means, by name or ID.
+pub(super) fn child_names(input: &Value) -> std::result::Result<Vec<String>, String> {
+    match input.get("names") {
+        None => Ok(Vec::new()),
+        Some(names) => serde_json::from_value(names.clone())
+            .map_err(|_| "INVALID_ARGUMENT: names must be an array of child names".to_owned()),
+    }
+}
+
+pub(super) fn find_child<'a>(children: &'a [Value], name: &str) -> std::result::Result<&'a Value, String> {
+    let named = |child: &&Value| {
+        child["child_id"] == *name || child["name"].as_str().is_some_and(|known| known.eq_ignore_ascii_case(name))
+    };
+    children.iter().find(named).ok_or_else(|| format!("INVALID_ARGUMENT: unknown child {name}"))
+}
+
 impl SessionToolRunner {
     pub(in crate::runtime_bridge) fn child_wait_runner(&self, enabled: bool) -> Option<Self> {
         (enabled && (!self.is_subagent || self.api_child.as_ref().is_some_and(|child| child.team_lead)))
@@ -15,11 +31,7 @@ impl SessionToolRunner {
         keeper: Option<(&keeper_run_code::KeeperCallback<'_>, &SessionRunCodeHost)>,
     ) -> std::result::Result<(Value, usize), String> {
         let waiting = input["action"] == "wait";
-        let names: Vec<String> = match input.get("names").filter(|_| waiting) {
-            None => Vec::new(),
-            Some(v) => serde_json::from_value(v.clone())
-                .map_err(|_| "INVALID_ARGUMENT: names must be an array of child names")?,
-        };
+        let names = if waiting { child_names(input)? } else { Vec::new() };
         let any = match input.get("mode").filter(|_| waiting) {
             None => true,
             Some(v) if v == "any" => true,
@@ -53,13 +65,7 @@ impl SessionToolRunner {
                 // Freeze the default set so old, already delivered reports cannot satisfy a new wait-any.
                 if selected.is_empty() {
                     for name in &names {
-                        let child = children
-                            .iter()
-                            .find(|c| {
-                                c["child_id"] == *name
-                                    || c["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name))
-                            })
-                            .ok_or_else(|| format!("INVALID_ARGUMENT: unknown child {name}"))?;
+                        let child = find_child(&children, name)?;
                         if child["status"] == "running" || child["result_pending"] == true {
                             selected.push(child["child_id"].clone());
                         }

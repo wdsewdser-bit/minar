@@ -8,7 +8,7 @@ import { createQuiet } from "../../state/store.ts";
 import type { DurableEvent } from "../../types.ts";
 import { Thinking } from "./Thinking.tsx";
 import { ToolCard } from "./ToolCard.tsx";
-import { isToolRunning, type ToolData, toolActivity } from "./toolCalls.ts";
+import { childAction, isToolRunning, type ToolData, toolActivity } from "./toolCalls.ts";
 import { cleanRationale, firstLine, isInteractiveTool } from "./toolText.ts";
 import { groupTimeline } from "./toolTimeline.ts";
 import type { GroupChildSegment } from "./turnFlow.ts";
@@ -84,7 +84,7 @@ function followSteps(el: HTMLDivElement, foldId: () => string) {
 
 /** The group in one line. One mark per step and the total time show the progress while the group is closed. */
 function GroupSummary(props: { tools: ToolData[]; running: ToolData[]; failed: number; now: number }) {
-  const agents = () => props.running.filter((t) => t.name === "subagent").length;
+  const agents = () => props.running.filter((t) => t.name === "subagent" && !childAction(t)).length;
   const timeline = createMemo(() => groupTimeline(props.tools, props.now));
   const action = () => {
     const tool = props.running.at(-1) ?? props.tools.at(-1);

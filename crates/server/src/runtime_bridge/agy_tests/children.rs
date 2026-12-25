@@ -1,6 +1,7 @@
 //! AGY as the model of a subagent.
 
 use super::*;
+use crate::runtime_bridge::subagent::SubagentRunMeta;
 
 async fn assert_direct_agy_subagent_usage(
     lines: Vec<String>,
@@ -161,6 +162,31 @@ async fn a_timed_out_agy_child_reports_a_write_that_ended_after_the_deadline() {
     assert!(result.output.contains("wrote fixture.txt"), "{}", result.output);
 }
 
+/// A named child whose first CLI turn says something and then never ends. Its next turn answers "wrapped up".
+async fn agy_child_in_a_turn(
+    f: &Fixture,
+    mock: &AgyMock,
+) -> (String, String, tokio::task::JoinHandle<(ToolExecResult, SubagentRunMeta)>) {
+    let step = json!({"event":"step_update", "step_update":{
+        "step_type":"agent_response", "state":"DONE", "step_index":0, "text_delta":"half done",
+        "usage":{"input_tokens":7, "output_tokens":3, "cache_read_tokens":2, "thinking_tokens":1}
+    }});
+    mock.push(vec![agy_init_line("noticed"), step.to_string()], Duration::from_secs(60));
+    mock.push(vec![agy_init_line("noticed"), agy_result_line("noticed", "wrapped up")], Duration::ZERO);
+    let sid = f.create();
+    let runner = parent_runner(f, &sid);
+    let input = json!({"name": "scan", "model": "agy/gemini-4-hydrogen-low", "context": "fresh", "task": "Check it"});
+    let run = tokio::spawn(async move {
+        runner.execute_subagent_detailed(CallId::new("agy-noticed"), input, CancellationToken::new()).await
+    });
+    let answers = || {
+        let child = f.events(&sid, "subagent.started").first()?["child_id"].as_str()?.to_owned();
+        (!f.events(&child, "message.part").is_empty()).then_some(child)
+    };
+    let child = f.until("the first words of the child", answers).await;
+    (sid, child, run)
+}
+
 /// The CLI reads input only when a turn starts: the notice ends the turn between two tool calls and opens the next one.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_running_agy_child_reads_the_quota_notice_as_the_input_of_its_next_turn() {
@@ -180,31 +206,7 @@ async fn a_running_agy_child_reads_the_quota_notice_as_the_input_of_its_next_tur
         })
         .unwrap();
     bridge.query_usage().await.unwrap();
-    let step = json!({"event":"step_update", "step_update":{
-        "step_type":"agent_response", "state":"DONE", "step_index":0, "text_delta":"half done",
-        "usage":{"input_tokens":7, "output_tokens":3, "cache_read_tokens":2, "thinking_tokens":1}
-    }});
-    mock.push(vec![agy_init_line("noticed"), step.to_string()], Duration::from_secs(60));
-    mock.push(vec![agy_init_line("noticed"), agy_result_line("noticed", "wrapped up")], Duration::ZERO);
-    let sid = f.create();
-    let runner = parent_runner(&f, &sid);
-    let input = json!({"name": "scan", "model": "agy/gemini-4-hydrogen-low", "context": "fresh", "task": "Check it"});
-    let child = tokio::spawn(async move {
-        runner.execute_subagent_detailed(CallId::new("agy-noticed"), input, CancellationToken::new()).await
-    });
-    let child_id = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let started = f.events(&sid, "subagent.started");
-            if let Some(id) = started.first().and_then(|event| event["child_id"].as_str()) {
-                if !f.events(id, "message.part").is_empty() {
-                    break id.to_owned();
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the child answers");
+    let (sid, child_id, child) = agy_child_in_a_turn(&f, &mock).await;
     let tool = f.service.registry.bridge_mcp().tool_activity(&child_id).start();
     f.service.quota_tick(auth::now_ms()).unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -223,6 +225,26 @@ async fn a_running_agy_child_reads_the_quota_notice_as_the_input_of_its_next_tur
         let states: Vec<_> =
             warnings.iter().filter(|e| e["code"] == "QUOTA_CHILD_NOTICE").map(|e| e["state"].clone()).collect();
         assert_eq!(states, ["told"], "{warnings:?}");
+    }
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_to_a_running_agy_child_is_the_input_of_its_next_turn() {
+    let f = Fixture::new();
+    let mock = Arc::new(AgyMock::new());
+    install_agy(&f.service.registry, mock.clone());
+    f.service.registry.set_test_availability("agy", true);
+    let (sid, child_id, child) = agy_child_in_a_turn(&f, &mock).await;
+    let message = json!({"action":"send", "names":["scan"], "task":"Look at b.rs too"});
+    let sent = f.subagent(&sid, message).await;
+    assert!(!sent.is_error && sent.output.contains(r#""state":"delivered""#), "{}", sent.output);
+    let (result, _) = tokio::time::timeout(Duration::from_secs(60), child).await.expect("the child ends").unwrap();
+    assert!(!result.is_error && result.output.contains("wrapped up"), "{}", result.output);
+    let prompt = mock.stdin.lock().unwrap()[1].clone();
+    assert!(prompt.contains("Look at b.rs too"), "{prompt}");
+    for stream in [&sid, &child_id] {
+        let shown = f.events(stream, "subagent.message");
+        assert_eq!(shown.iter().map(|e| e["state"].clone()).collect::<Vec<_>>(), ["delivered"], "{shown:?}");
     }
 }
 

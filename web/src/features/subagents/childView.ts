@@ -149,6 +149,8 @@ function deliveredReport({ type, data, at_ms }: DurableEvent): LatestReport | un
 
 interface ChildRoundAcc {
   taskText: string;
+  /** The first message of a round is its task. The later ones are interjections and notices. */
+  taskGiven: boolean;
   toolEvents: DurableEvent[];
   partText: string;
   messageParts: Map<string, string>;
@@ -168,6 +170,7 @@ interface ChildRoundAcc {
 function createChildRoundAcc(): ChildRoundAcc {
   return {
     taskText: "",
+    taskGiven: false,
     toolEvents: [],
     partText: "",
     messageParts: new Map(),
@@ -192,7 +195,10 @@ function applyChildRoundEvent(acc: ChildRoundAcc, e: DurableEvent): void {
     if (!acc.taskText && typeof d.text === "string" && d.text.trim()) acc.taskText = d.text;
   } else if (e.type === "message.finalized") {
     if (d.role === "user") {
-      if (typeof d.text === "string" && d.text.trim()) acc.taskText = d.text;
+      if (!acc.taskGiven && typeof d.text === "string" && d.text.trim()) {
+        acc.taskText = d.text;
+        acc.taskGiven = true;
+      }
     } else if (d.role === "assistant") {
       const id = asStr(d.message_id);
       acc.deferredAssistantId = d.content_deferred === true ? id : undefined;
@@ -215,7 +221,7 @@ function applyChildRoundEvent(acc: ChildRoundAcc, e: DurableEvent): void {
         if (id) acc.messageParts.set(id, (acc.messageParts.get(id) ?? "") + d.text);
       }
     }
-  } else if (e.type === "tool.state") {
+  } else if (e.type === "tool.state" || e.type === "subagent.message") {
     acc.toolEvents.push(e);
   } else if (e.type === "note.recorded") {
     const note = childNote(e);

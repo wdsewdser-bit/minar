@@ -7,15 +7,15 @@ use super::*;
 use crate::runtime_bridge::test_support::{until, Fixture};
 
 /// A child in the middle of a turn, whose account is over the threshold.
-struct Running {
-    f: Fixture,
-    parent: String,
-    child: String,
+pub(in crate::runtime_bridge) struct Running {
+    pub f: Fixture,
+    pub parent: String,
+    pub child: String,
 }
 
 impl Running {
     /// The parent spends the same account.
-    async fn start() -> Self {
+    pub async fn start() -> Self {
         let (f, parent, ..) = fixture().await;
         Self::start_below(parent.clone(), f, &parent).await
     }
@@ -24,11 +24,8 @@ impl Running {
         // This reading resets in five hours, later than any tick that expects it to last.
         send(&f, &f.service, on_the_account, "next-high").await;
         finished(&f, on_the_account, 1).await;
-        f.service.ensure_session(&parent).unwrap();
-        let runner = f.service.sessions.lock().unwrap()[&parent].session_tool_runner.clone();
         let input = json!({"name":"scan","model":format!("{PROVIDER}/{MODEL}"),"context":"fresh","task":"child-works"});
-        let (call, origin) = (CallId::new("dispatch-scan"), Some(RunId::new("test-origin")));
-        let dispatched = runner.dispatch_subagent(call, input, CancellationToken::new(), origin).await;
+        let dispatched = f.subagent(&parent, input).await;
         assert!(!dispatched.is_error, "{}", dispatched.output);
         let child = until("the child starts", || {
             f.events(&parent, "subagent.started").first()?["child_id"].as_str().map(str::to_owned)
@@ -39,7 +36,7 @@ impl Running {
         running
     }
 
-    fn path(&self, name: &str) -> PathBuf {
+    pub fn path(&self, name: &str) -> PathBuf {
         self.f._dir.path().join(name)
     }
 
@@ -51,7 +48,7 @@ impl Running {
         tick_without_writing(&self.f, auth::now_ms() + later_ms);
     }
 
-    fn steers(&self) -> Vec<Value> {
+    pub fn steers(&self) -> Vec<Value> {
         let log = std::fs::read_to_string(self.path("steers.jsonl")).unwrap_or_default();
         log.lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
     }

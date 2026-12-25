@@ -151,7 +151,7 @@ impl SessionToolRunner {
     }
 
     /// What a call does to the workspace, for its card and the soft gate: `read`, `mutate` or `exec`.
-    fn effect_class(&self, name: &str, input: &Value) -> &'static str {
+    pub(in crate::runtime_bridge) fn effect_class(&self, name: &str, input: &Value) -> &'static str {
         if harness_tools::mcp::is_mcp_tool_name(name) {
             let info = self.mcp_host.as_ref().and_then(|host| host.tool_info(name));
             let read_only = info.is_some_and(|tool| tool.read_only_hint == Some(true) && tool.name != mcp::HOST_INPUT);

@@ -105,6 +105,11 @@ impl<'a> Fence<'a> {
     /// Wait until nothing runs any more that cannot change hands.
     async fn drain(&mut self) -> Hot<()> {
         let service = self.service;
+        // First of all: a child that is held at a step boundary reads nothing.
+        while let Some(unread) = service.unread_child_messages() {
+            self.waiting = unread;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         // Before the probes, which may take a while: no native turn begins another step in that time.
         self.arm_native().await?;
         service.registry.cache_keepalive.hot_probes.close().await;

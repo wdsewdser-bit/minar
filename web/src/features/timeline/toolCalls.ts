@@ -29,6 +29,27 @@ export function subagentEventState(previous: ToolData, event: DurableEvent): Too
   return {};
 }
 
+/** What a call does with subagents that are already there: list, wait, send or stop. A dispatch has no action, and a
+ *  message to a subagent that has ended becomes a dispatch. */
+export function childAction(tool: ToolData): string | undefined {
+  if (tool.name !== "subagent" || tool.child_id) return undefined;
+  const action = (tool.arguments as ToolData | undefined)?.action;
+  return typeof action === "string" ? action : undefined;
+}
+
+/** A message belongs to the call that sent it. In the log of the subagent, which has no such call, it is a row of its
+ *  own. */
+function addMessage(calls: Map<string, ToolData>, message: ToolData) {
+  const callId = String(message.call_id);
+  const call = calls.get(callId);
+  if (call) {
+    calls.set(callId, { ...call, messages: [...((call.messages as ToolData[] | undefined) ?? []), message] });
+  } else {
+    const key = `message-${String(message.message_id)}`;
+    calls.set(key, { ...message, name: "subagent.message", call_id: key });
+  }
+}
+
 /** One prefetch card per input id. Some events carry only the call id, which is "prefetch-" and the input id. */
 const prefetchKey = (d: ToolData) =>
   "prefetch-" + String(d.input_id ?? String(d.call_id ?? "").replace(/^prefetch-/, ""));
@@ -86,6 +107,10 @@ export function toolCalls(events: DurableEvent[]): Map<string, ToolData> {
     }
     if (e.type.startsWith("prefetch.")) {
       mergePrefetch(calls, e);
+      continue;
+    }
+    if (e.type === "subagent.message") {
+      addMessage(calls, e.data);
       continue;
     }
     if (
