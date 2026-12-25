@@ -2070,14 +2070,14 @@ export class ClaudeBridgeSession {
     }
 
     const abortController = new AbortController();
-    const team =
-      !interactive &&
-      teamUpdates(
-        p.teamUpdatesEndpoint,
-        p.mcpServers?.harness?.env?.HARNESS_MCP_TOKEN,
-        (code, text) => this.emitWarning(code, text),
-        (work) => this.#hostCall(work),
-      );
+    const team = interactive
+      ? undefined
+      : teamUpdates(
+          p.teamUpdatesEndpoint,
+          p.mcpServers?.harness?.env?.HARNESS_MCP_TOKEN,
+          (code, text) => this.emitWarning(code, text),
+          (work) => this.#hostCall(work),
+        );
     let initialPrompt = p.prompt;
     let teamTail = "",
       confirmFirstTeamOffer;
