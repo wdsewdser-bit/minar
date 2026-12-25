@@ -1,6 +1,7 @@
 //! Goes on with a turn after the model answered: run its tools, ask again, or finish.
 
 use super::tool_batch::{book_tool_effects, ToolBatchRunner};
+use super::window::Boundary;
 use super::*;
 
 impl<B, T> SessionActor<B, T>
@@ -119,7 +120,7 @@ where
         if notes.notes.is_empty() {
             return Some(turn);
         }
-        let rolled_over = match self.maybe_roll_over(&mut turn, true).await {
+        let rolled_over = match self.maybe_roll_over(&mut turn, Boundary::Notes).await {
             Ok(rolled_over) => rolled_over,
             Err(error) => {
                 self.finish_turn(turn, RunStatus::Failed, Some(error.to_string())).await;
@@ -215,7 +216,7 @@ where
             .then(|| format!("max steps per turn ({}) exceeded", self.max_steps_per_turn))
     }
 
-    fn push_assistant_message(
+    pub(super) fn push_assistant_message(
         &mut self,
         turn: &mut ActiveTurn,
         blocks: Vec<Block>,
@@ -233,14 +234,14 @@ where
     }
 }
 
-fn append_paragraph(text: &mut String, more: &str) {
+pub(super) fn append_paragraph(text: &mut String, more: &str) {
     if !text.is_empty() && !more.is_empty() {
         text.push('\n');
     }
     text.push_str(more);
 }
 
-fn reply_blocks(reasoning: String, text: String) -> Vec<Block> {
+pub(super) fn reply_blocks(reasoning: String, text: String) -> Vec<Block> {
     let mut blocks = Vec::new();
     if !reasoning.is_empty() {
         blocks.push(Block::Reasoning { text: reasoning, signature: None });

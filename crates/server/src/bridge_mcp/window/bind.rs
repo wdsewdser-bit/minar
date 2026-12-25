@@ -33,7 +33,9 @@ impl BridgeMcpServer {
     fn api_window_of(&self, sid: &str, run: &str) -> Option<(SessionMcpRegistration, Arc<WindowTurn>)> {
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");
         let reg = sessions.get(sid)?;
-        let turn = reg.api_window.as_ref().filter(|w| w.api_run(run))?;
+        // A command line client calls its tools over MCP, and that looks for the window in the other place.
+        let of_client = reg.window.as_ref().filter(|w| w.is_automatic() && w.in_turn);
+        let turn = reg.api_window.as_ref().or(of_client).filter(|w| w.api_run(run))?;
         Some((reg.clone(), Arc::clone(turn)))
     }
 
@@ -45,7 +47,9 @@ impl BridgeMcpServer {
     ) -> BoxFuture<Option<WindowVerdict>> {
         let active = self.api_window_of(sid, run);
         Box::pin(async move {
-            let (reg, turn) = active?;
+            let (mut reg, turn) = active?;
+            // Only a run that goes on asks. The token here may be that of a provider step that has ended.
+            reg.turn_cancel = Default::default();
             Some(turn.boundary(&reg, &boundary).await)
         })
     }
@@ -94,6 +98,7 @@ impl BridgeMcpServer {
         })
     }
 
+    /// The window of a child that has no actor: its model cannot open a new one.
     pub(crate) fn pin_agy_window(
         &self,
         sid: &str,
@@ -104,6 +109,20 @@ impl BridgeMcpServer {
         limit: Option<u64>,
         enable_mistake_notes: bool,
     ) -> (PinnedBridgeCatalog, Option<Arc<WindowTurn>>) {
+        let turn = WindowTurn::automatic(String::new(), sid.to_owned(), run, store, dispatcher, limit)
+            .with_mistake_trial(enable_mistake_notes);
+        self.bind_agy_window(sid, base, turn, None)
+    }
+
+    /// The window of a step that the command line client of AGY runs. With `in_turn`, the settings of the session, its
+    /// model may open a new one before the turn is over.
+    pub(crate) fn bind_agy_window(
+        &self,
+        sid: &str,
+        base: PinnedBridgeCatalog,
+        turn: WindowTurn,
+        in_turn: Option<&harness_types::HarnessFeatures>,
+    ) -> (PinnedBridgeCatalog, Option<Arc<WindowTurn>>) {
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");
         let Some(reg) = sessions
             .get(sid)
@@ -111,13 +130,21 @@ impl BridgeMcpServer {
         else {
             return (base, None);
         };
-        let mistake_trial = reg.mistake_trial_allowed(enable_mistake_notes);
+        let in_turn = in_turn.filter(|_| reg.actor.is_some());
+        let mistake_trial = reg.mistake_trial_allowed(turn.mistake_trial());
         let mut tools = base.tools.to_vec();
-        extend_automatic(&mut tools, "inputSchema", mistake_trial, false);
+        extend_automatic(&mut tools, "inputSchema", mistake_trial, in_turn.is_some());
         let id = blake3::hash(&serde_json::to_vec(&tools).expect("serialize MCP catalog")).to_hex().to_string();
         let tools = reg.catalogs.lock().expect("mcp catalogs").get_or_insert_with(id.clone(), || tools.into());
-        let turn = WindowTurn::automatic(id.clone(), sid.to_owned(), run, store, dispatcher, limit)
-            .with_mistake_trial(mistake_trial);
+        let mut turn = turn.with_mistake_trial(mistake_trial);
+        turn.catalog.clone_from(&id);
+        if in_turn.is_some() {
+            turn = turn.with_in_turn(in_turn, reg.access.is_subagent);
+            // Each window of a run is a step of its own, but the counters are those of the run.
+            if let Some(previous) = reg.window.as_ref().filter(|w| w.in_turn && w.api_run(&turn.run)) {
+                turn = turn.inherit(previous);
+            }
+        }
         (PinnedBridgeCatalog { id, tools }, Some(Arc::new(turn)))
     }
 

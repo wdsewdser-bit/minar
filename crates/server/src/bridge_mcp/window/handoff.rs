@@ -5,6 +5,8 @@ use super::*;
 pub(super) const SWITCH: &str = "context.bridge_handoff";
 /// A native API channel opened a fresh window inside a run.
 pub(super) const API_WINDOW: &str = "context.api_window";
+/// How long no other call may begin or end until the calls of a reply count as complete.
+const REPLY_QUIET: std::time::Duration = std::time::Duration::from_millis(400);
 
 #[derive(Clone)]
 pub(super) struct Pending {
@@ -115,6 +117,38 @@ impl WindowTurn {
             return WindowVerdict::Switch;
         }
         WindowVerdict::Stay(notice)
+    }
+
+    /// A command line client does not say when its model answers again, but it runs no tool for a while before that.
+    /// `idle` is how long none ran until this call. A failed ledger write only blocks a switch in its own reply.
+    pub(in crate::bridge_mcp) async fn begin_client_call(&self, idle: Option<std::time::Duration>) {
+        if self.in_turn && self.is_automatic() && idle.is_some_and(|idle| idle >= REPLY_QUIET) {
+            self.state.lock().await.batch_ledger_failed = false;
+        }
+    }
+
+    /// The model of a command line client asked for a new window. The client runs its loop by itself, so its step has to
+    /// end first. It asks its model again as soon as it has every result of the reply: the caller keeps this one back
+    /// until the other calls are done. `Some`: the window stays, and why.
+    pub(in crate::bridge_mcp) async fn end_client_step(&self, reg: &SessionMcpRegistration) -> Option<String> {
+        let step = reg.turn_jobs.as_ref().filter(|_| self.in_turn && self.is_automatic())?;
+        // The request counts once the step ends for it. Until then the user may stop the turn.
+        self.state.lock().await.requested = false;
+        reg.activity.wait_quiet(REPLY_QUIET).await;
+        let mut state = self.state.lock().await;
+        let refused = if state.batch_ledger_failed {
+            Some(LEDGER_BATCH_FAILED.to_owned())
+        } else {
+            unsafe_boundary_reason(reg).or_else(|| self.voluntary(&state.window, true).unwrap_or_else(Some))
+        };
+        let Some(reason) = refused else {
+            state.requested = true;
+            step.stop_provider_step();
+            return None;
+        };
+        state.model_requested = false;
+        let refusal = self.reject_at_boundary(&state.window.native, &reason).ok()?;
+        refusal["switch_rejected"].as_str().map(str::to_owned)
     }
 
     /// Open the next window's state and build its first message from the same sources as Claude's.

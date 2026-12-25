@@ -1,5 +1,7 @@
 //! Handles what the work of a turn returned: a step, its tools, a consult or a decision.
 
+use super::step_output::{append_paragraph, reply_blocks};
+use super::window::Boundary;
 use super::*;
 
 impl<B, T> SessionActor<B, T>
@@ -120,7 +122,8 @@ where
         }
     }
 
-    async fn on_step_failed(&mut self, mut turn: ActiveTurn, StepFailure { error, text, .. }: StepFailure) {
+    async fn on_step_failed(&mut self, mut turn: ActiveTurn, failure: StepFailure) {
+        let StepFailure { error, text, reasoning_text, .. } = failure;
         // The provider keeps the cache of the last request that worked.
         self.pending_cache_request = None;
         let (ran_tools, stop) = self.absorb_native_tools(&mut turn).await;
@@ -129,8 +132,7 @@ where
             return;
         }
         if matches!(error, ProviderError::Cancelled) {
-            turn.interrupted_text = text;
-            self.finish_turn(turn, RunStatus::Cancelled, None).await;
+            self.on_step_cut(turn, text, reasoning_text).await;
             return;
         }
         let message = error.to_string();
@@ -148,6 +150,34 @@ where
         turn.failure_can_pass = matches!(error, ProviderError::Transport { retryable: true, .. });
         turn.quota_recovery_scheduled = self.backend.schedule_quota_recovery(&self.session_id, &turn.run_id, &error);
         self.finish_turn(turn, RunStatus::Failed, Some(message)).await;
+    }
+
+    /// The step was ended although nobody cancelled the turn. That is how a native run comes to a new window.
+    async fn on_step_cut(&mut self, mut turn: ActiveTurn, text: String, reasoning: String) {
+        let (known, next_seq) = (turn.messages.len(), self.next_msg_seq);
+        let blocks = reply_blocks(reasoning.clone(), text.clone());
+        if !blocks.is_empty() {
+            self.push_assistant_message(&mut turn, blocks, Vec::new());
+        }
+        let failed = match self.maybe_roll_over(&mut turn, Boundary::NativeStep).await {
+            Ok(true) => {
+                append_paragraph(&mut turn.reasoning_text, &reasoning);
+                append_paragraph(&mut turn.assistant_text, &text);
+                match self.step_limit_reached(&turn) {
+                    None => return self.go_on(turn).await,
+                    reason => reason,
+                }
+            }
+            Ok(false) => {
+                turn.messages.truncate(known);
+                self.next_msg_seq = next_seq;
+                turn.interrupted_text = text;
+                None
+            }
+            Err(error) => Some(error.to_string()),
+        };
+        let status = if failed.is_some() { RunStatus::Failed } else { RunStatus::Cancelled };
+        self.finish_turn(turn, status, failed).await;
     }
 
     /// The middle tier, borrowed after repeated failures, does not answer. Returns whether the same request can go to
