@@ -240,7 +240,7 @@ test("the App in a browser", { timeout: SCENARIO_MS }, async (t) => {
       await keyboard.press("ArrowRight");
       assert.equal(await focused(), "Active (on)");
       await keyboard.press("End");
-      assert.equal(await focused(), "Automatic (on)");
+      assert.equal(await focused(), "Auto (on)");
       await keyboard.press("ArrowRight");
       assert.equal(await focused(), "All (on)", "from the last choice to the first");
       await keyboard.press("Tab");
