@@ -26,6 +26,7 @@ test("an archive has what the bridge loads, and no tests", () => {
     "bridge/claude/session.mjs",
     "bridge/claude/protocol.json",
     "runners/run-code/sandbox_worker.mjs",
+    "runners/run-code/guest/tools.js",
   ]) {
     assert.ok(files.includes(file), file);
   }
@@ -38,21 +39,27 @@ test("an archive has what the bridge loads, and no tests", () => {
 test("every way to load a file is followed, and a missing file stops the packing", (t) => {
   const root = directory(t, {
     "a/main.mjs":
-      'import { x } from "./x.mjs";\nimport "../b/side.mjs";\nawait import("./late.mjs");\nnew URL("./data.json", import.meta.url);',
+      'import { x } from "./x.mjs";\nimport "../b/side.mjs";\nawait import("./late.mjs");\nnew URL("./data.json", import.meta.url);\nnew URL("./parts/", import.meta.url);',
     "a/x.mjs": 'export * from "./main.mjs";\nimport "node:fs";\nnew URL("../deploy-release.json", import.meta.url);',
     "a/late.mjs": "",
     "a/data.json": "{}",
+    "a/parts/one.js": "",
+    "a/parts/two.js": "",
     "b/side.mjs": "",
     "b/broken.mjs": 'import "./gone.mjs";',
+    "b/computed.mjs": "new URL(`./${name}.js`, import.meta.url);",
   });
   assert.deepEqual(withImports(root, ["a/main.mjs"]), [
     "a/data.json",
     "a/late.mjs",
     "a/main.mjs",
+    "a/parts/one.js",
+    "a/parts/two.js",
     "a/x.mjs",
     "b/side.mjs",
   ]);
   assert.throws(() => withImports(root, ["b/broken.mjs"]), { code: "ENOENT" });
+  assert.throws(() => withImports(root, ["b/computed.mjs"]), /b\/computed\.mjs: .* computed URL/);
 });
 
 test("a licence passes when the choice it gives can be met", () => {

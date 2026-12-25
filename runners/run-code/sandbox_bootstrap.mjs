@@ -20,7 +20,8 @@ const GUEST_FILES = [
   "install",
 ];
 
-const read = (name) => readFileSync(new URL(`./guest/${name}.js`, import.meta.url), "utf8");
+const GUEST = new URL("./guest/", import.meta.url);
+const read = (name) => readFileSync(new URL(`${name}.js`, GUEST), "utf8");
 
 /** Prepares a new sandbox: it runs in each before the script does. */
 export const SANDBOX_BOOTSTRAP_SCRIPT = new vm.Script(
