@@ -1,4 +1,4 @@
-<!-- source: CHANGELOG.md 8a96b6ed3a69 -->
+<!-- source: CHANGELOG.md 457fc6fe844a -->
 
 [English](CHANGELOG.md)
 
@@ -22,4 +22,4 @@
 - 操作前的审批，以及在你自己的网络里用配对码接入的手机。
 - 会话备份的检查。Windows 上还有部署脚本，不用重启就能更新你自己构建的版本。
 
-需要知道：网页界面是中文，终端界面和命令行是英文。Minar 是为一个人做的，不是沙箱。让其他设备连进来之前，请先读[安全](https://github.com/wdsewdser-bit/minar/blob/main/SECURITY.zh-CN.md)。
+需要知道：网页界面有英文和中文，终端界面和命令行是英文。Minar 是为一个人做的，不是沙箱。让其他设备连进来之前，请先读[安全](https://github.com/wdsewdser-bit/minar/blob/main/SECURITY.zh-CN.md)。

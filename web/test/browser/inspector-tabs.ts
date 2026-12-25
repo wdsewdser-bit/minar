@@ -11,7 +11,7 @@ test("large counts never push an inspector tab out of reach", { timeout: SCENARI
         {
           missed: [],
           picked: ["diff", "context", "jobs", "agents", "ledger", "auto", "close"],
-          scrolls: false,
+          tooWide: 0,
         },
         `panel width ${width}`,
       );

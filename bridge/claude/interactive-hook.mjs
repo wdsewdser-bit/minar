@@ -28,7 +28,7 @@ export function statusQuota(rateLimits) {
 if (
   process.env.HARNESS_PTY_EVENTS &&
   process.argv[2] &&
-  ["start", "prompt", "stop", "failure", "status"].includes(process.argv[2])
+  ["start", "prompt", "stop", "failure", "notice", "status"].includes(process.argv[2])
 ) {
   const event = process.argv[2];
   try {
@@ -42,6 +42,10 @@ if (
       payload.text_hash = stopTextHash(d.last_assistant_message);
     if (event === "failure")
       payload.kind = typeof d.error === "string" && /^[\w-]{1,60}$/.test(d.error) ? d.error : "api_error";
+    if (event === "notice") {
+      payload.asks = d.notification_type === "permission_prompt";
+      payload.refused = d.message === "Session paused"; // the menu after an answer that the safeguards stopped
+    }
     if (event === "status") payload.usage = statusQuota(d.rate_limits);
     fs.appendFileSync(process.env.HARNESS_PTY_EVENTS, JSON.stringify(payload) + "\n", {
       encoding: "utf8",

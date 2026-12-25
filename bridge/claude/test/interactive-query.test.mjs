@@ -71,6 +71,8 @@ function answer(scenario, { value, sid, transcript, event, append }) {
   if (scenario === "error") return event("failure", { kind: "overloaded" });
   if (scenario === "rate") return event("failure", { kind: "rate_limit" });
   if (scenario === "interrupt") return;
+  if (scenario === "question") return event("notice", { asks: true, refused: false });
+  if (scenario === "refused-empty") return event("notice", { asks: true, refused: true });
   const usage = {
     input_tokens: 42,
     output_tokens: 4,
@@ -125,6 +127,13 @@ function answer(scenario, { value, sid, transcript, event, append }) {
         event("stop", { text_hash: stopTextHash("DONE") });
       }, 400);
     },
+    refused() {
+      // The CLI asks once more by itself. Then it waits in a menu, and no Stop hook runs.
+      const refusal = { stop_reason: "refusal", stop_details: { type: "refusal", category: "cyber" } };
+      const again = { type: "user", sessionId: sid, isMeta: true, message: { role: "user", content: "Go on" } };
+      append(text("Half", refusal), again, text("Half again", { id: "request-2", ...refusal }));
+      event("notice", { asks: true, refused: true });
+    },
     "empty-terminal"() {
       append(row("end", [], { stop_reason: "end_turn" }));
       return "";
@@ -163,7 +172,7 @@ function answer(scenario, { value, sid, transcript, event, append }) {
   };
   append(row("thinking", [{ type: "thinking", thinking: "brief" }]));
   const expected = (transcripts[scenario] ?? transcripts.ok)();
-  if (scenario === "slow-tool") return;
+  if (scenario === "slow-tool" || scenario === "refused") return;
   if (scenario !== "no-quota")
     event("status", { usage: statusQuota({ five_hour: { used_percentage: 12, resets_at: 1_800_000_000 } }) });
   event("stop", expected === undefined ? {} : { text_hash: stopTextHash(expected) });
@@ -371,6 +380,48 @@ test("Stop hook publishes a digest rather than the raw final text", (t) => {
   });
 });
 
+test("the hook of a notice says whether the CLI asks something, and nothing else of it", (t) => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "claude-notice-hook-"));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  const events = path.join(temp, "events.jsonl");
+  const notice = { session_id: "sid", prompt_id: "p", cwd: "private" };
+  for (const input of [
+    { ...notice, notification_type: "permission_prompt", message: "Session paused" },
+    { ...notice, notification_type: "permission_prompt", message: "Claude needs your permission" },
+    { ...notice, notification_type: "idle_prompt", message: "Claude is waiting for your input" },
+  ]) {
+    const hook = fileURLToPath(new URL("../interactive-hook.mjs", import.meta.url));
+    const child = spawnSync(process.execPath, [hook, "notice"], {
+      env: { HARNESS_PTY_EVENTS: events },
+      input: JSON.stringify(input),
+    });
+    assert.equal(child.status, 0);
+  }
+  const published = fs.readFileSync(events, "utf8").trim().split("\n").map(JSON.parse);
+  const row = { event: "notice", session_id: "sid", prompt_id: "p" };
+  assert.deepEqual(published, [
+    { ...row, asks: true, refused: true },
+    { ...row, asks: true, refused: false },
+    { ...row, asks: false, refused: false },
+  ]);
+});
+
+for (const [scenario, said] of [
+  ["refused", "API Error: the safeguards flagged this message. Details: [cyber]"],
+  ["refused-empty", "API Error: the safeguards flagged this message."],
+]) {
+  test("the menu after an answer that the safeguards stopped ends the turn: " + scenario, {
+    timeout: HANG_MS,
+  }, async (t) => {
+    const f = fixture(t, scenario);
+    const end = (await collect(f.query({ prompt: "hello", options: f.options }))).at(-1);
+    // The host knows a block by these words, and tries again with the same model.
+    assert.deepEqual([end.type, end.is_error, end.result], ["result", true, said]);
+    assert.equal(f.calls[0].settings.switchModelsOnFlag, false, "the CLI does not go on with another model by itself");
+    assert.equal(f.inputs.at(-1).type, "kill");
+  });
+}
+
 test("an explicitly terminal assistant record may have no body", async (t) => {
   const f = fixture(t, "empty-terminal");
   const frames = await collect(f.query({ prompt: "hello", options: f.options }));
@@ -481,6 +532,7 @@ for (const [scenario, code, limit] of [
   ["twice", "PTY_PROMPT_MISMATCH"],
   ["crash", "PTY_CLI_EXIT"],
   ["error", "PTY_API_FAILED"],
+  ["question", "PTY_QUESTION"],
   ["rate", "PTY_RATE_LIMIT"],
   ["tool", "PTY_UNEXPECTED_TOOL"],
   ["row-rate", "PTY_RATE_LIMIT"],
@@ -570,7 +622,7 @@ test("self-check no-login is explicit and does not load SDK", async (t) => {
     sdkModuleLoader: () => assert.fail("SDK fallback"),
   });
   assert.equal(selfcheck.preferred_transport, "none");
-  await assert.rejects(supportedModels(INTERACTIVE), /不调用 SDK/);
+  await assert.rejects(supportedModels(INTERACTIVE), /the SDK is not called/);
 });
 
 test("session rejects unsupported modes, tools, forks, and steer; interrupt confirms kill", async (t) => {

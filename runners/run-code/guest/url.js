@@ -6,7 +6,7 @@ const optionalSecond = (args) => textsOf(args[1] === undefined ? args.slice(0, 1
 
 /** What a list of names and values is made from: a text to parse, or pairs of texts. */
 function paramsInit(init) {
-  if (init === undefined || init === null) return [];
+  if (init === undefined) return [];
   if (init !== _Object(init)) return `${init}`;
   if (init[_Symbol.iterator] === undefined) return _Object_keys(init).map((name) => [name, `${init[name]}`]);
   // The host refuses what is no pair.

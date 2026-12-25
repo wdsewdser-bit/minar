@@ -20,4 +20,4 @@ The first public release. [Getting started](https://github.com/wdsewdser-bit/min
 - Approvals for actions, and phones that are paired with a code in your own network.
 - A check for backups of sessions. On Windows also deployment scripts that update your own build without a restart.
 
-Good to know: the web interface is in Chinese, the terminal interface and the command line are in English. Minar is made for one person and is not a sandbox. Read [Security](https://github.com/wdsewdser-bit/minar/blob/main/SECURITY.md) before you open it to other devices.
+Good to know: the web interface is in English and Chinese, the terminal interface and the command line are in English. Minar is made for one person and is not a sandbox. Read [Security](https://github.com/wdsewdser-bit/minar/blob/main/SECURITY.md) before you open it to other devices.

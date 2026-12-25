@@ -134,6 +134,8 @@ export class TurnTranscript {
   #last;
   /** A tool has ended, and the model has not answered since. */
   #awaitingReply = false;
+  /** What the safeguards saw in the last answer, when they stopped it. */
+  #refusedFor;
   #openTools = new Set();
   #usageById = new Map();
   #finalText = "";
@@ -166,6 +168,7 @@ export class TurnTranscript {
       if (!answer) continue;
       if (!this.#last) yield { type: "system", subtype: "init", session_id: this.#sid, model: this.#model };
       this.#addAnswer(answer.message);
+      this.#refusedFor = row.message.stop_details?.category;
       yield answer;
     }
   }
@@ -218,5 +221,11 @@ export class TurnTranscript {
       result: this.#finalText,
       usage: combinedUsage(this.#usageById),
     };
+  }
+
+  /** The end of a turn whose answer the safeguards stopped. The host knows a block by these words, and tries again. */
+  refusal() {
+    const details = this.#refusedFor ? ` Details: [${this.#refusedFor}]` : "";
+    return { ...this.result(), is_error: true, result: "API Error: the safeguards flagged this message." + details };
   }
 }

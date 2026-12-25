@@ -1,4 +1,4 @@
-<!-- source: docs/getting-started.md c5fba66879bf -->
+<!-- source: docs/getting-started.md 6df91b16cbad -->
 
 [English](../getting-started.md)
 
@@ -6,7 +6,7 @@
 
 Minar 是运行在你自己电脑上的编程助手。装好一个程序，启动它，接入模型，就可以在浏览器、终端或手机上用它干活。
 
-网页界面是中文，终端界面和命令行是英文。
+网页界面默认是英文。要换成中文，打开 `Settings` → `Appearance and general`，把 `Language` 改成 `中文`。终端界面和命令行是英文。
 
 ## 需要准备什么
 

@@ -90,8 +90,7 @@ up.
 .\scripts\harness-service.ps1 start
 ```
 
-The script works with the version that was deployed last. The service does not start with Windows: run `start` after you have signed in. The messages of
-this script are in Chinese.
+The script works with the version that was deployed last. The service does not start with Windows: run `start` after you have signed in.
 
 ## While developing
 
