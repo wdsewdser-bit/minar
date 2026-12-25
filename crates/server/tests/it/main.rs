@@ -1,4 +1,12 @@
-//! 安全、边界及补发黄金契约 / Security, negative boundaries and replay golden contracts.
+//! The server from outside: HTTP, WebSocket, devices and the replay of events.
+
+mod attachments_http;
+mod claude_bridge_deps;
+mod lan_pairing;
+mod loopback_defaults;
+mod streaming;
+mod web_only;
+
 use axum::{
     body::Body,
     http::{HeaderMap, Request, StatusCode},
