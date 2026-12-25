@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use super::agy_models::{agy_credentials_exist, agy_login_reason, discover_agy_models, merge_agy_models};
 use super::claude_models::{claude_models, claude_models_command, merge_claude_models};
-use super::cli_probe::{cli, probe_cli};
+use super::cli_probe::{cli, probe_cli, CliProbeOutput};
 use super::config::ProviderConfig;
 use crate::CLAUDE_FALLBACK;
 
@@ -32,6 +32,9 @@ fn anthropic_fallbacks(p: &ProviderConfig) -> Vec<String> {
         .collect()
 }
 
+/// What the settings page shows of a provider: its models, whether it answers, and what is wrong if it does not.
+///
+/// `key` is the API key of a provider that has one. `discover_agy` also asks the AGY program for its models.
 pub async fn inspect_with_key(
     p: &ProviderConfig,
     clock: &dyn harness_types::Clock,
@@ -39,8 +42,36 @@ pub async fn inspect_with_key(
     channel: crate::ClaudeChannel,
     key: Option<String>,
 ) -> Value {
-    let checked = clock.now_ms();
-    let mut result = json!({"provider_id":p.id,"kind":p.kind,"base_url":p.base_url,"api_key_env":p.api_key_env,"models":p.with_custom_models(&p.models),"available":false,"connectivity":"unchecked","conversation_status":"unavailable","checked_at_ms":checked,"models_source":"fallback","models_error":null,"account":null,"key_set":false});
+    let mut result = not_asked(p, clock.now_ms());
+    if p.kind == "agy" {
+        inspect_agy(p, discover_agy, &mut result).await;
+    } else if !p.kind.starts_with("claude") {
+        inspect_api(p, key, &mut result).await;
+    } else if channel == crate::ClaudeChannel::InteractiveCli {
+        inspect_interactive_claude(channel, &mut result).await;
+    } else {
+        inspect_claude(channel, &mut result).await;
+    }
+    result
+}
+
+/// The answer while nothing was asked: the saved models, not available.
+fn not_asked(p: &ProviderConfig, now_ms: i64) -> Value {
+    let mut result = json!({
+        "provider_id": p.id,
+        "kind": p.kind,
+        "base_url": p.base_url,
+        "api_key_env": p.api_key_env,
+        "models": p.with_custom_models(&p.models),
+        "available": false,
+        "connectivity": "unchecked",
+        "conversation_status": "unavailable",
+        "checked_at_ms": now_ms,
+        "models_source": "fallback",
+        "models_error": null,
+        "account": null,
+        "key_set": false,
+    });
     if !p.custom_models.is_empty() {
         result["custom_models"] = json!(p.custom_models);
     }
@@ -51,120 +82,142 @@ pub async fn inspect_with_key(
     if !p.model_extra_body.is_empty() {
         result["model_extra_body"] = json!(p.model_extra_body);
     }
-    if p.kind == "agy" {
+    result
+}
+
+async fn inspect_agy(p: &ProviderConfig, discover: bool, result: &mut Value) {
+    let version = agy_version().await;
+    let timed_out = is_timeout(&version);
+    let version_ok = version.is_ok_and(|o| o.status.success());
+    if let Some(reason) = agy_login_reason(version_ok, agy_credentials_exist(), timed_out) {
+        result["reason"] = json!(reason);
+        // A timed-out probe is inconclusive, not a confirmed outage.
+        if timed_out {
+            result["transient"] = json!(true);
+        }
+        if discover {
+            result["models_error"] = json!(reason);
+        }
+        return;
+    }
+    result["available"] = json!(true);
+    result["connectivity"] = json!("reachable");
+    result["conversation_status"] = json!("ready");
+    result["key_set"] = json!(true);
+    result["reason"] = json!("AGY 已安装且登录凭证存在 / Version and credentials present");
+    result["models_source"] = json!("builtin");
+    if discover {
+        show_agy_models(&p.models, discover_agy_models().await, result);
+    }
+}
+
+async fn agy_version() -> Result<CliProbeOutput, String> {
+    let command = || {
         let mut command = harness_process::command(crate::agy_bridge::resolve_agy_bin(None));
         command.arg("--version");
-        let mut probe = probe_cli(command, Duration::from_secs(5)).await;
-        if probe.as_ref().err().is_some_and(|e| e.contains("超时")) {
-            // Startup/hot-switch load can stall a cold CLI start; retry once with a longer budget.
-            let mut retry = harness_process::command(crate::agy_bridge::resolve_agy_bin(None));
-            retry.arg("--version");
-            probe = probe_cli(retry, Duration::from_secs(20)).await;
+        command
+    };
+    let version = probe_cli(command(), Duration::from_secs(5)).await;
+    if is_timeout(&version) {
+        // Startup/hot-switch load can stall a cold CLI start; retry once with a longer budget.
+        return probe_cli(command(), Duration::from_secs(20)).await;
+    }
+    version
+}
+
+fn is_timeout(probe: &Result<CliProbeOutput, String>) -> bool {
+    probe.as_ref().err().is_some_and(|e| e.contains("超时"))
+}
+
+/// A list that cannot be read keeps the saved models.
+pub(super) fn show_agy_models(saved: &[String], discovered: Result<Vec<String>, String>, result: &mut Value) {
+    match discovered {
+        Ok(discovered) => {
+            let merged = merge_agy_models(saved, &discovered);
+            result["reason"] = json!(format!(
+                "AGY 已安装且登录凭证存在，已同步 {} 个模型 / Version, credentials and {} models present",
+                merged.len(),
+                merged.len()
+            ));
+            result["models"] = json!(merged);
+            result["models_source"] = json!("discovered");
+            result["models_error"] = Value::Null;
         }
-        let timed_out = probe.as_ref().err().is_some_and(|e| e.contains("超时"));
-        let version_ok = probe.as_ref().is_ok_and(|o| o.status.success());
-        if let Some(reason) = agy_login_reason(version_ok, agy_credentials_exist(), timed_out) {
+        Err(err) => {
+            result["models_error"] = json!(err);
+            result["reason"] = json!(format!("AGY 模型列表刷新失败：{err}"));
+        }
+    }
+}
+
+async fn inspect_interactive_claude(channel: crate::ClaudeChannel, result: &mut Value) {
+    let answer = match claude_models_command(channel) {
+        Ok(mut command) => {
+            command.arg("--interactive-status");
+            probe_cli(command, Duration::from_secs(12)).await
+        }
+        Err(reason) => Err(reason),
+    };
+    let status = answer
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
+        .unwrap_or(Value::Null);
+    let available = status["available"] == true;
+    result["models"] = json!(&*CLAUDE_FALLBACK);
+    result["models_error"] = json!("交互式 CLI 不支持动态模型发现；显示静态清单，未调用 SDK");
+    result["available"] = json!(available);
+    result["key_set"] = json!(available);
+    result["connectivity"] = json!(if available { "reachable" } else { "unchecked" });
+    result["conversation_status"] = json!(if available { "ready" } else { "unavailable" });
+    result["reason"] = json!(status["reason"].as_str().unwrap_or(if available {
+        "独立 CLI 配置已登录（实验）"
+    } else {
+        "交互式 CLI 自检失败或超时"
+    }));
+}
+
+async fn inspect_claude(channel: crate::ClaudeChannel, result: &mut Value) {
+    let status: Value = match cli("claude", &["auth", "status"], channel, Duration::from_secs(12)).await {
+        Ok(raw) => serde_json::from_str(&raw).unwrap_or(Value::Null),
+        Err(reason) => {
             result["reason"] = json!(reason);
-            // A timed-out probe is inconclusive, not a confirmed outage.
-            if timed_out {
-                result["transient"] = json!(true);
-            }
-            if discover_agy {
-                result["models_error"] = json!(reason);
-            }
-        } else {
-            result["available"] = json!(true);
-            result["connectivity"] = json!("reachable");
-            result["conversation_status"] = json!("ready");
-            result["key_set"] = json!(true);
-            result["reason"] = json!("AGY 已安装且登录凭证存在 / Version and credentials present");
-            result["models_source"] = json!("builtin");
-            if discover_agy {
-                match discover_agy_models().await {
-                    Ok(discovered) => {
-                        let merged = merge_agy_models(&p.models, &discovered);
-                        result["reason"] = json!(format!(
-                            "AGY 已安装且登录凭证存在，已同步 {} 个模型 / Version, credentials and {} models present",
-                            merged.len(),
-                            merged.len()
-                        ));
-                        result["models"] = json!(merged);
-                        result["models_source"] = json!("discovered");
-                        result["models_error"] = Value::Null;
-                    }
-                    Err(err) => {
-                        // Keep existing models on failure.
-                        result["models_error"] = json!(err);
-                        result["reason"] = json!(format!("AGY 模型列表刷新失败：{err}"));
-                    }
-                }
-            }
+            return;
         }
-        return result;
+    };
+    if status["loggedIn"] != true {
+        result["reason"] = json!("Claude 未登录，请运行 claude auth login / Claude not logged in");
+        return;
     }
-    if p.kind.starts_with("claude") && channel == crate::ClaudeChannel::InteractiveCli {
-        let answer = match claude_models_command(channel) {
-            Ok(mut command) => {
-                command.arg("--interactive-status");
-                probe_cli(command, Duration::from_secs(12)).await
-            }
-            Err(reason) => Err(reason),
-        };
-        let status = answer
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
-            .unwrap_or(Value::Null);
-        let available = status["available"] == true;
-        result["models"] = json!(&*CLAUDE_FALLBACK);
-        result["models_error"] = json!("交互式 CLI 不支持动态模型发现；显示静态清单，未调用 SDK");
-        result["available"] = json!(available);
-        result["key_set"] = json!(available);
-        result["connectivity"] = json!(if available { "reachable" } else { "unchecked" });
-        result["conversation_status"] = json!(if available { "ready" } else { "unavailable" });
-        result["reason"] = json!(status["reason"].as_str().unwrap_or(if available {
-            "独立 CLI 配置已登录（实验）"
-        } else {
-            "交互式 CLI 自检失败或超时"
-        }));
-        return result;
-    }
-    if p.kind.starts_with("claude") {
-        match cli("claude", &["auth", "status"], channel, Duration::from_secs(12)).await {
-            Ok(raw) => {
-                let status: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-                if status["loggedIn"] != true {
-                    result["reason"] = json!("Claude 未登录，请运行 claude auth login / Claude not logged in");
-                    return result;
-                }
-                result["account"] =
-                    status.get("email").cloned().unwrap_or(json!("Claude 订阅已登录 / Subscription authenticated"));
-                match claude_models(channel).await {
-                    Ok((models, capabilities)) => {
-                        result["models"] = json!(models);
-                        result["thinking_capabilities"] = capabilities;
-                        result["models_source"] = json!("sdk");
-                    }
-                    Err(reason) => {
-                        result["models"] = json!(&*CLAUDE_FALLBACK);
-                        result["models_source"] = json!("fallback");
-                        result["models_error"] = json!(format!("回退列表：{reason}"));
-                    }
-                }
-                let (models, supplemental) =
-                    merge_claude_models(serde_json::from_value(result["models"].clone()).unwrap_or_default());
-                result["models"] = json!(models);
-                result["models_supplemental"] = json!(supplemental);
-                result["available"] = json!(true);
-                result["connectivity"] = json!("reachable");
-                result["conversation_status"] = json!("ready");
-                result["key_set"] = json!(true);
-                result["reason"] = json!("已登录 / Authenticated");
-            }
-            Err(reason) => result["reason"] = json!(reason),
+    result["account"] = status.get("email").cloned().unwrap_or(json!("Claude 订阅已登录 / Subscription authenticated"));
+    show_claude_models(claude_models(channel).await, result);
+    result["available"] = json!(true);
+    result["connectivity"] = json!("reachable");
+    result["conversation_status"] = json!("ready");
+    result["key_set"] = json!(true);
+    result["reason"] = json!("已登录 / Authenticated");
+}
+
+/// Models that are known to work are added to the list of the SDK, and to the built-in one if the SDK has none.
+pub(super) fn show_claude_models(discovered: Result<(Vec<String>, Value), String>, result: &mut Value) {
+    let models = match discovered {
+        Ok((models, capabilities)) => {
+            result["thinking_capabilities"] = capabilities;
+            result["models_source"] = json!("sdk");
+            models
         }
-        return result;
-    }
+        Err(reason) => {
+            result["models_source"] = json!("fallback");
+            result["models_error"] = json!(format!("回退列表：{reason}"));
+            CLAUDE_FALLBACK.iter().map(|model| model.to_string()).collect()
+        }
+    };
+    let (models, supplemental) = merge_claude_models(models);
+    result["models"] = json!(models);
+    result["models_supplemental"] = json!(supplemental);
+}
+
+async fn inspect_api(p: &ProviderConfig, key: Option<String>, result: &mut Value) {
     result["key_source"] = json!(if p.api_key_env.is_empty() { "direct" } else { "env" });
     let Some(key) = key else {
         result["reason"] = if p.api_key_env.is_empty() {
@@ -172,148 +225,20 @@ pub async fn inspect_with_key(
         } else {
             json!(format!("缺密钥：请导入或设置 {} / Missing key environment variable", p.api_key_env))
         };
-        return result;
+        return;
     };
     result["key_set"] = json!(true);
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return result,
+    let Ok(client) =
+        reqwest::Client::builder().timeout(Duration::from_secs(12)).redirect(reqwest::redirect::Policy::none()).build()
+    else {
+        return;
     };
     if !p.discover_models {
-        // Connectivity only: an unauthenticated HEAD to the base URL (no key sent, no /models request).
-        result["discover_models"] = json!(false);
-        result["models_source"] = json!("config");
-        match client.head(&p.base_url).send().await {
-            Ok(resp) if resp.status().is_server_error() => {
-                result["connectivity"] = json!("reachable");
-                result["available"] = json!(false);
-                result["reason"] = json!(format!(
-                    "上游服务异常（HTTP {}），请检查地址或上游状态 / Upstream server error ({})",
-                    resp.status().as_u16(),
-                    resp.status().as_u16()
-                ));
-            }
-            Ok(_) => {
-                result["connectivity"] = json!("reachable");
-                result["available"] = json!(true);
-                result["conversation_status"] = json!("unverified");
-                result["reason"] = json!(
-                    "可连通（已关闭自动获取模型列表），对话权限待首次真实对话验证 / Reachable; model discovery is off"
-                );
-            }
-            Err(_) => {
-                result["connectivity"] = json!("unreachable");
-                result["reason"] = json!("连通检测失败，请检查地址或网络 / Connectivity check failed");
-            }
-        }
-        return result;
+        return inspect_connection(&client, &p.base_url, result).await;
     }
-    let mut url = models_url(p);
-    let request = |url: &str, fallback: bool| {
-        let mut req = client.get(url);
-        if p.kind == "anthropic" {
-            req = req.header("x-api-key", &key).header("anthropic-version", "2023-06-01");
-        }
-        if fallback || p.kind != "anthropic" {
-            req = req.bearer_auth(&key);
-        }
-        req
-    };
-    let mut response = request(&url, false).send().await;
-    let mut fallback = false;
-    if p.kind == "anthropic" && response.as_ref().is_ok_and(|r| r.status() == 404) {
-        for candidate in anthropic_fallbacks(p) {
-            url = candidate;
-            fallback = true;
-            response = request(&url, true).send().await;
-            if response.as_ref().is_ok_and(|r| r.status().is_success()) {
-                break;
-            }
-        }
-    }
-    match response {
-        Ok(response) => {
-            result["connectivity"] = json!("reachable");
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            if status.is_success() {
-                result["available"] = json!(true);
-                result["conversation_status"] = json!("unverified");
-                result["reason"]=json!("可连通，对话权限未验证（首次真实对话后更新）/ Reachable; conversation permission unverified until an actual turn");
-                let mut page: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-                let mut data = page["data"].as_array().cloned().unwrap_or_default();
-                if p.kind == "anthropic" {
-                    let mut cursors = std::collections::HashSet::new();
-                    while page["has_more"] == true {
-                        let Some(cursor) = page["last_id"].as_str().filter(|id| !id.is_empty()) else {
-                            result["models_error"] =
-                                json!("Anthropic 模型目录不完整：缺少分页游标 / Missing pagination cursor");
-                            break;
-                        };
-                        if cursors.len() >= 9 || !cursors.insert(cursor.to_owned()) {
-                            result["models_error"] = json!(
-                                "Anthropic 模型目录不完整：已达分页上限或游标重复 / Page limit or repeated cursor"
-                            );
-                            break;
-                        }
-                        let next = async {
-                            let response = request(&url, fallback)
-                                .query(&[("after_id", cursor)])
-                                .send()
-                                .await?
-                                .error_for_status()?;
-                            response.json::<Value>().await
-                        }
-                        .await;
-                        match next {
-                            Ok(next) if next["data"].is_array() => {
-                                data.extend(next["data"].as_array().into_iter().flatten().cloned());
-                                page = next;
-                            }
-                            _ => {
-                                result["models_error"] =
-                                    json!("Anthropic 模型目录不完整：续页失败 / Could not load next page");
-                                break;
-                            }
-                        }
-                    }
-                }
-                data.retain(|m| {
-                    m["id"].as_str().is_some_and(|id| !id.trim().is_empty() && !id.contains(&key))
-                        && !["name", "display_name"]
-                            .iter()
-                            .any(|field| m[*field].as_str().is_some_and(|v| v.contains(&key)))
-                });
-                let models: Vec<_> = data.iter().filter_map(|m| m["id"].as_str()).map(str::to_owned).collect();
-                let dyn_caps = extract_api_model_capabilities(&Value::Array(data));
-                if !dyn_caps.is_empty() {
-                    result["model_capabilities"] = json!(dyn_caps);
-                }
-                if models.is_empty() {
-                    result["models_error"] = json!("模型列表为空或格式不支持 / Empty or unsupported model list");
-                    result["reason"] = json!("未取得模型列表，无法自动选模；可用已配置模型发起对话验证权限");
-                } else {
-                    result["models"] = json!(p.with_custom_models(&models));
-                    result["models_source"] = json!("api");
-                }
-            } else if p.kind == "anthropic" && status == 404 {
-                result["available"] = json!(true);
-                result["conversation_status"] = json!("unverified");
-                result["models_error"] = json!("模型列表接口未找到（404），已尝试同一站点根路径的兼容接口");
-                result["reason"] = json!("模型列表接口未找到，无法自动选模；对话权限待首次真实请求验证");
-            } else {
-                let summary = clip_chars(body.replace(&key, "[REDACTED]").trim(), 400, "...");
-                result["reason"] = json!(format!(
-                    "连通检测失败（{}），请检查地址、密钥或上游状态 / Check URL, key and upstream",
-                    status.as_u16()
-                ));
-                result["models_error"] = json!(summary);
-            }
-        }
+    let mut list = ModelList { client, provider: p, key: &key, url: models_url(p), at_site_root: false };
+    let response = match list.first_page().await {
+        Ok(response) => response,
         Err(e) => {
             result["connectivity"] = json!("unreachable");
             result["reason"] = json!(if p.id == "workbuddy" {
@@ -324,9 +249,150 @@ pub async fn inspect_with_key(
                 "连接失败，请启动本地桥接或检查地址 / Connection failed; check bridge and URL"
             });
             result["models_error"] = json!("未取得模型列表 / Model discovery failed");
+            return;
+        }
+    };
+    result["connectivity"] = json!("reachable");
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    if status.is_success() {
+        let (models, incomplete) = list.all_pages(serde_json::from_str(&body).unwrap_or(Value::Null)).await;
+        if let Some(reason) = incomplete {
+            result["models_error"] = json!(reason);
+        }
+        show_api_models(p, &key, models, result);
+    } else if p.kind == "anthropic" && status == 404 {
+        result["available"] = json!(true);
+        result["conversation_status"] = json!("unverified");
+        result["models_error"] = json!("模型列表接口未找到（404），已尝试同一站点根路径的兼容接口");
+        result["reason"] = json!("模型列表接口未找到，无法自动选模；对话权限待首次真实请求验证");
+    } else {
+        let summary = clip_chars(body.replace(&key, "[REDACTED]").trim(), 400, "...");
+        result["reason"] = json!(format!(
+            "连通检测失败（{}），请检查地址、密钥或上游状态 / Check URL, key and upstream",
+            status.as_u16()
+        ));
+        result["models_error"] = json!(summary);
+    }
+}
+
+/// Connectivity only: an unauthenticated HEAD to the base URL (no key sent, no /models request).
+async fn inspect_connection(client: &reqwest::Client, base_url: &str, result: &mut Value) {
+    result["discover_models"] = json!(false);
+    result["models_source"] = json!("config");
+    match client.head(base_url).send().await {
+        Ok(resp) if resp.status().is_server_error() => {
+            result["connectivity"] = json!("reachable");
+            result["available"] = json!(false);
+            result["reason"] = json!(format!(
+                "上游服务异常（HTTP {}），请检查地址或上游状态 / Upstream server error ({})",
+                resp.status().as_u16(),
+                resp.status().as_u16()
+            ));
+        }
+        Ok(_) => {
+            result["connectivity"] = json!("reachable");
+            result["available"] = json!(true);
+            result["conversation_status"] = json!("unverified");
+            result["reason"] = json!(
+                "可连通（已关闭自动获取模型列表），对话权限待首次真实对话验证 / Reachable; model discovery is off"
+            );
+        }
+        Err(_) => {
+            result["connectivity"] = json!("unreachable");
+            result["reason"] = json!("连通检测失败，请检查地址或网络 / Connectivity check failed");
         }
     }
-    result
+}
+
+/// The list of models an API offers.
+struct ModelList<'a> {
+    client: reqwest::Client,
+    provider: &'a ProviderConfig,
+    key: &'a str,
+    url: String,
+    /// The list was not beside the endpoint, so it is asked for at the root of the site.
+    at_site_root: bool,
+}
+
+impl ModelList<'_> {
+    fn request(&self) -> reqwest::RequestBuilder {
+        let mut request = self.client.get(&self.url);
+        if self.provider.kind == "anthropic" {
+            request = request.header("x-api-key", self.key).header("anthropic-version", "2023-06-01");
+        }
+        if self.at_site_root || self.provider.kind != "anthropic" {
+            request = request.bearer_auth(self.key);
+        }
+        request
+    }
+
+    async fn first_page(&mut self) -> reqwest::Result<reqwest::Response> {
+        let mut response = self.request().send().await;
+        if self.provider.kind == "anthropic" && response.as_ref().is_ok_and(|r| r.status() == 404) {
+            for url in anthropic_fallbacks(self.provider) {
+                self.url = url;
+                self.at_site_root = true;
+                response = self.request().send().await;
+                if response.as_ref().is_ok_and(|r| r.status().is_success()) {
+                    break;
+                }
+            }
+        }
+        response
+    }
+
+    /// The models of all pages, and why some are missing if they are.
+    async fn all_pages(&self, mut page: Value) -> (Vec<Value>, Option<&'static str>) {
+        let mut models = page["data"].as_array().cloned().unwrap_or_default();
+        let mut cursors = std::collections::HashSet::new();
+        while self.provider.kind == "anthropic" && page["has_more"] == true {
+            let Some(cursor) = page["last_id"].as_str().filter(|id| !id.is_empty()) else {
+                return (models, Some("Anthropic 模型目录不完整：缺少分页游标 / Missing pagination cursor"));
+            };
+            if cursors.len() >= 9 || !cursors.insert(cursor.to_owned()) {
+                return (
+                    models,
+                    Some("Anthropic 模型目录不完整：已达分页上限或游标重复 / Page limit or repeated cursor"),
+                );
+            }
+            page = match self.page_after(cursor).await {
+                Ok(next) if next["data"].is_array() => next,
+                _ => {
+                    return (models, Some("Anthropic 模型目录不完整：续页失败 / Could not load next page"));
+                }
+            };
+            models.extend(page["data"].as_array().into_iter().flatten().cloned());
+        }
+        (models, None)
+    }
+
+    async fn page_after(&self, cursor: &str) -> reqwest::Result<Value> {
+        self.request().query(&[("after_id", cursor)]).send().await?.error_for_status()?.json().await
+    }
+}
+
+/// A model that repeats the key in its name is left out: nothing of the key may be shown.
+fn show_api_models(p: &ProviderConfig, key: &str, mut data: Vec<Value>, result: &mut Value) {
+    result["available"] = json!(true);
+    result["conversation_status"] = json!("unverified");
+    result["reason"] = json!("可连通，对话权限未验证（首次真实对话后更新）/ Reachable; conversation permission unverified until an actual turn");
+    data.retain(|m| {
+        m["id"].as_str().is_some_and(|id| !id.trim().is_empty() && !id.contains(key))
+            && !["name", "display_name"].iter().any(|field| m[*field].as_str().is_some_and(|v| v.contains(key)))
+    });
+    let models: Vec<_> = data.iter().filter_map(|m| m["id"].as_str()).map(str::to_owned).collect();
+    let capabilities = extract_api_model_capabilities(&Value::Array(data));
+    if !capabilities.is_empty() {
+        result["model_capabilities"] = json!(capabilities);
+    }
+    if models.is_empty() {
+        result["models_error"] = json!("模型列表为空或格式不支持 / Empty or unsupported model list");
+        result["reason"] = json!("未取得模型列表，无法自动选模；可用已配置模型发起对话验证权限");
+    } else {
+        result["models"] = json!(p.with_custom_models(&models));
+        result["models_source"] = json!("api");
+    }
 }
 
 /// Extract optional dynamic capabilities from /v1/models.

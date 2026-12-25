@@ -1,3 +1,51 @@
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use super::agy_models::agy_models_from;
+use super::cli_probe::{probe_cli, CliProbeOutput, CLI_PROBE_TIMEOUT};
+use super::inspect::{show_agy_models, show_claude_models};
+use super::*;
+
+/// An API that gives these answers in turn, each on a connection of its own, and keeps what it was asked.
+struct Api {
+    url: String,
+    requests: tokio::task::JoinHandle<Vec<String>>,
+}
+
+impl Api {
+    async fn with(answers: Vec<(&'static str, &'static str)>) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for (status, body) in answers {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                requests.push(String::from_utf8(request).unwrap());
+                let length = body.len();
+                let answer =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}");
+                stream.write_all(answer.as_bytes()).await.unwrap();
+            }
+            requests
+        });
+        Self { url, requests }
+    }
+
+    async fn requests(self) -> Vec<String> {
+        tokio::time::timeout(Duration::from_secs(30), self.requests).await.expect("a request is missing").unwrap()
+    }
+}
+
+async fn inspect_with(p: &ProviderConfig, key: &str) -> Value {
+    inspect_with_key(p, &harness_types::SystemClock, false, crate::ClaudeChannel::default(), Some(key.into())).await
+}
+
 async fn inspect(p: &ProviderConfig) -> Value {
     let key = crate::user_env::key(&p.api_key_env);
     inspect_with_key(p, &harness_types::SystemClock, false, crate::ClaudeChannel::default(), key).await
@@ -104,109 +152,75 @@ async fn a_cli_check_that_takes_too_long_ends_with_every_process_it_started() {
 }
 
 #[tokio::test]
-async fn anthropic_missing_directory_does_not_disable_configured_model() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        for path in ["/proxy/anthropic/v1/models", "/v1/models", "/models"] {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            while !request.ends_with(b"\r\n\r\n") {
-                request.push(stream.read_u8().await.unwrap());
-            }
-            assert!(request.starts_with(format!("GET {path} ").as_bytes()));
-            stream
-                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .await
-                .unwrap();
-        }
-    });
+async fn an_anthropic_service_without_a_model_list_keeps_the_configured_model() {
+    let api = Api::with(vec![("404 Not Found", ""); 3]).await;
     let p = ProviderConfig {
         id: "fixture".into(),
         kind: "anthropic".into(),
-        base_url: format!("http://{addr}/proxy/anthropic"),
+        base_url: format!("{}/proxy/anthropic", api.url),
         api_key_env: String::new(),
         models: vec!["saved-model".into()],
         ..Default::default()
     };
-    let state =
-        inspect_with_key(&p, &harness_types::SystemClock, false, Default::default(), Some("fixture-api-key".into()))
-            .await;
+    let state = inspect_with(&p, "fixture-api-key").await;
     assert_eq!(state["available"], true);
     assert_eq!(state["conversation_status"], "unverified");
     assert_eq!(state["models"], json!(["saved-model"]));
     assert!(state["reason"].as_str().unwrap().contains("模型列表"));
-    server.await.unwrap();
+    let requests = api.requests().await;
+    for (request, path) in requests.iter().zip(["/proxy/anthropic/v1/models", "/v1/models", "/models"]) {
+        assert!(request.starts_with(&format!("GET {path} ")), "{request}");
+    }
 }
 
 #[tokio::test]
-async fn anthropic_directory_follows_cursor_and_reports_partial_failure() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    for second_ok in [true, false] {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            for (path, status, body) in [
-                ("/v1/models", "200 OK", r#"{"data":[{"id":"first"}],"has_more":true,"last_id":"cursor-1"}"#),
-                (
-                    "/v1/models?after_id=cursor-1",
-                    if second_ok { "200 OK" } else { "500 Error" },
-                    r#"{"data":[{"id":"second"}],"has_more":false}"#,
-                ),
-            ] {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut request = Vec::new();
-                while !request.ends_with(b"\r\n\r\n") {
-                    request.push(stream.read_u8().await.unwrap());
-                }
-                let request = String::from_utf8(request).unwrap();
-                assert!(request.starts_with(&format!("GET {path} ")));
-                assert!(request.contains("anthropic-version: 2023-06-01"));
-                let reply =
-                    format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-                stream.write_all(reply.as_bytes()).await.unwrap();
-            }
-        });
+async fn an_anthropic_model_list_is_read_page_by_page() {
+    const FIRST: (&str, &str) = ("200 OK", r#"{"data":[{"id":"first"}],"has_more":true,"last_id":"cursor-1"}"#);
+    const SECOND: &str = r#"{"data":[{"id":"second"}],"has_more":false}"#;
+    const WITHOUT_CURSOR: &str = r#"{"data":[{"id":"second"}],"has_more":true}"#;
+    const SAME_CURSOR: &str = r#"{"data":[{"id":"second"}],"has_more":true,"last_id":"cursor-1"}"#;
+    for (second, models, missing) in [
+        (("200 OK", SECOND), json!(["first", "second"]), None),
+        (("500 Error", SECOND), json!(["first"]), Some("续页失败")),
+        (("200 OK", WITHOUT_CURSOR), json!(["first", "second"]), Some("缺少分页游标")),
+        (("200 OK", SAME_CURSOR), json!(["first", "second"]), Some("游标重复")),
+    ] {
+        let api = Api::with(vec![FIRST, second]).await;
         let p = ProviderConfig {
             id: "fixture".into(),
             kind: "anthropic".into(),
-            base_url: format!("http://{addr}"),
+            base_url: api.url.clone(),
             api_key_env: "PATH".into(),
             models: vec![],
             ..Default::default()
         };
         let result = tokio::time::timeout(Duration::from_secs(30), inspect(&p)).await.unwrap();
-        assert_eq!(result["models"], if second_ok { json!(["first", "second"]) } else { json!(["first"]) });
-        assert_eq!(result["models_error"].is_null(), second_ok);
-        tokio::time::timeout(Duration::from_secs(30), server).await.unwrap().unwrap();
+        assert_eq!(result["models"], models);
+        match missing {
+            Some(reason) => assert!(result["models_error"].as_str().unwrap().contains(reason), "{result}"),
+            None => assert!(result["models_error"].is_null(), "{result}"),
+        }
+        let requests = api.requests().await;
+        for (request, path) in requests.iter().zip(["/v1/models", "/v1/models?after_id=cursor-1"]) {
+            assert!(request.starts_with(&format!("GET {path} ")), "{request}");
+            assert!(request.contains("anthropic-version: 2023-06-01"));
+        }
     }
 }
 
 #[tokio::test]
-async fn native_discovery_fetches_models_and_reports_missing_key() {
-    use std::io::{Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let worker = std::thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
-        let mut buf = [0; 8192];
-        let n = s.read(&mut buf).unwrap();
-        let request = String::from_utf8_lossy(&buf[..n]);
-        assert!(request.starts_with("GET /v1/models "));
-        let body = r#"{"data":[{"id":"fixture-flash"}]}"#;
-        write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
-    });
+async fn models_come_from_the_api_and_a_missing_key_is_named() {
+    let api = Api::with(vec![("200 OK", r#"{"data":[{"id":"fixture-flash"}]}"#)]).await;
     let mut p = ProviderConfig {
         id: "fixture".into(),
         kind: "chat_completions".into(),
-        base_url: format!("http://{addr}"),
+        base_url: api.url.clone(),
         api_key_env: "PATH".into(),
         models: vec![],
         ..Default::default()
     };
     let ready = inspect(&p).await;
-    worker.join().unwrap();
+    assert!(api.requests().await[0].starts_with("GET /v1/models "));
     assert_eq!(ready["available"], true);
     assert_eq!(ready["models"][0], "fixture-flash");
     assert_eq!(ready["models_source"], "api");
@@ -216,17 +230,35 @@ async fn native_discovery_fetches_models_and_reports_missing_key() {
     assert!(missing["reason"].as_str().unwrap().contains("HARNESS_MISSING_FIXTURE_W16D"));
 }
 
-use std::time::Duration;
-
-use serde_json::{json, Value};
-
-use super::agy_models::agy_models_from;
-use super::cli_probe::CLI_PROBE_TIMEOUT;
-use super::cli_probe::{probe_cli, CliProbeOutput};
-use super::*;
+#[tokio::test]
+async fn nothing_that_repeats_the_key_is_shown() {
+    for (status, body, models, error) in [
+        ("401 Unauthorized", "no such key: sk-fixture", json!(["saved"]), json!("no such key: [REDACTED]")),
+        (
+            "200 OK",
+            r#"{"data":[{"id":"of-sk-fixture"},{"id":"a","name":"of sk-fixture"},{"id":"b","display_name":"sk-fixture"},{"id":" "},{"id":"c"}]}"#,
+            json!(["c"]),
+            Value::Null,
+        ),
+    ] {
+        let api = Api::with(vec![(status, body)]).await;
+        let p = ProviderConfig {
+            id: "fixture".into(),
+            kind: "responses".into(),
+            base_url: api.url.clone(),
+            models: vec!["saved".into()],
+            ..Default::default()
+        };
+        let state = inspect_with(&p, "sk-fixture").await;
+        assert_eq!(state["models"], models);
+        assert_eq!(state["models_error"], error);
+        assert!(!state.to_string().contains("sk-fixture"), "{state}");
+        assert!(api.requests().await[0].contains("authorization: Bearer sk-fixture"));
+    }
+}
 
 #[tokio::test]
-async fn r2_workbuddy_unlistening_bridge_has_specific_reason() {
+async fn a_workbuddy_bridge_that_does_not_run_is_named() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
@@ -242,23 +274,26 @@ async fn r2_workbuddy_unlistening_bridge_has_specific_reason() {
     assert_eq!(status["available"], false);
     assert!(status["reason"].as_str().unwrap().contains("不可用：workbuddy 桥接未启动"));
 }
+
 #[test]
-fn e_agy_availability_is_not_usage_and_timeout_is_not_login_failure() {
+fn agy_is_ready_with_a_login_and_a_slow_answer_is_no_missing_login() {
     assert_eq!(agy_login_reason(true, true, false), None);
     assert!(agy_login_reason(true, false, false).unwrap().contains("凭证不存在"));
     let timeout = agy_login_reason(false, true, true).unwrap();
     assert!(timeout.contains("超时"));
     assert!(!timeout.contains("登录"));
 }
+
 #[test]
-fn e_sdk_discovery_uses_resolved_fable_id_without_inventing_52() {
+fn the_sdk_names_models_by_their_resolved_id() {
     let raw = json!([{"value":"claude-fable-5-1[1m]","resolvedModel":"claude-fable-5-1"},{"value":"haiku","resolvedModel":"claude-haiku-5-5"}]);
     let ids = discovered_claude_models(&raw);
     assert_eq!(ids, vec!["claude-fable-5-1", "claude-haiku-5-5"]);
     assert_eq!(crate::claude_bridge::normalize_claude_model(&ids[0]), ids[0]);
 }
+
 #[test]
-fn e_known_model_merge_deduplicates_and_marks_only_missing_supplements() {
+fn known_claude_models_are_added_once_and_marked() {
     let (ids, marked) = merge_claude_models(vec!["claude-fable-5-1".into()]);
     assert_eq!(ids, vec!["claude-fable-5-1", "claude-fable-5-2"]);
     assert_eq!(marked, vec!["claude-fable-5-2"]);
@@ -266,6 +301,7 @@ fn e_known_model_merge_deduplicates_and_marks_only_missing_supplements() {
     assert_eq!(ids, vec!["claude-fable-5-2"]);
     assert!(marked.is_empty());
 }
+
 #[test]
 fn models_are_listed_beside_the_endpoint_of_a_provider() {
     for (kind, base_url, expected) in [
@@ -281,10 +317,12 @@ fn models_are_listed_beside_the_endpoint_of_a_provider() {
         assert_eq!(models_url(&provider), expected, "{kind} at {base_url}");
     }
 }
+
 #[test]
 fn a_level_suffix_of_an_agy_model_follows_the_thinking_level() {
     assert_eq!(agy_model("gemini-4-hydrogen-medium", harness_types::ThinkingLevel::High), "gemini-4-hydrogen-high");
 }
+
 #[test]
 fn agy_models_parse_filters_gemini4_and_merges_without_duplicates() {
     let fake_stdout = "gemini-4-neon-high\tGemini 4 Neon (High)
@@ -341,6 +379,7 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)
         ]
     );
 }
+
 #[test]
 fn agy_models_command_failure_returns_chinese_error() {
     let spawn_err = agy_models_from(Err("agy not found".to_owned()));
@@ -355,28 +394,50 @@ fn agy_models_command_failure_returns_chinese_error() {
 }
 
 #[tokio::test]
-async fn head_5xx_is_not_marked_available_when_discover_models_is_off() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let srv = tokio::spawn(async move {
-        let (mut sock, _) = listener.accept().await.unwrap();
-        let mut buf = [0u8; 1024];
-        let _ = sock.read(&mut buf).await;
-        let _ =
-            sock.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-    });
-    let cfg = ProviderConfig {
-        id: "custom-ds".into(),
-        kind: "deepseek".into(),
-        base_url: format!("http://{addr}"),
-        discover_models: false,
-        ..Default::default()
-    };
-    let res =
-        inspect_with_key(&cfg, &harness_types::SystemClock, false, crate::ClaudeChannel::default(), Some("k".into()))
-            .await;
-    let _ = srv.await;
-    assert_eq!(res["available"], false);
-    assert_eq!(res["connectivity"], "reachable");
+async fn without_a_model_list_the_address_only_has_to_answer() {
+    for (answer, available) in [("503 Service Unavailable", false), ("404 Not Found", true)] {
+        let api = Api::with(vec![(answer, "")]).await;
+        let cfg = ProviderConfig {
+            id: "custom-ds".into(),
+            kind: "deepseek".into(),
+            base_url: api.url.clone(),
+            discover_models: false,
+            ..Default::default()
+        };
+        let res = inspect_with(&cfg, "sk-fixture").await;
+        assert_eq!(res["available"], available);
+        assert_eq!(res["connectivity"], "reachable");
+        assert_eq!(res["models_source"], "config");
+        let request = api.requests().await.remove(0);
+        assert!(request.starts_with("HEAD / "), "{request}");
+        assert!(!request.contains("sk-fixture"), "the key is not needed here: {request}");
+    }
+}
+
+#[test]
+fn models_of_a_program_that_does_not_name_them_stay_known() {
+    let mut agy = json!({"models": ["gemini-4-saved"], "models_source": "builtin", "models_error": null});
+    show_agy_models(&["gemini-4-saved".into()], Err("agy failed".into()), &mut agy);
+    assert_eq!(agy["models"], json!(["gemini-4-saved"]));
+    assert_eq!(agy["models_source"], "builtin");
+    assert_eq!(agy["models_error"], "agy failed");
+    show_agy_models(&["gemini-4-saved".into()], Ok(vec!["gemini-4-new".into()]), &mut agy);
+    assert_eq!(agy["models"], json!(["gemini-4-saved", "gemini-4-new"]));
+    assert_eq!(agy["models_source"], "discovered");
+    assert_eq!(agy["models_error"], Value::Null);
+
+    let mut claude = json!({"models": [], "models_error": null});
+    show_claude_models(Err("no SDK".into()), &mut claude);
+    assert_eq!(claude["models_source"], "fallback");
+    assert!(claude["models_error"].as_str().unwrap().contains("no SDK"));
+    for known in CLAUDE_FALLBACK.iter() {
+        assert!(claude["models"].as_array().unwrap().contains(&json!(known)), "{known} is missing");
+    }
+    let mut claude = json!({"models": [], "models_error": null});
+    show_claude_models(Ok((vec!["claude-new".into()], json!({"claude-new": ["low"]}))), &mut claude);
+    assert_eq!(claude["models_source"], "sdk");
+    assert_eq!(claude["models"][0], "claude-new");
+    assert_eq!(claude["thinking_capabilities"], json!({"claude-new": ["low"]}));
+    let added = claude["models_supplemental"].as_array().unwrap();
+    assert_eq!(claude["models"].as_array().unwrap().len(), 1 + added.len(), "every added model is marked");
 }
