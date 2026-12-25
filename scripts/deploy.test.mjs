@@ -10,12 +10,10 @@ import {
   quote,
   runPowerShell,
   runScript,
-  scripts,
   windowsOnly,
 } from "./test/powershell.mjs";
 import { tempDir } from "./test/temp-dir.mjs";
 
-const source = readFileSync(path.join(scripts, "deploy.ps1"), "utf8");
 const root = tempDir("deploy");
 /** Without the settings of a developer, which name the folders of the real installation. */
 const environment = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("HARNESS_")));
@@ -157,12 +155,6 @@ test(
   `);
     assert.equal(readFileSync(path.join(bin, "harness.exe"), "utf8"), "new executable");
     assert.ok(readdirSync(bin).some((f) => f.endsWith(".previous")));
-    assert.match(source, /Smoke \$NewProcess \$Target\s+InstallCli \$Target/);
-    // Recovery must stop and rethrow if its smoke fails, before repointing the CLI.
-    assert.match(
-      source,
-      /Smoke \$restored \$Previous\s*\}\s*catch\s*\{\s*StopOwned \$restored\s+throw\s*\}\s*InstallCli \$Previous/,
-    );
   },
 );
 
@@ -172,7 +164,7 @@ for (const [name, listeners, expected] of [
 ])
   test(name, windowsOnly, async () => {
     const run = await runPowerShell(`
-      ${functionsOf("deploy.ps1", ["InspectCurrent"])}
+      ${functionsOf("deploy.ps1", ["InspectCurrent", "RecordedKeeper"])}
       $Port = 18899
       function Get-HarnessListenerIds { ${listeners} }
       function Get-CimInstance($ClassName, $Filter) {
@@ -280,14 +272,14 @@ test("AssertBackupDiskSpace aborts with bilingual error when free space is insuf
 
 test("CopySnapshot failure cleans up incomplete backup directory before stop", windowsOnly, async () => {
   const home = tempDir("cleanup");
-  const blockStart = source.indexOf("    if ($BackupNeeded) {");
-  const blockEnd = source.indexOf("    $Stopped = $true");
-  assert.ok(blockStart >= 0 && blockEnd > blockStart);
   const out = await powerShellOutput(`
     $HarnessHome = ${quote(home)}; $BackupRoot = ${quote(home)}
     $Stamp = '20261202T000000000'; $Hash = 'abcdef0123456789'; $RunId = 'test'; $Port = 18899
-    $Target = [pscustomobject]@{}; $Previous = $null; $Backup = $null; $Stopped = $false; $BackupNeeded = $true
-    function Log($m) { Write-Output $m }
+    $Target = [pscustomobject]@{}; $Previous = $null; $Backup = $null; $Stopped = $false; $IdleWaitSeconds = 0
+    ${functionsOf("deploy.ps1", ["StopWhenIdle", "BackupDatabase"])}
+    function Log($m) { Write-Host $m }
+    function Wait-DeployIdle($Owner, $Seconds) {}
+    function PlanPreStopBackup($Desc) { $true }
     function AssertBackupDiskSpace($h, $b) {}
     function JsonWrite($p, $o) {}
     function CopySnapshot([string]$Destination) {
@@ -296,7 +288,7 @@ test("CopySnapshot failure cleans up incomplete backup directory before stop", w
       throw 'simulated ENOSPC'
     }
     try {
-      ${source.slice(blockStart, blockEnd)}
+      StopWhenIdle $null $null $null
       throw 'expected failure'
     } catch {
       if ($_.Exception.Message -ne 'simulated ENOSPC') { throw }

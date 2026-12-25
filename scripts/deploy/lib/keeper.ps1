@@ -12,7 +12,7 @@ function OptionValue([string]$Command, [string]$Name) {
     if ($m.Groups[1].Success) { return $m.Groups[1].Value }; return $m.Groups[2].Value
 }
 function InspectCurrent($State) {
-    if ($State -and $State.PSObject.Properties['keeper'] -and $State.keeper) {
+    if (RecordedKeeper $State) {
         $keeperProcess = Get-Process -Id $State.keeper.id -ErrorAction SilentlyContinue
         # After a restart of the computer another program can have this number. The path comes first: Windows shows
         # neither the path nor the start time of a program of another user.
@@ -232,6 +232,10 @@ function KeeperLaunchDescriptor($Desc, [string]$Endpoint, [string]$DeployStatePa
     if ($DeployStatePath) { $args += " --deploy-state $(QuoteArg $DeployStatePath)" }
     return [pscustomobject]@{exe=$Desc.exe; working_dir=$Desc.working_dir;
         arguments="keeper run $(QuoteArg $Endpoint) --brain $(QuoteArg $Desc.release) -- $args"}
+}
+# The keeper that a state file names, running or not. Files of older versions have no such field.
+function RecordedKeeper($State) {
+    if ($State -and $State.PSObject.Properties['keeper']) { return $State.keeper }
 }
 function RunningKeeper($Running) {
     if ($Running -and $Running.PSObject.Properties['keeper']) { return $Running.keeper }

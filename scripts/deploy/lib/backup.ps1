@@ -88,6 +88,27 @@ function PlanPreStopBackup($Desc) {
     if (!$needed) { Log 'No new migrations to run: pre-stop database backup skipped' }
     return $needed
 }
+# Returns the directory of a new backup. Nothing is left of a backup that fails.
+function BackupDatabase {
+    AssertBackupDiskSpace $HarnessHome $BackupRoot
+    $directory = Join-Path $BackupRoot "backup-pre-$Stamp-$($Hash.Substring(0,12))-$RunId"
+    Log "Pre-stop backup: $directory/pre-stop/data/database.sqlite (online SQLite snapshot, database only)"
+    try {
+        CopySnapshot (Join-Path $directory 'pre-stop')
+        JsonWrite (Join-Path $directory 'deployment.json') ([ordered]@{time=[DateTime]::UtcNow.ToString('o'); target=$Target; previous=$Previous; port=$Port})
+    } catch {
+        if (Test-Path -LiteralPath $directory) {
+            try {
+                [IO.Directory]::Delete($directory, $true)
+                Log "Cleaned up incomplete backup directory: $directory"
+            } catch {
+                Log "WARNING: Failed to clean up incomplete backup directory ${directory}: $_"
+            }
+        }
+        throw
+    }
+    return $directory
+}
 # Run on the still-serving instance for an explicit downgrade. Older cold-only
 # releases lack this read-only command; a missing default config is valid for serve.
 function CheckRollbackTarget($Desc) {

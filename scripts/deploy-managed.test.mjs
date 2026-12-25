@@ -65,7 +65,7 @@ test(
       );
     }
     await powerShellOutput(`
-    ${setup("NewReleaseDescriptor", "OptionValue", "ResolveKeeperRelease", "InspectManaged", "InspectCurrent", "RunningKeeper", "StopOwned")}
+    ${setup("NewReleaseDescriptor", "OptionValue", "ResolveKeeperRelease", "InspectManaged", "InspectCurrent", "RecordedKeeper", "RunningKeeper", "StopOwned")}
     $epoch=[datetime]::new(1970,1,1,0,0,0,[DateTimeKind]::Utc)
     $keeper=[pscustomobject]@{id=101;ticks=$epoch.Ticks;exe=(Join-Path $HarnessHome 'keeper/harness.exe');endpoint='test-endpoint'}
     $state=[pscustomobject]@{current=(NewReleaseDescriptor ('a'*40) (Join-Path $HarnessHome 'a'));previous=$null;keeper=$keeper}
@@ -124,7 +124,7 @@ test(
       JSON.stringify({ commit: "b".repeat(40), hot_protocol: 1 }),
     );
     await powerShellOutput(`
-    ${setup("NewReleaseDescriptor", "OptionValue", "ResolveKeeperRelease", "InspectManaged", "InspectCurrent", "RunningKeeper", "StopOwned")}
+    ${setup("NewReleaseDescriptor", "OptionValue", "ResolveKeeperRelease", "InspectManaged", "InspectCurrent", "RecordedKeeper", "RunningKeeper", "StopOwned")}
     $epoch=[datetime]::new(1970,1,1,0,0,0,[DateTimeKind]::Utc)
     $keeper=[pscustomobject]@{id=101;ticks=$epoch.Ticks;exe=(Join-Path $HarnessHome 'keeper/harness.exe');endpoint='test-endpoint'}
     $state=[pscustomobject]@{current=(NewReleaseDescriptor ('a'*40) (Join-Path $HarnessHome 'a'));previous=$null;keeper=$keeper}
@@ -188,7 +188,7 @@ test(
 
 test("a keeper is gone when another program has its process number", windowsOnly, async () => {
   await powerShellOutput(`
-    ${setup("InspectManaged", "InspectCurrent")}
+    ${setup("InspectManaged", "InspectCurrent", "RecordedKeeper")}
     $epoch=[datetime]::new(1970,1,1,0,0,0,[DateTimeKind]::Utc)
     $keeper=[pscustomobject]@{id=101;ticks=$epoch.Ticks;exe=(Join-Path $HarnessHome 'keeper/harness.exe');endpoint='test-endpoint'}
     $state=[pscustomobject]@{current=$null;previous=$null;keeper=$keeper}

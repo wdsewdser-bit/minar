@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -8,7 +8,6 @@ import { functionsOf, load, powerShellOutput, quote, scripts, windowsOnly } from
 import { tempDir } from "./test/temp-dir.mjs";
 
 const probe = join(scripts, "deploy-busy.mjs");
-const deploy = readFileSync(join(scripts, "deploy.ps1"), "utf8");
 const empty = { parent_runs: 0, child_runs: 0, background_jobs: 0, pending_inputs: 0 };
 
 function fixture(t, { schema = true } = {}) {
@@ -91,19 +90,13 @@ test("probe fails on missing DB or missing tables, without creating a database",
   assert.equal(existsSync(missing), false);
 });
 
-/** Steps of the main part of deploy.ps1, which are not a function. */
-function slice(begin, end) {
-  const a = deploy.indexOf(begin),
-    b = deploy.indexOf(end, a);
-  assert.ok(a >= 0 && b > a, `expected deploy steps: ${begin} .. ${end}`);
-  return deploy.slice(a, b);
-}
-const preBackup = slice("    if ($owner -and $Force)", "    # ---- pre-stop backup ----");
-const stop = slice("    if ($BackupNeeded) { Wait-DeployIdle $owner 0 }", "    $Started = StartRelease");
 const setup = `
-  ${functionsOf("deploy.ps1", ["Wait-DeployIdle", "InspectCurrent"])}
-  $owner=$true; $managedOwner=$null; $Force=$false; $BackupNeeded=$true; $Stopped=$false; $IdleWaitSeconds=2; $script:reads=0; $script:kills=0
+  ${functionsOf("deploy.ps1", ["Wait-DeployIdle", "InspectCurrent", "RecordedKeeper", "StopWhenIdle"])}
+  $Force=$false; $Backup=$null; $Stopped=$false; $IdleWaitSeconds=2; $Target='new'; $script:reads=0; $script:kills=0
   function Log($Message) {}
+  function PlanPreStopBackup($Desc) { $true }
+  function BackupDatabase { 'backup' }
+  function PrepareRecoveryPoint($Snapshot) {}
   function StopOwned($Owner) { $script:kills++ }
   function Counts($n) { [pscustomobject]@{ parent_runs=0; child_runs=0; background_jobs=$n; pending_inputs=0 } }
 `;
@@ -112,38 +105,53 @@ test("deploy waits for work to finish, then checks again before calling StopOwne
   await powerShellOutput(`
     ${setup}
     function Read-DeployBusy($TimeoutMs) { $script:reads++; Counts ([int]($script:reads -eq 1)) }
-    ${preBackup}
-    ${stop}
+    StopWhenIdle 'owner' $null $null
     if ($script:reads -ne 3 -or $script:kills -ne 1) { throw 'Expected two probes before backup and a recheck before stop' }
+    if ($Backup -ne 'backup' -or !$Stopped) { throw 'A later failure must find the backup and start the rollback' }
   `);
 });
 
 test("deploy does not stop on timeout, activity during backup, or probe error", windowsOnly, async () => {
-  for (const [checks, behavior, message] of [
-    [preBackup, "$IdleWaitSeconds=1; function Read-DeployBusy($ms) { Counts 1 }", "Active work"],
+  for (const [behavior, message, backup] of [
+    ["$IdleWaitSeconds=1; function Read-DeployBusy($ms) { Counts 1 }", "Active work", "$null"],
     [
-      preBackup + stop,
       "function Read-DeployBusy($ms) { $script:reads++; Counts ([int]($script:reads -gt 1)) }",
       "Active work",
+      "'backup'",
     ],
     [
-      preBackup + stop,
       "function Read-DeployBusy($ms) { $script:reads++; if ($script:reads -gt 1) { throw 'Probe unreadable' }; Counts 0 }",
       "Probe unreadable",
+      "'backup'",
     ],
   ]) {
     await powerShellOutput(`
       ${setup}
       ${behavior}
       try {
-        ${checks}
+        StopWhenIdle 'owner' $null $null
         throw 'Expected failure'
       } catch {
         if ($_.Exception.Message -notlike '*${message}*') { throw }
       }
       if ($script:kills -ne 0 -or $Stopped) { throw 'A refusal must not stop or enter rollback' }
+      if ($Backup -ne ${backup}) { throw "Unexpected backup: $Backup" }
     `);
   }
+});
+
+test("deploy does not stop a brain that was replaced during the backup", windowsOnly, async () => {
+  await powerShellOutput(`
+    ${setup}
+    function Read-DeployBusy($ms) { Counts 0 }
+    function Brain($ticks) { [pscustomobject]@{ id=7; brain_id=8; brain_ticks=$ticks; descriptor=[pscustomobject]@{ commit='old' } } }
+    function InspectCurrent($State) { Brain 2 }
+    try { StopWhenIdle (Brain 1) 'keeper' $null; throw 'Expected failure' }
+    catch { if ($_.Exception.Message -notlike '*changed during backup*') { throw } }
+    if ($script:kills -ne 0 -or $Stopped) { throw 'A refusal must not stop or enter rollback' }
+    StopWhenIdle (Brain 2) 'keeper' $null
+    if ($script:kills -ne 1) { throw 'The same brain must be stopped' }
+  `);
 });
 
 test("Force bypasses both busy reads but does not bypass instance verification", windowsOnly, async () => {
@@ -155,8 +163,7 @@ test("Force bypasses both busy reads but does not bypass instance verification",
     try { InspectCurrent $null; throw 'Expected owner verification failure' }
     catch { if ($_.Exception.Message -notlike '*multiple owners*') { throw } }
     if ($script:kills -ne 0) { throw 'Unknown listener stopped' }
-    ${preBackup}
-    ${stop}
+    StopWhenIdle 'owner' $null $null
     if ($script:kills -ne 1) { throw 'Verified listener must still be stopped normally' }
   `);
 });

@@ -12,6 +12,64 @@ import { tempDir } from "./test/temp-dir.mjs";
 const withDeploy = (...functions) =>
   `$Repo = ${quote(repo)}\n${parse("deploy.ps1")}\n${functionsOf("deploy.ps1", functions)}`;
 
+/** Mocks of the steps that start and record a release. Each one prints its name. */
+const steps = (smoke) => `
+  function Log($Message) {}
+  function StartRelease($Desc,[switch]$AsManaged) { Write-Host "start:$($Desc.release)"; $Desc.release }
+  function WaitReleaseHealth($Started,$Desc) { Write-Host "health:$Started"; $Started }
+  function Smoke($Running,$Release) { Write-Host "smoke:$Running"; ${smoke} }
+  function StopOwned($Owner) { Write-Host "stop:$Owner" }
+  function InstallCli($Desc) { Write-Host "install:$($Desc.release)" }
+  function SaveDeployment($Current,$Previous,$Running) { Write-Host "save:$($Current.release)" }
+  function AssertAutoRollbackSchema($Snapshot) {}
+  function CompleteRecoveryPoint($Snapshot) {}
+  function PruneDeploymentCopies {}
+  function WriteHistory($Result,$Reason) { Write-Host "history:$Result" }
+  $Target=[pscustomobject]@{release='new'}; $Previous=[pscustomobject]@{release='old'}; $NextPrevious=$Previous
+  $RecoveryPrevious=$null; $NewProcess=$null; $Backup=$null; $wasManaged=$false; $HarnessHome='home'
+  $SwitchTimer=[Diagnostics.Stopwatch]::StartNew()
+`;
+const printed = (out) => out.trim().split(/\s+/);
+
+test("a new release is installed and recorded only after its smoke test", windowsOnly, async () => {
+  const start = (smoke) =>
+    powerShellOutput(`
+      ${withDeploy("StartTarget")}
+      ${steps(smoke)}
+      try { StartTarget 'owner' $false } catch { Write-Host "failed:$($_.Exception.Message)" }
+      Write-Host "process:$NewProcess"
+    `);
+  assert.deepEqual(printed(await start("")), [
+    "start:new",
+    "health:new",
+    "smoke:new",
+    "install:new",
+    "save:new",
+    "process:new",
+  ]);
+  // The automatic rollback has to know the process that it stops.
+  assert.deepEqual(printed(await start("throw 'smoke'")), [
+    "start:new",
+    "health:new",
+    "smoke:new",
+    "failed:smoke",
+    "process:new",
+  ]);
+});
+
+test("the previous release is installed and recorded only after its smoke test", windowsOnly, async () => {
+  const restore = (smoke) =>
+    powerShellOutput(`
+      ${withDeploy("RestorePrevious")}
+      ${steps(smoke)}
+      $NewProcess='new'
+      RestorePrevious 'reason'
+    `);
+  const started = ["stop:new", "start:old", "health:old", "smoke:old"];
+  assert.deepEqual(printed(await restore("")), [...started, "install:old", "save:old", "history:auto-rollback-ok"]);
+  assert.deepEqual(printed(await restore("throw 'smoke'")), [...started, "stop:old", "history:auto-rollback-failed"]);
+});
+
 for (const change of ["none", "new migration", "same version, changed checksum"]) {
   test("failed cold deploy after a user write: " + change, windowsOnly, async (t) => {
     const dir = tempDir("cold rollback");
@@ -32,7 +90,7 @@ for (const change of ["none", "new migration", "same version, changed checksum"]
     if (change.startsWith("same version")) db.exec("UPDATE schema_migration SET checksum='edited' WHERE version=1;");
 
     const { status, out } = await runPowerShell(`
-      ${withDeploy("Log", "AssertAutoRollbackSchema")}
+      ${withDeploy("Log", "AssertAutoRollbackSchema", "RestorePrevious")}
       $HarnessHome=${quote(home)}; $Backup=${quote(snapshot)}; $Stopped=$true; $wasManaged=$false
       $DryRun=$false; $WebOnly=$false; $NewProcess='candidate'
       $Previous=[pscustomobject]@{release='old';commit=('a'*40)}; $RecoveryPrevious=$null
@@ -82,16 +140,15 @@ test(
     writeFileSync(join(home, "data", "database.sqlite"), "fixture");
     writeFileSync(join(home, "config.json"), "{}");
     const out = await powerShellOutput(`
-    ${withDeploy("CheckRollbackTarget", "AssertReleaseBuild")}
-    $HarnessHome=${quote(home)}; $Rollback=$true; $managedOwner=$null; $Hash='expected'
+    ${withDeploy("PrepareRollback", "RecordedKeeper", "AssertRollbackCommit", "CheckRollbackTarget", "AssertReleaseBuild")}
+    $HarnessHome=${quote(home)}; $StagedRollback=$false; $Hash='expected'
     $state=[pscustomobject]@{previous=[pscustomobject]@{commit='expected';working_dir='stage';release='stage';exe='prior'}}
     function CheckBridge($d){}; function HasKeeperProtocol($d){$true}
     function Native($exe,$argv){
       if ($exe -ne 'prior' -or ($argv -join '|') -ne ('keeper|preflight|stage|'+(Join-Path $HarnessHome 'data')+'|'+(Join-Path $HarnessHome 'config.json'))){throw 'wrong invocation'}
       Write-Host 'checked prior executable'; throw 'unsupported migration version'
     }
-    $branch=$ast.EndBlock.Statements[-1].Body.Statements | Where-Object { $_ -is [Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -eq '$Rollback' }
-    try {Invoke-Expression $branch.Extent.Text; Write-Host 'continued to cold deploy'} catch {Write-Host $_.Exception.Message}
+    try {PrepareRollback $null $null $state; Write-Host 'continued to cold deploy'} catch {Write-Host $_.Exception.Message}
   `);
     assert.match(out, /checked prior executable/);
     assert.match(out, /Rollback target refused read-only preflight/);
