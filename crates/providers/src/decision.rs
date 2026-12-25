@@ -1252,7 +1252,7 @@ mod tests {
             .decide_turn("s1".into(), "inspect".into(), [("file_3".into(), "f3".into())].into(), BTreeMap::new())
             .await;
         task2.abort();
-        assert!(matches!(bad, DecisionResult::Unavailable(_)));
+        assert!(matches!(&bad, DecisionResult::Unavailable(reason) if reason == "决策响应格式无效"), "{bad:?}");
     }
 
     /// Repeated calls send one request; a disabled backend (low, the default) sends none.
@@ -1402,7 +1402,7 @@ mod tests {
                 Some(harness_types::auto_tier::AutoTierMode::Tier),
             )
             .await;
-        task.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(60), task).await.expect("two requests").unwrap();
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         assert_eq!(*seen_keys.lock().unwrap(), vec!["bad-key-1", "good-key-2"]);
         let DecisionResult::Available(td) = res else {
