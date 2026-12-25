@@ -30,8 +30,8 @@ use harness_types::{
     clock, BlobRef, Block, CallId, ChannelKind, CheckpointId, Clock, DeviceId, EphemeralNotification, EpochId,
     HandoffTrigger, HarnessFeatures, InputId, Message, MessageId, ModelEvent, ModelSelector, OperationId,
     OverrideDuration, PersistentEvent, PreparedRequest, Provenance, ProviderError, ProviderId, QuotaBucketId,
-    RejectionError, RequestCapabilities, Role, RunId, SessionId, StepId, SystemClock, ThinkingLevel, Tier, TokenUsage,
-    WorkspaceId,
+    RejectionError, RequestCapabilities, Role, RunId, SessionId, StepId, StopClass, SystemClock, ThinkingLevel, Tier,
+    TokenUsage, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -44,7 +44,7 @@ use self::commands::{ActorCommand, DeferredInput, PendingInputFence, Reply, Turn
 use self::consult::consult_prefix;
 use self::contracts::MAX_AUTO_CONTINUES;
 use self::effort::parse_effort_selector;
-use self::finish_reason::{is_safety_block, is_safety_block_error, truncation_reason};
+use self::finish_reason::{is_safety_block, truncation_reason};
 use self::hot::{FenceSlot, HotCommand};
 use self::step_collector::{collect_step, StepLinks};
 use self::stream_runner::{

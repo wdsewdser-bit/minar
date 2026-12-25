@@ -188,9 +188,11 @@ async fn anti_slump_subagent_failure_persists_reason_and_main_continues() {
     provider.push_low(tool_call_events("f1", "bash", json!({"cmd": "node -e \"process.exit(2)\""})));
     provider.push_low(tool_call_events("f2", "bash", json!({"cmd": "node -e \"process.exit(3)\""})));
     provider.push_low(vec![ModelEvent::TextDelta { text: "main-continued-after-refusal".into() }]);
-    provider.push_med_error(ProviderError::Protocol {
-        message: "Sonnet 5.5 safeguards flagged / Details: [reasoning_extraction]".into(),
-    });
+    for _ in 0..=harness_runtime::MAX_SAFETY_RETRIES {
+        provider.push_med_error(ProviderError::Protocol {
+            message: "Sonnet 5.5 safeguards flagged / Details: [reasoning_extraction]".into(),
+        });
+    }
 
     f.service
         .turn_send(

@@ -40,7 +40,7 @@ pub(super) async fn start(
     }
 
     let interactive = step.plan.channel == ChannelKind::ClaudeInteractive;
-    let tools = TurnTools::pin(&step, &mut request, interactive, agent_turn)?;
+    let tools = TurnTools::pin(&step, &mut request, interactive, agent_turn).await?;
     let offered = tools.window_catalog.clone().unwrap_or_else(|| tools.catalog.clone());
     step.remember_parent(&request, interactive.then_some("claude_interactive_cli_unsupported"), Some(offered));
     let access = tools.access(&step, &claude, input_control, &cancel)?;
@@ -94,7 +94,7 @@ struct TurnTools {
 }
 
 impl TurnTools {
-    fn pin(step: &Step, request: &mut PreparedRequest, interactive: bool, agent_turn: bool) -> StepResult<Self> {
+    async fn pin(step: &Step, request: &mut PreparedRequest, interactive: bool, agent_turn: bool) -> StepResult<Self> {
         let protocol_error = |message| ProviderError::Protocol { message };
         let (plan, sid, bridge_mcp) = (&step.plan, &step.ids.session, &step.plan.bridge_mcp);
         let (endpoint, token, workspace) = bridge_mcp.session_env(sid).map_err(protocol_error)?;
@@ -113,7 +113,7 @@ impl TurnTools {
 
         let fork = child.and_then(|child| child.fork_catalog.as_ref());
         let schema = &request.tools_schema;
-        let catalog = match (fork, child) {
+        let mut catalog = match (fork, child) {
             (Some(parent), _) => bridge_mcp.adopt_catalog(sid, parent).map(|()| parent.clone()),
             (None, Some(_)) => bridge_mcp.pin_tools(sid, schema),
             (None, None) => {
@@ -135,14 +135,16 @@ impl TurnTools {
                 && (agent_turn || plan.auto_handoff.is_some())
         });
         let pinned = hands_over.and_then(|features| {
-            bridge_mcp.pin_claude_window(sid, &catalog, mistake_notes).map(|(id, trial)| (features, id, trial))
+            let (tools, mistake_trial) =
+                bridge_mcp.pin_window_tools(sid, &catalog, plan.channel.window_mode(), mistake_notes)?;
+            Some((features, tools, mistake_trial))
         });
         let mut window_catalog = None;
         let window = match pinned {
-            Some((features, id, mistake_trial)) => {
-                window_catalog = bridge_mcp.pinned_catalog(sid, &id);
+            Some((features, tools, mistake_trial)) => {
+                let tools = step.keep_catalog(tools).await;
                 let turn = WindowTurn::new(
-                    id,
+                    tools.id.clone(),
                     sid.clone(),
                     step.ids.run.clone(),
                     plan.entry.kind.clone(),
@@ -157,12 +159,16 @@ impl TurnTools {
                         .with_mistake_trial(mistake_trial)
                         .with_rollover_budget(child.map(|child| child.max_rollovers))
                 });
+                window_catalog = Some(tools);
                 Some(Arc::new(turn.map_err(protocol_error)?))
             }
             None if plan.auto_handoff.is_some() => {
                 return Err(protocol_error("Automatic handoff requires an enabled Claude SDK window".into()));
             }
-            None => None,
+            None => {
+                catalog = step.keep_catalog(catalog).await;
+                None
+            }
         };
         if fork.is_none() {
             harness_context::apply_bridge_tool_surface(&mut request.system_layers, &catalog.tools);

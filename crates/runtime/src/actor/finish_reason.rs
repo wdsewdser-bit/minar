@@ -1,5 +1,7 @@
 //! Why a run ended: the reasons stored with `run.finished`.
 
+use harness_types::StopClass;
+
 pub const RUN_FINISHED_REASON_TRUNCATED: &str = "truncated";
 pub const RUN_FINISHED_REASON_SUCCEEDED: &str = "succeeded";
 /// The wrap-up succeeded, but the original task is waiting for quota recovery.
@@ -24,30 +26,15 @@ pub fn stopped_by_model(reason: &str) -> bool {
         .any(|prefix| reason.starts_with(prefix))
 }
 
-/// A failed request whose error text is the provider's safety-classifier block
-/// (Claude Code CLI bridge: "API Error: ... safeguards flagged this message (https://www.anthropic.com/legal/aup)").
-pub(super) fn is_safety_block_error(message: &str) -> bool {
-    let m = message.to_ascii_lowercase();
-    m.contains("safeguards flagged") || m.contains("anthropic.com/legal/aup")
-}
-
-/// A provider stop that means the safety classifier blocked the reply
-/// (Anthropic stop_reason "refusal"; OpenAI finish_reason / incomplete_details.reason "content_filter").
+/// Whether a safety filter withheld the answer or broke it off.
 pub(super) fn is_safety_block(finish_reason: &str, native: Option<&str>) -> bool {
-    [finish_reason, native.unwrap_or("")]
-        .iter()
-        .any(|raw| matches!(raw.to_ascii_lowercase().as_str(), "refusal" | "content_filter"))
+    [finish_reason, native.unwrap_or("")].into_iter().any(|raw| StopClass::of(raw) == StopClass::Safety)
 }
 
 /// Maps a provider stop/finish reason that means "output limit hit" to a stable label.
 pub(super) fn truncation_reason(finish_reason: &str, native: Option<&str>) -> Option<String> {
-    for raw in [finish_reason, native.unwrap_or("")] {
-        match raw.to_ascii_lowercase().as_str() {
-            "length" | "max_tokens" | "max_output_tokens" | "model_context_window_exceeded" => {
-                return Some(raw.to_ascii_lowercase());
-            }
-            _ => {}
-        }
-    }
-    None
+    [finish_reason, native.unwrap_or("")]
+        .into_iter()
+        .find(|raw| StopClass::of(raw) == StopClass::Truncated)
+        .map(str::to_ascii_lowercase)
 }
