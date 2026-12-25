@@ -1,7 +1,7 @@
 //! Generic MCP client host over stdio JSON-RPC 2.0 using windowless \`harness-process\` spawning.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -26,7 +26,7 @@ const DEFAULT_MCP_TIMEOUT_SECS: u64 = 120;
 const MAX_MCP_TIMEOUT_SECS: u64 = 3600;
 const MAX_STDERR_LINES: usize = 64;
 const MAX_TOOLS_LIST_PAGES: usize = 32;
-pub(crate) const MAX_MCP_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MCP_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_STDERR_LINE_BYTES: usize = 64 * 1024;
 const TEARDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -233,6 +233,45 @@ pub struct McpServerRuntimeStatus {
     pub instructions: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+}
+
+impl McpServerRuntimeStatus {
+    fn from_slot(name: &str, enabled: bool, slot: Option<&ServerSlot>) -> Self {
+        let status = Self {
+            name: name.to_owned(),
+            enabled,
+            state: if enabled { McpConnectionState::Connecting } else { McpConnectionState::Disabled },
+            error: None,
+            tool_count: 0,
+            tools: Vec::new(),
+            instructions: None,
+            pid: None,
+        };
+        match slot {
+            Some(ServerSlot::Connected(conn)) => {
+                let error = (!conn.is_alive()).then(|| {
+                    let reason = conn.disconnect_reason.lock().expect("disconnect_reason").clone();
+                    reason.unwrap_or_else(|| "process exited".to_owned())
+                });
+                Self {
+                    state: match error {
+                        None => McpConnectionState::Connected,
+                        Some(_) => McpConnectionState::Disconnected,
+                    },
+                    error,
+                    tool_count: conn.tools.len(),
+                    tools: conn.tools.iter().map(|t| t.qualified_name.clone()).collect(),
+                    instructions: conn.instructions.clone(),
+                    pid: Some(conn.pid),
+                    ..status
+                }
+            }
+            Some(ServerSlot::Error(err)) => {
+                Self { state: McpConnectionState::Error, error: Some(err.clone()), ..status }
+            }
+            Some(ServerSlot::Connecting(_) | ServerSlot::Disabled) | None => status,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -951,59 +990,7 @@ impl McpHost {
         let slots = self.inner.slots.lock().expect("mcp_slots");
         cfg.servers
             .iter()
-            .map(|(name, srv)| match slots.get(name) {
-                Some(ServerSlot::Connected(conn)) => {
-                    if conn.is_alive() {
-                        McpServerRuntimeStatus {
-                            name: name.clone(),
-                            enabled: srv.enabled,
-                            state: McpConnectionState::Connected,
-                            error: None,
-                            tool_count: conn.tools.len(),
-                            tools: conn.tools.iter().map(|t| t.qualified_name.clone()).collect(),
-                            instructions: conn.instructions.clone(),
-                            pid: Some(conn.pid),
-                        }
-                    } else {
-                        let reason = conn
-                            .disconnect_reason
-                            .lock()
-                            .expect("disconnect_reason")
-                            .clone()
-                            .unwrap_or_else(|| "process exited".to_owned());
-                        McpServerRuntimeStatus {
-                            name: name.clone(),
-                            enabled: srv.enabled,
-                            state: McpConnectionState::Disconnected,
-                            error: Some(reason),
-                            tool_count: conn.tools.len(),
-                            tools: conn.tools.iter().map(|t| t.qualified_name.clone()).collect(),
-                            instructions: conn.instructions.clone(),
-                            pid: Some(conn.pid),
-                        }
-                    }
-                }
-                Some(ServerSlot::Error(err)) => McpServerRuntimeStatus {
-                    name: name.clone(),
-                    enabled: srv.enabled,
-                    state: McpConnectionState::Error,
-                    error: Some(err.clone()),
-                    tool_count: 0,
-                    tools: Vec::new(),
-                    instructions: None,
-                    pid: None,
-                },
-                Some(ServerSlot::Connecting(_)) | Some(ServerSlot::Disabled) | None => McpServerRuntimeStatus {
-                    name: name.clone(),
-                    enabled: srv.enabled,
-                    state: if srv.enabled { McpConnectionState::Connecting } else { McpConnectionState::Disabled },
-                    error: None,
-                    tool_count: 0,
-                    tools: Vec::new(),
-                    instructions: None,
-                    pid: None,
-                },
-            })
+            .map(|(name, srv)| McpServerRuntimeStatus::from_slot(name, srv.enabled, slots.get(name)))
             .collect()
     }
 
@@ -1273,86 +1260,36 @@ impl Drop for McpHostInner {
 #[derive(Debug, PartialEq, Eq)]
 enum BoundedLine {
     Eof,
-    Line(usize),
+    Line,
     Oversized,
 }
 
+/// Reads one line into `buf`. A line with more than `max_bytes` before its newline is not read to its end: `buf`
+/// gets the first `max_bytes`, and what follows comes with the next call.
 fn read_line_bounded<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>, max_bytes: usize) -> std::io::Result<BoundedLine> {
     buf.clear();
-    let mut total = 0usize;
-    loop {
-        let available = match reader.fill_buf() {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        };
-        if available.is_empty() {
-            return Ok(if total == 0 { BoundedLine::Eof } else { BoundedLine::Line(total) });
-        }
-        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-            let take = pos + 1;
-            if total.saturating_add(take) > max_bytes {
-                reader.consume(take);
-                buf.clear();
-                return Ok(BoundedLine::Oversized);
-            }
-            buf.extend_from_slice(&available[..take]);
-            reader.consume(take);
-            total += take;
-            return Ok(BoundedLine::Line(total));
-        }
-        let len = available.len();
-        if total.saturating_add(len) > max_bytes {
-            reader.consume(len);
-            buf.clear();
-            return Ok(BoundedLine::Oversized);
-        }
-        buf.extend_from_slice(available);
-        reader.consume(len);
-        total += len;
+    reader.take(max_bytes as u64 + 1).read_until(b'\n', buf)?;
+    if buf.is_empty() {
+        return Ok(BoundedLine::Eof);
     }
+    if buf.ends_with(b"\n") || buf.len() <= max_bytes {
+        return Ok(BoundedLine::Line);
+    }
+    buf.truncate(max_bytes);
+    Ok(BoundedLine::Oversized)
 }
 
-fn read_stderr_line_bounded<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>, max_bytes: usize) -> std::io::Result<bool> {
-    buf.clear();
-    let mut saw_any = false;
-    let mut truncated = false;
-    loop {
-        let available = match reader.fill_buf() {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        };
-        if available.is_empty() {
-            break;
+/// Reads one line of stderr; of a line that is too long it keeps the start. `false` at the end of the stream.
+fn read_stderr_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> std::io::Result<bool> {
+    match read_line_bounded(reader, buf, MAX_STDERR_LINE_BYTES)? {
+        BoundedLine::Eof => return Ok(false),
+        BoundedLine::Line => {}
+        BoundedLine::Oversized => {
+            reader.skip_until(b'\n')?;
+            buf.extend_from_slice(b" [truncated]");
         }
-        saw_any = true;
-        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-            let take = pos + 1;
-            if !truncated {
-                let keep = take.min(max_bytes.saturating_sub(buf.len()));
-                buf.extend_from_slice(&available[..keep]);
-                if keep < take {
-                    truncated = true;
-                }
-            }
-            reader.consume(take);
-            break;
-        }
-        let len = available.len();
-        if !truncated {
-            let keep = len.min(max_bytes.saturating_sub(buf.len()));
-            buf.extend_from_slice(&available[..keep]);
-            if keep < len {
-                truncated = true;
-            }
-        }
-        reader.consume(len);
     }
-    if truncated {
-        buf.extend_from_slice(b" [truncated]");
-    }
-    Ok(saw_any)
+    Ok(true)
 }
 
 fn connect_stdio_server(
@@ -1428,7 +1365,7 @@ fn connect_stdio_server(
             let mut reader = BufReader::new(stderr);
             let mut raw = Vec::new();
             loop {
-                match read_stderr_line_bounded(&mut reader, &mut raw, MAX_STDERR_LINE_BYTES) {
+                match read_stderr_line(&mut reader, &mut raw) {
                     Ok(false) | Err(_) => break,
                     Ok(true) => {
                         let line = String::from_utf8_lossy(&raw).trim().to_owned();
@@ -1481,7 +1418,7 @@ fn connect_stdio_server(
                         }
                         break;
                     }
-                    Ok(BoundedLine::Line(_)) => {
+                    Ok(BoundedLine::Line) => {
                         let text = String::from_utf8_lossy(&raw);
                         let trimmed = text.trim();
                         if trimmed.is_empty() {
@@ -1906,22 +1843,32 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     }
 
     #[test]
-    fn read_line_bounded_caps_oversized_lines_without_unbounded_allocation() {
-        let mut buf = Vec::new();
-        let mut small = std::io::Cursor::new(b"hello\nworld\n".as_slice());
-        assert_eq!(read_line_bounded(&mut small, &mut buf, 16).unwrap(), BoundedLine::Line(6));
-        assert_eq!(buf, b"hello\n");
+    fn a_line_over_the_limit_is_not_read_to_its_end() {
+        let mut reader = std::io::Cursor::new(b"hello\n12345678\n12345678-abc\nlast");
+        let mut next = || {
+            let mut buf = Vec::new();
+            let line = read_line_bounded(&mut reader, &mut buf, 8).unwrap();
+            (line, String::from_utf8(buf).unwrap())
+        };
+        assert_eq!(next(), (BoundedLine::Line, "hello\n".into()));
+        assert_eq!(next(), (BoundedLine::Line, "12345678\n".into()));
+        assert_eq!(next(), (BoundedLine::Oversized, "12345678".into()));
+        assert_eq!(next(), (BoundedLine::Line, "abc\n".into()));
+        assert_eq!(next(), (BoundedLine::Line, "last".into()));
+        assert_eq!(next(), (BoundedLine::Eof, String::new()));
+    }
 
-        let oversized_bytes = vec![b'x'; 256];
-        let mut over = std::io::Cursor::new(oversized_bytes.as_slice());
-        assert_eq!(read_line_bounded(&mut over, &mut buf, 64).unwrap(), BoundedLine::Oversized);
-        assert!(buf.len() <= 64);
-
-        let mut over_nl = vec![b'y'; 100];
-        over_nl.push(b'\n');
-        let mut over_nl_cur = std::io::Cursor::new(over_nl.as_slice());
-        assert_eq!(read_line_bounded(&mut over_nl_cur, &mut buf, 64).unwrap(), BoundedLine::Oversized);
-        assert!(buf.is_empty());
+    #[test]
+    fn a_long_line_of_stderr_keeps_its_start() {
+        let mut input = vec![b'x'; MAX_STDERR_LINE_BYTES + 9];
+        input.extend_from_slice(b"\nnext\n");
+        let (mut reader, mut buf) = (std::io::Cursor::new(input), Vec::new());
+        assert!(read_stderr_line(&mut reader, &mut buf).unwrap());
+        assert_eq!(buf.len(), MAX_STDERR_LINE_BYTES + " [truncated]".len());
+        assert!(buf.starts_with(b"xxx") && buf.ends_with(b"x [truncated]"));
+        assert!(read_stderr_line(&mut reader, &mut buf).unwrap());
+        assert_eq!(buf, b"next\n");
+        assert!(!read_stderr_line(&mut reader, &mut buf).unwrap());
     }
 
     #[tokio::test]
