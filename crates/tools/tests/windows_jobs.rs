@@ -12,7 +12,7 @@ use harness_store::{Store, StoreConfig};
 use harness_tools::{
     is_process_alive, run_command_until, run_preflight_gate, spawn_tree_with_hooks, utf8_safe_split_index, BashOptions,
     BashShell, BatchOptions, CancelToken, CommandExecOutcome, DaemonLogsOptions, DaemonManager, DaemonStartOptions,
-    ExecStatus, JobAssigner, JobObject, PreflightChecker, PreflightStatus, ProcessControlHooks, SyntaxCheck,
+    ExecStatus, JobAssigner, JobObject, JobState, PreflightChecker, PreflightStatus, ProcessControlHooks, SyntaxCheck,
     SyntaxPreflightChecker, SyntaxToolOutcome, SyntaxToolRunner, ThreadResumer, TierCheckResult, TierLimit,
     ToolGateway, ToolsError, TouchedFile,
 };
@@ -199,6 +199,7 @@ fn grandchild_process_killed_on_bash_timeout_cmd_and_powershell() {
 
     assert!(res.timed_out, "expected timed_out=true, got {res:?}");
     assert_eq!(res.status, ExecStatus::TimedOut);
+    assert_eq!(gw.jobs().get(&res.job_id).unwrap().state, JobState::TimedOut);
     assert_eq!(res.exit_code, None);
     assert!(
         !is_process_alive(gc_pid),
