@@ -156,5 +156,12 @@ mod tests {
                 change("src/removed.py", hash("gone"), None),
             ]
         );
+
+        // A file with the same size and the same times is not read again.
+        let same = dir.path().join("src/same.py");
+        let time = fs::metadata(&same).unwrap().modified().unwrap();
+        write("src/same.py", "emas");
+        fs::File::options().write(true).open(&same).unwrap().set_modified(time).unwrap();
+        assert_eq!(scan.snapshot(dir.path()).unwrap(), after);
     }
 }

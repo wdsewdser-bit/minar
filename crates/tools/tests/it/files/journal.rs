@@ -36,6 +36,10 @@ fn a_batch_whose_store_is_full_is_undone_and_the_error_names_the_full_disk() {
     assert_eq!(fx.read_disk("src/small.rs"), b"orig");
     let events = gw.journal().store().list_events(session.as_str(), 0, 100).unwrap();
     assert!(events.iter().any(|event| event.event_id.as_str().starts_with("ev-fc-prep-")));
+    // A write of its own is undone in the same way.
+    let error = gw.write("src/small.rs", &long, forced()).unwrap_err();
+    assert!(matches!(error, ToolsError::Store(_)), "{error:?}");
+    assert_eq!(fx.read_disk("src/small.rs"), b"orig");
 }
 
 #[test]
@@ -95,6 +99,8 @@ fn undoing_a_batch_restores_its_files_except_those_that_somebody_else_has_change
     assert_eq!(fx.read_disk("src/ours.rs"), text(0).as_bytes());
     assert_eq!(fx.read_disk("src/edited.rs"), b"of the user\n");
     assert!(replaced.is_dir());
+    let phases: Vec<_> = gw.journal().entries().iter().map(|entry| entry.phase).collect();
+    assert_eq!(phases, [ChangePhase::Restored, ChangePhase::Restored, ChangePhase::Applied, ChangePhase::Applied]);
 }
 
 #[test]

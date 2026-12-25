@@ -129,6 +129,7 @@ fn the_messages_of_cargo_and_tsc_are_read_with_file_and_line() {
     let cargo_out = "\
 src\\lib.rs:3:12: warning: unused variable
 src\\lib.rs:12:5: error[E0308]: mismatched types
+build.rs:12:done: error: this names no place
 C:\\proj\\src\\main.rs:8:1: error: expected `;`, found `}`
 ";
     let rust_diags = parse_cargo_short_diagnostics(cargo_out);
@@ -174,7 +175,7 @@ fn a_type_error_is_found_only_by_the_second_tier() {
 
     let checker = SyntaxPreflightChecker {
         compile: true,
-        cargo_target_dir: Some(dir.path().join("target")),
+        cargo_target_dir: Some(dir.path().join("build")),
         ..Default::default()
     };
     let checker: Arc<dyn PreflightChecker> = Arc::new(checker);
@@ -185,6 +186,7 @@ fn a_type_error_is_found_only_by_the_second_tier() {
     };
     let ok = gate();
     assert_eq!(ok.tier2_status, PreflightStatus::Passed, "{ok:?}");
+    assert!(dir.path().join("build").is_dir(), "the output of the check goes where it is told");
     assert!(ok.allow_squash);
 
     std::fs::write(&lib_rs, "pub fn add(a: i32, b: i32) -> i32 {\n    \"wrong\"\n}\n").unwrap();
@@ -214,13 +216,14 @@ fn a_typescript_project_is_checked_by_its_own_compiler() {
     let bin = project.join("node_modules/.bin");
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::write(project.join("tsconfig.json"), "{}").unwrap();
-    // It finds one error, which names its arguments, and fails only in the directory of the project.
+    // It finds one error, which names its arguments, and fails only in the directory of the project; there it can also
+    // fail without a word.
     if cfg!(windows) {
-        let script = "@echo src/a.ts(3,5): error TS2322: %*\r\n@if exist tsconfig.json exit /b 2\r\n";
+        let script = "@if exist quiet exit /b 2\r\n@echo src/a.ts(3,5): error TS2322: %*\r\n@if exist tsconfig.json exit /b 2\r\n";
         std::fs::write(bin.join("tsc.cmd"), script).unwrap();
     } else {
         // Written by another process: a file that this one still has open for writing cannot be run.
-        let write = r#"printf '#!/bin/sh\necho "src/a.ts(3,5): error TS2322: $*"\n[ ! -f tsconfig.json ]\n' > "$0" && chmod 755 "$0""#;
+        let write = r#"printf '#!/bin/sh\n[ -f quiet ] && exit 2\necho "src/a.ts(3,5): error TS2322: $*"\n[ ! -f tsconfig.json ]\n' > "$0" && chmod 755 "$0""#;
         let status = harness_process::command("sh").args(["-c", write]).arg(bin.join("tsc")).status().unwrap();
         assert!(status.success());
     }
@@ -235,6 +238,11 @@ fn a_typescript_project_is_checked_by_its_own_compiler() {
     let [found] = &diagnostics[..] else { panic!("{diagnostics:?}") };
     assert_eq!((found.path.as_deref(), found.line), (Some("src/a.ts"), Some(3)));
     assert!(found.message.ends_with("TS2322: --noEmit --pretty false"), "{found:?}");
+
+    std::fs::write(project.join("quiet"), "").unwrap();
+    let limit = TierLimit::new(Duration::from_secs(60));
+    let unsure = compile_touched(root.path(), &[touched("src/a.ts")], &limit, None);
+    assert_eq!(unsure, TierCheckResult::Skipped, "that says nothing about the code");
 }
 
 #[test]

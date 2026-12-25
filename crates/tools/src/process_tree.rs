@@ -187,4 +187,13 @@ mod tests {
         let outcome = run_command_in_job(command, config, &CancelToken::new(), Some(&look_late)).unwrap();
         assert_eq!((outcome.status, outcome.exit_code), (ProcessTreeStatus::Completed, Some(7)));
     }
+
+    #[test]
+    fn a_thread_is_waited_for_until_the_deadline() {
+        let quick = std::thread::spawn(|| std::thread::sleep(Duration::from_millis(20)));
+        assert!(join_until(quick, Instant::now() + Duration::from_secs(60)).is_some());
+        let (_open, wait) = std::sync::mpsc::channel::<()>();
+        let stuck = std::thread::spawn(move || wait.recv());
+        assert!(join_until(stuck, Instant::now() + Duration::from_millis(20)).is_none());
+    }
 }

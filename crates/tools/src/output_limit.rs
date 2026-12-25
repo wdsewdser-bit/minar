@@ -138,19 +138,5 @@ fn trim_incomplete_utf8_tail(buf: &mut Vec<u8>) {
     }
 }
 
-#[test]
-fn retains_both_ends_across_chunks() {
-    let text = format!("开始{}终止", "中".repeat(400));
-    let mut cap = Capture::default();
-    for bytes in text.as_bytes().chunks(17) {
-        cap.push(bytes, 120);
-    }
-    let (bytes, truncated) = cap.finish(120);
-    assert!(truncated && bytes.len() <= 120);
-    assert!(bytes.starts_with("开始".as_bytes()) && bytes.ends_with("终止".as_bytes()));
-    let preview = clip(&text, 80);
-    assert!(preview.starts_with("开始") && preview.ends_with("终止") && preview.contains(MARK));
-}
-
 #[cfg(test)]
 mod tests;

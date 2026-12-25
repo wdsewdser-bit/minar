@@ -3,10 +3,11 @@
 use std::io;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use harness_tools::{
-    BashOptions, BashShell, DaemonStartOptions, ExecStatus, JobAssigner, JobObject, ProcessControlHooks, ThreadResumer,
-    ToolsError,
+    BashOptions, BashShell, DaemonStartOptions, ExecStatus, JobAssigner, JobObject, JobState, ProcessControlHooks,
+    ThreadResumer, ToolsError,
 };
 use harness_types::events::DaemonState;
 use serde_json::Value;
@@ -30,15 +31,22 @@ pub(super) fn without_a_job() -> ProcessControlHooks {
 fn without_a_job_the_tree_ends_by_the_list_of_processes_and_the_result_says_so() {
     const TOLD: [&str; 3] = ["ToolHelp", "no job for this one", "detached descendants could not be tracked"];
     let mut commands = Commands::new();
-    let (clock, options) = limited(60_000);
-    let hooks = ProcessControlHooks { clock: clock.clone(), ..without_a_job() };
-    let (cut, second) = commands.interrupted(BashOptions { hooks, ..options }, || clock.advance_ms(60_000));
-    assert_eq!(cut.status, ExecStatus::TimedOut);
-    ends(second);
+    let mut results = Vec::new();
+    // Without any time for it, a thread in the background does the cleaning up.
+    for cleanup_timeout in [None, Some(Duration::ZERO)] {
+        let (clock, options) = limited(60_000);
+        let hooks = ProcessControlHooks { clock: clock.clone(), ..without_a_job() };
+        let options = BashOptions { hooks, cleanup_timeout, ..options };
+        let (cut, second) = commands.interrupted(options, || clock.advance_ms(60_000));
+        assert_eq!(cut.status, ExecStatus::TimedOut);
+        ends(second);
+        results.push(cut);
+    }
     let finished = BashOptions { hooks: without_a_job(), ..BashOptions::default() };
     let finished = commands.gateway.bash("echo finished", finished).unwrap();
     assert_eq!(finished.status, ExecStatus::Succeeded);
-    for result in [cut, finished] {
+    results.push(finished);
+    for result in results {
         assert!(result.cleanup_incomplete);
         assert!(TOLD.iter().all(|part| result.output.contains(part)), "{}", result.output);
         let meta = commands.store.get_blob(&result.output_meta_ref.unwrap().blake3).unwrap().unwrap();
@@ -83,6 +91,7 @@ fn a_process_that_cannot_be_resumed_never_runs_and_is_not_left_behind() {
     let refused = commands.gateway.bash("echo ran> ran", options).unwrap_err();
     assert!(refused.to_string().contains("it stays suspended"), "{refused}");
     gone();
+    assert_eq!(commands.gateway.jobs().list()[0].state, JobState::Failed);
     let options = DaemonStartOptions { hooks, ..DaemonStartOptions::default() };
     let refused = commands.gateway.daemon_start("web", "echo ran> ran", options).unwrap_err();
     assert!(refused.to_string().contains("it stays suspended"), "{refused}");

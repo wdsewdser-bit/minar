@@ -57,25 +57,49 @@ fn a_write_waits_for_the_moment_in_which_another_job_writes() {
 
 #[test]
 fn a_failed_write_is_uncertain_only_when_the_file_is_not_as_before() {
-    let (_tmp, ws, mut gw) = test_gateway();
-    let (_, session) = gw.bootstrap_session().unwrap();
-    let target = ws.join("a.txt");
-    std::fs::write(&target, b"old").unwrap();
-    // Another program puts a directory in the place of the file at the last moment.
-    let _hook = crate::files::on_file_step(move |step| {
-        if step == "before_atomic_rename" {
-            std::fs::remove_file(&target).unwrap();
-            std::fs::create_dir(&target).unwrap();
-        }
-    });
-    let result = gw.write("a.txt", "new", WriteOptions { force: true, ..Default::default() });
-    let err = result.unwrap_err();
-    assert_eq!(err.rejection_code(), Some(RejectionCode::OperationUncertain));
-    let change = &gw.journal().entries()[0];
-    assert_eq!(change.phase, crate::journal::ChangePhase::Uncertain);
-    assert_eq!(err.rejection_detail().unwrap()["change_id"], json!(change.change_id.as_str()));
-    let events = gw.journal().store().list_events(session.as_str(), 0, 100).unwrap();
-    assert!(events.iter().any(|e| e.event_id.as_str().starts_with("ev-fc-uncertain-")));
+    // The store may have lost the row of the change by then; there is one that says uncertain all the same.
+    for row_is_lost in [false, true] {
+        let (_tmp, ws, mut gw) = test_gateway();
+        let (workspace, session) = gw.bootstrap_session().unwrap();
+        let store = gw.journal().store().clone();
+        let target = ws.join("a.txt");
+        std::fs::write(&target, b"old").unwrap();
+        // Another program puts a directory in the place of the file at the last moment.
+        let rows = store.clone();
+        let _hook = crate::files::on_file_step(move |step| {
+            if step == "before_atomic_rename" {
+                std::fs::remove_file(&target).unwrap();
+                std::fs::create_dir(&target).unwrap();
+                if row_is_lost {
+                    rows.write_with(|tx, _| Ok(tx.execute("DELETE FROM file_change", [])?)).unwrap();
+                }
+            }
+        });
+        let result = gw.write("a.txt", "new", WriteOptions { force: true, ..Default::default() });
+        let err = result.unwrap_err();
+        assert_eq!(err.rejection_code(), Some(RejectionCode::OperationUncertain));
+        let change = &gw.journal().entries()[0];
+        assert_eq!(change.phase, crate::journal::ChangePhase::Uncertain);
+        assert_eq!(err.rejection_detail().unwrap()["change_id"], json!(change.change_id.as_str()));
+        let events = store.list_events(session.as_str(), 0, 100).unwrap();
+        assert!(events.iter().any(|e| e.event_id.as_str().starts_with("ev-fc-uncertain-")));
+        assert_eq!(store.count_file_changes_in_phase(&workspace, "uncertain").unwrap(), 1);
+    }
+}
+
+#[test]
+fn a_gateway_that_joins_a_session_reports_its_jobs_and_daemons_there() {
+    let (_tmp, ws, mut first) = test_gateway();
+    let (workspace, session) = first.bootstrap_session().unwrap();
+    let store = first.journal().store().clone();
+    let mut second = ToolGateway::new(&ws, store.clone(), HarnessFeatures::default());
+    second.attach_session(workspace, session.clone());
+    second.bash("echo", Default::default()).unwrap();
+    second.daemon_start("web", "echo", Default::default()).unwrap();
+    let events = store.list_events(session.as_str(), 0, 100).unwrap();
+    for kind in ["job.changed", "daemon.changed"] {
+        assert!(events.iter().any(|event| event.event_type == kind), "{kind}");
+    }
 }
 
 #[test]
@@ -149,12 +173,14 @@ fn a_forced_read_is_never_clipped() {
 
 #[test]
 fn a_call_that_is_cancelled_before_its_turn_does_nothing() {
-    let (_tmp, _ws, gw) = test_gateway();
+    let (_tmp, ws, mut gw) = test_gateway();
     let cancel = CancelToken::new();
     let call = gw.independent_call("h.daemon_start", json!({"id": "web", "cmd": "echo"}), Some(cancel.clone()));
     cancel.cancel();
     let result = call();
     assert!(matches!(result, Err(ToolsError::Cancelled(_))) && gw.daemon_list().is_empty(), "{result:?}");
+    let written = gw.call_tool_with_cancel("write", json!({"path": "a.txt", "content": "x"}), Some(cancel));
+    assert!(matches!(written, Err(ToolsError::Cancelled(_))) && !ws.join("a.txt").exists(), "{written:?}");
 
     let handed_over = || Err(ToolsError::Cancelled("handed over".to_owned()));
     let wait = ToolGateway::keeper_daemon_ready(&Mutex::new(gw), "web", 1, Duration::from_secs(60), handed_over);
